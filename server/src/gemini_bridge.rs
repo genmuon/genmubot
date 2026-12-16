@@ -3,15 +3,17 @@
 //! RS256 JWT OAuth2) over SSE streaming, runs the local workspace + Genmubot MCP agentic tool loop,
 //! persists multi-turn sessions, and emits Claude-compatible `stream-json` events on stdout.
 
-use crate::bridge_extras::progress::{self, ModelCall, Progress};
+use crate::bridge_extras::progress::{self, ModelCall};
+#[cfg(test)]
+use crate::bridge_shared::MAX_SSE_LINE_BYTES;
 use crate::bridge_shared::{
-    self, BuiltinSchemaStyle, GrepOpts, ReadFileOpts, SecretString,
-    COMPACT_TOOL_RESULT_THRESHOLD_BYTES,
+    self, decode_pkcs8_pem_bytes, read_bridge_launch, resolve_mcp_lease, run_agent_turn_loop,
+    scrub_json_value, scrub_single_line_error, scrub_with_secrets, AdapterStep, AdapterToolCall,
+    AdapterToolReply, BridgeUsage, BuiltinSchemaStyle, CallError, EventSink, FnEventSink, GrepOpts,
+    LocalBoxFuture, LoopOpts, NoopEventSink, ProviderAdapter, ReadFileOpts, SecretString,
+    SseLineBuffer, StreamBlockEmitter, COMPACT_TOOL_RESULT_THRESHOLD_BYTES,
 };
-use base64::{
-    engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE_NO_PAD},
-    Engine as _,
-};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use ring::{rand::SystemRandom, signature};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -19,14 +21,14 @@ use std::{
     collections::HashSet,
     io::Write,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::io::AsyncReadExt;
 
 use crate::bridge_extras::{
     classify_reqwest_error, finish_conversation_summary, finish_summary, read_response_capped,
-    remember_tool_name, start_conversation_summary, start_summary, utf8_prefix, zeroize_bytes,
-    zeroize_string, COMPACT_STEPS_CONTINUE, COMPACT_STEP_SUMMARY_PREFIX, COMPACT_SUMMARY_MAX_BYTES,
+    remember_tool_name, start_conversation_summary, start_summary, zeroize_bytes, zeroize_string,
+    COMPACT_STEPS_CONTINUE, COMPACT_STEP_SUMMARY_PREFIX, COMPACT_SUMMARY_MAX_BYTES,
     COMPACT_SUMMARY_PREFIX,
 };
 #[cfg(test)]
@@ -47,7 +49,6 @@ const CLOUD_PLATFORM_SCOPE: &str = "https://www.googleapis.com/auth/cloud-platfo
 const MAX_ITERATIONS: usize = 40;
 const MAX_HISTORY_TURNS: usize = 80;
 const MAX_TOOL_OUTPUT_BYTES: usize = 64 * 1024;
-const MAX_SSE_LINE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_HTTP_ERROR_BODY_BYTES: usize = 64 * 1024;
 const MAX_TOKEN_BODY_BYTES: usize = 64 * 1024;
 const MAX_READ_FILE_BYTES: u64 = 4 * 1024 * 1024;
@@ -308,21 +309,7 @@ fn valid_token_uri(uri: &str, allow_loopback: bool) -> bool {
 }
 
 fn decode_pkcs8_pem(pem: &str) -> Result<Vec<u8>, String> {
-    const BEGIN: &str = "-----BEGIN PRIVATE KEY-----";
-    const END: &str = "-----END PRIVATE KEY-----";
-    let start = pem.find(BEGIN).ok_or("Missing PKCS#8 PRIVATE KEY header")? + BEGIN.len();
-    let rest = &pem[start..];
-    let end = rest.find(END).ok_or("Missing PKCS#8 PRIVATE KEY footer")?;
-    let body: String = rest[..end]
-        .chars()
-        .filter(|c| !c.is_ascii_whitespace())
-        .collect();
-    if body.is_empty() {
-        return Err("Empty PKCS#8 private key".into());
-    }
-    let der = BASE64_STD
-        .decode(body.as_bytes())
-        .map_err(|_| "Invalid base64 in private key")?;
+    let der = decode_pkcs8_pem_bytes(pem).map_err(str::to_owned)?;
     signature::RsaKeyPair::from_pkcs8(&der).map_err(|_| "Invalid RSA PKCS#8 private key")?;
     Ok(der)
 }
@@ -652,25 +639,6 @@ impl AuthState {
             }
         }
     }
-}
-
-fn load_credential(key_file: Option<&Path>) -> Result<String, String> {
-    if let Some(path) = key_file {
-        let content =
-            std::fs::read_to_string(path).map_err(|_| "Cannot read Gemini credential key file")?;
-        let _ = std::fs::remove_file(path);
-        let trimmed = content.trim();
-        if !trimmed.is_empty() && trimmed != "none" {
-            return Ok(trimmed.to_owned());
-        }
-    }
-    if let Ok(env_val) = std::env::var(CREDENTIAL_ENV) {
-        let trimmed = env_val.trim();
-        if !trimmed.is_empty() && trimmed != "none" {
-            return Ok(trimmed.to_owned());
-        }
-    }
-    Err("Missing Gemini API credential".into())
 }
 
 /// Sanitizes an arbitrary JSON Schema for Gemini `functionDeclarations.parameters`.
@@ -1046,24 +1014,8 @@ struct UsageTotals {
     cache_read_input_tokens: i64,
 }
 
-impl UsageTotals {
-    fn add_metadata(&mut self, meta: &Value) {
-        let prompt = meta["promptTokenCount"].as_i64().unwrap_or(0).max(0);
-        let cached = meta["cachedContentTokenCount"]
-            .as_i64()
-            .unwrap_or(0)
-            .clamp(0, prompt);
-        let candidates = meta["candidatesTokenCount"].as_i64().unwrap_or(0).max(0);
-        let thoughts = meta["thoughtsTokenCount"].as_i64().unwrap_or(0).max(0);
-        let uncached_input = prompt - cached;
-        self.input_tokens = self.input_tokens.saturating_add(uncached_input);
-        self.cache_read_input_tokens = self.cache_read_input_tokens.saturating_add(cached);
-        self.output_tokens = self
-            .output_tokens
-            .saturating_add(candidates.saturating_add(thoughts));
-    }
-
-    fn add(&mut self, other: &Self) {
+impl BridgeUsage for UsageTotals {
+    fn add_from(&mut self, other: &Self) {
         self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
         self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
         self.cache_read_input_tokens = self
@@ -1080,6 +1032,24 @@ impl UsageTotals {
     }
 }
 
+impl UsageTotals {
+    fn add_metadata(&mut self, meta: &Value) {
+        let prompt = meta["promptTokenCount"].as_i64().unwrap_or(0).max(0);
+        let cached = meta["cachedContentTokenCount"]
+            .as_i64()
+            .unwrap_or(0)
+            .clamp(0, prompt);
+        let candidates = meta["candidatesTokenCount"].as_i64().unwrap_or(0).max(0);
+        let thoughts = meta["thoughtsTokenCount"].as_i64().unwrap_or(0).max(0);
+        let uncached_input = prompt - cached;
+        self.input_tokens = self.input_tokens.saturating_add(uncached_input);
+        self.cache_read_input_tokens = self.cache_read_input_tokens.saturating_add(cached);
+        self.output_tokens = self
+            .output_tokens
+            .saturating_add(candidates.saturating_add(thoughts));
+    }
+}
+
 #[derive(Debug, Clone)]
 struct FunctionCall {
     id: String,
@@ -1089,7 +1059,8 @@ struct FunctionCall {
 
 #[derive(Default)]
 struct SseAssembler {
-    buf: Vec<u8>,
+    lines: SseLineBuffer,
+    emitter: StreamBlockEmitter,
     thinking_text: String,
     answer_text: String,
     model_parts: Vec<Value>,
@@ -1099,127 +1070,43 @@ struct SseAssembler {
     block_reason: Option<String>,
     finish_reason: Option<String>,
     msg_id: String,
-    started_message: bool,
     done_marker: bool,
-    open_block: Option<(i64, &'static str)>,
-    next_block_index: i64,
 }
 
 impl SseAssembler {
     fn new(msg_id: String) -> Self {
         Self {
+            emitter: StreamBlockEmitter::with_message_id(msg_id.clone()),
             msg_id,
             ..Default::default()
         }
     }
 
     fn feed_bytes(&mut self, chunk: &[u8], out: &mut Vec<Value>) -> Result<(), String> {
-        for piece in chunk.split_inclusive(|b| *b == b'\n') {
-            let line = piece.strip_suffix(b"\n");
-            let bytes = line.unwrap_or(piece);
-            if self.buf.len().saturating_add(bytes.len()) > MAX_SSE_LINE_BYTES {
-                self.buf.clear();
-                return Err("SSE event line exceeded 4 MiB limit".into());
-            }
-            self.buf.extend_from_slice(bytes);
-            if line.is_some() {
-                self.flush_line(out);
-            }
-        }
-        Ok(())
-    }
-
-    fn flush_line(&mut self, out: &mut Vec<Value>) {
-        let mut line = std::mem::take(&mut self.buf);
-        while line.last() == Some(&b'\r') {
-            line.pop();
-        }
-        self.process_line(&line, out);
-        line.clear();
-        self.buf = line;
+        let mut lines = std::mem::take(&mut self.lines);
+        let res = lines.feed_bytes(chunk, "SSE event line exceeded 4 MiB limit", |line| {
+            self.process_line(line, out);
+            Ok(())
+        });
+        self.lines = lines;
+        res
     }
 
     fn finish_stream(&mut self, out: &mut Vec<Value>) {
-        self.flush_line(out);
-        self.close_open_block(out);
-        if self.started_message {
-            out.push(json!({
-                "type": "stream_event",
-                "event": {"type": "message_stop"}
-            }));
-            self.started_message = false;
-        }
-    }
-
-    fn ensure_message_started(&mut self, out: &mut Vec<Value>) {
-        if !self.started_message {
-            self.started_message = true;
-            out.push(json!({
-                "type": "stream_event",
-                "event": {
-                    "type": "message_start",
-                    "message": {"id": self.msg_id, "role": "assistant"}
-                }
-            }));
-        }
-    }
-
-    fn close_open_block(&mut self, out: &mut Vec<Value>) {
-        if let Some((index, _)) = self.open_block.take() {
-            out.push(json!({
-                "type": "stream_event",
-                "event": {"type": "content_block_stop", "index": index}
-            }));
-        }
+        let mut lines = std::mem::take(&mut self.lines);
+        let _ = lines.flush_remaining(|line| {
+            self.process_line(line, out);
+            Ok(())
+        });
+        self.lines = lines;
+        self.emitter.push_finish(out);
     }
 
     fn emit_delta(&mut self, kind: &'static str, text: &str, out: &mut Vec<Value>) {
-        if text.is_empty() {
-            return;
-        }
-        self.ensure_message_started(out);
-        let index = match self.open_block {
-            Some((idx, current)) if current == kind => idx,
-            _ => {
-                self.close_open_block(out);
-                let idx = self.next_block_index;
-                self.next_block_index += 1;
-                let block = if kind == "thinking" {
-                    json!({"type": "thinking", "thinking": ""})
-                } else {
-                    json!({"type": "text", "text": ""})
-                };
-                out.push(json!({
-                    "type": "stream_event",
-                    "event": {
-                        "type": "content_block_start",
-                        "index": idx,
-                        "content_block": block,
-                    }
-                }));
-                self.open_block = Some((idx, kind));
-                idx
-            }
-        };
-        let delta = if kind == "thinking" {
-            json!({"type": "thinking_delta", "thinking": text})
-        } else {
-            json!({"type": "text_delta", "text": text})
-        };
-        out.push(json!({
-            "type": "stream_event",
-            "event": {
-                "type": "content_block_delta",
-                "index": index,
-                "delta": delta,
-            }
-        }));
+        self.emitter.push_delta(kind, text, true, out);
     }
 
-    fn process_line(&mut self, line: &[u8], out: &mut Vec<Value>) {
-        let Ok(text) = std::str::from_utf8(line) else {
-            return;
-        };
+    fn process_line(&mut self, text: &str, out: &mut Vec<Value>) {
         let Some(payload) = text.strip_prefix("data:") else {
             return;
         };
@@ -1339,36 +1226,11 @@ fn emit_json(value: &Value) -> std::io::Result<()> {
 }
 
 fn scrub_multiline(text: &str, secrets: &[String]) -> String {
-    let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
-    crate::bridge_extras::scrub_secrets(text, &refs)
-}
-
-fn scrub_json_value(value: &mut Value, secrets: &[String]) {
-    match value {
-        Value::String(s) => {
-            *s = scrub_multiline(s, secrets);
-        }
-        Value::Array(items) => {
-            for item in items {
-                scrub_json_value(item, secrets);
-            }
-        }
-        Value::Object(map) => {
-            for v in map.values_mut() {
-                scrub_json_value(v, secrets);
-            }
-        }
-        _ => {}
-    }
+    scrub_with_secrets(text, "", secrets)
 }
 
 fn scrub_error(text: &str, secrets: &[String]) -> String {
-    let clean = scrub_multiline(text, secrets);
-    let single_line: String = clean
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect();
-    utf8_prefix(single_line.trim(), 300).to_owned()
+    scrub_single_line_error(text, secrets, 300)
 }
 
 pub(crate) fn invalid_api_key(error: &Value) -> bool {
@@ -1895,8 +1757,8 @@ fn rejected_thinking(body: &str) -> bool {
 async fn run_spawn_subagent(
     parent_cli: &CliArgs,
     workspace_root: &Path,
-    auth: std::sync::Arc<tokio::sync::Mutex<AuthState>>,
-    client: std::sync::Arc<reqwest::Client>,
+    auth: Arc<tokio::sync::Mutex<AuthState>>,
+    client: Arc<reqwest::Client>,
     tasks: Vec<crate::bridge_extras::SubagentTask>,
 ) -> (Result<Value, String>, UsageTotals) {
     let sub_cli = CliArgs {
@@ -1920,7 +1782,7 @@ async fn run_spawn_subagent(
             let auth_clone = auth.clone();
             let client_clone = client.clone();
             async move {
-                let mut noop_emit = |_: &Value| Ok(());
+                let mut noop = NoopEventSink;
                 run_bridge_inner(
                     cli_clone,
                     prompt,
@@ -1928,7 +1790,7 @@ async fn run_spawn_subagent(
                     auth_clone,
                     client_clone,
                     None,
-                    &mut noop_emit,
+                    &mut noop,
                     1,
                     crate::bridge_extras::SUBAGENT_MAX_ITERATIONS,
                     false,
@@ -1937,7 +1799,7 @@ async fn run_spawn_subagent(
                 .await
             }
         },
-        |total: &mut UsageTotals, sub| total.add(&sub),
+        |total: &mut UsageTotals, sub| total.add_from(&sub),
         |text| scrub_multiline(text, &secrets),
     )
     .await;
@@ -1948,229 +1810,149 @@ async fn run_spawn_subagent(
     }
 }
 
-async fn run_bridge(
-    cli: CliArgs,
-    prompt: String,
-    workspace_root: PathBuf,
-    credential: String,
-    lease_config: Option<crate::tool_proxy::ProxyConfig>,
-    emit: &mut dyn FnMut(&Value) -> std::io::Result<()>,
-) -> Result<(), String> {
-    let mut cred = SecretString(credential);
-    if !valid_model_id(&cli.model) {
-        return Err("Invalid Gemini model ID".into());
-    }
-    let auth = std::sync::Arc::new(tokio::sync::Mutex::new(AuthState::new(
-        cli.vendor,
-        cli.base_url.clone(),
-        std::mem::take(&mut cred.0),
-    )?));
-    let client = std::sync::Arc::new(
-        reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(HTTP_TIMEOUT)
-            .build()
-            .map_err(|_| "Failed to create HTTP client".to_owned())?,
-    );
-    run_bridge_inner(
-        cli,
-        prompt,
-        workspace_root,
-        auth,
-        client,
-        lease_config,
-        emit,
-        0,
-        MAX_ITERATIONS,
-        true,
-        None,
-    )
-    .await
-    .map(|_| ())
+struct GeminiHistoryStep {
+    model_parts: Vec<Value>,
+    thinking_empty: bool,
+    block_reason: Option<String>,
+    finish_reason: Option<String>,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_bridge_inner<'a>(
+struct GeminiAdapter {
     cli: CliArgs,
-    prompt: String,
     workspace_root: PathBuf,
-    auth: std::sync::Arc<tokio::sync::Mutex<AuthState>>,
-    client: std::sync::Arc<reqwest::Client>,
-    lease_config: Option<crate::tool_proxy::ProxyConfig>,
-    emit: &'a mut dyn FnMut(&Value) -> std::io::Result<()>,
-    subagent_depth: u8,
-    max_iterations: usize,
-    persist_session: bool,
-    usage_acc: Option<std::sync::Arc<std::sync::Mutex<UsageTotals>>>,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>> + 'a>> {
-    Box::pin(async move {
-        if !valid_model_id(&cli.model) {
-            return Err("Invalid Gemini model ID".into());
-        }
+    auth: Arc<tokio::sync::Mutex<AuthState>>,
+    secrets: Vec<String>,
+    client: Arc<reqwest::Client>,
+    declarations: Vec<Value>,
+    declaration_bytes: usize,
+    mcp_client: Option<crate::tool_proxy::ProxyConfig>,
+    mcp_tools: HashSet<String>,
+    local: crate::bridge_extras::WorkspaceTools,
+    contents: Vec<Value>,
+    effort: Option<String>,
+}
 
-        let mut session_id = cli
-            .resume
-            .clone()
-            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-        let mut contents = if persist_session && cli.resume.is_some() {
-            load_session(&cli.sessions_dir, &session_id)?
-        } else {
-            Vec::new()
-        };
-
-        // Build tool declarations: built-in workspace tools + dynamic Genmubot MCP tools via lease.
-        let mut declarations = builtin_tool_declarations_with_options(
-            cli.access,
-            cli.offline_commands,
-            subagent_depth,
-        );
-        let mut declared_names: HashSet<String> = declarations
-            .iter()
-            .filter_map(|d| d["name"].as_str().map(str::to_owned))
-            .collect();
-        let mut mcp_client: Option<crate::tool_proxy::ProxyConfig> = None;
-        let local = crate::bridge_extras::WorkspaceTools::default();
-        let mut mcp_tools: HashSet<String> = HashSet::new();
-
-        // Subagents strictly never receive MCP tools or tool leases.
-        let resolved_proxy = if subagent_depth > 0 {
-            None
-        } else {
-            match lease_config {
-                Some(proxy) => Some(proxy),
-                None => match &cli.lease {
-                    Some(lease_path) => {
-                        match crate::tool_proxy::ProxyConfig::from_lease(lease_path) {
-                            Ok(proxy) => Some(proxy),
-                            Err(err) => {
-                                eprintln!("gemini-bridge: could not open tool lease: {err}");
-                                None
-                            }
-                        }
-                    }
-                    None => None,
-                },
+impl GeminiAdapter {
+    fn format_outcome(
+        &self,
+        call_name: &str,
+        mut outcome: Result<Value, String>,
+        secrets: &[String],
+        is_subagent: bool,
+    ) -> AdapterToolReply<Value> {
+        let (is_error, response_obj, display_content) = match &mut outcome {
+            Ok(val) => {
+                scrub_json_value(val, secrets);
+                let serialized = val.to_string();
+                let display =
+                    crate::bridge_extras::compact_tool_output(&serialized, MAX_TOOL_OUTPUT_BYTES);
+                let obj = if serialized.len() > MAX_TOOL_OUTPUT_BYTES {
+                    json!({
+                        "result": display,
+                        "truncated": true,
+                    })
+                } else if val.is_object() {
+                    val.take()
+                } else {
+                    json!({"result": val.take()})
+                };
+                (false, obj, display)
+            }
+            Err(err) => {
+                let clean = if is_subagent {
+                    crate::bridge_extras::compact_tool_output(
+                        &scrub_multiline(err, secrets),
+                        MAX_TOOL_OUTPUT_BYTES,
+                    )
+                } else {
+                    scrub_error(err, secrets)
+                };
+                (true, json!({"error": clean}), clean)
             }
         };
-        let mut can_follow_up = false;
-        if let Some(proxy) = resolved_proxy {
-            if let Ok((Value::Array(tools), supported)) = proxy.bridge_tools().await {
-                can_follow_up = supported;
-                for tool in tools {
-                    let Some(name) = tool["name"].as_str().filter(|n| !n.is_empty()) else {
-                        continue;
-                    };
-                    if !declared_names.insert(name.to_owned()) {
-                        continue;
-                    }
-                    let description = tool["description"].as_str().unwrap_or("");
-                    let raw_schema = tool.get("inputSchema").or_else(|| tool.get("parameters"));
-                    let mut decl = json!({
-                        "name": name,
-                        "description": description,
-                    });
-                    if let Some(schema) = raw_schema {
-                        let sanitized = sanitize_gemini_schema(schema);
-                        let has_props = sanitized
-                            .get("properties")
-                            .and_then(Value::as_object)
-                            .is_some_and(|p| !p.is_empty());
-                        if has_props {
-                            // MCP inputs can contain open maps (e.g. connector arguments or table
-                            // rows). Gemini's OpenAPI parameters reject objects without named
-                            // fields. The JSON Schema form allows those keys to stay dynamic.
-                            decl["parametersJsonSchema"] = sanitized;
-                        }
-                    }
-                    mcp_tools.insert(name.to_owned());
-                    declarations.push(decl);
+        AdapterToolReply {
+            display_content,
+            is_error,
+            record: json!({
+                "functionResponse": {
+                    "name": call_name,
+                    "response": response_obj,
                 }
-            }
-            mcp_client = Some(proxy);
+            }),
         }
+    }
+}
 
-        emit(&json!({
-            "type": "system",
-            "subtype": "init",
-            "session_id": session_id,
-            "model": cli.model,
-            "step_follow_up": persist_session && can_follow_up,
-        }))
-        .map_err(|e| e.to_string())?;
+impl ProviderAdapter for GeminiAdapter {
+    type Usage = UsageTotals;
+    type HistoryStep = GeminiHistoryStep;
+    type ToolRecord = Value;
+    type BatchReadOutput = Result<Value, String>;
 
-        contents.push(build_user_content(&workspace_root, &prompt));
+    fn compact_for_budget(&mut self, budget_tokens: u64) {
+        compact_gemini_contents_inner(
+            &mut self.contents,
+            budget_tokens,
+            self.declaration_bytes,
+            false,
+        );
+    }
 
-        let mut usage = UsageTotals::default();
-        let mut final_text = String::new();
-        let context_budget = crate::bridge_extras::model_context_budget_tokens(&cli.model);
-        let declaration_bytes = crate::bridge_extras::json_entries_bytes(&declarations);
-        let mut subagent_calls_total: usize = 0;
-        let mut subagent_tasks_total: usize = 0;
+    fn compact_emergency(&mut self) -> bool {
+        compact_gemini_contents_emergency(&mut self.contents)
+    }
 
-        let mut progress = Progress::default();
-        let mut checkpointed = false;
-        let mut stalled = false;
-        let mut effort = cli.effort.as_deref();
-        for iteration in 1..=max_iterations {
-            let mut model_call = ModelCall::start();
-            compact_gemini_contents_inner(&mut contents, context_budget, declaration_bytes, false);
-            let mut emergency_compacted = false;
-            let msg_id = format!("gemini-{iteration}");
-            let mut retried = false;
+    fn call_model<'a>(
+        &'a mut self,
+        iteration: usize,
+        hint: Option<&'static str>,
+        suppress_stream: bool,
+        model_call: &'a mut ModelCall,
+        sink: &'a mut dyn EventSink,
+    ) -> bridge_shared::ModelStepFuture<'a, Self::Usage, Self::HistoryStep> {
+        let msg_id = format!("gemini-{}", iteration + 1);
+        Box::pin(async move {
             let assembler = loop {
                 let (endpoint, auth_res) = {
-                    let mut guard = auth.lock().await;
-                    let ep = guard.stream_endpoint(&cli.model)?;
-                    let hdr = guard.auth_header(&client).await;
+                    let mut guard = self.auth.lock().await;
+                    let ep = guard
+                        .stream_endpoint(&self.cli.model)
+                        .map_err(CallError::Other)?;
+                    let hdr = guard.auth_header(&self.client).await;
+                    self.secrets = guard.secrets_to_scrub();
                     (ep, hdr)
                 };
                 let (hdr_name, hdr_val) = match auth_res {
                     Ok(pair) => pair,
                     Err((status, msg)) => {
-                        let secrets = auth.lock().await.secrets_to_scrub();
-                        let err_text =
-                            format!("API Error: {status} {}", scrub_error(&msg, &secrets));
-                        let _ = emit(&json!({
-                            "type": "result",
-                            "subtype": "error_during_execution",
-                            "is_error": true,
-                            "session_id": if checkpointed {session_id.as_str()} else {""},
-                            "result": err_text,
-                            "runtime": model_call.metrics(None),
-                            "usage": usage.to_json(),
-                        }));
-                        return Err(err_text);
+                        return Err(CallError::Other(format!(
+                            "API Error: {status} {}",
+                            scrub_error(&msg, &self.secrets)
+                        )));
                     }
                 };
 
-                let mut body = build_request_body(&contents, &declarations, &cli.model, effort);
-                if let Some(hint) = progress.hint {
-                    body["systemInstruction"] = json!({"parts":[{"text":hint}]});
+                let mut body = build_request_body(
+                    &self.contents,
+                    &self.declarations,
+                    &self.cli.model,
+                    self.effort.as_deref(),
+                );
+                if let Some(h) = hint {
+                    body["systemInstruction"] = json!({"parts":[{"text":h}]});
                 }
                 model_call.requests += 1;
-                let mut resp = match client
+                let mut resp = self
+                    .client
                     .post(&endpoint)
                     .header(hdr_name, hdr_val)
                     .header(reqwest::header::ACCEPT, "text/event-stream")
                     .json(&body)
                     .send()
                     .await
-                {
-                    Ok(resp) => resp,
-                    Err(err) => {
-                        let err_text = format!("API Error: 502 {}", classify_reqwest_error(&err));
-                        let _ = emit(&json!({
-                            "type": "result",
-                            "subtype": "error_during_execution",
-                            "is_error": true,
-                            "session_id": if checkpointed {session_id.as_str()} else {""},
-                            "result": err_text,
-                            "runtime": model_call.metrics(None),
-                            "usage": usage.to_json(),
-                        }));
-                        return Err(err_text);
-                    }
-                };
+                    .map_err(|err| {
+                        CallError::Other(format!("API Error: 502 {}", classify_reqwest_error(&err)))
+                    })?;
 
                 let status = resp.status();
                 if !status.is_success() {
@@ -2191,43 +1973,29 @@ fn run_bridge_inner<'a>(
                         && body["generationConfig"]["thinkingConfig"].is_object()
                         && rejected_thinking(&err_body)
                     {
-                        effort = None;
+                        self.effort = None;
                         continue;
                     }
-                    if status_code == 400
-                        && !emergency_compacted
-                        && crate::bridge_extras::is_context_length_error(&err_body)
-                    {
-                        emergency_compacted = true;
-                        if compact_gemini_contents_emergency(&mut contents) {
-                            continue;
-                        }
-                    }
-                    let secrets = auth.lock().await.secrets_to_scrub();
-                    let short = extract_api_error_message(&err_body, &secrets);
+                    let short = extract_api_error_message(&err_body, &self.secrets);
                     let err_text = if short.is_empty() {
                         format!("API Error: {status_code}")
                     } else {
                         format!("API Error: {status_code} {short}")
                     };
-                    let _ = emit(&json!({
-                        "type": "result",
-                        "subtype": "error_during_execution",
-                        "is_error": true,
-                        "session_id": if checkpointed {session_id.as_str()} else {""},
-                        "result": err_text,
-                        "runtime": model_call.metrics(None),
-                        "usage": usage.to_json(),
-                    }));
-                    return Err(err_text);
+                    if status_code == 400
+                        && crate::bridge_extras::is_context_length_error(&err_body)
+                    {
+                        return Err(CallError::ContextLength(err_text));
+                    }
+                    return Err(CallError::Other(err_text));
                 }
+
                 let mut assembler = SseAssembler::new(msg_id.clone());
                 let mut events = Vec::new();
                 let mut interrupted = false;
                 loop {
                     events.clear();
-                    let chunk = resp.chunk().await;
-                    let eof = match chunk {
+                    let eof = match resp.chunk().await {
                         Ok(Some(bytes)) => {
                             if let Err(error) = assembler.feed_bytes(&bytes, &mut events) {
                                 assembler.stream_error = Some(format!("API Error: 502 {error}"));
@@ -2243,10 +2011,8 @@ fn run_bridge_inner<'a>(
                             break;
                         }
                     };
-                    if !retried {
-                        for event in &events {
-                            emit(event).map_err(|e| e.to_string())?;
-                        }
+                    for event in &events {
+                        sink.emit(event).await.map_err(CallError::Other)?;
                     }
                     if eof || assembler.done_marker || assembler.stream_error.is_some() {
                         break;
@@ -2261,7 +2027,6 @@ fn run_bridge_inner<'a>(
                         "Gemini response stopped by upstream (finishReason: {reason})"
                     ));
                 }
-                // Some compatible endpoints send only final usage instead of a stop marker.
                 if assembler.stream_error.is_none()
                     && assembler.block_reason.is_none()
                     && (interrupted
@@ -2269,43 +2034,38 @@ fn run_bridge_inner<'a>(
                             && assembler.finish_reason.is_none()
                             && assembler.last_usage.is_none()))
                 {
-                    if !retried {
-                        retried = true;
-                        continue;
+                    if !suppress_stream {
+                        return Err(CallError::Interrupted(
+                            "API Error: incomplete model stream".into(),
+                        ));
                     }
                     assembler.stream_error = Some("API Error: incomplete model stream".into());
                 }
                 break assembler;
             };
 
-            let turn_usage = assembler.last_usage.as_ref().map(|meta| {
+            let step_usage = assembler.last_usage.as_ref().map(|meta| {
                 let mut one = UsageTotals::default();
                 one.add_metadata(meta);
                 one
             });
-            if let Some(one) = &turn_usage {
-                usage.add(one);
-                if let Some(acc) = &usage_acc {
-                    *acc.lock().unwrap() = usage.clone();
-                }
+
+            if assembler.stream_error.is_some() {
+                return Ok(AdapterStep {
+                    step_usage,
+                    stream_error: assembler.stream_error,
+                    step_text: String::new(),
+                    assistant_message: None,
+                    history_step: GeminiHistoryStep {
+                        model_parts: Vec::new(),
+                        thinking_empty: true,
+                        block_reason: None,
+                        finish_reason: None,
+                    },
+                    tool_calls: Vec::new(),
+                });
             }
 
-            if let Some(raw_err) = &assembler.stream_error {
-                let secrets = auth.lock().await.secrets_to_scrub();
-                let err_text = scrub_error(raw_err, &secrets);
-                let _ = emit(&json!({
-                    "type": "result",
-                    "subtype": "error_during_execution",
-                    "is_error": true,
-                    "session_id": if checkpointed {session_id.as_str()} else {""},
-                    "result": err_text,
-                    "runtime": model_call.metrics(turn_usage.as_ref().map(UsageTotals::to_json)),
-                    "usage": usage.to_json(),
-                }));
-                return Err(err_text);
-            }
-
-            // Emit authoritative assistant message snapshot (thinking + text + tool_use).
             let mut content_blocks = Vec::new();
             if !assembler.thinking_text.is_empty() {
                 content_blocks.push(json!({
@@ -2314,14 +2074,14 @@ fn run_bridge_inner<'a>(
                 }));
             }
             if !assembler.answer_text.is_empty() {
-                final_text = assembler.answer_text.clone();
                 content_blocks.push(json!({
                     "type": "text",
                     "text": assembler.answer_text,
                 }));
             }
-            for call in &assembler.function_calls {
-                let display_name = if mcp_tools.contains(&call.name) {
+            let mut tool_calls = Vec::with_capacity(assembler.function_calls.len());
+            for call in assembler.function_calls {
+                let display_name = if self.mcp_tools.contains(&call.name) {
                     format!("mcp__genmubot__{}", call.name)
                 } else {
                     call.name.clone()
@@ -2332,2652 +2092,424 @@ fn run_bridge_inner<'a>(
                     "name": display_name,
                     "input": call.args,
                 }));
+                let malformed_error = (!call.args.is_object())
+                    .then(|| format!("Arguments for tool '{}' must be a JSON object", call.name));
+                tool_calls.push(AdapterToolCall {
+                    id: call.id,
+                    name: call.name,
+                    input: call.args,
+                    malformed_error,
+                });
             }
-            if !content_blocks.is_empty() {
-                emit(&json!({
-                    "type": "assistant",
-                    "runtime": model_call.metrics(turn_usage.as_ref().map(UsageTotals::to_json)),
-                    "message": {
-                        "id": msg_id,
-                        "role": "assistant",
-                        "content": content_blocks,
-                    }
-                }))
-                .map_err(|e| e.to_string())?;
-            }
+            let assistant_message = (!content_blocks.is_empty()).then(|| {
+                json!({
+                    "id": msg_id,
+                    "role": "assistant",
+                    "content": content_blocks,
+                })
+            });
 
-            if !assembler.model_parts.is_empty() {
-                contents.push(json!({
-                    "role": "model",
-                    "parts": assembler.model_parts,
-                }));
-            }
+            Ok(AdapterStep {
+                step_usage,
+                stream_error: None,
+                step_text: assembler.answer_text,
+                assistant_message,
+                history_step: GeminiHistoryStep {
+                    model_parts: assembler.model_parts,
+                    thinking_empty: assembler.thinking_text.is_empty(),
+                    block_reason: assembler.block_reason,
+                    finish_reason: assembler.finish_reason,
+                },
+                tool_calls,
+            })
+        })
+    }
 
-            if assembler.function_calls.is_empty() {
-                if assembler.answer_text.is_empty() && final_text.is_empty() {
-                    let reason_msg = if let Some(reason) = &assembler.block_reason {
-                        Some(format!("Response blocked by Gemini ({reason})"))
-                    } else if let Some(reason) =
-                        assembler.finish_reason.as_deref().filter(|r| *r != "STOP")
-                    {
-                        Some(format!(
-                            "Gemini stopped without a reply (finishReason: {reason})"
-                        ))
-                    } else if assembler.model_parts.is_empty() && assembler.thinking_text.is_empty()
-                    {
-                        Some("Gemini returned an empty response".to_owned())
-                    } else {
-                        None
-                    };
-                    if let Some(err_text) = reason_msg {
-                        let failure_trace = content_blocks.is_empty().then(|| {
-                            model_call.metrics(turn_usage.as_ref().map(UsageTotals::to_json))
-                        });
-                        let _ = emit(&json!({
-                            "type": "result",
-                            "subtype": "error_during_execution",
-                            "is_error": true,
-                            "session_id": if checkpointed {session_id.as_str()} else {""},
-                            "result": err_text,
-                            "runtime": failure_trace,
-                            "usage": usage.to_json(),
-                        }));
-                        return Err(err_text);
-                    }
-                }
-                if persist_session {
-                    if let Err(error) = save_session(&cli.sessions_dir, &session_id, &contents) {
-                        eprintln!("{error}");
-                        session_id.clear();
-                    }
-                }
-                let secrets = auth.lock().await.secrets_to_scrub();
-                let scrubbed_final = scrub_multiline(&final_text, &secrets);
-                emit(&json!({
-                    "type": "result",
-                    "subtype": "success",
-                    "session_id": session_id,
-                    "result": scrubbed_final,
-                    "usage": usage.to_json(),
-                }))
-                .map_err(|e| e.to_string())?;
-                return Ok(scrubbed_final);
-            }
+    fn format_call_error(&self, raw_err: &str) -> String {
+        scrub_error(raw_err, &self.secrets)
+    }
 
-            // Execute every tool call requested in this turn and send functionResponse parts back.
-            let mut response_parts = Vec::new();
-            let mut result_blocks = Vec::new();
-            let mut subagent_calls_this_turn: usize = 0;
-            let mut reads = Vec::new().into_iter();
-            for (index, call) in assembler.function_calls.iter().enumerate() {
-                if reads.len() == 0 {
-                    let batch = crate::bridge_extras::independent_reads(
-                        &assembler.function_calls[index..],
-                        |c| {
-                            (!mcp_tools.contains(&c.name) && c.args.is_object())
-                                .then_some(c.name.as_str())
-                        },
-                    );
-                    reads = futures_util::future::join_all(batch.iter().map(|c| {
-                        progress::timed(execute_builtin_tool_scrubbed(
-                            &workspace_root,
-                            &c.name,
-                            &c.args,
-                            cli.access,
-                            cli.offline_commands,
-                            &[],
-                            &local,
-                        ))
-                    }))
-                    .await
-                    .into_iter();
-                }
-                let is_subagent_call =
-                    call.name == "spawn_subagent" && !mcp_tools.contains(&call.name);
-                let started = Instant::now();
-                let mut measured = None;
-                let outcome = if let Some((reply, elapsed)) = reads.next() {
-                    measured = Some(elapsed);
-                    reply
-                } else if !call.args.is_object() {
-                    Err(format!(
-                        "Arguments for tool '{}' must be a JSON object",
-                        call.name
-                    ))
-                } else if mcp_tools.contains(&call.name) {
-                    if let Some(proxy) = &mcp_client {
-                        proxy.call(&call.name, call.args.clone()).await
-                    } else {
-                        Err("MCP tool proxy unavailable".into())
-                    }
-                } else if is_subagent_call {
-                    if subagent_depth > 0 {
-                        Err("spawn_subagent is not allowed inside a subagent".into())
-                    } else if subagent_calls_this_turn
-                        >= crate::bridge_extras::SUBAGENT_MAX_CALLS_PER_TURN
-                    {
-                        Err(format!(
-                            "At most {} spawn_subagent call is allowed per assistant turn. Combine independent research tasks into a single spawn_subagent call using the 'tasks' array (up to {} tasks).",
-                            crate::bridge_extras::SUBAGENT_MAX_CALLS_PER_TURN,
-                            crate::bridge_extras::SUBAGENT_MAX_TASKS
-                        ))
-                    } else if subagent_calls_total
-                        >= crate::bridge_extras::SUBAGENT_MAX_CALLS_PER_RUN
-                    {
-                        Err(format!(
-                            "Per-run spawn_subagent limit reached ({} calls max per run).",
-                            crate::bridge_extras::SUBAGENT_MAX_CALLS_PER_RUN
-                        ))
-                    } else {
-                        match crate::bridge_extras::parse_subagent_tasks(&call.args) {
-                            Err(err) => Err(err),
-                            Ok(tasks) => {
-                                if subagent_tasks_total.saturating_add(tasks.len())
-                                    > crate::bridge_extras::SUBAGENT_MAX_TASKS_PER_RUN
-                                {
-                                    Err(format!(
-                                        "Per-run spawn_subagent task budget exceeded ({} used + {} requested > {} max tasks per run).",
-                                        subagent_tasks_total,
-                                        tasks.len(),
-                                        crate::bridge_extras::SUBAGENT_MAX_TASKS_PER_RUN
-                                    ))
-                                } else {
-                                    subagent_calls_this_turn += 1;
-                                    subagent_calls_total += 1;
-                                    subagent_tasks_total += tasks.len();
-                                    let (res, sub_usage) = run_spawn_subagent(
-                                        &cli,
-                                        &workspace_root,
-                                        auth.clone(),
-                                        client.clone(),
-                                        tasks,
-                                    )
-                                    .await;
-                                    usage.add(&sub_usage);
-                                    if let Some(acc) = &usage_acc {
-                                        *acc.lock().unwrap() = usage.clone();
-                                    }
-                                    res
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    let secrets = auth.lock().await.secrets_to_scrub();
-                    execute_builtin_tool_scrubbed(
-                        &workspace_root,
-                        &call.name,
-                        &call.args,
-                        cli.access,
-                        cli.offline_commands,
-                        &secrets,
-                        &local,
-                    )
-                    .await
-                };
-                let secrets = auth.lock().await.secrets_to_scrub();
-
-                let (is_error, response_obj, display_content) = match outcome {
-                    Ok(mut val) => {
-                        scrub_json_value(&mut val, &secrets);
-                        let serialized = val.to_string();
-                        let display = crate::bridge_extras::compact_tool_output(
-                            &serialized,
-                            MAX_TOOL_OUTPUT_BYTES,
-                        );
-                        let obj = if serialized.len() > MAX_TOOL_OUTPUT_BYTES {
-                            json!({
-                                "result": display,
-                                "truncated": true,
-                            })
-                        } else if val.is_object() {
-                            val
-                        } else {
-                            json!({"result": val})
-                        };
-                        (false, obj, display)
-                    }
-                    Err(err) => {
-                        let clean = if is_subagent_call {
-                            crate::bridge_extras::compact_tool_output(
-                                &scrub_multiline(&err, &secrets),
-                                MAX_TOOL_OUTPUT_BYTES,
-                            )
-                        } else {
-                            scrub_error(&err, &secrets)
-                        };
-                        (true, json!({"error": clean}), clean)
-                    }
-                };
-
-                let duration = measured.unwrap_or_else(|| progress::elapsed_ms(started));
-                progress.observe(
-                    &call.name,
-                    &call.args,
-                    &display_content,
-                    is_error,
-                    !mcp_tools.contains(&call.name),
-                );
-                result_blocks.push(json!({
-                    "type": "tool_result",
-                    "duration_ms": duration,
-                    "tool_use_id": call.id,
-                    "content": display_content,
-                    "is_error": is_error,
-                }));
-                response_parts.push(json!({
-                    "functionResponse": {
-                        "name": call.name,
-                        "response": response_obj,
-                    }
-                }));
-            }
-
-            stalled = progress.stalled();
-            contents.push(json!({
-                "role": "user",
-                "parts": response_parts,
-            }));
-            checkpointed = persist_session
-                && save_session(&cli.sessions_dir, &session_id, &contents)
-                    .map_err(|error| eprintln!("{error}"))
-                    .is_ok();
-            emit(&json!({
-                "type": "user",
-                "checkpoint_saved": checkpointed,
-                "message": {
-                    "role": "user",
-                    "content": result_blocks,
-                }
-            }))
-            .map_err(|e| e.to_string())?;
-            if !stalled
-                && iteration < max_iterations
-                && checkpointed
-                && can_follow_up
-                && progress::follow_up(
-                    mcp_client.as_ref(),
-                    &mut contents,
-                    |text| json!({"role":"user","parts":[{"text":text}]}),
-                    |history| save_session(&cli.sessions_dir, &session_id, history),
-                )
-                .await?
+    fn check_final_turn(
+        &self,
+        step: &AdapterStep<Self::Usage, Self::HistoryStep>,
+        final_text: &str,
+    ) -> Result<(), (String, bool)> {
+        if step.step_text.is_empty() && final_text.is_empty() {
+            let reason_msg = if let Some(reason) = &step.history_step.block_reason {
+                Some(format!("Response blocked by Gemini ({reason})"))
+            } else if let Some(reason) = step
+                .history_step
+                .finish_reason
+                .as_deref()
+                .filter(|r| *r != "STOP")
             {
-                progress = Progress::default();
-            }
-            if stalled {
-                break;
+                Some(format!(
+                    "Gemini stopped without a reply (finishReason: {reason})"
+                ))
+            } else if step.history_step.model_parts.is_empty() && step.history_step.thinking_empty {
+                Some("Gemini returned an empty response".to_owned())
+            } else {
+                None
+            };
+            if let Some(err_text) = reason_msg {
+                return Err((err_text, step.assistant_message.is_none()));
             }
         }
+        Ok(())
+    }
+
+    fn record_final_step(&mut self, history_step: Self::HistoryStep) {
+        if !history_step.model_parts.is_empty() {
+            self.contents.push(json!({
+                "role": "model",
+                "parts": history_step.model_parts,
+            }));
+        }
+    }
+
+    fn can_batch_builtin_read(&self, call: &AdapterToolCall) -> Option<String> {
+        (call.malformed_error.is_none() && !self.mcp_tools.contains(&call.name))
+            .then(|| call.name.clone())
+    }
+
+    fn run_batch_builtin_read<'a>(
+        &'a self,
+        name: String,
+        input: Value,
+    ) -> LocalBoxFuture<'a, Self::BatchReadOutput> {
+        Box::pin(async move {
+            execute_builtin_tool_scrubbed(
+                &self.workspace_root,
+                &name,
+                &input,
+                self.cli.access,
+                self.cli.offline_commands,
+                &[],
+                &self.local,
+            )
+            .await
+        })
+    }
+
+    fn finish_batch_read(
+        &self,
+        call: &AdapterToolCall,
+        raw: Self::BatchReadOutput,
+    ) -> AdapterToolReply<Self::ToolRecord> {
+        self.format_outcome(&call.name, raw, &self.secrets, false)
+    }
+
+    fn is_builtin_subagent(&self, name: &str) -> bool {
+        name == "spawn_subagent" && !self.mcp_tools.contains(name)
+    }
+
+    fn format_malformed_or_quota_error(
+        &self,
+        call: &AdapterToolCall,
+        err: String,
+        is_subagent: bool,
+    ) -> AdapterToolReply<Self::ToolRecord> {
+        self.format_outcome(&call.name, Err(err), &self.secrets, is_subagent)
+    }
+
+    fn run_subagents<'a>(
+        &'a mut self,
+        call: &'a AdapterToolCall,
+        tasks: Vec<crate::bridge_extras::SubagentTask>,
+    ) -> LocalBoxFuture<'a, (AdapterToolReply<Self::ToolRecord>, Self::Usage)> {
+        Box::pin(async move {
+            let (res, sub_usage) = run_spawn_subagent(
+                &self.cli,
+                &self.workspace_root,
+                self.auth.clone(),
+                self.client.clone(),
+                tasks,
+            )
+            .await;
+            self.secrets = self.auth.lock().await.secrets_to_scrub();
+            (
+                self.format_outcome(&call.name, res, &self.secrets, true),
+                sub_usage,
+            )
+        })
+    }
+
+    fn execute_tool<'a>(
+        &'a self,
+        call: &'a AdapterToolCall,
+    ) -> LocalBoxFuture<'a, AdapterToolReply<Self::ToolRecord>> {
+        Box::pin(async move {
+            let outcome = if self.mcp_tools.contains(&call.name) {
+                if let Some(proxy) = &self.mcp_client {
+                    proxy.call(&call.name, call.input.clone()).await
+                } else {
+                    Err("MCP tool proxy unavailable".into())
+                }
+            } else {
+                execute_builtin_tool_scrubbed(
+                    &self.workspace_root,
+                    &call.name,
+                    &call.input,
+                    self.cli.access,
+                    self.cli.offline_commands,
+                    &self.secrets,
+                    &self.local,
+                )
+                .await
+            };
+            self.format_outcome(&call.name, outcome, &self.secrets, false)
+        })
+    }
+
+    fn is_builtin_for_progress(&self, name: &str) -> bool {
+        !self.mcp_tools.contains(name)
+    }
+
+    fn record_tool_step(
+        &mut self,
+        history_step: Self::HistoryStep,
+        records: Vec<Self::ToolRecord>,
+    ) {
+        if !history_step.model_parts.is_empty() {
+            self.contents.push(json!({
+                "role": "model",
+                "parts": history_step.model_parts,
+            }));
+        }
+        self.contents.push(json!({
+            "role": "user",
+            "parts": records,
+        }));
+    }
+
+    fn user_tool_results_message(&self, result_blocks: Vec<Value>) -> Value {
+        json!({
+            "role": "user",
+            "content": result_blocks,
+        })
+    }
+
+    fn save_session_opt(&self, session_id: &str) -> Option<Result<(), String>> {
+        Some(save_session(
+            &self.cli.sessions_dir,
+            session_id,
+            &self.contents,
+        ))
+    }
+
+    fn try_follow_up<'a>(
+        &'a mut self,
+        session_id: &'a str,
+    ) -> LocalBoxFuture<'a, Result<bool, String>> {
+        let sessions_dir = self.cli.sessions_dir.clone();
+        Box::pin(async move {
+            progress::follow_up(
+                self.mcp_client.as_ref(),
+                &mut self.contents,
+                |text| json!({"role":"user","parts":[{"text":text}]}),
+                |history| save_session(&sessions_dir, session_id, history),
+            )
+            .await
+        })
+    }
+
+    fn scrub_final_text(&self, text: &str) -> String {
+        scrub_multiline(text, &self.secrets)
+    }
+
+    fn max_turns_error(&self, max_iterations: usize, scrubbed_final: &str) -> (String, String) {
+        let err = format!("Reached maximum tool-call iterations ({max_iterations})");
+        let event_result = if scrubbed_final.is_empty() {
+            err.clone()
+        } else {
+            scrubbed_final.to_owned()
+        };
+        (event_result, err)
+    }
+}
+
+async fn run_bridge(
+    cli: CliArgs,
+    prompt: String,
+    workspace_root: PathBuf,
+    credential: String,
+    lease_config: Option<crate::tool_proxy::ProxyConfig>,
+    emit: &mut dyn FnMut(&Value) -> std::io::Result<()>,
+) -> Result<(), String> {
+    let mut cred = SecretString(credential);
+    if !valid_model_id(&cli.model) {
+        return Err("Invalid Gemini model ID".into());
+    }
+    let auth = Arc::new(tokio::sync::Mutex::new(AuthState::new(
+        cli.vendor,
+        cli.base_url.clone(),
+        std::mem::take(&mut cred.0),
+    )?));
+    let client = Arc::new(
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(HTTP_TIMEOUT)
+            .build()
+            .map_err(|_| "Failed to create HTTP client".to_owned())?,
+    );
+    let mut sink = FnEventSink(emit);
+    run_bridge_inner(
+        cli,
+        prompt,
+        workspace_root,
+        auth,
+        client,
+        lease_config,
+        &mut sink,
+        0,
+        MAX_ITERATIONS,
+        true,
+        None,
+    )
+    .await
+    .map(|_| ())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_bridge_inner<'a>(
+    cli: CliArgs,
+    prompt: String,
+    workspace_root: PathBuf,
+    auth: Arc<tokio::sync::Mutex<AuthState>>,
+    client: Arc<reqwest::Client>,
+    lease_config: Option<crate::tool_proxy::ProxyConfig>,
+    sink: &'a mut dyn EventSink,
+    subagent_depth: u8,
+    max_iterations: usize,
+    persist_session: bool,
+    usage_acc: Option<Arc<Mutex<UsageTotals>>>,
+) -> LocalBoxFuture<'a, Result<String, String>> {
+    Box::pin(async move {
+        if !valid_model_id(&cli.model) {
+            return Err("Invalid Gemini model ID".into());
+        }
+
+        let session_id = cli
+            .resume
+            .clone()
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let mut contents = if persist_session && cli.resume.is_some() {
+            load_session(&cli.sessions_dir, &session_id)?
+        } else {
+            Vec::new()
+        };
+
+        let mut declarations = builtin_tool_declarations_with_options(
+            cli.access,
+            cli.offline_commands,
+            subagent_depth,
+        );
+        let mut declared_names: HashSet<String> = declarations
+            .iter()
+            .filter_map(|d| d["name"].as_str().map(str::to_owned))
+            .collect();
+        let mut mcp_tools: HashSet<String> = HashSet::new();
+        let (mcp_client, raw_mcp_tools, can_follow_up) = resolve_mcp_lease(
+            subagent_depth,
+            lease_config,
+            cli.lease.as_deref(),
+            Some("gemini-bridge"),
+        )
+        .await;
+
+        for tool in raw_mcp_tools {
+            let Some(name) = tool["name"].as_str().filter(|n| !n.is_empty()) else {
+                continue;
+            };
+            if !declared_names.insert(name.to_owned()) {
+                continue;
+            }
+            let description = tool["description"].as_str().unwrap_or("");
+            let raw_schema = tool.get("inputSchema").or_else(|| tool.get("parameters"));
+            let mut decl = json!({
+                "name": name,
+                "description": description,
+            });
+            if let Some(schema) = raw_schema {
+                let sanitized = sanitize_gemini_schema(schema);
+                let has_props = sanitized
+                    .get("properties")
+                    .and_then(Value::as_object)
+                    .is_some_and(|p| !p.is_empty());
+                if has_props {
+                    // MCP inputs can contain open maps (e.g. connector arguments or table rows).
+                    // Gemini's OpenAPI parameters reject objects without named fields.
+                    decl["parametersJsonSchema"] = sanitized;
+                }
+            }
+            mcp_tools.insert(name.to_owned());
+            declarations.push(decl);
+        }
+
+        contents.push(build_user_content(&workspace_root, &prompt));
+        let declaration_bytes = crate::bridge_extras::json_entries_bytes(&declarations);
+        let effort = cli.effort.clone();
+        let model = cli.model.clone();
 
         let secrets = auth.lock().await.secrets_to_scrub();
-        let scrubbed_final = scrub_multiline(&final_text, &secrets);
-        emit(&json!({
-            "type": "result",
-            "subtype": if stalled {"error_no_progress"} else {"error_max_turns"},
-            "is_error": true,
-            "session_id": if checkpointed {session_id.as_str()} else {""},
-            "result": if stalled { progress::STOP.to_owned() } else if scrubbed_final.is_empty() {
-                format!("Reached maximum tool-call iterations ({max_iterations})")
-            } else {
-                scrubbed_final
+        let mut adapter = GeminiAdapter {
+            cli,
+            workspace_root,
+            auth,
+            secrets,
+            client,
+            declarations,
+            declaration_bytes,
+            mcp_client,
+            mcp_tools,
+            local: crate::bridge_extras::WorkspaceTools::default(),
+            contents,
+            effort,
+        };
+        run_agent_turn_loop(
+            &mut adapter,
+            LoopOpts {
+                model,
+                session_id,
+                subagent_depth,
+                max_iterations,
+                persist_session,
+                no_builtin_tools: false,
+                can_follow_up,
+                api_bridge_init_flag: false,
+                usage_acc,
             },
-            "usage": usage.to_json(),
-        }))
-        .map_err(|e| e.to_string())?;
-        Err(if stalled {
-            progress::STOP.to_owned()
-        } else {
-            format!("Reached maximum tool-call iterations ({max_iterations})")
-        })
+            sink,
+        )
+        .await
     })
 }
 
 pub async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let cli = parse_args(args)?;
-    let mut raw_stdin = String::new();
-    #[cfg(windows)]
-    {
-        let mut stdin = crate::runner::windows::await_launch().await?;
-        stdin.read_to_string(&mut raw_stdin).await?;
-    }
-    #[cfg(not(windows))]
-    {
-        tokio::io::stdin().read_to_string(&mut raw_stdin).await?;
-    }
-    let mut envelope = LaunchEnvelope::decode(raw_stdin, LAUNCH_ENVELOPE_PREFIX, "Gemini")?;
-    let credential = match envelope
-        .credential
-        .take()
-        .map(|mut c| {
-            let trimmed = c.trim().to_owned();
-            zeroize_string(&mut c);
-            trimmed
-        })
-        .filter(|c| !c.is_empty() && c != "none")
-    {
-        Some(cred) => cred,
-        None => load_credential(cli.key_file.as_deref())?,
-    };
-    let lease_config = envelope
-        .lease_endpoint
-        .take()
-        .zip(envelope.lease_token.take())
-        .filter(|(ep, tok)| !ep.is_empty() && !tok.is_empty())
-        .map(|(endpoint, token)| crate::tool_proxy::ProxyConfig { endpoint, token });
-    let prompt = std::mem::take(&mut envelope.prompt);
-    drop(envelope);
+    let mut launch = read_bridge_launch(
+        LAUNCH_ENVELOPE_PREFIX,
+        "Gemini",
+        cli.key_file.as_deref(),
+        "Cannot read Gemini credential key file",
+        Some(CREDENTIAL_ENV),
+        Some("Missing Gemini API credential"),
+    )
+    .await?;
+    let credential = std::mem::take(&mut launch.credential.0);
     let cwd = std::env::current_dir()?;
     let mut emit = |v: &Value| emit_json(v);
-    run_bridge(cli, prompt, cwd, credential, lease_config, &mut emit).await?;
+    run_bridge(
+        cli,
+        launch.prompt,
+        cwd,
+        credential,
+        launch.lease_config,
+        &mut emit,
+    )
+    .await?;
     Ok(())
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use axum::{extract::State, http::HeaderMap, routing::post, Json, Router};
-    use proptest::prelude::*;
-    use std::sync::{Arc, Mutex};
-
-    // Throwaway 2048-bit RSA PKCS#8 key generated solely for unit tests; it signs nothing real.
-    const TEST_RSA_PKCS8_PEM: &str = concat!(
-        "-----BEGIN PRIVATE ",
-        "KEY-----
-MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC4LdHrwW4GqmtZ
-G2etU5hiNjD8JxNTlcB45xyUPNL+PcTfBat88/UXPL0PQ60K0Shmi0a1z77ChCqh
-CYQRFyuSj3Yh4dlAxs7PPHS5dU5CYw+Xy2K56VGNXsmvaYR74BpweCD7YU+cI/j/
-FgVr6RB33KlcxnuTmqwMJ1bwyvFRcqubmE5X99VNDbD2sSOOe4qRnnwJxUYNrLlD
-G67aFZMCTVI7gLWEunzQApE5/K5xdYec4yU79FD6rpp8owFirjHCdgTYyuRK+3hS
-tVlJMPWJLoWElwsT2gCiArG5JaB5jCiexjYcIFUX4of9iQyWgj9N9NHuO9gUeD4Y
-23s1CIKRAgMBAAECggEAJbaAKwmfCW9g7syNRLD+3XFiQ2eO7gkWcctFD1eLDrNA
-OjiTflEH6RuvTM5bQwFECAdR0c25rmPYxMPJjqRTcD2+/z4bOcfbthSXhBgwj6hw
-G3FyhEXxxIRZwPjWv3TKhSgb/M1Wu06kYDs2nfuJuzlsVopv6G/99bkidMjhc/8w
-/IVFUR1T7MpwfMvsZbPaDQ+T+cAC9Jp/E3G8I8kdTOnKl/FCeBB9mGzatG+EuL0v
-F4ETIiPhUJ7YFsOwZfODAGI1f9U0WTPNRpox8iDnYSWxdnz6jp24Ztc1yKBVQVL0
-tUKsPlwH1srFQyZrhhjy5YB/GT8hDbOfjk2GnDCWnwKBgQDz6SOt6PseXHdCmwTR
-2aWccwiQUrMd1Y5eh4WXDps3Dv2jeBNOpbSabaW9B/CLUFs4CjsSICyMNebvqekp
-zJVztv3bmXcNpHI7ZedUgr/E8WIANYAsAKTQPrOtz8Otj+MtkDiRnVIsvG2Zf+0T
-HUs3L+jjZJjvNrqS68kw6OiCLwKBgQDBTsZavSuau4wiRpEB1GwFW0kIBztF5n/w
-HTcKpozVVcYjsI3B9NGjwckKAWDh7gHxjLhzCo3GuVmXM19xqpFTwsh3f8/8fbCh
-v06uPx1iucELQx6sQyu+5j1UK6ckc7RoMz12ifW/YaeUSbUklielfd75wAd+1Nt4
-mudyEXXXPwKBgQCmDGnF035hxQFLzs0RL+KXB5kk56gY/3HU2N4RYFg6u3Hg/7Xl
-LNou58aVUfpoXWQ8WnqsdErfiTKWpk2drzFvfXyFK4zpNLKvzUgXOIvlP49AJSwE
-yMtrGcSo53CHkBVQx4Y7W6a93emfPn/fK2oxP+SEKdATymZp7ysgqO7g8QKBgB7u
-sxDcCnk1H6RwdE29pxdoVxRgy9xQmRJcKm2a3xhYJF+bpeNugIlavgfK1qzwgAEe
-CnnmK2+sQyjNwK0YpS6pEZkFq8t0dWo8iaOaV+JvZPOfZu4bxYlDoHaykYlktm6i
-HGi2hMt+Hem9ra3QFUIHFUITt19VQlVXPEflgVzTAoGAXKJqDma7EiApLYeQMEPl
-e2VNoH59nFJY22gj/W9/5hMYrUCsWhjlrs1Bbadlg4y6k+1ZNbyBMjXJRJPKgkrw
-Bck/UwYZ9kGSmZMmsAl4PF8HM8V3TWM6IFcDxLcg9TqznYzeDHzZZZ1RycrDO1hM
-dK0Hj/rEB9f6KPUBp4Kys8U=
------END PRIVATE KEY-----"
-    );
-
-    #[test]
-    fn native_thinking_preserves_the_extended_levels() {
-        for (model, effort, sent) in [
-            ("gemini-3.6-flash", "minimal", "MINIMAL"),
-            ("google/gemini-4-neon", "xhigh", "XHIGH"),
-        ] {
-            assert_eq!(
-                thinking_config(model, Some(effort)).unwrap()["thinkingLevel"],
-                sent
-            );
-            assert!(thinking_config(model, None).is_none());
-        }
-        assert!(thinking_config("gemini-2.5-pro", Some("minimal")).is_none());
-        assert!(thinking_config("gemini-4-neon", Some("max")).is_none());
-    }
-
-    proptest! {
-        #[test]
-        fn thinking_config_maps_25_to_budget_and_newer_to_level(
-            prefix in prop_oneof![Just(""), Just("google/"), Just("models/")],
-            model_body in prop_oneof![
-                Just("gemini-2.5-pro"),
-                Just("gemini-2.5-flash"),
-                Just("gemini-2.5-flash-lite"),
-                Just("gemini-3-pro"),
-                Just("gemini-3.1-pro-preview"),
-                Just("gemini-4-ultra"),
-            ],
-            effort in ".*"
-        ) {
-            let model = format!("{prefix}{model_body}");
-            let cfg = thinking_config(&model, Some(&effort));
-            let lower = effort.trim().to_ascii_lowercase();
-            match lower.as_str() {
-                "low" | "medium" | "high" | "minimal" | "xhigh"
-                    if !model_body.contains("2.5") || matches!(lower.as_str(),"low"|"medium"|"high") => {
-                    let cfg = cfg.expect("valid effort must produce thinkingConfig");
-                    prop_assert_eq!(cfg["includeThoughts"].as_bool(), Some(true));
-                    if model_body.contains("2.5") {
-                        prop_assert!(cfg.get("thinkingBudget").and_then(Value::as_u64).is_some());
-                        prop_assert!(cfg.get("thinkingLevel").is_none());
-                    } else {
-                        prop_assert!(cfg.get("thinkingLevel").and_then(Value::as_str).is_some());
-                        prop_assert!(cfg.get("thinkingBudget").is_none());
-                    }
-                }
-                _ => {
-                    prop_assert!(cfg.is_none());
-                }
-            }
-        }
-
-        #[test]
-        fn resolve_tool_path_never_escapes_workspace_root(
-            raw in prop_oneof![
-                "(\\.\\./|\\.\\.\\\\|/etc/passwd|C:\\\\Windows\\\\System32|[a-zA-Z0-9._/\\\\-]{0,32}){1,4}",
-                "[a-zA-Z0-9._/\\\\:-]{0,64}",
-            ],
-            access in prop_oneof![Just(Access::ReadOnly), Just(Access::Workspace)],
-            allow_missing in any::<bool>(),
-        ) {
-            let tmp = tempfile::tempdir().unwrap();
-            let root = tmp.path().canonicalize().unwrap();
-            if let Ok(resolved) = resolve_tool_path(&root, &raw, access, allow_missing) {
-                prop_assert!(
-                    resolved.starts_with(&root),
-                    "escaped root: raw={raw:?} resolved={resolved:?} root={root:?}"
-                );
-            }
-        }
-
-        #[test]
-        fn sanitize_gemini_schema_strips_unsupported_keywords_without_panicking(
-            extra_key in prop_oneof![
-                Just("additionalProperties"),
-                Just("$schema"),
-                Just("default"),
-                Just("const"),
-                Just("pattern"),
-                Just("$defs"),
-                Just("minLength"),
-            ],
-            prop_name in "[a-z_]{1,12}",
-            ty in prop_oneof![
-                Just(json!("string")),
-                Just(json!("integer")),
-                Just(json!("array")),
-                Just(json!("object")),
-                Just(json!(["string", "null"])),
-                Just(json!(["integer", "null"])),
-            ],
-            depth in 0usize..6,
-        ) {
-            let mut schema = json!({
-                "type": ty,
-                extra_key: true,
-                "default": "fallback",
-                "$schema": "https://json-schema.org/draft/2020-12/schema",
-                "additionalProperties": false,
-            });
-            for _ in 0..depth {
-                schema = json!({
-                    "type": "object",
-                    "additionalProperties": false,
-                    "properties": {
-                        &prop_name: schema,
-                    },
-                    "required": [&prop_name, "nonexistent_required_field"],
-                });
-            }
-            let clean = sanitize_gemini_schema(&schema);
-            let serialized = clean.to_string();
-            prop_assert!(!serialized.contains("additionalProperties"));
-            prop_assert!(!serialized.contains("$schema"));
-            prop_assert!(!serialized.contains("\"default\""));
-            prop_assert!(!serialized.contains("\"const\""));
-            prop_assert!(!serialized.contains("nonexistent_required_field"));
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn resolve_tool_path_blocks_symlinks_escaping_workspace() {
-        let workspace = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
-        let secret = outside.path().join("secret.txt");
-        std::fs::write(&secret, "top-secret").unwrap();
-        let link = workspace.path().join("escape.txt");
-        std::os::unix::fs::symlink(&secret, &link).unwrap();
-
-        assert!(
-            resolve_tool_path(workspace.path(), "escape.txt", Access::ReadOnly, false).is_err()
-        );
-        assert!(
-            resolve_tool_path(workspace.path(), "escape.txt", Access::Workspace, true).is_err()
-        );
-
-        let dir_link = workspace.path().join("dir_escape");
-        std::os::unix::fs::symlink(outside.path(), &dir_link).unwrap();
-        assert!(resolve_tool_path(
-            workspace.path(),
-            "dir_escape/new.txt",
-            Access::Workspace,
-            true
-        )
-        .is_err());
-    }
-
-    #[test]
-    fn cached_gemini_input_is_a_subset_of_each_prompt_even_after_prior_turns() {
-        for prompt in 0..=12 {
-            for cached in 0..=16 {
-                let mut totals = UsageTotals::default();
-                for (size, hits) in [(9, 3), (prompt, cached)] {
-                    totals.add_metadata(
-                        &json!({"promptTokenCount":size,"cachedContentTokenCount":hits}),
-                    );
-                }
-                assert_eq!(
-                    totals.input_tokens + totals.cache_read_input_tokens,
-                    9 + prompt
-                );
-                assert_eq!(totals.cache_read_input_tokens, 3 + cached.min(prompt));
-                assert!(totals.input_tokens >= 6);
-            }
-        }
-    }
-
-    #[test]
-    fn sse_assembler_handles_split_utf8_and_preserves_thought_signature() {
-        let mut assembler = SseAssembler::new("gemini-1".into());
-        let mut events = Vec::new();
-        let chunk1 = json!({
-            "candidates": [{
-                "content": {
-                    "role": "model",
-                    "parts": [
-                        {"thought": true, "text": "思考中…"},
-                        {"text": "你好，世界！", "thoughtSignature": "sig-opaque-123"}
-                    ]
-                }
-            }],
-            "usageMetadata": {
-                "promptTokenCount": 120,
-                "cachedContentTokenCount": 20,
-                "candidatesTokenCount": 30,
-                "thoughtsTokenCount": 10
-            }
-        });
-        let chunk2 = json!({
-            "candidates": [{
-                "content": {
-                    "role": "model",
-                    "parts": [{
-                        "functionCall": {"name": "read_file", "args": {"path": "README.md"}},
-                        "thoughtSignature": "sig-call-456"
-                    }]
-                }
-            }]
-        });
-        let raw = format!("data: {chunk1}\n\ndata: {chunk2}\n\n");
-        // Feed 1 byte at a time to stress-test multi-byte UTF-8 across chunk boundaries!
-        for b in raw.as_bytes() {
-            assembler.feed_bytes(&[*b], &mut events).unwrap();
-        }
-        assembler.finish_stream(&mut events);
-
-        assert_eq!(assembler.thinking_text, "思考中…");
-        assert_eq!(assembler.answer_text, "你好，世界！");
-        assert_eq!(assembler.function_calls.len(), 1);
-        assert_eq!(assembler.function_calls[0].name, "read_file");
-        assert_eq!(assembler.model_parts.len(), 3);
-        assert_eq!(
-            assembler.model_parts[1]["thoughtSignature"],
-            "sig-opaque-123"
-        );
-        assert_eq!(assembler.model_parts[2]["thoughtSignature"], "sig-call-456");
-
-        let mut totals = UsageTotals::default();
-        totals.add_metadata(assembler.last_usage.as_ref().unwrap());
-        assert_eq!(totals.input_tokens, 100);
-        assert_eq!(totals.cache_read_input_tokens, 20);
-        assert_eq!(totals.output_tokens, 40);
-    }
-
-    #[test]
-    fn streamed_text_preserves_signed_part_boundaries() {
-        let mut stream = SseAssembler::new("sample".into());
-        let mut events = Vec::new();
-        let text = "abc界";
-        let delta = json!({"candidates":[{"content":{"parts":[{"text":text}]}}]});
-        for _ in 0..1024 {
-            events.clear();
-            stream.process_chunk(&delta, &mut events);
-        }
-        stream.process_chunk(
-            &json!({"candidates":[{"content":{"parts":[
-                {"text":"!", "thought_signature":"a"},
-                {"text":"next"}, {"text":"?", "thoughtSignature":"b"},
-                {"thought":true,"text":"note"}, {"text":"end"}
-            ]}}]}),
-            &mut events,
-        );
-        let first = text.repeat(1024);
-        assert_eq!(stream.answer_text, format!("{first}!next?end"));
-        assert_eq!(
-            stream.model_parts,
-            [
-                json!({"text":format!("{first}!"),"thought_signature":"a"}),
-                json!({"text":"next?", "thoughtSignature":"b"}),
-                json!({"thought":true,"text":"note"}),
-                json!({"text":"end"}),
-            ]
-        );
-    }
-
-    #[test]
-    fn service_account_parses_and_signs_verifiable_rs256_jwt() {
-        let sa_json = json!({
-            "type": "service_account",
-            "project_id": "genmu-test-proj",
-            "client_email": "bot@genmu-test-proj.iam.gserviceaccount.com",
-            "private_key": TEST_RSA_PKCS8_PEM,
-            "location": "us-central1"
-        })
-        .to_string();
-        let sa = ServiceAccount::parse(&sa_json).unwrap();
-        assert_eq!(sa.project_id(), "genmu-test-proj");
-        assert_eq!(sa.location(), "us-central1");
-
-        let jwt = sa.sign_jwt(1_700_000_000).unwrap();
-        let parts: Vec<&str> = jwt.split('.').collect();
-        assert_eq!(parts.len(), 3);
-
-        let header: Value =
-            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[0]).unwrap()).unwrap();
-        assert_eq!(header, json!({"alg": "RS256", "typ": "JWT"}));
-
-        let claims: Value =
-            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[1]).unwrap()).unwrap();
-        assert_eq!(claims["iss"], "bot@genmu-test-proj.iam.gserviceaccount.com");
-        assert_eq!(claims["scope"], CLOUD_PLATFORM_SCOPE);
-        assert_eq!(claims["aud"], DEFAULT_TOKEN_URI);
-        assert_eq!(claims["iat"], 1_700_000_000 - 30);
-        assert_eq!(claims["exp"], 1_700_003_600);
-
-        // Cryptographically verify the RS256 signature against the key pair's public key!
-        let key_pair = signature::RsaKeyPair::from_pkcs8(&sa.private_key_der).unwrap();
-        let sig_bytes = URL_SAFE_NO_PAD.decode(parts[2]).unwrap();
-        let signing_input = format!("{}.{}", parts[0], parts[1]);
-        let public = signature::UnparsedPublicKey::new(
-            &signature::RSA_PKCS1_2048_8192_SHA256,
-            key_pair.public().as_ref(),
-        );
-        public
-            .verify(signing_input.as_bytes(), &sig_bytes)
-            .expect("RS256 signature must verify");
-
-        // Verify global vs regional Vertex endpoints
-        let auth =
-            AuthState::new(VendorKind::Vertex, DEFAULT_VERTEX_BASE_URL.into(), sa_json).unwrap();
-        assert_eq!(
-            auth.stream_endpoint("google/gemini-2.5-pro").unwrap(),
-            "https://us-central1-aiplatform.googleapis.com/v1/projects/genmu-test-proj/locations/us-central1/publishers/google/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
-        );
-
-        let global_sa = json!({
-            "type": "service_account",
-            "project_id": "genmu-test-proj",
-            "client_email": "bot@genmu-test-proj.iam.gserviceaccount.com",
-            "private_key": TEST_RSA_PKCS8_PEM,
-        })
-        .to_string();
-        let global_auth = AuthState::new(
-            VendorKind::Vertex,
-            DEFAULT_VERTEX_BASE_URL.into(),
-            global_sa,
-        )
-        .unwrap();
-        assert_eq!(
-            global_auth.stream_endpoint("gemini-3-pro").unwrap(),
-            "https://aiplatform.googleapis.com/v1/projects/genmu-test-proj/locations/global/publishers/google/models/gemini-3-pro:streamGenerateContent?alt=sse"
-        );
-    }
-
-    #[test]
-    fn gemini_long_turns_keep_the_user_and_last_complete_tool_pair() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut history = vec![json!({"role":"user","parts":[{"text":"original constraint"}]})];
-        for n in 1..=MAX_ITERATIONS + 1 {
-            history.push(json!({"role":"model","parts":[{"functionCall":{"name":"read_file","args":{"index":n}}}]}));
-            history.push(json!({"role":"user","parts":[{"functionResponse":{"name":"read_file","response":{"id":n}}}]}));
-            if history.len() < MAX_HISTORY_TURNS - 1 {
-                continue;
-            }
-            save_session(dir.path(), "long", &history).unwrap();
-            let restored = load_session(dir.path(), "long").unwrap();
-            assert_eq!(restored[0], history[0]);
-            assert!(restored.len() <= MAX_HISTORY_TURNS);
-            assert!(restored.ends_with(&history[history.len() - 2..]));
-        }
-    }
-
-    #[test]
-    fn gemini_resume_requires_a_real_history_and_preserves_the_last_good_checkpoint() {
-        let dir = tempfile::tempdir().unwrap();
-        assert!(load_session(dir.path(), "old").is_err());
-        for body in ["", "x", "[]", "[{}]", r#"[{"role":"model","parts":[]}]"#] {
-            std::fs::write(dir.path().join("old.json"), body).unwrap();
-            assert!(load_session(dir.path(), "old").is_err(), "{body}");
-        }
-        let good = vec![json!({"role":"user","parts":[{"text":"keep"}]})];
-        save_session(dir.path(), "old", &good).unwrap();
-        let big = vec![json!({"role":"user","parts":[{"text":"x".repeat(16*1024*1024)}]})];
-        assert!(save_session(dir.path(), "old", &big)
-            .unwrap_err()
-            .contains("bytes"));
-        assert_eq!(load_session(dir.path(), "old").unwrap(), good);
-    }
-
-    #[tokio::test]
-    async fn transient_rate_limit_and_rejected_thinking_preserve_the_gemini_turn() {
-        use axum::{http::StatusCode, response::IntoResponse};
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let seen = requests.clone();
-        let app = Router::new().route("/models/{model}", post(move |Json(body): Json<Value>| {
-            let seen = seen.clone();
-            async move {
-                let mut seen = seen.lock().unwrap();
-                seen.push(body);
-                match seen.len() {
-                    1 => (StatusCode::TOO_MANY_REQUESTS, Json(json!({"error":{
-                        "status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"0.01s"}]
-                    }}))).into_response(),
-                    2 => (StatusCode::BAD_REQUEST, Json(json!({"error":{
-                        "status":"INVALID_ARGUMENT","message":"Thinking level is not supported for this model."
-                    }}))).into_response(),
-                    _ => {
-                        let data = json!({"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]});
-                        ([("content-type","text/event-stream")], format!("data: {data}\n\n")).into_response()
-                    }
-                }
-            }
-        }));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let workspace = tempfile::tempdir().unwrap();
-        let args = CliArgs {
-            model: "gemini-test".into(),
-            vendor: VendorKind::Google,
-            base_url: format!("http://{addr}"),
-            access: Access::ReadOnly,
-            offline_commands: false,
-            effort: Some("high".into()),
-            resume: None,
-            lease: None,
-            sessions_dir: workspace.path().join("sessions"),
-            key_file: None,
-        };
-        let mut emitted = vec![];
-        run_bridge(
-            args,
-            "hello".into(),
-            workspace.path().to_owned(),
-            "fixture".into(),
-            None,
-            &mut |v| {
-                emitted.push(v.clone());
-                Ok(())
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(emitted.last().unwrap()["result"], "ok");
-        let requests = requests.lock().unwrap();
-        assert_eq!(requests.len(), 3);
-        assert_eq!(requests[0], requests[1]);
-        let mut expected = requests[1].clone();
-        assert!(expected
-            .as_object_mut()
-            .unwrap()
-            .remove("generationConfig")
-            .is_some());
-        assert_eq!(requests[2], expected);
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn end_to_end_mock_http_tool_loop_mcp_and_session_resume() {
-        let workspace = tempfile::tempdir().unwrap();
-        let sessions = tempfile::tempdir().unwrap();
-        std::fs::write(workspace.path().join("note.txt"), "hello from disk\n").unwrap();
-
-        // Start a mock Genmubot MCP lease server to verify dynamic MCP schema + dispatch.
-        let lease_file = workspace.path().join("lease.json");
-        let execute: crate::tool_proxy::Executor = Arc::new(|name, args| {
-            Box::pin(async move {
-                assert_eq!(args["rows"], json!([{"sku":"A","count":3}]));
-                assert_eq!(args["options"], json!({"custom":true}));
-                Ok(json!({"mcp_tool": name, "echo": args["msg"]}))
-            })
-        });
-        let _lease = crate::tool_proxy::ToolLease::start(
-            json!([{
-                "name": "ping_mcp",
-                "description": "Echo via MCP",
-                "inputSchema": {
-                    "$schema": "https://json-schema.org/draft/2020-12/schema",
-                    "type": "object",
-                    "additionalProperties": false,
-                    "properties": {
-                        "msg": {"type": "string", "default": "hi"},
-                        "options": {"type": "object"},
-                        "rows": {"type": "array", "items": {"type": "object"}}
-                    },
-                    "required": ["msg"]
-                }
-            }]),
-            execute,
-            Some(lease_file.clone()),
-        )
-        .await
-        .unwrap();
-
-        let requests: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
-        let req_clone = requests.clone();
-        let app = Router::new()
-            .route(
-                "/models/{model}",
-                post(
-                    |State(reqs): State<Arc<Mutex<Vec<Value>>>>,
-                     headers: HeaderMap,
-                     Json(body): Json<Value>| async move {
-                        assert_eq!(
-                            headers.get("x-goog-api-key").and_then(|v| v.to_str().ok()),
-                            Some("fixture-google-key")
-                        );
-                        let mut guard = reqs.lock().unwrap();
-                        let step = guard.len();
-                        guard.push(body);
-                        let sse = match step {
-                            0 => {
-                                let c = json!({
-                                    "candidates": [{
-                                        "content": {
-                                            "role": "model",
-                                            "parts": [
-                                                {"thought": true, "text": "Need to read note.txt and ping MCP"},
-                                                {
-                                                    "functionCall": {"name": "read_file", "args": {"path": "note.txt"}},
-                                                    "thoughtSignature": "sig-turn-1"
-                                                },
-                                                {
-                                                    "functionCall": {"name": "ping_mcp", "args": {
-                                                        "msg": "pong", "options": {"custom":true},
-                                                        "rows": [{"sku":"A","count":3}]
-                                                    }}
-                                                }
-                                            ]
-                                        }
-                                    }],
-                                    "usageMetadata": {"promptTokenCount": 50, "candidatesTokenCount": 15}
-                                });
-                                format!("data: {c}\n\n")
-                            }
-                            1 => {
-                                let c = json!({
-                                    "candidates": [{
-                                        "content": {
-                                            "role": "model",
-                                            "parts": [{"text": "Disk says hello and MCP replied pong."}]
-                                        }
-                                    }],
-                                    "usageMetadata": {"promptTokenCount": 90, "cachedContentTokenCount": 30, "candidatesTokenCount": 12}
-                                });
-                                format!("data: {c}\n\n")
-                            }
-                            _ => {
-                                let c = json!({
-                                    "candidates": [{
-                                        "content": {
-                                            "role": "model",
-                                            "parts": [{"text": "Resumed turn complete."}]
-                                        }
-                                    }],
-                                    "usageMetadata": {"promptTokenCount": 110, "candidatesTokenCount": 5}
-                                });
-                                format!("data: {c}\n\n")
-                            }
-                        };
-                        ([("content-type", "text/event-stream")], sse)
-                    },
-                ),
-            )
-            .with_state(req_clone);
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-
-        let base_url = format!("http://{addr}");
-        let cli1 = CliArgs {
-            model: "gemini-2.5-pro".into(),
-            vendor: VendorKind::Google,
-            base_url: base_url.clone(),
-            access: Access::ReadOnly,
-            offline_commands: false,
-            effort: Some("medium".into()),
-            resume: None,
-            lease: Some(lease_file.clone()),
-            sessions_dir: sessions.path().to_path_buf(),
-            key_file: None,
-        };
-        let mut emitted1 = Vec::new();
-        run_bridge(
-            cli1,
-            "Read note.txt and call ping_mcp".into(),
-            workspace.path().to_path_buf(),
-            "fixture-google-key".into(),
-            None,
-            &mut |v| {
-                emitted1.push(v.clone());
-                Ok(())
-            },
-        )
-        .await
-        .unwrap();
-
-        let session_id = emitted1[0]["session_id"].as_str().unwrap().to_owned();
-        let result1 = emitted1.last().unwrap();
-        assert_eq!(result1["type"], "result");
-        assert_eq!(result1["subtype"], "success");
-        assert_eq!(result1["result"], "Disk says hello and MCP replied pong.");
-        // Turn 0: 50 input, 0 cached, 15 out; Turn 1: 60 uncached input, 30 cached, 12 out
-        assert_eq!(result1["usage"]["input_tokens"], 110);
-        assert_eq!(result1["usage"]["cache_read_input_tokens"], 30);
-        assert_eq!(result1["usage"]["output_tokens"], 27);
-
-        // Verify thoughtSignature and thinkingConfig were sent cleanly on second request.
-        {
-            let guard = requests.lock().unwrap();
-            assert_eq!(guard.len(), 2);
-            assert_eq!(
-                guard[0]["generationConfig"]["thinkingConfig"],
-                json!({"includeThoughts": true, "thinkingBudget": 8192})
-            );
-            // Verify MCP tool schema was sanitized (no additionalProperties / $schema / default).
-            let decls_str = guard[0]["tools"].to_string();
-            let ping = guard[0]["tools"][0]["functionDeclarations"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|d| d["name"] == "ping_mcp")
-                .unwrap();
-            assert!(ping.get("parameters").is_none());
-            let props = &ping["parametersJsonSchema"]["properties"];
-            assert_eq!(props["options"]["type"], "object");
-            assert_eq!(props["rows"]["items"]["type"], "object");
-            assert_eq!(
-                guard[1]["contents"][2]["parts"][1]["functionResponse"]["name"],
-                "ping_mcp"
-            );
-            assert!(
-                guard[1]["contents"][2]["parts"][1]["functionResponse"]["response"]
-                    .to_string()
-                    .contains("pong")
-            );
-            assert!(!decls_str.contains("additionalProperties"));
-            assert!(!decls_str.contains("$schema"));
-            // Verify thoughtSignature survived into turn 2 history!
-            assert_eq!(
-                guard[1]["contents"][1]["parts"][1]["thoughtSignature"],
-                "sig-turn-1"
-            );
-            // Verify read_file tool result reached turn 2 history!
-            assert!(
-                guard[1]["contents"][2]["parts"][0]["functionResponse"]["response"]["content"]
-                    .as_str()
-                    .unwrap()
-                    .contains("hello from disk")
-            );
-        }
-
-        // Now resume the saved session and verify prior turns are loaded.
-        let cli2 = CliArgs {
-            model: "gemini-2.5-pro".into(),
-            vendor: VendorKind::Google,
-            base_url,
-            access: Access::ReadOnly,
-            offline_commands: false,
-            effort: None,
-            resume: Some(session_id),
-            lease: None,
-            sessions_dir: sessions.path().to_path_buf(),
-            key_file: None,
-        };
-        let mut emitted2 = Vec::new();
-        run_bridge(
-            cli2,
-            "Follow-up question".into(),
-            workspace.path().to_path_buf(),
-            "fixture-google-key".into(),
-            None,
-            &mut |v| {
-                emitted2.push(v.clone());
-                Ok(())
-            },
-        )
-        .await
-        .unwrap();
-
-        let guard = requests.lock().unwrap();
-        assert_eq!(guard.len(), 3);
-        // History has: user1, model(fc), user(fr), model(answer), user2 => 5 entries.
-        assert_eq!(guard[2]["contents"].as_array().unwrap().len(), 5);
-        assert_eq!(emitted2.last().unwrap()["result"], "Resumed turn complete.");
-    }
-
-    #[test]
-    fn gemini_key_rejections_use_structured_details_in_http_and_stream_errors() {
-        let chunk = json!({"error":{"code":400,"message":"private detail",
-            "details":[{}, {"reason":"API_KEY_INVALID"}]}});
-        for body in [chunk.to_string(), json!([chunk]).to_string()] {
-            assert_eq!(extract_api_error_message(&body, &[]), "invalid_api_key");
-        }
-        let mut stream = SseAssembler::new("gemini-chat".into());
-        stream.process_chunk(&chunk, &mut Vec::new());
-        assert_eq!(
-            stream.stream_error.as_deref(),
-            Some("API Error: 400 invalid_api_key")
-        );
-    }
-
-    #[tokio::test]
-    async fn http_error_emits_scrubbed_api_error_without_leaking_key() {
-        let workspace = tempfile::tempdir().unwrap();
-        let sessions = tempfile::tempdir().unwrap();
-        let secret = "AIzaSy-super-secret-key-99999";
-        let secret_copy = secret.to_owned();
-        let app = Router::new().route(
-            "/models/{model}",
-            post(move || {
-                let s = secret_copy.clone();
-                async move {
-                    (
-                        axum::http::StatusCode::UNAUTHORIZED,
-                        Json(json!({"error": {"message": format!("API key {s} is invalid")}})),
-                    )
-                }
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-
-        let cli = CliArgs {
-            model: "gemini-2.5-flash".into(),
-            vendor: VendorKind::Google,
-            base_url: format!("http://{addr}"),
-            access: Access::ReadOnly,
-            offline_commands: false,
-            effort: None,
-            resume: None,
-            lease: None,
-            sessions_dir: sessions.path().to_path_buf(),
-            key_file: None,
-        };
-        let mut emitted = Vec::new();
-        let err = run_bridge(
-            cli,
-            "hi".into(),
-            workspace.path().to_path_buf(),
-            secret.into(),
-            None,
-            &mut |v| {
-                emitted.push(v.clone());
-                Ok(())
-            },
-        )
-        .await
-        .unwrap_err();
-        assert!(err.starts_with("API Error: 401"));
-        assert!(!err.contains(secret));
-        let last = emitted.last().unwrap();
-        assert_eq!(last["type"], "result");
-        assert_eq!(last["is_error"], true);
-        assert_eq!(last["session_id"], "");
-        assert!(!last.to_string().contains(secret));
-    }
-
-    #[test]
-    fn service_account_token_uri_allowlist_blocks_ssrf_and_loopback_in_production() {
-        let make_sa = |token_uri: &str| {
-            json!({
-                "type": "service_account",
-                "project_id": "genmu-test-proj",
-                "client_email": "bot@genmu-test-proj.iam.gserviceaccount.com",
-                "private_key": TEST_RSA_PKCS8_PEM,
-                "token_uri": token_uri,
-            })
-            .to_string()
-        };
-        // Official Google OAuth2 endpoints succeed even with allow_loopback = false.
-        assert!(ServiceAccount::parse_with_options(
-            &make_sa("https://oauth2.googleapis.com/token"),
-            false
-        )
-        .is_ok());
-        assert!(ServiceAccount::parse_with_options(
-            &make_sa("https://accounts.google.com/o/oauth2/token"),
-            false
-        )
-        .is_ok());
-
-        // Non-allowlisted HTTPS hosts, metadata IPs, query strings, and loopback HTTP are rejected.
-        for bad in [
-            "https://evil.example/token",
-            "https://169.254.169.254/latest/meta-data/",
-            "https://oauth2.googleapis.com/token?extra=1",
-            "https://user:pass@oauth2.googleapis.com/token",
-            "http://127.0.0.1:4317/api/bots",
-            "http://localhost:8080/token",
-            "http://[::1]:8080/token",
-            "http://oauth2.googleapis.com/token",
-        ] {
-            assert!(
-                ServiceAccount::parse_with_options(&make_sa(bad), false).is_err(),
-                "must reject untrusted token_uri in production: {bad}"
-            );
-        }
-        // Loopback HTTP is only permitted when explicitly enabled in tests.
-        assert!(
-            ServiceAccount::parse_with_options(&make_sa("http://127.0.0.1:9999/token"), true)
-                .is_ok()
-        );
-    }
-
-    #[test]
-    fn url_segment_validation_rejects_traversal_and_injection() {
-        for good in [
-            "gemini-2.5-pro",
-            "gemini-3.1-pro-preview",
-            "gemini_2.0_flash-001",
-        ] {
-            assert!(valid_model_id(good), "expected valid model id: {good}");
-        }
-        for bad in [
-            "",
-            "../evil",
-            "foo/bar",
-            "foo\\bar",
-            "gemini-2.5-pro:batchGenerate",
-            "gemini-2.5-pro?key=1",
-            "gemini-2.5-pro#frag",
-            "gemini@evil",
-            "gemini 2.5",
-            ".hidden",
-            "a..b",
-        ] {
-            assert!(!valid_model_id(bad), "expected invalid model id: {bad}");
-            let args = vec!["--model".into(), bad.into()];
-            assert!(
-                parse_args(&args).is_err(),
-                "parse_args must reject model: {bad}"
-            );
-        }
-
-        let make_sa = |project_id: &str, location: &str| {
-            json!({
-                "type": "service_account",
-                "project_id": project_id,
-                "client_email": "bot@genmu-test-proj.iam.gserviceaccount.com",
-                "private_key": TEST_RSA_PKCS8_PEM,
-                "location": location,
-            })
-            .to_string()
-        };
-        assert!(ServiceAccount::parse(&make_sa("my-proj-1", "us-central1")).is_ok());
-        assert!(ServiceAccount::parse(&make_sa("example.com:my-proj", "global")).is_ok());
-        for bad_proj in [".", "..", "a..b", "../x", "a/b", ".lead", "trail."] {
-            assert!(
-                ServiceAccount::parse(&make_sa(bad_proj, "global")).is_err(),
-                "must reject project_id: {bad_proj}"
-            );
-        }
-        for bad_loc in [
-            "us_central1",
-            "-us-central1",
-            "us-central1-",
-            "US-CENTRAL1",
-            "..",
-            "us/central1",
-            &"a".repeat(64),
-        ] {
-            assert!(
-                ServiceAccount::parse(&make_sa("my-proj-1", bad_loc)).is_err(),
-                "must reject location: {bad_loc}"
-            );
-        }
-    }
-
-    #[test]
-    fn launch_envelope_round_trips_and_sse_line_cap_is_enforced() {
-        let env = LaunchEnvelope {
-            prompt: "hello".into(),
-            credential: Some("secret-key".into()),
-            lease_endpoint: Some("http://127.0.0.1:12345".into()),
-            lease_token: Some("tok-abc".into()),
-        };
-        let encoded = env.encode(LAUNCH_ENVELOPE_PREFIX, "Gemini").unwrap();
-        let decoded = LaunchEnvelope::decode(encoded, LAUNCH_ENVELOPE_PREFIX, "Gemini").unwrap();
-        assert_eq!(decoded.prompt, "hello");
-        assert_eq!(decoded.credential.as_deref(), Some("secret-key"));
-        assert_eq!(
-            decoded.lease_endpoint.as_deref(),
-            Some("http://127.0.0.1:12345")
-        );
-        assert_eq!(decoded.lease_token.as_deref(), Some("tok-abc"));
-
-        let plain =
-            LaunchEnvelope::decode("raw prompt".into(), LAUNCH_ENVELOPE_PREFIX, "Gemini").unwrap();
-        assert_eq!(plain.prompt, "raw prompt");
-        assert!(plain.credential.is_none());
-
-        let mut assembler = SseAssembler::new("gemini-1".into());
-        let mut events = Vec::new();
-        let oversized = vec![b'a'; MAX_SSE_LINE_BYTES + 1];
-        assert!(assembler.feed_bytes(&oversized, &mut events).is_err());
-    }
-
-    #[tokio::test]
-    #[cfg(unix)]
-    async fn gemini_commands_report_the_directory_truncation_and_missing_exit_status() {
-        let root = tempfile::tempdir().unwrap();
-        let sub = root.path().join("sub");
-        std::fs::create_dir(&sub).unwrap();
-        std::fs::write(sub.join("input.txt"), "same root").unwrap();
-        for (command, exit, cut) in [
-            ("cat input.txt", Some(0), false),
-            ("exit 1", Some(1), false),
-            ("kill -TERM $$", None, false),
-            ("head -c 300000 /dev/zero; printf tail", Some(0), true),
-        ] {
-            let result = tool_run_command(
-                root.path(),
-                &json!({"command":command,"workdir":"sub"}),
-                Access::Workspace,
-                false,
-            )
-            .await
-            .unwrap();
-            assert_eq!(result["exit_code"], json!(exit));
-            assert_eq!(result["truncated"], cut);
-            if cut {
-                assert!(result["stdout"].as_str().unwrap().ends_with("tail"));
-            }
-            if command.starts_with("cat") {
-                assert_eq!(result["stdout"], "same root");
-            }
-        }
-        for workdir in [json!("missing"), json!(42), json!("sub/input.txt")] {
-            assert!(tool_run_command(
-                root.path(),
-                &json!({"command":"true","workdir":workdir}),
-                Access::Workspace,
-                false
-            )
-            .await
-            .is_err());
-        }
-    }
-    #[tokio::test]
-    async fn offline_commands_disables_run_command_and_safety_block_returns_error() {
-        let decls_online = builtin_tool_declarations(Access::Workspace, false);
-        assert!(decls_online.iter().any(|d| d["name"] == "run_command"));
-        let decls_offline = builtin_tool_declarations(Access::Workspace, true);
-        assert!(!decls_offline.iter().any(|d| d["name"] == "run_command"));
-
-        let workspace = tempfile::tempdir().unwrap();
-        let err = tool_run_command(
-            workspace.path(),
-            &json!({"command": "echo hi"}),
-            Access::Workspace,
-            true,
-        )
-        .await
-        .unwrap_err();
-        assert!(err.contains("offline"));
-
-        // Safety block with empty parts must emit error_during_execution instead of empty success.
-        let sessions = tempfile::tempdir().unwrap();
-        let app = Router::new().route(
-            "/models/{model}",
-            post(|| async {
-                let c = json!({
-                    "candidates": [{
-                        "finishReason": "SAFETY"
-                    }]
-                });
-                (
-                    [("content-type", "text/event-stream")],
-                    format!("data: {c}\n\n"),
-                )
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-        let cli = CliArgs {
-            model: "gemini-2.5-flash".into(),
-            vendor: VendorKind::Google,
-            base_url: format!("http://{addr}"),
-            access: Access::ReadOnly,
-            offline_commands: false,
-            effort: None,
-            resume: None,
-            lease: None,
-            sessions_dir: sessions.path().to_path_buf(),
-            key_file: None,
-        };
-        let mut emitted = Vec::new();
-        let err = run_bridge(
-            cli,
-            "hi".into(),
-            workspace.path().to_path_buf(),
-            "fixture-key".into(),
-            None,
-            &mut |v| {
-                emitted.push(v.clone());
-                Ok(())
-            },
-        )
-        .await
-        .unwrap_err();
-        assert!(err.contains("SAFETY"), "{err}");
-        let last = emitted.last().unwrap();
-        assert_eq!(last["type"], "result");
-        assert_eq!(last["subtype"], "error_during_execution");
-        assert_eq!(last["is_error"], true);
-        assert_eq!(last["session_id"], "");
-    }
-
-    #[tokio::test]
-    async fn multimodal_attachments_send_inline_data_and_strip_on_session_save() {
-        let workspace = tempfile::tempdir().unwrap();
-        let sessions = tempfile::tempdir().unwrap();
-        let att_dir = workspace.path().join(".genmubot/attachments");
-        std::fs::create_dir_all(&att_dir).unwrap();
-        let mut big_png = b"\x89PNG\r\n\x1a\n".to_vec();
-        big_png.resize(8192, 0x5A);
-        std::fs::write(att_dir.join("diagram.png"), &big_png).unwrap();
-        std::fs::write(att_dir.join("report.pdf"), b"%PDF-1.7\nreport body").unwrap();
-
-        let prompt = format!(
-            "Analyze both files\n\n{}\n{}",
-            crate::bridge_extras::ATTACHMENT_MARKER,
-            json!([
-                {"filename": "diagram.png", "path": ".genmubot/attachments/diagram.png", "size_bytes": 8192},
-                {"filename": "report.pdf", "path": ".genmubot/attachments/report.pdf", "size_bytes": 20},
-            ])
-        );
-
-        let requests: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
-        let req_clone = requests.clone();
-        let app = Router::new()
-            .route(
-                "/models/{model}",
-                post(
-                    |State(reqs): State<Arc<Mutex<Vec<Value>>>>, Json(body): Json<Value>| async move {
-                        reqs.lock().unwrap().push(body);
-                        let c = json!({
-                            "candidates": [{
-                                "content": {
-                                    "role": "model",
-                                    "parts": [{"text": "Analyzed image and PDF."}]
-                                }
-                            }],
-                            "usageMetadata": {"promptTokenCount": 40, "candidatesTokenCount": 8}
-                        });
-                        (
-                            [("content-type", "text/event-stream")],
-                            format!("data: {c}\n\n"),
-                        )
-                    },
-                ),
-            )
-            .with_state(req_clone);
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-
-        let cli = CliArgs {
-            model: "gemini-2.5-pro".into(),
-            vendor: VendorKind::Google,
-            base_url: format!("http://{addr}"),
-            access: Access::ReadOnly,
-            offline_commands: false,
-            effort: None,
-            resume: None,
-            lease: None,
-            sessions_dir: sessions.path().to_path_buf(),
-            key_file: None,
-        };
-        let mut emitted = Vec::new();
-        run_bridge(
-            cli,
-            prompt,
-            workspace.path().to_path_buf(),
-            "fixture-key".into(),
-            None,
-            &mut |v| {
-                emitted.push(v.clone());
-                Ok(())
-            },
-        )
-        .await
-        .unwrap();
-
-        let session_id = emitted[0]["session_id"].as_str().unwrap().to_owned();
-        // Verify outbound Gemini request contained both inlineData parts!
-        {
-            let guard = requests.lock().unwrap();
-            assert_eq!(guard.len(), 1);
-            let parts = guard[0]["contents"][0]["parts"].as_array().unwrap();
-            assert_eq!(parts.len(), 3);
-            assert_eq!(parts[1]["inlineData"]["mimeType"], "image/png");
-            assert!(!parts[1]["inlineData"]["data"].as_str().unwrap().is_empty());
-            assert_eq!(parts[2]["inlineData"]["mimeType"], "application/pdf");
-            assert!(!parts[2]["inlineData"]["data"].as_str().unwrap().is_empty());
-        }
-
-        // Verify persisted session JSON stripped inlineData payloads cleanly!
-        let saved_raw =
-            std::fs::read_to_string(sessions.path().join(format!("{session_id}.json"))).unwrap();
-        assert!(!saved_raw.contains("inlineData"));
-        assert!(saved_raw.contains("[attached file: image/png]"));
-        assert!(saved_raw.contains("[attached file: application/pdf]"));
-        assert!(
-            saved_raw.len() < 2048,
-            "persisted session must stay small without base64 payloads, got {} bytes",
-            saved_raw.len()
-        );
-    }
-
-    #[tokio::test]
-    async fn web_tools_declarations_and_execution_respect_read_only_and_offline_commands() {
-        // ReadOnly omits and rejects both fetch_url & web_search even when online.
-        let decls_ro_online = builtin_tool_declarations(Access::ReadOnly, false);
-        assert!(!decls_ro_online.iter().any(|d| d["name"] == "fetch_url"));
-        assert!(!decls_ro_online.iter().any(|d| d["name"] == "web_search"));
-
-        // Workspace and Full expose both fetch_url & web_search when online.
-        for access in [Access::Workspace, Access::Full] {
-            let decls_online = builtin_tool_declarations(access, false);
-            assert!(decls_online.iter().any(|d| d["name"] == "fetch_url"));
-            assert!(decls_online.iter().any(|d| d["name"] == "web_search"));
-        }
-
-        let decls_offline = builtin_tool_declarations(Access::Workspace, true);
-        assert!(!decls_offline.iter().any(|d| d["name"] == "fetch_url"));
-        assert!(!decls_offline.iter().any(|d| d["name"] == "web_search"));
-
-        let workspace = tempfile::tempdir().unwrap();
-        let ro_err1 = execute_builtin_tool(
-            workspace.path(),
-            "fetch_url",
-            &json!({"url": "https://example.com"}),
-            Access::ReadOnly,
-            false,
-        )
-        .await
-        .unwrap_err();
-        assert!(ro_err1.contains("read_only"));
-
-        let ro_err2 = execute_builtin_tool(
-            workspace.path(),
-            "web_search",
-            &json!({"query": "rust"}),
-            Access::ReadOnly,
-            false,
-        )
-        .await
-        .unwrap_err();
-        assert!(ro_err2.contains("read_only"));
-
-        let err1 = execute_builtin_tool(
-            workspace.path(),
-            "fetch_url",
-            &json!({"url": "https://example.com"}),
-            Access::Workspace,
-            true,
-        )
-        .await
-        .unwrap_err();
-        assert!(err1.contains("offline"));
-
-        let err2 = execute_builtin_tool(
-            workspace.path(),
-            "web_search",
-            &json!({"query": "rust"}),
-            Access::Workspace,
-            true,
-        )
-        .await
-        .unwrap_err();
-        assert!(err2.contains("offline"));
-    }
-
-    #[tokio::test]
-    async fn sensitive_env_stripping_and_output_scrubbing_cover_web_search_keys() {
-        for sensitive in [
-            "TAVILY_API_KEY",
-            "tavily_api_key",
-            "Tavily_Api_Key",
-            "BRAVE_API_KEY",
-            "brave_api_key",
-            "Brave_Api_Key",
-            "GEMINI_API_KEY",
-            "genmubot_secret",
-        ] {
-            assert!(
-                is_sensitive_env_key(sensitive),
-                "{sensitive} must be classified as sensitive"
-            );
-        }
-        assert!(!is_sensitive_env_key("PATH"));
-        assert!(!is_sensitive_env_key("HOME"));
-
-        let mut cmd = if cfg!(windows) {
-            let mut c = tokio::process::Command::new("cmd");
-            c.args(["/C", "echo %TAVILY_API_KEY% %BRAVE_API_KEY%"]);
-            c
-        } else {
-            let mut c = tokio::process::Command::new("sh");
-            c.args([
-                "-c",
-                "printf '%s|%s' \"$TAVILY_API_KEY\" \"$BRAVE_API_KEY\"",
-            ]);
-            c
-        };
-        cmd.env("TAVILY_API_KEY", "tvly-leak-test-123")
-            .env("BRAVE_API_KEY", "BSA-leak-test-456");
-        strip_sensitive_env(&mut cmd);
-        let output = cmd.output().await.unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(!stdout.contains("tvly-leak-test-123"));
-        assert!(!stdout.contains("BSA-leak-test-456"));
-
-        let secrets = vec![
-            "tvly-leak-test-123".to_owned(),
-            "BSA-leak-test-456".to_owned(),
-        ];
-        let mut payload = json!({
-            "stdout": "keys: tvly-leak-test-123 and BSA-leak-test-456",
-            "nested": ["ok", {"err": "BSA-leak-test-456"}]
-        });
-        scrub_json_value(&mut payload, &secrets);
-        let serialized = payload.to_string();
-        assert!(!serialized.contains("tvly-leak-test-123"));
-        assert!(!serialized.contains("BSA-leak-test-456"));
-        assert!(serialized.contains("[REDACTED]"));
-
-        let scrubbed_err = scrub_error(
-            "failed with tvly-leak-test-123 and BSA-leak-test-456",
-            &secrets,
-        );
-        assert!(!scrubbed_err.contains("tvly-leak-test-123"));
-        assert!(!scrubbed_err.contains("BSA-leak-test-456"));
-        assert!(scrubbed_err.contains("[REDACTED]"));
-    }
-
-    #[test]
-    fn gemini_summaries_preserve_entry_order_and_ignore_thoughts() {
-        let text = "x".repeat(239);
-        let entries = [
-            json!({"role":"model","parts":[
-                {"thought":true,"text":"hidden","thoughtSignature":"signed"},
-                {"text":" first "},{"text":format!("{text}🌍")},
-                {"functionCall":{"name":"read"},"thought_signature":"signed"},
-                {"functionCall":{"name":"read"}},{"functionCall":{"name":"edit"}}
-            ]}),
-            json!({"role":"user","parts":[
-                {"functionResponse":{"name":"edit"}},{"text":" request "},
-                {"functionResponse":{"name":"edit"}},{"functionResponse":{"name":"read"}}
-            ]}),
-            json!({"role":"model","parts":[{"functionCall":{"name":"last"}}]}),
-            json!({"role":"user","parts":[{"text":COMPACT_STEPS_CONTINUE}]}),
-        ];
-        let prev = "a".repeat(8000);
-        assert_eq!(summarize_gemini_tool_steps(&entries, Some(&prev)),
-            format!("{COMPACT_STEP_SUMMARY_PREFIX}{prev}\n- Step: [calls: read, edit] first {text}\n- Tool results: edit, read\n- Step: [calls: last] "));
-        let mut history = vec![
-            json!({"role":"user","parts":[{"text":format!("{COMPACT_SUMMARY_PREFIX} prior ")}]}),
-            json!({"role":"model","parts":[{"text":"Acknowledged earlier conversation context summary."}]}),
-        ];
-        history.extend(entries);
-        assert_eq!(
-            summarize_gemini_prefix(&history),
-            (
-                format!("{COMPACT_SUMMARY_PREFIX}prior\n- User: request"),
-                format!("- Model: [calls: read, edit] first {text}\n- Model: [calls: last] "),
-            )
-        );
-    }
-
-    #[test]
-    fn gemini_compaction_preserves_revised_plan_and_keeps_observations_out_of_user_instructions() {
-        let plan = |next: &str| {
-            json!({"role":"model","parts":[
-                {"functionCall":{"name":"task_plan","args":{"steps":[{"text":next,"status":"in_progress"}]}}},
-                {"thought":true,"functionCall":{"name":"task_plan","args":{"steps":[{"text":"hidden","status":"in_progress"}]}}}
-            ]})
-        };
-        let result = json!({"role":"user","parts":[{"functionResponse":{"name":"read_file","response":{"receipt":"check-42"}}}]});
-        let first = summarize_gemini_tool_steps(&[plan("old"), result.clone()], None);
-        let summary = summarize_gemini_tool_steps(&[plan("revised"), result.clone()], Some(&first));
-        assert!(summary.contains("revised") && summary.contains("check-42"));
-        assert!(!summary.contains("old") && !summary.contains("hidden"));
-        let (user, model) = summarize_gemini_prefix(&[
-            json!({"role":"user","parts":[{"text":format!("{} preserve files","x".repeat(2000))}]}),
-            plan("remaining items"),
-            result,
-        ]);
-        assert!(user.contains("preserve files") && !user.contains("check-42"));
-        assert!(model.contains("check-42") && model.contains("remaining items"));
-        assert!(!user.contains("remaining items") && !model.contains("hidden"));
-    }
-
-    #[test]
-    fn tool_declarations_count_towards_compaction_before_the_next_call() {
-        let mut entries = vec![
-            json!({"role":"user","parts":[{"text":"first".repeat(400)}]}),
-            json!({"role":"model","parts":[{"text":"answer".repeat(400)}]}),
-            json!({"role":"user","parts":[{"text":"second"}]}),
-            json!({"role":"model","parts":[{"text":"ok"}]}),
-            json!({"role":"user","parts":[{"text":"third"}]}),
-            json!({"role":"model","parts":[{"text":"ok"}]}),
-            json!({"role":"user","parts":[{"text":"keep current"}]}),
-        ];
-        let bytes =
-            crate::bridge_extras::json_entries_bytes(&[json!({"description":"tool".repeat(1000)})]);
-        assert!(!compact_gemini_contents_inner(&mut entries, 3000, 0, false));
-        assert!(compact_gemini_contents_inner(
-            &mut entries,
-            3000,
-            bytes,
-            false
-        ));
-        assert!(is_compacted_summary_entry(&entries[0]));
-        assert_eq!(
-            entry_first_text(entries.last().unwrap()),
-            Some("keep current")
-        );
-    }
-
-    #[test]
-    fn compact_gemini_contents_for_budget_pass1_and_pass2_preserve_pairing() {
-        // Build a tool-calling history: 1 user prompt + 3 (model functionCall, user functionResponse)
-        // pairs = 7 entries. Latest 4 entries (indices 3..7) must stay untouched by Pass 1!
-        let mut contents = vec![
-            json!({"role": "user", "parts": [{"text": "Investigate build failures"}]}),
-            json!({"role": "model", "parts": [{"functionCall": {"name": "run_command", "args": {"command": "cargo test"}}}]}),
-            json!({"role": "user", "parts": [{"functionResponse": {"name": "run_command", "response": {"stdout": "OLD-OUT-".repeat(300)}}}]}),
-            json!({"role": "model", "parts": [{"functionCall": {"name": "read_file", "args": {"path": "a.rs"}}}]}),
-            json!({"role": "user", "parts": [{"functionResponse": {"name": "read_file", "response": {"content": "MID-OUT-".repeat(300)}}}]}),
-            json!({"role": "model", "parts": [{"functionCall": {"name": "read_file", "args": {"path": "b.rs"}}}]}),
-            json!({"role": "user", "parts": [{"functionResponse": {"name": "read_file", "response": {"content": "NEW-OUT-".repeat(300)}}}]}),
-        ];
-
-        // Huge budget -> no compaction.
-        assert!(!compact_gemini_contents_for_budget(&mut contents, 100_000));
-        assert!(contents[2]["parts"][0]["functionResponse"]["response"]
-            .get("compacted")
-            .is_none());
-
-        // Medium budget -> Pass 1 compacts index 2, keeps indices 3..7 intact, stays <= 80% so no Pass 2 fold.
-        assert!(compact_gemini_contents_for_budget(&mut contents, 2_800));
-        assert_eq!(contents.len(), 7);
-        let old_fr = &contents[2]["parts"][0]["functionResponse"];
-        assert_eq!(old_fr["name"], "run_command");
-        assert_eq!(old_fr["response"]["compacted"], true);
-        assert!(old_fr["response"]["original_bytes"].as_u64().unwrap() > 2000);
-        assert!(!old_fr["response"]["excerpt"].as_str().unwrap().is_empty());
-        // Recent entries (indices 4 & 6) are verbatim!
-        assert!(contents[4]["parts"][0]["functionResponse"]["response"]
-            .get("compacted")
-            .is_none());
-        assert!(contents[6]["parts"][0]["functionResponse"]["response"]
-            .get("compacted")
-            .is_none());
-
-        // Pass 2 on multi-turn history: 4 user/model turns = 8 entries, still > 80% budget.
-        let mut multi_turn = Vec::new();
-        for i in 0..4 {
-            multi_turn.push(json!({"role": "user", "parts": [{"text": format!("Turn {i}: {}", "U".repeat(1200))}]}));
-            multi_turn.push(json!({"role": "model", "parts": [{"text": format!("Reply {i}: {}", "M".repeat(1200))}]}));
-        }
-        assert!(compact_gemini_contents_for_budget(&mut multi_turn, 2_500));
-        assert_eq!(
-            multi_turn.len(),
-            6,
-            "folds first 2 turns into 1 summary pair + keeps last 2 turns (4 entries)"
-        );
-        assert!(multi_turn[0]["parts"][0]["text"]
-            .as_str()
-            .unwrap()
-            .starts_with(COMPACT_SUMMARY_PREFIX));
-        // Alternating roles preserved cleanly: user, model, user, model, user, model.
-        for (idx, entry) in multi_turn.iter().enumerate() {
-            let expected = if idx % 2 == 0 { "user" } else { "model" };
-            assert_eq!(entry["role"], expected, "role mismatch at index {idx}");
-        }
-
-        // Pass 2 on single long tool-calling turn: must preserve contents[0] intact and keep
-        // functionCall/functionResponse pairs valid!
-        let original_user =
-            json!({"role": "user", "parts": [{"text": format!("Big task {}", "T".repeat(1500))}]});
-        let mut long_tool_loop = vec![original_user.clone()];
-        for i in 0..4 {
-            long_tool_loop.push(json!({
-                "role": "model",
-                "parts": [{"functionCall": {"name": format!("tool_{i}"), "args": {"blob": "X".repeat(1200)}}}]
-            }));
-            long_tool_loop.push(json!({
-                "role": "user",
-                "parts": [{"functionResponse": {"name": format!("tool_{i}"), "response": {"out": "Y".repeat(1200)}}}]
-            }));
-        }
-        assert!(compact_gemini_contents_for_budget(
-            &mut long_tool_loop,
-            2_000
-        ));
-        // contents[0] is preserved verbatim, followed by (model summary, user continue) and paired tool steps!
-        assert_eq!(long_tool_loop[0], original_user);
-        assert!(is_tool_steps_summary_entry(&long_tool_loop[1]));
-        assert!(is_tool_steps_continue_entry(&long_tool_loop[2]));
-        for pair in long_tool_loop[3..].chunks(2) {
-            assert_eq!(pair.len(), 2);
-            assert_eq!(pair[0]["role"], "model");
-            assert!(pair[0]["parts"][0].get("functionCall").is_some());
-            assert_eq!(pair[1]["role"], "user");
-            assert!(pair[1]["parts"][0].get("functionResponse").is_some());
-            assert_eq!(
-                pair[0]["parts"][0]["functionCall"]["name"],
-                pair[1]["parts"][0]["functionResponse"]["name"]
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn gemini_spawn_subagent_runs_concurrent_readonly_subagents_and_rolls_up_usage() {
-        let workspace = tempfile::tempdir().unwrap();
-        let sessions = tempfile::tempdir().unwrap();
-        std::fs::write(workspace.path().join("one.txt"), "FILE_ONE_DATA").unwrap();
-        std::fs::write(workspace.path().join("two.txt"), "FILE_TWO_DATA").unwrap();
-
-        let subagent_decls: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
-        let parent_bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
-
-        type SubagentMockState = (Arc<Mutex<Vec<Vec<String>>>>, Arc<Mutex<Vec<Value>>>);
-        let state: SubagentMockState = (subagent_decls.clone(), parent_bodies.clone());
-        let app = Router::new()
-            .route(
-                "/models/{model}",
-                post(
-                    |State((sub_decls, p_bodies)): State<SubagentMockState>,
-                     Json(body): Json<Value>| async move {
-                        let names: Vec<String> = body
-                            .pointer("/tools/0/functionDeclarations")
-                            .and_then(Value::as_array)
-                            .map(|arr| {
-                                arr.iter()
-                                    .filter_map(|d| d["name"].as_str().map(str::to_owned))
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        let is_subagent = !names.iter().any(|n| n == "spawn_subagent");
-                        if is_subagent {
-                            sub_decls.lock().unwrap().push(names);
-                            let contents = body["contents"].as_array().unwrap();
-                            let prompt_text = contents[0]["parts"][0]["text"].as_str().unwrap_or("");
-                            if contents.len() == 1 {
-                                let target = if prompt_text.contains("one.txt") {
-                                    "one.txt"
-                                } else {
-                                    "two.txt"
-                                };
-                                let c = json!({
-                                    "candidates": [{
-                                        "content": {
-                                            "role": "model",
-                                            "parts": [{
-                                                "functionCall": {
-                                                    "name": "read_file",
-                                                    "args": {"path": target}
-                                                }
-                                            }]
-                                        }
-                                    }],
-                                    "usageMetadata": {"promptTokenCount": 80, "candidatesTokenCount": 12}
-                                });
-                                (
-                                    [("content-type", "text/event-stream")],
-                                    format!("data: {c}\n\n"),
-                                )
-                            } else {
-                                let tool_str = contents.last().unwrap().to_string();
-                                let answer = if tool_str.contains("FILE_ONE_DATA") {
-                                    "Subagent saw ONE (leak gem-secret-key)"
-                                } else if tool_str.contains("FILE_TWO_DATA") {
-                                    "Subagent saw TWO"
-                                } else {
-                                    "Unexpected"
-                                };
-                                let c = json!({
-                                    "candidates": [{
-                                        "content": {
-                                            "role": "model",
-                                            "parts": [{"text": answer}]
-                                        }
-                                    }],
-                                    "usageMetadata": {"promptTokenCount": 40, "candidatesTokenCount": 8}
-                                });
-                                (
-                                    [("content-type", "text/event-stream")],
-                                    format!("data: {c}\n\n"),
-                                )
-                            }
-                        } else {
-                            let idx = {
-                                let mut g = p_bodies.lock().unwrap();
-                                let idx = g.len();
-                                g.push(body);
-                                idx
-                            };
-                            if idx == 0 {
-                                let c = json!({
-                                    "candidates": [{
-                                        "content": {
-                                            "role": "model",
-                                            "parts": [{
-                                                "functionCall": {
-                                                    "name": "spawn_subagent",
-                                                    "args": {
-                                                        "tasks": [
-                                                            {"role": "Reader One", "prompt": "Read one.txt"},
-                                                            {"role": "Reader Two", "prompt": "Read two.txt"}
-                                                        ]
-                                                    }
-                                                }
-                                            }]
-                                        }
-                                    }],
-                                    "usageMetadata": {"promptTokenCount": 150, "candidatesTokenCount": 25}
-                                });
-                                (
-                                    [("content-type", "text/event-stream")],
-                                    format!("data: {c}\n\n"),
-                                )
-                            } else {
-                                let c = json!({
-                                    "candidates": [{
-                                        "content": {
-                                            "role": "model",
-                                            "parts": [{"text": "Parent merged ONE and TWO"}]
-                                        }
-                                    }],
-                                    "usageMetadata": {"promptTokenCount": 200, "candidatesTokenCount": 15}
-                                });
-                                (
-                                    [("content-type", "text/event-stream")],
-                                    format!("data: {c}\n\n"),
-                                )
-                            }
-                        }
-                    },
-                ),
-            )
-            .with_state(state);
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-
-        let cli = CliArgs {
-            model: "gemini-2.5-pro".into(),
-            vendor: VendorKind::Google,
-            base_url: format!("http://{addr}"),
-            access: Access::Workspace,
-            offline_commands: false,
-            effort: None,
-            resume: None,
-            lease: None,
-            sessions_dir: sessions.path().to_path_buf(),
-            key_file: None,
-        };
-        let mut emitted = Vec::new();
-        run_bridge(
-            cli,
-            "Read both files concurrently".into(),
-            workspace.path().to_path_buf(),
-            "gem-secret-key".into(),
-            None,
-            &mut |v| {
-                emitted.push(v.clone());
-                Ok(())
-            },
-        )
-        .await
-        .unwrap();
-
-        // Subagents received strictly local read-only declarations (no fetch_url/web_search/write/edit/cmd/subagent).
-        {
-            let decls = subagent_decls.lock().unwrap();
-            assert_eq!(decls.len(), 4, "2 subagents x 2 steps = 4 requests");
-            for d in decls.iter() {
-                assert!(d.iter().any(|n| n == "read_file"));
-                assert!(d.iter().any(|n| n == "list_files"));
-                assert!(d.iter().any(|n| n == "grep_search"));
-                assert!(!d.iter().any(|n| n == "fetch_url"));
-                assert!(!d.iter().any(|n| n == "web_search"));
-                assert!(!d.iter().any(|n| n == "spawn_subagent"));
-                assert!(!d.iter().any(|n| n == "write_file"));
-                assert!(!d.iter().any(|n| n == "edit_file"));
-                assert!(!d.iter().any(|n| n == "run_command"));
-            }
-        }
-
-        // Parent's second request received aggregated subagent report with API key scrubbed.
-        {
-            let bodies = parent_bodies.lock().unwrap();
-            assert_eq!(bodies.len(), 2);
-            let report = bodies[1]["contents"][2]["parts"][0]["functionResponse"]["response"]
-                ["report"]
-                .as_str()
-                .unwrap();
-            assert!(report.contains("### Subagent 1 (Reader One) [ok]"));
-            assert!(report.contains("Subagent saw ONE (leak [REDACTED])"));
-            assert!(!report.contains("gem-secret-key"));
-            assert!(report.contains("### Subagent 2 (Reader Two) [ok]"));
-            assert!(report.contains("Subagent saw TWO"));
-        }
-
-        // Verify silent subagent streaming & exact usage rollup!
-        let deltas: String = emitted
-            .iter()
-            .filter_map(|e| e.pointer("/event/delta/text").and_then(Value::as_str))
-            .collect();
-        assert_eq!(deltas, "Parent merged ONE and TWO");
-
-        let final_ev = emitted.last().unwrap();
-        assert_eq!(final_ev["type"], "result");
-        assert_eq!(final_ev["result"], "Parent merged ONE and TWO");
-        // Parent: (150 + 200 = 350 in, 25 + 15 = 40 out)
-        // Subagent 1: (80 + 40 = 120 in, 12 + 8 = 20 out)
-        // Subagent 2: (80 + 40 = 120 in, 12 + 8 = 20 out)
-        // Total: 590 input, 80 output!
-        assert_eq!(final_ev["usage"]["input_tokens"], 590);
-        assert_eq!(final_ev["usage"]["output_tokens"], 80);
-
-        // ReadOnly subagent declarations omit fetch_url/web_search/spawn_subagent, and execution rejects web tools.
-        let sub_ro_decls = builtin_tool_declarations_with_options(Access::ReadOnly, false, 1);
-        let sub_ro_names: Vec<&str> = sub_ro_decls
-            .iter()
-            .filter_map(|d| d["name"].as_str())
-            .collect();
-        assert_eq!(sub_ro_names, vec!["read_file", "list_files", "grep_search"]);
-        assert!(execute_builtin_tool(
-            workspace.path(),
-            "fetch_url",
-            &json!({"url": "https://example.com"}),
-            Access::ReadOnly,
-            false,
-        )
-        .await
-        .unwrap_err()
-        .contains("read_only"));
-        assert!(execute_builtin_tool(
-            workspace.path(),
-            "web_search",
-            &json!({"query": "rust"}),
-            Access::ReadOnly,
-            false,
-        )
-        .await
-        .unwrap_err()
-        .contains("read_only"));
-    }
-
-    #[test]
-    fn gemini_pass2_preserves_contents_zero_across_repeated_compactions_and_handles_split_idx_2() {
-        // 1. Single-turn loop with system instructions + goal + inline attachment in contents[0].
-        // Across 6 repeated rounds of adding tool steps and compacting, contents[0] MUST survive
-        // bit-for-bit untouched, and immediate re-compaction without new steps must be a no-op!
-        let original_root = json!({
-            "role": "user",
-            "parts": [
-                {"text": format!("SYSTEM_INSTRUCTIONS: Always verify tests.\nGOAL: Refactor module X.\n{}", "P".repeat(1200))},
-                {"inlineData": {"mimeType": "image/png", "data": "iVBORw0KGgoAAAANSUhEUg=="}}
-            ]
-        });
-        let mut contents = vec![original_root.clone()];
-        for i in 0..3 {
-            contents.push(json!({
-                "role": "model",
-                "parts": [{"functionCall": {"name": format!("step_{i}"), "args": {"blob": "A".repeat(1000)}}}]
-            }));
-            contents.push(json!({
-                "role": "user",
-                "parts": [{"functionResponse": {"name": format!("step_{i}"), "response": {"out": "B".repeat(1000)}}}]
-            }));
-        }
-
-        for round in 3..9 {
-            contents.push(json!({
-                "role": "model",
-                "parts": [{"functionCall": {"name": format!("step_{round}"), "args": {"blob": "A".repeat(1000)}}}]
-            }));
-            contents.push(json!({
-                "role": "user",
-                "parts": [{"functionResponse": {"name": format!("step_{round}"), "response": {"out": "B".repeat(1000)}}}]
-            }));
-            assert!(
-                compact_gemini_contents_for_budget(&mut contents, 1_500),
-                "round {round} should compact"
-            );
-            assert_eq!(
-                contents[0], original_root,
-                "contents[0] must remain untouched after round {round}"
-            );
-            assert!(is_tool_steps_summary_entry(&contents[1]));
-            assert!(is_tool_steps_continue_entry(&contents[2]));
-            // Strict role alternation and paired functionCall/functionResponse.
-            for (idx, entry) in contents.iter().enumerate() {
-                let expected = if idx % 2 == 0 { "user" } else { "model" };
-                assert_eq!(entry["role"], expected, "role mismatch at idx {idx}");
-            }
-            for pair in contents[3..].chunks(2) {
-                assert_eq!(pair.len(), 2);
-                assert_eq!(
-                    pair[0]["parts"][0]["functionCall"]["name"],
-                    pair[1]["parts"][0]["functionResponse"]["name"]
-                );
-            }
-            // Immediate second call with no new steps must NOT self-compact!
-            let snapshot = contents.clone();
-            assert!(
-                !compact_gemini_contents_for_budget(&mut contents, 1_500),
-                "immediate re-compaction must not self-compact on round {round}"
-            );
-            assert_eq!(contents, snapshot);
-        }
-
-        // 2. split_idx == 2 edge case: Turn 1 is already compacted (or tiny), Turn 2 is a huge tool loop.
-        // Pass 2 must NOT re-truncate Turn 1 and must cleanly fall through to folding middle tool steps
-        // inside Turn 2 while keeping Turn 2's initial user prompt untouched!
-        let compacted_turn1_user = json!({
-            "role": "user",
-            "parts": [{"text": format!("{COMPACT_SUMMARY_PREFIX}- User: earlier work\n{}", "E".repeat(450))}]
-        });
-        let compacted_turn1_model = json!({
-            "role": "model",
-            "parts": [{"text": "- Model: earlier summary"}]
-        });
-        let turn2_prompt = json!({
-            "role": "user",
-            "parts": [{"text": "Turn 2 active goal: inspect all crates and fix bug #42"}]
-        });
-        let mut two_turn = vec![
-            compacted_turn1_user.clone(),
-            compacted_turn1_model.clone(),
-            turn2_prompt.clone(),
-        ];
-        for i in 0..4 {
-            two_turn.push(json!({
-                "role": "model",
-                "parts": [{"functionCall": {"name": format!("t2_tool_{i}"), "args": {"blob": "Z".repeat(1200)}}}]
-            }));
-            two_turn.push(json!({
-                "role": "user",
-                "parts": [{"functionResponse": {"name": format!("t2_tool_{i}"), "response": {"out": "W".repeat(1200)}}}]
-            }));
-        }
-        assert!(compact_gemini_contents_for_budget(&mut two_turn, 2_000));
-        assert_eq!(
-            two_turn[0], compacted_turn1_user,
-            "Turn 1 summary must not be re-truncated"
-        );
-        assert_eq!(two_turn[1], compacted_turn1_model);
-        assert_eq!(
-            two_turn[2], turn2_prompt,
-            "Turn 2 initial prompt must stay intact"
-        );
-        assert!(is_tool_steps_summary_entry(&two_turn[3]));
-        assert!(is_tool_steps_continue_entry(&two_turn[4]));
-        assert_eq!(two_turn.len(), 9);
-        // Immediate re-run must be a no-op (no deadlock, no self-compaction).
-        let snap2 = two_turn.clone();
-        assert!(!compact_gemini_contents_for_budget(&mut two_turn, 2_000));
-        assert_eq!(two_turn, snap2);
-    }
-
-    #[tokio::test]
-    async fn gemini_scrub_redacts_bearer_and_ya29_and_vertex_subagents_share_cached_token() {
-        // Generic Bearer & ya29. redaction works even with empty secrets list.
-        let s = scrub_multiline(
-            "hdr: Bearer tok-abc123, oauth: ya29.a0AfH6SMB_secret_val, lower: bearer xyz-999",
-            &[],
-        );
-        assert!(!s.contains("tok-abc123"), "Bearer token leaked: {s}");
-        assert!(
-            !s.contains("ya29.a0AfH6SMB_secret_val"),
-            "ya29 token leaked: {s}"
-        );
-        assert!(!s.contains("xyz-999"), "lowercase bearer leaked: {s}");
-        assert!(s.contains("Bearer [REDACTED]"));
-
-        let mut val = json!({"out": "leaked ya29.secret_json_tok and Bearer json_bearer_tok"});
-        scrub_json_value(&mut val, &[]);
-        let dumped = val.to_string();
-        assert!(!dumped.contains("ya29.secret_json_tok"));
-        assert!(!dumped.contains("json_bearer_tok"));
-
-        // Vertex SA end-to-end: 2 concurrent subagents share the parent's cached OAuth2 token
-        // (1 token exchange total!) AND subagent output echoing the minted token is scrubbed.
-        let workspace = tempfile::tempdir().unwrap();
-        let sessions = tempfile::tempdir().unwrap();
-        let token_hits: Arc<Mutex<usize>> = Arc::new(Mutex::new(0));
-        let parent_bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
-
-        type VertexSubState = (Arc<Mutex<usize>>, Arc<Mutex<Vec<Value>>>);
-        let state: VertexSubState = (token_hits.clone(), parent_bodies.clone());
-        let app = Router::new()
-            .route(
-                "/token",
-                post(|State((hits, _)): State<VertexSubState>| async move {
-                    *hits.lock().unwrap() += 1;
-                    Json(json!({
-                        "access_token": "ya29.vertex-minted-secret-token",
-                        "expires_in": 3600,
-                        "token_type": "Bearer"
-                    }))
-                }),
-            )
-            .route(
-                "/projects/{proj}/locations/{loc}/publishers/google/models/{model}",
-                post(
-                    |State((_, p_bodies)): State<VertexSubState>, Json(body): Json<Value>| async move {
-                        let names: Vec<String> = body
-                            .pointer("/tools/0/functionDeclarations")
-                            .and_then(Value::as_array)
-                            .map(|arr| {
-                                arr.iter()
-                                    .filter_map(|d| d["name"].as_str().map(str::to_owned))
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        let is_subagent = !names.iter().any(|n| n == "spawn_subagent");
-                        if is_subagent {
-                            let c = json!({
-                                "candidates": [{
-                                    "content": {
-                                        "role": "model",
-                                        "parts": [{"text": "Report with ya29.vertex-minted-secret-token and Bearer another-tok"}]
-                                    }
-                                }],
-                                "usageMetadata": {"promptTokenCount": 30, "candidatesTokenCount": 5}
-                            });
-                            (
-                                [("content-type", "text/event-stream")],
-                                format!("data: {c}\n\n"),
-                            )
-                        } else {
-                            let idx = {
-                                let mut g = p_bodies.lock().unwrap();
-                                let i = g.len();
-                                g.push(body);
-                                i
-                            };
-                            if idx == 0 {
-                                let c = json!({
-                                    "candidates": [{
-                                        "content": {
-                                            "role": "model",
-                                            "parts": [{
-                                                "functionCall": {
-                                                    "name": "spawn_subagent",
-                                                    "args": {
-                                                        "tasks": [
-                                                            {"role": "SubA", "prompt": "Check A"},
-                                                            {"role": "SubB", "prompt": "Check B"}
-                                                        ]
-                                                    }
-                                                }
-                                            }]
-                                        }
-                                    }],
-                                    "usageMetadata": {"promptTokenCount": 50, "candidatesTokenCount": 10}
-                                });
-                                (
-                                    [("content-type", "text/event-stream")],
-                                    format!("data: {c}\n\n"),
-                                )
-                            } else {
-                                let c = json!({
-                                    "candidates": [{
-                                        "content": {
-                                            "role": "model",
-                                            "parts": [{"text": "Done"}]
-                                        }
-                                    }],
-                                    "usageMetadata": {"promptTokenCount": 60, "candidatesTokenCount": 4}
-                                });
-                                (
-                                    [("content-type", "text/event-stream")],
-                                    format!("data: {c}\n\n"),
-                                )
-                            }
-                        }
-                    },
-                ),
-            )
-            .with_state(state);
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-
-        let sa_json = json!({
-            "type": "service_account",
-            "project_id": "demo-proj",
-            "client_email": "bot@demo-proj.iam.gserviceaccount.com",
-            "private_key": TEST_RSA_PKCS8_PEM,
-            "token_uri": format!("http://{addr}/token"),
-            "location": "global"
-        })
-        .to_string();
-
-        let cli = CliArgs {
-            model: "gemini-2.5-pro".into(),
-            vendor: VendorKind::Vertex,
-            base_url: format!("http://{addr}"),
-            access: Access::Workspace,
-            offline_commands: false,
-            effort: None,
-            resume: None,
-            lease: None,
-            sessions_dir: sessions.path().to_path_buf(),
-            key_file: None,
-        };
-        let mut emitted = Vec::new();
-        run_bridge(
-            cli,
-            "Run vertex subagents".into(),
-            workspace.path().to_path_buf(),
-            sa_json,
-            None,
-            &mut |v| {
-                emitted.push(v.clone());
-                Ok(())
-            },
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(
-            *token_hits.lock().unwrap(),
-            1,
-            "parent and all concurrent subagents must share one cached OAuth2 token exchange"
-        );
-        let bodies = parent_bodies.lock().unwrap();
-        let report = bodies[1]["contents"][2]["parts"][0]["functionResponse"]["response"]["report"]
-            .as_str()
-            .unwrap();
-        assert!(!report.contains("ya29.vertex-minted-secret-token"));
-        assert!(!report.contains("another-tok"));
-        assert!(report.contains("[REDACTED]"));
-    }
-
-    #[tokio::test]
-    async fn gemini_subagent_caps_usage_on_error_and_reactive_400_compaction() {
-        let workspace = tempfile::tempdir().unwrap();
-        let sessions = tempfile::tempdir().unwrap();
-
-        // Part A: Per-turn cap (max 1 per turn), per-run cap (max 4 calls), and usage emitted on
-        // late HTTP 429 error_during_execution!
-        let parent_step: Arc<Mutex<usize>> = Arc::new(Mutex::new(0));
-        let sub_calls: Arc<Mutex<usize>> = Arc::new(Mutex::new(0));
-        let last_parent_body: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
-
-        type CapState = (
-            Arc<Mutex<usize>>,
-            Arc<Mutex<usize>>,
-            Arc<Mutex<Option<Value>>>,
-        );
-        let state: CapState = (
-            parent_step.clone(),
-            sub_calls.clone(),
-            last_parent_body.clone(),
-        );
-        let app = Router::new()
-            .route(
-                "/models/{model}",
-                post(
-                    |State((p_step, s_calls, last_body)): State<CapState>,
-                     Json(body): Json<Value>| async move {
-                        let names: Vec<String> = body
-                            .pointer("/tools/0/functionDeclarations")
-                            .and_then(Value::as_array)
-                            .map(|arr| {
-                                arr.iter()
-                                    .filter_map(|d| d["name"].as_str().map(str::to_owned))
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        if !names.iter().any(|n| n == "spawn_subagent") {
-                            *s_calls.lock().unwrap() += 1;
-                            let c = json!({
-                                "candidates": [{"content": {"role": "model", "parts": [{"text": "sub ok"}]}}],
-                                "usageMetadata": {"promptTokenCount": 25, "candidatesTokenCount": 5}
-                            });
-                            return axum::response::IntoResponse::into_response((
-                                axum::http::StatusCode::OK,
-                                [("content-type", "text/event-stream")],
-                                format!("data: {c}\n\n"),
-                            ));
-                        }
-                        *last_body.lock().unwrap() = Some(body);
-                        let step = {
-                            let mut g = p_step.lock().unwrap();
-                            let s = *g;
-                            *g += 1;
-                            s
-                        };
-                        match step {
-                            0 => {
-                                // Emit TWO spawn_subagent calls in the same assistant turn!
-                                let c = json!({
-                                    "candidates": [{"content": {"role": "model", "parts": [
-                                        {"functionCall": {"name": "spawn_subagent", "args": {"prompt": "task 1"}}},
-                                        {"functionCall": {"name": "spawn_subagent", "args": {"prompt": "task 2"}}}
-                                    ]}}],
-                                    "usageMetadata": {"promptTokenCount": 100, "candidatesTokenCount": 10}
-                                });
-                                axum::response::IntoResponse::into_response((
-                                    axum::http::StatusCode::OK,
-                                    [("content-type", "text/event-stream")],
-                                    format!("data: {c}\n\n"),
-                                ))
-                            }
-                            1..=4 => {
-                                // 3 more calls (total 4) succeed; step 4 is the 5th call -> rejected by per-run cap!
-                                let c = json!({
-                                    "candidates": [{"content": {"role": "model", "parts": [
-                                        {"functionCall": {"name": "spawn_subagent", "args": {"prompt": format!("turn {step}")}}}
-                                    ]}}],
-                                    "usageMetadata": {"promptTokenCount": 50, "candidatesTokenCount": 5}
-                                });
-                                axum::response::IntoResponse::into_response((
-                                    axum::http::StatusCode::OK,
-                                    [("content-type", "text/event-stream")],
-                                    format!("data: {c}\n\n"),
-                                ))
-                            }
-                            _ => axum::response::IntoResponse::into_response((
-                                axum::http::StatusCode::TOO_MANY_REQUESTS,
-                                Json(json!({"error": {"message": "rate limit hit"}})),
-                            )),
-                        }
-                    },
-                ),
-            )
-            .with_state(state);
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-
-        let cli = CliArgs {
-            model: "gemini-2.5-pro".into(),
-            vendor: VendorKind::Google,
-            base_url: format!("http://{addr}"),
-            access: Access::Workspace,
-            offline_commands: false,
-            effort: None,
-            resume: None,
-            lease: None,
-            sessions_dir: sessions.path().to_path_buf(),
-            key_file: None,
-        };
-        let mut emitted = Vec::new();
-        let err = run_bridge(
-            cli,
-            "Test caps".into(),
-            workspace.path().to_path_buf(),
-            "AIzaSyTestCapsKey999".into(),
-            None,
-            &mut |v| {
-                emitted.push(v.clone());
-                Ok(())
-            },
-        )
-        .await
-        .unwrap_err();
-        assert!(err.contains("429"));
-        // Exactly 4 subagent executions occurred (2nd call in turn 0 and 5th call in turn 4 blocked).
-        assert_eq!(*sub_calls.lock().unwrap(), 4);
-        let last_req = last_parent_body.lock().unwrap().clone().unwrap();
-        let contents_str = last_req["contents"].to_string();
-        assert!(contents_str.contains("Combine independent research tasks"));
-        assert!(contents_str.contains("Per-run spawn_subagent limit reached"));
-
-        // error_during_execution MUST include accumulated usage (parent + 4 subagents)!
-        let final_ev = emitted.last().unwrap();
-        assert_eq!(final_ev["subtype"], "error_during_execution");
-        // Parent: 100 + 4*50 = 300 in, 10 + 4*5 = 30 out
-        // 4 Subagents: 4*25 = 100 in, 4*5 = 20 out -> total 400 in, 50 out!
-        assert_eq!(final_ev["usage"]["input_tokens"], 400);
-        assert_eq!(final_ev["usage"]["output_tokens"], 50);
-
-        // Part B: Reactive HTTP 400 context-length triggers emergency compaction ONCE and retries.
-        std::fs::write(workspace.path().join("big.txt"), "B".repeat(4000)).unwrap();
-        let reactive_bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
-        let app2 = Router::new()
-            .route(
-                "/models/{model}",
-                post(
-                    |State(bodies): State<Arc<Mutex<Vec<Value>>>>, Json(body): Json<Value>| async move {
-                        let idx = {
-                            let mut g = bodies.lock().unwrap();
-                            let i = g.len();
-                            g.push(body);
-                            i
-                        };
-                        match idx {
-                            0 | 1 => {
-                                let c = json!({
-                                    "candidates": [{"content": {"role": "model", "parts": [
-                                        {"functionCall": {"name": "read_file", "args": {"path": "big.txt"}}}
-                                    ]}}],
-                                    "usageMetadata": {"promptTokenCount": 40, "candidatesTokenCount": 5}
-                                });
-                                axum::response::IntoResponse::into_response((
-                                    axum::http::StatusCode::OK,
-                                    [("content-type", "text/event-stream")],
-                                    format!("data: {c}\n\n"),
-                                ))
-                            }
-                            2 => axum::response::IntoResponse::into_response((
-                                axum::http::StatusCode::BAD_REQUEST,
-                                Json(json!({"error": {"message": "The input token count (1050000) exceeds the maximum number of tokens allowed"}})),
-                            )),
-                            _ => {
-                                let c = json!({
-                                    "candidates": [{"content": {"role": "model", "parts": [{"text": "Recovered after 400"}]}}],
-                                    "usageMetadata": {"promptTokenCount": 30, "candidatesTokenCount": 5}
-                                });
-                                axum::response::IntoResponse::into_response((
-                                    axum::http::StatusCode::OK,
-                                    [("content-type", "text/event-stream")],
-                                    format!("data: {c}\n\n"),
-                                ))
-                            }
-                        }
-                    },
-                ),
-            )
-            .with_state(reactive_bodies.clone());
-
-        let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr2 = listener2.local_addr().unwrap();
-        tokio::spawn(async move {
-            let _ = axum::serve(listener2, app2).await;
-        });
-
-        let cli2 = CliArgs {
-            model: "gemini-2.5-pro".into(),
-            vendor: VendorKind::Google,
-            base_url: format!("http://{addr2}"),
-            access: Access::Workspace,
-            offline_commands: false,
-            effort: None,
-            resume: None,
-            lease: None,
-            sessions_dir: sessions.path().to_path_buf(),
-            key_file: None,
-        };
-        let mut emitted2 = Vec::new();
-        run_bridge(
-            cli2,
-            "KEEP_THIS_GOAL_INTACT".into(),
-            workspace.path().to_path_buf(),
-            "AIzaSyTestCapsKey999".into(),
-            None,
-            &mut |v| {
-                emitted2.push(v.clone());
-                Ok(())
-            },
-        )
-        .await
-        .unwrap();
-
-        let reqs = reactive_bodies.lock().unwrap();
-        assert_eq!(
-            reqs.len(),
-            4,
-            "step 0, step 1, 400 attempt, compacted retry"
-        );
-        assert!(reqs[3].to_string().len() < reqs[2].to_string().len());
-        assert_eq!(
-            reqs[3]["contents"][0]["parts"][0]["text"],
-            "KEEP_THIS_GOAL_INTACT"
-        );
-        assert_eq!(emitted2.last().unwrap()["result"], "Recovered after 400");
-    }
-
-    #[test]
-    fn gemini_only_overwrites_a_version_read_by_this_job() {
-        let ws = tempfile::tempdir().unwrap();
-        let files = crate::bridge_extras::FileVersions::default();
-        let request = json!({"path":"notes.txt","content":"base"});
-        tool_write_file(ws.path(), &request, Access::Workspace, &files).unwrap();
-        let path = ws.path().join("notes.txt");
-        std::fs::write(&path, "peer").unwrap();
-        assert!(tool_write_file(ws.path(), &request, Access::Workspace, &files).is_err());
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "peer");
-        read_versioned(ws.path(), &request, Access::Workspace, &files).unwrap();
-        tool_write_file(ws.path(), &request, Access::Workspace, &files).unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "base");
-        std::fs::remove_file(&path).unwrap();
-        assert!(tool_write_file(ws.path(), &request, Access::Workspace, &files).is_err());
-        assert!(read_versioned(ws.path(), &request, Access::Workspace, &files).is_err());
-        tool_write_file(ws.path(), &request, Access::Workspace, &files).unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "base");
-    }
-    #[test]
-    fn read_file_extracts_office_and_pdf_documents_with_line_slicing() {
-        let ws = tempfile::tempdir().unwrap();
-        let docx = crate::bridge_extras::build_test_zip(&[(
-            "word/document.xml",
-            br#"<w:document><w:body><w:p><w:r><w:t>Alpha Line</w:t></w:r></w:p><w:p><w:r><w:t>Beta Line</w:t></w:r></w:p></w:body></w:document>"#,
-            true,
-        )]);
-        let xlsx = crate::bridge_extras::build_test_zip(&[
-            (
-                "xl/workbook.xml",
-                br#"<workbook><sheets><sheet name="Q2" sheetId="1"/></sheets></workbook>"#,
-                true,
-            ),
-            (
-                "xl/worksheets/sheet1.xml",
-                br#"<worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Total</t></is></c><c r="B1"><v>77</v></c></row></sheetData></worksheet>"#,
-                true,
-            ),
-        ]);
-        let pptx = crate::bridge_extras::build_test_zip(&[(
-            "ppt/slides/slide1.xml",
-            br#"<p:sld><a:p><a:r><a:t>Gemini Slide</a:t></a:r></a:p></p:sld>"#,
-            true,
-        )]);
-        let pdf = crate::bridge_extras::build_test_pdf(b"BT (Gemini PDF) Tj ET", true);
-
-        std::fs::write(ws.path().join("doc.docx"), docx).unwrap();
-        std::fs::write(ws.path().join("sheet.xlsx"), xlsx).unwrap();
-        std::fs::write(ws.path().join("deck.pptx"), pptx).unwrap();
-        std::fs::write(ws.path().join("memo.pdf"), pdf).unwrap();
-        std::fs::write(ws.path().join("plain.txt"), "plain line").unwrap();
-
-        let docx_val =
-            tool_read_file(ws.path(), &json!({"path": "doc.docx"}), Access::ReadOnly).unwrap();
-        assert_eq!(docx_val["total_lines"], 2);
-        assert!(docx_val["content"]
-            .as_str()
-            .unwrap()
-            .contains("1: Alpha Line\n2: Beta Line"));
-
-        let docx_sliced = tool_read_file(
-            ws.path(),
-            &json!({"path": "doc.docx", "offset": 2, "limit": 1}),
-            Access::ReadOnly,
-        )
-        .unwrap();
-        assert_eq!(
-            docx_sliced["content"].as_str().unwrap().trim(),
-            "2: Beta Line"
-        );
-
-        let xlsx_val =
-            tool_read_file(ws.path(), &json!({"path": "sheet.xlsx"}), Access::ReadOnly).unwrap();
-        assert!(xlsx_val["content"].as_str().unwrap().contains("## Q2"));
-        assert!(xlsx_val["content"].as_str().unwrap().contains("Total\t77"));
-
-        let pptx_val =
-            tool_read_file(ws.path(), &json!({"path": "deck.pptx"}), Access::ReadOnly).unwrap();
-        assert!(pptx_val["content"].as_str().unwrap().contains("## Slide 1"));
-        assert!(pptx_val["content"]
-            .as_str()
-            .unwrap()
-            .contains("Gemini Slide"));
-
-        let pdf_val =
-            tool_read_file(ws.path(), &json!({"path": "memo.pdf"}), Access::ReadOnly).unwrap();
-        assert!(pdf_val["content"].as_str().unwrap().contains("Gemini PDF"));
-
-        let plain_val =
-            tool_read_file(ws.path(), &json!({"path": "plain.txt"}), Access::ReadOnly).unwrap();
-        assert_eq!(
-            plain_val["content"].as_str().unwrap().trim(),
-            "1: plain line"
-        );
-    }
-}
+mod tests;

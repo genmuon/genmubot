@@ -364,9 +364,7 @@ fn positioned<'a>(s: &State, columns: &[Vec<&'a str>]) -> Vec<Vec<Pane<'a>>> {
 fn widget_pane(s: &State, k: &Kit, id: &str) -> El {
     if id == SPACE {
         super::space::pane(s, k)
-    } else if island(s, id).is_some_and(|item| item["kind"] == "mail")
-        && !super::quota::frozen(s, id)
-    {
+    } else if island(s, id).is_some_and(|item| item["kind"] == "mail") {
         super::mail::widget(s, k, id)
     } else {
         super::content::widget(s, k, id)
@@ -437,7 +435,7 @@ pub(crate) fn requests(s: &State) -> Vec<(String, Request)> {
         .filter(|id| is_shown(s, id))
         .into_iter()
         .filter_map(|id| {
-            let item = island(s, id).filter(|_| !super::quota::frozen(s, id))?;
+            let item = island(s, id)?;
             (item["kind"] == "mail")
                 .then(|| super::mail::html_request(s, id))
                 .flatten()
@@ -733,9 +731,7 @@ pub(crate) fn show(s: &mut State, id: &str) {
     let Some(item) = island(s, id).filter(|item| super::connector_widget::visible(s, item)) else {
         return;
     };
-    if super::quota::frozen(s, id) {
-        reveal(s, id);
-    } else if item["kind"] == "mail" {
+    if item["kind"] == "mail" {
         open_mail(s, id);
     } else if super::connector_widget::kind(item).is_some() {
         reveal(s, id);
@@ -980,9 +976,8 @@ pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
     let item = island(s, id)?;
     let blocked = s.busy || !s.ready;
     let pinned = item["pinned"] == true;
-    let ice = super::quota::frozen(s, id);
-    let mail = item["kind"] == "mail" && !ice;
-    let page = item["kind"].is_null() && !ice;
+    let mail = item["kind"] == "mail";
+    let page = item["kind"].is_null();
     // Each row closes the menu first; a row that leads on opens its dialog over the dock.
     let pick = |f: fn(&mut State, &str)| {
         let id = id.clone();
@@ -1054,21 +1049,19 @@ pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
     if super::connector_widget::read_only(item) {
         return Some(moves(list));
     }
-    if !ice {
-        list = list
-            .item(
-                "island-rename",
-                tr("重命名"),
-                pick(|s, id| edit(s, id, Menu::Rename)),
-            )
-            .disabled(blocked)
-            .item(
-                "island-icon",
-                tr("更换图标"),
-                pick(|s, id| edit(s, id, Menu::Icon)),
-            )
-            .disabled(blocked);
-    }
+    list = list
+        .item(
+            "island-rename",
+            tr("重命名"),
+            pick(|s, id| edit(s, id, Menu::Rename)),
+        )
+        .disabled(blocked)
+        .item(
+            "island-icon",
+            tr("更换图标"),
+            pick(|s, id| edit(s, id, Menu::Icon)),
+        )
+        .disabled(blocked);
     if page {
         list = list
             .item("island-ask", tr("让 AI 改"), pick(open_ask))
@@ -1109,8 +1102,7 @@ pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
         "island-delete",
         tr(if mail { "管理邮箱挂件" } else { "删除" }),
         pick(|s, id| {
-            let mail = island(s, id).is_some_and(|item| item["kind"] == "mail")
-                && !super::quota::frozen(s, id);
+            let mail = island(s, id).is_some_and(|item| item["kind"] == "mail");
             if mail {
                 // The mailbox page verifies current sign-in state before deleting.
                 close_popup(s);
@@ -1169,7 +1161,7 @@ fn move_bookmark(s: &mut State, id: &str, offset: isize) {
     s.island_dock.order = order;
 }
 
-fn bookmark_mark(s: &State, k: &Kit, item: &Bookmark<'_>, size: f32) -> El {
+fn bookmark_mark(_s: &State, k: &Kit, item: &Bookmark<'_>, size: f32) -> El {
     match item.id {
         SPACE => rune::icon(&super::panels::icons::FOLDER, size)
             .color(k.c.text_base)
@@ -1177,9 +1169,6 @@ fn bookmark_mark(s: &State, k: &Kit, item: &Bookmark<'_>, size: f32) -> El {
         BOT => rune::icon(&super::panels::icons::BOT, size)
             .color(k.c.text_base)
             .group_color(k.c.text_accent),
-        _ if super::quota::frozen(s, item.id) => {
-            rune::icon(&icons::SNOWFLAKE, size).color(k.c.text_muted)
-        }
         _ if item.emoji.is_empty() && item.brand.is_some() => {
             super::panels::connections::brand_mark_sized(item.brand.unwrap_or_default(), size, k)
         }
@@ -1304,9 +1293,6 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
         let spoken = match item.id {
             BOT => tr("打开 Bot 列表"),
             SPACE => tr("打开资料空间"),
-            _ if super::quota::frozen(s, item.id) => {
-                genmubot_client_core::i18n::t("打开冰封挂件 {0}", &[&item.name])
-            }
             _ => genmubot_client_core::i18n::t("打开挂件 {0}", &[&item.name]),
         };
         let team = item
@@ -1607,9 +1593,6 @@ fn calendar_upcoming(s: &State, kind: &str, now: chrono::DateTime<chrono::Utc>) 
 
 /// Subtle micro-badges on minimized first-party widget bookmarks.
 fn shelf_badge(s: &State, id: &str, k: &Kit, island_mode: bool) -> Option<El> {
-    if super::quota::frozen(s, id) {
-        return None;
-    }
     if id == BOT {
         return super::sidebar::news_marks(s, k, island_mode);
     }
@@ -1701,9 +1684,6 @@ fn begin_edit(s: &mut State, id: &str) {
     if s.backend_session.is_none() && !s.fixture {
         return;
     }
-    if super::quota::frozen(s, id) {
-        return super::quota::open_upgrade(s);
-    }
     let Some(owner) = edit_owner(s, id).map(str::to_owned) else {
         return;
     };
@@ -1730,9 +1710,6 @@ fn begin_edit(s: &mut State, id: &str) {
 }
 
 pub(super) fn open_ask(s: &mut State, id: &str) {
-    if super::quota::frozen(s, id) {
-        return super::quota::open_upgrade(s);
-    }
     if island(s, id).is_some_and(|item| item["kind"].is_null()) {
         close_popup(s);
         s.error = None;
@@ -1752,9 +1729,6 @@ pub(super) fn open_ask(s: &mut State, id: &str) {
 /// sends a structured diagnostic prompt with widget id, name, error, and top-level data/kept key
 /// names.
 pub(super) fn ask_fix(s: &mut State, id: &str, error: &str, source: &str) {
-    if super::quota::frozen(s, id) {
-        return super::quota::open_upgrade(s);
-    }
     let (data_keys, kept_keys) = super::widget::diagnostic_keys(s, id);
     prompts::send_fix(s, id, error, source, &data_keys, &kept_keys);
 }
@@ -1821,14 +1795,11 @@ fn mutate(s: &mut State, id: &str, expected: Menu, action: Action) {
     let current = matches!(&s.island_dock.popup,
         Some(Popup::Bookmark { id: selected, session, menu, .. })
             if selected == id && *session == s.backend_session && *menu == expected);
-    // A frozen widget of any kind goes straight away.
-    let frozen = super::quota::frozen(s, id);
     let allowed = island(s, id).is_some_and(|item| {
         !super::connector_widget::read_only(item)
             && (!matches!(action, Action::DeleteIsland(_))
                 || item["kind"].is_null()
-                || super::connector_widget::kind(item).is_some()
-                || frozen)
+                || super::connector_widget::kind(item).is_some())
     });
     if current && s.ready && !s.busy && allowed {
         edit(s, id, Menu::Actions);
@@ -1878,7 +1849,6 @@ fn add_dialog(s: &State, k: &Kit, width: f32, height: f32) -> El {
             line.disabled(true).opacity(0.45)
         }
     };
-    let at_custom_limit = super::quota::at_limit(s, "islands");
     let mail_ready = s.ready && !s.mail.busy && s.mail.session.is_some();
     let mail_brief = if s.mail.session.is_none() {
         "当前环境暂不可用"
@@ -1975,26 +1945,17 @@ fn add_dialog(s: &State, k: &Kit, width: f32, height: f32) -> El {
             "资讯" => &icons::NEWSPAPER,
             _ => &icons::REPEAT,
         };
-        let trailing = at_custom_limit
-            .then(|| super::badge::badge(tr("升级解锁"), super::badge::Tone::Plain, k));
-        let enabled = if at_custom_limit {
-            s.ready && !s.busy
-        } else {
-            prompts::available(s)
-        };
         list = list.child(
             row_of(
                 format!("island-template-{index}"),
                 glyph,
                 template.name,
                 template.brief,
-                trailing,
-                enabled,
+                None,
+                prompts::available(s),
             )
             .on_press(move |s: &mut State| {
-                if super::quota::at_limit(s, "islands") {
-                    super::quota::open_upgrade(s);
-                } else if prompts::available(s) {
+                if prompts::available(s) {
                     prompts::send(s, Some(template))
                 }
             }),
@@ -2855,18 +2816,17 @@ mod tests {
     }
 
     #[test]
-    fn a_mailbox_always_goes_through_settings_even_with_legacy_frozen_flag() {
+    fn a_mailbox_always_goes_through_settings_on_delete_attempt() {
         let mut s = workbench();
         s.islands[0]["kind"] = serde_json::json!("mail");
         manage(&mut s, "one");
         edit(&mut s, "one", Menu::Delete);
-        let delete = |s: &mut State| {
-            mutate(s, "one", Menu::Delete, Action::DeleteIsland("one".into()));
-        };
-        delete(&mut s);
-        assert!(s.actions.is_empty());
-        s.islands[0]["frozen"] = serde_json::json!(true);
-        delete(&mut s);
+        mutate(
+            &mut s,
+            "one",
+            Menu::Delete,
+            Action::DeleteIsland("one".into()),
+        );
         assert!(s.actions.is_empty());
     }
 
@@ -4259,7 +4219,6 @@ mod tests {
                 ready: true,
                 islands: vec![
                     json!({"id": "m1", "kind": "mail", "name": "工作邮箱"}),
-                    json!({"id": "m2", "kind": "mail", "name": "冻结邮箱", "frozen": true}),
                     json!({"id": "gh", "kind": "github", "name": "GitHub"}),
                 ],
                 ..State::default()
@@ -4288,18 +4247,6 @@ mod tests {
         mail.frame(0.0);
         assert!(mail.state.island_dock.popup.is_none());
         assert!(is_shown(&mail.state, "m1"));
-
-        let mut legacy_frozen_mail = open_menu("m2");
-        assert!(has_text(&legacy_frozen_mail, "管理邮箱挂件"));
-        assert!(!has_text(&legacy_frozen_mail, "删除"));
-        let (x, y) = legacy_frozen_mail
-            .find("island-delete")
-            .expect("island-delete row");
-        legacy_frozen_mail.pointer_down(x, y);
-        legacy_frozen_mail.pointer_up(x, y);
-        legacy_frozen_mail.frame(0.0);
-        assert!(legacy_frozen_mail.state.island_dock.popup.is_none());
-        assert!(is_shown(&legacy_frozen_mail.state, "m2"));
 
         let mut gh = open_menu("gh");
         assert!(has_text(&gh, "删除"));

@@ -1653,7 +1653,7 @@ async fn run_schedule(a: &App, id: &str, s: Stored) -> Result<ScheduleOutcome, S
                 .map_err(|e| e.to_string())?;
             }
             a.reminders
-                .add(&s.bot, &effects["notify"], approvals::now());
+                .add(&s.bot, &effects["notify"], crate::time_util::now());
             a.schedule_errors.clear(id);
             a.sync.bump_islands();
             if effects["notify"].as_array().is_some_and(|n| !n.is_empty()) {

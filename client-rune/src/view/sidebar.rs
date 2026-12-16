@@ -5,9 +5,6 @@ use crate::model::BotStatus;
 use std::rc::Rc;
 
 pub fn open_new_bot(s: &mut State) {
-    if super::quota::at_limit(s, "bots") {
-        return super::quota::open_upgrade(s);
-    }
     s.error = None;
     open_panel(s, "new-bot", None);
     // NewBotDialog's name field takes the keys as the dialog opens.
@@ -87,7 +84,7 @@ pub(crate) const ENTRIES: [(&str, &str, &str); 7] = [
 pub(super) fn has_entry(s: &State, id: &str) -> bool {
     match id {
         "screen" => crate::capabilities::node_remote_screen(s),
-        "account" => s.hooks.navigation().shows_account_entry() && s.team().is_none(),
+        "account" => s.hooks.policy().shows_account_entry && s.team().is_none(),
         _ => true,
     }
 }
@@ -103,7 +100,7 @@ fn on_bar(s: &State, id: &str) -> bool {
 /// A team's own key beside the avatar: Company (Mine for someone who manages nothing). It opens
 /// the company card, and closes it again.
 fn team_key(s: &State, k: &Kit, size: f32) -> Option<El> {
-    if !s.hooks.navigation().shows_company_stage() {
+    if !s.hooks.policy().shows_company_stage {
         return None;
     }
     s.team()?;
@@ -253,7 +250,7 @@ pub(super) fn owner_menu(s: &State, k: &Kit) -> super::menu::Menu {
             .raw(identity, w.min(text_width) + 66.0, h.max(20.0) + 8.0)
             .sep();
     }
-    if s.hooks.navigation().shows_multi_account_switcher()
+    if s.hooks.policy().shows_multi_account_switcher
         && let Some(others) = &s.accounts
     {
         for (number, name, avatar) in others {
@@ -335,9 +332,6 @@ pub(super) fn add_menu(s: &State) -> super::menu::Menu {
     }
     menu.item("bot-add-room", tr("拉群"), |s| {
         super::panels::close(s);
-        if super::quota::at_limit(s, "groups") {
-            return super::quota::open_upgrade(s);
-        }
         super::room::open(s, None)
     })
     .disabled(!super::room::can_create(s))
@@ -357,8 +351,6 @@ enum Contact {
         pinned: Vec<usize>,
     },
     Bot(usize),
-    Asleep,
-    Sleeping(usize),
     HiddenGroup(usize),
     Hidden(usize),
     /// A waiting approval (its place in `State::waiting`) and whether its Bot's row is above it.
@@ -405,76 +397,24 @@ fn approval_outside_chat(s: &State, action: &Value) -> bool {
 
 pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
     let desktop = island_dock::detached(s, BOT);
-    let mut personal_waiting = Vec::new();
-    let mut personal_normal = Vec::new();
-    let mut pinned = Vec::new();
-    let mut team_pinned = Vec::new();
-    let mut team: Vec<(usize, bool)> = Vec::new();
-    let mut asleep = Vec::new();
-    let mut hidden = Vec::new();
-    let mut bot_by_id: std::collections::HashMap<&str, &Value> = if !s.waiting.is_empty() {
-        std::collections::HashMap::with_capacity(s.bots.len())
+    let BotBuckets {
+        pinned,
+        waiting,
+        team_pinned,
+        team,
+        normal,
+        hidden,
+        visible,
+    } = partition_bots(s, false);
+    let bot_by_id: std::collections::HashMap<&str, &Value> = if !s.waiting.is_empty() {
+        s.bots
+            .iter()
+            .filter_map(|bot| Some((bot["id"].as_str().filter(|id| !id.is_empty())?, bot)))
+            .collect()
     } else {
         std::collections::HashMap::new()
     };
-    let mut visible = 0usize;
-    let mut team_asleep_count = 0usize;
-    for (i, bot) in s.bots.iter().enumerate() {
-        let id = bot["id"].as_str().unwrap_or_default();
-        if !s.waiting.is_empty() && !id.is_empty() {
-            bot_by_id.insert(id, bot);
-        }
-        if bot["hidden"] == true {
-            hidden.push(i);
-            continue;
-        }
-        let is_team = bot["team"].is_object();
-        if super::quota::sleeping(s, id) {
-            if is_team {
-                team_asleep_count += 1;
-                team.push((i, true));
-            } else {
-                asleep.push(i);
-            }
-            continue;
-        }
-        visible += 1;
-        if bot["pinned"] == true {
-            if is_team {
-                team_pinned.push(i);
-            } else {
-                pinned.push(i);
-            }
-        } else if is_team {
-            team.push((i, false));
-        } else {
-            let needs = match bot_status(bot) {
-                Some(BotStatus::Waiting) => true,
-                Some(BotStatus::Failed) => bot["unread"] == true,
-                _ => false,
-            };
-            if needs {
-                personal_waiting.push(i);
-            } else {
-                personal_normal.push(i);
-            }
-        }
-    }
-    let empty = visible == 0 && asleep.is_empty() && team_asleep_count == 0;
-    // Keep main Bots first (stable partition) while preserving relative order.
-    let prioritize_main = |list: &mut Vec<usize>| {
-        if list.len() > 1 && list[1..].iter().any(|&i| s.bots[i]["main"] == true) {
-            list.sort_by_key(|&i| s.bots[i]["main"] != true);
-        }
-    };
-    prioritize_main(&mut personal_waiting);
-    prioritize_main(&mut personal_normal);
-    prioritize_main(&mut pinned);
-    prioritize_main(&mut team_pinned);
-    // Keep active team bots (main first) ahead of sleeping team bots, matching the prior order.
-    if team.len() > 1 {
-        team.sort_by_key(|&(i, sleeping)| (sleeping, s.bots[i]["main"] != true));
-    }
+    let empty = visible == 0;
     super::motion::observe_pins(
         s,
         team_pinned
@@ -482,8 +422,6 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
             .chain(pinned.iter())
             .filter_map(|&i| s.bots[i]["id"].as_str()),
     );
-    let waiting = personal_waiting;
-    let normal = personal_normal;
     let mut contacts_rows = Vec::with_capacity(s.bots.len() + s.groups.len() + 8);
     // A phone decides where it lands: each waiting approval sits under the Bot whose row leads
     // to it. If its Bot is elsewhere in the list, the card comes first and names the Bot.
@@ -506,7 +444,6 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
             && let Some(home_bot) = bot_by_id.get(home(i)).copied()
             && home_bot["hidden"] != true
             && home_bot["deleted"] != true
-            && !super::quota::sleeping(s, home(i))
         {
             tray_items.push(i);
         }
@@ -546,15 +483,7 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
     // Team Bots stay above personal groups. With multiple scopes, Whole company comes first
     // and Not shared (admins only) comes last.
     if !team.is_empty() || !team_pinned.is_empty() {
-        let unread_pairs =
-            |members: &[(usize, bool)]| members.iter().any(|&(i, _)| s.bots[i]["unread"] == true);
         let unread_idx = |members: &[usize]| members.iter().any(|&i| s.bots[i]["unread"] == true);
-        let pending_pairs = |members: &[(usize, bool)]| {
-            members
-                .iter()
-                .map(|&(i, _)| pending_count(&s.bots[i]))
-                .sum::<u64>()
-        };
         let pending_idx = |members: &[usize]| {
             members
                 .iter()
@@ -562,9 +491,9 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
                 .sum::<u64>()
         };
         let folded = s.folded_groups.contains(TEAM_GROUP);
-        let news = folded && (unread_pairs(&team) || unread_idx(&team_pinned));
+        let news = folded && (unread_idx(&team) || unread_idx(&team_pinned));
         let approvals = if folded {
-            pending_pairs(&team) + pending_idx(&team_pinned)
+            pending_idx(&team) + pending_idx(&team_pinned)
         } else {
             0
         };
@@ -576,12 +505,12 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
         )];
         let mut departments = std::collections::BTreeMap::new();
         if !folded {
-            for (i, is_sleeping) in team {
+            for i in team {
                 let id = s.bots[i]["team"]["department"].as_str();
                 departments
                     .entry((id.is_none(), id))
                     .or_insert_with(Vec::new)
-                    .push((i, is_sleeping));
+                    .push(i);
             }
         }
         let headed = departments.len() > 1;
@@ -589,7 +518,7 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
             let id = format!("{TEAM_GROUP}-{}", department.unwrap_or("none"));
             let folded = headed && s.folded_groups.contains(&id);
             if headed {
-                let name = s.bots[members[0].0]["team"]["department_name"]
+                let name = s.bots[members[0]]["team"]["department_name"]
                     .as_str()
                     .unwrap_or_default();
                 let name = match department {
@@ -597,22 +526,16 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
                     Some(_) if !name.is_empty() => name.to_owned(),
                     _ => tr("不共享"),
                 };
-                let approvals = if folded { pending_pairs(&members) } else { 0 };
+                let approvals = if folded { pending_idx(&members) } else { 0 };
                 rows.push(Contact::Group(
                     id,
                     name,
-                    folded && unread_pairs(&members),
+                    folded && unread_idx(&members),
                     approvals,
                 ));
             }
             if !folded {
-                rows.extend(members.into_iter().map(|(i, is_sleeping)| {
-                    if is_sleeping {
-                        Contact::Sleeping(i)
-                    } else {
-                        Contact::Bot(i)
-                    }
-                }));
+                rows.extend(members.into_iter().map(Contact::Bot));
             }
         }
         contacts_rows.push(Contact::Team {
@@ -654,10 +577,6 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
         if !folded {
             contacts_rows.extend(members.into_iter().map(Contact::Bot));
         }
-    }
-    if !asleep.is_empty() || super::quota::can_choose(s) {
-        contacts_rows.push(Contact::Asleep);
-        contacts_rows.extend(asleep.iter().copied().map(Contact::Sleeping));
     }
     if !hidden.is_empty() {
         contacts_rows.push(Contact::HiddenGroup(hidden.len()));
@@ -877,9 +796,8 @@ fn contact_key(s: &State, contact: &Contact) -> String {
     match contact {
         Contact::Heading(id, _) | Contact::Group(id, ..) => format!("group-{id}"),
         Contact::Team { .. } => "team-bot-bubble".into(),
-        Contact::Asleep => "group-sleeping".into(),
         Contact::HiddenGroup(_) => "group-hidden".into(),
-        Contact::Bot(index) | Contact::Sleeping(index) => {
+        Contact::Bot(index) => {
             format!("bot-{}", s.bots[*index]["id"].as_str().unwrap_or(""))
         }
         Contact::Hidden(index) => {
@@ -935,21 +853,9 @@ fn contact_row(s: &State, k: &Kit, narrow: bool, width: f32, contact: &Contact) 
                 .child(super::timeline::waiting_card(s, action, from, k))
         }
         Contact::WaitingTray(indices) => waiting_tray(s, k, indices),
-        Contact::Sleeping(index) => sleeping_row(s, &s.bots[*index], k),
         Contact::HiddenGroup(count) => hidden_group_row(s, *count, k),
         Contact::Hidden(index) => hidden_row(s, &s.bots[*index], k),
         // SectionHeading: the shared 12/500 heading with its hairline.
-        Contact::Asleep => super::panels::heading_with(
-            k,
-            "沉睡",
-            (super::quota::can_choose(s)).then(|| {
-                super::panels::small_action(k, "quota-choose", "选择保留", s.busy, |s| {
-                    super::quota::open_keep(s);
-                })
-            }),
-        )
-        .h(24.0)
-        .pr(HEADING_END),
         Contact::Heading(_, name) => super::panels::heading_with(k, name, None)
             .h(24.0)
             .pr(HEADING_END),
@@ -1466,6 +1372,129 @@ fn pinned_grid(s: &State, k: &Kit, width: f32, pinned: &[usize]) -> Option<El> {
 /// A contact's face, 1.3 times the list row's old 32pt, and the row that holds it.
 const AVATAR: f32 = 42.0;
 
+struct BotBuckets {
+    pinned: Vec<usize>,
+    waiting: Vec<usize>,
+    team_pinned: Vec<usize>,
+    team: Vec<usize>,
+    normal: Vec<usize>,
+    hidden: Vec<usize>,
+    visible: usize,
+}
+
+fn partition_bots(s: &State, skip_deleted_or_unnamed: bool) -> BotBuckets {
+    let mut waiting = Vec::new();
+    let mut normal = Vec::new();
+    let mut pinned = Vec::new();
+    let mut team_pinned = Vec::new();
+    let mut team = Vec::new();
+    let mut hidden = Vec::new();
+    let mut visible = 0usize;
+    for (i, bot) in s.bots.iter().enumerate() {
+        if skip_deleted_or_unnamed
+            && (bot["deleted"] == true || bot["id"].as_str().is_none_or(str::is_empty))
+        {
+            continue;
+        }
+        if bot["hidden"] == true {
+            hidden.push(i);
+            continue;
+        }
+        let is_team = bot["team"].is_object();
+        visible += 1;
+        if bot["pinned"] == true {
+            if is_team {
+                team_pinned.push(i);
+            } else {
+                pinned.push(i);
+            }
+        } else if is_team {
+            team.push(i);
+        } else {
+            let needs = match bot_status(bot) {
+                Some(BotStatus::Waiting) => true,
+                Some(BotStatus::Failed) => bot["unread"] == true,
+                _ => false,
+            };
+            if needs {
+                waiting.push(i);
+            } else {
+                normal.push(i);
+            }
+        }
+    }
+    let prioritize_main = |list: &mut Vec<usize>| {
+        if list.len() > 1 && list[1..].iter().any(|&i| s.bots[i]["main"] == true) {
+            list.sort_by_key(|&i| s.bots[i]["main"] != true);
+        }
+    };
+    prioritize_main(&mut waiting);
+    prioritize_main(&mut normal);
+    prioritize_main(&mut pinned);
+    prioritize_main(&mut team_pinned);
+    prioritize_main(&mut team);
+    BotBuckets {
+        pinned,
+        waiting,
+        team_pinned,
+        team,
+        normal,
+        hidden,
+        visible,
+    }
+}
+
+pub(super) fn ordered_visible_bot_ids(s: &State) -> Vec<String> {
+    let BotBuckets {
+        pinned,
+        waiting,
+        team_pinned,
+        team,
+        normal,
+        visible,
+        ..
+    } = partition_bots(s, true);
+    let mut ordered = Vec::with_capacity(visible);
+    ordered.extend(pinned);
+    ordered.extend(waiting);
+    ordered.extend(team_pinned);
+    if !team.is_empty() {
+        let mut departments = std::collections::BTreeMap::new();
+        for i in team {
+            let id = s.bots[i]["team"]["department"].as_str();
+            departments
+                .entry((id.is_none(), id))
+                .or_insert_with(Vec::new)
+                .push(i);
+        }
+        for (_, members) in departments {
+            ordered.extend(members);
+        }
+    }
+    let mut by_group: std::collections::HashMap<Option<&str>, Vec<usize>> =
+        std::collections::HashMap::with_capacity(s.groups.len() + 1);
+    for &i in &normal {
+        let gid = s.bots[i]["group_id"].as_str().filter(|v| !v.is_empty());
+        by_group.entry(gid).or_default().push(i);
+    }
+    for gid in
+        std::iter::once(None).chain(s.groups.iter().filter_map(|g| g["id"].as_str().map(Some)))
+    {
+        if let Some(members) = by_group.remove(&gid) {
+            ordered.extend(members);
+        }
+    }
+    for i in normal {
+        if !ordered.contains(&i) {
+            ordered.push(i);
+        }
+    }
+    ordered
+        .into_iter()
+        .filter_map(|i| s.bots[i]["id"].as_str().map(str::to_owned))
+        .collect()
+}
+
 /// The same corner badge on list rows and pinned tiles. Only the team mark sits on a disc; the
 /// main star and the cat's paw are bare glyphs on the face.
 fn avatar_badge(bot: &Value, avatar: f32, k: &Kit) -> Option<El> {
@@ -1652,9 +1681,7 @@ fn carry(line: El, bot: &Value) -> El {
 }
 
 pub(super) fn bot_status(bot: &Value) -> Option<BotStatus> {
-    if bot["sleeping"] == true {
-        None
-    } else if pending_count(bot) > 0 {
+    if pending_count(bot) > 0 {
         Some(BotStatus::Waiting)
     } else if busy(bot) {
         Some(BotStatus::Working)
@@ -1804,41 +1831,6 @@ fn bot_row(s: &State, bot: &Value, k: &Kit, draggable: bool) -> El {
     }
 }
 
-fn sleeping_row(s: &State, bot: &Value, k: &Kit) -> El {
-    let id = bot["id"].as_str().unwrap_or("").to_owned();
-    let name = bot["name"].as_str().unwrap_or("Bot");
-    super::list_row::pressable(k, false)
-        .label(name)
-        .h(ROW)
-        .child(
-            el().size(AVATAR, AVATAR)
-                .child(crate::art::sidebar_avatar(s, bot, AVATAR, k.dark))
-                .children(avatar_badge(bot, AVATAR, k))
-                .children(node_badge(s, bot, k)),
-        )
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .child(
-                    text(name)
-                        .font(font(k, 13.0, 500.0).lh(line(k, 18.2)))
-                        .color(k.c.text_muted)
-                        .max_lines(1),
-                )
-                .child(
-                    text(tr("升级后可唤醒"))
-                        .font(font(k, 12.0, 400.0).lh(line(k, 16.8)))
-                        .color(k.c.text_faint)
-                        .max_lines(1),
-                ),
-        )
-        .on_press(|s: &mut State| {
-            super::quota::open_upgrade(s);
-        })
-        .on_secondary_press(move |s: &mut State, p, _| row_menu(s, &id, p))
-}
-
 fn hidden_group_row(s: &State, count: usize, k: &Kit) -> El {
     let title = genmubot_client_core::i18n::t("已隐藏（{0}）", &[&count.to_string()]);
     let open = s.hidden_bots_open;
@@ -1924,11 +1916,7 @@ fn hidden_row(s: &State, bot: &Value, k: &Kit) -> El {
                         return;
                     }
                     reveal_chat(s);
-                    if super::quota::sleeping(s, &open_id) {
-                        super::quota::open_upgrade(s);
-                    } else {
-                        s.select_bot(open_id.clone());
-                    }
+                    s.select_bot(open_id.clone());
                 }),
         )
         .child(restore_btn)
@@ -1965,13 +1953,6 @@ struct News {
 fn news(s: &State) -> News {
     let mut news = News::default();
     for bot in &s.bots {
-        if bot["sleeping"] == true
-            || bot["id"]
-                .as_str()
-                .is_some_and(|id| super::quota::sleeping(s, id))
-        {
-            continue;
-        }
         news.unread |= bot["unread"] == true;
         news.pending += pending_count(bot);
         news.working |= busy(bot);
@@ -2053,7 +2034,7 @@ pub(super) fn tab_bar(s: &State, k: &Kit) -> El {
                 super::island_dock::show_widgets(s)
             },
         ));
-    if s.hooks.navigation().shows_company_stage() && s.team().is_some() {
+    if s.hooks.policy().shows_company_stage && s.team().is_some() {
         let name = s.hooks.navigation().company_stage_title(s);
         bar = bar.child(tab(
             k,
@@ -2173,7 +2154,7 @@ pub(super) fn owner_bar(s: &State, k: &Kit) -> El {
         );
     let upgrade = super::panels::cli_upgrade_button(s, k);
     let shown: Vec<_> = ENTRIES.iter().filter(|entry| on_bar(s, entry.0)).collect();
-    let fixed = usize::from(s.hooks.navigation().shows_company_stage() && s.team().is_some());
+    let fixed = usize::from(s.hooks.policy().shows_company_stage && s.team().is_some());
     // Seven keys beside the avatar are 16pt wider than the bar; at 28pt they fit, eight at 24pt.
     let size = match shown.len() + fixed + usize::from(upgrade.is_some()) {
         ..=6 => 32.0,
@@ -2680,7 +2661,7 @@ mod tests {
     }
 
     #[test]
-    fn hidden_bots_section_expands_unhides_with_icon_button_and_guards_sleeping_bots() {
+    fn hidden_bots_section_expands_and_unhides_with_icon_button() {
         let s = State {
             ready: true,
             backend_session: Some(1),
@@ -2688,9 +2669,7 @@ mod tests {
             bots: vec![
                 json!({"id": "main", "name": "主助手", "main": true}),
                 json!({"id": "h1", "name": "隐藏助手", "hidden": true}),
-                json!({"id": "h-sleep", "name": "沉睡助手", "hidden": true}),
             ],
-            boot: json!({"entitlements": {"sleeping_bots": ["h-sleep"]}}),
             selected: Some("main".into()),
             ..State::default()
         };
@@ -2741,52 +2720,5 @@ mod tests {
                 }) if bot == "h1"
             )
         }));
-
-        // Personal bots never sleep, so legacy sleeping_bots does not block selecting a hidden bot.
-        let sleep_el = rt
-            .elements()
-            .into_iter()
-            .find(|e| e.label.as_deref() == Some("沉睡助手"))
-            .expect("hidden bot row rendered");
-        let sx = sleep_el.rect[0] + sleep_el.rect[2] * 0.5;
-        let sy = sleep_el.rect[1] + sleep_el.rect[3] * 0.5;
-        rt.pointer_down(sx, sy);
-        rt.pointer_up(sx, sy);
-        rt.frame(0.0);
-        assert_eq!(rt.state.selected.as_deref(), Some("h-sleep"));
-    }
-
-    #[test]
-    fn legacy_can_choose_entitlement_never_renders_asleep_header_or_choose_button() {
-        let s = State {
-            ready: true,
-            backend_session: Some(1),
-            bots_loaded: true,
-            bots: vec![
-                json!({"id": "main", "name": "主助手", "main": true}),
-                json!({"id": "b1", "name": "工作助手"}),
-            ],
-            boot: json!({"entitlements": {"can_choose": true, "sleeping_bots": ["b1"]}}),
-            selected: Some("main".into()),
-            ..State::default()
-        };
-        let mut rt = Runtime::new(
-            s,
-            |s, _| {
-                let k = crate::theme::kit(false);
-                sidebar(s, &k, false, 230.0).w_full().h_full()
-            },
-            (230.0, 720.0),
-            Env::new(false, 1.0),
-        );
-        rt.frame(0.0);
-        rt.frame(0.0);
-
-        assert!(rt.find("quota-choose").is_none());
-        assert!(
-            rt.elements()
-                .into_iter()
-                .all(|e| e.text.as_deref() != Some("沉睡"))
-        );
     }
 }

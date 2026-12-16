@@ -1086,7 +1086,7 @@ pub fn config_location() -> Option<PathBuf> {
     let hooks = crate::hooks::default_hooks();
     channel_path(
         &std::env::current_exe().ok()?,
-        hooks.session().startup_updates_enabled(),
+        hooks.policy().startup_updates_enabled,
     )
 }
 

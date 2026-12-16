@@ -386,11 +386,11 @@ fn items(s: &State, target: &Target) -> Vec<(&'static str, bool, Pick)> {
                     "下载",
                     s.ready,
                     Box::new(move |s: &mut State, _: &mut Tx| {
-                        s.dispatch(Action::DownloadFile {
+                        s.dispatch(Action::Download(crate::model::DownloadTarget::File {
                             bot: bot.clone(),
                             id: id.clone(),
                             name: name.clone(),
-                        })
+                        }))
                     }),
                 ),
             ]
@@ -416,11 +416,11 @@ fn items(s: &State, target: &Target) -> Vec<(&'static str, bool, Pick)> {
                 "下载",
                 s.ready,
                 Box::new(move |s: &mut State, _: &mut Tx| {
-                    s.dispatch(Action::DownloadFile {
+                    s.dispatch(Action::Download(crate::model::DownloadTarget::File {
                         bot: bot.clone(),
                         id: id.clone(),
                         name: name.clone(),
-                    })
+                    }))
                 }),
             ));
             list

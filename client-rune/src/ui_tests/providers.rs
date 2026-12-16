@@ -1517,30 +1517,10 @@ fn a_replying_task_shows_a_thinking_row_and_a_file_right_click_opens_its_menu() 
     settle_rt(&mut rt);
     assert_eq!(rt.panel(), Some(super::context_menu::PANEL));
     rt.tap_key("context-item-1");
-    assert!(matches!(last_act(&rt), Some(Action::DownloadFile { id, .. }) if id == "doc-1"));
+    assert!(
+        matches!(last_act(&rt), Some(Action::Download(crate::model::DownloadTarget::File { id, .. })) if id == "doc-1")
+    );
     assert!(rt.state.context_menu.is_none() && rt.state.panel.is_none());
-}
-
-#[test]
-fn legacy_sleeping_bots_and_frozen_widgets_stay_active_on_personal_workbench() {
-    let mut s = state();
-    s.boot = json!({"entitlements":{
-        "unlimited":false,"can_choose":false,
-        "limits":{"bots":1,"groups":2,"islands":1},
-        "counts":{"bots":1,"groups":0,"islands":1},
-        "sleeping_bots":["beta"],"sleeping_groups":[],"frozen_islands":["ice"]}});
-    s.islands = vec![json!({"id":"ice","name":"冰封页","version":"v1"})];
-    let mut rt = runtime(s, (1180.0, 800.0));
-    assert!(rt.no("group-sleeping"));
-    rt.tap_key("bot-beta");
-    assert_eq!(rt.panel(), None);
-    assert_eq!(rt.state.selected.as_deref(), Some("beta"));
-    rt.tap_key("island-bookmark-ice");
-    assert!(rt.no("island-frozen") && rt.has("island-edit-ice"));
-    rt.tap_key("island-add");
-    assert!(rt.has("island-popup") && rt.has("island-add-mail"));
-    rt.tap_key("island-template-0");
-    assert_ne!(rt.panel(), Some("account"));
 }
 
 #[test]
@@ -1755,27 +1735,13 @@ fn a_heading_scrolled_out_of_the_bot_list_takes_no_drop_where_it_last_stood() {
 }
 
 #[test]
-fn hidden_sleeping_bots_do_not_count_toward_the_ungrouped_heading() {
+fn hidden_bots_do_not_count_toward_the_ungrouped_heading() {
     let mut s = state();
     let gone = ["gone-1", "gone-2", "gone-3"];
     s.bots.extend(gone.map(|id| json!({"id":id,"hidden":true})));
-    s.boot = json!({"entitlements":{
-        "sleeping_bots":gone,"sleeping_groups":[],"frozen_islands":[]}});
     let rt = runtime(s, (1180.0, 800.0));
     assert!(rt.has("bot-alpha"));
-    rt.hidden(&["group-none", "group-sleeping"]);
-}
-
-#[test]
-fn hidden_sleeping_bots_stay_out_of_the_sleeping_group() {
-    let mut s = state();
-    s.bots
-        .push(json!({"id":"gone","name":"藏起来的","hidden":true}));
-    s.boot = json!({"entitlements":{
-        "sleeping_bots":["beta","gone"],"sleeping_groups":[],"frozen_islands":[]}});
-    let rt = runtime(s, (1180.0, 800.0));
-    rt.shown(&["bot-beta"]);
-    assert!(rt.no("group-sleeping") && rt.no("bot-gone"));
+    rt.hidden(&["group-none"]);
 }
 
 #[test]

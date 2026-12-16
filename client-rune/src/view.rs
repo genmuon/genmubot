@@ -407,14 +407,14 @@ pub fn active_company_name(s: &State) -> Option<&str> {
     let id = active_company(s)?;
     let me = s
         .hooks
-        .session()
-        .company_me_path()
+        .policy()
+        .company_me_path
         .and_then(|path| s.panel_cache.get(path))
         .filter(|me| me["company"] == id);
     let status = s
         .hooks
-        .runtime()
-        .team_status_path()
+        .policy()
+        .team_status_path
         .and_then(|path| s.panel_cache.get(path))
         .filter(|status| status["company"] == id);
     let directory = s.panel_cache.get(panels::OWNED_TEAMS);
@@ -1933,7 +1933,7 @@ fn sheet_rect(
         let w = 480.0_f32.min(width - 24.0);
         let h = 390.0_f32.min(height - 24.0);
         (w, h, (width - w) * 0.5, (height - h) * 0.5)
-    } else if panel == "room" || panel == quota::KEEP {
+    } else if panel == "room" {
         let w = 400.0_f32.min(width - 24.0);
         let h = 436.0_f32.min(height - 24.0);
         (w, h, (width - w) * 0.5, (height - h) * 0.5)
@@ -2038,8 +2038,6 @@ fn sheet_title(s: &State, panel: &str) -> String {
             "搜索"
         } else if panel == "room" {
             room::title(s)
-        } else if panel == quota::KEEP {
-            "选择保留的 Bot 和群聊"
         } else if panel == "emoji-picker" {
             "Emoji 头像选择器"
         } else if panel == conversation::CLOSE_THREAD_PANEL {
@@ -2096,7 +2094,6 @@ fn sheet_body(s: &State, k: &Kit, panel: &str, w: f32, viewport: f32, narrow: bo
                 | "search"
                 | "message-tools"
                 | "room"
-                | quota::KEEP
                 | "emoji-picker"
                 | "bot-menu"
                 | conversation::CLOSE_THREAD_PANEL
@@ -2263,16 +2260,13 @@ pub fn icon_button_off(
 fn close_team_menu(s: &mut State) -> bool {
     let hooks = std::sync::Arc::clone(&s.hooks);
     let nav = hooks.navigation();
-    if nav.team_switcher_active_menu(s).is_some() {
-        nav.team_switcher_close_menu(s);
-    } else if nav.company_active_menu(s).is_some() {
-        nav.company_close_menu(s);
-    } else if nav.team_cards_active_menu(s).is_some() {
-        nav.team_cards_close_menu(s);
-    } else {
-        return false;
+    for kind in crate::hooks::ExtensionMenuKind::ALL {
+        if nav.extension_active_menu(s, kind).is_some() {
+            nav.extension_close_menu(s, kind);
+            return true;
+        }
     }
-    true
+    false
 }
 
 /// Menu.tsx: a dismiss layer over the whole window, the menu (and a submenu) on it. A menu taller
@@ -2288,31 +2282,19 @@ fn menu_layer(
     narrow: bool,
 ) -> Option<El> {
     let reduced = cx.is_reduced_motion();
-    let switcher_menu = s.hooks.navigation().team_switcher_active_menu(s);
-    let vault_menu = s.hooks.navigation().company_active_menu(s);
-    let team_card_menu = s.hooks.navigation().team_cards_active_menu(s);
-    let panel = switcher_menu
-        .or(vault_menu)
-        .or(team_card_menu)
-        .or(s.panel.as_deref())?;
+    let nav = s.hooks.navigation();
+    let ext_menu = crate::hooks::ExtensionMenuKind::ALL
+        .into_iter()
+        .find_map(|kind| Some((kind, nav.extension_active_menu(s, kind)?)));
+    let panel = ext_menu.map(|(_, name)| name).or(s.panel.as_deref())?;
     let thread_drawer = panel == conversation::THREAD_MENU && (narrow || !s.chat_side);
     let thread_select = panel == conversation::THREAD_MENU && !thread_drawer;
     let (list, anchor, label) = match panel {
-        menu if switcher_menu == Some(menu) => (
-            s.hooks.navigation().team_switcher_menu(s, k)?,
-            s.hooks.navigation().team_switcher_menu_trigger(s),
-            "切换团队",
-        ),
-        vault if vault_menu == Some(vault) => {
-            let (list, label) = s.hooks.navigation().company_menu(s, vault)?;
-            let anchor = s.hooks.navigation().company_menu_trigger(s, vault);
-            (list, anchor, label)
+        menu if ext_menu.is_some_and(|(_, active)| active == menu) => {
+            let (kind, _) = ext_menu?;
+            let (list, label) = nav.extension_menu(s, k, kind, menu)?;
+            (list, nav.extension_menu_trigger(s, kind, menu), label)
         }
-        menu if team_card_menu == Some(menu) => (
-            s.hooks.navigation().team_cards_menu(s)?,
-            s.hooks.navigation().team_cards_menu_trigger(s),
-            "更多操作",
-        ),
         "bot-add" => (sidebar::add_menu(s), Some("new-bot".to_owned()), "新建"),
         sidebar::OWNER_MENU => (
             sidebar::owner_menu(s, k),
@@ -2525,19 +2507,18 @@ fn menu_layer(
         let [x, y, w, h] = menu::sheet_frame(size, view);
         surface.absolute(x, y).size(w, h).transition(sheet_motion())
     } else if let Some(key) = named {
-        let end = (switcher_menu.is_some() && cfg!(windows))
-            || vault_menu.is_some()
-            || team_card_menu.is_some()
-            || matches!(
-                panel,
-                "composer-model"
-                    | "composer-speed"
-                    | bot_details::APPROVAL_MENU
-                    | conversation::MORE_MENU
-                    | conversation::CONTEXT_MENU
-                    | conversation::ROOM_MODE_MENU
-                    | conversation::ROOM_SUMMARIZE_MENU
-            );
+        let end = ext_menu.is_some_and(|(kind, _)| {
+            kind != crate::hooks::ExtensionMenuKind::TeamSwitcher || cfg!(windows)
+        }) || matches!(
+            panel,
+            "composer-model"
+                | "composer-speed"
+                | bot_details::APPROVAL_MENU
+                | conversation::MORE_MENU
+                | conversation::CONTEXT_MENU
+                | conversation::ROOM_MODE_MENU
+                | conversation::ROOM_SUMMARIZE_MENU
+        );
         let align = if end {
             rune::Align::End
         } else {
@@ -2684,7 +2665,6 @@ fn open_panel(s: &mut State, panel: &str, path: Option<&str>) {
         }
     }
     s.panel = Some(panel.to_owned());
-    s.panel_data = Value::Null;
     if panel == "settings" {
         s.edits.remove("settings-mobile-reading");
         let hooks = std::sync::Arc::clone(&s.hooks);

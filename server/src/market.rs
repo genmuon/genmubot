@@ -22,7 +22,7 @@ const CLAUDE_ENTRY: &str = "Read AGENTS.md in this folder before anything else a
 pub fn init(c: &Connection) -> rusqlite::Result<()> {
     c.execute_batch(
         "CREATE TABLE IF NOT EXISTS market_state(key TEXT PRIMARY KEY,value TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS market_bots(bot_id TEXT PRIMARY KEY REFERENCES bots(id),listing_id TEXT NOT NULL,version TEXT NOT NULL,license TEXT,files TEXT NOT NULL,network INTEGER NOT NULL DEFAULT 0,paused INTEGER NOT NULL DEFAULT 0,resumed INTEGER NOT NULL DEFAULT 0,installed_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),expires_at INTEGER);",
+CREATE TABLE IF NOT EXISTS market_bots(bot_id TEXT PRIMARY KEY REFERENCES bots(id),listing_id TEXT NOT NULL,version TEXT NOT NULL,license TEXT,files TEXT NOT NULL,network INTEGER NOT NULL DEFAULT 0,paused INTEGER NOT NULL DEFAULT 0,resumed INTEGER NOT NULL DEFAULT 0,expires_at INTEGER);",
     )
 }
 

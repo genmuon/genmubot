@@ -379,7 +379,7 @@ pub fn spawn_scheduler(a: App) {
             if a.shutting_down.load(Ordering::SeqCst) {
                 return;
             }
-            if let Err(e) = tick(&a, approvals::now()) {
+            if let Err(e) = tick(&a, crate::time_util::now()) {
                 eprintln!("routine scheduler failed: {e}");
             }
             if let Err(e) = approvals::sweep_app(&a) {

@@ -14,7 +14,7 @@ use rune_kit::Kit;
 use serde_json::{Value, json};
 
 pub(super) fn about(s: &State, k: &Kit) -> El {
-    let machine = s.panel_cache.get("/settings").unwrap_or(&s.panel_data);
+    let machine = s.panel_cache.get("/settings").unwrap_or(&Value::Null);
     let backend = machine["version"].as_str().unwrap_or_default();
     let server_version = backend
         .split_once(" (")

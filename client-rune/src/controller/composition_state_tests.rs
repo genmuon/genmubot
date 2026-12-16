@@ -511,11 +511,12 @@ fn an_old_model_catalogue_receipt_cannot_replace_the_new_node_read() {
     state.chat_model_reads.remove(&path);
     state.read_chat_models(path.clone(), true);
     let new = first(&state);
-    let reply = |read, payload| Event::ChatModels {
-        session: state.backend_session.unwrap(),
-        path: path.clone(),
-        read,
-        value: Ok(payload),
+    let session = state.backend_session.unwrap();
+    let reply = |read, payload| {
+        let path = path.clone();
+        Event::Ui(UiApply::state(move |s| {
+            apply_chat_models(s, session, path, read, Ok(payload))
+        }))
     };
     let previous = reply(old, json!({"models":["outdated-model"]}));
     let current = reply(new, json!({"models":["current-model"]}));

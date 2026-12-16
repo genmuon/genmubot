@@ -276,58 +276,20 @@ pub fn op_missing(a: &crate::App) -> bool {
 
 /// One member of a zip, by its exact name: enough for 1Password's archive of `op` and `op.sig`.
 fn unzip(zip: &[u8], name: &str) -> Option<Vec<u8>> {
-    use std::io::Read;
-    let le = |at: usize, bytes: usize| {
-        let field = zip.get(at..at.checked_add(bytes)?)?;
-        Some(field.iter().rev().fold(0usize, |n, b| n << 8 | *b as usize))
+    let limits = genmubot_collab::zip::ZipLimits {
+        max_entries: 256,
+        max_entry_bytes: OP_ARCHIVE_LIMIT,
+        max_total_bytes: OP_ARCHIVE_LIMIT,
+        truncate_entries: false,
     };
-    let last = zip.len().checked_sub(22)?;
-    let end = (last.saturating_sub(65_535)..=last)
-        .rev()
-        .find(|&at| zip[at..at + 4] == *b"PK\x05\x06")?;
-    let mut at = le(end + 16, 4)?;
-    for _ in 0..le(end + 10, 2)? {
-        if zip.get(at..at.checked_add(4)?)? != b"PK\x01\x02" {
-            return None;
-        }
-        let (method, crc) = (le(at.checked_add(10)?, 2)?, le(at.checked_add(16)?, 4)?);
-        let (packed, size) = (le(at.checked_add(20)?, 4)?, le(at.checked_add(24)?, 4)?);
-        let (named, extra, comment) = (
-            le(at.checked_add(28)?, 2)?,
-            le(at.checked_add(30)?, 2)?,
-            le(at.checked_add(32)?, 2)?,
-        );
-        let name_start = at.checked_add(46)?;
-        let name_end = name_start.checked_add(named)?;
-        if zip.get(name_start..name_end)? == name.as_bytes() {
-            if size > OP_ARCHIVE_LIMIT {
-                return None;
-            }
-            let local = le(at.checked_add(42)?, 4)?;
-            if zip.get(local..local.checked_add(4)?)? != b"PK\x03\x04" {
-                return None;
-            }
-            let data = local
-                .checked_add(30)?
-                .checked_add(le(local.checked_add(26)?, 2)?)?
-                .checked_add(le(local.checked_add(28)?, 2)?)?;
-            let packed = zip.get(data..data.checked_add(packed)?)?;
-            let mut out = Vec::new();
-            match method {
-                0 => out.extend_from_slice(packed),
-                8 => {
-                    let inflate = flate2::read::DeflateDecoder::new(packed);
-                    inflate.take(size as u64 + 1).read_to_end(&mut out).ok()?;
-                }
-                _ => return None,
-            }
-            let mut sum = flate2::Crc::new();
-            sum.update(&out);
-            return (out.len() == size && sum.sum() as usize == crc).then_some(out);
-        }
-        at = name_end.checked_add(extra)?.checked_add(comment)?;
-    }
-    None
+    let archive = genmubot_collab::zip::Zip::open_with_limits(zip, limits).ok()?;
+    let entry = archive
+        .entries
+        .iter()
+        .find(|e| e.name_utf8 && e.name == name)?;
+    archive
+        .read_entry_capped(entry, OP_ARCHIVE_LIMIT, true)
+        .ok()
 }
 
 /// 1Password's official Linux code-signing PGP primary fingerprint (`codesign@1password.com`).

@@ -76,6 +76,6 @@ mod tests {
         let ts = now();
         assert!(ts > 1_700_000_000);
         assert_eq!(unix(&rfc3339(ts)), Some(ts));
-        assert!((crate::approvals::now() - ts).abs() <= 1);
+        assert!((crate::time_util::now() - ts).abs() <= 1);
     }
 }

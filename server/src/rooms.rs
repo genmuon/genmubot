@@ -234,7 +234,7 @@ pub fn request_invite(a: &App, bot: &str, task: &str, name: &str) -> ApiResult {
     let existing: Option<String> = tx.query_row(
         "SELECT id FROM connector_actions WHERE task_id=?1 AND connector=?2 AND status='pending'
          AND expires_at>?3 AND json_extract(request,'$.body.bot_id')=?4 LIMIT 1",
-        params![task, INVITATION, approvals::now(), id],
+        params![task, INVITATION, crate::time_util::now(), id],
         |row| row.get(0),
     ).optional()?;
     let action_id = match existing {

@@ -260,23 +260,6 @@ pub fn menu(s: &State, k: &Kit) -> Option<Menu> {
             h + 8.0,
         );
     }
-    if super::quota::sleeping(s, id) {
-        // Asleep: only waking it by upgrading (on desktop; phones until in-app purchase), or deleting it.
-        if !super::quota::PHONE {
-            menu = menu.item(
-                "bot-menu-upgrade",
-                tr("升级套餐"),
-                super::quota::open_upgrade,
-            );
-        }
-        if bot["main"] != true && bot["special"].is_null() {
-            menu = menu
-                .item("bot-menu-delete", tr("删除"), |s| set_deleting(s, true))
-                .danger()
-                .disabled(disabled);
-        }
-        return Some(menu);
-    }
     let own = !shared && bot.get("members").is_none() && bot["special"].is_null();
     if bot["main"] != true && own {
         let target = id.to_owned();

@@ -274,9 +274,7 @@ impl Live {
             A::UploadFiles { .. } | A::UploadBytes { .. } | A::AttachWorkspaceFile { .. } => {
                 "attach"
             }
-            A::DownloadFile { .. }
-            | A::DownloadWorkspaceFile { .. }
-            | A::DownloadSpaceFile { .. } => "download",
+            A::Download(_) => "download",
             A::Approve { .. } => "approve",
             A::ApproveSshImport { .. } => "approve_ssh_import",
             A::ApproveAlways { .. } => "approve_always",

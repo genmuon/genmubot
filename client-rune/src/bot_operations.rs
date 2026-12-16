@@ -50,7 +50,6 @@ impl Access {
 pub enum Intent {
     Unconfirmed,
     DeleteBot { bot: String, files: bool },
-    DeleteRoutine { bot: String, routine: String },
     FullAccess { bot: String },
     ResumeMarketBot { bot: String },
     DisconnectChannel { bot: String, channel: Channel },
@@ -322,36 +321,6 @@ pub enum BotAction {
         island: String,
         on: bool,
     },
-    ReadRoutines {
-        bot: String,
-    },
-    ReadRoutineRuns {
-        bot: String,
-        routine: String,
-    },
-    SetRoutineEnabled {
-        bot: String,
-        routine: String,
-        enabled: bool,
-    },
-    SetRoutineQuiet {
-        bot: String,
-        routine: String,
-        quiet: bool,
-    },
-    RunRoutineNow {
-        bot: String,
-        routine: String,
-    },
-    RetryRoutine {
-        bot: String,
-        routine: String,
-    },
-    DeleteRoutine {
-        bot: String,
-        routine: String,
-        intent: Intent,
-    },
     ReadProcesses {
         bot: String,
     },
@@ -373,8 +342,6 @@ impl BotAction {
                     ..
                 }
                 | Self::ReadMailboxes { .. }
-                | Self::ReadRoutines { .. }
-                | Self::ReadRoutineRuns { .. }
                 | Self::ReadProcesses { .. }
                 | Self::ReadComputers { .. }
         )
@@ -395,7 +362,6 @@ pub enum Resource {
     Mailboxes(String),
     ComputerGrants(String),
     Routines(String),
-    RoutineRuns { bot: String, routine: String },
     Processes(String),
 }
 impl Resource {
@@ -417,7 +383,6 @@ impl Resource {
             Self::Mailboxes(bot) => format!("/bots/{bot}/mailboxes"),
             Self::ComputerGrants(bot) => format!("/bots/{bot}/computer-grants"),
             Self::Routines(bot) => format!("/bots/{bot}/routines"),
-            Self::RoutineRuns { routine, .. } => format!("/routines/{routine}/runs"),
             Self::Processes(bot) => format!("/bots/{bot}/processes"),
         }
     }
@@ -433,7 +398,6 @@ pub enum Effect {
     DeletedGroup,
     ComputerGrantRevoked(String),
     ComputerChanged(String),
-    RoutineChanged { bot: String, routine: String },
     ProcessSignalled,
 }
 
@@ -740,7 +704,6 @@ pub fn execute(api: &Api, action: &BotAction) -> Result<BotResult, BotError> {
         BotAction::SetMailbox { island, on, .. } => {
             Request::post(format!("{path}/mailboxes/{island}"), json!({"on":on}))
         }
-        BotAction::ReadRoutines { .. } => return read(api, Resource::Routines(bot_id.into())),
         BotAction::ReadProcesses { .. } => return read(api, Resource::Processes(bot_id.into())),
         BotAction::StopProcess { pid, .. } => {
             let resource = Resource::Processes(bot_id.into());
@@ -767,81 +730,6 @@ pub fn execute(api: &Api, action: &BotAction) -> Result<BotResult, BotError> {
                     Err(error)
                 }
             };
-        }
-        BotAction::ReadRoutineRuns { routine, .. }
-        | BotAction::SetRoutineEnabled { routine, .. }
-        | BotAction::SetRoutineQuiet { routine, .. }
-        | BotAction::RunRoutineNow { routine, .. }
-        | BotAction::RetryRoutine { routine, .. }
-        | BotAction::DeleteRoutine { routine, .. } => {
-            let resource = Resource::Routines(bot_id.into());
-            let snapshot = api.get(&resource.path()).map_err(BotError::read)?;
-            let current = snapshot["routines"]
-                .as_array()
-                .and_then(|items| {
-                    items.iter().find(|item| {
-                        item["id"].as_str() == Some(routine.as_str())
-                            && item["bot_id"].as_str() == Some(bot_id)
-                    })
-                })
-                .ok_or_else(|| BotError::validation("该定时任务已不属于此 Bot，请先刷新。"))?;
-            if matches!(action, BotAction::RunRoutineNow { .. })
-                && current["enabled"] == false
-                && current["failure_count"].as_u64().unwrap_or(0) >= 3
-            {
-                return Err(BotError::validation("请先恢复这个已自动暂停的定时任务。"));
-            }
-            let routine_path = format!("/routines/{routine}");
-            let team_query = if bot["team"].is_object() {
-                format!("?bot={}", crate::composition::encode(bot_id))
-            } else {
-                String::new()
-            };
-            let request = match action {
-                BotAction::ReadRoutineRuns { .. } => {
-                    let value =
-                        Request::get(format!("{routine_path}/runs{team_query}")).run(api)?;
-                    return Ok(result(
-                        Resource::RoutineRuns {
-                            bot: bot_id.into(),
-                            routine: routine.clone(),
-                        },
-                        value,
-                        Effect::Read,
-                        false,
-                    ));
-                }
-                BotAction::SetRoutineEnabled { enabled, .. } => Request::patch(
-                    format!("{routine_path}{team_query}"),
-                    json!({"enabled":enabled}),
-                ),
-                BotAction::SetRoutineQuiet { quiet, .. } => Request::patch(
-                    format!("{routine_path}{team_query}"),
-                    json!({"quiet":quiet}),
-                ),
-                BotAction::RunRoutineNow { .. } => {
-                    Request::post(format!("{routine_path}/run{team_query}"), json!({}))
-                }
-                BotAction::RetryRoutine { .. } => {
-                    Request::post(format!("{routine_path}/retry{team_query}"), json!({}))
-                }
-                BotAction::DeleteRoutine { .. } => {
-                    Request::delete(format!("{routine_path}{team_query}"), None)
-                }
-                _ => unreachable!(),
-            };
-            let value = request.run(api)?;
-            let mut done = result(
-                resource.clone(),
-                value,
-                Effect::RoutineChanged {
-                    bot: bot_id.into(),
-                    routine: routine.clone(),
-                },
-                true,
-            );
-            done.readback = Some(api.get(&resource.path()));
-            return Ok(done);
         }
         BotAction::SetBackground { .. }
         | BotAction::ReadGroups
@@ -1077,13 +965,6 @@ fn bot_id(action: &BotAction) -> Option<&str> {
         | BotAction::RevokeToolGrant { bot, .. }
         | BotAction::ReadMailboxes { bot }
         | BotAction::SetMailbox { bot, .. }
-        | BotAction::ReadRoutines { bot }
-        | BotAction::ReadRoutineRuns { bot, .. }
-        | BotAction::SetRoutineEnabled { bot, .. }
-        | BotAction::SetRoutineQuiet { bot, .. }
-        | BotAction::RunRoutineNow { bot, .. }
-        | BotAction::RetryRoutine { bot, .. }
-        | BotAction::DeleteRoutine { bot, .. }
         | BotAction::ReadProcesses { bot }
         | BotAction::StopProcess { bot, .. } => Some(bot),
     }
@@ -1219,22 +1100,6 @@ fn validate_action(action: &BotAction) -> Result<(), BotError> {
         BotAction::StopProcess { pid, .. } if *pid == 0 || *pid > i32::MAX as u32 => {
             return Err(BotError::validation("后台进程编号无效。"));
         }
-        BotAction::ReadRoutineRuns { routine, .. }
-        | BotAction::SetRoutineEnabled { routine, .. }
-        | BotAction::SetRoutineQuiet { routine, .. }
-        | BotAction::RunRoutineNow { routine, .. }
-        | BotAction::RetryRoutine { routine, .. } => checked_id(routine)?,
-        BotAction::DeleteRoutine {
-            bot,
-            routine,
-            intent,
-        } => {
-            checked_id(routine)?;
-            if !matches!(intent,Intent::DeleteRoutine{bot:confirmed_bot,routine:confirmed_routine} if confirmed_bot==bot&&confirmed_routine==routine)
-            {
-                return Err(BotError::validation("请先确认删除这个定时任务。"));
-            }
-        }
         _ => {}
     }
     Ok(())
@@ -1339,17 +1204,6 @@ fn validate_bot(action: &BotAction, bot: &Value) -> Result<(), BotError> {
             if room || special =>
         {
             return Err(BotError::validation("这个 Bot 没有此项设置。"));
-        }
-        BotAction::ReadRoutines { .. }
-        | BotAction::ReadRoutineRuns { .. }
-        | BotAction::SetRoutineEnabled { .. }
-        | BotAction::SetRoutineQuiet { .. }
-        | BotAction::RunRoutineNow { .. }
-        | BotAction::RetryRoutine { .. }
-        | BotAction::DeleteRoutine { .. }
-            if special =>
-        {
-            return Err(BotError::validation("专属 Bot 没有可编辑的定时任务。"));
         }
         _ => {}
     }

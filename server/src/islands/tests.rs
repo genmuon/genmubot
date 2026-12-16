@@ -1854,9 +1854,6 @@ async fn shared_mode_own_read_and_write_isolate_host_paths_private_threads_and_c
         fn vault(&self) -> &dyn crate::hooks::VaultHooks {
             &crate::hooks::NoopServerHooks
         }
-        fn as_any(&self) -> &(dyn std::any::Any + Send + Sync) {
-            self
-        }
         fn fork_fresh(&self) -> std::sync::Arc<dyn crate::hooks::ServerHooks> {
             std::sync::Arc::new(SharedHooks)
         }
@@ -2049,9 +2046,6 @@ async fn shared_mode_own_read_must_not_leak_private_thread_grants_or_attachments
         }
         fn vault(&self) -> &dyn crate::hooks::VaultHooks {
             &crate::hooks::NoopServerHooks
-        }
-        fn as_any(&self) -> &(dyn std::any::Any + Send + Sync) {
-            self
         }
         fn fork_fresh(&self) -> std::sync::Arc<dyn crate::hooks::ServerHooks> {
             std::sync::Arc::new(SharedHooks)

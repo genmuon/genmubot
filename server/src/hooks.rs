@@ -43,16 +43,12 @@ pub const SERVER_WORKSPACE_REQUIRED: &str = "首次导入 SSH 密钥需要在团
 pub const TEAM_CONTEXT: &str = "team_context";
 pub const TEAM_USER_HEADER: &str = "x-genmubot-team-user";
 pub const TEAM_OWNER: &str = "owner";
-pub const TEAM_ADMIN_HEADER: &str = "x-genmubot-team-admin";
 pub const TEAM_OWN_COMPUTER_OFF: &str = "团队管理员关闭了 Bot 使用你自己电脑上的命令和文件。";
-pub const TEAM_MOVE_PERSONAL_BOTS_HEADER: &str = "x-genmubot-team-move-personal-bots";
 pub const TEAM_FILES: &str = "/files";
 pub const TEAM_POLICY_MISSING: &str = "公司权限尚未同步，请稍后再试";
 pub const TEAM_POLICY_CHANGED: &str = "公司权限已更新或过期，请重新运行";
 
 pub const CENTRAL_BOT_HEADER: &str = "x-genmubot-team-bot";
-pub const CENTRAL_PRIVATE_HEADER: &str = "x-genmubot-team-private";
-pub const CENTRAL_APPROVER_HEADER: &str = "x-genmubot-team-approver";
 pub const CENTRAL_MAIN_HEADER: &str = "x-genmubot-team-main";
 pub const CENTRAL_SHARED_THREAD: &str = ":shared";
 pub const CENTRAL_ORIGINAL_MAIN: &str = "team-main-original";
@@ -65,9 +61,8 @@ pub const TEAM_RUN_VAULT: &str = "vault";
 pub const TEAM_RUN_VAULT_ENV: &str = "GENMUBOT_VAULT_DIR";
 pub const TEAM_RUN_LEASE: &str = "lease.json";
 pub const TEAM_RUN_TOOLS: &str = "tools.sock";
-pub const TEAM_WORKLOAD_ATTACH: &str = "GENMUBOT_ATTACH";
 pub const TEAM_WORKLOAD_ATTACH_ENV: [&str; 3] = [
-    TEAM_WORKLOAD_ATTACH,
+    "GENMUBOT_ATTACH",
     "GENMUBOT_TEAM_TENANTS",
     "GENMUBOT_TEAM_RUN",
 ];
@@ -89,45 +84,101 @@ pub fn socket_at(dir: &FsPath, name: &str) -> io::Result<(Option<std::fs::File>,
     Ok((None, dir.join(name)))
 }
 
-/// Drop guard holding a team turn concurrency slot.
-pub struct Slot(#[allow(dead_code)] Option<Box<dyn Any + Send>>);
+/// Phantom-tagged `Box<dyn Any + Send>` drop guard / mutable opaque handle.
+pub struct OpaqueGuard<Tag>(
+    #[allow(dead_code)] Option<Box<dyn Any + Send>>,
+    std::marker::PhantomData<fn() -> Tag>,
+);
 
 #[allow(dead_code)]
-impl Slot {
+impl<Tag> OpaqueGuard<Tag> {
+    pub fn noop() -> Self {
+        Self(None, std::marker::PhantomData)
+    }
+
+    pub fn empty() -> Self {
+        Self::noop()
+    }
+
     pub fn new<T: Send + 'static>(inner: T) -> Self {
-        Self(Some(Box::new(inner)))
+        Self(Some(Box::new(inner)), std::marker::PhantomData)
+    }
+
+    pub fn downcast_mut<T: 'static>(&mut self) -> Option<&mut T> {
+        self.0.as_mut()?.downcast_mut()
     }
 }
 
-/// Drop guard holding a resumed team turn concurrency slot.
-pub struct Held(#[allow(dead_code)] Option<Box<dyn Any + Send>>);
+/// Phantom-tagged `Arc<dyn Any + Send + Sync>` shared opaque handle.
+pub struct OpaqueArc<Tag>(
+    Arc<dyn Any + Send + Sync>,
+    std::marker::PhantomData<fn() -> Tag>,
+);
 
-#[allow(dead_code)]
-impl Held {
-    pub fn new<T: Send + 'static>(inner: T) -> Self {
-        Self(Some(Box::new(inner)))
+impl<Tag> Clone for OpaqueArc<Tag> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone(), std::marker::PhantomData)
     }
 }
 
-/// Sandbox job launcher for a team member's home directory (used by usage scans).
 #[allow(dead_code)]
-pub trait HomeJobRunner: Send + Sync {
-    fn home_job(&self, home: &FsPath, program: &OsStr) -> io::Result<Command>;
+impl<Tag> OpaqueArc<Tag> {
+    pub fn new<T: Send + Sync + 'static>(inner: T) -> Self {
+        Self(Arc::new(inner), std::marker::PhantomData)
+    }
+
+    pub fn from_arc<T: Send + Sync + 'static>(inner: Arc<T>) -> Self {
+        Self(inner, std::marker::PhantomData)
+    }
+
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    pub fn downcast_ref<T: 'static>(&self) -> Option<&T> {
+        self.0.downcast_ref()
+    }
+
+    pub fn downcast_arc<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        Arc::downcast::<T>(self.0.clone()).ok()
+    }
 }
+
+pub enum SlotTag {}
+pub enum HeldTag {}
+pub enum MoveGuardTag {}
+pub enum RemoteLineTag {}
+pub enum NodePollTag {}
+pub enum ProviderRequesterTag {}
+pub enum ModelBatchTag {}
+pub enum RemoteTargetTag {}
+
+pub type Slot = OpaqueGuard<SlotTag>;
+pub type Held = OpaqueGuard<HeldTag>;
+pub type MoveGuard = OpaqueGuard<MoveGuardTag>;
+pub type RemoteLine = OpaqueGuard<RemoteLineTag>;
+pub type NodePoll = OpaqueArc<NodePollTag>;
+pub type ProviderRequester = OpaqueArc<ProviderRequesterTag>;
+pub type ModelBatch = OpaqueArc<ModelBatchTag>;
+
+/// Sandbox job launcher closure for a team member's home directory (used by usage scans).
+pub type HomeJobFn = Arc<dyn Fn(&FsPath, &OsStr) -> io::Result<Command> + Send + Sync>;
 
 /// Handle to a team member's sandbox job runner stored inside `Usage`.
 #[derive(Clone)]
 #[allow(dead_code)]
-pub struct TeamWorker(Arc<dyn HomeJobRunner>);
+pub struct TeamWorker(HomeJobFn);
 
 #[allow(dead_code)]
 impl TeamWorker {
-    pub fn new<T: HomeJobRunner + 'static>(inner: T) -> Self {
+    pub fn new(
+        inner: impl Fn(&FsPath, &OsStr) -> io::Result<Command> + Send + Sync + 'static,
+    ) -> Self {
         Self(Arc::new(inner))
     }
 
     pub fn home_job(&self, home: &FsPath, program: impl AsRef<OsStr>) -> io::Result<Command> {
-        self.0.home_job(home, program.as_ref())
+        (self.0)(home, program.as_ref())
     }
 }
 
@@ -205,6 +256,18 @@ impl Caps {
                 .any(|allowed| allowed.vendor == vendor && allowed.model == model),
         }
     }
+
+    pub fn capped(&self, access: runner::Access) -> runner::Access {
+        let capped = self.access.map_or(access, |most| access.min(most));
+        if capped != runner::Access::ReadOnly && self.sudo {
+            return runner::Access::Full;
+        }
+        capped
+    }
+
+    pub fn connector_gate(&self, connector: &str) -> Option<Gate> {
+        self.connectors.get(connector).copied()
+    }
 }
 
 /// Authenticated remote device public key attached to tunneled HTTP requests.
@@ -216,58 +279,27 @@ pub struct Peer(pub String);
 pub struct WorkSide(pub &'static str);
 
 /// Classification of an interactive ask sent to a work computer.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum AskKind {
     Desktop,
     NodeVendor,
+    ProviderVendor,
     ReturnCopy,
     Device,
     DeviceStop,
 }
 
-/// Drop guard held while a Bot's workspace is being purged or moved.
-pub struct MoveGuard(#[allow(dead_code)] Option<Box<dyn Any + Send>>);
-
-impl MoveGuard {
-    pub fn noop() -> Self {
-        Self(None)
-    }
-
-    #[allow(dead_code)]
-    pub fn new<T: Send + 'static>(inner: T) -> Self {
-        Self(Some(Box::new(inner)))
-    }
-}
-
-/// Opaque team-entry node poll admission handle attached as an Axum extension.
-#[derive(Clone)]
-pub struct NodePoll(Arc<dyn Any + Send + Sync>);
-
-impl NodePoll {
-    #[allow(dead_code)]
-    pub fn new<T: Send + Sync + 'static>(inner: T) -> Self {
-        Self(Arc::new(inner))
-    }
-
-    #[allow(dead_code)]
-    pub fn downcast_ref<T: 'static>(&self) -> Option<&T> {
-        self.0.downcast_ref()
-    }
-}
-
-/// Opaque team-entry provider requester session passed across provider asks.
-#[derive(Clone)]
-pub struct ProviderRequester(Arc<dyn Any + Send + Sync>);
-
-impl ProviderRequester {
-    #[allow(dead_code)]
-    pub fn new<T: Send + Sync + 'static>(inner: T) -> Self {
-        Self(Arc::new(inner))
-    }
-
-    #[allow(dead_code)]
-    pub fn downcast_ref<T: 'static>(&self) -> Option<&T> {
-        self.0.downcast_ref()
+pub fn ask_wait(request: &Value) -> Duration {
+    if request["method"] == "POST"
+        && request["path"]
+            .as_str()
+            .and_then(|path| path.strip_prefix("/api/providers/"))
+            .and_then(|path| path.strip_suffix("/uninstall"))
+            .is_some_and(runner::known)
+    {
+        Duration::from_secs(140)
+    } else {
+        Duration::from_secs(50)
     }
 }
 
@@ -382,10 +414,6 @@ pub mod ssh_deploy {
             }
         }
 
-        pub fn needs_shell(&self) -> bool {
-            matches!(self, Self::Command { .. })
-        }
-
         pub fn requires_approval(&self) -> bool {
             matches!(self, Self::Upload { .. } | Self::Command { .. })
         }
@@ -419,25 +447,6 @@ pub struct OAuthScope {
 }
 
 impl OAuthScope {
-    #[allow(dead_code)]
-    pub fn new(
-        origin: String,
-        mcp_callback: bool,
-        owner: String,
-        primary: String,
-        session: String,
-        forwarded: bool,
-    ) -> Self {
-        Self {
-            origin,
-            mcp_callback,
-            owner,
-            primary,
-            session,
-            forwarded,
-        }
-    }
-
     pub fn oss_local(a: &App) -> Option<Self> {
         let origin = a.desktop_origin.as_ref()?.clone();
         Some(Self {
@@ -470,7 +479,7 @@ pub struct RemoteTarget {
     own: bool,
     team_own: bool,
     provider_scope: String,
-    inner: Arc<dyn Any + Send + Sync>,
+    inner: OpaqueArc<RemoteTargetTag>,
 }
 
 #[allow(dead_code)]
@@ -494,7 +503,7 @@ impl RemoteTarget {
             own,
             team_own,
             provider_scope,
-            inner,
+            inner: OpaqueArc::from_arc(inner),
         }
     }
 
@@ -511,7 +520,7 @@ impl RemoteTarget {
     }
 
     pub fn ptr_eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.inner, &other.inner)
+        self.inner.ptr_eq(&other.inner)
     }
 
     pub fn downcast_ref<T: 'static>(&self) -> Option<&T> {
@@ -519,25 +528,7 @@ impl RemoteTarget {
     }
 
     pub fn downcast_arc<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
-        Arc::downcast::<T>(self.inner.clone()).ok()
-    }
-}
-
-/// Opaque reusable HTTP/2 tunnel line for long-running remote polling loops.
-pub struct RemoteLine(Box<dyn Any + Send>);
-
-#[allow(dead_code)]
-impl RemoteLine {
-    pub fn empty() -> Self {
-        Self(Box::new(()))
-    }
-
-    pub fn new<T: Send + 'static>(inner: T) -> Self {
-        Self(Box::new(inner))
-    }
-
-    pub fn downcast_mut<T: 'static>(&mut self) -> Option<&mut T> {
-        self.0.downcast_mut()
+        self.inner.downcast_arc()
     }
 }
 
@@ -590,34 +581,83 @@ impl ModelPolicy {
                 .as_ref()
                 .is_none_or(|model| self.allowed.contains(model))
     }
-
-    #[cfg(unix)]
-    pub fn remove_vendor(&mut self, vendor: &str, revision: Uuid) {
-        self.allowed.retain(|model| model.vendor != vendor);
-        if self
-            .default
-            .as_ref()
-            .is_some_and(|model| model.vendor == vendor)
-        {
-            self.default = None;
-        }
-        self.revision = revision;
-    }
 }
 
-/// Opaque batch handle returned by `EnrichmentHooks::load_model_batch`.
-pub struct ModelBatch(Arc<dyn Any + Send + Sync>);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GenmuSetupStep {
+    Start,
+    Resend,
+    Verify,
+}
 
-impl ModelBatch {
-    #[allow(dead_code)]
-    pub fn new<T: Send + Sync + 'static>(inner: T) -> Self {
-        Self(Arc::new(inner))
-    }
+pub enum PrimaryMoveAction {
+    Progress,
+    Start { headers: HeaderMap, body: Value },
+}
 
-    #[allow(dead_code)]
-    pub fn downcast_ref<T: 'static>(&self) -> Option<&T> {
-        self.0.downcast_ref()
-    }
+#[derive(Clone, Copy, Default)]
+pub struct CentralHeaders<'a> {
+    pub bot: Option<&'a str>,
+    pub main: &'a str,
+    pub private: bool,
+    pub approver: bool,
+}
+
+pub enum CentralThreadQuery<'a> {
+    NamedMain,
+    PrivateDevelopment,
+    ArchivedMain {
+        main: &'a str,
+    },
+    Approval {
+        main: &'a str,
+        private: bool,
+        admin: bool,
+    },
+    Reserved {
+        app: &'a App,
+    },
+    CanSee {
+        app: &'a App,
+        headers: &'a HeaderMap,
+    },
+    OwnsPrivate {
+        user: &'a str,
+        bot: &'a str,
+    },
+    MemberVisible {
+        user: &'a str,
+        bot: &'a str,
+        main: &'a str,
+        private: bool,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CentralTurnKind {
+    Member,
+    Limited,
+    External,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CentralTaskCheck {
+    SameBot,
+    Visible,
+}
+
+pub enum CentralReadQuery<'a> {
+    MarkedUnread,
+    NeedsRead {
+        main: &'a str,
+        tab: &'a str,
+        cursor: i64,
+    },
+}
+
+pub enum CentralThreadLookup<'a> {
+    MainForBot { app: &'a App, bot: &'a str },
+    ForTask { db: &'a Connection, task: &'a str },
 }
 
 /// Test-only runtime overrides. Never implemented in production or debug builds (`NoopServerHooks`
@@ -653,7 +693,7 @@ pub trait TestHooks: Send + Sync {
     }
 }
 
-pub trait ServerHooks: Send + Sync + 'static {
+pub trait ServerHooks: Any + Send + Sync + 'static {
     fn lifecycle(&self) -> &dyn LifecycleHooks;
     fn enrichment(&self) -> &dyn EnrichmentHooks;
     fn policy(&self) -> &dyn PolicyHooks;
@@ -662,8 +702,6 @@ pub trait ServerHooks: Send + Sync + 'static {
     fn test(&self) -> Option<&dyn TestHooks> {
         None
     }
-    #[allow(dead_code)]
-    fn as_any(&self) -> &(dyn Any + Send + Sync);
     fn fork_fresh(&self) -> Arc<dyn ServerHooks>;
 }
 
@@ -942,28 +980,28 @@ pub trait LifecycleHooks: Send + Sync {
         json!({"state": "idle"})
     }
 
-    fn primary_move_progress<'a>(&'a self, a: &'a App) -> BoxFuture<'a, ApiResult> {
-        Box::pin(async move {
-            let here = if !a.desktop {
-                Value::Null
-            } else {
-                json!(a.desktop_primary.is_some())
-            };
-            Ok(Json(json!({
-                "state": "idle",
-                "here": here,
-                "supports_replace": false,
-            })))
-        })
-    }
-
-    fn primary_move_start<'a>(
+    fn primary_move<'a>(
         &'a self,
-        _a: &'a App,
-        _headers: HeaderMap,
-        _body: Value,
+        a: &'a App,
+        action: PrimaryMoveAction,
     ) -> BoxFuture<'a, ApiResult> {
-        Box::pin(async { Err(ApiError(StatusCode::NOT_FOUND, "没有找到".into())) })
+        match action {
+            PrimaryMoveAction::Progress => Box::pin(async move {
+                let here = if !a.desktop {
+                    Value::Null
+                } else {
+                    json!(a.desktop_primary.is_some())
+                };
+                Ok(Json(json!({
+                    "state": "idle",
+                    "here": here,
+                    "supports_replace": false,
+                })))
+            }),
+            PrimaryMoveAction::Start { .. } => {
+                Box::pin(async { Err(ApiError(StatusCode::NOT_FOUND, "没有找到".into())) })
+            }
+        }
     }
 
     fn primary_move_take_place<'a>(
@@ -1014,25 +1052,12 @@ pub trait LifecycleHooks: Send + Sync {
         })
     }
 
-    fn setup_genmu_start<'a>(&'a self, _a: &'a App, _body: Value) -> BoxFuture<'a, ApiResult> {
-        Box::pin(async {
-            Err(ApiError(
-                StatusCode::NOT_FOUND,
-                "没有配置 Genmu 账号".into(),
-            ))
-        })
-    }
-
-    fn setup_genmu_resend<'a>(&'a self, _a: &'a App, _body: Value) -> BoxFuture<'a, ApiResult> {
-        Box::pin(async {
-            Err(ApiError(
-                StatusCode::NOT_FOUND,
-                "没有配置 Genmu 账号".into(),
-            ))
-        })
-    }
-
-    fn setup_genmu_verify<'a>(&'a self, _a: &'a App, _body: Value) -> BoxFuture<'a, ApiResult> {
+    fn setup_genmu<'a>(
+        &'a self,
+        _a: &'a App,
+        _step: GenmuSetupStep,
+        _body: Value,
+    ) -> BoxFuture<'a, ApiResult> {
         Box::pin(async {
             Err(ApiError(
                 StatusCode::NOT_FOUND,
@@ -1145,10 +1170,6 @@ pub trait PolicyHooks: Send + Sync {
         false
     }
 
-    fn own_computer(&self, _a: &App) -> bool {
-        true
-    }
-
     fn own_computer_off<'a>(&'a self, _a: &'a App) -> BoxFuture<'a, ()> {
         Box::pin(std::future::pending())
     }
@@ -1212,16 +1233,8 @@ pub trait PolicyHooks: Send + Sync {
         Ok(None)
     }
 
-    fn folders(&self, _a: &App) -> Vec<String> {
-        Vec::new()
-    }
-
     fn caps(&self, _a: &App) -> Option<Arc<Caps>> {
         None
-    }
-
-    fn company_models(&self, _a: &App) -> bool {
-        false
     }
 
     fn model_policy(&self, _a: &App) -> Option<ModelPolicy> {
@@ -1288,109 +1301,31 @@ pub trait PolicyHooks: Send + Sync {
         None
     }
 
-    fn capped(&self, _a: &App, access: runner::Access) -> runner::Access {
-        access
-    }
-
-    fn read_only(&self, _a: &App) -> bool {
-        false
-    }
-
-    fn connector_gate(&self, _a: &App, _connector: &str) -> Option<Gate> {
+    fn central_headers<'a>(&self, _headers: &'a HeaderMap) -> Option<CentralHeaders<'a>> {
         None
     }
 
-    fn connector_allowed(&self, _a: &App, _connector: &str) -> bool {
-        true
+    fn central_thread_matches(&self, _thread: &str, query: CentralThreadQuery<'_>) -> bool {
+        matches!(
+            query,
+            CentralThreadQuery::CanSee { .. } | CentralThreadQuery::MemberVisible { .. }
+        )
     }
 
-    fn always_asks(&self, _a: &App, _connector: &str) -> bool {
-        false
-    }
-
-    fn central_named_main(&self, _thread: &str) -> bool {
-        false
-    }
-
-    fn central_private_development_thread(&self, _thread: &str) -> bool {
-        false
-    }
-
-    fn central_archived_main(&self, _thread: &str, _main: &str) -> bool {
-        false
-    }
-
-    fn central_approval_thread(
-        &self,
-        _thread: &str,
-        _main: &str,
-        _private: bool,
-        _admin: bool,
-    ) -> bool {
-        false
-    }
-
-    fn central_private_enabled(&self, _headers: &HeaderMap) -> bool {
-        false
-    }
-
-    fn central_bot_header<'a>(&self, _headers: &'a HeaderMap) -> Option<&'a str> {
-        None
-    }
-
-    fn central_bot_allowed(&self, _headers: &HeaderMap, _bot: &str) -> bool {
-        true
-    }
-
-    fn central_main_header<'a>(&self, _headers: &'a HeaderMap) -> &'a str {
-        ""
-    }
-
-    fn central_main_thread(&self, _a: &App, _bot: &str) -> rusqlite::Result<String> {
+    fn central_lookup_thread(&self, _lookup: CentralThreadLookup<'_>) -> rusqlite::Result<String> {
         Ok(String::new())
-    }
-
-    fn central_task_thread(&self, _c: &Connection, _task: &str) -> rusqlite::Result<String> {
-        Ok(String::new())
-    }
-
-    fn central_approver(&self, _headers: &HeaderMap) -> bool {
-        false
     }
 
     fn central_own(&self, _a: &App, _headers: &HeaderMap) -> Option<String> {
         None
     }
 
-    fn central_can_see_thread(&self, _a: &App, _headers: &HeaderMap, _thread: &str) -> bool {
-        true
-    }
-
-    fn central_reserved(&self, _a: &App, _thread: &str) -> bool {
-        false
-    }
-
     fn central_private_thread(&self, _user: &str, _bot: &str) -> String {
         String::new()
     }
 
-    fn central_owns_private_thread(&self, _user: &str, _bot: &str, _thread: &str) -> bool {
-        false
-    }
-
     fn central_private_thread_owner<'a>(&self, _bot: &str, _thread: &'a str) -> Option<&'a str> {
         None
-    }
-
-    fn central_member_thread_visible(
-        &self,
-        _user: &str,
-        _bot: &str,
-        _main: &str,
-        _private: bool,
-        _thread: &str,
-    ) -> bool {
-        true
     }
 
     fn central_watch_only(
@@ -1412,20 +1347,13 @@ pub trait PolicyHooks: Send + Sync {
         Ok(Vec::new())
     }
 
-    fn central_member_turn(&self, _a: &App, _c: &Connection, _task: &str) -> bool {
-        false
-    }
-
-    fn central_limited_turn(
+    fn central_turn_is(
         &self,
-        _a: &App,
+        _kind: CentralTurnKind,
+        _a: Option<&App>,
         _c: &Connection,
         _task: &str,
     ) -> rusqlite::Result<bool> {
-        Ok(false)
-    }
-
-    fn central_external_turn(&self, _c: &Connection, _task: &str) -> rusqlite::Result<bool> {
         Ok(false)
     }
 
@@ -1433,17 +1361,9 @@ pub trait PolicyHooks: Send + Sync {
         false
     }
 
-    fn central_same_bot(
+    fn central_check_task(
         &self,
-        _c: &Connection,
-        _headers: &HeaderMap,
-        _task: &str,
-    ) -> Result<(), ApiError> {
-        Ok(())
-    }
-
-    fn central_task_visible(
-        &self,
+        _check: CentralTaskCheck,
         _c: &Connection,
         _headers: &HeaderMap,
         _task: &str,
@@ -1473,29 +1393,161 @@ pub trait PolicyHooks: Send + Sync {
         Ok([0, 0, 0])
     }
 
-    fn central_marked_unread(
+    fn central_read_flag(
         &self,
         _c: &Connection,
         _bot: &str,
         _reader: &str,
-    ) -> rusqlite::Result<bool> {
-        Ok(false)
-    }
-
-    fn central_needs_read(
-        &self,
-        _c: &Connection,
-        _bot: &str,
-        _reader: &str,
-        _main: &str,
-        _tab: &str,
-        _cursor: i64,
+        _query: CentralReadQuery<'_>,
     ) -> rusqlite::Result<bool> {
         Ok(false)
     }
 }
 
 impl dyn PolicyHooks + '_ {
+    pub fn own_computer(&self, a: &App) -> bool {
+        !self.in_team(a) || self.caps(a).is_some_and(|limits| limits.own_computer)
+    }
+
+    pub fn folders(&self, a: &App) -> Vec<String> {
+        self.caps(a)
+            .map_or_else(Vec::new, |limits| limits.folders.clone())
+    }
+
+    pub fn company_models(&self, a: &App) -> bool {
+        self.caps(a).is_some_and(|limits| limits.company_models())
+    }
+
+    pub fn capped(&self, a: &App, access: runner::Access) -> runner::Access {
+        if !self.in_team(a) {
+            return access;
+        }
+        self.caps(a)
+            .map_or(runner::Access::ReadOnly, |limits| limits.capped(access))
+    }
+
+    pub fn read_only(&self, a: &App) -> bool {
+        self.capped(a, runner::Access::Full) == runner::Access::ReadOnly
+    }
+
+    pub fn connector_gate(&self, a: &App, connector: &str) -> Option<Gate> {
+        if !self.in_team(a) {
+            return None;
+        }
+        match self.caps(a) {
+            Some(limits) => limits.connector_gate(connector),
+            None => Some(Gate::Off),
+        }
+    }
+
+    pub fn connector_allowed(&self, a: &App, connector: &str) -> bool {
+        self.connector_gate(a, connector) != Some(Gate::Off)
+    }
+
+    pub fn always_asks(&self, a: &App, connector: &str) -> bool {
+        self.connector_gate(a, connector) == Some(Gate::Ask)
+            || (self.in_team(a)
+                && self.shared(a)
+                && (crate::connectors::added(connector)
+                    || matches!(
+                        connector,
+                        "vercel" | "render" | "cloudflare" | "netlify" | "supabase" | "neon"
+                    )))
+    }
+
+    pub fn central_private_enabled(&self, headers: &HeaderMap) -> bool {
+        self.central_headers(headers).is_some_and(|h| h.private)
+    }
+
+    pub fn central_bot_header<'a>(&self, headers: &'a HeaderMap) -> Option<&'a str> {
+        self.central_headers(headers).and_then(|h| h.bot)
+    }
+
+    pub fn central_bot_allowed(&self, headers: &HeaderMap, bot: &str) -> bool {
+        self.central_bot_header(headers)
+            .is_none_or(|header_bot| header_bot == bot)
+    }
+
+    pub fn central_main_header<'a>(&self, headers: &'a HeaderMap) -> &'a str {
+        self.central_headers(headers).map_or("", |h| h.main)
+    }
+
+    pub fn central_approver(&self, headers: &HeaderMap) -> bool {
+        self.central_headers(headers).is_some_and(|h| h.approver)
+    }
+
+    pub fn central_named_main(&self, thread: &str) -> bool {
+        self.central_thread_matches(thread, CentralThreadQuery::NamedMain)
+    }
+
+    pub fn central_archived_main(&self, thread: &str, main: &str) -> bool {
+        self.central_thread_matches(thread, CentralThreadQuery::ArchivedMain { main })
+    }
+
+    pub fn central_approval_thread(
+        &self,
+        thread: &str,
+        main: &str,
+        private: bool,
+        admin: bool,
+    ) -> bool {
+        self.central_thread_matches(
+            thread,
+            CentralThreadQuery::Approval {
+                main,
+                private,
+                admin,
+            },
+        )
+    }
+
+    pub fn central_reserved(&self, a: &App, thread: &str) -> bool {
+        self.central_thread_matches(thread, CentralThreadQuery::Reserved { app: a })
+    }
+
+    pub fn central_can_see_thread(&self, a: &App, headers: &HeaderMap, thread: &str) -> bool {
+        self.central_thread_matches(thread, CentralThreadQuery::CanSee { app: a, headers })
+    }
+
+    pub fn central_owns_private_thread(&self, user: &str, bot: &str, thread: &str) -> bool {
+        self.central_thread_matches(thread, CentralThreadQuery::OwnsPrivate { user, bot })
+    }
+
+    pub fn central_main_thread(&self, a: &App, bot: &str) -> rusqlite::Result<String> {
+        self.central_lookup_thread(CentralThreadLookup::MainForBot { app: a, bot })
+    }
+
+    pub fn central_task_thread(&self, c: &Connection, task: &str) -> rusqlite::Result<String> {
+        self.central_lookup_thread(CentralThreadLookup::ForTask { db: c, task })
+    }
+
+    pub fn central_member_turn(&self, a: &App, c: &Connection, task: &str) -> bool {
+        self.central_turn_is(CentralTurnKind::Member, Some(a), c, task)
+            .unwrap_or(true)
+    }
+
+    pub fn central_limited_turn(
+        &self,
+        a: &App,
+        c: &Connection,
+        task: &str,
+    ) -> rusqlite::Result<bool> {
+        self.central_turn_is(CentralTurnKind::Limited, Some(a), c, task)
+    }
+
+    pub fn central_external_turn(&self, c: &Connection, task: &str) -> rusqlite::Result<bool> {
+        self.central_turn_is(CentralTurnKind::External, None, c, task)
+    }
+
+    pub fn central_same_bot(
+        &self,
+        c: &Connection,
+        headers: &HeaderMap,
+        task: &str,
+    ) -> Result<(), ApiError> {
+        self.central_check_task(CentralTaskCheck::SameBot, c, headers, task)
+    }
+
     pub fn with_policy<T>(
         &self,
         a: &App,
@@ -1648,48 +1700,6 @@ pub trait ExecutionHooks: Send + Sync {
         Box::pin(async { Err("not available".into()) })
     }
 
-    fn ask<'a>(
-        &'a self,
-        _a: &'a App,
-        _computer: &'a str,
-        _request: Value,
-    ) -> BoxFuture<'a, Result<(u16, Value), ApiError>> {
-        Box::pin(async { Err(ApiError(StatusCode::NOT_FOUND, "没有找到".into())) })
-    }
-
-    fn ask_within<'a>(
-        &'a self,
-        _a: &'a App,
-        _computer: &'a str,
-        _request: Value,
-        _wait: Duration,
-    ) -> BoxFuture<'a, Result<(u16, Value), ApiError>> {
-        Box::pin(async { Err(ApiError(StatusCode::NOT_FOUND, "没有找到".into())) })
-    }
-
-    fn provider_ask<'a>(
-        &'a self,
-        _a: &'a App,
-        _computer: &'a str,
-        _owner: Option<String>,
-        _request: Value,
-        #[cfg(unix)] _requester: Option<ProviderRequester>,
-    ) -> BoxFuture<'a, Result<(u16, Value), ApiError>> {
-        Box::pin(async { Err(ApiError(StatusCode::NOT_FOUND, "没有找到".into())) })
-    }
-
-    fn ask_owned<'a>(
-        &'a self,
-        _a: &'a App,
-        _computer: &'a str,
-        _owner: Option<String>,
-        _request: Value,
-        _wait: Duration,
-        #[cfg(unix)] _requester: Option<ProviderRequester>,
-    ) -> BoxFuture<'a, Result<(u16, Value), ApiError>> {
-        Box::pin(async { Err(ApiError(StatusCode::NOT_FOUND, "没有找到".into())) })
-    }
-
     fn ask_for<'a>(
         &'a self,
         _a: &'a App,
@@ -1753,16 +1763,6 @@ pub trait ExecutionHooks: Send + Sync {
         Ok(())
     }
 
-    fn approved_company_space(
-        &self,
-        _a: &App,
-        _bot: &str,
-        _task: &str,
-        _action: &str,
-    ) -> Option<ApiResult> {
-        None
-    }
-
     fn personal_workbench(&self, _a: &App, _bot: &str, _task: &str) -> Result<App, String> {
         Err("现在连不上个人工作台。".into())
     }
@@ -1791,10 +1791,6 @@ pub trait ExecutionHooks: Send + Sync {
         _bot: &str,
         _author: &str,
     ) -> Option<Result<(runner::Access, bool), ApiError>> {
-        None
-    }
-
-    fn private_author(&self, _a: &App, _bot: &str, _task: &str) -> Option<Result<String, String>> {
         None
     }
 
@@ -1996,6 +1992,77 @@ pub trait ExecutionHooks: Send + Sync {
 }
 
 impl dyn ExecutionHooks + '_ {
+    pub fn ask<'a>(
+        &'a self,
+        a: &'a App,
+        computer: &'a str,
+        request: Value,
+    ) -> BoxFuture<'a, Result<(u16, Value), ApiError>> {
+        let wait = ask_wait(&request);
+        self.ask_within(a, computer, request, wait)
+    }
+
+    pub fn ask_within<'a>(
+        &'a self,
+        a: &'a App,
+        computer: &'a str,
+        request: Value,
+        wait: Duration,
+    ) -> BoxFuture<'a, Result<(u16, Value), ApiError>> {
+        self.ask_for(
+            a,
+            computer,
+            None,
+            AskKind::Desktop,
+            request,
+            wait,
+            #[cfg(unix)]
+            None,
+        )
+    }
+
+    pub fn provider_ask<'a>(
+        &'a self,
+        a: &'a App,
+        computer: &'a str,
+        owner: Option<String>,
+        request: Value,
+        #[cfg(unix)] requester: Option<ProviderRequester>,
+    ) -> BoxFuture<'a, Result<(u16, Value), ApiError>> {
+        let wait = ask_wait(&request);
+        self.ask_for(
+            a,
+            computer,
+            owner,
+            AskKind::ProviderVendor,
+            request,
+            wait,
+            #[cfg(unix)]
+            requester,
+        )
+    }
+
+    pub fn ask_owned<'a>(
+        &'a self,
+        a: &'a App,
+        computer: &'a str,
+        owner: Option<String>,
+        request: Value,
+        wait: Duration,
+        #[cfg(unix)] requester: Option<ProviderRequester>,
+    ) -> BoxFuture<'a, Result<(u16, Value), ApiError>> {
+        self.ask_for(
+            a,
+            computer,
+            owner,
+            AskKind::NodeVendor,
+            request,
+            wait,
+            #[cfg(unix)]
+            requester,
+        )
+    }
+
     pub fn desktop_owner_if(
         &self,
         a: &App,
@@ -2220,10 +2287,6 @@ impl ServerHooks for NoopServerHooks {
     }
 
     fn vault(&self) -> &dyn VaultHooks {
-        self
-    }
-
-    fn as_any(&self) -> &(dyn Any + Send + Sync) {
         self
     }
 

@@ -5,6 +5,39 @@ import CoreVideo
 import XCTest
 @testable import GenmubotComputerUse
 
+private extension OwnerStream.ImaAdpcm {
+    static func decode(_ data: Data, channels: Int) -> [Int16] {
+        guard (channels == 1 || channels == 2), data.count >= 4 * channels else { return [] }
+        return data.withUnsafeBytes { raw -> [Int16] in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            var pred = (0..<channels).map { c in
+                Int16(bitPattern: UInt16(bytes[4 * c]) | (UInt16(bytes[4 * c + 1]) << 8))
+            }
+            var idx = (0..<channels).map { c in min(bytes[4 * c + 2], 88) }
+            var out = pred
+            out.reserveCapacity(channels + (bytes.count - 4 * channels) * 2)
+            for i in (4 * channels)..<bytes.count {
+                let packed = bytes[i]
+                let hi = channels - 1
+                out.append(decodeNibble(packed & 0x0F, predictor: &pred[0], stepIndex: &idx[0]))
+                out.append(decodeNibble((packed >> 4) & 0x0F, predictor: &pred[hi], stepIndex: &idx[hi]))
+            }
+            return out
+        }
+    }
+
+    private static func decodeNibble(_ nibble: UInt8, predictor: inout Int16, stepIndex: inout UInt8) -> Int16 {
+        let step = stepTable[Int(stepIndex)]
+        var delta = step >> 3
+        if (nibble & 4) != 0 { delta += step }
+        if (nibble & 2) != 0 { delta += step >> 1 }
+        if (nibble & 1) != 0 { delta += step >> 2 }
+        predictor = Int16(min(max(Int(predictor) + ((nibble & 8) != 0 ? -delta : delta), -32768), 32767))
+        stepIndex = UInt8(min(max(Int(stepIndex) + indexTable[Int(nibble & 0x0F)], 0), 88))
+        return predictor
+    }
+}
+
 final class OwnerStreamTests: XCTestCase {
     func testAPictureIsFramedWithItsSizeKindAndTime() {
         let framed = OwnerStream.frame(Data([9, 8, 7]), key: true, hevc: true, width: 3840, height: 2160, micros: 5)

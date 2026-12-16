@@ -324,11 +324,11 @@ pub(super) fn attachment(s: &State, k: &Kit, file: &Value, key: &str) -> El {
         if open {
             super::content::open_file(s, bot.clone(), id.clone(), name.clone());
         } else {
-            s.dispatch(Action::DownloadFile {
+            s.dispatch(Action::Download(crate::model::DownloadTarget::File {
                 bot: bot.clone(),
                 id: id.clone(),
                 name: name.clone(),
-            });
+            }));
         }
     })
     .on_secondary_press(move |s: &mut State, at, _| {
@@ -428,9 +428,6 @@ pub(super) fn sync_bookmarks(s: &mut State) -> bool {
     let Some(bot_id) = s.selected.as_deref() else {
         return false;
     };
-    if super::quota::sleeping(s, bot_id) {
-        return false;
-    }
     let path = crate::model::bookmarks_path(bot_id);
     if s.panel_cache.contains_key(&path) {
         return false;

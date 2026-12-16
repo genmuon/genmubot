@@ -14,7 +14,7 @@ const ALL_CHANNELS: [Channel; 4] = [
 ];
 
 fn available_channels(s: &State) -> &'static [Channel] {
-    if s.hooks.decorators().includes_feishu_channel() {
+    if s.hooks.policy().includes_feishu_channel {
         &ALL_CHANNELS
     } else {
         &CORE_CHANNELS

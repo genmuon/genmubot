@@ -391,7 +391,7 @@ fn update_self_attendee(event: &Value, status: &str) -> Option<Vec<Value>> {
 pub async fn calendar(State(a): State<App>, Query(query): Query<CalendarQuery>) -> ApiResult {
     let week_offset = query.week_offset.clamp(MIN_WEEK_OFFSET, MAX_WEEK_OFFSET);
     let cal_id = valid_calendar_id(query.calendar_id.as_deref())?;
-    let now = crate::approvals::now();
+    let now = crate::time_util::now();
     let (start, end) = calendar_window(now, week_offset);
     let events_query = BTreeMap::from([
         (

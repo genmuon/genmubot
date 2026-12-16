@@ -2087,7 +2087,6 @@ pub fn market_sample(language: &str) -> Value {
     }
 }
 
-/// Past the free plan: a sleeping Bot in the sidebar and a frozen widget open beside the chat.
 /// The market sheet on one of its pages: "" is the catalog, then detail, owned, selling and the
 /// forms (buy, install, review, publish, listing, profile).
 pub fn market(s: &mut State, page: &str) {
@@ -2167,11 +2166,6 @@ pub fn plans(s: &mut State) {
     s.islands = vec![
         json!({"id":"fixture-ice","name":loc(s, "天气", "Weather", "天気"),"emoji":"⛅","version":"v1"}),
     ];
-    s.boot = json!({"entitlements":{
-        "unlimited":false,"can_choose":false,
-        "limits":{"bots":5,"groups":1,"islands":3},
-        "counts":{"bots":6,"groups":0,"islands":4},
-        "sleeping_bots":["fixture-asleep"],"sleeping_groups":[],"frozen_islands":["fixture-ice"]}});
     view::island_dock::fixture_show(s, "fixture-ice");
 }
 

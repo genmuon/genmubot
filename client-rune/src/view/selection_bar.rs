@@ -387,10 +387,9 @@ pub(crate) fn ask_aside(
     if protected_chat_text(text) || (attach_quote && protected_chat_text(&words)) {
         return Err(protected_chat_notice());
     }
-    // The controller drops a send made while another change, onboarding, or quota gate is active.
+    // The controller drops a send made while another change or onboarding is active.
     if s.onboarding.active()
         || s.local_execution_unavailable()
-        || super::quota::sleeping(s, bot)
         || s.actions
             .iter()
             .any(|action| matches!(action, Action::Send { .. }))

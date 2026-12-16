@@ -1,6 +1,6 @@
 //! Independent attachment IO; slow uploads never hold the main worker's mutation slot.
 //! No job is replayed automatically.
-use super::{Action, Event};
+use super::{Action, Command, Event, UiApply};
 use crate::{
     attachments::{self, UploadFile},
     model::AttachmentScope,
@@ -10,7 +10,7 @@ use std::{
     collections::{HashMap, HashSet, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, Weak,
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
@@ -292,26 +292,24 @@ impl Uploads {
         }
     }
 
-    fn spawn_event(&self, work: impl FnOnce(&mpsc::Sender<Event>) -> Event + Send + 'static) {
-        let output = self.results.clone();
-        self.pool.spawn(move || {
-            let event = work(&output);
-            let _ = output.send(event);
-        });
+    pub(super) fn spawn_boxed(&self, job: Box<dyn FnOnce() + Send>) {
+        self.pool.spawn(job);
     }
 
-    fn spawn_api<C, T>(
+    pub(super) fn run_ui(
         &self,
-        api: Result<Api, String>,
-        ctx: C,
-        run: impl FnOnce(Api, &C) -> Result<T, String> + Send + 'static,
-        event: impl FnOnce(C, Result<T, String>) -> Event + Send + 'static,
-    ) where
-        C: Send + 'static,
-    {
-        self.spawn_event(move |_| {
-            let reply = api.and_then(|client| run(client, &ctx));
-            event(ctx, reply)
+        wake: Weak<mpsc::Sender<Command>>,
+        work: impl FnOnce(&dyn Fn(UiApply)) -> UiApply + Send + 'static,
+    ) {
+        let output = self.results.clone();
+        self.pool.spawn(move || {
+            let emit = |apply: UiApply| {
+                let _ = output.send(Event::Ui(apply));
+                super::worker::wake_worker(&wake);
+            };
+            let final_apply = work(&emit);
+            let _ = output.send(Event::Ui(final_apply));
+            super::worker::wake_worker(&wake);
         });
     }
 
@@ -322,42 +320,6 @@ impl Uploads {
             let _write = write;
             let _ = output.send(work());
         });
-    }
-
-    pub(super) fn space(&self, request: crate::view::space::Request, api: Result<Api, String>) {
-        self.spawn_api(
-            api,
-            request,
-            |client, r| crate::view::space::run(&client, &r.op),
-            |request, reply| Event::Space { request, reply },
-        );
-    }
-
-    pub(super) fn read_market(&self, read: crate::view::market::Read, api: Result<Api, String>) {
-        self.spawn_api(
-            api,
-            read,
-            |client, r| {
-                if client.session() != Some(r.session) || !client.is_current() {
-                    return Err("后台已经重启，请重新读取市场。".into());
-                }
-                client.get_slow(&r.path()?, 30)
-            },
-            |read, reply| Event::MarketRead { read, reply },
-        );
-    }
-
-    pub(super) fn read_background(
-        &self,
-        read: crate::view::bot_details::background::Read,
-        api: Result<Api, String>,
-    ) {
-        self.spawn_api(
-            api,
-            read,
-            |client, r| crate::view::bot_details::background::fetch(&client, r),
-            |read, result| Event::BackgroundRead { read, result },
-        );
     }
 
     pub(super) fn drain(&mut self, mut emit: impl FnMut(Event)) {
@@ -394,227 +356,27 @@ impl Uploads {
         });
     }
 
-    pub(super) fn read_local_chats(
-        &self,
-        read: crate::view::local_chats::Read,
-        api: Result<Api, String>,
-    ) {
-        self.spawn_api(
-            api,
-            read,
-            |client, r| crate::view::local_chats::fetch(&client, r),
-            |read, reply| Event::LocalChatsRead { read, reply },
-        );
-    }
-
-    pub(super) fn read_connector_widget(
-        &self,
-        session: u32,
-        path: String,
-        api: Result<Api, String>,
-    ) {
-        self.spawn_api(
-            api,
-            path,
-            |client, p| crate::view::connector_widget::fetch(&client, p),
-            move |path, value| Event::ConnectorWidgetRead {
-                session,
-                path,
-                value,
-            },
-        );
-    }
-
-    /// A Notion page saved or deleted: as slow as Notion is, and answered as a read is.
-    pub(super) fn write_connector_widget(
-        &self,
-        session: u32,
-        path: String,
-        body: serde_json::Value,
-        api: Result<Api, String>,
-    ) {
-        self.spawn_api(
-            api,
-            path,
-            move |client, p| client.post_slow(p, body, 60),
-            move |path, value| Event::ConnectorWidgetRead {
-                session,
-                path,
-                value,
-            },
-        );
-    }
-
-    pub(super) fn read_chat_models(
-        &self,
-        session: u32,
-        path: String,
-        read: u64,
-        api: Result<Api, String>,
-    ) {
-        self.spawn_api(
-            api,
-            path,
-            |client, p| client.get_slow(p, 55),
-            move |path, value| Event::ChatModels {
-                session,
-                path,
-                read,
-                value,
-            },
-        );
-    }
-
     pub(super) fn read_panel(&mut self, session: u32, path: String, api: Result<Api, String>) {
         // Selecting a shared Bot and opening Access can request the same catalogue.
         let catalogue = crate::model::team_connectors_read(&path);
         if catalogue && !self.catalogues.insert((session, path.clone())) {
             return;
         }
-        self.spawn_api(
-            api,
-            path,
-            move |client, p| {
+        let output = self.results.clone();
+        self.pool.spawn(move || {
+            let value = api.and_then(|client| {
                 if catalogue {
-                    client.get(p)
+                    client.get(&path)
                 } else {
-                    client.get_slow(p, 30)
+                    client.get_slow(&path, 30)
                 }
-            },
-            move |path, value| Event::PanelFor {
-                session,
-                path,
-                value,
-            },
-        );
-    }
-
-    pub(super) fn export_thread_copy(&self, session: u32, path: String, api: Result<Api, String>) {
-        self.spawn_api(
-            api,
-            path,
-            |client, p| {
-                client.get_slow(p, 30).and_then(|value| {
-                    value["markdown"]
-                        .as_str()
-                        .filter(|md| !md.is_empty())
-                        .map(str::to_owned)
-                        .ok_or_else(|| genmubot_client_core::i18n::t("导出内容为空。", &[]))
-                })
-            },
-            move |_, result| Event::ThreadExportCopied { session, result },
-        );
-    }
-
-    pub(super) fn read_github_preview(
-        &self,
-        session: u32,
-        read: crate::model::GithubPreviewRead,
-        api: Result<Api, String>,
-    ) {
-        self.spawn_api(
-            api,
-            read,
-            |client, r| client.get_slow(&r.path, 30),
-            move |read, value| Event::GithubPreviewRead {
-                session,
-                read,
-                value,
-            },
-        );
-    }
-
-    pub(super) fn read_vault_item(
-        &self,
-        session: u32,
-        path: String,
-        ticket: String,
-        api: Result<Api, String>,
-    ) {
-        self.spawn_api(
-            api,
-            path,
-            |client, p| client.get_slow(p, 30),
-            move |path, value| Event::VaultItem {
-                session,
-                path,
-                ticket,
-                value,
-            },
-        );
-    }
-
-    pub(super) fn read_repositories(
-        &self,
-        read: crate::view::repositories::Read,
-        api: Result<Api, String>,
-    ) {
-        self.spawn_api(
-            api,
-            read,
-            |client, r| crate::view::repositories::fetch(&client, r),
-            |read, reply| Event::RepositoryRead { read, reply },
-        );
-    }
-
-    pub(super) fn read_connector_repositories(
-        &self,
-        read: crate::view::panels::connections::RepositoryRead,
-        api: Result<Api, String>,
-    ) {
-        self.spawn_api(
-            api,
-            read,
-            |client, r| client.get_slow(r.path, 30),
-            |read, reply| Event::ConnectorRepositories { read, reply },
-        );
-    }
-
-    pub(super) fn read_bot_pulls(
-        &self,
-        read: crate::view::bot_pulls::Read,
-        api: Result<Api, String>,
-    ) {
-        self.spawn_event(move |output| {
-            let reply = api.and_then(|client| {
-                crate::view::bot_pulls::fetch(&client, &read, |links| {
-                    let _ = output.send(Event::BotPullsRead {
-                        read: read.clone(),
-                        reply: Ok(links),
-                    });
-                })
             });
-            Event::BotPullsRead { read, reply }
+            let _ = output.send(Event::PanelFor {
+                session,
+                path,
+                value,
+            });
         });
-    }
-
-    pub(super) fn screen(
-        &self,
-        request: crate::view::panels::screen::Request,
-        api: Result<Api, String>,
-    ) {
-        self.spawn_api(
-            api,
-            request,
-            |client, r| crate::view::panels::screen::fetch(&client, r),
-            |request, reply| Event::Screen { request, reply },
-        );
-    }
-
-    pub(super) fn wait_connector(
-        &self,
-        request: crate::view::panels::connections::Request,
-        api: Result<Api, String>,
-    ) {
-        self.spawn_api(
-            api,
-            request,
-            |client, r| r.execute(&client),
-            |request, reply| Event::Connector {
-                scope: request.scope,
-                reply,
-            },
-        );
     }
 }
 
@@ -718,42 +480,38 @@ fn upload(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::State;
 
     #[test]
-    fn connector_widget_read_error_keeps_its_session() {
+    fn run_ui_wakes_worker_and_preserves_session_gating() {
         let uploads = Uploads::new();
-        uploads.read_connector_widget(
-            7,
-            "/connector-widgets/calendar".into(),
-            Err("previous session ended".into()),
-        );
-        let event = uploads
-            .replies
-            .recv_timeout(std::time::Duration::from_secs(2))
-            .unwrap();
-        assert!(matches!(event,
-            Event::ConnectorWidgetRead { session: 7, path, value: Err(error) }
-            if path == "/connector-widgets/calendar" && error == "previous session ended"));
-    }
-
-    #[test]
-    fn export_thread_copy_runs_off_worker_and_keeps_its_session() {
-        let uploads = Uploads::new();
-        uploads.export_thread_copy(
-            9,
-            "/bots/b1/export".into(),
-            Err("previous session ended".into()),
-        );
-        let event = uploads
-            .replies
-            .recv_timeout(std::time::Duration::from_secs(2))
-            .unwrap();
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let cmd_tx = Arc::new(cmd_tx);
+        uploads.run_ui(Arc::downgrade(&cmd_tx), |_| {
+            UiApply::state(|state| {
+                super::super::apply_connector_widget_read(
+                    state,
+                    7,
+                    "/connector-widgets/calendar".into(),
+                    Err("previous session ended".into()),
+                )
+            })
+        });
         assert!(matches!(
-            event,
-            Event::ThreadExportCopied {
-                session: 9,
-                result: Err(error),
-            } if error == "previous session ended"
+            cmd_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            Command::Wake
         ));
+        let Event::Ui(apply) = uploads
+            .replies
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+        else {
+            panic!("expected Event::Ui");
+        };
+        let mut stale_state = State {
+            backend_session: Some(8),
+            ..State::default()
+        };
+        assert!(!apply.run(&mut stale_state, &mut rune::Tx::default()));
     }
 }

@@ -156,6 +156,7 @@ impl Hub {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn work_poll(
         &self,

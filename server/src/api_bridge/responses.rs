@@ -4,9 +4,9 @@ use super::{
     scrub_text, truncate_utf8, CallError, ContentBlock, OpenAiStream, OpenAiToolCallAcc, Step,
     MAX_ERROR_MSG_BYTES,
 };
+use crate::bridge_shared::EventSink;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use tokio::io::AsyncWrite;
 
 pub(super) type Reasoning = BTreeMap<String, Vec<Value>>;
 
@@ -51,9 +51,9 @@ pub(super) fn push_step(input: &mut Vec<Value>, step: &Step, replay: &Reasoning)
 impl OpenAiStream {
     /// Only the completed response can authorize a tool call. Argument deltas and
     /// output_item.done events can precede an interruption or a failed response.
-    pub(super) async fn response_event<W: AsyncWrite + Unpin>(
+    pub(super) async fn response_event(
         &mut self,
-        out: &mut W,
+        out: &mut dyn EventSink,
         mut event: Value,
         replay: &mut Reasoning,
         api_key: &str,

@@ -133,10 +133,6 @@ fn send(
         s.error = Some(tr("现在发不出去，稍后再试"));
         return false;
     }
-    if super::quota::sleeping(s, &target.bot) {
-        super::quota::open_upgrade(s);
-        return false;
-    }
     if vault_command(text).is_some()
         || reply
             .as_ref()

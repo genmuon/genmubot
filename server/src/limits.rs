@@ -1,6 +1,6 @@
 //! What's left of each subscription right now, for the menu bar, the tray and the usage page.
 //! Each CLI answers for itself, so this never reads, holds or sends a login.
-use crate::{approvals, providers, usage, ApiResult, App};
+use crate::{providers, usage, ApiResult, App};
 use axum::{
     extract::{Query, State},
     Json,
@@ -71,7 +71,7 @@ impl Limits {
         {
             return None;
         }
-        let now = approvals::now();
+        let now = crate::time_util::now();
         {
             let mut feeds = self.feeds.lock().unwrap();
             let feed = feeds.entry(provider).or_default();
@@ -88,7 +88,7 @@ impl Limits {
                 "antigravity" => antigravity(&a).await,
                 _ => codex(&a, &a.probes).await,
             };
-            limits.heard(provider, found, approvals::now());
+            limits.heard(provider, found, crate::time_util::now());
         }))
     }
     fn heard(&self, provider: &'static str, found: Option<Vec<Value>>, now: i64) {
@@ -104,7 +104,7 @@ impl Limits {
     }
     /// A window that has reset says nothing about now.
     pub fn current(&self) -> Vec<Value> {
-        let now = approvals::now();
+        let now = crate::time_util::now();
         let feeds = self.feeds.lock().unwrap();
         let mut found = Vec::new();
         for (provider, _) in COLORS {
@@ -136,7 +136,7 @@ async fn claude(a: &crate::App) -> Option<Vec<Value>> {
     let usage = answer["response"]["response"]
         .as_object()
         .map(|usage| usage.get("rate_limits").cloned().unwrap_or_default())?;
-    Some(claude_limits(&usage, approvals::now()))
+    Some(claude_limits(&usage, crate::time_util::now()))
 }
 fn limit(provider: &str, id: String, name: String, now: i64, windows: Vec<Value>) -> Option<Value> {
     (!windows.is_empty()).then(
@@ -211,7 +211,7 @@ async fn codex(a: &crate::App, probes: &providers::Probes) -> Option<Vec<Value>>
         let _one = probes.codex.lock().await;
         providers::codex_control(a, CODEX_ASK).await?
     };
-    Some(codex_limits(&answer["result"], approvals::now()))
+    Some(codex_limits(&answer["result"], crate::time_util::now()))
 }
 fn codex_windows(rate: &Value, now: i64) -> Vec<Value> {
     ["primary", "secondary"]
@@ -315,7 +315,10 @@ async fn antigravity(a: &App) -> Option<Vec<Value>> {
         15,
     )
     .await?;
-    antigravity_limits(&serde_json::from_slice(&output).ok()?, approvals::now())
+    antigravity_limits(
+        &serde_json::from_slice(&output).ok()?,
+        crate::time_util::now(),
+    )
 }
 
 /// Verified command results contain buckets grouped by pool, not one account-wide balance.
@@ -487,7 +490,7 @@ pub async fn route(State(a): State<App>, Query(on): Query<providers::On>) -> Api
             serde_json::from_value(there["limits"].take()).unwrap_or_default()
         }
     };
-    Ok(Json(board(&limits, approvals::now())))
+    Ok(Json(board(&limits, crate::time_util::now())))
 }
 pub async fn here(State(a): State<App>) -> ApiResult {
     Ok(Json(json!({"limits": checked(&a).await})))
@@ -627,7 +630,7 @@ mod tests {
     #[test]
     fn a_window_that_has_reset_is_dropped() {
         let limits = Limits::default();
-        let now = approvals::now();
+        let now = crate::time_util::now();
         limits
             .feeds
             .lock()
@@ -667,7 +670,7 @@ mod antigravity_tests {
 
     #[test]
     fn antigravity_has_separate_pools_and_uses_the_strictest_window_for_the_sidebar() {
-        let now = approvals::now();
+        let now = crate::time_util::now();
         let limits = antigravity_limits(&reply(now), now).unwrap();
         assert_eq!(limits.len(), 2);
         let data = board(&limits, now);
@@ -697,7 +700,7 @@ mod antigravity_tests {
 
     #[test]
     fn antigravity_distinguishes_read_errors_from_no_subscription_and_zero_remaining() {
-        let now = approvals::now();
+        let now = crate::time_util::now();
         let mut output = reply(now);
         output["command"]["data"]["groups"][0]["buckets"][0]["remaining_fraction"] = json!(0);
         let limits = antigravity_limits(&output, now).unwrap();

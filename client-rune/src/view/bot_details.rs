@@ -70,7 +70,6 @@ pub struct DetailsState {
     pub(super) avatar_look: super::bot_avatar::Look,
     avatar_origin: Value,
     pub confirm: Option<Confirmation>,
-    pub runs: HashSet<String>,
     pub reading: HashSet<String>,
     pub errors: HashMap<String, String>,
     pub next_poll: Option<Instant>,
@@ -96,7 +95,6 @@ impl Default for DetailsState {
             avatar_look: Default::default(),
             avatar_origin: Value::Null,
             confirm: None,
-            runs: HashSet::new(),
             reading: HashSet::new(),
             errors: HashMap::new(),
             next_poll: None,
@@ -281,7 +279,6 @@ fn reset_page(s: &mut State) {
     s.bot_details.renaming = false;
     s.bot_details.avatar_editing = false;
     s.bot_details.next_poll = None;
-    s.bot_details.runs.clear();
     s.bot_details.library = Default::default();
 }
 pub(super) fn side_closed(s: &mut State) {
@@ -350,6 +347,16 @@ fn request(s: &mut State, action: BotAction, resource: Resource) {
         queue(s, action);
     }
 }
+pub(super) fn read_routines(s: &mut State, bot: &str) {
+    if !s.ready && !s.fixture {
+        return;
+    }
+    let path = Resource::Routines(bot.into()).path();
+    if s.bot_details.reading.insert(path.clone()) {
+        s.bot_details.errors.remove(&path);
+        s.dispatch(Action::ReadPanel(path));
+    }
+}
 pub(super) fn select_tab(s: &mut State, tab: Tab) {
     if s.bot_details.tab != Some(tab) {
         channels::reset(s);
@@ -372,7 +379,7 @@ pub(super) fn select_tab(s: &mut State, tab: Tab) {
     match tab {
         Tab::Access => {
             if found["team"]["role"] == "admin"
-                && let Some(org_path) = s.hooks.navigation().team_org_path()
+                && let Some(org_path) = s.hooks.policy().team_org_path
             {
                 s.dispatch(Action::ReadPanel(org_path.into()));
             }
@@ -405,11 +412,7 @@ pub(super) fn select_tab(s: &mut State, tab: Tab) {
             read_access_computers(s, &bot);
             s.bot_details.next_poll = Some(Instant::now() + ACCESS_REFRESH);
         }
-        Tab::Routines => request(
-            s,
-            BotAction::ReadRoutines { bot: bot.clone() },
-            Resource::Routines(bot),
-        ),
+        Tab::Routines => read_routines(s, &bot),
         Tab::Library => library::read(s, &bot),
         Tab::Memory | Tab::Profile => {}
     }
@@ -1503,14 +1506,18 @@ fn confirm(s: &State, k: &Kit, bot: &Value, width: f32) -> Option<(El, f32)> {
                 computer: computer.clone(),
                 copy: *copy,
             },
-            Confirmation::DeleteRoutine(routine) => BotAction::DeleteRoutine {
-                bot: id.clone(),
-                routine: routine.clone(),
-                intent: Intent::DeleteRoutine {
-                    bot: id.clone(),
-                    routine: routine.clone(),
-                },
-            },
+            Confirmation::DeleteRoutine(routine) => {
+                if locked(s) || s.computer_move_pending(&id) {
+                    return;
+                }
+                s.bot_details.confirm = None;
+                s.error = None;
+                s.dispatch(Action::Routine {
+                    bot_id: id.clone(),
+                    change: crate::model::RoutineChange::Delete(routine.clone()),
+                });
+                return;
+            }
         };
         queue(s, action);
     };
@@ -1588,16 +1595,6 @@ fn resource_for(action: &BotAction) -> Option<Resource> {
         BotAction::ReadComputers { .. }
         | BotAction::SetComputerControl { .. }
         | BotAction::RequestComputerPermissions { .. } => Resource::Computers,
-        BotAction::ReadRoutines { .. }
-        | BotAction::SetRoutineEnabled { .. }
-        | BotAction::SetRoutineQuiet { .. }
-        | BotAction::RunRoutineNow { .. }
-        | BotAction::RetryRoutine { .. }
-        | BotAction::DeleteRoutine { .. } => Resource::Routines(id),
-        BotAction::ReadRoutineRuns { routine, .. } => Resource::RoutineRuns {
-            bot: id,
-            routine: routine.clone(),
-        },
         BotAction::ReadProcesses { .. } | BotAction::StopProcess { .. } => Resource::Processes(id),
         BotAction::RevokeComputerGrant { .. } => Resource::ComputerGrants(id),
         _ => Resource::Bot(id),
@@ -1671,24 +1668,6 @@ pub fn apply_result(s: &mut State, result: &BotResult) {
         Effect::Updated | Effect::ComputerChanged(_) => {
             s.bot_details.confirm = None;
         }
-        Effect::RoutineChanged { bot, routine } => {
-            s.bot_details.confirm = None;
-            if s.bot_details.bot.as_deref() == Some(bot.as_str())
-                && s.bot_details.runs.contains(routine)
-            {
-                request(
-                    s,
-                    BotAction::ReadRoutineRuns {
-                        bot: bot.clone(),
-                        routine: routine.clone(),
-                    },
-                    Resource::RoutineRuns {
-                        bot: bot.clone(),
-                        routine: routine.clone(),
-                    },
-                );
-            }
-        }
         Effect::ComputerGrantRevoked(bot) => {
             if let Some(current) = s
                 .bots
@@ -1760,23 +1739,17 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
     };
     match s.bot_details.tab {
         Some(Tab::Routines) => {
-            request(
-                s,
-                BotAction::ReadRoutines { bot: bot.clone() },
-                Resource::Routines(bot.clone()),
-            );
-            for routine in s.bot_details.runs.clone() {
-                request(
-                    s,
-                    BotAction::ReadRoutineRuns {
-                        bot: bot.clone(),
-                        routine: routine.clone(),
-                    },
-                    Resource::RoutineRuns {
-                        bot: bot.clone(),
-                        routine,
-                    },
-                );
+            read_routines(s, &bot);
+            let is_team_bot = s
+                .bots
+                .iter()
+                .find(|item| item["id"].as_str() == Some(bot.as_str()))
+                .is_some_and(|b| b["team"].is_object())
+                || s.team().is_some();
+            for routine in s.routines.runs.clone() {
+                s.dispatch(Action::ReadPanel(
+                    super::panels::routines::runs_request_path(&routine, &bot, is_team_bot),
+                ));
             }
         }
         Some(Tab::Access) if s.bot_details.access_page == access::Page::Home => {

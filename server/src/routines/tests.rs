@@ -87,7 +87,7 @@ async fn consecutive_failures_notify_once_then_pause_at_three() {
             .unwrap()
             .query_row("SELECT count(*) FROM tasks", [], |r| r.get(0))
             .unwrap();
-    tick(&a, approvals::now() + 3600).unwrap();
+    tick(&a, crate::time_util::now() + 3600).unwrap();
     assert!(run_now(State(a.clone()), HeaderMap::new(), Path(id))
         .await
         .is_err());
@@ -145,8 +145,8 @@ async fn manually_resuming_clears_failure_state_and_waits_for_the_next_slot() {
     assert_eq!(resumed["enabled"], true);
     assert_eq!(resumed["failure_count"], 0);
     assert_eq!(resumed["last_error"], Value::Null);
-    assert!(resumed["next_run_at"].as_i64().unwrap() > approvals::now());
-    tick(&a, approvals::now()).unwrap();
+    assert!(resumed["next_run_at"].as_i64().unwrap() > crate::time_util::now());
+    tick(&a, crate::time_util::now()).unwrap();
     assert_eq!(
         a.db.lock()
             .unwrap()
@@ -247,7 +247,7 @@ fn bad_schedules_are_refused() {
 }
 #[test]
 fn next_run_is_after_now_and_on_the_minute() {
-    let now = approvals::now();
+    let now = crate::time_util::now();
     let next = next_after("* * * * *", now).unwrap();
     assert!(next > now && next <= now + 60);
     assert_eq!(next % 60, 0);
@@ -319,7 +319,7 @@ async fn missed_slots_fire_once_and_never_stack() {
 #[tokio::test]
 async fn a_one_off_runs_once_then_turns_off_and_waits_while_busy() {
     let a = fixture();
-    let at = approvals::now() + 3600;
+    let at = crate::time_util::now() + 3600;
     let id = create_shared(
         &a.db.lock().unwrap(),
         "b",
@@ -367,7 +367,7 @@ async fn a_one_off_runs_once_then_turns_off_and_waits_while_busy() {
 #[tokio::test]
 async fn an_overdue_one_off_can_be_disabled_before_the_scheduler_fires() {
     let a = fixture();
-    let now = approvals::now();
+    let now = crate::time_util::now();
     let at = now - 60;
     let id = {
         let c = a.db.lock().unwrap();
@@ -400,7 +400,7 @@ async fn an_overdue_one_off_can_be_disabled_before_the_scheduler_fires() {
 #[tokio::test]
 async fn running_a_one_off_early_consumes_its_only_run() {
     let a = fixture();
-    let at = approvals::now() + 3600;
+    let at = crate::time_util::now() + 3600;
     let id = {
         let c = a.db.lock().unwrap();
         let made = create_shared(&c, "b", "看效果", ONCE, at, "看广告", false).unwrap();
@@ -486,7 +486,7 @@ async fn a_panic_holding_the_database_does_not_stop_the_scheduler() {
     })
     .join();
     assert!(a.db.is_poisoned());
-    tick(&a, approvals::now()).unwrap();
+    tick(&a, crate::time_util::now()).unwrap();
     approvals::sweep_app(&a).unwrap();
     assert!(!a.db.is_poisoned());
 }
@@ -597,7 +597,7 @@ async fn pausing_stops_firing_and_resuming_skips_missed_slots() {
     )
     .await
     .unwrap();
-    tick(&a, approvals::now() + 3600).unwrap();
+    tick(&a, crate::time_util::now() + 3600).unwrap();
     assert_eq!(
         a.db.lock()
             .unwrap()
@@ -616,7 +616,7 @@ async fn pausing_stops_firing_and_resuming_skips_missed_slots() {
     )
     .await
     .unwrap();
-    assert!(resumed["next_run_at"].as_i64().unwrap() > approvals::now() - 1);
+    assert!(resumed["next_run_at"].as_i64().unwrap() > crate::time_util::now() - 1);
     let gone = delete_route(State(a), HeaderMap::new(), Path(id))
         .await
         .unwrap();
@@ -661,7 +661,7 @@ async fn a_watching_routine_wakes_once_for_what_others_change_in_its_folder() {
             .map(Result::unwrap)
             .collect()
     };
-    let at = approvals::now();
+    let at = crate::time_util::now();
 
     // The Bot's own writes, and what is outside the folder, wake nothing.
     let own = space::live::ChangeAuthor::Bot {
@@ -788,7 +788,7 @@ async fn watch_matches_author_by_id_and_never_swallows_external_or_unnamed_edits
             .execute("UPDATE tasks SET status='completed'", [])
             .unwrap();
     };
-    let at = approvals::now();
+    let at = crate::time_util::now();
 
     // (b) The watching Bot's own edit does not wake itself even after being renamed.
     a.db.lock()
@@ -960,7 +960,7 @@ async fn create_watch_and_watch_route_reject_traded_and_room_bots() {
 }
 
 fn future_local_time(offset_secs: i64) -> String {
-    let target = approvals::now() + offset_secs;
+    let target = crate::time_util::now() + offset_secs;
     // SAFETY: an all-zero libc::tm is valid, and localtime_r/localtime_s only write into the
     // `tm` we pass, reading `time`; both are live locals.
     let t = unsafe {
@@ -1010,7 +1010,7 @@ async fn create_route_creates_cron_once_and_watch_and_rejects_invalid_payloads()
     assert_eq!(cron_r["quiet"], true);
     assert_eq!(cron_r["enabled"], true);
     assert_eq!(cron_r["watch"], Value::Null);
-    assert!(cron_r["next_run_at"].as_i64().unwrap() > approvals::now());
+    assert!(cron_r["next_run_at"].as_i64().unwrap() > crate::time_util::now());
 
     // @once
     let Json(once_r) = create_route(
@@ -1031,7 +1031,7 @@ async fn create_route_creates_cron_once_and_watch_and_rejects_invalid_payloads()
     .unwrap();
     assert_eq!(once_r["schedule"], ONCE);
     assert_eq!(once_r["watch"], Value::Null);
-    assert!(once_r["next_run_at"].as_i64().unwrap() > approvals::now());
+    assert!(once_r["next_run_at"].as_i64().unwrap() > crate::time_util::now());
 
     // watch mine/ (including now: true)
     let Json(watch_mine) = create_route(
@@ -1263,7 +1263,7 @@ async fn patch_updates_name_prompt_schedule_at_watch_enabled_and_quiet() {
     .unwrap();
     assert_eq!(back_cron["schedule"], "0 9 * * *");
     assert_eq!(back_cron["watch"], Value::Null);
-    assert!(back_cron["next_run_at"].as_i64().unwrap() > approvals::now());
+    assert!(back_cron["next_run_at"].as_i64().unwrap() > crate::time_util::now());
     let watch_rows: i64 =
         a.db.lock()
             .unwrap()
@@ -1290,7 +1290,7 @@ async fn patch_updates_name_prompt_schedule_at_watch_enabled_and_quiet() {
     assert_eq!(once["schedule"], ONCE);
     assert_eq!(once["last_run_at"], Value::Null);
 
-    fired(&a, &id, approvals::now());
+    fired(&a, &id, crate::time_util::now());
     let consumed = get(&a.db.lock().unwrap(), &id).unwrap();
     assert_eq!(consumed["enabled"], false);
     assert!(consumed["last_run_at"].is_i64());
@@ -1432,7 +1432,7 @@ async fn soft_deleted_bots_are_blocked_on_all_routine_routes_and_scheduler() {
         .as_str()
         .unwrap()
         .to_owned();
-    let due_at = approvals::now() + 3600;
+    let due_at = crate::time_util::now() + 3600;
     {
         let c = a.db.lock().unwrap();
         c.execute(
@@ -1621,7 +1621,7 @@ async fn editing_already_enabled_watch_routine_preserves_pending_next_run_at() {
         .unwrap()
         .to_owned();
 
-    let at = approvals::now();
+    let at = crate::time_util::now();
     space::tools::write(&a, "客户/询价.md", "新询价", None, "小明").unwrap();
     tick(&a, at).unwrap();
     assert_eq!(
@@ -1663,7 +1663,7 @@ async fn editing_already_enabled_watch_routine_preserves_pending_next_run_at() {
 #[test]
 fn impossible_cron_schedule_fails_fast() {
     let started = std::time::Instant::now();
-    let result = next_after("0 0 31 2 *", approvals::now());
+    let result = next_after("0 0 31 2 *", crate::time_util::now());
     let elapsed = started.elapsed();
     assert!(result.is_err());
     assert!(

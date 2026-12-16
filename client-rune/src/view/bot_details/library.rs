@@ -217,11 +217,11 @@ fn sent(s: &State, k: &Kit, bot: &str) -> El {
             open,
             move |s| {
                 if current(s, &target) {
-                    s.dispatch(Action::DownloadFile {
+                    s.dispatch(Action::Download(crate::model::DownloadTarget::File {
                         bot: target.clone(),
                         id: file.clone(),
                         name: title.clone(),
-                    });
+                    }));
                 }
             },
         ));
@@ -369,11 +369,11 @@ fn folder(s: &State, k: &Kit, bot: &str) -> El {
                 open,
                 move |s| {
                     if current(s, &target) {
-                        s.dispatch(Action::DownloadWorkspaceFile {
+                        s.dispatch(Action::Download(crate::model::DownloadTarget::Workspace {
                             bot: target.clone(),
                             path: file.clone(),
                             name: title.clone(),
-                        });
+                        }));
                     }
                 },
             ));

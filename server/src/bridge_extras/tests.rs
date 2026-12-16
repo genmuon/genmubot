@@ -281,15 +281,11 @@ fn html_to_text_decodes_entities_and_preserves_block_structure() {
 }
 
 #[test]
-fn entity_decoding_keeps_html_extensions_out_of_xml() {
+fn entity_decoding_handles_html_numeric_and_invalid_entities() {
     let mixed = "a&&amp;&#33;&#x754C;&nbsp;&bad;&#0;z";
     assert_eq!(
         decode_entities(mixed, decode_html_entity),
         "a&&!界 &bad;&#0;z"
-    );
-    assert_eq!(
-        decode_entities(mixed, decode_xml_entity),
-        "a&&!界&nbsp;&bad;&#0;z"
     );
 }
 
@@ -1114,10 +1110,6 @@ fn extract_html_attr_handles_malformed_slashes_and_gt_without_hanging() {
         Some("B2")
     );
     assert_eq!(extract_html_attr(r#"> r="after""#, "r"), None);
-    assert_eq!(
-        extract_xml_prefixed_attr(r#"name="S1" ns0:id="rId7""#, "id").as_deref(),
-        Some("rId7")
-    );
 }
 
 #[test]
@@ -1405,7 +1397,7 @@ fn office_p2_fidelity_docx_altcontent_nested_tables_xlsx_targets_pptx_presentati
 
     // 2. XLSX: backslash/dot-slash targets, non-`r:` rels prefix, inlineStr `<rPh>` skipped.
     assert_eq!(
-        normalize_ooxml_target("xl", r".\worksheets\sheet1.xml"),
+        genmubot_collab::ooxml::resolve_target("xl", r".\worksheets\sheet1.xml"),
         "xl/worksheets/sheet1.xml"
     );
     let wb = r#"<workbook xmlns:ns0="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="AltNs" sheetId="1" ns0:id="rId9"/></sheets></workbook>"#;

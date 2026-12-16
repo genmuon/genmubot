@@ -5,8 +5,9 @@ use super::cdp::{validate_surface_input, CdpError};
 #[cfg(test)]
 use super::types::SurfaceButton;
 use super::types::{SurfaceCmd, SurfaceInput, SurfaceReplyPayload};
-use super::{SurfaceError, SurfaceProvider, VirtualBrowserStatus, VirtualSurfaceManager};
+use super::{SurfaceError, VirtualBrowserStatus, VirtualSurfaceManager};
 use crate::computer::ScreenInput;
+#[cfg(test)]
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -202,6 +203,7 @@ pub async fn handle_browser(
 }
 
 /// Parses and validates an incoming Remote Screen input JSON payload into a [`SurfaceInput`].
+#[cfg(test)]
 pub fn parse_surface_input(input_json: &Value) -> Result<SurfaceInput, String> {
     let invalid = |err| format!("invalid surface input: {err}");
     // The bridge accepts string display IDs. The screen endpoint also normalizes numeric IDs.

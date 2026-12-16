@@ -196,7 +196,6 @@ fn activity(s: &State, bot: &Value) -> frames::Activity {
             && !s.composer.text.is_empty(),
         idle: true,
         blink: true,
-        sleeping: crate::view::quota::sleeping(s, bot["id"].as_str().unwrap_or_default()),
         ..Default::default()
     }
 }
@@ -1130,7 +1129,7 @@ fn stage<S: 'static>(
                 .scale(1.0 - angle.abs() / 400.0)
                 .child(bob),
         );
-    if activity.cat || activity.sleeping {
+    if activity.cat {
         for (index, (offset, opacity)) in track.zzz.iter().enumerate() {
             drawing = drawing.child(
                 text("z")

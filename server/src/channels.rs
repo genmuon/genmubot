@@ -486,7 +486,7 @@ pub fn record_approval_message(
     Ok(c.execute(
         "INSERT OR IGNORE INTO channel_approval_messages(link_id,msg_id,action_id,decision,created_at)
          VALUES(?1,?2,?3,?4,?5)",
-        params![link_id, msg_id, action_id, decision, approvals::now()],
+        params![link_id, msg_id, action_id, decision, crate::time_util::now()],
     )? == 1)
 }
 
@@ -978,7 +978,10 @@ fn pending_approval_summary(
     let Some((connector, request, status, expires_at)) = row else {
         return Ok(PendingApprovalState::Missing);
     };
-    if connector == approvals::QUESTION || status != "pending" || expires_at <= approvals::now() {
+    if connector == approvals::QUESTION
+        || status != "pending"
+        || expires_at <= crate::time_util::now()
+    {
         return Ok(PendingApprovalState::Resolved);
     }
     let request_val: Value = serde_json::from_str(&request).unwrap_or_default();
@@ -1030,7 +1033,7 @@ fn asked(c: &Connection, task: &str) -> rusqlite::Result<bool> {
 fn card_waiting(c: &Connection, action: &str) -> rusqlite::Result<bool> {
     c.query_row(
         "SELECT EXISTS(SELECT 1 FROM connector_actions WHERE id=?1 AND status='pending' AND expires_at>?2)",
-        params![action, approvals::now()],
+        params![action, crate::time_util::now()],
         |r| r.get(0),
     )
 }
@@ -1655,7 +1658,7 @@ fn pending_approvals_for_channel(
         .query_map(
             params![
                 bot,
-                approvals::now(),
+                crate::time_util::now(),
                 approvals::QUESTION,
                 direct_prefix,
                 approved_prefix,
@@ -1708,7 +1711,7 @@ fn non_pending_action_matches_prefix(
         params![
             bot,
             approvals::QUESTION,
-            approvals::now(),
+            crate::time_util::now(),
             direct_prefix,
             approved_prefix,
             id_like,

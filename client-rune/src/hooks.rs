@@ -132,8 +132,85 @@ impl fmt::Debug for ExtEvent {
     }
 }
 
+/// Static edition feature flags and well-known API routes returned by [`ClientHooks::policy`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EditionPolicy {
+    pub startup_updates_enabled: bool,
+    pub local_only_skips_login: bool,
+    pub shows_owned_team_management: bool,
+    pub shows_account_entry: bool,
+    pub shows_company_stage: bool,
+    pub shows_multi_account_switcher: bool,
+    pub primary_server_always_local: bool,
+    pub includes_feishu_channel: bool,
+    pub team_vault_available: bool,
+    pub account_status_path: Option<&'static str>,
+    pub company_me_path: Option<&'static str>,
+    pub primary_server_path: Option<&'static str>,
+    pub team_org_path: Option<&'static str>,
+    pub team_status_path: Option<&'static str>,
+}
+
+impl EditionPolicy {
+    pub const OSS: Self = Self {
+        startup_updates_enabled: false,
+        local_only_skips_login: true,
+        shows_owned_team_management: false,
+        shows_account_entry: false,
+        shows_company_stage: false,
+        shows_multi_account_switcher: false,
+        primary_server_always_local: true,
+        includes_feishu_channel: false,
+        team_vault_available: false,
+        account_status_path: None,
+        company_me_path: None,
+        primary_server_path: None,
+        team_org_path: None,
+        team_status_path: None,
+    };
+}
+
+/// Extension-owned popup menu slots routed through [`NavigationHooks`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExtensionMenuKind {
+    TeamSwitcher,
+    Company,
+    TeamCards,
+}
+
+impl ExtensionMenuKind {
+    pub const ALL: [Self; 3] = [Self::TeamSwitcher, Self::Company, Self::TeamCards];
+}
+
+/// Worker routing classification for an extension panel path.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PanelRouteFlags {
+    pub plain_read: bool,
+    pub async_read: bool,
+    pub scoped_team_reply: bool,
+    pub scoped_plain_read: bool,
+    pub usage_read: bool,
+    pub keeps_error: bool,
+}
+
+/// Outcome of default OSS panel caching/error handling invoked from [`RuntimeHooks::apply_panel_reply`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PanelDefaultOutcome {
+    CachedOk,
+    Handled(bool),
+    UnhandledErr { surface_by_default: bool },
+}
+
+/// Default OSS panel-reply applicator callback passed to [`RuntimeHooks::apply_panel_reply`].
+pub type PanelDefaultApplyFn<'a> =
+    &'a mut dyn FnMut(&mut State, Result<Value, String>) -> PanelDefaultOutcome;
+
 /// Top-level extension bundle owned by [`State`] and the background [`crate::controller`] worker.
 pub trait ClientHooks: Send + Sync + 'static {
+    fn policy(&self) -> &'static EditionPolicy {
+        &EditionPolicy::OSS
+    }
+
     fn init_state(&self) -> Box<dyn Any> {
         Box::new(())
     }
@@ -153,9 +230,13 @@ pub trait ClientHooks: Send + Sync + 'static {
 /// Callback invoked on the UI thread with the JSON answer to a mobile shell request.
 pub type MobileStateCallback = Box<dyn FnOnce(&mut State, Value) + Send>;
 
+/// UI-thread state update callback emitted from a background worker task.
+pub type UiApplyFn = Box<dyn FnOnce(&mut State, &mut rune::Tx) -> bool + Send>;
+
 /// Events emitted by [`RuntimeHooks`] worker handlers back to the UI thread.
 pub enum HookEvent {
     Ext(ExtEvent),
+    Ui(UiApplyFn),
     Finished {
         operation: u64,
         reply: Result<(), String>,
@@ -165,6 +246,20 @@ pub enum HookEvent {
         path: String,
         value: Result<Value, String>,
     },
+}
+
+/// Bounded background worker-pool spawner passed to [`RuntimeHooks::handle_worker_action`] so
+/// extension actions execute off the main worker loop without unbounded `std::thread::spawn`.
+pub struct WorkerSpawner<'a>(&'a dyn Fn(Box<dyn FnOnce() + Send>));
+
+impl<'a> WorkerSpawner<'a> {
+    pub(crate) fn new(spawn: &'a dyn Fn(Box<dyn FnOnce() + Send>)) -> Self {
+        Self(spawn)
+    }
+
+    pub fn spawn(&self, job: impl FnOnce() + Send + 'static) {
+        (self.0)(Box::new(job));
+    }
 }
 
 /// Optional mobile shell bridge hooks used when running inside iOS/Android hosts.
@@ -210,19 +305,11 @@ static NOOP_MOBILE_HOOKS: NoopMobileHooks = NoopMobileHooks;
 
 /// Startup, telemetry, account session, and onboarding session policy.
 pub trait SessionHooks: Send + Sync {
-    fn startup_updates_enabled(&self) -> bool {
-        false
-    }
-
     fn allows_startup_snapshot(&self, _profile: &Path) -> bool {
         true
     }
 
     fn on_app_init(&self, _state: &mut State, _profile: &Path) {}
-
-    fn local_only_skips_login(&self) -> bool {
-        true
-    }
 
     // ---- Onboarding team sign-in ----
 
@@ -256,10 +343,6 @@ pub trait SessionHooks: Send + Sync {
 
     // ---- Account session state ----
 
-    fn account_status_path(&self) -> Option<&'static str> {
-        None
-    }
-
     fn has_account(&self, _s: &State) -> bool {
         false
     }
@@ -270,11 +353,6 @@ pub trait SessionHooks: Send + Sync {
 
     fn signed_in_account<'a>(&self, _s: &'a State) -> Option<&'a Value> {
         None
-    }
-
-    /// Appearance customization is unrestricted in Personal Open-Source Edition.
-    fn account_appearance_unlocked(&self, _s: &State) -> Option<bool> {
-        Some(true)
     }
 
     fn account_active(&self, _s: &State) -> bool {
@@ -291,16 +369,7 @@ pub trait SessionHooks: Send + Sync {
 
     fn account_reset(&self, _s: &mut State) {}
 
-    #[allow(dead_code)]
-    fn account_refresh_after_order(&self, _s: &mut State) -> bool {
-        false
-    }
-
     // ---- Team / company identity & role ----
-
-    fn company_me_path(&self) -> Option<&'static str> {
-        None
-    }
 
     fn company_signed_in_user<'a>(&self, _s: &'a State) -> Option<&'a str> {
         None
@@ -321,26 +390,6 @@ pub trait SessionHooks: Send + Sync {
 
 /// Edition-specific navigation visibility, panel rendering, and panel-open side effects.
 pub trait NavigationHooks: Send + Sync {
-    fn shows_owned_team_management(&self) -> bool {
-        false
-    }
-
-    fn shows_account_entry(&self) -> bool {
-        false
-    }
-
-    fn shows_company_stage(&self) -> bool {
-        false
-    }
-
-    fn shows_multi_account_switcher(&self) -> bool {
-        false
-    }
-
-    fn primary_server_always_local(&self) -> bool {
-        true
-    }
-
     fn on_storage_panel_opened(&self, s: &mut State) {
         s.dispatch(Action::ReadPanel(crate::view::panels::storage::PATH.into()));
     }
@@ -352,10 +401,6 @@ pub trait NavigationHooks: Send + Sync {
     fn on_owner_menu_opened(&self, _s: &mut State) {}
 
     // ---- Primary server migration ----
-
-    fn primary_server_path(&self) -> Option<&'static str> {
-        None
-    }
 
     fn primary_server_step_back(&self, _s: &mut State) -> bool {
         false
@@ -402,20 +447,6 @@ pub trait NavigationHooks: Send + Sync {
 
     fn team_cards_put_away(&self, _s: &mut State) {}
 
-    fn team_cards_close_menu(&self, _s: &mut State) {}
-
-    fn team_cards_active_menu(&self, _s: &State) -> Option<&'static str> {
-        None
-    }
-
-    fn team_cards_menu_trigger(&self, _s: &State) -> Option<String> {
-        None
-    }
-
-    fn team_cards_menu(&self, _s: &State) -> Option<crate::view::menu::Menu> {
-        None
-    }
-
     fn team_cards_page(&self, _s: &State, _k: &Kit, _narrow: bool) -> El {
         rune::el()
     }
@@ -426,19 +457,45 @@ pub trait NavigationHooks: Send + Sync {
         None
     }
 
-    fn team_switcher_active_menu(&self, _s: &State) -> Option<&'static str> {
-        None
+    // ---- Unified extension popup menus ----
+
+    fn extension_active_menu(&self, s: &State, kind: ExtensionMenuKind) -> Option<&'static str> {
+        match kind {
+            ExtensionMenuKind::Company => crate::view::vault::active_menu(s),
+            ExtensionMenuKind::TeamSwitcher | ExtensionMenuKind::TeamCards => None,
+        }
     }
 
-    fn team_switcher_menu(&self, _s: &State, _k: &Kit) -> Option<crate::view::menu::Menu> {
-        None
+    fn extension_menu(
+        &self,
+        s: &State,
+        _k: &Kit,
+        kind: ExtensionMenuKind,
+        name: &str,
+    ) -> Option<(crate::view::menu::Menu, &'static str)> {
+        match kind {
+            ExtensionMenuKind::Company => crate::view::vault::menu(s, name),
+            ExtensionMenuKind::TeamSwitcher | ExtensionMenuKind::TeamCards => None,
+        }
     }
 
-    fn team_switcher_menu_trigger(&self, _s: &State) -> Option<String> {
-        None
+    fn extension_menu_trigger(
+        &self,
+        _s: &State,
+        kind: ExtensionMenuKind,
+        name: &str,
+    ) -> Option<String> {
+        match kind {
+            ExtensionMenuKind::Company => crate::view::vault::menu_trigger(name).map(str::to_owned),
+            ExtensionMenuKind::TeamSwitcher | ExtensionMenuKind::TeamCards => None,
+        }
     }
 
-    fn team_switcher_close_menu(&self, _s: &mut State) {}
+    fn extension_close_menu(&self, s: &mut State, kind: ExtensionMenuKind) {
+        if kind == ExtensionMenuKind::Company {
+            crate::view::vault::close_menu(s);
+        }
+    }
 
     // ---- Account & subscription panel ----
 
@@ -518,26 +575,6 @@ pub trait NavigationHooks: Send + Sync {
         false
     }
 
-    fn company_active_menu(&self, s: &State) -> Option<&'static str> {
-        crate::view::vault::active_menu(s)
-    }
-
-    fn company_menu(
-        &self,
-        s: &State,
-        name: &str,
-    ) -> Option<(crate::view::menu::Menu, &'static str)> {
-        crate::view::vault::menu(s, name)
-    }
-
-    fn company_menu_trigger(&self, _s: &State, name: &str) -> Option<String> {
-        crate::view::vault::menu_trigger(name).map(str::to_owned)
-    }
-
-    fn company_close_menu(&self, s: &mut State) {
-        crate::view::vault::close_menu(s);
-    }
-
     fn company_overlays(&self, _s: &State, _k: &Kit, _layer: &mut Vec<El>) {}
 
     fn company_peek_overlay(&self, _s: &State, _k: &Kit, _view: [f32; 2]) -> Option<El> {
@@ -554,10 +591,6 @@ pub trait NavigationHooks: Send + Sync {
 
     fn create_team_bot(&self, _s: &mut State, _body: Value) {}
 
-    fn team_org_path(&self) -> Option<&'static str> {
-        None
-    }
-
     fn handed_workbenches(&self, _s: &State) -> Vec<(String, String)> {
         Vec::new()
     }
@@ -567,21 +600,11 @@ pub trait NavigationHooks: Send + Sync {
 
 /// Feature decorators for channels, team vaults, Cat guide targets, and plan upgrades.
 pub trait DecoratorHooks: Send + Sync {
-    fn includes_feishu_channel(&self) -> bool {
-        false
-    }
-
-    fn team_vault_available(&self) -> bool {
-        false
-    }
-
     fn open_team_vault(&self, _s: &mut State) {}
 
     fn cat_account_available(&self, _s: &State) -> bool {
         false
     }
-
-    fn open_upgrade(&self, _s: &mut State) {}
 
     // ---- Team / company view decorators ----
 
@@ -653,23 +676,6 @@ pub trait RuntimeHooks: Send + Sync {
 
     fn before_drain_actions(&self, _state: &mut State) {}
 
-    fn handle_ui_action(
-        &self,
-        _state: &mut State,
-        _action: &ExtAction,
-        _tx: &mut rune::Tx,
-    ) -> bool {
-        false
-    }
-
-    fn download_receipt_action(&self, _id: i64, _name: String) -> Option<Action> {
-        None
-    }
-
-    fn view_company_file_action(&self, _route: String, _name: String) -> Option<Action> {
-        None
-    }
-
     fn on_mail_opened(&self, _state: &mut State, _island: &str) {}
 
     fn on_mail_polled(&self, _state: &mut State) -> bool {
@@ -696,10 +702,6 @@ pub trait RuntimeHooks: Send + Sync {
         false
     }
 
-    fn extract_open_url<'a>(&self, _action: &'a Action) -> Option<&'a str> {
-        None
-    }
-
     fn handle_worker_mutation(
         &self,
         _api: Result<&Api, String>,
@@ -715,16 +717,13 @@ pub trait RuntimeHooks: Send + Sync {
         _session: u32,
         _api: Result<Api, String>,
         _action: Arc<dyn Any + Send + Sync>,
+        _pool: WorkerSpawner<'_>,
         _emit: Arc<dyn Fn(HookEvent) + Send + Sync>,
     ) {
     }
 
     fn handle_ui_event(&self, _state: &mut State, _event: Box<dyn Any + Send>) -> bool {
         false
-    }
-
-    fn team_status_path(&self) -> Option<&'static str> {
-        None
     }
 
     /// Intercepts a worker panel read that requires custom status/error handling.
@@ -743,8 +742,9 @@ pub trait RuntimeHooks: Send + Sync {
         path
     }
 
-    /// Intercepts a panel reply before generic caching. Returns `Some(changed)` if consumed.
-    fn on_panel_reply(
+    /// Early panel-reply filter/interceptor invoked before generic caching or error routing.
+    /// Returns `Some(changed)` if consumed or rejected, or `None` to proceed with normal apply.
+    fn filter_panel_reply(
         &self,
         _state: &mut State,
         _path: &str,
@@ -753,87 +753,42 @@ pub trait RuntimeHooks: Send + Sync {
         None
     }
 
-    /// Returns `false` if this panel reply should be ignored/dropped before applying.
-    fn panel_precheck(&self, _state: &State, _path: &str, _value: &Result<Value, String>) -> bool {
-        true
-    }
-
-    /// Runs before applying a panel reply, returning an opaque token passed to post-apply hooks.
-    fn before_panel_apply(
+    /// Applies a panel reply around default OSS caching/error handling without heap-boxed tokens.
+    fn apply_panel_reply(
         &self,
-        _state: &mut State,
+        state: &mut State,
         _path: &str,
-        _value: &Result<Value, String>,
-    ) -> Box<dyn Any> {
-        Box::new(())
-    }
-
-    fn panel_skips_panel_data(&self, _path: &str) -> bool {
-        false
-    }
-
-    fn on_panel_ok_pre_cache(&self, _state: &mut State, _path: &str, _value: &Value) {}
-
-    /// Intercepts a successful panel payload before default cache insertion.
-    /// Returns `Ok(())` if consumed, `Err(value)` to continue default handling.
-    fn on_panel_ok(&self, _state: &mut State, _path: &str, value: Value) -> Result<(), Value> {
-        Err(value)
-    }
-
-    fn after_panel_ok(
-        &self,
-        _state: &mut State,
-        _path: &str,
-        _cached_default: bool,
-        _token: Box<dyn Any>,
-    ) {
-    }
-
-    /// Intercepts a failed panel read before default error handling.
-    fn on_panel_err(
-        &self,
-        _state: &mut State,
-        _path: &str,
-        _error: &str,
+        value: Result<Value, String>,
         _active: bool,
-    ) -> Option<bool> {
-        None
-    }
-
-    fn panel_err_removes_cache(&self, _path: &str) -> bool {
-        false
-    }
-
-    fn panel_err_should_surface(&self, _state: &State, _path: &str, _token: &dyn Any) -> bool {
-        false
+        default_apply: PanelDefaultApplyFn<'_>,
+    ) -> bool {
+        match value {
+            Ok(v) => match default_apply(state, Ok(v)) {
+                PanelDefaultOutcome::CachedOk => true,
+                PanelDefaultOutcome::Handled(changed) => changed,
+                PanelDefaultOutcome::UnhandledErr { .. } => false,
+            },
+            Err(error) => match default_apply(state, Err(error.clone())) {
+                PanelDefaultOutcome::Handled(changed) => changed,
+                PanelDefaultOutcome::UnhandledErr { surface_by_default } => {
+                    if surface_by_default {
+                        state.error = Some(error);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                PanelDefaultOutcome::CachedOk => false,
+            },
+        }
     }
 
     fn panel_accepts(&self, _panel: Option<&str>, _path: &str) -> bool {
         false
     }
 
-    fn allows_plain_read(&self, _path: &str) -> bool {
-        false
-    }
-
-    fn is_async_panel_read(&self, _path: &str) -> bool {
-        false
-    }
-
-    fn is_scoped_team_reply(&self, _path: &str) -> bool {
-        false
-    }
-
-    fn is_scoped_plain_read(&self, _path: &str) -> bool {
-        false
-    }
-
-    fn is_usage_read(&self, _path: &str) -> bool {
-        false
-    }
-
-    fn panel_reply_keeps_error(&self, _path: &str) -> bool {
-        false
+    fn panel_route(&self, _path: &str) -> PanelRouteFlags {
+        PanelRouteFlags::default()
     }
 }
 
@@ -892,16 +847,22 @@ mod tests {
     #[test]
     fn noop_hooks_expose_open_source_defaults() {
         let hooks = NoopClientHooks;
-        assert!(!hooks.session().startup_updates_enabled());
+        let policy = hooks.policy();
+        assert_eq!(policy, &EditionPolicy::OSS);
+        assert!(!policy.startup_updates_enabled);
         assert!(hooks.session().allows_startup_snapshot(Path::new("/tmp")));
-        assert!(hooks.session().local_only_skips_login());
-        assert!(!hooks.navigation().shows_owned_team_management());
-        assert!(!hooks.navigation().shows_account_entry());
-        assert!(!hooks.navigation().shows_company_stage());
-        assert!(!hooks.navigation().shows_multi_account_switcher());
-        assert!(hooks.navigation().primary_server_always_local());
-        assert!(!hooks.decorators().includes_feishu_channel());
-        assert!(!hooks.decorators().team_vault_available());
+        assert!(policy.local_only_skips_login);
+        assert!(!policy.shows_owned_team_management);
+        assert!(!policy.shows_account_entry);
+        assert!(!policy.shows_company_stage);
+        assert!(!policy.shows_multi_account_switcher);
+        assert!(policy.primary_server_always_local);
+        assert!(!policy.includes_feishu_channel);
+        assert!(!policy.team_vault_available);
+        assert_eq!(
+            hooks.runtime().panel_route("/any"),
+            PanelRouteFlags::default()
+        );
         assert!(!hooks.decorators().cat_account_available(&State::default()));
         assert!(hooks.decorators().approval_card(&Value::Null).is_none());
         assert!(hooks.decorators().receipt_route(1).is_none());

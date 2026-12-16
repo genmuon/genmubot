@@ -176,8 +176,7 @@ fn items(answer: &Value) -> Vec<Item<'_>> {
 }
 
 pub fn team_vault_available(s: &State) -> bool {
-    s.hooks.decorators().team_vault_available()
-        && s.team().is_some_and(|team| team["guest"] != true)
+    s.hooks.policy().team_vault_available && s.team().is_some_and(|team| team["guest"] != true)
 }
 
 fn team_shown(s: &State) -> bool {
@@ -651,7 +650,7 @@ pub(crate) fn open_chat_form(s: &mut State, bot: &str, kind: Option<Kind>) {
     }
     let scope = match chat_destination(s, bot) {
         Some(Destination::Team) => {
-            if !s.hooks.decorators().team_vault_available() {
+            if !s.hooks.policy().team_vault_available {
                 return;
             }
             let hooks = std::sync::Arc::clone(&s.hooks);
@@ -2472,16 +2471,26 @@ mod oss_tests {
         );
         set_text(&mut s, "settings-mobile-reading", "1");
         set_text(&mut s, ADD_MENU, "1");
-        assert_eq!(s.hooks.navigation().company_active_menu(&s), Some(ADD_MENU));
-        assert!(s.hooks.navigation().company_menu(&s, ADD_MENU).is_some());
+        let kind = crate::hooks::ExtensionMenuKind::Company;
+        let k = crate::theme::with_system(&s, false);
+        assert_eq!(
+            s.hooks.navigation().extension_active_menu(&s, kind),
+            Some(ADD_MENU)
+        );
         assert!(
             s.hooks
                 .navigation()
-                .company_menu_trigger(&s, ADD_MENU)
+                .extension_menu(&s, &k, kind, ADD_MENU)
+                .is_some()
+        );
+        assert!(
+            s.hooks
+                .navigation()
+                .extension_menu_trigger(&s, kind, ADD_MENU)
                 .is_some()
         );
         let hooks = std::sync::Arc::clone(&s.hooks);
-        hooks.navigation().company_close_menu(&mut s);
-        assert_eq!(s.hooks.navigation().company_active_menu(&s), None);
+        hooks.navigation().extension_close_menu(&mut s, kind);
+        assert_eq!(s.hooks.navigation().extension_active_menu(&s, kind), None);
     }
 }

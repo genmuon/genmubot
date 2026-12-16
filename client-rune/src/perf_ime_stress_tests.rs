@@ -694,7 +694,7 @@ fn perf_caches_for_tr_theme_and_markdown_avoid_redundant_recomputation() {
     let _ = markdown::reply(&s, sample_md, false, &k0, Some("b1"), false, Some("m1"));
     assert_eq!(markdown::markdown_render_misses(), 2);
 
-    // 3. Lock-free i18n tr() and tr_cow() lookup throughput.
+    // 3. Lock-free i18n tr() lookup throughput.
     genmubot_client_core::i18n::set_language("zh");
     let tr_iters = 50_000usize;
     let tr_start = Instant::now();
@@ -704,14 +704,7 @@ fn perf_caches_for_tr_theme_and_markdown_avoid_redundant_recomputation() {
     }
     let tr_ns = tr_start.elapsed().as_nanos() / tr_iters as u128;
 
-    let tr_cow_start = Instant::now();
-    for _ in 0..tr_iters {
-        let label = crate::theme::tr_cow("需要你");
-        std::hint::black_box(label);
-    }
-    let tr_cow_ns = tr_cow_start.elapsed().as_nanos() / tr_iters as u128;
-
     println!(
-        "perf_micro: theme_cold={theme_cold_ns}ns theme_hot={theme_hot_ns}ns md_cold={md_cold_us}us md_hot={md_hot_us}us tr={tr_ns}ns tr_cow={tr_cow_ns}ns"
+        "perf_micro: theme_cold={theme_cold_ns}ns theme_hot={theme_hot_ns}ns md_cold={md_cold_us}us md_hot={md_hot_us}us tr={tr_ns}ns"
     );
 }

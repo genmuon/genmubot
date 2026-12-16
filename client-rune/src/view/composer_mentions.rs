@@ -801,7 +801,7 @@ pub(super) fn slash_choices(s: &State, called: &Trigger) -> Vec<SlashCommand> {
             kind: SlashKind::Compact,
         });
     }
-    if super::conversation::can_start_thread(s, &called.scope.conversation.bot, Some(bot)) {
+    if super::conversation::can_start_thread(s, Some(bot)) {
         all.push(SlashCommand {
             id: "cmd:clear".into(),
             name: "clear".into(),

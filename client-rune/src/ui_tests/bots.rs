@@ -452,7 +452,13 @@ fn a_bot_s_link_to_a_file_in_its_folder_opens_that_file() {
         open_link(&mut s, link);
         match (s.content, s.actions.last(), s.error) {
             (Some(Request::WorkspaceFile { bot, path, .. }), ..) => format!("open {bot} {path}"),
-            (_, Some(Action::DownloadWorkspaceFile { bot, path, .. }), _) => {
+            (
+                _,
+                Some(Action::Download(crate::model::DownloadTarget::Workspace {
+                    bot, path, ..
+                })),
+                _,
+            ) => {
                 format!("download {bot} {path}")
             }
             (_, Some(Action::OpenUrl(url)), _) => format!("url {url}"),
@@ -558,7 +564,7 @@ fn file_urls_use_the_backends_workspace_paths() {
             open_link(&mut s, link);
             assert!(
                 matches!(&s.actions[..],
-                    [Action::DownloadWorkspaceFile { bot, path, name }]
+                    [Action::Download(crate::model::DownloadTarget::Workspace { bot, path, name })]
                         if bot == "alpha" && path == "build.tar.gz" && name == "build.tar.gz"),
                 "{project} {link}"
             );
@@ -754,7 +760,7 @@ fn a_bot_delivers_an_attachment_inside_its_recorded_model_reply() {
     assert_eq!(rt.panel(), Some(context_menu::PANEL));
     rt.tap_key("context-item-1");
     assert!(
-        matches!(last_act(&rt), Some(Action::DownloadFile { bot, id, .. })
+        matches!(last_act(&rt), Some(Action::Download(crate::model::DownloadTarget::File { bot, id, .. }))
         if bot == "wiki" && id == "wiki-html")
     );
 }

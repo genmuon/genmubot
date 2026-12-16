@@ -138,7 +138,7 @@ pub fn create(
     if schedule.trim().is_empty() {
         return Err("A routine needs a schedule or a watch".into());
     }
-    let next = next_after(schedule, approvals::now())?;
+    let next = next_after(schedule, crate::time_util::now())?;
     create_shared(c, bot, name, schedule, next, prompt, quiet)
 }
 
@@ -152,7 +152,7 @@ pub fn create_once(
     quiet: bool,
 ) -> Result<Value, String> {
     let next = cron::at(at)?;
-    let now = approvals::now();
+    let now = crate::time_util::now();
     if next <= now || next > now + 366 * 86400 {
         return Err("The time must be in the coming year, after now".into());
     }
@@ -348,7 +348,7 @@ pub async fn watch_route(
             let id = made["id"].as_str().unwrap();
             let routine = get(&tx, id)?;
             // Atomic with creation: a failed first run rolls back both routines and routine_watch.
-            fire_in(&a, &tx, &routine, approvals::now(), 0)?;
+            fire_in(&a, &tx, &routine, crate::time_util::now(), 0)?;
         }
         tx.commit()?;
         made
@@ -405,7 +405,7 @@ pub async fn create_route(
     }
     validate_name(&req.name)?;
     validate_prompt(&req.prompt)?;
-    let now = approvals::now();
+    let now = crate::time_util::now();
     enum Trigger<'a> {
         Schedule(&'a str, i64),
         Once(i64),
@@ -533,7 +533,7 @@ pub async fn set_enabled(
     if let Some(ref prompt) = change.prompt {
         validate_prompt(prompt)?;
     }
-    let now = approvals::now();
+    let now = crate::time_util::now();
     enum TriggerUpdate<'a> {
         None,
         Schedule(&'a str, i64),
@@ -687,7 +687,7 @@ pub async fn run_now(
         if rooms::is_room(&c, &bot)? {
             return Err(bad("定时任务无效"));
         }
-        fire(&a, &mut c, &routine, approvals::now(), 0)?;
+        fire(&a, &mut c, &routine, crate::time_util::now(), 0)?;
         bot
     };
     bot_workbench::drain(&a, &bot);
@@ -732,7 +732,7 @@ pub async fn retry_now(
         if !enabled && !should_reenable {
             return Err(conflict("这项定时任务已停用，请先启用后再试。"));
         }
-        let now = approvals::now();
+        let now = crate::time_util::now();
         let next_recomputed = if should_reenable && !is_once {
             Some(next_of(&routine, now).map_err(bad)?)
         } else {

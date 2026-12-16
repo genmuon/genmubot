@@ -14,7 +14,7 @@ pub(super) const SUPPORTED: bool = cfg!(any(
 ));
 
 pub(super) fn allowed(s: &State, id: &str) -> bool {
-    SUPPORTED && s.ready && visible_pane(s, id) && !super::super::quota::frozen(s, id)
+    SUPPORTED && s.ready && visible_pane(s, id)
 }
 
 // Only the local navigation snapshot knows about desktop windows. Never serialize

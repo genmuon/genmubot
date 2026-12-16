@@ -39,8 +39,8 @@ fn is_background_essential_panel_key(key: &str) -> bool {
             USAGE_TODAY | "/computers" | "/team" | crate::view::panels::OWNED_TEAMS
         )
         || crate::hooks::default_hooks()
-            .session()
-            .company_me_path()
+            .policy()
+            .company_me_path
             .is_some_and(|path| path == key)
 }
 
@@ -217,7 +217,7 @@ impl PanelCache {
         self.entries.is_empty()
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.entries.len()
     }
@@ -747,6 +747,34 @@ pub struct BatchActionItem {
     pub bot: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DownloadTarget {
+    File {
+        bot: String,
+        id: String,
+        name: String,
+    },
+    Workspace {
+        bot: String,
+        path: String,
+        name: String,
+    },
+    Space {
+        path: String,
+        name: String,
+    },
+    Bytes {
+        route: String,
+        name: String,
+        limit: usize,
+        open: bool,
+    },
+    View {
+        route: String,
+        name: String,
+    },
+}
+
 #[derive(Clone)]
 pub enum Action {
     BotOperation(crate::bot_operations::BotAction),
@@ -824,20 +852,7 @@ pub enum Action {
         path: String,
         size: u64,
     },
-    DownloadFile {
-        bot: String,
-        id: String,
-        name: String,
-    },
-    DownloadWorkspaceFile {
-        bot: String,
-        path: String,
-        name: String,
-    },
-    DownloadSpaceFile {
-        path: String,
-        name: String,
-    },
+    Download(DownloadTarget),
     LoadDrafts {
         scope: AttachmentScope,
         revision: u64,
@@ -1007,7 +1022,6 @@ pub enum Action {
     DeleteIsland(String),
     /// Adds the connector's own widget (`github`, `notion`, `calendar`), or finds the one there is.
     CreateConnectorIsland(String),
-    KeepEntitlements(Value),
     SaveSettings(Value),
     /// Makes this desktop the primary server (`view::panels::primary_server`).
     MovePrimary(Value),
@@ -1197,7 +1211,6 @@ impl Action {
                 | Self::ClearIsland(_)
                 | Self::DeleteIsland(_)
                 | Self::CreateConnectorIsland(_)
-                | Self::KeepEntitlements(_)
                 | Self::SaveSettings(_)
                 | Self::MovePrimary(_)
                 | Self::OldData(_)
@@ -1445,7 +1458,6 @@ pub struct State {
     pub(crate) pulls: crate::view::bot_pulls::Pulls,
     pub(crate) preview_polls: crate::view::changes::PreviewPolls,
     pub(crate) screen: crate::view::panels::screen::Screen,
-    pub(crate) quota: crate::view::quota::QuotaState,
     pub(crate) connections: crate::view::panels::connections::ConnectionState,
     pub drafts: HashMap<String, String>,
     #[cfg(any(test, target_os = "ios", target_os = "android"))]
@@ -1505,7 +1517,6 @@ pub struct State {
     /// points, and until when (`view::key_name`). A phone has no hover to read it from.
     pub(crate) key_name: Option<(String, [f32; 2], std::time::Instant, Option<String>)>,
     pub(crate) message_menu: Option<MessageMenu>,
-    pub panel_data: Value,
     pub panel_cache: PanelCache,
     pub routines: crate::view::panels::routines::RoutinesState,
     pub providers_computer: Option<String>,
@@ -1762,7 +1773,6 @@ impl Default for State {
             pulls: Default::default(),
             preview_polls: Default::default(),
             screen: Default::default(),
-            quota: Default::default(),
             connections: Default::default(),
             drafts: HashMap::new(),
             #[cfg(any(test, target_os = "ios", target_os = "android"))]
@@ -1806,7 +1816,6 @@ impl Default for State {
             tab_hover: None,
             key_name: None,
             message_menu: None,
-            panel_data: Value::Null,
             panel_cache: PanelCache::new(),
             providers_computer: None,
             providers_computers_checked: None,
@@ -2122,18 +2131,12 @@ impl State {
                     action: Box::new(action),
                 });
             } else if action.is_mutation() {
-                let hooks = std::sync::Arc::clone(&self.hooks);
-                hooks.runtime().on_action_dispatch_error(
+                crate::controller::fail_action_dispatch(
                     self,
                     &action,
                     "后台尚未连接，请检查当前状态后再操作。",
+                    true,
                 );
-                crate::controller::fail_usage_or_backup(
-                    self,
-                    &action,
-                    "后台尚未连接，请检查当前状态后再操作。",
-                );
-                self.error = Some("后台尚未连接，请检查当前状态后再操作。".into());
             } else {
                 self.actions.push(action);
             }
@@ -2765,12 +2768,9 @@ impl State {
     /// The providers page's list. Another desktop's tab shows only that desktop's own: until it has
     /// answered, the primary's list with its live switches would be saved as that desktop's.
     pub fn providers_data(&self) -> &Value {
-        static NONE: Value = Value::Null;
-        let cached = self.panel_cache.get(&self.providers_page());
-        match &self.providers_computer {
-            Some(_) => cached.unwrap_or(&NONE),
-            None => cached.unwrap_or(&self.panel_data),
-        }
+        self.panel_cache
+            .get(&self.providers_page())
+            .unwrap_or(&Value::Null)
     }
 
     /// The CLI sign-ins and upgrades the providers page shows: another desktop's come with its
@@ -2992,10 +2992,6 @@ impl State {
     }
 
     pub fn select_bot_in(&mut self, id: String, thread: Option<String>) {
-        if crate::view::quota::sleeping(self, &id) {
-            crate::view::quota::open_upgrade(self);
-            return;
-        }
         self.mail.cancel_assistant();
         self.cancel_edit_turn();
         self.record_last_read_entry();
@@ -3198,9 +3194,6 @@ impl State {
         let thread = hit.thread.clone().filter(|value| !value.is_empty());
         if self.selected.as_deref() != Some(&hit.bot_id) {
             self.select_bot(hit.bot_id.clone());
-            if self.selected.as_deref() != Some(&hit.bot_id) {
-                return; // Sleeping: the upgrade opened, and the open chat stays as it was.
-            }
         }
         // Read the latest page even for the currently open tab, then walk toward the hit.
         self.select_thread(thread);
@@ -3367,9 +3360,6 @@ impl State {
         if self.chat_only() && self.private_thread.is_none() {
             return false;
         }
-        if crate::view::quota::sleeping(self, bot_id) {
-            return false;
-        }
         true
     }
     pub(crate) fn compact_running(&self) -> bool {
@@ -3506,10 +3496,6 @@ impl State {
             if self.thread != thread {
                 self.select_thread(thread);
             }
-            return;
-        }
-        if crate::view::quota::sleeping(self, bot) {
-            crate::view::quota::open_upgrade(self);
             return;
         }
         if let Some(t) = thread.clone() {

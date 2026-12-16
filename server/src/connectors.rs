@@ -1159,7 +1159,7 @@ impl Hub {
             match outcome {
                 Ok(tools) => {
                     current.account = Some(format!("{} 个工具", tools.len()));
-                    current.verified_at = Some(crate::time_util::rfc3339(crate::approvals::now()));
+                    current.verified_at = Some(crate::time_util::rfc3339(crate::time_util::now()));
                     current.error = None;
                 }
                 Err(error) if error.ends_with(" answered HTTP 401") => {
@@ -1227,7 +1227,7 @@ impl Hub {
             self.store.update(member.id, |e| match outcome {
                 Ok(account) => {
                     e.account = Some(account).filter(|a| !a.is_empty());
-                    e.verified_at = Some(crate::time_util::rfc3339(crate::approvals::now()));
+                    e.verified_at = Some(crate::time_util::rfc3339(crate::time_util::now()));
                     e.error = None;
                 }
                 Err(message) => {

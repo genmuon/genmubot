@@ -164,7 +164,7 @@ async fn a_legacy_mail_approval_keeps_its_plain_text_body() {
         let c = a.db.lock().unwrap();
         c.execute(
             "INSERT INTO connector_actions(id,bot_id,task_id,connector,request,payload_hash,status,expires_at) VALUES('legacy','b','t',?1,?2,?3,'pending',?4)",
-            params![request.connector, stored, hash, now() + LIFETIME_SECONDS],
+            params![request.connector, stored, hash, crate::time_util::now() + LIFETIME_SECONDS],
         )
         .unwrap();
         let shown = get(&a, &c, "legacy").unwrap();
@@ -1607,7 +1607,7 @@ mod engine_permission {
             card["request"]["body"]["rule"],
             "Bash(unsandboxed:cargo build)"
         );
-        assert!(card["expires_at"].as_i64().unwrap() <= now() + 60);
+        assert!(card["expires_at"].as_i64().unwrap() <= crate::time_util::now() + 60);
         let waiting: bool = a
             .db()
             .query_row(
@@ -1942,7 +1942,7 @@ async fn batch_route_validates_skips_questions_and_runs_approve_and_reject() {
         let c = a.db.lock().unwrap();
         c.execute(
             "UPDATE connector_actions SET expires_at=?2 WHERE id=?1",
-            params![expired_id, now() - 10],
+            params![expired_id, crate::time_util::now() - 10],
         )
         .unwrap();
         ask(&a, &c, "b", "t", json!([{"question":"继续吗？"}])).unwrap()
@@ -2156,20 +2156,21 @@ async fn thread_grants_lists_open_tabs_excludes_closed_and_revoke_removes_cleanl
 fn team_pending_scopes_questions_and_approvals_to_each_bot_and_reader() {
     struct Tabs;
     impl hooks::PolicyHooks for Tabs {
-        fn central_archived_main(&self, tab: &str, main: &str) -> bool {
-            !tab.starts_with("u-") && tab != main
-        }
-        fn central_owns_private_thread(&self, user: &str, bot: &str, tab: &str) -> bool {
-            tab == format!("u-{bot}-{user}")
-        }
-        fn central_approval_thread(
-            &self,
-            tab: &str,
-            main: &str,
-            private: bool,
-            admin: bool,
-        ) -> bool {
-            tab == main || (private && admin)
+        fn central_thread_matches(&self, tab: &str, query: hooks::CentralThreadQuery<'_>) -> bool {
+            match query {
+                hooks::CentralThreadQuery::ArchivedMain { main } => {
+                    !tab.starts_with("u-") && tab != main
+                }
+                hooks::CentralThreadQuery::OwnsPrivate { user, bot } => {
+                    tab == format!("u-{bot}-{user}")
+                }
+                hooks::CentralThreadQuery::Approval {
+                    main,
+                    private,
+                    admin,
+                } => tab == main || (private && admin),
+                _ => false,
+            }
         }
     }
     let a = fixture();

@@ -371,10 +371,19 @@ pub(super) fn menu_pane(s: &State) -> Option<&str> {
 
 pub(super) fn owns_menu(s: &State, key: Option<&str>) -> bool {
     let nav = s.hooks.navigation();
-    if nav.team_switcher_active_menu(s).is_some() {
+    if nav
+        .extension_active_menu(s, crate::hooks::ExtensionMenuKind::TeamSwitcher)
+        .is_some()
+    {
         return key.is_none();
     }
-    if nav.company_active_menu(s).is_some() || nav.team_cards_active_menu(s).is_some() {
+    if nav
+        .extension_active_menu(s, crate::hooks::ExtensionMenuKind::Company)
+        .is_some()
+        || nav
+            .extension_active_menu(s, crate::hooks::ExtensionMenuKind::TeamCards)
+            .is_some()
+    {
         return s.popouts.top().map(WindowHandle::key) == key;
     }
     // Two different widgets can open the same menu in successive input turns.

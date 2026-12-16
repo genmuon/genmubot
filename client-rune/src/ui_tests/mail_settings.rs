@@ -1284,7 +1284,7 @@ fn svg_attachment_never_opens_an_inline_preview() {
     rt.tap_key("file-download-svg-1");
     assert!(matches!(
         last_act(&rt),
-        Some(Action::DownloadFile { bot, id, name })
+        Some(Action::Download(crate::model::DownloadTarget::File { bot, id, name }))
             if bot == "alpha" && id == "svg-1" && name == "untrusted.svg"
     ));
 }
@@ -1384,7 +1384,7 @@ fn an_attachment_only_owner_message_opens_and_downloads_its_original_file() {
     let mut rt = runtime(s, (1180.0, 800.0));
     rt.tap_key("file-download-sent-1");
     assert!(
-        matches!(last_act(&rt), Some(Action::DownloadFile { bot,id,name })
+        matches!(last_act(&rt), Some(Action::Download(crate::model::DownloadTarget::File { bot, id, name }))
         if bot == "alpha" && id == "sent-1" && name == "中文.txt")
     );
     rt.tap_key("file-open-sent-1");

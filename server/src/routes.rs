@@ -708,7 +708,6 @@ pub fn business_router(a: &App, extra: Router<App>) -> Router<App> {
         .merge(space::routes())
         .merge(skills::routes())
         .merge(desktop_preferences::routes())
-        .merge(quota::routes())
         .merge(mail::routes())
         .merge(a.hooks.lifecycle().extra_business_routes())
         .merge(vault::routes())
@@ -780,10 +779,6 @@ pub fn business_router(a: &App, extra: Router<App>) -> Router<App> {
         .route(
             "/api/bots/{id}/threads",
             get(bot_workbench::threads::list_route),
-        )
-        .route(
-            "/api/bots/{id}/threads/handoff",
-            post(bot_workbench::handoff_thread),
         )
         .route(
             "/api/bots/{id}/threads/compact",

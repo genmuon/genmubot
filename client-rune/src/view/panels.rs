@@ -675,7 +675,7 @@ pub fn close(s: &mut State) {
 }
 
 pub fn open_account(s: &mut State) {
-    let status = s.hooks.session().account_status_path();
+    let status = s.hooks.policy().account_status_path;
     open(s, "account", status);
 }
 
@@ -709,7 +709,7 @@ pub fn manages_owned_teams(s: &State) -> bool {
 }
 
 pub(super) fn shows_owned_team_management(s: &State) -> bool {
-    s.hooks.navigation().shows_owned_team_management()
+    s.hooks.policy().shows_owned_team_management
         && (s
             .panel_cache
             .get(OWNED_TEAMS)
@@ -1002,7 +1002,6 @@ pub fn open(s: &mut State, panel: &str, path: Option<&str>) {
     choose_owned_team_settings(s, None);
     super::bot_pulls::dismiss(s);
     super::popout::show(s, panel);
-    s.panel_data = Value::Null;
     // What went wrong on the last page is not this one's to show.
     s.error = None;
     s.edits
@@ -1111,9 +1110,6 @@ pub fn panel(s: &State, k: &Kit, width: f32) -> El {
     }
     if page == "room" {
         return super::room::panel(s, k);
-    }
-    if page == super::quota::KEEP {
-        return super::quota::keep_panel(s, k);
     }
     if page == "new-bot" {
         return new_bot(s, k);
@@ -1389,11 +1385,11 @@ type NavEntry = (
 fn settings_entries(s: &State, mobile: bool) -> Vec<NavEntry> {
     let mut personal: Vec<NavEntry> = Vec::new();
     // On a desktop the Genmu account opens from the avatar's menu; a team member has none.
-    if s.hooks.navigation().shows_account_entry() && mobile && s.team().is_none() {
+    if s.hooks.policy().shows_account_entry && mobile && s.team().is_none() {
         personal.push(("account", "订阅", Some("/genmu"), &super::icons::CARD));
     }
     let handheld = cfg!(any(target_os = "ios", target_os = "android"));
-    if s.hooks.navigation().shows_owned_team_management()
+    if s.hooks.policy().shows_owned_team_management
         && mobile
         && (handheld || super::island_dock::narrow(s))
         && manages_owned_teams(s)
@@ -2261,8 +2257,8 @@ pub(super) fn team_scope_choices(s: &State) -> Vec<(String, String)> {
     let mut choices = vec![(String::new(), tr("全公司"))];
     let departments = s
         .hooks
-        .navigation()
-        .team_org_path()
+        .policy()
+        .team_org_path
         .and_then(|path| s.panel_cache.get(path))
         .and_then(|org| org["departments"].as_array());
     choices.extend(

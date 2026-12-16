@@ -1186,14 +1186,36 @@ pub(super) fn apple_jwt(
     pem: &str,
     at: u64,
 ) -> Result<String, String> {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+    use ring::{rand::SystemRandom, signature};
+
+    let mut der = crate::bridge_shared::decode_pkcs8_pem_bytes(pem)
+        .map_err(|_| "Invalid Apple .p8 private key".to_owned())?;
+    let rng = SystemRandom::new();
+    let key_res = signature::EcdsaKeyPair::from_pkcs8(
+        &signature::ECDSA_P256_SHA256_FIXED_SIGNING,
+        &der,
+        &rng,
+    );
+    crate::bridge_extras::zeroize_bytes(&mut der);
+    let key = key_res.map_err(|_| "Invalid Apple .p8 private key".to_owned())?;
+
     let mut claims = json!({"iat": at, "exp": at + 900, "aud": "appstoreconnect-v1"});
     match issuer {
         Some(issuer) => claims["iss"] = json!(issuer),
         None => claims["sub"] = json!("user"),
     }
-    let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES256);
-    header.kid = Some(key_id.to_owned());
-    let key = jsonwebtoken::EncodingKey::from_ec_pem(pem.as_bytes())
-        .map_err(|_| "Invalid Apple .p8 private key")?;
-    jsonwebtoken::encode(&header, &claims, &key).map_err(|_| "Apple JWT signing failed".into())
+    let header = json!({"alg": "ES256", "kid": key_id, "typ": "JWT"});
+    let signing_input = format!(
+        "{}.{}",
+        URL_SAFE_NO_PAD.encode(header.to_string()),
+        URL_SAFE_NO_PAD.encode(claims.to_string())
+    );
+    let sig = key
+        .sign(&rng, signing_input.as_bytes())
+        .map_err(|_| "Apple JWT signing failed".to_owned())?;
+    Ok(format!(
+        "{signing_input}.{}",
+        URL_SAFE_NO_PAD.encode(sig.as_ref())
+    ))
 }

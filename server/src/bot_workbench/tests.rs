@@ -1129,7 +1129,7 @@ async fn late_card_or_different_author_prevents_checkpoint_takeover() {
     a.db().execute(
         "INSERT INTO connector_actions(id,bot_id,task_id,connector,request,payload_hash,status,expires_at)
          VALUES('card','b','busy','permission','{}','h','pending',?1)",
-        [approvals::now()+600]
+        [crate::time_util::now()+600]
     ).unwrap();
     assert!(follow_up_at_checkpoint(&a, "b", "busy", &Value::Null)
         .unwrap()
@@ -1827,7 +1827,7 @@ async fn a_message_sent_while_the_run_waits_on_an_approval_card_queues_and_keeps
         .execute(
             "INSERT INTO connector_actions(id,bot_id,task_id,connector,request,payload_hash,status,expires_at)
              VALUES('card','b','busy','permission','{}','h','pending',?1)",
-            [approvals::now() + 600],
+            [crate::time_util::now() + 600],
         )
         .unwrap();
     let sent = send(State(a.clone()), Path("b".into()), Json(request("go-on")))

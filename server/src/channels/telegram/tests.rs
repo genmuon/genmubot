@@ -651,7 +651,7 @@ async fn telegram_approval_sends_inline_buttons_and_resolves_callback_only_from_
         c.execute(
             "INSERT INTO connector_actions(id,bot_id,task_id,connector,request,payload_hash,status,expires_at)
              VALUES(?1,'b',?2,'permission',?3,'hash-1','pending',?4)",
-            params![action_id, task, req.to_string(), approvals::now() + 3600],
+            params![action_id, task, req.to_string(), crate::time_util::now() + 3600],
         )
         .unwrap();
         event(
@@ -857,7 +857,7 @@ async fn telegram_approval_preserves_globs_truncates_callback_answer_and_rejects
         c.execute(
             "INSERT INTO connector_actions(id,bot_id,task_id,connector,request,payload_hash,status,expires_at)
              VALUES(?1,'b',?2,'permission',?3,'hash-2','pending',?4)",
-            params![action_id, task, req.to_string(), approvals::now() + 3600],
+            params![action_id, task, req.to_string(), crate::time_util::now() + 3600],
         )
         .unwrap();
         event(

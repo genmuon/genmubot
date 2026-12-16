@@ -1,6 +1,6 @@
 //! The unified Cmd+K search dialog.
 use super::super::sidebar::{bot_status, select_status_bot};
-use super::super::{connector_widget, font, icon_button, icons, island_dock, quota, space, tabs};
+use super::super::{connector_widget, font, icon_button, icons, island_dock, space, tabs};
 use super::*;
 use crate::model::{BotStatus, MemorySearchHit, SearchHit, SearchScope, SpaceSearchHit};
 use std::collections::HashSet;
@@ -103,8 +103,6 @@ fn hits(s: &State) -> impl Iterator<Item = (&SearchHit, &Value)> {
         .hits
         .iter()
         .filter(move |_| current)
-        // A sleeping Bot cannot be opened, so its messages are not offered.
-        .filter(|hit| !quota::sleeping(s, &hit.bot_id))
         .filter_map(|hit| {
             let bot = s.bots.iter().find(|bot| bot["id"] == hit.bot_id.as_str())?;
             Some((hit, bot))
@@ -126,7 +124,7 @@ fn local_widget_eligible(s: &State, item: &Value) -> bool {
     if id.is_empty() || matches!(id, island_dock::BOT | space::BOOKMARK) {
         return false;
     }
-    if quota::frozen(s, id) || !connector_widget::visible(s, item) {
+    if !connector_widget::visible(s, item) {
         return false;
     }
     item["kind"] == "mail"
@@ -183,7 +181,7 @@ fn resolved_widgets(s: &State, include_when_empty: bool) -> Vec<ResolvedWidget> 
     }
     if current_query(s) {
         for hit in &s.search.widget_hits {
-            if hit.id.is_empty() || seen.contains(&hit.id) || quota::frozen(s, &hit.id) {
+            if hit.id.is_empty() || seen.contains(&hit.id) {
                 continue;
             }
             let Some(local) = s.islands.iter().find(|item| item["id"] == hit.id.as_str()) else {
@@ -547,9 +545,7 @@ pub(in crate::view) fn height(s: &State, _k: &Kit, _width: f32) -> f32 {
         let mut any_bot = false;
         for bot in names(s) {
             any_bot = true;
-            let id = bot["id"].as_str().unwrap_or_default();
-            let has_sub = bot["hidden"] == true || quota::sleeping(s, id);
-            bot_rows += if has_sub { 54.0 } else { 44.0 };
+            bot_rows += if bot["hidden"] == true { 54.0 } else { 44.0 };
         }
         if any_bot {
             content += SECTION_HEADER_H + bot_rows;
@@ -842,11 +838,7 @@ fn render_item(s: &State, k: &Kit, item: SearchItem, selected: bool) -> El {
             let Some(bot) = s.bots.iter().find(|bot| bot["id"] == id.as_str()) else {
                 return col().key(key);
             };
-            let hidden = if quota::sleeping(s, &id) {
-                Some(tr("沉睡"))
-            } else {
-                (bot["hidden"] == true).then(|| tr("已从侧边栏隐藏"))
-            };
+            let hidden = (bot["hidden"] == true).then(|| tr("已从侧边栏隐藏"));
             bot_row(s, bot, key, hidden.as_deref(), selected, k, move |s| {
                 super::close(s);
                 s.error = None;

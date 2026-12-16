@@ -157,30 +157,6 @@ fn settings_body(s: &View<'_>, k: &Kit) -> El {
         has_accounts = true;
         let title = super::connector_widget::name(island).unwrap_or_else(|| tr("邮箱"));
         let name = title.as_str();
-        if super::quota::frozen(s, id) {
-            // A frozen mailbox cannot be signed in or edited; its one row leads to the upgrade.
-            body = body.child(
-                group(k).child(
-                    row()
-                        .key(format!("mail-settings-account-{id}"))
-                        .w_full()
-                        .min_h(36.0)
-                        .padding(6.0)
-                        .gap(8.0)
-                        .center_y()
-                        .radius(crate::theme::radius::SM)
-                        .hover(crate::theme::hover_fill(k))
-                        .focus_ring(1.5, -1.0, k.c.border_focus)
-                        .focusable(true)
-                        .role("button")
-                        .label(name)
-                        .on_press(super::quota::open_upgrade)
-                        .child(copy(name, k).grow(1.0).min_w(0.0))
-                        .child(note(tr("挂件已冰封"), k)),
-                ),
-            );
-            continue;
-        }
         let status = s.mail.boxes.get(id).and_then(|b| b.status.as_ref());
         let address = status.and_then(|status| status.address.as_deref());
         let expanded = s.mail.current.as_deref() == Some(id);
@@ -510,7 +486,6 @@ pub(super) fn drop_into_draft(s: &mut State, id: &str, attach: impl FnOnce(&mut 
         || s.mail.busy_for(id)
         || s.mail.confirming()
         || !super::island_dock::is_shown(s, id)
-        || super::quota::frozen(s, id)
     {
         return;
     }

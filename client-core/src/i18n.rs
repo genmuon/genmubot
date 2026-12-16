@@ -766,22 +766,6 @@ pub fn t(text: &str, values: &[&str]) -> String {
     })
 }
 
-/// Zero-allocation fallback variant of [`t`] for no-placeholder UI strings.
-/// Returns `Cow::Borrowed` when the active dictionary falls back to the source string
-/// (the common path for Simplified Chinese and untranslated keys).
-pub fn t_cow<'a>(text: &'a str) -> Cow<'a, str> {
-    if let Some(key) = update_error(text) {
-        return with_words(|words| match words.and_then(|words| words.ui(key)) {
-            Some(line) => Cow::Owned(line.to_owned()),
-            None => Cow::Borrowed(key),
-        });
-    }
-    with_words(|words| match words.and_then(|words| words.ui(text)) {
-        Some(line) => Cow::Owned(line.to_owned()),
-        None => Cow::Borrowed(text),
-    })
-}
-
 /// Translates a line sent as an instruction using the dictionary shipped with this app.
 pub fn bundled_t(text: &str, values: &[&str]) -> String {
     with_words(|words| {
@@ -1923,15 +1907,6 @@ mod tests {
         assert_eq!(fill("{0} {9} {bad} {", &["ok"]), "ok {9} {bad} {");
         // Single-pass avoids re-expanding placeholder syntax inside user-provided values.
         assert_eq!(fill("{0} and {1}", &["{1}", "real"]), "{1} and real");
-
-        let _guard = GlobalI18nGuard::lock(false);
-        set_language("zh");
-        let borrowed = t_cow("未翻译的原文标题");
-        assert!(matches!(borrowed, Cow::Borrowed("未翻译的原文标题")));
-        set_language("en");
-        let translated = t_cow("发送");
-        assert!(matches!(translated, Cow::Owned(_)));
-        assert_eq!(translated.as_ref(), t("发送", &[]));
     }
 
     #[test]

@@ -313,7 +313,11 @@ async fn begin(s: &Setup, asked: Asked) -> ApiResult {
     s.allow(&asked)?;
     s.verified.store(false, Ordering::SeqCst);
     let body = json!({"email": asked.email, "locale": asked.locale});
-    let started = s.a.hooks.lifecycle().setup_genmu_start(&s.a, body).await?;
+    let started =
+        s.a.hooks
+            .lifecycle()
+            .setup_genmu(&s.a, crate::hooks::GenmuSetupStep::Start, body)
+            .await?;
     Ok(Json(json!({
         "email_hint": started["email_hint"],
         "policies": started["policies"],
@@ -324,7 +328,7 @@ async fn again(s: &Setup, asked: &Asked) -> ApiResult {
     s.allow(asked)?;
     s.a.hooks
         .lifecycle()
-        .setup_genmu_resend(&s.a, json!({}))
+        .setup_genmu(&s.a, crate::hooks::GenmuSetupStep::Resend, json!({}))
         .await
 }
 
@@ -333,7 +337,11 @@ async fn end(s: &Setup, asked: &Asked) -> ApiResult {
     // Verified by an earlier try whose finish failed (the relay refused, say): finish again.
     if !s.verified.load(Ordering::SeqCst) {
         let body = json!({"code": asked.otp.trim(), "accepted": true});
-        let _ = s.a.hooks.lifecycle().setup_genmu_verify(&s.a, body).await?;
+        let _ =
+            s.a.hooks
+                .lifecycle()
+                .setup_genmu(&s.a, crate::hooks::GenmuSetupStep::Verify, body)
+                .await?;
         s.verified.store(true, Ordering::SeqCst);
     }
     // One finish at a time; a second browser waits for the first.

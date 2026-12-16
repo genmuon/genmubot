@@ -534,7 +534,6 @@ fn shown_kinds(s: &State, main_visible: bool) -> Vec<&'static str> {
     let mut kinds = Vec::new();
     for id in super::island_dock::shown_ids(s) {
         if super::island_dock::foreground(s, &id, main_visible)
-            && !super::quota::frozen(s, &id)
             && let Some(kind) = s
                 .islands
                 .iter()
@@ -1080,9 +1079,6 @@ pub(super) fn open_reference(s: &mut State, card: &crate::composition::WidgetCar
     let (Some(kind), Some(id)) = (kind(item), item["id"].as_str().map(str::to_owned)) else {
         return false;
     };
-    if super::quota::frozen(s, &id) {
-        return false;
-    }
     match app(kind) {
         "github" => pull::open_reference(s, kind, &card.target, read_only(item)),
         "notion" => {

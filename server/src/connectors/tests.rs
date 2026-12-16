@@ -2478,27 +2478,56 @@ j8Z/5mQ2vG5iHVVe7jUPa7+Jd93lfYOG6fbZJA1ZrQbHa8KBXOX0SyRH
 #[test]
 fn apple_tokens_are_signed_and_short_lived() {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-    let claims = |token: &str| -> Value {
+    use ring::{
+        rand::SystemRandom,
+        signature::{
+            EcdsaKeyPair, KeyPair as _, UnparsedPublicKey, ECDSA_P256_SHA256_FIXED,
+            ECDSA_P256_SHA256_FIXED_SIGNING,
+        },
+    };
+    let decode_part = |token: &str, idx: usize| -> Value {
         serde_json::from_slice(
             &URL_SAFE_NO_PAD
-                .decode(token.split('.').nth(1).unwrap())
+                .decode(token.split('.').nth(idx).unwrap())
                 .unwrap(),
         )
         .unwrap()
     };
+    let der = crate::bridge_shared::decode_pkcs8_pem_bytes(TEST_P8).unwrap();
+    let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &der, &SystemRandom::new())
+        .unwrap();
+    let verifier = UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, kp.public_key().as_ref());
+    let verify_es256 = |token: &str| {
+        let (signing_input, sig_b64) = token.rsplit_once('.').unwrap();
+        assert_eq!(signing_input.split('.').count(), 2);
+        let sig_bytes = URL_SAFE_NO_PAD.decode(sig_b64).unwrap();
+        assert_eq!(
+            sig_bytes.len(),
+            64,
+            "ES256 JWS signature must be 64-byte r||s"
+        );
+        verifier
+            .verify(signing_input.as_bytes(), &sig_bytes)
+            .expect("ES256 signature must verify with P-256 public key");
+    };
+
     let token = apple_jwt(Some("issuer"), "KEY123", TEST_P8, 1000).unwrap();
-    let header = jsonwebtoken::decode_header(&token).unwrap();
-    assert_eq!(header.alg, jsonwebtoken::Algorithm::ES256);
-    assert_eq!(header.kid.as_deref(), Some("KEY123"));
+    let header = decode_part(&token, 0);
+    assert_eq!(header["alg"], "ES256");
+    assert_eq!(header["typ"], "JWT");
+    assert_eq!(header["kid"], "KEY123");
     assert_eq!(
-        claims(&token),
+        decode_part(&token, 1),
         json!({"iss":"issuer","iat":1000,"exp":1900,"aud":"appstoreconnect-v1"})
     );
+    verify_es256(&token);
+
     let individual = apple_jwt(None, "KEY123", TEST_P8, 1000).unwrap();
     assert_eq!(
-        claims(&individual),
+        decode_part(&individual, 1),
         json!({"sub":"user","iat":1000,"exp":1900,"aud":"appstoreconnect-v1"})
     );
+    verify_es256(&individual);
     assert!(apple_jwt(Some("issuer"), "KEY123", "not a key", 1000).is_err());
 }
 

@@ -230,7 +230,7 @@ impl Call {
             }
             Self::Move(body) => (
                 Kind::Move,
-                match hooks.navigation().primary_server_path() {
+                match hooks.policy().primary_server_path {
                     Some(path) => match body {
                         Some(body) => api.post_slow(path, body, 65),
                         None => api.get(path),
@@ -974,8 +974,8 @@ impl Onboarding {
             result,
             restore,
             crate::hooks::default_hooks()
-                .session()
-                .local_only_skips_login(),
+                .policy()
+                .local_only_skips_login,
         );
     }
 

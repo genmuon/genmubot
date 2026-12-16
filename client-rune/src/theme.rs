@@ -65,6 +65,7 @@ pub mod palette {
     pub const GRAPHITE_300: &str = "#BEBDBB";
     /// Indigo preset and chart colours.
     pub const INDIGO_400: &str = "#7E9AFE";
+    #[cfg(test)]
     pub const INDIGO_600: &str = "#3A4FD1";
     /// Info, accent, warning, success, danger.
     pub const SKY_500: &str = "#4C93C9";
@@ -1369,49 +1370,63 @@ fn solid_tone(page: Color) -> SolidTone {
     }
 }
 
+/// Complete snapshot of appearance settings shared across `theme` memoization and overlays.
 #[derive(Clone, PartialEq, Eq)]
-struct ThemeCacheKey {
-    dark: bool,
+pub(crate) struct ThemeFingerprint {
+    theme_mode: String,
     glass_mode: String,
+    flow_palette: String,
     glass_clay: String,
     glass_solid: String,
-    flow_palette: String,
-    glass_color_0: Option<String>,
+    glass_tint_bits: u32,
+    glass_colors: Vec<String>,
     font_size_bits: u32,
     ui_size_bits: u32,
 }
 
-impl ThemeCacheKey {
+impl ThemeFingerprint {
+    pub(crate) fn of(s: &crate::model::State) -> Self {
+        Self {
+            theme_mode: s.theme_mode.clone(),
+            glass_mode: s.glass_mode.clone(),
+            flow_palette: s.flow_palette.clone(),
+            glass_clay: s.glass_clay.clone(),
+            glass_solid: s.glass_solid.clone(),
+            glass_tint_bits: s.glass_tint.to_bits(),
+            glass_colors: s.glass_colors.clone(),
+            font_size_bits: s.font_size.to_bits(),
+            ui_size_bits: s.ui_size.to_bits(),
+        }
+    }
+
+    pub(crate) fn apply(self, s: &mut crate::model::State) {
+        s.theme_mode = self.theme_mode;
+        s.glass_mode = self.glass_mode;
+        s.flow_palette = self.flow_palette;
+        s.glass_clay = self.glass_clay;
+        s.glass_solid = self.glass_solid;
+        s.glass_tint = f32::from_bits(self.glass_tint_bits);
+        s.glass_colors = self.glass_colors;
+        s.font_size = f32::from_bits(self.font_size_bits);
+        s.ui_size = f32::from_bits(self.ui_size_bits);
+    }
+
     #[inline]
-    fn matches(&self, s: &crate::model::State, dark: bool) -> bool {
-        self.dark == dark
-            && self.font_size_bits == s.font_size.to_bits()
+    fn matches_kit(&self, s: &crate::model::State) -> bool {
+        self.font_size_bits == s.font_size.to_bits()
             && self.ui_size_bits == s.ui_size.to_bits()
             && self.glass_mode == s.glass_mode
             && self.glass_clay == s.glass_clay
             && self.glass_solid == s.glass_solid
             && self.flow_palette == s.flow_palette
-            && self.glass_color_0.as_deref() == s.glass_colors.first().map(String::as_str)
-    }
-
-    fn from_state(s: &crate::model::State, dark: bool) -> Self {
-        Self {
-            dark,
-            glass_mode: s.glass_mode.clone(),
-            glass_clay: s.glass_clay.clone(),
-            glass_solid: s.glass_solid.clone(),
-            flow_palette: s.flow_palette.clone(),
-            glass_color_0: s.glass_colors.first().cloned(),
-            font_size_bits: s.font_size.to_bits(),
-            ui_size_bits: s.ui_size.to_bits(),
-        }
+            && self.glass_colors.first() == s.glass_colors.first()
     }
 }
 
 const THEME_CACHE_CAP: usize = 4;
 
 thread_local! {
-    static THEME_CACHE: std::cell::RefCell<Vec<(ThemeCacheKey, Kit)>> =
+    static THEME_CACHE: std::cell::RefCell<Vec<((bool, ThemeFingerprint), Kit)>> =
         const { std::cell::RefCell::new(Vec::new()) };
     #[cfg(test)]
     static THEME_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -1440,7 +1455,10 @@ pub fn with_system(s: &crate::model::State, system_dark: bool) -> Kit {
     };
     THEME_CACHE.with(|cache| {
         let mut entries = cache.borrow_mut();
-        if let Some(pos) = entries.iter().position(|(key, _)| key.matches(s, dark)) {
+        if let Some(pos) = entries
+            .iter()
+            .position(|((cached_dark, fp), _)| *cached_dark == dark && fp.matches_kit(s))
+        {
             if pos != 0 {
                 let entry = entries.remove(pos);
                 entries.insert(0, entry);
@@ -1450,7 +1468,7 @@ pub fn with_system(s: &crate::model::State, system_dark: bool) -> Kit {
         drop(entries);
         let built = with_system_uncached(s, dark);
         let mut entries = cache.borrow_mut();
-        entries.insert(0, (ThemeCacheKey::from_state(s, dark), built.clone()));
+        entries.insert(0, ((dark, ThemeFingerprint::of(s)), built.clone()));
         entries.truncate(THEME_CACHE_CAP);
         built
     })
@@ -2140,12 +2158,6 @@ pub fn tnum(style: TextStyle) -> TextStyle {
 
 pub fn tr(key: &str) -> String {
     genmubot_client_core::i18n::t(key, &[])
-}
-
-/// Zero-allocation fallback translation helper for hot UI paths accepting `Cow<'_, str>`
-/// (such as `rune::text(tr_cow("..."))`).
-pub fn tr_cow(key: &str) -> std::borrow::Cow<'_, str> {
-    genmubot_client_core::i18n::t_cow(key)
 }
 
 #[cfg(test)]

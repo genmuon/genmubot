@@ -1786,11 +1786,11 @@ pub(in crate::view) fn file_card(s: &State, file: &Value, k: &Kit, most: f32) ->
                 28.0,
                 k,
                 move |s| {
-                    s.dispatch(Action::DownloadFile {
+                    s.dispatch(Action::Download(crate::model::DownloadTarget::File {
                         bot: bot.clone(),
                         id: id.clone(),
                         name: name.clone(),
-                    })
+                    }))
                 },
             )
             .disabled(!can_download)
@@ -4104,7 +4104,7 @@ mod tests {
     }
 
     #[test]
-    fn fork_guards_block_archived_watch_only_no_private_thread_sleeping_and_notice() {
+    fn fork_guards_block_archived_watch_only_no_private_thread_and_notice() {
         use serde_json::json;
 
         let base_state = || State {
@@ -4153,16 +4153,7 @@ mod tests {
         assert!(no_private.queue_fork_thread("task-42".into()));
         assert!(no_private.handoff_is_fork);
 
-        // 4. Legacy sleeping_bots entitlement does not block a personal bot.
-        let mut sleeping = base_state();
-        sleeping.boot = json!({"entitlements": {"sleeping_bots": ["b1"]}});
-        assert_eq!(
-            forkable_task(&sleeping, &sleeping.messages[0], "b1").as_deref(),
-            Some("task-42")
-        );
-        assert!(sleeping.queue_fork_thread("task-42".into()));
-
-        // 5. Notice-origin message is blocked in both forkable_task and queue_fork_thread.
+        // 4. Notice-origin message is blocked in both forkable_task and queue_fork_thread.
         let mut notice = base_state();
         notice.messages = vec![json!({
             "id": 10,

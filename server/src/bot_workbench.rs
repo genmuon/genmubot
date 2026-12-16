@@ -28,7 +28,7 @@ pub use messages::{enqueue_mail_watch, turn_compact_mode, turn_plan_mode, PLAN_M
 pub(crate) use messages::{follow_up_at_checkpoint, hold_after_stop};
 pub use receipts::ReadRequest;
 pub use threads::{
-    choice as thread_choice, close as close_thread, compact_thread, fork_thread, handoff_thread,
+    choice as thread_choice, close as close_thread, compact_thread, fork_thread,
     pick as pick_thread_model, thread_of,
 };
 pub use threads::{
@@ -257,7 +257,7 @@ fn list_for_sync(a: &App, reader: Option<String>, reader_admin: Option<bool>) ->
     };
     // What its widgets' schedules have to tell the owner, for a desktop client's notifications.
     let mut reminders = HashMap::<String, Vec<Value>>::new();
-    for reminder in a.reminders.fresh(approvals::now()) {
+    for reminder in a.reminders.fresh(crate::time_util::now()) {
         if let Some(id) = reminder["bot"].as_str() {
             reminders.entry(id.to_owned()).or_default().push(reminder);
         }
@@ -335,7 +335,12 @@ fn list_for_sync(a: &App, reader: Option<String>, reader_admin: Option<bool>) ->
             unread.push([main_cursor, private, all]);
             bot["reader_unread"] = json!({
                 "main":main_cursor, "private":private, "all":all, "notices":{},
-                "marked":a.hooks.policy().central_marked_unread(&c, id, reader)?,
+                "marked":a.hooks.policy().central_read_flag(
+                    &c,
+                    id,
+                    reader,
+                    crate::hooks::CentralReadQuery::MarkedUnread,
+                )?,
             });
             bot["reader_pending"] = json!(pending.remove(id).unwrap_or_default());
         }
@@ -554,10 +559,16 @@ async fn chat_for(
     let read_point = |cursor| -> rusqlite::Result<Value> {
         let needed = if a.hooks.policy().shared(&a) {
             match viewer {
-                Some(reader) => a
-                    .hooks
-                    .policy()
-                    .central_needs_read(&c, &id, reader, &main, &q.thread, cursor)?,
+                Some(reader) => a.hooks.policy().central_read_flag(
+                    &c,
+                    &id,
+                    reader,
+                    crate::hooks::CentralReadQuery::NeedsRead {
+                        main: &main,
+                        tab: &q.thread,
+                        cursor,
+                    },
+                )?,
                 None => false,
             }
         } else {

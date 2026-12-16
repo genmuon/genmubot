@@ -13,6 +13,9 @@ path = "src/lib.rs"
 name = "genmubot"
 path = "src/main.rs"
 
+[features]
+test-support = []
+
 [dependencies]
 genmubot-widget = { path = "../widget" }
 genmubot-collab = { path = "../collab" }
@@ -29,7 +32,6 @@ rusqlite = { version = "0.39", features = ["bundled", "collation"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls", "system-proxy"] }
 libc = "0.2"
-jsonwebtoken = "9"
 sha2 = "0.10"
 similar = "2"
 base64 = "0.22"

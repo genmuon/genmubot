@@ -287,12 +287,6 @@ pub(super) fn available(s: &State) -> bool {
 }
 
 pub(super) fn send(s: &mut State, template: Option<&Template>) {
-    if matches!(&s.island_dock.popup, Some(Popup::Add))
-        && crate::view::quota::at_limit(s, "islands")
-    {
-        crate::view::quota::open_upgrade(s);
-        return;
-    }
     if !available(s) {
         return;
     }

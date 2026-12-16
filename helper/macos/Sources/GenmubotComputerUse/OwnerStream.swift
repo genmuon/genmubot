@@ -159,46 +159,6 @@ enum OwnerStream {
             return out
         }
 
-        static func decode(_ data: Data, channels: Int) -> [Int16] {
-            guard channels == 1 || channels == 2 else { return [] }
-            let headerBytes = 4 * channels
-            guard data.count >= headerBytes else { return [] }
-            return data.withUnsafeBytes { raw -> [Int16] in
-                let bytes = raw.bindMemory(to: UInt8.self)
-                let bodyBytes = bytes.count - headerBytes
-                if channels == 2 {
-                    var predL = Int16(bitPattern: UInt16(bytes[0]) | (UInt16(bytes[1]) << 8))
-                    var idxL = min(bytes[2], 88)
-                    var predR = Int16(bitPattern: UInt16(bytes[4]) | (UInt16(bytes[5]) << 8))
-                    var idxR = min(bytes[6], 88)
-
-                    var out: [Int16] = []
-                    out.reserveCapacity((1 + bodyBytes) * 2)
-                    out.append(predL)
-                    out.append(predR)
-                    for i in headerBytes..<bytes.count {
-                        let packed = bytes[i]
-                        out.append(decodeNibble(packed & 0x0F, predictor: &predL, stepIndex: &idxL))
-                        out.append(decodeNibble((packed >> 4) & 0x0F, predictor: &predR, stepIndex: &idxR))
-                    }
-                    return out
-                } else {
-                    var pred = Int16(bitPattern: UInt16(bytes[0]) | (UInt16(bytes[1]) << 8))
-                    var idx = min(bytes[2], 88)
-
-                    var out: [Int16] = []
-                    out.reserveCapacity(1 + bodyBytes * 2)
-                    out.append(pred)
-                    for i in headerBytes..<bytes.count {
-                        let packed = bytes[i]
-                        out.append(decodeNibble(packed & 0x0F, predictor: &pred, stepIndex: &idx))
-                        out.append(decodeNibble((packed >> 4) & 0x0F, predictor: &pred, stepIndex: &idx))
-                    }
-                    return out
-                }
-            }
-        }
-
         @inline(__always)
         private static func encodeSample(_ sample: Int16, predictor: inout Int16, stepIndex: inout UInt8) -> UInt8 {
             var diff = Int(sample) - Int(predictor)
@@ -229,21 +189,6 @@ enum OwnerStream {
             let nextIdx = min(max(Int(stepIndex) + indexTable[Int(nibble)], 0), 88)
             stepIndex = UInt8(nextIdx)
             return nibble
-        }
-
-        @inline(__always)
-        private static func decodeNibble(_ nibble: UInt8, predictor: inout Int16, stepIndex: inout UInt8) -> Int16 {
-            let step = stepTable[Int(stepIndex)]
-            var delta = step >> 3
-            if (nibble & 4) != 0 { delta += step }
-            if (nibble & 2) != 0 { delta += step >> 1 }
-            if (nibble & 1) != 0 { delta += step >> 2 }
-            var nextPred = Int(predictor) + ((nibble & 8) != 0 ? -delta : delta)
-            nextPred = min(max(nextPred, -32768), 32767)
-            predictor = Int16(nextPred)
-            let nextIdx = min(max(Int(stepIndex) + indexTable[Int(nibble & 0x0F)], 0), 88)
-            stepIndex = UInt8(nextIdx)
-            return predictor
         }
     }
 

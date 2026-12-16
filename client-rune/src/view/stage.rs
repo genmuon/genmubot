@@ -51,8 +51,7 @@ pub fn shows(s: &State, which: &str) -> bool {
 
 pub fn available(s: &State) -> bool {
     s.stage.open == Some(MARKET)
-        || (s.hooks.navigation().shows_company_stage()
-            && s.hooks.navigation().company_stage_available(s))
+        || (s.hooks.policy().shows_company_stage && s.hooks.navigation().company_stage_available(s))
 }
 
 pub fn open(s: &mut State, which: &'static str) {
