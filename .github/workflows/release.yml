@@ -7,6 +7,8 @@ on:
     branches: [main]
     paths:
       - '.github/workflows/release.yml'
+      - 'scripts/version_only.py'
+      - 'scripts/bump.py'
       - 'scripts/package-personal.py'
       - 'scripts/package-personal.iss'
       - 'helper/macos/**'
@@ -20,7 +22,34 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  version:
+    name: Check release version
+    runs-on: ubuntu-latest
+    outputs:
+      version_only: ${{ steps.scope.outputs.version_only }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Check version and release tag
+        shell: bash
+        run: |
+          python3 scripts/bump.py --check
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            version=$(python3 -c 'import tomllib; print(tomllib.load(open("server/Cargo.toml", "rb"))["package"]["version"])')
+            [[ "$GITHUB_REF_NAME" == "v$version" ]] || { echo "Expected tag v$version"; exit 1; }
+          fi
+      - name: Identify an exact version bump
+        if: github.event_name == 'pull_request'
+        id: scope
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: python3 scripts/version_only.py "$BASE" >> "$GITHUB_OUTPUT"
+
   package:
+    needs: version
+    if: needs.version.outputs.version_only != 'true'
     name: Package ${{ matrix.platform }}
     strategy:
       fail-fast: false
@@ -50,14 +79,6 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.13'
-      - name: Check version and release tag
-        shell: bash
-        run: |
-          python scripts/bump.py --check
-          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
-            version=$(python -c 'import tomllib; print(tomllib.load(open("server/Cargo.toml", "rb"))["package"]["version"])')
-            [[ "$GITHUB_REF_NAME" == "v$version" ]] || { echo "Expected tag v$version"; exit 1; }
-          fi
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
