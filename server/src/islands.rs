@@ -1058,7 +1058,8 @@ async fn fetch(
         .into_iter()
         .flatten()
         .any(|(_, v)| v.as_str().is_some_and(|v| v.contains("{secret:")));
-    let mut request = client(uses_secret).request(method, url);
+    let allow_plain_http = cfg!(test) || a.hooks.test().is_some_and(|t| t.allow_loopback_http());
+    let mut request = client(uses_secret, allow_plain_http).request(method, url);
     for (key, value) in source["headers"].as_object().into_iter().flatten() {
         let mut value = value.as_str().unwrap_or("").to_owned();
         while let Some(start) = value.find("{secret:") {
@@ -1099,16 +1100,23 @@ async fn fetch(
     let text = String::from_utf8_lossy(&body).into_owned();
     Ok(serde_json::from_str(&text).unwrap_or(Value::String(text)))
 }
-fn client(uses_secret: bool) -> &'static reqwest::Client {
+fn client(uses_secret: bool, allow_plain_http: bool) -> &'static reqwest::Client {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     static SECRET_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-    let slot = if uses_secret { &SECRET_CLIENT } else { &CLIENT };
+    static TEST_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    static TEST_SECRET_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    let slot = match (uses_secret, allow_plain_http) {
+        (false, false) => &CLIENT,
+        (true, false) => &SECRET_CLIENT,
+        (false, true) => &TEST_CLIENT,
+        (true, true) => &TEST_SECRET_CLIENT,
+    };
     slot.get_or_init(|| {
         reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(10))
             // Known limit: no private-range filter. HTTPS only, redirects too, keeps a widget off
             // this computer's own API and the plain-HTTP admin pages on the LAN.
-            .https_only(!cfg!(any(test, feature = "test-support")))
+            .https_only(!allow_plain_http)
             // Custom header names also carry secrets. Never forward them on a redirect;
             // public sources keep their limit.
             .redirect(if uses_secret {
@@ -1402,7 +1410,8 @@ async fn image_bytes(a: &App, bot: &str, url: &str) -> Result<Value, ApiError> {
     if market::traded(&a.read_db(), bot).is_some_and(|t| !t.network) {
         return Err(ApiError(StatusCode::FORBIDDEN, "这个 Bot 不能联网".into()));
     }
-    let response = client(false)
+    let allow_plain_http = cfg!(test) || a.hooks.test().is_some_and(|t| t.allow_loopback_http());
+    let response = client(false, allow_plain_http)
         .get(url)
         .send()
         .await

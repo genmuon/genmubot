@@ -1201,7 +1201,7 @@ fn written_at(kind: Kind, before: &str, doc: &collab::yrs::Doc) -> Value {
     }
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
 pub fn tick_now(session: &Session) -> bool {
     session.tick()
 }

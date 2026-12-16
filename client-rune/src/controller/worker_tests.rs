@@ -367,7 +367,8 @@ fn parked_chats_are_discarded_when_the_session_account_or_workbench_changes() {
 }
 
 #[test]
-fn team_or_unknown_chats_are_never_parked() {
+fn team_chats_cache_within_exact_scope_and_invalidate_across_tenants_or_unknown_bots() {
+    // Malformed/incomplete team scopes and unknown bots are never parked.
     for (boot, bot) in [
         (
             json!({"owner":"account","primary":"workbench","team":{"admin":false}}),
@@ -376,10 +377,6 @@ fn team_or_unknown_chats_are_never_parked() {
         (
             json!({"owner":"team:company/user","primary":"workbench"}),
             json!({"id":"alpha"}),
-        ),
-        (
-            json!({"owner":"account","primary":"workbench"}),
-            json!({"id":"alpha","team":{"private":false,"role":"member"}}),
         ),
         (
             json!({"owner":"account","primary":"workbench"}),
@@ -392,6 +389,101 @@ fn team_or_unknown_chats_are_never_parked() {
         cache.park(1, &mut chat, Some("alpha"), &None);
         assert!(cache.parked.is_empty());
         let back = cache.unpark(1, "alpha", &None, 2, &|_| panic!("not a verified chat"));
+        assert!(back.body.is_null() && back.cursor == 0);
+    }
+
+    // Valid team bots park and unpark cleanly within the exact (session, owner, primary, team, bot, thread).
+    let team_a_boot = json!({
+        "owner": "alice@example.test",
+        "primary": "workbench",
+        "team": {"company": "gen10000001", "user": "alice", "role": "member", "admin": false}
+    });
+    let team_a_bots = [
+        json!({"id": "alpha", "team": {"private": false, "role": "member"}}),
+        json!({"id": "beta", "team": {"private": true, "role": "member"}}),
+    ];
+    let mut cache = ChatCache::default();
+    cache.update(Some(1), &team_a_boot, &team_a_bots, Some("alpha"));
+    let mut alpha_main = chat_with(json!([{"id": 11, "task_id": "t1"}]), json!([]), 11);
+    cache.park(1, &mut alpha_main, Some("alpha"), &None);
+    let mut alpha_tab = chat_with(json!([{"id": 12, "task_id": "t2"}]), json!([]), 12);
+    cache.park(1, &mut alpha_tab, Some("alpha"), &Some("thr-1".into()));
+    assert_eq!(cache.parked.len(), 2);
+
+    // Same scope + thread unparks immediately.
+    let shown = std::cell::RefCell::new(Vec::new());
+    let emit = |event| shown.borrow_mut().push(event);
+    let restored = cache.unpark(1, "alpha", &Some("thr-1".into()), 9, &emit);
+    assert_eq!(restored.cursor, 12);
+    assert_eq!(shown.borrow().len(), 1);
+    cache.park(
+        1,
+        &mut chat_with(json!([{"id": 12}]), json!([]), 12),
+        Some("alpha"),
+        &Some("thr-1".into()),
+    );
+
+    // Cross-tenant / cross-account / cross-session / role-change switches strictly clear parked team chats.
+    for (next_session, next_boot, next_bots) in [
+        (2, team_a_boot.clone(), team_a_bots.to_vec()),
+        (
+            1,
+            json!({
+                "owner": "bob@example.test",
+                "primary": "workbench",
+                "team": {"company": "gen10000001", "user": "alice", "role": "member", "admin": false}
+            }),
+            team_a_bots.to_vec(),
+        ),
+        (
+            1,
+            json!({
+                "owner": "alice@example.test",
+                "primary": "workbench",
+                "team": {"company": "gen20000002", "user": "alice", "role": "member", "admin": false}
+            }),
+            team_a_bots.to_vec(),
+        ),
+        (
+            1,
+            json!({
+                "owner": "alice@example.test",
+                "primary": "workbench",
+                "team": {"company": "gen10000001", "user": "bob", "role": "member", "admin": false}
+            }),
+            team_a_bots.to_vec(),
+        ),
+        (
+            1,
+            json!({
+                "owner": "alice@example.test",
+                "primary": "workbench",
+                "team": {"company": "gen10000001", "user": "alice", "role": "admin", "admin": true}
+            }),
+            team_a_bots.to_vec(),
+        ),
+        (
+            1,
+            team_a_boot.clone(),
+            vec![
+                json!({"id": "alpha", "team": {"private": true, "role": "member"}}),
+                json!({"id": "beta", "team": {"private": true, "role": "member"}}),
+            ],
+        ),
+    ] {
+        let mut isolated = ChatCache::default();
+        isolated.update(Some(1), &team_a_boot, &team_a_bots, Some("alpha"));
+        let mut c = chat_with(json!([{"id": 21}]), json!([]), 21);
+        isolated.park(1, &mut c, Some("alpha"), &None);
+        assert_eq!(isolated.parked.len(), 1);
+        isolated.update(Some(next_session), &next_boot, &next_bots, Some("alpha"));
+        assert!(
+            isolated.parked.is_empty(),
+            "scope or bot permission change must evict parked team chat"
+        );
+        let back = isolated.unpark(next_session, "alpha", &None, 3, &|_| {
+            panic!("cross-scope unpark must never emit ChatPrepared")
+        });
         assert!(back.body.is_null() && back.cursor == 0);
     }
 }
@@ -473,7 +565,7 @@ fn deduplicated_chat_prepare_matches_embedded_task_output_and_parks_bounded_entr
     cache.update(Some(1), &boot, &bots, Some("bot-0"));
 
     cache.park(1, &mut chat, Some("bot-0"), &None);
-    let parked_zero = cache.parked.get(&("bot-0".into(), None)).unwrap();
+    let parked_zero = cache.parked_for("bot-0", None).unwrap();
     assert_eq!(parked_zero.entries.len(), MAX_PARKED_ENTRIES);
     assert!(parked_zero.older);
     assert_eq!(parked_zero.entries[0]["id"], 61);
@@ -487,13 +579,13 @@ fn deduplicated_chat_prepare_matches_embedded_task_output_and_parks_bounded_entr
         cache.park(1, &mut c, Some(&format!("bot-{i}")), &None);
     }
     assert_eq!(cache.parked.len(), MAX_PARKED);
-    assert!(!cache.parked.contains_key(&("bot-0".into(), None)));
-    assert!(!cache.parked.contains_key(&("bot-1".into(), None)));
-    assert!(cache.parked.contains_key(&("bot-2".into(), None)));
+    assert!(cache.parked_for("bot-0", None).is_none());
+    assert!(cache.parked_for("bot-1", None).is_none());
+    assert!(cache.parked_for("bot-2", None).is_some());
     assert!(
         cache
-            .parked
-            .contains_key(&(format!("bot-{}", total_bots - 1), None))
+            .parked_for(&format!("bot-{}", total_bots - 1), None)
+            .is_some()
     );
 }
 #[test]
@@ -516,21 +608,13 @@ fn evict_thread_drops_closed_parked_chat_and_prunes_sibling_thread_lists() {
 
     cache.evict_thread("alpha", "t1");
 
-    assert!(
-        !cache
-            .parked
-            .contains_key(&("alpha".into(), Some("t1".into())))
-    );
-    assert!(
-        cache
-            .parked
-            .contains_key(&("beta".into(), Some("t1".into())))
-    );
-    let main_threads = cache.parked[&("alpha".into(), None)].body["threads"]
+    assert!(cache.parked_for("alpha", Some("t1")).is_none());
+    assert!(cache.parked_for("beta", Some("t1")).is_some());
+    let main_threads = cache.parked_for("alpha", None).unwrap().body["threads"]
         .as_array()
         .unwrap();
     assert_eq!(main_threads, &vec![json!({"id": "t2"})]);
-    let beta_threads = cache.parked[&("beta".into(), Some("t1".into()))].body["threads"]
+    let beta_threads = cache.parked_for("beta", Some("t1")).unwrap().body["threads"]
         .as_array()
         .unwrap();
     assert_eq!(beta_threads, &vec![json!({"id": "t1"})]);

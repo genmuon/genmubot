@@ -365,7 +365,85 @@ pub fn company_folders(a: &crate::App) -> Vec<String> {
     names
 }
 
+#[derive(Clone)]
+struct BotWorkspaceInfo {
+    id: String,
+    name: String,
+    project: PathBuf,
+    persona_visible: bool,
+}
+
+#[derive(Clone)]
+struct SpaceDbView {
+    bots: Vec<BotWorkspaceInfo>,
+    language: &'static str,
+}
+
+impl SpaceDbView {
+    fn empty() -> Self {
+        Self {
+            bots: Vec::new(),
+            language: "zh",
+        }
+    }
+
+    fn load_bots(c: &Connection) -> Result<Vec<BotWorkspaceInfo>, ApiError> {
+        let mut out = Vec::new();
+        for (id, name) in bots(c)? {
+            let Ok(project) = crate::memory::file(c, &id, "") else {
+                continue;
+            };
+            let persona_visible = crate::memory::hidden(c, &id, true).is_ok();
+            out.push(BotWorkspaceInfo {
+                id,
+                name,
+                project,
+                persona_visible,
+            });
+        }
+        Ok(out)
+    }
+
+    fn load_all(c: &Connection, need_language: bool) -> Result<Self, ApiError> {
+        Ok(Self {
+            bots: Self::load_bots(c)?,
+            language: if need_language {
+                settings::language(c).map_or("zh", |(code, _)| code)
+            } else {
+                "zh"
+            },
+        })
+    }
+
+    fn for_paths(c: &Connection, paths: &[&str], need_language: bool) -> Result<Self, ApiError> {
+        let mut need_bots = false;
+        for path in paths {
+            let segs = parts(path)?;
+            if segs.is_empty() || segs[0] == "bots" {
+                need_bots = true;
+            }
+        }
+        Ok(Self {
+            bots: if need_bots {
+                Self::load_bots(c)?
+            } else {
+                Vec::new()
+            },
+            language: if need_language {
+                settings::language(c).map_or("zh", |(code, _)| code)
+            } else {
+                "zh"
+            },
+        })
+    }
+}
+
 pub fn place(a: &crate::App, c: &Connection, path: &str) -> Result<Place, ApiError> {
+    let view = SpaceDbView::for_paths(c, &[path], false)?;
+    place_with_view(a, &view, path)
+}
+
+fn place_with_view(a: &crate::App, view: &SpaceDbView, path: &str) -> Result<Place, ApiError> {
     let parts = parts(path)?;
     Ok(match parts.as_slice() {
         [] => Place::Root,
@@ -374,37 +452,36 @@ pub fn place(a: &crate::App, c: &Connection, path: &str) -> Result<Place, ApiErr
         ["mine", rest @ ..] => Place::Mine(under(&a.space.root, rest)?, rest.len()),
         ["bots"] => Place::Bots,
         ["bots", bot, rest @ ..] => {
-            if !bots(c)?.iter().any(|(id, _)| id == bot) {
+            let Some(info) = view.bots.iter().find(|info| info.id == *bot) else {
                 return Err(not_found());
-            }
+            };
             let bot = (*bot).to_owned();
             match rest {
                 [] => Place::Bot(bot),
                 ["persona"] => {
-                    let path = crate::memory::hidden(c, &bot, true).map_err(|_| not_found())?;
+                    if !info.persona_visible {
+                        return Err(not_found());
+                    }
                     Place::BotFile {
                         bot,
-                        path,
+                        path: info.project.join("AGENTS.md"),
                         name: "AGENTS.md",
                     }
                 }
-                ["memory"] => {
-                    let path = crate::memory::hidden(c, &bot, false).map_err(|_| not_found())?;
-                    Place::BotFile {
-                        bot,
-                        path,
-                        name: "MEMORY.md",
-                    }
-                }
+                ["memory"] => Place::BotFile {
+                    bot,
+                    path: info.project.join("MEMORY.md"),
+                    name: "MEMORY.md",
+                },
                 ["outputs", more @ ..] => {
-                    let dir = crate::memory::file(c, &bot, OUTPUTS).map_err(|_| not_found())?;
+                    let dir = info.project.join(OUTPUTS);
                     if std::fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_symlink()) {
                         return Err(not_found());
                     }
                     Place::Mine(under(&dir, more)?, more.len())
                 }
                 ["skills", more @ ..] => {
-                    let dir = crate::memory::file(c, &bot, "skills").map_err(|_| not_found())?;
+                    let dir = info.project.join("skills");
                     // A Bot may have swapped its skills folder for a link to anywhere.
                     if std::fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_symlink()) {
                         return Err(not_found());
@@ -456,12 +533,16 @@ enum ListingPlan {
     },
 }
 
-fn plan_listing(a: &crate::App, c: &Connection, path: &str) -> Result<ListingPlan, ApiError> {
+fn plan_listing_with_view(
+    a: &crate::App,
+    view: &SpaceDbView,
+    path: &str,
+) -> Result<ListingPlan, ApiError> {
     let path = parts(path)?.join("/");
-    Ok(match place(a, c, &path)? {
+    Ok(match place_with_view(a, view, &path)? {
         Place::Root => {
             let mut items = vec![fixed("mine", "我的资料", "folder")];
-            if !bots(c)?.is_empty() {
+            if !view.bots.is_empty() {
                 items.push(fixed("bots", "Bot", "folder"));
             }
             items.push(fixed("shared", "共享记忆", "page"));
@@ -475,17 +556,22 @@ fn plan_listing(a: &crate::App, c: &Connection, path: &str) -> Result<ListingPla
             ListingPlan::Mine { dir, path, top }
         }
         Place::Bots => ListingPlan::Ready(
-            bots(c)?
-                .into_iter()
-                .map(|(id, name)| {
-                    json!({"path": format!("bots/{id}"), "name": name, "kind": "folder", "bot": id})
+            view.bots
+                .iter()
+                .map(|info| {
+                    json!({"path": format!("bots/{}", info.id), "name": info.name, "kind": "folder", "bot": info.id})
                 })
                 .collect(),
             false,
         ),
         Place::Bot(bot) => {
+            let persona_visible = view
+                .bots
+                .iter()
+                .find(|info| info.id == bot)
+                .is_some_and(|info| info.persona_visible);
             let mut items = vec![fixed(&format!("{path}/outputs"), "成果物", "folder")];
-            if crate::memory::hidden(c, &bot, true).is_ok() {
+            if persona_visible {
                 items.push(fixed(&format!("{path}/persona"), "人格", "page"));
             }
             items.push(fixed(&format!("{path}/memory"), "记忆", "page"));
@@ -534,20 +620,26 @@ fn finish_listing(plan: ListingPlan) -> Result<Value, ApiError> {
 }
 
 pub fn listing(a: &crate::App, c: &Connection, path: &str) -> Result<Value, ApiError> {
-    finish_listing(plan_listing(a, c, path)?)
+    let view = SpaceDbView::for_paths(c, &[path], false)?;
+    finish_listing(plan_listing_with_view(a, &view, path)?)
 }
 
 pub async fn list(State(a): State<App>, headers: HeaderMap, Query(at): Query<At>) -> ApiResult {
-    let plan = {
+    let view = {
         let c = a.read_db();
-        plan_listing(&a, &c, &at.path)?
+        SpaceDbView::for_paths(&c, &[&at.path], false)?
     };
-    let mut answer = finish_listing(plan)?;
+    let is_files = parts(&at.path)?.join("/") == "files";
+    let show_manage =
+        is_files && a.hooks.policy().member(&a).is_some() && a.hooks.policy().admin(&headers);
+    let path = at.path;
+    let mut answer = tokio::task::spawn_blocking(move || {
+        finish_listing(plan_listing_with_view(&a, &view, &path)?)
+    })
+    .await
+    .map_err(|_| bad("出错了"))??;
     // An admin says who sees each company folder; the entry checks that again.
-    if a.hooks.policy().member(&a).is_some()
-        && a.hooks.policy().admin(&headers)
-        && parts(&at.path)?.join("/") == "files"
-    {
+    if show_manage {
         for item in answer["items"].as_array_mut().into_iter().flatten() {
             item["manage"] = true.into();
         }
@@ -566,11 +658,11 @@ fn file_of(place: &Place) -> Option<&PathBuf> {
 
 pub async fn send_file(path: &FsPath) -> Result<Response, ApiError> {
     let name = file_name(path);
-    #[cfg(target_os = "linux")]
-    let bytes = {
-        let path = path.to_owned();
-        tokio::task::spawn_blocking(move || {
-            crate::attachments::read_regular_file(&path, SEND_LIMIT, "文件太大，打不开").map_err(
+    let owned = path.to_owned();
+    let bytes = tokio::task::spawn_blocking(move || {
+        #[cfg(target_os = "linux")]
+        {
+            crate::attachments::read_regular_file(&owned, SEND_LIMIT, "文件太大，打不开").map_err(
                 |error| {
                     if error.0 == StatusCode::NOT_FOUND {
                         not_found()
@@ -579,21 +671,21 @@ pub async fn send_file(path: &FsPath) -> Result<Response, ApiError> {
                     }
                 },
             )
-        })
-        .await
-        .map_err(|_| not_found())??
-    };
-    #[cfg(not(target_os = "linux"))]
-    let bytes = {
-        let metadata = std::fs::symlink_metadata(path).map_err(|_| not_found())?;
-        if !metadata.is_file() {
-            return Err(not_found());
         }
-        if metadata.len() > SEND_LIMIT {
-            return Err(bad("文件太大，打不开"));
+        #[cfg(not(target_os = "linux"))]
+        {
+            let metadata = std::fs::symlink_metadata(&owned).map_err(|_| not_found())?;
+            if !metadata.is_file() {
+                return Err(not_found());
+            }
+            if metadata.len() > SEND_LIMIT {
+                return Err(bad("文件太大，打不开"));
+            }
+            std::fs::read(&owned).map_err(|_| not_found())
         }
-        tokio::fs::read(path).await.map_err(|_| not_found())?
-    };
+    })
+    .await
+    .map_err(|_| not_found())??;
     Ok((
         [
             (header::CONTENT_TYPE, content_type(&name)),
@@ -606,8 +698,8 @@ pub async fn send_file(path: &FsPath) -> Result<Response, ApiError> {
 }
 
 pub async fn file(State(a): State<App>, Query(at): Query<At>) -> Result<Response, ApiError> {
-    let place = place(&a, &a.read_db(), &at.path)?;
-    if let Place::Shared = place {
+    let norm = parts(&at.path)?.join("/");
+    if norm == "shared" {
         let text = crate::memory::shared_text(&a.read_db())?;
         return Ok((
             [(header::CONTENT_TYPE, "text/markdown; charset=utf-8")],
@@ -615,7 +707,18 @@ pub async fn file(State(a): State<App>, Query(at): Query<At>) -> Result<Response
         )
             .into_response());
     }
-    let path = file_of(&place).ok_or_else(not_found)?.clone();
+    let view = {
+        let c = a.read_db();
+        SpaceDbView::for_paths(&c, &[&at.path], false)?
+    };
+    let app = a.clone();
+    let raw_path = at.path;
+    let path = tokio::task::spawn_blocking(move || -> Result<PathBuf, ApiError> {
+        let place = place_with_view(&app, &view, &raw_path)?;
+        file_of(&place).cloned().ok_or_else(not_found)
+    })
+    .await
+    .map_err(|_| not_found())??;
     send_file(&path).await
 }
 
@@ -646,8 +749,7 @@ fn free_name_in(dir: &FsPath, prefix: &str, name: &str) -> String {
 }
 
 /// Names for what a new page, table or folder is called, in the owner's language.
-fn untitled(c: &Connection, kind: &str) -> &'static str {
-    let language = settings::language(c).map_or("zh", |(code, _)| code);
+fn untitled_for(language: &str, kind: &str) -> &'static str {
     match (kind, language) {
         ("table", "en") => "Untitled table",
         ("table", "ja") => "無題のテーブル",
@@ -664,6 +766,10 @@ fn untitled(c: &Connection, kind: &str) -> &'static str {
 /// A new table's fields, in the owner's language.
 pub fn starter_table(c: &Connection) -> String {
     let language = settings::language(c).map_or("zh", |(code, _)| code);
+    starter_table_for(language)
+}
+
+fn starter_table_for(language: &str) -> String {
     let (name, status, date, options) = match language {
         "en" => ("Name", "Status", "Date", ["To do", "In progress", "Done"]),
         "ja" => ("名前", "ステータス", "日付", ["未着手", "進行中", "完了"]),
@@ -710,17 +816,26 @@ pub fn require_existing_dir(dir: &FsPath) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// Where new things in `folder` go, and the path prefix they get there.
 fn writable_folder(
     a: &crate::App,
     c: &Connection,
+    folder: &str,
+) -> Result<(PathBuf, String, bool), ApiError> {
+    let view = SpaceDbView::for_paths(c, &[folder], false)?;
+    writable_folder_with_view(a, &view, folder)
+}
+
+/// Where new things in `folder` go, and the path prefix they get there.
+fn writable_folder_with_view(
+    a: &crate::App,
+    view: &SpaceDbView,
     folder: &str,
 ) -> Result<(PathBuf, String, bool), ApiError> {
     let folder = parts(folder)?.join("/");
     if is_files_path(&folder) {
         return Err(read_only());
     }
-    match place(a, c, &folder)? {
+    match place_with_view(a, view, &folder)? {
         Place::Mine(dir, depth) => {
             if depth == 0 {
                 make_dir(&dir)?;
@@ -735,16 +850,16 @@ fn writable_folder(
 
 /// Destination for a batch move: `depth == 0` roots may be created on first use, while nested
 /// destinations (`depth > 0`) must already exist as non-link directories.
-fn batch_dest_folder(
+fn batch_dest_folder_with_view(
     a: &crate::App,
-    c: &Connection,
+    view: &SpaceDbView,
     folder: &str,
 ) -> Result<(PathBuf, String, bool), ApiError> {
     let folder = parts(folder)?.join("/");
     if is_files_path(&folder) {
         return Err(read_only());
     }
-    match place(a, c, &folder)? {
+    match place_with_view(a, view, &folder)? {
         Place::Mine(dir, depth) => {
             if depth == 0 {
                 make_dir(&dir)?;
@@ -823,10 +938,21 @@ pub fn make(
     kind: &str,
     name: Option<&str>,
 ) -> Result<Value, ApiError> {
+    let language = settings::language(c).map_or("zh", |(code, _)| code);
+    make_with_language(language, dir, prefix, kind, name)
+}
+
+fn make_with_language(
+    language: &str,
+    dir: &FsPath,
+    prefix: &str,
+    kind: &str,
+    name: Option<&str>,
+) -> Result<Value, ApiError> {
     let base = name
         .map(str::trim)
         .filter(|n| !n.is_empty())
-        .unwrap_or(untitled(c, kind));
+        .unwrap_or(untitled_for(language, kind));
     let extension = match kind {
         "page" => ".md",
         "table" => collab::table::EXTENSION,
@@ -849,7 +975,7 @@ pub fn make(
             let pinned = workspace_fs::PinnedPath::entry(&path).map_err(|_| bad("没能建文件夹"))?;
             std::fs::create_dir(pinned.as_path()).map_err(|_| bad("没能建文件夹"))?;
         }
-        "table" => write_new(&path, starter_table(c).as_bytes())?,
+        "table" => write_new(&path, starter_table_for(language).as_bytes())?,
         _ => write_new(&path, b"")?,
     }
     let metadata = std::fs::symlink_metadata(&path).map_err(|_| not_found())?;
@@ -857,12 +983,19 @@ pub fn make(
 }
 
 pub async fn create(State(a): State<App>, Json(new): Json<New>) -> ApiResult {
-    let c = a.db.lock().unwrap();
-    let (dir, prefix, skills) = writable_folder(&a, &c, &new.folder)?;
-    if skills && new.kind != "page" {
-        return Err(bad("技能只能是文档"));
-    }
-    let made = make(&c, &dir, &prefix, &new.kind, new.name.as_deref())?;
+    let view = {
+        let c = a.read_db();
+        SpaceDbView::for_paths(&c, &[&new.folder], true)?
+    };
+    let app = a.clone();
+    let made = on_disk(&a.space.live, move || {
+        let (dir, prefix, skills) = writable_folder_with_view(&app, &view, &new.folder)?;
+        if skills && new.kind != "page" {
+            return Err(bad("技能只能是文档"));
+        }
+        make_with_language(view.language, &dir, &prefix, &new.kind, new.name.as_deref())
+    })
+    .await?;
     touched(&a.space, &made);
     Ok(Json(made))
 }
@@ -916,22 +1049,39 @@ pub fn put(dir: &FsPath, prefix: &str, name: &str, bytes: &[u8]) -> Result<Value
 }
 
 pub async fn upload(State(a): State<App>, Query(up): Query<Upload>, body: Bytes) -> ApiResult {
-    let (dir, prefix, skills) = writable_folder(&a, &a.db.lock().unwrap(), &up.folder)?;
-    if skills {
-        return Err(bad("技能只能是文档"));
-    }
-    let put = on_disk(&a.space.live, move || put(&dir, &prefix, &up.name, &body)).await?;
+    let view = {
+        let c = a.read_db();
+        SpaceDbView::for_paths(&c, &[&up.folder], false)?
+    };
+    let app = a.clone();
+    let put = on_disk(&a.space.live, move || {
+        let (dir, prefix, skills) = writable_folder_with_view(&app, &view, &up.folder)?;
+        if skills {
+            return Err(bad("技能只能是文档"));
+        }
+        put(&dir, &prefix, &up.name, &body)
+    })
+    .await?;
     touched(&a.space, &put);
     Ok(Json(put))
 }
 
-/// The file or folder someone may rename or delete, and the folder it is in.
 fn movable(a: &crate::App, c: &Connection, path: &str) -> Result<(PathBuf, String), ApiError> {
+    let view = SpaceDbView::for_paths(c, &[path], false)?;
+    movable_with_view(a, &view, path)
+}
+
+/// The file or folder someone may rename or delete, and the folder it is in.
+fn movable_with_view(
+    a: &crate::App,
+    view: &SpaceDbView,
+    path: &str,
+) -> Result<(PathBuf, String), ApiError> {
     let path = parts(path)?.join("/");
     if is_files_path(&path) {
         return Err(read_only());
     }
-    match place(a, c, &path)? {
+    match place_with_view(a, view, &path)? {
         Place::Mine(file, depth) if depth > 0 => Ok((file, path)),
         Place::Skill(file) => Ok((file, path)),
         Place::Files(..) => Err(read_only()),
@@ -952,7 +1102,8 @@ pub fn rename_at(
     path: &str,
     name: &str,
 ) -> Result<Value, ApiError> {
-    let (file, path) = movable(a, c, path)?;
+    let view = SpaceDbView::for_paths(c, &[path], false)?;
+    let (file, path) = movable_with_view(a, &view, path)?;
     rename_file(&a.space.live, &file, &path, name, |_| Ok(()))
 }
 
@@ -1020,8 +1171,17 @@ pub fn rename_file(
 }
 
 pub async fn rename(State(a): State<App>, Json(rename): Json<Rename>) -> ApiResult {
-    let c = a.db.lock().unwrap();
-    Ok(Json(rename_at(&a, &c, &rename.path, &rename.name)?))
+    let view = {
+        let c = a.read_db();
+        SpaceDbView::for_paths(&c, &[&rename.path], false)?
+    };
+    let app = a.clone();
+    let renamed = on_disk(&a.space.live, move || {
+        let (file, path) = movable_with_view(&app, &view, &rename.path)?;
+        rename_file(&app.space.live, &file, &path, &rename.name, |_| Ok(()))
+    })
+    .await?;
+    Ok(Json(renamed))
 }
 
 /// `file`, at `path`, into the trash with everything in it (`extra` kept beside it), and the
@@ -1044,10 +1204,14 @@ pub fn delete_file(live: &live::Sessions, file: &FsPath, path: &str, extra: Valu
 }
 
 pub async fn delete(State(a): State<App>, Json(at): Json<At>) -> ApiResult {
-    let (file, path) = movable(&a, &a.db.lock().unwrap(), &at.path)?;
-    let live = a.space.live.clone();
+    let view = {
+        let c = a.read_db();
+        SpaceDbView::for_paths(&c, &[&at.path], false)?
+    };
+    let app = a.clone();
     on_disk(&a.space.live, move || {
-        delete_file(&live, &file, &path, Value::Null)
+        let (file, path) = movable_with_view(&app, &view, &at.path)?;
+        delete_file(&app.space.live, &file, &path, Value::Null)
     })
     .await
 }
@@ -1140,13 +1304,15 @@ fn parent_key(path: &str) -> &str {
 }
 
 pub async fn move_to(State(a): State<App>, Json(at): Json<Move>) -> ApiResult {
-    let ((file, path), (dir, prefix, skills)) = {
-        let c = a.db.lock().unwrap();
-        (movable(&a, &c, &at.path)?, writable_folder(&a, &c, &at.to)?)
+    let view = {
+        let c = a.read_db();
+        SpaceDbView::for_paths(&c, &[&at.path, &at.to], false)?
     };
-    let live = a.space.live.clone();
+    let app = a.clone();
     let moved = on_disk(&a.space.live, move || {
-        move_into(&live, &file, &path, (&dir, &prefix, skills))
+        let (file, path) = movable_with_view(&app, &view, &at.path)?;
+        let (dir, prefix, skills) = writable_folder_with_view(&app, &view, &at.to)?;
+        move_into(&app.space.live, &file, &path, (&dir, &prefix, skills))
     })
     .await?;
     touched(&a.space, &moved);
@@ -1238,29 +1404,29 @@ pub fn is_descendant_of_any(path: &str, ancestors: &[String]) -> bool {
 pub async fn batch(State(a): State<App>, Json(req): Json<BatchRequest>) -> ApiResult {
     let action = validate_batch(&req)?;
     let entries = prepare_batch_paths(&req.paths);
+    let view = {
+        let c = a.read_db();
+        SpaceDbView::load_all(&c, false)?
+    };
     let app = a.clone();
     let (succeeded, failed, moved_items) = on_disk(&a.space.live, move || {
-        let (dest, queued, mut failed) = {
-            let c = app.db.lock().unwrap();
-            let dest = match &action {
-                BatchAction::Delete => None,
-                BatchAction::Move(to) => Some(batch_dest_folder(&app, &c, to)?),
-            };
-            let mut queued = Vec::new();
-            let mut failed = Vec::new();
-            for entry in entries {
-                match entry {
-                    BatchEntry::Valid { path, .. } => match movable(&app, &c, &path) {
-                        Ok((file, norm)) => queued.push((file, norm)),
-                        Err(err) => failed.push(json!({"path": path, "error": err.1})),
-                    },
-                    BatchEntry::Invalid(raw) => {
-                        failed.push(json!({"path": raw, "error": not_found().1}));
-                    }
+        let dest = match &action {
+            BatchAction::Delete => None,
+            BatchAction::Move(to) => Some(batch_dest_folder_with_view(&app, &view, to)?),
+        };
+        let mut queued = Vec::new();
+        let mut failed = Vec::new();
+        for entry in entries {
+            match entry {
+                BatchEntry::Valid { path, .. } => match movable_with_view(&app, &view, &path) {
+                    Ok((file, norm)) => queued.push((file, norm)),
+                    Err(err) => failed.push(json!({"path": path, "error": err.1})),
+                },
+                BatchEntry::Invalid(raw) => {
+                    failed.push(json!({"path": raw, "error": not_found().1}));
                 }
             }
-            (dest, queued, failed)
-        };
+        }
         let live = &app.space.live;
         let mut succeeded = Vec::new();
         let mut removed_ancestors = Vec::new();
@@ -1386,12 +1552,18 @@ pub async fn restore(State(a): State<App>, Json(kept): Json<Kept>) -> ApiResult 
         })
         .await?
     };
-    let (dir, prefix, skills) = writable_folder(&a, &a.db.lock().unwrap(), parent_key(&meta.path))
-        .map_err(|_| bad("原来的文件夹已经不在了"))?;
-    if skills && meta.kind != "page" {
-        return Err(bad("技能只能是文档"));
-    }
+    let parent = parent_key(&meta.path).to_owned();
+    let view = {
+        let c = a.read_db();
+        SpaceDbView::for_paths(&c, &[&parent], false).map_err(|_| bad("原来的文件夹已经不在了"))?
+    };
+    let app = a.clone();
     on_disk(&a.space.live, move || {
+        let (dir, prefix, skills) = writable_folder_with_view(&app, &view, &parent)
+            .map_err(|_| bad("原来的文件夹已经不在了"))?;
+        if skills && meta.kind != "page" {
+            return Err(bad("技能只能是文档"));
+        }
         let keep = keep_dir(&live)?;
         if skills {
             // A Bot's skills folder is made when its first skill is.
@@ -1432,19 +1604,46 @@ pub fn version_of(live: &live::Sessions, key: &str, kind: Kind, id: &str) -> Api
     Ok(Json(said_then(keep, key, kind, id, text)))
 }
 
+fn sheet_writable_with_view(
+    a: &crate::App,
+    view: &SpaceDbView,
+    path: &str,
+) -> Result<(String, PathBuf), ApiError> {
+    let path = parts(path)?.join("/");
+    match place_with_view(a, view, &path)? {
+        Place::Mine(file, depth) if depth > 0 && sheet::is_sheet(&file) => Ok((path, file)),
+        Place::Files(file, depth) if depth > 0 && sheet::is_sheet(&file) => Err(read_only()),
+        _ => Err(bad("这份文件不能在这里编辑")),
+    }
+}
+
 pub async fn history(State(a): State<App>, Query(at): Query<Versioned>) -> ApiResult {
-    let c = a.db.lock().unwrap();
-    let key = match sheet::writable(&a, &c, &at.path) {
-        Ok((key, _)) => key,
-        Err(_) => document(&a, &c, &at.path)?.0,
+    let view = {
+        let c = a.read_db();
+        SpaceDbView::for_paths(&c, &[&at.path], false)?
     };
-    history_of(&a.space.live, &key)
+    tokio::task::spawn_blocking(move || {
+        let key = match sheet_writable_with_view(&a, &view, &at.path) {
+            Ok((key, _)) => key,
+            Err(_) => document_with_view(&a, &view, &at.path)?.0,
+        };
+        history_of(&a.space.live, &key)
+    })
+    .await
+    .map_err(|_| bad("出错了"))?
 }
 
 pub async fn version(State(a): State<App>, Query(at): Query<Versioned>) -> ApiResult {
-    let c = a.db.lock().unwrap();
-    let (key, kind, ..) = document(&a, &c, &at.path)?;
-    version_of(&a.space.live, &key, kind, &at.id)
+    let view = {
+        let c = a.read_db();
+        SpaceDbView::for_paths(&c, &[&at.path], false)?
+    };
+    tokio::task::spawn_blocking(move || {
+        let (key, kind, ..) = document_with_view(&a, &view, &at.path)?;
+        version_of(&a.space.live, &key, kind, &at.id)
+    })
+    .await
+    .map_err(|_| bad("出错了"))?
 }
 
 /// A version's text and, for a page, who wrote each of its lines.
@@ -1506,20 +1705,23 @@ pub async fn version_back(
         name: who,
         reader: reader.0,
     };
-    let spreadsheet = sheet::writable(&a, &a.db.lock().unwrap(), &back.path);
-    if let Ok((key, file)) = spreadsheet {
-        if back.undo {
-            return Err(bad("表格文件只能恢复整版"));
+    let view = {
+        let c = a.read_db();
+        SpaceDbView::for_paths(&c, &[&back.path], false)?
+    };
+    let app = a.clone();
+    on_disk(&a.space.live, move || {
+        if let Ok((key, file)) = sheet_writable_with_view(&app, &view, &back.path) {
+            if back.undo {
+                return Err(bad("表格文件只能恢复整版"));
+            }
+            let keep = keep_dir(&app.space.live)?.to_owned();
+            return sheet::restore_at(&keep, &key, &file, &back.id, who);
         }
-        let keep = keep_dir(&a.space.live)?.to_owned();
-        return on_disk(&a.space.live, move || {
-            sheet::restore_at(&keep, &key, &file, &back.id, who)
-        })
-        .await;
-    }
-    // The database lock ends with this statement: saving shared memory takes it again.
-    let document = document(&a, &a.db.lock().unwrap(), &back.path)?;
-    bring_back(&a.space.live, &a.db, document, &back.id, who, back.undo)
+        let document = document_with_view(&app, &view, &back.path)?;
+        bring_back(&app.space.live, &app.db, document, &back.id, who, back.undo)
+    })
+    .await
 }
 
 // ---- Comments ----
@@ -1570,8 +1772,12 @@ pub fn existing_comment_file(file: &FsPath, depth: usize) -> Result<(), ApiError
     Ok(())
 }
 
-fn comment_key(a: &crate::App, c: &Connection, path: &str) -> Result<String, ApiError> {
-    let (key, _, store, _) = document(a, c, path)?;
+fn comment_key_with_view(
+    a: &crate::App,
+    view: &SpaceDbView,
+    path: &str,
+) -> Result<String, ApiError> {
+    let (key, _, store, _) = document_with_view(a, view, path)?;
     if let live::Store::File {
         path, bot: None, ..
     } = store
@@ -1618,29 +1824,47 @@ pub fn settle_comment_of(
 
 /// On a person's own server every comment is theirs, whichever device wrote it.
 pub async fn comments(State(a): State<App>, Query(at): Query<At>) -> ApiResult {
-    let c = a.db.lock().unwrap();
-    let key = comment_key(&a, &c, &at.path)?;
-    comments_of(&a.space.live, &key, "", Vec::new())
+    let view = {
+        let c = a.read_db();
+        SpaceDbView::for_paths(&c, &[&at.path], false)?
+    };
+    tokio::task::spawn_blocking(move || {
+        let key = comment_key_with_view(&a, &view, &at.path)?;
+        comments_of(&a.space.live, &key, "", Vec::new())
+    })
+    .await
+    .map_err(|_| bad("出错了"))?
 }
 
 pub async fn comment(State(a): State<App>, Json(said): Json<Said>) -> ApiResult {
     let (_, who) = live::viewer("comment", &said.name)?;
-    // One change to a page's comments at a time.
-    let c = a.db.lock().unwrap();
-    let key = comment_key(&a, &c, &said.path)?;
-    Ok(Json(post_comment(
-        &a.space.live,
-        &key,
-        (&who, ""),
-        &said.text,
-        &said.quote,
-    )?))
+    let view = {
+        let c = a.read_db();
+        SpaceDbView::for_paths(&c, &[&said.path], false)?
+    };
+    on_disk(&a.space.live.clone(), move || {
+        let key = comment_key_with_view(&a, &view, &said.path)?;
+        Ok(Json(post_comment(
+            &a.space.live,
+            &key,
+            (&who, ""),
+            &said.text,
+            &said.quote,
+        )?))
+    })
+    .await
 }
 
 pub async fn settle_comment(State(a): State<App>, Json(settle): Json<Settle>) -> ApiResult {
-    let c = a.db.lock().unwrap();
-    let key = comment_key(&a, &c, &settle.path)?;
-    settle_comment_of(&a.space.live, &key, &settle.id, "", settle.done)
+    let view = {
+        let c = a.read_db();
+        SpaceDbView::for_paths(&c, &[&settle.path], false)?
+    };
+    on_disk(&a.space.live.clone(), move || {
+        let key = comment_key_with_view(&a, &view, &settle.path)?;
+        settle_comment_of(&a.space.live, &key, &settle.id, "", settle.done)
+    })
+    .await
 }
 
 // ---- A Bot rewriting what is selected ----
@@ -1718,8 +1942,8 @@ pub struct Find {
 /// memory and the company folders.
 pub async fn find(State(a): State<App>, Query(find): Query<Find>) -> ApiResult {
     let mut search = search::Search::new(&find.q)?;
-    let (bots, shared, company) = {
-        let c = a.db.lock().unwrap();
+    let (bots, shared) = {
+        let c = a.read_db();
         let mut bots = Vec::new();
         for (id, name) in self::bots(&c)? {
             let persona = crate::memory::hidden(&c, &id, true).ok();
@@ -1729,10 +1953,12 @@ pub async fn find(State(a): State<App>, Query(find): Query<Find>) -> ApiResult {
             bots.push((id, name, persona, memory, skills, outputs));
         }
         let shared = crate::memory::shared_text(&c).unwrap_or_default();
-        (bots, shared, company_folders(&a))
+        (bots, shared)
     };
-    let hub = a.space.clone();
+    let app = a.clone();
     let found = tokio::task::spawn_blocking(move || {
+        let hub = &app.space;
+        let company = company_folders(&app);
         search.mine(&hub.root, "mine");
         for (id, name, persona, memory, skills, outputs) in bots {
             for (file, part, title) in [(persona, "persona", "人格"), (memory, "memory", "记忆")]
@@ -1773,7 +1999,7 @@ pub async fn find(State(a): State<App>, Query(find): Query<Find>) -> ApiResult {
 
 pub async fn recent(State(a): State<App>) -> ApiResult {
     let (bots, granted) = {
-        let c = a.db.lock().unwrap();
+        let c = a.read_db();
         let mut bots = Vec::new();
         for (id, name) in self::bots(&c)? {
             if let Ok(outputs) = crate::memory::file(&c, &id, OUTPUTS) {
@@ -1904,8 +2130,17 @@ pub fn document(
     c: &Connection,
     path: &str,
 ) -> Result<(String, Kind, live::Store, bool), ApiError> {
+    let view = SpaceDbView::for_paths(c, &[path], false)?;
+    document_with_view(a, &view, path)
+}
+
+fn document_with_view(
+    a: &crate::App,
+    view: &SpaceDbView,
+    path: &str,
+) -> Result<(String, Kind, live::Store, bool), ApiError> {
     let path = parts(path)?.join("/");
-    let place = place(a, c, &path)?;
+    let place = place_with_view(a, view, &path)?;
     // A Bot's persona or memory that was never written opens empty and is made on the first save.
     if let Place::BotFile { path: file, .. } = &place {
         if std::fs::symlink_metadata(file).is_err() {
@@ -1985,12 +2220,21 @@ pub async fn live_join(
     Json(join): Json<live::Join>,
 ) -> ApiResult {
     let viewer = live::Viewer::new(reader.0, &join.client, &join.name)?;
-    // The database lock ends with this statement: a shared-memory session takes it again.
-    let document = document(&a, &a.db.lock().unwrap(), &join.path);
-    let opened = document.and_then(|(key, kind, store, writable)| {
-        a.space.live.open(&key, kind, store, writable, &a.db)
-    });
-    joined(opened, &viewer)
+    let view = {
+        let c = a.read_db();
+        SpaceDbView::for_paths(&c, &[&join.path], false)?
+    };
+    let app = a.clone();
+    let path = join.path;
+    tokio::task::spawn_blocking(move || {
+        let document = document_with_view(&app, &view, &path);
+        let opened = document.and_then(|(key, kind, store, writable)| {
+            app.space.live.open(&key, kind, store, writable, &app.db)
+        });
+        joined(opened, &viewer)
+    })
+    .await
+    .map_err(|_| bad("没能保存"))?
 }
 
 /// A viewer arriving at what `opened` found. Deleted, maybe while this viewer wasn't asking:
@@ -2006,7 +2250,7 @@ pub fn joined(opened: Result<Arc<live::Session>, ApiError>, viewer: &live::Viewe
 /// Company folders follow the team's grants, which may change while a document is open.
 fn still_granted(a: &App, key: &str) -> Result<(), ApiError> {
     if key.starts_with("files/") {
-        place(a, &a.db.lock().unwrap(), key)?;
+        place_with_view(a, &SpaceDbView::empty(), key)?;
     }
     Ok(())
 }
@@ -2112,15 +2356,21 @@ pub async fn live_leave(
 /// An existing link whose disk is offline must stay distinguishable from that case.
 pub async fn kept_at(State(a): State<App>, headers: HeaderMap) -> ApiResult {
     root::kept_here(&a, &headers)?;
-    let at = &a.space.root;
-    let path = match std::fs::symlink_metadata(at) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(at.clone()),
-        Ok(_) => at.canonicalize().ok().filter(|path| path.is_dir()),
-        Err(_) => None,
-    };
+    let at = a.space.root.clone();
+    let data_dir = a.data_dir();
+    let (path, failed) = tokio::task::spawn_blocking(move || {
+        let path = match std::fs::symlink_metadata(&at) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(at),
+            Ok(_) => at.canonicalize().ok().filter(|path| path.is_dir()),
+            Err(_) => None,
+        };
+        (path, root::failed(&data_dir))
+    })
+    .await
+    .map_err(|_| bad("出错了"))?;
     Ok(Json(json!({
         "path": path.as_deref().map(root::shown),
-        "failed": root::failed(&a.data_dir()),
+        "failed": failed,
     })))
 }
 

@@ -168,10 +168,24 @@ pub fn poll_copied(s: &mut State) -> bool {
 
 // Keep three quarters of a viewport on each side. Refill near the edge,
 // so continuous scrolling can translate the mounted rows between commits.
-fn virtual_column() -> El {
+pub fn virtual_column() -> El {
     col()
         .growth(GrowthSpec::default())
         .virtual_overscan(0.75, 0.15)
+}
+
+/// Virtualized vertical column for uniform-height rows inside a scroll viewport.
+/// Defaults to full width (`w_full()`); callers may chain `.key(...)`, `.gap(...)`,
+/// `.virtual_rows_version(...)`, or `.on_visible_rows(...)`.
+pub fn virtual_rows(
+    count: usize,
+    estimated_row_height: f32,
+    key: impl for<'a> Fn(&'a State, usize) -> Cow<'a, str> + 'static,
+    build: impl Fn(&State, usize) -> El + 'static,
+) -> El {
+    virtual_column()
+        .w_full()
+        .virtual_rows(count, estimated_row_height, key, build)
 }
 
 pub(crate) fn clear_render_caches() {

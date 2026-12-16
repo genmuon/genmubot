@@ -180,6 +180,9 @@ impl Bridge {
     /// waits for the handle, so it reads what this one saved.
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     pub fn release(mut self) -> Option<std::thread::JoinHandle<()>> {
+        if let Some(profile) = self.profile.as_deref() {
+            crate::snapshot::flush_profile(profile);
+        }
         self.control.release();
         let _ = self.commands.send(Command::Quit);
         self.worker.take()
@@ -194,6 +197,9 @@ impl Bridge {
 
 impl Drop for Bridge {
     fn drop(&mut self) {
+        if let Some(profile) = self.profile.as_deref() {
+            crate::snapshot::flush_profile(profile);
+        }
         self.control.request_quit();
         let _ = self.commands.send(Command::Quit);
         if self.preferences_loaded && self.worker.as_ref().is_some_and(|w| !w.is_finished()) {
@@ -644,7 +650,7 @@ impl From<crate::hooks::HookEvent> for Event {
 
 /// Test helpers for downstream UI crates driving controller events without exposing internal
 /// worker commands.
-#[cfg(any(test, feature = "fixtures"))]
+#[doc(hidden)]
 pub mod test_support {
     use super::*;
     use std::cell::{Cell, RefCell};
@@ -1116,9 +1122,17 @@ fn save_snapshot_with_bridge(state: &State, bridge: &Bridge, debounced: bool) {
         .get()
         .is_some_and(|(_, last_fp)| last_fp == fp)
     {
+        if !debounced {
+            crate::snapshot::flush_profile(profile);
+        }
         return;
     }
-    if crate::snapshot::save(profile, state, &workbench.scope) {
+    let saved = if debounced {
+        crate::snapshot::save_async(profile, state, &workbench.scope)
+    } else {
+        crate::snapshot::save(profile, state, &workbench.scope)
+    };
+    if saved {
         bridge.last_snapshot_saved.set(Some((Instant::now(), fp)));
     }
 }

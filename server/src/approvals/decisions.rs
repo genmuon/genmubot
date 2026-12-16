@@ -17,7 +17,7 @@ fn claim(c: &Connection, action: &Value, hash: &str, status: &str) -> Result<boo
     )? == 1)
 }
 /// The answer becomes the owner's next message, so it runs like anything they type.
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 pub async fn answer(
     State(a): State<App>,
     Path(id): Path<String>,
@@ -198,7 +198,7 @@ fn team_card_admin() -> ApiError {
         "只有发起这轮任务的管理员能保存团队 Bot 的密钥".into(),
     )
 }
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 pub async fn reject(
     State(a): State<App>,
     Path(id): Path<String>,
@@ -577,7 +577,7 @@ pub(super) fn start(
     Ok(Ok(action))
 }
 /// Approves and waits for the result, so a test can read it.
-#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
 pub async fn approve(
     State(a): State<App>,
     Path(id): Path<String>,
@@ -687,7 +687,7 @@ pub async fn edit_route(
     Ok(Json(get(&a, &c, &id)?))
 }
 /// As [`edit_route`], waiting for the result so a test can read it.
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 pub async fn edit(a: App, id: String, e: Edit) -> ApiResult {
     let Some(action) = revise(&a, &id, &e, None)? else {
         let c = a.db.lock().unwrap();

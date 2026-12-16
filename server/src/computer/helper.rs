@@ -156,7 +156,7 @@ impl Hub {
         }
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
     pub fn work_poll(
         &self,
         peer: &str,
@@ -200,7 +200,7 @@ impl Hub {
         Ok((id, remote.record_work_poll()))
     }
     /// A desktop that has not been heard from for longer than counts as online.
-    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
     pub fn forget_seen(&self, id: &str) {
         if let Some(remote) = self.remotes.lock().unwrap().get_mut(id) {
             let past = Instant::now() - Duration::from_secs(ONLINE_SECONDS + 1);

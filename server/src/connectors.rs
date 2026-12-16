@@ -459,17 +459,26 @@ pub struct Hub {
     added: std::sync::RwLock<HashMap<&'static str, &'static Connector>>,
     /// One install of the 1Password CLI at a time.
     op_install: tokio::sync::Mutex<()>,
-    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
     pub test_base: Mutex<Option<String>>,
     /// Ports on this machine standing in for Microsoft's IMAP and SMTP servers.
-    #[cfg(any(test, feature = "test-support"))]
     test_mail: Mutex<Option<(u16, u16)>>,
     /// A folder of bare repositories standing in for github.com's git.
-    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
     pub test_git: Mutex<Option<String>>,
+    /// Only `true` in `oss/server` unit tests (`cfg!(test)`) or when `ServerHooks::test()` opts in.
+    test_mode: bool,
 }
 impl Hub {
     pub fn new(store: Store) -> Self {
+        let hook_test_mode = crate::active_bundle()
+            .hooks
+            .test()
+            .is_some_and(|t| t.allow_connector_test_overrides());
+        Self::new_for_app(store, hook_test_mode)
+    }
+
+    pub(crate) fn new_for_app(store: Store, hook_test_mode: bool) -> Self {
         let added = store
             .ids(ADDED)
             .into_iter()
@@ -498,21 +507,39 @@ impl Hub {
             github_listing: Default::default(),
             added: std::sync::RwLock::new(added),
             op_install: Default::default(),
-            #[cfg(any(test, feature = "test-support"))]
             test_base: Default::default(),
-            #[cfg(any(test, feature = "test-support"))]
             test_mail: Default::default(),
-            #[cfg(any(test, feature = "test-support"))]
             test_git: Default::default(),
+            test_mode: cfg!(test) || hook_test_mode,
         }
+    }
+    fn allow_test(&self, a: &crate::App) -> bool {
+        self.test_mode
+            || a.hooks
+                .test()
+                .is_some_and(|t| t.allow_connector_test_overrides())
     }
     /// Shared pooled HTTPS/no-redirect client for connector calls (lazy; avoids eager TLS init).
     fn http_client(&self) -> &'static reqwest::Client {
-        if cfg!(any(test, feature = "test-support")) {
+        self.http_client_for(self.test_mode)
+    }
+    fn http_client_for(&self, test_mode: bool) -> &'static reqwest::Client {
+        if test_mode {
             crate::http_client::no_redirect()
         } else {
             crate::http_client::https_no_redirect()
         }
+    }
+    fn http_for(
+        &self,
+        test_mode: bool,
+        method: reqwest::Method,
+        url: impl reqwest::IntoUrl,
+    ) -> reqwest::RequestBuilder {
+        self.http_client_for(test_mode)
+            .request(method, url)
+            .timeout(Duration::from_secs(60))
+            .header(reqwest::header::USER_AGENT, "genmubot/0.1")
     }
     fn http(&self, method: reqwest::Method, url: impl reqwest::IntoUrl) -> reqwest::RequestBuilder {
         self.http_client()
@@ -528,9 +555,10 @@ impl Hub {
     }
     /// Where git reaches a GitHub repository.
     pub fn github_remote(&self, repo: &str) -> String {
-        #[cfg(any(test, feature = "test-support"))]
-        if let Some(base) = self.test_git.lock().unwrap().clone() {
-            return format!("{base}/{repo}.git");
+        if self.test_mode {
+            if let Some(base) = self.test_git.lock().unwrap().clone() {
+                return format!("{base}/{repo}.git");
+            }
         }
         format!("https://github.com/{repo}.git")
     }
@@ -592,9 +620,13 @@ impl Hub {
         self.added.write().unwrap().remove(id);
     }
     fn base(&self, c: &Connector) -> String {
-        #[cfg(any(test, feature = "test-support"))]
-        if let Some(base) = self.test_base.lock().unwrap().clone() {
-            return base;
+        self.base_for(c, self.test_mode)
+    }
+    fn base_for(&self, c: &Connector, test_mode: bool) -> String {
+        if test_mode {
+            if let Some(base) = self.test_base.lock().unwrap().clone() {
+                return base;
+            }
         }
         c.base.to_owned()
     }
@@ -1054,7 +1086,8 @@ impl Hub {
         Ok(())
     }
     /// Tests: `company` waits for as long as this is held. Only the team entry's tests (Unix) use it.
-    #[cfg(all(unix, any(test, feature = "test-support")))]
+    #[cfg(unix)]
+    #[doc(hidden)]
     pub async fn hold_company(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.reconciling.lock().await
     }

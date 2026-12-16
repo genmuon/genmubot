@@ -2190,7 +2190,7 @@ fn choices_of(c: &Connection, id: &str) -> rusqlite::Result<Value> {
     choices["fast"] = fast.into();
     Ok(choices)
 }
-#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
 pub fn local_vendor_choices(c: &Connection, id: &str, choices: &Value) -> Result<(), ApiError> {
     let choices = serde_json::from_value(choices.clone()).map_err(|_| bad("模型设置无效"))?;
     write_choices(c, id, choices)

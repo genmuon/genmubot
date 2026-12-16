@@ -88,8 +88,8 @@ jobs:
       - name: Build the Personal Edition
         shell: bash
         run: |
-          cargo build --locked --release --manifest-path server/Cargo.toml --bin genmubot
-          cargo build --locked --release --manifest-path client-rune/Cargo.toml --bin GenmubotRune
+          cargo build --locked --profile dist --manifest-path server/Cargo.toml --bin genmubot
+          cargo build --locked --profile dist --manifest-path client-rune/Cargo.toml --bin GenmubotRune
           python scripts/package-personal.py "${{ matrix.platform }}"
       - name: Verify the Debian desktop entry and bundled binaries
         if: runner.os == 'Linux'
@@ -103,7 +103,7 @@ jobs:
           test -s "$root/usr/share/icons/hicolor/512x512/apps/genmubot-personal.png"
           for file in GenmubotRune bin/genmubot; do
             test -x "$root/opt/genmubot-personal/$file"
-            cmp "$root/opt/genmubot-personal/$file" "$CARGO_TARGET_DIR/release/${file##*/}"
+            cmp "$root/opt/genmubot-personal/$file" "$CARGO_TARGET_DIR/dist/${file##*/}"
           done
       - name: Test the per-user installer and uninstaller
         if: runner.os == 'Windows'
@@ -114,7 +114,7 @@ jobs:
           $installer = 'dist\personal\Genmubot-Personal-windows-x64.exe'
           if ((Start-Process $installer -ArgumentList $flags -Wait -PassThru).ExitCode) { throw 'Install failed' }
           foreach ($file in 'GenmubotRune.exe', 'bin\genmubot.exe') {
-            $source = Join-Path "$env:CARGO_TARGET_DIR\release" (Split-Path $file -Leaf)
+            $source = Join-Path "$env:CARGO_TARGET_DIR\dist" (Split-Path $file -Leaf)
             if ((Get-FileHash "$folder\$file").Hash -ne (Get-FileHash $source).Hash) {
               throw "Unexpected installed file: $file"
             }

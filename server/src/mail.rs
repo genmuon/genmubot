@@ -59,6 +59,7 @@ struct Account {
     password: String,
     incoming: (String, u16),
     outgoing: (String, u16),
+    allow_loopback_plain: bool,
 }
 fn from_fields(fields: &BTreeMap<String, String>) -> Result<Account, String> {
     let text = |key: &str| {
@@ -88,6 +89,7 @@ fn from_fields(fields: &BTreeMap<String, String>) -> Result<Account, String> {
         name: text("name").unwrap_or_default(),
         signature: fields.get("signature").cloned().unwrap_or_default(),
         address,
+        allow_loopback_plain: cfg!(test),
     })
 }
 fn saved(store: &Store, id: &str) -> Result<Account, String> {
@@ -102,7 +104,11 @@ fn saved(store: &Store, id: &str) -> Result<Account, String> {
 async fn account(a: &crate::App, hub: &Hub, id: &str) -> Result<Account, String> {
     authenticate(a, hub, id, saved(&hub.store, id)?).await
 }
+fn allow_loopback_plain(a: &App) -> bool {
+    cfg!(test) || a.hooks.test().is_some_and(|t| t.allow_loopback_http())
+}
 async fn authenticate(a: &App, hub: &Hub, id: &str, mut acct: Account) -> Result<Account, String> {
+    acct.allow_loopback_plain = allow_loopback_plain(a);
     if acct.google {
         acct.password = hub.google_mail(a).await?;
     } else if acct.microsoft {
@@ -178,12 +184,15 @@ fn bounded<S: Io + 'static>(inner: S) -> Stream {
 }
 
 /// Always TLS from the first byte: 993 and 995. Tests talk plain to a server on this machine.
-async fn connect((host, port): &(String, u16)) -> Result<Stream, String> {
+async fn connect(
+    (host, port): &(String, u16),
+    allow_loopback_plain: bool,
+) -> Result<Stream, String> {
     let tcp = tokio::time::timeout(WAIT, tokio::net::TcpStream::connect((host.as_str(), *port)))
         .await
         .map_err(|_| UNREACHABLE)?
         .map_err(|_| UNREACHABLE)?;
-    if cfg!(any(test, feature = "test-support")) && host == "127.0.0.1" {
+    if allow_loopback_plain && host == "127.0.0.1" {
         return Ok(bounded(tcp));
     }
     let mut roots = rustls::RootCertStore::empty();
@@ -299,7 +308,7 @@ pub fn prune_idle() {
     prune_read(&mut READ.lock().unwrap(), Instant::now());
 }
 async fn login(a: &Account) -> Result<Imap, String> {
-    let mut client = async_imap::Client::new(connect(&a.incoming).await?);
+    let mut client = async_imap::Client::new(connect(&a.incoming, a.allow_loopback_plain).await?);
     client.read_response().await.map_err(|_| UNREACHABLE)?;
     let session = if a.google || a.microsoft {
         let line = format!("user={}\x01auth=Bearer {}\x01\x01", a.user, a.password);
@@ -333,7 +342,9 @@ fn failed(e: async_imap::error::Error) -> String {
 struct Pop(BufReader<Stream>);
 impl Pop {
     async fn open(a: &Account) -> Result<Self, String> {
-        let mut pop = Self(BufReader::new(connect(&a.incoming).await?));
+        let mut pop = Self(BufReader::new(
+            connect(&a.incoming, a.allow_loopback_plain).await?,
+        ));
         pop.line().await?;
         pop.say(&format!("USER {}", a.user)).await?;
         pop.say(&format!("PASS {}", a.password))
@@ -1236,7 +1247,7 @@ fn mailboxes(list: &Value) -> Result<Vec<lettre::message::Mailbox>, String> {
 }
 fn smtp(a: &Account) -> Result<AsyncSmtpTransport<Tokio1Executor>, String> {
     let (host, port) = &a.outgoing;
-    let builder = if cfg!(any(test, feature = "test-support")) && host == "127.0.0.1" {
+    let builder = if a.allow_loopback_plain && host == "127.0.0.1" {
         AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(host)
     } else if *port == 465 {
         AsyncSmtpTransport::<Tokio1Executor>::relay(host).map_err(|_| UNREACHABLE)?
@@ -2199,6 +2210,7 @@ async fn sign_in(
 /// Asks both servers whether they take this sign-in. Nothing is kept yet.
 async fn check(a: &App, hub: &Hub, fields: &BTreeMap<String, String>) -> Result<String, String> {
     let mut acct = from_fields(fields)?;
+    acct.allow_loopback_plain = allow_loopback_plain(a);
     if acct.google {
         acct.password = hub.google_mail(a).await?;
     } else if acct.microsoft {
@@ -2645,7 +2657,8 @@ pub fn client_mail(a: &App, bot: &str, task: &str, id: &str) -> Result<ClientMai
 }
 
 fn current_inbox_account(a: &App, island: &str, fingerprint: &str) -> Option<Account> {
-    let account = saved(&a.connectors.store, island).ok()?;
+    let mut account = saved(&a.connectors.store, island).ok()?;
+    account.allow_loopback_plain = allow_loopback_plain(a);
     (!account.pop
         && watch_fingerprint(&account) == fingerprint
         && a.hooks.policy().accepting_work(a)
@@ -2988,9 +3001,10 @@ pub async fn create_route(State(a): State<App>) -> ApiResult {
     Ok(Json(islands::list(&a, &c, None)?))
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
 pub mod test_servers;
-#[cfg(all(not(test), feature = "test-support"))]
+#[cfg(not(test))]
+#[doc(hidden)]
 pub use test_servers as tests;
 
 #[cfg(test)]
@@ -3043,6 +3057,7 @@ pub mod tests {
             password: password.into(),
             incoming: ("imap.shop.test".into(), 993),
             outgoing: ("smtp.shop.test".into(), 465),
+            allow_loopback_plain: true,
         };
         let mut read = Read::new();
         remember(

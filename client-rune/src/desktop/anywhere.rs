@@ -221,7 +221,7 @@ pub(crate) fn install(
     let mut popup_spec = rune::AppSpec::new(POPUP_NAME, CARD, Popup::empty, popup_view);
     // Defer ImageCache allocation until the user actually triggers "Ask Bot".
     popup_spec.setup = Some(|popup, wake| popup.wake = Some(wake));
-    popup_spec.fonts = crate::app_spec::FONTS;
+    popup_spec.fonts = crate::app_spec::fonts();
     popup_spec.families = (crate::app_spec::sans("zh"), crate::app_spec::MONO);
     popup_spec.min_size = Some((0.0, 0.0));
 

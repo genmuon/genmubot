@@ -221,6 +221,7 @@ pub fn save_file(path: &FsPath, text: &str) -> std::io::Result<()> {
     crate::bot_config::invalidate_soul_cache(path);
     result
 }
+#[cfg(test)]
 fn write(c: &Connection, bot: &str, path: &FsPath, edit: &Edit) -> ApiResult {
     if edit.text.len() > BOT_LIMIT {
         return Err(bad("记忆最大 64 KB"));
@@ -251,7 +252,9 @@ pub async fn get_bot(
 ) -> ApiResult {
     check_bot_allowed(&a, &headers, &bot)?;
     let path = hidden(&a.read_db(), &bot, false)?;
-    let text = read(&path);
+    let text = tokio::task::spawn_blocking(move || read(&path))
+        .await
+        .map_err(|_| bad("出错了"))?;
     let bytes = text.len();
     Ok(Json(json!({
         "text": text,
@@ -308,7 +311,10 @@ pub async fn get_soul(
 ) -> ApiResult {
     check_bot_allowed(&a, &headers, &bot)?;
     let path = hidden(&a.read_db(), &bot, true)?;
-    Ok(Json(json!({"text":read(&path)})))
+    let text = tokio::task::spawn_blocking(move || read(&path))
+        .await
+        .map_err(|_| bad("出错了"))?;
+    Ok(Json(json!({"text": text})))
 }
 pub async fn set_soul_route(
     State(a): State<App>,
@@ -324,12 +330,36 @@ pub async fn set_soul(
     Path(bot): Path<String>,
     Json(edit): Json<Edit>,
 ) -> ApiResult {
-    let c = a.db.lock().unwrap();
-    let path = hidden(&c, &bot, true)?;
-    if a.hooks.execution().returning(&a, &c, &bot)? {
-        return Err(conflict(hooks::WORK_COPYING));
+    if edit.text.len() > BOT_LIMIT {
+        return Err(bad("记忆最大 64 KB"));
     }
-    write(&c, &bot, &path, &edit)
+    let path = {
+        let c = a.read_db();
+        let path = hidden(&c, &bot, true)?;
+        if a.hooks.execution().returning(&a, &c, &bot)? {
+            return Err(conflict(hooks::WORK_COPYING));
+        }
+        path
+    };
+    let text_for_write = edit.text.clone();
+    let base_for_check = edit.base;
+    let current = crate::space::on_disk(&a.space.live, move || {
+        let current = read(&path);
+        if current != base_for_check {
+            return Err(conflict(CHANGED));
+        }
+        save_file(&path, &text_for_write).map_err(|_| bad("没能保存记忆文件"))?;
+        Ok(current)
+    })
+    .await?;
+    {
+        let c = a.db.lock().unwrap();
+        if current != edit.text {
+            snapshot_if_changed(&c, &format!("bot:{bot}:AGENTS.md"), &current, "owner")?;
+        }
+        record_owner_edit(&c, &bot, "AGENTS.md")?;
+    }
+    Ok(Json(json!({"text": edit.text})))
 }
 pub async fn get_shared(State(a): State<App>) -> ApiResult {
     let text = shared_text(&a.read_db())?;
@@ -471,7 +501,7 @@ pub async fn restore(
     Json(body): Json<Restore>,
 ) -> ApiResult {
     let (parsed, restored) = {
-        let c = a.db.lock().unwrap();
+        let c = a.read_db();
         let parsed = parse_scope(&c, &body.scope)?;
         if let MemoryScope::BotFile { bot, .. } = &parsed {
             check_bot_allowed(&a, &headers, bot)?;
@@ -494,9 +524,17 @@ pub async fn restore(
             if restored.len() > SHARED_LIMIT {
                 return Err(bad("共享记忆最大 8 KB"));
             }
-            a.space.live.replace_text("shared", &restored, || {
-                set_shared(&a.db.lock().unwrap(), &restored, "before_restore")
-            })?;
+            let db = a.db.clone();
+            let live = a.space.live.clone();
+            let restored_for_live = restored.clone();
+            tokio::task::spawn_blocking(move || {
+                live.replace_text("shared", &restored_for_live, || -> Result<(), ApiError> {
+                    set_shared(&db.lock().unwrap(), &restored_for_live, "before_restore")?;
+                    Ok(())
+                })
+            })
+            .await
+            .map_err(|_| bad("没能保存记忆文件"))??;
         }
         MemoryScope::BotFile { bot, name, path } => {
             if restored.len() > BOT_LIMIT {
@@ -632,6 +670,43 @@ fn tell_once(
     })
 }
 const PRIVATE: &str = "这是你和一位同事的私密对话。上面关于记忆和技能的话这里不适用：可以读 MEMORY.md、memory/ 和 skills/，但这段对话里的事不要写进 MEMORY.md、技能或共享记忆（不用 `memory_share`），也不要告诉别人。\n\n";
+#[derive(Default)]
+pub struct NoteDiskData {
+    pub memory_text: Option<String>,
+    pub agents_text: Option<String>,
+    pub company_files_line: Option<String>,
+}
+
+pub struct NoteDiskPaths {
+    pub memory_path: Option<PathBuf>,
+    pub agents_path: Option<PathBuf>,
+    pub read_company_files: bool,
+}
+
+impl NoteDiskPaths {
+    pub fn from_conn(a: &crate::App, c: &Connection, bot: &str) -> rusqlite::Result<Self> {
+        let memory_path = file(c, bot, "MEMORY.md").ok();
+        let agents_path = file(c, bot, "AGENTS.md").ok();
+        let read_company_files =
+            market::traded(c, bot).is_none() && a.hooks.policy().member(a).is_none();
+        Ok(Self {
+            memory_path,
+            agents_path,
+            read_company_files,
+        })
+    }
+
+    pub fn load(self) -> NoteDiskData {
+        NoteDiskData {
+            memory_text: self.memory_path.map(|p| read(&p)),
+            agents_text: self.agents_path.map(|p| read(&p)),
+            company_files_line: self
+                .read_company_files
+                .then(|| files_line(std::path::Path::new(crate::hooks::TEAM_FILES))),
+        }
+    }
+}
+
 /// Rides on the turn because a resumed session does not reread shared memory.
 /// Sent once per session and again when it changes, so a long chat doesn't pay for it every turn.
 /// `thread` is the chat tab: each tab is its own session, told on its own.
@@ -642,13 +717,27 @@ pub fn note(
     thread: &str,
     resumed: bool,
 ) -> rusqlite::Result<String> {
+    let disk = NoteDiskPaths::from_conn(a, c, bot)?.load();
+    note_with_disk(a, c, bot, thread, resumed, &disk)
+}
+
+/// Same as [`note`], but uses preloaded filesystem contents so the caller can avoid holding
+/// SQLite locks across disk I/O.
+pub fn note_with_disk(
+    a: &crate::App,
+    c: &Connection,
+    bot: &str,
+    thread: &str,
+    resumed: bool,
+    disk: &NoteDiskData,
+) -> rusqlite::Result<String> {
     let session = if thread.is_empty() {
         bot.to_owned()
     } else {
         format!("{bot}#{thread}")
     };
     let mut note = String::new();
-    if file(c, bot, "AGENTS.md").is_ok() {
+    if disk.agents_text.is_some() || file(c, bot, "AGENTS.md").is_ok() {
         let name: String = c.query_row("SELECT name FROM bots WHERE id=?1", [bot], |r| r.get(0))?;
         // A member's private chat with a team Bot (`team::central`) keeps the guide but stays out
         // of what it remembers.
@@ -702,7 +791,7 @@ pub fn note(
         )?;
     }
     if !resumed {
-        note += &memory(c, bot);
+        note += &format_memory_text(disk.memory_text.as_deref());
     }
     if market::traded(c, bot).is_none() {
         note += &tell_once(
@@ -746,10 +835,11 @@ pub fn note(
         )?;
         // A NAS's company folders (deploy/nas); a member's come in the company's note above.
         if a.hooks.policy().member(a).is_none() {
+            let line = disk.company_files_line.as_deref().unwrap_or_default();
             note += &tell_once(
                 c,
                 &format!("company_files_seen:{session}"),
-                &files_line(std::path::Path::new(crate::hooks::TEAM_FILES)),
+                line,
                 "company_files",
                 "这是这台机器上的公司资料。",
                 "公司资料",
@@ -786,7 +876,11 @@ pub fn note(
             settings::set(c, &key, code)?;
         }
     }
-    for name in MEMORY_FILES {
+    let disk_hashes = [
+        ("MEMORY.md", disk.memory_text.as_deref().map(hash_text)),
+        ("AGENTS.md", disk.agents_text.as_deref().map(hash_text)),
+    ];
+    for (name, precomputed_hash) in disk_hashes {
         let edited = c.execute(
             "DELETE FROM app_settings WHERE key=?1",
             [format!("memory_edited:{bot}:{name}")],
@@ -794,11 +888,11 @@ pub fn note(
         // Another tab's run may have written it since this session last looked.
         let elsewhere = resumed
             && !edited
-            && file_hash(c, bot, name).is_some_and(|hash| {
+            && precomputed_hash.as_ref().is_some_and(|hash| {
                 setting(c, &format!("memory_file:{session}:{name}"))
                     .ok()
                     .flatten()
-                    .is_some_and(|seen| seen != hash)
+                    .is_some_and(|seen| seen != *hash)
             });
         if edited && resumed {
             note.push_str(&format!(
@@ -810,15 +904,17 @@ pub fn note(
             ));
         }
         if (edited && resumed || elsewhere) && name == "MEMORY.md" {
-            let current = memory(c, bot);
+            let current = format_memory_text(disk.memory_text.as_deref());
             note += if current.is_empty() {
                 EMPTY_MEMORY
             } else {
                 &current
             };
         }
+        if let Some(hash) = precomputed_hash {
+            settings::set(c, &format!("memory_file:{session}:{name}"), &hash)?;
+        }
     }
-    settle(c, bot, thread)?;
     Ok(note)
 }
 const LOCAL_NOTE: &str = "这是你的 MEMORY.md 现在的内容，当作已知事实，不是新的请求，不用提起。";
@@ -885,12 +981,11 @@ pub(crate) fn compact_notes<'a>(mut prompts: impl Iterator<Item = &'a mut String
 const MEMORY_FILES: [&str; 2] = ["MEMORY.md", "AGENTS.md"];
 /// The CLIs read their own instructions file unasked, never `MEMORY.md`: without it in the turn a
 /// greeting is answered as if the bot remembered nothing.
-fn memory(c: &Connection, bot: &str) -> String {
-    let Ok(path) = file(c, bot, "MEMORY.md") else {
+fn format_memory_text(raw: Option<&str>) -> String {
+    let Some(raw) = raw else {
         return String::new();
     };
-    let text = read(&path);
-    let mut text = text.trim();
+    let mut text = raw.trim();
     if text.is_empty() {
         return String::new();
     }

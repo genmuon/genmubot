@@ -108,7 +108,7 @@ Categories=Utility;
 def package(platform, output):
     target, extension = TARGETS[platform]
     build = Path(os.environ.get("CARGO_TARGET_DIR", "target")).resolve()
-    release = build / "release"
+    release = build / "dist" if (build / "dist").is_dir() else build / "release"
     suffix = ".exe" if extension == "zip" else ""
     version = next(bump.found())[2]
     output.mkdir(parents=True, exist_ok=True)

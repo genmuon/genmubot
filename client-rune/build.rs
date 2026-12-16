@@ -66,15 +66,29 @@ fn main() {
     ] {
         packed::pack(file);
     }
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=../shared/packed.rs");
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    for font in [
+        "assets/fonts/Allo.ttf",
+        "assets/fonts/GenmuSerifSC.ttf",
+        "assets/fonts/GenmuSerifJP.ttf",
+    ] {
+        packed::pack_cached(font);
+    }
+    if target_os != "macos" {
+        packed::pack_cached("assets/fonts/NotoSansSC.ttf");
+        packed::pack_cached("assets/fonts/NotoSansJP.ttf");
+    }
+    if target_os == "android" {
+        packed::pack_cached("assets/fonts/NotoColorEmoji.ttf");
+    }
     // Desktop builds with a signed update channel: the Windows installer and the Mac bundle.
     println!("cargo::rustc-check-cfg=cfg(updates)");
-    if matches!(
-        env::var("CARGO_CFG_TARGET_OS").as_deref(),
-        Ok("windows" | "macos")
-    ) {
+    if matches!(target_os.as_str(), "windows" | "macos") {
         println!("cargo:rustc-cfg=updates");
     }
-    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+    if target_os != "windows" {
         return;
     }
     println!("cargo:rerun-if-changed=assets/genmubot.ico");

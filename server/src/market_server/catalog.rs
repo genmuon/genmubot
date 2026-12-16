@@ -159,9 +159,7 @@ pub(super) async fn publish(
     }
     let package = package::decode(&out.package).map_err(invalid)?;
     let instructions = sha(&package.files[package::INSTRUCTIONS]);
-    let mut c = m.db();
-    // Someone else's bot, copied and re-published. Only byte-for-byte: this is a speed bump.
-    let copied: bool = c.query_row(
+    let copied: bool = m.read_db().query_row(
         "SELECT EXISTS(SELECT 1 FROM versions v JOIN listings l ON l.id=v.listing WHERE v.agents_hash=?1 AND l.seller<>?2 AND v.status='approved')",
         params![instructions, account],
         |r| r.get(0),
@@ -169,6 +167,7 @@ pub(super) async fn publish(
     if copied {
         return Err(refused("别人已经上架了这个 Bot"));
     }
+    let mut c = m.db();
     let tx = c.transaction()?;
     tx.execute(
         "INSERT INTO listings(id,seller,source,name,summary,price_jpy,plan) VALUES(?1,?2,?3,?4,?5,0,'buyout') ON CONFLICT(seller,source) DO UPDATE SET summary=excluded.summary,price_jpy=0,plan='buyout'",
@@ -288,11 +287,10 @@ pub(super) async fn review_listing(
     if text.chars().count() > REVIEW_LIMIT {
         return Err(invalid(format!("评价最多 {REVIEW_LIMIT} 字")));
     }
-    let c = m.db();
-    if !may_review(&m, &c, &account, &listing)? {
+    if !may_review(&m, &m.read_db(), &account, &listing)? {
         return Err(refused("安装过的用户才能评价"));
     }
-    c.execute(
+    m.db().execute(
         "INSERT INTO reviews(account,listing,good,text,at) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(account,listing) DO UPDATE SET good=excluded.good,text=excluded.text,at=excluded.at",
         params![account, listing, said.good, text, now()],
     )?;

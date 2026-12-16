@@ -44,7 +44,10 @@ fn can_defer_business_poll(state: &State, time: f64, motion_changed: bool) -> bo
         if bridge.has_pending_events() || bridge.has_pending_draft_flush() {
             return false;
         }
-        if desktop::downloads::has_pending() || desktop::content::has_active() {
+        if desktop::downloads::has_pending()
+            || desktop::content::has_active()
+            || desktop::next_wake_delay(state).is_some_and(|delay| delay.is_zero())
+        {
             return false;
         }
     }
@@ -56,6 +59,9 @@ fn poll(state: &mut State, time: f64, tx: &mut Tx) -> bool {
     if can_defer_business_poll(state, time, motion) {
         // Keep character idle/blink animations on their own internal deadline without running
         // the 20+ business pollers, OS focus queries, or preferences hashing at 15 Hz.
+        if let Some(delay) = desktop::next_wake_delay(state) {
+            tx.wake_after(delay);
+        }
         return crate::art::poll(state, time, tx);
     }
     state
@@ -77,6 +83,7 @@ fn poll(state: &mut State, time: f64, tx: &mut Tx) -> bool {
 
 fn release_window_caches(state: &mut State) {
     crate::view::clear_render_caches();
+    crate::art::clear_sprite_cache();
     crate::presentation::clear_gmail_preview_cache();
     {
         let mut artwork = state.artwork.borrow_mut();
@@ -453,6 +460,9 @@ fn run_with_hooks(hooks: std::sync::Arc<dyn crate::hooks::ClientHooks>) -> Resul
     // AppKit can close the native window before Rune delivers the quit hook.
     desktop::window_size::save();
     desktop::shutdown();
+    crate::art::set_wake(None);
+    crate::art::clear_sprite_cache();
+    crate::snapshot::flush_all();
     #[cfg(target_os = "macos")]
     if desktop::updater::CLIENT_HOT_PREVIEW
         && result.is_ok()

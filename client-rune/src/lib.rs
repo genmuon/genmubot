@@ -23,7 +23,8 @@ pub mod documents;
 pub mod fixtures;
 pub mod hooks;
 pub mod liquid;
-mod mail_operations;
+#[doc(hidden)]
+pub mod mail_operations;
 pub mod model;
 pub mod onboarding;
 pub mod presentation;
@@ -41,6 +42,28 @@ pub mod view;
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub mod app;
+
+#[doc(hidden)]
+pub mod fixture_support {
+    use crate::model::State;
+    use serde_json::Value;
+
+    pub fn show_island(s: &mut State, id: &str) {
+        crate::view::island_dock::show(s, id);
+    }
+
+    pub fn open_mail_card(s: &mut State) {
+        crate::view::mail::open_card(s);
+    }
+
+    pub fn open_pull(s: &mut State, id: &str, pull: &Value) -> bool {
+        crate::view::connector_widget::pull::open(s, id, pull)
+    }
+
+    pub fn answer_connector(s: &mut State, path: String, reply: Result<Value, String>) {
+        crate::view::connector_widget::answer(s, path, reply);
+    }
+}
 
 #[cfg(target_os = "macos")]
 mod loader;

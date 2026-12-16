@@ -1147,7 +1147,7 @@ fn kit_with_palette(dark: bool, palette: &FlowPalette) -> Kit {
 }
 
 /// The same material choices and colour families as web/preferences.ts and solidTheme.ts.
-#[cfg(any(test, feature = "fixtures"))]
+#[doc(hidden)]
 pub fn for_state(s: &crate::model::State) -> Kit {
     with_system(s, s.dark)
 }

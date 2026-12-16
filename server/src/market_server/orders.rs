@@ -7,25 +7,43 @@ pub(super) async fn download(
     Path(id): Path<String>,
 ) -> Api {
     let account = device(&m, &headers)?;
-    let c = m.db();
-    let (listing, order): (String, String) = c
-        .query_row(
-            "SELECT listing,order_id FROM licenses WHERE id=?1 AND account=?2 AND revoked=0",
-            params![id, account],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?
-        .ok_or_else(missing)?;
-    let (version, text, hash): (String, String, String) = c
-        .query_row(
-            "SELECT v.id,v.package,v.hash FROM listings l JOIN versions v ON v.id=l.version WHERE l.id=?1 AND l.status<>'blocked'",
-            [&listing],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .optional()?
-        .ok_or_else(|| refused("这个 Bot 已被下架"))?;
-    // Mark installed so only users who actually installed the Bot can review it.
-    c.execute("UPDATE orders SET installed=1 WHERE id=?1", [&order])?;
+    let (listing, order, installed, version, text, hash): (
+        String,
+        String,
+        bool,
+        String,
+        String,
+        String,
+    ) = {
+        let c = m.read_db();
+        let (listing, order, installed): (String, String, bool) = c
+            .query_row(
+                "SELECT x.listing, x.order_id, COALESCE(o.installed, 0)
+                 FROM licenses x
+                 LEFT JOIN orders o ON o.id = x.order_id
+                 WHERE x.id=?1 AND x.account=?2 AND x.revoked=0",
+                params![id, account],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?
+            .ok_or_else(missing)?;
+        let (version, text, hash): (String, String, String) = c
+            .query_row(
+                "SELECT v.id,v.package,v.hash FROM listings l JOIN versions v ON v.id=l.version WHERE l.id=?1 AND l.status<>'blocked'",
+                [&listing],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?
+            .ok_or_else(|| refused("这个 Bot 已被下架"))?;
+        (listing, order, installed, version, text, hash)
+    };
+    if !installed {
+        // Mark installed so only users who actually installed the Bot can review it.
+        m.db().execute(
+            "UPDATE orders SET installed=1 WHERE id=?1 AND installed=0",
+            [&order],
+        )?;
+    }
     use base64::Engine;
     let signature = m.sign(signed_text(&listing, &version, &hash).as_bytes());
     Ok(Json(json!({

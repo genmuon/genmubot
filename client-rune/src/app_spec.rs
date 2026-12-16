@@ -3,22 +3,35 @@ use crate::{fixtures, view::bot_details::Tab};
 use crate::{model::State, view};
 use rune::{AppSpec, Tx};
 
-/// A static: a const is written out again wherever it is used, and the fonts are 11 MB.
-pub(crate) static FONTS: &[&[u8]] = &[
-    include_bytes!("../assets/fonts/Allo.ttf"),
-    // A Mac draws Chinese and Japanese with its own PingFang and Hiragino Sans, which have every
-    // character these two do. An iPhone keeps them: Rune finds no PingFang there.
-    #[cfg(not(target_os = "macos"))]
-    include_bytes!("../assets/fonts/NotoSansSC.ttf"),
-    #[cfg(not(target_os = "macos"))]
-    include_bytes!("../assets/fonts/NotoSansJP.ttf"),
-    include_bytes!("../assets/fonts/GenmuSerifSC.ttf"),
-    include_bytes!("../assets/fonts/GenmuSerifJP.ttf"),
-    // Android 13 and later draw emoji from a COLRv1 font Rune can't paint; the app brings Noto
-    // Color Emoji's bitmap build instead.
-    #[cfg(target_os = "android")]
-    include_bytes!("../assets/fonts/NotoColorEmoji.ttf"),
-];
+/// Embedded fonts ride deflate-compressed in OUT_DIR and inflate once on first UI startup.
+pub(crate) fn fonts() -> &'static [&'static [u8]] {
+    static FONTS: std::sync::OnceLock<&'static [&'static [u8]]> = std::sync::OnceLock::new();
+    FONTS.get_or_init(|| {
+        let packed: &[&[u8]] = &[
+            include_bytes!(concat!(env!("OUT_DIR"), "/Allo.ttf")),
+            // A Mac draws Chinese and Japanese with its own PingFang and Hiragino Sans, which have every
+            // character these two do. An iPhone keeps them: Rune finds no PingFang there.
+            #[cfg(not(target_os = "macos"))]
+            include_bytes!(concat!(env!("OUT_DIR"), "/NotoSansSC.ttf")),
+            #[cfg(not(target_os = "macos"))]
+            include_bytes!(concat!(env!("OUT_DIR"), "/NotoSansJP.ttf")),
+            include_bytes!(concat!(env!("OUT_DIR"), "/GenmuSerifSC.ttf")),
+            include_bytes!(concat!(env!("OUT_DIR"), "/GenmuSerifJP.ttf")),
+            // Android 13 and later draw emoji from a COLRv1 font Rune can't paint; the app brings Noto
+            // Color Emoji's bitmap build instead.
+            #[cfg(target_os = "android")]
+            include_bytes!(concat!(env!("OUT_DIR"), "/NotoColorEmoji.ttf")),
+        ];
+        let inflated: Vec<&'static [u8]> = packed
+            .iter()
+            .map(|bytes| {
+                Box::leak(genmubot_client_core::packed::bytes(bytes).into_boxed_slice())
+                    as &'static [u8]
+            })
+            .collect();
+        Box::leak(inflated.into_boxed_slice())
+    })
+}
 
 pub(crate) const MONO: &str = "ui-monospace";
 
@@ -56,8 +69,11 @@ pub(crate) fn follow_language(language: &str, tx: &mut Tx) {
 
 pub fn workbench(poll: fn(&mut State, f64, &mut Tx) -> bool) -> AppSpec<State> {
     AppSpec {
-        setup: Some(|state, wake| state.images = Some(rune::ImageCache::new(wake))),
-        fonts: FONTS,
+        setup: Some(|state, wake| {
+            crate::art::set_wake(Some(std::sync::Arc::clone(&wake)));
+            state.images = Some(rune::ImageCache::new(wake));
+        }),
+        fonts: fonts(),
         families: (sans("zh"), MONO),
         min_size: Some((380.0, 500.0)),
         poll: Some(poll),

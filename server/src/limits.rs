@@ -64,7 +64,8 @@ impl Limits {
         a: &App,
         provider: &'static str,
     ) -> Option<tokio::task::JoinHandle<()>> {
-        if cfg!(any(test, feature = "test-support"))
+        if cfg!(test)
+            || a.hooks.test().is_some_and(|t| t.skip_external_network())
             || !crate::runner::ENABLED
             || a.cli.upgrading(provider)
         {

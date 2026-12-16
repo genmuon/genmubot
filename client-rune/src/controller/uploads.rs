@@ -10,10 +10,11 @@ use std::{
     collections::{HashMap, HashSet, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
+    time::{Duration, Instant},
 };
 
 const POOL_WORKERS: usize = 4;
@@ -21,33 +22,75 @@ const POOL_WORKERS: usize = 4;
 type Job = Box<dyn FnOnce() + Send + 'static>;
 
 /// Bounded lazy worker pool for off-worker HTTP reads and non-serialized IO jobs.
-/// Spawns up to [`POOL_WORKERS`] reusable OS threads on demand and shuts them down
+/// Spawns up to `max_workers` reusable OS threads on demand and shuts them down
 /// automatically when dropped.
-struct WorkerPool {
+pub(super) struct WorkerPool {
+    prefix: &'static str,
+    max_workers: usize,
     tx: mpsc::Sender<Job>,
     rx: Arc<Mutex<mpsc::Receiver<Job>>>,
     spawned: AtomicUsize,
     idle: Arc<AtomicUsize>,
+    pending: Arc<AtomicUsize>,
+    cancelled: Arc<AtomicBool>,
+    inflight: Arc<(Mutex<usize>, Condvar)>,
 }
 
 impl WorkerPool {
-    fn new() -> Self {
+    pub(super) fn with_limit(prefix: &'static str, max_workers: usize) -> Self {
         let (tx, rx) = mpsc::channel();
         Self {
+            prefix,
+            max_workers: max_workers.max(1),
             tx,
             rx: Arc::new(Mutex::new(rx)),
             spawned: AtomicUsize::new(0),
             idle: Arc::new(AtomicUsize::new(0)),
+            pending: Arc::new(AtomicUsize::new(0)),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            inflight: Arc::new((Mutex::new(0), Condvar::new())),
         }
     }
 
-    fn spawn(&self, job: impl FnOnce() + Send + 'static) {
-        if self.tx.send(Box::new(job)).is_err() {
+    pub(super) fn new() -> Self {
+        Self::with_limit("rune-io-", POOL_WORKERS)
+    }
+
+    pub(super) fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    pub(super) fn wait_idle(&self, timeout: Duration) {
+        let (lock, cvar) = &*self.inflight;
+        let deadline = Instant::now() + timeout;
+        let mut count = lock.lock().unwrap_or_else(|poison| poison.into_inner());
+        while *count > 0 {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let (next, waited) = cvar
+                .wait_timeout(count, remaining)
+                .unwrap_or_else(|poison| poison.into_inner());
+            count = next;
+            if waited.timed_out() {
+                break;
+            }
+        }
+    }
+
+    pub(super) fn spawn(&self, job: impl FnOnce() + Send + 'static) {
+        if self.cancelled.load(Ordering::Acquire) {
             return;
         }
-        if self.idle.load(Ordering::Acquire) == 0 {
+        let queued = self.pending.fetch_add(1, Ordering::AcqRel) + 1;
+        if self.tx.send(Box::new(job)).is_err() {
+            self.pending.fetch_sub(1, Ordering::AcqRel);
+            return;
+        }
+        if self.idle.load(Ordering::Acquire) < queued {
             let mut current = self.spawned.load(Ordering::Acquire);
-            while current < POOL_WORKERS {
+            while current < self.max_workers {
                 match self.spawned.compare_exchange_weak(
                     current,
                     current + 1,
@@ -57,9 +100,25 @@ impl WorkerPool {
                     Ok(_) => {
                         let rx = Arc::clone(&self.rx);
                         let idle = Arc::clone(&self.idle);
+                        let pending = Arc::clone(&self.pending);
+                        let cancelled = Arc::clone(&self.cancelled);
+                        let inflight = Arc::clone(&self.inflight);
                         let _ = std::thread::Builder::new()
-                            .name(format!("rune-io-{}", current + 1))
+                            .name(format!("{}{}", self.prefix, current + 1))
                             .spawn(move || {
+                                struct InflightGuard(Arc<(Mutex<usize>, Condvar)>);
+                                impl Drop for InflightGuard {
+                                    fn drop(&mut self) {
+                                        let (lock, cvar) = &*self.0;
+                                        let mut count = lock
+                                            .lock()
+                                            .unwrap_or_else(|poison| poison.into_inner());
+                                        *count = count.saturating_sub(1);
+                                        if *count == 0 {
+                                            cvar.notify_all();
+                                        }
+                                    }
+                                }
                                 loop {
                                     idle.fetch_add(1, Ordering::AcqRel);
                                     let next = {
@@ -71,6 +130,18 @@ impl WorkerPool {
                                     let Ok(job) = next else {
                                         break;
                                     };
+                                    pending.fetch_sub(1, Ordering::AcqRel);
+                                    if cancelled.load(Ordering::Acquire) {
+                                        continue;
+                                    }
+                                    {
+                                        let (lock, _) = &*inflight;
+                                        let mut count = lock
+                                            .lock()
+                                            .unwrap_or_else(|poison| poison.into_inner());
+                                        *count += 1;
+                                    }
+                                    let _guard = InflightGuard(Arc::clone(&inflight));
                                     job();
                                 }
                             });
@@ -81,10 +152,22 @@ impl WorkerPool {
             }
         }
     }
+
+    pub(super) fn spawn_result<T: Send + 'static>(
+        &self,
+        job: impl FnOnce() -> T + Send + 'static,
+    ) -> mpsc::Receiver<T> {
+        let (tx, rx) = mpsc::channel();
+        self.spawn(move || {
+            let _ = tx.send(job());
+        });
+        rx
+    }
 }
 
 pub(super) struct Uploads {
-    jobs: mpsc::Sender<(Action, Result<Api, String>, Arc<()>)>,
+    upload_pool: WorkerPool,
+    attempts: Arc<Mutex<HashMap<(String, String), String>>>,
     pool: WorkerPool,
     // Jobs hold a clone from submission until their last write and receipt finish.
     writes: Arc<()>,
@@ -95,17 +178,10 @@ pub(super) struct Uploads {
 
 impl Uploads {
     pub(super) fn new() -> Self {
-        let (jobs, receive) = mpsc::channel();
         let (results, replies) = mpsc::channel();
-        let output = results.clone();
-        std::thread::spawn(move || {
-            let mut attempts = HashMap::<(String, String), String>::new();
-            while let Ok((action, api, _write)) = receive.recv() {
-                upload(action, api, &output, &mut attempts);
-            }
-        });
         Self {
-            jobs,
+            upload_pool: WorkerPool::with_limit("rune-upload-", 1),
+            attempts: Arc::new(Mutex::new(HashMap::new())),
             pool: WorkerPool::new(),
             writes: Arc::new(()),
             replies,
@@ -204,7 +280,14 @@ impl Uploads {
                 });
             }
             action => {
-                let _ = self.jobs.send((action, api, self.writes.clone()));
+                let output = self.results.clone();
+                let write = self.writes.clone();
+                let attempts = Arc::clone(&self.attempts);
+                self.upload_pool.spawn(move || {
+                    let _write = write;
+                    let mut attempts = attempts.lock().unwrap_or_else(|poison| poison.into_inner());
+                    upload(action, api, &output, &mut attempts);
+                });
             }
         }
     }

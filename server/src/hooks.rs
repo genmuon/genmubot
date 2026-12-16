@@ -619,12 +619,48 @@ impl ModelBatch {
     }
 }
 
+/// Test-only runtime overrides. Never implemented in production or debug builds (`NoopServerHooks`
+/// and release/debug `EnterpriseServerHooks` return `None`); only `#[cfg(test)]` test harnesses
+/// in downstream crates may provide an implementation.
+pub trait TestHooks: Send + Sync {
+    fn allow_loopback_http(&self) -> bool {
+        false
+    }
+
+    fn allow_connector_test_overrides(&self) -> bool {
+        false
+    }
+
+    fn skip_external_network(&self) -> bool {
+        false
+    }
+
+    fn skip_checkpoints(&self) -> bool {
+        false
+    }
+
+    fn skip_engine_launch(&self) -> bool {
+        false
+    }
+
+    fn skip_cli_discovery_dir(&self) -> bool {
+        false
+    }
+
+    fn skip_team_opencode_sandbox(&self) -> bool {
+        false
+    }
+}
+
 pub trait ServerHooks: Send + Sync + 'static {
     fn lifecycle(&self) -> &dyn LifecycleHooks;
     fn enrichment(&self) -> &dyn EnrichmentHooks;
     fn policy(&self) -> &dyn PolicyHooks;
     fn execution(&self) -> &dyn ExecutionHooks;
     fn vault(&self) -> &dyn VaultHooks;
+    fn test(&self) -> Option<&dyn TestHooks> {
+        None
+    }
     #[allow(dead_code)]
     fn as_any(&self) -> &(dyn Any + Send + Sync);
     fn fork_fresh(&self) -> Arc<dyn ServerHooks>;
