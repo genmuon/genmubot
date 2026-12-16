@@ -186,6 +186,25 @@ pub fn model_choice(c: &Connection, bot: &str) -> ModelChoice {
         })
         .unwrap_or_default()
 }
+
+/// A concrete CLI selection belongs to the current computer and its current preference.
+/// A move or a changed preference commits in the same transaction as the reset.
+pub fn reset_cli_models(c: &Connection, bot: &str) -> rusqlite::Result<bool> {
+    let main = c
+        .prepare_cached(
+            "UPDATE bot_metadata SET model=NULL,effort=NULL,speed=NULL
+         WHERE bot_id=?1 AND vendor IS NULL AND model IS NOT NULL",
+        )?
+        .execute([bot])?;
+    let tabs = c
+        .prepare_cached(
+            "DELETE FROM thread_models WHERE vendor IS NULL AND model IS NOT NULL
+         AND thread_id IN (SELECT id FROM bot_threads WHERE bot_id=?1)",
+        )?
+        .execute([bot])?;
+    Ok(main + tabs > 0)
+}
+
 pub fn vendor_selected_on(
     c: &Connection,
     bot: &str,
@@ -1184,10 +1203,12 @@ pub async fn ensure_main(a: &App) -> Result<(), ApiError> {
         // Leave their records alone: the owner can transfer the main role.
         return Ok(());
     }
+    // Only first launch needs to choose a CLI. Wait for the same PATH used by turns.
+    crate::service::wait_terminal_path().await;
     let catalog = runner::catalog(a);
     let mut provider = None;
     for id in installed_bot_engines(&catalog, a.hooks.policy().in_team(a)) {
-        if providers::signed_in(a, id).await != Some(false) {
+        if providers::signed_in(a, id).await == Some(true) {
             provider = Some(id);
             break;
         }
@@ -2355,7 +2376,7 @@ fn apply_model_and_policy_checks<'a>(
                 bot["model"].clone(),
                 bot["vendor"].clone(),
             ]
-            || (selecting_node_vendor && computer != bot["computer"])
+            || computer != bot["computer"]
     }) {
         return Err(conflict("检查时 Bot 的模型设置变了，请重新选择模型"));
     }

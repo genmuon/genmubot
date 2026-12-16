@@ -110,6 +110,12 @@ pub(super) fn open_bot_providers(s: &mut State, target: Option<(&str, &Value)>) 
     let provider = target
         .and_then(|(_, run)| source(run))
         .or_else(|| source(&bot));
+    // A failed turn is newer than the previous settings snapshot. Wait for that
+    // computer's listing without dropping other computers' choices.
+    if target.is_some() {
+        s.panel_cache
+            .remove(&crate::model::providers_on(computer.as_deref()));
+    }
     super::panels::providers::open_on(s, computer, provider);
 }
 
@@ -521,6 +527,14 @@ mod tests {
                 "/computers".into(),
                 json!({"computers":[{"id":null},{"id":"studio","name":"Mac Studio"}]}),
             );
+            for node in [None, Some("studio")] {
+                s.panel_cache.insert(
+                    crate::model::providers_on(node),
+                    json!({
+                        "providers":[{"id":"claude","signed_in":true}]
+                    }),
+                );
+            }
             let mut rt = Runtime::new(s, failed_turn, (365.0, 450.0), Env::new(false, 1.0));
             rt.frame(0.0);
             let (x, y) = rt.find("open-models-error-moved").unwrap();
@@ -528,6 +542,12 @@ mod tests {
             rt.pointer_up(x, y);
             rt.frame(0.0);
             assert_eq!(rt.state.providers_computer.as_deref(), expected);
+            assert!(rt.state.providers_data().is_null());
+            assert!(
+                rt.state
+                    .panel_cache
+                    .contains_key(&crate::model::providers_on(current))
+            );
             assert_eq!(rt.state.edits["providers-open"].text, "claude");
             assert_eq!(rt.state.bots[0]["computer"], json!(current));
             assert!(rt.state.actions.iter().all(|a| !a.is_mutation()));

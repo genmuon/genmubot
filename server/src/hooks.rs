@@ -1838,6 +1838,12 @@ pub trait ExecutionHooks: Send + Sync {
         crate::service::resolved_path()
     }
 
+    /// Optional program-only root for a shared host's installer. Login and
+    /// discovery always keep the calling account's CLI home.
+    fn cli_install_root(&self, _a: &App) -> Option<PathBuf> {
+        None
+    }
+
     fn team_opencode(&self, _a: &App) -> Option<PathBuf> {
         None
     }

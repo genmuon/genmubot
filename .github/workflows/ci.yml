@@ -204,5 +204,7 @@ jobs:
         run: |
           cargo clippy --locked --manifest-path server/Cargo.toml --all-targets -- -D warnings
           cargo clippy --locked --manifest-path client-rune/Cargo.toml --all-targets -- -D warnings
+      - name: Test installed CLI detection and setup on Windows
+        run: cargo test --locked --manifest-path server/Cargo.toml --lib -- 'readiness::tests::' 'cli_setup::windows::tests::setup_worker_receives_the_initiating_apps_cli_paths' 'cli_setup::tests::a_stale_install_request'
       - name: Test desktop widget regions and dragging on Windows
-        run: cargo test --locked --manifest-path client-rune/Cargo.toml --lib -- 'desktop::windows_chrome::' 'view::island_dock::windows::tests::'
+        run: cargo test --locked --manifest-path client-rune/Cargo.toml --lib -- 'desktop::windows_chrome::' 'view::island_dock::windows::tests::' 'onboarding::tests::first_login_reuses_a_verified_cli'

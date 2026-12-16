@@ -1995,6 +1995,64 @@ fn a_spent_plan_is_told_apart_from_other_failures() {
     ));
 }
 
+#[tokio::test]
+async fn cli_login_tracks_only_the_executing_profile_and_final_outcome() {
+    let app = crate::solo_app();
+    let other = crate::solo_app();
+    let finish = |auth, provider, event: Value, stop: bool| {
+        let mut stdout = StreamSummary::default();
+        stdout.observe(provider, &event);
+        finish_streams(
+            tokio::spawn(async move { Ok(stdout) }),
+            tokio::spawn(async { Ok(StreamSummary::default()) }),
+            if stop { Err(STOPPED.into()) } else { Ok(()) },
+            auth,
+        )
+    };
+    for (id, event) in [
+        (
+            "claude",
+            json!({"type":"result","is_error":true,"result":"Not logged in · Please run /login"}),
+        ),
+        (
+            "codex",
+            json!({"type":"turn.failed","error":{"message":"unexpected status 401 Unauthorized: Missing bearer"}}),
+        ),
+        (
+            "antigravity",
+            json!({"type":"result","is_error":true,"result":"authentication failed or timed out"}),
+        ),
+    ] {
+        let auth = || TurnAuth::cli(&app, id);
+        assert!(finish(auth(), id, event.clone(), true).await.is_err());
+        assert!(!app.probes.login_unconfirmed(id));
+        assert!(finish(auth(), id, event.clone(), false).await.is_err());
+        assert!(app.probes.login_unconfirmed(id));
+        assert!(!other.probes.login_unconfirmed(id));
+        assert!(!app.probes.login_unconfirmed("cursor"));
+        let success = json!({"type":"result","subtype":"success","result":"Not logged in"});
+        assert!(finish(auth(), id, success, false).await.is_ok());
+        assert!(!app.probes.login_unconfirmed(id));
+        let old = auth();
+        app.probes.forget_cli(id);
+        assert!(finish(old, id, event, false).await.is_err());
+        assert!(!app.probes.login_unconfirmed(id));
+    }
+    for reason in [
+        "API Error: 403 Not logged in",
+        "rate limit",
+        "connection timed out",
+    ] {
+        let event = json!({"type":"result","is_error":true,"result":reason});
+        assert!(
+            finish(TurnAuth::cli(&app, "claude"), "claude", event, false)
+                .await
+                .is_err()
+        );
+        assert!(!app.probes.login_unconfirmed("claude"));
+    }
+}
+
 /// A vendor that turns the key away ends the run saying so, where the CLI's own sign-in keeps
 /// its ordinary failure; a spent plan still counts as spent.
 #[cfg(unix)]
@@ -2051,7 +2109,11 @@ async fn a_key_the_vendor_refuses_is_told_apart_from_other_failures() {
             &mut child,
             None,
             "codex",
-            vendor,
+            if vendor {
+                TurnAuth::Vendor
+            } else {
+                TurnAuth::Untracked
+            },
             Vec::new(),
             None,
             tx,
@@ -2670,7 +2732,7 @@ async fn a_run_ends_when_the_model_is_done_though_its_background_shell_is_not() 
             &mut child,
             None,
             "claude",
-            false,
+            TurnAuth::Untracked,
             Vec::new(),
             None,
             tx,
@@ -3326,7 +3388,11 @@ async fn successful_turn_with_stderr_refusal_is_not_reusable_and_stop_beats_key_
             tokio::spawn(async move { Ok(stdout) }),
             tokio::spawn(async move { Ok(stderr) }),
             outcome,
-            vendor,
+            if vendor {
+                TurnAuth::Vendor
+            } else {
+                TurnAuth::Untracked
+            },
         )
     };
     assert_eq!(finish(Ok(()), false).await, Ok(false));
@@ -3433,7 +3499,7 @@ async fn upstream_error_triggers_failover_from_stream_summary_and_watch_child() 
                 &mut child,
                 None,
                 "claude",
-                true,
+                TurnAuth::Vendor,
                 Vec::new(),
                 None,
                 tx,
@@ -3665,7 +3731,7 @@ print(json.dumps(dict(type="result",subtype="success",result="done")))
             &mut child,
             Some(input),
             "claude",
-            false,
+            TurnAuth::Untracked,
             Vec::new(),
             None,
             tx,

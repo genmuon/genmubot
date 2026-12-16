@@ -10,10 +10,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     process::Stdio,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Mutex,
-    },
+    sync::Mutex,
     time::{Duration, Instant},
 };
 use tokio::{
@@ -129,6 +126,22 @@ struct Heard {
     at: Option<Instant>,
     found: BTreeMap<String, Found>,
     models: BTreeMap<&'static str, (Instant, Vec<Value>)>,
+    logins: BTreeMap<String, CliLogin>,
+}
+
+/// A CLI may still report an account or list cached models after a turn could not authenticate.
+#[derive(Default, Clone, Copy)]
+struct CliLogin {
+    generation: u64,
+    unconfirmed: bool,
+}
+
+impl Heard {
+    fn invalidate_cli(&mut self, id: &str) {
+        self.era += 1;
+        self.found.remove(id);
+        self.models.remove(id);
+    }
 }
 /// What one person's CLIs said and who is asking them now. Each person has their own.
 #[derive(Default)]
@@ -137,7 +150,6 @@ pub struct Probes {
     /// Per-vendor monotonic config version, bumped whenever a vendor's row or key changes.
     /// Kept outside `Heard` so `forget()` never resets it; guards `key_outcome` against stale runs.
     vendor_versions: Mutex<BTreeMap<String, u64>>,
-    asking: AtomicBool,
     /// One round of asking at a time. A listing with nothing to show waits for the round already
     /// asking (the one at startup) instead of starting another: Codex asks one at a time, so a
     /// second round would wait for the first one's time limit and then for its own.
@@ -174,11 +186,50 @@ impl Probes {
     }
     /// A change to one CLI must not make sign-in wait for every other program again.
     pub(crate) fn forget_cli(&self, provider: &str) {
-        let mut heard = self.heard.lock().unwrap();
-        heard.era += 1;
-        heard.found.remove(provider);
-        heard.models.remove(provider);
+        self.finish_setup(provider, true);
     }
+
+    pub(crate) fn finish_setup(&self, id: &str, confirmed: bool) {
+        let mut heard = self.heard.lock().unwrap();
+        heard.invalidate_cli(id);
+        let login = heard.logins.entry(id.to_owned()).or_default();
+        login.generation += 1;
+        if confirmed {
+            login.unconfirmed = false;
+        }
+    }
+
+    fn login(&self, id: &str) -> CliLogin {
+        self.heard
+            .lock()
+            .unwrap()
+            .logins
+            .get(id)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn login_generation(&self, id: &str) -> u64 {
+        self.login(id).generation
+    }
+
+    pub(crate) fn login_unconfirmed(&self, id: &str) -> bool {
+        self.login(id).unconfirmed
+    }
+
+    /// Ignore a turn that started before a new login. Ordinary background probes cannot
+    /// dismiss a failed authentication. A successful turn can, including after a terminal login.
+    pub(crate) fn record_login(&self, id: &str, generation: u64, unconfirmed: bool) -> bool {
+        let mut heard = self.heard.lock().unwrap();
+        let login = heard.logins.entry(id.to_owned()).or_default();
+        if login.generation != generation || login.unconfirmed == unconfirmed {
+            return false;
+        }
+        login.unconfirmed = unconfirmed;
+        heard.invalidate_cli(id);
+        true
+    }
+
     pub fn forget(&self) {
         let mut heard = self.heard.lock().unwrap();
         heard.era += 1;
@@ -261,12 +312,12 @@ async fn ask(a: &App, id: &str) -> Found {
         subscription: None,
     }
 }
-/// A foreground read fills only gaps. The background pass refreshes every enabled CLI.
+/// Reuse recent answers only while the last check is fresh.
 /// Called holding `round`. An intervening sign-in invalidates either kind of pass.
 async fn ask_all(a: &App, ids: &[String], refresh: bool) -> Option<BTreeMap<String, Found>> {
     let (era, mut found, previous) = {
         let heard = a.probes.heard.lock().unwrap();
-        if refresh || heard.at.is_none() {
+        if refresh || heard.at.is_none_or(|at| at.elapsed() >= RECHECK) {
             (heard.era, BTreeMap::new(), None)
         } else {
             (heard.era, heard.found.clone(), heard.at)
@@ -295,62 +346,44 @@ fn keep(heard: &mut Heard, era: u64, found: &BTreeMap<String, Found>, now: Insta
     heard.at = Some(now);
     true
 }
-/// The last answers when they cover every CLI that can answer now, and whether they are due again.
-fn reuse(heard: &Heard, ids: &[String], now: Instant) -> Option<(BTreeMap<String, Found>, bool)> {
-    let at = heard.at?;
-    ids.iter()
-        .all(|id| heard.found.contains_key(id))
-        .then(|| (heard.found.clone(), now.duration_since(at) >= RECHECK))
+fn reuse(heard: &Heard, ids: &[String], now: Instant) -> Option<BTreeMap<String, Found>> {
+    (now.duration_since(heard.at?) < RECHECK && ids.iter().all(|id| heard.found.contains_key(id)))
+        .then(|| heard.found.clone())
 }
-/// Asks in the background, one round at a time.
-fn recheck(a: &App, ids: Vec<String>) {
-    if a.probes.asking.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    let a = a.clone();
-    tokio::spawn(async move {
-        let _round = a.probes.round.lock().await;
-        let _ = ask_all(&a, &ids, true).await;
-        a.probes.asking.store(false, Ordering::SeqCst);
-    });
-}
-/// What every CLI that can answer said: the last answers when they cover all of them, asking
-/// again in the background once they are due; otherwise after any round already asking, whose
-/// answers may be all that is needed.
+/// A remote page may be read only once after a node switch. Share a live
+/// check with other readers instead of returning the expired result to the first.
 async fn answers(a: &App, ids: &[String]) -> BTreeMap<String, Found> {
     let p = &a.probes;
-    let reused = reuse(&p.heard.lock().unwrap(), ids, Instant::now());
-    if let Some((found, due)) = reused {
-        if due {
-            recheck(a, ids.to_vec());
-        }
+    let fresh = || reuse(&p.heard.lock().unwrap(), ids, Instant::now());
+    if let Some(found) = fresh() {
         return found;
     }
     let _round = p.round.lock().await;
-    let reused = reuse(&p.heard.lock().unwrap(), ids, Instant::now());
-    match reused {
-        Some((found, _)) => found,
-        None => match ask_all(a, ids, false).await {
-            Some(found) => found,
-            // Sign-in or installation finished while the first round was still asking.
-            None => ask_all(a, ids, false).await.unwrap_or_default(),
-        },
+    if let Some(found) = fresh() {
+        return found;
+    }
+    match ask_all(a, ids, false).await {
+        Some(found) => found,
+        // Sign-in or installation finished while the first round was still asking.
+        None => ask_all(a, ids, true).await.unwrap_or_default(),
     }
 }
 /// Whether each CLI said it was signed in when last asked, without asking again.
 pub fn signed_in_lately(p: &Probes, id: &str) -> Option<bool> {
-    p.heard
-        .lock()
-        .unwrap()
-        .found
-        .get(id)
-        .and_then(|found| found.signed_in)
+    let heard = p.heard.lock().unwrap();
+    let signed_in = heard.found.get(id)?.signed_in;
+    if signed_in == Some(true) && heard.logins.get(id).is_some_and(|login| login.unconfirmed) {
+        return None;
+    }
+    signed_in
 }
 /// At startup, so the first time the page opens it does not wait either.
 pub fn warm(a: &App) {
-    let providers = runner::catalog(a);
-    let ids = providers.as_array().into_iter().flatten();
-    recheck(a, ids.filter_map(|provider| usable(a, provider)).collect());
+    let a = a.clone();
+    tokio::spawn(async move {
+        // Share the terminal PATH barrier and one login probe with the first foreground read.
+        engines(&a, false).await;
+    });
 }
 fn login_target(remote: bool) -> cli_setup::LoginTarget {
     if remote {
@@ -392,7 +425,10 @@ pub fn management(a: &App) -> Router<App> {
                 node: Option<axum::Extension<hooks::WorkSide>>, peer: Option<axum::Extension<crate::hooks::Peer>>| async move {
                 match there(&a, on, &uri, "POST", None).await {
                     Some(answer) => answer,
-                    None => cli_setup::sign_in_now(&a, &id, login_target(node.is_some() || peer.is_some())).into_response(),
+                    None => {
+                        crate::service::wait_terminal_path().await;
+                        cli_setup::sign_in_now(&a, &id, login_target(node.is_some() || peer.is_some())).into_response()
+                    }
                 }
             }),
         )
@@ -1028,6 +1064,7 @@ pub fn company_catalogue(a: &App, c: &Connection) -> rusqlite::Result<CompanyCat
 /// The CLIs on this computer, whether each is signed in and what it can run: all of the providers
 /// page that is the computer's own. Another desktop answers it for work computers.
 async fn engines(a: &App, machine: bool) -> Value {
+    crate::service::wait_terminal_path().await;
     let mut providers = runner::catalog(a);
     let ids: Vec<String> = providers
         .as_array()
@@ -1042,11 +1079,26 @@ async fn engines(a: &App, machine: bool) -> Value {
             .remove(id)
             .filter(|_| ids.iter().any(|usable| usable == id))
             .unwrap_or_default();
+        let unconfirmed = provider["installed"] == true && a.probes.login_unconfirmed(id);
         let signed_in = answer.status(id, machine);
+        let uninstall_reason = (provider["installed"] == true)
+            .then(|| cli_setup::uninstall_reason(a, id))
+            .flatten();
+        if let Some(reason) = uninstall_reason {
+            provider["uninstall_reason"] = reason.into();
+        }
         let Found {
             account, models, ..
         } = answer;
-        let account = account.filter(|_| !machine || signed_in == Some(true));
+        let (signed_in, account) = if unconfirmed && signed_in != Some(false) {
+            provider["login_unconfirmed"] = json!(true);
+            (None, None)
+        } else {
+            (
+                signed_in,
+                account.filter(|_| !machine || signed_in == Some(true)),
+            )
+        };
         // Running on its free models with no account: usable, and still offered a sign-in.
         provider["free"] =
             json!(provider["id"] == "opencode" && signed_in == Some(true) && account.is_none());
@@ -1154,6 +1206,7 @@ pub async fn sign_in_machine_cli(
     Path(id): Path<String>,
     axum::Extension(node): axum::Extension<NodeContext>,
 ) -> ApiResult {
+    crate::service::wait_terminal_path().await;
     with_machine_owner(&a, &node, || {
         cli_setup::sign_in_now(&a, &id, cli_setup::LoginTarget::Machine)
     })
@@ -1210,6 +1263,7 @@ pub async fn engines_here(
     State(a): State<App>,
     node: Option<axum::Extension<NodeContext>>,
 ) -> ApiResult {
+    crate::service::wait_terminal_path().await;
     if let Some(axum::Extension(node)) = node.as_ref().filter(|_| a.desktop_primary.is_some()) {
         // Its owner sees this Mac's CLIs as its own providers page has them; other admins only
         // which there are, with no sign-in or account of the owner's.
@@ -2105,20 +2159,43 @@ pub async fn set_choices(
     Json(choices): Json<ProviderChoices>,
 ) -> ApiResult {
     let copy = json!({"preferred":choices.preferred,"hidden":choices.hidden,"added":choices.added});
-    let on_desktop = {
+    let (on_desktop, reset) = {
         let c = a.db.lock().unwrap();
-        match on.computer {
-            // The router handles remote API vendors on the node itself.
-            Some(computer) if vendor_engine(&c, &id)?.is_none() => {
-                write_choices_on(&c, &computer, &id, choices)?;
-                Some(computer)
-            }
-            _ => {
-                write_choices(&c, &id, choices)?;
-                None
+        let tx = c.unchecked_transaction()?;
+        let cli = vendor_engine(&tx, &id)?.is_none();
+        let computer = on.computer.filter(|_| cli);
+        let changed = cli
+            && match &computer {
+                Some(node) => preferred_on(&tx, node, &id),
+                None => preferred(&tx, &id),
+            } != choices.preferred;
+        match &computer {
+            Some(node) => write_choices_on(&tx, node, &id, choices)?,
+            None => write_choices(&tx, &id, choices)?,
+        }
+        let mut reset = Vec::new();
+        // A standalone executor has provider settings but no Bot workbench.
+        if changed && crate::schema::table_exists(&tx, "bots")? {
+            let assigned = a.hooks.execution().chosen_all(&a, &tx)?;
+            let mut bots = tx.prepare("SELECT id FROM bots WHERE provider=?1")?;
+            for bot in bots.query_map([&id], |r| r.get::<_, String>(0))? {
+                let bot = bot?;
+                if assigned.get(&bot) == computer.as_ref()
+                    && bot_config::reset_cli_models(&tx, &bot)?
+                {
+                    reset.push(bot);
+                }
             }
         }
+        tx.commit()?;
+        (computer, reset)
     };
+    if !reset.is_empty() {
+        a.sync.bump_bots();
+        for bot in reset {
+            a.sync.bump_chat(&bot);
+        }
+    }
     // A CLI's choices are the computer's: in a team the entry forwards them with owner checks;
     // here a personal workbench forwards best effort to the owner's desktop.
     // Known limit: best effort; a desktop away keeps the old copy until they are saved again.
