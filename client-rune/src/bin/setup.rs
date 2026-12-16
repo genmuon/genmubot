@@ -123,9 +123,8 @@ fn run_in_place(nsis: &Path, dir: &Path) -> i32 {
         .unwrap_or(-1)
 }
 
-/// The client's profile (PROFILE_DIRECTORY in desktop/configuration.rs), its startup log
-/// folder (desktop.rs), and the CLIs Genmubot installed with their sign-ins
-/// (server/src/readiness.rs).
+/// The desktop profiles and startup log only. The adjacent CLI installations
+/// and their login state outlive the app, even after an explicit data purge.
 fn data_folders() -> Vec<PathBuf> {
     data_folders_at(
         std::env::var_os("USERPROFILE").as_deref().map(Path::new),
@@ -142,16 +141,41 @@ fn data_folders_at(home: Option<&Path>, local: Option<&Path>) -> Vec<PathBuf> {
         .map(|(folder, _)| folder)
         .collect();
     if let Some(local) = local.filter(|local| local.is_absolute()) {
-        folders.extend(
-            [
-                PathBuf::from("Genmubot Rune"),
-                PathBuf::from("Programs").join("Genmubot"),
-            ]
-            .iter()
-            .filter_map(|name| profiles::real_child(local, name)),
-        );
+        folders.extend(profiles::real_child(local, Path::new("Genmubot Rune")));
     }
     folders
+}
+
+fn purge_app_data(folder: &Path) -> io::Result<()> {
+    if folder
+        .file_name()
+        .and_then(|s| s.to_str())
+        .and_then(profiles::number)
+        .is_none()
+    {
+        return fs::remove_dir_all(folder);
+    }
+    // Some older desktop versions put CLI settings in the app's private HOME.
+    // Leave those in place, including on reinstall. Never traverse a junction.
+    let mut preserved = false;
+    for entry in fs::read_dir(folder)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if matches!(
+            name.as_str(),
+            ".codex" | ".claude" | ".claude.json" | ".opencode" | ".cursor" | ".gemini"
+        ) {
+            preserved = true;
+        } else if entry.file_type()?.is_dir() {
+            fs::remove_dir_all(entry.path())?;
+        } else {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    if !preserved {
+        fs::remove_dir(folder)?;
+    }
+    Ok(())
 }
 
 fn uninstall(
@@ -185,7 +209,7 @@ fn uninstall(
             if folder.symlink_metadata().is_ok() && !profiles::real_directory(folder) {
                 return Err(Failure::Data);
             }
-            match fs::remove_dir_all(folder) {
+            match purge_app_data(folder) {
                 Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(Failure::Data),
                 _ => {}
             }
@@ -1115,6 +1139,27 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn purging_every_app_account_preserves_cli_programs_and_profiles() {
+        let (root, dir, data) = installed(0);
+        let home = root.path().canonicalize().unwrap();
+        let local = home.join("local");
+        let program = local.join("Programs/Genmubot/Claude/claude.exe");
+        let legacy = data.join(".codex/sentinel");
+        let terminal = home.join(".claude/sentinel");
+        for item in [&program, &legacy, &terminal] {
+            fs::create_dir_all(item.parent().unwrap()).unwrap();
+            fs::write(item, "unchanged").unwrap();
+        }
+        let folders = data_folders_at(Some(&home), Some(&local));
+        uninstall(&dir, true, &folders, &mut false).unwrap();
+        assert!(!data.join(".genmubot").exists());
+        for item in [&program, &legacy, &terminal] {
+            assert_eq!(fs::read_to_string(item).unwrap(), "unchanged");
+        }
+    }
+
     #[test]
     fn data_folders_cross_gaps_and_include_only_managed_real_directories() {
         let root = tempfile::tempdir().unwrap();
@@ -1130,11 +1175,7 @@ mod tests {
         }
         assert_eq!(
             data_folders_at(Some(&home), Some(&local)),
-            vec![
-                home.join(".genmubot-rune-3"),
-                local.join("Genmubot Rune"),
-                local.join("Programs/Genmubot")
-            ]
+            vec![home.join(".genmubot-rune-3"), local.join("Genmubot Rune")]
         );
         assert!(data_folders_at(Some(Path::new("relative")), None).is_empty());
     }

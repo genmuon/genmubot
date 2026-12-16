@@ -110,6 +110,12 @@ pub(super) fn open_bot_providers(s: &mut State, target: Option<(&str, &Value)>) 
     let provider = target
         .and_then(|(_, run)| source(run))
         .or_else(|| source(&bot));
+    // A failed turn is newer than the previous settings snapshot. Wait for that
+    // computer's listing without dropping other computers' choices.
+    if target.is_some() {
+        s.panel_cache
+            .remove(&crate::model::providers_on(computer.as_deref()));
+    }
     super::panels::providers::open_on(s, computer, provider);
 }
 
@@ -213,6 +219,27 @@ pub(super) fn recovery_button(
             move |s| {
                 super::panels::open(s, super::conversation::READINESS_PANEL, None);
                 super::bot_details::request_development_readiness(s, &path);
+            },
+        ));
+    }
+    if mentions(
+        message,
+        &[crate::composition::models::GEMINI_SOURCE_REQUIRED],
+    ) && s.selected.as_deref() == Some(id)
+        && !bot["team"].is_object()
+        && bot["can_change_provider"] != false
+        && super::panels::extras::model_target(s, Some(id)).is_some()
+    {
+        let id = id.to_owned();
+        return Some(super::button_off(
+            format!("choose-model-error-{task}"),
+            tr("选择模型"),
+            k,
+            disabled,
+            move |s| {
+                if s.selected.as_deref() == Some(&id) {
+                    super::panels::extras::open_model_picker(s, &id);
+                }
             },
         ));
     }
@@ -420,6 +447,32 @@ mod tests {
     }
 
     #[test]
+    fn gemini_recovery_opens_the_model_picker_and_never_replays_a_turn() {
+        let state = State {
+            ready: true,
+            selected: Some("helper".into()),
+            bots: vec![json!({"id":"helper","provider":"gemini"})],
+            composer: TextEdit::new("unsent draft"),
+            messages: vec![json!({
+                "role":"assistant","task_id":"job","failed":true,
+                "run":{"provider":"gemini"},
+                "text":tr(crate::composition::models::GEMINI_SOURCE_REQUIRED)
+            })],
+            ..Default::default()
+        };
+        let mut rt = Runtime::new(state, failed_turn, (640.0, 400.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        let (x, y) = rt.find("choose-model-error-job").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert_eq!(rt.state.panel.as_deref(), Some("composer-model"));
+        assert_eq!(rt.state.model_menu.target.as_deref(), Some("helper"));
+        assert_eq!(rt.state.composer.text, "unsent draft");
+        assert!(rt.state.actions.iter().all(|action| !action.is_mutation()));
+    }
+
+    #[test]
     fn recovery_opens_the_actual_provider_on_the_right_node_without_replaying() {
         let state = State {
             ready: true,
@@ -474,6 +527,14 @@ mod tests {
                 "/computers".into(),
                 json!({"computers":[{"id":null},{"id":"studio","name":"Mac Studio"}]}),
             );
+            for node in [None, Some("studio")] {
+                s.panel_cache.insert(
+                    crate::model::providers_on(node),
+                    json!({
+                        "providers":[{"id":"claude","signed_in":true}]
+                    }),
+                );
+            }
             let mut rt = Runtime::new(s, failed_turn, (365.0, 450.0), Env::new(false, 1.0));
             rt.frame(0.0);
             let (x, y) = rt.find("open-models-error-moved").unwrap();
@@ -481,6 +542,12 @@ mod tests {
             rt.pointer_up(x, y);
             rt.frame(0.0);
             assert_eq!(rt.state.providers_computer.as_deref(), expected);
+            assert!(rt.state.providers_data().is_null());
+            assert!(
+                rt.state
+                    .panel_cache
+                    .contains_key(&crate::model::providers_on(current))
+            );
             assert_eq!(rt.state.edits["providers-open"].text, "claude");
             assert_eq!(rt.state.bots[0]["computer"], json!(current));
             assert!(rt.state.actions.iter().all(|a| !a.is_mutation()));

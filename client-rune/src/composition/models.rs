@@ -6,6 +6,9 @@
 use genmubot_client_core::i18n::t;
 use serde_json::{Value, json};
 
+pub(crate) const GEMINI_SOURCE_REQUIRED: &str =
+    "请在模型菜单中选择 Google 或 Vertex AI 下的 Gemini 模型";
+
 fn provider(value: &str) -> bool {
     matches!(
         value,
@@ -95,7 +98,7 @@ pub(crate) fn match_grouped_antigravity_row<'a>(
     item: &'a Value,
     selected: &'a str,
 ) -> Option<(&'a str, &'a str)> {
-    let base = item["id"].as_str().filter(|id| !id.is_empty())?;
+    let base = resolved_id(item)?;
     let effort = selected.strip_prefix(base)?.strip_prefix('-')?;
     item["efforts"]
         .as_array()
@@ -245,7 +248,9 @@ fn cli_group(bot: &Value, cli: &Value) -> Value {
     let mut visible = vec![lead];
     visible.extend(rows.into_iter().enumerate().filter_map(|(at, item)| {
         let _ = item["id"].as_str()?;
-        ((Some(at) == mine_row) || !hidden(cli, &item["id"])).then_some(item)
+        // The leading row already represents this model, including its capabilities.
+        (preferred_row != Some(at) && (Some(at) == mine_row || !hidden(cli, &item["id"])))
+            .then_some(item)
     }));
     json!({"key":cli["id"],"name":text(&cli["name"]).unwrap_or_else(||cli["id"].as_str().unwrap_or("")),"provider":cli["id"],"vendor":null,"rows":visible})
 }
@@ -304,7 +309,7 @@ pub fn vendor_has_visible_models(vendor: &Value) -> bool {
 /// `server/src/providers.rs`); the server's `api-bridge` support for it is a runtime fallback
 /// if the `opencode` binary disappears post-setup.
 pub fn direct_api_engine(engine: &str) -> bool {
-    matches!(engine, "claude" | "codex")
+    matches!(engine, "claude" | "codex" | "gemini")
 }
 
 /// Whether a source lists models and the owner has hidden every one of them.
@@ -324,6 +329,8 @@ pub(super) fn cli_unavailable(cli: &Value) -> Option<&str> {
         Some("未安装")
     } else if cli["enabled"] == false {
         Some("已停用")
+    } else if cli["login_unconfirmed"] == true {
+        Some("登录未完成")
     } else if cli["signed_in"] == false {
         Some("未登录")
     } else {
@@ -335,7 +342,7 @@ pub(super) fn cli_unavailable(cli: &Value) -> Option<&str> {
 /// The Bot's current CLI source can be shown while its status is unknown.
 pub fn groups(bot: &Value, providers: &[Value], vendors: &[Value]) -> Vec<Value> {
     groups_with_cli(bot, providers, vendors, |cli| {
-        (runs(cli) && cli["signed_in"] != false)
+        (runs(cli) && cli["signed_in"] != false && cli["login_unconfirmed"] != true)
             || (bot["provider"] == cli["id"] && nullable(&bot["vendor"]).is_none())
     })
 }
@@ -353,7 +360,11 @@ fn groups_with_cli(
 ) -> Vec<Value> {
     let mut result = Vec::new();
     for cli in providers {
-        if cli["id"].as_str().is_some_and(provider) && available(cli) && !all_hidden(cli) {
+        if cli["id"] != "gemini"
+            && cli["id"].as_str().is_some_and(provider)
+            && available(cli)
+            && !all_hidden(cli)
+        {
             let mut group = cli_group(bot, cli);
             if let Some(reason) = cli_unavailable(cli) {
                 group["unavailable"] = reason.into();
@@ -365,12 +376,12 @@ fn groups_with_cli(
     result
 }
 
-/// A node's API models: `claude` and `codex` vendors run through the built-in direct API runtime
-/// without requiring an external CLI (unless the host explicitly marks that engine disabled);
-/// other engines still need an installed, enabled CLI.
+/// Native Gemini has no CLI. Other direct API vendors respect the host's enabled flag.
 pub fn node_api_groups(bot: &Value, providers: &[Value], vendors: &[Value]) -> Vec<Value> {
     vendor_groups(Some(bot), vendors, |engine| {
-        if let Some(cli) = providers.iter().find(|cli| cli["id"] == engine) {
+        if engine == "gemini" {
+            true
+        } else if let Some(cli) = providers.iter().find(|cli| cli["id"] == engine) {
             cli["enabled"] == true && (direct_api_engine(engine) || cli["installed"] == true)
         } else {
             direct_api_engine(engine)
@@ -410,7 +421,7 @@ fn vendor_groups(
         let ready = !key_optional_errored
             && vendor_has_credentials(vendor)
             && visible
-            && (engine == "gemini" || engine_runs(engine));
+            && engine_runs(engine);
         if !all_hidden(vendor) && (active.is_some() || ready) {
             let mut group = vendor_group(vendor, active.and_then(|bot| nullable(&bot["model"])));
             if !ready {
@@ -441,8 +452,9 @@ pub fn current(bot: &Value, groups: &[Value]) -> Value {
     {
         let gemini = group.is_some_and(is_gemini_source);
         if let Some(raw) = rows.iter().find(|item| {
-            let item_id = nullable(&item["id"]);
-            item_id == selected
+            let item_id = resolved_id(item);
+            (selected.is_none() && item["id"].is_null())
+                || item_id == selected
                 || match (gemini, item_id, selected) {
                     (true, Some(id), Some(sel)) => {
                         normalize_gemini_model(id) == normalize_gemini_model(sel)
@@ -467,6 +479,9 @@ pub fn current(bot: &Value, groups: &[Value]) -> Value {
             item["unavailable"] = json!(false);
             item["default_effort"] = json!(effort);
             item["legacy_effort"] = json!(effort);
+            if let Some(id) = rows[at].get("preferred_id") {
+                item["preferred_id"] = id.clone();
+            }
             return item;
         }
     }
@@ -489,7 +504,6 @@ pub(crate) struct RecentModel {
     provider: String,
     vendor: Option<String>,
     model: Option<String>,
-    pub(crate) follow: bool,
     effort: Option<String>,
 }
 
@@ -518,7 +532,6 @@ impl RecentModel {
             provider: group["provider"].as_str()?.to_owned(),
             vendor: nullable(&group["vendor"]).map(str::to_owned),
             model: resolved_id(item).map(str::to_owned),
-            follow: item["id"].is_null(),
             effort: nullable(&bot["effort"])
                 .or_else(|| nullable(&item["legacy_effort"]))
                 .filter(|level| supports(item, level))
@@ -588,6 +601,9 @@ pub(crate) fn pick_listed(bot: &Value, group: &Value, item: &Value) -> Result<Va
         Some(Value::String(id)) if source_id(id) => Some(id.as_str()),
         _ => return Err("模型供应商无效，请重新读取模型列表。".into()),
     };
+    if next_provider == "gemini" && vendor.is_none() {
+        return Err(GEMINI_SOURCE_REQUIRED.into());
+    }
     if vendor.is_some_and(|id| !vendor_engine(id, next_provider)) {
         return Err("此供应商不能使用所选模型引擎。".into());
     }
@@ -633,7 +649,7 @@ pub fn effort(bot: &Value, groups: &[Value], selected: Option<&str>) -> Result<V
     }
     // Migrating a legacy grouped Antigravity `<base>-<effort>` model when the user changes effort
     // ensures resetting to default or changing levels does not keep the stale suffixed ID.
-    if nullable(&bot["model"]) != nullable(&item["id"]) && item["id"].is_string() {
+    if nullable(&bot["model"]) != nullable(&item["id"]) && resolved_id(&item).is_some() {
         return Ok(json!({"model":item["id"],"effort":selected}));
     }
     Ok(json!({"effort":selected}))

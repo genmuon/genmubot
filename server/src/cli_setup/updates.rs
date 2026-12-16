@@ -146,28 +146,18 @@ fn provider_busy(
     });
     Ok(active || cleaning)
 }
-fn provider_or_cli_busy(a: &App, provider: &str) -> bool {
-    let c = a.db.lock().unwrap();
-    if provider_busy(&c, &a.stops, provider).unwrap_or(true) {
-        return true;
-    }
-    let state = a.cli.0.lock().unwrap();
-    a.cli.1.load(Ordering::SeqCst)
-        || state.jobs.get(provider).is_some_and(Job::active)
-        || state.cleaning.contains(provider)
-}
-pub(super) struct CleanupGuard<'a> {
-    cli: &'a Jobs,
+pub(super) struct CleanupGuard {
+    cli: Arc<Jobs>,
     provider: String,
 }
-impl Drop for CleanupGuard<'_> {
+impl Drop for CleanupGuard {
     fn drop(&mut self) {
         self.cli.0.lock().unwrap().cleaning.remove(&self.provider);
     }
 }
 /// Reserves a cleanup slot under the same DB -> stops -> CLI lock order as `reserve()`, then
 /// releases all mutexes so the sandboxed removal runs without holding any lock.
-pub(super) fn reserve_cleanup<'a>(a: &'a App, provider: &str) -> Option<CleanupGuard<'a>> {
+pub(super) fn reserve_cleanup(a: &App, provider: &str) -> Option<CleanupGuard> {
     let c = a.db.lock().unwrap();
     if provider_busy(&c, &a.stops, provider).unwrap_or(true) {
         return None;
@@ -181,75 +171,25 @@ pub(super) fn reserve_cleanup<'a>(a: &'a App, provider: &str) -> Option<CleanupG
     }
     state.cleaning.insert(provider.to_owned());
     Some(CleanupGuard {
-        cli: &a.cli,
+        cli: a.cli.clone(),
         provider: provider.to_owned(),
     })
 }
-/// A team member's own npm copy sits ahead of the image's on PATH. One that cannot start (npm
-/// reports success when the platform package didn't arrive) would hide the working copy for good,
-/// since nothing offers to upgrade a CLI whose version can't be read. It is taken away instead.
-///
-/// Never while this CLI is being installed, upgraded, signed in to, or used by a queued/running
-/// Bot task. A short cleanup reservation blocks new work while the removal runs inside the
-/// member's bwrap sandbox without holding any mutex.
-async fn drop_broken_copy(a: &App, provider: &str, binary: &str) {
-    let Some(home) = a.hooks.execution().cli_home(a) else {
-        return;
-    };
-    drop_broken_copy_in(a, home, provider, binary).await;
-}
-async fn drop_broken_copy_in(a: &App, home: &std::path::Path, provider: &str, binary: &str) {
-    let Some(package) = package(provider) else {
-        return;
-    };
-    if safe_target_under(home, &[".npm-global", "bin", binary]).is_none()
-        || provider_or_cli_busy(a, provider)
-        || current(a, binary).await.is_some()
-    {
-        return;
+/// A host can have several signed-in workbenches using one program. Hold their
+/// existing task reservations for the change, without sharing any login jobs.
+pub fn hold_cli_users(a: &App, peers: &[App], providers: &[&str]) -> Result<impl Drop, ApiError> {
+    let mut held = Vec::new();
+    for peer in peers.iter().filter(|p| !Arc::ptr_eq(&p.cli, &a.cli)) {
+        for id in providers {
+            held.push(
+                reserve_cleanup(peer, id)
+                    .ok_or_else(|| conflict("CLI 正在处理消息或设置中，请稍后再试。"))?,
+            );
+        }
     }
-    let Some(_guard) = reserve_cleanup(a, provider) else {
-        return;
-    };
-    forget_copy(a, home, binary, package).await;
+    Ok(held)
 }
-async fn forget_copy(a: &crate::App, home: &std::path::Path, binary: &str, package: &str) {
-    #[cfg(unix)]
-    {
-        let mut targets = Vec::new();
-        if let Some(bin) = safe_target_under(home, &[".npm-global", "bin", binary]) {
-            targets.push(bin);
-        }
-        // A broken OpenCode launcher cannot tell us which of its two packages owns it.
-        // Removing the launcher is enough to let the working copy further down PATH run.
-        if binary != "opencode" {
-            let mut package_parts = vec![".npm-global", "lib", "node_modules"];
-            package_parts.extend(package.split('/'));
-            if let Some(pkg) = safe_target_under(home, &package_parts) {
-                targets.push(pkg);
-            }
-        }
-        if targets.is_empty() {
-            return;
-        }
-        let Ok(command) = a.hooks.execution().workload_command(a, "/bin/rm", None) else {
-            return;
-        };
-        let mut command = Command::from(command);
-        command
-            .arg("-rf")
-            .arg("--")
-            .args(&targets)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        runner::remove_private_env(&mut command);
-        let _ = timeout(Duration::from_secs(30), command.status()).await;
-    }
-    #[cfg(not(unix))]
-    let _ = (a, home, binary, package);
-}
+
 const CHECK_EVERY: Duration = Duration::from_secs(6 * 3600);
 /// When the updates were last looked for, what was found, and whether a look is under way.
 #[derive(Default)]
@@ -258,6 +198,7 @@ pub(super) struct Found {
     checking: std::sync::atomic::AtomicBool,
 }
 async fn check(a: App) {
+    crate::service::wait_terminal_path().await;
     let mut found = Vec::new();
     let client = crate::http_client::shared();
     for (id, name, binary) in runner::ENGINES {
@@ -265,7 +206,7 @@ async fn check(a: App) {
         if package(id).is_none() || !runner::enabled(id) || !present {
             continue;
         }
-        drop_broken_copy(&a, id, binary).await;
+        // Probing never repairs or removes an installation, even on a transient failure.
         let Some(now) = current(&a, binary).await else {
             continue;
         };
@@ -282,7 +223,11 @@ async fn check(a: App) {
         };
         if is_update(id, &now, &latest) {
             #[cfg(not(windows))]
-            if id == "opencode" && upgrade_command(&a, id, binary, &latest).is_none() {
+            if upgrade_command(&a, id, binary, &latest).is_none() {
+                continue;
+            }
+            #[cfg(windows)]
+            if readiness::external_provider(id) && external_upgrade(&a, id, &latest).is_none() {
                 continue;
             }
             found.push(json!({"id":id,"name":name,"current":shown(&now),"latest":shown(&latest)}));
@@ -309,93 +254,88 @@ pub fn updates(a: &App) -> Vec<Value> {
     }
     list
 }
-/// Where the CLI came from decides how it updates: npm's copy through npm, the rest themselves.
-#[cfg(not(windows))]
-fn upgrade_script(provider: &str, npm: bool) -> Option<String> {
-    Some(match (npm, provider) {
-        (true, _) => format!("npm install -g {}@latest", package(provider)?),
-        (_, "claude") => "claude update".into(),
-        (_, "codex") => installer("codex")?.into(),
-        _ => return None,
-    })
-}
-
-#[cfg(not(windows))]
-pub(super) fn npm_global_prefix<'a>(
-    executable: &'a std::path::Path,
-    package: &str,
-) -> Option<&'a std::path::Path> {
-    let location = std::path::Path::new("lib/node_modules").join(package);
-    executable.ancestors().skip(1).find(|directory| {
-        executable
-            .strip_prefix(directory)
-            .is_ok_and(|relative| relative.starts_with(&location))
-    })
-}
-
-#[cfg(not(windows))]
-fn opencode_upgrade_command(
-    a: &App,
-    executable: &std::path::Path,
-    path: &std::ffi::OsStr,
-    target: &[u64],
-) -> Option<Command> {
-    let package = update_package("opencode", target)?;
-    let mut command = if let Some(prefix) = npm_global_prefix(executable, package) {
-        // npm on the app's PATH can belong to a different Node install.
-        let path = std::env::join_paths(
-            std::iter::once(prefix.join("bin")).chain(std::env::split_paths(path)),
-        )
-        .ok()?;
-        let npm = crate::readiness::executable_on_path("npm", Some(&path))?;
-        let mut command = providers::cli(a, npm);
-        command
-            .args(["install", "--global", "--prefix"])
-            .arg(prefix)
-            .arg(format!("{package}@{}", shown(target)))
-            .env("PATH", path);
-        command
-    } else {
-        // The official curl updater writes under HOME. Use the selected installation's
-        // home, which can differ from the desktop backend's private HOME.
-        if !executable.ends_with(".opencode/bin/opencode") {
-            return None;
-        }
-        let home = executable.ancestors().nth(3)?;
-        let mut command = providers::cli(a, executable);
-        command
-            .args(["upgrade", "--method", "curl", &shown(target)])
-            .env("HOME", home)
-            .env("PATH", path);
-        command
-    };
-    command.env("NO_COLOR", "1");
-    Some(command)
-}
-
+/// Pick the same executable as a turn. Never use an unrelated npm prefix or
+/// install over a different package just because it occurs later on PATH.
 #[cfg(not(windows))]
 fn upgrade_command(
-    a: &crate::App,
+    a: &App,
     provider: &str,
     binary: &str,
     target: &[u64],
 ) -> Option<(Command, Option<tempfile::TempDir>)> {
     let path = a.hooks.execution().cli_path(a)?;
-    let link = crate::readiness::executable_on_path(binary, Some(&path))?;
+    let link = readiness::executable_on_path(binary, Some(&path))?;
     let real = link.canonicalize().ok()?;
-    if provider == "opencode" {
-        return Some((opencode_upgrade_command(a, &real, &path, target)?, None));
+    let scope = a.hooks.execution();
+    let root = scope.cli_install_root(a);
+    if root
+        .as_deref()
+        .or_else(|| scope.cli_home(a))
+        .is_some_and(|home| !real.starts_with(home) || !link.starts_with(home))
+    {
+        return None;
     }
-    let script = upgrade_script(provider, real.to_string_lossy().contains("/node_modules/"))?;
-    let mut command = providers::cli(a, "bash");
-    // The npm beside the CLI owns its copy, so it goes first.
-    let dirs = link.parent().map(std::path::Path::to_path_buf).into_iter();
-    let joined = std::env::join_paths(dirs.chain(std::env::split_paths(&path))).ok()?;
-    command
-        .args(["-o", "pipefail", "-c", &script])
-        .env("PATH", joined)
-        .env("NO_COLOR", "1");
-    Some((command, None))
+    Some((
+        selected_upgrade(a, provider, &link, &real, &path, target)?,
+        None,
+    ))
+}
+
+#[cfg(not(windows))]
+fn selected_upgrade(
+    a: &App,
+    provider: &str,
+    link: &std::path::Path,
+    real: &std::path::Path,
+    path: &std::ffi::OsStr,
+    target: &[u64],
+) -> Option<Command> {
+    if let Some(package) = packages::identify(provider, link, real) {
+        if let packages::Package::Npm { name, .. } = &package {
+            if *name != update_package(provider, target)? {
+                return None;
+            }
+        }
+        return package.command(a, Some(path), Some(target));
+    }
+    let mut command = match provider {
+        "claude" => {
+            let mut command = providers::cli(a, link);
+            command.arg("update");
+            command
+        }
+        "codex" if link == cli_home_of_app(a).join(".local/bin/codex") => {
+            let mut command = providers::cli(a, "bash");
+            command.args(["-o", "pipefail", "-c", installer(provider)?]);
+            command
+        }
+        "opencode" if real.ends_with(".opencode/bin/opencode") => {
+            let home = real.ancestors().nth(3)?;
+            let mut command = providers::cli(a, real);
+            command
+                .args(["upgrade", "--method", "curl", &shown(target)])
+                .env("HOME", home);
+            command
+        }
+        _ => return None,
+    };
+    command.env("NO_COLOR", "1").env("PATH", path);
+    Some(command)
+}
+
+#[cfg(windows)]
+fn external_upgrade(a: &App, provider: &str, target: &[u64]) -> Option<Command> {
+    let selected = readiness::windows_program(provider)?;
+    let real = selected.canonicalize().ok()?;
+    if let Some(package) = packages::identify(provider, &selected, &real) {
+        return package.command(a, crate::service::resolved_path().as_deref(), Some(target));
+    }
+    if provider != "claude" || plan_uninstall_windows(provider).is_err() {
+        return None;
+    }
+    let mut command = providers::cli(a, selected);
+    command.arg("update");
+    Some(command)
 }
 
 #[cfg(windows)]
@@ -405,6 +345,9 @@ fn upgrade_command(
     _: &str,
     target: &[u64],
 ) -> Option<(Command, Option<tempfile::TempDir>)> {
+    if readiness::external_provider(provider) {
+        return Some((external_upgrade(a, provider, target)?, None));
+    }
     let (mut command, stage) = windows::managed_install(a, provider).ok()?;
     if provider == "opencode" {
         command.env(windows::OPENCODE_TARGET, shown(target));
@@ -471,8 +414,9 @@ fn checked_version(
         None => Err("升级后无法回读 CLI 版本。".into()),
     }
 }
-fn opencode_upgrade_needed(current: Option<&[u64]>, target: &[u64]) -> bool {
-    current.is_some_and(|current| is_update("opencode", current, target))
+// The user may have updated or switched the active CLI since the last poll.
+fn upgrade_needed(provider: &str, current: Option<&[u64]>, target: &[u64]) -> bool {
+    current.is_some_and(|current| is_update(provider, current, target))
 }
 
 /// Every CLI that has a newer version, one after another: two npm installs at once trip on each other.
@@ -481,6 +425,10 @@ pub async fn upgrade(State(a): State<App>) -> ApiResult {
 }
 
 pub fn upgrade_now(a: &App) -> ApiResult {
+    upgrade_shared(a, &[])
+}
+
+pub fn upgrade_shared(a: &App, peers: &[App]) -> ApiResult {
     let a = a.clone();
     let mut due = Vec::new();
     for update in updates(&a) {
@@ -502,20 +450,18 @@ pub fn upgrade_now(a: &App) -> ApiResult {
         return Err(conflict("没有可升级的 CLI，请刷新版本后重试。"));
     }
     let started: Vec<String> = due.iter().map(|item| item.0.clone()).collect();
+    let ids: Vec<_> = started.iter().map(String::as_str).collect();
+    let held = hold_cli_users(&a, peers, &ids)?;
     let reserved = reserve(&a, &started)?;
     tokio::spawn(async move {
+        let _held = held;
         let last = &a.cli.2;
         for ((id, binary, expected), job) in due.into_iter().zip(reserved) {
-            let still_due = if id == "opencode" {
-                let installed = current(&a, binary).await;
-                opencode_upgrade_needed(installed.as_deref(), &expected)
-            } else {
-                true
-            };
+            let installed = current(&a, binary).await;
+            let still_due = upgrade_needed(&id, installed.as_deref(), &expected);
             let command = still_due
                 .then(|| upgrade_command(&a, &id, binary, &expected))
                 .flatten();
-            let attempted = command.is_some();
             let outcome = match command {
                 Some((command, _stage)) => {
                     match run(&a, &id, &job, command, INSTALL_LIMIT, false).await {
@@ -523,8 +469,9 @@ pub fn upgrade_now(a: &App) -> ApiResult {
                         Err(error) => Err(format!("升级没有完成：{error}")),
                     }
                 }
-                // The installed version or distribution changed after the last check.
-                None if id == "opencode" => Ok(()),
+                // A completed terminal update invalidates the offer. An unavailable
+                // version check must not silently install over the selected program.
+                None if !still_due && installed.is_some() => Ok(()),
                 None => Err("无法启动此 CLI 的官方升级程序。".into()),
             };
             // What was just upgraded is no longer due, before the client sees the job end.
@@ -535,12 +482,7 @@ pub fn upgrade_now(a: &App) -> ApiResult {
                     .1
                     .retain(|update| update["id"] != id.as_str());
             }
-            let clean_partial_install = attempted && outcome.is_err();
             settle(&a, &id, &job, outcome);
-            // After the job has ended: its own half-installed copy is the one to take away.
-            if clean_partial_install {
-                drop_broken_copy(&a, &id, binary).await;
-            }
         }
         a.probes.forget();
         a.limits.forget();
@@ -566,73 +508,8 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_broken_copy_goes_and_its_neighbours_stay() {
-        let a = crate::solo_app();
-        let home = tempfile::tempdir().unwrap();
-        let prefix = home.path().join(".npm-global");
-        let modules = prefix.join("lib/node_modules");
-        std::fs::create_dir_all(modules.join("@openai/codex/bin")).unwrap();
-        std::fs::create_dir_all(modules.join("opencode-ai")).unwrap();
-        std::fs::create_dir_all(prefix.join("bin")).unwrap();
-        std::fs::write(prefix.join("bin/codex"), "").unwrap();
-        std::fs::write(prefix.join("bin/opencode"), "").unwrap();
-        forget_copy(&a, home.path(), "codex", "@openai/codex").await;
-        assert!(!prefix.join("bin/codex").exists());
-        assert!(!modules.join("@openai/codex").exists());
-        assert!(prefix.join("bin/opencode").exists() && modules.join("opencode-ai").exists());
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn forget_copy_never_follows_symlinks_outside_home() {
-        let a = crate::solo_app();
-        let root = tempfile::tempdir().unwrap();
-        let home = root.path().join("worker");
-        let outside = root.path().join("outside-bot-workspace");
-        std::fs::create_dir_all(outside.join("codex")).unwrap();
-        std::fs::write(outside.join("codex/secret.txt"), "keep").unwrap();
-        std::fs::create_dir_all(outside.join("bin")).unwrap();
-        std::fs::write(outside.join("bin/codex"), "keep-bin").unwrap();
-
-        // Case 1: intermediate directory `.npm-global/lib/node_modules/@openai` is a symlink
-        // pointing outside `home`.
-        let modules = home.join(".npm-global/lib/node_modules");
-        std::fs::create_dir_all(&modules).unwrap();
-        std::os::unix::fs::symlink(&outside, modules.join("@openai")).unwrap();
-        std::fs::create_dir_all(home.join(".npm-global/bin")).unwrap();
-        std::fs::write(home.join(".npm-global/bin/codex"), "").unwrap();
-
-        forget_copy(&a, &home, "codex", "@openai/codex").await;
-        assert!(outside.join("codex/secret.txt").exists());
-        assert!(!home.join(".npm-global/bin/codex").exists());
-
-        // Case 2: intermediate directory `.npm-global/bin` is a symlink pointing outside `home`.
-        std::fs::remove_dir_all(home.join(".npm-global/bin")).unwrap();
-        std::os::unix::fs::symlink(outside.join("bin"), home.join(".npm-global/bin")).unwrap();
-        forget_copy(&a, &home, "codex", "@openai/codex").await;
-        assert!(outside.join("bin/codex").exists());
-
-        // Case 3: leaf `.npm-global/lib/node_modules/@openai/codex` is itself a symlink pointing
-        // outside `home`: only the symlink is unlinked, never the target directory.
-        std::fs::remove_file(modules.join("@openai")).unwrap();
-        std::fs::create_dir_all(modules.join("@openai")).unwrap();
-        std::os::unix::fs::symlink(outside.join("codex"), modules.join("@openai/codex")).unwrap();
-        forget_copy(&a, &home, "codex", "@openai/codex").await;
-        assert!(modules.join("@openai/codex").symlink_metadata().is_err());
-        assert!(outside.join("codex/secret.txt").exists());
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn broken_copy_cleanup_waits_for_active_tasks_and_does_not_hold_cli_lock() {
+    async fn explicit_removal_waits_for_active_tasks_and_does_not_hold_cli_lock() {
         let (a, _dir) = crate::tests::with_bot();
-        let home = tempfile::tempdir().unwrap();
-        let prefix = home.path().join(".npm-global");
-        let binary = "genmubot-missing-cli-fixture";
-        std::fs::create_dir_all(prefix.join("bin")).unwrap();
-        std::fs::create_dir_all(prefix.join("lib/node_modules/@openai/codex")).unwrap();
-        std::fs::write(prefix.join("bin").join(binary), "").unwrap();
-
         // Running task blocks cleanup even if the bot's current provider changed.
         a.db.lock()
             .unwrap()
@@ -645,9 +522,7 @@ mod tests {
             .unwrap()
             .execute("UPDATE bots SET provider='claude' WHERE id='b'", [])
             .unwrap();
-        drop_broken_copy_in(&a, home.path(), "codex", binary).await;
-        assert!(prefix.join("bin").join(binary).exists());
-        assert!(prefix.join("lib/node_modules/@openai/codex").exists());
+        assert!(reserve_cleanup(&a, "codex").is_none());
 
         // Queued task also blocks cleanup.
         a.db.lock()
@@ -690,17 +565,6 @@ mod tests {
                 .any(|j| j["provider"] == "codex" && j["stage"] == "failed"));
         }
         assert!(!a.cli.upgrading("codex"));
-
-        // Now idle: `drop_broken_copy_in` removes the broken copy and preserves the failed job.
-        drop_broken_copy_in(&a, home.path(), "codex", binary).await;
-        assert!(!prefix.join("bin").join(binary).exists());
-        assert!(!prefix.join("lib/node_modules/@openai/codex").exists());
-        assert!(!a.cli.upgrading("codex"));
-        assert!(a
-            .cli
-            .snapshot()
-            .iter()
-            .any(|j| j["provider"] == "codex" && j["stage"] == "failed"));
     }
 
     #[test]
@@ -728,16 +592,22 @@ mod tests {
         assert_eq!(update_package("opencode", &two), Some("@opencode/cli"));
         assert_eq!(update_package("opencode", &[3, 0, 0]), None);
         // The installer checks again in case the executable changed since discovery.
-        assert!(!opencode_upgrade_needed(Some(&one), &two));
-        assert!(!opencode_upgrade_needed(Some(&two), &one));
-        assert!(!opencode_upgrade_needed(None, &one));
-        assert!(!opencode_upgrade_needed(Some(&one), &one));
-        assert!(opencode_upgrade_needed(Some(&[1, 19, 5]), &one));
+        assert!(!upgrade_needed("opencode", Some(&one), &two));
+        assert!(!upgrade_needed("opencode", Some(&two), &one));
+        assert!(!upgrade_needed("opencode", None, &one));
+        assert!(!upgrade_needed("opencode", Some(&one), &one));
+        assert!(upgrade_needed("opencode", Some(&[1, 19, 5]), &one));
         assert!(!is_update("opencode", &one, &two));
         assert!(!is_update("opencode", &one, &one));
         assert!(is_update("opencode", &[1, 19, 5], &one));
         assert!(is_update("opencode", &[2, 4, 3], &two));
         assert!(is_update("claude", &one, &two));
+        for provider in ["claude", "codex"] {
+            assert!(upgrade_needed(provider, Some(&one), &two));
+            assert!(!upgrade_needed(provider, Some(&two), &two));
+            assert!(!upgrade_needed(provider, Some(&two), &one));
+            assert!(!upgrade_needed(provider, None, &two));
+        }
     }
 
     #[cfg(not(windows))]
@@ -761,7 +631,15 @@ mod tests {
                 .join("lib/node_modules")
                 .join(package)
                 .join("bin/opencode");
-            let command = opencode_upgrade_command(&a, &executable, path, &target).unwrap();
+            let command = selected_upgrade(
+                &a,
+                "opencode",
+                &prefix.join("bin/opencode"),
+                &executable,
+                path,
+                &target,
+            )
+            .unwrap();
             let command = command.as_std();
             assert_eq!(command.get_program(), npm.as_os_str());
             let release = format!("{package}@{version}");
@@ -775,7 +653,8 @@ mod tests {
         }
         let home = Path::new("/selected home");
         let executable = home.join(".opencode/bin/opencode");
-        let native = opencode_upgrade_command(&a, &executable, path, &[2, 4, 4]).unwrap();
+        let native =
+            selected_upgrade(&a, "opencode", &executable, &executable, path, &[2, 4, 4]).unwrap();
         let native = native.as_std();
         assert_eq!(native.get_program(), executable.as_os_str());
         assert!(native
@@ -786,7 +665,7 @@ mod tests {
             Some((OsStr::new("HOME"), Some(home.as_os_str()))),
         );
         let portable = Path::new("/usr/local/bin/opencode");
-        assert!(opencode_upgrade_command(&a, portable, path, &[2, 4, 4]).is_none());
+        assert!(selected_upgrade(&a, "opencode", portable, portable, path, &[2, 4, 4]).is_none());
     }
 
     #[test]
@@ -819,6 +698,25 @@ mod tests {
         a.stops.lock().unwrap().clear();
         assert!(reserve(&a, &["codex".into()]).is_ok());
         assert!(a.cli.upgrading("codex"));
+    }
+
+    #[test]
+    fn shared_program_maintenance_respects_each_workbench_without_sharing_logins() {
+        let a = crate::solo_app();
+        let alice = crate::solo_app();
+        let bob = crate::solo_app();
+        let peers = [a.clone(), alice.clone(), bob.clone()];
+        let login = bob.cli.begin("claude", "signing_in").unwrap();
+        assert!(hold_cli_users(&a, &peers, &["codex", "claude"]).is_err());
+        assert!(!alice.cli.upgrading("codex") && !bob.cli.upgrading("codex"));
+        settle(&bob, "claude", &login, Ok(()));
+        let held = hold_cli_users(&a, &peers, &["claude"]).unwrap();
+        assert!(!a.cli.upgrading("claude"));
+        assert!(alice.cli.upgrading("claude") && bob.cli.upgrading("claude"));
+        assert!(!alice.cli.upgrading("codex"));
+        assert!(alice.cli.snapshot().is_empty());
+        drop(held);
+        assert!(!alice.cli.upgrading("claude") && !bob.cli.upgrading("claude"));
     }
 
     #[test]

@@ -15,6 +15,8 @@ pub(super) struct StreamSummary {
     pub(super) limited: bool,
     /// A failure that says the key was turned away.
     pub(super) refused: bool,
+    pub(super) login_issue: bool,
+    pub(super) forbidden: bool,
     /// A transient upstream/network/overload failure eligible for auto-failover.
     pub(super) upstream_error: bool,
     pub(super) restriction: Option<&'static str>,
@@ -206,17 +208,25 @@ pub(super) fn upstream_error_hit(text: &str) -> bool {
             .any(|code| crate::has_http_status_indicator(&lower, code))
 }
 impl StreamSummary {
+    fn observe_failure(&mut self, detail: &str) {
+        self.limited |= limit_hit(detail);
+        self.refused |= key_refused(detail);
+        let lower = detail.to_ascii_lowercase();
+        self.forbidden |= crate::has_http_status_indicator(&lower, "403");
+        self.login_issue |= lower.contains("not logged in")
+            || lower.contains("authentication failed or timed out")
+            || crate::has_http_status_indicator(&lower, "401");
+        self.upstream_error |= upstream_error_hit(detail);
+        self.restriction = self.restriction.or_else(|| rejection(detail));
+    }
+
     pub(super) fn observe(&mut self, provider: &str, v: &Value) {
         let failure = v["is_error"] == true
             || !v["error"].is_null()
             || ["error", "turn.failed"].contains(&v["type"].as_str().unwrap_or(""))
             || (v["type"] == "result" && v["subtype"] != "success");
         if failure {
-            let detail = v.to_string();
-            self.limited |= limit_hit(&detail);
-            self.refused |= key_refused(&detail);
-            self.upstream_error |= upstream_error_hit(&detail);
-            self.restriction = self.restriction.or_else(|| rejection(&detail));
+            self.observe_failure(&v.to_string());
             if v["permission_denials"]
                 .as_array()
                 .is_some_and(|denials| !denials.is_empty())
@@ -1030,10 +1040,7 @@ impl Sink {
             }
         } else if self.kind == "stderr" {
             let detail = String::from_utf8_lossy(&line);
-            self.summary.limited |= limit_hit(&detail);
-            self.summary.refused |= key_refused(&detail);
-            self.summary.upstream_error |= upstream_error_hit(&detail);
-            self.summary.restriction = self.summary.restriction.or_else(|| rejection(&detail));
+            self.summary.observe_failure(&detail);
         }
         let reply = value
             .as_ref()

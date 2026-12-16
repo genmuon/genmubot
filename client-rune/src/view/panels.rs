@@ -2364,7 +2364,7 @@ fn new_bot_provider_choices(s: &State) -> Vec<(String, String)> {
         let available = provider["installed"] != false
             && provider["enabled"] != false
             && provider["signed_in"] == true;
-        if !available || choices.iter().any(|(existing, _)| existing == id) {
+        if id == "gemini" || !available || choices.iter().any(|(existing, _)| existing == id) {
             continue;
         }
         let name = provider["name"]
@@ -2604,7 +2604,8 @@ mod tests {
                 "providers": [
                     {"id": "codex", "name": "Codex", "installed": true, "enabled": true, "signed_in": true},
                     {"id": "claude", "name": "Claude Code", "installed": true, "enabled": true, "signed_in": true},
-                    {"id": "cursor", "name": "Cursor", "installed": true, "enabled": true, "signed_in": false}
+                    {"id": "cursor", "name": "Cursor", "installed": true, "enabled": true, "signed_in": false},
+                    {"id": "gemini", "name": "Gemini", "installed": true, "enabled": true, "signed_in": true}
                 ]
             }),
             ..State::default()
@@ -2628,6 +2629,11 @@ mod tests {
             assert!(rt.find(&format!("new-bot-preset-{i}")).is_some());
         }
         assert!(rt.find("new-bot-provider-trigger").is_some());
+        assert!(
+            new_bot_provider_choices(&rt.state)
+                .iter()
+                .all(|(id, _)| id != "gemini")
+        );
 
         // Clicking a preset fills both purpose and empty name.
         tap(&mut rt, "new-bot-preset-1");

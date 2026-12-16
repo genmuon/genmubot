@@ -333,6 +333,85 @@ fn installed_uncached(binary: &str, cli_path: Option<&OsStr>) -> bool {
     present(binary, cli_path)
 }
 
+/// Use native programs from the account's PATH, including the account install
+/// locations added by service::add_cli_path. Never execute a shell shim.
+#[cfg(any(windows, test))]
+fn native_windows_cli(binary: &str, path: Option<&OsStr>) -> Option<PathBuf> {
+    let exe = format!("{binary}.exe");
+    let shim = format!("{binary}.cmd");
+    for dir in std::env::split_paths(path?).filter(|dir| dir.is_absolute()) {
+        let file = dir.join(&exe);
+        if executable(&file) {
+            return Some(file);
+        }
+        // An npm shim can point at a native package. Resolve the fixed package layout,
+        // without running cmd.exe or parsing an arbitrary script.
+        if !matches!(binary, "claude" | "codex") || !dir.join(&shim).is_file() {
+            continue;
+        }
+        let modules = dir.join("node_modules");
+        let candidates = match binary {
+            "claude" => [
+                modules.join("@anthropic-ai/claude-code/bin/claude.exe"),
+                modules.join("@anthropic-ai/claude-code/node_modules/@anthropic-ai/claude-code-win32-x64/claude.exe"),
+            ],
+            _ => {
+                let relative = "@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc/bin/codex.exe";
+                [modules.join("@openai/codex/node_modules").join(relative), modules.join(relative)]
+            }
+        };
+        if let Some(file) = candidates.into_iter().find(|path| executable(path)) {
+            return Some(file);
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+pub fn windows_external(binary: &str) -> Option<PathBuf> {
+    native_windows_cli(binary, crate::service::resolved_path().as_deref())
+}
+
+#[cfg(windows)]
+pub fn windows_program(provider: &str) -> Option<PathBuf> {
+    match provider {
+        "claude" => windows_claude(),
+        "codex" => windows_codex(),
+        "opencode" => windows_opencode(),
+        "cursor" => windows_cursor(),
+        "antigravity" => windows_antigravity(),
+        _ => None,
+    }
+}
+
+/// Managed binaries may themselves have been added to PATH. Their location,
+/// not just membership in PATH, selects the installer.
+#[cfg(windows)]
+pub fn windows_managed_target(provider: &str, selected: &Path) -> Option<PathBuf> {
+    let target = match provider {
+        "claude" => windows_claude_path(),
+        "codex" => windows_managed_codex_root(),
+        "opencode" => windows_opencode_path(),
+        "cursor" => windows_managed_cursor_root(),
+        "antigravity" => windows_antigravity_path(),
+        _ => None,
+    }?;
+    let expected = target.canonicalize().ok()?;
+    let active = selected.canonicalize().ok()?;
+    let matches = if matches!(provider, "codex" | "cursor") {
+        active.starts_with(expected.join("versions"))
+    } else {
+        active == expected
+    };
+    matches.then_some(target)
+}
+
+#[cfg(windows)]
+pub fn external_provider(provider: &str) -> bool {
+    windows_program(provider)
+        .is_some_and(|selected| windows_managed_target(provider, &selected).is_none())
+}
+
 #[cfg(windows)]
 pub fn windows_claude_path() -> Option<PathBuf> {
     let local = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
@@ -343,8 +422,7 @@ pub fn windows_claude_path() -> Option<PathBuf> {
 
 #[cfg(windows)]
 pub fn windows_claude() -> Option<PathBuf> {
-    let path = windows_claude_path()?;
-    executable(&path).then_some(path)
+    windows_external("claude").or_else(|| windows_claude_path().filter(|path| executable(path)))
 }
 
 #[cfg(windows)]
@@ -353,13 +431,36 @@ pub fn configure_windows_claude(
     app_profile: &crate::service::Profile,
 ) {
     let executable = windows_claude_path();
-    let profile = windows_cli_profile(
-        &app_profile.home,
-        app_profile.history.as_deref(),
-        executable.as_deref(),
+    windows_claude_environment(command, app_profile, executable.as_deref());
+}
+
+#[cfg(any(windows, test))]
+fn windows_claude_environment(
+    command: &mut tokio::process::Command,
+    profile: &crate::service::Profile,
+    managed: Option<&Path>,
+) {
+    let home = profile.cli_home();
+    let legacy = windows_cli_profile(
+        &profile.home,
+        profile.history.as_deref(),
+        managed,
         ".claude",
     );
-    configure_windows_claude_profile(command, &profile);
+    let standard = home.join(".claude");
+    if profile.claude != standard {
+        configure_windows_claude_profile(command, &profile.claude);
+    } else if legacy != standard && legacy.is_dir() && !standard.is_dir() {
+        // Keep a working app-only setup on computers predating native discovery.
+        configure_windows_claude_profile(command, &legacy);
+    } else {
+        configure_windows_claude_profile(command, &standard);
+        command
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("ANTHROPIC_CONFIG_DIR")
+            .env("HOME", home)
+            .env("USERPROFILE", home);
+    }
 }
 
 #[cfg(any(windows, test))]
@@ -380,8 +481,8 @@ fn windows_cli_profile(
 
 #[cfg(any(windows, test))]
 fn configure_windows_claude_profile(command: &mut tokio::process::Command, profile: &Path) {
-    // Genmubot's login, discovery and runs share one profile, never a personal
-    // Claude login, API key, cloud-provider environment or unrelated user hooks.
+    // Login, discovery and runs share a profile without inheriting API keys
+    // or alternate cloud-provider settings from the desktop backend.
     for (key, _) in std::env::vars_os() {
         let name = key.to_string_lossy().to_ascii_uppercase();
         if name.starts_with("ANTHROPIC_")
@@ -406,8 +507,7 @@ fn configure_windows_claude_profile(command: &mut tokio::process::Command, profi
 
 #[cfg(windows)]
 pub fn windows_opencode() -> Option<PathBuf> {
-    let path = windows_opencode_path()?;
-    executable(&path).then_some(path)
+    windows_external("opencode").or_else(|| windows_opencode_path().filter(|path| executable(path)))
 }
 
 #[cfg(windows)]
@@ -438,7 +538,22 @@ pub fn configure_windows_opencode(
         app_profile.history.as_deref(),
         executable,
     );
-    configure_windows_opencode_profile(command, &profile);
+    let home = app_profile.cli_home();
+    if windows_opencode_path().as_deref() == Some(executable)
+        && profile.is_dir()
+        && !home.join(".local/share/opencode").is_dir()
+        && !home.join(".config/opencode").is_dir()
+        && !home.join(".opencode").is_dir()
+    {
+        // Keep only an existing legacy profile. Never create another per-app login.
+        configure_windows_opencode_profile(command, &profile);
+    } else {
+        command
+            .env("HOME", app_profile.cli_home())
+            .env("USERPROFILE", app_profile.cli_home())
+            .env("OPENCODE_DISABLE_PROJECT_CONFIG", "1")
+            .env("OPENCODE_DISABLE_AUTOUPDATE", "1");
+    }
 }
 
 #[cfg(any(windows, test))]
@@ -485,8 +600,7 @@ pub fn windows_antigravity_path() -> Option<PathBuf> {
 
 #[cfg(windows)]
 pub fn windows_antigravity() -> Option<PathBuf> {
-    let path = windows_antigravity_path()?;
-    executable(&path).then_some(path)
+    windows_external("agy").or_else(|| windows_antigravity_path().filter(|path| executable(path)))
 }
 
 /// Cursor's Windows package is a Node runtime with its script, not one executable. Like Codex it
@@ -502,6 +616,9 @@ pub fn windows_managed_cursor_root() -> Option<PathBuf> {
 /// The active package's `node.exe`; `index.js` beside it is the CLI.
 #[cfg(windows)]
 pub fn windows_cursor() -> Option<PathBuf> {
+    if let Some(exe) = windows_external("agent") {
+        return Some(exe);
+    }
     let root = windows_managed_cursor_root()?;
     let version = std::fs::read_to_string(root.join("active-version")).ok()?;
     let version = version.trim();
@@ -565,11 +682,7 @@ fn resolve_windows_codex(
     local: Option<&OsStr>,
     profile: Option<&OsStr>,
 ) -> Option<PathBuf> {
-    local
-        .map(Path::new)
-        .filter(|path| path.is_absolute())
-        .and_then(|local| managed_codex(&local.join(r"Programs\Genmubot\Codex")))
-        .or_else(|| executable_on_path("codex", path))
+    native_windows_cli("codex", path)
         .or_else(|| {
             let home = Path::new(profile?);
             let file = home.join(r".local\bin\codex.exe");
@@ -580,6 +693,12 @@ fn resolve_windows_codex(
             let local = Path::new(local?);
             let file = local.join(r"Programs\OpenAI\Codex\bin\codex.exe");
             (local.is_absolute() && executable(&file)).then_some(file)
+        })
+        .or_else(|| {
+            local
+                .map(Path::new)
+                .filter(|root| root.is_absolute())
+                .and_then(|root| managed_codex(&root.join(r"Programs\Genmubot\Codex")))
         })
 }
 
@@ -633,6 +752,75 @@ mod tests {
         assert!(!present("codex", Some(dir.path().as_os_str())));
     }
 
+    #[test]
+    fn windows_native_programs_take_priority_without_executing_shell_shims() {
+        let root = tempfile::tempdir().unwrap();
+        let make_exe = |exe: &Path| {
+            std::fs::write(exe, b"fixture").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+        };
+        let first = root.path().join("first bin");
+        let second = root.path().join("second bin");
+        let path = std::env::join_paths([Path::new("."), &first, &second]).unwrap();
+        for dir in [&first, &second] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        for (_, _, binary) in crate::runner::ENGINES {
+            std::fs::write(first.join(format!("{binary}.cmd")), b"not a program").unwrap();
+            assert_eq!(native_windows_cli(binary, Some(&path)), None);
+            let exe = second.join(format!("{binary}.exe"));
+            make_exe(&exe);
+            assert_eq!(native_windows_cli(binary, Some(&path)), Some(exe));
+        }
+        for (binary, relative) in [
+            ("claude","node_modules/@anthropic-ai/claude-code/bin/claude.exe"),
+            ("codex","node_modules/@openai/codex/node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc/bin/codex.exe"),
+        ] {
+            let exe = first.join(relative);
+            std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+            make_exe(&exe);
+            assert_eq!(native_windows_cli(binary, Some(&path)), Some(exe));
+        }
+    }
+
+    #[test]
+    fn windows_first_launch_uses_the_computer_user_and_preserves_legacy_app_logins() {
+        let root = tempfile::tempdir().unwrap();
+        let account = root.path().join("user");
+        let managed = root.path().join("managed/claude.exe");
+        let old = managed.with_file_name("profile");
+        let mut profile = crate::service::Profile {
+            home: account.join(".genmubot-rune"),
+            claude: account.join(".claude"),
+            codex: account.join(".codex"),
+            history: Some(account.clone()),
+        };
+        let environment = |profile: &crate::service::Profile| {
+            let mut cmd = tokio::process::Command::new("fixture");
+            windows_claude_environment(&mut cmd, profile, Some(&managed));
+            cmd.as_std()
+                .get_envs()
+                .map(|(k, v)| (k.to_os_string(), v.map(PathBuf::from)))
+                .collect::<HashMap<_, _>>()
+        };
+        let key = OsStr::new("CLAUDE_CONFIG_DIR");
+        assert_eq!(environment(&profile)[key], None);
+        std::fs::create_dir_all(&old).unwrap();
+        assert_eq!(environment(&profile)[key], Some(old));
+        std::fs::create_dir_all(&profile.claude).unwrap();
+        for home in [".genmubot-rune", ".genmubot-rune-2"] {
+            profile.home = account.join(home);
+            let env = environment(&profile);
+            assert_eq!(env[key], None);
+            assert_eq!(env[OsStr::new("USERPROFILE")], Some(account.clone()));
+            assert_eq!(env[OsStr::new("HOME")], Some(account.clone()));
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn codex_lookup_sees_the_standalone_install_before_path_is_refreshed() {
@@ -657,7 +845,6 @@ mod tests {
         std::fs::write(&native, b"fixture").unwrap();
         let global = profile.path().join(r".local\bin\codex.exe");
         std::fs::create_dir_all(global.parent().unwrap()).unwrap();
-        std::fs::write(&global, b"global fixture").unwrap();
         std::fs::write(root.join("active-version"), "0.167.0\n").unwrap();
         assert_eq!(
             resolve_windows_codex(
@@ -667,6 +854,16 @@ mod tests {
             ),
             Some(native)
         );
+        std::fs::write(&global, b"global fixture").unwrap();
+        assert_eq!(
+            resolve_windows_codex(
+                None,
+                Some(local.path().as_os_str()),
+                Some(profile.path().as_os_str())
+            ),
+            Some(global.clone())
+        );
+        std::fs::remove_file(&global).unwrap();
         for marker in [
             "../owner",
             "1.2",
@@ -682,7 +879,7 @@ mod tests {
                     Some(local.path().as_os_str()),
                     Some(profile.path().as_os_str())
                 ),
-                Some(global.clone())
+                None
             );
         }
     }

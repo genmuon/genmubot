@@ -959,8 +959,126 @@ async fn a_reply_opened_in_a_browser_cannot_run_as_the_app() {
     assert_eq!(r.headers()["content-security-policy"], "sandbox");
 }
 #[cfg(unix)]
+#[tokio::test]
+async fn gemini_keeps_the_selected_api_source_and_resolves_a_tab_without_a_model() {
+    let (a, _dir) = with_bot();
+    let add_google = || {
+        a.db().execute(
+            "INSERT INTO model_vendors(id,name,engine,base_url,models) VALUES('google','Google','gemini','https://generativelanguage.googleapis.com/v1beta',?1)",
+            [json!([{"id":"gemini-hidden"},{"id":"gemini-chat"}]).to_string()],
+        ).unwrap();
+        a.db()
+            .execute(
+                "INSERT INTO provider_choices(id,hidden) VALUES('google','[\"gemini-hidden\"]')",
+                [],
+            )
+            .unwrap();
+        a.connectors
+            .store
+            .update("vendor:google", |entry| {
+                entry.fields.insert("api_key".into(), "fixture-key".into());
+            })
+            .unwrap();
+    };
+    add_google();
+    let patch = |body| bot_config::patch(State(a.clone()), Path("b".into()), Json(body));
+    let _ = patch(json!({"provider":"gemini","vendor":"google","model":"gemini-chat"}))
+        .await
+        .unwrap();
+    let (running, failed) = worker_launch_events(&a, "", "selected").await;
+    assert_eq!(running["vendor"], "google");
+    assert!(
+        failed
+            .to_string()
+            .contains("Engines never start in unit tests"),
+        "{failed}"
+    );
+    let _ = providers::delete_vendor(State(a.clone()), Path("google".into()))
+        .await
+        .unwrap();
+    assert!(providers::launch_vendor(&a, "google").await.is_err());
+    let (running, failed) = worker_launch_events(&a, "", "removed").await;
+    assert_eq!(running["vendor"], "google");
+    assert_eq!(failed["message"], providers::GEMINI_SOURCE_REQUIRED);
+    add_google();
+    let (running, failed) = worker_launch_events(&a, "", "reconnected").await;
+    assert_eq!(running["vendor"], "google");
+    assert_eq!(running["model"], "gemini-chat");
+    assert!(
+        failed
+            .to_string()
+            .contains("Engines never start in unit tests"),
+        "{failed}"
+    );
+    let _ = bot_workbench::pick_thread_model(
+        State(a.clone()),
+        Path(("b".into(), "tab".into())),
+        Json(json!({"model":null})),
+    )
+    .await
+    .unwrap();
+    let (running, _) = worker_launch_events(&a, "tab", "default").await;
+    assert_eq!(running["vendor"], "google");
+    assert_eq!(running["model"], "gemini-chat");
+
+    // A previous version cleared both fields even after the same key was saved again.
+    a.db()
+        .execute(
+            "UPDATE bot_metadata SET vendor=NULL,model=NULL WHERE bot_id='b'",
+            [],
+        )
+        .unwrap();
+    a.db().execute("INSERT INTO model_vendors(id,name,engine,base_url,models) VALUES('vertex','Vertex','gemini','https://aiplatform.googleapis.com','[]')", []).unwrap();
+    let (running, failed) = worker_launch_events(&a, "", "ambiguous").await;
+    assert!(running["vendor"].is_null());
+    assert_eq!(failed["message"], providers::GEMINI_SOURCE_REQUIRED);
+    a.db()
+        .execute("DELETE FROM model_vendors WHERE id='vertex'", [])
+        .unwrap();
+    let (running, failed) = worker_launch_events(&a, "", "restore").await;
+    assert_eq!(running["vendor"], "google");
+    assert_eq!(running["model"], "gemini-chat");
+    assert!(
+        failed
+            .to_string()
+            .contains("Engines never start in unit tests"),
+        "{failed}"
+    );
+    assert_eq!(
+        bot_config::model_choice(&a.db(), "b").vendor.as_deref(),
+        Some("google")
+    );
+}
+
+#[tokio::test]
+async fn gemini_is_not_a_standalone_cli() {
+    let (mut a, dir) = with_bot();
+    a.workspace_root = Arc::new(dir.path().join("bot-workspaces"));
+    let patch = |body| bot_config::patch(State(a.clone()), Path("b".into()), Json(body));
+    assert_eq!(
+        patch(json!({"provider":"gemini"})).await.unwrap_err().1,
+        providers::GEMINI_SOURCE_REQUIRED
+    );
+    assert!(patch(json!({"backups":["gemini"]})).await.is_err());
+    let new_bot = serde_json::from_value(json!({"name":"Test","provider":"gemini"})).unwrap();
+    assert_eq!(
+        bot_config::create(a.clone(), new_bot).await.unwrap_err().1,
+        providers::GEMINI_SOURCE_REQUIRED
+    );
+    a.db()
+        .execute(
+            "INSERT OR REPLACE INTO app_settings(key,value) VALUES('default_provider','gemini')",
+            [],
+        )
+        .unwrap();
+    let inherited = serde_json::from_value(json!({"name":"Inherit"})).unwrap();
+    let Json(created) = bot_config::create(a, inherited).await.unwrap();
+    assert_eq!(created["provider"], "codex");
+}
+
+#[cfg(unix)]
 // Exercise the worker's model and engine selection. The runner never starts a real CLI in tests.
-async fn worker_launch_events(a: &App, thread: &str, request: &str) -> (Value, Value) {
+pub(crate) async fn worker_launch_events(a: &App, thread: &str, request: &str) -> (Value, Value) {
     let id = {
         let c = a.db.lock().unwrap();
         let message =
@@ -1255,6 +1373,86 @@ async fn antigravity_always_acquires_exclusive_project_write_lock_across_all_80_
     }
 }
 
+#[tokio::test]
+async fn unused_backups_never_consume_a_turns_feedback_or_memory() {
+    for backups in [0, 1, 2] {
+        let (mut a, _d) = with_bot();
+        a.catalog_override = Some(json!([
+            {"id":"codex","enabled":true,"installed":true},
+            {"id":"claude","enabled":true,"installed":true},
+            {"id":"opencode","enabled":true,"installed":true}
+        ]));
+        {
+            let c = a.db();
+            c.execute_batch(
+                "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES
+                     ('prior','b','hello','completed','old'),('t','b','continue','queued','new');
+                 INSERT INTO task_execution_prompts(task_id,prompt) VALUES('t','continue');
+                 INSERT INTO bot_chat_entries(id,bot_id,task_id,source_key,kind,created_at)
+                     VALUES(77,'b','prior','source','task_event','now');
+                 INSERT INTO message_reactions(entry_id,who,bot_id,emoji,quoted)
+                     VALUES(77,'user','b','👍','helpful detail');",
+            )
+            .unwrap();
+            memory::set_shared(&c, "new team note", "fixture").unwrap();
+            for (n, engine) in ["claude", "opencode"].into_iter().take(backups).enumerate() {
+                c.execute(
+                    "INSERT INTO bot_backups(bot_id,rank,provider) VALUES('b',?1,?2)",
+                    params![n as i64, engine],
+                )
+                .unwrap();
+            }
+        }
+        let mut meta = load_worker_task_meta(&a, "t", "b");
+        let (_stop, rx) = watch::channel(false);
+        let mut claimed = claim_and_plan_turn(&a, "t", "b", &mut meta, &rx).unwrap();
+        claimed.plan.resume_id = Some("session".into());
+        let ready = prepare_turn_launch(&a, "b", &meta.provider, claimed)
+            .await
+            .unwrap();
+        let mut input = TurnInput::capture(&a, &a.db(), "b", "t", ready.disk, true);
+        let prompt = input.render(&a, &meta.provider, &ready.claimed.asked, None, false, false);
+        assert!(
+            prompt.contains("helpful detail"),
+            "missing reaction with {backups} backups"
+        );
+        assert!(
+            prompt.contains("new team note"),
+            "missing updated memory with {backups} backups"
+        );
+        if backups > 0 {
+            input.read_notes(&a, &a.db(), "b", "t", false);
+            let takeover = input.render(&a, "claude", "continue", Some("history"), false, false);
+            assert_eq!(takeover.matches("helpful detail").count(), 1);
+            assert!(takeover.contains("new team note"));
+            assert!(takeover.ends_with("historycontinue"));
+        }
+        let next = turn_prompt(&a, &a.db(), "t", "codex", "later", None, true, false);
+        assert!(!next.contains("helpful detail") && !next.contains("new team note"));
+    }
+}
+
+#[tokio::test]
+async fn an_explicit_http_turn_is_independent_of_an_upgrading_cli() {
+    let (mut a, _d) = with_bot();
+    a.catalog_override = Some(json!([{"id":"codex","enabled":true,"installed":true}]));
+    a.db().execute_batch(
+        "INSERT INTO model_vendors(id,name,engine,base_url,models)
+             VALUES('relay','Relay','codex','https://gateway.example/v1/chat/completions','[{\"id\":\"chat\"}]');
+         INSERT OR REPLACE INTO bot_metadata(bot_id,access,vendor) VALUES('b','full','relay');
+         INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('t','b','hi','queued','new');
+         INSERT INTO task_execution_prompts(task_id,prompt) VALUES('t','hi');"
+    ).unwrap();
+    a.cli.begin("codex", "upgrading").unwrap();
+    let mut meta = load_worker_task_meta(&a, "t", "b");
+    let (_stop, rx) = watch::channel(false);
+    let claimed = claim_and_plan_turn(&a, "t", "b", &mut meta, &rx).unwrap();
+    let ready = prepare_turn_launch(&a, "b", &meta.provider, claimed)
+        .await
+        .unwrap();
+    assert_eq!(ready.vendor.unwrap().id, "relay");
+}
+
 #[test]
 fn isolated_machine_backups_choose_the_subscription_model_on_the_node() {
     let (a, _d) = with_bot();
@@ -1269,22 +1467,10 @@ fn isolated_machine_backups_choose_the_subscription_model_on_the_node() {
             [cli],
         ).unwrap();
         for isolated in [true, false] {
-            let targets = backup_run(
-                &a,
-                &c,
-                "b",
-                "t",
-                "opencode",
-                None,
-                "reply",
-                &bot_workbench::RunPlan::default(),
-                false,
-                Some(("studio", isolated)),
-                vec![cli.to_owned()],
-            );
-            assert_eq!(targets.len(), 1);
+            let target =
+                backup_target(&a, &c, "opencode", None, Some(("studio", isolated)), cli).unwrap();
             assert_eq!(
-                targets[0].choice.model.as_deref(),
+                target.choice.model.as_deref(),
                 (!isolated).then_some("old"),
                 "{cli}, isolated={isolated}"
             );
@@ -1321,19 +1507,10 @@ fn backup_run_resolves_vendor_targets_skips_self_and_carries_to_vendor_and_reaso
         )
         .unwrap();
 
-    let targets = backup_run(
-        &a,
-        &c,
-        "b",
-        "t",
-        "codex",
-        Some("v-custom"),
-        "reply",
-        &bot_workbench::RunPlan::default(),
-        false,
-        None,
-        bot_config::backups(&c, "b"),
-    );
+    let targets: Vec<_> = bot_config::backups(&c, "b")
+        .iter()
+        .filter_map(|entry| backup_target(&a, &c, "codex", Some("v-custom"), None, entry))
+        .collect();
     // Self-vendor `vendor:v-custom` is skipped; vendor backups + personal CLI codex remain.
     let expected_cli = usize::from(runner::enabled("codex"));
     assert_eq!(targets.len(), 2 + expected_cli);
@@ -1345,7 +1522,7 @@ fn backup_run_resolves_vendor_targets_skips_self_and_carries_to_vendor_and_reaso
         targets[0].choice.model.as_deref(),
         Some("deepseek-reasoner")
     );
-    assert_eq!(targets[0].vendor_name.as_deref(), Some("DeepSeek"));
+    assert_eq!(targets[0].name(), Some("DeepSeek"));
     let v0 = targets[0]
         .vendor
         .as_ref()
@@ -1357,7 +1534,7 @@ fn backup_run_resolves_vendor_targets_skips_self_and_carries_to_vendor_and_reaso
     assert_eq!(targets[1].provider, "codex");
     assert_eq!(targets[1].choice.vendor.as_deref(), Some("ollama"));
     assert_eq!(targets[1].choice.model.as_deref(), Some("llama3.2:latest"));
-    assert_eq!(targets[1].vendor_name.as_deref(), Some("Ollama"));
+    assert_eq!(targets[1].name(), Some("Ollama"));
     let v1 = targets[1].vendor.as_ref().expect("ollama vendor attached");
     assert_eq!(v1.id, "ollama");
     assert_eq!(v1.key, "");
@@ -1367,7 +1544,7 @@ fn backup_run_resolves_vendor_targets_skips_self_and_carries_to_vendor_and_reaso
         assert_eq!(targets[2].provider, "codex");
         assert!(targets[2].choice.vendor.is_none());
         assert!(targets[2].vendor.is_none());
-        assert!(targets[2].vendor_name.is_none());
+        assert!(targets[2].name().is_none());
     }
 
     // Verify next_backup + fallback_event across two failover hops (502 upstream_error -> 429 limited).
@@ -1378,7 +1555,7 @@ fn backup_run_resolves_vendor_targets_skips_self_and_carries_to_vendor_and_reaso
         "codex",
         Some("My Relay"),
         &hop1.provider,
-        hop1.vendor_name.as_deref(),
+        hop1.name(),
         &hop1.choice,
         failover_reason(err_502.as_ref().unwrap_err()).unwrap(),
     );
@@ -1400,9 +1577,9 @@ fn backup_run_resolves_vendor_targets_skips_self_and_carries_to_vendor_and_reaso
     let hop2 = next_backup(&err_429, false, &mut reserve).unwrap();
     let ev2 = fallback_event(
         &hop1.provider,
-        hop1.vendor_name.as_deref(),
+        hop1.name(),
         &hop2.provider,
-        hop2.vendor_name.as_deref(),
+        hop2.name(),
         &hop2.choice,
         failover_reason(err_429.as_ref().unwrap_err()).unwrap(),
     );
@@ -1427,19 +1604,10 @@ fn backup_run_resolves_vendor_targets_skips_self_and_carries_to_vendor_and_reaso
         {"id": "claude", "enabled": true, "installed": false},
         {"id": "codex", "enabled": true, "installed": false}
     ]));
-    let skipped = backup_run(
-        &zero_cli,
-        &c,
-        "b",
-        "t",
-        "codex",
-        Some("v-custom"),
-        "reply",
-        &bot_workbench::RunPlan::default(),
-        false,
-        None,
-        vec!["claude".into(), "vendor:ollama".into()],
-    );
+    let skipped: Vec<_> = ["claude", "vendor:ollama"]
+        .into_iter()
+        .filter_map(|entry| backup_target(&zero_cli, &c, "codex", Some("v-custom"), None, entry))
+        .collect();
     assert_eq!(skipped.len(), 1);
     assert_eq!(skipped[0].choice.vendor.as_deref(), Some("ollama"));
 }
@@ -2012,7 +2180,13 @@ fn native_session_extracts_provider_ids() {
         json!({"type":"thread.started","thread_id":"abc-123"}),
     )
     .unwrap();
-    assert_eq!(native_session(&c, "t").unwrap().as_deref(), Some("abc-123"));
+    assert_eq!(
+        native_session(&c, "t")
+            .unwrap()
+            .map(|(id, _)| id)
+            .as_deref(),
+        Some("abc-123")
+    );
 }
 #[test]
 fn a_session_claude_could_not_find_is_not_resumed_again() {
@@ -2037,7 +2211,13 @@ fn a_session_claude_could_not_find_is_not_resumed_again() {
     )
     .unwrap();
     event(&c, "t", "output", lost).unwrap();
-    assert_eq!(native_session(&c, "t").unwrap().as_deref(), Some("live-1"));
+    assert_eq!(
+        native_session(&c, "t")
+            .unwrap()
+            .map(|(id, _)| id)
+            .as_deref(),
+        Some("live-1")
+    );
 }
 #[tokio::test]
 async fn stopped_before_registration_cannot_launch() {

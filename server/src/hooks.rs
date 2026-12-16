@@ -548,6 +548,7 @@ pub struct RemoteTurn<'a> {
     pub computer: &'a str,
     pub owner: Option<&'a str>,
     pub team_author: Option<&'a str>,
+    pub api_session: bool,
     pub launch: runner::Launch<'a>,
     pub folder: &'a FsPath,
     pub tools: Value,
@@ -1835,6 +1836,12 @@ pub trait ExecutionHooks: Send + Sync {
 
     fn cli_path(&self, _a: &App) -> Option<OsString> {
         crate::service::resolved_path()
+    }
+
+    /// Optional program-only root for a shared host's installer. Login and
+    /// discovery always keep the calling account's CLI home.
+    fn cli_install_root(&self, _a: &App) -> Option<PathBuf> {
+        None
     }
 
     fn team_opencode(&self, _a: &App) -> Option<PathBuf> {

@@ -119,15 +119,15 @@ pub use routes::{
 pub(crate) use routes::{halt, halt_tasks, mcp_callback, signal_stop, task_bot, STOP_REQUESTED};
 #[cfg(test)]
 use turn_engine::{
-    acquire_project_lock, backup_run, claim_and_plan_turn, done_so_far, done_so_far_for,
+    acquire_project_lock, backup_target, claim_and_plan_turn, done_so_far, done_so_far_for,
     fallback_event, finish_task_with_fallback, handed_over, load_worker_task_meta, overlapped,
     parallel_team_chat, picture, prepare_turn_launch, tool_outcome, turn_prompt, ClaimedTurn,
-    ProjectLockGuard, WorkerTaskMeta, CODEX_QUESTIONS, UNSAFE_FALLBACK,
+    ProjectLockGuard, TurnInput, WorkerTaskMeta, CODEX_QUESTIONS, UNSAFE_FALLBACK,
 };
 pub use turn_engine::{
     actor_file_access, failover_reason, finish_task, is_failover_eligible_error, launch,
     lease_file, next_backup, persist_output, project_lock_key, resume_runs, settle_turn,
-    spawn_writer, turn_tools, unbundled, worker, BackupTarget,
+    spawn_writer, turn_tools, unbundled, worker,
 };
 pub(crate) use turn_engine::{
     end_sandbox, event_parts, has_http_status_indicator, last_batch_saved, native_session,
@@ -666,25 +666,27 @@ mod m4_perf_tests {
             computer_use: false,
             managed: Some(project.clone()),
             choice: bot_config::ModelChoice::default(),
-            mention_check: Ok(false),
-            resolved: Some(Ok(())),
+            blocked: None,
+            company: true,
             plan_mode: false,
             compact_mode: false,
             keep_awake: false,
             traded: None,
-            over_cap: None,
             backup: Vec::new(),
+            isolated_desktop: false,
             computer: None,
             desktop_owner: None,
             team_author: None,
-            desktop_error: None,
-            fallback_to_server: false,
             language: "zh",
         };
 
-        let prepared = prepare_turn_launch(&a, "t1", "b1", "codex", claimed).await;
-        assert!(prepared.prompt.contains("Remembered fact"));
-        assert!(prepared.prompt.contains("hello"));
+        let prepared = prepare_turn_launch(&a, "b1", "codex", claimed)
+            .await
+            .unwrap();
+        let input = TurnInput::capture(&a, &a.db(), "b1", "t1", prepared.disk, false);
+        let prompt = input.render(&a, "codex", &prepared.claimed.asked, None, false, false);
+        assert!(prompt.contains("Remembered fact"));
+        assert!(prompt.contains("hello"));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

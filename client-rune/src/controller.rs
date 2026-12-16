@@ -572,7 +572,7 @@ pub(crate) enum Event {
         session: u32,
         bot: String,
         thread: String,
-        model: Value,
+        value: Value,
     },
     CompanyModelSaved {
         session: u32,
@@ -582,6 +582,7 @@ pub(crate) enum Event {
         session: u32,
         id: String,
         operation: String,
+        another_installation: bool,
         new_vendor: bool,
         computer: Option<String>,
         code_job: Option<String>,
@@ -1753,10 +1754,11 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
         } = &event
             && bridge.session == Some(*session)
             && value["id"] == *bot
-            && state
-                .bots
-                .iter()
-                .any(|current| current["id"] == *bot && model_source_changed(current, value))
+            && state.bots.iter().any(|current| {
+                current["id"] == *bot
+                    && same_model_computer(current, value)
+                    && model_source_changed(current, value)
+            })
         {
             bridge
                 .attempts
@@ -3446,18 +3448,29 @@ fn apply(state: &mut State, event: Event, tx: &mut Tx) -> bool {
             session,
             bot,
             thread,
-            model,
-        } => apply_tab_model_saved(state, session, bot, thread, model),
+            value,
+        } => apply_tab_model_saved(state, session, bot, thread, value),
         Event::ProviderSaved {
             session,
             id,
             operation,
+            another_installation,
             new_vendor,
             computer,
             code_job,
-        } => apply_provider_saved(
-            state, session, id, operation, new_vendor, computer, code_job,
-        ),
+        } => {
+            if another_installation
+                && state.backend_session == Some(session)
+                && state.providers_computer == computer
+            {
+                state.notice = Some(crate::theme::tr(
+                    "已卸载当前版本。这台电脑上还有另一份 CLI。",
+                ));
+            }
+            apply_provider_saved(
+                state, session, id, operation, new_vendor, computer, code_job,
+            )
+        }
         Event::OwnerAvatarSaved { session, avatar } => {
             if state.backend_session != Some(session) {
                 return false;
@@ -5571,6 +5584,14 @@ fn apply_company_model_saved(state: &mut State, session: u32, model: Value) -> b
     true
 }
 
+// An acknowledgement can arrive after the Bot has moved. Older tab replies
+// omit the computer, while a null computer explicitly names the primary.
+fn same_model_computer(current: &Value, receipt: &Value) -> bool {
+    receipt
+        .get("computer")
+        .is_none_or(|node| *node == current["computer"])
+}
+
 fn apply_bot_saved(
     state: &mut State,
     session: u32,
@@ -5582,25 +5603,27 @@ fn apply_bot_saved(
         return false;
     }
     if let Some(current) = state.bots.iter_mut().find(|current| current["id"] == bot) {
-        let source_changed = model_source_changed(current, &value);
-        for key in [
-            "provider",
-            "vendor",
-            "model",
-            "effort",
-            "speed",
-            "can_change_provider",
-            "provider_change_blocked_reason",
-        ] {
-            if let Some(saved) = value.get(key) {
-                current[key] = saved.clone();
+        if same_model_computer(current, &value) {
+            let source_changed = model_source_changed(current, &value);
+            for key in [
+                "provider",
+                "vendor",
+                "model",
+                "effort",
+                "speed",
+                "can_change_provider",
+                "provider_change_blocked_reason",
+            ] {
+                if let Some(saved) = value.get(key) {
+                    current[key] = saved.clone();
+                }
             }
-        }
-        if source_changed && state.selected.as_deref() == Some(&bot) {
-            for thread in state.threads.iter_mut().filter_map(Value::as_object_mut) {
-                thread.remove("model");
+            if source_changed && state.selected.as_deref() == Some(&bot) {
+                for thread in state.threads.iter_mut().filter_map(Value::as_object_mut) {
+                    thread.remove("model");
+                }
+                state.chat_ui_fingerprint = None;
             }
-            state.chat_ui_fingerprint = None;
         }
         if avatar_saved {
             for key in [
@@ -5628,11 +5651,18 @@ fn apply_tab_model_saved(
     session: u32,
     bot: String,
     thread: String,
-    model: Value,
+    mut value: Value,
 ) -> bool {
-    if state.backend_session != Some(session) || state.selected.as_deref() != Some(&bot) {
+    if state.backend_session != Some(session)
+        || state.selected.as_deref() != Some(&bot)
+        || !state
+            .bots
+            .iter()
+            .any(|b| b["id"] == bot && same_model_computer(b, &value))
+    {
         return false;
     }
+    let model = value["model"].take();
     if let Some(current) = state
         .threads
         .iter_mut()
@@ -5717,7 +5747,7 @@ fn apply_provider_saved(
     }
     if matches!(
         operation.as_str(),
-        "choices" | "vendor-save" | "vendor-delete" | "sync-key"
+        "choices" | "vendor-save" | "vendor-delete" | "sync-key" | "logout" | "uninstall"
     ) {
         let settings = crate::model::providers_on(computer.as_deref());
         refresh_provider_catalogues(state, computer.as_deref(), &settings);

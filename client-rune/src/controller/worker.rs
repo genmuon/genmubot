@@ -2942,7 +2942,7 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
                         session,
                         bot,
                         thread,
-                        model: value["model"].clone(),
+                        value: value.clone(),
                     });
                 }
             }
@@ -3020,13 +3020,17 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
                     self.emit(Event::ProviderSaved {
                         session,
                         id,
+                        another_installation: operation == "uninstall"
+                            && value["another_installation"] == true,
                         operation,
                         new_vendor,
                         computer,
                         code_job,
                     });
                 }
-                Err(_) if shared_choices => {
+                Err(_)
+                    if shared_choices || matches!(operation.as_str(), "logout" | "uninstall") =>
+                {
                     self.emit(Event::Panel {
                         value: mutation_api(&self.api, session)
                             .and_then(|client| client.get_slow(&read_back, 30)),

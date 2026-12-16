@@ -1814,6 +1814,12 @@ impl Onboarding {
                 }
             }
             Kind::Providers => {
+                let first = self.account.is_some()
+                    && self.providers.is_empty()
+                    && self.picked.is_empty()
+                    && self.own_models.is_none()
+                    && !self.vendor_open
+                    && self.main["vendor"].is_null();
                 self.providers = value["providers"]
                     .as_array()
                     .into_iter()
@@ -1843,6 +1849,22 @@ impl Onboarding {
                         .and_then(|item| item["id"].as_str().map(str::to_owned));
                 }
                 let providers = &self.providers;
+                // A new workbench can already have a usable CLI. Keep the main Bot's
+                // engine when possible. Free models still require an explicit choice.
+                if first
+                    && let Some(ready) = providers
+                        .iter()
+                        .filter(|item| {
+                            connected_cli(item)
+                                && (item["id"] != "opencode" || item["account"].is_string())
+                        })
+                        .min_by_key(|item| item["id"] != self.main["provider"])
+                        .and_then(|item| item["id"].as_str())
+                {
+                    self.picked.push(ready.to_owned());
+                    self.model_action();
+                    return;
+                }
                 let selection_ready = std::mem::take(&mut self.setup_finished)
                     && !self.picked.is_empty()
                     && self.picked.iter().all(|id| {

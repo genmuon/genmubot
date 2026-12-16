@@ -2189,6 +2189,8 @@ fn cli_authentication_errors_point_to_the_device_without_printing_the_response()
         json!({"type":"error","error":{"type":"authentication_error","message":"fixture-private-body"}}),
         json!({"type":"error","error":{"code":"invalid_api_key","message":"fixture-private-body"}}),
         json!({"type":"error","error":"authentication_error: fixture-private-body"}),
+        json!({"type":"result","subtype":"error","is_error":true,"result":"Not logged in · Please run /login"}),
+        json!({"type":"result","subtype":"error","is_error":true,"result":"authentication failed or timed out"}),
     ] {
         let records = [
             output(1, "t", reason),
@@ -2696,6 +2698,67 @@ mod http_error_properties {
             Just("overloaded_error"),
             Just("rate limit 429"),
         ]
+    }
+
+    #[test]
+    fn gemini_setup_and_provider_failures_give_safe_specific_next_steps() {
+        for (source, raw, expected) in [
+            (
+                None,
+                "A Gemini run requires a configured Google or Vertex AI vendor",
+                "请在模型菜单中选择 Google 或 Vertex AI 下的 Gemini 模型",
+            ),
+            (
+                Some("google"),
+                "API Error: 400 invalid_api_key",
+                "模型供应商拒绝了这次请求，到设置的模型供应商页检查 API Key 和模型",
+            ),
+            (
+                Some("google"),
+                "API Error: 400 invalid_api_key quoted_secret",
+                "模型供应商无法处理这次请求，请检查所选模型和参数",
+            ),
+            (
+                Some("openai"),
+                "API Error: 429 insufficient_quota",
+                "当前 API 项目的额度或消费已达上限，请检查用量和账单",
+            ),
+            (
+                Some("openai"),
+                "API Error: 429 rate_limit_exceeded",
+                "请求太频繁，请稍后重试",
+            ),
+        ] {
+            let entries = [
+                event(
+                    1,
+                    "t",
+                    "running",
+                    json!({"provider":if source == Some("openai") {"codex"} else {"gemini"}, "vendor":source}),
+                ),
+                output(
+                    2,
+                    "t",
+                    json!({"type":"result","subtype":"error_during_execution","result":raw}),
+                ),
+                event(
+                    3,
+                    "t",
+                    "failed",
+                    json!({"message": if raw.contains("429") {"The engine's usage limit was reached"} else {"CLI exited unsuccessfully"}}),
+                ),
+            ];
+            let rows = dialogue(&entries);
+            let note = rows.iter().find(|row| row["failed"] == true).unwrap()["text"]
+                .as_str()
+                .unwrap();
+            assert!(note.contains(&t(expected, &[])), "{raw} -> {note}");
+            assert!(
+                !note.contains("quoted_secret")
+                    && !note.contains(&t("模型的额度用完了或请求太频繁，过一会儿再试", &[])),
+                "{note}"
+            );
+        }
     }
 
     #[test]

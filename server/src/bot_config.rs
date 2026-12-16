@@ -165,7 +165,7 @@ pub fn backups(c: &Connection, bot: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 /// What the owner picked in the composer. None leaves it to the CLI's own default.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Deserialize, PartialEq)]
 pub struct ModelChoice {
     pub model: Option<String>,
     pub effort: Option<String>,
@@ -186,6 +186,25 @@ pub fn model_choice(c: &Connection, bot: &str) -> ModelChoice {
         })
         .unwrap_or_default()
 }
+
+/// A concrete CLI selection belongs to the current computer and its current preference.
+/// A move or a changed preference commits in the same transaction as the reset.
+pub fn reset_cli_models(c: &Connection, bot: &str) -> rusqlite::Result<bool> {
+    let main = c
+        .prepare_cached(
+            "UPDATE bot_metadata SET model=NULL,effort=NULL,speed=NULL
+         WHERE bot_id=?1 AND vendor IS NULL AND model IS NOT NULL",
+        )?
+        .execute([bot])?;
+    let tabs = c
+        .prepare_cached(
+            "DELETE FROM thread_models WHERE vendor IS NULL AND model IS NOT NULL
+         AND thread_id IN (SELECT id FROM bot_threads WHERE bot_id=?1)",
+        )?
+        .execute([bot])?;
+    Ok(main + tabs > 0)
+}
+
 pub fn vendor_selected_on(
     c: &Connection,
     bot: &str,
@@ -1184,10 +1203,12 @@ pub async fn ensure_main(a: &App) -> Result<(), ApiError> {
         // Leave their records alone: the owner can transfer the main role.
         return Ok(());
     }
+    // Only first launch needs to choose a CLI. Wait for the same PATH used by turns.
+    crate::service::wait_terminal_path().await;
     let catalog = runner::catalog(a);
     let mut provider = None;
     for id in installed_bot_engines(&catalog, a.hooks.policy().in_team(a)) {
-        if providers::signed_in(a, id).await != Some(false) {
+        if providers::signed_in(a, id).await == Some(true) {
             provider = Some(id);
             break;
         }
@@ -1394,24 +1415,6 @@ async fn create_inner(
 ) -> ApiResult {
     create_initialized(a, b, builtin, system, prepare, |_, _| Ok(())).await
 }
-fn initial_vendor_model(c: &Connection, vendor: &str) -> Option<String> {
-    providers::preferred(c, vendor).or_else(|| {
-        let raw: String = c
-            .query_row(
-                "SELECT models FROM model_vendors WHERE id=?1",
-                [vendor],
-                |r| r.get(0),
-            )
-            .ok()?;
-        let models: Vec<Value> = serde_json::from_str(&raw).ok()?;
-        models.iter().find_map(|m| {
-            m["id"]
-                .as_str()
-                .filter(|id| valid_choice(id))
-                .map(str::to_owned)
-        })
-    })
-}
 async fn create_initialized(
     a: App,
     b: NewBot,
@@ -1576,10 +1579,12 @@ async fn create_initialized(
             ));
         }
         tx.execute(
-            "INSERT INTO bots(id,name,provider,project) VALUES(?1,?2,COALESCE(?3,(SELECT value FROM app_settings WHERE key='default_provider'),(SELECT b.provider FROM bots b JOIN bot_metadata m ON m.bot_id=b.id WHERE m.is_main=1),'codex'),?4)",
+            "INSERT INTO bots(id,name,provider,project) VALUES(?1,?2,COALESCE(?3,(SELECT value FROM app_settings WHERE key='default_provider' AND value!='gemini'),(SELECT b.provider FROM bots b JOIN bot_metadata m ON m.bot_id=b.id WHERE m.is_main=1),'codex'),?4)",
             params![id, b.name.trim(), provider, project.to_string_lossy()],
         )?;
-        let initial_model = vendor.as_deref().and_then(|v| initial_vendor_model(&tx, v));
+        let initial_model = vendor
+            .as_deref()
+            .and_then(|v| providers::initial_vendor_model(&tx, v));
         tx.execute(
             "INSERT INTO bot_metadata(bot_id,avatar_shape,avatar_emoji,avatar_angle,avatar_body,avatar_face,avatar_material,vendor,model) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
             params![
@@ -2273,7 +2278,7 @@ fn apply_patch_field(
                             && !(providers::is_local_vendor(vid) && a.hooks.policy().in_team(a))
                             && providers::vendor_exists(tx, vid)?
                     } else {
-                        runner::known(entry)
+                        runner::known_cli(entry)
                     };
                     if !valid {
                         fine = false;
@@ -2371,7 +2376,7 @@ fn apply_model_and_policy_checks<'a>(
                 bot["model"].clone(),
                 bot["vendor"].clone(),
             ]
-            || (selecting_node_vendor && computer != bot["computer"])
+            || computer != bot["computer"]
     }) {
         return Err(conflict("检查时 Bot 的模型设置变了，请重新选择模型"));
     }

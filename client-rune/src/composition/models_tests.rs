@@ -44,6 +44,18 @@ fn ids(group: &Value) -> Vec<Value> {
 }
 
 #[test]
+fn a_failed_cli_login_keeps_the_current_choice_but_only_its_api_vendor_can_be_picked() {
+    let mut failed = cli("codex");
+    failed["signed_in"] = Value::Null;
+    failed["login_unconfirmed"] = true.into();
+    let rows = groups(&bot(), &[failed.clone()], &[vendor("other", "codex")]);
+    assert_eq!(rows[0]["unavailable"], "登录未完成");
+    assert!(pick(&bot(), &rows[0], &rows[0]["rows"][0]).is_err());
+    assert!(pick(&bot(), &rows[1], &rows[1]["rows"][0]).is_ok());
+    assert!(groups(&json!({"provider":"claude"}), &[failed], &[]).is_empty());
+}
+
+#[test]
 fn cli_availability_matches_installed_enabled_and_explicit_sign_in_false() {
     let mut current = cli("codex");
     current["installed"] = false.into();
@@ -111,7 +123,7 @@ fn preferred_cli_model_becomes_null_default_with_its_capabilities() {
     cli["hidden"] = json!(["a"]);
     let groups = groups(&bot(), &[cli], &[]);
     let group = &groups[0];
-    assert_eq!(ids(group), vec![Value::Null, json!("b")]);
+    assert_eq!(ids(group), vec![Value::Null]);
     assert_eq!(group["rows"][0]["name"], "Preferred B");
     assert_eq!(group["rows"][0]["efforts"], json!(["low", "high"]));
     assert_eq!(
@@ -121,7 +133,7 @@ fn preferred_cli_model_becomes_null_default_with_its_capabilities() {
 }
 
 #[test]
-fn current_hidden_or_preferred_cli_row_stays_explicitly_selectable() {
+fn hidden_current_stays_visible_without_duplicating_the_preference() {
     let mut cli = cli("codex");
     cli["preferred"] = "b".into();
     cli["hidden"] = json!(["a", "b"]);
@@ -135,7 +147,7 @@ fn current_hidden_or_preferred_cli_row_stays_explicitly_selectable() {
     mine["model"] = "b".into();
     assert_eq!(
         ids(&groups(&mine, &[cli], &[])[0]),
-        vec![Value::Null, json!("b"), json!("c")]
+        vec![Value::Null, json!("c")]
     );
 }
 
@@ -526,17 +538,18 @@ fn antigravity_legacy_grouped_preferred_and_saved_model_resolve_without_unavaila
     let projected_legacy = groups(&legacy_bot, &[agy.clone()], &[]);
     let legacy_current = current(&legacy_bot, &projected_legacy);
     assert_eq!(legacy_current["unavailable"], false);
-    assert_eq!(legacy_current["id"], "gemini-4-neon");
+    assert_eq!(legacy_current["id"], Value::Null);
+    assert_eq!(resolved_id(&legacy_current), Some("gemini-4-neon"));
     assert_eq!(legacy_current["name"], "Gemini 4 Neon");
     assert_eq!(legacy_current["efforts"], json!(["low", "high"]));
     assert_eq!(legacy_current["default_effort"], "high");
     assert_eq!(
         effort(&legacy_bot, &projected_legacy, Some("low")).unwrap(),
-        json!({"model": "gemini-4-neon", "effort": "low"})
+        json!({"model": null, "effort": "low"})
     );
     assert_eq!(
         effort(&legacy_bot, &projected_legacy, None).unwrap(),
-        json!({"model": "gemini-4-neon", "effort": null})
+        json!({"model": null, "effort": null})
     );
 
     // Unsupported effort suffix or other provider still marks unavailable.
@@ -1012,5 +1025,45 @@ fn only_declared_levels_and_a_valid_model_default_reach_the_slider() {
     assert_eq!(lead["efforts"], json!(["low", "high", "max"]));
     assert_eq!(lead["default_effort"], "high");
     assert_eq!(lead["preferred_id"], "a");
-    assert_eq!(result[0]["rows"][2]["default_effort"], Value::Null);
+    assert_eq!(result[0]["rows"][1]["id"], "b");
+    assert_eq!(result[0]["rows"][1]["default_effort"], Value::Null);
+}
+
+#[test]
+fn one_cli_row_per_resolved_model_across_preferences_and_saved_ids() {
+    for via_cli in [false, true] {
+        for preferred in ["a", "b"] {
+            for saved in [Value::Null, json!("a"), json!("b")] {
+                for hidden in [json!([]), json!(["a"]), json!(["b"])] {
+                    let mut src = cli("codex");
+                    src["hidden"] = hidden;
+                    if via_cli {
+                        src["models"][0]["resolved_model"] = json!(preferred);
+                        src["hidden"] = json!([]);
+                    } else {
+                        src["preferred"] = json!(preferred);
+                    }
+                    let mut mine = bot();
+                    mine["model"] = saved.clone();
+                    let catalog = groups(&mine, &[src], &[]);
+                    let rows = catalog[0]["rows"].as_array().unwrap();
+                    let matches = rows
+                        .iter()
+                        .filter(|r| resolved_id(r) == Some(preferred))
+                        .count();
+                    assert_eq!(matches, 1, "{rows:?}");
+                    assert_eq!(
+                        pick(&mine, &catalog[0], &rows[0]).unwrap()["model"],
+                        Value::Null
+                    );
+                    let shown = current(&mine, &catalog);
+                    assert_eq!(shown["unavailable"], false);
+                    assert_eq!(
+                        resolved_id(&shown),
+                        Some(saved.as_str().unwrap_or(preferred))
+                    );
+                }
+            }
+        }
+    }
 }

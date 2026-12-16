@@ -576,6 +576,15 @@ fn windows_claude_vendor_has_only_its_key_and_no_personal_account_or_key_file() 
         .as_std()
         .get_envs()
         .any(|(key, value)| key == "ANTHROPIC_API_KEY" && value == Some(OsStr::new("none"))));
+    vendor.base_url = "https://openrouter.ai/api".into();
+    vendor.key = "synthetic-gateway-key".into();
+    windows_claude_vendor_environment(&mut command, &vendor, &lease).unwrap();
+    let env: std::collections::HashMap<_, _> = command.as_std().get_envs().collect();
+    assert_eq!(env[OsStr::new("ANTHROPIC_API_KEY")], Some(OsStr::new("")));
+    assert_eq!(
+        env[OsStr::new("ANTHROPIC_AUTH_TOKEN")],
+        Some(OsStr::new(vendor.key.as_str()))
+    );
     vendor.id = "../owner".into();
     assert!(windows_claude_vendor_environment(&mut command, &vendor, &lease).is_err());
 }
@@ -1539,7 +1548,10 @@ fn assert_saved_session_and_reply(provider: &str, saved: &[Value], session: &str
         crate::event(&c, "t", "output", value.clone()).unwrap();
     }
     assert_eq!(
-        crate::native_session(&c, "t").unwrap().as_deref(),
+        crate::native_session(&c, "t")
+            .unwrap()
+            .map(|(id, _)| id)
+            .as_deref(),
         Some(session)
     );
     assert_eq!(
@@ -1983,6 +1995,64 @@ fn a_spent_plan_is_told_apart_from_other_failures() {
     ));
 }
 
+#[tokio::test]
+async fn cli_login_tracks_only_the_executing_profile_and_final_outcome() {
+    let app = crate::solo_app();
+    let other = crate::solo_app();
+    let finish = |auth, provider, event: Value, stop: bool| {
+        let mut stdout = StreamSummary::default();
+        stdout.observe(provider, &event);
+        finish_streams(
+            tokio::spawn(async move { Ok(stdout) }),
+            tokio::spawn(async { Ok(StreamSummary::default()) }),
+            if stop { Err(STOPPED.into()) } else { Ok(()) },
+            auth,
+        )
+    };
+    for (id, event) in [
+        (
+            "claude",
+            json!({"type":"result","is_error":true,"result":"Not logged in · Please run /login"}),
+        ),
+        (
+            "codex",
+            json!({"type":"turn.failed","error":{"message":"unexpected status 401 Unauthorized: Missing bearer"}}),
+        ),
+        (
+            "antigravity",
+            json!({"type":"result","is_error":true,"result":"authentication failed or timed out"}),
+        ),
+    ] {
+        let auth = || TurnAuth::cli(&app, id);
+        assert!(finish(auth(), id, event.clone(), true).await.is_err());
+        assert!(!app.probes.login_unconfirmed(id));
+        assert!(finish(auth(), id, event.clone(), false).await.is_err());
+        assert!(app.probes.login_unconfirmed(id));
+        assert!(!other.probes.login_unconfirmed(id));
+        assert!(!app.probes.login_unconfirmed("cursor"));
+        let success = json!({"type":"result","subtype":"success","result":"Not logged in"});
+        assert!(finish(auth(), id, success, false).await.is_ok());
+        assert!(!app.probes.login_unconfirmed(id));
+        let old = auth();
+        app.probes.forget_cli(id);
+        assert!(finish(old, id, event, false).await.is_err());
+        assert!(!app.probes.login_unconfirmed(id));
+    }
+    for reason in [
+        "API Error: 403 Not logged in",
+        "rate limit",
+        "connection timed out",
+    ] {
+        let event = json!({"type":"result","is_error":true,"result":reason});
+        assert!(
+            finish(TurnAuth::cli(&app, "claude"), "claude", event, false)
+                .await
+                .is_err()
+        );
+        assert!(!app.probes.login_unconfirmed("claude"));
+    }
+}
+
 /// A vendor that turns the key away ends the run saying so, where the CLI's own sign-in keeps
 /// its ordinary failure; a spent plan still counts as spent.
 #[cfg(unix)]
@@ -2039,7 +2109,11 @@ async fn a_key_the_vendor_refuses_is_told_apart_from_other_failures() {
             &mut child,
             None,
             "codex",
-            vendor,
+            if vendor {
+                TurnAuth::Vendor
+            } else {
+                TurnAuth::Untracked
+            },
             Vec::new(),
             None,
             tx,
@@ -2407,7 +2481,24 @@ fn a_relay_gets_its_own_model_for_every_model_claude_code_may_ask_for_on_its_own
     // With its key, each vendor runs in a profile of its own: usage tells them apart by it.
     let key = VendorKey(PathBuf::from("/data/leases/lease.key"));
     let mut command = Command::new("unused-fixture-command");
+    command
+        .env("ANTHROPIC_CUSTOM_HEADERS", "old-connection")
+        .env("CLAUDE_CODE_OAUTH_TOKEN", "other-account")
+        .env("CLAUDE_CODE_USE_VERTEX", "1");
     claude_vendor_environment(&mut command, &launch, Some(&key));
+    for name in [
+        "ANTHROPIC_CUSTOM_HEADERS",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "CLAUDE_CODE_USE_VERTEX",
+    ] {
+        assert!(
+            command
+                .as_std()
+                .get_envs()
+                .any(|(key, value)| key == name && value.is_none()),
+            "{name}"
+        );
+    }
     let profile = command
         .as_std()
         .get_envs()
@@ -2641,7 +2732,7 @@ async fn a_run_ends_when_the_model_is_done_though_its_background_shell_is_not() 
             &mut child,
             None,
             "claude",
-            false,
+            TurnAuth::Untracked,
             Vec::new(),
             None,
             tx,
@@ -2836,7 +2927,83 @@ fn loopback_ports_are_the_apis_local_listeners() {
 }
 
 #[test]
-fn should_use_native_api_bridge_exhaustive_matrix_never_bypasses_subscriptions() {
+fn explicit_api_endpoints_keep_their_protocol_with_an_installed_cli() {
+    for (engine, suffix, direct) in [
+        ("codex", "/v1/chat/completions", true),
+        ("codex", "/relay/chat/completions/", true),
+        ("codex", "/v1/responses", false),
+        ("codex", "/v1", false),
+        ("claude", "/relay/v1/messages/", true),
+        ("claude", "/v1", true),
+        ("claude", "/anthropic", false),
+        ("claude", "", false),
+    ] {
+        let url = format!("https://models.example{suffix}");
+        let source = Some(("custom", url.as_str()));
+        let protocol = if engine == "codex" {
+            Protocol::OpenAi
+        } else {
+            Protocol::Anthropic
+        };
+        let actual = route(engine, source, || {
+            assert!(!direct, "an explicit API address must never probe a CLI");
+            true
+        });
+        assert_eq!(
+            actual,
+            if direct {
+                Route::Api(protocol)
+            } else {
+                Route::Cli
+            },
+            "{engine} {suffix}"
+        );
+        let fallback = route(engine, source, || false);
+        let wire = if suffix == "/v1/responses" {
+            "responses"
+        } else {
+            protocol.as_str()
+        };
+        assert!(
+            matches!(fallback, Route::Api(p) if p.as_str() == wire),
+            "{engine} {suffix}: {fallback:?}"
+        );
+        assert_eq!(route(engine, None, || panic!("subscription")), Route::Cli);
+    }
+}
+
+#[test]
+fn upgrading_a_cli_only_blocks_launches_that_will_run_it() {
+    let a = crate::solo_app();
+    a.cli.begin("codex", "upgrading").unwrap();
+    let vendor = Vendor {
+        company: false,
+        id: "custom".into(),
+        name: "Custom".into(),
+        base_url: "https://models.example/v1/chat/completions".to_owned(),
+        key: "fixture-key".into(),
+        version: 1,
+    };
+    assert_eq!(
+        local_route(&a, "codex", Some(&vendor), false).unwrap(),
+        Route::Api(Protocol::OpenAi)
+    );
+    assert!(local_route(&a, "codex", None, false)
+        .unwrap_err()
+        .contains("升级"));
+    assert_eq!(local_route(&a, "claude", None, false).unwrap(), Route::Cli);
+    for id in ["google", "vertex"] {
+        assert_eq!(
+            route("gemini", Some((id, "")), || panic!(
+                "Gemini has no CLI dependency"
+            )),
+            Route::Gemini
+        );
+    }
+}
+
+#[test]
+fn subscription_and_vendor_routes_are_distinct_even_on_a_new_device() {
     let providers = [
         "claude",
         "codex",
@@ -2849,10 +3016,11 @@ fn should_use_native_api_bridge_exhaustive_matrix_never_bypasses_subscriptions()
     for provider in providers {
         for has_vendor in [false, true] {
             for cli_installed in [false, true] {
-                let got = should_use_native_api_bridge_for_vendor(
-                    provider,
-                    has_vendor.then_some("custom"),
-                    cli_installed,
+                let got = matches!(
+                    route(provider, has_vendor.then_some(("custom", "")), || {
+                        cli_installed
+                    }),
+                    Route::Api(_)
                 );
                 let expected =
                     has_vendor && matches!(provider, "claude" | "codex") && !cli_installed;
@@ -2933,7 +3101,10 @@ fn opencode_console_falls_back_to_api_bridge_when_opencode_binary_is_absent() {
             Some("google"),
         ] {
             for cli_installed in [false, true] {
-                let got = should_use_native_api_bridge_for_vendor(provider, vendor, cli_installed);
+                let got = matches!(
+                    route(provider, vendor.map(|id| (id, "")), || cli_installed),
+                    Route::Api(_)
+                );
                 let expected = !cli_installed
                     && match (provider, vendor) {
                         ("claude" | "codex", Some(_)) => true,
@@ -3190,12 +3361,12 @@ fn local_vendors_always_use_native_api_bridge_even_when_codex_cli_installed() {
         for cli_installed in [false, true] {
             for local in [crate::providers::OLLAMA, crate::providers::LMSTUDIO] {
                 assert!(
-                    should_use_native_api_bridge_for_vendor(provider, Some(local), cli_installed),
+                    route(provider, Some((local,"")), || panic!("local vendor")) == Route::Api(Protocol::OpenAi),
                     "local vendor {local} must ALWAYS run via native api-bridge (provider={provider} cli_installed={cli_installed})"
                 );
             }
             assert!(
-                !should_use_native_api_bridge_for_vendor(provider, None, cli_installed),
+                route(provider, None, || cli_installed) == Route::Cli,
                 "personal subscriptions must never bypass official CLI"
             );
         }
@@ -3217,7 +3388,11 @@ async fn successful_turn_with_stderr_refusal_is_not_reusable_and_stop_beats_key_
             tokio::spawn(async move { Ok(stdout) }),
             tokio::spawn(async move { Ok(stderr) }),
             outcome,
-            vendor,
+            if vendor {
+                TurnAuth::Vendor
+            } else {
+                TurnAuth::Untracked
+            },
         )
     };
     assert_eq!(finish(Ok(()), false).await, Ok(false));
@@ -3324,7 +3499,7 @@ async fn upstream_error_triggers_failover_from_stream_summary_and_watch_child() 
                 &mut child,
                 None,
                 "claude",
-                true,
+                TurnAuth::Vendor,
                 Vec::new(),
                 None,
                 tx,
@@ -3556,7 +3731,7 @@ print(json.dumps(dict(type="result",subtype="success",result="done")))
             &mut child,
             Some(input),
             "claude",
-            false,
+            TurnAuth::Untracked,
             Vec::new(),
             None,
             tx,

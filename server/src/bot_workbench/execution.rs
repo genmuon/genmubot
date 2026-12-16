@@ -277,6 +277,7 @@ fn plan(
     ))?;
     let mut earlier = q.query(params![bot_id, task])?;
     let mut resume_id = None;
+    let mut api_session = false;
     // Limit the search for an ID, never the deletion check for a session we found.
     let mut search_left = 200;
     while search_left > 0 || resume_id.is_some() {
@@ -348,10 +349,11 @@ fn plan(
         if previous_vendor.as_deref() != vendor {
             break;
         }
-        if let Some(session) = native_session(c, id)? {
+        if let Some((session, api)) = native_session(c, id)? {
             if worn(c, id, task)? {
                 break;
             }
+            api_session = api;
             resume_id = Some(session);
             if !native
                 || !c.query_row("SELECT EXISTS(SELECT 1 FROM forgotten_turns)", [], |r| {
@@ -371,6 +373,7 @@ fn plan(
     }
     let plan = RunPlan {
         resume_id,
+        api_session,
         handoff: None,
     };
     record_plan(c, task, &plan, &[])?;
@@ -386,6 +389,7 @@ pub fn plan_without_cli_session(
     let (handoff, carried) = handed_off(c, bot, task)?;
     let plan = RunPlan {
         resume_id: None,
+        api_session: false,
         handoff,
     };
     record_plan(c, task, &plan, &carried)?;

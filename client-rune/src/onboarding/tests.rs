@@ -1178,6 +1178,64 @@ fn tutorial_uses_enabled_server_catalog_and_can_install_claude() {
 }
 
 #[test]
+fn first_login_reuses_a_verified_cli_and_never_queues_install_or_login() {
+    let setup = |provider: &str, windows: bool| Onboarding {
+        session: Some(7),
+        account: Some("owner".into()),
+        main: json!({"id":"main","provider":provider,"vendor":null}),
+        phase: Phase::Models,
+        requires_full: windows,
+        ..Default::default()
+    };
+    let ready = json!({"providers":[
+        {"id":"opencode","enabled":true,"installed":true,"signed_in":true,"free":true},
+        {"id":"codex","enabled":true,"installed":true,"signed_in":true},
+        {"id":"claude","enabled":true,"installed":true,"signed_in":true}
+    ]});
+    let mut flow = setup("claude", false);
+    flow.reply(Kind::Providers, Ok(ready.clone()));
+    assert_eq!(flow.picked, ["claude"]);
+    assert!(matches!(
+        flow.take_request(),
+        Some(Request::Complete { .. })
+    ));
+
+    let mut flow = setup("cursor", true);
+    flow.reply(Kind::Providers, Ok(ready.clone()));
+    assert!(matches!(flow.take_request(), Some(Request::Call {
+        call: Call::SetProvider { provider, vendor: None, .. }, ..
+    }) if provider == "codex"));
+    flow.reply(Kind::SetProvider, Ok(json!({})));
+    assert!(flow.phase == Phase::Bot && !flow.allow_full);
+    assert!(flow.take_request().is_none());
+
+    let mut flow = setup("codex", false);
+    let mut one = ready.clone();
+    one["providers"][1]["signed_in"] = Value::Null;
+    flow.reply(Kind::Providers, Ok(one));
+    assert_eq!(flow.picked, ["claude"]);
+    assert!(matches!(flow.take_request(), Some(Request::Call {
+        call: Call::SetProvider { provider, .. }, ..
+    }) if provider == "claude"));
+
+    let mut flow = setup("codex", false);
+    flow.reply(
+        Kind::Providers,
+        Ok(json!({"providers":[ready["providers"][0]]})),
+    );
+    assert!(flow.take_request().is_none());
+    flow.reply(Kind::Providers, Ok(ready.clone()));
+    assert!(
+        flow.take_request().is_none(),
+        "refresh respects an open setup screen"
+    );
+    let mut flow = setup("claude", false);
+    flow.main["vendor"] = json!("configured-api");
+    flow.reply(Kind::Providers, Ok(ready));
+    assert!(flow.take_request().is_none());
+}
+
+#[test]
 fn ticked_models_connect_one_by_one_and_the_first_runs_the_main_bot() {
     let mut flow = Onboarding {
         session: Some(7),

@@ -125,9 +125,12 @@ pub async fn native_bridge(
         "antigravity" => crate::readiness::windows_antigravity(),
         _ => return Err("Unknown native CLI bridge".into()),
     }
-    .ok_or("Cannot find the managed CLI. Install it in Settings.")?;
+    .ok_or("Cannot find the CLI. Install it in Settings.")?;
     let mut command = Command::new(&executable);
-    if provider == "cursor" {
+    if provider == "cursor"
+        && crate::readiness::windows_managed_cursor_root()
+            .is_some_and(|root| executable.starts_with(root))
+    {
         crate::providers::windows_cursor_script(&mut command, &executable);
     }
     // Cursor and Antigravity already have the prompt among their arguments.

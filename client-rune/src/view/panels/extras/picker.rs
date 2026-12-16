@@ -1,5 +1,5 @@
 //! One model per row. Resolve history against this Bot's current catalogue only.
-use super::{MODEL_SEARCH, Menu, State, models, tr};
+use super::{MODEL_SEARCH, State, models, tr};
 use crate::{
     theme::{self, FocusHalo as _, font},
     view::{
@@ -43,13 +43,13 @@ impl Choice<'_> {
         self.item["name"].as_str().unwrap_or_default()
     }
 
-    fn follows(&self) -> bool {
+    fn preferred(&self) -> bool {
         self.item["id"].is_null() && self.item["preferred_id"].is_string()
     }
 
     pub fn label(&self) -> String {
-        if self.follows() {
-            format!("{} · {}", tr("使用首选"), self.name())
+        if self.preferred() {
+            format!("{} · {}", self.name(), tr("首选模型"))
         } else {
             self.name().to_owned()
         }
@@ -59,38 +59,25 @@ impl Choice<'_> {
         query.is_empty()
             || source(self.group).to_lowercase().contains(query)
             || source_name(self.group).to_lowercase().contains(query)
-            || if self.follows() {
-                tr("使用首选").to_lowercase().contains(query)
-            } else {
-                self.name().to_lowercase().contains(query)
-                    || models::resolved_id(self.item)
-                        .is_some_and(|id| id.to_lowercase().contains(query))
-            }
+            || self.name().to_lowercase().contains(query)
+            || models::resolved_id(self.item).is_some_and(|id| id.to_lowercase().contains(query))
+            || (self.preferred() && tr("首选模型").to_lowercase().contains(query))
     }
 
-    pub fn row(
-        &self,
-        k: &Kit,
-        checked: bool,
-        header: Option<(&str, Option<&str>)>,
-        disabled: bool,
-        recent: bool,
-    ) -> El {
+    pub fn row(&self, k: &Kit, checked: bool, header: Option<&str>, recent: bool) -> El {
         let mid = self.item["id"].as_str().unwrap_or("default");
         let key = format!("model-{}-{mid}", source_key(self.group));
         let provider = source_name(self.group);
-        let Some((computer, mode)) = header else {
+        let Some(computer) = header else {
             let label = format!("{} · {provider}", self.label());
-            // Keep the action distinct from the concrete model directly below it.
-            let (name, detail) = if recent {
-                (self.label(), Some(provider))
-            } else if self.follows() {
-                (tr("使用首选"), Some(self.name()))
+            let name = self.name().to_owned();
+            let detail = if recent {
+                Some(provider.to_owned())
             } else {
-                (self.name().to_owned(), None)
+                self.preferred().then(|| tr("首选模型"))
             };
             let detail = detail.map(|value| {
-                text(value.to_owned())
+                text(value)
                     .font(font(k, 12.0, 400.0))
                     .color(k.c.text_muted)
                     .truncate()
@@ -114,8 +101,8 @@ impl Choice<'_> {
         let logo = brands::mark_at(source(self.group), k, 20.0);
         let name = self.name();
         let mut detail = provider.to_owned();
-        if self.follows() {
-            detail.push_str(&format!(" · {}", tr("使用首选")));
+        if self.preferred() {
+            detail.push_str(&format!(" · {}", tr("首选模型")));
         }
         if !computer.is_empty() {
             detail.push_str(&format!(" · {computer}"));
@@ -153,41 +140,11 @@ impl Choice<'_> {
                             .color(k.c.text_muted),
                     ),
             );
-        if let Some(mode) = mode {
-            let caption = tr(mode);
-            let toggle = theme::raise(
-                k,
-                row()
-                    .key("model-mode")
-                    .role("button")
-                    .label(caption.clone())
-                    .h(28.0)
-                    .max_w(120.0)
-                    .px(8.0)
-                    .gap(4.0)
-                    .center_y()
-                    .radius(theme::radius::PILL)
-                    .hover(theme::hover_fill(k))
-                    .focus_halo(k, theme::radius::PILL)
-                    .focusable(!disabled)
-                    .disabled(disabled)
-                    .child(
-                        text(caption)
-                            .font(font(k, 12.0, 500.0))
-                            .truncate()
-                            .min_w(0.0)
-                            .shrink()
-                            .color(k.c.text_accent),
-                    )
-                    .child(icon(&icons::CHEVRON_DOWN, 14.0).color(k.c.icon_accent)),
-            )
-            .on_press(|s: &mut State| s.model_menu.mode = true);
-            header = header.child(toggle);
-        } else if checked {
-            header = header.child(icon(&icons::CHECK, 16.0).color(k.c.icon_accent));
-        }
         if checked {
-            header = theme::chosen(k, header);
+            header = theme::chosen(
+                k,
+                header.child(icon(&icons::CHECK, 16.0).color(k.c.icon_accent)),
+            );
         }
         header
     }
@@ -253,9 +210,12 @@ pub(super) fn scope(k: &Kit, shared: bool, computer: String, save: Option<El>) -
         .child(scope.child(detail))
 }
 
-// Following the preferred model is an action, not another model in the count.
+// A CLI with an unresolved default still has one usable choice.
 fn model_count(rows: &[Value]) -> usize {
-    let concrete = rows.iter().filter(|row| row["id"].is_string()).count();
+    let concrete = rows
+        .iter()
+        .filter(|row| models::resolved_id(row).is_some())
+        .count();
     concrete.max(usize::from(!rows.is_empty()))
 }
 
@@ -283,9 +243,7 @@ impl<'a> Choices<'a> {
             count += model_count(rows);
             for item in rows {
                 let active = same && item["id"] == current["id"];
-                let rank = history.iter().position(|entry| {
-                    entry.matches(group, item) && entry.follow == item["id"].is_null()
-                });
+                let rank = history.iter().position(|entry| entry.matches(group, item));
                 let last = rank.map(|i| history[i]);
                 if let Some(rank) = rank.filter(|_| !active) {
                     recent.push((rank, items.len()));
@@ -570,24 +528,4 @@ impl<'a> Choices<'a> {
         }
         Some(bar)
     }
-}
-
-pub(super) fn mode_header(k: &Kit, choice: &Choice) -> Menu {
-    Menu::new(296.0).gap(4.0).raw(
-        line(
-            k,
-            "model-mode-back",
-            choice.name().to_owned(),
-            Some(icon(&icons::ARROW_LEFT, 16.0).color(k.c.text_muted)),
-            None,
-            false,
-            None,
-            false,
-        )
-        .h(ROW)
-        .role("button")
-        .on_press(|s: &mut State| s.model_menu.mode = false),
-        288.0,
-        ROW,
-    )
 }
