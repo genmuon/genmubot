@@ -5,7 +5,6 @@ use rusqlite::OptionalExtension;
 
 /// The appearance plan (Supporter), listed among the looks an account keeps.
 pub const APPEARANCE: &str = "plan:appearance";
-pub const STOPPED: &str = "套餐额度变更，本次运行已停止。";
 
 pub fn init(c: &Connection) -> rusqlite::Result<()> {
     c.execute_batch(

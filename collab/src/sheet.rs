@@ -6,10 +6,9 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 mod format;
-mod zip;
 
+use crate::zip::{Zip, ZipLimits};
 pub use format::{general, show};
-use zip::Zip;
 
 /// Cells past this many in a workbook are not read; the sheet says it was cut.
 pub const CELL_LIMIT: usize = 1_000_000;
@@ -225,6 +224,16 @@ pub fn read(name: &str, bytes: &[u8]) -> Result<Book, String> {
         Some(Kind::Delimited(comma)) => Ok(delimited(&decode(bytes).0, comma)),
         None => Err("不是表格文件".into()),
     }
+}
+
+/// Reads an `.xlsx` workbook with caller-supplied ZIP and extracted-text limits, falling back
+/// to numbered `xl/worksheets/sheetN.xml` entries when relationships or `workbook.xml` are absent.
+pub fn read_excel_bounded(
+    bytes: &[u8],
+    zip_limits: ZipLimits,
+    text_limit: usize,
+) -> Result<Book, String> {
+    excel_with_options(bytes, Some(zip_limits), text_limit, true)
 }
 
 /// The same file with these cells changed.
@@ -533,8 +542,19 @@ fn plain(node: roxmltree::Node) -> String {
 
 /// A path a relationship points at, from the part that points.
 fn beside(from: &str, target: &str) -> String {
+    let target = target.trim().replace('\\', "/");
     if let Some(absolute) = target.strip_prefix('/') {
-        return absolute.to_owned();
+        let mut parts: Vec<&str> = Vec::new();
+        for piece in absolute.split('/') {
+            match piece {
+                ".." => {
+                    parts.pop();
+                }
+                "." | "" => {}
+                piece => parts.push(piece),
+            }
+        }
+        return parts.join("/");
     }
     let mut parts: Vec<&str> = from.split('/').collect();
     parts.pop();
@@ -551,41 +571,90 @@ fn beside(from: &str, target: &str) -> String {
 }
 
 /// The workbook's sheets in tab order: name, part, hidden.
-fn sheet_parts(zip: &Zip) -> Result<Vec<(String, String, bool)>, String> {
-    let book_text = zip.text("xl/workbook.xml").ok_or_else(|| {
-        if zip.limit_exceeded() {
+fn sheet_parts(zip: &Zip, lenient: bool) -> Result<Vec<(String, String, bool)>, String> {
+    let book_text = if lenient {
+        zip.read_string_lossy("xl/workbook.xml", true)
+            .map_err(|e| e.to_string())?
+    } else {
+        zip.text("xl/workbook.xml")
+    };
+    let mut parts = if let Some(book_text) = book_text {
+        let book = xml(&book_text)?;
+        let rels_text = if lenient {
+            zip.read_string_lossy("xl/_rels/workbook.xml.rels", true)
+                .map_err(|e| e.to_string())?
+                .unwrap_or_default()
+        } else {
+            let t = zip.text("xl/_rels/workbook.xml.rels").unwrap_or_default();
+            if zip.limit_exceeded() {
+                return Err("表格文件坏了".into());
+            }
+            t
+        };
+        let rels = xml(if rels_text.is_empty() {
+            "<r/>"
+        } else {
+            &rels_text
+        })?;
+        let targets: HashMap<&str, &str> = rels
+            .descendants()
+            .filter(|n| n.tag_name().name() == "Relationship")
+            .filter_map(|n| Some((attr(n, "Id")?, attr(n, "Target")?)))
+            .collect();
+        let mut idx = 0usize;
+        book.descendants()
+            .filter(|n| n.tag_name().name() == "sheet")
+            .filter_map(|n| {
+                idx += 1;
+                let target = attr(n, "id")
+                    .and_then(|id| targets.get(id).copied())
+                    .map(|t| beside("xl/workbook.xml", t));
+                let target = match target {
+                    Some(t) => t,
+                    None if lenient => format!("xl/worksheets/sheet{idx}.xml"),
+                    None => return None,
+                };
+                let name = match attr(n, "name").filter(|s| !s.is_empty()) {
+                    Some(name) => name.to_owned(),
+                    None if lenient => format!("Sheet{idx}"),
+                    None => return None,
+                };
+                Some((
+                    name,
+                    target,
+                    matches!(attr(n, "state"), Some("hidden" | "veryHidden")),
+                ))
+            })
+            .collect()
+    } else if lenient {
+        Vec::new()
+    } else {
+        return Err(if zip.limit_exceeded() {
             "表格文件坏了"
         } else {
             "不是 Excel 表格"
         }
-    })?;
-    let book = xml(&book_text)?;
-    let rels_text = zip.text("xl/_rels/workbook.xml.rels").unwrap_or_default();
-    if zip.limit_exceeded() {
-        return Err("表格文件坏了".into());
+        .into());
+    };
+    if lenient && parts.is_empty() {
+        let mut discovered: Vec<(usize, String)> = zip
+            .entry_names_normalized()
+            .into_iter()
+            .filter_map(|name| {
+                let lower = name.to_ascii_lowercase();
+                let num_str = lower
+                    .strip_prefix("xl/worksheets/sheet")?
+                    .strip_suffix(".xml")?;
+                let num = num_str.parse::<usize>().ok()?;
+                Some((num, name))
+            })
+            .collect();
+        discovered.sort_by_key(|(n, _)| *n);
+        for (n, path) in discovered {
+            parts.push((format!("Sheet{n}"), path, false));
+        }
     }
-    let rels = xml(if rels_text.is_empty() {
-        "<r/>"
-    } else {
-        &rels_text
-    })?;
-    let targets: HashMap<&str, &str> = rels
-        .descendants()
-        .filter(|n| n.tag_name().name() == "Relationship")
-        .filter_map(|n| Some((attr(n, "Id")?, attr(n, "Target")?)))
-        .collect();
-    Ok(book
-        .descendants()
-        .filter(|n| n.tag_name().name() == "sheet")
-        .filter_map(|n| {
-            let target = targets.get(attr(n, "id")?)?;
-            Some((
-                attr(n, "name")?.to_owned(),
-                beside("xl/workbook.xml", target),
-                matches!(attr(n, "state"), Some("hidden" | "veryHidden")),
-            ))
-        })
-        .collect())
+    Ok(parts)
 }
 
 fn theme(zip: &Zip) -> Vec<u32> {
@@ -770,34 +839,59 @@ fn date1904(zip: &Zip) -> bool {
 }
 
 fn excel(bytes: &[u8]) -> Result<Book, String> {
-    let zip = Zip::open(bytes).ok_or("不是 Excel 表格，或者文件坏了")?;
+    excel_with_options(bytes, None, TEXT_LIMIT, false)
+}
+
+fn excel_with_options(
+    bytes: &[u8],
+    zip_limits: Option<ZipLimits>,
+    text_limit: usize,
+    lenient: bool,
+) -> Result<Book, String> {
+    let zip = match zip_limits {
+        Some(limits) => Zip::open_with_limits(bytes, limits).map_err(|e| e.to_string())?,
+        None => Zip::open(bytes).ok_or("不是 Excel 表格，或者文件坏了")?,
+    };
     let date1904 = date1904(&zip);
     // What a stored date adds up to in the 1900 days the formats count in.
     let shift = if date1904 { format::DAYS_1904 } else { 0.0 };
     let theme = theme(&zip);
     let styles = styles(&zip, &theme);
-    let strings: Vec<String> = match zip.text("xl/sharedStrings.xml") {
+    let strings_xml = if lenient {
+        zip.read_string_lossy("xl/sharedStrings.xml", true)
+            .map_err(|e| e.to_string())?
+    } else {
+        zip.text("xl/sharedStrings.xml")
+    };
+    let strings: Vec<String> = match strings_xml {
         Some(text) => {
             let doc = xml(&text)?;
             kids(doc.root_element(), "si").map(plain).collect()
         }
         None => vec![],
     };
-    if zip.limit_exceeded() {
+    if !lenient && zip.limit_exceeded() {
         return Err("表格文件坏了".into());
     }
     let mut total = 0usize;
     let mut letters = 0usize;
     let mut sheets = Vec::new();
-    for (name, part, hidden) in sheet_parts(&zip)? {
+    for (name, part, hidden) in sheet_parts(&zip, lenient)? {
         if hidden {
             continue;
         }
         // A chart sheet or a missing part reads as an empty sheet, so the tabs stay the workbook's.
-        let text = zip.text(&part).unwrap_or_default();
-        if zip.limit_exceeded() {
-            return Err("表格文件坏了".into());
-        }
+        let text = if lenient {
+            zip.read_string_lossy(&part, true)
+                .map_err(|e| e.to_string())?
+                .unwrap_or_default()
+        } else {
+            let t = zip.text(&part).unwrap_or_default();
+            if zip.limit_exceeded() {
+                return Err("表格文件坏了".into());
+            }
+            t
+        };
         let mut sheet = Sheet {
             name,
             part,
@@ -956,9 +1050,16 @@ fn excel(bytes: &[u8]) -> Result<Book, String> {
                     // One shared string can stand in a great many cells, so the text is counted
                     // as the cells hold it, not as the file does.
                     let next_letters = letters.saturating_add(text.len()).saturating_add(input_len);
-                    if total >= CELL_LIMIT || next_letters > TEXT_LIMIT {
-                        sheet.cut = true;
-                        break 'rows;
+                    let mut text = text;
+                    if total >= CELL_LIMIT || next_letters > text_limit {
+                        if lenient && letters == 0 && text_limit > 0 && !text.is_empty() {
+                            let end = text.floor_char_boundary(text_limit);
+                            text = Cow::Owned(text[..end].to_owned());
+                            sheet.cut = true;
+                        } else {
+                            sheet.cut = true;
+                            break 'rows;
+                        }
                     }
                     letters = next_letters;
                     let text = text.into_owned();
@@ -1144,7 +1245,7 @@ fn start_tag<'a>(text: &'a str, node: roxmltree::Node) -> (std::borrow::Cow<'a, 
 
 fn write_excel(bytes: &[u8], edits: &[Edit]) -> Result<Vec<u8>, String> {
     let zip = Zip::open(bytes).ok_or("不是 Excel 表格，或者文件坏了")?;
-    let parts = sheet_parts(&zip)?;
+    let parts = sheet_parts(&zip, false)?;
     let styles = styles(&zip, &[]);
     let shift = if date1904(&zip) {
         format::DAYS_1904

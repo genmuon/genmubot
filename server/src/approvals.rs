@@ -832,12 +832,6 @@ fn valid_mode(mode: &str) -> &'static str {
     MODES.into_iter().find(|m| *m == mode).unwrap_or(MODES[0])
 }
 
-pub fn saved_modes_all(c: &Connection) -> rusqlite::Result<HashMap<String, String>> {
-    let mut stmt = c.prepare_cached("SELECT bot_id, mode FROM bot_approval_modes")?;
-    let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
-    rows.collect()
-}
-
 pub fn mode_from_saved(saved: &str) -> &'static str {
     if saved.trim_start().starts_with('{') {
         let configured: Value = serde_json::from_str(saved).unwrap_or_default();
@@ -1542,21 +1536,6 @@ pub(crate) struct TeamPending {
     other_approvals: i64,
     private_approvals: i64,
     other_private_approvals: i64,
-}
-
-pub fn team_pending_counts(
-    c: &Connection,
-    bot: &str,
-    reader: &str,
-    main_tab: &str,
-) -> rusqlite::Result<Value> {
-    let mut counts = team_pending_for(
-        c,
-        crate::default_policy_hooks(),
-        reader,
-        HashMap::from([(bot, main_tab)]),
-    )?;
-    Ok(json!(counts.remove(bot).unwrap_or_default()))
 }
 
 /// Each card is scoped to its owning Bot. Questions belong to the person who

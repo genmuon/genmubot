@@ -173,7 +173,7 @@ fn heard(message: &Value) -> Option<Heard> {
 }
 
 pub(super) async fn listen(a: App, bot: String, id: String, discord: Discord) {
-    let client = Client::Discord(discord.clone());
+    let client: Client = Arc::new(discord.clone());
     let mut wait = FIRST_WAIT;
     while serving(&a, &bot, Kind::Discord, &id) {
         if !a.hooks.policy().accepting_work(&a) {

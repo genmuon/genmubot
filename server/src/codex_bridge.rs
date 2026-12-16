@@ -933,6 +933,57 @@ where
     }
 }
 
+/// Runs `operation` under the turn's cancellation signals, ignoring benign I/O errors (such as a
+/// closed stderr/stdout pipe at teardown) while still propagating Stop/Policy/RunLimit signals.
+async fn cancellable_best_effort<F>(
+    operation: impl std::future::Future<Output = std::io::Result<()>>,
+    stop: &mut tokio::sync::watch::Receiver<bool>,
+    policy_changed: std::pin::Pin<&mut F>,
+    run_limit: std::pin::Pin<&mut tokio::time::Sleep>,
+) -> Result<(), TurnError>
+where
+    F: std::future::Future<Output = ()>,
+{
+    match cancellable_io(operation, stop, policy_changed, run_limit).await {
+        Ok(()) | Err(TurnError::Io(_)) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Awaits `fut` while forwarding any stderr lines and honoring Stop/Policy/RunLimit cancellation.
+async fn cancellable_with_stderr<F, Out, T>(
+    fut: impl std::future::Future<Output = T>,
+    err_rx: &mut tokio::sync::mpsc::Receiver<String>,
+    err: &mut Out,
+    stop: &mut tokio::sync::watch::Receiver<bool>,
+    mut policy_changed: std::pin::Pin<&mut F>,
+    mut run_limit: std::pin::Pin<&mut tokio::time::Sleep>,
+) -> Result<T, TurnError>
+where
+    F: std::future::Future<Output = ()>,
+    Out: tokio::io::AsyncWrite + Unpin,
+{
+    tokio::pin!(fut);
+    loop {
+        tokio::select! {
+            biased;
+            _ = stop.changed() => return Err(TurnError::Stopped),
+            _ = &mut policy_changed => return Err(TurnError::PolicyChanged),
+            _ = &mut run_limit => return Err(TurnError::RunLimit),
+            Some(stderr_line) = err_rx.recv() => {
+                cancellable_best_effort(
+                    err.write_all(format!("{stderr_line}\n").as_bytes()),
+                    stop,
+                    policy_changed.as_mut(),
+                    run_limit.as_mut(),
+                )
+                .await?;
+            }
+            res = &mut fut => return Ok(res),
+        }
+    }
+}
+
 type StdoutItem = Result<Option<String>, String>;
 
 struct StdoutState {
@@ -1271,41 +1322,38 @@ impl WarmCodex {
             )
             .await?;
 
-            let line = loop {
-                tokio::select! {
-                    biased;
-                    _ = stop.changed() => return Err(TurnError::Stopped),
-                    _ = &mut policy_changed => return Err(TurnError::PolicyChanged),
-                    _ = &mut run_limit => return Err(TurnError::RunLimit),
-                    Some(stderr_line) = err_rx.recv() => {
-                        match cancellable_io(
-                            err.write_all(format!("{stderr_line}\n").as_bytes()),
-                            stop,
-                            policy_changed.as_mut(),
-                            run_limit.as_mut(),
-                        )
-                        .await
-                        {
-                            Ok(()) | Err(TurnError::Io(_)) => {}
-                            Err(e) => return Err(e),
-                        }
+            enum NextEvent {
+                Steer(String),
+                Stdout(Option<StdoutItem>),
+            }
+            let steering_ready = self.bridge.steering_ready();
+            let event = cancellable_with_stderr(
+                async {
+                    tokio::select! {
+                        biased;
+                        input = inputs.next(), if steering_ready => NextEvent::Steer(input.text),
+                        next = stdout_rx.recv() => NextEvent::Stdout(next),
                     }
-                    input = inputs.next(), if self.bridge.steering_ready() => {
-                        pending.push(self.bridge.steer(input.text));
-                        continue 'send;
-                    }
-                    next = stdout_rx.recv() => {
-                        match next {
-                            Some(Ok(Some(line))) => break line,
-                            Some(Ok(None)) | None => {
-                                return Err(TurnError::Closed(
-                                    "Codex app server closed before the turn ended".into(),
-                                ));
-                            }
-                            Some(Err(e)) => return Err(TurnError::Io(e)),
-                        }
-                    }
+                },
+                &mut err_rx,
+                &mut err,
+                stop,
+                policy_changed.as_mut(),
+                run_limit.as_mut(),
+            )
+            .await?;
+            let line = match event {
+                NextEvent::Steer(text) => {
+                    pending.push(self.bridge.steer(text));
+                    continue 'send;
                 }
+                NextEvent::Stdout(Some(Ok(Some(line)))) => line,
+                NextEvent::Stdout(Some(Ok(None)) | None) => {
+                    return Err(TurnError::Closed(
+                        "Codex app server closed before the turn ended".into(),
+                    ));
+                }
+                NextEvent::Stdout(Some(Err(e))) => return Err(TurnError::Io(e)),
             };
             let Ok(message) = serde_json::from_str::<Value>(&line) else {
                 continue;
@@ -1333,30 +1381,15 @@ impl WarmCodex {
                 let allowed = if asking.tool == "Network" {
                     false
                 } else {
-                    let ask_fut = self.lease.ask_permission(asking.tool, asking.input.clone());
-                    tokio::pin!(ask_fut);
-                    loop {
-                        tokio::select! {
-                            biased;
-                            _ = stop.changed() => return Err(TurnError::Stopped),
-                            _ = &mut policy_changed => return Err(TurnError::PolicyChanged),
-                            _ = &mut run_limit => return Err(TurnError::RunLimit),
-                            Some(stderr_line) = err_rx.recv() => {
-                                match cancellable_io(
-                                    err.write_all(format!("{stderr_line}\n").as_bytes()),
-                                    stop,
-                                    policy_changed.as_mut(),
-                                    run_limit.as_mut(),
-                                )
-                                .await
-                                {
-                                    Ok(()) | Err(TurnError::Io(_)) => {}
-                                    Err(e) => return Err(e),
-                                }
-                            }
-                            allowed = &mut ask_fut => break allowed,
-                        }
-                    }
+                    cancellable_with_stderr(
+                        self.lease.ask_permission(asking.tool, asking.input.clone()),
+                        &mut err_rx,
+                        &mut err,
+                        stop,
+                        policy_changed.as_mut(),
+                        run_limit.as_mut(),
+                    )
+                    .await?
                 };
                 pending.push(reply(asking, allowed));
             }
@@ -1370,40 +1403,28 @@ impl WarmCodex {
                         }
                     }
                     while let Ok(stderr_line) = err_rx.try_recv() {
-                        match cancellable_io(
+                        cancellable_best_effort(
                             err.write_all(format!("{stderr_line}\n").as_bytes()),
                             stop,
                             policy_changed.as_mut(),
                             run_limit.as_mut(),
                         )
-                        .await
-                        {
-                            Ok(()) | Err(TurnError::Io(_)) => {}
-                            Err(e) => return Err(e),
-                        }
+                        .await?;
                     }
-                    match cancellable_io(
+                    cancellable_best_effort(
                         out.flush(),
                         stop,
                         policy_changed.as_mut(),
                         run_limit.as_mut(),
                     )
-                    .await
-                    {
-                        Ok(()) | Err(TurnError::Io(_)) => {}
-                        Err(e) => return Err(e),
-                    }
-                    match cancellable_io(
+                    .await?;
+                    cancellable_best_effort(
                         err.flush(),
                         stop,
                         policy_changed.as_mut(),
                         run_limit.as_mut(),
                     )
-                    .await
-                    {
-                        Ok(()) | Err(TurnError::Io(_)) => {}
-                        Err(e) => return Err(e),
-                    }
+                    .await?;
                     return Ok(TurnResult {
                         thread_id: self.active_thread_id.clone(),
                     });

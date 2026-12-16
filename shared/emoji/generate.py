@@ -30,6 +30,6 @@ allowed=[e['emoji'] for x in entries for e in [x,*x['variants']]]
 assert len(allowed)==len(set(allowed))
 assert set(allowed)==set(canonical.values()), 'Every fully-qualified RGI emoji must be reachable'
 metadata={'emojibase':'17.0.0','unicode':'17.0','cldr':'48','count':len(allowed),'baseCount':len(entries),'emojiTestSha256':hashlib.sha256(unicode_file.read_bytes()).hexdigest(),'source':'https://www.unicode.org/Public/17.0.0/emoji/emoji-test.txt'}
-for path,value in [(root/'shared/emoji/catalog.json',entries),(root/'shared/emoji-allowed.json',allowed),(root/'shared/emoji/metadata.json',metadata)]:
+for path,value in [(root/'shared/emoji/catalog.json',entries),(root/'shared/emoji-allowed.json',allowed)]:
     path.write_text(json.dumps(value,ensure_ascii=False,separators=(',',':'))+'\n')
 print(metadata)

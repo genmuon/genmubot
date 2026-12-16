@@ -362,7 +362,6 @@ mod imp {
     use tokio::sync::{mpsc, oneshot};
     use windows_sys::core::{GUID, HRESULT};
     use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE, RECT};
-    use windows_sys::Win32::Graphics::Gdi::*;
     use windows_sys::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
         COINIT_MULTITHREADED,
@@ -371,7 +370,6 @@ mod imp {
     use windows_sys::Win32::UI::HiDpi::{
         SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
     };
-    use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
     fn guid_eq(a: &GUID, b: &GUID) -> bool {
         a.data1 == b.data1 && a.data2 == b.data2 && a.data3 == b.data3 && a.data4 == b.data4
@@ -1014,112 +1012,15 @@ mod imp {
         }
 
         fn capture(&self, bgra: &mut Vec<u8>) -> bool {
-            let tw = self.dst_width as i32;
-            let th = self.dst_height as i32;
-            bgra.resize(self.dst_width as usize * self.dst_height as usize * 4, 0);
-            // SAFETY: each GDI handle is null-checked and released on every path; GetDIBits writes
-            // dst_height top-down rows of 32-bit pixels into `bgra`, sized for exactly that above.
-            unsafe {
-                let screen = GetDC(null_mut());
-                if screen.is_null() {
-                    return false;
-                }
-                let memory = CreateCompatibleDC(screen);
-                if memory.is_null() {
-                    ReleaseDC(null_mut(), screen);
-                    return false;
-                }
-                let bitmap = CreateCompatibleBitmap(screen, tw, th);
-                if bitmap.is_null() {
-                    DeleteDC(memory);
-                    ReleaseDC(null_mut(), screen);
-                    return false;
-                }
-                let old = SelectObject(memory, bitmap);
-                SetStretchBltMode(memory, HALFTONE);
-                SetBrushOrgEx(memory, 0, 0, null_mut());
-                let mut copied = StretchBlt(
-                    memory,
-                    0,
-                    0,
-                    tw,
-                    th,
-                    screen,
-                    self.origin_x,
-                    self.origin_y,
-                    self.src_width,
-                    self.src_height,
-                    SRCCOPY | CAPTUREBLT,
-                ) != 0;
-                let mut cursor = CURSORINFO {
-                    cbSize: size_of::<CURSORINFO>() as u32,
-                    ..Default::default()
-                };
-                if copied && GetCursorInfo(&mut cursor) != 0 && (cursor.flags & CURSOR_SHOWING) != 0
-                {
-                    let mut icon_info = ICONINFO::default();
-                    let (hot_x, hot_y) = if GetIconInfo(cursor.hCursor, &mut icon_info) != 0 {
-                        if !icon_info.hbmMask.is_null() {
-                            DeleteObject(icon_info.hbmMask.cast());
-                        }
-                        if !icon_info.hbmColor.is_null() {
-                            DeleteObject(icon_info.hbmColor.cast());
-                        }
-                        (icon_info.xHotspot as i32, icon_info.yHotspot as i32)
-                    } else {
-                        (0, 0)
-                    };
-                    let rel_x = cursor.ptScreenPos.x - self.origin_x - hot_x;
-                    let rel_y = cursor.ptScreenPos.y - self.origin_y - hot_y;
-                    let scale_x = f64::from(tw) / f64::from(self.src_width);
-                    let scale_y = f64::from(th) / f64::from(self.src_height);
-                    if rel_x >= -64
-                        && rel_x < self.src_width + 64
-                        && rel_y >= -64
-                        && rel_y < self.src_height + 64
-                    {
-                        DrawIconEx(
-                            memory,
-                            (f64::from(rel_x) * scale_x) as i32,
-                            (f64::from(rel_y) * scale_y) as i32,
-                            cursor.hCursor,
-                            0,
-                            0,
-                            0,
-                            null_mut(),
-                            DI_NORMAL,
-                        );
-                    }
-                }
-                SelectObject(memory, old);
-                if copied {
-                    let mut info = BITMAPINFO {
-                        bmiHeader: BITMAPINFOHEADER {
-                            biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                            biWidth: tw,
-                            biHeight: -th,
-                            biPlanes: 1,
-                            biBitCount: 32,
-                            biCompression: BI_RGB,
-                            ..Default::default()
-                        },
-                        ..Default::default()
-                    };
-                    copied = GetDIBits(
-                        memory,
-                        bitmap,
-                        0,
-                        self.dst_height,
-                        bgra.as_mut_ptr().cast(),
-                        &mut info,
-                        DIB_RGB_COLORS,
-                    ) != 0;
-                }
-                DeleteObject(bitmap);
-                DeleteDC(memory);
-                ReleaseDC(null_mut(), screen);
-                copied
-            }
+            super::super::windows::capture_region_bgra(
+                self.origin_x,
+                self.origin_y,
+                self.src_width,
+                self.src_height,
+                self.dst_width as i32,
+                self.dst_height as i32,
+                bgra,
+            )
         }
     }
 

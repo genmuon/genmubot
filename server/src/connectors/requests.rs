@@ -531,6 +531,7 @@ impl Hub {
     /// The tool list as a Bot can take it in. A CLI drops a tool answer past ~25k tokens, and
     /// Futu's 100-odd tools are ~200 KB, so a long list comes as names and one-line summaries;
     /// the Bot then asks for the few it will call by name, with their full parameters.
+    #[cfg(test)]
     pub async fn tools_for_bot(
         &self,
         a: &crate::App,
@@ -1893,45 +1894,7 @@ fn resolve_windows_command(
 fn attach_kill_on_close_job(
     child: &tokio::process::Child,
 ) -> std::io::Result<std::os::windows::io::OwnedHandle> {
-    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-    use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    };
-
-    // SAFETY: null security attributes and a null name are documented as valid (default, unnamed).
-    let raw = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
-    if raw.is_null() {
-        return Err(std::io::Error::last_os_error());
-    }
-    // The unnamed job handle is not inheritable. Dropping it terminates the process tree.
-    // SAFETY: `raw` is a non-null handle CreateJobObjectW just returned and nothing else owns it.
-    let job = unsafe { OwnedHandle::from_raw_handle(raw) };
-    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-    // SAFETY: `job` is a live job handle, and the pointer and size both describe `limits`, the
-    // struct this info class expects, which outlives the call.
-    if unsafe {
-        SetInformationJobObject(
-            job.as_raw_handle(),
-            JobObjectExtendedLimitInformation,
-            std::ptr::from_ref(&limits).cast(),
-            std::mem::size_of_val(&limits) as u32,
-        )
-    } == 0
-    {
-        return Err(std::io::Error::last_os_error());
-    }
-    let handle = child
-        .raw_handle()
-        .ok_or_else(|| std::io::Error::other("Missing stdio MCP process handle"))?;
-    // SAFETY: both handles are live: `job` is owned here, and `handle` is the process handle that
-    // the borrowed `child` keeps open (raw_handle returns None once it has been reaped).
-    if unsafe { AssignProcessToJobObject(job.as_raw_handle(), handle) } == 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(job)
+    crate::runner::windows::attach_kill_on_close_job(child, "Missing stdio MCP process handle")
 }
 
 fn is_jsonrpc_response(msg: &Value, expected_id: u64) -> bool {

@@ -181,7 +181,7 @@ impl SyncHub {
         self.wait_permits.try_acquire()
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn bump_all(&self) {
         self.boot.fetch_add(1, Ordering::SeqCst);
         self.bots.fetch_add(1, Ordering::SeqCst);

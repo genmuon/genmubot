@@ -310,7 +310,12 @@ pub(super) async fn dress_up(
     if !photo.starts_with(&[0xff, 0xd8]) || look.len() > 512 {
         return Err(bad("这不是 JPEG 图片"));
     }
-    let Some(Client::Telegram(api)) = client_of(&a, &bot, Kind::Telegram) else {
+    let Some(api) = a
+        .connectors
+        .store
+        .get(&Kind::Telegram.vault(&bot))
+        .and_then(|entry| entry.fields.get("token").map(|token| Api::new(token)))
+    else {
         return Err(bad("这个 Bot 没有连接 Telegram"));
     };
     let name: String =
@@ -475,7 +480,7 @@ async fn process_update(
 }
 
 pub(super) async fn listen(a: App, bot: String, id: String, api: Api) {
-    let client = Client::Telegram(api.clone());
+    let client: Client = Arc::new(api.clone());
     while !a.shutting_down.load(Ordering::SeqCst) {
         let current = link(&a.db(), &bot, Kind::Telegram);
         let current = match current {

@@ -290,7 +290,7 @@ pub(super) fn create_link(name: &str) -> String {
 }
 
 pub(super) async fn listen(a: App, bot: String, id: String, slack: Slack) {
-    let client = Client::Slack(slack.clone());
+    let client: Client = Arc::new(slack.clone());
     let mut wait = FIRST_WAIT;
     while serving(&a, &bot, Kind::Slack, &id) {
         if !a.hooks.policy().accepting_work(&a) {

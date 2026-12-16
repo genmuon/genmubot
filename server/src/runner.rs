@@ -1723,14 +1723,15 @@ pub async fn run(
             None => (None, None),
         };
         let credential = (!vendor.key.is_empty()).then(|| vendor.key.clone());
-        bridge_stdin = Some(crate::api_bridge::encode_launch_envelope(
-            &crate::api_bridge::LaunchEnvelope {
+        bridge_stdin = Some(
+            crate::api_bridge::LaunchEnvelope {
                 prompt: prompt.to_string(),
                 credential,
                 lease_endpoint,
                 lease_token,
-            },
-        )?);
+            }
+            .encode(crate::api_bridge::LAUNCH_ENVELOPE_PREFIX, "API")?,
+        );
         let mut blocked_ports = loopback_ports(launch.origins);
         let default_port = crate::port();
         if !blocked_ports.contains(&default_port) {
@@ -1912,14 +1913,15 @@ pub async fn run(
                 Some(cfg) => (Some(cfg.endpoint), Some(cfg.token)),
                 None => (None, None),
             };
-            bridge_stdin = Some(crate::gemini_bridge::encode_launch_envelope(
-                &crate::gemini_bridge::LaunchEnvelope {
+            bridge_stdin = Some(
+                crate::gemini_bridge::LaunchEnvelope {
                     prompt: prompt.to_string(),
                     credential: Some(vendor.key.clone()),
                     lease_endpoint,
                     lease_token,
-                },
-            )?);
+                }
+                .encode(crate::gemini_bridge::LAUNCH_ENVELOPE_PREFIX, "Gemini")?,
+            );
         }
         // Windows always pipes stdin (`windows::start`). Built-in gemini-bridge always reads stdin.
         piped = if live_claude.is_some() {

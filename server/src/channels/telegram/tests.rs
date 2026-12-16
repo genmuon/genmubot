@@ -68,7 +68,7 @@ fn paired(a: &App) -> Option<String> {
 }
 /// One update, as the poll takes it.
 async fn take(a: &App, api: &Api, update: &Value) {
-    process_update(a, "b", "l", api, &Client::Telegram(api.clone()), update).await;
+    process_update(a, "b", "l", api, &(Arc::new(api.clone()) as Client), update).await;
 }
 #[tokio::test]
 async fn only_the_chat_with_the_code_is_ever_heard() {
@@ -154,7 +154,7 @@ async fn a_conflicting_telegram_link_does_not_clear_the_webhook() {
         )
         .unwrap();
     let (api, calls) = fake_telegram().await;
-    let error = connect_client(a, "other".into(), Client::Telegram(api), "1:t", "", None)
+    let error = connect_client(a, "other".into(), Arc::new(api) as Client, "1:t", "", None)
         .await
         .unwrap_err();
     assert_eq!(error.0, StatusCode::CONFLICT);
@@ -448,13 +448,13 @@ async fn a_lost_connection_retries_but_a_refusal_moves_on() {
         base: "http://127.0.0.1:1".into(),
         token: "1:t".into(),
     };
-    let down = Client::Telegram(down);
+    let down = Arc::new(down) as Client;
     assert_eq!(
         deliver(&a, &down, "1", Out::Text("x".into())).await,
         Delivery::Retry
     );
     let (api, calls) = fake_telegram().await;
-    let api = Client::Telegram(api);
+    let api = Arc::new(api) as Client;
     assert_eq!(
         deliver(&a, &api, "42", Out::Text("**x**".into())).await,
         Delivery::Done
@@ -574,7 +574,7 @@ async fn a_link_made_before_format_11_keeps_its_chat_and_its_place() {
         token: "1:t".into(),
     };
     let mock = tokio::spawn(async move { axum::serve(listener, telegram).await });
-    assert!(speak_once(&a, "b", "l", &Client::Telegram(api.clone()), &mut None).await);
+    assert!(speak_once(&a, "b", "l", &(Arc::new(api.clone()) as Client), &mut None).await);
     let said = (
         "sendMessage".to_owned(),
         r#"{"chat_id":4200000000042,"text":"新回复"}"#.to_owned(),
@@ -664,7 +664,7 @@ async fn telegram_approval_sends_inline_buttons_and_resolves_callback_only_from_
     }
 
     // 1. speak_once sends sendMessage with inline_keyboard approve/reject callback_data.
-    assert!(speak_once(&a, "b", "l", &Client::Telegram(api.clone()), &mut None).await);
+    assert!(speak_once(&a, "b", "l", &(Arc::new(api.clone()) as Client), &mut None).await);
     {
         let sent = calls.lock().unwrap();
         assert_eq!(sent.len(), 1);
@@ -868,7 +868,7 @@ async fn telegram_approval_preserves_globs_truncates_callback_answer_and_rejects
         )
         .unwrap();
     }
-    assert!(speak_once(&a, "b", "l", &Client::Telegram(api.clone()), &mut None).await);
+    assert!(speak_once(&a, "b", "l", &(Arc::new(api.clone()) as Client), &mut None).await);
     {
         let sent = calls.lock().unwrap();
         assert_eq!(sent.len(), 1);

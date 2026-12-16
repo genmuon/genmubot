@@ -4821,7 +4821,7 @@ async fn personal_receipts_clear_empty_manual_and_legacy_dots_and_skip_silent_or
     {
         let c = a.db();
         let stopped = insert_from(&a, &c, "b", "stop", "stop", "stop", "{}", "user").unwrap();
-        crate::finish_task(&a, &c, &stopped, Err(crate::quota::STOPPED.into())).unwrap();
+        crate::finish_task(&a, &c, &stopped, Err(crate::runner::STOPPED.into())).unwrap();
         let quiet = insert_from(&a, &c, "b", "check", "check", "check", "{}", "quiet").unwrap();
         event(&c, &quiet, "output", json!({"type":"item.completed","item":{"type":"agent_message","text":routines::SILENT}})).unwrap();
         crate::finish_task(&a, &c, &quiet, Ok(())).unwrap();

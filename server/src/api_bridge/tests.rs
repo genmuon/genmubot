@@ -1124,15 +1124,16 @@ fn session_persistence_trims_cleanly_to_max_saved_turns() {
 
 #[test]
 fn launch_envelope_roundtrips_and_validates_base_url() {
-    let encoded = encode_launch_envelope(&LaunchEnvelope {
+    let encoded = LaunchEnvelope {
         prompt: "hello".into(),
         credential: Some("sk-secret-123".into()),
         lease_endpoint: Some("http://127.0.0.1:9999".into()),
         lease_token: Some("tok-abc".into()),
-    })
+    }
+    .encode(LAUNCH_ENVELOPE_PREFIX, "API")
     .unwrap();
     assert!(encoded.starts_with(LAUNCH_ENVELOPE_PREFIX));
-    let decoded = decode_launch_stdin(encoded).unwrap();
+    let decoded = LaunchEnvelope::decode(encoded, LAUNCH_ENVELOPE_PREFIX, "API").unwrap();
     assert_eq!(decoded.prompt, "hello");
     assert_eq!(decoded.credential.as_deref(), Some("sk-secret-123"));
     assert_eq!(
@@ -1142,7 +1143,8 @@ fn launch_envelope_roundtrips_and_validates_base_url() {
     assert_eq!(decoded.lease_token.as_deref(), Some("tok-abc"));
 
     // Plain prompt fallback works when envelope prefix is absent.
-    let plain = decode_launch_stdin("plain prompt".into()).unwrap();
+    let plain =
+        LaunchEnvelope::decode("plain prompt".into(), LAUNCH_ENVELOPE_PREFIX, "API").unwrap();
     assert_eq!(plain.prompt, "plain prompt");
     assert!(plain.credential.is_none());
 
@@ -1169,14 +1171,15 @@ fn launch_envelope_roundtrips_and_validates_base_url() {
 #[tokio::test]
 async fn keyless_openai_local_run_omits_auth_header_and_decodes_empty_envelope() {
     // Keyless launch envelope (credential: None) roundtrips cleanly.
-    let encoded = encode_launch_envelope(&LaunchEnvelope {
+    let encoded = LaunchEnvelope {
         prompt: "hi ollama".into(),
         credential: None,
         lease_endpoint: None,
         lease_token: None,
-    })
+    }
+    .encode(LAUNCH_ENVELOPE_PREFIX, "API")
     .unwrap();
-    let decoded = decode_launch_stdin(encoded).unwrap();
+    let decoded = LaunchEnvelope::decode(encoded, LAUNCH_ENVELOPE_PREFIX, "API").unwrap();
     assert_eq!(decoded.prompt, "hi ollama");
     assert!(decoded.credential.is_none());
 
