@@ -42,6 +42,7 @@ pub struct Link {
     pub shared: Arc<Mutex<Shared>>,
     wake: Arc<Condvar>,
     news: Arc<AtomicBool>,
+    #[cfg(any(test, feature = "test-support"))]
     on_news: Option<Arc<dyn Fn() + Send + Sync>>,
     client: String,
 }
@@ -146,12 +147,14 @@ impl Link {
             })),
             wake: Arc::new(Condvar::new()),
             news: Arc::new(AtomicBool::new(false)),
+            #[cfg(any(test, feature = "test-support"))]
             on_news: None,
             client: "here".into(),
         }
     }
 
     /// A detached document with a wake callback invoked by [`Link::notify_news`]: for tests.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn detached_with_wake(
         path: &str,
         replica: Replica,
@@ -171,6 +174,7 @@ impl Link {
     }
 
     /// Signals that news arrived and invokes any registered wake callback: for tests.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn notify_news(&self) {
         self.news.store(true, Ordering::Relaxed);
         if let Some(wake) = &self.on_news {
@@ -207,6 +211,7 @@ impl Link {
             })),
             wake: Arc::new(Condvar::new()),
             news: Arc::new(AtomicBool::new(false)),
+            #[cfg(any(test, feature = "test-support"))]
             on_news: on_news.clone(),
             client: uuid::Uuid::new_v4().to_string(),
         };

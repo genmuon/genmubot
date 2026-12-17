@@ -98,8 +98,7 @@ extension ComputerUseService {
         elementIndex: String,
         text: String,
         prefix: String?,
-        suffix: String?,
-        selection: TextSelectionMode
+        suffix: String?
     ) throws -> ToolCallResult {
         let snapshot = try currentSnapshot(for: query)
         let record = try lookupElement(snapshot: snapshot, index: elementIndex)
@@ -112,10 +111,8 @@ extension ComputerUseService {
             throw ComputerUseError.message(selectTextUnreadableValueErrorMessage(elementIndex: elementIndex))
         }
         let target = try resolveTextSelection(value: value, text: text, prefix: prefix, suffix: suffix,
-                                             selection: selection, elementIndex: elementIndex)
-        var settable = DarwinBoolean(false)
-        guard AXUIElementIsAttributeSettable(element, kAXSelectedTextRangeAttribute as CFString, &settable) == .success,
-              settable.boolValue else {
+                                             elementIndex: elementIndex)
+        guard isSettable(of: element, attribute: kAXSelectedTextRangeAttribute) else {
             throw ComputerUseError.message("element \(elementIndex) does not support setting an accessibility text range")
         }
         try applyVerifiedTextSelection(
@@ -129,18 +126,12 @@ extension ComputerUseService {
     }
 
     private func resolveTextSelection(value: String, text: String, prefix: String?, suffix: String?,
-                                      selection: TextSelectionMode, elementIndex: String) throws -> TextSelectionTarget {
+                                      elementIndex: String) throws -> TextSelectionTarget {
         do {
-            return try TextSelectionResolver.resolve(value: value, text: text, prefix: prefix, suffix: suffix, selection: selection)
+            return try TextSelectionResolver.resolve(value: value, text: text, prefix: prefix, suffix: suffix)
         } catch let error as TextSelectionResolverError {
             throw ComputerUseError.message(selectTextErrorMessage(error, elementIndex: elementIndex))
         }
-    }
-
-    func isSettable(element: AXUIElement, attribute: String) -> Bool {
-        var settable: DarwinBoolean = false
-        let result = AXUIElementIsAttributeSettable(element, attribute as CFString, &settable)
-        return result == .success && settable.boolValue
     }
 
     private func isSettableForSetValue(element: AXUIElement, attribute: String) throws -> Bool {
@@ -160,30 +151,20 @@ extension ComputerUseService {
         }
     }
 
-    private func selectedRange(of element: AXUIElement) -> CFRange? {
-        var raw: CFTypeRef?
-        var range = CFRange()
-        guard AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &raw) == .success,
-              let raw, CFGetTypeID(raw) == AXValueGetTypeID(),
-              AXValueGetType(raw as! AXValue) == .cfRange,
-              AXValueGetValue(raw as! AXValue, .cfRange, &range) else { return nil }
-        return range
-    }
-
     private func typeTextUsingAccessibility(_ text: String, on element: AXUIElement, pid: pid_t) throws -> Bool {
         let attribute: String
         let value: String
         var caret: Int?
         // SelectedText preserves the selection/caret and rich text. It can be
         // writable even when replacing the entire AXValue is not supported.
-        if isSettable(element: element, attribute: kAXSelectedTextAttribute) {
+        if isSettable(of: element, attribute: kAXSelectedTextAttribute) {
             attribute = kAXSelectedTextAttribute
             value = text
         } else {
-            let valueWritable = isSettable(element: element, attribute: kAXValueAttribute)
-            let rangeWritable = isSettable(element: element, attribute: kAXSelectedTextRangeAttribute)
+            let valueWritable = isSettable(of: element, attribute: kAXValueAttribute)
+            let rangeWritable = isSettable(of: element, attribute: kAXSelectedTextRangeAttribute)
             let originalValue = stringValue(of: element, attribute: kAXValueAttribute)
-            let currentSelection = selectedRange(of: element)
+            let currentSelection = AccessibilityTextSelection.readRange(of: element)
             if inputFallbackDebugEnabled(environment: ProcessInfo.processInfo.environment) {
                 fputs("[genmubot-computer-use] type_text value_writable=\(valueWritable) range_writable=\(rangeWritable) value_readable=\(originalValue != nil) selection_readable=\(currentSelection != nil)\n", stderr)
             }
@@ -194,7 +175,7 @@ extension ComputerUseService {
             let base = editable.isEmpty && !normalizeEditablePlaceholderText(original).isEmpty ? editable : original
             guard let replacement = typedTextReplacement(value: base, selection: selection, text: text) else { return false }
             guard stringValue(of: element, attribute: kAXValueAttribute) == original,
-                  let current = selectedRange(of: element), current.location == selection.location, current.length == selection.length
+                  let current = AccessibilityTextSelection.readRange(of: element), current.location == selection.location, current.length == selection.length
             else { throw ComputerUseError.stateUnavailable("type_text text or selection changed before input. Read the app state and try again.") }
             attribute = kAXValueAttribute
             value = replacement.value
@@ -216,7 +197,7 @@ extension ComputerUseService {
             var range = CFRange(location: caret, length: 0)
             guard let axRange = AXValueCreate(.cfRange, &range),
                   AXUIElementSetAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, axRange) == .success,
-                  let applied = selectedRange(of: element), applied.location == caret, applied.length == 0
+                  let applied = AccessibilityTextSelection.readRange(of: element), applied.location == caret, applied.length == 0
             else { throw ComputerUseError.stateUnavailable("type_text wrote the text but could not restore the caret. Read the current text before retrying.") }
         }
         return true
@@ -230,7 +211,7 @@ extension ComputerUseService {
         return canUseKeyboardTextFallback(
             role: role,
             roleDescription: roleDescription,
-            isValueSettable: isSettable(element: element, attribute: kAXValueAttribute)
+            isValueSettable: isSettable(of: element, attribute: kAXValueAttribute)
         )
     }
 
@@ -282,7 +263,7 @@ extension ComputerUseService {
         }
 
         var values: [String] = []
-        for child in copyChildren(of: element) {
+        for child in copyArray(element, attribute: kAXChildrenAttribute) ?? [] {
             if stringValue(of: child, attribute: kAXRoleAttribute) == kAXStaticTextRole as String,
                let value = stringValue(of: child, attribute: kAXValueAttribute)
                     ?? stringValue(of: child, attribute: kAXTitleAttribute)

@@ -15,7 +15,6 @@ pub use decisions::submit_deployment;
 #[cfg(test)]
 pub use decisions::{answer, edit, reject};
 pub use decisions::{granted, grants, thread_grants};
-pub use decisions::{grants_all, thread_grants_all};
 pub use decisions::{revoke_connector_writes, submit_company_space, submit_prepared};
 
 fn bump_action_sync(a: &App, reply: &Value) {
@@ -136,71 +135,44 @@ fn action_visible_to_channel(
     )
 }
 
-fn localize_channel_error(lang: &str, err: ApiError) -> String {
-    let ApiError(status, msg) = err;
+fn localize_channel_error(lang: &str, ApiError(status, msg): ApiError) -> String {
     if lang == "zh" {
         return msg;
     }
-    match msg.as_str() {
-        "操作和显示的内容不一致" => crate::channels::channel_locale(
-            lang,
-            &msg,
+    let (hant, en) = match msg.as_str() {
+        "操作和显示的内容不一致" => (
             "操作與顯示的內容不一致，請在 Genmubot 中查看",
             "Action details no longer match; please review in Genmubot.",
-        )
-        .to_owned(),
-        "这个操作已过期，请让 Bot 重新提交" => crate::channels::channel_locale(
-            lang,
-            &msg,
+        ),
+        "这个操作已过期，请让 Bot 重新提交" => (
             "這個操作已過期，請讓 Bot 重新提交",
             "This action has expired. Please ask the Bot to submit it again.",
-        )
-        .to_owned(),
-        "这个 Bot 正在部署，请稍后再试。" => crate::channels::channel_locale(
-            lang,
-            &msg,
+        ),
+        "这个 Bot 正在部署，请稍后再试。" => (
             "這個 Bot 正在部署，請稍後再試。",
             "This Bot is currently deploying; please try again later.",
-        )
-        .to_owned(),
-        "保存的 SSH 操作已失效，请重新提交。" => crate::channels::channel_locale(
-            lang,
-            &msg,
+        ),
+        "保存的 SSH 操作已失效，请重新提交。" => (
             "儲存的 SSH 操作已失效，請重新提交。",
             "The saved SSH action is no longer valid; please submit it again.",
-        )
-        .to_owned(),
+        ),
         _ => match status {
-            StatusCode::PAYMENT_REQUIRED => crate::channels::channel_locale(
-                lang,
-                &msg,
+            StatusCode::PAYMENT_REQUIRED => (
                 "額度不足，請在 Genmubot 中查看",
                 "Insufficient quota to run this action. Please check Genmubot.",
-            )
-            .to_owned(),
-            StatusCode::FORBIDDEN => crate::channels::channel_locale(
-                lang,
-                &msg,
+            ),
+            StatusCode::FORBIDDEN => (
                 "沒有權限在此處理該審批，請在 Genmubot 中查看",
                 "You do not have permission to handle this approval here. Please check Genmubot.",
-            )
-            .to_owned(),
-            StatusCode::NOT_FOUND => crate::channels::channel_locale(
-                lang,
-                &msg,
-                "找不到這個待批准操作",
-                "Approval action not found.",
-            )
-            .to_owned(),
-            _ => crate::channels::channel_locale(
-                lang,
-                &msg,
+            ),
+            StatusCode::NOT_FOUND => ("找不到這個待批准操作", "Approval action not found."),
+            _ => (
                 "無法處理該審批，請在 Genmubot 中查看",
                 "Could not process this approval; please review it in Genmubot.",
-            )
-            .to_owned(),
+            ),
         },
-    }
+    };
+    crate::channels::channel_locale(lang, &msg, hant, en).to_owned()
 }
 
 /// Approves or rejects a pending non-question action directly from a paired personal channel.
@@ -221,41 +193,34 @@ pub async fn decide_from_channel(
         let c = a.db.lock().unwrap();
         crate::settings::language(&c).map_or("zh", |(code, _)| code)
     };
+    let tr = |zh: &str, hant, en| crate::channels::channel_locale(lang, zh, hant, en).to_owned();
     if a.hooks.policy().shared(a) {
-        return Err(crate::channels::channel_locale(
-            lang,
+        return Err(tr(
             "团队 Bot 的审批请在 Genmubot 中处理",
             "團隊 Bot 的審批請在 Genmubot 中處理",
             "Team Bot approvals must be handled in Genmubot.",
-        )
-        .to_owned());
+        ));
     }
     if !matches!(channel_kind, "telegram" | "slack" | "discord" | "feishu") {
-        return Err(crate::channels::channel_locale(
-            lang,
+        return Err(tr(
             "不支持的聊天通道",
             "不支援的聊天通道",
             "Unsupported channel.",
-        )
-        .to_owned());
+        ));
     }
     let already_handled = || {
-        crate::channels::channel_locale(
-            lang,
+        tr(
             "该操作已处理，无需重复操作",
             "該操作已處理，無需重複操作",
             "This action has already been handled.",
         )
-        .to_owned()
     };
     let not_found = || {
-        crate::channels::channel_locale(
-            lang,
+        tr(
             "找不到这个待批准操作",
             "找不到這個待批准操作",
             "Approval action not found.",
         )
-        .to_owned()
     };
     let payload_hash = {
         let c = a.db.lock().unwrap();
@@ -269,26 +234,22 @@ pub async fn decide_from_channel(
             return Err(not_found());
         }
         if action["connector"].as_str() == Some(QUESTION) {
-            return Err(crate::channels::channel_locale(
-                lang,
+            return Err(tr(
                 "提问卡片请在对话中直接回复",
                 "提問卡片請在對話中直接回覆",
                 "Please reply directly to answer a question.",
-            )
-            .to_owned());
+            ));
         }
         let task_id = action["task_id"].as_str().unwrap_or_default();
         if !action_visible_to_channel(&c, bot, task_id, action_id, channel_kind).unwrap_or(false) {
             return Err(not_found());
         }
         if channel_inline_refused(a, &action) {
-            return Err(crate::channels::channel_locale(
-                lang,
+            return Err(tr(
                 "该操作需要在 Genmubot 中审核批准",
                 "該操作需要在 Genmubot 中審核批准",
                 "This action requires review and approval in Genmubot.",
-            )
-            .to_owned());
+            ));
         }
         if action["status"].as_str() != Some("pending") {
             if let Some((link_id, msg_id)) = channel_msg {
@@ -304,13 +265,11 @@ pub async fn decide_from_channel(
             return Ok(already_handled());
         }
         if action["expires_at"].as_i64().unwrap_or(0) <= crate::time_util::now() {
-            return Err(crate::channels::channel_locale(
-                lang,
+            return Err(tr(
                 "这个操作已过期，请让 Bot 重新提交",
                 "這個操作已過期，請讓 Bot 重新提交",
                 "This action has expired. Please ask the Bot to submit it again.",
-            )
-            .to_owned());
+            ));
         }
         action["payload_hash"]
             .as_str()
@@ -331,13 +290,11 @@ pub async fn decide_from_channel(
             Err(current) => {
                 if current["status"].as_str() == Some("cancelled") {
                     bump_action_sync(a, &current);
-                    return Err(crate::channels::channel_locale(
-                        lang,
+                    return Err(tr(
                         "该操作已失效并被取消，请让 Bot 重新提交",
                         "該操作已失效並被取消，請讓 Bot 重新提交",
                         "This action is no longer valid and was cancelled. Please ask the Bot to submit it again.",
-                    )
-                    .to_owned());
+                    ));
                 }
                 Ok(already_handled())
             }
@@ -359,13 +316,11 @@ pub async fn decide_from_channel(
                         .flatten()
                     };
                     if final_status.as_deref() == Some("cancelled") {
-                        return Err(crate::channels::channel_locale(
-                            lang,
+                        return Err(tr(
                             "任务权限已撤销，该操作已取消",
                             "任務權限已撤銷，該操作已取消",
                             "Task permissions were revoked; this action was cancelled.",
-                        )
-                        .to_owned());
+                        ));
                     }
                 } else {
                     tokio::spawn(decisions::execute_from_channel(
@@ -375,13 +330,11 @@ pub async fn decide_from_channel(
                         channel_kind.to_owned(),
                     ));
                 }
-                Ok(crate::channels::channel_locale(
-                    lang,
+                Ok(tr(
                     "✅ 已批准，正在继续执行…",
                     "✅ 已批准，正在繼續執行…",
                     "✅ Approved, continuing…",
-                )
-                .to_owned())
+                ))
             }
         }
     } else {
@@ -397,13 +350,11 @@ pub async fn decide_from_channel(
         if !claimed {
             return Ok(already_handled());
         }
-        Ok(crate::channels::channel_locale(
-            lang,
+        Ok(tr(
             "❌ 已拒绝该操作",
             "❌ 已拒絕該操作",
             "❌ Action rejected.",
-        )
-        .to_owned())
+        ))
     }
 }
 

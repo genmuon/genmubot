@@ -3,6 +3,7 @@
 //! Only display/capability fields cross this boundary. Provider binaries, account details,
 //! vendor endpoints, keys, errors, and arbitrary response fields are deliberately omitted.
 
+use crate::model::JsonExt;
 use genmubot_client_core::i18n::t;
 use serde_json::{Value, json};
 
@@ -53,7 +54,7 @@ fn vendor_engine(id: &str, engine: &str) -> bool {
 }
 
 fn nullable(value: &Value) -> Option<&str> {
-    value.as_str().filter(|value| !value.is_empty())
+    value.as_nonempty_str()
 }
 
 fn normalize_gemini_provider<'a>(
@@ -134,10 +135,9 @@ fn row(value: &Value) -> Option<Value> {
         .or_else(|| id.as_str())
         .map(str::to_owned)
         .unwrap_or_else(|| t("默认", &[]));
-    let mut efforts: Vec<Value> = value["efforts"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    let mut efforts: Vec<Value> = value
+        .list("efforts")
+        .iter()
         .filter_map(|value| {
             value
                 .as_str()
@@ -161,10 +161,9 @@ fn row(value: &Value) -> Option<Value> {
         let mut seen = std::collections::HashSet::new();
         efforts.retain(|effort| seen.insert(effort.clone()));
     }
-    let speeds: Vec<Value> = value["speeds"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    let speeds: Vec<Value> = value
+        .list("speeds")
+        .iter()
         .filter_map(|speed| {
             let id = speed["id"].as_str().filter(|value| choice(value))?;
             Some(json!({"id":id,"name":text(&speed["name"]).unwrap_or(id)}))
@@ -178,12 +177,7 @@ fn row(value: &Value) -> Option<Value> {
 }
 
 fn models(source: &Value) -> Vec<Value> {
-    source["models"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(row)
-        .collect()
+    source.list("models").iter().filter_map(row).collect()
 }
 
 /// Matches a legacy Antigravity `<base>-<effort>` model ID against grouped rows.
@@ -580,10 +574,9 @@ pub fn pick(bot: &Value, group: &Value, selected: &Value) -> Result<Value, Strin
         .get("id")
         .filter(|id| id.is_null() || id.as_str().is_some_and(choice))
         .ok_or("所选模型无效，请重新选择。")?;
-    let item = group["rows"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    let item = group
+        .list("rows")
+        .iter()
         .find(|item| item.get("id") == Some(selected_id))
         .and_then(row)
         .ok_or("所选模型不在当前列表中，请重新读取。")?;

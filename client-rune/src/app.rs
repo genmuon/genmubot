@@ -69,12 +69,8 @@ fn poll(state: &mut State, time: f64, tx: &mut Tx) -> bool {
         .note_business_poll(time, rune::commit_generation());
     let data = controller::poll(state, time, tx);
     let cards = view::popout::poll(state, time, tx);
-    let content = if desktop::content::bind(state, tx) {
-        let hooks = std::sync::Arc::clone(&state.hooks);
-        hooks.runtime().poll_pay(state, tx) | desktop::content::poll(state, tx)
-    } else {
-        false
-    };
+    let content = desktop::content::bind(state, tx)
+        && (state.with_runtime(|rt, s| rt.poll_pay(s, tx)) | desktop::content::poll(state, tx));
     let widgets = !state.fixture && view::widget::pump(state, tx);
     let downloads =
         desktop::downloads::poll(state, tx) | desktop::downloads::poll_thumbnails(state, tx);
@@ -360,8 +356,7 @@ fn run_with_hooks(hooks: std::sync::Arc<dyn crate::hooks::ClientHooks>) -> Resul
             ..State::default()
         };
         if let Some(root) = &root_profile {
-            let hooks = std::sync::Arc::clone(&state.hooks);
-            hooks.session().on_app_init(&mut state, root);
+            state.with_hooks(|h, s| h.session().on_app_init(s, root));
         }
         if let Some(profile) = &profile {
             controller::restore_look(&mut state, profile);

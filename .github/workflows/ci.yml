@@ -52,6 +52,8 @@ jobs:
         run: python3 scripts/version_only.py "$BASE" >> "$GITHUB_OUTPUT"
       - name: Check server error localization
         run: node --test shared/server-errors.test.mjs
+      - name: Check repository hygiene
+        run: python3 scripts/check-hygiene.py
 
   widget-collab-ubuntu:
     needs: checks

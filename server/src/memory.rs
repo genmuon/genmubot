@@ -17,7 +17,6 @@ const NEAR_LIMIT: usize = 6 * 1024;
 const SNAPSHOT_KEEP: usize = 10;
 const SNAPSHOT_PREVIEW_CHARS: usize = 160;
 pub const SHARED: &str = "shared_memory";
-const CHANGED: &str = "记忆刚被改过。再点一次保存会覆盖那次改动";
 
 pub fn init(c: &Connection) -> rusqlite::Result<()> {
     c.execute_batch(
@@ -183,13 +182,6 @@ pub(crate) fn guide(name: &str, projects: Option<&FsPath>) -> String {
 "
     )
 }
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Edit {
-    text: String,
-    /// What the editor started from. Bots write these too, and a stale save would erase that.
-    base: String,
-}
 fn setting(c: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
     c.query_row("SELECT value FROM app_settings WHERE key=?1", [key], |r| {
         r.get(0)
@@ -220,23 +212,6 @@ pub fn save_file(path: &FsPath, text: &str) -> std::io::Result<()> {
     let result = crate::attachments::write_no_follow(path, text.as_bytes());
     crate::bot_config::invalidate_soul_cache(path);
     result
-}
-#[cfg(test)]
-fn write(c: &Connection, bot: &str, path: &FsPath, edit: &Edit) -> ApiResult {
-    if edit.text.len() > BOT_LIMIT {
-        return Err(bad("记忆最大 64 KB"));
-    }
-    let current = read(path);
-    if current != edit.base {
-        return Err(conflict(CHANGED));
-    }
-    save_file(path, &edit.text).map_err(|_| bad("没能保存记忆文件"))?;
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    if current != edit.text {
-        snapshot_if_changed(c, &format!("bot:{bot}:{name}"), &current, "owner")?;
-    }
-    record_owner_edit(c, bot, &name)?;
-    Ok(Json(json!({"text":edit.text})))
 }
 fn check_bot_allowed(a: &App, headers: &HeaderMap, bot: &str) -> Result<(), ApiError> {
     if a.hooks.policy().shared(a) && !a.hooks.policy().central_bot_allowed(headers, bot) {
@@ -315,51 +290,6 @@ pub async fn get_soul(
         .await
         .map_err(|_| bad("出错了"))?;
     Ok(Json(json!({"text": text})))
-}
-pub async fn set_soul_route(
-    State(a): State<App>,
-    Path(bot): Path<String>,
-    headers: HeaderMap,
-    Json(edit): Json<Edit>,
-) -> ApiResult {
-    check_bot_allowed(&a, &headers, &bot)?;
-    set_soul(State(a), Path(bot), Json(edit)).await
-}
-pub async fn set_soul(
-    State(a): State<App>,
-    Path(bot): Path<String>,
-    Json(edit): Json<Edit>,
-) -> ApiResult {
-    if edit.text.len() > BOT_LIMIT {
-        return Err(bad("记忆最大 64 KB"));
-    }
-    let path = {
-        let c = a.read_db();
-        let path = hidden(&c, &bot, true)?;
-        if a.hooks.execution().returning(&a, &c, &bot)? {
-            return Err(conflict(hooks::WORK_COPYING));
-        }
-        path
-    };
-    let text_for_write = edit.text.clone();
-    let base_for_check = edit.base;
-    let current = crate::space::on_disk(&a.space.live, move || {
-        let current = read(&path);
-        if current != base_for_check {
-            return Err(conflict(CHANGED));
-        }
-        save_file(&path, &text_for_write).map_err(|_| bad("没能保存记忆文件"))?;
-        Ok(current)
-    })
-    .await?;
-    {
-        let c = a.db.lock().unwrap();
-        if current != edit.text {
-            snapshot_if_changed(&c, &format!("bot:{bot}:AGENTS.md"), &current, "owner")?;
-        }
-        record_owner_edit(&c, &bot, "AGENTS.md")?;
-    }
-    Ok(Json(json!({"text": edit.text})))
 }
 pub async fn get_shared(State(a): State<App>) -> ApiResult {
     let text = shared_text(&a.read_db())?;
@@ -506,7 +436,7 @@ pub async fn restore(
         if let MemoryScope::BotFile { bot, .. } = &parsed {
             check_bot_allowed(&a, &headers, bot)?;
             if a.hooks.execution().returning(&a, &c, bot)? {
-                return Err(conflict(hooks::WORK_COPYING));
+                return Err(conflict(bot_workbench::WORK_COPYING));
             }
         }
         let restored: String = c
@@ -1410,59 +1340,31 @@ mod tests {
         .unwrap();
         app(c)
     }
-    fn edit(text: &str, base: &str) -> Json<Edit> {
-        Json(Edit {
-            text: text.into(),
-            base: base.into(),
-        })
-    }
-    async fn save(a: &App, text: &str, base: &str) -> ApiResult {
-        let c = a.db.lock().unwrap();
-        let path = hidden(&c, "b", false)?;
-        write(&c, "b", &path, &edit(text, base))
-    }
     #[tokio::test]
     async fn the_owner_edits_the_file_the_bot_reads() {
         let d = tempfile::tempdir().unwrap();
         let a = fixture(d.path().to_str().unwrap());
         std::fs::write(d.path().join("MEMORY.md"), "bot wrote this").unwrap();
+        std::fs::write(d.path().join("AGENTS.md"), "persona").unwrap();
         let shown = get_bot(State(a.clone()), Path("b".into()), HeaderMap::new())
             .await
             .unwrap();
         assert_eq!(shown.0["text"], "bot wrote this");
-        let stale = save(&a, "mine", "older").await.unwrap_err();
-        assert_eq!(stale.0, StatusCode::CONFLICT);
-        let _ = save(&a, "mine", "bot wrote this").await.unwrap();
+        let soul = get_soul(State(a.clone()), Path("b".into()), HeaderMap::new())
+            .await
+            .unwrap();
+        assert_eq!(soul.0["text"], "persona");
+        save_file(&d.path().join("MEMORY.md"), "mine").unwrap();
         assert_eq!(
             std::fs::read_to_string(d.path().join("MEMORY.md")).unwrap(),
             "mine"
         );
         let c = a.db.lock().unwrap();
+        record_owner_edit(&c, "b", "MEMORY.md").unwrap();
         assert!(note(&a, &c, "b", "", true)
             .unwrap()
             .contains("用户刚改过 MEMORY.md"));
         assert_eq!(note(&a, &c, "b", "", true).unwrap(), "");
-    }
-    #[tokio::test]
-    async fn the_owner_edits_who_the_bot_is_and_the_next_turn_is_told() {
-        let d = tempfile::tempdir().unwrap();
-        let a = fixture(d.path().to_str().unwrap());
-        std::fs::write(d.path().join("AGENTS.md"), "old").unwrap();
-        let shown = get_soul(State(a.clone()), Path("b".into()), HeaderMap::new())
-            .await
-            .unwrap();
-        assert_eq!(shown.0["text"], "old");
-        let _ = set_soul(State(a.clone()), Path("b".into()), edit("new", "old"))
-            .await
-            .unwrap();
-        assert_eq!(
-            std::fs::read_to_string(d.path().join("AGENTS.md")).unwrap(),
-            "new"
-        );
-        let c = a.db.lock().unwrap();
-        assert!(note(&a, &c, "b", "", true)
-            .unwrap()
-            .contains("用户刚改过 AGENTS.md"));
     }
     #[tokio::test]
     async fn the_guide_comes_once_and_again_when_the_name_changes() {
@@ -1550,18 +1452,17 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(shown.0["text"], "");
-        let _ = save(&a, "mine", "").await.unwrap();
+        save_file(&d.path().join("MEMORY.md"), "mine").unwrap();
         assert_eq!(std::fs::read_to_string(&secret).unwrap(), "secret");
     }
     #[cfg(unix)]
-    #[tokio::test]
-    async fn a_planted_temporary_link_cannot_redirect_a_save() {
+    #[test]
+    fn a_planted_temporary_link_cannot_redirect_a_save() {
         let d = tempfile::tempdir().unwrap();
-        let a = fixture(d.path().to_str().unwrap());
         let outside = d.path().join("outside");
         std::fs::write(&outside, "untouched").unwrap();
         std::os::unix::fs::symlink(&outside, d.path().join("MEMORY.md.tmp")).unwrap();
-        let _ = save(&a, "updated", "").await.unwrap();
+        save_file(&d.path().join("MEMORY.md"), "updated").unwrap();
         assert_eq!(std::fs::read_to_string(&outside).unwrap(), "untouched");
         assert_eq!(
             std::fs::read_to_string(d.path().join("MEMORY.md")).unwrap(),
@@ -1603,31 +1504,6 @@ mod tests {
         assert_eq!(read("MEMORY.md"), "# 记忆\n用户在东京\n");
         settings::set_language(&c, "en").unwrap();
         assert_eq!(read("AGENTS.md"), bot_config::seed("en").0);
-    }
-    #[tokio::test]
-    async fn a_manually_saved_seed_keeps_its_language() {
-        let d = tempfile::tempdir().unwrap();
-        let a = fixture(d.path().to_str().unwrap());
-        bot_config::seed_workspace(d.path(), "zh").unwrap();
-        let (persona, _) = bot_config::seed("zh");
-        let _ = set_soul(State(a.clone()), Path("b".into()), edit(&persona, &persona))
-            .await
-            .unwrap();
-
-        let c = a.db.lock().unwrap();
-        for language in ["ja", "en"] {
-            settings::set_language(&c, language).unwrap();
-            assert_eq!(read(&d.path().join("AGENTS.md")), persona);
-            assert_eq!(
-                read(&d.path().join("MEMORY.md")),
-                bot_config::seed(language).1
-            );
-        }
-        assert_eq!(
-            setting(&c, "memory_edited:b:AGENTS.md").unwrap().as_deref(),
-            Some("1")
-        );
-        assert_eq!(setting(&c, "memory_edited:b:MEMORY.md").unwrap(), None);
     }
     #[cfg(unix)]
     #[test]
@@ -2153,8 +2029,14 @@ mod tests {
             .await
             .unwrap();
         // Owner edits v1 -> v2 -> v3 while the turn is running
-        let _ = save(&a, "v2", "v1").await.unwrap();
-        let _ = save(&a, "v3", "v2").await.unwrap();
+        {
+            let c = a.db.lock().unwrap();
+            for (prev, next) in [("v1", "v2"), ("v2", "v3")] {
+                save_file(&d.path().join("MEMORY.md"), next).unwrap();
+                snapshot_if_changed(&c, "bot:b:MEMORY.md", prev, "owner").unwrap();
+                record_owner_edit(&c, "b", "MEMORY.md").unwrap();
+            }
+        }
         // Another tab calls note(), deleting `memory_edited:b:MEMORY.md`
         {
             let c = a.db.lock().unwrap();

@@ -202,7 +202,7 @@ pub async fn serve(
             "/",
             get(|headers: HeaderMap| async move {
                 Html(
-                    include_str!(concat!(env!("OUT_DIR"), "/setup.html"))
+                    crate::packed!("setup.html")
                         .replace("__LOCALE__", settings::browser_language(&headers)),
                 )
             }),

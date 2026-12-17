@@ -10,29 +10,31 @@ public enum ClickMethod: String, CaseIterable, Sendable {
     case skyClick = "sky_click"
 }
 
-func parseClickMethod(_ rawValue: String?) throws -> ClickMethod {
+private func parseMethod<M: RawRepresentable & CaseIterable>(
+    _ rawValue: String?,
+    default defaultMethod: M,
+    name: String
+) throws -> M where M.RawValue == String {
     let normalized = rawValue?
         .trimmingCharacters(in: .whitespacesAndNewlines)
-        .lowercased() ?? ClickMethod.auto.rawValue
-
-    guard let method = ClickMethod(rawValue: normalized) else {
-        let expected = ClickMethod.allCases.map(\.rawValue).joined(separator: ", ")
+        .lowercased() ?? defaultMethod.rawValue
+    guard let method = M(rawValue: normalized) else {
+        let expected = M.allCases.map(\.rawValue).joined(separator: ", ")
         throw ComputerUseError.message(
-            "Invalid click_method '\(rawValue ?? "")'. Expected one of: \(expected)"
+            "Invalid \(name) '\(rawValue ?? "")'. Expected one of: \(expected)"
         )
     }
-
     return method
 }
 
-func validateClickMethod(
-    _ method: ClickMethod,
-    hasElementIndex: Bool
-) throws {
+func parseClickMethod(_ rawValue: String?) throws -> ClickMethod {
+    try parseMethod(rawValue, default: .auto, name: "click_method")
+}
+
+func validateClickMethod(_ method: ClickMethod, hasElementIndex: Bool) throws {
     if method == .accessibility, !hasElementIndex {
         throw ComputerUseError.message("click_method 'accessibility' requires element_index")
     }
-
 }
 
 public enum KeyMethod: String, CaseIterable, Sendable {
@@ -41,18 +43,7 @@ public enum KeyMethod: String, CaseIterable, Sendable {
 }
 
 func parseKeyMethod(_ rawValue: String?) throws -> KeyMethod {
-    let normalized = rawValue?
-        .trimmingCharacters(in: .whitespacesAndNewlines)
-        .lowercased() ?? KeyMethod.auto.rawValue
-
-    guard let method = KeyMethod(rawValue: normalized) else {
-        let expected = KeyMethod.allCases.map(\.rawValue).joined(separator: ", ")
-        throw ComputerUseError.message(
-            "Invalid key_method '\(rawValue ?? "")'. Expected one of: \(expected)"
-        )
-    }
-
-    return method
+    try parseMethod(rawValue, default: .auto, name: "key_method")
 }
 
 func validateSkyClickArguments(
@@ -75,10 +66,6 @@ func validateSkyClickArguments(
             "click_method 'sky_click' supports click_count 1 or 2"
         )
     }
-}
-
-func inputEventPoint(fromScreenStatePoint point: CGPoint) -> CGPoint {
-    point
 }
 
 func inputFallbackDebugEnabled(environment: [String: String]) -> Bool {

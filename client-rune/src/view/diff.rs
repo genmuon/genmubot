@@ -1,8 +1,7 @@
 //! Shared unified diff parsing, line-number gutter rendering, and diff-count badges.
 use super::*;
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::hash::{Hash, Hasher};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 /// A diff longer than this shows its start; the whole one is in the file.
@@ -33,17 +32,12 @@ pub(super) struct ParsedDiff {
     pub new_nums: HashSet<u32>,
 }
 
-struct DiffCacheEntry {
-    prefix: Arc<str>,
-    parsed: Arc<ParsedDiff>,
-    bytes: usize,
-}
+struct DiffCache(StrCache<Arc<ParsedDiff>>);
 
-#[derive(Default)]
-struct DiffCache {
-    entries: HashMap<(u64, usize), DiffCacheEntry>,
-    order: VecDeque<(u64, usize)>,
-    total_bytes: usize,
+impl Default for DiffCache {
+    fn default() -> Self {
+        Self(BoundedCache::new(DIFF_CACHE_CAP, DIFF_CACHE_MAX_BYTES))
+    }
 }
 
 fn cache_prefix(patch: &str) -> &str {
@@ -77,19 +71,12 @@ fn entry_bytes(prefix: &str, parsed: &ParsedDiff) -> usize {
 
 impl DiffCache {
     fn get_or_parse(&mut self, patch: &str) -> Arc<ParsedDiff> {
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        patch.hash(&mut hasher);
-        let key = (hasher.finish(), patch.len());
+        let key = str_cache_key(patch);
         let prefix = cache_prefix(patch);
-        if let Some(entry) = self.entries.get(&key)
-            && entry.prefix.as_ref() == prefix
+        if let Some((cached_prefix, parsed)) = self.0.get(&key)
+            && cached_prefix.as_ref() == prefix
         {
-            let parsed = Arc::clone(&entry.parsed);
-            if let Some(pos) = self.order.iter().position(|k| k == &key) {
-                self.order.remove(pos);
-            }
-            self.order.push_back(key);
-            return parsed;
+            return Arc::clone(parsed);
         }
         let (raw_lines, clipped) = parse(patch);
         let mut max_num = 1u32;
@@ -118,31 +105,8 @@ impl DiffCache {
             new_nums,
         });
         let bytes = entry_bytes(prefix, &parsed);
-        if bytes <= DIFF_CACHE_MAX_BYTES {
-            if let Some(old) = self.entries.insert(
-                key,
-                DiffCacheEntry {
-                    prefix: Arc::from(prefix),
-                    parsed: Arc::clone(&parsed),
-                    bytes,
-                },
-            ) {
-                self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
-                if let Some(pos) = self.order.iter().position(|k| k == &key) {
-                    self.order.remove(pos);
-                }
-            }
-            self.total_bytes = self.total_bytes.saturating_add(bytes);
-            self.order.push_back(key);
-            while self.entries.len() > DIFF_CACHE_CAP || self.total_bytes > DIFF_CACHE_MAX_BYTES {
-                let Some(evict) = self.order.pop_front() else {
-                    break;
-                };
-                if let Some(removed) = self.entries.remove(&evict) {
-                    self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
-                }
-            }
-        }
+        self.0
+            .insert(key, (Arc::from(prefix), Arc::clone(&parsed)), bytes);
         parsed
     }
 }
@@ -152,7 +116,7 @@ thread_local! {
 }
 
 pub(super) fn clear_cache() {
-    DIFF_CACHE.with(|cache| *cache.borrow_mut() = DiffCache::default());
+    DIFF_CACHE.with(|cache| cache.borrow_mut().0.clear());
 }
 
 pub(super) fn parse_cached(patch: &str) -> Arc<ParsedDiff> {
@@ -367,8 +331,8 @@ mod tests {
         let parsed = cache.get_or_parse(&huge);
         assert!(parsed.clipped);
         assert_eq!(parsed.lines.len(), MAX_LINES);
-        assert_eq!(cache.entries.len(), 1);
-        let stored_prefix = cache.entries.values().next().unwrap().prefix.len();
+        assert_eq!(cache.0.len(), 1);
+        let stored_prefix = cache.0.values().next().unwrap().0.len();
         assert!(stored_prefix <= DIFF_KEY_PREFIX_MAX_BYTES);
         assert!(stored_prefix < huge.len());
         // Cache hit reuses the exact Arc.
@@ -382,10 +346,10 @@ mod tests {
                 p.push_str(&format!("+{batch:02}-{line:03}-{}\n", "a".repeat(1000)));
             }
             let _ = cache.get_or_parse(&p);
-            assert!(cache.total_bytes <= DIFF_CACHE_MAX_BYTES);
-            assert!(cache.entries.len() <= DIFF_CACHE_CAP);
+            assert!(cache.0.total_bytes <= DIFF_CACHE_MAX_BYTES);
+            assert!(cache.0.len() <= DIFF_CACHE_CAP);
         }
-        assert!(cache.entries.len() < 40);
+        assert!(cache.0.len() < 40);
     }
 
     #[test]

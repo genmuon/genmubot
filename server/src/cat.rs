@@ -57,7 +57,10 @@ const PERSONA: &str = "# 人格
 ";
 /// What the cat knows of Genmubot. It rides on each session's first turn (`memory::note`), not in
 /// `AGENTS.md`: Codex reads only the first 32 KiB of that.
-const MANUAL: &str = include_str!("cat/manual.md");
+fn manual_text() -> &'static str {
+    static MANUAL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    MANUAL.get_or_init(|| crate::packed!("manual.md"))
+}
 static EXTRA_MANUAL: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
 
 /// Registers an optional commercial/enterprise manual addendum (e.g. a Teams section) parsed
@@ -678,25 +681,14 @@ fn parse_sections(markdown: &'static str, sections: &mut Vec<ManualSection>) {
 }
 
 fn parse_manual() -> (&'static str, Vec<ManualSection>) {
-    let mut parts = MANUAL.split("\n## ");
-    let intro = parts.next().unwrap_or("").trim();
-    let mut sections: Vec<ManualSection> = parts
-        .filter_map(|chunk| {
-            let (heading, body) = match chunk.split_once('\n') {
-                Some((h, b)) => (h.trim(), b.trim()),
-                None => (chunk.trim(), ""),
-            };
-            (!heading.is_empty()).then(|| ManualSection {
-                heading,
-                body,
-                scope: section_scope(heading),
-            })
-        })
-        .collect();
+    let text = manual_text();
+    let (intro, rest) = text.split_once("\n## ").unwrap_or((text, ""));
+    let mut sections = Vec::new();
+    parse_sections(rest, &mut sections);
     if let Some(extra) = EXTRA_MANUAL.get().copied() {
         parse_sections(extra, &mut sections);
     }
-    (intro, sections)
+    (intro.trim(), sections)
 }
 
 const ACTION_CHIP_EXAMPLE: &str = "```genmubot-cat-actions

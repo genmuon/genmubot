@@ -1222,13 +1222,7 @@ pub async fn change(
         params![id, change.name.as_deref().map(str::trim), change.emoji, change.pinned],
     )?;
     a.sync.bump_islands();
-    let bot_filter = a
-        .hooks
-        .policy()
-        .shared(&a)
-        .then(|| a.hooks.policy().central_bot_header(&headers))
-        .flatten();
-    Ok(Json(with_secrets(&a, list(&a, &c, bot_filter)?)))
+    listed_for_headers(&a, &c, &headers)
 }
 /// Which secrets the owner has filled in, never their values; and for a mailbox, how often it
 /// has been changed, which tells its widget on another device to read the list again.
@@ -1259,15 +1253,18 @@ fn with_secrets(a: &App, mut listed: Value) -> Value {
     }
     listed
 }
-pub async fn list_route(State(a): State<App>, headers: HeaderMap) -> ApiResult {
+fn listed_for_headers(a: &App, c: &Connection, headers: &HeaderMap) -> ApiResult {
     let bot_filter = a
         .hooks
         .policy()
-        .shared(&a)
-        .then(|| a.hooks.policy().central_bot_header(&headers))
+        .shared(a)
+        .then(|| a.hooks.policy().central_bot_header(headers))
         .flatten();
-    let listed = list(&a, &a.read_db(), bot_filter)?;
-    Ok(Json(with_secrets(&a, listed)))
+    Ok(Json(with_secrets(a, list(a, c, bot_filter)?)))
+}
+
+pub async fn list_route(State(a): State<App>, headers: HeaderMap) -> ApiResult {
+    listed_for_headers(&a, &a.read_db(), &headers)
 }
 pub async fn delete_route(
     State(a): State<App>,
@@ -1464,13 +1461,7 @@ pub async fn approve(
         params![id, given.version, cap_hash],
     )?;
     a.sync.bump_islands();
-    let bot_filter = a
-        .hooks
-        .policy()
-        .shared(&a)
-        .then(|| a.hooks.policy().central_bot_header(&headers))
-        .flatten();
-    Ok(Json(with_secrets(&a, list(&a, &c, bot_filter)?)))
+    listed_for_headers(&a, &c, &headers)
 }
 #[derive(Deserialize)]
 pub struct Secret {

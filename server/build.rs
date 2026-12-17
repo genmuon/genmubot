@@ -13,13 +13,6 @@ fn git(args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
-fn write_if_changed(path: &Path, content: impl AsRef<[u8]>) {
-    let content = content.as_ref();
-    if fs::read(path).ok().as_deref() != Some(content) {
-        fs::write(path, content).unwrap();
-    }
-}
-
 /// The setup wizard loads before the app. Ship only its own lines from the shared dictionaries
 /// in its existing script, so the page needs no extra request.
 fn localized_assets() {
@@ -51,13 +44,12 @@ fn localized_assets() {
             .collect();
         setup.insert(locale.to_owned(), Value::Object(lines));
     }
-    let out = env::var_os("OUT_DIR").unwrap();
     // Keep dictionary text inside the script even when a translated line contains HTML.
     let json = Value::Object(setup).to_string().replace('<', "\\u003c");
     let script = fs::read_to_string("src/setup.html")
         .unwrap()
         .replace("/* bundled words */{}", &json);
-    write_if_changed(&Path::new(&out).join("setup.html"), script);
+    packed::pack_bytes("setup.html", script.as_bytes());
     println!("cargo:rerun-if-changed=src/setup.html");
     println!("cargo:rerun-if-changed=src/browser_words.json");
 }
@@ -75,168 +67,6 @@ const SERVER_INPUT_PATHS: &[&str] = &[
     "../Cargo.lock",
 ];
 
-fn collect_braced_labels(text: &str, out: &mut std::collections::BTreeSet<String>) {
-    let mut rest = text;
-    while let Some(start) = rest.find('{') {
-        let after = &rest[start + 1..];
-        let Some(end) = after.find('}') else {
-            break;
-        };
-        let candidate = &after[..end];
-        if !candidate.is_empty() && !candidate.contains('\n') && !candidate.contains('{') {
-            out.insert(candidate.to_owned());
-        }
-        rest = &after[end + 1..];
-    }
-}
-
-fn collect_heading_substrings(text: &str, out: &mut std::collections::BTreeSet<String>) {
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if !trimmed.starts_with('#') {
-            continue;
-        }
-        let title = trimmed.trim_start_matches('#').trim();
-        let chars: Vec<char> = title.chars().collect();
-        for start in 0..chars.len() {
-            for end in (start + 2)..=chars.len() {
-                out.insert(chars[start..end].iter().collect());
-            }
-        }
-    }
-}
-
-fn collect_rust_string_literals(text: &str, out: &mut std::collections::BTreeSet<String>) {
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'/' && i + 1 < bytes.len() {
-            if bytes[i + 1] == b'/' {
-                i += 2;
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-                continue;
-            }
-            if bytes[i + 1] == b'*' {
-                i += 2;
-                let mut depth = 1usize;
-                while i + 1 < bytes.len() && depth > 0 {
-                    if bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                        depth += 1;
-                        i += 2;
-                    } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                        depth -= 1;
-                        i += 2;
-                    } else {
-                        i += 1;
-                    }
-                }
-                continue;
-            }
-        }
-        if bytes[i] == b'r' {
-            let is_raw_prefix = i == 0
-                || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_')
-                || (matches!(bytes[i - 1], b'b' | b'c')
-                    && (i == 1 || (!bytes[i - 2].is_ascii_alphanumeric() && bytes[i - 2] != b'_')));
-            if is_raw_prefix {
-                let mut j = i + 1;
-                while j < bytes.len() && bytes[j] == b'#' {
-                    j += 1;
-                }
-                if j < bytes.len() && bytes[j] == b'"' {
-                    let is_plain_str = i == 0 || !matches!(bytes[i - 1], b'b' | b'c');
-                    let hashes = j - (i + 1);
-                    let content_start = j + 1;
-                    i = content_start;
-                    let mut content_end = None;
-                    while i < bytes.len() {
-                        if bytes[i] == b'"'
-                            && i + 1 + hashes <= bytes.len()
-                            && bytes[i + 1..i + 1 + hashes].iter().all(|&b| b == b'#')
-                        {
-                            content_end = Some(i);
-                            i += 1 + hashes;
-                            break;
-                        }
-                        i += 1;
-                    }
-                    if is_plain_str {
-                        if let Some(end) = content_end {
-                            let literal = &text[content_start..end];
-                            if !literal.is_empty() && literal.len() <= 256 {
-                                out.insert(literal.to_owned());
-                            }
-                        }
-                    }
-                    continue;
-                }
-            }
-        }
-        if bytes[i] == b'"' && (i == 0 || bytes[i - 1] != b'\'') {
-            i += 1;
-            let mut literal = String::new();
-            let mut valid = true;
-            while i < bytes.len() {
-                if bytes[i] == b'"' {
-                    i += 1;
-                    break;
-                }
-                if bytes[i] == b'\\' {
-                    i += 1;
-                    if i >= bytes.len() {
-                        valid = false;
-                        break;
-                    }
-                    match bytes[i] {
-                        b'"' if valid => literal.push('"'),
-                        b'\\' if valid => literal.push('\\'),
-                        b'n' if valid => literal.push('\n'),
-                        b'r' if valid => literal.push('\r'),
-                        b't' if valid => literal.push('\t'),
-                        b'"' | b'\\' | b'n' | b'r' | b't' => {}
-                        _ => {
-                            valid = false;
-                        }
-                    }
-                    i += text[i..].chars().next().map_or(1, char::len_utf8);
-                } else {
-                    let ch = text[i..].chars().next().unwrap();
-                    if valid {
-                        literal.push(ch);
-                    }
-                    i += ch.len_utf8();
-                }
-            }
-            if valid && !literal.is_empty() && literal.len() <= 256 {
-                out.insert(literal);
-            }
-            continue;
-        }
-        i += text[i..].chars().next().map_or(1, char::len_utf8);
-    }
-}
-
-fn collect_rust_sources(dir: &Path, out: &mut std::collections::BTreeSet<String>) {
-    println!("cargo:rerun-if-changed={}", dir.display());
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
-    paths.sort();
-    for path in paths {
-        if path.is_dir() {
-            collect_rust_sources(&path, out);
-        } else if path.extension().is_some_and(|ext| ext == "rs") {
-            println!("cargo:rerun-if-changed={}", path.display());
-            if let Ok(text) = fs::read_to_string(&path) {
-                collect_rust_string_literals(&text, out);
-            }
-        }
-    }
-}
-
 /// Packs only the `"server"` map and the `"ui"` keys referenced by server manuals, greetings,
 /// setup pages, and OSS server HTML responses (reading only files inside `oss/`).
 fn pack_server_dictionaries() {
@@ -244,13 +74,13 @@ fn pack_server_dictionaries() {
     use std::collections::BTreeSet;
 
     let mut ui_keys = BTreeSet::new();
-    collect_rust_sources(Path::new("src"), &mut ui_keys);
+    packed::collect_rust_sources(Path::new("src"), &mut ui_keys);
     for path in ["src/cat/manual.md", "src/cat.rs", "src/bot_config.rs"] {
         println!("cargo:rerun-if-changed={path}");
         let text = fs::read_to_string(path).unwrap();
-        collect_braced_labels(&text, &mut ui_keys);
+        packed::collect_braced_labels(&text, &mut ui_keys);
         if path == "src/cat/manual.md" {
-            collect_heading_substrings(&text, &mut ui_keys);
+            packed::collect_heading_substrings(&text, &mut ui_keys);
         }
     }
     let browser: Value = serde_json::from_str(include_str!("src/browser_words.json")).unwrap();
@@ -307,6 +137,22 @@ fn pack_server_dictionaries() {
     }
 }
 
+fn pack_emoji_allowlist() {
+    println!("cargo:rerun-if-changed=../shared/emoji/catalog.json");
+    let entries: Vec<serde_json::Value> =
+        serde_json::from_slice(&fs::read("../shared/emoji/catalog.json").unwrap()).unwrap();
+    let mut lines = Vec::new();
+    for entry in &entries {
+        lines.push(entry[0].as_str().unwrap());
+        if let Some(variants) = entry.get(4).and_then(serde_json::Value::as_array) {
+            for v in variants {
+                lines.push(v[0].as_str().unwrap());
+            }
+        }
+    }
+    packed::pack_bytes("emoji-allowed.txt", lines.join("\n").as_bytes());
+}
+
 fn main() {
     println!("cargo:rerun-if-env-changed=GENMUBOT_EMBED_GIT_STAMP");
     println!("cargo:rerun-if-changed=../shared/packed.rs");
@@ -348,5 +194,11 @@ fn main() {
     );
     localized_assets();
     pack_server_dictionaries();
+    pack_emoji_allowlist();
+    packed::pack("src/cat/manual.md");
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        packed::pack("../helper/windows/bridge.ps1");
+        packed::pack("../helper/windows/runtime.ps1");
+    }
     println!("cargo:rerun-if-changed=build.rs");
 }

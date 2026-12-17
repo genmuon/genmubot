@@ -32,7 +32,7 @@ pub use windows::release_input;
 pub use agent::{id as device_id, name as device_name, spawn as spawn_agent};
 pub use direct::{watch as watch_directly, ControlChannel as DirectControl, MAX_CONTROL_LINE};
 pub use routes::{control, control_status, finish, list, permissions, poll};
-pub(crate) use screen::Input as ScreenInput;
+pub use screen::Input as ScreenInput;
 pub use screen::TRANSPORT_HEADER;
 pub use screen::{
     browser, clipboard, direct, displays, files_route, input, ping, power, relay_stream, screen,

@@ -98,6 +98,34 @@ pub fn cli(a: &crate::App, binary: impl AsRef<std::ffi::OsStr>) -> Command {
     command
 }
 
+/// Sets non-default `CLAUDE_CONFIG_DIR` / `CODEX_HOME` environment variables driven by `CLI_SPECS`.
+/// Explicit config-dir variables can select different macOS Keychain entries even when they spell
+/// the default directory, so only a non-default one is named.
+#[cfg(not(windows))]
+fn apply_non_default_cli_config_dirs(
+    command: &mut Command,
+    profile: &Profile,
+    home: &std::path::Path,
+    only_cli: Option<&str>,
+) {
+    for spec in &crate::runner::CLI_SPECS {
+        if only_cli.is_some_and(|cli| cli != spec.binary && cli != spec.id) {
+            continue;
+        }
+        let Some(env_var) = spec.config_dir_env else {
+            continue;
+        };
+        let folder = match spec.id {
+            "claude" => &profile.claude,
+            "codex" => &profile.codex,
+            _ => continue,
+        };
+        if *folder != home.join(format!(".{}", spec.id)) {
+            command.env(env_var, folder);
+        }
+    }
+}
+
 /// A CLI runs as it does in this computer's terminal: in the account's own home, on the sign-in
 /// that is there. Its folder is named only when it is not the default one in that home: Claude
 /// Code keeps the sign-in of a named `CLAUDE_CONFIG_DIR` in a keychain item of its own, even when
@@ -106,15 +134,7 @@ pub fn cli(a: &crate::App, binary: impl AsRef<std::ffi::OsStr>) -> Command {
 pub fn computer_cli_environment(command: &mut Command, profile: &Profile, cli: &str) {
     let home = profile.cli_home();
     cli_home(command, home);
-    match cli {
-        "claude" if profile.claude != home.join(".claude") => {
-            command.env("CLAUDE_CONFIG_DIR", &profile.claude);
-        }
-        "codex" if profile.codex != home.join(".codex") => {
-            command.env("CODEX_HOME", &profile.codex);
-        }
-        _ => {}
-    }
+    apply_non_default_cli_config_dirs(command, profile, home, Some(cli));
 }
 
 fn cli_home(command: &mut Command, home: &std::path::Path) {
@@ -138,8 +158,7 @@ pub fn machine_cli_path(profile: &Profile) -> std::ffi::OsString {
 }
 
 /// A team's run on this computer: the computer's CLI and sign-in, in an environment of nothing
-/// else of the backend's. Explicit config-dir variables can select different macOS Keychain
-/// entries even when they spell the default directory, so only a non-default one is named.
+/// else of the backend's.
 pub fn machine_cli_environment(command: &mut Command, profile: &Profile) {
     command.env_clear().env("PATH", machine_cli_path(profile));
     for name in ["USER", "LOGNAME", "LANG", "LC_CTYPE"] {
@@ -149,14 +168,7 @@ pub fn machine_cli_environment(command: &mut Command, profile: &Profile) {
     }
     cli_home(command, &profile.home);
     #[cfg(not(windows))]
-    for (cli, variable, folder) in [
-        ("claude", "CLAUDE_CONFIG_DIR", &profile.claude),
-        ("codex", "CODEX_HOME", &profile.codex),
-    ] {
-        if *folder != profile.home.join(format!(".{cli}")) {
-            command.env(variable, folder);
-        }
-    }
+    apply_non_default_cli_config_dirs(command, profile, &profile.home, None);
 }
 
 pub struct MachineSubscription {
@@ -224,12 +236,13 @@ fn claude_subscription(output: &std::process::Output) -> bool {
 /// Reuse one clean status invocation on a Mac with both roles. A successful key login
 /// may serve a personal turn without ever satisfying the subscription requirement.
 pub(super) async fn desktop_login(a: &App, id: &str) -> Found {
-    let args: &[&str] = match id {
-        "codex" => &["login", "status"],
-        "claude" => &["auth", "status", "--json"],
-        _ => return Found::default(),
+    let Some(spec) = crate::runner::cli_spec(id) else {
+        return Found::default();
     };
-    let Some(status) = computer_cli_output(a, id, args).await else {
+    let Some(args) = spec.desktop_login_args else {
+        return Found::default();
+    };
+    let Some(status) = computer_cli_output(a, spec.binary, args).await else {
         return Found::default();
     };
     let (signed_in, account, subscription) = if id == "codex" {

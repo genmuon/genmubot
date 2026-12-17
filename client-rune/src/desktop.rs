@@ -1,6 +1,8 @@
 //! Desktop integration is optional and is never initialized for a headless fixture.
 //! Closing a Rune window is handled by `.keep_running().release_gpu_when_closed()`;
 //! explicit Quit uses the handle, and returns from the event loop before shutdown.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use crate::model::JsonExt;
 use crate::model::State;
 use rune::{AppHandle, Tx};
 use serde_json::Value;
@@ -899,7 +901,7 @@ pub(crate) fn next_wake_delay(state: &State) -> Option<Duration> {
 /// The ids of CLI installs, sign-ins and upgrades that have finished.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn finished_jobs(boot: &Value) -> String {
-    let jobs = boot["cli_jobs"].as_array().into_iter().flatten();
+    let jobs = boot.list("cli_jobs").iter();
     jobs.filter(|job| job["stage"] == "done")
         .filter_map(|job| job["id"].as_str())
         .collect::<Vec<_>>()
@@ -1039,10 +1041,7 @@ pub fn on_focus(state: &mut State, focused: bool, tx: &mut Tx) {
         if focused {
             state.mail.refocused();
         }
-        if focused && {
-            let hooks = std::sync::Arc::clone(&state.hooks);
-            hooks.session().account_refocused(state)
-        } {
+        if focused && state.with_hooks(|h, s| h.session().account_refocused(s)) {
             tx.wake_after(Duration::ZERO);
         }
         if focused && crate::view::panels::connections::read_repositories(state) {
@@ -1095,10 +1094,11 @@ pub fn on_close(state: &mut State, tx: &mut Tx) {
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         MAIN_FOCUSED.store(false, Ordering::Release);
         if state.popouts.top().is_none() {
-            let hooks = std::sync::Arc::clone(&state.hooks);
-            if hooks.session().account_active(state) {
-                hooks.session().account_reset(state);
-            }
+            state.with_hooks(|h, s| {
+                if h.session().account_active(s) {
+                    h.session().account_reset(s);
+                }
+            });
         }
         // Nobody is at the remote screen of a closed window: its page closes and hands back.
         if !state.popouts.has_panel()
@@ -1600,7 +1600,7 @@ impl Tray {
                 if let Some(name) = group["name"].as_str() {
                     let _ = menu.append(&MenuItem::new(name, false, None));
                 }
-                for row in group["rows"].as_array().into_iter().flatten() {
+                for row in group.list("rows") {
                     let label = format!(
                         "{}  {}%  {}",
                         row["label"].as_str().unwrap_or_default(),
@@ -1611,7 +1611,7 @@ impl Tray {
                 }
                 let _ = menu.append(&PredefinedMenuItem::separator());
             }
-        } else if let Some(empty) = board["empty"].as_str().filter(|text| !text.is_empty()) {
+        } else if let Some(empty) = board.str_nonempty("empty") {
             let _ = menu.append(&MenuItem::new(empty, false, None));
             let _ = menu.append(&PredefinedMenuItem::separator());
         }
@@ -1705,11 +1705,7 @@ pub(crate) fn update_clicked() {
 
 fn profile_identity(profile: &Path) -> String {
     // Stable across process restarts, independent of randomized std hash seeds.
-    let mut hash = 0xcbf29ce484222325u64;
-    for byte in profile.as_os_str().as_encoded_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
+    let hash = crate::fnv1a_64(profile.as_os_str().as_encoded_bytes());
     format!("genmubot-rune-{hash:016x}")
 }
 

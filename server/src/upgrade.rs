@@ -23,6 +23,7 @@ pub use secret_values::{
     has_matching_value, load_instructions, remove_matching_value, sync_workspace_values,
     workspace_values,
 };
+#[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub use secret_values::{keep_value, kept_entries};
 pub use secret_values::{kept_values, secret_names, without_secrets};

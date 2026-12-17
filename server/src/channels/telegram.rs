@@ -67,104 +67,12 @@ impl Api {
     fn chat(chat: &str) -> i64 {
         chat.parse().unwrap_or(0)
     }
-    pub(super) async fn me(&self) -> Result<Me, ApiError> {
-        // It goes in a URL path.
-        let shaped = !self.token.is_empty()
-            && self.token.len() < 128
-            && self
-                .token
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || ":_-".contains(c));
-        if !shaped {
-            return Err(bad("这不是 Telegram 令牌"));
-        }
-        let refused = || bad("Telegram 没有接受这个令牌");
-        let me = self
-            .call("getMe", &json!({}))
-            .await
-            .map_err(|_| refused())?;
-        let username = me["username"].as_str().ok_or_else(refused)?;
-        Ok(Me {
-            account: username.to_owned(),
-            name: username.to_owned(),
-            open: None,
-        })
-    }
-    pub(super) async fn clear_webhook(&self) {
-        // A webhook left over from elsewhere would block long polling.
-        let _ = self.call("deleteWebhook", &json!({})).await;
-    }
-    pub(super) async fn text(&self, chat: &str, text: &str) -> Result<(), u16> {
-        for part in split(text, TEXT_LIMIT) {
-            let body = json!({"chat_id":Self::chat(chat),"text":part});
-            insist(|| self.call("sendMessage", &body)).await?;
-        }
-        Ok(())
-    }
-    pub(super) async fn approval(
-        &self,
-        chat: &str,
-        text: &str,
-        action_id: &str,
-        lang: &str,
-    ) -> Result<(), u16> {
-        let parts = split(text, TEXT_LIMIT);
-        if parts.is_empty() {
-            return Ok(());
-        }
-        let (approve_label, reject_label) = match lang {
-            "zh-Hant" => ("✅ 允許", "❌ 拒絕"),
-            "en" | "ja" | "ko" | "de" | "es" | "fr" | "id" | "it" | "nl" | "pl" | "pt" | "ru"
-            | "tr" => ("✅ Approve", "❌ Reject"),
-            _ => ("✅ 允许", "❌ 拒绝"),
-        };
-        let approve_data = format!("approve:{action_id}");
-        let reject_data = format!("reject:{action_id}");
-        // Telegram enforces a 64-byte cap on callback_data; UUID action IDs fit cleanly (44 bytes).
-        let markup = (approve_data.len() <= 64 && reject_data.len() <= 64).then(|| {
-            json!({
-                "inline_keyboard": [[
-                    {"text": approve_label, "callback_data": approve_data},
-                    {"text": reject_label, "callback_data": reject_data},
-                ]]
-            })
-        });
-        let last = parts.len() - 1;
-        for (idx, part) in parts.into_iter().enumerate() {
-            let mut body = json!({"chat_id": Self::chat(chat), "text": part});
-            if idx == last {
-                if let Some(reply_markup) = &markup {
-                    body["reply_markup"] = reply_markup.clone();
-                }
-            }
-            insist(|| self.call("sendMessage", &body)).await?;
-        }
-        Ok(())
-    }
     pub(super) async fn answer_callback(&self, callback_id: &str, text: Option<&str>) {
         let mut body = json!({"callback_query_id": callback_id});
         if let Some(text) = text {
             body["text"] = json!(truncate_chars(text, 200));
         }
         let _ = self.call("answerCallbackQuery", &body).await;
-    }
-    pub(super) async fn file(&self, chat: &str, name: &str, bytes: Vec<u8>) -> Result<(), u16> {
-        let form = reqwest::multipart::Form::new()
-            .text("chat_id", chat.to_owned())
-            .part(
-                "document",
-                reqwest::multipart::Part::bytes(bytes).file_name(name.to_owned()),
-            );
-        let sent = HTTP
-            .post(self.url("sendDocument"))
-            .multipart(form)
-            .send()
-            .await;
-        Self::read(sent).await.map(|_| ()).map_err(|err| err.status)
-    }
-    pub(super) async fn typing(&self, chat: &str) {
-        let body = json!({"chat_id":Self::chat(chat),"action":"typing"});
-        let _ = self.call("sendChatAction", &body).await;
     }
     async fn photo(&self, photo: Vec<u8>) -> Result<(), u16> {
         let form = reqwest::multipart::Form::new()
@@ -183,19 +91,145 @@ impl Api {
             .await;
         Self::read(sent).await.map(|_| ()).map_err(|err| err.status)
     }
-    pub(super) async fn download(&self, file_id: &str) -> Result<Vec<u8>, u16> {
-        let file = self
-            .call("getFile", &json!({"file_id":file_id}))
-            .await
-            .map_err(|err| err.status)?;
-        let path = file["file_path"].as_str().ok_or(0u16)?;
-        let url = format!("{}/file/bot{}/{path}", self.base, self.token);
-        let response = HTTP.get(url).send().await.map_err(|_| 0u16)?;
-        if !response.status().is_success() {
-            return Err(response.status().as_u16());
+}
+
+impl ExternalChannel for Api {
+    fn kind(&self) -> &'static str {
+        "telegram"
+    }
+    fn me(&self) -> BoxFuture<'_, Result<Me, ApiError>> {
+        Box::pin(async move {
+            // It goes in a URL path.
+            let shaped = !self.token.is_empty()
+                && self.token.len() < 128
+                && self
+                    .token
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || ":_-".contains(c));
+            if !shaped {
+                return Err(bad("这不是 Telegram 令牌"));
+            }
+            let refused = || bad("Telegram 没有接受这个令牌");
+            let me = self
+                .call("getMe", &json!({}))
+                .await
+                .map_err(|_| refused())?;
+            let username = me["username"].as_str().ok_or_else(refused)?;
+            Ok(Me {
+                account: username.to_owned(),
+                name: username.to_owned(),
+                open: None,
+            })
+        })
+    }
+    fn text<'a>(&'a self, chat: &'a str, text: &'a str) -> BoxFuture<'a, Result<(), u16>> {
+        Box::pin(async move {
+            for part in split(text, TEXT_LIMIT) {
+                let body = json!({"chat_id":Self::chat(chat),"text":part});
+                insist(|| self.call("sendMessage", &body)).await?;
+            }
+            Ok(())
+        })
+    }
+    fn approval<'a>(
+        &'a self,
+        chat: &'a str,
+        text: &'a str,
+        action_id: &'a str,
+        lang: &'a str,
+    ) -> BoxFuture<'a, Result<(), u16>> {
+        Box::pin(async move {
+            let parts = split(text, TEXT_LIMIT);
+            if parts.is_empty() {
+                return Ok(());
+            }
+            let approve_label = channel_locale(lang, "✅ 允许", "✅ 允許", "✅ Approve");
+            let reject_label = channel_locale(lang, "❌ 拒绝", "❌ 拒絕", "❌ Reject");
+            let approve_data = format!("approve:{action_id}");
+            let reject_data = format!("reject:{action_id}");
+            // Telegram enforces a 64-byte cap on callback_data; UUID action IDs fit cleanly (44 bytes).
+            let markup = (approve_data.len() <= 64 && reject_data.len() <= 64).then(|| {
+                json!({
+                    "inline_keyboard": [[
+                        {"text": approve_label, "callback_data": approve_data},
+                        {"text": reject_label, "callback_data": reject_data},
+                    ]]
+                })
+            });
+            let last = parts.len() - 1;
+            for (idx, part) in parts.into_iter().enumerate() {
+                let mut body = json!({"chat_id": Self::chat(chat), "text": part});
+                if idx == last {
+                    if let Some(reply_markup) = &markup {
+                        body["reply_markup"] = reply_markup.clone();
+                    }
+                }
+                insist(|| self.call("sendMessage", &body)).await?;
+            }
+            Ok(())
+        })
+    }
+    fn file<'a>(
+        &'a self,
+        chat: &'a str,
+        name: &'a str,
+        bytes: Vec<u8>,
+    ) -> BoxFuture<'a, Result<(), u16>> {
+        Box::pin(async move {
+            let form = reqwest::multipart::Form::new()
+                .text("chat_id", chat.to_owned())
+                .part(
+                    "document",
+                    reqwest::multipart::Part::bytes(bytes).file_name(name.to_owned()),
+                );
+            let sent = HTTP
+                .post(self.url("sendDocument"))
+                .multipart(form)
+                .send()
+                .await;
+            Self::read(sent).await.map(|_| ()).map_err(|err| err.status)
+        })
+    }
+    fn typing<'a>(&'a self, chat: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let body = json!({"chat_id":Self::chat(chat),"action":"typing"});
+            let _ = self.call("sendChatAction", &body).await;
+        })
+    }
+    fn download<'a>(&'a self, file_id: &'a str) -> BoxFuture<'a, Result<Vec<u8>, u16>> {
+        Box::pin(async move {
+            let file = self
+                .call("getFile", &json!({"file_id":file_id}))
+                .await
+                .map_err(|err| err.status)?;
+            let path = file["file_path"].as_str().ok_or(0u16)?;
+            let url = format!("{}/file/bot{}/{path}", self.base, self.token);
+            let response = HTTP.get(url).send().await.map_err(|_| 0u16)?;
+            if !response.status().is_success() {
+                return Err(response.status().as_u16());
+            }
+            Ok(response.bytes().await.map_err(|_| 0u16)?.to_vec())
+        })
+    }
+    fn spawn_listener(&self, a: App, bot: String, id: String) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(listen(a, bot, id, self.clone()))
+    }
+    fn after_connect(&self) -> BoxFuture<'_, ()> {
+        // A webhook left over from elsewhere would block long polling.
+        Box::pin(async move {
+            let _ = self.call("deleteWebhook", &json!({})).await;
+        })
+    }
+    fn is_duplicate(&self, _id: &str, _seen: Option<&str>) -> bool {
+        // Telegram's poll already hands each update once, and its numbers restart after a quiet week.
+        false
+    }
+    fn map_download_error(&self, status: u16) -> AttachError {
+        if status == 400 {
+            AttachError::Refused("Telegram 只让机器人下载 20 MB 以内的文件".into())
+        } else {
+            AttachError::Refused("文件没能从 Telegram 下载下来，请再发一次".into())
         }
-        let bytes = response.bytes().await.map_err(|_| 0u16)?;
-        Ok(bytes.to_vec())
     }
 }
 /// Telegram shows plain text, so Markdown marks go and the lines stay.

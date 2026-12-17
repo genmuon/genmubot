@@ -19,7 +19,7 @@ use serde_json::Value;
 
 use crate::model::{Action, State};
 
-/// What a team sign-in link (`genmubot://team?company=…&user=…`) fills in.
+/// What a team sign-in link (`genmubot://team?company=...&user=...`) fills in.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TeamLink {
     pub company: String,
@@ -76,6 +76,8 @@ pub type BackAction = (&'static str, fn(&mut State));
 pub struct ExtAction {
     pub payload: Arc<dyn Any + Send + Sync>,
     pub mutation: bool,
+    pub waits_for_computers: bool,
+    pub retires_dictation: bool,
     pub usage_name: Option<&'static str>,
 }
 
@@ -85,6 +87,8 @@ impl ExtAction {
         Self {
             payload: Arc::new(value),
             mutation: false,
+            waits_for_computers: false,
+            retires_dictation: false,
             usage_name: None,
         }
     }
@@ -94,8 +98,22 @@ impl ExtAction {
         Self {
             payload: Arc::new(value),
             mutation: true,
+            waits_for_computers: false,
+            retires_dictation: false,
             usage_name: None,
         }
+    }
+
+    #[allow(dead_code)]
+    pub fn with_waits_for_computers(mut self) -> Self {
+        self.waits_for_computers = true;
+        self
+    }
+
+    #[allow(dead_code)]
+    pub fn with_retires_dictation(mut self) -> Self {
+        self.retires_dictation = true;
+        self
     }
 
     #[allow(dead_code)]
@@ -113,22 +131,6 @@ impl ExtAction {
 impl fmt::Debug for ExtAction {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("ExtAction(..)")
-    }
-}
-
-/// Opaque extension payload carried by [`Event::Ext`].
-pub struct ExtEvent(pub Box<dyn Any + Send>);
-
-impl ExtEvent {
-    #[allow(dead_code)]
-    pub fn new<T: Any + Send>(value: T) -> Self {
-        Self(Box::new(value))
-    }
-}
-
-impl fmt::Debug for ExtEvent {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("ExtEvent(..)")
     }
 }
 
@@ -205,6 +207,22 @@ pub enum PanelDefaultOutcome {
 pub type PanelDefaultApplyFn<'a> =
     &'a mut dyn FnMut(&mut State, Result<Value, String>) -> PanelDefaultOutcome;
 
+/// Lifecycle reset / transition event passed to [`RuntimeHooks::on_reset`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResetKind {
+    Reconnect,
+    Session,
+    Business,
+    SnapshotTeamBefore {
+        identity_changed: bool,
+        access_changed: bool,
+    },
+    SnapshotTeamAfter {
+        access_changed: bool,
+        team_changed: bool,
+    },
+}
+
 /// Top-level extension bundle owned by [`State`] and the background [`crate::controller`] worker.
 pub trait ClientHooks: Send + Sync + 'static {
     fn policy(&self) -> &'static EditionPolicy {
@@ -235,17 +253,118 @@ pub type UiApplyFn = Box<dyn FnOnce(&mut State, &mut rune::Tx) -> bool + Send>;
 
 /// Events emitted by [`RuntimeHooks`] worker handlers back to the UI thread.
 pub enum HookEvent {
-    Ext(ExtEvent),
     Ui(UiApplyFn),
     Finished {
         operation: u64,
         reply: Result<(), String>,
+    },
+    Panel {
+        path: String,
+        value: Result<Value, String>,
     },
     PanelFor {
         session: u32,
         path: String,
         value: Result<Value, String>,
     },
+}
+
+impl HookEvent {
+    #[allow(dead_code)]
+    pub fn ui(f: impl FnOnce(&mut State, &mut rune::Tx) -> bool + Send + 'static) -> Self {
+        Self::Ui(Box::new(f))
+    }
+
+    #[allow(dead_code)]
+    pub fn state(f: impl FnOnce(&mut State) -> bool + Send + 'static) -> Self {
+        Self::Ui(Box::new(move |state, _| f(state)))
+    }
+}
+
+/// Worker-side transition requested by [`RuntimeHooks::handle_worker_mutation`].
+#[derive(Clone, Debug, Default)]
+pub(crate) enum WorkerMutationEffect {
+    #[default]
+    None,
+    InvalidateLists,
+    RestartSession,
+    SwitchWorkbench {
+        restart_backend: bool,
+        warning: Option<String>,
+    },
+}
+
+/// Worker-side execution context passed to [`RuntimeHooks::handle_worker_mutation`].
+pub struct WorkerMutationContext<'a> {
+    api: Result<&'a Api, String>,
+    operation: u64,
+    session: u32,
+    emit: &'a mut dyn FnMut(HookEvent),
+    flush_preferences: &'a mut dyn FnMut() -> Result<(), String>,
+    pub(crate) effect: WorkerMutationEffect,
+}
+
+impl<'a> WorkerMutationContext<'a> {
+    pub(crate) fn new(
+        api: Result<&'a Api, String>,
+        operation: u64,
+        session: u32,
+        emit: &'a mut dyn FnMut(HookEvent),
+        flush_preferences: &'a mut dyn FnMut() -> Result<(), String>,
+    ) -> Self {
+        Self {
+            api,
+            operation,
+            session,
+            emit,
+            flush_preferences,
+            effect: WorkerMutationEffect::None,
+        }
+    }
+
+    pub fn api(&self) -> Result<&Api, String> {
+        self.api.clone()
+    }
+
+    pub fn operation(&self) -> u64 {
+        self.operation
+    }
+
+    pub fn session(&self) -> u32 {
+        self.session
+    }
+
+    pub fn emit(&mut self, event: HookEvent) {
+        (self.emit)(event);
+    }
+
+    pub fn finish(&mut self, reply: Result<(), String>) {
+        (self.emit)(HookEvent::Finished {
+            operation: self.operation,
+            reply,
+        });
+    }
+
+    pub fn flush_preferences(&mut self) -> Result<(), String> {
+        (self.flush_preferences)()
+    }
+
+    pub fn invalidate_lists(&mut self) {
+        if matches!(self.effect, WorkerMutationEffect::None) {
+            self.effect = WorkerMutationEffect::InvalidateLists;
+        }
+    }
+
+    pub fn request_session_restart(&mut self) {
+        self.effect = WorkerMutationEffect::RestartSession;
+    }
+
+    pub fn request_workbench_switch(&mut self, restart_backend: bool, warning: Option<String>) {
+        self.effect = WorkerMutationEffect::SwitchWorkbench {
+            restart_backend,
+            warning,
+        };
+    }
 }
 
 /// Bounded background worker-pool spawner passed to [`RuntimeHooks::handle_worker_action`] so
@@ -303,6 +422,17 @@ struct NoopMobileHooks;
 impl MobileHooks for NoopMobileHooks {}
 static NOOP_MOBILE_HOOKS: NoopMobileHooks = NoopMobileHooks;
 
+/// Onboarding team sign-in protocol and form validation provider returned by [`SessionHooks::team_login`].
+pub trait TeamLoginProvider: Send + Sync {
+    fn parse_link(&self, raw: &str) -> Option<TeamLink>;
+    fn link_from_value(&self, value: &Value) -> Option<TeamLink>;
+    fn form_names(&self, company: &str, user: &str) -> Option<(String, String)>;
+    fn company_invalid(&self, typed: &str) -> bool;
+    fn user_invalid(&self, typed: &str) -> bool;
+    fn identity(&self, team: &Value) -> Option<String>;
+    fn ready(&self, api: &mut Api) -> Reply;
+}
+
 /// Startup, telemetry, account session, and onboarding session policy.
 pub trait SessionHooks: Send + Sync {
     fn allows_startup_snapshot(&self, _profile: &Path) -> bool {
@@ -311,34 +441,8 @@ pub trait SessionHooks: Send + Sync {
 
     fn on_app_init(&self, _state: &mut State, _profile: &Path) {}
 
-    // ---- Onboarding team sign-in ----
-
-    fn parse_team_link(&self, _raw: &str) -> Option<TeamLink> {
+    fn team_login(&self) -> Option<&dyn TeamLoginProvider> {
         None
-    }
-
-    fn team_link_from_value(&self, _value: &Value) -> Option<TeamLink> {
-        None
-    }
-
-    fn team_form_names(&self, _company: &str, _user: &str) -> Option<(String, String)> {
-        None
-    }
-
-    fn team_company_invalid(&self, _typed: &str) -> bool {
-        false
-    }
-
-    fn team_user_invalid(&self, _typed: &str) -> bool {
-        false
-    }
-
-    fn team_identity(&self, _team: &Value) -> Option<String> {
-        None
-    }
-
-    fn team_ready(&self, _api: &mut Api) -> Reply {
-        Err(String::new())
     }
 
     // ---- Account session state ----
@@ -388,17 +492,38 @@ pub trait SessionHooks: Send + Sync {
     }
 }
 
+/// Company stage, management pages, overlays, and record navigation returned by [`NavigationHooks::company_stage`].
+pub trait CompanyStageHooks: Send + Sync {
+    fn available(&self, s: &State) -> bool;
+    fn title(&self, s: &State) -> &'static str;
+    fn waiting_count(&self, s: &State) -> u64;
+    fn press_key(&self, s: &mut State);
+    fn on_opened(&self, s: &mut State);
+    fn on_closed(&self, s: &mut State);
+    fn page(&self, s: &State, k: &Kit, narrow: bool) -> El;
+    fn management_page(&self, s: &State) -> Option<&'static str>;
+    fn manages_providers(&self, s: &State) -> bool;
+    fn open_providers(&self, s: &mut State) -> bool;
+    fn open_record(&self, s: &mut State, path: &str) -> bool;
+    fn overlays(&self, s: &State, k: &Kit, layer: &mut Vec<El>);
+    fn peek_overlay(&self, s: &State, k: &Kit, view: [f32; 2]) -> Option<El>;
+}
+
 /// Edition-specific navigation visibility, panel rendering, and panel-open side effects.
 pub trait NavigationHooks: Send + Sync {
-    fn on_storage_panel_opened(&self, s: &mut State) {
-        s.dispatch(Action::ReadPanel(crate::view::panels::storage::PATH.into()));
+    fn on_surface_opened(&self, s: &mut State, surface: &str) {
+        if surface == crate::view::panels::storage::PAGE {
+            s.dispatch(Action::ReadPanel(crate::view::panels::storage::PATH.into()));
+        }
     }
 
-    fn on_appearance_panel_opened(&self, _s: &mut State) {}
+    fn panel_back(&self, _s: &State, _page: &str) -> Option<BackAction> {
+        None
+    }
 
-    fn on_mobile_settings_opened(&self, _s: &mut State) {}
-
-    fn on_owner_menu_opened(&self, _s: &mut State) {}
+    fn company_stage(&self) -> Option<&dyn CompanyStageHooks> {
+        None
+    }
 
     // ---- Primary server migration ----
 
@@ -509,12 +634,6 @@ pub trait NavigationHooks: Send + Sync {
         false
     }
 
-    fn account_back_key(&self, _s: &State) -> Option<&'static str> {
-        None
-    }
-
-    fn account_back(&self, _s: &mut State) {}
-
     fn account_header_title(&self, _s: &State) -> Option<&'static str> {
         None
     }
@@ -535,57 +654,9 @@ pub trait NavigationHooks: Send + Sync {
         Vec::new()
     }
 
-    // ---- Company stage, overlays, menus, and team management ----
-
-    fn company_stage_available(&self, _s: &State) -> bool {
-        false
-    }
-
-    fn company_stage_title(&self, _s: &State) -> &'static str {
-        "公司"
-    }
-
-    fn company_waiting_count(&self, _s: &State) -> u64 {
-        0
-    }
-
-    fn press_company_key(&self, _s: &mut State) {}
-
-    fn on_company_stage_opened(&self, _s: &mut State) {}
-
-    fn on_company_stage_closed(&self, _s: &mut State) {}
-
-    fn company_stage_page(&self, _s: &State, _k: &Kit, _narrow: bool) -> El {
-        rune::el()
-    }
-
-    fn company_management_page(&self, _s: &State) -> Option<&'static str> {
-        None
-    }
-
-    fn manages_company_providers(&self, _s: &State) -> bool {
-        false
-    }
-
-    fn open_company_providers(&self, _s: &mut State) -> bool {
-        false
-    }
-
-    fn open_company_record(&self, _s: &mut State, _path: &str) -> bool {
-        false
-    }
-
-    fn company_overlays(&self, _s: &State, _k: &Kit, _layer: &mut Vec<El>) {}
-
-    fn company_peek_overlay(&self, _s: &State, _k: &Kit, _view: [f32; 2]) -> Option<El> {
-        None
-    }
+    // ---- Team management ----
 
     fn team_put_away_questions(&self, _s: &mut State) {}
-
-    fn management_subpage_back(&self, _s: &State, _page: &str) -> Option<BackAction> {
-        None
-    }
 
     fn open_new_team_bot(&self, _s: &mut State) {}
 
@@ -640,35 +711,13 @@ pub trait DecoratorHooks: Send + Sync {
     }
 }
 
-/// Controller/worker runtime hooks for reconnects, polling, panel replies, and opaque extensions.
+/// Controller/worker runtime hooks for lifecycle resets, polling, panel replies, and opaque extensions.
 pub trait RuntimeHooks: Send + Sync {
-    fn on_reconnect(&self, _state: &mut State) {}
-
-    fn on_session_reset(&self, _state: &mut State) {}
-
-    fn on_business_reset(&self, _state: &mut State) {}
-
-    fn on_snapshot_team_before(
-        &self,
-        _state: &mut State,
-        _identity_changed: bool,
-        _access_changed: bool,
-    ) {
-    }
-
-    fn on_snapshot_team_after(
-        &self,
-        _state: &mut State,
-        _access_changed: bool,
-        _team_changed: bool,
-    ) {
-    }
+    fn on_reset(&self, _state: &mut State, _kind: ResetKind) {}
 
     fn live_panel_path(&self, _state: &State, _panel: Option<&str>) -> Option<String> {
         None
     }
-
-    fn on_owned_team_deleted(&self, _state: &mut State, _id: &str) {}
 
     fn poll(&self, _state: &mut State, _now: Instant, _tx: &mut rune::Tx) -> bool {
         false
@@ -694,6 +743,15 @@ pub trait RuntimeHooks: Send + Sync {
         None
     }
 
+    fn handle_ui_action(
+        &self,
+        _state: &mut State,
+        _action: &ExtAction,
+        _current_session: Option<u32>,
+    ) -> Option<bool> {
+        None
+    }
+
     fn is_current_action(&self, _state: &State, _action: &Action) -> bool {
         true
     }
@@ -704,10 +762,8 @@ pub trait RuntimeHooks: Send + Sync {
 
     fn handle_worker_mutation(
         &self,
-        _api: Result<&Api, String>,
+        _ctx: &mut WorkerMutationContext<'_>,
         _action: Arc<dyn Any + Send + Sync>,
-        _operation: u64,
-        _emit: &dyn Fn(HookEvent),
     ) -> bool {
         false
     }
@@ -720,10 +776,6 @@ pub trait RuntimeHooks: Send + Sync {
         _pool: WorkerSpawner<'_>,
         _emit: Arc<dyn Fn(HookEvent) + Send + Sync>,
     ) {
-    }
-
-    fn handle_ui_event(&self, _state: &mut State, _event: Box<dyn Any + Send>) -> bool {
-        false
     }
 
     /// Intercepts a worker panel read that requires custom status/error handling.
@@ -851,6 +903,7 @@ mod tests {
         assert_eq!(policy, &EditionPolicy::OSS);
         assert!(!policy.startup_updates_enabled);
         assert!(hooks.session().allows_startup_snapshot(Path::new("/tmp")));
+        assert!(hooks.session().team_login().is_none());
         assert!(policy.local_only_skips_login);
         assert!(!policy.shows_owned_team_management);
         assert!(!policy.shows_account_entry);
@@ -859,6 +912,13 @@ mod tests {
         assert!(policy.primary_server_always_local);
         assert!(!policy.includes_feishu_channel);
         assert!(!policy.team_vault_available);
+        assert!(hooks.navigation().company_stage().is_none());
+        assert!(
+            hooks
+                .navigation()
+                .panel_back(&State::default(), "account")
+                .is_none()
+        );
         assert_eq!(
             hooks.runtime().panel_route("/any"),
             PanelRouteFlags::default()
@@ -869,177 +929,38 @@ mod tests {
     }
 
     #[test]
-    fn oss_repo_hygiene_invariants_hold() {
-        fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
-            for entry in std::fs::read_dir(dir).unwrap() {
-                let path = entry.unwrap().path();
-                let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                if matches!(
-                    name,
-                    ".git" | ".build" | "target" | "node_modules" | "dist" | "third_party"
-                ) {
-                    continue;
-                }
-                if path.is_dir() {
-                    walk(&path, out);
-                } else {
-                    out.push(path);
-                }
-            }
-        }
-
-        fn contains_han(s: &str) -> bool {
-            s.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
-        }
-
-        fn is_word_boundary(line: &str, pat: &str) -> bool {
-            let bytes = line.as_bytes();
-            let mut offset = 0;
-            while let Some(pos) = line[offset..].find(pat) {
-                let start = offset + pos;
-                let end = start + pat.len();
-                let left_ok = start == 0
-                    || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
-                let right_ok = end == bytes.len()
-                    || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
-                if left_ok && right_ok {
-                    return true;
-                }
-                offset = start + pat.len();
-            }
-            false
-        }
-
-        let oss_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .expect("oss root");
-        let mut files = Vec::new();
-        walk(oss_root, &mut files);
-
-        let erp_route = concat!("/team/", "company/");
-        let erp_term_1 = concat!("pay", "roll");
-        let erp_term_2 = concat!("pay", "slip");
-        let erp_suite = "\u{65e5}\u{672c}\u{6cd5}\u{4eba}\u{7ecf}\u{8425}\u{5957}\u{4ef6}";
-        let int_team_entry = concat!("team", "_entry");
-        let int_workbenches = concat!("Personal", "Workbenches");
-        let int_team_db = concat!("team", ".sqlite3");
-        let int_team_env = concat!("GENMUBOT_", "TEAM_");
-
-        for path in &files {
-            let rel = path
-                .strip_prefix(oss_root)
-                .unwrap()
-                .to_string_lossy()
-                .replace('\\', "/");
-            if rel == "scripts/check-hygiene.py" {
-                continue;
-            }
-            let Ok(text) = std::fs::read_to_string(path) else {
-                continue;
-            };
-            if !rel.starts_with("docs/") {
-                let lower = text.to_ascii_lowercase();
-                assert!(
-                    !text.contains(erp_route)
-                        && !lower.contains(erp_term_1)
-                        && !lower.contains(erp_term_2)
-                        && !text.contains(erp_suite),
-                    "SEC-A5-02 leak in {rel}"
-                );
-            }
-            assert!(
-                !is_word_boundary(&text, int_team_entry)
-                    && !text.contains(int_workbenches)
-                    && !text.contains(int_team_db),
-                "SEC-A5-03 internal symbol leak in {rel}"
-            );
-            for line in text.lines() {
-                if line.contains(int_team_env) {
-                    let allowed = (rel == "client-rune/src/view/panels.rs"
-                        && line.contains(concat!("GENMUBOT_", "TEAM_COMPANY")))
-                        || (rel == "server/src/hooks.rs"
-                            && (line.contains(concat!("GENMUBOT_", "TEAM_TENANTS"))
-                                || line.contains(concat!("GENMUBOT_", "TEAM_RUN"))));
-                    assert!(allowed, "SEC-A5-03 env leak in {rel}: {line}");
-                }
-            }
-            let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
-            if matches!(ext, "rs" | "toml" | "ps1" | "sh" | "py" | "swift")
-                && rel != "client-core/src/i18n.rs"
-            {
-                for (idx, line) in text.lines().enumerate() {
-                    let trimmed = line.trim_start_matches(['\u{feff}', ' ', '\t']);
-                    let is_comment = match ext {
-                        "rs" | "swift" => {
-                            if trimmed.starts_with("///") && rel == "server/src/cat.rs" {
-                                false
-                            } else {
-                                trimmed.starts_with("//") || trimmed.starts_with("/*")
-                            }
-                        }
-                        "toml" | "ps1" | "sh" | "py" => trimmed.starts_with('#'),
-                        _ => false,
-                    };
-                    assert!(
-                        !(is_comment && contains_han(line)),
-                        "SEC-A5-05 non-English comment in {rel}:{}",
-                        idx + 1
-                    );
-                }
-            }
-        }
-
-        let spdx = "// SPDX-License-Identifier: AGPL-3.0-only";
-        assert!(
-            std::fs::read_to_string(oss_root.join("helper/macos/Package.swift"))
-                .unwrap()
-                .contains(spdx)
+    fn ext_action_and_hook_ui_event_round_trip() {
+        let action = Action::Ext(
+            ExtAction::mutation(42u64)
+                .with_waits_for_computers()
+                .with_retires_dictation()
+                .with_usage_name("test_op"),
         );
-        for swift in files.iter().filter(|p| {
-            p.starts_with(oss_root.join("helper/macos"))
-                && p.extension().and_then(|s| s.to_str()) == Some("swift")
-        }) {
-            assert!(
-                std::fs::read_to_string(swift).unwrap().contains(spdx),
-                "missing SPDX header in {}",
-                swift.display()
-            );
-        }
-        assert!(
-            std::fs::read_to_string(oss_root.join("scripts/package-personal.iss"))
-                .unwrap()
-                .contains(r"LicenseFile=..\LICENSE")
-        );
-        let pkg_py = std::fs::read_to_string(oss_root.join("scripts/package-personal.py")).unwrap();
-        assert!(
-            pkg_py.contains("usr/share/doc/genmubot-personal") && pkg_py.contains("\"copyright\"")
-        );
-        let hygiene_script =
-            std::fs::read_to_string(oss_root.join("scripts/check-hygiene.py")).unwrap();
-        assert!(hygiene_script.contains("users\\.noreply\\.github\\.com"));
-    }
-
-    #[test]
-    fn ext_action_and_event_round_trip_downcast() {
-        let action = Action::Ext(ExtAction::new(42u64));
         let cloned = action.clone();
         match cloned {
             Action::Ext(payload) => {
                 assert_eq!(payload.downcast_ref::<u64>(), Some(&42u64));
-                assert!(!payload.mutation);
+                assert!(payload.mutation);
+                assert!(payload.waits_for_computers);
+                assert!(payload.retires_dictation);
+                assert_eq!(payload.usage_name, Some("test_op"));
                 assert_eq!(format!("{payload:?}"), "ExtAction(..)");
             }
             _ => panic!("expected Action::Ext"),
         }
 
-        let event = HookEvent::Ext(ExtEvent::new("hello".to_owned()));
+        let event = HookEvent::state(|s| {
+            s.notice = Some("applied".into());
+            true
+        });
+        let mut state = State::default();
+        let mut tx = rune::Tx::default();
         match event {
-            HookEvent::Ext(payload) => {
-                assert_eq!(format!("{payload:?}"), "ExtEvent(..)");
-                let value = payload.0.downcast::<String>().expect("String payload");
-                assert_eq!(*value, "hello");
+            HookEvent::Ui(apply) => {
+                assert!(apply(&mut state, &mut tx));
+                assert_eq!(state.notice.as_deref(), Some("applied"));
             }
-            _ => panic!("expected HookEvent::Ext"),
+            _ => panic!("expected HookEvent::Ui"),
         }
     }
 }

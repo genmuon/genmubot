@@ -272,6 +272,7 @@ fn entries(project: &FsPath) -> io::Result<Vec<(String, String)>> {
     parse(contents(project)?.as_deref().unwrap_or(""))
 }
 /// The keys saved for the Bot in `project`, by name.
+#[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub fn kept_entries(project: &std::path::Path) -> Vec<(String, String)> {
     entries(project).unwrap_or_default()
@@ -605,6 +606,7 @@ mod private {
     }
 }
 /// Write a historical in-workspace card value using the original safeguards.
+#[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub fn keep_value(a: &crate::App, project: &str, name: &str, value: &str) -> io::Result<()> {
     let project = FsPath::new(project);

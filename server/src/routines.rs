@@ -505,6 +505,27 @@ pub async fn list_route(
     bot_workbench::bot(&a, &c, &bot)?;
     Ok(Json(list(&c, &bot)?))
 }
+fn authorized_routine(
+    a: &App,
+    c: &Connection,
+    headers: &HeaderMap,
+    id: &str,
+    check_purging: bool,
+) -> Result<(Value, String), ApiError> {
+    let routine = get(c, id)?;
+    let bot = routine["bot_id"].as_str().unwrap().to_owned();
+    if a.hooks.policy().shared(a) && !a.hooks.policy().central_bot_allowed(headers, &bot) {
+        return Err(ApiError(StatusCode::NOT_FOUND, "找不到这个定时任务".into()));
+    }
+    if check_purging && a.hooks.execution().purging(a, &bot) {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            bot_workbench::WORK_PURGING.into(),
+        ));
+    }
+    Ok((routine, bot))
+}
+
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Change {
@@ -555,17 +576,7 @@ pub async fn set_enabled(
         _ => return Err(bad("定时规则、单次时间和监听路径只能设置一项")),
     };
     let c = a.db.lock().unwrap();
-    let routine = get(&c, &id)?;
-    let bot = routine["bot_id"].as_str().unwrap().to_owned();
-    if a.hooks.policy().shared(&a) && !a.hooks.policy().central_bot_allowed(&headers, &bot) {
-        return Err(ApiError(StatusCode::NOT_FOUND, "找不到这个定时任务".into()));
-    }
-    if a.hooks.execution().purging(&a, &bot) {
-        return Err(ApiError(
-            StatusCode::CONFLICT,
-            crate::hooks::WORK_PURGING.into(),
-        ));
-    }
+    let (routine, bot) = authorized_routine(&a, &c, &headers, &id, true)?;
     if special::is(&c, &bot)? {
         return Err(bad("特殊 Bot 不能设置定时任务"));
     }
@@ -652,18 +663,8 @@ pub async fn delete_route(
     Path(id): Path<String>,
 ) -> ApiResult {
     let c = a.db.lock().unwrap();
-    let routine = get(&c, &id)?;
-    let bot = routine["bot_id"].as_str().unwrap();
-    if a.hooks.policy().shared(&a) && !a.hooks.policy().central_bot_allowed(&headers, bot) {
-        return Err(ApiError(StatusCode::NOT_FOUND, "找不到这个定时任务".into()));
-    }
-    if a.hooks.execution().purging(&a, bot) {
-        return Err(ApiError(
-            StatusCode::CONFLICT,
-            crate::hooks::WORK_PURGING.into(),
-        ));
-    }
-    Ok(Json(remove(&c, bot, &id)?))
+    let (_, bot) = authorized_routine(&a, &c, &headers, &id, true)?;
+    Ok(Json(remove(&c, &bot, &id)?))
 }
 pub async fn run_now(
     State(a): State<App>,
@@ -673,17 +674,7 @@ pub async fn run_now(
     let bot = {
         let mut c = a.db.lock().unwrap();
         a.hooks.policy().require_admission(&a)?;
-        let routine = get(&c, &id)?;
-        let bot = routine["bot_id"].as_str().unwrap().to_owned();
-        if a.hooks.policy().shared(&a) && !a.hooks.policy().central_bot_allowed(&headers, &bot) {
-            return Err(ApiError(StatusCode::NOT_FOUND, "找不到这个定时任务".into()));
-        }
-        if a.hooks.execution().purging(&a, &bot) {
-            return Err(ApiError(
-                StatusCode::CONFLICT,
-                crate::hooks::WORK_PURGING.into(),
-            ));
-        }
+        let (routine, bot) = authorized_routine(&a, &c, &headers, &id, true)?;
         if rooms::is_room(&c, &bot)? {
             return Err(bad("定时任务无效"));
         }
@@ -705,17 +696,7 @@ pub async fn retry_now(
         let c = a.db.lock().unwrap();
         a.hooks.policy().require_admission(&a)?;
         let tx = c.unchecked_transaction()?;
-        let routine = get(&tx, &id)?;
-        let bot = routine["bot_id"].as_str().unwrap().to_owned();
-        if a.hooks.policy().shared(&a) && !a.hooks.policy().central_bot_allowed(&headers, &bot) {
-            return Err(ApiError(StatusCode::NOT_FOUND, "找不到这个定时任务".into()));
-        }
-        if a.hooks.execution().purging(&a, &bot) {
-            return Err(ApiError(
-                StatusCode::CONFLICT,
-                crate::hooks::WORK_PURGING.into(),
-            ));
-        }
+        let (routine, bot) = authorized_routine(&a, &tx, &headers, &id, true)?;
         if special::is(&tx, &bot)? {
             return Err(bad("特殊 Bot 不能设置定时任务"));
         }
@@ -761,11 +742,8 @@ pub async fn retry_now(
 
 pub async fn runs(State(a): State<App>, headers: HeaderMap, Path(id): Path<String>) -> ApiResult {
     let c = a.read_db();
-    let routine = get(&c, &id)?;
-    let bot_id = routine["bot_id"].as_str().unwrap();
-    if a.hooks.policy().shared(&a) && !a.hooks.policy().central_bot_allowed(&headers, bot_id) {
-        return Err(ApiError(StatusCode::NOT_FOUND, "找不到这个定时任务".into()));
-    }
+    let (_, bot_id) = authorized_routine(&a, &c, &headers, &id, false)?;
+    let bot_id = bot_id.as_str();
     let main = if a.hooks.policy().shared(&a) {
         let from_entry = a.hooks.policy().central_main_thread(&a, bot_id)?;
         if from_entry.is_empty() {

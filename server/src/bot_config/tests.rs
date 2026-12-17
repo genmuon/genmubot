@@ -71,8 +71,10 @@ fn fixture() -> (App, tempfile::TempDir) {
 }
 #[test]
 fn exact_emoji_allowlist_accepts_sequences_not_arbitrary_text() {
-    let all: Vec<String> =
-        serde_json::from_str(include_str!("../../../shared/emoji-allowed.json")).unwrap();
+    let all: Vec<String> = crate::packed!("emoji-allowed.txt")
+        .lines()
+        .map(str::to_owned)
+        .collect();
     assert_eq!(all.len(), 3944);
     assert!(all.iter().all(|value| valid_emoji(value)));
     for value in ["🤖", "👍🏽", "👩🏿‍💻", "🇨🇳", "👨‍👩‍👧‍👦", "1️⃣"]

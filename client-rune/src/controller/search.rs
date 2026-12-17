@@ -169,7 +169,7 @@ pub(super) fn missing(state: &mut State) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::controller::{Event, apply};
+    use crate::controller::{Event, apply, prepared_fixture};
     use crate::model::{MemorySearchHit, SearchHit, SpaceSearchHit, WidgetSearchHit};
     use rune::{Env, Runtime, TextEdit};
     use serde_json::json;
@@ -282,11 +282,11 @@ mod tests {
             let view = state.chat_view;
             apply(
                 state,
-                Event::Chat {
+                Event::ChatPrepared {
                     view,
                     bot: "alpha".into(),
                     thread: Some("old-tab".into()),
-                    body: json!({"entries": later, "older": true}),
+                    prepared: prepared_fixture(json!({"entries": later, "older": true})),
                 },
                 tx,
             )
@@ -304,7 +304,9 @@ mod tests {
                 state,
                 Event::SearchPage {
                     location,
-                    reply: Ok(Some(json!({"entries": loaded, "older": false}))),
+                    reply: Ok(Some(prepared_fixture(
+                        json!({"entries": loaded, "older": false}),
+                    ))),
                 },
                 tx,
             )
@@ -354,11 +356,11 @@ mod tests {
                 let view = state.chat_view;
                 apply(
                     state,
-                    Event::Chat {
+                    Event::ChatPrepared {
                         view,
                         bot: "alpha".into(),
                         thread: Some("old-tab".into()),
-                        body: json!({"entries": &history}),
+                        prepared: prepared_fixture(json!({"entries": &history})),
                     },
                     tx,
                 )
@@ -470,7 +472,7 @@ mod tests {
             &mut state,
             Event::SearchPage {
                 location,
-                reply: Ok(Some(json!({"entries": [entry(5)]}))),
+                reply: Ok(Some(prepared_fixture(json!({"entries": [entry(5)]})))),
             },
             &mut Tx::default(),
         );

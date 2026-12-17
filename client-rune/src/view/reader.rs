@@ -76,3 +76,26 @@ pub(super) fn value(k: &Kit, words: String) -> El {
         .wrap_anywhere()
         .selectable(true)
 }
+
+pub(super) fn card_shell(k: &Kit, key: &str, top: El, body: El, instant: bool) -> El {
+    let scroll = col()
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(column(body));
+    let scroll = if instant {
+        scroll.instant_changes()
+    } else {
+        scroll
+    };
+    col()
+        .key(key)
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .child(top)
+        .child(super::parts::scrollbar(k, scroll))
+}

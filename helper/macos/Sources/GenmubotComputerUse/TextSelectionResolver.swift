@@ -1,13 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import Foundation
 
-/// How `select_text` maps a matched text range onto the accessibility selection range.
-public enum TextSelectionMode: String, CaseIterable, Sendable {
-    case text
-    case cursorBefore = "cursor_before"
-    case cursorAfter = "cursor_after"
-}
-
 /// A resolved accessibility selection target.
 ///
 /// Offsets are UTF-16 code units because `kAXSelectedTextRangeAttribute` carries a `CFRange`
@@ -33,8 +26,7 @@ public enum TextSelectionResolver {
         value: String,
         text: String,
         prefix: String?,
-        suffix: String?,
-        selection mode: TextSelectionMode
+        suffix: String?
     ) throws -> TextSelectionTarget {
         guard !text.isEmpty else {
             throw TextSelectionResolverError.emptyText
@@ -54,26 +46,10 @@ public enum TextSelectionResolver {
             throw TextSelectionResolverError.ambiguous(occurrenceCount: occurrenceCount)
         }
 
-        let matchedLocation = first.location + (leading as NSString).length
-        let matchedLength = (text as NSString).length
-
-        switch mode {
-        case .text:
-            return TextSelectionTarget(
-                location: matchedLocation,
-                length: matchedLength
-            )
-        case .cursorBefore:
-            return TextSelectionTarget(
-                location: matchedLocation,
-                length: 0
-            )
-        case .cursorAfter:
-            return TextSelectionTarget(
-                location: matchedLocation + matchedLength,
-                length: 0
-            )
-        }
+        return TextSelectionTarget(
+            location: first.location + (leading as NSString).length,
+            length: (text as NSString).length
+        )
     }
 
     private static func normalized(_ value: String?) -> String {

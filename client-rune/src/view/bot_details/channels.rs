@@ -2,6 +2,7 @@
 //! and what pairs a private chat. Tokens never enter a status or persisted edit.
 use super::*;
 use crate::bot_operations::{Channel, ChannelAction, telegram_look, valid_channel_tokens};
+use crate::model::JsonExt;
 use genmubot_client_core::i18n::{t, t_server};
 use std::{sync::mpsc, thread};
 
@@ -507,10 +508,7 @@ fn channel_item(s: &State, k: &Kit, id: &str, channel: Channel, divider: bool) -
                     .as_str()
                     .filter(|username| allowed_part(username))
                     .map(|username| format!("@{username}")),
-                _ => linked["name"]
-                    .as_str()
-                    .filter(|name| !name.is_empty())
-                    .map(str::to_owned),
+                _ => linked.str_nonempty("name").map(str::to_owned),
             };
             let label = match detail {
                 Some(handle) => format!("{} · {handle}", tr("已连接")),

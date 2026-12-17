@@ -668,7 +668,7 @@ pub async fn choose(
 /// Only the owner, on the primary itself, and never for a team.
 pub fn kept_here(a: &App, headers: &HeaderMap) -> Result<(), ApiError> {
     if !desktop_setup::direct_local(a, headers)
-        || !a.hooks.lifecycle().space_kept_here(a)
+        || !(a.desktop && a.hooks.lifecycle().is_business_mode(a))
         || a.hooks.policy().member(a).is_some()
         || a.hooks.policy().has_team_session(&a.connectors.store)
     {

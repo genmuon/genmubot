@@ -84,7 +84,11 @@ fn provider_setup_error(message: &str) -> bool {
 }
 
 fn manages_providers(s: &State) -> bool {
-    s.team().is_none() || s.hooks.navigation().manages_company_providers(s)
+    s.team().is_none()
+        || s.hooks
+            .navigation()
+            .company_stage()
+            .is_some_and(|c| c.manages_providers(s))
 }
 
 fn source(setting: &Value) -> Option<&str> {

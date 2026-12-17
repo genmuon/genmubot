@@ -54,12 +54,7 @@ pub(crate) fn valid_repo(repo: &str) -> bool {
 
 pub(crate) fn restore(prefs: &Value) -> Vec<String> {
     let mut chosen: Vec<String> = Vec::new();
-    for repo in prefs
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-    {
+    for repo in prefs.as_list().iter().filter_map(Value::as_str) {
         if valid_repo(repo) && !chosen.iter().any(|item| item.eq_ignore_ascii_case(repo)) {
             chosen.push(repo.into());
             if chosen.len() == LIMIT {

@@ -189,7 +189,7 @@ pub fn validate_surface_input(input: &SurfaceInput) -> Result<(), CdpError> {
                 ));
             }
         }
-        SurfaceInput::Move { x, y } => {
+        SurfaceInput::Move { x, y, .. } => {
             if !in_unit(*x) || !in_unit(*y) {
                 return Err(CdpError::InvalidInput(
                     "move coordinates must be within 0.0..=1.0".into(),
@@ -225,7 +225,9 @@ pub fn validate_surface_input(input: &SurfaceInput) -> Result<(), CdpError> {
             }
             validate_modifiers(modifiers)?;
         }
-        SurfaceInput::Drag { x, y, to_x, to_y } => {
+        SurfaceInput::Drag {
+            x, y, to_x, to_y, ..
+        } => {
             if !in_unit(*x) || !in_unit(*y) || !in_unit(*to_x) || !in_unit(*to_y) {
                 return Err(CdpError::InvalidInput(
                     "drag coordinates must be within 0.0..=1.0".into(),
@@ -239,6 +241,7 @@ pub fn validate_surface_input(input: &SurfaceInput) -> Result<(), CdpError> {
             dy,
             smooth,
             modifiers,
+            ..
         } => {
             if !in_unit(*x) || !in_unit(*y) {
                 return Err(CdpError::InvalidInput(
@@ -1172,6 +1175,7 @@ impl CdpSession {
                 right,
                 button,
                 count,
+                ..
             } => {
                 let (px, py) = self.viewport.map_normalized(*x, *y);
                 let resolved = button.unwrap_or(if *right {
@@ -1214,7 +1218,7 @@ impl CdpSession {
                 )
                 .await?;
             }
-            SurfaceInput::Move { x, y } => {
+            SurfaceInput::Move { x, y, .. } => {
                 let (px, py) = self.viewport.map_normalized(*x, *y);
                 self.send(
                     "Input.dispatchMouseEvent",
@@ -1232,6 +1236,7 @@ impl CdpSession {
                 button,
                 count,
                 modifiers,
+                ..
             } => {
                 let (px, py) = self.viewport.map_normalized(*x, *y);
                 let (btn_name, buttons) = cdp_mouse_button(*button);
@@ -1265,6 +1270,7 @@ impl CdpSession {
                 y,
                 button,
                 modifiers,
+                ..
             } => {
                 let (px, py) = self.viewport.map_normalized(*x, *y);
                 let (btn_name, _) = cdp_mouse_button(*button);
@@ -1283,7 +1289,9 @@ impl CdpSession {
                 )
                 .await?;
             }
-            SurfaceInput::Drag { x, y, to_x, to_y } => {
+            SurfaceInput::Drag {
+                x, y, to_x, to_y, ..
+            } => {
                 let (px, py) = self.viewport.map_normalized(*x, *y);
                 let (end_x, end_y) = self.viewport.map_normalized(*to_x, *to_y);
                 self.send(
@@ -1338,6 +1346,7 @@ impl CdpSession {
                 dy,
                 smooth,
                 modifiers,
+                ..
             } => {
                 let (px, py) = self.viewport.map_normalized(*x, *y);
                 let (delta_x, delta_y) = if *smooth {

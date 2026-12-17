@@ -22,6 +22,143 @@ impl HasWindowHandle for BorrowedWindow<'_> {
     }
 }
 
+/// Configuration for a native child `wry::WebView` attached to a Rune window.
+#[derive(Clone, Copy, Debug)]
+pub struct ChildWebViewOptions {
+    pub transparent_on_macos: bool,
+    pub background: (u8, u8, u8, u8),
+    pub default_context_menus: bool,
+    pub hotkeys_zoom: bool,
+    pub corner_radius: Option<f64>,
+}
+
+impl Default for ChildWebViewOptions {
+    fn default() -> Self {
+        Self {
+            transparent_on_macos: false,
+            background: (255, 255, 255, 255),
+            default_context_menus: false,
+            hotkeys_zoom: false,
+            corner_radius: None,
+        }
+    }
+}
+
+fn build_child_webview(
+    window: &rune::WindowHandle,
+    options: ChildWebViewOptions,
+    #[cfg(windows)] context: &mut wry::WebContext,
+    configure: impl for<'c> FnOnce(wry::WebViewBuilder<'c>) -> wry::WebViewBuilder<'c>,
+) -> Result<wry::WebView, String> {
+    let clear = options.transparent_on_macos;
+    #[cfg(windows)]
+    let builder = wry::WebViewBuilder::new_with_web_context(context);
+    #[cfg(not(windows))]
+    let builder = wry::WebViewBuilder::new();
+    let builder = builder
+        .with_transparent(clear && cfg!(target_os = "macos"))
+        .with_background_color(options.background)
+        .with_visible(false)
+        .with_devtools(false)
+        .with_hotkeys_zoom(options.hotkeys_zoom)
+        .with_accept_first_mouse(true)
+        .with_permission_handler(|_| wry::PermissionResponse::Deny)
+        .with_download_started_handler(|_, _| false);
+    let builder = configure(builder);
+    #[cfg(target_os = "macos")]
+    let builder = {
+        use wry::WebViewBuilderExtDarwin as _;
+        builder.with_incognito(true).with_allow_link_preview(false)
+    };
+    #[cfg(target_os = "windows")]
+    let builder = {
+        use wry::WebViewBuilderExtWindows as _;
+        builder
+            .with_default_context_menus(options.default_context_menus)
+            .with_browser_accelerator_keys(false)
+    };
+    // The raw handle is borrowed only for construction on Rune's event thread. Wry
+    // owns its child view; no raw pointer is retained by application code.
+    let view = window
+        .with_raw_handle(|raw| builder.build_as_child(&BorrowedWindow(raw)))?
+        .map_err(|error| error.to_string())?;
+    #[cfg(target_os = "windows")]
+    super::native::windows::paint_behind(&view, options.background);
+    #[cfg(target_os = "macos")]
+    if let Some(radius) = options.corner_radius {
+        macos::round_corners(&view, radius);
+    }
+    Ok(view)
+}
+
+/// Reusable native child `wry::WebView` attached to a Rune window without `ContentHost`'s
+/// custom-protocol sandbox (e.g. for isolated HTTPS payment views in downstream shells).
+pub struct ChildWebView {
+    view: wry::WebView,
+    #[cfg(windows)]
+    _context: wry::WebContext,
+    bounds: Option<[f32; 4]>,
+    visible: bool,
+}
+
+impl ChildWebView {
+    pub fn open(
+        window: &rune::WindowHandle,
+        options: ChildWebViewOptions,
+        configure: impl for<'c> FnOnce(wry::WebViewBuilder<'c>) -> wry::WebViewBuilder<'c>,
+    ) -> Result<Self, String> {
+        #[cfg(windows)]
+        let mut context = crate::desktop::webview_context()?;
+        let view = build_child_webview(
+            window,
+            options,
+            #[cfg(windows)]
+            &mut context,
+            configure,
+        )?;
+        Ok(Self {
+            view,
+            #[cfg(windows)]
+            _context: context,
+            bounds: None,
+            visible: false,
+        })
+    }
+
+    pub fn view(&self) -> &wry::WebView {
+        &self.view
+    }
+
+    /// Position and show the child view over `Some([x, y, width, height])` in logical window
+    /// points, or hide it when `None`.
+    pub fn show(&mut self, rect: Option<[f32; 4]>) {
+        if let Some([x, y, width, height]) = rect
+            && self.bounds != rect
+            && self
+                .view
+                .set_bounds(wry::Rect {
+                    position: wry::dpi::LogicalPosition::new(x, y).into(),
+                    size: wry::dpi::LogicalSize::new(width, height).into(),
+                })
+                .is_ok()
+        {
+            self.bounds = rect;
+        }
+        let visible = rect.is_some() && self.bounds == rect;
+        if self.visible != visible && self.view.set_visible(visible).is_ok() {
+            self.visible = visible;
+        }
+    }
+
+    pub fn hide(&mut self) {
+        self.show(None);
+    }
+
+    pub fn is_visible(&self) -> bool {
+        self.visible
+    }
+}
+
 type Inbox = Arc<Mutex<VecDeque<ContentEvent>>>;
 
 fn enqueue(inbox: &Inbox, overflow: &AtomicBool, event: ContentEvent) {
@@ -245,151 +382,150 @@ impl ContentHost {
         } else {
             (255, 255, 255, 255)
         };
-        #[cfg(windows)]
-        let builder = wry::WebViewBuilder::new_with_web_context(&mut context);
-        #[cfg(not(windows))]
-        let builder = wry::WebViewBuilder::new();
-        let mut builder = builder
-            .with_transparent(!mail && cfg!(target_os = "macos"))
-            .with_background_color(background)
-            .with_visible(false)
-            .with_devtools(false)
-            .with_hotkeys_zoom(false)
-            .with_accept_first_mouse(true)
-            .with_permission_handler(|_| wry::PermissionResponse::Deny)
-            .with_download_started_handler(|_, _| false)
-            .with_asynchronous_custom_protocol(PROTOCOL.into(), move |_, request, responder| {
-                if !fetch_live.load(Ordering::Acquire)
-                    || !fetch_api.is_current()
-                    || !fetch_policy
-                        .accepts_request(request.method().as_str(), &request.uri().to_string())
-                    || fetching
-                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                        .is_err()
-                {
-                    responder.respond(refused());
-                    return;
-                }
-                let api = fetch_api.clone();
-                let policy = fetch_policy.clone();
-                let live = fetch_live.clone();
-                let busy = fetching.clone();
-                let path = path.clone();
-                let local = local.clone();
-                let inbox = fail_inbox.clone();
-                let overflow = fail_overflow.clone();
-                std::thread::spawn(move || {
-                    let t = genmubot_client_core::i18n::t;
-                    let account = || {
-                        mail_account(&api, policy.spec())
-                            .then_some(())
-                            .ok_or_else(|| t("这个邮箱已退出登录或换了账号，请重新打开邮件。", &[]))
-                    };
-                    let document = if let Some(slot) = local {
-                        slot.lock()
-                            .ok()
-                            .and_then(|guard| guard.clone())
-                            .ok_or_else(String::new)
-                    } else if let Some(path) = path.as_deref() {
-                        account()
-                            .and_then(|()| api.page(path))
-                            .and_then(|page| Document::from_backend(policy.spec(), page))
-                            .and_then(|document| account().map(|()| document))
-                    } else {
-                        Err(String::new())
-                    };
-                    let live_now = live.load(Ordering::Acquire) && api.is_current();
-                    let document = match document {
-                        Ok(document) if live_now => Some(document),
-                        Ok(_) => None,
-                        Err(reason) => {
-                            if mail && live_now {
-                                // Say why, so a letter that won't open can be told apart from
-                                // a dropped connection or a signed-out mailbox.
-                                let message = t("邮件正文没有读出来：{0}", &[&reason]);
-                                enqueue(&inbox, &overflow, ContentEvent::Error(message));
-                            }
-                            None
-                        }
-                    };
-                    let response = document.map_or_else(refused, response);
-                    busy.store(false, Ordering::Release);
-                    responder.respond(response);
-                });
-            });
-
         let nav_live = live.clone();
         let nav_api = api.clone();
         let nav_policy = policy.clone();
         let nav_inbox = inbox.clone();
         let nav_overflow = overflow.clone();
-        builder = builder.with_navigation_handler(move |url| {
-            if !nav_live.load(Ordering::Acquire) || !nav_api.is_current() {
-                return false;
-            }
-            if nav_policy.allows_navigation(&url) {
-                return true;
-            }
-            if let Some(url) = nav_policy.proposed_link(&url) {
-                enqueue(&nav_inbox, &nav_overflow, ContentEvent::ProposedLink(url));
-            }
-            false
-        });
         let popup_live = live.clone();
         let popup_api = api.clone();
         let popup_policy = policy.clone();
         let popup_inbox = inbox.clone();
         let popup_overflow = overflow.clone();
-        builder = builder.with_new_window_req_handler(move |url, _| {
-            if popup_live.load(Ordering::Acquire)
-                && popup_api.is_current()
-                && let Some(url) = popup_policy.proposed_link(&url)
-            {
-                enqueue(
-                    &popup_inbox,
-                    &popup_overflow,
-                    ContentEvent::ProposedLink(url),
-                );
-            }
-            wry::NewWindowResponse::Deny
-        });
         let ready = loaded.clone();
         let last_fit = mail_fit.clone();
         let load_api = api.clone();
         let load_live = live.clone();
         let load_policy = policy.clone();
-        // A mail document can be shown while its remote images are still loading.
-        builder = builder.with_on_page_load_handler(move |event, url| {
-            last_fit.set(None);
-            ready.set(
-                (mail || matches!(event, wry::PageLoadEvent::Finished))
-                    && load_live.load(Ordering::Acquire)
-                    && load_api.is_current()
-                    && load_policy.matches_document(&url),
-            );
-        });
-        #[cfg(target_os = "macos")]
-        let builder = {
-            use wry::WebViewBuilderExtDarwin as _;
-            builder.with_incognito(true).with_allow_link_preview(false)
+        let options = ChildWebViewOptions {
+            transparent_on_macos: !mail,
+            background,
+            default_context_menus: true,
+            hotkeys_zoom: false,
+            corner_radius: None,
         };
-        #[cfg(target_os = "windows")]
-        let builder = {
-            use wry::WebViewBuilderExtWindows as _;
-            builder
-                .with_default_context_menus(true)
-                .with_browser_accelerator_keys(false)
-        };
-        // The raw handle is borrowed only for construction on Rune's event thread. Wry
-        // owns its child view; no raw pointer is retained by application code.
-        let view = window
-            .with_raw_handle(|raw| builder.build_as_child(&BorrowedWindow(raw)))?
-            .map_err(|error| error.to_string())?;
+        let view = build_child_webview(
+            window,
+            options,
+            #[cfg(windows)]
+            &mut context,
+            move |builder| {
+                // A mail document can be shown while its remote images are still loading.
+                builder
+                    .with_asynchronous_custom_protocol(
+                        PROTOCOL.into(),
+                        move |_, request, responder| {
+                            if !fetch_live.load(Ordering::Acquire)
+                                || !fetch_api.is_current()
+                                || !fetch_policy.accepts_request(
+                                    request.method().as_str(),
+                                    &request.uri().to_string(),
+                                )
+                                || fetching
+                                    .compare_exchange(
+                                        false,
+                                        true,
+                                        Ordering::AcqRel,
+                                        Ordering::Acquire,
+                                    )
+                                    .is_err()
+                            {
+                                responder.respond(refused());
+                                return;
+                            }
+                            let api = fetch_api.clone();
+                            let policy = fetch_policy.clone();
+                            let live = fetch_live.clone();
+                            let busy = fetching.clone();
+                            let path = path.clone();
+                            let local = local.clone();
+                            let inbox = fail_inbox.clone();
+                            let overflow = fail_overflow.clone();
+                            std::thread::spawn(move || {
+                                let t = genmubot_client_core::i18n::t;
+                                let account = || {
+                                    mail_account(&api, policy.spec()).then_some(()).ok_or_else(
+                                        || t("这个邮箱已退出登录或换了账号，请重新打开邮件。", &[]),
+                                    )
+                                };
+                                let document = if let Some(slot) = local {
+                                    slot.lock()
+                                        .ok()
+                                        .and_then(|guard| guard.clone())
+                                        .ok_or_else(String::new)
+                                } else if let Some(path) = path.as_deref() {
+                                    account()
+                                        .and_then(|()| api.page(path))
+                                        .and_then(|page| {
+                                            Document::from_backend(policy.spec(), page)
+                                        })
+                                        .and_then(|document| account().map(|()| document))
+                                } else {
+                                    Err(String::new())
+                                };
+                                let live_now = live.load(Ordering::Acquire) && api.is_current();
+                                let document = match document {
+                                    Ok(document) if live_now => Some(document),
+                                    Ok(_) => None,
+                                    Err(reason) => {
+                                        if mail && live_now {
+                                            // Say why, so a letter that won't open can be told
+                                            // apart from a dropped connection or signed-out box.
+                                            let message = t("邮件正文没有读出来：{0}", &[&reason]);
+                                            enqueue(
+                                                &inbox,
+                                                &overflow,
+                                                ContentEvent::Error(message),
+                                            );
+                                        }
+                                        None
+                                    }
+                                };
+                                let response = document.map_or_else(refused, response);
+                                busy.store(false, Ordering::Release);
+                                responder.respond(response);
+                            });
+                        },
+                    )
+                    .with_navigation_handler(move |url| {
+                        if !nav_live.load(Ordering::Acquire) || !nav_api.is_current() {
+                            return false;
+                        }
+                        if nav_policy.allows_navigation(&url) {
+                            return true;
+                        }
+                        if let Some(url) = nav_policy.proposed_link(&url) {
+                            enqueue(&nav_inbox, &nav_overflow, ContentEvent::ProposedLink(url));
+                        }
+                        false
+                    })
+                    .with_new_window_req_handler(move |url, _| {
+                        if popup_live.load(Ordering::Acquire)
+                            && popup_api.is_current()
+                            && let Some(url) = popup_policy.proposed_link(&url)
+                        {
+                            enqueue(
+                                &popup_inbox,
+                                &popup_overflow,
+                                ContentEvent::ProposedLink(url),
+                            );
+                        }
+                        wry::NewWindowResponse::Deny
+                    })
+                    .with_on_page_load_handler(move |event, url| {
+                        last_fit.set(None);
+                        ready.set(
+                            (mail || matches!(event, wry::PageLoadEvent::Finished))
+                                && load_live.load(Ordering::Acquire)
+                                && load_api.is_current()
+                                && load_policy.matches_document(&url),
+                        );
+                    })
+            },
+        )?;
         #[cfg(target_os = "windows")]
         super::native::windows::protect(&view, api.clone(), live.clone(), policy.clone())
             .map_err(|error| error.to_string())?;
-        #[cfg(target_os = "windows")]
-        super::native::windows::paint_behind(&view, background);
         let mail_input = mail.then(|| Arc::new(Mutex::new(MailInput::default())));
         #[cfg(target_os = "macos")]
         let mail_monitor = mail_input

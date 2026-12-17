@@ -467,17 +467,13 @@ fn confirm(s: &State, k: &Kit, picked: String) -> El {
         "我的资料和所有 Bot 的记忆、人格、技能、成果物都会搬到 {0}，搬完删掉原来的。搬的时候后台会重启。",
         &[&picked],
     );
-    let dialog = crate::view::confirm_dialog::Confirm {
-        title: &question,
-        body: crate::view::confirm_dialog::consequence(k, details),
-        confirm: &crate::theme::tr("搬过去"),
-        danger: true,
-        busy: s.busy,
-        blocked: false,
-        cancel_key: "space-folder-cancel",
-        confirm_key: "space-folder-confirm",
-    }
-    .build(
+    crate::view::confirm_dialog::Confirm::ask(
+        k,
+        (&question, &details, &crate::theme::tr("搬过去")),
+        ("space-folder-cancel", "space-folder-confirm"),
+        (true, s.busy, false),
+    )
+    .card(
         s,
         k,
         |s| {
@@ -487,12 +483,8 @@ fn confirm(s: &State, k: &Kit, picked: String) -> El {
             s.edits.remove(PICKED);
             s.dispatch(Action::MoveSpace(picked.clone()));
         },
-    );
-    crate::theme::card(k)
-        .key("space-folder-dialog")
-        .role("alertdialog")
-        .label(question)
-        .child(dialog.clip_rounded(crate::theme::radius::MD))
+    )
+    .key("space-folder-dialog")
 }
 
 fn copy_row(s: &State, k: &Kit, key: &str, title: &str, value: &str) -> El {

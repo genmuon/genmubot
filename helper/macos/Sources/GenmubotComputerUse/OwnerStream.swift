@@ -44,37 +44,29 @@ enum OwnerStream {
 
     static let header = 18
     static let flagAudio: UInt8 = 4
-    static let audioFormatPcm: UInt8 = 0
     static let audioFormatImaAdpcm: UInt8 = 1
 
-    static func frame(_ payload: Data, key: Bool, hevc: Bool, width: Int, height: Int, micros: UInt64) -> Data {
+    private static func packet(_ payload: Data, flags: UInt8, format: UInt8, a: Int, b: Int, micros: UInt64) -> Data {
         var out = Data(capacity: header + payload.count)
         func put<T: FixedWidthInteger>(_ value: T) {
             withUnsafeBytes(of: value.bigEndian) { out.append(contentsOf: $0) }
         }
         put(UInt32(payload.count))
-        out.append((key ? 1 : 0) | (hevc ? 2 : 0))
-        out.append(0)
-        put(UInt16(clamping: width))
-        put(UInt16(clamping: height))
+        out.append(flags)
+        out.append(format)
+        put(UInt16(clamping: a))
+        put(UInt16(clamping: b))
         put(micros)
         out.append(payload)
         return out
     }
 
+    static func frame(_ payload: Data, key: Bool, hevc: Bool, width: Int, height: Int, micros: UInt64) -> Data {
+        packet(payload, flags: (key ? 1 : 0) | (hevc ? 2 : 0), format: 0, a: width, b: height, micros: micros)
+    }
+
     static func audioFrame(_ payload: Data, format: UInt8, sampleRate: Int, channels: Int, micros: UInt64) -> Data {
-        var out = Data(capacity: header + payload.count)
-        func put<T: FixedWidthInteger>(_ value: T) {
-            withUnsafeBytes(of: value.bigEndian) { out.append(contentsOf: $0) }
-        }
-        put(UInt32(payload.count))
-        out.append(flagAudio)
-        out.append(format)
-        put(UInt16(clamping: sampleRate / 100))
-        put(UInt16(clamping: channels))
-        put(micros)
-        out.append(payload)
-        return out
+        packet(payload, flags: flagAudio, format: format, a: sampleRate / 100, b: channels, micros: micros)
     }
 
     enum ImaAdpcm {
@@ -790,46 +782,37 @@ enum OwnerStream {
             configuration.queueDepth = 4
             let capture = Capture(writer: writer, options: options, session: session)
             let queue = DispatchQueue(label: "owner-stream")
-            let stream: SCStream
-            if options.audio {
-                configuration.capturesAudio = true
-                configuration.sampleRate = 48_000
-                configuration.channelCount = 2
-                configuration.excludesCurrentProcessAudio = true
+            func startStream(audio: Bool) throws -> SCStream {
+                configuration.capturesAudio = audio
+                if audio {
+                    configuration.sampleRate = 48_000
+                    configuration.channelCount = 2
+                    configuration.excludesCurrentProcessAudio = true
+                }
                 let candidate = SCStream(
                     filter: SCContentFilter(display: display, excludingWindows: []),
                     configuration: configuration,
                     delegate: capture
                 )
-                capture.setIgnoredStream(candidate)
+                if audio { capture.setIgnoredStream(candidate) }
+                try candidate.addStreamOutput(capture, type: .screen, sampleHandlerQueue: queue)
+                if audio {
+                    try candidate.addStreamOutput(capture, type: .audio, sampleHandlerQueue: DispatchQueue(label: "owner-stream-audio"))
+                }
+                try BlockingAsyncBridge.run(timeout: 10) { try await candidate.startCapture() }
+                if audio { capture.setIgnoredStream(nil) }
+                return candidate
+            }
+            let stream: SCStream
+            if options.audio {
                 do {
-                    try candidate.addStreamOutput(capture, type: .screen, sampleHandlerQueue: queue)
-                    let audioQueue = DispatchQueue(label: "owner-stream-audio")
-                    try candidate.addStreamOutput(capture, type: .audio, sampleHandlerQueue: audioQueue)
-                    try BlockingAsyncBridge.run(timeout: 10) { try await candidate.startCapture() }
-                    capture.setIgnoredStream(nil)
-                    stream = candidate
+                    stream = try startStream(audio: true)
                 } catch {
                     fputs("owner-stream: audio capture failed, falling back to video-only: \(error)\n", stderr)
-                    configuration.capturesAudio = false
-                    let videoOnly = SCStream(
-                        filter: SCContentFilter(display: display, excludingWindows: []),
-                        configuration: configuration,
-                        delegate: capture
-                    )
-                    try videoOnly.addStreamOutput(capture, type: .screen, sampleHandlerQueue: queue)
-                    try BlockingAsyncBridge.run(timeout: 10) { try await videoOnly.startCapture() }
-                    stream = videoOnly
+                    stream = try startStream(audio: false)
                 }
             } else {
-                let videoOnly = SCStream(
-                    filter: SCContentFilter(display: display, excludingWindows: []),
-                    configuration: configuration,
-                    delegate: capture
-                )
-                try videoOnly.addStreamOutput(capture, type: .screen, sampleHandlerQueue: queue)
-                try BlockingAsyncBridge.run(timeout: 10) { try await videoOnly.startCapture() }
-                stream = videoOnly
+                stream = try startStream(audio: false)
             }
             // The server hanging up shows only as a failed write; a still screen writes
             // nothing, so ask the socket and session state too.

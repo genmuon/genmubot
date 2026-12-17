@@ -12,8 +12,10 @@ pub fn valid_emoji(value: &str) -> bool {
     value.len() <= 256
         && ALLOWED
             .get_or_init(|| {
-                serde_json::from_str(include_str!("../../shared/emoji-allowed.json"))
-                    .expect("Bundled Unicode emoji allowlist must be valid")
+                crate::packed!("emoji-allowed.txt")
+                    .lines()
+                    .map(str::to_owned)
+                    .collect()
             })
             .contains(value)
 }

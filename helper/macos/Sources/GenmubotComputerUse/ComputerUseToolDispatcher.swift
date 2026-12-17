@@ -111,8 +111,7 @@ public final class ComputerUseToolDispatcher {
                 elementIndex: requireElementIndex(in: arguments),
                 text: requireString("text", in: arguments),
                 prefix: try selectionString("prefix", in: arguments),
-                suffix: try selectionString("suffix", in: arguments),
-                selection: try parseSelectionMode(try selectionString("selection", in: arguments))
+                suffix: try selectionString("suffix", in: arguments)
             )
         default:
             throw ComputerUseError.unsupportedTool(name)
@@ -159,18 +158,6 @@ public final class ComputerUseToolDispatcher {
             throw ComputerUseError.invalidArguments("\(key) must be a string")
         }
         return string
-    }
-
-    private func parseSelectionMode(_ raw: String?) throws -> TextSelectionMode {
-        guard let raw else { return .text }
-
-        guard let mode = TextSelectionMode(rawValue: raw) else {
-            throw ComputerUseError.message(
-                "selection must be one of \(TextSelectionMode.allCases.map(\.rawValue).joined(separator: ", "))"
-            )
-        }
-
-        return mode
     }
 
     private func optionalTextLimit(_ key: String, in arguments: [String: Any]) throws -> SnapshotTextLimit? {

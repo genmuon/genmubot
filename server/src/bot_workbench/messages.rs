@@ -159,10 +159,7 @@ pub fn insert_from_room(
 }
 fn insert(a: &crate::App, tx: &Connection, m: NewMessage) -> Result<String, ApiError> {
     if a.hooks.execution().purging(a, m.bot) {
-        return Err(ApiError(
-            StatusCode::CONFLICT,
-            crate::hooks::WORK_PURGING.into(),
-        ));
+        return Err(ApiError(StatusCode::CONFLICT, super::WORK_PURGING.into()));
     }
     let message_id = Uuid::new_v4().to_string();
     let task_id = Uuid::new_v4().to_string();

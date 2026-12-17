@@ -23,6 +23,23 @@ use tokio::sync::{watch, Semaphore};
 
 const CALL_LIMIT: usize = 500;
 const CALL_SECONDS: u64 = 120;
+pub const TEAM_RUN_TOOLS: &str = "tools.sock";
+
+/// `dir/name` as a Unix socket's address, which holds about 100 bytes: a run's `in/` with a long
+/// host folder and name is longer. On Linux it goes through `dir` held open, kept alive by the
+/// returned file until the bind or connect is done.
+#[cfg(unix)]
+pub fn socket_at(dir: &Path, name: &str) -> std::io::Result<(Option<std::fs::File>, PathBuf)> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let held = std::fs::File::open(dir)?;
+        let path = PathBuf::from(format!("/proc/self/fd/{}/{name}", held.as_raw_fd()));
+        Ok((Some(held), path))
+    }
+    #[cfg(not(target_os = "linux"))]
+    Ok((None, dir.join(name)))
+}
 /// How long one call may take: a permission card waits for a person to answer it.
 fn limit(name: &str) -> Duration {
     if name == crate::approvals::permission::TOOL {
@@ -211,9 +228,9 @@ impl ToolLease {
     ) -> Result<Self, String> {
         use std::os::unix::fs::PermissionsExt;
         let input = at.dir.join(crate::hooks::TEAM_RUN_IN);
-        let socket = input.join(crate::hooks::TEAM_RUN_TOOLS);
+        let socket = input.join(TEAM_RUN_TOOLS);
         let _ = std::fs::remove_file(&socket);
-        let listener = crate::hooks::socket_at(&input, crate::hooks::TEAM_RUN_TOOLS)
+        let listener = socket_at(&input, TEAM_RUN_TOOLS)
             .and_then(|(_held, at)| tokio::net::UnixListener::bind(at))
             .map_err(|_| "Cannot bind tool capability listener")?;
         // The run's own account reaches it through the service's group.
@@ -734,7 +751,7 @@ fn validate_endpoint(endpoint: &str) -> Result<(), String> {
     if let Some(socket) = endpoint.strip_prefix(UNIX) {
         let socket = Path::new(socket);
         return (socket.is_absolute()
-            && socket.file_name() == Some(std::ffi::OsStr::new(crate::hooks::TEAM_RUN_TOOLS)))
+            && socket.file_name() == Some(std::ffi::OsStr::new(TEAM_RUN_TOOLS)))
         .then_some(())
         .ok_or_else(|| "Invalid tool endpoint".into());
     }
@@ -801,7 +818,7 @@ impl ProxyConfig {
         loop {
             let sent = async {
                 let (dir, name) = (socket.parent()?, socket.file_name()?.to_str()?);
-                let (_held, at) = crate::hooks::socket_at(dir, name).ok()?;
+                let (_held, at) = socket_at(dir, name).ok()?;
                 let stream = tokio::net::UnixStream::connect(at).await.ok()?;
                 let (mut send, connection) =
                     hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))

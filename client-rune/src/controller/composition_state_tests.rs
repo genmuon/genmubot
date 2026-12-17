@@ -121,11 +121,8 @@ fn phone_dictation_preserves_active_ime_and_ignores_retired_tickets() {
     begin(&mut state, 11);
     let answer = json!({"text":"语音"});
     state.dispatch(Action::AccountSignOut);
-    state.actions.push(Action::DictationFinished {
-        ticket: 11,
-        answer: answer.clone(),
-    });
     poll(&mut state, 0.0, &mut Tx::default());
+    assert!(!apply_dictation(&mut state, 11, &answer, Some(0)));
     assert!(receive.try_iter().any(|command| matches!(
         command,
         Command::Mutation {
@@ -149,7 +146,7 @@ fn phone_dictation_preserves_active_ime_and_ignores_retired_tickets() {
     begin(&mut state, 13);
     assert!(!apply_dictation(&mut state, 12, &answer, Some(1)));
     assert_eq!(state.pending_dictation.as_ref().unwrap().0, 13);
-    apply(&mut state, Event::OwnedTeamChanged, &mut Tx::default());
+    reset_for_workbench_switch(&mut state);
     state.selected = Some("alpha".into());
     assert!(!apply_dictation(&mut state, 13, &answer, Some(1)));
 
@@ -180,7 +177,7 @@ fn owned_team_change_clears_cross_company_runtime_state() {
     );
     state.threads.push(json!({"id": "t1"}));
 
-    apply(&mut state, Event::OwnedTeamChanged, &mut Tx::default());
+    reset_for_workbench_switch(&mut state);
 
     assert!(state.providers_computer.is_none());
     assert!(state.plan_mode.is_empty());
@@ -202,6 +199,7 @@ fn model_choices_survive_a_busy_operation_without_relaxing_the_profile_write_gua
         operation: first,
         session,
         action: Action::SaveBot { .. },
+        ..
     } = receive.try_recv().unwrap()
     else {
         panic!("the ordinary write must reserve its normal UI slot")
@@ -230,6 +228,7 @@ fn model_choices_survive_a_busy_operation_without_relaxing_the_profile_write_gua
             operation,
             session,
             action: Action::ChooseModel { id, body },
+            ..
         } = receive.try_recv().unwrap()
         else {
             panic!("explicit model choices must not disappear behind an outstanding operation")
@@ -424,12 +423,15 @@ fn old_model_receipts_do_not_replace_a_new_sessions_error_or_send_attempt() {
         ("new signature".into(), "new attempt".into()),
     );
     events
-        .send(Event::BotSaved {
-            session: 0,
-            bot: "alpha".into(),
-            value: json!({"id":"alpha","provider":"claude"}),
-            avatar_saved: false,
-        })
+        .send(Event::Ui(UiApply::state(|s| {
+            apply_bot_saved(
+                s,
+                0,
+                "alpha".into(),
+                json!({"id":"alpha","provider":"claude"}),
+                false,
+            )
+        })))
         .unwrap();
     events
         .send(Event::Finished {
@@ -529,14 +531,12 @@ fn an_old_model_catalogue_receipt_cannot_replace_the_new_node_read() {
 #[test]
 fn a_sync_receipt_names_its_target_until_the_source_changes() {
     let (mut state, _, _) = connected();
-    let saved = |operation: &str, computer: Option<&str>| Event::ProviderSaved {
-        session: 0,
-        id: "openai".into(),
-        operation: operation.into(),
-        another_installation: false,
-        new_vendor: false,
-        computer: computer.map(str::to_owned),
-        code_job: None,
+    let saved = |operation: &str, computer: Option<&str>| {
+        let op = operation.to_owned();
+        let comp = computer.map(str::to_owned);
+        Event::Ui(UiApply::state(move |s| {
+            apply_provider_saved_with_notice(s, 0, "openai".into(), op, false, false, comp, None)
+        }))
     };
     let mut tx = Tx::default();
     apply(&mut state, saved("sync-key", Some("studio")), &mut tx);
@@ -548,14 +548,20 @@ fn a_sync_receipt_names_its_target_until_the_source_changes() {
 #[test]
 fn another_installation_is_reported_only_on_the_affected_computer() {
     let (mut state, _, _) = connected();
-    let receipt = |session, computer: Option<&str>| Event::ProviderSaved {
-        session,
-        id: "claude".into(),
-        operation: "uninstall".into(),
-        another_installation: true,
-        new_vendor: false,
-        computer: computer.map(str::to_owned),
-        code_job: None,
+    let receipt = |session, computer: Option<&str>| {
+        let comp = computer.map(str::to_owned);
+        Event::Ui(UiApply::state(move |s| {
+            apply_provider_saved_with_notice(
+                s,
+                session,
+                "claude".into(),
+                "uninstall".into(),
+                true,
+                false,
+                comp,
+                None,
+            )
+        }))
     };
     let mut tx = Tx::default();
     state.notice = None;
@@ -575,29 +581,35 @@ fn an_old_provider_code_receipt_cannot_clear_a_new_sessions_input() {
         .insert(key.into(), TextEdit::new("synthetic-input").secure());
     assert!(!apply(
         &mut state,
-        Event::ProviderSaved {
-            session: 9,
-            id: "codex".into(),
-            operation: "code".into(),
-            another_installation: false,
-            new_vendor: false,
-            computer: None,
-            code_job: Some("old-job".into()),
-        },
+        Event::Ui(UiApply::state(|s| {
+            apply_provider_saved_with_notice(
+                s,
+                9,
+                "codex".into(),
+                "code".into(),
+                false,
+                false,
+                None,
+                Some("old-job".into()),
+            )
+        })),
         &mut Tx::default()
     ));
     assert_eq!(state.edits[key].text, "synthetic-input");
     apply(
         &mut state,
-        Event::ProviderSaved {
-            session: 0,
-            id: "codex".into(),
-            operation: "code".into(),
-            another_installation: false,
-            new_vendor: false,
-            computer: None,
-            code_job: None,
-        },
+        Event::Ui(UiApply::state(|s| {
+            apply_provider_saved_with_notice(
+                s,
+                0,
+                "codex".into(),
+                "code".into(),
+                false,
+                false,
+                None,
+                None,
+            )
+        })),
         &mut Tx::default(),
     );
     assert_eq!(state.edits[key].text, "synthetic-input");
@@ -606,12 +618,15 @@ fn mentions() -> Mentions {
     Mentions::from_value(&json!({"plugins":["github"],"widgets":[{"id":"island","name":"日历"}]}))
         .unwrap()
 }
+fn chat_body(content: &str) -> Value {
+    json!({"entries":[{"id":1,"task_id":"t","kind":"user_message","content":content,"origin":"user","task":{"status":"failed"},"mentions":{"widgets":[{"id":"island","name":"日历"}]}}],"tasks":[{"id":"t","status":"failed"}],"threads":[],"actions":[],"reactions":[]})
+}
 fn chat(content: &str) -> Event {
-    Event::Chat {
+    Event::ChatPrepared {
         view: 0,
         bot: "alpha".into(),
         thread: None,
-        body: json!({"entries":[{"id":1,"task_id":"t","kind":"user_message","content":content,"origin":"user","task":{"status":"failed"},"mentions":{"widgets":[{"id":"island","name":"日历"}]}}],"tasks":[{"id":"t","status":"failed"}],"threads":[],"actions":[],"reactions":[]}),
+        prepared: prepared_fixture(chat_body(content)),
     }
 }
 
@@ -796,7 +811,7 @@ fn click_snapshot_sends_the_original_refs_after_switching_bots_and_only_success_
             key,
             sent,
             attachment_ids: vec![],
-            snapshot,
+            snapshot: Box::new(snapshot),
         })
         .unwrap();
     events
@@ -834,13 +849,16 @@ fn captured_retry_keeps_original_entry_target_and_widget_recovery_after_tab_swit
 #[test]
 fn a_retry_takes_the_old_turn_s_place_and_a_failed_resend_keeps_its_words() {
     let turn = |status: &str| {
-        let mut event = chat("原提问");
-        if let Event::Chat { body, .. } = &mut event {
-            body["entries"][0]["mentions"].take();
-            body["entries"][0]["task"]["status"] = status.into();
-            body["tasks"][0]["status"] = status.into();
+        let mut body = chat_body("原提问");
+        body["entries"][0]["mentions"].take();
+        body["entries"][0]["task"]["status"] = status.into();
+        body["tasks"][0]["status"] = status.into();
+        Event::ChatPrepared {
+            view: 0,
+            bot: "alpha".into(),
+            thread: None,
+            prepared: prepared_fixture(body),
         }
-        event
     };
     let (mut state, receive, _) = connected();
     apply(&mut state, turn("interrupted"), &mut Tx::default());
@@ -954,21 +972,28 @@ fn key_revision_changes_only_when_row_ids_or_order_change() {
 #[test]
 fn message_metadata_has_numeric_targets_and_reaction_only_updates_remain_visible() {
     let (mut state, _, _) = connected();
-    let mut event = chat("文字");
-    let Event::Chat { body, .. } = &mut event else {
-        unreachable!()
-    };
+    let mut body = chat_body("文字");
     body["entries"].as_array_mut().unwrap().push(json!({"id":2,"task_id":"t","kind":"task_event","task":{"status":"completed"},"event":{"kind":"output","data":{"type":"assistant","message":{"content":[{"type":"text","text":"回答"}]}}}}));
+    let event = Event::ChatPrepared {
+        view: 0,
+        bot: "alpha".into(),
+        thread: None,
+        prepared: prepared_fixture(body),
+    };
     apply(&mut state, event, &mut Tx::default());
     assert!(state.messages.iter().any(
         |message| message["entry"] == 1 && message["mentions"]["widgets"][0]["id"] == "island"
     ));
     let revision = state.message_keys_revision;
-    let mut changed = chat("文字");
-    let Event::Chat { body, .. } = &mut changed else {
-        unreachable!()
+    let mut changed_body = chat_body("文字");
+    changed_body["reactions"] =
+        json!([{"entry":1,"who":"user","emoji":"👍","secret":"not copied"}]);
+    let changed = Event::ChatPrepared {
+        view: 0,
+        bot: "alpha".into(),
+        thread: None,
+        prepared: prepared_fixture(changed_body),
     };
-    body["reactions"] = json!([{"entry":1,"who":"user","emoji":"👍","secret":"not copied"}]);
     assert!(apply(&mut state, changed, &mut Tx::default()));
     assert_eq!(
         state.reactions,

@@ -37,14 +37,18 @@ func skyLightSyntheticTargetFocusPlan(
     )
 }
 
-func skyLightActivationRecord(windowID: CGWindowID, focused: Bool) -> [UInt8] {
+private func baseSkyLightRecord(windowID: CGWindowID) -> [UInt8] {
     var record = [UInt8](repeating: 0, count: 0xF8)
     record[0x04] = 0xF8
+    for shift in 0..<4 {
+        record[0x3C + shift] = UInt8(truncatingIfNeeded: windowID >> (shift * 8))
+    }
+    return record
+}
+
+func skyLightActivationRecord(windowID: CGWindowID, focused: Bool) -> [UInt8] {
+    var record = baseSkyLightRecord(windowID: windowID)
     record[0x08] = 0x0D
-    record[0x3C] = UInt8(truncatingIfNeeded: windowID)
-    record[0x3D] = UInt8(truncatingIfNeeded: windowID >> 8)
-    record[0x3E] = UInt8(truncatingIfNeeded: windowID >> 16)
-    record[0x3F] = UInt8(truncatingIfNeeded: windowID >> 24)
     record[0x8A] = focused ? 0x01 : 0x02
     return record
 }
@@ -55,13 +59,8 @@ func skyLightActivationRecord(windowID: CGWindowID, focused: Bool) -> [UInt8] {
 /// is what Chromium's page focus keys off (`OnWindowIsKeyChanged`), so it is
 /// the difference between key events being received and text being inserted.
 func skyLightKeyWindowRecords(windowID: CGWindowID) -> [[UInt8]] {
-    var record = [UInt8](repeating: 0, count: 0xF8)
-    record[0x04] = 0xF8
+    var record = baseSkyLightRecord(windowID: windowID)
     record[0x3A] = 0x10
-    record[0x3C] = UInt8(truncatingIfNeeded: windowID)
-    record[0x3D] = UInt8(truncatingIfNeeded: windowID >> 8)
-    record[0x3E] = UInt8(truncatingIfNeeded: windowID >> 16)
-    record[0x3F] = UInt8(truncatingIfNeeded: windowID >> 24)
     for index in 0x20..<0x30 {
         record[index] = 0xFF
     }
@@ -297,22 +296,9 @@ final class SkyLightSPI: WindowOcclusionControlling, @unchecked Sendable {
     /// the other way round the records are ignored. `endSyntheticTargetFocus`
     /// releases the key state again (the target sees resignKey/blur).
     func makeSyntheticTargetWindowKey(_ context: SkyLightSyntheticFocusContext) throws {
-        guard let postEventRecordFunction else {
-            throw unavailableError()
-        }
-
         let command = context.deactivateTarget
         for record in skyLightKeyWindowRecords(windowID: command.windowID) {
-            let status = command.psn.withUnsafeBytes { psnBytes in
-                record.withUnsafeBufferPointer { recordBytes in
-                    postEventRecordFunction(psnBytes.baseAddress, recordBytes.baseAddress)
-                }
-            }
-            guard status == 0 else {
-                throw ComputerUseError.message(
-                    "key_method 'sky_key' synthetic key-window event failed (OSStatus \(status))"
-                )
-            }
+            try postRecord(record, to: command.psn, label: "key_method 'sky_key' synthetic key-window event")
         }
     }
 
@@ -333,25 +319,26 @@ final class SkyLightSPI: WindowOcclusionControlling, @unchecked Sendable {
         Unmanaged.passUnretained(event).toOpaque()
     }
 
-    private func postActivationCommand(_ command: SkyLightActivationCommand) throws {
+    private func postRecord(_ record: [UInt8], to psn: [UInt8], label: String) throws {
         guard let postEventRecordFunction else {
             throw unavailableError()
         }
-
-        let record = skyLightActivationRecord(
-            windowID: command.windowID,
-            focused: command.focused
-        )
-        let status = command.psn.withUnsafeBytes { psnBytes in
+        let status = psn.withUnsafeBytes { psnBytes in
             record.withUnsafeBufferPointer { recordBytes in
                 postEventRecordFunction(psnBytes.baseAddress, recordBytes.baseAddress)
             }
         }
         guard status == 0 else {
-            throw ComputerUseError.message(
-                "click_method 'sky_click' synthetic target-focus event failed (OSStatus \(status))"
-            )
+            throw ComputerUseError.message("\(label) failed (OSStatus \(status))")
         }
+    }
+
+    private func postActivationCommand(_ command: SkyLightActivationCommand) throws {
+        try postRecord(
+            skyLightActivationRecord(windowID: command.windowID, focused: command.focused),
+            to: command.psn,
+            label: "click_method 'sky_click' synthetic target-focus event"
+        )
     }
 
     private static func resolve<T>(handle: UnsafeMutableRawPointer?, symbol: String) -> T? {

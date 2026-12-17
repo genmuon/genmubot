@@ -69,7 +69,7 @@ fn props(node: &Value) -> &Value {
 }
 
 fn str_of<'a>(node: &'a Value, key: &str) -> Option<&'a str> {
-    props(node)[key].as_str().filter(|v| !v.is_empty())
+    props(node)[key].as_nonempty_str()
 }
 
 fn handler(node: &Value, key: &str) -> Option<u64> {
@@ -101,12 +101,7 @@ fn children(cx: &Cx, node: &Value, path: &str) -> Vec<El> {
     };
     let mut previous_field = false;
     let mut items = Vec::new();
-    let mut parts = node["c"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .enumerate()
-        .peekable();
+    let mut parts = node.list("c").iter().enumerate().peekable();
     while let Some((i, child)) = parts.next() {
         // A trailing link belongs in the action bar. Retain each original key and handler.
         if vertical
@@ -233,10 +228,8 @@ fn part(cx: &Cx, node: &Value, path: &str) -> El {
         // A button or an icon keeps its own width; the other parts share what is left. A drawing or a
         // picture sits in a column of its own, so it keeps its shape beside a taller part.
         "columns" => row().w_full().gap(GAP).children(
-            node["c"]
-                .as_array()
-                .into_iter()
-                .flatten()
+            node.list("c")
+                .iter()
                 .zip(children(
                     &Cx {
                         room: each_of(cx, node["c"].as_array().map_or(1, Vec::len)),
@@ -1024,7 +1017,7 @@ fn list_row(cx: &Cx, node: &Value, path: &str) -> El {
         );
     }
     // What the row ends in: a switch and a tick lose their words, the row's title names them.
-    for (i, child) in node["c"].as_array().into_iter().flatten().enumerate() {
+    for (i, child) in node.list("c").iter().enumerate() {
         let at = child_path(path, i, child);
         e = e.child(match child["t"].as_str() {
             Some("toggle") => toggle(cx, child)
@@ -1053,7 +1046,7 @@ fn list_row(cx: &Cx, node: &Value, path: &str) -> El {
 
 fn pairs(k: &Kit, node: &Value) -> El {
     let mut list = col().w_full().gap(4.0);
-    for pair in props(node)["items"].as_array().into_iter().flatten() {
+    for pair in props(node).list("items").iter() {
         list = list.child(
             // Too narrow for both, the value goes under its name instead of over it.
             row()
@@ -1341,10 +1334,9 @@ fn input(cx: &Cx, node: &Value, key: &str) -> El {
 }
 
 fn options(node: &Value) -> Vec<(String, String)> {
-    props(node)["options"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    props(node)
+        .list("options")
+        .iter()
         .map(|o| {
             (
                 o["value"].as_str().unwrap_or_default().to_owned(),
@@ -1579,10 +1571,9 @@ const MAX_BARS: usize = 64;
 const MAX_LINE_POINTS: usize = 512;
 
 fn numbers(node: &Value) -> Vec<f32> {
-    props(node)["values"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    props(node)
+        .list("values")
+        .iter()
         .filter_map(|v| v.as_f64().map(|v| v as f32).filter(|v| v.is_finite()))
         .take(MAX_BARS)
         .collect()
@@ -1721,8 +1712,7 @@ fn bars(cx: &Cx, node: &Value, key: &str) -> El {
         let item_label = labels_arr
             .filter(|l| l.len() == values.len())
             .and_then(|l| l.get(i))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty());
+            .and_then(Value::as_nonempty_str);
         let readout = match item_label {
             Some(l) => format!("{l}: {val}"),
             None => val,
@@ -1746,7 +1736,7 @@ fn line(cx: &Cx, node: &Value, key: &str) -> El {
     let band_height = chart_height(node);
     let given = &props(node)["values"];
     let list = |v: &Value| -> Vec<f32> {
-        let numbers = v.as_array().into_iter().flatten();
+        let numbers = v.as_list().iter();
         numbers
             .filter_map(|n| n.as_f64().map(|n| n as f32).filter(|n| n.is_finite()))
             .take(MAX_LINE_POINTS)
@@ -1851,8 +1841,7 @@ fn line(cx: &Cx, node: &Value, key: &str) -> El {
             let item_label = labels_arr
                 .filter(|l| l.len() == max_len)
                 .and_then(|l| l.get(i))
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty());
+                .and_then(Value::as_nonempty_str);
             let readout = match item_label {
                 Some(l) => format!("{l}: {joined}"),
                 None => joined,
@@ -2064,7 +2053,7 @@ fn draw(cx: &Cx, node: &Value, key: &str) -> El {
     );
     let mut shape = Shape::new();
     let mut labels = Vec::new();
-    for item in p["shapes"].as_array().into_iter().flatten() {
+    for item in p.list("shapes") {
         // `opacity` fades a theme colour too, so a tint follows light and dark.
         let opacity = item["opacity"]
             .as_f64()
@@ -2401,9 +2390,9 @@ pub(super) fn markdown(node: &Value) -> String {
 
 fn md(node: &Value, out: &mut Vec<String>) {
     let p = props(node);
-    let s = |key: &str| p[key].as_str().filter(|v| !v.is_empty());
+    let s = |key: &str| p[key].as_nonempty_str();
     let kids = |out: &mut Vec<String>| {
-        for child in node["c"].as_array().into_iter().flatten() {
+        for child in node.list("c") {
             md(child, out);
         }
     };
@@ -2426,7 +2415,7 @@ fn md(node: &Value, out: &mut Vec<String>) {
                 Some(url) => format!("- [{title}]({url})"),
                 None => format!("- {title}"),
             };
-            let notes = p["notes"].as_array().into_iter().flatten();
+            let notes = p.list("notes").iter();
             for words in s("tag")
                 .into_iter()
                 .chain(s("meta"))
@@ -2434,7 +2423,7 @@ fn md(node: &Value, out: &mut Vec<String>) {
             {
                 line.push_str(&format!(" · {words}"));
             }
-            let ends = node["c"].as_array().into_iter().flatten();
+            let ends = node.list("c").iter();
             for value in s("value")
                 .into_iter()
                 .chain(ends.filter_map(|c| c["p"]["value"].as_str()))
@@ -2444,7 +2433,7 @@ fn md(node: &Value, out: &mut Vec<String>) {
             out.push(line);
         }
         "pairs" => {
-            for pair in p["items"].as_array().into_iter().flatten() {
+            for pair in p.list("items") {
                 out.push(format!(
                     "- {}: {}",
                     pair[0].as_str().unwrap_or_default(),
@@ -2454,10 +2443,9 @@ fn md(node: &Value, out: &mut Vec<String>) {
         }
         "steps" => {
             let current = p["current"].as_u64().unwrap_or(0) as usize;
-            let items: Vec<String> = p["items"]
-                .as_array()
-                .into_iter()
-                .flatten()
+            let items: Vec<String> = p
+                .list("items")
+                .iter()
                 .enumerate()
                 .map(|(i, v)| {
                     let name = v.as_str().unwrap_or_default();

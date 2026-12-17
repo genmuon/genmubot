@@ -319,7 +319,8 @@ fn an_extension_names_its_own_controls_in_its_words() {
 }
 #[test]
 fn every_control_the_guide_names_is_on_screen_in_every_language() {
-    for text in [MANUAL].into_iter().chain(GREETINGS.map(|(_, text)| text)) {
+    let manual = manual_text();
+    for text in [manual].into_iter().chain(GREETINGS.map(|(_, text)| text)) {
         for language in ["ja", "en"] {
             let words = settings::dictionary(language);
             let mut rest = text;
@@ -331,12 +332,12 @@ fn every_control_the_guide_names_is_on_screen_in_every_language() {
             }
         }
     }
-    let ja = labelled(MANUAL, "ja", ["「", "」"]);
+    let ja = labelled(manual, "ja", ["「", "」"]);
     assert!(ja.contains("「設定」") && !ja.contains('{') && !ja.contains('}'));
-    assert!(labelled(MANUAL, "zh", ["「", "」"]).contains("「设置」"));
+    assert!(labelled(manual, "zh", ["「", "」"]).contains("「设置」"));
     assert!(greeting("en").contains("**New**"));
     // A language without a greeting of its own still names the controls in its words.
-    assert!(labelled(MANUAL, "fr", ["「", "」"]).contains("「Réglages」"));
+    assert!(labelled(manual, "fr", ["「", "」"]).contains("「Réglages」"));
     assert!(greeting("fr").contains("**Nouveau**"));
     assert!(
         !PERSONA.contains('{'),

@@ -272,13 +272,8 @@ pub(super) fn busy() -> bool {
     bridge::busy()
 }
 
-/// The scripts, written out each time PowerShell starts, so they always match this backend.
-const BRIDGE: &str = include_str!("../../../helper/windows/bridge.ps1");
-const RUNTIME: &str = include_str!("../../../helper/windows/runtime.ps1");
-
 #[cfg(windows)]
 mod bridge {
-    use super::{BRIDGE, RUNTIME};
     use serde_json::{json, Value};
     use std::process::Stdio;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -309,8 +304,8 @@ mod bridge {
             dir.path().join("bridge.ps1"),
             dir.path().join("runtime.ps1"),
         );
-        std::fs::write(&bridge, BRIDGE).map_err(failed)?;
-        std::fs::write(&runtime, RUNTIME).map_err(failed)?;
+        std::fs::write(&bridge, crate::packed!("bridge.ps1")).map_err(failed)?;
+        std::fs::write(&runtime, crate::packed!("runtime.ps1")).map_err(failed)?;
         // The system's own PowerShell, not whatever a PATH entry calls by that name.
         let system = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
         let shell =
@@ -417,6 +412,8 @@ mod bridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+    const BRIDGE: &str = include_str!("../../../helper/windows/bridge.ps1");
+    const RUNTIME: &str = include_str!("../../../helper/windows/runtime.ps1");
 
     fn looked(windows: &mut Windows) {
         let step = windows

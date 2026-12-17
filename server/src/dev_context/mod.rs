@@ -626,77 +626,49 @@ fn compute_thread_context(
     // Fallback: rough char estimate across active context (compact summary + post-compact turns,
     // or thread messages when no usage event exists yet).
     if used_tokens == 0 && (turns > 0 || latest_compact.is_some()) {
-        let mut total_chars: usize = 0;
-        if let Some((ref compact_id, ref compact_at, compact_rowid, ref compact_provider)) =
-            latest_compact
-        {
-            let mut stmt = c.prepare(&format!(
-                "SELECT t.id, t.prompt, COALESCE(tc.provider, ?3)
-                 FROM tasks t
-                 LEFT JOIN task_context tc ON tc.task_id = t.id
-                 LEFT JOIN bot_messages bm ON bm.task_id = t.id
-                 WHERE t.bot_id = ?1
-                   AND t.status <> 'usage'
-                   AND {thread_sql} = ?2
-                   AND (t.created_at > ?4 OR (t.created_at = ?4 AND t.rowid > ?5))
-                   AND (bm.task_id IS NULL OR (bm.origin NOT IN ('notice', 'compact') AND json_extract(bm.payload, '$.hidden') IS NULL))
-                   AND NOT EXISTS(SELECT 1 FROM forgotten_turns f WHERE f.task_id = t.id)
-                 ORDER BY t.created_at DESC, t.rowid DESC
-                 LIMIT 200"
-            ))?;
-            let rows: Vec<(String, String, String)> = stmt
-                .query_map(
-                    params![bot, thread, bot_provider, compact_at, compact_rowid],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )?
-                .collect::<rusqlite::Result<_>>()?;
-            let mut batch_input: Vec<(&str, &str)> = Vec::with_capacity(rows.len() + 1);
-            batch_input.push((compact_id.as_str(), compact_provider.as_str()));
-            for (task_id, _, provider) in &rows {
-                batch_input.push((task_id.as_str(), provider.as_str()));
-            }
-            let replies = batch_last_replies(c, &batch_input)?;
-            if let Some(summary) = replies.get(compact_id) {
-                total_chars = total_chars.saturating_add(summary.chars().count());
-            }
-            for (task_id, prompt, _) in &rows {
-                total_chars = total_chars.saturating_add(prompt.chars().count());
-                if let Some(reply) = replies.get(task_id) {
-                    total_chars = total_chars.saturating_add(reply.chars().count());
-                }
-            }
-            used_tokens = ((total_chars / 3) as u64).max(1);
+        let extra = if latest_compact.is_some() {
+            "AND (t.created_at > ?4 OR (t.created_at = ?4 AND t.rowid > ?5))
+             AND (bm.task_id IS NULL OR (bm.origin NOT IN ('notice', 'compact') AND json_extract(bm.payload, '$.hidden') IS NULL))"
         } else {
-            let mut stmt = c.prepare(&format!(
-                "SELECT t.id, t.prompt, COALESCE(tc.provider, ?3)
-                 FROM tasks t
-                 LEFT JOIN task_context tc ON tc.task_id = t.id
-                 LEFT JOIN bot_messages bm ON bm.task_id = t.id
-                 WHERE t.bot_id = ?1
-                   AND t.status <> 'usage'
-                   AND {thread_sql} = ?2
-                   AND (bm.task_id IS NULL OR (bm.origin <> 'notice' AND json_extract(bm.payload, '$.hidden') IS NULL))
-                   AND NOT EXISTS(SELECT 1 FROM forgotten_turns f WHERE f.task_id = t.id)
-                 ORDER BY t.created_at DESC, t.rowid DESC
-                 LIMIT 200"
-            ))?;
-            let rows: Vec<(String, String, String)> = stmt
-                .query_map(params![bot, thread, bot_provider], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-                })?
-                .collect::<rusqlite::Result<_>>()?;
-            let batch_input: Vec<(&str, &str)> = rows
-                .iter()
-                .map(|(task_id, _, provider)| (task_id.as_str(), provider.as_str()))
-                .collect();
-            let replies = batch_last_replies(c, &batch_input)?;
-            for (task_id, prompt, _) in &rows {
-                total_chars = total_chars.saturating_add(prompt.chars().count());
-                if let Some(reply) = replies.get(task_id) {
-                    total_chars = total_chars.saturating_add(reply.chars().count());
-                }
+            "AND (bm.task_id IS NULL OR (bm.origin <> 'notice' AND json_extract(bm.payload, '$.hidden') IS NULL))"
+        };
+        let mut stmt = c.prepare(&format!(
+            "SELECT t.id, t.prompt, COALESCE(tc.provider, ?3)
+             FROM tasks t
+             LEFT JOIN task_context tc ON tc.task_id = t.id
+             LEFT JOIN bot_messages bm ON bm.task_id = t.id
+             WHERE t.bot_id = ?1 AND t.status <> 'usage' AND {thread_sql} = ?2 {extra}
+               AND NOT EXISTS(SELECT 1 FROM forgotten_turns f WHERE f.task_id = t.id)
+             ORDER BY t.created_at DESC, t.rowid DESC LIMIT 200"
+        ))?;
+        let map_row = |r: &rusqlite::Row<'_>| Ok((r.get(0)?, r.get(1)?, r.get(2)?));
+        let rows: Vec<(String, String, String)> = match latest_compact {
+            Some((_, ref at, rowid, _)) => stmt
+                .query_map(params![bot, thread, bot_provider, at, rowid], map_row)?
+                .collect::<rusqlite::Result<_>>()?,
+            None => stmt
+                .query_map(params![bot, thread, bot_provider], map_row)?
+                .collect::<rusqlite::Result<_>>()?,
+        };
+        let mut batch_input: Vec<(&str, &str)> = Vec::with_capacity(rows.len() + 1);
+        if let Some((ref compact_id, _, _, ref compact_provider)) = latest_compact {
+            batch_input.push((compact_id.as_str(), compact_provider.as_str()));
+        }
+        batch_input.extend(rows.iter().map(|(id, _, p)| (id.as_str(), p.as_str())));
+        let replies = batch_last_replies(c, &batch_input)?;
+        let mut total_chars: usize = latest_compact
+            .as_ref()
+            .and_then(|(id, _, _, _)| replies.get(id))
+            .map_or(0, |s| s.chars().count());
+        for (task_id, prompt, _) in &rows {
+            total_chars = total_chars.saturating_add(prompt.chars().count());
+            if let Some(reply) = replies.get(task_id) {
+                total_chars = total_chars.saturating_add(reply.chars().count());
             }
-            used_tokens = (total_chars / 3) as u64;
+        }
+        used_tokens = (total_chars / 3) as u64;
+        if latest_compact.is_some() {
+            used_tokens = used_tokens.max(1);
         }
     }
 

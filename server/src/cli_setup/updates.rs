@@ -3,12 +3,7 @@ use super::*;
 /// npm's name for each CLI whose newest version it can tell. Cursor publishes no such number, and
 /// Antigravity updates itself.
 pub(super) fn package(provider: &str) -> Option<&'static str> {
-    match provider {
-        "claude" => Some("@anthropic-ai/claude-code"),
-        "codex" => Some("@openai/codex"),
-        "opencode" => Some("opencode-ai"),
-        _ => None,
-    }
+    runner::cli_spec(provider)?.npm_package
 }
 /// The first `1.2.3` in what a CLI prints, whatever it puts around it.
 pub fn version(text: &str) -> Option<Vec<u64>> {
@@ -32,11 +27,12 @@ pub(super) fn shown(version: &[u64]) -> String {
 }
 // OpenCode 1 and 2 share an executable name but each has its own update channel.
 fn update_package(provider: &str, installed: &[u64]) -> Option<&'static str> {
-    match (provider, installed.first()) {
-        ("opencode", Some(1)) => package(provider),
-        ("opencode", Some(2)) => Some("@opencode/cli"),
-        ("opencode", _) => None,
-        _ => package(provider),
+    let spec = runner::cli_spec(provider)?;
+    match (spec.npm_v2_package, installed.first()) {
+        (Some(_), Some(1)) => spec.npm_package,
+        (Some(v2), Some(2)) => Some(v2),
+        (Some(_), _) => None,
+        (None, _) => spec.npm_package,
     }
 }
 

@@ -51,7 +51,11 @@ pub fn shows(s: &State, which: &str) -> bool {
 
 pub fn available(s: &State) -> bool {
     s.stage.open == Some(MARKET)
-        || (s.hooks.policy().shows_company_stage && s.hooks.navigation().company_stage_available(s))
+        || (s.hooks.policy().shows_company_stage
+            && s.hooks
+                .navigation()
+                .company_stage()
+                .is_some_and(|c| c.available(s)))
 }
 
 pub fn open(s: &mut State, which: &'static str) {
@@ -72,8 +76,7 @@ pub fn open(s: &mut State, which: &'static str) {
     if which == MARKET {
         super::market::sheet::visited(s);
     } else {
-        let hooks = std::sync::Arc::clone(&s.hooks);
-        hooks.navigation().on_company_stage_opened(s);
+        s.with_hooks(|h, s| h.navigation().company_stage().map(|c| c.on_opened(s)));
     }
 }
 
@@ -81,8 +84,7 @@ pub fn close(s: &mut State) {
     if s.stage.open == Some(MARKET) {
         super::market::sheet::leave(s);
     } else {
-        let hooks = std::sync::Arc::clone(&s.hooks);
-        hooks.navigation().on_company_stage_closed(s);
+        s.with_hooks(|h, s| h.navigation().company_stage().map(|c| c.on_closed(s)));
     }
     s.stage.open = None;
     s.stage.reading = false;
@@ -123,7 +125,10 @@ pub(crate) fn page(s: &State, k: &Kit, narrow: bool) -> Option<El> {
             .child(if market {
                 super::market::sheet::page(s, k, narrow)
             } else {
-                s.hooks.navigation().company_stage_page(s, k, narrow)
+                s.hooks
+                    .navigation()
+                    .company_stage()
+                    .map_or_else(rune::el, |c| c.page(s, k, narrow))
             }),
         s,
         k,
@@ -160,7 +165,10 @@ pub(super) fn title(s: &State) -> String {
     tr(if s.stage.open == Some(MARKET) {
         "市场"
     } else {
-        s.hooks.navigation().company_stage_title(s)
+        s.hooks
+            .navigation()
+            .company_stage()
+            .map_or("公司", |c| c.title(s))
     })
 }
 

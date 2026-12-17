@@ -33,64 +33,36 @@ const REPLY_CARD_CACHE_CAP: usize = 128;
 
 type CachedReplyCard = Option<(std::sync::Arc<Value>, std::sync::Arc<str>)>;
 
-#[derive(Default)]
-struct ReplyCardCache {
-    entries: HashMap<(u64, usize), (std::sync::Arc<str>, CachedReplyCard)>,
-    order: VecDeque<(u64, usize)>,
+thread_local! {
+    static REPLY_CARD_CACHE: RefCell<super::StrCache<CachedReplyCard>> =
+        RefCell::new(super::BoundedCache::with_cap(REPLY_CARD_CACHE_CAP));
 }
 
-impl ReplyCardCache {
-    fn get_or_parse(&mut self, source: &str) -> CachedReplyCard {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        source.hash(&mut h);
-        let hash = h.finish();
-        let key = (hash, source.len());
-        if let Some((cached_source, cached_card)) = self.entries.get(&key)
-            && cached_source.as_ref() == source
-        {
-            return cached_card.clone();
-        }
-        let parsed = serde_json::from_str::<Value>(source)
-            .ok()
-            .and_then(|value| {
+pub(super) fn clear_cache() {
+    REPLY_CARD_CACHE.with(|cache| cache.borrow_mut().clear());
+}
+
+/// `source` drawn as a reply's card, or `None` when it is not a part tree (yet, while it streams).
+pub(crate) fn reply_card(s: &State, k: &Kit, source: &str) -> Option<El> {
+    let (node, path) = REPLY_CARD_CACHE.with(|cache| {
+        cache.borrow_mut().get_or_insert_str(
+            source,
+            |_| 0,
+            |(hash, _)| {
+                let value = serde_json::from_str::<Value>(source).ok()?;
                 let node = match value {
                     Value::Array(parts) => json!({"t":"stack","c":parts}),
                     node => node,
                 };
                 let mut left = REPLY_PARTS;
                 let sanitized = display_only(&node, 0, &mut left)?;
-                let path: std::sync::Arc<str> = format!("reply-{hash:x}").into();
-                Some((std::sync::Arc::new(sanitized), path))
-            });
-        let existed = self
-            .entries
-            .insert(key, (std::sync::Arc::from(source), parsed.clone()))
-            .is_some();
-        if !existed {
-            self.order.push_back(key);
-        }
-        while self.entries.len() > REPLY_CARD_CACHE_CAP {
-            let Some(evict) = self.order.pop_front() else {
-                break;
-            };
-            self.entries.remove(&evict);
-        }
-        parsed
-    }
-}
-
-thread_local! {
-    static REPLY_CARD_CACHE: RefCell<ReplyCardCache> = RefCell::new(ReplyCardCache::default());
-}
-
-pub(super) fn clear_cache() {
-    REPLY_CARD_CACHE.with(|cache| *cache.borrow_mut() = ReplyCardCache::default());
-}
-
-/// `source` drawn as a reply's card, or `None` when it is not a part tree (yet, while it streams).
-pub(crate) fn reply_card(s: &State, k: &Kit, source: &str) -> Option<El> {
-    let (node, path) = REPLY_CARD_CACHE.with(|cache| cache.borrow_mut().get_or_parse(source))?;
+                Some((
+                    std::sync::Arc::new(sanitized),
+                    format!("reply-{hash:x}").into(),
+                ))
+            },
+        )
+    })?;
     Some(nodes::still(s, k, &node, &path))
 }
 

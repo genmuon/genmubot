@@ -515,10 +515,11 @@ fn incremental_task_snapshots_update_existing_rows_without_duplicates() {
         json!([{"id":"t","status":"completed"}]),
         11,
     );
-    let body = chat.snapshot("b", None, false);
-    assert_eq!(body["entries"].as_array().unwrap().len(), 2);
-    assert_eq!(body["entries"][0]["task"]["status"], "completed");
-    assert_eq!(body["tasks"].as_array().unwrap().len(), 1);
+    let prepared = chat.prepare("b", None, false);
+    assert_eq!(prepared.entries.len(), 2);
+    assert_eq!(chat.tasks["t"]["status"], "completed");
+    assert_eq!(chat.tasks.len(), 1);
+    assert_eq!(prepared.next_cursor, 11);
     assert_eq!(chat.cursor, 11);
     // Underlying `Chat.entries` never duplicates `task` payloads onto each entry.
     assert!(chat.entries.iter().all(|entry| entry.get("task").is_none()));
@@ -551,9 +552,9 @@ fn deduplicated_chat_prepare_matches_embedded_task_output_and_parks_bounded_entr
     assert!(chat.entries.iter().all(|entry| entry.get("task").is_none()));
 
     let prepared = chat.prepare("alpha", None, false);
-    let embedded = crate::controller::prepare_chat_from_body(chat.snapshot("alpha", None, false));
-    assert_eq!(prepared.messages, embedded.messages);
-    assert_eq!(prepared.ui_fingerprint, embedded.ui_fingerprint);
+    assert!(prepared.running);
+    assert_eq!(prepared.next_cursor, 260);
+    assert!(!prepared.messages.is_empty());
 
     // ChatCache caps parked chats at MAX_PARKED and trims parked entries to MAX_PARKED_ENTRIES (200).
     let mut cache = ChatCache::default();
@@ -626,17 +627,17 @@ fn older_pages_preserve_live_cards_tabs_reactions_and_forward_cursor() {
     latest["older"] = true.into();
     latest["actions"] = json!([{"id":"live","payload_hash":"latest"}]);
     latest["threads"] = json!([{"id":"live-tab"}]);
-    latest["reactions"] = json!([{"entry":30,"emoji":"👍"}]);
+    latest["reactions"] = json!([{"entry":30,"who":"user","emoji":"👍"}]);
     chat.merge(latest, false).unwrap();
     chat.merge(page(json!([{"id":2,"task_id":"old"}]), json!([]), 2), true)
         .unwrap();
-    let body = chat.snapshot("b", None, false);
-    assert_eq!(body["entries"][0]["id"], 2);
-    assert_eq!(body["entries"][1]["id"], 30);
-    assert_eq!(body["next_cursor"], 30);
-    assert_eq!(body["actions"][0]["payload_hash"], "latest");
-    assert_eq!(body["threads"][0]["id"], "live-tab");
-    assert_eq!(body["reactions"][0]["emoji"], "👍");
+    let prepared = chat.prepare("b", None, false);
+    assert_eq!(prepared.entries[0]["id"], 2);
+    assert_eq!(prepared.entries[1]["id"], 30);
+    assert_eq!(prepared.next_cursor, 30);
+    assert_eq!(prepared.actions[0]["payload_hash"], "latest");
+    assert_eq!(prepared.threads[0]["id"], "live-tab");
+    assert_eq!(prepared.reactions[0]["emoji"], "👍");
     assert!(!chat.older);
 }
 #[test]
@@ -768,16 +769,13 @@ fn descendants_and_group_queue_are_scoped_to_the_selected_conversation() {
         "group-queued"
     );
     assert!(chat.replying_task("r", None, false).is_none());
-    assert_eq!(chat.snapshot("b", None, false)["replying"], true);
+    assert!(chat.prepare("b", None, false).running);
     // One thinking row per replying task, named by the member that runs it.
     assert_eq!(
-        chat.snapshot("r", None, true)["thinking"],
-        json!([{"id":"group-queued","bot_id":"member","step":null,"plan":[]}])
+        chat.thinking_entries("r", None, true),
+        vec![json!({"id":"group-queued","bot_id":"member","step":null,"plan":[]})]
     );
-    assert_eq!(
-        chat.snapshot("b", Some("empty"), false)["thinking"],
-        json!([])
-    );
+    assert!(chat.prepare("b", Some("empty"), false).thinking.is_empty());
 }
 #[test]
 fn a_turn_waiting_for_a_sandbox_shows_how_many_are_ahead_until_it_starts() {
@@ -788,10 +786,7 @@ fn a_turn_waiting_for_a_sandbox_shows_how_many_are_ahead_until_it_starts() {
     let mut chat = chat_with(json!([saved]), tasks.clone(), 1);
     assert!(chat.replying_task("b", None, false).is_none());
     merge_page(&mut chat, json!([queued(2, 3), queued(3, 1)]), tasks, 3);
-    assert_eq!(
-        chat.snapshot("b", None, false)["thinking"][0]["step"],
-        "queued:1"
-    );
+    assert_eq!(chat.prepare("b", None, false).thinking[0].2, "queued:1");
     let running =
         json!({"id":4,"task_id":"t","kind":"task_event","event":{"kind":"running","data":{}}});
     merge_page(
@@ -800,7 +795,7 @@ fn a_turn_waiting_for_a_sandbox_shows_how_many_are_ahead_until_it_starts() {
         json!([{"id":"t","bot_id":"b","status":"running"}]),
         4,
     );
-    assert!(chat.snapshot("b", None, false)["thinking"][0]["step"].is_null());
+    assert_eq!(chat.prepare("b", None, false).thinking[0].2, "");
 }
 #[test]
 fn the_running_checklist_redacts_titles_in_the_chat_snapshot() {
@@ -819,7 +814,7 @@ fn the_running_checklist_redacts_titles_in_the_chat_snapshot() {
     initial["actions"] = json!([{"id":"fixture","request":{"api_key":"synthetic-action-value"}}]);
     chat.merge(initial, false).unwrap();
     assert_eq!(
-        chat.snapshot("b", None, false)["thinking"][0]["plan"],
+        chat.thinking_entries("b", None, false)[0]["plan"],
         json!([
             [
                 "Check [redacted] and token=[redacted]",
@@ -839,11 +834,9 @@ fn navigation_never_restores_another_primary_or_shared_appearance() {
         primary: "mac".into(),
     };
     prefs
-        .save_navigation(
+        .save_snapshot(
             &scope,
-            &genmubot_client_core::navigation_preferences(
-                &json!({"selected":"bot","drafts":{"bot":"unsent"},"glassMode":"clay"}),
-            ),
+            &json!({"selected":"bot","drafts":{"bot":"unsent"},"glassMode":"clay"}),
         )
         .unwrap();
     let restored = prefs.navigation(&scope);

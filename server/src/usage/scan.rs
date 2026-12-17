@@ -570,7 +570,7 @@ pub(super) fn read_worker_opencode(
         .home_job(home, "/usr/bin/timeout")
         .map_err(|error| error.to_string())?
         .args(["--signal=KILL", "12s"])
-        .arg(crate::hooks::TEAM_RUN_PROGRAM)
+        .arg(crate::runner::TEAM_RUN_PROGRAM)
         .arg("team-usage-opencode")
         .arg(since.to_string())
         .output()

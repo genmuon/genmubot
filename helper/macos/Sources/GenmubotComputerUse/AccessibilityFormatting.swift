@@ -272,25 +272,28 @@ func secondaryActionNamesEquivalent(_ lhs: String, _ rhs: String) -> Bool {
 }
 
 func accessibilityActionDescriptionName(_ value: String) -> String? {
-    guard let nameStart = actionDescriptionValueStart(label: "name", in: value) else {
+    guard let nameStart = findActionDescriptionField(label: "name", in: value, from: value.startIndex)?.valueStart else {
         return nil
     }
 
     let nameEnd = ["target", "selector", "button clicked"]
-        .compactMap { actionDescriptionLabelStart(label: $0, in: value, from: nameStart) }
+        .compactMap { findActionDescriptionField(label: $0, in: value, from: nameStart)?.labelStart }
         .min() ?? value.endIndex
     let name = value[nameStart..<nameEnd].trimmingCharacters(in: .whitespacesAndNewlines)
     return name.isEmpty ? nil : name
 }
 
-private func actionDescriptionValueStart(label: String, in value: String) -> String.Index? {
-    var searchStart = value.startIndex
+private func findActionDescriptionField(
+    label: String,
+    in value: String,
+    from start: String.Index
+) -> (labelStart: String.Index, valueStart: String.Index)? {
+    var searchStart = start
     while let range = value.range(of: label, options: .caseInsensitive, range: searchStart..<value.endIndex) {
         if range.lowerBound != value.startIndex, !value[value.index(before: range.lowerBound)].isWhitespace {
             searchStart = range.upperBound
             continue
         }
-
         var cursor = range.upperBound
         while cursor < value.endIndex, value[cursor].isWhitespace {
             cursor = value.index(after: cursor)
@@ -303,28 +306,7 @@ private func actionDescriptionValueStart(label: String, in value: String) -> Str
         while cursor < value.endIndex, value[cursor].isWhitespace {
             cursor = value.index(after: cursor)
         }
-        return cursor
-    }
-    return nil
-}
-
-private func actionDescriptionLabelStart(label: String, in value: String, from start: String.Index) -> String.Index? {
-    var searchStart = start
-    while let range = value.range(of: label, options: .caseInsensitive, range: searchStart..<value.endIndex) {
-        if range.lowerBound != value.startIndex, !value[value.index(before: range.lowerBound)].isWhitespace {
-            searchStart = range.upperBound
-            continue
-        }
-
-        var cursor = range.upperBound
-        while cursor < value.endIndex, value[cursor].isWhitespace {
-            cursor = value.index(after: cursor)
-        }
-        guard cursor < value.endIndex, value[cursor] == ":" else {
-            searchStart = range.upperBound
-            continue
-        }
-        return range.lowerBound
+        return (range.lowerBound, cursor)
     }
     return nil
 }

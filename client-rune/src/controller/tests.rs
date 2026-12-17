@@ -131,6 +131,17 @@ fn usage_refresh_moves_only_existing_meters_and_uses_the_new_totals_at_once() {
     );
 }
 
+fn apply_fixture_chat(
+    state: &mut State,
+    view: u64,
+    bot: String,
+    thread: Option<String>,
+    body: Value,
+    tx: &mut Tx,
+) -> bool {
+    apply_prepared_chat(state, view, bot, thread, *prepared_fixture(body), tx)
+}
+
 #[test]
 fn queue_edits_survive_an_in_flight_claim_without_overwriting_an_unrelated_draft() {
     let mut s = State {
@@ -149,7 +160,7 @@ fn queue_edits_survive_an_in_flight_claim_without_overwriting_an_unrelated_draft
     s.queue_editor = Some(edit());
     let body = json!({"bot":{"id":"alpha"},"queued":[],
         "entries":[{"kind":"user_message","id":1,"task_id":"q","content":"then"}]});
-    apply_chat(
+    apply_fixture_chat(
         &mut s,
         0,
         "alpha".into(),
@@ -180,7 +191,7 @@ fn queue_edits_survive_an_in_flight_claim_without_overwriting_an_unrelated_draft
     let mut body = body;
     body["entries"][0]["content"] = "my revised message".into();
     rt.state.queue_editor = Some(edit());
-    apply_chat(
+    apply_fixture_chat(
         &mut rt.state,
         0,
         "alpha".into(),
@@ -208,7 +219,7 @@ fn queue_reflows_in_place_only_after_a_confirmed_change_in_this_chat() {
                 composer: rune::TextEdit::new("Draft"),
                 ..State::default()
             };
-            apply_chat(
+            apply_fixture_chat(
                 &mut s,
                 0,
                 "alpha".into(),
@@ -239,7 +250,7 @@ fn queue_reflows_in_place_only_after_a_confirmed_change_in_this_chat() {
             let last = rt.presented("queued-three").unwrap().0;
             rt.update(|s, tx| {
                 tx.instant();
-                assert!(apply_chat(
+                assert!(apply_fixture_chat(
                     s,
                     0,
                     "alpha".into(),
@@ -271,7 +282,7 @@ fn queue_reflows_in_place_only_after_a_confirmed_change_in_this_chat() {
             }
             rt.update(|s, tx| {
                 tx.instant();
-                assert!(apply_chat(
+                assert!(apply_fixture_chat(
                     s,
                     0,
                     "alpha".into(),
@@ -296,7 +307,14 @@ fn queue_reflows_in_place_only_after_a_confirmed_change_in_this_chat() {
             check_rule(&rt, "four");
             rt.update(|s, tx| {
                 tx.instant();
-                assert!(apply_chat(s, 0, "alpha".into(), None, snapshot(&[]), tx));
+                assert!(apply_fixture_chat(
+                    s,
+                    0,
+                    "alpha".into(),
+                    None,
+                    snapshot(&[]),
+                    tx
+                ));
             });
             rt.frame(0.0);
             assert!(rt.find("queue-cancel-four").is_none());
@@ -480,7 +498,7 @@ fn checklist_tracks_real_replies_and_keeps_the_result_outside_its_history() {
         rt.set_system_reduced_motion(reduced);
         let update = |rt: &mut rune::Runtime<State>, n| {
             rt.update(|s, tx| {
-                assert!(apply_chat(
+                assert!(apply_fixture_chat(
                     s,
                     42,
                     "fixture-main".into(),
@@ -576,13 +594,16 @@ fn a_following_portrait_updates_after_the_active_conversation_model_receipt() {
     rt.update(|s, tx| {
         assert!(apply(
             s,
-            Event::CompanyModelSaved {
-                session: 7,
-                model: json!({
-                    "bot": "alpha", "thread": "draft", "available": true,
-                    "provider": "claude", "vendor": "anthropic", "model": "claude-opus-4"
-                }),
-            },
+            Event::Ui(UiApply::state(|s| {
+                apply_company_model_saved(
+                    s,
+                    7,
+                    json!({
+                        "bot": "alpha", "thread": "draft", "available": true,
+                        "provider": "claude", "vendor": "anthropic", "model": "claude-opus-4"
+                    }),
+                )
+            })),
             tx,
         ));
     });
@@ -759,23 +780,21 @@ fn successful_cat_claim_keeps_its_visible_entry_scene_through_the_bot_switch() {
     rt.frame(0.0);
     let cat = json!({"id":"cat","name":"小猫","special":"cat","avatar_shape":"shape_13"});
     rt.update(|s, tx| {
+        let stale_cat = cat.clone();
         assert!(!apply(
             s,
-            Event::CatClaimed {
-                session: 3,
-                bot: cat.clone(),
-                question: None,
-            },
+            Event::Ui(UiApply::state(move |s| {
+                apply_cat_claimed(s, 3, stale_cat, None)
+            })),
             tx
         ));
         assert!(crate::art::cat_arrival(s, 1180.0, 800.0).is_none());
+        let ok_cat = cat.clone();
         assert!(apply(
             s,
-            Event::CatClaimed {
-                session: 4,
-                bot: cat.clone(),
-                question: None,
-            },
+            Event::Ui(UiApply::state(move |s| {
+                apply_cat_claimed(s, 4, ok_cat, None)
+            })),
             tx
         ));
     });
@@ -894,6 +913,7 @@ fn changing_a_bots_computer_only_blocks_that_bots_send_and_settings() {
                 action: Action::BotOperation(BotAction::SetComputer { bot, .. }),
                 session,
                 operation,
+                ..
             } if bot == "alpha" => Some((session, operation)),
             _ => None,
         })
@@ -997,14 +1017,16 @@ fn two_successful_identical_messages_are_two_distinct_requests() {
     events
         .send(Event::Sent {
             key: "alpha".into(),
-            snapshot: crate::composition::SendSnapshot::capture(
-                crate::composition::Scope::new(0, "alpha", None),
-                &content,
-                &[],
-                Default::default(),
-                Default::default(),
-            )
-            .unwrap(),
+            snapshot: Box::new(
+                crate::composition::SendSnapshot::capture(
+                    crate::composition::Scope::new(0, "alpha", None),
+                    &content,
+                    &[],
+                    Default::default(),
+                    Default::default(),
+                )
+                .unwrap(),
+            ),
             sent: content,
             attachment_ids: vec![],
         })
@@ -1064,10 +1086,13 @@ fn late_thread_close_only_cleans_its_original_bot() {
     state.thread_of.insert("alpha".into(), "one".into());
     state.thread_of.insert("beta".into(), "one".into());
     events
-        .send(Event::ThreadClosed {
-            session: 0,
-            target: crate::composition::Conversation::new("alpha", Some("one")),
-        })
+        .send(Event::Ui(UiApply::state(|s| {
+            apply_thread_closed(
+                s,
+                0,
+                crate::composition::Conversation::new("alpha", Some("one")),
+            )
+        })))
         .unwrap();
     poll_once(&mut state);
     assert_eq!(state.thread.as_deref(), Some("one"));
@@ -1093,11 +1118,11 @@ fn a_late_chat_response_cannot_replace_another_bot() {
     let (mut state, _, events) = connected();
     state.messages = vec![json!({"id":"current","text":"当前"})];
     events
-        .send(Event::Chat {
+        .send(Event::ChatPrepared {
             view: state.chat_view,
             bot: "other".into(),
             thread: None,
-            body: json!({"entries":[]}),
+            prepared: prepared_fixture(json!({"entries":[]})),
         })
         .unwrap();
     poll_once(&mut state);
@@ -1107,11 +1132,11 @@ fn a_late_chat_response_cannot_replace_another_bot() {
 fn only_the_current_chat_read_ends_loading_even_after_returning_to_the_same_bot() {
     let (mut state, _, _) = connected();
     let mut tx = Tx::default();
-    let empty = |view, thread| Event::Chat {
+    let empty = |view, thread| Event::ChatPrepared {
         view,
         bot: "alpha".into(),
         thread,
-        body: json!({"entries":[]}),
+        prepared: prepared_fixture(json!({"entries":[]})),
     };
 
     state.select_bot("alpha".into());
@@ -1285,6 +1310,7 @@ fn mail_takeover_waits_for_rejection_and_preserves_the_draft_on_failure() {
                     island,
                     draft,
                 },
+            ..
         }) = commands
             .try_iter()
             .find(|c| matches!(c, Command::Mutation { .. }))
@@ -1297,12 +1323,9 @@ fn mail_takeover_waits_for_rejection_and_preserves_the_draft_on_failure() {
         );
         if failure.is_none() {
             events
-                .send(Event::MailApprovalRejected {
-                    operation,
-                    session,
-                    island,
-                    draft,
-                })
+                .send(Event::Ui(UiApply::state(move |s| {
+                    apply_mail_approval_rejected(s, session, island, draft)
+                })))
                 .unwrap();
         } else {
             let own = DraftData {
@@ -1614,17 +1637,17 @@ fn cat_claim_applies_only_in_its_session_and_restores_the_existing_bot() {
                         name,
                         question: Some(q),
                     },
+                ..
             } if name == "小猫" && q == "报错：连不上" => Some(operation),
             _ => None,
         })
         .unwrap();
 
+    let stale_visible = visible.clone();
     events
-        .send(Event::CatClaimed {
-            session: 1,
-            bot: visible.clone(),
-            question: Some("stale".into()),
-        })
+        .send(Event::Ui(UiApply::state(move |s| {
+            apply_cat_claimed(s, 1, stale_visible, Some("stale".into()))
+        })))
         .unwrap();
     events
         .send(Event::Finished {
@@ -1638,12 +1661,11 @@ fn cat_claim_applies_only_in_its_session_and_restores_the_existing_bot() {
     assert_eq!(state.error.as_deref(), Some("结果未知"));
     assert!(!state.busy);
 
+    let ok_visible = visible.clone();
     events
-        .send(Event::CatClaimed {
-            session: 0,
-            bot: visible.clone(),
-            question: Some("报错：连不上".into()),
-        })
+        .send(Event::Ui(UiApply::state(move |s| {
+            apply_cat_claimed(s, 0, ok_visible, Some("报错：连不上".into()))
+        })))
         .unwrap();
     poll_once(&mut state);
     assert_eq!(state.selected.as_deref(), Some("cat"));
@@ -2027,7 +2049,7 @@ fn team_reconnect_keeps_live_edits_until_server_or_workbench_changes() {
     let home = tempfile::tempdir().unwrap();
     let mut prefs = Preferences::load(Some(home.path())).unwrap();
     prefs
-        .save_navigation(&own, &json!({"drafts":{"alpha":"saved chat"}}))
+        .save_snapshot(&own, &json!({"drafts":{"alpha":"saved chat"}}))
         .unwrap();
 
     let (mut state, _, events) = connected();
@@ -2139,14 +2161,16 @@ fn late_previous_scope_preferences_and_send_receipts_cannot_change_the_new_scope
             key: "alpha".into(),
             sent: "shared prefix".into(),
             attachment_ids: vec![],
-            snapshot: crate::composition::SendSnapshot::capture(
-                crate::composition::Scope::new(0, "alpha", None),
-                "shared prefix",
-                &[],
-                Default::default(),
-                Default::default(),
-            )
-            .unwrap(),
+            snapshot: Box::new(
+                crate::composition::SendSnapshot::capture(
+                    crate::composition::Scope::new(0, "alpha", None),
+                    "shared prefix",
+                    &[],
+                    Default::default(),
+                    Default::default(),
+                )
+                .unwrap(),
+            ),
         })
         .unwrap();
     events
@@ -2496,11 +2520,11 @@ fn a_closed_tab_waits_for_main_chat_confirmation_without_mixing_drafts() {
     state.chat_view = 2;
     state.composer = TextEdit::new("closed draft");
     state.drafts.insert("alpha".into(), "main draft".into());
-    let chat = || Event::Chat {
+    let chat = || Event::ChatPrepared {
         view: 2,
         bot: "alpha".into(),
         thread: Some("closed".into()),
-        body: json!({"bot":{"id":"alpha"},"threads":[]}),
+        prepared: prepared_fixture(json!({"bot":{"id":"alpha"},"threads":[]})),
     };
     let main = |view, result| Event::MainAfterClosedTab {
         view,
@@ -2515,7 +2539,11 @@ fn a_closed_tab_waits_for_main_chat_confirmation_without_mixing_drafts() {
         if matches!(action.as_ref(),Action::ReadMainAfterClosedTab {bot,tab,view}
             if bot=="alpha" && tab=="closed" && *view==2))
     );
-    assert!(!apply(&mut state, main(1, Ok(Value::Null)), &mut tx));
+    assert!(!apply(
+        &mut state,
+        main(1, Ok(prepared_fixture(Value::Null))),
+        &mut tx
+    ));
     assert!(apply(&mut state, main(2, Err("offline".into())), &mut tx));
     assert_eq!(state.thread.as_deref(), Some("closed"));
     assert_eq!(state.composer.text, "closed draft");
@@ -2523,7 +2551,10 @@ fn a_closed_tab_waits_for_main_chat_confirmation_without_mixing_drafts() {
     assert!(apply(&mut state, chat(), &mut tx));
     assert!(apply(
         &mut state,
-        main(2, Ok(json!({"bot":{"id":"alpha"},"threads":[]}))),
+        main(
+            2,
+            Ok(prepared_fixture(json!({"bot":{"id":"alpha"},"threads":[]})))
+        ),
         &mut tx
     ));
     assert_eq!(state.thread, None);
@@ -2541,11 +2572,11 @@ fn an_unsent_tab_is_not_treated_as_closed() {
     let mut tx = Tx::default();
     apply(
         &mut state,
-        Event::Chat {
+        Event::ChatPrepared {
             view: 0,
             bot: "alpha".into(),
             thread: Some("new".into()),
-            body: json!({"bot":{"id":"alpha"},"threads":[]}),
+            prepared: prepared_fixture(json!({"bot":{"id":"alpha"},"threads":[]})),
         },
         &mut tx,
     );
@@ -3561,12 +3592,12 @@ fn late_thread_handoff_only_switches_when_user_stayed_on_source_conversation() {
     state.handoff_in_flight = Some(scope.clone());
     state.selected = Some("beta".into());
     state.thread = None;
+    let s1 = scope.clone();
     apply_ev(
         &mut state,
-        Event::ThreadHandoff {
-            scope: scope.clone(),
-            reply: Ok(json!({"thread_id": "t-new", "title": "Summary"})),
-        },
+        Event::Ui(UiApply::state(move |s| {
+            apply_thread_compact(s, s1, Ok(json!({"thread_id": "t-new", "title": "Summary"})))
+        })),
     );
     assert!(state.handoff_in_flight.is_none());
     assert_eq!(state.selected.as_deref(), Some("beta"));
@@ -3576,12 +3607,16 @@ fn late_thread_handoff_only_switches_when_user_stayed_on_source_conversation() {
     state.selected = Some("alpha".into());
     state.thread = Some("t-other".into());
     state.handoff_in_flight = Some(scope.clone());
+    let s2 = scope.clone();
     apply_ev(
         &mut state,
-        Event::ThreadHandoff {
-            scope: scope.clone(),
-            reply: Ok(json!({"thread_id": "t-new-2", "title": "Summary 2"})),
-        },
+        Event::Ui(UiApply::state(move |s| {
+            apply_thread_compact(
+                s,
+                s2,
+                Ok(json!({"thread_id": "t-new-2", "title": "Summary 2"})),
+            )
+        })),
     );
     assert_eq!(state.selected.as_deref(), Some("alpha"));
     assert_eq!(state.thread.as_deref(), Some("t-other"));
@@ -3592,10 +3627,13 @@ fn late_thread_handoff_only_switches_when_user_stayed_on_source_conversation() {
     state.handoff_in_flight = Some(scope.clone());
     apply_ev(
         &mut state,
-        Event::ThreadHandoff {
-            scope,
-            reply: Ok(json!({"thread_id": "t-new-3", "title": "Summary 3"})),
-        },
+        Event::Ui(UiApply::state(move |s| {
+            apply_thread_compact(
+                s,
+                scope,
+                Ok(json!({"thread_id": "t-new-3", "title": "Summary 3"})),
+            )
+        })),
     );
     assert_eq!(state.selected.as_deref(), Some("alpha"));
     assert_eq!(state.thread.as_deref(), Some("t-new-3"));
@@ -3674,7 +3712,7 @@ fn thread_fork_switches_to_new_thread_and_posts_to_fork_endpoint() {
     #[cfg(not(unix))]
     let reply = expected_reply;
 
-    // 2. Event::ThreadFork refreshes state.threads and switches to the new forked thread.
+    // 2. apply_thread_fork refreshes state.threads and switches to the new forked thread.
     let (mut state, _commands, _events) = connected();
     state.bots = vec![json!({"id": "alpha", "name": "Alpha"})];
     state.selected = Some("alpha".into());
@@ -3682,10 +3720,9 @@ fn thread_fork_switches_to_new_thread_and_posts_to_fork_endpoint() {
     state.handoff_in_flight = Some(scope.clone());
     apply_ev(
         &mut state,
-        Event::ThreadFork {
-            scope,
-            reply: Ok(reply),
-        },
+        Event::Ui(UiApply::state(move |s| {
+            apply_thread_fork(s, scope, Ok(reply))
+        })),
     );
     assert!(state.handoff_in_flight.is_none());
     assert_eq!(state.selected.as_deref(), Some("alpha"));
@@ -3773,10 +3810,9 @@ fn in_place_thread_compact_stays_on_same_thread_clears_dev_context_and_posts_com
     state.handoff_in_flight = Some(scope.clone());
     apply_ev(
         &mut state,
-        Event::ThreadHandoff {
-            scope,
-            reply: Ok(reply),
-        },
+        Event::Ui(UiApply::state(move |s| {
+            apply_thread_compact(s, scope, Ok(reply))
+        })),
     );
     assert!(state.handoff_in_flight.is_none());
     assert_eq!(state.selected.as_deref(), Some("alpha"));
@@ -3798,7 +3834,7 @@ fn in_place_thread_compact_stays_on_same_thread_clears_dev_context_and_posts_com
     // once the completed compact message arrives in apply_prepared_chat.
     let mut tx = Tx::default();
     let view = state.chat_view;
-    let applied = apply_chat(
+    let applied = apply_fixture_chat(
         &mut state,
         view,
         "alpha".into(),
@@ -3846,7 +3882,7 @@ fn in_place_thread_compact_stays_on_same_thread_clears_dev_context_and_posts_com
         json!({"context": {"used_tokens": 1200, "turns": 0}}),
     );
     let view2 = state.chat_view;
-    apply_chat(
+    apply_fixture_chat(
         &mut state,
         view2,
         "alpha".into(),
@@ -3885,10 +3921,9 @@ fn in_place_thread_compact_stays_on_same_thread_clears_dev_context_and_posts_com
     state.handoff_in_flight = Some(err_scope.clone());
     apply_ev(
         &mut state,
-        Event::ThreadHandoff {
-            scope: err_scope,
-            reply: Err("当前对话暂无可压缩的上下文".into()),
-        },
+        Event::Ui(UiApply::state(move |s| {
+            apply_thread_compact(s, err_scope, Err("当前对话暂无可压缩的上下文".into()))
+        })),
     );
     assert!(state.handoff_in_flight.is_none());
     assert!(state.error.is_some());
@@ -3913,7 +3948,7 @@ fn chat_virtual_browser_populates_state_and_clears_on_bot_switch() {
     let mut tx = Tx::default();
     let view = state.chat_view;
 
-    let applied = apply_chat(
+    let applied = apply_fixture_chat(
         &mut state,
         view,
         "b1".into(),
@@ -4125,12 +4160,17 @@ fn preferences_business_reset_preserves_downloads_api_from_content_session() {
         "stale thumbnails from previous workbench must still be cleared"
     );
 
-    // OwnedTeamChanged must still invalidate the old downloads Api handle before the next session opens.
-    events.send(Event::OwnedTeamChanged).unwrap();
+    // Workbench switch must still invalidate the old downloads Api handle before the next session opens.
+    events
+        .send(Event::Ui(UiApply::state(|s| {
+            reset_for_workbench_switch(s);
+            true
+        })))
+        .unwrap();
     poll_once(&mut state);
     assert!(
         crate::desktop::downloads::current_api().is_none(),
-        "OwnedTeamChanged must still invalidate the previous workbench's downloads Api handle"
+        "workbench switch must still invalidate the previous workbench's downloads Api handle"
     );
 }
 
@@ -4196,10 +4236,13 @@ fn room_mode_saved_and_partial_room_saved_preserve_existing_fields() {
     // Stale-session RoomSaved is ignored and does not touch bots or panel.
     assert!(!apply_ev(
         &mut state,
-        Event::RoomSaved {
-            session: session + 1,
-            room: json!({"id": "room-1", "room_mode": "round_robin"}),
-        }
+        Event::Ui(UiApply::state(move |s| {
+            apply_room_saved(
+                s,
+                session + 1,
+                json!({"id": "room-1", "room_mode": "round_robin"}),
+            )
+        }))
     ));
     assert_eq!(state.panel.as_deref(), Some("room"));
     assert_eq!(state.bots[0]["room_mode"], "auto");
@@ -4207,10 +4250,13 @@ fn room_mode_saved_and_partial_room_saved_preserve_existing_fields() {
     // Partial RoomSaved for an absent room must not insert a ghost bot or select it.
     assert!(apply_ev(
         &mut state,
-        Event::RoomSaved {
-            session,
-            room: json!({"id": "ghost-room", "room_mode": "round_robin"}),
-        }
+        Event::Ui(UiApply::state(move |s| {
+            apply_room_saved(
+                s,
+                session,
+                json!({"id": "ghost-room", "room_mode": "round_robin"}),
+            )
+        }))
     ));
     assert_eq!(state.panel, None);
     assert!(state.bots.iter().all(|b| b["id"] != "ghost-room"));
@@ -4220,10 +4266,13 @@ fn room_mode_saved_and_partial_room_saved_preserve_existing_fields() {
     state.panel = Some("room".into());
     assert!(apply_ev(
         &mut state,
-        Event::RoomSaved {
-            session,
-            room: json!({"id": "room-1", "room_mode": "round_robin"}),
-        }
+        Event::Ui(UiApply::state(move |s| {
+            apply_room_saved(
+                s,
+                session,
+                json!({"id": "room-1", "room_mode": "round_robin"}),
+            )
+        }))
     ));
     assert_eq!(state.panel, None);
     assert_eq!(state.bots[0]["name"], "设计讨论");
@@ -4235,15 +4284,18 @@ fn room_mode_saved_and_partial_room_saved_preserve_existing_fields() {
     state.panel = Some("room".into());
     assert!(apply_ev(
         &mut state,
-        Event::RoomSaved {
-            session,
-            room: json!({
-                "id": "room-2",
-                "name": "新群",
-                "members": ["alpha", "beta"],
-                "room_mode": "auto"
-            }),
-        }
+        Event::Ui(UiApply::state(move |s| {
+            apply_room_saved(
+                s,
+                session,
+                json!({
+                    "id": "room-2",
+                    "name": "新群",
+                    "members": ["alpha", "beta"],
+                    "room_mode": "auto"
+                }),
+            )
+        }))
     ));
     assert_eq!(state.panel, None);
     assert!(state.bots.iter().any(|b| b["id"] == "room-2"));
@@ -4252,21 +4304,17 @@ fn room_mode_saved_and_partial_room_saved_preserve_existing_fields() {
     // Quick header switch updates room_mode when session matches and ignores stale sessions.
     assert!(!apply_ev(
         &mut state,
-        Event::RoomModeSaved {
-            session: session + 1,
-            id: "room-1".into(),
-            mode: "mentions_only".into(),
-        }
+        Event::Ui(UiApply::state(move |s| {
+            apply_room_mode_saved(s, session + 1, "room-1".into(), "mentions_only".into())
+        }))
     ));
     assert_eq!(state.bots[0]["room_mode"], "round_robin");
 
     assert!(apply_ev(
         &mut state,
-        Event::RoomModeSaved {
-            session,
-            id: "room-1".into(),
-            mode: "mentions_only".into(),
-        }
+        Event::Ui(UiApply::state(move |s| {
+            apply_room_mode_saved(s, session, "room-1".into(), "mentions_only".into())
+        }))
     ));
     assert_eq!(state.bots[0]["room_mode"], "mentions_only");
 }
@@ -4426,12 +4474,15 @@ fn bookmarks_cache_recovers_from_error_invalidates_on_delete_and_unpin_resorts_b
     // Unpinning t2 re-sorts unpinned threads by created_at (t1, t2, t3) instead of leaving t2 first.
     assert!(apply_ev(
         &mut state,
-        Event::ThreadMetaSaved {
-            session: 7,
-            bot: "b1".into(),
-            thread: "t2".into(),
-            value: json!({"id": "t2", "title": "中", "custom_title": false, "pinned": false}),
-        },
+        Event::Ui(UiApply::state(|s| {
+            apply_thread_meta_saved(
+                s,
+                7,
+                "b1".into(),
+                "t2".into(),
+                json!({"id": "t2", "title": "中", "custom_title": false, "pinned": false}),
+            )
+        })),
     ));
     let ids: Vec<&str> = state
         .threads
@@ -4459,10 +4510,13 @@ fn bookmarks_cache_recovers_from_error_invalidates_on_delete_and_unpin_resorts_b
     });
     assert!(apply_ev(
         &mut state,
-        Event::ThreadClosed {
-            session: 7,
-            target: crate::composition::Conversation::new("b1", Some("t1")),
-        },
+        Event::Ui(UiApply::state(|s| {
+            apply_thread_closed(
+                s,
+                7,
+                crate::composition::Conversation::new("b1", Some("t1")),
+            )
+        })),
     ));
     assert!(!state.panel_cache.contains_key(&path));
     assert_eq!(state.thread.as_deref(), Some("t2"));
@@ -4640,7 +4694,7 @@ fn prepared_chat_preserves_retry_sources_and_entry_id_pruning_without_raw_entrie
         "reactions": [],
         "next_cursor": 12
     });
-    let mut prepared = super::prepare_chat_from_body(body);
+    let mut prepared = super::prepared_fixture(body);
     assert!(prepared.entry_ids.contains(&10));
     assert!(prepared.entry_ids.contains(&11));
     assert!(prepared.entry_ids.contains(&12));
@@ -4660,7 +4714,7 @@ fn prepared_chat_preserves_retry_sources_and_entry_id_pruning_without_raw_entrie
             view: 1,
             bot: "b1".into(),
             thread: None,
-            prepared: Box::new(prepared),
+            prepared,
         },
     ));
 
@@ -4696,7 +4750,7 @@ fn prepared_chat_preserves_retry_sources_and_entry_id_pruning_without_raw_entrie
         "reactions": [],
         "next_cursor": 10
     });
-    let mut updated_prepared = super::prepare_chat_from_body(updated_body);
+    let mut updated_prepared = super::prepared_fixture(updated_body);
     updated_prepared.entries.clear();
     apply_ev(
         &mut state,
@@ -4704,7 +4758,7 @@ fn prepared_chat_preserves_retry_sources_and_entry_id_pruning_without_raw_entrie
             view: 1,
             bot: "b1".into(),
             thread: None,
-            prepared: Box::new(updated_prepared),
+            prepared: updated_prepared,
         },
     );
     assert_eq!(

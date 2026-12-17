@@ -5,7 +5,7 @@ use rune::{Color, Cx, El, GrowthSpec, ScrollSpec, col, el, row, text};
 use rune_kit::{Kit, Markdown, TextInput};
 use serde_json::Value;
 
-use crate::model::{Action, State};
+use crate::model::{Action, JsonExt, State};
 use crate::theme::{FocusHalo, font, line, tr};
 
 pub mod action_card;
@@ -186,6 +186,106 @@ pub fn virtual_rows(
     virtual_column()
         .w_full()
         .virtual_rows(count, estimated_row_height, key, build)
+}
+
+pub(in crate::view) fn str_cache_key(text: &str) -> (u64, usize) {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    (h.finish(), text.len())
+}
+
+pub(in crate::view) type StrCache<V> = BoundedCache<(u64, usize), (std::sync::Arc<str>, V)>;
+
+pub(in crate::view) struct BoundedCache<K, V> {
+    entries: std::collections::HashMap<K, (V, usize)>,
+    order: std::collections::VecDeque<K>,
+    pub(in crate::view) total_bytes: usize,
+    cap: usize,
+    max_bytes: usize,
+}
+
+impl<K, V> BoundedCache<K, V> {
+    pub(in crate::view) fn new(cap: usize, max_bytes: usize) -> Self {
+        Self {
+            entries: std::collections::HashMap::new(),
+            order: std::collections::VecDeque::new(),
+            total_bytes: 0,
+            cap,
+            max_bytes,
+        }
+    }
+
+    pub(in crate::view) fn with_cap(cap: usize) -> Self {
+        Self::new(cap, usize::MAX)
+    }
+
+    pub(in crate::view) fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+        self.total_bytes = 0;
+    }
+
+    #[cfg(test)]
+    pub(in crate::view) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    pub(in crate::view) fn values(&self) -> impl Iterator<Item = &V> {
+        self.entries.values().map(|(v, _)| v)
+    }
+
+    pub(in crate::view) fn get<Q>(&self, key: &Q) -> Option<&V>
+    where
+        K: std::borrow::Borrow<Q> + Eq + std::hash::Hash,
+        Q: Eq + std::hash::Hash + ?Sized,
+    {
+        self.entries.get(key).map(|(v, _)| v)
+    }
+
+    pub(in crate::view) fn insert(&mut self, key: K, value: V, bytes: usize)
+    where
+        K: Clone + Eq + std::hash::Hash,
+    {
+        if bytes > self.max_bytes {
+            return;
+        }
+        if let Some((_, old_bytes)) = self.entries.insert(key.clone(), (value, bytes)) {
+            self.total_bytes = self.total_bytes.saturating_sub(old_bytes) + bytes;
+        } else {
+            self.order.push_back(key);
+            self.total_bytes += bytes;
+        }
+        while self.entries.len() > self.cap || self.total_bytes > self.max_bytes {
+            let Some(evict) = self.order.pop_front() else {
+                break;
+            };
+            if let Some((_, old_bytes)) = self.entries.remove(&evict) {
+                self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
+            }
+        }
+    }
+}
+
+impl<V: Clone> BoundedCache<(u64, usize), (std::sync::Arc<str>, V)> {
+    pub(in crate::view) fn get_or_insert_str(
+        &mut self,
+        src: &str,
+        extra_bytes: impl FnOnce(&V) -> usize,
+        build: impl FnOnce((u64, usize)) -> V,
+    ) -> V {
+        let key = str_cache_key(src);
+        if let Some((cached, out)) = self.get(&key)
+            && cached.as_ref() == src
+        {
+            return out.clone();
+        }
+        let out = build(key);
+        let bytes = src.len().saturating_add(extra_bytes(&out));
+        self.insert(key, (std::sync::Arc::from(src), out.clone()), bytes);
+        out
+    }
 }
 
 pub(crate) fn clear_render_caches() {
@@ -417,7 +517,13 @@ pub fn window_key(s: &mut State, event: &rune::KeyEvent, tx: &mut rune::Tx) -> b
         return true;
     }
     if s.panel.is_none() && stage::shows(s, stage::COMPANY) {
-        if s.hooks.navigation().company_management_page(s).is_none() || !panels::step_back(s) {
+        if s.hooks
+            .navigation()
+            .company_stage()
+            .and_then(|c| c.management_page(s))
+            .is_none()
+            || !panels::step_back(s)
+        {
             stage::close(s);
         }
         return true;
@@ -433,7 +539,7 @@ const COMPANY_LINK: &str = "genmubot-company:";
 const COMPANY_LINK_NOTICE: &str = "company-link-notice";
 
 pub fn active_company(s: &State) -> Option<&str> {
-    s.team()?["company"].as_str().filter(|id| !id.is_empty())
+    s.team()?.str_nonempty("company")
 }
 
 pub fn active_company_name(s: &State) -> Option<&str> {
@@ -472,8 +578,11 @@ pub fn append_company_link(words: &mut String, s: &State, path: &str) {
 }
 
 fn open_company_record(s: &mut State, path: &str) {
-    let hooks = std::sync::Arc::clone(&s.hooks);
-    if !hooks.navigation().open_company_record(s, path) {
+    if !s.with_hooks(|h, s| {
+        h.navigation()
+            .company_stage()
+            .is_some_and(|c| c.open_record(s, path))
+    }) {
         company_link_notice(s, tr("无法打开这条公司单据链接。"));
     }
 }
@@ -2301,15 +2410,17 @@ pub fn icon_button_off(
 
 /// Use the same menu priority on focus loss, outside press and Escape.
 fn close_team_menu(s: &mut State) -> bool {
-    let hooks = std::sync::Arc::clone(&s.hooks);
-    let nav = hooks.navigation();
-    for kind in crate::hooks::ExtensionMenuKind::ALL {
-        if nav.extension_active_menu(s, kind).is_some() {
-            nav.extension_close_menu(s, kind);
-            return true;
-        }
-    }
-    false
+    s.with_hooks(|h, s| {
+        let nav = h.navigation();
+        crate::hooks::ExtensionMenuKind::ALL
+            .into_iter()
+            .any(|kind| {
+                nav.extension_active_menu(s, kind).is_some_and(|_| {
+                    nav.extension_close_menu(s, kind);
+                    true
+                })
+            })
+    })
 }
 
 /// Menu.tsx: a dismiss layer over the whole window, the menu (and a submenu) on it. A menu taller
@@ -2697,21 +2808,19 @@ fn open_panel(s: &mut State, panel: &str, path: Option<&str>) {
     bot_pulls::dismiss(s);
     s.mail.cancel_assistant();
     s.edits.remove(sidebar::SIGN_OUT_CONFIRM);
-    {
-        let hooks = std::sync::Arc::clone(&s.hooks);
-        if hooks.navigation().account_plan_page(s) && s.panel.as_deref() != Some(panel) {
-            hooks.session().account_reset(s);
+    s.with_hooks(|h, s| {
+        if h.navigation().account_plan_page(s) && s.panel.as_deref() != Some(panel) {
+            h.session().account_reset(s);
         }
         if s.panel.as_deref() == Some(panels::OWNED_TEAMS_PAGE) && panel != panels::OWNED_TEAMS_PAGE
         {
-            hooks.navigation().team_cards_put_away(s);
+            h.navigation().team_cards_put_away(s);
         }
-    }
+    });
     s.panel = Some(panel.to_owned());
     if panel == "settings" {
         s.edits.remove("settings-mobile-reading");
-        let hooks = std::sync::Arc::clone(&s.hooks);
-        hooks.navigation().on_mobile_settings_opened(s);
+        s.with_hooks(|h, s| h.navigation().on_surface_opened(s, "mobile-settings"));
     }
     if panel == "providers" && s.moves_bots() {
         // Opened on the primary's CLIs, with a tab for each of the owner's other computers.

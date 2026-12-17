@@ -335,7 +335,7 @@ fn clean_tool_error(text: &str) -> (String, Option<i64>) {
 
 fn unified_diff_text(path: &str, old: &str, new: &str) -> String {
     let label = if path.is_empty() { "file" } else { path };
-    similar::TextDiff::from_lines(old, new)
+    genmubot_collab::similar::TextDiff::from_lines(old, new)
         .unified_diff()
         .context_radius(3)
         .header(&format!("a/{label}"), &format!("b/{label}"))

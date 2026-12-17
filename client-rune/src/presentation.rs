@@ -13,6 +13,7 @@
 //! This is presentation filtering, not a replacement for server-side secret storage/redaction.
 //! Ordinary dialogue is untrusted text and must still be rendered as sanitized Markdown.
 
+use crate::model::JsonExt;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::{Mutex, OnceLock},
@@ -147,7 +148,7 @@ fn company_forms(action: &Value) -> [Option<&Value>; 2] {
 fn form_has_field(form: &Value, field: &Value) -> bool {
     [form, &form["header"], &form["line"]]
         .into_iter()
-        .flat_map(|fields| fields.as_array().into_iter().flatten())
+        .flat_map(|fields| fields.as_list().iter())
         .any(|item| std::ptr::eq(item, field))
 }
 
@@ -388,12 +389,7 @@ pub(super) fn safe_memory_receipt(raw: &Value, secrets: &[String]) -> Option<Val
     let memory_updated = raw["memory_updated"] == true;
     let shared_updated = raw["shared_updated"] == true;
     let mut skills = Vec::new();
-    for skill in raw["skills"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-    {
+    for skill in raw.list("skills").iter().filter_map(Value::as_str) {
         let trimmed = skill.trim();
         if !valid_receipt_skill(trimmed) {
             continue;
@@ -424,19 +420,13 @@ pub(super) fn merge_memory_receipt(into: &mut Option<Value>, incoming: Value) {
     if incoming["shared_updated"] == true {
         existing["shared_updated"] = json!(true);
     }
-    let mut skills: Vec<String> = existing["skills"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    let mut skills: Vec<String> = existing
+        .list("skills")
+        .iter()
         .filter_map(Value::as_str)
         .map(str::to_owned)
         .collect();
-    for skill in incoming["skills"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-    {
+    for skill in incoming.list("skills").iter().filter_map(Value::as_str) {
         if valid_receipt_skill(skill) && !skills.iter().any(|s| s == skill) {
             skills.push(skill.to_owned());
         }
@@ -784,10 +774,9 @@ fn safe_action(action: &Value, secrets: &[String]) -> Value {
         );
     }
     if action["connector"] == "question" {
-        let questions = request["body"]["questions"]
-            .as_array()
-            .into_iter()
-            .flatten()
+        let questions = request["body"]
+            .list("questions")
+            .iter()
             .map(|question| {
                 let mut question_shown = copy_fields(
                     question,
@@ -850,7 +839,7 @@ fn waiting_rows(actions: &Value, questions: bool) -> Vec<Value> {
         .map(|action| {
             let mut shown = safe_action(action, &secrets);
             shown["home"] = json!(string(action, "home"));
-            if let Some(thread) = action["thread"].as_str().filter(|t| !t.is_empty()) {
+            if let Some(thread) = action.str_nonempty("thread") {
                 shown["thread"] = json!(thread);
             }
             shown
@@ -885,10 +874,9 @@ fn card(entry: &Value, action: &Value, secrets: &[String]) -> Value {
     let action = safe_action(action, secrets);
     let question = action["connector"] == "question";
     let text = if question {
-        action["request"]["body"]["questions"]
-            .as_array()
-            .into_iter()
-            .flatten()
+        action["request"]["body"]
+            .list("questions")
+            .iter()
             .filter_map(|question| question["question"].as_str())
             .collect::<Vec<_>>()
             .join("\n")
@@ -920,9 +908,8 @@ fn changed_files(files: &Value, secrets: &[String]) -> Value {
         "path", "added", "removed", "diff", "binary", "before", "after", "change",
     ];
     files
-        .as_array()
-        .into_iter()
-        .flatten()
+        .as_list()
+        .iter()
         .map(|file| Value::Object(copy_fields(file, &fields, secrets)))
         .collect()
 }
@@ -1212,12 +1199,7 @@ pub(crate) fn dialogue_with_models_and_tasks(
                             } else {
                                 saw_revert = true;
                                 last_was_reapply = false;
-                                for path in data["reverted"]
-                                    .as_array()
-                                    .into_iter()
-                                    .flatten()
-                                    .filter_map(Value::as_str)
-                                {
+                                for path in data.list("reverted").iter().filter_map(Value::as_str) {
                                     let clean = redact_text(path, &secrets);
                                     if !reverted_files.iter().any(|existing| existing == &clean) {
                                         reverted_files.push(clean);
@@ -1457,10 +1439,9 @@ pub(crate) fn dialogue_with_models_and_tasks(
                 row["author"] =
                     Value::Object(copy_fields(&entry["author"], &["user", "name"], &secrets));
             }
-            let files = entry["attachments"]
-                .as_array()
-                .into_iter()
-                .flatten()
+            let files = entry
+                .list("attachments")
+                .iter()
                 .filter_map(|file| safe_file(file, &secrets))
                 .collect::<Vec<_>>();
             if !files.is_empty() {

@@ -256,7 +256,7 @@ fn a_handed_over_copy_takes_the_old_computers_place() {
     fs::write(space.path().join("plan.md"), "plan").unwrap();
     fs::create_dir_all(data.path().join("space-keep/history")).unwrap();
     fs::write(data.path().join("space-keep/history/v"), "old plan").unwrap();
-    let folders = data.path().join(crate::hooks::WORK_ELSEWHERE).join("mac-1");
+    let folders = data.path().join(WORK_ELSEWHERE).join("mac-1");
     fs::create_dir_all(&folders).unwrap();
     fs::write(folders.join("Helper.gz"), "fetched").unwrap();
     let into = tempfile::tempdir().unwrap();
@@ -302,7 +302,7 @@ fn a_handed_over_copy_takes_the_old_computers_place() {
     write_value(here.join(USAGE), "local usage");
     fs::create_dir_all(here.join("space-keep/history")).unwrap();
     fs::write(here.join("space-keep/history/local"), "local").unwrap();
-    let own = here.join(crate::hooks::WORK_ELSEWHERE).join("mac-2");
+    let own = here.join(WORK_ELSEWHERE).join("mac-2");
     fs::create_dir_all(&own).unwrap();
     fs::write(own.join("Own.gz"), "mine there").unwrap();
     let kept = tempfile::tempdir().unwrap();
@@ -327,11 +327,7 @@ fn a_handed_over_copy_takes_the_old_computers_place() {
     .unwrap();
     // The Bots' folders last fetched from the other desktops come along.
     assert_eq!(
-        fs::read_to_string(
-            here.join(crate::hooks::WORK_ELSEWHERE)
-                .join("mac-1/Helper.gz")
-        )
-        .unwrap(),
+        fs::read_to_string(here.join(WORK_ELSEWHERE).join("mac-1/Helper.gz")).unwrap(),
         "fetched"
     );
     // What this computer had is kept before anything is replaced.
@@ -346,10 +342,7 @@ fn a_handed_over_copy_takes_the_old_computers_place() {
     assert_eq!(read_value(before.join(FILES[0])), "here");
     assert!(before.join("bot-workspaces/stale").is_dir());
     assert!(!before.join(SPACE).exists());
-    assert!(before
-        .join(crate::hooks::WORK_ELSEWHERE)
-        .join("mac-2/Own.gz")
-        .exists());
+    assert!(before.join(WORK_ELSEWHERE).join("mac-2/Own.gz").exists());
     assert!(!own.exists());
     assert_eq!(read_value(here.join(USAGE)), "incoming usage");
     assert!(!here.join("bot-workspaces/stale").exists());
@@ -433,10 +426,7 @@ fn a_handed_over_copy_takes_the_old_computers_place() {
         fs::read_to_string(own.join("Own.gz")).unwrap(),
         "mine there"
     );
-    assert!(!here
-        .join(crate::hooks::WORK_ELSEWHERE)
-        .join("mac-1")
-        .exists());
+    assert!(!here.join(WORK_ELSEWHERE).join("mac-1").exists());
 }
 
 #[test]

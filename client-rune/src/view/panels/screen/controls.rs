@@ -769,16 +769,12 @@ pub(crate) fn overlays(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
         let h = confirm_dialog::height(s, k, &title, &details, w);
         let left = ((view[0] - w) / 2.0).max(16.0);
         let top = ((view[1] - h) / 2.0).max(16.0);
-        let confirm = Confirm {
-            title: &title,
-            body: confirm_dialog::consequence(k, details),
-            confirm: &tr("锁定屏幕"),
-            danger: true,
-            busy: false,
-            blocked: !s.ready,
-            cancel_key: "screen-lock-cancel",
-            confirm_key: "screen-lock-confirm",
-        }
+        let confirm = Confirm::ask(
+            k,
+            (&title, &details, &tr("锁定屏幕")),
+            ("screen-lock-cancel", "screen-lock-confirm"),
+            (true, false, !s.ready),
+        )
         .build(
             s,
             k,

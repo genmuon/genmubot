@@ -75,7 +75,7 @@ func copyActions(_ element: AXUIElement) -> [String]? {
     return actions as? [String]
 }
 
-private func attributeValue(of element: AXUIElement, attribute: String) -> CFTypeRef? {
+func attributeValue(of element: AXUIElement, attribute: String) -> CFTypeRef? {
     if let cache = AXSnapshotReadCache.current { return cache.value(element, attribute) }
     var value: CFTypeRef?
     let error = AXUIElementCopyAttributeValue(element, attribute as CFString, &value)
@@ -125,7 +125,7 @@ func pid(of element: AXUIElement) -> pid_t {
     return processIdentifier
 }
 
-private func isSettable(of element: AXUIElement, attribute: String) -> Bool {
+func isSettable(of element: AXUIElement, attribute: String) -> Bool {
     if let cache = AXSnapshotReadCache.current { return cache.isSettable(element, attribute) }
     var settable = DarwinBoolean(false)
     let error = AXUIElementIsAttributeSettable(element, attribute as CFString, &settable)

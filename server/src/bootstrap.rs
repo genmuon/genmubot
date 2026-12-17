@@ -134,7 +134,7 @@ pub fn service_router(
     // Market API calls loop back from the primary, outside the native workbench selection gate.
     // Viewers have no business database and must never open an embedded market.
     // Skip opening the unused local `market.sqlite3` when a remote market URL is configured.
-    let open_market = a.hooks.lifecycle().should_open_embedded_market(&a);
+    let open_market = a.hooks.lifecycle().is_business_mode(&a);
     Ok(if open_market && market::remote().is_none() {
         workbench.nest("/market", market::embedded(&a, &data.join("market"))?)
     } else {

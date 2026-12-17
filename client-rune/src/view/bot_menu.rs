@@ -210,17 +210,12 @@ pub fn panel(s: &State, k: &Kit) -> El {
         body = body.child(super::notice::danger(k, error.clone()));
     }
     // The menu shrinks to the question (`delete_height`): no rows, no scroll, no inset.
-    super::confirm_dialog::Confirm {
-        title: &title,
-        body,
-        confirm: &tr("删除"),
-        danger: true,
-        busy: disabled,
-        blocked,
-        cancel_key: "bot-delete-cancel",
-        confirm_key: "bot-delete-confirm",
-    }
-    .build(s, k, cancel_delete, move |s| {
+    super::confirm_dialog::Confirm::body(
+        (&title, body, &tr("删除")),
+        ("bot-delete-cancel", "bot-delete-confirm"),
+        (true, disabled, blocked),
+    )
+    .alert(s, k, cancel_delete, move |s| {
         write(
             s,
             BotAction::DeleteBot {
@@ -234,8 +229,6 @@ pub fn panel(s: &State, k: &Kit) -> El {
         )
     })
     .key("bot-context-menu")
-    .role("alertdialog")
-    .label(title.clone())
 }
 
 /// The contact's actions, opened where it was right-clicked.
@@ -456,8 +449,7 @@ fn choices(s: &State) -> Menu {
             .item(format!("bot-send-{user}"), name, move |s| {
                 // It stays open: the tick on the row says the Bot went.
                 s.edits.insert("team-sending".into(), TextEdit::new(&user));
-                let hooks = std::sync::Arc::clone(&s.hooks);
-                hooks.decorators().send_bot_to_member(s, &bot, &user);
+                s.with_hooks(|h, s| h.decorators().send_bot_to_member(s, &bot, &user));
             })
             .checked(went)
             .disabled(disabled || went);

@@ -11,74 +11,7 @@ pub enum SurfaceButton {
     Middle,
 }
 
-fn default_click_count() -> u8 {
-    1
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum SurfaceInput {
-    Click {
-        x: f64,
-        y: f64,
-        #[serde(default)]
-        right: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        button: Option<SurfaceButton>,
-        #[serde(default = "default_click_count")]
-        count: u8,
-    },
-    Move {
-        x: f64,
-        y: f64,
-    },
-    MouseDown {
-        x: f64,
-        y: f64,
-        #[serde(default)]
-        button: SurfaceButton,
-        #[serde(default = "default_click_count")]
-        count: u8,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        modifiers: Vec<String>,
-    },
-    MouseUp {
-        x: f64,
-        y: f64,
-        #[serde(default)]
-        button: SurfaceButton,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        modifiers: Vec<String>,
-    },
-    Drag {
-        x: f64,
-        y: f64,
-        to_x: f64,
-        to_y: f64,
-    },
-    Scroll {
-        x: f64,
-        y: f64,
-        dx: f64,
-        dy: f64,
-        #[serde(default)]
-        smooth: bool,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        modifiers: Vec<String>,
-    },
-    Text {
-        text: String,
-    },
-    Key {
-        key: String,
-    },
-    KeyDown {
-        key: String,
-    },
-    KeyUp {
-        key: String,
-    },
-}
+pub use crate::computer::ScreenInput as SurfaceInput;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]

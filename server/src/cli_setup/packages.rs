@@ -35,15 +35,10 @@ pub(super) fn identify(provider: &str, link: &Path, real: &Path) -> Option<Packa
             return Some(Package::Npm { prefix, name });
         }
         let relative = real.strip_prefix(&prefix).ok()?;
-        let (token, cask) = match provider {
-            "claude" if relative.starts_with("Caskroom/claude-code@latest") => {
-                ("claude-code@latest", true)
-            }
-            "claude" if relative.starts_with("Caskroom/claude-code") => ("claude-code", true),
-            "codex" if relative.starts_with("Caskroom/codex") => ("codex", true),
-            "opencode" if relative.starts_with("Cellar/opencode") => ("opencode", false),
-            _ => return None,
-        };
+        let &(_, token, cask) = runner::cli_spec(provider)?
+            .brew_packages
+            .iter()
+            .find(|&&(subpath, _, _)| relative.starts_with(subpath))?;
         let brew = prefix.join("bin/brew");
         Some(Package::Brew { brew, token, cask })
     }
@@ -52,10 +47,7 @@ pub(super) fn identify(provider: &str, link: &Path, real: &Path) -> Option<Packa
         if let Some(id) = winget_id(provider, real) {
             return Some(Package::WinGet(id));
         }
-        let binary = runner::ENGINES
-            .iter()
-            .find(|&&(id, _, _)| id == provider)?
-            .2;
+        let binary = runner::cli_spec(provider)?.binary;
         let modules = link.ancestors().find(|p| {
             p.ends_with("node_modules")
                 && p.parent()
@@ -76,23 +68,16 @@ pub(super) fn identify(provider: &str, link: &Path, real: &Path) -> Option<Packa
 }
 
 fn npm_name(provider: &str, real: &Path, modules: &Path) -> Option<&'static str> {
-    let package = updates::package(provider)?;
-    [
-        Some(package),
-        (provider == "opencode").then_some("@opencode/cli"),
-    ]
-    .into_iter()
-    .flatten()
-    .find(|name| real.starts_with(modules.join(name)))
+    let spec = runner::cli_spec(provider)?;
+    [spec.npm_package, spec.npm_v2_package]
+        .into_iter()
+        .flatten()
+        .find(|name| real.starts_with(modules.join(name)))
 }
 
 #[cfg(any(windows, test))]
 fn winget_id(provider: &str, real: &Path) -> Option<&'static str> {
-    let id = match provider {
-        "claude" => "Anthropic.ClaudeCode",
-        "codex" => "OpenAI.Codex",
-        _ => return None,
-    };
+    let id = runner::cli_spec(provider)?.winget_id?;
     let package = real.ancestors().find(|p| {
         p.parent()
             .is_some_and(|root| root.ends_with("WinGet/Packages"))

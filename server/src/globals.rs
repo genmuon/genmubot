@@ -17,6 +17,7 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ("bot_workbench/threads.rs", "home_dir(", "Function name `remove_thread_home_dir` takes the person's explicit `a.profile.home`, never the process env."),
     ("cat.rs", "static EXTRA_MANUAL", "The build's manual addendum, registered once at startup by the binary that links it; the same text for everyone."),
     ("cat.rs", "static EXTRA_WORDS", "The build's own dictionaries, registered once at startup by the binary that links it; the same words for everyone."),
+    ("cat.rs", "static MANUAL", "The cat's manual, unpacked once; the same text for everyone."),
     ("cat.rs", "static OPENED", "Those dictionaries parsed once; the same words for everyone."),
     ("channels.rs", "static HTTP", "An HTTP client holds no one's state."),
     ("channels/telegram.rs", "static HTTP", "An HTTP client holds no one's state."),

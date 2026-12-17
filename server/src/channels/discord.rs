@@ -53,94 +53,130 @@ impl Discord {
         }
         Ok(body.unwrap_or(Value::Null))
     }
-    pub(super) async fn me(&self) -> Result<Me, ApiError> {
-        // It goes in a header.
-        let shaped = (50..128).contains(&self.token.len())
-            && self
-                .token
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte));
-        if !shaped {
-            return Err(bad("这不是 Discord 令牌"));
-        }
-        let refused = || bad("Discord 没有接受这个令牌");
-        let me = Self::call(self.request(Method::GET, "/users/@me"))
-            .await
-            .map_err(|_| refused())?;
-        let user = me["id"].as_str().ok_or_else(refused)?;
-        let app = Self::call(self.request(Method::GET, "/oauth2/applications/@me"))
-            .await
-            .ok();
-        let client = app
-            .as_ref()
-            .and_then(|app| app["id"].as_str())
-            .unwrap_or(user);
-        Ok(Me {
-            account: user.to_owned(),
-            name: me["username"].as_str().unwrap_or(user).to_owned(),
-            // Discord opens a private chat only to someone who shares a server with the bot.
-            open: Some(format!(
-                "https://discord.com/oauth2/authorize?client_id={client}&scope=bot&permissions=0"
-            )),
+}
+
+impl ExternalChannel for Discord {
+    fn kind(&self) -> &'static str {
+        "discord"
+    }
+    fn me(&self) -> BoxFuture<'_, Result<Me, ApiError>> {
+        Box::pin(async move {
+            // It goes in a header.
+            let shaped = (50..128).contains(&self.token.len())
+                && self
+                    .token
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte));
+            if !shaped {
+                return Err(bad("这不是 Discord 令牌"));
+            }
+            let refused = || bad("Discord 没有接受这个令牌");
+            let me = Self::call(self.request(Method::GET, "/users/@me"))
+                .await
+                .map_err(|_| refused())?;
+            let user = me["id"].as_str().ok_or_else(refused)?;
+            let app = Self::call(self.request(Method::GET, "/oauth2/applications/@me"))
+                .await
+                .ok();
+            let client = app
+                .as_ref()
+                .and_then(|app| app["id"].as_str())
+                .unwrap_or(user);
+            Ok(Me {
+                account: user.to_owned(),
+                name: me["username"].as_str().unwrap_or(user).to_owned(),
+                // Discord opens a private chat only to someone who shares a server with the bot.
+                open: Some(format!(
+                    "https://discord.com/oauth2/authorize?client_id={client}&scope=bot&permissions=0"
+                )),
+            })
         })
     }
-    pub(super) async fn text(&self, chat: &str, text: &str) -> Result<(), u16> {
-        let path = format!("/channels/{chat}/messages");
-        for part in split(text, TEXT_LIMIT) {
-            let body = json!({"content":part,"allowed_mentions":{"parse":[]}});
-            insist(|| Self::call(self.request(Method::POST, &path).json(&body))).await?;
-        }
-        Ok(())
-    }
-    pub(super) async fn file(&self, chat: &str, name: &str, bytes: Vec<u8>) -> Result<(), u16> {
-        let form = reqwest::multipart::Form::new().part(
-            "files[0]",
-            reqwest::multipart::Part::bytes(bytes).file_name(name.to_owned()),
-        );
-        let path = format!("/channels/{chat}/messages");
-        Self::call(self.request(Method::POST, &path).multipart(form))
-            .await
-            .map(|_| ())
-            .map_err(|err| err.status)
-    }
-    pub(super) async fn typing(&self, chat: &str) {
-        let path = format!("/channels/{chat}/typing");
-        let _ = Self::call(self.request(Method::POST, &path).json(&json!({}))).await;
-    }
-    pub(super) async fn download(&self, url: &str) -> Result<Vec<u8>, u16> {
-        // Attachments are on Discord's CDN, and nothing else is fetched.
-        let ours = [
-            "https://cdn.discordapp.com/",
-            "https://media.discordapp.net/",
-        ]
-        .iter()
-        .any(|host| url.starts_with(host))
-            || url.starts_with(&format!("{}/", self.base));
-        if !ours {
-            return Err(400);
-        }
-        bytes_of(HTTP.get(url)).await
-    }
-    pub(super) async fn missed(&self, chat: &str, seen: &str) -> Result<Vec<Heard>, u16> {
-        let mut found = Vec::new();
-        let mut after = seen.to_owned();
-        // Discord hands the hundred right after an id; a full page means there may be more.
-        loop {
-            let path = format!("/channels/{chat}/messages?after={after}&limit=100");
-            let page = Self::call(self.request(Method::GET, &path))
-                .await
-                .map_err(|err| err.status)?;
-            let page = page.as_array().map(Vec::as_slice).unwrap_or_default();
-            let ids = page.iter().filter_map(|message| message["id"].as_str());
-            let Some(newest) = ids.max_by_key(|id| (id.len(), *id)) else {
-                return Ok(found);
-            };
-            after = newest.to_owned();
-            found.extend(page.iter().filter_map(heard));
-            if page.len() < 100 {
-                return Ok(found);
+    fn text<'a>(&'a self, chat: &'a str, text: &'a str) -> BoxFuture<'a, Result<(), u16>> {
+        Box::pin(async move {
+            let path = format!("/channels/{chat}/messages");
+            for part in split(text, TEXT_LIMIT) {
+                let body = json!({"content":part,"allowed_mentions":{"parse":[]}});
+                insist(|| Self::call(self.request(Method::POST, &path).json(&body))).await?;
             }
-        }
+            Ok(())
+        })
+    }
+    fn file<'a>(
+        &'a self,
+        chat: &'a str,
+        name: &'a str,
+        bytes: Vec<u8>,
+    ) -> BoxFuture<'a, Result<(), u16>> {
+        Box::pin(async move {
+            let form = reqwest::multipart::Form::new().part(
+                "files[0]",
+                reqwest::multipart::Part::bytes(bytes).file_name(name.to_owned()),
+            );
+            let path = format!("/channels/{chat}/messages");
+            Self::call(self.request(Method::POST, &path).multipart(form))
+                .await
+                .map(|_| ())
+                .map_err(|err| err.status)
+        })
+    }
+    fn typing<'a>(&'a self, chat: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let path = format!("/channels/{chat}/typing");
+            let _ = Self::call(self.request(Method::POST, &path).json(&json!({}))).await;
+        })
+    }
+    fn download<'a>(&'a self, url: &'a str) -> BoxFuture<'a, Result<Vec<u8>, u16>> {
+        Box::pin(async move {
+            // Attachments are on Discord's CDN, and nothing else is fetched.
+            let ours = [
+                "https://cdn.discordapp.com/",
+                "https://media.discordapp.net/",
+            ]
+            .iter()
+            .any(|host| url.starts_with(host))
+                || url.starts_with(&format!("{}/", self.base));
+            if !ours {
+                return Err(400);
+            }
+            bytes_of(HTTP.get(url)).await
+        })
+    }
+    fn missed<'a>(
+        &'a self,
+        chat: &'a str,
+        seen: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<Heard>, u16>> {
+        Box::pin(async move {
+            let mut found = Vec::new();
+            let mut after = seen.to_owned();
+            // Discord hands the hundred right after an id; a full page means there may be more.
+            loop {
+                let path = format!("/channels/{chat}/messages?after={after}&limit=100");
+                let page = Self::call(self.request(Method::GET, &path))
+                    .await
+                    .map_err(|err| err.status)?;
+                let page = page.as_array().map(Vec::as_slice).unwrap_or_default();
+                let ids = page.iter().filter_map(|message| message["id"].as_str());
+                let Some(newest) = ids.max_by_key(|id| (id.len(), *id)) else {
+                    return Ok(found);
+                };
+                after = newest.to_owned();
+                found.extend(page.iter().filter_map(heard));
+                if page.len() < 100 {
+                    return Ok(found);
+                }
+            }
+        })
+    }
+    fn spawn_listener(&self, a: App, bot: String, id: String) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(listen(a, bot, id, self.clone()))
+    }
+    fn is_duplicate(&self, id: &str, seen: Option<&str>) -> bool {
+        !newer(id, seen)
+    }
+    fn map_download_error(&self, _status: u16) -> AttachError {
+        AttachError::Refused("文件没能下载下来，请再发一次".into())
     }
 }
 /// A person's private message: no server, and not the bot's own reply.
@@ -212,16 +248,7 @@ pub(super) async fn listen(a: App, bot: String, id: String, discord: Discord) {
         if !serving(&a, &bot, Kind::Discord, &id) {
             return;
         }
-        wait = backoff(wait, began);
-        let sleep_for = if let Some(delay) = retry_after {
-            let delay = wait.max(delay);
-            #[cfg(test)]
-            let delay = delay.min(RETRY_TEST_CAP);
-            delay
-        } else {
-            wait
-        };
-        tokio::time::sleep(sleep_for).await;
+        sleep_reconnect(&mut wait, began, retry_after).await;
     }
 }
 /// One gateway connection, until Discord hangs up or asks for a new one. Err when it refuses the

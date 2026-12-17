@@ -350,10 +350,8 @@ fn moved(
 /// Someone else's colour, the same on every device.
 fn peer_color(client: &str) -> Color {
     // FNV-1a: stable across runs, unlike the std hasher.
-    let hash = client.bytes().fold(0x811c_9dc5_u32, |h, b| {
-        (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
-    });
-    crate::theme::parse(PEERS[hash as usize % PEERS.len()]).unwrap_or(Color::BLACK)
+    let hash = crate::fnv1a_64(client.as_bytes());
+    crate::theme::parse(PEERS[(hash % PEERS.len() as u64) as usize]).unwrap_or(Color::BLACK)
 }
 
 const GRID_CACHE_CAP: usize = 32;

@@ -1,4 +1,5 @@
 //! Reply bubbles follow an execution task and the models that actually ran it.
+use crate::model::JsonExt;
 use std::collections::{BTreeMap, HashMap};
 
 use serde_json::{Map, Value, json};
@@ -79,13 +80,10 @@ impl<'a> RunModel<'a> {
 pub type ReplyModels = HashMap<String, (usize, Value)>;
 
 pub fn entry_ids(message: &Value) -> impl Iterator<Item = i64> + '_ {
-    message["entry"].as_i64().into_iter().chain(
-        message["entry_ids"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_i64),
-    )
+    message["entry"]
+        .as_i64()
+        .into_iter()
+        .chain(message.list("entry_ids").iter().filter_map(Value::as_i64))
 }
 
 pub fn has_entry(message: &Value, entry: i64) -> bool {
@@ -261,7 +259,7 @@ pub fn reply_bubbles(
     }
     let mut shown = Vec::with_capacity(rows.len());
     for (index, row) in rows.into_iter().enumerate() {
-        if let Some(task) = row["task_id"].as_str().filter(|task| !task.is_empty()) {
+        if let Some(task) = row.str_nonempty("task_id") {
             let reply = replies.entry(task.to_owned()).or_default();
             match row["role"].as_str() {
                 Some("user") => {

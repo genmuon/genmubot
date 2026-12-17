@@ -312,9 +312,8 @@ pub(crate) fn execute(api: &Api, request: &Upgrade) -> Result<Upgraded, String> 
         serde_json::to_value(&request.body).map_err(|_| tr("无法读取迁移资料。"))?,
         120,
     )?;
-    let id = bot["id"]
-        .as_str()
-        .filter(|id| !id.is_empty())
+    let id = bot
+        .str_nonempty("id")
         .ok_or_else(|| tr("无法读取新 Bot。"))?;
     // Finish an already-created Bot even if its presentation settings cannot be saved.
     let mut changes = request.appearance.clone();
@@ -758,16 +757,6 @@ pub(crate) fn upgrade_finished(
         Err(error) => s.local_chats.error = Some(error),
     }
     true
-}
-
-pub(crate) fn dispatch_error(s: &mut State, action: &Action, message: &str) -> bool {
-    match action {
-        Action::ReadLocalChats(read) => read_finished(s, read.clone(), Err(message.into())),
-        Action::UpgradeLocalChats(request) => {
-            upgrade_finished(s, request.session, request.sequence, Err(message.into()))
-        }
-        _ => false,
-    }
 }
 
 fn issue(value: impl Into<String>, k: &Kit) -> El {

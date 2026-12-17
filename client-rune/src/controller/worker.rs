@@ -1,9 +1,11 @@
 //! Blocking IO stays off Rune's rendering thread. Mutations are submitted once.
 use super::uploads::WorkerPool;
-use super::{Action, Command, Event, SendOrigin, UiApply, WorkbenchConnection, provider_actions};
+use super::{
+    Action, Command, Event, MutationJob, SendOrigin, UiApply, WorkbenchConnection, provider_actions,
+};
 use crate::{
     composition::{HttpAction, Method, Scope, encode},
-    model::{SearchLocation, TeamChange, TeamReply},
+    model::{JsonExt, SearchLocation, TeamChange, TeamReply},
 };
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 use genmubot_client_core::server;
@@ -202,6 +204,19 @@ fn spawn_sync_waiter(
             let mut errors: u32 = 0;
             let mut fast_idle_streak: u32 = 0;
             let mut current_bot = desired_bot.lock().unwrap().clone();
+            let sleep_until = |wait: Duration, step_ms: u64| -> bool {
+                let until = Instant::now() + wait;
+                while Instant::now() < until {
+                    if cancel_flag.load(Ordering::Acquire) || !api.is_current() {
+                        return false;
+                    }
+                    std::thread::sleep(
+                        Duration::from_millis(step_ms)
+                            .min(until.saturating_duration_since(Instant::now())),
+                    );
+                }
+                true
+            };
             while !cancel_flag.load(Ordering::Acquire) && api.is_current() {
                 let next_bot = desired_bot.lock().unwrap().clone();
                 if next_bot != current_bot {
@@ -242,15 +257,8 @@ fn spawn_sync_waiter(
                                     Duration::from_secs(1)
                                 };
                                 fast_idle_streak = fast_idle_streak.saturating_add(1);
-                                let until = Instant::now() + wait;
-                                while Instant::now() < until {
-                                    if cancel_flag.load(Ordering::Acquire) || !api.is_current() {
-                                        return;
-                                    }
-                                    std::thread::sleep(
-                                        Duration::from_millis(50)
-                                            .min(until.saturating_duration_since(Instant::now())),
-                                    );
+                                if !sleep_until(wait, 50) {
+                                    return;
                                 }
                             } else {
                                 fast_idle_streak = 0;
@@ -279,12 +287,8 @@ fn spawn_sync_waiter(
                         wake_worker(&wake);
                         let wait = backoff(1_000, errors).min(Duration::from_secs(10));
                         errors = errors.saturating_add(1);
-                        let until = Instant::now() + wait;
-                        while Instant::now() < until {
-                            if cancel_flag.load(Ordering::Acquire) || !api.is_current() {
-                                return;
-                            }
-                            std::thread::sleep(Duration::from_millis(100).min(until.saturating_duration_since(Instant::now())));
+                        if !sleep_until(wait, 100) {
+                            return;
                         }
                     }
                 }
@@ -355,7 +359,7 @@ impl Chat {
         !before
             && self.body.is_object()
             && result["has_more"] != true
-            && result["entries"].as_array().is_none_or(Vec::is_empty)
+            && result.list("entries").is_empty()
             && result["next_cursor"].as_i64().unwrap_or(self.cursor) == self.cursor
             && [
                 "actions",
@@ -376,10 +380,9 @@ impl Chat {
             ]
             .iter()
             .all(|key| result[*key] == self.body[*key])
-            && result["tasks"]
-                .as_array()
-                .into_iter()
-                .flatten()
+            && result
+                .list("tasks")
+                .iter()
                 .all(|task| task["id"].as_str().and_then(|id| self.tasks.get(id)) == Some(task))
     }
 
@@ -540,37 +543,8 @@ impl Chat {
         }
     }
 
-    fn snapshot(&self, bot: &str, thread: Option<&str>, room: bool) -> Value {
-        let mut body = self.body.clone();
-        let mut entries = self.entries.clone();
-        for entry in &mut entries {
-            if let Some(task_id) = entry["task_id"].as_str()
-                && let Some(task) = self.tasks.get(task_id)
-            {
-                entry["task"] = task.clone();
-            }
-        }
-        body["entries"] = entries.into();
-        body["tasks"] = self
-            .task_order
-            .iter()
-            .filter_map(|id| self.tasks.get(id))
-            .cloned()
-            .collect::<Vec<_>>()
-            .into();
-        body["older"] = self.older.into();
-        body["next_cursor"] = self.cursor.into();
-        let thinking = self.thinking_entries(bot, thread, room);
-        body["replying"] = (!thinking.is_empty()).into();
-        body["thinking"] = thinking.into();
-        body
-    }
-
     fn thinking_entries(&self, bot: &str, thread: Option<&str>, room: bool) -> Vec<Value> {
-        let actions = self.body["actions"]
-            .as_array()
-            .map(Vec::as_slice)
-            .unwrap_or_default();
+        let actions = self.body.list("actions");
         self.replying_tasks(bot, thread, room)
             .map(|task| {
                 let id = task["id"].as_str().unwrap_or("");
@@ -678,9 +652,8 @@ struct SendPoll {
 fn send_message(api: &Api, request: HttpAction) -> Result<String, String> {
     ensure_current(api, &request)?;
     let body = request.body.ok_or("消息格式无效")?;
-    let key = body["request_id"]
-        .as_str()
-        .filter(|id| !id.is_empty())
+    let key = body
+        .str_nonempty("request_id")
         .ok_or("消息格式无效")?
         .to_owned();
     let chat = &request.scope.conversation;
@@ -1060,183 +1033,225 @@ enum LoopStep {
     Break,
 }
 
-enum MutationFollowup {
+pub(super) enum MutationLifecycle {
     None,
-    ForgetTurn(crate::composition::ForgetTurn),
-    RevertTurn(crate::composition::RevertTurn),
-    HandoffThread(crate::composition::Scope),
-    ForkThread(crate::composition::Scope),
-    BatchActions,
-    CreateBot,
-    ClaimCat(Option<String>),
-    SaveRoom,
-    RoomModeSaved {
-        id: String,
-        mode: String,
-    },
-    ClearIsland(String),
-    OwnerAvatar(String),
-    BotSaved {
-        bot: String,
-        avatar_saved: bool,
-    },
-    TabModelSaved {
-        bot: String,
-        thread: String,
-    },
-    ThreadMetaSaved {
-        bot: String,
-        thread: String,
-    },
-    BookmarkToggled {
-        bot: String,
-    },
-    ThreadExportedToSpace,
-    CompanyModel,
-    Provider {
+    MoveComputer(crate::bot_operations::BotAction),
+    RetrySnapshot(Box<crate::composition::SendSnapshot>),
+    CompleteSignOut,
+    RestartSession,
+    RunExt(Arc<dyn std::any::Any + Send + Sync>),
+}
+
+pub(crate) struct MutationContext<'a> {
+    api: &'a Option<Api>,
+    pub(super) session: u32,
+    selected: Option<&'a str>,
+    thread: Option<&'a str>,
+    chat: &'a mut Chat,
+    cache: &'a mut ChatCache,
+    create_attempt: &'a mut Option<(String, String)>,
+    providers_watched: &'a mut bool,
+    refresh_providers: &'a mut bool,
+    cli_watch: &'a mut CliStatusWatch,
+    hooks: &'a dyn crate::hooks::ClientHooks,
+    emit: &'a dyn Fn(Event),
+    pub(super) lifecycle: MutationLifecycle,
+}
+
+impl<'a> MutationContext<'a> {
+    pub(super) fn api(&self) -> Result<&'a Api, String> {
+        mutation_api(self.api, self.session)
+    }
+
+    pub(super) fn emit(&self, event: Event) {
+        (self.emit)(event);
+    }
+
+    pub(super) fn refresh_panel(&self, cache: impl Into<String>, fetch: &str) {
+        let value = self.api().and_then(|c| c.get(fetch));
+        self.emit(Event::PanelFor {
+            session: self.session,
+            path: cache.into(),
+            value,
+        });
+    }
+
+    pub(super) fn defer(&mut self, lifecycle: MutationLifecycle) -> Result<UiApply, String> {
+        self.lifecycle = lifecycle;
+        Ok(UiApply::noop())
+    }
+
+    pub(super) fn run_mutate(&mut self, action: Action) -> Result<Value, String> {
+        let api = mutation_api(self.api, self.session)?;
+        mutate(api, action, self.selected, self.chat, self.create_attempt)
+    }
+
+    pub(super) fn close_thread(
+        &mut self,
+        target: &crate::composition::Conversation,
+        confirmed: bool,
+    ) -> Result<(), String> {
+        let session = self.session;
+        let scope = crate::model::AttachmentScope {
+            session,
+            bot: target.bot.clone(),
+            thread: Some(target.thread.clone()),
+            key: target.key(),
+        };
+        let api = mutation_api(self.api, session)?;
+        let emit = self.emit;
+        close_thread(
+            api,
+            target,
+            confirmed,
+            self.selected,
+            self.thread,
+            self.chat,
+            |id, reply| {
+                emit(Event::AttachmentRemoved {
+                    scope: scope.clone(),
+                    id,
+                    reply,
+                });
+            },
+        )?;
+        self.cache.evict_thread(&target.bot, &target.thread);
+        if self.selected == Some(target.bot.as_str()) {
+            if self.thread == Some(target.thread.as_str()) {
+                *self.chat = Chat::default();
+            } else if let Some(threads) = self.chat.body["threads"].as_array_mut() {
+                threads.retain(|tab| tab["id"] != target.thread);
+                self.chat.live_etag = None;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish_panel_mutation(
+        &mut self,
+        path: &'static str,
+        result: &Result<Value, String>,
+    ) -> bool {
+        if (path == crate::view::panels::storage::PATH
+            || Some(path) == self.hooks.policy().primary_server_path)
+            && result
+                .as_ref()
+                .is_ok_and(|value| value["restart_required"] == true)
+        {
+            self.lifecycle = MutationLifecycle::RestartSession;
+            return true;
+        }
+        if let Some(value) = panel_reply(path, result) {
+            self.emit(Event::Panel {
+                path: path.into(),
+                value,
+            });
+        }
+        false
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn finish_provider(
+        &mut self,
         id: String,
         operation: String,
         computer: Option<String>,
         code_job: Option<String>,
         read_back: String,
         shared_choices: bool,
-    },
-    Team(TeamReply),
-    SwitchWorkbench {
-        flush_preferences: bool,
-    },
-    RefreshOwnedTeams,
-    DeleteOwnedTeam,
-    Routine {
-        bot_id: String,
-        saved: bool,
-        deleted: Option<String>,
-        ran: Option<String>,
-    },
-    UsageBudget,
-    Backup {
-        created: bool,
-    },
-}
-
-impl MutationFollowup {
-    fn from_action(action: &Action) -> Self {
-        match action {
-            Action::ForgetTurn(action) => Self::ForgetTurn(action.clone()),
-            Action::RevertTurn(action) => Self::RevertTurn(action.clone()),
-            Action::HandoffThread { scope, .. } => Self::HandoffThread(scope.clone()),
-            Action::ForkThread { scope, .. } => Self::ForkThread(scope.clone()),
-            Action::BatchActions { .. } => Self::BatchActions,
-            Action::CreateBot { .. } => Self::CreateBot,
-            Action::ClaimCat { question, .. } => Self::ClaimCat(question.clone()),
-            Action::SaveRoom { .. } => Self::SaveRoom,
-            Action::SetRoomMode { id, mode } => Self::RoomModeSaved {
-                id: id.clone(),
-                mode: mode.clone(),
-            },
-            Action::ClearIsland(id) => Self::ClearIsland(id.clone()),
-            Action::SaveSettings(body) => body["owner_avatar"]
-                .as_str()
-                .map(|avatar| Self::OwnerAvatar(avatar.to_owned()))
-                .unwrap_or(Self::None),
-            Action::SaveBot { id, body } | Action::ChooseModel { id, body } => Self::BotSaved {
-                bot: id.clone(),
-                avatar_saved: body
-                    .as_object()
-                    .is_some_and(|fields| fields.keys().any(|key| key.starts_with("avatar_"))),
-            },
-            Action::ChooseTabModel { id, thread, .. } => Self::TabModelSaved {
-                bot: id.clone(),
-                thread: thread.clone(),
-            },
-            Action::UpdateThreadMeta { bot, thread, .. } => Self::ThreadMetaSaved {
-                bot: bot.clone(),
-                thread: thread.clone(),
-            },
-            Action::ToggleBookmark { bot, .. } => Self::BookmarkToggled { bot: bot.clone() },
-            Action::ExportThreadToSpace { .. } => Self::ThreadExportedToSpace,
-            Action::ChooseCompanyModel { .. } => Self::CompanyModel,
-            Action::ProviderOperation {
-                id,
-                operation,
-                body,
-                computer,
-            } => Self::Provider {
-                id: id.clone(),
-                operation: operation.clone(),
-                computer: computer.clone(),
-                code_job: (operation == "code")
-                    .then(|| body["job"].as_str().map(str::to_owned))
-                    .flatten(),
-                read_back: crate::model::providers_on(computer.as_deref()),
-                shared_choices: operation == "choices" && body.get("team_revision").is_some(),
-            },
-            Action::SaveVendor { id, computer, .. } => Self::Provider {
-                id: id.clone().unwrap_or_else(|| "new".into()),
-                operation: "vendor-save".into(),
-                computer: computer.clone(),
-                code_job: None,
-                read_back: crate::model::providers_on(computer.as_deref()),
-                shared_choices: false,
-            },
-            Action::DeleteVendor { id, computer } => Self::Provider {
-                id: id.clone(),
-                operation: "vendor-delete".into(),
-                computer: computer.clone(),
-                code_job: None,
-                read_back: crate::model::providers_on(computer.as_deref()),
-                shared_choices: false,
-            },
-            Action::Team { reply, .. } => Self::Team(reply.clone()),
-            Action::TeamWorkbench(_) => Self::SwitchWorkbench {
-                flush_preferences: false,
-            },
-            Action::ChooseOwnedTeam(_) | Action::ChoosePersonalHost { .. } => {
-                Self::SwitchWorkbench {
-                    flush_preferences: true,
+        result: Result<Value, String>,
+    ) -> Result<UiApply, String> {
+        let session = self.session;
+        match result {
+            Ok(value) => {
+                let new_vendor = operation == "vendor-save" && id == "new";
+                let id = if operation == "vendor-save" {
+                    value["id"].as_str().unwrap_or(&id).to_owned()
+                } else {
+                    id
+                };
+                *self.providers_watched = true;
+                self.cli_watch.started(&read_back, &value, Instant::now());
+                if matches!(
+                    operation.as_str(),
+                    "choices"
+                        | "login-key"
+                        | "logout"
+                        | "uninstall"
+                        | "vendor-save"
+                        | "vendor-delete"
+                        | "sync-key"
+                ) {
+                    self.emit(Event::Panel {
+                        value: mutation_api(self.api, session)
+                            .and_then(|client| client.get_slow(&read_back, 30)),
+                        path: read_back,
+                    });
+                    *self.refresh_providers = false;
+                } else {
+                    *self.refresh_providers = true;
                 }
+                let another_installation =
+                    operation == "uninstall" && value["another_installation"] == true;
+                Ok(UiApply::state(move |s| {
+                    super::apply_provider_saved_with_notice(
+                        s,
+                        session,
+                        id,
+                        operation,
+                        another_installation,
+                        new_vendor,
+                        computer,
+                        code_job,
+                    )
+                }))
             }
-            Action::CreateOwnedTeam(_) | Action::EditOwnedTeam { .. } => Self::RefreshOwnedTeams,
-            Action::DeleteOwnedTeam { .. } => Self::DeleteOwnedTeam,
-            Action::Routine { bot_id, change } => match change {
-                crate::model::RoutineChange::Create(_) => Self::Routine {
-                    bot_id: bot_id.clone(),
-                    saved: true,
-                    deleted: None,
-                    ran: None,
-                },
-                crate::model::RoutineChange::Update { body, .. } => {
-                    let saved = body.get("name").is_some()
-                        || body.get("prompt").is_some()
-                        || body.get("schedule").is_some()
-                        || body.get("at").is_some()
-                        || body.get("watch").is_some();
-                    Self::Routine {
-                        bot_id: bot_id.clone(),
-                        saved,
-                        deleted: None,
-                        ran: None,
-                    }
+            Err(error) => {
+                if shared_choices || matches!(operation.as_str(), "logout" | "uninstall") {
+                    self.emit(Event::Panel {
+                        value: mutation_api(self.api, session)
+                            .and_then(|client| client.get_slow(&read_back, 30)),
+                        path: read_back,
+                    });
                 }
-                crate::model::RoutineChange::Run(id) | crate::model::RoutineChange::Retry(id) => {
-                    Self::Routine {
-                        bot_id: bot_id.clone(),
-                        saved: false,
-                        deleted: None,
-                        ran: Some(id.clone()),
-                    }
+                Err(error)
+            }
+        }
+    }
+
+    pub(super) fn emit_team_reply(
+        &self,
+        reply: TeamReply,
+        inline: bool,
+        result: &Result<Value, String>,
+    ) {
+        let session = self.session;
+        let (path, value) = match reply {
+            TeamReply::Page(page) => (page.into(), result.clone()),
+            TeamReply::Inline(path) => (path, result.clone()),
+            TeamReply::WithTeamStatus(page) => {
+                if result.is_ok()
+                    && let Some(status) = self.hooks.policy().team_status_path
+                {
+                    self.refresh_panel(status, status);
                 }
-                crate::model::RoutineChange::Delete(id) => Self::Routine {
-                    bot_id: bot_id.clone(),
-                    saved: false,
-                    deleted: Some(id.clone()),
-                    ran: None,
-                },
-            },
-            Action::SaveUsageBudget { .. } => Self::UsageBudget,
-            Action::CreateBackup { .. } => Self::Backup { created: true },
-            Action::DeleteBackup { .. } => Self::Backup { created: false },
-            _ => Self::None,
+                (page.into(), result.clone())
+            }
+            TeamReply::ReloadOnError(path) => {
+                let value = result.clone().or_else(|_| {
+                    mutation_api(self.api, session).and_then(|client| client.get(&path))
+                });
+                (path, value)
+            }
+        };
+        if team_reply_is_scoped(&path, inline) {
+            self.emit(Event::PanelFor {
+                session,
+                path,
+                value,
+            });
+        } else {
+            self.emit(Event::Panel { path, value });
         }
     }
 }
@@ -1380,33 +1395,6 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
         self.note_uploads_activity();
     }
 
-    fn spawn_scoped<C: Send + 'static, T>(
-        &mut self,
-        session: u32,
-        ctx: C,
-        run: impl FnOnce(&Api, &C) -> Result<T, String> + Send + 'static,
-        apply: impl FnOnce(C, Result<T, String>) -> UiApply + Send + 'static,
-    ) {
-        let api = mutation_api(&self.api, session).cloned();
-        self.spawn_ui(move |_| {
-            let reply = api.and_then(|client| run(&client, &ctx));
-            apply(ctx, reply)
-        });
-    }
-
-    fn spawn_current<C: Send + 'static, T>(
-        &mut self,
-        ctx: C,
-        run: impl FnOnce(&Api, &C) -> Result<T, String> + Send + 'static,
-        apply: impl FnOnce(C, Result<T, String>) -> UiApply + Send + 'static,
-    ) {
-        let api = self.api.clone().ok_or_else(|| "后台尚未连接。".to_owned());
-        self.spawn_ui(move |_| {
-            let reply = api.and_then(|client| run(&client, &ctx));
-            apply(ctx, reply)
-        });
-    }
-
     fn sync_wait_active(&self) -> bool {
         self.sync_wait_supported
             && self.sync_revisions.is_some()
@@ -1492,6 +1480,22 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
         self.sync_waiter_chat_synced = false;
     }
 
+    fn cap_fallback_deadlines(&mut self) {
+        let now = Instant::now();
+        self.next_lists = self.next_lists.min(now + Duration::from_millis(2500));
+        self.next_chat = self.next_chat.min(now + Duration::from_millis(1300));
+    }
+
+    fn park_current_chat(&mut self, session: u32) {
+        self.chat_poll = None;
+        self.cache.park(
+            session,
+            &mut self.chat,
+            self.selected.as_deref(),
+            &self.thread,
+        );
+    }
+
     fn poll_sync_wait(&mut self) {
         let Some(client_session) = self.api.as_ref().and_then(Api::session) else {
             return;
@@ -1511,15 +1515,7 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
                     self.sync_wait_supported = false;
                     self.sync_wait_retry_at = None;
                     self.stop_sync_waiter();
-                    let now = Instant::now();
-                    let list_cap = now + Duration::from_millis(2500);
-                    if self.next_lists > list_cap {
-                        self.next_lists = list_cap;
-                    }
-                    let chat_cap = now + Duration::from_millis(1300);
-                    if self.next_chat > chat_cap {
-                        self.next_chat = chat_cap;
-                    }
+                    self.cap_fallback_deadlines();
                 }
                 SyncWaitMsg::Error { waiter_id, session } => {
                     if waiter_id != self.sync_waiter_id || session != Some(client_session) {
@@ -1529,15 +1525,7 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
                     if self.sync_wait_errors >= SYNC_WAIT_ERROR_THRESHOLD {
                         self.stop_sync_waiter();
                         self.sync_wait_retry_at = Some(Instant::now() + sync_wait_retry_cooldown());
-                        let now = Instant::now();
-                        let list_cap = now + Duration::from_millis(2500);
-                        if self.next_lists > list_cap {
-                            self.next_lists = list_cap;
-                        }
-                        let chat_cap = now + Duration::from_millis(1300);
-                        if self.next_chat > chat_cap {
-                            self.next_chat = chat_cap;
-                        }
+                        self.cap_fallback_deadlines();
                     }
                 }
                 SyncWaitMsg::Update {
@@ -2012,19 +2000,16 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
             Ok(Command::Quit) | Err(mpsc::RecvTimeoutError::Disconnected) => LoopStep::Break,
             // Acceptance chooses the model and consumes draft attachments. Keep those
             // writes ordered with sends while reads and navigation continue.
-            Ok(
-                command @ (Command::Send { .. }
-                | Command::Mutation {
-                    action:
-                        Action::ChooseModel { .. }
-                        | Action::ChooseTabModel { .. }
-                        | Action::ChooseCompanyModel { .. }
-                        | Action::RetrySnapshot(_)
-                        | Action::PromoteQueued { .. },
-                    ..
-                }
-                | Command::Attachment(Action::RemoveAttachment { .. })),
-            ) if self.sending.is_some() => {
+            Ok(Command::Send { .. } | Command::Attachment(Action::RemoveAttachment { .. }))
+                if self.sending.is_some() =>
+            {
+                self.after_send.push_back(command.unwrap());
+                LoopStep::Poll
+            }
+            Ok(command @ Command::Mutation { .. })
+                if self.sending.is_some()
+                    && matches!(&command, Command::Mutation { job, .. } if job.orders_after_send) =>
+            {
                 self.after_send.push_back(command);
                 LoopStep::Poll
             }
@@ -2051,7 +2036,7 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
             Ok(Command::Resume | Command::Wake) => LoopStep::Poll, // Wake the worker; the signal lives outside the queue.
             Ok(Command::Async(job)) => {
                 let client = mutation_api(&self.api, job.session).cloned();
-                self.spawn_ui(move |_| (job.run)(client));
+                self.spawn_ui(move |emit| (job.run)(client, emit));
                 LoopStep::Poll
             }
             Ok(Command::Onboarding(request)) => self.handle_onboarding(request),
@@ -2135,45 +2120,9 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
             Ok(Command::Mutation {
                 operation,
                 session,
-                action: Action::RetrySnapshot(snapshot),
-            }) => {
-                self.handle_retry_snapshot(operation, session, snapshot);
-                LoopStep::Poll
-            }
-            Ok(Command::Mutation {
-                operation,
-                session,
-                action:
-                    Action::PromoteQueued {
-                        scope,
-                        task,
-                        expected,
-                        target,
-                    },
-            }) => {
-                let reply = mutation_api(&self.api, session).and_then(|client| {
-                    if scope.session != session {
-                        return Err("后台已经重启，请检查当前状态后再试。".into());
-                    }
-                    client
-                        .patch(
-                            &queued_path(&scope.conversation, &task),
-                            json!({"expected": expected,"content":expected,"supplement":target}),
-                        )
-                        .map(|_| ())
-                });
-                if reply.is_ok() {
-                    self.emit(Event::QueuedPromoted { scope });
-                }
-                self.emit(Event::Finished { operation, reply });
-                self.next_chat = Instant::now();
-                LoopStep::Poll
-            }
-            Ok(Command::Mutation {
-                operation,
-                session,
-                action,
-            }) => self.handle_mutation(operation, session, action),
+                job,
+                ..
+            }) => self.run_mutation_job(operation, session, job),
             Ok(Command::ChatShown {
                 session,
                 bot,
@@ -2307,26 +2256,18 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
         };
         let result = (|| {
             let boot = client.connect()?;
-            let owner = boot["owner"]
-                .as_str()
-                .filter(|v| !v.is_empty())
-                .ok_or("主服务器未返回账号。")?;
-            let primary = boot["primary"]
-                .as_str()
-                .filter(|v| !v.is_empty())
-                .ok_or("主服务器未返回身份。")?;
+            let owner = boot.str_nonempty("owner").ok_or("主服务器未返回账号。")?;
+            let primary = boot.str_nonempty("primary").ok_or("主服务器未返回身份。")?;
             // A team workbench belongs to the person it serves, including when
             // an administrator or another member is using it under delegation.
             let workbench_id = if boot["team"].is_null() {
                 primary.to_owned()
             } else {
-                let team = boot["team"]["company"]
-                    .as_str()
-                    .filter(|team| !team.is_empty())
+                let team = boot["team"]
+                    .str_nonempty("company")
                     .ok_or("主服务器未返回身份。")?;
-                let user = boot["team"]["user"]
-                    .as_str()
-                    .filter(|user| !user.is_empty())
+                let user = boot["team"]
+                    .str_nonempty("user")
                     .ok_or("主服务器未返回身份。")?;
                 format!("team:{team}/{user}")
             };
@@ -2477,7 +2418,7 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
                 key,
                 sent,
                 attachment_ids,
-                snapshot,
+                snapshot: Box::new(snapshot),
             },
             SendOrigin::Widget => Event::WidgetSent {
                 scope: snapshot.scope,
@@ -2560,284 +2501,132 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
         }
     }
 
-    fn try_direct_mutation(
+    fn flush_pending_preferences_for_mutation(&mut self, session: u32) -> Result<(), String> {
+        let _ = mutation_api(&self.api, session)?;
+        if let Some((saved_session, value, _)) = self.pending_preferences.take() {
+            if saved_session != session {
+                return Err("后台已经重启，请检查当前状态后手动重试。".into());
+            }
+            save_preferences(
+                &mut self.prefs,
+                &self.api,
+                session,
+                self.workbench.as_ref().map(|workbench| &workbench.scope),
+                &mut self.shared_snapshot,
+                &mut self.shared_values,
+                value,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn run_ext_mutation(
         &mut self,
         operation: u64,
         session: u32,
-        action: Action,
-    ) -> Option<Action> {
-        match action {
-            Action::TakeMailApproval {
-                id,
-                payload_hash,
-                island,
-                draft,
+        payload: Arc<dyn std::any::Any + Send + Sync>,
+    ) {
+        let api = mutation_api(&self.api, session).cloned();
+        let hooks = Arc::clone(&self.hooks);
+        let emit_hook = self.emit.clone();
+        let mut emit = move |event: crate::hooks::HookEvent| emit_hook(event.into());
+        let mut flush = || self.flush_pending_preferences_for_mutation(session);
+        let (handled, effect) = {
+            let api_ref = api.as_ref().map_err(Clone::clone);
+            let mut ctx = crate::hooks::WorkerMutationContext::new(
+                api_ref, operation, session, &mut emit, &mut flush,
+            );
+            let handled = hooks.runtime().handle_worker_mutation(&mut ctx, payload);
+            (handled, ctx.effect)
+        };
+        if !handled {
+            self.emit(Event::Finished {
+                operation,
+                reply: Err("这个操作尚未接通。".into()),
+            });
+            return;
+        }
+        match effect {
+            crate::hooks::WorkerMutationEffect::None => {}
+            crate::hooks::WorkerMutationEffect::InvalidateLists => {
+                self.pending_list_domains = ListDomains::all();
+                self.next_lists = Instant::now();
+                self.next_chat = Instant::now();
+            }
+            crate::hooks::WorkerMutationEffect::RestartSession => {
+                self.restart_session();
+            }
+            crate::hooks::WorkerMutationEffect::SwitchWorkbench {
+                restart_backend,
+                warning,
             } => {
-                let reply = mutation_api(&self.api, session)
-                    .and_then(|api| reject_mail_for_edit(api, &id, &payload_hash));
-                if reply.is_ok() {
-                    self.emit(Event::MailApprovalRejected {
-                        operation,
-                        session,
-                        island,
-                        draft,
-                    });
-                }
-                self.emit(Event::Finished { operation, reply });
-                self.pending_list_domains = ListDomains::all();
-                self.next_lists = Instant::now();
-                self.next_chat = Instant::now();
-                None
-            }
-            Action::UpgradeLocalChats(request) => {
-                let reply = mutation_api(&self.api, session)
-                    .and_then(|client| crate::view::local_chats::execute(client, &request));
-                self.emit(Event::LocalChatsUpgraded {
-                    session,
-                    sequence: request.sequence,
-                    reply,
-                });
-                self.emit(Event::Finished {
-                    operation,
-                    reply: Ok(()),
-                });
-                self.pending_list_domains = ListDomains::all();
-                self.next_lists = Instant::now();
-                None
-            }
-            Action::Ext(ext) => {
-                let api = mutation_api(&self.api, session);
-                let emit = |event: crate::hooks::HookEvent| self.emit(event.into());
-                if self
-                    .hooks
-                    .runtime()
-                    .handle_worker_mutation(api, ext.payload, operation, &emit)
-                {
-                    None
-                } else {
-                    self.emit(Event::Finished {
-                        operation,
-                        reply: Err("这个操作尚未接通。".into()),
-                    });
-                    None
-                }
-            }
-            Action::Connector(request) => {
-                let scope = request.scope.clone();
-                let reply = mutation_api(&self.api, session).and_then(|api| request.execute(api));
-                self.emit(Event::Ui(UiApply::state(move |state| {
-                    crate::view::panels::connections::finish(state, &scope, reply, Instant::now())
+                self.emit(Event::Ui(UiApply::state(|state| {
+                    super::reset_for_workbench_switch(state);
+                    true
                 })));
-                self.emit(Event::Finished {
-                    operation,
-                    reply: Ok(()),
-                });
-                self.pending_list_domains = ListDomains::all();
-                self.next_lists = Instant::now();
-                None
-            }
-            Action::MarketSeller(request) => {
-                let reply = mutation_api(&self.api, session).and_then(|api| request.execute(api));
-                self.emit(Event::MarketSeller { request, reply });
-                self.emit(Event::Finished {
-                    operation,
-                    reply: Ok(()),
-                });
-                self.pending_list_domains = ListDomains::all();
-                self.next_lists = Instant::now();
-                None
-            }
-            Action::MarketPurchase(purchase) => {
-                let reply = mutation_api(&self.api, session).and_then(|api| purchase.execute(api));
-                self.emit(Event::MarketPurchase { purchase, reply });
-                self.emit(Event::Finished {
-                    operation,
-                    reply: Ok(()),
-                });
-                self.pending_list_domains = ListDomains::all();
-                self.next_lists = Instant::now();
-                None
-            }
-            Action::CloseThread { target, confirmed } => {
-                let scope = crate::model::AttachmentScope {
-                    session,
-                    bot: target.bot.clone(),
-                    thread: Some(target.thread.clone()),
-                    key: target.key(),
-                };
-                let reply = mutation_api(&self.api, session).and_then(|client| {
-                    close_thread(
-                        client,
-                        &target,
-                        confirmed,
-                        self.selected.as_deref(),
-                        self.thread.as_deref(),
-                        &self.chat,
-                        |id, reply| {
-                            self.emit(Event::AttachmentRemoved {
-                                scope: scope.clone(),
-                                id,
-                                reply,
-                            });
-                        },
-                    )
-                });
-                if reply.is_ok() {
-                    self.cache.evict_thread(&target.bot, &target.thread);
-                    if self.selected.as_deref() == Some(target.bot.as_str()) {
-                        if self.thread.as_deref() == Some(target.thread.as_str()) {
-                            self.chat = Chat::default();
-                        } else if let Some(threads) = self.chat.body["threads"].as_array_mut() {
-                            threads.retain(|tab| tab["id"] != target.thread);
-                            self.chat.live_etag = None;
-                        }
-                    }
-                    self.emit(Event::ThreadClosed { session, target });
+                self.reset_workbench_for_reopen();
+                self.emit(Event::Onboarding(SetupResponse::Opening));
+                self.emit(Event::SessionReset);
+                if let Some(warning) = warning {
+                    self.emit(Event::Warning(warning));
                 }
-                self.emit(Event::Finished { operation, reply });
-                self.pending_list_domains = ListDomains::all();
-                self.next_lists = Instant::now();
-                self.next_chat = Instant::now();
-                None
-            }
-            Action::BotOperation(action) => {
-                if matches!(action, crate::bot_operations::BotAction::SetComputer { .. }) {
-                    self.uploads.move_computer(
-                        mutation_api(&self.api, session).cloned(),
-                        session,
-                        operation,
-                        action,
-                    );
-                    self.note_uploads_activity();
-                    return None;
+                if restart_backend {
+                    self.backend.restart();
                 }
-                let result = match mutation_api(&self.api, session) {
-                    Ok(api) => crate::bot_operations::execute(api, &action),
-                    Err(message) => Err(crate::bot_operations::BotError {
-                        message,
-                        mutation_attempted: false,
-                        readback: None,
-                    }),
-                };
-                let reply = result
-                    .as_ref()
-                    .map(|_| ())
-                    .map_err(|error| error.message.clone());
-                self.emit(Event::BotOperation {
-                    action: super::CapturedBotAction(action),
-                    result,
-                    move_receipt: None,
-                });
-                self.emit(Event::Finished { operation, reply });
-                self.pending_list_domains = ListDomains::all();
-                self.next_lists = Instant::now();
-                self.next_chat = Instant::now();
-                None
             }
-            other => Some(other),
         }
     }
 
-    fn handle_mutation(&mut self, operation: u64, session: u32, action: Action) -> LoopStep {
-        if let Some(poll) = &mut self.list_poll {
+    fn run_mutation_job(&mut self, operation: u64, session: u32, job: MutationJob) -> LoopStep {
+        if job.invalidate_in_flight_lists
+            && let Some(poll) = &mut self.list_poll
+        {
             poll.lists_current = false;
         }
-        let Some(action) = self.try_direct_mutation(operation, session, action) else {
-            return LoopStep::SkipPoll;
-        };
-        let panel = action.panel_mutation_path();
-        let followup = MutationFollowup::from_action(&action);
-        let flush_prefs = panel == Some("/genmu/signout")
-            || matches!(
-                followup,
-                MutationFollowup::SwitchWorkbench {
-                    flush_preferences: true
-                } | MutationFollowup::DeleteOwnedTeam
-            );
-        let result = mutation_api(&self.api, session).and_then(|client| {
-            if flush_prefs && let Some((saved_session, value, _)) = self.pending_preferences.take()
-            {
-                if saved_session != session {
-                    return Err("后台已经重启，请检查当前状态后手动重试。".into());
-                }
-                save_preferences(
-                    &mut self.prefs,
-                    &self.api,
-                    session,
-                    self.workbench.as_ref().map(|workbench| &workbench.scope),
-                    &mut self.shared_snapshot,
-                    &mut self.shared_values,
-                    value,
-                )?;
-            }
-            mutate(
-                client,
-                action,
-                self.selected.as_deref(),
-                &self.chat,
-                &mut self.create_attempt,
-            )
-        });
-        self.finish_mutation(operation, session, panel, followup, result)
-    }
-
-    fn finish_mutation(
-        &mut self,
-        operation: u64,
-        session: u32,
-        panel: Option<&'static str>,
-        followup: MutationFollowup,
-        result: Result<Value, String>,
-    ) -> LoopStep {
-        let deleting_team = matches!(followup, MutationFollowup::DeleteOwnedTeam);
-        let closed_team = deleting_team
-            && result
-                .as_ref()
-                .is_ok_and(|reply| reply["workspace_closed"] == true);
-        // The team might still need cleanup. Keep the retry card up to date.
-        let warning = result
-            .as_ref()
-            .ok()
-            .filter(|_| deleting_team)
-            .and_then(|reply| reply["warning"].as_str())
-            .map(str::to_owned);
-        if deleting_team
-            && let Ok(reply) = &result
-            && let Some(id) = reply["id"].as_str()
+        let (outcome, lifecycle) = if job.flush_preferences_first
+            && let Err(error) = self.flush_pending_preferences_for_mutation(session)
         {
-            if reply["deleting"] != true {
-                self.emit(Event::OwnedTeamDeleted(id.to_owned()));
-            } else if !closed_team {
-                self.emit_owned_teams_reload(session);
+            if job.sign_out {
+                self.emit(Event::SignOutFinished(false));
             }
-            if !closed_team && let Some(warning) = &warning {
-                self.emit(Event::Warning(warning.clone()));
+            (Err(error), MutationLifecycle::None)
+        } else {
+            let emit_fn = self.emit.clone();
+            let emit_dyn: &dyn Fn(Event) = &move |event| emit_fn(event);
+            let mut ctx = MutationContext {
+                api: &self.api,
+                session,
+                selected: self.selected.as_deref(),
+                thread: self.thread.as_deref(),
+                chat: &mut self.chat,
+                cache: &mut self.cache,
+                create_attempt: &mut self.create_attempt,
+                providers_watched: &mut self.providers_watched,
+                refresh_providers: &mut self.refresh_providers,
+                cli_watch: &mut self.cli_watch,
+                hooks: self.hooks.as_ref(),
+                emit: emit_dyn,
+                lifecycle: MutationLifecycle::None,
+            };
+            let outcome = (job.execute)(&mut ctx);
+            (outcome, ctx.lifecycle)
+        };
+        match lifecycle {
+            MutationLifecycle::MoveComputer(action) => {
+                self.uploads.move_computer(
+                    mutation_api(&self.api, session).cloned(),
+                    session,
+                    operation,
+                    action,
+                );
+                self.note_uploads_activity();
+                return LoopStep::SkipPoll;
             }
-        }
-        if matches!(followup, MutationFollowup::RefreshOwnedTeams) && result.is_ok() {
-            self.emit_owned_teams_reload(session);
-        }
-        // Reload from the same sign-in and drop the old workbench's business state
-        // immediately, including when switching between two personal devices.
-        let switching = matches!(followup, MutationFollowup::SwitchWorkbench { .. });
-        if result.is_ok() && (switching || closed_team) {
-            self.emit(Event::OwnedTeamChanged);
-            self.reset_workbench_for_reopen();
-            self.emit(Event::Onboarding(SetupResponse::Opening));
-            self.emit(Event::SessionReset);
-            if let Some(warning) = warning {
-                self.emit(Event::Warning(warning));
+            MutationLifecycle::RetrySnapshot(snapshot) => {
+                self.handle_retry_snapshot(operation, session, *snapshot);
+                return LoopStep::Poll;
             }
-            if result
-                .as_ref()
-                .is_ok_and(|value| value["restart_required"] == true)
-            {
-                self.backend.restart();
-            }
-            return LoopStep::SkipPoll;
-        }
-        if panel == Some("/genmu/signout") {
-            if result.is_ok() {
+            MutationLifecycle::CompleteSignOut => {
                 self.clear_snapshot();
                 self.reset_workbench_for_reopen();
                 self.emit(Event::SignOutFinished(true));
@@ -2846,358 +2635,57 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
                 self.backend.restart();
                 return LoopStep::SkipPoll;
             }
-            self.emit(Event::SignOutFinished(false));
+            MutationLifecycle::RestartSession => {
+                self.restart_session();
+                return LoopStep::SkipPoll;
+            }
+            MutationLifecycle::RunExt(payload) => {
+                self.run_ext_mutation(operation, session, payload);
+                return LoopStep::SkipPoll;
+            }
+            MutationLifecycle::None => {}
         }
-        // The space moves while the backend starts again (`space::root` on the server).
-        if (panel == Some(crate::view::panels::storage::PATH)
-            || (panel.is_some() && panel == self.hooks.policy().primary_server_path))
-            && result
-                .as_ref()
-                .is_ok_and(|value| value["restart_required"] == true)
-        {
-            self.restart_session();
-            return LoopStep::SkipPoll;
+        match outcome {
+            Ok(apply) if job.after_finished => {
+                self.emit(Event::Finished {
+                    operation,
+                    reply: Ok(()),
+                });
+                if !apply.is_noop() {
+                    self.emit(Event::Ui(apply));
+                }
+            }
+            Ok(apply) => {
+                if !apply.is_noop() {
+                    self.emit(Event::Ui(apply));
+                }
+                self.emit(Event::Finished {
+                    operation,
+                    reply: Ok(()),
+                });
+            }
+            Err(error) => {
+                self.emit(Event::Finished {
+                    operation,
+                    reply: Err(error),
+                });
+            }
         }
-        let inline_team_reply = matches!(&followup, MutationFollowup::Team(TeamReply::Inline(_)));
-        let inline_revert_preview = matches!(
-            &followup,
-            MutationFollowup::RevertTurn(action) if action.dry_run
-        );
-        let inline_usage_or_backup = matches!(
-            &followup,
-            MutationFollowup::UsageBudget | MutationFollowup::Backup { .. }
-        );
-        // Release the blocking claim before its follow-up can submit the user's question.
-        let mut claimed = None;
-        match followup {
-            MutationFollowup::ForgetTurn(action) if result.is_ok() => {
-                self.emit(Event::TurnForgot {
-                    scope: action.scope,
-                    task: action.task,
-                });
-            }
-            MutationFollowup::RevertTurn(action) => {
-                if action.dry_run {
-                    self.emit(Event::RevertPreview {
-                        scope: action.scope,
-                        task: action.task,
-                        reply: result.clone(),
-                    });
-                } else if result.is_ok() {
-                    self.emit(Event::RevertApplied {
-                        scope: action.scope,
-                        task: action.task,
-                    });
-                }
-            }
-            MutationFollowup::HandoffThread(scope) => {
-                self.emit(Event::ThreadHandoff {
-                    scope,
-                    reply: result.clone(),
-                });
-            }
-            MutationFollowup::ForkThread(scope) => {
-                self.emit(Event::ThreadFork {
-                    scope,
-                    reply: result.clone(),
-                });
-            }
-            MutationFollowup::BatchActions => {
-                self.pending_waiting_refresh = true;
-            }
-            MutationFollowup::CreateBot => {
-                if let Ok(bot) = &result {
-                    self.emit(Event::Created(bot.clone()));
-                }
-            }
-            MutationFollowup::ClaimCat(question) => {
-                if let Ok(bot) = &result {
-                    claimed = Some(Event::CatClaimed {
-                        session,
-                        bot: bot.clone(),
-                        question,
-                    });
-                }
-            }
-            MutationFollowup::SaveRoom => {
-                if let Ok(room) = &result {
-                    self.emit(Event::RoomSaved {
-                        session,
-                        room: room.clone(),
-                    });
-                }
-            }
-            MutationFollowup::RoomModeSaved { id, mode } => {
-                if let Ok(reply) = &result {
-                    let saved = reply["room_mode"].as_str().unwrap_or(&mode).to_owned();
-                    self.emit(Event::RoomModeSaved {
-                        session,
-                        id,
-                        mode: saved,
-                    });
-                }
-            }
-            MutationFollowup::ClearIsland(id) if result.is_ok() => {
-                self.emit(Event::IslandCleared { session, id });
-            }
-            MutationFollowup::OwnerAvatar(avatar) if result.is_ok() => {
-                self.emit(Event::OwnerAvatarSaved { session, avatar });
-            }
-            MutationFollowup::BotSaved { bot, avatar_saved } => {
-                if let Ok(value) = &result {
-                    self.emit(Event::BotSaved {
-                        session,
-                        bot,
-                        value: value.clone(),
-                        avatar_saved,
-                    });
-                }
-            }
-            MutationFollowup::TabModelSaved { bot, thread } => {
-                if let Ok(value) = &result
-                    && value["id"] == thread
-                {
-                    self.emit(Event::TabModelSaved {
-                        session,
-                        bot,
-                        thread,
-                        value: value.clone(),
-                    });
-                }
-            }
-            MutationFollowup::ThreadMetaSaved { bot, thread } => {
-                if let Ok(value) = &result {
-                    self.emit(Event::ThreadMetaSaved {
-                        session,
-                        bot,
-                        thread,
-                        value: value.clone(),
-                    });
-                }
-            }
-            MutationFollowup::BookmarkToggled { bot } if result.is_ok() => {
-                let path = crate::model::bookmarks_path(&bot);
-                self.emit(Event::PanelFor {
-                    session,
-                    value: mutation_api(&self.api, session).and_then(|client| client.get(&path)),
-                    path,
-                });
-            }
-            MutationFollowup::ThreadExportedToSpace => {
-                if let Ok(value) = &result {
-                    self.emit(Event::ThreadExportedToSpace {
-                        session,
-                        value: value.clone(),
-                    });
-                }
-            }
-            MutationFollowup::CompanyModel => {
-                if let Ok(model) = &result {
-                    self.emit(Event::CompanyModelSaved {
-                        session,
-                        model: model.clone(),
-                    });
-                }
-            }
-            MutationFollowup::Provider {
-                id,
-                operation,
-                computer,
-                code_job,
-                read_back,
-                shared_choices,
-            } => match &result {
-                Ok(value) => {
-                    let new_vendor = operation == "vendor-save" && id == "new";
-                    let id = if operation == "vendor-save" {
-                        value["id"].as_str().unwrap_or(&id).to_owned()
-                    } else {
-                        id
-                    };
-                    self.providers_watched = true;
-                    self.cli_watch.started(&read_back, value, Instant::now());
-                    if matches!(
-                        operation.as_str(),
-                        "choices"
-                            | "login-key"
-                            | "logout"
-                            | "uninstall"
-                            | "vendor-save"
-                            | "vendor-delete"
-                            | "sync-key"
-                    ) {
-                        // Read back catalog changes before allowing another submission.
-                        self.emit(Event::Panel {
-                            value: mutation_api(&self.api, session)
-                                .and_then(|client| client.get_slow(&read_back, 30)),
-                            path: read_back,
-                        });
-                        self.refresh_providers = false;
-                    } else {
-                        self.refresh_providers = true;
-                    }
-                    self.emit(Event::ProviderSaved {
-                        session,
-                        id,
-                        another_installation: operation == "uninstall"
-                            && value["another_installation"] == true,
-                        operation,
-                        new_vendor,
-                        computer,
-                        code_job,
-                    });
-                }
-                Err(_)
-                    if shared_choices || matches!(operation.as_str(), "logout" | "uninstall") =>
-                {
-                    self.emit(Event::Panel {
-                        value: mutation_api(&self.api, session)
-                            .and_then(|client| client.get_slow(&read_back, 30)),
-                        path: read_back,
-                    });
-                }
-                Err(_) => {}
-            },
-            MutationFollowup::Team(reply) => {
-                self.emit_team_reply(session, reply, inline_team_reply, &result);
-            }
-            MutationFollowup::Routine {
-                bot_id,
-                saved,
-                deleted,
-                ran,
-            } if result.is_ok() => {
-                let global_path = crate::view::panels::routines::PATH;
-                self.emit(Event::PanelFor {
-                    session,
-                    path: global_path.into(),
-                    value: mutation_api(&self.api, session)
-                        .and_then(|client| client.get(global_path)),
-                });
-                if !bot_id.is_empty() {
-                    let bot_path = format!("/bots/{}/routines", encode(&bot_id));
-                    self.emit(Event::PanelFor {
-                        session,
-                        value: mutation_api(&self.api, session)
-                            .and_then(|client| client.get(&bot_path)),
-                        path: bot_path,
-                    });
-                }
-                if let Some(rid) = ran {
-                    let cache_path = crate::view::panels::routines::runs_path(&rid);
-                    let fetch_path = crate::view::panels::routines::runs_request_path(
-                        &rid,
-                        &bot_id,
-                        !bot_id.is_empty(),
-                    );
-                    self.emit(Event::PanelFor {
-                        session,
-                        value: mutation_api(&self.api, session)
-                            .and_then(|client| client.get(&fetch_path)),
-                        path: cache_path,
-                    });
-                }
-                self.emit(Event::RoutineMutated {
-                    session,
-                    saved,
-                    deleted,
-                });
-            }
-            MutationFollowup::UsageBudget => {
-                self.emit(Event::UsageBudgetSaved {
-                    session,
-                    reply: result.clone(),
-                });
-            }
-            MutationFollowup::Backup { created } => {
-                if result.is_ok() {
-                    let backups_path = crate::view::panels::storage::BACKUPS;
-                    self.emit(Event::PanelFor {
-                        session,
-                        path: backups_path.into(),
-                        value: mutation_api(&self.api, session)
-                            .and_then(|client| client.get(backups_path)),
-                    });
-                }
-                self.emit(Event::BackupFinished {
-                    session,
-                    created,
-                    reply: result.as_ref().map(|_| ()).map_err(Clone::clone),
-                });
-            }
-            _ => {}
+        let now = Instant::now();
+        if job.refresh.lists {
+            self.pending_list_domains = ListDomains::all();
+            self.next_lists = now;
         }
-        if let Some((path, value)) =
-            panel.and_then(|path| Some((path, panel_reply(path, &result)?)))
-        {
-            self.emit(Event::Panel {
-                path: path.into(),
-                value,
-            });
+        if job.refresh.chat {
+            self.next_chat = now;
         }
-        self.emit(Event::Finished {
-            operation,
-            reply: if inline_team_reply || inline_revert_preview || inline_usage_or_backup {
-                Ok(())
-            } else {
-                result.map(|_| ())
-            },
-        });
-        if let Some(event) = claimed {
-            self.emit(event);
+        if job.refresh.waiting {
+            self.pending_waiting_refresh = true;
         }
-        self.pending_list_domains = ListDomains::all();
-        self.next_lists = Instant::now();
-        self.next_chat = Instant::now();
-        LoopStep::Poll
-    }
-
-    fn emit_owned_teams_reload(&self, session: u32) {
-        let teams = crate::view::panels::OWNED_TEAMS;
-        self.emit(Event::Panel {
-            path: teams.into(),
-            value: mutation_api(&self.api, session).and_then(|client| client.get_slow(teams, 65)),
-        });
-    }
-
-    fn emit_team_reply(
-        &self,
-        session: u32,
-        reply: TeamReply,
-        inline: bool,
-        result: &Result<Value, String>,
-    ) {
-        let (path, value) = match reply {
-            TeamReply::Page(page) => (page.into(), result.clone()),
-            TeamReply::Inline(path) => (path, result.clone()),
-            TeamReply::WithTeamStatus(page) => {
-                if result.is_ok()
-                    && let Some(status) = self.hooks.policy().team_status_path
-                {
-                    self.emit(Event::PanelFor {
-                        session,
-                        path: status.into(),
-                        value: mutation_api(&self.api, session)
-                            .and_then(|client| client.get(status)),
-                    });
-                }
-                (page.into(), result.clone())
-            }
-            TeamReply::ReloadOnError(path) => {
-                let value = result.clone().or_else(|_| {
-                    mutation_api(&self.api, session).and_then(|client| client.get(&path))
-                });
-                (path, value)
-            }
-        };
-        if team_reply_is_scoped(&path, inline) {
-            self.emit(Event::PanelFor {
-                session,
-                path,
-                value,
-            });
+        if job.poll_after {
+            LoopStep::Poll
         } else {
-            self.emit(Event::Panel { path, value });
+            LoopStep::SkipPoll
         }
     }
 
@@ -3221,13 +2709,7 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
                 });
             }
             Action::SelectBot(id, tab, view) => {
-                self.chat_poll = None;
-                self.cache.park(
-                    session,
-                    &mut self.chat,
-                    self.selected.as_deref(),
-                    &self.thread,
-                );
+                self.park_current_chat(session);
                 self.selected_is_room = self.cache.room(&id);
                 self.chat = self.cache.unpark(session, &id, &tab, view, &self.emit);
                 self.selected = Some(id);
@@ -3241,26 +2723,14 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
                 }
             }
             Action::DeselectBot => {
-                self.chat_poll = None;
-                self.cache.park(
-                    session,
-                    &mut self.chat,
-                    self.selected.as_deref(),
-                    &self.thread,
-                );
+                self.park_current_chat(session);
                 self.selected = None;
                 self.thread = None;
                 self.selected_is_room = false;
                 self.chat_failures = 0;
             }
             Action::SelectThread(tab, view) => {
-                self.chat_poll = None;
-                self.cache.park(
-                    session,
-                    &mut self.chat,
-                    self.selected.as_deref(),
-                    &self.thread,
-                );
+                self.park_current_chat(session);
                 if let Some(bot) = &self.selected {
                     self.chat = self.cache.unpark(session, bot, &tab, view, &self.emit);
                 }
@@ -3316,125 +2786,6 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
                 self.next_chat = Instant::now();
             }
             Action::ReadPanel(path) => return self.handle_read_panel(session, path),
-            Action::ExportUsageCsv { days } => self.spawn_scoped(
-                session,
-                days,
-                |c, d| c.get(&format!("/usage/export?days={d}")),
-                move |_, r| {
-                    UiApply::new(move |s, tx| super::apply_usage_csv_exported(s, tx, session, r))
-                },
-            ),
-            Action::ConnectorWrite(path, body) => self.spawn_scoped(
-                session,
-                path,
-                move |c, p| c.post_slow(p, body, 60),
-                move |p, v| {
-                    UiApply::state(move |s| super::apply_connector_widget_read(s, session, p, v))
-                },
-            ),
-            Action::ReadVaultItem { path, ticket } => self.spawn_scoped(
-                session,
-                (path, ticket),
-                |c, (p, _)| c.get_slow(p, 30),
-                move |(p, t), v| {
-                    UiApply::state(move |s| {
-                        s.backend_session == Some(session)
-                            && crate::view::vault::detail_answered(s, &p, &t, v)
-                    })
-                },
-            ),
-            Action::ReadGithubPreview(read) if crate::view::github_ci_read(&read.path) => self
-                .spawn_scoped(
-                    session,
-                    read,
-                    |c, r| c.get_slow(&r.path, 30),
-                    move |r, v| {
-                        UiApply::new(move |s, tx| {
-                            super::apply_github_preview_read(s, tx, session, r, v)
-                        })
-                    },
-                ),
-            Action::ReadChatModels { path, read } => self.spawn_scoped(
-                session,
-                path,
-                |c, p| c.get_slow(p, 55),
-                move |p, v| {
-                    UiApply::state(move |s| super::apply_chat_models(s, session, p, read, v))
-                },
-            ),
-            Action::ReadRepositories(read) => {
-                self.spawn_current(read, crate::view::repositories::fetch, |r, reply| {
-                    UiApply::state(move |s| crate::view::repositories::apply(s, r, reply))
-                })
-            }
-            Action::ReadConnectorRepositories(read) => self.spawn_scoped(
-                read.session,
-                read,
-                |c, r| c.get_slow(r.path, 30),
-                |r, reply| {
-                    UiApply::state(move |s| {
-                        crate::view::panels::connections::repositories_read(s, r, reply)
-                    })
-                },
-            ),
-            Action::ReadBotPulls(read) => {
-                let api = self.api.clone().ok_or_else(|| "后台尚未连接。".to_owned());
-                self.spawn_ui(move |emit| {
-                    let reply = api.and_then(|client| {
-                        crate::view::bot_pulls::fetch(&client, &read, |links| {
-                            let partial = read.clone();
-                            emit(UiApply::state(move |s| {
-                                crate::view::bot_pulls::apply(s, partial, Ok(links))
-                            }));
-                        })
-                    });
-                    UiApply::state(move |s| crate::view::bot_pulls::apply(s, read, reply))
-                });
-            }
-            Action::Screen(request) => {
-                self.spawn_current(request, crate::view::panels::screen::fetch, |req, reply| {
-                    UiApply::state(move |s| crate::view::panels::screen::apply(s, req, reply))
-                })
-            }
-            Action::ConnectorWait(request) => self.spawn_scoped(
-                request.scope.session,
-                request,
-                |c, req| req.execute(c),
-                |req, reply| {
-                    UiApply::state(move |s| {
-                        crate::view::panels::connections::finish(
-                            s,
-                            &req.scope,
-                            reply,
-                            Instant::now(),
-                        )
-                    })
-                },
-            ),
-            Action::SearchChats(read) => {
-                let api = self
-                    .api
-                    .as_ref()
-                    .filter(|c| c.session() == Some(read.session) && c.is_current())
-                    .cloned()
-                    .ok_or_else(|| "搜索会话已经改变。".to_owned());
-                self.spawn_ui(move |_| {
-                    let reply = api
-                        .and_then(|c| {
-                            c.get(&format!("/search?q={}&scope=all", encode(&read.words)))
-                        })
-                        .and_then(parse_search_results);
-                    UiApply::state(move |s| super::search::receive(s, read, reply))
-                });
-            }
-            Action::ReadLocalChats(read) => self.spawn_scoped(
-                read.session,
-                read,
-                crate::view::local_chats::fetch,
-                |r, reply| {
-                    UiApply::state(move |s| crate::view::local_chats::read_finished(s, r, reply))
-                },
-            ),
             Action::FindOlder(location) => {
                 let scope = &location.scope;
                 let conversation = &scope.conversation;
@@ -3486,30 +2837,6 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
                     ));
                 }
             }
-            Action::ExportThreadCopy { bot, thread } => {
-                let mut path = format!("/bots/{}/export", encode(&bot));
-                if let Some(thread) = thread.as_deref().filter(|t| !t.is_empty()) {
-                    path.push_str(&format!("?thread={}", encode(thread)));
-                }
-                self.spawn_scoped(
-                    session,
-                    path,
-                    |c, p| {
-                        c.get_slow(p, 30).and_then(|v| {
-                            v["markdown"]
-                                .as_str()
-                                .filter(|md| !md.is_empty())
-                                .map(str::to_owned)
-                                .ok_or_else(|| genmubot_client_core::i18n::t("导出内容为空。", &[]))
-                        })
-                    },
-                    move |_, r| {
-                        UiApply::new(move |s, tx| {
-                            super::apply_thread_export_copied(s, tx, session, r)
-                        })
-                    },
-                );
-            }
             Action::Ext(payload) => {
                 let api = mutation_api(&self.api, session).cloned();
                 let raw_emit = self.emit.clone();
@@ -3533,14 +2860,11 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
         // An app's widget waits on GitHub, Google or Notion: off this loop, so a slow
         // reply does not hold up sends and chat.
         if crate::view::connector_widget::reads(&path) {
-            self.spawn_scoped(
-                session,
-                path,
-                |c, p| crate::view::connector_widget::fetch(c, p),
-                move |p, v| {
-                    UiApply::state(move |s| super::apply_connector_widget_read(s, session, p, v))
-                },
-            );
+            let api = mutation_api(&self.api, session).cloned();
+            self.spawn_ui(move |_| {
+                let value = api.and_then(|c| crate::view::connector_widget::fetch(&c, &path));
+                UiApply::state(move |s| super::apply_connector_widget_read(s, session, path, value))
+            });
             return LoopStep::Poll;
         }
         if async_panel_read(&path) {
@@ -3873,7 +3197,7 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
                             Ok(reply) => {
                                 // Switched away while it was asked: the old account's stays quiet.
                                 if self.mentions.is_some() && !self.control.is_quitting() {
-                                    for said in reply["mentions"].as_array().into_iter().flatten() {
+                                    for said in reply.list("mentions") {
                                         crate::desktop::mentioned(
                                             self.worker_id,
                                             session,
@@ -4061,7 +3385,7 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
                             if !super::chat_tab_missing(&main.body, &bot, &tab) {
                                 return Err("无法确认主对话，正在重新读取。".into());
                             }
-                            Ok(main.snapshot(&bot, None, self.selected_is_room))
+                            Ok(Box::new(main.prepare(&bot, None, self.selected_is_room)))
                         });
                     if result.is_err() {
                         self.chat = Chat::default();
@@ -4096,11 +3420,11 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
                             location,
                             reply: reply.map(|changed| {
                                 changed.then(|| {
-                                    self.chat.snapshot(
+                                    Box::new(self.chat.prepare(
                                         &bot,
                                         self.thread.as_deref(),
                                         self.selected_is_room,
-                                    )
+                                    ))
                                 })
                             }),
                         });
@@ -4728,8 +4052,8 @@ impl ChatCache {
         selected: Option<&str>,
     ) -> bool {
         let scope = session.and_then(|session| {
-            let owner = boot["owner"].as_str().filter(|value| !value.is_empty())?;
-            let primary = boot["primary"].as_str().filter(|value| !value.is_empty())?;
+            let owner = boot.str_nonempty("owner")?;
+            let primary = boot.str_nonempty("primary")?;
             let team = boot["team"].clone();
             let team_key = canonical_json_key(&team);
             Some(ChatScope {
@@ -5032,10 +4356,9 @@ impl CliStatusWatch {
         match reply {
             Ok(value) if self.remote() && cli_busy(value) => {
                 self.until.get_or_insert(now + Self::REMOTE_LIMIT);
-                let confirming = value["cli_jobs"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
+                let confirming = value
+                    .list("cli_jobs")
+                    .iter()
                     .any(|job| job["confirming"] == true);
                 self.retry_at = Some(
                     now + if confirming {
@@ -5063,22 +4386,16 @@ impl CliStatusWatch {
 
 /// A CLI install, sign-in or upgrade still running in `listed`'s jobs.
 fn cli_busy(listed: &Value) -> bool {
-    listed["cli_jobs"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .any(|job| {
-            matches!(
-                job["stage"].as_str(),
-                Some("installing" | "signing_in" | "upgrading")
-            )
-        })
+    listed.list("cli_jobs").iter().any(|job| {
+        matches!(
+            job["stage"].as_str(),
+            Some("installing" | "signing_in" | "upgrading")
+        )
+    })
 }
 fn cli_stages(boot: &Value) -> String {
-    boot["cli_jobs"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    boot.list("cli_jobs")
+        .iter()
         .map(|job| json!([job["id"], job["stage"], job["confirming"] == true]).to_string())
         .collect::<Vec<_>>()
         .join(",")
@@ -5280,7 +4597,7 @@ fn decide(
     )
 }
 
-fn reject_mail_for_edit(api: &Api, id: &str, payload_hash: &str) -> Result<(), String> {
+pub(super) fn reject_mail_for_edit(api: &Api, id: &str, payload_hash: &str) -> Result<(), String> {
     let receipt = decide(api, None, id, payload_hash, false)?;
     if receipt["id"] != id || !receipt["status"].is_string() {
         return Err("无法确认邮件请求已拒绝，请刷新后再试。".into());
@@ -5505,9 +4822,8 @@ fn mutate(
                 settings.insert("approval".into(), approval.into());
             }
             if !settings.is_empty() {
-                let id = result["id"]
-                    .as_str()
-                    .filter(|id| !id.is_empty())
+                let id = result
+                    .str_nonempty("id")
                     .ok_or("未收到 Bot 编号，请重新读取后再试。")?;
                 result = api.patch(&format!("/bots/{}", encode(id)), Value::Object(settings))?;
             }
@@ -5681,7 +4997,6 @@ fn mutate(
             api.post(&path, json!({"connector": connector}))
         }
         Action::SaveSettings(body) => api.patch("/settings", body),
-        Action::MovePrimary(body) => api.post_slow("/desktop-setup/move", body, 65),
         Action::OldData(import) => api.post(crate::view::old_data::PATH, json!({"import": import})),
         Action::MoveSpace(folder) => {
             api.post(crate::view::panels::storage::PATH, json!({"path": folder}))
@@ -5707,17 +5022,6 @@ fn mutate(
             &format!("{}/{}", crate::view::panels::storage::BACKUPS, encode(&id)),
             None,
         ),
-        Action::AccountStart { email } => api.post(
-            "/genmu/start",
-            json!({"email":email,"locale":genmubot_client_core::i18n::locale()}),
-        ),
-        Action::AccountVerify { code, accepted } => {
-            if !accepted {
-                return Err("请先阅读并同意使用条款和隐私政策。".into());
-            }
-            api.post("/genmu/verify", json!({"code":code,"accepted":true}))
-        }
-        Action::AccountResend => api.post("/genmu/resend", json!({})),
         Action::AccountSignOut => api.post("/genmu/signout", json!({})),
         Action::Team { path, change, .. } => match change {
             // Workbench handoff, restart and upgrade can wait on a container.
@@ -5729,38 +5033,6 @@ fn mutate(
             TeamChange::Patch(body) => api.patch(&path, body),
             TeamChange::Delete => api.delete(&path, None),
         },
-        Action::TeamWorkbench(user) => {
-            api.post("/desktop-setup/team/workbench", json!({ "user": user }))
-        }
-        Action::ChoosePersonalHost {
-            owner,
-            current_id,
-            host_id,
-        } => api.put_slow(
-            "/desktop-setup/workbench",
-            json!({"owner":owner, "current_id":current_id, "host_id":host_id}),
-            65,
-        ),
-        Action::ChooseOwnedTeam(id) => {
-            api.put_slow(crate::view::panels::OWNED_TEAMS, json!({"id": id}), 65)
-        }
-        Action::CreateOwnedTeam(name) => {
-            api.post(crate::view::panels::OWNED_TEAMS, json!({ "name": name }))
-        }
-        Action::EditOwnedTeam { id, body } => api.patch(
-            &format!("{}/{}", crate::view::panels::OWNED_TEAMS, encode(&id)),
-            body,
-        ),
-        // The desktop allows the team's server five minutes to erase itself.
-        Action::DeleteOwnedTeam { id, erase_nas } => api.delete_slow(
-            &format!(
-                "{}/{}?erase_nas={erase_nas}",
-                crate::view::panels::OWNED_TEAMS,
-                encode(&id)
-            ),
-            None,
-            390,
-        ),
         Action::ProviderOperation {
             id,
             operation,
@@ -5903,7 +5175,7 @@ fn format_batch_failure(succeeded: usize, failed: usize, detail: &str) -> String
     }
 }
 
-fn queued_path(conversation: &crate::composition::Conversation, task: &str) -> String {
+pub(super) fn queued_path(conversation: &crate::composition::Conversation, task: &str) -> String {
     format!(
         "/bots/{}/queued/{}?thread={}",
         encode(&conversation.bot),
@@ -6146,7 +5418,9 @@ fn panel_reply(path: &str, result: &Result<Value, String>) -> Option<Result<Valu
     }
 }
 
-fn parse_search_results(mut response: Value) -> Result<crate::model::SearchResults, String> {
+pub(super) fn parse_search_results(
+    mut response: Value,
+) -> Result<crate::model::SearchResults, String> {
     let chat = if response["hits"].is_null() {
         Vec::new()
     } else {

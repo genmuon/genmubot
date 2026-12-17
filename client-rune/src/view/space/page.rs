@@ -4,6 +4,7 @@
 //! ([`collab::type_into`]), so undo ([`collab::Undo`]) takes back only words typed here; what
 //! others type comes back into the field with this caret kept beside the same words. Bot
 //! persona, memory, skills and the shared memory open here too: they are pages to the server.
+use crate::model::JsonExt;
 use crate::model::{Action, State, TeamChange, TeamReply};
 use crate::theme::{font, line, radius, tr};
 use genmubot_client_core::collab::{self, Kind, live::Replica, yrs::Doc};
@@ -99,21 +100,6 @@ fn memory_restored_reply(path: &str, scope: &str) -> String {
     ser.append_pair("path", path);
     ser.append_pair("scope", scope);
     format!("{MEMORY_RESTORED_PREFIX}{}", ser.finish())
-}
-
-pub(crate) fn dispatch_error(s: &mut State, action: &Action, message: &str) -> bool {
-    let inner = match action {
-        Action::Scoped { action, .. } => action.as_ref(),
-        other => other,
-    };
-    let Action::Team {
-        reply: TeamReply::Inline(reply_path),
-        ..
-    } = inner
-    else {
-        return false;
-    };
-    memory_restore_answered(s, reply_path, &Err(message.to_owned()))
 }
 
 pub(crate) fn memory_restore_answered(
@@ -1273,87 +1259,18 @@ const PAGE_PARSE_CACHE_CAP: usize = 32;
 const PAGE_PARSE_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
 const PAGE_PARSE_ENTRY_MAX_BYTES: usize = 2 * 1024 * 1024;
 
-struct CachedPageParse {
-    source: std::sync::Arc<str>,
-    spans: std::sync::Arc<[(usize, usize)]>,
-    refs: std::sync::Arc<str>,
-}
-
-#[derive(Default)]
-struct PageParseCache {
-    entries: std::collections::HashMap<(u64, usize), CachedPageParse>,
-    order: std::collections::VecDeque<(u64, usize)>,
-    total_bytes: usize,
-}
-
-impl PageParseCache {
-    fn get_or_parse(
-        &mut self,
-        text: &str,
-    ) -> (std::sync::Arc<[(usize, usize)]>, std::sync::Arc<str>) {
-        if text.len() > PAGE_PARSE_ENTRY_MAX_BYTES {
-            return (spans(text).into(), references(text).into());
-        }
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        text.hash(&mut h);
-        let key = (h.finish(), text.len());
-        if let Some(entry) = self.entries.get(&key)
-            && entry.source.as_ref() == text
-        {
-            return (
-                std::sync::Arc::clone(&entry.spans),
-                std::sync::Arc::clone(&entry.refs),
-            );
-        }
-        let parsed_spans: std::sync::Arc<[(usize, usize)]> = spans(text).into();
-        let parsed_refs: std::sync::Arc<str> = references(text).into();
-        let cached_bytes = |src_len: usize, refs_len: usize, spans_len: usize| {
-            src_len + refs_len + spans_len * std::mem::size_of::<(usize, usize)>()
-        };
-        let entry_bytes = cached_bytes(text.len(), parsed_refs.len(), parsed_spans.len());
-        if let Some(old) = self.entries.insert(
-            key,
-            CachedPageParse {
-                source: std::sync::Arc::from(text),
-                spans: std::sync::Arc::clone(&parsed_spans),
-                refs: std::sync::Arc::clone(&parsed_refs),
-            },
-        ) {
-            self.total_bytes = self.total_bytes.saturating_sub(cached_bytes(
-                old.source.len(),
-                old.refs.len(),
-                old.spans.len(),
-            )) + entry_bytes;
-        } else {
-            self.order.push_back(key);
-            self.total_bytes += entry_bytes;
-        }
-        while self.entries.len() > PAGE_PARSE_CACHE_CAP
-            || (self.total_bytes > PAGE_PARSE_CACHE_MAX_BYTES && self.entries.len() > 1)
-        {
-            let Some(evict) = self.order.pop_front() else {
-                break;
-            };
-            if let Some(old) = self.entries.remove(&evict) {
-                self.total_bytes = self.total_bytes.saturating_sub(cached_bytes(
-                    old.source.len(),
-                    old.refs.len(),
-                    old.spans.len(),
-                ));
-            }
-        }
-        (parsed_spans, parsed_refs)
-    }
-}
+type PageParseOut = (std::sync::Arc<[(usize, usize)]>, std::sync::Arc<str>);
 
 thread_local! {
-    static PAGE_PARSE_CACHE: std::cell::RefCell<PageParseCache> =
-        std::cell::RefCell::new(PageParseCache::default());
+    static PAGE_PARSE_CACHE: std::cell::RefCell<crate::view::StrCache<PageParseOut>> =
+        std::cell::RefCell::new(crate::view::BoundedCache::new(
+            PAGE_PARSE_CACHE_CAP,
+            PAGE_PARSE_CACHE_MAX_BYTES,
+        ));
 }
 
 pub(in crate::view) fn clear_cache() {
-    PAGE_PARSE_CACHE.with(|cache| *cache.borrow_mut() = PageParseCache::default());
+    PAGE_PARSE_CACHE.with(|cache| cache.borrow_mut().clear());
 }
 
 #[cfg(test)]
@@ -1366,8 +1283,17 @@ pub(crate) fn cached_spans_len_for_test(text: &str) -> usize {
     cached_spans_and_refs(text).0.len()
 }
 
-fn cached_spans_and_refs(text: &str) -> (std::sync::Arc<[(usize, usize)]>, std::sync::Arc<str>) {
-    PAGE_PARSE_CACHE.with(|cache| cache.borrow_mut().get_or_parse(text))
+fn cached_spans_and_refs(text: &str) -> PageParseOut {
+    if text.len() > PAGE_PARSE_ENTRY_MAX_BYTES {
+        return (spans(text).into(), references(text).into());
+    }
+    PAGE_PARSE_CACHE.with(|cache| {
+        cache.borrow_mut().get_or_insert_str(
+            text,
+            |(sp, rf)| rf.len() + sp.len() * std::mem::size_of::<(usize, usize)>(),
+            |_| (spans(text).into(), references(text).into()),
+        )
+    })
 }
 
 /// The block the caret at `at` is in, or an empty one there when it is between blocks.
@@ -1437,10 +1363,8 @@ fn tone(client: &str) -> Color {
     const TONES: [&str; 6] = [
         "#f08a6e", "#5cc08a", "#7aa7f5", "#c49bea", "#f2c14e", "#4fc4c0",
     ];
-    let hash = client.bytes().fold(0xcbf2_9ce4_u32, |h, b| {
-        (h ^ b as u32).wrapping_mul(0x0100_0193)
-    });
-    crate::theme::parse(TONES[hash as usize % TONES.len()]).expect("a fixed colour")
+    let hash = crate::fnv1a_64(client.as_bytes());
+    crate::theme::parse(TONES[(hash % TONES.len() as u64) as usize]).expect("a fixed colour")
 }
 
 fn ask_card(s: &State, k: &Kit, path: &str, ask: &Ask) -> El {
@@ -1634,10 +1558,9 @@ pub(crate) fn changed_note(s: &State, k: &Kit, path: &str) -> Option<El> {
     let shared = link.shared.lock().unwrap();
     let replica = shared.replica.as_ref()?;
     let changed = replica.changed.as_ref()?;
-    let who: Vec<&str> = changed["who"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    let who: Vec<&str> = changed
+        .list("who")
+        .iter()
         .filter_map(Value::as_str)
         .collect();
     let said = t("上次看过之后，{0} 改过", &[&who.join(&tr("、"))]);

@@ -718,12 +718,95 @@ pub fn panel(s: &State, k: &Kit) -> El {
     confirming(s, k, bot, root.child(page))
 }
 
+fn can_make_main(bot: &Value) -> bool {
+    bot["main"] != true
+        && bot["special"].is_null()
+        && bot.get("members").is_none()
+        && !bot["team"].is_object()
+}
+
+fn restore_hidden_row(k: &Kit, id: &str, disabled: bool) -> El {
+    let target = id.to_owned();
+    line("已从侧边栏隐藏", k).child(button(
+        k,
+        "bot-details-restore",
+        tr("放回侧边栏"),
+        disabled,
+        move |s| {
+            queue(
+                s,
+                BotAction::SetHidden {
+                    bot: target.clone(),
+                    hidden: false,
+                },
+            )
+        },
+    ))
+}
+
+fn submit_rename(s: &mut State, bot: &str) {
+    if !locked(s) && bot_name_error(&s.bot_details.name.text).is_none() {
+        queue(
+            s,
+            BotAction::Rename {
+                bot: bot.to_owned(),
+                name: s.bot_details.name.text.trim().into(),
+            },
+        );
+    }
+}
+
+fn rename_controls(
+    s: &State,
+    k: &Kit,
+    id: &str,
+    disabled: bool,
+    enter_saves: bool,
+) -> (El, El, El, Option<&'static str>) {
+    let err = bot_name_error(&s.bot_details.name.text);
+    let key_target = id.to_owned();
+    let save_target = id.to_owned();
+    let input = crate::theme::well(
+        k,
+        TextInput::new(&s.bot_details.name)
+            .label(tr("Bot 名称"))
+            .width(None)
+            .disabled(disabled)
+            .on_edit(|s: &mut State| &mut s.bot_details.name)
+            .on_key(move |s: &mut State, event, _| match event.key {
+                rune::Key::Escape => {
+                    s.bot_details.renaming = false;
+                    true
+                }
+                rune::Key::Enter if enter_saves => {
+                    submit_rename(s, &key_target);
+                    true
+                }
+                _ => false,
+            })
+            .plain()
+            .build(k),
+        s.bot_details.name.focused,
+    )
+    .key("bot-name-input");
+    let save = button(
+        k,
+        "bot-name-save",
+        tr("保存"),
+        disabled || err.is_some(),
+        move |s| submit_rename(s, &save_target),
+    )
+    .default_button();
+    let cancel = super::panels::quiet_action(k, "bot-name-cancel", "取消", disabled, |s| {
+        s.bot_details.renaming = false
+    });
+    (input, save, cancel, err)
+}
+
 fn profile(s: &State, k: &Kit, bot: &Value) -> El {
     let id = bot["id"].as_str().unwrap_or("").to_owned();
     let disabled = locked(s);
     let cat = bot["special"] == "cat";
-    // A team Bot is never anyone's Main Bot.
-    let team = bot["team"].is_object();
     let avatar = bot.clone();
     let mut section = col().w_full().gap(16.0);
 
@@ -753,57 +836,9 @@ fn profile(s: &State, k: &Kit, bot: &Value) -> El {
     let mut name = line("名称", k);
     let mut name_validation_error = None;
     if s.bot_details.renaming {
-        let target = id.clone();
-        name_validation_error = bot_name_error(&s.bot_details.name.text);
-        let valid = name_validation_error.is_none();
-        name = name
-            .child(
-                crate::theme::well(
-                    k,
-                    TextInput::new(&s.bot_details.name)
-                        .label(tr("Bot 名称"))
-                        .width(None)
-                        .disabled(disabled)
-                        .on_edit(|s: &mut State| &mut s.bot_details.name)
-                        .on_key(|s: &mut State, event, _| {
-                            let cancel = event.key == rune::Key::Escape;
-                            if cancel {
-                                s.bot_details.renaming = false;
-                            }
-                            cancel
-                        })
-                        .plain()
-                        .build(k),
-                    s.bot_details.name.focused,
-                )
-                .key("bot-name-input")
-                .grow(2.0),
-            )
-            .child(
-                button(
-                    k,
-                    "bot-name-save",
-                    tr("保存"),
-                    disabled || !valid,
-                    move |s| {
-                        queue(
-                            s,
-                            BotAction::Rename {
-                                bot: target.clone(),
-                                name: s.bot_details.name.text.trim().into(),
-                            },
-                        )
-                    },
-                )
-                .default_button(),
-            )
-            .child(super::panels::quiet_action(
-                k,
-                "bot-name-cancel",
-                "取消",
-                disabled,
-                |s| s.bot_details.renaming = false,
-            ));
+        let (input, save, cancel, err) = rename_controls(s, k, &id, disabled, false);
+        name_validation_error = err;
+        name = name.child(input.grow(2.0)).child(save).child(cancel);
     } else {
         name = name
             .child(muted(bot["name"].as_str().unwrap_or("Bot"), k))
@@ -822,7 +857,7 @@ fn profile(s: &State, k: &Kit, bot: &Value) -> El {
         items.push(name);
     }
     items.push(background::profile(s, k, bot).min_h(32.0).px(10.0).py(3.0));
-    if bot["main"] != true && bot["special"].is_null() && bot.get("members").is_none() && !team {
+    if can_make_main(bot) {
         let target = id.clone();
         items.push(line("主 Bot", k).child(button(
             k,
@@ -840,22 +875,7 @@ fn profile(s: &State, k: &Kit, bot: &Value) -> El {
         )));
     }
     if bot["hidden"] == true {
-        let target = id.clone();
-        items.push(line("已从侧边栏隐藏", k).child(button(
-            k,
-            "bot-details-restore",
-            tr("放回侧边栏"),
-            disabled,
-            move |s| {
-                queue(
-                    s,
-                    BotAction::SetHidden {
-                        bot: target.clone(),
-                        hidden: false,
-                    },
-                )
-            },
-        )));
+        items.push(restore_hidden_row(k, &id, disabled));
     }
     section = section.child(rows(k, items));
     if bot["special"].is_null() && bot["market"].is_object() {
@@ -928,7 +948,7 @@ pub(super) fn side_home(s: &State, k: &Kit, bot: &Value) -> El {
     }
     let mut items = vec![background::side_row(s, k, bot)];
     // A team Bot is never anyone's Main Bot; the Main Bot stays one until another is made it.
-    if bot["main"] != true && !special && bot.get("members").is_none() && !bot["team"].is_object() {
+    if can_make_main(bot) {
         let target = id.clone();
         items.push(
             line("主 Bot", k).child(
@@ -950,22 +970,7 @@ pub(super) fn side_home(s: &State, k: &Kit, bot: &Value) -> El {
         );
     }
     if bot["hidden"] == true {
-        let target = id.clone();
-        items.push(line("已从侧边栏隐藏", k).child(button(
-            k,
-            "bot-details-restore",
-            tr("放回侧边栏"),
-            disabled,
-            move |s| {
-                queue(
-                    s,
-                    BotAction::SetHidden {
-                        bot: target.clone(),
-                        hidden: false,
-                    },
-                )
-            },
-        )));
+        items.push(restore_hidden_row(k, &id, disabled));
     }
     home = home.child(rows(k, items));
     if !special && bot["market"].is_object() {
@@ -1021,84 +1026,18 @@ fn identity(s: &State, k: &Kit, bot: &Value) -> El {
     }
     let mut card = col().w_full().gap(6.0).pt(6.0).child(face);
     if s.bot_details.renaming {
-        let target = bot["id"].as_str().unwrap_or("").to_owned();
-        let save_target = target.clone();
-        let name_error = bot_name_error(&s.bot_details.name.text);
-        let valid = name_error.is_none();
+        let (input, save, cancel, name_error) =
+            rename_controls(s, k, bot["id"].as_str().unwrap_or(""), disabled, true);
         card = card
-            .child(
-                crate::theme::well(
-                    k,
-                    TextInput::new(&s.bot_details.name)
-                        .label(tr("Bot 名称"))
-                        .width(None)
-                        .disabled(disabled)
-                        .on_edit(|s: &mut State| &mut s.bot_details.name)
-                        // Return keeps the new name, Escape gives it up.
-                        .on_key(move |s: &mut State, event, _| match event.key {
-                            rune::Key::Escape => {
-                                s.bot_details.renaming = false;
-                                true
-                            }
-                            rune::Key::Enter => {
-                                if !locked(s) && bot_name_error(&s.bot_details.name.text).is_none()
-                                {
-                                    let name = s.bot_details.name.text.trim().to_owned();
-                                    queue(
-                                        s,
-                                        BotAction::Rename {
-                                            bot: target.clone(),
-                                            name,
-                                        },
-                                    );
-                                }
-                                true
-                            }
-                            _ => false,
-                        })
-                        .plain()
-                        .build(k),
-                    s.bot_details.name.focused,
-                )
-                .key("bot-name-input")
-                .w_full(),
-            )
+            .child(input.w_full())
             .children(name_error.map(|err| super::field::field_error(k, tr(err))))
             .child(
                 row()
                     .w_full()
                     .gap(6.0)
                     .justify_end()
-                    .child(super::panels::quiet_action(
-                        k,
-                        "bot-name-cancel",
-                        "取消",
-                        disabled,
-                        |s| {
-                            s.bot_details.renaming = false;
-                        },
-                    ))
-                    .child(
-                        button(
-                            k,
-                            "bot-name-save",
-                            tr("保存"),
-                            disabled || !valid,
-                            move |s| {
-                                if !locked(s) && bot_name_error(&s.bot_details.name.text).is_none()
-                                {
-                                    queue(
-                                        s,
-                                        BotAction::Rename {
-                                            bot: save_target.clone(),
-                                            name: s.bot_details.name.text.trim().into(),
-                                        },
-                                    );
-                                }
-                            },
-                        )
-                        .default_button(),
-                    ),
+                    .child(cancel)
+                    .child(save),
             )
             // The panel scrolls, and would cut the field's focus ring at its sides.
             .px(crate::theme::RING);
@@ -1554,23 +1493,14 @@ fn confirm(s: &State, k: &Kit, bot: &Value, width: f32) -> Option<(El, f32)> {
                 .key("bot-move-copy"),
         );
     }
-    let dialog = super::confirm_dialog::Confirm {
-        title: &title,
-        body,
-        confirm: &caption,
-        danger,
-        busy,
-        blocked: false,
-        cancel_key: "bot-confirm-cancel",
-        confirm_key: "bot-confirm-accept",
-    }
-    .build(s, k, |s| s.bot_details.confirm = None, accept);
     Some((
-        col()
-            .key("bot-confirmation")
-            .role("alertdialog")
-            .label(title)
-            .child(dialog),
+        super::confirm_dialog::Confirm::body(
+            (&title, body, &caption),
+            ("bot-confirm-cancel", "bot-confirm-accept"),
+            (danger, busy, false),
+        )
+        .alert(s, k, |s| s.bot_details.confirm = None, accept)
+        .key("bot-confirmation"),
         height,
     ))
 }

@@ -710,7 +710,8 @@ pub(crate) fn event_parts<'a>(
     )
 }
 /// One event as it was said: a bundle's own events, or itself.
-pub fn unbundled(kind: &str, data: &Value) -> Vec<(String, Value)> {
+#[cfg(test)]
+pub(crate) fn unbundled(kind: &str, data: &Value) -> Vec<(String, Value)> {
     event_parts(kind, data)
         .map(|(kind, data)| (kind.to_owned(), data.clone()))
         .collect()

@@ -117,7 +117,7 @@ fn text_sizes_come_from_the_type_scale() {
         |_| true,
     )
     .into_iter()
-    .filter(|site| !site.starts_with("onboarding.rs"))
+    .filter(|site| !site.starts_with("onboarding.rs") && !site.starts_with("onboarding/"))
     .collect();
     assert!(
         found.is_empty(),

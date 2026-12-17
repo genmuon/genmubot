@@ -217,14 +217,12 @@ extension ComputerUseService {
         pages: Double,
         snapshot: AppSnapshot
     ) throws {
-        let eventPoint = inputEventPoint(fromScreenStatePoint: point)
-
         guard let windowID = snapshot.targetWindowID, let bounds = snapshot.windowBounds else {
             throw ComputerUseError.stateUnavailable("scroll needs a current on-screen window. Run get_app_state again.")
         }
 
         try InputSimulation.scrollTargeted(
-            at: eventPoint,
+            at: point,
             windowID: windowID,
             windowPoint: CGPoint(x: point.x - bounds.minX, y: point.y - bounds.minY),
             direction: direction,
@@ -260,13 +258,11 @@ extension ComputerUseService {
         clickCount: Int,
         snapshot: AppSnapshot
     ) throws {
-        let eventPoint = inputEventPoint(fromScreenStatePoint: point)
-
         // A background window swallows the first posted click. SkyLight's recipe gets past that.
         if button == .left, (1...2).contains(clickCount), SkyLightSPI.shared.capability.isAvailable,
            let bounds = snapshot.windowBounds, let windowID = snapshot.targetWindowID {
             try InputSimulation.clickWithSkyLight(
-                at: eventPoint,
+                at: point,
                 windowPoint: CGPoint(x: point.x - bounds.minX, y: point.y - bounds.minY),
                 windowBounds: bounds,
                 windowID: windowID,
@@ -278,7 +274,7 @@ extension ComputerUseService {
 
         do {
             try InputSimulation.clickTargeted(
-                at: eventPoint,
+                at: point,
                 button: button,
                 clickCount: clickCount,
                 pid: snapshot.app.pid
@@ -300,13 +296,11 @@ extension ComputerUseService {
         targetDescription: String,
         snapshot: AppSnapshot
     ) throws {
-        let eventPoint = inputEventPoint(fromScreenStatePoint: point)
-
         switch method {
         case .appPost:
             debugClickDecision("requested=app_post executed=pid_post target=\(targetDescription)")
             try InputSimulation.clickTargeted(
-                at: eventPoint,
+                at: point,
                 button: button,
                 clickCount: clickCount,
                 pid: snapshot.app.pid
@@ -319,7 +313,7 @@ extension ComputerUseService {
             }
             debugClickDecision("requested=sky_click executed=skylight_pid_post target=\(targetDescription)")
             try InputSimulation.clickWithSkyLight(
-                at: eventPoint,
+                at: point,
                 windowPoint: windowPoint,
                 windowBounds: windowBounds,
                 windowID: windowID,

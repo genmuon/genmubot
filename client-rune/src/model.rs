@@ -15,6 +15,30 @@ pub(crate) const MAX_PANEL_CACHE: usize = 64;
 pub(crate) const MAX_PANEL_CACHE_BYTES: usize = 16 * 1024 * 1024;
 const MIN_PANEL_CACHE_ENTRIES: usize = 4;
 
+pub(crate) trait JsonExt {
+    fn as_nonempty_str(&self) -> Option<&str>;
+    fn str_nonempty(&self, key: &str) -> Option<&str>;
+    fn list(&self, key: &str) -> &[Value];
+    fn as_list(&self) -> &[Value];
+}
+
+impl JsonExt for Value {
+    fn as_nonempty_str(&self) -> Option<&str> {
+        self.as_str().filter(|s| !s.is_empty())
+    }
+    fn str_nonempty(&self, key: &str) -> Option<&str> {
+        self.get(key).and_then(Self::as_nonempty_str)
+    }
+    fn list(&self, key: &str) -> &[Value] {
+        self.get(key)
+            .and_then(Self::as_array)
+            .map_or(&[], Vec::as_slice)
+    }
+    fn as_list(&self) -> &[Value] {
+        self.as_array().map_or(&[], Vec::as_slice)
+    }
+}
+
 pub(crate) fn bookmarks_path(bot: &str) -> String {
     format!("/bots/{}/bookmarks", crate::composition::encode(bot))
 }
@@ -405,6 +429,7 @@ pub(crate) enum BotStatus {
     Failed,
 }
 
+#[derive(Default)]
 pub(crate) struct SearchState {
     pub input: TextEdit,
     pub scope: SearchScope,
@@ -422,29 +447,6 @@ pub(crate) struct SearchState {
     pub location: Option<SearchLocation>,
     pub reading_history: bool,
     pub highlight: Option<(i64, Instant)>,
-}
-
-impl Default for SearchState {
-    fn default() -> Self {
-        Self {
-            input: TextEdit::new(""),
-            scope: SearchScope::All,
-            bot_status: None,
-            selected_index: 0,
-            hits: Vec::new(),
-            space_hits: Vec::new(),
-            memory_hits: Vec::new(),
-            widget_hits: Vec::new(),
-            error: None,
-            serial: 0,
-            read: None,
-            due: None,
-            loading: false,
-            location: None,
-            reading_history: false,
-            highlight: None,
-        }
-    }
 }
 
 impl SearchState {
@@ -675,20 +677,16 @@ impl GroupPick {
             Self::New(name) => name.trim(),
         };
         let listed = api.get("/bot-groups")?;
-        let found = listed["groups"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|group| {
-                group["name"] == name && group["id"].as_str().is_some_and(|id| !id.is_empty())
-            });
+        let found = listed
+            .list("groups")
+            .iter()
+            .find(|group| group["name"] == name && group.str_nonempty("id").is_some());
         let group = match found {
             Some(group) => group.clone(),
             None => api.post("/bot-groups", serde_json::json!({"name": name}))?,
         };
-        group["id"]
-            .as_str()
-            .filter(|id| !id.is_empty())
+        group
+            .str_nonempty("id")
             .map(str::to_owned)
             .ok_or_else(|| "分组请求已提交，但返回结果不完整。请先刷新分组。".into())
     }
@@ -810,11 +808,6 @@ pub enum Action {
         view: u64,
     },
     NewThread,
-    #[cfg(any(test, target_os = "ios", target_os = "android"))]
-    DictationFinished {
-        ticket: u64,
-        answer: Value,
-    },
     Send {
         origin: SendOrigin,
         session: u32,
@@ -1023,8 +1016,6 @@ pub enum Action {
     /// Adds the connector's own widget (`github`, `notion`, `calendar`), or finds the one there is.
     CreateConnectorIsland(String),
     SaveSettings(Value),
-    /// Makes this desktop the primary server (`view::panels::primary_server`).
-    MovePrimary(Value),
     OldData(bool),
     MoveSpace(String),
     SaveUsageBudget {
@@ -1041,40 +1032,11 @@ pub enum Action {
     DeleteBackup {
         id: String,
     },
-    AccountStart {
-        email: String,
-    },
-    AccountVerify {
-        code: String,
-        accepted: bool,
-    },
-    AccountResend,
     AccountSignOut,
     Team {
         path: String,
         change: TeamChange,
         reply: TeamReply,
-    },
-    /// Opens a workbench handed to this sub-account, or its own again (`None`), on the same
-    /// sign-in.
-    TeamWorkbench(Option<String>),
-    ChooseOwnedTeam(Option<String>),
-    /// Switch only this client. Both local and remote workbenches have a host ID.
-    ChoosePersonalHost {
-        owner: String,
-        current_id: String,
-        host_id: String,
-    },
-    CreateOwnedTeam(String),
-    /// `{"name"?, "logo"?}` for a team on its card.
-    EditOwnedTeam {
-        id: String,
-        body: Value,
-    },
-    /// An empty team, with authorized server cleanup before final removal when online.
-    DeleteOwnedTeam {
-        id: String,
-        erase_nas: bool,
     },
     ProviderOperation {
         id: String,
@@ -1148,20 +1110,6 @@ impl Action {
         }
     }
 
-    pub(crate) fn panel_mutation_path(&self) -> Option<&'static str> {
-        match self {
-            Self::SaveSettings(_) => Some("/settings"),
-            Self::MovePrimary(_) => Some("/desktop-setup/move"),
-            Self::OldData(_) => Some(crate::view::old_data::PATH),
-            Self::MoveSpace(_) => Some(crate::view::panels::storage::PATH),
-            Self::AccountStart { .. } => Some("/genmu/start"),
-            Self::AccountVerify { .. } => Some("/genmu/verify"),
-            Self::AccountResend => Some("/genmu/resend"),
-            Self::AccountSignOut => Some("/genmu/signout"),
-            _ => None,
-        }
-    }
-
     pub fn is_mutation(&self) -> bool {
         if let Self::BotOperation(action) = self {
             return action.is_mutation();
@@ -1212,23 +1160,13 @@ impl Action {
                 | Self::DeleteIsland(_)
                 | Self::CreateConnectorIsland(_)
                 | Self::SaveSettings(_)
-                | Self::MovePrimary(_)
                 | Self::OldData(_)
                 | Self::MoveSpace(_)
                 | Self::SaveUsageBudget { .. }
                 | Self::CreateBackup { .. }
                 | Self::DeleteBackup { .. }
-                | Self::AccountStart { .. }
-                | Self::AccountVerify { .. }
-                | Self::AccountResend
                 | Self::AccountSignOut
                 | Self::Team { .. }
-                | Self::TeamWorkbench(_)
-                | Self::ChooseOwnedTeam(_)
-                | Self::ChoosePersonalHost { .. }
-                | Self::CreateOwnedTeam(_)
-                | Self::EditOwnedTeam { .. }
-                | Self::DeleteOwnedTeam { .. }
                 | Self::ProviderOperation { .. }
                 | Self::SaveVendor { .. }
                 | Self::DeleteVendor { .. }
@@ -1310,6 +1248,7 @@ pub struct State {
     pub(crate) model_menu: crate::view::panels::ModelMenuState,
     pub(crate) model_changes: HashMap<ModelTarget, ModelChangeStatus>,
     pub(crate) pending_computer_moves: HashMap<String, u64>,
+    pub(crate) cleared_attempt_bots: Vec<String>,
     pub(crate) pending_composer_speeds: HashMap<ModelTarget, Option<String>>,
     pub(crate) chat_model_reads: HashMap<String, CatalogueRead>,
     pub(crate) chat_model_read: u64,
@@ -1669,6 +1608,7 @@ impl Default for State {
             model_menu: Default::default(),
             model_changes: HashMap::new(),
             pending_computer_moves: HashMap::new(),
+            cleared_attempt_bots: Vec::new(),
             pending_composer_speeds: HashMap::new(),
             chat_model_reads: HashMap::new(),
             chat_model_read: 0,
@@ -1912,6 +1852,31 @@ impl State {
     pub(crate) const MAX_LAST_READ_ENTRIES: usize = 256;
     pub(crate) const MAX_COLLAPSED_CODE: usize = 256;
 
+    pub(crate) fn with_hooks<R>(
+        &mut self,
+        f: impl FnOnce(&dyn crate::hooks::ClientHooks, &mut Self) -> R,
+    ) -> R {
+        let hooks = std::sync::Arc::clone(&self.hooks);
+        f(hooks.as_ref(), self)
+    }
+
+    pub(crate) fn with_runtime<R>(
+        &mut self,
+        f: impl FnOnce(&dyn crate::hooks::RuntimeHooks, &mut Self) -> R,
+    ) -> R {
+        let hooks = std::sync::Arc::clone(&self.hooks);
+        f(hooks.runtime(), self)
+    }
+
+    pub(crate) fn toggle_edit_flag(&mut self, key: &str) -> bool {
+        if self.edits.remove(key).is_none() {
+            self.edits.insert(key.to_owned(), TextEdit::default());
+            true
+        } else {
+            false
+        }
+    }
+
     pub(crate) fn record_last_read_entry(&mut self) {
         if self.selected.is_none() {
             return;
@@ -2139,12 +2104,7 @@ impl State {
                     action: Box::new(action),
                 });
             } else if action.is_mutation() {
-                crate::controller::fail_action_dispatch(
-                    self,
-                    &action,
-                    "后台尚未连接，请检查当前状态后再操作。",
-                    true,
-                );
+                crate::controller::fail_unconnected_mutation(self, action);
             } else {
                 self.actions.push(action);
             }
@@ -3173,8 +3133,7 @@ impl State {
         self.usage.error = None;
         self.usage.pending = true;
         self.dispatch(Action::ReadPanel((*path).into()));
-        let hooks = std::sync::Arc::clone(&self.hooks);
-        hooks.runtime().on_read_usage_report(self, days);
+        self.with_runtime(|rt, s| rt.on_read_usage_report(s, days));
     }
 
     pub fn open_search(&mut self) {
@@ -3864,7 +3823,7 @@ pub(crate) fn development_readiness_read(path: &str) -> bool {
 }
 
 pub fn deployment_address(target: &Value) -> Option<String> {
-    let host = target["host"].as_str().filter(|host| !host.is_empty())?;
+    let host = target.str_nonempty("host")?;
     let port = target["port"]
         .as_u64()
         .filter(|port| (1..=65535).contains(port))?;

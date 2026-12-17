@@ -140,7 +140,7 @@ pub(super) struct Checklist<'a> {
 
 impl<'a> Checklist<'a> {
     pub(super) fn read(s: &'a State, message: &'a Value) -> Option<Self> {
-        let task = message["task_id"].as_str().filter(|t| !t.is_empty())?;
+        let task = message.str_nonempty("task_id")?;
         let live = message["streaming"] == true && message["activity"]["finished"] != true;
         let rows = if message["streaming"] == true
             && let Some(rows) = s.plans.get(task)
@@ -292,9 +292,7 @@ impl<'a> Checklist<'a> {
             .expanded(history)
             .child(disclosure_chevron(k, history))
             .on_press(move |s: &mut State| {
-                if s.edits.remove(&flag).is_none() {
-                    s.edits.insert(flag.clone(), rune::TextEdit::default());
-                }
+                s.toggle_edit_flag(&flag);
             })
     }
 
