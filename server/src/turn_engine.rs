@@ -2298,11 +2298,12 @@ async fn run_turn_engine_loop(
         if plan.resume_id.is_none() && input.resume_disk.is_some() {
             input.read_notes(a, &a.db(), bot, id, false);
         }
+        let earlier = rooms::earlier(a, &a.read_db(), id, plan);
         let mut body = input.render(
             a,
             engine,
             &prepared.asked,
-            plan.handoff.as_deref(),
+            earlier.as_deref(),
             prepared.in_room,
             prepared.compact_mode,
         );

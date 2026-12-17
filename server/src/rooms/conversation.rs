@@ -21,14 +21,17 @@ pub(super) fn mentioned(text: &str, members: &[(String, String)]) -> Vec<String>
         .map(|(id, _)| id.clone())
         .collect()
 }
-/// The room's talk after `after` as lines, leaving out one speaker, and where it reached.
+/// The room's talk after `after` as lines, of those `hears` takes in by line and speaker (the room
+/// itself for the user), and where it reached. The user's files are handed over to `home` when
+/// `copy`, and otherwise named only if they are there already.
 fn lines(
     a: &App,
     c: &Connection,
     room: &str,
     after: i64,
-    skip: Option<&str>,
-    home: Option<&str>,
+    hears: impl Fn(i64, &str) -> bool,
+    home: &str,
+    copy: bool,
 ) -> rusqlite::Result<(Vec<String>, i64)> {
     let mut q = c.prepare("SELECT ce.id,ce.kind,ce.content,e.kind,e.data,t.bot_id,b.name,bm.payload,ce.task_id FROM bot_chat_entries ce LEFT JOIN events e ON e.id=ce.event_id JOIN tasks t ON t.id=ce.task_id JOIN bots b ON b.id=t.bot_id JOIN bot_messages bm ON bm.task_id=ce.task_id WHERE ce.bot_id=?1 AND ce.id>?2 AND json_extract(e.data,'$.type') IS NOT 'stream_event' ORDER BY ce.id")?;
     let rows = q.query_map(params![room, after], |r| {
@@ -48,7 +51,9 @@ fn lines(
     for row in rows {
         let (id, kind, content, event, data, speaker, name, payload, task) = row?;
         last = id;
-        let line = if kind == "user_message" {
+        let line = if !hears(id, &speaker) {
+            None
+        } else if kind == "user_message" {
             let payload = payload
                 .and_then(|p| serde_json::from_str::<Value>(&p).ok())
                 .unwrap_or_default();
@@ -56,9 +61,21 @@ fn lines(
                 .as_str()
                 .map_or_else(String::new, |text| format!("（回复「{text}」）"));
             let widgets = bot_workbench::mentions::widget_prompt(&payload["widget_context"]);
-            let files = match home {
-                Some(project) => attachments::hand_over(a, c, &task, project)?,
-                None => Vec::new(),
+            let files = if copy {
+                attachments::hand_over(a, c, &task, home)?
+            } else {
+                attachments::for_task(c, &task)?
+                    .iter()
+                    .map(|file| {
+                        format!(
+                            "{}/{}/{}",
+                            attachments::ATTACHMENTS,
+                            file["id"].as_str().unwrap_or_default(),
+                            file["filename"].as_str().unwrap_or_default()
+                        )
+                    })
+                    .filter(|path| std::path::Path::new(home).join(path).exists())
+                    .collect()
             };
             let files = if files.is_empty() {
                 String::new()
@@ -73,7 +90,7 @@ fn lines(
                     .collect::<String>();
                 format!("{text}{files}{widgets}")
             })
-        } else if event.as_deref() == Some("output") && skip != Some(speaker.as_str()) {
+        } else if event.as_deref() == Some("output") {
             data.and_then(|d| serde_json::from_str::<Value>(&d).ok())
                 .and_then(|v| bot_config::display_text(&v))
                 .map(|text| {
@@ -90,7 +107,10 @@ fn lines(
             said.push(line);
         }
     }
-    // The newest lines that fit, oldest first.
+    Ok((said, last))
+}
+/// The newest of `said` that fit, oldest first.
+fn newest(mut said: Vec<String>) -> Vec<String> {
     let mut used = 0;
     let kept = said
         .iter()
@@ -102,7 +122,15 @@ fn lines(
         })
         .count();
     let from = said.len() - kept;
-    Ok((said.split_off(from), last))
+    said.split_off(from)
+}
+/// The last line a member's finished runs in the room heard: its brief starts after it.
+fn heard_until(c: &Connection, room: &str, member: &str) -> rusqlite::Result<i64> {
+    c.query_row(
+        "SELECT COALESCE(MAX(r.seen),0) FROM room_runs r JOIN tasks t ON t.id=r.task_id WHERE r.room_id=?1 AND t.bot_id=?2 AND t.status='completed'",
+        params![room, member],
+        |r| r.get(0),
+    )
 }
 /// What a member reads when its turn comes, built then so it has everything said until now.
 pub fn brief(a: &App, c: &Connection, task: &str) -> rusqlite::Result<Option<String>> {
@@ -123,15 +151,11 @@ pub fn brief(a: &App, c: &Connection, task: &str) -> rusqlite::Result<Option<Str
         }
         return Ok(None);
     }
-    let seen: i64 = c.query_row(
-        "SELECT COALESCE(MAX(r.seen),0) FROM room_runs r JOIN tasks t ON t.id=r.task_id WHERE r.room_id=?1 AND t.bot_id=?2 AND t.status='completed'",
-        params![room, member],
-        |r| r.get(0),
-    )?;
+    let seen = heard_until(c, &room, &member)?;
     let home: String = c.query_row("SELECT project FROM bots WHERE id=?1", [&member], |r| {
         r.get(0)
     })?;
-    let (said, last) = lines(a, c, &room, seen, Some(&member), Some(&home))?;
+    let (said, last) = lines(a, c, &room, seen, |_, who| who != member, &home, true)?;
     c.execute(
         "UPDATE room_runs SET seen=?2 WHERE task_id=?1",
         params![task, last],
@@ -154,9 +178,70 @@ pub fn brief(a: &App, c: &Connection, task: &str) -> rusqlite::Result<Option<Str
     };
     Ok(Some(format!(
         "（你在群聊「{title}」里，群里还有用户和：{others}。下面是你上次发言之后的消息，大家轮流说，排在你前面的已经说完了。你的回复会直接发到群里。\n像真人在群里聊天：口语、简短，一般一两句；可以接别人的话、点名回应、赞同或反驳。不写标题、列表和总结，不客套，不复述别人说过的。\n别人已经说到了、你没有新东西，就只回 {silent}，什么都不会发出去。只想表示赞同或收到，就只回一个表情（比如 👍），它会贴在用户的消息上。\n要某个成员接手就在回复里写 @名字，对方会被叫醒；不需要时不要 @，也不要为了客气 @。需要群外的 Bot 时，用 room_invite 发确认卡，并自然告诉用户为什么推荐它。等用户批准、确认入群后再 @它。这里没有提问卡片：不要用 ask_user 或 request_user_input，要问用户就写在回复里。{mode_note}）\n\n{}",
-        said.join("\n\n"),
+        newest(said).join("\n\n"),
         silent = routines::SILENT,
     )))
+}
+/// What a run starting from `plan` is told of the turns before it: `plan`'s handoff, unless it is
+/// a room member starting over. That handoff has each of its turns here as a stand-in and its
+/// reply, so the member hears the room instead. A session it resumes has heard the room already.
+pub fn earlier(
+    a: &App,
+    c: &Connection,
+    task: &str,
+    plan: &bot_workbench::RunPlan,
+) -> Option<String> {
+    match plan.resume_id.is_none().then(|| history(a, c, task)) {
+        Some(Ok(Some(heard))) => Some(heard),
+        _ => plan.handoff.clone(),
+    }
+}
+/// The room until the member's brief begins, its own lines after that until the brief ends, and
+/// what its last run here left half done. Files are named, not copied: it was handed them when
+/// it first heard them. `None` when `task` is not a room's.
+/// Known limit: it reads the room from its first line, so it takes longer as the room grows.
+fn history(a: &App, c: &Connection, task: &str) -> rusqlite::Result<Option<String>> {
+    let found = c
+        .query_row(
+            "SELECT r.room_id,r.seen,t.bot_id,b.project FROM room_runs r JOIN tasks t ON t.id=r.task_id JOIN bots b ON b.id=t.bot_id WHERE r.task_id=?1",
+            [task],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)),
+        )
+        .optional()?;
+    let Some((room, last, member, home)) = found else {
+        return Ok(None);
+    };
+    let seen = heard_until(c, &room, &member)?;
+    let hears = |id, who: &str| id <= seen || (who == member && id <= last);
+    let (mut said, _) = lines(a, c, &room, 0, hears, &home, false)?;
+    // The session would have kept the plan and receipts of a run cut short, as its handoff does.
+    // Known limit: the handoff also marks an interrupted run that left neither; this does not.
+    let latest: Option<(String, bool)> = c
+        .query_row(
+            "SELECT t.id,t.status IN ('interrupted','failed','stopped') FROM room_runs r
+             JOIN tasks t ON t.id=r.task_id WHERE r.room_id=?1 AND t.bot_id=?2 AND t.id<>?3
+             AND t.status NOT IN ('queued','running')
+             AND NOT EXISTS(SELECT 1 FROM forgotten_turns f WHERE f.task_id=t.id)
+             ORDER BY t.created_at DESC,t.rowid DESC LIMIT 1",
+            params![room, member, task],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((run, true)) = latest {
+        let progress = bot_workbench::recovery(c, std::slice::from_ref(&run))?;
+        if !progress.is_empty() {
+            said.push(progress.trim_end().to_owned());
+        }
+    }
+    let said = newest(said);
+    Ok(Some(if said.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<previous_conversation>\n{}\n</previous_conversation>\n\n",
+            said.join("\n\n")
+        )
+    }))
 }
 /// A member that only had an emoji to say puts it on the user's message instead.
 pub fn react(c: &Connection, task: &str, provider: &str) -> bool {

@@ -63,7 +63,7 @@ pub(crate) fn retry_sources(c: &Connection, task: &str) -> rusqlite::Result<Vec<
 
 /// Rebuild the latest public checklist and durable operation acknowledgements
 /// only on an interrupted handoff. Do not feed the model raw action results.
-fn recovery(c: &Connection, tasks: &[String]) -> rusqlite::Result<String> {
+pub(crate) fn recovery(c: &Connection, tasks: &[String]) -> rusqlite::Result<String> {
     let mut plans = c.prepare_cached(
         "SELECT data FROM events WHERE task_id=?1 AND kind='output'
          AND (instr(data,'task_plan') OR instr(data,'TodoWrite') OR instr(data,'todo_list'))
