@@ -255,7 +255,7 @@ pub(crate) async fn quick(a: &App, bot: &str, prompt: &str, kind: Quick) -> Resu
         providers::validate_choice(a, &provider, &choice).await?;
     }
     let vendor = match &choice.vendor {
-        Some(id) => Some(providers::launch_vendor(a, id).await?),
+        Some(id) => Some(providers::launch_model_vendor(a, id, choice.model.as_deref()).await?),
         None => None,
     };
     // An empty Genmubot tool list; the isolated runner also disables the CLI's own tools.

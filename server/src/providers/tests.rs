@@ -410,6 +410,63 @@ async fn local_model_discovery_uses_the_generation_prefix() {
 }
 
 #[tokio::test]
+async fn mixed_models_only_override_custom_shared_api_bases() {
+    use crate::api_bridge::Protocol::{Anthropic, OpenAi};
+    for (engine, expected) in [("claude", Anthropic), ("codex", OpenAi)] {
+        let (url, served) = vendor_stub(
+            r#"{"data":[
+            {"id":"both","supported_endpoint_types":["openai","anthropic"]},
+            {"id":"alias","supported_endpoint_types":["https://other.example"]},
+            {"id":"anthropic/Claude-Opus-5-5"},{"id":"openai/GPT-6.3-Astra"}
+        ]}"#,
+        )
+        .await;
+        let models = probe_custom(engine, &format!("{url}/v1"), "fixture-key")
+            .await
+            .unwrap();
+        served.await.unwrap();
+        let route = |id| relay_protocols(engine, id, &models).first().copied();
+        assert_eq!(route("both"), Some(expected));
+        assert_eq!(relay_protocols(engine, "both", &models).len(), 2);
+        for id in ["gpt6.3", "openai/GPT-6.3-Astra", "GPT_6"] {
+            assert_eq!(route(id), Some(OpenAi));
+        }
+        if engine == "codex" {
+            for id in [
+                "anthropic/Claude-Opus-5-5",
+                "Opus5.5",
+                "sonnet-5",
+                "haiku_5",
+            ] {
+                assert_eq!(route(id), Some(Anthropic));
+            }
+        }
+        for id in ["alias", "not-gpt-6", "gptish", "claudette", "opusplus"] {
+            assert_eq!(route(id), None);
+        }
+        assert!(shared_api(
+            "custom",
+            engine,
+            "https://models.example/relay/v1/"
+        ));
+        for url in [
+            "https://models.example/v1/messages",
+            "https://models.example/v1/chat/completions",
+            "https://models.example/v1/responses",
+            "https://api.openai.com/v1",
+            "https://api.anthropic.com/v1",
+        ] {
+            assert!(!shared_api("custom", engine, url));
+        }
+        for preset in PRESETS {
+            assert!(!shared_api(preset.id, engine, "https://models.example/v1"));
+        }
+    }
+    assert!(relay_protocols("codex", "gpt-6", &[json!({"id":"gpt-6"})]).is_empty());
+    assert!(!shared_api("custom", "gemini", "https://models.example/v1"));
+}
+
+#[tokio::test]
 async fn custom_model_discovery_matches_the_generation_url_and_uses_one_key_header() {
     for (engine, suffix, path) in [
         ("codex", "", "/v1/models"),

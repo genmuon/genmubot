@@ -328,6 +328,7 @@ fn restricted_claude_runs_keep_memory_without_project_executables() {
 fn a_vendors_key_stays_in_its_file_and_the_file_goes_with_the_run() {
     let d = tempfile::tempdir().unwrap();
     let vendor = Vendor {
+        protocols: Vec::new(),
         company: false,
         id: "ab-cd".into(),
         name: "My \"Router\"".into(),
@@ -423,6 +424,7 @@ fn claude_prompt_cache_environment_only_selects_the_official_https_vendor() {
         ("codex", Some("https://api.anthropic.com"), None),
     ] {
         let vendor = base_url.map(|url| Vendor {
+            protocols: Vec::new(),
             company: false,
             id: "cache-test".into(),
             name: "Cache test".into(),
@@ -481,6 +483,7 @@ fn windows_vendor_credentials_use_an_isolated_child_profile_without_a_key_file()
     let dir = tempfile::tempdir().unwrap();
     let lease = dir.path().join("leases").join("test.json");
     let mut vendor = Vendor {
+        protocols: Vec::new(),
         company: false,
         id: "vendor-test".into(),
         name: "Vendor".into(),
@@ -524,6 +527,7 @@ fn windows_claude_vendor_has_only_its_key_and_no_personal_account_or_key_file() 
     let lease = directory.path().join("leases").join("task.json");
     std::fs::create_dir_all(lease.parent().unwrap()).unwrap();
     let mut vendor = Vendor {
+        protocols: Vec::new(),
         company: false,
         id: "fixture-vendor".into(),
         name: "Fixture".into(),
@@ -2351,6 +2355,7 @@ fn every_account_runs_the_computers_own_cli_and_sign_in() {
     });
     let choice = ModelChoice::default();
     let vendor = Vendor {
+        protocols: Vec::new(),
         company: false,
         id: "fixture-vendor".into(),
         name: "Fixture".into(),
@@ -2422,6 +2427,7 @@ fn a_relay_gets_its_own_model_for_every_model_claude_code_may_ask_for_on_its_own
         ..ModelChoice::default()
     };
     let vendor = Vendor {
+        protocols: Vec::new(),
         company: false,
         id: "relay".into(),
         name: "Relay".into(),
@@ -2977,6 +2983,7 @@ fn upgrading_a_cli_only_blocks_launches_that_will_run_it() {
     let a = crate::solo_app();
     a.cli.begin("codex", "upgrading").unwrap();
     let vendor = Vendor {
+        protocols: Vec::new(),
         company: false,
         id: "custom".into(),
         name: "Custom".into(),
@@ -3187,6 +3194,7 @@ fn native_gemini_engine_is_known_enabled_and_builds_bridge_arguments() {
     assert!(has_pair(&args, "--effort", "high"));
 
     let vendor = Vendor {
+        protocols: Vec::new(),
         company: false,
         id: "vertex".into(),
         name: "Google Vertex AI".into(),
@@ -3619,6 +3627,7 @@ proptest::proptest! {
             ..ModelChoice::default()
         };
         let vendor = Vendor {
+            protocols: Vec::new(),
             company: false,
             id: "relay".into(),
             name: "Relay".into(),

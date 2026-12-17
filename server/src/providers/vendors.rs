@@ -1,5 +1,6 @@
 //! Saved model vendors, API probing, and credentials used to launch them.
 use super::*;
+use crate::api_bridge::Protocol;
 
 /// What a list mixes in that no CLI can talk to. Whatever this misses, the owner can hide.
 pub(super) const NOT_CHAT: [&str; 12] = [
@@ -1025,6 +1026,12 @@ async fn model_list(url: &str, key: &str, anthropic: bool) -> Result<Value, Stri
         .map_err(|_| "这个地址返回的不是模型列表".into())
 }
 
+const RELAY_ENDPOINTS: [(&str, Protocol); 3] = [
+    ("openai", Protocol::OpenAi),
+    ("openai-response", Protocol::Responses),
+    ("anthropic", Protocol::Anthropic),
+];
+
 /// Saving proves nothing, so the address and key are tried right away.
 async fn probe(url: &str, key: &str, anthropic: bool) -> Result<Vec<Value>, String> {
     let body = model_list(url, key, anthropic).await?;
@@ -1032,9 +1039,90 @@ async fn probe(url: &str, key: &str, anthropic: bool) -> Result<Vec<Value>, Stri
         .as_array()
         .ok_or_else(|| "这个地址返回的不是模型列表".to_owned())?
         .iter()
-        .filter_map(listed_model)
+        .filter_map(|model| {
+            let mut entry = listed_model(model)?;
+            // Retain only known endpoint types, never a URL from the catalogue.
+            if let Some(kinds) = model["supported_endpoint_types"].as_array() {
+                let known = RELAY_ENDPOINTS
+                    .into_iter()
+                    .filter_map(|(kind, _)| kinds.iter().any(|v| v == kind).then_some(kind))
+                    .collect::<Vec<_>>();
+                if !known.is_empty() {
+                    entry["supported_endpoint_types"] = json!(known);
+                }
+            }
+            Some(entry)
+        })
         .take(MAX_VENDOR_MODELS)
         .collect())
+}
+
+/// Only a custom, shared API base can select a format per model. Full
+/// endpoints and built-in providers (including local daemons) stay explicit.
+pub(super) fn shared_api(id: &str, engine: &str, base: &str) -> bool {
+    matches!(engine, "claude" | "codex")
+        && base.trim_end_matches('/').ends_with("/v1")
+        && !PRESETS.iter().any(|p| p.id == id)
+        && reqwest::Url::parse(base).is_ok_and(|url| {
+            !matches!(url.host_str(), Some("api.anthropic.com" | "api.openai.com"))
+        })
+}
+
+fn model_family(id: &str) -> Option<Protocol> {
+    let name = id.rsplit('/').next()?;
+    let family = |prefix: &str| {
+        name.split_at_checked(prefix.len())
+            .is_some_and(|(head, rest)| {
+                head.eq_ignore_ascii_case(prefix)
+                    && (rest.is_empty()
+                        || rest.starts_with(['-', '_'])
+                        || rest.starts_with(|c: char| c.is_ascii_digit()))
+            })
+    };
+    if family("gpt") {
+        Some(Protocol::OpenAi)
+    } else if ["claude", "opus", "sonnet", "haiku"]
+        .into_iter()
+        .any(family)
+    {
+        Some(Protocol::Anthropic)
+    } else {
+        None
+    }
+}
+
+/// Both workbenches and execution nodes use their own saved catalogue.
+/// Prefer the configured format when the relay advertises more than one.
+pub(super) fn relay_protocols(engine: &str, model: &str, models: &[Value]) -> Vec<Protocol> {
+    use Protocol::{Anthropic, OpenAi, Responses};
+    if let Some(kinds) = catalogue_entry(models, Some(model), false)
+        .and_then(|(row, _)| row["supported_endpoint_types"].as_array())
+    {
+        let mut order = RELAY_ENDPOINTS;
+        if engine == "claude" {
+            order.rotate_right(1);
+        }
+        let listed: Vec<_> = order
+            .into_iter()
+            .filter_map(|(kind, protocol)| kinds.iter().any(|v| v == kind).then_some(protocol))
+            .collect();
+        if !listed.is_empty() {
+            return listed;
+        }
+    }
+    match (engine, model_family(model)) {
+        ("claude", Some(OpenAi)) => vec![OpenAi, Anthropic, Responses],
+        ("codex", Some(Anthropic)) => vec![Anthropic, OpenAi, Responses],
+        // A locally installed Codex must not take over a mixed API conversation.
+        ("codex", Some(OpenAi))
+            if models
+                .iter()
+                .any(|m| m["id"].as_str().and_then(model_family) == Some(Anthropic)) =>
+        {
+            vec![OpenAi, Responses]
+        }
+        _ => Vec::new(),
+    }
 }
 
 async fn local_probe_client_for(url: &reqwest::Url) -> Result<reqwest::Client, String> {
@@ -2046,15 +2134,32 @@ pub async fn company_keys(
     }
     Ok(())
 }
-pub(crate) fn saved_vendor(a: &App, c: &Connection, id: &str) -> Result<runner::Vendor, String> {
+pub(crate) fn saved_vendor(
+    a: &App,
+    c: &Connection,
+    id: &str,
+    model: Option<&str>,
+) -> Result<runner::Vendor, String> {
     if is_local_vendor(id) && a.hooks.policy().in_team(a) {
         return Err("找不到这个供应商".into());
     }
-    let (name, base_url) = c
+    let (name, base_url, protocols) = c
         .query_row(
-            "SELECT name,base_url FROM model_vendors WHERE id=?1",
+            "SELECT name,base_url,engine,models FROM model_vendors WHERE id=?1",
             [id],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            |r| {
+                let base_url: String = r.get(1)?;
+                let engine: String = r.get(2)?;
+                let protocols =
+                    if let Some(model) = model.filter(|_| shared_api(id, &engine, &base_url)) {
+                        let models: Vec<Value> =
+                            serde_json::from_str(r.get_ref(3)?.as_str()?).unwrap_or_default();
+                        relay_protocols(&engine, model, &models)
+                    } else {
+                        Vec::new()
+                    };
+                Ok((r.get::<_, String>(0)?, base_url, protocols))
+            },
         )
         .map_err(|_| "This bot's model vendor no longer exists")?;
     clean_url_for(&base_url, &own_loopback_ports(a)).map_err(|err| err.1)?;
@@ -2078,6 +2183,7 @@ pub(crate) fn saved_vendor(a: &App, c: &Connection, id: &str) -> Result<runner::
         }
     };
     Ok(runner::Vendor {
+        protocols,
         company,
         id: id.to_owned(),
         name: PRESETS
@@ -2100,7 +2206,15 @@ pub(crate) async fn resolve_vendor(a: &App, vendor: &mut runner::Vendor) -> Resu
 
 /// Read when a run starts, so a changed key or address counts from the next message.
 pub async fn launch_vendor(a: &App, id: &str) -> Result<runner::Vendor, String> {
-    let mut vendor = saved_vendor(a, &a.read_db(), id)?;
+    launch_model_vendor(a, id, None).await
+}
+
+pub(crate) async fn launch_model_vendor(
+    a: &App,
+    id: &str,
+    model: Option<&str>,
+) -> Result<runner::Vendor, String> {
+    let mut vendor = saved_vendor(a, &a.read_db(), id, model)?;
     resolve_vendor(a, &mut vendor).await?;
     Ok(vendor)
 }

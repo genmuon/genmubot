@@ -18,14 +18,38 @@ from pathlib import Path
 
 runtime = runpy.run_path(str(Path(__file__).with_name("eval-runtime.py")))
 
+# The same catalogue is visible via both API formats. Older entries only have an ID.
+MIXED = {
+    "claude-opus-5-5": ("messages", []),
+    "gpt-6.3-astra": ("chat/completions", []),
+    "relay-alias": ("responses", ["openai-response"]),
+    "gpt-mapped": ("messages", ["anthropic"]),
+    "claude-mapped": ("chat/completions", ["openai"]),
+    "gpt-single": ("messages", []),
+    "claude-single": ("chat/completions", []),
+    "gpt-responses": ("responses", []),
+    "multi": ("responses", ["openai", "openai-response"]),
+    "gpt-missing": (None, []),
+    "gpt-declared": (None, ["anthropic"]),
+}
+
 
 class Provider(runtime["Fixture"]):
     def do_GET(self):
+        if self.path.startswith("/mixed/"):
+            return self.reply({"data": [
+                {"id": model, "supported_endpoint_types": types} if types else {"id": model}
+                for model, (_, types) in MIXED.items()
+            ]})
         self.reply({"data": [{"id": "fixture-model"}]})
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.calls.append((self.path, body))
+        if self.path.startswith("/mixed/"):
+            endpoint = MIXED[body["model"]][0]
+            if not endpoint or self.path != "/mixed/v1/" + endpoint:
+                return self.reply({"error": {"type": "not_found_error"}}, 404)
         if self.path.startswith("/primary/") and self.server.refusal:
             self.server.pending.set()
             if not self.server.release.wait(10):
@@ -83,7 +107,10 @@ def exercise(binary, work, upstream):
 
     def vendor(name, engine, path):
         address = f"http://127.0.0.1:{upstream.server_port}/{name}{path}"
-        return api("vendors", dict(name=name, engine=engine, base_url=address))["id"]
+        form = dict(name=name, engine=engine, base_url=address)
+        if name == "mixed":
+            form["api_key"] = "fixture-key"
+        return api("vendors", form)["id"]
 
     def bot(engine, source, backups=None):
         opts = dict(name="Fixture " + source, provider=engine, vendor=source)
@@ -156,6 +183,58 @@ def exercise(binary, work, upstream):
         key = bot("codex", vendor("wire", "codex", "/v1/responses"))
         assert not turn(key, "Explicit Responses")
         assert calls[0][0] == "/wire/v1/responses" and "input" in calls[0][1]
+
+        mixed = {}
+        for default in ("claude", "codex"):
+            key = mixed[default] = bot(default, vendor("mixed", default, "/v1"))
+            previous = None
+            for model in ("claude-opus-5-5", "gpt-6.3-astra", "claude-opus-5-5",
+                          "relay-alias", "gpt-mapped", "claude-mapped"):
+                api(f"bots/{key}", {"model": model}, "PATCH")
+                prompt = f"Use {model}"
+                assert not turn(key, prompt)
+                assert [(p, b["model"]) for p, b in calls] == [("/mixed/v1/" + MIXED[model][0], model)]
+                if previous:
+                    assert previous in json.dumps(calls[0][1])
+                previous = prompt
+
+        for default, model, paths in [
+            ("claude", "gpt-single", ["chat/completions", "messages"]),
+            ("codex", "claude-single", ["messages", "chat/completions"]),
+            ("claude", "gpt-responses", ["chat/completions", "messages", "responses"]),
+            ("claude", "multi", ["chat/completions", "responses"]),
+        ]:
+            key = mixed[default]
+            api(f"bots/{key}", {"model": model}, "PATCH")
+            assert not turn(key, f"Single protocol {model}")
+            assert [(p, b["model"]) for p, b in calls] == [("/mixed/v1/" + p, model) for p in paths]
+
+        for model, paths in [
+            ("gpt-missing", ["chat/completions", "messages", "responses"]),
+            ("gpt-declared", ["messages"]),
+        ]:
+            key = mixed["claude"]
+            api(f"bots/{key}", {"model": model}, "PATCH")
+            assert not turn(key, f"Missing {model}", expected="failed")
+            assert [(p, b["model"]) for p, b in calls] == [("/mixed/v1/" + p, model) for p in paths]
+
+        pinned = bot("claude", vendor("mixed", "claude", "/v1/messages"))
+        api(f"bots/{pinned}", {"model": "gpt-6.3-astra"}, "PATCH")
+        assert not turn(pinned, "Explicit Messages stays explicit", expected="failed")
+        assert [p for p, _ in calls] == ["/mixed/v1/messages"]
+
+        # This executable is discoverable but cannot answer. An API source
+        # serving both families must not switch transports halfway through.
+        codex = tools / "codex"
+        codex.write_text("#!/bin/sh\ncase \"$*\" in *--version*) echo 'codex-cli 1.0'; exit 0;; esac\nexit 2\n")
+        codex.chmod(0o700)
+        wait_for(lambda: installed("codex"), "Codex install")
+        key = mixed["codex"]
+        for model in ("claude-opus-5-5", "gpt-6.3-astra", "claude-opus-5-5"):
+            api(f"bots/{key}", {"model": model}, "PATCH")
+            assert not turn(key, "With CLI installed " + model)
+            assert [p for p, _ in calls] == ["/mixed/v1/" + MIXED[model][0]]
+        codex.unlink()
 
         key = bot("claude", vendor("switch", "claude", "/anthropic"))
         assert not turn(key, "Before CLI") and len(calls) == 1

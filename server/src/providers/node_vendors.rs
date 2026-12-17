@@ -592,7 +592,14 @@ pub fn node_launch(
         }
     }
     let vendor = saved.vendor;
+    let protocols = match choice.model.as_deref() {
+        Some(model) if vendors::shared_api(&vendor.id, engine, &vendor.base_url) => {
+            vendors::relay_protocols(engine, model, &vendor.models)
+        }
+        _ => Vec::new(),
+    };
     Ok(runner::Vendor {
+        protocols,
         id: vendor.id,
         name: vendor.name,
         base_url: vendor.base_url,
@@ -645,6 +652,29 @@ fn api_node_defaults_stay_with_the_selected_source() {
     assert_eq!(choice.model.as_deref(), Some("gemini-second"));
     assert!(node_launch(&a, &target, "gemini", &mut select(VERTEX)).is_err());
     assert!(node_launch(&a, &target, "opencode", &mut select(GOOGLE)).is_err());
+    a.node_providers
+        .update(&slot(&target, "relay"), |entry| {
+            entry.fields.insert(
+                "vendor".into(),
+                json!({
+                    "vendor":{"id":"relay","name":"Relay","engine":"claude",
+                        "base_url":"https://models.example/v1","api_key":"fixture-key",
+                        "models":[{"id":"alias","supported_endpoint_types":["openai-response"]},{"id":"other"}]},
+                    "choices":{}
+                })
+                .to_string(),
+            );
+        })
+        .unwrap();
+    let mut choice = select("relay");
+    for model in ["alias", "other", "alias"] {
+        choice.model = Some(model.into());
+        let vendor = node_launch(&a, &target, "claude", &mut choice).unwrap();
+        assert_eq!(
+            vendor.protocols.first().copied(),
+            (model == "alias").then_some(crate::api_bridge::Protocol::Responses)
+        );
+    }
     for preset in PRESETS.iter().filter(|p| !is_local_vendor(p.id)) {
         a.node_providers
             .update(&slot(&target, preset.id), |entry| {
