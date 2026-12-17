@@ -191,7 +191,7 @@ Run `python3 scripts/eval-runtime.py --records tasks.jsonl --output results.json
 
 ## Ending a run
 
-A task succeeds only with exit code zero, a successful terminal event and persisted output. Output batches are transactional; a failed batch stops the provider and fails the task. The final state and its event commit together. If even that state cannot be saved, work pauses and the API reports a storage error until storage is repaired and Genmubot restarted. Malformed or interrupted streams fail. A run stops at 30 minutes. Saved output is capped at 64 KiB a line, 10,000 events and 4 MiB a stream.
+A task succeeds only with exit code zero, a successful terminal event and persisted output. Output batches are transactional; a failed batch stops the provider and fails the task. The final state and its event commit together. If even that state cannot be saved, work pauses and the API reports a storage error until storage is repaired and Genmubot restarted. Malformed or interrupted streams fail. A run stops at 30 minutes. Saved output is capped at 64 KiB a line, 10,000 events and 4 MiB a stream. Thinking, signature and tool-input deltas are not saved, and stream frames keep only `type` and `event`.
 
 The daily token setting is checked before a new task starts, using recorded input/output and cache-creation tokens since local midnight; cached reads are excluded. It does not interrupt a running task or guarantee a hard ceiling. Antigravity counts the tokens its stream reports (agy 1.5.25 and newer), like the others. The historical usage chart separately covers local Codex and Claude records.
 

@@ -1281,6 +1281,40 @@ async fn invisible_deltas_do_not_spend_the_delta_allowance() {
 }
 
 #[cfg(test)]
+#[tokio::test]
+async fn a_new_message_does_not_reset_the_delta_allowance() {
+    // The run-wide allowance is the only bound on the deltas a stopped or failed run keeps.
+    let frame = |event: Value| format!("{}\n", json!({"type":"stream_event","event":event}));
+    let start = |id: &str| frame(json!({"type":"message_start","message":{"id":id}}));
+    let text = frame(json!({"type":"content_block_delta","index":0,
+                "delta":{"type":"text_delta","text":"typed"}}));
+    let half = MAX_EVENTS / 2;
+    let bytes = [
+        start("first"),
+        text.repeat(half),
+        start("second"),
+        text.repeat(MAX_EVENTS + 3 - half),
+    ]
+    .concat();
+    let (send, mut received) = mpsc::channel(MAX_EVENTS + 16);
+    pump(
+        bytes.as_bytes(),
+        "output",
+        send,
+        "claude".into(),
+        vec![],
+        None,
+    )
+    .await
+    .unwrap();
+    let mut forwarded = 0;
+    while received.recv().await.is_some() {
+        forwarded += 1;
+    }
+    assert_eq!(forwarded, MAX_EVENTS);
+}
+
+#[cfg(test)]
 mod delta_properties {
     use super::*;
     use proptest::prelude::*;
