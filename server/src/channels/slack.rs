@@ -327,7 +327,7 @@ pub(super) async fn listen(a: App, bot: String, id: String, slack: Slack) {
     let client: Client = Arc::new(slack.clone());
     let mut wait = FIRST_WAIT;
     while serving(&a, &bot, Kind::Slack, &id) {
-        if !a.hooks.policy().accepting_work(&a) {
+        if !a.accepting_work() {
             tokio::time::sleep(SPEAK_EVERY).await;
             continue;
         }

@@ -440,7 +440,7 @@ fn callback_query(update: &Value) -> Option<CallbackQuery> {
 }
 
 async fn handle_callback(a: &App, bot: &str, link_id: &str, api: &Api, cb: CallbackQuery) -> bool {
-    if !a.hooks.policy().accepting_work(a) {
+    if !a.accepting_work() {
         return false;
     }
     let found = link(&a.db(), bot, Kind::Telegram);
@@ -486,7 +486,7 @@ async fn handle_callback(a: &App, bot: &str, link_id: &str, api: &Api, cb: Callb
             format!("⚠️ {reason}")
         }
     };
-    if !a.hooks.policy().accepting_work(a) {
+    if !a.accepting_work() {
         return false;
     }
     if api.text(&owner, &reply).await == Err(401) {
@@ -528,7 +528,7 @@ pub(super) async fn listen(a: App, bot: String, id: String, api: Api) {
         if current.id != id {
             return;
         }
-        if !a.hooks.policy().accepting_work(&a) {
+        if !a.accepting_work() {
             tokio::time::sleep(SPEAK_EVERY).await;
             continue;
         }
@@ -552,7 +552,7 @@ pub(super) async fn listen(a: App, bot: String, id: String, api: Api) {
                     if a.shutting_down.load(Ordering::SeqCst) {
                         return;
                     }
-                    if !a.hooks.policy().accepting_work(&a) {
+                    if !a.accepting_work() {
                         break;
                     }
                     let _ = c.execute(

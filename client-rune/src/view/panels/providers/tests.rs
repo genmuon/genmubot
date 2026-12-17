@@ -528,15 +528,79 @@ fn ollama_and_lmstudio_cards_connect_without_api_key_and_validate_local_url() {
     }
 }
 
+struct CloudWorkbenchSessionHooks;
+impl crate::hooks::SessionHooks for CloudWorkbenchSessionHooks {
+    fn is_remote_workbench(&self, _s: &State) -> bool {
+        true
+    }
+    fn is_cloud_workbench(&self, _s: &State) -> bool {
+        true
+    }
+}
+impl crate::hooks::NavigationHooks for CloudWorkbenchSessionHooks {}
+impl crate::hooks::DecoratorHooks for CloudWorkbenchSessionHooks {}
+impl crate::hooks::RuntimeHooks for CloudWorkbenchSessionHooks {}
+impl crate::hooks::ClientHooks for CloudWorkbenchSessionHooks {
+    fn session(&self) -> &dyn crate::hooks::SessionHooks {
+        self
+    }
+    fn navigation(&self) -> &dyn crate::hooks::NavigationHooks {
+        self
+    }
+    fn decorators(&self) -> &dyn crate::hooks::DecoratorHooks {
+        self
+    }
+    fn runtime(&self) -> &dyn crate::hooks::RuntimeHooks {
+        self
+    }
+}
+
 #[test]
-fn local_presets_are_hidden_on_team_company_remote_and_isolated_catalogues() {
+fn allows_local_presets_on_local_workbench_and_execution_nodes_but_hides_on_cloud_and_team_hosts() {
     let presets = json!([
         {"id": "openai", "name": "OpenAI", "engine": "codex", "keys_page": "https://platform.openai.com/api-keys"},
         {"id": "ollama", "name": "Ollama", "engine": "codex", "keys_page": "https://ollama.com", "key_optional": true},
         {"id": "lmstudio", "name": "LM Studio", "engine": "codex", "keys_page": "https://lmstudio.ai", "key_optional": true}
     ]);
 
-    // 1. Team member on primary
+    // 1. Local personal workbench (team == None, providers_computer == None, is_cloud_workbench == false) -> true
+    let mut local = State {
+        ready: true,
+        fixture: true,
+        panel: Some("providers".into()),
+        ..State::default()
+    };
+    local.panel_cache.insert(
+        "/providers".into(),
+        json!({"providers": [], "presets": presets.clone(), "vendors": []}),
+    );
+    assert!(allows_local_presets(&local));
+    let (unlisted, _) = unlisted_vendors(&local, local.providers_data());
+    assert!(unlisted.iter().any(|p| p["id"] == "ollama"));
+    assert!(unlisted.iter().any(|p| p["id"] == "lmstudio"));
+
+    // 2. Headless Personal Cloud Workbench (team == None, providers_computer == None, is_cloud_workbench == true) -> false
+    let mut cloud = State {
+        ready: true,
+        fixture: true,
+        panel: Some("providers".into()),
+        hooks: std::sync::Arc::new(CloudWorkbenchSessionHooks),
+        ..State::default()
+    };
+    cloud.panel_cache.insert(
+        "/providers".into(),
+        json!({"providers": [], "presets": presets.clone(), "vendors": []}),
+    );
+    assert!(!allows_local_presets(&cloud));
+    let (unlisted, _) = unlisted_vendors(&cloud, cloud.providers_data());
+    assert!(unlisted.iter().all(|p| !vendor::is_local_preset(p)));
+    cloud
+        .edits
+        .insert("providers-open".into(), TextEdit::new("ollama"));
+    let rt = render_providers(cloud);
+    assert!(rt.find("vendor-save-ollama").is_none());
+
+    // Team primary host (team == Some, providers_computer == None) -> false
     let mut team_state = State {
         ready: true,
         fixture: true,
@@ -548,55 +612,58 @@ fn local_presets_are_hidden_on_team_company_remote_and_isolated_catalogues() {
         "/providers".into(),
         json!({"providers": [], "presets": presets.clone(), "vendors": []}),
     );
+    assert!(!allows_local_presets(&team_state));
     let (unlisted, _) = unlisted_vendors(&team_state, team_state.providers_data());
     assert!(unlisted.iter().all(|p| !vendor::is_local_preset(p)));
-    team_state
-        .edits
-        .insert("providers-open".into(), TextEdit::new("ollama"));
-    let rt = render_providers(team_state);
-    assert!(rt.find("vendor-save-ollama").is_none());
 
-    // 2. Company catalogue on primary
-    let mut company_state = State {
+    // 3. Desktop execution node (providers_computer == Some("mac-1"), even on Cloud Workbench or Team!) -> true
+    let mut cloud_node = State {
         ready: true,
         fixture: true,
         panel: Some("providers".into()),
+        providers_computer: Some("mac-1".into()),
+        hooks: std::sync::Arc::new(CloudWorkbenchSessionHooks),
         ..State::default()
     };
-    company_state.panel_cache.insert(
-        "/providers".into(),
-        json!({"company": true, "providers": [], "presets": presets.clone(), "vendors": []}),
+    cloud_node.panel_cache.insert(
+        "/providers?computer=mac-1".into(),
+        json!({
+            "isolated_primary": false,
+            "node_vendors": true,
+            "providers": [],
+            "presets": presets.clone(),
+            "vendors": []
+        }),
     );
-    let (unlisted, _) = unlisted_vendors(&company_state, company_state.providers_data());
-    assert!(unlisted.iter().all(|p| !vendor::is_local_preset(p)));
+    assert!(allows_local_presets(&cloud_node));
+    let (unlisted, _) = unlisted_vendors(&cloud_node, cloud_node.providers_data());
+    assert!(unlisted.iter().any(|p| p["id"] == "ollama"));
+    assert!(unlisted.iter().any(|p| p["id"] == "lmstudio"));
+    cloud_node
+        .edits
+        .insert("providers-open".into(), TextEdit::new("ollama"));
+    let rt = render_providers(cloud_node);
+    assert!(rt.find("vendor-save-ollama").is_some());
 
-    // 3. Remote work computer & isolated primary
-    for isolated in [false, true] {
-        let mut remote = State {
-            ready: true,
-            fixture: true,
-            panel: Some("providers".into()),
-            providers_computer: Some("studio".into()),
-            ..State::default()
-        };
-        remote.panel_cache.insert(
-            "/providers?computer=studio".into(),
-            json!({
-                "isolated_primary": isolated,
-                "node_vendors": true,
-                "providers": [],
-                "presets": presets.clone(),
-                "vendors": []
-            }),
-        );
-        let (unlisted, _) = unlisted_vendors(&remote, remote.providers_data());
-        assert!(unlisted.iter().all(|p| !vendor::is_local_preset(p)));
-        remote
-            .edits
-            .insert("providers-open".into(), TextEdit::new("ollama"));
-        let rt = render_providers(remote);
-        assert!(rt.find("vendor-save-ollama").is_none());
-    }
+    let mut team_node = State {
+        ready: true,
+        fixture: true,
+        panel: Some("providers".into()),
+        providers_computer: Some("mac-1".into()),
+        ..State::default()
+    };
+    team_node.boot["team"] = json!({"user": "owner", "admin": true});
+    team_node.panel_cache.insert(
+        "/providers?computer=mac-1".into(),
+        json!({
+            "isolated_primary": false,
+            "node_vendors": true,
+            "providers": [],
+            "presets": presets,
+            "vendors": []
+        }),
+    );
+    assert!(allows_local_presets(&team_node));
 }
 
 #[test]

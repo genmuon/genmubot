@@ -1437,43 +1437,86 @@ impl MutationJob {
                 s.usage.budget_error = Some(msg.to_owned());
                 true
             }),
-            action @ (Action::CreateBackup { .. } | Action::DeleteBackup { .. }) => {
+            action @ (Action::CreateBackup { .. }
+            | Action::DeleteBackup { .. }
+            | Action::ImportBackup { .. }) => {
+                let imported = matches!(action, Action::ImportBackup { .. });
                 let created = matches!(action, Action::CreateBackup { .. });
-                Self::base(
-                    MutationSlot::Blocking,
-                    WorkerRefresh::LISTS_AND_CHAT,
-                    move |ctx| {
-                        let result = ctx.run_mutate(action);
-                        if result.is_ok() {
-                            let backups = crate::view::panels::storage::BACKUPS;
+                let refresh = if imported {
+                    WorkerRefresh::WAITING
+                } else {
+                    WorkerRefresh::LISTS_AND_CHAT
+                };
+                Self::base(MutationSlot::Blocking, refresh, move |ctx| {
+                    let result = ctx.run_mutate(action);
+                    if result.is_ok() {
+                        let backups = crate::view::panels::storage::BACKUPS;
+                        if imported {
+                            ctx.after_backup_imported();
+                        } else {
                             ctx.refresh_panel(backups, backups);
                         }
-                        let reply = result.map(|_| ());
-                        Ok(UiApply::for_session(session, move |s| {
-                            s.backup_busy = false;
-                            s.backup_delete_confirm = None;
-                            match reply {
-                                Ok(()) => {
-                                    s.backup_error = None;
-                                    if s.panel_cache.contains_key(USAGE_STORAGE)
-                                        && !s.usage.storage_pending
-                                    {
+                    }
+                    let reply = result.map(|_| ());
+                    Ok(UiApply::for_session(session, move |s| {
+                        s.backup_busy = false;
+                        s.backup_delete_confirm = None;
+                        s.backup_import_confirm = None;
+                        match reply {
+                            Ok(()) => {
+                                s.backup_error = None;
+                                if imported {
+                                    let had_usage_storage =
+                                        s.panel_cache.contains_key(USAGE_STORAGE);
+                                    let keep_backups =
+                                        s.panel_cache.remove(crate::view::panels::storage::BACKUPS);
+                                    let keep_settings = s.panel_cache.remove("/settings");
+                                    s.panel_cache.clear();
+                                    if let Some(v) = keep_backups {
+                                        s.panel_cache.insert(
+                                            crate::view::panels::storage::BACKUPS.into(),
+                                            v,
+                                        );
+                                    }
+                                    if let Some(v) = keep_settings {
+                                        s.panel_cache.insert("/settings".into(), v);
+                                    }
+                                    if had_usage_storage && !s.usage.storage_pending {
                                         s.usage.storage_pending = true;
                                         s.usage.storage_error = None;
                                         s.dispatch(Action::ReadPanel(USAGE_STORAGE.into()));
                                     }
-                                    s.notice = Some(crate::theme::tr(if created {
-                                        "备份已创建"
-                                    } else {
-                                        "备份已删除"
-                                    }));
+                                    if s.panel.as_deref()
+                                        == Some(crate::view::panels::storage::PAGE)
+                                        && crate::view::panels::storage::personal_desktop(s)
+                                    {
+                                        s.with_hooks(|h, s| {
+                                            h.navigation().on_surface_opened(
+                                                s,
+                                                crate::view::panels::storage::PAGE,
+                                            );
+                                        });
+                                    }
+                                } else if s.panel_cache.contains_key(USAGE_STORAGE)
+                                    && !s.usage.storage_pending
+                                {
+                                    s.usage.storage_pending = true;
+                                    s.usage.storage_error = None;
+                                    s.dispatch(Action::ReadPanel(USAGE_STORAGE.into()));
                                 }
-                                Err(error) => s.backup_error = Some(error),
+                                s.notice = Some(crate::theme::tr(if imported {
+                                    "备份已导入"
+                                } else if created {
+                                    "备份已创建"
+                                } else {
+                                    "备份已删除"
+                                }));
                             }
-                            true
-                        }))
-                    },
-                )
+                            Err(error) => s.backup_error = Some(error),
+                        }
+                        true
+                    }))
+                })
                 .with_fail(|s, msg| {
                     s.backup_busy = false;
                     s.backup_error = Some(msg.to_owned());
@@ -3028,7 +3071,7 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
             | Action::SaveRoom { id: Some(id), .. }
             | Action::SetRoomMode { id, .. }
             | Action::SummarizeRoom { id, .. } => state.computer_move_pending(id),
-            Action::AccountSignOut | Action::MoveSpace(_) => {
+            Action::AccountSignOut | Action::MoveSpace(_) | Action::ImportBackup { .. } => {
                 !state.pending_computer_moves.is_empty()
             }
             Action::Ext(ext) if ext.waits_for_computers => !state.pending_computer_moves.is_empty(),
@@ -3321,6 +3364,14 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                         crate::desktop::downloads::request_view(state, route, &name, tx);
                     }
                 }
+                changed = true;
+            }
+            Action::ExportBackup { id } => {
+                crate::desktop::downloads::request_backup_archive(state, &id, tx);
+                changed = true;
+            }
+            Action::PickImportBackup => {
+                crate::view::panels::storage::pick_import_backup(state, tx);
                 changed = true;
             }
             Action::OpenUrl(url) => {
@@ -4320,9 +4371,6 @@ fn apply_connected(state: &mut State, session: u32) -> bool {
             state.with_hooks(|h, s| {
                 h.navigation()
                     .on_surface_opened(s, crate::view::panels::storage::PAGE);
-                if !h.policy().primary_server_always_local {
-                    s.dispatch(Action::ReadPanel(crate::view::panels::storage::PATH.into()));
-                }
             });
         }
     }
@@ -4449,6 +4497,7 @@ fn apply_session_reset(state: &mut State) -> bool {
     state.usage.export_busy = false;
     state.backup_busy = false;
     state.backup_delete_confirm = None;
+    state.backup_import_confirm = None;
     state.backup_error = None;
     if !state.snapshot_preview {
         state.threads.clear();

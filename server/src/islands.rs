@@ -1558,7 +1558,7 @@ pub fn spawn_scheduler(a: App) {
             if a.shutting_down.load(std::sync::atomic::Ordering::SeqCst) {
                 return;
             }
-            if !a.hooks.policy().accepting_work(&a) {
+            if !a.accepting_work() {
                 continue;
             }
             let due: Vec<(String, Stored)> = {
@@ -1581,7 +1581,7 @@ pub fn spawn_scheduler(a: App) {
                     .collect()
             };
             for (id, s) in due {
-                if !a.hooks.policy().accepting_work(&a) {
+                if !a.accepting_work() {
                     break;
                 }
                 run_due(&a, &mut last, id, s).await;
@@ -1615,7 +1615,7 @@ async fn run_schedule(a: &App, id: &str, s: Stored) -> Result<ScheduleOutcome, S
     if !bot_config::widgets_enabled(&a.read_db(), &s.bot) {
         return Ok(ScheduleOutcome::Deferred);
     }
-    let Ok(_active) = a.hooks.policy().admit_unqueued(a) else {
+    let Ok(_active) = a.admit_unqueued() else {
         return Ok(ScheduleOutcome::Deferred);
     };
     let Ok(policy) = a.hooks.policy().launch_policy(a) else {

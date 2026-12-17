@@ -212,7 +212,7 @@ pub(super) async fn listen(a: App, bot: String, id: String, discord: Discord) {
     let client: Client = Arc::new(discord.clone());
     let mut wait = FIRST_WAIT;
     while serving(&a, &bot, Kind::Discord, &id) {
-        if !a.hooks.policy().accepting_work(&a) {
+        if !a.accepting_work() {
             tokio::time::sleep(SPEAK_EVERY).await;
             continue;
         }

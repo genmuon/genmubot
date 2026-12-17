@@ -5174,3 +5174,26 @@ fn model_history_restores_only_bounded_keys_and_clears_on_session_change() {
     reset_business_state(&mut restored);
     assert!(restored.model_history.is_empty());
 }
+
+#[test]
+fn import_backup_rolls_back_when_unconnected_and_waits_for_computer_moves() {
+    let (mut state, _commands, _events) = connected();
+    state.ready = false;
+    state.backup_busy = true;
+    state.dispatch(Action::ImportBackup {
+        path: "/tmp/archive.tar.gz".into(),
+    });
+    poll_once(&mut state);
+    assert!(!state.backup_busy);
+    assert!(state.backup_error.is_some());
+
+    // While a Bot computer move is in flight, ImportBackup is rejected cleanly without wedging.
+    state.ready = true;
+    state.backup_error = None;
+    state.pending_computer_moves.insert("b1".into(), 99);
+    state.dispatch(Action::ImportBackup {
+        path: "/tmp/archive.tar.gz".into(),
+    });
+    poll_once(&mut state);
+    assert!(state.error.is_some());
+}

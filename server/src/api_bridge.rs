@@ -307,10 +307,17 @@ impl Config {
 /// Claude Code adds /v1 itself. Use the same root for discovery and Messages.
 pub(crate) fn anthropic_root(base_url: &str) -> &str {
     let base = base_url.trim().trim_end_matches('/');
-    base.strip_suffix("/v1/messages")
-        .or_else(|| base.strip_suffix("/v1"))
-        .filter(|root| !root.ends_with('/'))
-        .unwrap_or(base)
+    let mut root = base
+        .strip_suffix("/v1/messages")
+        .filter(|prefix| !prefix.ends_with('/'))
+        .unwrap_or(base);
+    while let Some(prefix) = root
+        .strip_suffix("/v1")
+        .filter(|prefix| !prefix.ends_with('/'))
+    {
+        root = prefix;
+    }
+    root
 }
 
 // OpenRouter implements Messages but authenticates as a Bearer gateway.

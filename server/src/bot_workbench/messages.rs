@@ -782,7 +782,7 @@ async fn send_as(
                 "服务器正在关闭".into(),
             ));
         }
-        a.hooks.policy().require_admission(&a)?;
+        a.require_admission()?;
         a.hooks.policy().require_policy(&a)?;
         let bot = bot(&a, &tx, &bot_id)?;
         room = bot["provider"] == rooms::PROVIDER;
@@ -1261,7 +1261,7 @@ pub(crate) fn follow_up_at_checkpoint(
     if supplement_target(&tx, bot, &thread, author.as_deref())?.as_deref() != Some(active) {
         return Ok(Value::Null);
     }
-    a.hooks.policy().require_admission(a)?;
+    a.require_admission()?;
     a.hooks.policy().require_policy(a)?;
     let receipt = &ids[0];
     for id in &ids {
@@ -1434,7 +1434,7 @@ pub async fn edit_queued(
             return Err(conflict("排队消息已在别处修改，请重新打开。"));
         }
         let policy = a.hooks.policy();
-        policy.require_admission(&a)?;
+        a.require_admission()?;
         policy.require_policy(&a)?;
         let author = policy.author(&a, &headers).map(|(user, _)| user);
         let by = author.as_deref();
@@ -1475,6 +1475,8 @@ pub async fn edit_queued(
             })?;
         }
     } else if edit.resume {
+        a.require_admission()?;
+        a.hooks.policy().require_policy(&a)?;
         if edit.expected != current || edit.content != current {
             return Err(conflict("排队消息已在别处修改，请重新打开。"));
         }

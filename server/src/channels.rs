@@ -1373,7 +1373,7 @@ async fn hear_incoming(
     heard: Heard,
     allow_bare_approval: bool,
 ) -> bool {
-    if !a.hooks.policy().accepting_work(a) {
+    if !a.accepting_work() {
         return false;
     }
     let kind = client_kind(client);
@@ -1408,7 +1408,7 @@ async fn hear_incoming(
     }
     let mark_seen = || {
         let c = a.db();
-        if !a.hooks.policy().accepting_work(a) {
+        if !a.accepting_work() {
             return false;
         }
         let _ = c.execute(
@@ -1500,7 +1500,7 @@ async fn hear_incoming(
         }
     }
     // A backend retiring mid-message leaves it for the next one to hear again.
-    if !a.hooks.policy().accepting_work(a) {
+    if !a.accepting_work() {
         return false;
     }
     if let Some(reason) = refused {
@@ -1867,14 +1867,14 @@ async fn try_channel_approval(
     match resolution {
         Resolution::NotHandled => ChannelApprovalOutcome::NotHandled,
         Resolution::Notice(msg) => {
-            if !a.hooks.policy().accepting_work(a) {
+            if !a.accepting_work() {
                 return ChannelApprovalOutcome::Broken;
             }
             let _ = record_approval_message(&a.db(), link_id, msg_id, "", "notice");
             send_channel_notice(a, link_id, client, owner, &msg).await
         }
         Resolution::Execute(action_id) => {
-            if !a.hooks.policy().accepting_work(a) {
+            if !a.accepting_work() {
                 return ChannelApprovalOutcome::Broken;
             }
             let approve = decision.kind == ChannelDecisionKind::Approve;
@@ -1891,7 +1891,7 @@ async fn try_channel_approval(
                 Ok(receipt) => receipt,
                 Err(reason) => format!("⚠️ {reason}"),
             };
-            if !a.hooks.policy().accepting_work(a) {
+            if !a.accepting_work() {
                 return ChannelApprovalOutcome::Broken;
             }
             send_channel_notice(a, link_id, client, owner, &reply).await

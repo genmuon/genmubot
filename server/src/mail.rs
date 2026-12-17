@@ -2518,9 +2518,7 @@ pub fn spawn_watch(a: App) {
                 return;
             }
             prune_idle();
-            if !a.hooks.policy().accepting_work(&a)
-                || !a.hooks.policy().connector_allowed(&a, CONNECTOR)
-            {
+            if !a.accepting_work() || !a.hooks.policy().connector_allowed(&a, CONNECTOR) {
                 continue;
             }
             for m in accounts(&a.connectors.store) {
@@ -2610,7 +2608,7 @@ pub struct ClientMailSource {
 /// Only the task queued for this inbox batch may act on one of its fetched messages.
 pub fn client_mail(a: &App, bot: &str, task: &str, id: &str) -> Result<ClientMailSource, String> {
     let denied = || "只能用当前收件任务获准处理的新邮件维护客户".to_owned();
-    if !a.hooks.policy().accepting_work(a) || !a.hooks.policy().connector_allowed(a, CONNECTOR) {
+    if !a.accepting_work() || !a.hooks.policy().connector_allowed(a, CONNECTOR) {
         return Err(denied());
     }
     let c = a.db();
@@ -2671,7 +2669,7 @@ fn current_inbox_account(a: &App, island: &str, fingerprint: &str) -> Option<Acc
     account.allow_loopback_plain = allow_loopback_plain(a);
     (!account.pop
         && watch_fingerprint(&account) == fingerprint
-        && a.hooks.policy().accepting_work(a)
+        && a.accepting_work()
         && mail_exists(&a.db(), island).is_ok())
     .then_some(account)
 }
@@ -2707,7 +2705,7 @@ fn watch_fingerprint(account: &Account) -> String {
 
 fn watch_is_current(a: &App, island: &str, binding: &WatchBinding) -> bool {
     let c = a.db();
-    a.hooks.policy().accepting_work(a)
+    a.accepting_work()
         && a.hooks.policy().connector_allowed(a, CONNECTOR)
         && a.connectors.store.with_entry(&key(island), |entry| {
             entry.is_some_and(|entry| binding.is_current(a, &c, island, &entry.fields))
@@ -2751,7 +2749,7 @@ fn save_watch(
     let saved = {
         let mut c = a.db.lock().unwrap();
         a.connectors.store.update_existing(&key(island), |entry| {
-            if !a.hooks.policy().accepting_work(a)
+            if !a.accepting_work()
                 || !a.hooks.policy().connector_allowed(a, CONNECTOR)
                 || !binding.is_current(a, &c, island, &entry.fields)
             {

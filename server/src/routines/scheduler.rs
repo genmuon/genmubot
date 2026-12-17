@@ -321,7 +321,7 @@ pub fn tick(a: &App, at: i64) -> rusqlite::Result<()> {
     {
         let mut c = a.db();
         // Retirement also takes the DB lock. Leave due slots for the next backend.
-        if !a.hooks.policy().accepting_work(a) {
+        if !a.accepting_work() {
             return Ok(());
         }
         notice(&c, a.space.live.changed(), at)?;

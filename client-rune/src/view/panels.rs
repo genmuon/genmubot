@@ -452,7 +452,8 @@ pub fn step_back(s: &mut State) -> bool {
         return true;
     }
     let before = s.edits.len();
-    let had_confirm = s.backup_delete_confirm.take().is_some();
+    let had_confirm =
+        s.backup_delete_confirm.take().is_some() || s.backup_import_confirm.take().is_some();
     let had_budget_edit = std::mem::take(&mut s.usage.budget_editing);
     if had_budget_edit {
         s.usage.budget_error = None;

@@ -191,11 +191,8 @@ fn isolated_primary(s: &State) -> bool {
 }
 
 fn allows_local_presets(s: &State) -> bool {
-    let data = s.providers_data();
-    s.team().is_none()
-        && s.providers_computer.is_none()
-        && data["company"] != true
-        && data["isolated_primary"] != true
+    s.providers_computer.is_some()
+        || (s.team().is_none() && !s.hooks.session().is_cloud_workbench(s))
 }
 
 /// One tab per computer the owner signed in on (work computers): each has its own CLIs, sign-ins

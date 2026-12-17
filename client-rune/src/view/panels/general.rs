@@ -325,12 +325,12 @@ pub(super) fn general(s: &State, k: &Kit) -> El {
     let mut advanced_rows = Vec::new();
     if let (Some("macos"), Some(stay)) = (machine["os"].as_str(), s.boot["stay_online"].as_bool()) {
         advanced_rows.push(setting_row_hint(
-            "保持主服务器在线",
+            "保持这台电脑在线",
             "常驻阻止电脑休眠，让其他设备和外部消息通道随时可用",
             switch(
                 k,
                 "general-stay-online",
-                "保持主服务器在线",
+                "保持这台电脑在线",
                 stay,
                 !s.ready || s.busy,
                 move |s| s.dispatch(Action::SaveSettings(json!({"stay_online": !stay}))),

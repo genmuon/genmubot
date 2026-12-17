@@ -9,7 +9,7 @@ use rusqlite::{Connection, OpenFlags};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard};
 
 const MAX_IDLE_READERS_SERVER: usize = 4;
 const MAX_IDLE_READERS_DESKTOP: usize = 2;
@@ -20,7 +20,7 @@ pub struct ReadDbPool {
 }
 
 struct ReadDbPoolInner {
-    path: Option<PathBuf>,
+    path: RwLock<Option<PathBuf>>,
     max_idle: usize,
     generation: AtomicU64,
     idle: Mutex<Vec<Connection>>,
@@ -32,7 +32,7 @@ struct ReadDbPoolInner {
 impl Default for ReadDbPoolInner {
     fn default() -> Self {
         Self {
-            path: None,
+            path: RwLock::new(None),
             max_idle: MAX_IDLE_READERS_SERVER,
             generation: AtomicU64::new(0),
             idle: Mutex::new(Vec::new()),
@@ -40,6 +40,21 @@ impl Default for ReadDbPoolInner {
             fallback_seq: AtomicU64::new(1),
         }
     }
+}
+
+fn wal_path_for(c: &Connection) -> Option<PathBuf> {
+    let is_wal = c
+        .pragma_query_value(None, "journal_mode", |r| r.get::<_, String>(0))
+        .map(|mode| mode.eq_ignore_ascii_case("wal"))
+        .unwrap_or(false);
+    is_wal
+        .then(|| {
+            c.path()
+                .map(str::trim)
+                .filter(|p| !p.is_empty() && *p != ":memory:")
+                .map(PathBuf::from)
+        })
+        .flatten()
 }
 
 impl ReadDbPool {
@@ -56,21 +71,10 @@ impl ReadDbPool {
     }
 
     fn with_max_idle(c: &Connection, max_idle: usize) -> Self {
-        let is_wal = c
-            .pragma_query_value(None, "journal_mode", |r| r.get::<_, String>(0))
-            .map(|mode| mode.eq_ignore_ascii_case("wal"))
-            .unwrap_or(false);
-        let path = is_wal
-            .then(|| {
-                c.path()
-                    .map(str::trim)
-                    .filter(|p| !p.is_empty() && *p != ":memory:")
-                    .map(PathBuf::from)
-            })
-            .flatten();
+        let path = wal_path_for(c);
         Self {
             inner: Arc::new(ReadDbPoolInner {
-                path,
+                path: RwLock::new(path),
                 max_idle,
                 generation: AtomicU64::new(0),
                 idle: Mutex::new(Vec::new()),
@@ -80,27 +84,31 @@ impl ReadDbPool {
         }
     }
 
-    /// Acquires a read-only connection from the pool when backed by a WAL file, or falls back to
-    /// locking `writer` for `:memory:` / non-WAL databases (or if opening the file fails).
+    fn current_path(&self) -> RwLockReadGuard<'_, Option<PathBuf>> {
+        self.inner.path.read().unwrap_or_else(|poisoned| {
+            self.inner.path.clear_poison();
+            poisoned.into_inner()
+        })
+    }
+
     pub fn acquire<'a>(&'a self, writer: &'a Mutex<Connection>) -> ReadGuard<'a> {
-        let Some(path) = self.inner.path.as_deref() else {
+        let binding = self.current_path();
+        let Some(path) = binding.as_deref() else {
+            drop(binding);
             return ReadGuard::Writer(lock_writer(writer));
         };
         let (generation, idle_conn) = self.take_idle();
-        if let Some(conn) = idle_conn {
-            return ReadGuard::Pooled {
+        match idle_conn.or_else(|| open_reader(path).ok()) {
+            Some(conn) => ReadGuard::Pooled {
                 pool: self,
                 generation,
                 conn: Some(conn),
-            };
-        }
-        match open_reader(path) {
-            Ok(conn) => ReadGuard::Pooled {
-                pool: self,
-                generation,
-                conn: Some(conn),
+                binding,
             },
-            Err(_) => ReadGuard::Writer(lock_writer(writer)),
+            None => {
+                drop(binding);
+                ReadGuard::Writer(lock_writer(writer))
+            }
         }
     }
 
@@ -116,11 +124,32 @@ impl ReadDbPool {
         *vc = None;
     }
 
+    /// The caller holds the writer. Never wait for an active reader that may need it.
+    pub(crate) fn try_pause(&self) -> bool {
+        let Ok(mut binding) = self.inner.path.try_write() else {
+            return false;
+        };
+        *binding = None;
+        self.reset();
+        true
+    }
+
+    pub(crate) fn rebind(&self, c: &Connection) {
+        let mut binding = self.inner.path.write().unwrap_or_else(|poisoned| {
+            self.inner.path.clear_poison();
+            poisoned.into_inner()
+        });
+        self.reset();
+        *binding = wal_path_for(c);
+    }
+
     /// Returns a monotonic `(pool_generation, change_counter)` token that advances on every
     /// committed SQLite write without contending on the writer lock for WAL file databases.
     pub fn db_change_token(&self, writer: &Mutex<Connection>) -> (u64, u64) {
         let generation = self.inner.generation.load(Ordering::SeqCst);
-        let Some(path) = self.inner.path.as_deref() else {
+        let binding = self.current_path();
+        let Some(path) = binding.as_deref() else {
+            drop(binding);
             let guard = lock_writer(writer);
             return (generation, guard.total_changes());
         };
@@ -182,6 +211,7 @@ pub enum ReadGuard<'a> {
         pool: &'a ReadDbPool,
         generation: u64,
         conn: Option<Connection>,
+        binding: RwLockReadGuard<'a, Option<PathBuf>>,
     },
     Writer(MutexGuard<'a, Connection>),
 }
@@ -203,6 +233,7 @@ impl Drop for ReadGuard<'_> {
             pool,
             generation,
             conn,
+            ..
         } = self
         {
             if let Some(conn) = conn.take() {

@@ -490,6 +490,23 @@ pub trait SessionHooks: Send + Sync {
     fn team_account_label<'a>(&self, _s: &'a State) -> Option<&'a str> {
         None
     }
+
+    /// True when the active workbench runs on a remote server (Cloud Workbench, remote PC/NAS, or Team)
+    /// rather than this device's own local backend.
+    fn is_remote_workbench(&self, s: &State) -> bool {
+        let policy = s.hooks.policy();
+        !crate::view::panels::storage::personal_desktop(s)
+            || (!policy.primary_server_always_local
+                && policy
+                    .primary_server_path
+                    .and_then(|path| s.panel_cache.get(path))
+                    .is_none_or(|progress| progress["here"] != true))
+    }
+
+    /// True when the active workbench is a headless Personal Cloud Workbench VM.
+    fn is_cloud_workbench(&self, _s: &State) -> bool {
+        false
+    }
 }
 
 /// Company stage, management pages, overlays, and record navigation returned by [`NavigationHooks::company_stage`].
@@ -512,7 +529,10 @@ pub trait CompanyStageHooks: Send + Sync {
 /// Edition-specific navigation visibility, panel rendering, and panel-open side effects.
 pub trait NavigationHooks: Send + Sync {
     fn on_surface_opened(&self, s: &mut State, surface: &str) {
-        if surface == crate::view::panels::storage::PAGE {
+        if surface == crate::view::panels::storage::PAGE
+            && crate::view::panels::storage::personal_desktop(s)
+            && !s.hooks.session().is_remote_workbench(s)
+        {
             s.dispatch(Action::ReadPanel(crate::view::panels::storage::PATH.into()));
         }
     }
@@ -904,6 +924,11 @@ mod tests {
         assert!(!policy.startup_updates_enabled);
         assert!(hooks.session().allows_startup_snapshot(Path::new("/tmp")));
         assert!(hooks.session().team_login().is_none());
+        assert_eq!(
+            hooks.session().is_remote_workbench(&State::default()),
+            crate::view::quota::PHONE
+        );
+        assert!(!hooks.session().is_cloud_workbench(&State::default()));
         assert!(policy.local_only_skips_login);
         assert!(!policy.shows_owned_team_management);
         assert!(!policy.shows_account_entry);
@@ -926,6 +951,59 @@ mod tests {
         assert!(!hooks.decorators().cat_account_available(&State::default()));
         assert!(hooks.decorators().approval_card(&Value::Null).is_none());
         assert!(hooks.decorators().receipt_route(1).is_none());
+    }
+
+    #[test]
+    fn only_a_confirmed_local_primary_can_read_personal_folders() {
+        use crate::view::panels::storage;
+        const ROUTE: &str = "/test/primary";
+        struct Routed;
+        impl ClientHooks for Routed {
+            fn policy(&self) -> &'static EditionPolicy {
+                &EditionPolicy {
+                    primary_server_always_local: false,
+                    primary_server_path: Some(ROUTE),
+                    ..EditionPolicy::OSS
+                }
+            }
+            fn session(&self) -> &dyn SessionHooks {
+                &NoopClientHooks
+            }
+            fn navigation(&self) -> &dyn NavigationHooks {
+                &NoopClientHooks
+            }
+            fn decorators(&self) -> &dyn DecoratorHooks {
+                &NoopClientHooks
+            }
+            fn runtime(&self) -> &dyn RuntimeHooks {
+                &NoopClientHooks
+            }
+        }
+
+        for team in [false, true] {
+            for here in [None, Some(false), Some(true)] {
+                let mut s = State {
+                    hooks: Arc::new(Routed),
+                    ..State::default()
+                };
+                if team {
+                    s.boot["team"] = serde_json::json!({"user":"owner"});
+                }
+                if let Some(local) = here {
+                    s.panel_cache
+                        .insert(ROUTE.into(), serde_json::json!({"here":local}));
+                }
+                s.with_hooks(|h, s| h.navigation().on_surface_opened(s, storage::PAGE));
+                let local = !team && !crate::view::quota::PHONE && here == Some(true);
+                assert_eq!(!s.hooks.session().is_remote_workbench(&s), local);
+                assert_eq!(
+                    s.actions
+                        .iter()
+                        .any(|a| matches!(a, Action::ReadPanel(p) if p == storage::PATH)),
+                    local
+                );
+            }
+        }
     }
 
     #[test]

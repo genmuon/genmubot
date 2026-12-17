@@ -1032,6 +1032,13 @@ pub enum Action {
     DeleteBackup {
         id: String,
     },
+    ExportBackup {
+        id: String,
+    },
+    PickImportBackup,
+    ImportBackup {
+        path: String,
+    },
     AccountSignOut,
     Team {
         path: String,
@@ -1165,6 +1172,7 @@ impl Action {
                 | Self::SaveUsageBudget { .. }
                 | Self::CreateBackup { .. }
                 | Self::DeleteBackup { .. }
+                | Self::ImportBackup { .. }
                 | Self::AccountSignOut
                 | Self::Team { .. }
                 | Self::ProviderOperation { .. }
@@ -1420,6 +1428,7 @@ pub struct State {
     pub backup_include_space: bool,
     pub backup_busy: bool,
     pub backup_delete_confirm: Option<String>,
+    pub backup_import_confirm: Option<String>,
     pub backup_error: Option<String>,
     pub pending: HashMap<String, Vec<String>>,
     pub ready: bool,
@@ -1737,6 +1746,7 @@ impl Default for State {
             backup_include_space: false,
             backup_busy: false,
             backup_delete_confirm: None,
+            backup_import_confirm: None,
             backup_error: None,
             pending: HashMap::new(),
             ready: false,

@@ -5,11 +5,11 @@ use crate::attachments::workspace_files as workspace_fs;
 use crate::service;
 use rusqlite::Connection;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     error::Error,
     fs, io,
     path::{Path, PathBuf},
-    sync::{Arc, LazyLock, Mutex, MutexGuard, TryLockError},
+    sync::{Arc, Condvar, LazyLock, Mutex},
     time::{Duration, Instant, SystemTime},
 };
 
@@ -26,16 +26,18 @@ const MAX_DIR_DEPTH: usize = 64;
 const DIR_SIZE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_SIZE_CACHE: usize = 256;
 pub const ROUTE: &str = "/api/backups";
+pub const ARCHIVE_LIMIT: usize = 512 * 1024 * 1024;
+const MAX_ARCHIVE_ENTRIES: usize = 65_536;
+const MAX_DECOMPRESSED_STREAM: u64 = (ARCHIVE_LIMIT as u64) + 64 * 1024 * 1024;
 pub(crate) const WORK_ELSEWHERE: &str = "computer-folders";
 
-static BACKUP_LOCK: Mutex<()> = Mutex::new(());
+static BACKUP_LOCK: LazyLock<(Mutex<HashSet<PathBuf>>, Condvar)> = LazyLock::new(Default::default);
 type DirSizeCache = HashMap<PathBuf, (Option<SystemTime>, u64)>;
 static DIR_SIZE_CACHE: LazyLock<Mutex<DirSizeCache>> = LazyLock::new(Default::default);
 type ListSnapshot = Arc<Vec<BackupEntry>>;
-#[allow(clippy::type_complexity)]
-static LIST_IN_FLIGHT: LazyLock<
-    Mutex<Option<tokio::sync::watch::Receiver<Option<Result<ListSnapshot, ()>>>>>,
-> = LazyLock::new(Default::default);
+type ListWatchMap =
+    HashMap<PathBuf, tokio::sync::watch::Receiver<Option<Result<ListSnapshot, ()>>>>;
+static LIST_IN_FLIGHT: LazyLock<Mutex<ListWatchMap>> = LazyLock::new(Default::default);
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 /// A restart loop on a failing upgrade asks again every few seconds; a failed upgrade rolls
 /// back, so a copy from within the hour does if nothing was written since it was started.
@@ -49,6 +51,8 @@ const USAGE: &str = "usage.sqlite3";
 const WORKSPACES: &str = "bot-workspaces";
 const CREDENTIALS: &str = "credentials.json";
 const MARKET_KEY: &str = "market/market.key";
+const MOVE_FILES: &[&str] = &[FILES[0], FILES[1], USAGE, MARKET_KEY];
+const LIVE_FILES: &[&str] = &[FILES[0], USAGE];
 const SPACE: &str = "space";
 const MANUAL_LABEL: &str = "manual";
 const MANUAL_FULL_LABEL: &str = "manual-full";
@@ -91,6 +95,14 @@ pub fn dir() -> PathBuf {
     service::home().join(".genmubot/backups")
 }
 
+pub fn app_dir(a: &crate::App) -> PathBuf {
+    if !a.profile.home.as_os_str().is_empty() {
+        a.profile.home.join(".genmubot/backups")
+    } else {
+        dir()
+    }
+}
+
 pub fn is_route(path: &str) -> bool {
     path == ROUTE || path.starts_with("/api/backups/")
 }
@@ -102,16 +114,37 @@ pub fn forbidden() -> crate::ApiError {
     )
 }
 
-fn lock_backup() -> MutexGuard<'static, ()> {
-    BACKUP_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+struct BackupGuard(PathBuf);
+
+impl Drop for BackupGuard {
+    fn drop(&mut self) {
+        let (active, cvar) = &*BACKUP_LOCK;
+        active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.0);
+        cvar.notify_all();
+    }
 }
 
-fn try_lock_backup() -> Option<MutexGuard<'static, ()>> {
-    match BACKUP_LOCK.try_lock() {
-        Ok(guard) => Some(guard),
-        Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
-        Err(TryLockError::WouldBlock) => None,
+fn lock_backup(into: &Path) -> BackupGuard {
+    let key = into.to_path_buf();
+    let (active, cvar) = &*BACKUP_LOCK;
+    let mut set = active.lock().unwrap_or_else(|e| e.into_inner());
+    while !set.insert(key.clone()) {
+        set = cvar.wait(set).unwrap_or_else(|e| e.into_inner());
     }
+    BackupGuard(key)
+}
+
+fn try_lock_backup(into: &Path) -> Option<BackupGuard> {
+    let key = into.to_path_buf();
+    let (active, _) = &*BACKUP_LOCK;
+    let inserted = active
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key.clone());
+    inserted.then(|| BackupGuard(key))
 }
 
 fn is_manual_label(label: &str) -> bool {
@@ -160,12 +193,12 @@ pub fn take(
     label: &str,
     scope: Scope,
 ) -> Result<PathBuf, Box<dyn Error>> {
-    let guard = lock_backup();
+    let guard = lock_backup(into);
     take_locked(&guard, data, workspaces, into, label, scope)
 }
 
 fn take_locked(
-    _lock: &MutexGuard<'_, ()>,
+    _lock: &BackupGuard,
     data: &Path,
     workspaces: &Path,
     into: &Path,
@@ -219,6 +252,9 @@ fn take_locked(
         }
         copy_personal_vault(data, &partial)?;
         copy_tree(workspaces, &partial.join(WORKSPACES))?;
+        if (matches!(scope, Scope::Daily) || is_manual_label(label)) && !workspaces.try_exists()? {
+            fs::create_dir(partial.join(WORKSPACES))?;
+        }
         // The Bots' folders on the owner's other desktops, as last fetched (work computers): in
         // the daily backup, to a primary taking this one's place, and kept before a move replaces
         // them.
@@ -416,6 +452,7 @@ pub fn copy_tree_to_pinned(from: &Path, target: &Path) -> std::io::Result<()> {
 
 /// What `restore` replaced, so `put_back` can undo it if the switch is refused.
 pub struct Kept {
+    files: &'static [&'static str],
     /// The copy made before replacing this computer's databases and workspaces, if any existed.
     pub copy: Option<PathBuf>,
     /// A newly installed vault has no archived payload for `put_back` to restore.
@@ -469,7 +506,7 @@ pub fn put_back(
         // Put the space back before restoring workspaces, which may live under `space` (`Bot/`).
         Some(copy) => {
             restore_space()?;
-            restore_into(copy, data, space, workspaces, None)?;
+            restore_into_with_lock(copy, data, space, workspaces, None, kept.files)?;
             // It had none of its own: the incoming ones go.
             if !copy.join(WORK_ELSEWHERE).exists() {
                 remove_elsewhere(data)?;
@@ -477,7 +514,7 @@ pub fn put_back(
         }
         // Clear restored files before putting back any pre-existing `space` folder.
         None => {
-            remove_restored_files(data, workspaces)?;
+            remove_restored_files(data, workspaces, kept.files)?;
             restore_space()?;
         }
     }
@@ -509,8 +546,12 @@ fn remove_elsewhere(data: &Path) -> Result<(), Box<dyn Error>> {
     }
 }
 
-fn remove_restored_files(data: &Path, workspaces: &Path) -> Result<(), Box<dyn Error>> {
-    for file in FILES.iter().chain(&[USAGE, MARKET_KEY]) {
+fn remove_restored_files(
+    data: &Path,
+    workspaces: &Path,
+    files: &[&str],
+) -> Result<(), Box<dyn Error>> {
+    for file in files {
         let target = data.join(file);
         for leftover in ["", "-wal", "-shm"] {
             match fs::remove_file(format!("{}{leftover}", target.display())) {
@@ -519,7 +560,9 @@ fn remove_restored_files(data: &Path, workspaces: &Path) -> Result<(), Box<dyn E
             }
         }
     }
-    let _ = fs::remove_dir(data.join("market"));
+    if files.contains(&MARKET_KEY) {
+        let _ = fs::remove_dir(data.join("market"));
+    }
     remove_elsewhere(data)?;
     match fs::remove_dir_all(workspaces) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
@@ -535,6 +578,30 @@ fn restore_into(
     workspaces: &Path,
     backups: Option<&Path>,
 ) -> Result<Kept, Box<dyn Error>> {
+    match backups {
+        Some(into) => {
+            let guard = lock_backup(into);
+            restore_into_with_lock(
+                from,
+                data,
+                space,
+                workspaces,
+                Some((&guard, into)),
+                MOVE_FILES,
+            )
+        }
+        None => restore_into_with_lock(from, data, space, workspaces, None, MOVE_FILES),
+    }
+}
+
+fn restore_into_with_lock(
+    from: &Path,
+    data: &Path,
+    space: &Path,
+    workspaces: &Path,
+    backups: Option<(&BackupGuard, &Path)>,
+    files: &'static [&'static str],
+) -> Result<Kept, Box<dyn Error>> {
     let vault = incoming_personal_vault(from)?;
     let has_local_vault = vault.is_some() && regular_vault_file(data, "bin")?.is_some();
     let new_vault_had_key = if vault.is_some() {
@@ -548,9 +615,10 @@ fn restore_into(
     // Check both ends before replacing any local databases or workspaces.
     let has_local_space = has_space && space_directory(space)?;
     let mut copy = None;
-    if let Some(backups) = backups {
+    if let Some((lock, backups)) = backups {
         if has_local_vault || data.join(FILES[0]).try_exists()? || data.join(USAGE).try_exists()? {
-            copy = Some(take(
+            copy = Some(take_locked(
+                lock,
                 data,
                 workspaces,
                 backups,
@@ -569,10 +637,58 @@ fn restore_into(
     } else {
         None
     };
-    for file in FILES.iter().chain(&[USAGE, MARKET_KEY]) {
+    let mut kept = Kept {
+        files,
+        copy,
+        new_vault_had_key,
+        space_replaced: false,
+        aside_space: None,
+        had_empty_space: false,
+        space_keep_replaced: false,
+        aside_space_keep: None,
+    };
+    let installed = install_backup_files(
+        from,
+        data,
+        space,
+        workspaces,
+        has_space,
+        has_local_space,
+        &mut kept,
+    )
+    .and_then(|()| {
+        if let Some(vault) = vault {
+            vault
+                .persist(crate::vault::personal_path(data).with_extension("bin"))
+                .map_err(|error| error.error)?;
+        }
+        Ok(())
+    });
+    if let Err(err) = installed {
+        if backups.is_some() {
+            put_back(&kept, data, space, workspaces)?;
+        }
+        return Err(err);
+    }
+    Ok(kept)
+}
+
+fn install_backup_files(
+    from: &Path,
+    data: &Path,
+    space: &Path,
+    workspaces: &Path,
+    has_space: bool,
+    has_local_space: bool,
+    kept: &mut Kept,
+) -> Result<(), Box<dyn Error>> {
+    for file in kept.files {
         let target = data.join(file);
         for leftover in ["", "-wal", "-shm"] {
-            let _ = fs::remove_file(format!("{}{leftover}", target.display()));
+            match fs::remove_file(format!("{}{leftover}", target.display())) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
         }
         let source = from.join(Path::new(file).file_name().unwrap_or_default());
         if source.exists() {
@@ -592,8 +708,6 @@ fn restore_into(
             |r| r.get(0),
         )
     };
-    let mut aside_space = None;
-    let mut had_empty_space = false;
     if has_space {
         // A space already on this computer is set aside under a dated name, never mixed in.
         if has_local_space {
@@ -601,26 +715,26 @@ fn restore_into(
                 let name = space.file_name().unwrap_or_default().to_string_lossy();
                 let aside = space.with_file_name(format!("{name}-{}", stamp()?));
                 fs::rename(space, &aside)?;
-                aside_space = Some(aside);
+                kept.aside_space = Some(aside);
             } else {
                 fs::remove_dir(space)?;
-                had_empty_space = true;
+                kept.had_empty_space = true;
             }
         }
+        kept.space_replaced = true;
         fs::create_dir(space)?;
-        copy_tree(&incoming_space, space)?;
+        copy_tree(&from.join(SPACE), space)?;
     }
     // The space's history and trash come with it, or with the Bots' own pages when it never
     // was; this computer's are set aside the same way, never deleted.
-    let space_keep_replaced = has_space || from.join(SPACE_KEEP).exists();
-    let mut aside_space_keep = None;
-    if space_keep_replaced {
+    if has_space || from.join(SPACE_KEEP).exists() {
         let keep = data.join(SPACE_KEEP);
         if keep.exists() {
             let aside = data.join(format!("{SPACE_KEEP}-{}", stamp()?));
             fs::rename(&keep, &aside)?;
-            aside_space_keep = Some(aside);
+            kept.aside_space_keep = Some(aside);
         }
+        kept.space_keep_replaced = true;
         copy_tree(&from.join(SPACE_KEEP), &keep)?;
     }
     // After the space, which may hold them (`space::root`).
@@ -661,26 +775,15 @@ fn restore_into(
         conn.busy_timeout(Duration::from_secs(5))?;
         repoint(&conn, at.as_deref().map(Path::new), &canonical)?;
     }
-    if let Some(vault) = vault {
-        vault
-            .persist(crate::vault::personal_path(data).with_extension("bin"))
-            .map_err(|error| error.error)?;
-    }
-    Ok(Kept {
-        copy,
-        new_vault_had_key,
-        space_replaced: has_space,
-        aside_space,
-        had_empty_space,
-        space_keep_replaced,
-        aside_space_keep,
-    })
+    Ok(())
 }
 
 /// The sign-ins in the copy at `from`, without this computer's own.
 pub fn credentials(from: &Path) -> Result<Vec<(String, serde_json::Value)>, Box<dyn Error>> {
-    let Ok(bytes) = fs::read(from.join(CREDENTIALS)) else {
-        return Ok(Vec::new());
+    let bytes = match fs::read(from.join(CREDENTIALS)) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err.into()),
     };
     let entries: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&bytes)?;
     Ok(entries
@@ -1230,7 +1333,7 @@ fn check_free_space(into: &Path, needed: u64) -> Result<(), ManualBackupError> {
 }
 
 fn create_manual_backup_locked(
-    lock: &MutexGuard<'_, ()>,
+    lock: &BackupGuard,
     data: &Path,
     workspaces: &Path,
     space: &Path,
@@ -1262,7 +1365,7 @@ fn try_create_manual_backup(
     into: &Path,
     include_space: bool,
 ) -> Result<BackupEntry, ManualBackupError> {
-    let guard = try_lock_backup().ok_or(ManualBackupError::Busy)?;
+    let guard = try_lock_backup(into).ok_or(ManualBackupError::Busy)?;
     create_manual_backup_locked(&guard, data, workspaces, space, into, include_space)
 }
 
@@ -1274,7 +1377,7 @@ fn create_manual_backup(
     into: &Path,
     include_space: bool,
 ) -> Result<BackupEntry, Box<dyn Error>> {
-    let guard = lock_backup();
+    let guard = lock_backup(into);
     create_manual_backup_locked(&guard, data, workspaces, space, into, include_space).map_err(
         |err| match err {
             ManualBackupError::Busy => io::Error::other("backup busy").into(),
@@ -1292,7 +1395,7 @@ fn delete_backup_in(into: &Path, id: &str) -> Result<(), crate::ApiError> {
             "无效的备份名称".into(),
         ));
     }
-    let _guard = lock_backup();
+    let _guard = lock_backup(into);
     let target = into.join(id);
     let meta = match fs::symlink_metadata(&target) {
         Ok(meta) => meta,
@@ -1335,17 +1438,18 @@ fn ensure_backup_allowed(a: &crate::App) -> Result<(), crate::ApiError> {
 async fn list_all_dedup(into: PathBuf) -> Result<ListSnapshot, ()> {
     let mut rx = {
         let mut active = LIST_IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = active.as_ref() {
+        if let Some(existing) = active.get(&into) {
             existing.clone()
         } else {
             let (tx, rx) = tokio::sync::watch::channel(None);
-            *active = Some(rx.clone());
+            active.insert(into.clone(), rx.clone());
+            let key = into.clone();
             tokio::spawn(async move {
                 let result = tokio::task::spawn_blocking(move || Arc::new(list_all(&into)))
                     .await
                     .map_err(|_| ());
                 let mut active = LIST_IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
-                *active = None;
+                active.remove(&key);
                 tx.send_replace(Some(result));
             });
             rx
@@ -1359,7 +1463,7 @@ pub async fn list_route(
     axum::extract::State(a): axum::extract::State<crate::App>,
 ) -> crate::ApiResult {
     ensure_backup_allowed(&a)?;
-    let into = dir();
+    let into = app_dir(&a);
     let backups = list_all_dedup(into.clone()).await.map_err(|_| {
         crate::ApiError(
             axum::http::StatusCode::INTERNAL_SERVER_ERROR,
@@ -1390,7 +1494,7 @@ pub async fn create_route(
     let data = a.data_dir();
     let workspaces = (*a.workspace_root).clone();
     let space = a.space.root.clone();
-    let into = dir();
+    let into = app_dir(&a);
     let entry = tokio::task::spawn_blocking(move || {
         try_create_manual_backup(&data, &workspaces, &space, &into, include_space)
     })
@@ -1438,7 +1542,7 @@ pub async fn delete_route(
             "无效的备份名称".into(),
         ));
     }
-    let into = dir();
+    let into = app_dir(&a);
     let target_id = id.clone();
     tokio::task::spawn_blocking(move || delete_backup_in(&into, &target_id))
         .await
@@ -1450,6 +1554,1139 @@ pub async fn delete_route(
         })??;
     Ok(axum::Json(serde_json::json!({
         "deleted": id,
+    })))
+}
+
+fn write_tar_octal(field: &mut [u8], value: u64) -> io::Result<()> {
+    let width = field.len().saturating_sub(1);
+    let octal = format!("{value:0width$o}");
+    if octal.len() > width {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "tar numeric header field overflow",
+        ));
+    }
+    field[..width].copy_from_slice(octal.as_bytes());
+    field[width] = 0;
+    Ok(())
+}
+
+fn split_ustar_path(path: &str) -> Option<(&str, &str)> {
+    let bytes = path.as_bytes();
+    if bytes.contains(&0) {
+        return None;
+    }
+    if bytes.len() <= 100 {
+        return Some(("", path));
+    }
+    if bytes.len() > 256 {
+        return None;
+    }
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'/' {
+            let prefix = &path[..idx];
+            let name = &path[idx + 1..];
+            if !prefix.is_empty() && prefix.len() <= 155 && !name.is_empty() && name.len() <= 100 {
+                return Some((prefix, name));
+            }
+        }
+    }
+    None
+}
+
+fn format_pax_record(key: &str, value: &str) -> Vec<u8> {
+    let suffix = format!(" {key}={value}\n");
+    let mut digits = 1usize;
+    loop {
+        let total = digits + suffix.len();
+        let prefix = total.to_string();
+        if prefix.len() == digits {
+            let mut out = prefix.into_bytes();
+            out.extend_from_slice(suffix.as_bytes());
+            return out;
+        }
+        digits = prefix.len();
+    }
+}
+
+fn build_ustar_header(
+    prefix: &str,
+    name: &str,
+    mode: u32,
+    size: u64,
+    mtime: u64,
+    typeflag: u8,
+) -> io::Result<[u8; 512]> {
+    let mut header = [0u8; 512];
+    let name_bytes = name.as_bytes();
+    let prefix_bytes = prefix.as_bytes();
+    if name_bytes.len() > 100 || prefix_bytes.len() > 155 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "ustar header name overflow",
+        ));
+    }
+    header[..name_bytes.len()].copy_from_slice(name_bytes);
+    write_tar_octal(&mut header[100..108], u64::from(mode & 0o7777))?;
+    write_tar_octal(&mut header[108..116], 0)?;
+    write_tar_octal(&mut header[116..124], 0)?;
+    write_tar_octal(&mut header[124..136], size)?;
+    write_tar_octal(&mut header[136..148], mtime)?;
+    header[148..156].fill(b' ');
+    header[156] = typeflag;
+    header[257..263].copy_from_slice(b"ustar\0");
+    header[263..265].copy_from_slice(b"00");
+    header[329..337].copy_from_slice(b"0000000\0");
+    header[337..345].copy_from_slice(b"0000000\0");
+    header[345..345 + prefix_bytes.len()].copy_from_slice(prefix_bytes);
+    let sum: u32 = header.iter().map(|&b| u32::from(b)).sum();
+    let chk = format!("{sum:06o}\0 ");
+    header[148..156].copy_from_slice(chk.as_bytes());
+    Ok(header)
+}
+
+fn write_tar_padding(out: &mut impl io::Write, size: u64) -> io::Result<()> {
+    let rem = (size % 512) as usize;
+    if rem != 0 {
+        let zeros = [0u8; 512];
+        out.write_all(&zeros[..512 - rem])?;
+    }
+    Ok(())
+}
+
+fn write_tar_entry_header(
+    out: &mut impl io::Write,
+    rel_path: &str,
+    mode: u32,
+    size: u64,
+    mtime: u64,
+    typeflag: u8,
+) -> io::Result<()> {
+    if let Some((prefix, name)) = split_ustar_path(rel_path) {
+        let header = build_ustar_header(prefix, name, mode, size, mtime, typeflag)?;
+        return out.write_all(&header);
+    }
+    let pax_payload = format_pax_record("path", rel_path);
+    let pax_header = build_ustar_header(
+        "",
+        "PaxHeaders/entry",
+        0o644,
+        pax_payload.len() as u64,
+        mtime,
+        b'x',
+    )?;
+    out.write_all(&pax_header)?;
+    out.write_all(&pax_payload)?;
+    write_tar_padding(out, pax_payload.len() as u64)?;
+    let fallback_end = rel_path.floor_char_boundary(99.min(rel_path.len()));
+    let fallback = if fallback_end == 0 {
+        "entry"
+    } else {
+        &rel_path[..fallback_end]
+    };
+    let header = build_ustar_header("", fallback, mode, size, mtime, typeflag)?;
+    out.write_all(&header)
+}
+
+fn entry_mtime_secs(meta: &fs::Metadata) -> u64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs().min(0o77_777_777_777))
+}
+
+fn entry_mode(meta: &fs::Metadata, is_dir: bool) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let raw = meta.permissions().mode() & 0o777;
+        if is_dir {
+            if raw == 0 {
+                0o700
+            } else {
+                raw
+            }
+        } else if raw & 0o111 != 0 {
+            0o700
+        } else {
+            0o600
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        if is_dir {
+            0o700
+        } else {
+            0o600
+        }
+    }
+}
+
+pub fn write_tar_gz_dir(source_dir: &Path, writer: impl io::Write) -> io::Result<()> {
+    use std::io::Write;
+    let mut encoder = flate2::write::GzEncoder::new(writer, flate2::Compression::fast());
+    let mut stack: Vec<(PathBuf, String, usize)> =
+        vec![(source_dir.to_path_buf(), String::new(), 0)];
+    while let Some((dir, rel_prefix, depth)) = stack.pop() {
+        let mut entries: Vec<(String, PathBuf)> = Vec::new();
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 filename"))?;
+            if name.is_empty() || name.contains(['/', '\\', '\0']) {
+                continue;
+            }
+            entries.push((name, entry.path()));
+        }
+        // Push in reverse so pop() visits entries in deterministic ascending lexicographic order.
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut subdirs = Vec::new();
+        for (name, path) in entries {
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            if workspace_fs::is_link(&meta) {
+                continue;
+            }
+            let rel = if rel_prefix.is_empty() {
+                name
+            } else {
+                format!("{rel_prefix}/{name}")
+            };
+            let ft = meta.file_type();
+            let mtime = entry_mtime_secs(&meta);
+            if ft.is_dir() {
+                if depth >= MAX_DIR_DEPTH {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "backup directory nesting exceeds maximum depth",
+                    ));
+                }
+                let dir_header_path = format!("{rel}/");
+                write_tar_entry_header(
+                    &mut encoder,
+                    &dir_header_path,
+                    entry_mode(&meta, true),
+                    0,
+                    mtime,
+                    b'5',
+                )?;
+                subdirs.push((path, rel, depth + 1));
+            } else if ft.is_file() {
+                let mut file = fs::File::open(&path)?;
+                let file_meta = file.metadata()?;
+                let len = file_meta.len();
+                write_tar_entry_header(
+                    &mut encoder,
+                    &rel,
+                    entry_mode(&file_meta, false),
+                    len,
+                    mtime,
+                    b'0',
+                )?;
+                let copied = io::copy(&mut io::Read::take(&mut file, len), &mut encoder)?;
+                if copied != len {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "file truncated while packing backup archive",
+                    ));
+                }
+                write_tar_padding(&mut encoder, len)?;
+            }
+        }
+        for sub in subdirs.into_iter().rev() {
+            stack.push(sub);
+        }
+    }
+    encoder.write_all(&[0u8; 1024])?;
+    let mut inner = encoder.finish()?;
+    inner.flush()?;
+    Ok(())
+}
+
+fn pack_backup_in(into: &Path, id: &str) -> Result<(fs::File, u64), crate::ApiError> {
+    use std::io::Seek;
+    if !matches!(backup_kind(id), Some("manual" | "daily")) {
+        return Err(crate::ApiError(
+            axum::http::StatusCode::BAD_REQUEST,
+            "无效的备份名称".into(),
+        ));
+    }
+    let _guard = lock_backup(into);
+    let target = into.join(id);
+    let meta = match fs::symlink_metadata(&target) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(crate::ApiError(
+                axum::http::StatusCode::NOT_FOUND,
+                "找不到该备份".into(),
+            ));
+        }
+        Err(_) => {
+            return Err(crate::ApiError(
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                "导出备份失败".into(),
+            ));
+        }
+    };
+    if workspace_fs::is_link(&meta) || !meta.file_type().is_dir() {
+        return Err(crate::ApiError(
+            axum::http::StatusCode::BAD_REQUEST,
+            "无效的备份名称".into(),
+        ));
+    }
+    let temp = tempfile::tempfile().map_err(|_| {
+        crate::ApiError(
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "导出备份失败".into(),
+        )
+    })?;
+    let mut buffered = io::BufWriter::with_capacity(64 * 1024, temp);
+    write_tar_gz_dir(&target, &mut buffered).map_err(|e| {
+        eprintln!("backup archive export failed: {e}");
+        crate::ApiError(
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "导出备份失败".into(),
+        )
+    })?;
+    let mut out = buffered.into_inner().map_err(|_| {
+        crate::ApiError(
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "导出备份失败".into(),
+        )
+    })?;
+    let len = out
+        .metadata()
+        .map_err(|_| {
+            crate::ApiError(
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                "导出备份失败".into(),
+            )
+        })?
+        .len();
+    out.seek(io::SeekFrom::Start(0)).map_err(|_| {
+        crate::ApiError(
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "导出备份失败".into(),
+        )
+    })?;
+    Ok((out, len))
+}
+
+pub async fn archive_route(
+    axum::extract::State(a): axum::extract::State<crate::App>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Result<axum::response::Response, crate::ApiError> {
+    use axum::http::{header, HeaderValue};
+    use axum::response::IntoResponse;
+    use tokio::io::AsyncReadExt;
+
+    ensure_backup_allowed(&a)?;
+    if !is_managed_backup_name(&id) {
+        return Err(crate::ApiError(
+            axum::http::StatusCode::BAD_REQUEST,
+            "无效的备份名称".into(),
+        ));
+    }
+    let into = app_dir(&a);
+    let target_id = id.clone();
+    let (file, len) = tokio::task::spawn_blocking(move || pack_backup_in(&into, &target_id))
+        .await
+        .map_err(|_| {
+            crate::ApiError(
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                "导出备份失败".into(),
+            )
+        })??;
+    let async_file = tokio::fs::File::from_std(file);
+    let stream = futures_util::stream::unfold(async_file, |mut file| async move {
+        let mut buf = vec![0u8; 64 * 1024];
+        match file.read(&mut buf).await {
+            Ok(0) => None,
+            Ok(n) => {
+                buf.truncate(n);
+                Some((Ok::<_, io::Error>(axum::body::Bytes::from(buf)), file))
+            }
+            Err(err) => Some((Err(err), file)),
+        }
+    });
+    let disposition = format!("attachment; filename=\"genmubot-backup-{id}.tar.gz\"");
+    let mut response = axum::body::Body::from_stream(stream).into_response();
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/gzip"),
+    );
+    if let Ok(val) = HeaderValue::from_str(&disposition) {
+        headers.insert(header::CONTENT_DISPOSITION, val);
+    }
+    if let Ok(val) = HeaderValue::from_str(&len.to_string()) {
+        headers.insert(header::CONTENT_LENGTH, val);
+    }
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(response)
+}
+
+struct StreamCapReader<R> {
+    inner: R,
+    seen: u64,
+    limit: u64,
+}
+
+impl<R: io::Read> io::Read for StreamCapReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.seen = self.seen.saturating_add(n as u64);
+        if self.seen > self.limit {
+            return Err(io::Error::new(
+                io::ErrorKind::FileTooLarge,
+                "decompressed tar stream exceeds 512 MiB limit",
+            ));
+        }
+        Ok(n)
+    }
+}
+
+fn read_exact_or_eof(reader: &mut impl io::Read, buf: &mut [u8]) -> io::Result<bool> {
+    let mut offset = 0;
+    while offset < buf.len() {
+        match reader.read(&mut buf[offset..]) {
+            Ok(0) if offset == 0 => return Ok(false),
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated tar block",
+                ));
+            }
+            Ok(n) => offset += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(true)
+}
+
+fn parse_tar_octal(field: &[u8]) -> Option<u64> {
+    if field.first().is_some_and(|&b| b & 0x80 != 0) {
+        if field.first().copied() != Some(0x80) {
+            return None;
+        }
+        let mut acc = 0u64;
+        for &b in &field[1..] {
+            acc = acc.checked_shl(8)?.checked_add(u64::from(b))?;
+        }
+        return Some(acc);
+    }
+    let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+    let text = std::str::from_utf8(&field[..end]).ok()?.trim();
+    if text.is_empty() {
+        return Some(0);
+    }
+    u64::from_str_radix(text, 8).ok()
+}
+
+fn verify_tar_checksum(header: &[u8; 512]) -> bool {
+    let Some(expected) = parse_tar_octal(&header[148..156]) else {
+        return false;
+    };
+    let mut unsigned_sum = 0u32;
+    let mut signed_sum = 0i32;
+    for (idx, &b) in header.iter().enumerate() {
+        let byte = if (148..156).contains(&idx) { b' ' } else { b };
+        unsigned_sum += u32::from(byte);
+        signed_sum += i32::from(byte as i8);
+    }
+    expected == u64::from(unsigned_sum)
+        || (signed_sum >= 0 && expected == u64::try_from(signed_sum).unwrap_or(u64::MAX))
+}
+
+fn decode_cstr_utf8(field: &[u8]) -> Option<&str> {
+    let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+    std::str::from_utf8(&field[..end]).ok()
+}
+
+fn ustar_path(header: &[u8; 512]) -> Option<String> {
+    let name = decode_cstr_utf8(&header[..100])?;
+    let is_ustar = &header[257..262] == b"ustar";
+    if is_ustar {
+        let prefix = decode_cstr_utf8(&header[345..500])?;
+        if !prefix.is_empty() {
+            return Some(format!("{prefix}/{name}"));
+        }
+    }
+    Some(name.to_owned())
+}
+
+fn parse_pax_headers(
+    bytes: &[u8],
+    is_global: bool,
+) -> Result<(Option<String>, Option<u64>), &'static str> {
+    let text = std::str::from_utf8(bytes).map_err(|_| "无效的备份归档文件")?;
+    let mut cursor = text;
+    let mut path_override = None;
+    let mut size_override = None;
+    while !cursor.is_empty() {
+        let (len_str, rest) = cursor.split_once(' ').ok_or("无效的备份归档文件")?;
+        let record_len: usize = len_str.parse().map_err(|_| "无效的备份归档文件")?;
+        if record_len <= len_str.len() + 2 || record_len > cursor.len() {
+            return Err("无效的备份归档文件");
+        }
+        let body_len = record_len - len_str.len() - 1;
+        let record_body = rest.get(..body_len).ok_or("无效的备份归档文件")?;
+        let line = record_body.strip_suffix('\n').ok_or("无效的备份归档文件")?;
+        let (key, val) = line.split_once('=').ok_or("无效的备份归档文件")?;
+        if key == "linkpath" {
+            return Err("备份归档包含不安全的链接条目");
+        }
+        if key == "path" {
+            if is_global {
+                return Err("备份归档包含不安全的全局路径头");
+            }
+            path_override = Some(val.to_owned());
+        } else if key == "size" && !is_global {
+            let sz: u64 = val.parse().map_err(|_| "无效的备份归档文件")?;
+            size_override = Some(sz);
+        }
+        cursor = &cursor[record_len..];
+    }
+    Ok((path_override, size_override))
+}
+
+fn sanitize_archive_rel_path(
+    raw: &str,
+    allow_empty_dir: bool,
+) -> Result<Option<PathBuf>, &'static str> {
+    if raw.is_empty() || raw.contains('\0') || raw.contains('\\') {
+        return Err("备份归档包含非法路径");
+    }
+    if raw.starts_with('/') {
+        return Err("备份归档包含非法路径");
+    }
+    if raw.as_bytes().get(1) == Some(&b':') {
+        return Err("备份归档包含非法路径");
+    }
+    let mut clean = PathBuf::new();
+    let mut depth = 0usize;
+    for part in raw.split('/') {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." {
+            return Err("备份归档包含非法路径");
+        }
+        // Disallow Windows drive-colon tricks in later segments as well.
+        if cfg!(windows) && part.contains(':') {
+            return Err("备份归档包含非法路径");
+        }
+        depth += 1;
+        if depth > MAX_DIR_DEPTH {
+            return Err("备份归档目录层级过深");
+        }
+        clean.push(part);
+    }
+    if clean.as_os_str().is_empty() {
+        if allow_empty_dir {
+            return Ok(None);
+        }
+        return Err("备份归档包含非法路径");
+    }
+    Ok(Some(clean))
+}
+
+fn ensure_real_dir_tree(root: &Path, rel_dir: &Path) -> Result<(), &'static str> {
+    let mut cur = root.to_path_buf();
+    for component in rel_dir.components() {
+        let std::path::Component::Normal(part) = component else {
+            return Err("备份归档包含非法路径");
+        };
+        cur.push(part);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if workspace_fs::is_link(&meta) || !meta.file_type().is_dir() {
+                    return Err("备份归档包含冲突的目录或链接");
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                service::private_dir(&mut fs::DirBuilder::new())
+                    .create(&cur)
+                    .map_err(|_| "解压备份失败")?;
+            }
+            Err(_) => return Err("解压备份失败"),
+        }
+    }
+    Ok(())
+}
+
+fn skip_tar_padding(reader: &mut impl io::Read, size: u64) -> Result<(), crate::ApiError> {
+    let rem = (size % 512) as usize;
+    if rem != 0 {
+        let mut pad = [0u8; 512];
+        if !read_exact_or_eof(reader, &mut pad[..512 - rem]).map_err(map_extract_io_err)? {
+            return Err(crate::bad("无效的备份归档文件"));
+        }
+    }
+    Ok(())
+}
+
+fn map_extract_io_err(err: io::Error) -> crate::ApiError {
+    if err.kind() == io::ErrorKind::FileTooLarge {
+        crate::ApiError(
+            axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+            "备份归档解压后超过 512 MB 上限".into(),
+        )
+    } else {
+        crate::bad("无效的备份归档文件")
+    }
+}
+
+pub fn extract_tar_gz(reader: impl io::Read, dest: &Path) -> Result<(), crate::ApiError> {
+    let gz = flate2::read::GzDecoder::new(reader);
+    let mut tar = StreamCapReader {
+        inner: gz,
+        seen: 0,
+        limit: MAX_DECOMPRESSED_STREAM,
+    };
+    let mut total_payload = 0u64;
+    let mut entries = 0usize;
+    let mut saw_any_block = false;
+    let mut pax_path: Option<String> = None;
+    let mut pax_size: Option<u64> = None;
+    let mut gnu_long_path: Option<String> = None;
+
+    loop {
+        let mut header = [0u8; 512];
+        let got = read_exact_or_eof(&mut tar, &mut header).map_err(map_extract_io_err)?;
+        if !got {
+            if !saw_any_block {
+                return Err(crate::bad("无效的备份归档文件"));
+            }
+            break;
+        }
+        saw_any_block = true;
+        if header.iter().all(|&b| b == 0) {
+            break;
+        }
+        if !verify_tar_checksum(&header) {
+            return Err(crate::bad("无效的备份归档文件"));
+        }
+        if header[157..257].iter().any(|&b| b != 0) {
+            return Err(crate::bad("备份归档包含不安全的链接条目"));
+        }
+        let header_size =
+            parse_tar_octal(&header[124..136]).ok_or_else(|| crate::bad("无效的备份归档文件"))?;
+        let typeflag = header[156];
+        match typeflag {
+            b'x' | b'g' => {
+                if header_size > 64 * 1024 {
+                    return Err(crate::bad("无效的备份归档文件"));
+                }
+                let mut buf = vec![0u8; header_size as usize];
+                if !read_exact_or_eof(&mut tar, &mut buf).map_err(map_extract_io_err)? {
+                    return Err(crate::bad("无效的备份归档文件"));
+                }
+                skip_tar_padding(&mut tar, header_size)?;
+                let (p, s) = parse_pax_headers(&buf, typeflag == b'g').map_err(crate::bad)?;
+                if typeflag == b'x' {
+                    if p.is_some() {
+                        pax_path = p;
+                    }
+                    if s.is_some() {
+                        pax_size = s;
+                    }
+                }
+                continue;
+            }
+            b'L' => {
+                if header_size == 0 || header_size > 4096 {
+                    return Err(crate::bad("无效的备份归档文件"));
+                }
+                let mut buf = vec![0u8; header_size as usize];
+                if !read_exact_or_eof(&mut tar, &mut buf).map_err(map_extract_io_err)? {
+                    return Err(crate::bad("无效的备份归档文件"));
+                }
+                skip_tar_padding(&mut tar, header_size)?;
+                let decoded =
+                    decode_cstr_utf8(&buf).ok_or_else(|| crate::bad("无效的备份归档文件"))?;
+                gnu_long_path = Some(decoded.to_owned());
+                continue;
+            }
+            b'0' | b'\0' | b'5' => {}
+            b'1' | b'2' => {
+                return Err(crate::bad("备份归档包含不安全的链接条目"));
+            }
+            _ => {
+                return Err(crate::bad("备份归档包含不支持的条目类型"));
+            }
+        }
+
+        entries += 1;
+        if entries > MAX_ARCHIVE_ENTRIES {
+            return Err(crate::bad("备份归档包含过多文件"));
+        }
+
+        let raw_path = pax_path
+            .take()
+            .or_else(|| gnu_long_path.take())
+            .or_else(|| ustar_path(&header))
+            .ok_or_else(|| crate::bad("无效的备份归档文件"))?;
+        let size = pax_size.take().unwrap_or(header_size);
+        let is_dir = typeflag == b'5' || (raw_path.ends_with('/') && size == 0);
+        if is_dir && size != 0 {
+            return Err(crate::bad("无效的备份归档文件"));
+        }
+        let Some(rel) = sanitize_archive_rel_path(&raw_path, is_dir).map_err(crate::bad)? else {
+            continue;
+        };
+        total_payload = total_payload
+            .checked_add(size)
+            .filter(|&sum| sum <= ARCHIVE_LIMIT as u64)
+            .ok_or_else(|| {
+                crate::ApiError(
+                    axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+                    "备份归档解压后超过 512 MB 上限".into(),
+                )
+            })?;
+
+        if is_dir {
+            ensure_real_dir_tree(dest, &rel).map_err(crate::bad)?;
+        } else {
+            if let Some(parent) = rel.parent().filter(|p| !p.as_os_str().is_empty()) {
+                ensure_real_dir_tree(dest, parent).map_err(crate::bad)?;
+            }
+            let target = dest.join(&rel);
+            let mut out =
+                service::private_file(fs::OpenOptions::new().write(true).create_new(true))
+                    .open(&target)
+                    .map_err(|e| {
+                        if e.kind() == io::ErrorKind::AlreadyExists {
+                            crate::bad("备份归档包含重复或冲突的文件路径")
+                        } else {
+                            crate::ApiError(
+                                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                                "解压备份失败".into(),
+                            )
+                        }
+                    })?;
+            let copied = io::copy(&mut io::Read::take(&mut tar, size), &mut out)
+                .map_err(map_extract_io_err)?;
+            if copied != size {
+                return Err(crate::bad("无效的备份归档文件"));
+            }
+            skip_tar_padding(&mut tar, size)?;
+        }
+    }
+
+    // Consume padding through EOF so the gzip decoder verifies the stream CRC and length.
+    io::copy(&mut tar, &mut io::sink()).map_err(map_extract_io_err)?;
+    if pax_path.is_some() || pax_size.is_some() || gnu_long_path.is_some() {
+        return Err(crate::bad("无效的备份归档文件"));
+    }
+    Ok(())
+}
+
+fn resolve_staged_backup_root(staged: &Path) -> Result<PathBuf, crate::ApiError> {
+    let has_main_db = |dir: &Path| -> bool {
+        fs::symlink_metadata(dir.join(FILES[0]))
+            .is_ok_and(|m| !workspace_fs::is_link(&m) && m.file_type().is_file())
+    };
+    if has_main_db(staged) {
+        return Ok(staged.to_path_buf());
+    }
+    let mut single_dir: Option<PathBuf> = None;
+    for entry in fs::read_dir(staged).map_err(|_| crate::bad("无效的备份归档文件"))? {
+        let entry = entry.map_err(|_| crate::bad("无效的备份归档文件"))?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path).map_err(|_| crate::bad("无效的备份归档文件"))?;
+        if workspace_fs::is_link(&meta) || !meta.file_type().is_dir() {
+            return Err(crate::bad("备份归档缺少 genmubot.sqlite3"));
+        }
+        if single_dir.is_some() {
+            return Err(crate::bad("备份归档缺少 genmubot.sqlite3"));
+        }
+        single_dir = Some(path);
+    }
+    if let Some(sub) = single_dir.filter(|sub| has_main_db(sub)) {
+        return Ok(sub);
+    }
+    Err(crate::bad("备份归档缺少 genmubot.sqlite3"))
+}
+
+fn verify_sqlite_file(path: &Path, check_main_schema: bool) -> Result<(), crate::ApiError> {
+    let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|_| crate::bad("备份中的数据库文件损坏或无效"))?;
+    let quick: String = conn
+        .query_row("PRAGMA quick_check(1)", [], |r| r.get(0))
+        .map_err(|_| crate::bad("备份中的数据库文件损坏或无效"))?;
+    if !quick.eq_ignore_ascii_case("ok") {
+        return Err(crate::bad("备份中的数据库文件损坏或无效"));
+    }
+    if check_main_schema {
+        if !crate::schema::table_exists(&conn, "bots")? {
+            return Err(crate::bad("备份中的数据库文件损坏或无效"));
+        }
+        crate::schema::check(&conn).map_err(|e| {
+            eprintln!("backup import schema check refused: {e}");
+            crate::bad("备份来自不兼容的 Genmubot 版本，请先升级后再导入")
+        })?;
+    }
+    Ok(())
+}
+
+type ImportedSignins = Vec<(String, crate::credentials::Entry)>;
+
+fn validate_staged_backup(staged_root: &Path) -> Result<ImportedSignins, crate::ApiError> {
+    verify_sqlite_file(&staged_root.join(FILES[0]), true)?;
+    // Upgrade snapshots contain only databases. Importing one would erase all Bot folders.
+    if !staged_root.join(WORKSPACES).is_dir() {
+        return Err(crate::bad("无效的备份归档文件"));
+    }
+    for dir in [SPACE, SPACE_KEEP, WORKSPACES, WORK_ELSEWHERE] {
+        space_directory(&staged_root.join(dir)).map_err(|_| crate::bad("无效的备份归档文件"))?;
+    }
+    for file in ["market.key", WORKSPACES_AT] {
+        match fs::symlink_metadata(staged_root.join(file)) {
+            Ok(meta) if meta.is_file() && !workspace_fs::is_link(&meta) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            _ => return Err(crate::bad("无效的备份归档文件")),
+        }
+    }
+    for extra in ["market.sqlite3", USAGE] {
+        let candidate = staged_root.join(extra);
+        if fs::symlink_metadata(&candidate).is_ok() {
+            let meta = fs::symlink_metadata(&candidate)
+                .map_err(|_| crate::bad("备份中的数据库文件损坏或无效"))?;
+            if workspace_fs::is_link(&meta) || !meta.file_type().is_file() {
+                return Err(crate::bad("备份中的数据库文件损坏或无效"));
+            }
+            verify_sqlite_file(&candidate, false)?;
+        }
+    }
+    incoming_personal_vault(staged_root)
+        .map_err(|_| crate::bad("备份中的个人保险箱文件不完整或损坏"))?;
+    let raw_creds =
+        credentials(staged_root).map_err(|_| crate::bad("备份中的连接器凭据格式无效"))?;
+    let mut signins = Vec::with_capacity(raw_creds.len());
+    for (id, val) in raw_creds {
+        let entry: crate::credentials::Entry =
+            serde_json::from_value(val).map_err(|_| crate::bad("备份中的连接器凭据格式无效"))?;
+        signins.push((id, entry));
+    }
+    Ok(signins)
+}
+
+fn import_staged_into_live_app(
+    a: &crate::App,
+    staged_root: &Path,
+    signins: ImportedSignins,
+    into: &Path,
+) -> Result<(), crate::ApiError> {
+    use std::sync::atomic::Ordering;
+
+    let backup_guard = lock_backup(into);
+    let mut db_guard = a.db();
+    if a.shutting_down.load(Ordering::SeqCst) {
+        return Err(crate::ApiError(
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "工作台正在重新载入，请稍后再试".into(),
+        ));
+    }
+    a.require_admission()?;
+    let tasks_exist = crate::schema::table_exists(&db_guard, "tasks")?;
+    let active_tasks = tasks_exist
+        && db_guard.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tasks WHERE status IN ('running','queued'))",
+            [],
+            |r| r.get(0),
+        )?;
+    if active_tasks || !a.stops.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+        return Err(crate::conflict("有 Bot 正在运行，请等待完成后再导入备份"));
+    }
+
+    let data = a.data_dir();
+    if data.as_os_str().is_empty() {
+        return Err(crate::ApiError(
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "无法定位工作台数据目录".into(),
+        ));
+    }
+    service::private_dir(fs::DirBuilder::new().recursive(true))
+        .create(&data)
+        .map_err(|_| {
+            crate::ApiError(
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                "导入备份失败".into(),
+            )
+        })?;
+    service::private_dir(fs::DirBuilder::new().recursive(true))
+        .create(into)
+        .map_err(|_| {
+            crate::ApiError(
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                "导入备份失败".into(),
+            )
+        })?;
+
+    let read_owner = |c: &Connection| -> rusqlite::Result<Option<String>> {
+        if !crate::schema::table_exists(c, "app_settings")? {
+            return Ok(None);
+        }
+        c.query_row(
+            "SELECT (SELECT value FROM app_settings WHERE key='desktop_local_account')",
+            [],
+            |r| r.get(0),
+        )
+    };
+    let owner = read_owner(&db_guard)?
+        .or_else(|| a.desktop_primary.as_ref().map(|role| role.owner.clone()));
+    if let Some(ref owner) = owner {
+        let incoming = Connection::open_with_flags(
+            staged_root.join(FILES[0]),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        if read_owner(&incoming)?
+            .as_ref()
+            .is_some_and(|other| other != owner)
+        {
+            return Err(crate::ApiError(
+                axum::http::StatusCode::FORBIDDEN,
+                "这台电脑的工作台已属于另一个 GenmuID".into(),
+            ));
+        }
+    }
+    let market_state = db_guard
+        .prepare("SELECT key,value FROM market_state WHERE key IN ('token','key')")?
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let main_db_path = data.join(FILES[0]);
+    let is_in_memory = db_guard
+        .path()
+        .is_none_or(|p| p.trim().is_empty() || p == ":memory:");
+    if is_in_memory
+        && !main_db_path.exists()
+        && crate::schema::table_exists(&db_guard, "bots").unwrap_or(false)
+    {
+        db_guard
+            .execute("VACUUM INTO ?1", [main_db_path.to_string_lossy()])
+            .map_err(|_| {
+                crate::ApiError(
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    "导入备份前保存当前数据失败".into(),
+                )
+            })?;
+    }
+
+    let space = a.space.root.clone();
+    let workspaces = (*a.workspace_root).clone();
+
+    // Suspend pooled WAL readers and close the active writer FD before unlinking or replacing
+    // SQLite files on disk so `-wal` and `-shm` state is never corrupted.
+    let placeholder = Connection::open_in_memory()?;
+    let busy = || {
+        crate::ApiError(
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "工作台正在重新载入，请稍后再试".into(),
+        )
+    };
+    let _usage = a.usage.try_pause_for_restore().ok_or_else(busy)?;
+    if !a.read_db.try_pause() {
+        return Err(busy());
+    }
+    let Some(_sessions) = a.space.live.try_pause_for_restore() else {
+        a.read_db.rebind(&db_guard);
+        return Err(busy());
+    };
+    *db_guard = placeholder;
+
+    let reopen_existing = |db_guard: &mut Connection| {
+        if main_db_path.exists() {
+            if let Ok(conn) = Connection::open(&main_db_path) {
+                let _ = crate::init_db(&conn);
+                *db_guard = conn;
+            }
+        }
+        a.read_db.rebind(db_guard);
+    };
+
+    let kept = match restore_into_with_lock(
+        staged_root,
+        &data,
+        &space,
+        &workspaces,
+        Some((&backup_guard, into)),
+        LIVE_FILES,
+    ) {
+        Ok(kept) => kept,
+        Err(err) => {
+            eprintln!("backup import restore failed: {err}");
+            reopen_existing(&mut db_guard);
+            return Err(crate::ApiError(
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                "导入备份失败".into(),
+            ));
+        }
+    };
+
+    let opened = (|| -> Result<Connection, String> {
+        let conn = Connection::open(&main_db_path).map_err(|e| e.to_string())?;
+        crate::schema::upgrade(&conn, |_from| Ok(())).map_err(|e| e.to_string())?;
+        crate::init_db(&conn).map_err(|e| e.to_string())?;
+        if let Some(owner) = owner {
+            crate::settings::set(&conn, "desktop_local_account", &owner)
+                .map_err(|e| e.to_string())?;
+        }
+        conn.execute("DELETE FROM market_state WHERE key IN ('token','key')", [])
+            .map_err(|e| e.to_string())?;
+        for (key, value) in market_state {
+            conn.execute(
+                "INSERT INTO market_state(key,value) VALUES(?1,?2)",
+                [key, value],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        if let Some((code, _)) = crate::settings::language(&conn) {
+            let _ = crate::memory::localize(&conn, code);
+        }
+        a.connectors.store.update_entries("1password", |entries| {
+            entries.retain(|id, _| MACHINE.contains(&id.as_str()));
+            entries.extend(signins);
+            Ok(true)
+        })?;
+        Ok(conn)
+    })();
+
+    let new_conn = match opened {
+        Ok(conn) => conn,
+        Err(err) => {
+            eprintln!("backup import initialization failed, rolling back: {err}");
+            let rolled_back = put_back(&kept, &data, &space, &workspaces);
+            reopen_existing(&mut db_guard);
+            return Err(crate::ApiError(
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                if rolled_back.is_ok() {
+                    "导入备份失败，已恢复原数据"
+                } else {
+                    "导入备份失败"
+                }
+                .into(),
+            ));
+        }
+    };
+
+    *db_guard = new_conn;
+    a.read_db.rebind(&db_guard);
+    *a.cached_language.write().unwrap_or_else(|e| e.into_inner()) = None;
+
+    Ok(())
+}
+
+pub async fn import_route(
+    axum::extract::State(a): axum::extract::State<crate::App>,
+    mut body: axum::body::Body,
+) -> crate::ApiResult {
+    use http_body_util::BodyExt;
+    use std::io::{Seek, Write};
+
+    ensure_backup_allowed(&a)?;
+    a.require_admission()?;
+
+    let mut uploaded = tempfile::tempfile().map_err(|_| {
+        crate::ApiError(
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "导入备份失败".into(),
+        )
+    })?;
+    let mut received = 0usize;
+    while let Some(frame) = body.frame().await {
+        let frame = frame.map_err(|_| crate::bad("读取上传的备份文件失败"))?;
+        if let Ok(chunk) = frame.into_data() {
+            received = received
+                .checked_add(chunk.len())
+                .filter(|&sum| sum <= ARCHIVE_LIMIT)
+                .ok_or_else(|| {
+                    crate::ApiError(
+                        axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+                        "备份文件超过 512 MB 上限".into(),
+                    )
+                })?;
+            uploaded.write_all(&chunk).map_err(|_| {
+                crate::ApiError(
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    "导入备份失败".into(),
+                )
+            })?;
+        }
+    }
+    if received == 0 {
+        return Err(crate::bad("上传的备份文件为空"));
+    }
+    uploaded.seek(io::SeekFrom::Start(0)).map_err(|_| {
+        crate::ApiError(
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "导入备份失败".into(),
+        )
+    })?;
+
+    let into = app_dir(&a);
+    let app_for_restore = a.clone();
+    let staged_and_validated =
+        tokio::task::spawn_blocking(move || -> Result<_, crate::ApiError> {
+            service::private_dir(fs::DirBuilder::new().recursive(true))
+                .create(&into)
+                .map_err(|_| {
+                    crate::ApiError(
+                        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                        "导入备份失败".into(),
+                    )
+                })?;
+            let staging = tempfile::Builder::new()
+                .prefix(".import-")
+                .tempdir_in(&into)
+                .map_err(|_| {
+                    crate::ApiError(
+                        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                        "导入备份失败".into(),
+                    )
+                })?;
+            let buffered = io::BufReader::with_capacity(64 * 1024, uploaded);
+            extract_tar_gz(buffered, staging.path())?;
+            let root = resolve_staged_backup_root(staging.path())?;
+            let signins = validate_staged_backup(&root)?;
+            Ok((staging, root, signins, into))
+        })
+        .await
+        .map_err(|_| {
+            crate::ApiError(
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                "导入备份失败".into(),
+            )
+        })??;
+
+    // Flush live Space documents before acquiring the database writer lock.
+    a.space.live.flush();
+
+    let (staging, root, signins, into) = staged_and_validated;
+    tokio::task::spawn_blocking(move || {
+        let res = import_staged_into_live_app(&app_for_restore, &root, signins, &into);
+        drop(staging);
+        res
+    })
+    .await
+    .map_err(|_| {
+        crate::ApiError(
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "导入备份失败".into(),
+        )
+    })??;
+
+    let _ = crate::bot_config::ensure_main(&a).await;
+    a.sync.bump_all();
+    Ok(axum::Json(serde_json::json!({
+        "restored": true,
     })))
 }
 

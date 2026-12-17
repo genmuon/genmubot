@@ -19,6 +19,63 @@ pub fn personal_desktop(s: &State) -> bool {
     cfg!(any(target_os = "macos", target_os = "linux", windows)) && s.team().is_none()
 }
 
+pub(crate) fn pick_import_backup(s: &mut State, tx: &mut rune::Tx) {
+    if s.backup_busy || s.busy || s.file_picker.is_some() {
+        return;
+    }
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    {
+        let _ = tx;
+        crate::view::composer_attachments::native_files(s, false, |s, files| {
+            if let Some(file) = files.into_iter().next() {
+                s.backup_import_confirm = Some(file.to_string_lossy().into_owned());
+                s.backup_error = None;
+            }
+        });
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    {
+        let title = crate::theme::tr("选择备份归档");
+        let filter_label = crate::theme::tr("备份归档");
+        if !s.fixture {
+            let future = crate::view::file_dialog(s, tx, |picker| {
+                picker
+                    .set_title(&title)
+                    .add_filter(&filter_label, &["gz", "tgz"])
+                    .pick_file()
+            });
+            crate::view::composer_attachments::native_picker(
+                s,
+                tx,
+                async move { future.await.map(|file| vec![file.path().to_path_buf()]) },
+                |s, files| {
+                    if let Some(file) = files.into_iter().next() {
+                        s.backup_import_confirm = Some(file.to_string_lossy().into_owned());
+                        s.backup_error = None;
+                    }
+                },
+            );
+            return;
+        }
+        tx.open_file(
+            rune::FileDialogOptions {
+                title,
+                ..Default::default()
+            },
+            |s: &mut State, result, _| match result {
+                Ok(Some(file)) => {
+                    s.backup_import_confirm = Some(file.to_string_lossy().into_owned());
+                    s.backup_error = None;
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    s.backup_error = Some(crate::theme::tr("无法打开文件选择器，请重试。"));
+                }
+            },
+        );
+    }
+}
+
 pub(super) fn page(s: &State, k: &Kit) -> El {
     let shown = |words: String| {
         text(words)
@@ -29,24 +86,11 @@ pub(super) fn page(s: &State, k: &Kit) -> El {
     let mut common_rows = Vec::new();
     let mut advanced_rows = Vec::new();
     let machine = s.panel_cache.get("/settings");
-    // A team sub-account's data sits in its workbench on the company's machine, out of its reach.
-    let workbench = s.team().is_some_and(|team| team["user"] != "owner");
-    if let Some(data_dir) = machine
-        .and_then(|machine| machine["data_dir"].as_str())
-        .filter(|_| !workbench)
-    {
+    let here = personal_desktop(s) && !s.hooks.session().is_remote_workbench(s);
+    if here && let Some(data_dir) = machine.and_then(|machine| machine["data_dir"].as_str()) {
         advanced_rows.push(copy_row(s, k, "storage-data", "应用数据位置", data_dir));
     }
-    let here = s.hooks.policy().primary_server_always_local
-        || s.hooks.policy().primary_server_path.is_some_and(|path| {
-            s.panel_cache
-                .get(path)
-                .is_some_and(|progress| progress["here"] == true)
-        });
-    if personal_desktop(s)
-        && here
-        && let Some(kept) = s.panel_cache.get(PATH)
-    {
+    if here && let Some(kept) = s.panel_cache.get(PATH) {
         let location = kept["path"]
             .as_str()
             .map(str::to_owned)
@@ -132,7 +176,7 @@ pub(super) fn page(s: &State, k: &Kit) -> El {
                 .child(super::list(k, advanced_rows)),
         );
     }
-    if s.team().is_none()
+    if personal_desktop(s)
         && let Some((line, below)) = s.hooks.navigation().primary_server_section(s, k, None)
     {
         let server_rows: Vec<El> = [line].into_iter().chain(below).collect();
@@ -157,9 +201,12 @@ pub(super) fn backup_section_in<H: usage::Host>(h: &H, k: &Kit) -> El {
     let last_backup = data
         .and_then(|d| d["last_backup_at"].as_i64())
         .and_then(format_backup_time);
-    let directory = data
-        .and_then(|d| d["directory"].as_str())
-        .filter(|dir| !dir.is_empty());
+    let directory = (personal_desktop(s) && !s.hooks.session().is_remote_workbench(s))
+        .then(|| {
+            data.and_then(|d| d["directory"].as_str())
+                .filter(|dir| !dir.is_empty())
+        })
+        .flatten();
     let backups = data
         .and_then(|d| d["backups"].as_array())
         .map(Vec::as_slice)
@@ -213,6 +260,22 @@ pub(super) fn backup_section_in<H: usage::Host>(h: &H, k: &Kit) -> El {
                 .color(k.c.text_base),
         );
 
+    let import_button = crate::theme::Button::new(tr("导入备份…"))
+        .variant(ButtonVariant::Ghost)
+        .control_size(ControlSize::Small)
+        .disabled(s.backup_busy || s.busy)
+        .build(k)
+        .key("backup-import")
+        .on_press(|h: &mut H| {
+            h.on_main(|s| {
+                if !s.backup_busy && !s.busy {
+                    s.backup_error = None;
+                    s.dispatch(Action::PickImportBackup);
+                }
+            })
+        })
+        .press_scale(0.96);
+
     let create_label = if s.backup_busy {
         tr("正在备份…")
     } else {
@@ -243,7 +306,13 @@ pub(super) fn backup_section_in<H: usage::Host>(h: &H, k: &Kit) -> El {
         .justify_between()
         .flex_wrap()
         .child(include_toggle)
-        .child(create_button);
+        .child(
+            row()
+                .gap(8.0)
+                .center_y()
+                .child(import_button)
+                .child(create_button),
+        );
 
     let mut content = col()
         .w_full()
@@ -260,6 +329,10 @@ pub(super) fn backup_section_in<H: usage::Host>(h: &H, k: &Kit) -> El {
         )
         .children(has_status.then_some(status_block))
         .child(controls);
+
+    if let Some(import_path) = &s.backup_import_confirm {
+        content = content.child(import_confirm_card::<H>(s, k, import_path));
+    }
 
     if let Some(error) = &s.backup_error {
         content = content.child(
@@ -290,7 +363,7 @@ pub(super) fn backup_section_in<H: usage::Host>(h: &H, k: &Kit) -> El {
         );
     } else if backups.is_empty() {
         content = content.child(
-            text(tr("还没有本地备份"))
+            text(tr("还没有工作台备份"))
                 .key("backup-empty")
                 .font(font(k, 12.0, 400.0))
                 .color(k.c.text_muted),
@@ -309,8 +382,79 @@ pub(super) fn backup_section_in<H: usage::Host>(h: &H, k: &Kit) -> El {
         .key("backup-section")
         .w_full()
         .gap(5.0)
-        .child(super::heading(k, "本地数据备份", None))
+        .child(super::heading(k, "工作台数据备份", None))
         .child(usage::bubble(content, k))
+}
+
+fn import_confirm_card<H: usage::Host>(s: &State, k: &Kit, import_path: &str) -> El {
+    let file_label = std::path::Path::new(import_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or(import_path);
+    let path_owned = import_path.to_owned();
+    let cancel_btn = crate::theme::Button::new(tr("取消"))
+        .variant(ButtonVariant::Ghost)
+        .control_size(ControlSize::Small)
+        .disabled(s.backup_busy)
+        .build(k)
+        .key("backup-import-cancel")
+        .on_press(|h: &mut H| {
+            h.on_main(|s| {
+                s.backup_import_confirm = None;
+            })
+        })
+        .press_scale(0.96);
+    let confirm_btn = crate::theme::Button::new(tr("确认导入"))
+        .variant(ButtonVariant::Danger)
+        .control_size(ControlSize::Small)
+        .disabled(s.backup_busy || s.busy)
+        .build(k)
+        .key("backup-import-confirm")
+        .on_press(move |h: &mut H| {
+            let path = path_owned.clone();
+            h.on_main(move |s| {
+                if !s.backup_busy && !s.busy {
+                    s.backup_busy = true;
+                    s.backup_error = None;
+                    s.backup_import_confirm = None;
+                    s.dispatch(Action::ImportBackup { path });
+                }
+            })
+        })
+        .press_scale(0.96);
+    col()
+        .key("backup-import-dialog")
+        .role("alertdialog")
+        .w_full()
+        .gap(10.0)
+        .padding(12.0)
+        .radius(crate::theme::radius::MD)
+        .fill(crate::theme::tint(k))
+        .border(1.0, k.c.border_muted)
+        .child(
+            text(tr(
+                "用所选备份替换当前工作台的 Bot、对话和配置？当前数据会先自动留存一份备份。",
+            ))
+            .font(font(k, 13.0, 500.0))
+            .color(k.c.text_base)
+            .wrap_anywhere(),
+        )
+        .child(
+            text(file_label)
+                .font(font(k, 12.0, 400.0))
+                .color(k.c.text_muted)
+                .wrap_anywhere(),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .justify_end()
+                .center_y()
+                .child(cancel_btn)
+                .child(confirm_btn),
+        )
 }
 
 fn backup_row<H: usage::Host>(s: &State, k: &Kit, index: usize, item: &Value) -> El {
@@ -325,7 +469,8 @@ fn backup_row<H: usage::Host>(s: &State, k: &Kit, index: usize, item: &Value) ->
         .or_else(|| item["bytes"].as_u64())
         .unwrap_or_default();
     let size_text = crate::view::composer_attachments::file_size(size);
-    let kind_label = backup_kind_label(item["kind"].as_str().unwrap_or(""));
+    let kind = item["kind"].as_str().unwrap_or("");
+    let kind_label = backup_kind_label(kind);
     let includes_space = item["includes_space"] == true;
     let confirming = !id.is_empty() && s.backup_delete_confirm.as_deref() == Some(id);
 
@@ -384,6 +529,27 @@ fn backup_row<H: usage::Host>(s: &State, k: &Kit, index: usize, item: &Value) ->
                 .press_scale(0.96);
             trailing = trailing.child(confirm_btn).child(cancel_btn);
         } else {
+            // Upgrade snapshots contain only the database, not a portable workbench.
+            if matches!(kind, "daily" | "manual") {
+                let export_target = id.to_owned();
+                let export_btn = crate::theme::Button::new(tr("导出"))
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Mini)
+                    .disabled(s.backup_busy || s.busy)
+                    .build(k)
+                    .key(format!("backup-export-{id}"))
+                    .on_press(move |h: &mut H| {
+                        let target = export_target.clone();
+                        h.on_main(move |s| {
+                            if !s.backup_busy && !s.busy {
+                                s.backup_error = None;
+                                s.dispatch(Action::ExportBackup { id: target });
+                            }
+                        })
+                    })
+                    .press_scale(0.96);
+                trailing = trailing.child(export_btn);
+            }
             let target = id.to_owned();
             let delete_btn = crate::theme::Button::new(tr("删除"))
                 .variant(ButtonVariant::Ghost)
@@ -537,7 +703,7 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.find("backup-loading").is_none());
         assert!(rt.find("backup-empty").is_some());
-        let empty_text = tr("还没有本地备份");
+        let empty_text = tr("还没有工作台备份");
         let empty_count = rt
             .elements()
             .iter()
@@ -660,5 +826,214 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.find("backup-item-idx-0").is_some());
         assert!(rt.find("backup-item-idx-1").is_some());
+    }
+
+    struct RemoteSessionHooks;
+    impl crate::hooks::SessionHooks for RemoteSessionHooks {
+        fn is_remote_workbench(&self, _s: &State) -> bool {
+            true
+        }
+    }
+    impl crate::hooks::NavigationHooks for RemoteSessionHooks {}
+    impl crate::hooks::DecoratorHooks for RemoteSessionHooks {}
+    impl crate::hooks::RuntimeHooks for RemoteSessionHooks {}
+    impl crate::hooks::ClientHooks for RemoteSessionHooks {
+        fn session(&self) -> &dyn crate::hooks::SessionHooks {
+            self
+        }
+        fn navigation(&self) -> &dyn crate::hooks::NavigationHooks {
+            self
+        }
+        fn decorators(&self) -> &dyn crate::hooks::DecoratorHooks {
+            self
+        }
+        fn runtime(&self) -> &dyn crate::hooks::RuntimeHooks {
+            self
+        }
+    }
+
+    #[test]
+    fn remote_workbench_hides_backup_dir_and_space_folder_and_skips_space_folder_read() {
+        let mut local_state = State {
+            fixture: true,
+            ready: true,
+            ..State::default()
+        };
+        local_state.panel_cache.insert(
+            BACKUPS.into(),
+            json!({
+                "directory": "/Users/test/.genmubot/backups",
+                "backups": []
+            }),
+        );
+        crate::view::panels::open(&mut local_state, PAGE, None);
+        assert!(
+            local_state
+                .actions
+                .iter()
+                .any(|a| matches!(a, Action::ReadPanel(p) if p == PATH)),
+            "local personal workbench must read /space/folder"
+        );
+        local_state
+            .panel_cache
+            .insert(PATH.into(), json!({"path": "/Users/test/Genmubot"}));
+        let mut local_rt = Runtime::new(
+            local_state,
+            |s, _| page(s, &crate::theme::kit(false)),
+            (720.0, 600.0),
+            Env::new(false, 1.0),
+        );
+        local_rt.frame(0.0);
+        assert!(local_rt.find("space-folder-move").is_some());
+        assert!(local_rt.find("backup-dir").is_some());
+
+        let mut remote_state = State {
+            fixture: true,
+            ready: true,
+            hooks: std::sync::Arc::new(RemoteSessionHooks),
+            ..State::default()
+        };
+        remote_state.panel_cache.insert(
+            BACKUPS.into(),
+            json!({
+                "directory": "/srv/genmubot-cloud/home/.genmubot/backups",
+                "backups": []
+            }),
+        );
+        crate::view::panels::open(&mut remote_state, PAGE, None);
+        assert!(
+            !remote_state
+                .actions
+                .iter()
+                .any(|a| matches!(a, Action::ReadPanel(p) if p == PATH)),
+            "remote/cloud workbench must not read /space/folder"
+        );
+        remote_state.panel_cache.insert(
+            PATH.into(),
+            json!({"path": "/srv/genmubot-cloud/home/Genmubot"}),
+        );
+        remote_state
+            .panel_cache
+            .insert("/settings".into(), json!({"data_dir": "/srv/remote"}));
+        let mut remote_rt = Runtime::new(
+            remote_state,
+            |s, _| page(s, &crate::theme::kit(false)),
+            (720.0, 600.0),
+            Env::new(false, 1.0),
+        );
+        remote_rt.frame(0.0);
+        assert!(remote_rt.find("space-folder-move").is_none());
+        assert!(remote_rt.find("backup-dir").is_none());
+        assert!(remote_rt.find("storage-data").is_none());
+    }
+
+    #[test]
+    fn only_workbench_backups_offer_export() {
+        for kind in [
+            "daily",
+            "manual",
+            "upgrade",
+            "pre_upgrade",
+            "pre-upgrade",
+            "",
+            "unknown",
+        ] {
+            let mut state = State {
+                fixture: true,
+                ready: true,
+                ..State::default()
+            };
+            state.panel_cache.insert(
+                BACKUPS.into(),
+                json!({"backups": [{"id": "sample", "kind": kind, "size": 4096}]}),
+            );
+            let mut rt = Runtime::new(
+                state,
+                |s, _| backup_section(s, &crate::theme::kit(false)),
+                (640.0, 560.0),
+                Env::new(false, 1.0),
+            );
+            rt.frame(0.0);
+            assert!(rt.find("backup-delete-sample").is_some(), "{kind}");
+            assert_eq!(
+                rt.find("backup-export-sample").is_some(),
+                matches!(kind, "daily" | "manual"),
+                "{kind}"
+            );
+        }
+    }
+
+    #[test]
+    fn backup_export_and_import_confirmation_dispatch_expected_actions() {
+        let mut state = State {
+            fixture: true,
+            ready: true,
+            ..State::default()
+        };
+        state.panel_cache.insert(
+            BACKUPS.into(),
+            json!({
+                "backups": [
+                    {
+                        "id": "20261208-120000-manual",
+                        "kind": "manual",
+                        "size": 4096,
+                        "created_at": 1_733_620_800_000_i64,
+                        "includes_space": true
+                    }
+                ]
+            }),
+        );
+        let mut rt = Runtime::new(
+            state,
+            |s, _| backup_section(s, &crate::theme::kit(false)),
+            (640.0, 560.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+        assert!(texts.contains(&tr("工作台数据备份")), "{texts:?}");
+
+        tap(&mut rt, "backup-export-20261208-120000-manual");
+        assert!(matches!(
+            rt.state.actions.last(),
+            Some(Action::ExportBackup { id }) if id == "20261208-120000-manual"
+        ));
+
+        tap(&mut rt, "backup-import");
+        assert!(matches!(
+            rt.state.actions.last(),
+            Some(Action::PickImportBackup)
+        ));
+
+        rt.update(|s, _| {
+            s.actions.clear();
+            s.backup_import_confirm = Some("/tmp/genmubot-backup-manual.tar.gz".into());
+        });
+        rt.frame(0.0);
+        assert!(rt.find("backup-import-dialog").is_some());
+        assert!(rt.elements().iter().any(|e| {
+            e.text.as_deref()
+                == Some(
+                    tr("用所选备份替换当前工作台的 Bot、对话和配置？当前数据会先自动留存一份备份。")
+                        .as_str(),
+                )
+        }));
+
+        tap(&mut rt, "backup-import-cancel");
+        assert!(rt.state.backup_import_confirm.is_none());
+        assert!(rt.state.actions.is_empty());
+
+        rt.update(|s, _| {
+            s.backup_import_confirm = Some("/tmp/genmubot-backup-manual.tar.gz".into());
+        });
+        rt.frame(0.0);
+        tap(&mut rt, "backup-import-confirm");
+        assert!(rt.state.backup_busy);
+        assert!(rt.state.backup_import_confirm.is_none());
+        assert!(matches!(
+            rt.state.actions.last(),
+            Some(Action::ImportBackup { path }) if path == "/tmp/genmubot-backup-manual.tar.gz"
+        ));
     }
 }

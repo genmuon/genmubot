@@ -1237,11 +1237,15 @@ pub trait PolicyHooks: Send + Sync {
                 "工作台正在重新载入，请稍后再试".into(),
             ));
         }
+        if let Some(reason) = a.hooks.execution().export_only_reason(a) {
+            return Err(ApiError(StatusCode::PAYMENT_REQUIRED, reason.into()));
+        }
         Ok(())
     }
 
     fn accepting_work(&self, a: &App) -> bool {
         !a.shutting_down.load(std::sync::atomic::Ordering::SeqCst)
+            && a.hooks.execution().export_only_reason(a).is_none()
     }
 
     fn admit_unqueued(&self, a: &App) -> Result<(), ApiError> {
@@ -1556,6 +1560,12 @@ impl dyn PolicyHooks + '_ {
 /// Execution-layer hooks covering remote work computers and team workbench bridges.
 #[allow(clippy::too_many_arguments)]
 pub trait ExecutionHooks: Send + Sync {
+    /// Returns a refusal message when the workbench is awake only for backup export
+    /// (for example, an expired Cloud Workbench's 15-minute backup-export window).
+    fn export_only_reason(&self, _a: &App) -> Option<&'static str> {
+        None
+    }
+
     fn chosen(&self, _a: &App, _c: &Connection, _bot: &str) -> Option<String> {
         None
     }

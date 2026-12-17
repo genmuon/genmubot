@@ -405,7 +405,7 @@ pub async fn summarize(
             "服务器正在关闭".into(),
         ));
     }
-    a.hooks.policy().require_admission(&a)?;
+    a.require_admission()?;
     a.hooks.policy().require_policy(&a)?;
     let target = r.target.as_deref().unwrap_or("chat");
     let prompt = match target {

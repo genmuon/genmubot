@@ -10,7 +10,7 @@ pub(crate) const PATH: &str = "/desktop-setup/old-data";
 
 /// Asked once the Bots are in, on a personal computer.
 pub(crate) fn asks(s: &State) -> bool {
-    super::panels::storage::personal_desktop(s)
+    super::panels::storage::personal_desktop(s) && s.hooks.policy().primary_server_path.is_some()
 }
 
 pub(crate) fn working(value: &serde_json::Value) -> bool {

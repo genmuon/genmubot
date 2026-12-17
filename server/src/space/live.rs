@@ -536,6 +536,28 @@ impl Sessions {
         }
     }
 
+    /// Keep the session map closed until the restore finishes. The caller holds the writer,
+    /// so a concurrent save waiting on it must be allowed to finish before the next attempt.
+    pub(crate) fn try_pause_for_restore(&self) -> Option<impl Drop + '_> {
+        let mut open = self.open.try_lock().ok()?;
+        let mut ready = Vec::with_capacity(open.len());
+        for session in open.values() {
+            let state = session.state.try_lock().ok()?;
+            if state.dirty_since.is_some() || state.failed.is_some() {
+                return None;
+            }
+            ready.push((session, state));
+        }
+        for (session, mut state) in ready {
+            session.ended.store(true, Ordering::Relaxed);
+            session.closed.store(true, Ordering::Relaxed);
+            put(&mut state, None, json!({"gone": true}));
+            session.news.notify_waiters();
+        }
+        open.clear();
+        Some(open)
+    }
+
     /// Synchronizes an open live session for `key` with an authoritative out-of-band write
     /// (such as `memory::restore`), holding the session state lock across `write` so `tick()`
     /// cannot race or overwrite the restored content with stale dirty edits.
@@ -609,6 +631,9 @@ impl Session {
         self.merge_outside();
         self.save(false);
         let mut state = self.state.lock().unwrap();
+        if self.closed.load(Ordering::Relaxed) {
+            return false;
+        }
         let gone: Vec<String> = state
             .peers
             .iter()

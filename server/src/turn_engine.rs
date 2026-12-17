@@ -88,7 +88,9 @@ pub fn launch(a: App, id: String) -> bool {
         // Register cancellation under the same lock used by stop: a stop
         // arriving between queue commit and worker registration must win.
         let c = a.db.lock().unwrap();
-        if a.shutting_down.load(Ordering::SeqCst) {
+        if a.shutting_down.load(Ordering::SeqCst)
+            || a.hooks.execution().export_only_reason(&a).is_some()
+        {
             return false;
         }
         let Ok(Some(bot)) = bot_workbench::ready_bot(&c, &id) else {

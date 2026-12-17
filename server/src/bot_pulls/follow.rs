@@ -600,7 +600,7 @@ pub async fn look(a: &App, bot: &str) -> Result<bool, String> {
         let tx = c.transaction().map_err(|e| e.to_string())?;
         // Turned off, admission paused or a repository taken away while GitHub was being asked.
         if !on(&tx, bot)
-            || !a.hooks.policy().accepting_work(a)
+            || !a.accepting_work()
             || !candidates
                 .iter()
                 .all(|(repo, _, _, _)| allows(&tx, bot, repo))
@@ -680,9 +680,7 @@ pub fn spawn(a: App) {
             if a.shutting_down.load(Ordering::SeqCst) {
                 return;
             }
-            if !a.hooks.policy().accepting_work(&a)
-                || !a.hooks.policy().connector_allowed(&a, "github")
-            {
+            if !a.accepting_work() || !a.hooks.policy().connector_allowed(&a, "github") {
                 continue;
             }
             let bots = following(&a.db.lock().unwrap()).unwrap_or_default();

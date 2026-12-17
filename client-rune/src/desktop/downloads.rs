@@ -683,6 +683,24 @@ pub fn request_mail(
     });
 }
 
+pub const BACKUP_ARCHIVE_MAX_BYTES: usize = 512 * 1024 * 1024;
+
+pub fn request_backup_archive(state: &mut State, id: &str, tx: &mut Tx) {
+    if id.is_empty() || id.len() > 200 || id.contains(['/', '\\']) {
+        state.backup_error = Some(crate::theme::tr("无效的备份名称"));
+        return;
+    }
+    let route = format!(
+        "{}/{}/archive",
+        crate::view::panels::storage::BACKUPS,
+        crate::composition::encode(id),
+    );
+    let name = format!("genmubot-backup-{id}.tar.gz");
+    request_file(state, &name, false, "save", tx, move |api| {
+        api.bytes_limited_slow(&route, BACKUP_ARCHIVE_MAX_BYTES, 300)
+    });
+}
+
 pub fn request_space(state: &mut State, path: &str, name: &str, tx: &mut Tx) {
     let route = crate::view::space::file_route(path);
     request_path(state, Ok(route), name, 256 * 1024 * 1024, tx);

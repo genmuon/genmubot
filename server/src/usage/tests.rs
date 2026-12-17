@@ -1657,3 +1657,15 @@ async fn api_bridge_spend_counts_toward_budget_without_double_counting_and_price
     assert_eq!(fb_report["totals"]["runs"], 2);
     assert_eq!(fb_report["totals"]["tokens"], 950);
 }
+
+#[test]
+fn restoring_usage_requires_every_wal_connection_to_close() {
+    let (_dir, usage) = fixture();
+    let conn = usage.open().unwrap();
+    let reader = usage.open_read_only().unwrap();
+    assert!(usage.try_pause_for_restore().is_none());
+    drop(conn);
+    assert!(usage.try_pause_for_restore().is_none());
+    drop(reader);
+    assert!(usage.try_pause_for_restore().is_some());
+}

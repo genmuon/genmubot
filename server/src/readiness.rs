@@ -52,7 +52,7 @@ pub async fn development(
         .policy()
         .author(&a, &headers)
         .ok_or_else(not_found)?;
-    a.hooks.policy().admit_unqueued(&a)?;
+    a.admit_unqueued()?;
     let actor_access = || -> Result<_, crate::ApiError> {
         #[cfg(unix)]
         return a
