@@ -387,6 +387,11 @@ fn actions(node: &Value) -> bool {
 fn action_group(cx: &Cx, node: &Value, path: &str, tail: Option<(String, &Value)>) -> El {
     let k = cx.k;
     let face = font(k, 12.0, 550.0);
+    let label = |item| {
+        str_of(item, "label")
+            .or_else(|| str_of(item, "url"))
+            .unwrap_or_default()
+    };
     let actions = node["c"]
         .as_array()
         .into_iter()
@@ -395,31 +400,24 @@ fn action_group(cx: &Cx, node: &Value, path: &str, tail: Option<(String, &Value)
         .filter(|(_, item)| item["t"] != "spacer")
         .map(|(i, item)| (child_path(path, i, item), item))
         .chain(tail)
-        .collect::<Vec<_>>();
-    let label = |item| {
-        str_of(item, "label")
-            .or_else(|| str_of(item, "url"))
-            .unwrap_or_default()
-    };
-    let width = actions
-        .iter()
-        .map(|(_, item)| {
+        .map(|(key, item)| {
             let icon = if str_of(item, "icon").is_some() {
                 19.0
             } else {
                 0.0
             };
-            rune::text::measure(label(item), &[], face, None).0 + 12.0 + icon
+            let width = rune::text::measure(label(item), &[], face, None).0 + 12.0 + icon;
+            (key, item, width.clamp(48.0, 160.0).min(cx.room.max(0.0)))
         })
-        .fold(56.0, f32::max);
+        .collect::<Vec<_>>();
     let mut group = row()
         .w_full()
         .flex_wrap()
         .center_y()
         .fill(crate::theme::tint(k))
         .radius(crate::theme::radius::MD);
-    let one_line = width * actions.len() as f32 <= cx.room;
-    for (index, (key, item)) in actions.into_iter().enumerate() {
+    let one_line = actions.iter().map(|(_, _, width)| width).sum::<f32>() <= cx.room;
+    for (index, (key, item, width)) in actions.into_iter().enumerate() {
         let link = item["t"] == "link";
         let kind = if link { "link" } else { "button" };
         let words = label(item).to_owned();
@@ -434,7 +432,9 @@ fn action_group(cx: &Cx, node: &Value, path: &str, tail: Option<(String, &Value)
             .key(format!("widget-{kind}-{key}"))
             .role(kind)
             .label(words.clone())
-            .min_w(width.min(cx.room.max(0.0)).min(160.0))
+            // Share space evenly until a longer label needs part of a shorter cell.
+            .w(0.0)
+            .min_w(width)
             .grow(1.0)
             .min_h(32.0)
             .px(6.0)

@@ -3911,6 +3911,36 @@ mod localization_tests {
 
     #[test]
     #[ignore = "changes the process language; run localization_tests serially"]
+    fn long_widget_labels_clear_the_rounded_phone_tab_in_every_language() {
+        let _guard = LanguageGuard;
+        for &(lang, _) in &genmubot_client_core::i18n::LANGUAGES {
+            let mut s = State {
+                language: lang.into(),
+                ..State::default()
+            };
+            phone_widgets(&mut s);
+            s.ui_size = 130.0;
+            s.font_size = 18.0;
+            let mut rt = Runtime::new(s, window, (320.0, 670.0), Env::new(false, 1.0));
+            rt.frame(0.0);
+            rt.settle_all();
+            rt.frame(0.0);
+            let [left, _, width, _] = rt.presented("tab-widgets").unwrap().0;
+            let label = rt
+                .elements()
+                .into_iter()
+                .find(|el| el.path.contains("/tab-widgets/") && el.text.is_some())
+                .unwrap();
+            let [x, _, w, _] = label.rect;
+            assert!(
+                !label.text_cut && x >= left + 9.0 && x + w <= left + width - 9.0,
+                "{lang}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "changes the process language; run localization_tests serially"]
     fn the_full_effort_value_fits_beside_the_heading_in_every_language() {
         let _guard = LanguageGuard;
         let style = crate::theme::font(&crate::theme::kit(false), 13.0, 600.0);

@@ -1236,11 +1236,24 @@ fn grouped_actions_keep_their_keys_disabled_state_and_link_checks() {
 }
 
 #[test]
-fn a_phone_keeps_four_statuses_in_pairs_even_on_the_first_frame() {
-    for (width, scale, dark) in [(320., 100., true), (320., 130., false), (390., 100., false)] {
+fn a_phone_keeps_status_pairs_and_a_single_action_row_even_on_the_first_frame() {
+    for (width, scale, dark, language) in [
+        (320., 100., true, "zh"),
+        (320., 130., false, "en"),
+        (320., 130., false, "ja"),
+        (390., 100., false, "zh"),
+    ] {
         let mut s = State::default();
         crate::fixtures::phone_widgets(&mut s);
+        // Localize the widget without changing the process-wide UI language.
+        fixture_load(
+            &mut s,
+            "fixture-widget",
+            crate::fixtures::widget_demo(language),
+            json!({}),
+        );
         s.ui_size = scale;
+        s.font_size = if scale > 100. { 18. } else { 14. };
         let mut rt = rune::Runtime::new(
             s,
             crate::view::view,
@@ -1256,6 +1269,17 @@ fn a_phone_keeps_four_statuses_in_pairs_even_on_the_first_frame() {
             assert_eq!(cells[2][0], cells[0][0]);
             assert_eq!(cells[3][0], cells[1][0]);
             assert_eq!(cells[3][1], cells[2][1]);
+            let [add, delete, link] = [
+                "widget-button-r.0.2.0",
+                "widget-button-r.0.2.1",
+                "widget-link-r.0.3",
+            ]
+            .map(|key| rt.presented(key).unwrap().0);
+            for action in [delete, link] {
+                assert_eq!(action[1], add[1], "{language}");
+                assert_eq!(action[3], add[3], "{language}");
+            }
+            assert!(link[0] + link[2] <= width);
             rt.settle_all();
         }
     }
