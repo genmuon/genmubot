@@ -923,6 +923,42 @@ mod tests {
     }
 
     #[test]
+    fn only_workbench_backups_offer_export() {
+        for kind in [
+            "daily",
+            "manual",
+            "upgrade",
+            "pre_upgrade",
+            "pre-upgrade",
+            "",
+            "unknown",
+        ] {
+            let mut state = State {
+                fixture: true,
+                ready: true,
+                ..State::default()
+            };
+            state.panel_cache.insert(
+                BACKUPS.into(),
+                json!({"backups": [{"id": "sample", "kind": kind, "size": 4096}]}),
+            );
+            let mut rt = Runtime::new(
+                state,
+                |s, _| backup_section(s, &crate::theme::kit(false)),
+                (640.0, 560.0),
+                Env::new(false, 1.0),
+            );
+            rt.frame(0.0);
+            assert!(rt.find("backup-delete-sample").is_some(), "{kind}");
+            assert_eq!(
+                rt.find("backup-export-sample").is_some(),
+                matches!(kind, "daily" | "manual"),
+                "{kind}"
+            );
+        }
+    }
+
+    #[test]
     fn backup_export_and_import_confirmation_dispatch_expected_actions() {
         let mut state = State {
             fixture: true,
