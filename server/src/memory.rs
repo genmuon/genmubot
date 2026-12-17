@@ -788,7 +788,8 @@ pub fn note_with_disk(
             _ => "美元",
         };
         // The figures `settings::rates` keeps, read without asking for new ones. Known limit:
-        // `at` is when they were fetched or, offline, a day before the next try.
+        // `at` is when they were fetched or, offline, a day before the next try, and until a
+        // fetch first succeeds the figures are its fixed `FALLBACK_RATES`.
         let rate = setting(c, "rates")?
             .filter(|_| code != "USD")
             .and_then(|text| serde_json::from_str::<Value>(&text).ok())
