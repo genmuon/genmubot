@@ -577,7 +577,7 @@ dependencies = [
 
 [[package]]
 name = "genmubot-collab"
-version = "1.0.8"
+version = "1.0.9"
 dependencies = [
  "base64 0.23.1",
  "crc32fast",
@@ -592,7 +592,7 @@ dependencies = [
 
 [[package]]
 name = "genmubot-server"
-version = "1.0.8"
+version = "1.0.9"
 dependencies = [
  "async-imap",
  "axum",
@@ -630,7 +630,7 @@ dependencies = [
 
 [[package]]
 name = "genmubot-widget"
-version = "1.0.8"
+version = "1.0.9"
 dependencies = [
  "libc",
  "rquickjs",
