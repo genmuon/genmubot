@@ -79,9 +79,12 @@ async fn failed_personal_credential_changes_leave_the_vendor_and_selection_consi
         .unwrap();
     let moved = dir.path().join("credentials-moved");
     std::fs::rename(&credential_dir, &moved).unwrap();
+    let revisions = || (a.sync.bots_revision(), a.sync.chat_revision("b"));
+    let initial = revisions();
     assert!(delete_vendor(State(a.clone()), Path(id.into()))
         .await
         .is_err());
+    assert_eq!(revisions(), initial);
     assert_eq!(count(), 1);
     assert_eq!(
         bot_config::model_choice(&a.db(), "b").vendor.as_deref(),
@@ -94,6 +97,7 @@ async fn failed_personal_credential_changes_leave_the_vendor_and_selection_consi
         .unwrap();
     assert_eq!(count(), 0);
     assert!(bot_config::model_choice(&a.db(), "b").vendor.is_none());
+    assert_eq!(revisions(), (initial.0 + 1, initial.1 + 1));
 }
 
 #[test]
@@ -516,6 +520,7 @@ async fn automatic_saves_reuse_the_detected_format_and_never_install_a_failed_dr
         (200, list), // The new key accepts the previous format
         (401, "{}"),
         (200, list), // The next key requires the other format
+        (200, list), // The owner corrects the format explicitly
     ])
     .await;
     let saved = create_vendor(State(a.clone()), Json(auto(&url)))
@@ -548,13 +553,63 @@ async fn automatic_saves_reuse_the_detected_format_and_never_install_a_failed_dr
     assert_eq!(choice.model.as_deref(), Some("claude-opus"));
     let mut replaced = auto(&url);
     replaced.api_key = "other-key".into();
+    a.db()
+        .execute_batch(
+            "UPDATE bots SET provider='claude' WHERE id='b';
+         INSERT INTO bot_threads(id,bot_id) VALUES('tab','b');
+         INSERT INTO thread_models(thread_id,provider,vendor,model)
+            SELECT 'tab','claude',vendor,model FROM bot_metadata WHERE bot_id='b';",
+        )
+        .unwrap();
+    let before = a.sync.chat_revision("b");
     let saved = save_vendor(&a, id, replaced).await.unwrap().0;
+    assert_eq!(a.sync.chat_revision("b"), before + 1);
     assert_eq!(saved["engine"], "codex");
+    {
+        let c = a.db();
+        let choice = bot_config::model_choice(&c, "b");
+        assert_eq!(choice.vendor.as_deref(), Some(id));
+        assert_eq!(choice.model.as_deref(), Some("claude-opus"));
+        for sql in [
+            "SELECT provider FROM bots WHERE id='b'",
+            "SELECT provider FROM thread_models WHERE thread_id='tab'",
+        ] {
+            assert_eq!(
+                c.query_row(sql, [], |r| r.get::<_, String>(0)).unwrap(),
+                "codex"
+            );
+        }
+    }
+    let mut manual = auto(&url);
+    manual.engine = "claude".into();
+    manual.api_key.clear();
+    assert_eq!(
+        save_vendor(&a, id, manual).await.unwrap_err().0,
+        StatusCode::BAD_REQUEST
+    );
+    let mut manual = auto(&url);
+    manual.engine = "claude".into();
+    let corrected = save_vendor(&a, id, manual).await.unwrap().0;
+    assert_eq!(corrected["engine"], "claude");
+    assert_eq!(
+        bot_config::model_choice(&a.db(), "b").vendor.as_deref(),
+        Some(id)
+    );
+    assert_eq!(
+        a.db()
+            .query_row(
+                "SELECT provider FROM thread_models WHERE thread_id='tab'",
+                [],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+        "claude"
+    );
     let requests = served.await.unwrap().to_ascii_lowercase();
     assert_eq!(requests.matches("authorization:").count(), 2);
     assert!(requests.contains("authorization: bearer other-key"));
     assert!(requests.contains("x-api-key: rotated-key"));
-    assert_eq!(requests.matches("x-api-key:").count(), 4);
+    assert_eq!(requests.matches("x-api-key:").count(), 5);
     let mut changed = auto("https://other.example");
     changed.api_key.clear();
     assert_eq!(
@@ -621,7 +676,7 @@ async fn mixed_models_only_override_custom_shared_api_bases() {
             }
         }
         for id in ["alias", "not-gpt-6", "gptish", "claudette", "opusplus"] {
-            assert_eq!(route(id), None);
+            assert_eq!(route(id), Some(expected));
         }
         for url in [
             "https://models.example",
@@ -646,7 +701,10 @@ async fn mixed_models_only_override_custom_shared_api_bases() {
             assert!(!shared_api(preset.id, engine, "https://models.example/v1"));
         }
     }
-    assert!(relay_protocols("codex", "gpt-6", &[json!({"id":"gpt-6"})]).is_empty());
+    assert_eq!(
+        relay_protocols("codex", "gpt-6", &[json!({"id":"gpt-6"})]),
+        [OpenAi, crate::api_bridge::Protocol::Responses, Anthropic]
+    );
     assert!(!shared_api("custom", "gemini", "https://models.example/v1"));
 }
 
@@ -1111,6 +1169,42 @@ async fn google_distinguishes_key_rejection_from_other_http_errors() {
 }
 
 #[test]
+fn only_a_retired_catalogue_default_moves_to_the_next_model() {
+    let (a, _dir) = crate::tests::with_bot();
+    let c = a.db();
+    c.execute_batch(
+        r#"INSERT INTO model_vendors(id,name,engine,base_url,models) VALUES
+           ('local','Local','codex','http://127.0.0.2/v1','[{"id":"old"},{"id":"selected"}]');
+           INSERT OR REPLACE INTO bot_metadata(bot_id,vendor,model) VALUES ('b','local','selected');
+           INSERT INTO bot_threads(id,bot_id) VALUES('tab','b');
+           INSERT INTO thread_models(thread_id,provider,vendor,model) VALUES('tab','codex','local','old');"#
+    ).unwrap();
+    assert!(cat_vendor_candidates(&a, &c)
+        .iter()
+        .any(|(id, _, _)| id == "local"));
+    let next = [json!({"id":"new"})];
+    assert!(refresh_vendor_choices(&c, "local", &[]).unwrap().is_empty());
+    let affected = refresh_vendor_choices(&c, "local", &next).unwrap();
+    assert_eq!(affected, BTreeSet::from(["b".to_owned()]));
+    assert_eq!(
+        bot_config::model_choice(&c, "b").model.as_deref(),
+        Some("selected")
+    );
+    assert_eq!(
+        c.query_row(
+            "SELECT model FROM thread_models WHERE thread_id='tab'",
+            [],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "new"
+    );
+    assert!(refresh_vendor_choices(&c, "local", &next)
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
 fn a_google_refresh_repairs_local_choices_without_touching_other_sources() {
     let (a, _root) = crate::tests::with_bot();
     let c = a.db();
@@ -1138,13 +1232,13 @@ fn a_google_refresh_repairs_local_choices_without_touching_other_sources() {
             .model
             .unwrap()
     };
-    refresh_google_choices(&c, &[]).unwrap();
+    refresh_vendor_choices(&c, GOOGLE, &[]).unwrap();
     assert_eq!(selected("b"), "gemini-2.5-flash-lite");
     let models = [
         json!({"id":"gemini-4-argon"}),
         json!({"id":"gemini-selected"}),
     ];
-    refresh_google_choices(&c, &models).unwrap();
+    refresh_vendor_choices(&c, GOOGLE, &models).unwrap();
     assert_eq!(selected("b"), "gemini-selected");
     assert_eq!(tab("tab"), "gemini-selected");
     assert_eq!(tab("custom"), "gemini-2.5-pro");
@@ -1826,6 +1920,53 @@ fn the_page_shows_the_last_answers_and_asks_again_only_when_due() {
     assert!(!keep(&mut heard, 3, &stale, start + RECHECK));
     assert_eq!(heard.found["claude"].signed_in, Some(true));
 }
+#[tokio::test]
+async fn a_public_catalogue_cannot_enable_a_keyless_remote_vendor() {
+    let (a, _dir) = crate::tests::with_bot();
+    let form = VendorForm {
+        base_url: "https://models.example/v1".into(),
+        ..Default::default()
+    };
+    assert_eq!(
+        create_vendor(State(a), Json(form)).await.unwrap_err().0,
+        StatusCode::BAD_REQUEST
+    );
+}
+
+#[tokio::test]
+async fn antigravity_login_cannot_outlive_its_models_probe() {
+    let cache = Mutex::new(Heard::default());
+    let old = vec![json!({"id":"signed-in"})];
+    let at = Instant::now() - RECHECK;
+    for provider in ["antigravity", "claude"] {
+        cache
+            .lock()
+            .unwrap()
+            .models
+            .insert(provider, (at, old.clone()));
+        let models = remembered_in(&cache, provider, async { vec![] }).await;
+        assert_eq!(models.is_empty(), provider == "antigravity");
+    }
+    assert!(!cache.lock().unwrap().models.contains_key("antigravity"));
+    let login = Some(std::time::SystemTime::now());
+    {
+        let mut heard = cache.lock().unwrap();
+        heard.check_antigravity(login);
+        heard.models.insert("antigravity", (at, old.clone()));
+        heard.found.insert("antigravity".into(), Found::default());
+        heard.check_antigravity(login);
+    }
+    assert_eq!(
+        remembered_in(&cache, "antigravity", async { vec![] }).await,
+        old
+    );
+    let mut heard = cache.lock().unwrap();
+    heard.check_antigravity(None);
+    assert!(!heard.models.contains_key("antigravity"));
+    assert!(!heard.found.contains_key("antigravity"));
+    assert!(heard.models.contains_key("claude"));
+}
+
 #[tokio::test]
 async fn a_model_lookup_discarded_by_sign_in_cannot_populate_the_new_cache() {
     let cache = Mutex::new(Heard {

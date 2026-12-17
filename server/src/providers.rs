@@ -126,6 +126,7 @@ struct Heard {
     at: Option<Instant>,
     found: BTreeMap<String, Found>,
     models: BTreeMap<&'static str, (Instant, Vec<Value>)>,
+    antigravity_login: Option<std::time::SystemTime>,
     logins: BTreeMap<String, CliLogin>,
 }
 
@@ -137,6 +138,13 @@ struct CliLogin {
 }
 
 impl Heard {
+    fn check_antigravity(&mut self, modified: Option<std::time::SystemTime>) {
+        if self.antigravity_login != modified {
+            self.antigravity_login = modified;
+            self.invalidate_cli("antigravity");
+        }
+    }
+
     fn invalidate_cli(&mut self, id: &str) {
         self.era += 1;
         self.found.remove(id);
@@ -354,6 +362,10 @@ fn reuse(heard: &Heard, ids: &[String], now: Instant) -> Option<BTreeMap<String,
 /// check with other readers instead of returning the expired result to the first.
 async fn answers(a: &App, ids: &[String]) -> BTreeMap<String, Found> {
     let p = &a.probes;
+    if ids.iter().any(|id| id == "antigravity") {
+        let modified = cli_setup::antigravity_login_time(a);
+        p.heard.lock().unwrap().check_antigravity(modified);
+    }
     let fresh = || reuse(&p.heard.lock().unwrap(), ids, Instant::now());
     if let Some(found) = fresh() {
         return found;
@@ -717,7 +729,19 @@ pub async fn node_request_for(
                 public.insert(field.into(), value.clone());
             }
         }
-        Ok(Json(Value::Object(public)))
+        let row = Value::Object(public);
+        if let Some(id) = path.strip_prefix("/api/vendors/").filter(|id| {
+            method == "PATCH"
+                && node_vendors::valid_id(id)
+                && row["id"] == *id
+                && row["error"].is_null()
+        }) {
+            if let (Some(engine), Some(listed)) = (row["engine"].as_str(), row["models"].as_array())
+            {
+                apply_node_changes(a, computer, id, engine, listed, &reply["changes"][id])?;
+            }
+        }
+        Ok(Json(row))
     } else {
         Err(ApiError(
             status,
@@ -933,6 +957,16 @@ pub async fn copy_node_keys(
         .await?;
     let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
     if status.is_success() && reply["copied"] == count {
+        for v in &vendors {
+            apply_node_changes(
+                a,
+                computer,
+                &v.id,
+                &v.engine,
+                &v.models,
+                &reply["changes"][&v.id],
+            )?;
+        }
         Ok(Json(json!({"copied":count})))
     } else {
         let status = if status.is_success() {
@@ -1699,9 +1733,9 @@ pub fn quick_choice(
 /// local runtimes like Ollama / LM Studio) and at least one listed or manually added model,
 /// returning `(vendor_id, engine, preferred_or_first_model)`.
 pub fn cat_vendor_candidates(a: &App, c: &Connection) -> Vec<(String, String, Option<String>)> {
-    let Ok(mut query) =
-        c.prepare("SELECT id,engine,models,error FROM model_vendors ORDER BY created_at,rowid")
-    else {
+    let Ok(mut query) = c.prepare(
+        "SELECT id,engine,models,error,base_url FROM model_vendors ORDER BY created_at,rowid",
+    ) else {
         return Vec::new();
     };
     let Ok(rows) = query.query_map([], |r| {
@@ -1710,6 +1744,7 @@ pub fn cat_vendor_candidates(a: &App, c: &Connection) -> Vec<(String, String, Op
             r.get::<_, String>(1)?,
             r.get::<_, String>(2)?,
             r.get::<_, Option<String>>(3)?,
+            r.get::<_, String>(4)?,
         ))
     }) else {
         return Vec::new();
@@ -1724,7 +1759,7 @@ pub fn cat_vendor_candidates(a: &App, c: &Connection) -> Vec<(String, String, Op
     let saved = saved_choices(c).unwrap_or_default();
     let mut out = Vec::new();
     for row in rows {
-        let Ok((id, engine, models, error)) = row else {
+        let Ok((id, engine, models, error, base_url)) = row else {
             return Vec::new();
         };
         if !bot_config::valid_choice(&id)
@@ -1743,12 +1778,15 @@ pub fn cat_vendor_candidates(a: &App, c: &Connection) -> Vec<(String, String, Op
         if engine == "opencode" && !opencode_installed && id != OPENCODE_CONSOLE {
             continue;
         }
-        let key = if team_vendor(a, &id) {
+        let company = team_vendor(a, &id);
+        let key = if company {
             company_key(a, &id)
         } else {
             stored_key(a, &id)
         };
-        if !is_key_optional_vendor(&id) && !key.as_deref().is_some_and(|k| !k.trim().is_empty()) {
+        if (company || !key_optional(&id, &base_url))
+            && !key.as_deref().is_some_and(|k| !k.trim().is_empty())
+        {
             continue;
         }
         let listed =
@@ -2031,7 +2069,11 @@ pub async fn validate_choice(
             "claude" => remembered(p, "claude", claude_models(a)).await,
             "codex" => codex_models_now(a).await,
             "cursor" => remembered(p, "cursor", cursor_models(a)).await,
-            "antigravity" => remembered(p, "antigravity", antigravity_models(a)).await,
+            "antigravity" => {
+                let modified = cli_setup::antigravity_login_time(a);
+                p.heard.lock().unwrap().check_antigravity(modified);
+                remembered(p, "antigravity", antigravity_models(a)).await
+            }
             "opencode" => remembered(p, "opencode", opencode_models(a)).await,
             _ => return Err("Unknown provider".into()),
         },

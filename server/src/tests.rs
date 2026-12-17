@@ -1438,6 +1438,12 @@ async fn unused_backups_never_consume_a_turns_feedback_or_memory() {
 async fn an_explicit_http_turn_is_independent_of_an_upgrading_cli() {
     let (mut a, _d) = with_bot();
     a.catalog_override = Some(json!([{"id":"codex","enabled":true,"installed":true}]));
+    a.connectors
+        .store
+        .update("vendor:relay", |entry| {
+            entry.fields.insert("api_key".into(), "fixture-key".into());
+        })
+        .unwrap();
     a.db().execute_batch(
         "INSERT INTO model_vendors(id,name,engine,base_url,models)
              VALUES('relay','Relay','codex','https://gateway.example/v1/chat/completions','[{\"id\":\"chat\"}]');

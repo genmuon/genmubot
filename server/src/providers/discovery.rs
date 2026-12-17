@@ -644,10 +644,16 @@ pub(super) async fn remembered_in(
 ) -> Vec<Value> {
     let era = {
         let heard = cache.lock().unwrap();
+        // With IDE-only sign-in there is no CLI file to signal logout.
+        let ttl = if provider == "antigravity" && heard.antigravity_login.is_none() {
+            RECHECK
+        } else {
+            FRESH
+        };
         if let Some((_, models)) = heard
             .models
             .get(provider)
-            .filter(|(at, _)| at.elapsed() < FRESH)
+            .filter(|(at, _)| at.elapsed() < ttl)
         {
             return models.clone();
         }
@@ -662,6 +668,8 @@ pub(super) async fn remembered_in(
         heard
             .models
             .insert(provider, (Instant::now(), models.clone()));
+    } else if provider == "antigravity" {
+        heard.models.remove(provider);
     }
     models
 }

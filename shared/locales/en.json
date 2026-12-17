@@ -515,6 +515,7 @@
     "保存当前布局": "Save current layout",
     "保存文件没有完成，请重试。": "The file wasn't saved completely. Try again.",
     "保存模板": "Save template",
+    "保存的凭据会被删除。使用它的 Bot 需要重新连接此供应商或切换模型。": "Saved credentials will be deleted. Reconnect this provider or switch models for Bots that use it.",
     "保存目录不可用。": "The save folder isn't available.",
     "保存结果未确认，请检查草稿箱，原稿已保留。": "Saving wasn't confirmed. Check Drafts; your original is kept.",
     "保存邮箱设置": "Save email settings",

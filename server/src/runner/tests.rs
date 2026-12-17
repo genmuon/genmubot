@@ -2937,7 +2937,7 @@ fn explicit_api_endpoints_keep_their_protocol_with_an_installed_cli() {
     for (engine, suffix, direct) in [
         ("codex", "/v1/chat/completions", true),
         ("codex", "/relay/chat/completions/", true),
-        ("codex", "/v1/responses", false),
+        ("codex", "/v1/responses", true),
         ("codex", "/v1", false),
         ("claude", "/relay/v1/messages/", true),
         ("claude", "/v1", true),
@@ -2946,7 +2946,9 @@ fn explicit_api_endpoints_keep_their_protocol_with_an_installed_cli() {
     ] {
         let url = format!("https://models.example{suffix}");
         let source = Some(("custom", url.as_str()));
-        let protocol = if engine == "codex" {
+        let protocol = if suffix == "/v1/responses" {
+            Protocol::Responses
+        } else if engine == "codex" {
             Protocol::OpenAi
         } else {
             Protocol::Anthropic
@@ -2965,15 +2967,7 @@ fn explicit_api_endpoints_keep_their_protocol_with_an_installed_cli() {
             "{engine} {suffix}"
         );
         let fallback = route(engine, source, || false);
-        let wire = if suffix == "/v1/responses" {
-            "responses"
-        } else {
-            protocol.as_str()
-        };
-        assert!(
-            matches!(fallback, Route::Api(p) if p.as_str() == wire),
-            "{engine} {suffix}: {fallback:?}"
-        );
+        assert_eq!(fallback, Route::Api(protocol), "{engine} {suffix}");
         assert_eq!(route(engine, None, || panic!("subscription")), Route::Cli);
     }
 }

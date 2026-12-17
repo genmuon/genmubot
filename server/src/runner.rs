@@ -132,7 +132,7 @@ fn route(provider: &str, vendor: Option<(&str, &str)>, installed: impl FnOnce() 
             Protocol::Anthropic,
             base.ends_with("/v1/messages") || base.ends_with("/v1"),
         ),
-        "codex" if base.ends_with("/responses") => (Protocol::Responses, false),
+        "codex" if base.ends_with("/responses") => (Protocol::Responses, true),
         "codex" => (Protocol::OpenAi, base.ends_with("/chat/completions")),
         "opencode" if id == crate::providers::OPENCODE_CONSOLE => (Protocol::OpenAi, false),
         _ => return Route::Cli,

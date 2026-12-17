@@ -91,8 +91,43 @@ fn a_custom_node_api_defaults_to_discovery_without_changing_its_target() {
     assert!(rt.no("vendor-engine-group-new"));
     rt.tap_key("vendor-save-new");
     assert!(
+        !rt.state
+            .actions
+            .iter()
+            .any(|a| matches!(a, Action::SaveVendor { .. }))
+    );
+    set_ed(&mut rt, "vendor-key-new", "fixture-key");
+    rt.tap_key("vendor-save-new");
+    assert!(
         matches!(last_act(&rt),Some(Action::SaveVendor{body,computer:Some(id),..})
         if id == "studio" && body["name"] == "node.example" && body.get("engine").is_none())
+    );
+}
+
+#[test]
+fn a_keyless_custom_endpoint_stays_editable_on_its_execution_node() {
+    let mut s = provider_state();
+    let mut target = s.panel_cache["/providers"].clone();
+    target["node_vendors"] = json!(true);
+    target["vendors"] = json!([{
+        "id":"relay","name":"Local","engine":"codex","base_url":"http://localhost:58351/v1",
+        "models":[{"id":"example","name":"Example"}],"has_key":false,"key_optional":true
+    }]);
+    let groups = crate::composition::models::node_api_groups(
+        &json!({}),
+        &[],
+        target["vendors"].as_array().unwrap(),
+    );
+    assert_eq!(groups[0]["vendor"], "relay");
+    s.put("/providers?computer=studio", target);
+    s.providers_computer = Some("studio".into());
+    s.ed("providers-open", "relay");
+    let mut rt = runtime(s, (1180.0, 800.0));
+    assert!(rt.has("vendor-key-relay") && rt.has("vendor-url-relay"));
+    rt.tap_key("vendor-save-relay");
+    assert!(
+        matches!(last_act(&rt),Some(Action::SaveVendor{body,computer:Some(id),..})
+        if id == "studio" && body["api_key"] == "" && body["name"] == "Local")
     );
 }
 
@@ -947,6 +982,20 @@ fn deleting_a_vendor_requires_its_explicit_confirmation() {
     assert!(
         matches!(last_act(&rt),Some(Action::DeleteVendor { id, computer: None })if id=="vendor-test")
     );
+}
+
+#[test]
+fn removing_a_gemini_source_does_not_promise_a_cli_fallback() {
+    for id in ["google", "vertex"] {
+        let mut s = provider_state();
+        let data = s.panel_cache.get_mut("/providers").unwrap();
+        data["vendors"] = json!([{"id":id,"name":id,"engine":"gemini","has_key":true,"models":[]}]);
+        s.ed("providers-open", id);
+        s.ed(format!("vendor-confirm-{id}"), "on");
+        let rt = runtime(s, (390.0, 740.0));
+        assert!(rt.has("vendor-confirmation"));
+        assert!(rt.has_text("保存的凭据会被删除。使用它的 Bot 需要重新连接此供应商或切换模型。"));
+    }
 }
 
 #[test]

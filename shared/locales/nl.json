@@ -515,6 +515,7 @@
     "保存当前布局": "Huidige indeling opslaan",
     "保存文件没有完成，请重试。": "Het bestand is niet volledig opgeslagen. Probeer het opnieuw.",
     "保存模板": "Sjabloon opslaan",
+    "保存的凭据会被删除。使用它的 Bot 需要重新连接此供应商或切换模型。": "De opgeslagen inloggegevens worden verwijderd. Verbind deze provider opnieuw of kies een ander model voor de Bots die hem gebruiken.",
     "保存目录不可用。": "De opslagmap is niet beschikbaar.",
     "保存结果未确认，请检查草稿箱，原稿已保留。": "Opslaan is niet bevestigd. Controleer Concepten; je origineel blijft bewaard.",
     "保存邮箱设置": "E-mailinstellingen opslaan",

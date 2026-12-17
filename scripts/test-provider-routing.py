@@ -36,6 +36,11 @@ MIXED = {
 
 class Provider(runtime["Fixture"]):
     def do_GET(self):
+        if self.path.startswith("/refresh/"):
+            return self.reply({"data": [{"id": m} for m in self.server.available]})
+        if self.path.startswith(("/single/", "/only-responses/", "/alias/")):
+            name = "other-model" if self.path.startswith("/alias/") else "gpt-only"
+            return self.reply({"data": [{"id": name}]})
         if self.path.startswith(("/mixed/", "/v1/")):
             if self.server.catalogue:
                 bearer = self.headers.get("Authorization") == "Bearer fixture-key"
@@ -53,6 +58,10 @@ class Provider(runtime["Fixture"]):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.calls.append((self.path, body))
+        if self.path.startswith("/only-responses/") and not self.path.endswith("/responses"):
+            return self.reply({}, 404)
+        if self.path.startswith("/alias/") and not self.path.endswith("/messages"):
+            return self.reply({}, 404)
         if self.path.startswith(("/mixed/", "/v1/")):
             endpoint = MIXED[body["model"]][0]
             if not endpoint or self.path not in ("/mixed/v1/" + endpoint, "/v1/" + endpoint):
@@ -251,12 +260,47 @@ def exercise(binary, work, upstream):
         assert not turn(pinned, "Explicit Messages stays explicit", expected="failed")
         assert [p for p, _ in calls] == ["/mixed/v1/messages"]
 
+        upstream.available = ["gpt-old", "gpt-new"]
+        source = vendor("refresh", "codex", "/v1")
+        existing = bot("codex", source)
+        assert not turn(existing, "Before refresh")
+        assert calls[-1][1]["model"] == "gpt-old"
+        upstream.available = ["gpt-new"]
+        address = f"http://127.0.0.1:{upstream.server_port}/refresh/v1"
+        api("vendors/" + source, {"base_url": address}, "PATCH")
+        assert not turn(existing, "After refresh")
+        assert [(p, b["model"]) for p, b in calls] == [("/refresh/v1/chat/completions", "gpt-new")]
+        assert "Before refresh" in json.dumps(calls[-1][1])
+
+        # A single family or an opaque model ID must not make the request
+        # depend on the presence of an unrelated local subscription.
+        custom = []
+        for name, paths in [
+            ("single", ["chat/completions"]),
+            ("only-responses", ["chat/completions", "responses"]),
+            ("alias", ["chat/completions", "responses", "messages"]),
+        ]:
+            prefix = f"/{name}/v1"
+            saved = api("vendors", {"base_url": f"http://127.0.0.1:{upstream.server_port}{prefix}"})
+            assert saved["key_optional"] and not saved["has_key"]
+            custom.append((bot(saved["engine"], saved["id"]), [prefix + "/" + p for p in paths]))
+        custom.append((bot("codex", vendor("exact", "codex", "/v1/responses")), ["/exact/v1/responses"]))
+
+        def check_custom(stage):
+            for key, paths in custom:
+                assert not turn(key, stage + " " + paths[0])
+                assert [p for p, _ in calls] == paths
+                if stage == "Installed":
+                    assert "Clean" in json.dumps(calls[-1][1])
+
+        check_custom("Clean")
         # This executable is discoverable but cannot answer. An API source
         # serving both families must not switch transports halfway through.
         codex = tools / "codex"
         codex.write_text("#!/bin/sh\ncase \"$*\" in *--version*) echo 'codex-cli 1.0'; exit 0;; esac\nexit 2\n")
         codex.chmod(0o700)
         wait_for(lambda: installed("codex"), "Codex install")
+        check_custom("Installed")
         key = mixed["codex"]
         for model in ("claude-opus-5-5", "gpt-6.3-astra", "claude-opus-5-5"):
             api(f"bots/{key}", {"model": model}, "PATCH")
@@ -282,6 +326,35 @@ def exercise(binary, work, upstream):
         wait_for(lambda: not installed(), "CLI removal")
         assert not turn(key, "Return to API") and len(calls) == 1
         assert "Resume CLI" in json.dumps(calls[0][1]) and "DONE-CLI" in json.dumps(calls[0][1])
+
+        # A terminal sign-out must invalidate both login and model caches.
+        token = work / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"
+        token.parent.mkdir(parents=True, exist_ok=True)
+        token.touch()
+        agy = tools / "agy"
+        agy.write_text("""#!/bin/sh
+case "$1" in
+    --version) echo 1.5.0 ;;
+    models)
+        echo x >>"$HOME/model-checks"
+        test -e "$HOME/.gemini/antigravity-cli/antigravity-oauth-token" || exit 1
+        printf 'sample-model\\tSample Model\\n' ;;
+esac
+""")
+        agy.chmod(0o700)
+        wait_for(lambda: installed("antigravity"), "Antigravity install")
+
+        def agy_ready():
+            row = next(r for r in api("providers")["providers"] if r["id"] == "antigravity")
+            assert row["signed_in"] == bool(row["models"])
+            return row["signed_in"]
+
+        assert agy_ready() and agy_ready()
+        assert (work / "model-checks").read_text() == "x\n"
+        token.unlink()
+        assert not agy_ready()
+        token.touch()
+        assert agy_ready()
     finally:
         upstream.release.set()
         server.terminate()

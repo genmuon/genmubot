@@ -139,6 +139,14 @@ pub fn is_local_vendor(id: &str) -> bool {
     is_key_optional_vendor(id)
 }
 
+/// A public catalogue does not imply anonymous generation. Only loopback
+/// servers can be used without a credential.
+pub(super) fn key_optional(id: &str, base_url: &str) -> bool {
+    is_local_vendor(id)
+        || (crate::api_bridge::is_loopback_base_url(base_url)
+            && !PRESETS.iter().any(|p| p.id == id))
+}
+
 pub(super) const PRESETS: &[Preset] = &[
     Preset {
         id: "anthropic",
@@ -504,7 +512,10 @@ pub(super) fn vendor_row(a: &App, r: &rusqlite::Row) -> rusqlite::Result<Value> 
     } else {
         is_key_optional_vendor(&id) || stored_key(a, &id).is_some()
     });
-    row["key_optional"] = json!(is_key_optional_vendor(&id));
+    row["key_optional"] = json!(
+        is_local_vendor(&id)
+            || (row["has_key"] == false && key_optional(&id, r.get_ref(3)?.as_str()?))
+    );
     // A preset's name is the code's: a rename reaches the rows saved under the old one.
     row["name"] = match PRESETS.iter().find(|preset| preset.id == id) {
         Some(preset) => json!(preset.name),
@@ -1199,17 +1210,11 @@ pub(super) fn relay_protocols(engine: &str, model: &str, models: &[Value]) -> Ve
             return listed;
         }
     }
-    let offers = |family| {
-        models
-            .iter()
-            .any(|m| m["id"].as_str().and_then(model_family) == Some(family))
-    };
+    // A filtered catalogue or an opaque alias must not hand an API turn to a local CLI.
     match (engine, model_family(model)) {
         ("claude", Some(OpenAi)) => vec![OpenAi, Anthropic, Responses],
-        ("codex", Some(Anthropic)) => vec![Anthropic, OpenAi, Responses],
-        // A locally installed CLI must not take over a mixed API conversation.
-        ("codex", Some(OpenAi)) if offers(Anthropic) => vec![OpenAi, Responses],
-        ("claude", Some(Anthropic)) if offers(OpenAi) => vec![Anthropic],
+        ("claude", _) | ("codex", Some(Anthropic)) => vec![Anthropic, OpenAi, Responses],
+        ("codex", _) => vec![OpenAi, Responses, Anthropic],
         _ => Vec::new(),
     }
 }
@@ -1730,25 +1735,30 @@ async fn save_vendor_in(
     };
     let version = a.probes.vendor_version(id);
     let existing = key_in(a, &slot);
-    let endpoint_changed = if !company && (preset.is_none() || is_local_vendor(id)) {
-        a.db()
-            .query_row(
-                "SELECT engine,base_url FROM model_vendors WHERE id=?1",
-                [id],
-                |r| {
-                    Ok(!VendorForm::reuse_target(
-                        &mut engine,
-                        &base_url,
-                        r.get_ref(0)?.as_str()?,
-                        r.get_ref(1)?.as_str()?,
-                    ))
-                },
-            )
-            .optional()?
-            .unwrap_or(false)
-    } else {
-        false
-    };
+    // A format correction needs fresh credentials, but a verified correction
+    // at the same address still belongs to the same Bot and its conversations.
+    let (address_changed, endpoint_changed) =
+        if !company && (preset.is_none() || is_local_vendor(id)) {
+            a.db()
+                .query_row(
+                    "SELECT engine,base_url FROM model_vendors WHERE id=?1",
+                    [id],
+                    |r| {
+                        let saved_base = r.get_ref(1)?.as_str()?;
+                        let reusable = VendorForm::reuse_target(
+                            &mut engine,
+                            &base_url,
+                            r.get_ref(0)?.as_str()?,
+                            saved_base,
+                        );
+                        Ok((base_url != saved_base, !reusable))
+                    },
+                )
+                .optional()?
+                .unwrap_or_default()
+        } else {
+            (false, false)
+        };
     if key.is_empty() && endpoint_changed && existing.is_some() {
         return Err(bad("更换供应商地址时请重新输入 API Key"));
     }
@@ -1760,6 +1770,9 @@ async fn save_vendor_in(
     } else {
         key.to_owned()
     };
+    if key.is_empty() && !key_optional(id, &base_url) {
+        return Err(bad("API Key 无效"));
+    }
     let found = if let Some(catalogue) = catalogue {
         if let Some(preset) = preset {
             let base = preset
@@ -1837,8 +1850,12 @@ async fn save_vendor_in(
             }
         }
     }
-    if saved_engine.is_some_and(|saved| saved != engine) {
-        leave_vendor(&tx, id, None)?;
+    let mut affected = BTreeSet::new();
+    if saved_engine.as_ref().is_some_and(|saved| saved != &engine) {
+        // A new key can change the catalogue format on the same gateway.
+        // Keep the API identity instead of silently switching to a CLI login.
+        let rebind = !company && !address_changed && found.is_ok();
+        affected = change_vendor_binding(&tx, id, None, rebind.then_some(engine.as_str()))?;
     }
     // A failed check is no reason to forget what the last good one found.
     let (models, error) = match found {
@@ -1863,16 +1880,17 @@ async fn save_vendor_in(
             (models, Some(error))
         }
     };
+    if !company && !address_changed && error.is_none() && (saved_engine.is_some() || id == GOOGLE) {
+        affected.extend(refresh_vendor_choices(
+            &tx,
+            id,
+            &serde_json::from_str::<Vec<Value>>(&models).unwrap_or_default(),
+        )?);
+    }
     tx.execute(
         "INSERT INTO model_vendors(id,name,engine,base_url,models,error) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(id) DO UPDATE SET name=excluded.name,engine=excluded.engine,base_url=excluded.base_url,models=excluded.models,error=excluded.error",
         params![id, name, engine, base_url, models, error],
     )?;
-    if id == GOOGLE && !company && error.is_none() {
-        refresh_google_choices(
-            &tx,
-            &serde_json::from_str::<Vec<Value>>(&models).unwrap_or_default(),
-        )?;
-    }
     let save_key = || {
         if write_key {
             store
@@ -1914,6 +1932,7 @@ async fn save_vendor_in(
         a.probes.bump_vendor_version(id);
         a.warm_pool.evict_provider("codex");
     }
+    notify_vendor_bots(a, affected);
     let sql = format!("SELECT {VENDOR_COLUMNS} FROM model_vendors WHERE id=?1");
     let mut row = c.query_row(&sql, [id], |r| vendor_row(a, r))?;
     add_choices(&mut row, choices_for(&c, id)?.as_ref());
@@ -1985,8 +2004,9 @@ pub(crate) async fn prepare_gemini(a: &App, bot: &str, task: &str) -> rusqlite::
             if let Some(listed) = raw.and_then(|s| serde_json::from_str::<Vec<Value>>(&s).ok()) {
                 if google_removed(&id, &listed, &options) {
                     let tx = c.unchecked_transaction()?;
-                    refresh_google_choices(&tx, &listed)?;
+                    let affected = refresh_vendor_choices(&tx, GOOGLE, &listed)?;
                     tx.commit()?;
+                    notify_vendor_bots(a, affected);
                 }
             }
             return Ok(());
@@ -2002,56 +2022,172 @@ pub(crate) async fn prepare_gemini(a: &App, bot: &str, task: &str) -> rusqlite::
 
 // Repair local saved selections in the same transaction as a successful
 // refresh. The desktop has its own catalogue and resolves its choices there.
-pub(super) fn refresh_google_choices(c: &Connection, listed: &[Value]) -> rusqlite::Result<()> {
-    let choices = choices_for(c, GOOGLE)?.unwrap_or_default();
+fn notify_vendor_bots(a: &App, bots: BTreeSet<String>) {
+    if !bots.is_empty() {
+        a.sync.bump_bots();
+        for bot in bots {
+            a.sync.bump_chat(&bot);
+        }
+    }
+}
+
+pub(super) fn retired_default(old: &str, listed: &[Value], choices: &Value) -> bool {
+    !listed.is_empty()
+        && !listed.iter().any(|row| row["id"] == old)
+        && !choices["added"]
+            .as_array()
+            .is_some_and(|ids| ids.iter().any(|v| v == old))
+}
+
+/// Compare against the previous catalogue before replacing it. A failed or
+/// empty list cannot establish retirement. Preserve explicit non-defaults.
+pub(super) fn refresh_vendor_choices(
+    c: &Connection,
+    id: &str,
+    listed: &[Value],
+) -> rusqlite::Result<BTreeSet<String>> {
+    let affected = BTreeSet::new();
+    if listed.is_empty() || !c.table_exists(Some("main"), "bot_metadata")? {
+        return Ok(affected);
+    }
+    let choices = choices_for(c, id)?.unwrap_or_default();
     let Some(next) = preferred_vendor_model(listed, Some(&choices), false) else {
-        return Ok(());
+        return Ok(affected);
     };
-    let removed: Vec<_> = GOOGLE_TRANSITIONS
+    let previous = initial_vendor_model(c, id);
+    let mut removed: Vec<_> = GOOGLE_TRANSITIONS
         .into_iter()
-        .filter(|id| google_removed(id, listed, &choices))
+        .filter(|m| id == GOOGLE && google_removed(m, listed, &choices))
         .collect();
+    if let Some(old) = previous
+        .as_deref()
+        .filter(|old| retired_default(old, listed, &choices))
+    {
+        removed.push(old);
+    }
+    replace_retired(c, id, None, &removed, &next)
+}
+
+fn replace_retired(
+    c: &Connection,
+    id: &str,
+    computer: Option<&str>,
+    removed: &[&str],
+    next: &str,
+) -> rusqlite::Result<BTreeSet<String>> {
+    let mut affected = BTreeSet::new();
     if removed.is_empty() {
-        return Ok(());
+        return Ok(affected);
     }
     let scope = vendor_scope(c)?;
     let removed = json!(removed).to_string();
-    let args = params![removed, rusqlite::types::Null, next];
-    c.execute(
-        &format!(
+    let args = params![removed, computer, next, id];
+    for sql in [
+        format!(
             "UPDATE bot_metadata SET model=?3,effort=NULL,speed=NULL
-         WHERE vendor='google' AND model IN (SELECT value FROM json_each(?1)) AND {scope}"
+         WHERE vendor=?4 AND model IN (SELECT value FROM json_each(?1)) AND {scope}
+         RETURNING bot_id"
         ),
-        args,
-    )?;
-    c.execute(
-        &format!(
+        format!(
             "UPDATE thread_models SET model=?3,effort=NULL,speed=NULL
-         WHERE vendor='google' AND model IN (SELECT value FROM json_each(?1)) AND thread_id IN (
+         WHERE vendor=?4 AND model IN (SELECT value FROM json_each(?1)) AND thread_id IN (
              SELECT t.id FROM bot_threads t JOIN bot_metadata ON bot_metadata.bot_id=t.bot_id
-             WHERE bot_metadata.vendor='google' AND {scope})"
+             WHERE bot_metadata.vendor=?4 AND {scope})
+         RETURNING (SELECT bot_id FROM bot_threads WHERE id=thread_id)"
         ),
-        args,
-    )?;
+    ] {
+        let mut statement = c.prepare(&sql)?;
+        for bot in statement.query_map(args, |r| r.get::<_, String>(0))? {
+            affected.insert(bot?);
+        }
+    }
+    Ok(affected)
+}
+
+/// A node's previous catalogue is private to that machine. Apply only changes
+/// confirmed by this save, within its requested computer and vendor.
+pub(super) fn apply_node_changes(
+    a: &App,
+    computer: &str,
+    id: &str,
+    engine: &str,
+    listed: &[Value],
+    change: &Value,
+) -> rusqlite::Result<()> {
+    if !change.is_object()
+        || listed.is_empty()
+        || a.hooks.policy().company_models(a)
+        || a.hooks.policy().shared(a)
+    {
+        return Ok(());
+    }
+    let c = a.db();
+    let tx = c.unchecked_transaction()?;
+    let mut affected = BTreeSet::new();
+    if change["rebind"] == true
+        && matches!(engine, "claude" | "codex")
+        && !PRESETS.iter().any(|p| p.id == id)
+    {
+        affected = change_vendor_binding(&tx, id, Some(computer), Some(engine))?;
+    }
+    if let (Some(old), Some(next)) = (change["old"].as_str(), change["next"].as_str()) {
+        if bot_config::valid_choice(old)
+            && bot_config::valid_choice(next)
+            && !listed.iter().any(|row| row["id"] == old)
+            && listed.iter().any(|row| row["id"] == next)
+        {
+            affected.extend(replace_retired(&tx, id, Some(computer), &[old], next)?);
+        }
+    }
+    tx.commit()?;
+    notify_vendor_bots(a, affected);
     Ok(())
 }
 
-/// Invalidate affected launches and fall back to a standalone CLI only where one exists.
-fn leave_vendor(c: &Connection, id: &str, computer: Option<&str>) -> rusqlite::Result<()> {
+/// Invalidate affected launches and update only this computer's Bot bindings.
+fn change_vendor_binding(
+    c: &Connection,
+    id: &str,
+    computer: Option<&str>,
+    engine: Option<&str>,
+) -> rusqlite::Result<BTreeSet<String>> {
+    if !c.table_exists(Some("main"), "bot_metadata")? {
+        return Ok(BTreeSet::new());
+    }
     let scope = vendor_scope(c)?;
-    c.execute(
-        &format!(
+    let affected = c
+        .prepare(&format!(
             "INSERT INTO bot_execution_versions SELECT bot_id,1 FROM bot_metadata
              WHERE vendor=?1 AND {scope}
-             ON CONFLICT(bot_id) DO UPDATE SET generation=generation+1"
-        ),
-        params![id, computer],
-    )?;
+             ON CONFLICT(bot_id) DO UPDATE SET generation=generation+1
+             RETURNING bot_id"
+        ))?
+        .query_map(params![id, computer], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    if let Some(engine) = engine {
+        let args = params![id, computer, engine];
+        c.execute(
+            &format!(
+                "UPDATE bots SET provider=?3 WHERE id IN (
+                SELECT bot_id FROM bot_metadata WHERE vendor=?1 AND {scope})"
+            ),
+            args,
+        )?;
+        c.execute(
+            &format!(
+                "UPDATE thread_models SET provider=?3 WHERE vendor=?1 AND thread_id IN (
+                SELECT t.id FROM bot_threads t JOIN bot_metadata ON bot_metadata.bot_id=t.bot_id
+                WHERE bot_metadata.vendor=?1 AND {scope})"
+            ),
+            args,
+        )?;
+        return Ok(affected);
+    }
     // Removing a local Gemini preset revokes the key immediately. There is no
     // standalone CLI to switch to. Keep the source so reconnecting the same
     // preset can resume its Bots without ever picking a different account.
     if computer.is_none() && matches!(id, GOOGLE | VERTEX) && !vendor_exists(c, id)? {
-        return Ok(());
+        return Ok(affected);
     }
     c.execute(
         &format!(
@@ -2060,12 +2196,12 @@ fn leave_vendor(c: &Connection, id: &str, computer: Option<&str>) -> rusqlite::R
         ),
         params![id, computer],
     )?;
-    Ok(())
+    Ok(affected)
 }
 
 pub fn reset_node_vendor(c: &Connection, computer: &str, id: &str) -> rusqlite::Result<()> {
     let tx = c.unchecked_transaction()?;
-    leave_vendor(&tx, id, Some(computer))?;
+    change_vendor_binding(&tx, id, Some(computer), None)?;
     // Dormant workbenches may not have initialized this table yet.
     if tx.table_exists(Some("main"), "bot_vendor_nodes")? {
         tx.execute(
@@ -2100,7 +2236,7 @@ pub async fn delete_vendor(State(a): State<App>, Path(id): Path<String>) -> ApiR
     if tx.execute("DELETE FROM model_vendors WHERE id=?1", [&id])? == 0 {
         return Err(ApiError(StatusCode::NOT_FOUND, "找不到这个供应商".into()));
     }
-    leave_vendor(&tx, &id, None)?;
+    let affected = change_vendor_binding(&tx, &id, None, None)?;
     tx.execute("DELETE FROM provider_choices WHERE id=?1", [&id])?;
     if tx.table_exists(Some("main"), "bot_backups")? {
         tx.execute(
@@ -2110,6 +2246,7 @@ pub async fn delete_vendor(State(a): State<App>, Path(id): Path<String>) -> ApiR
     }
     a.connectors.store.remove(&[&key_slot(&id)]).map_err(bad)?;
     tx.commit()?;
+    notify_vendor_bots(&a, affected);
     a.probes.bump_vendor_version(&id);
     a.warm_pool.evict_provider("codex");
     Ok(Json(json!({"deleted":true,"id":id})))
@@ -2198,7 +2335,7 @@ pub async fn company_keys(
                 let mut c = a.db.lock().unwrap();
                 let tx = c.transaction()?;
                 let _ = tx.execute("DELETE FROM model_vendors WHERE id=?1", [id]);
-                leave_vendor(&tx, id, None)?;
+                change_vendor_binding(&tx, id, None, None)?;
                 let _ = tx.execute("DELETE FROM provider_choices WHERE id=?1", [id]);
                 if tx.table_exists(Some("main"), "bot_backups")? {
                     let _ = tx.execute(
@@ -2285,7 +2422,8 @@ pub(crate) fn saved_vendor(
                     preset.name
                 ))
             }
-            (None, None) => String::new(),
+            (None, None) if key_optional(id, &base_url) => String::new(),
+            (None, None) => return Err("API Key 无效".into()),
         }
     };
     Ok(runner::Vendor {
