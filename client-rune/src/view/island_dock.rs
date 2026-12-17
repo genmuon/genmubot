@@ -1120,13 +1120,6 @@ pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
     Some(list)
 }
 
-/// The open widget's own Delete: the same confirmation as its
-/// bookmark menu.
-pub(super) fn open_delete(s: &mut State, id: &str) {
-    manage(s, id);
-    edit(s, id, Menu::Delete);
-}
-
 /// The bookmark `id` would take the place of, moved `offset` keys along its own partition.
 fn sort_to(s: &State, id: &str, offset: isize) -> Option<(String, bool)> {
     let shown = columns(s);
@@ -3240,7 +3233,7 @@ mod tests {
     }
 
     #[test]
-    fn an_open_widget_deletes_from_its_title_bar_after_the_same_confirmation() {
+    fn an_open_widget_keeps_delete_in_more_away_from_minimize_and_still_confirms() {
         let mut s = workbench();
         s.fixture = true;
         s.ready = true;
@@ -3260,7 +3253,9 @@ mod tests {
         };
         rt.frame(0.0);
         click(&mut rt, "island-bookmark-one");
-        click(&mut rt, "island-delete-one");
+        assert!(rt.find("island-delete-one").is_none());
+        click(&mut rt, "island-more-one");
+        click(&mut rt, "island-delete");
         assert!(
             rt.state.actions.is_empty(),
             "nothing is deleted before the confirmation"
@@ -3468,7 +3463,8 @@ mod tests {
                 changes: json!({"pinned":true}),
             },
         );
-        open_delete(&mut s, ID);
+        manage(&mut s, ID);
+        edit(&mut s, ID, Menu::Delete);
         assert!(s.island_dock.popup.is_none());
         assert!(s.actions.is_empty());
 
