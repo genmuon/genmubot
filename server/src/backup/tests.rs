@@ -1799,3 +1799,104 @@ async fn export_only_hook_blocks_turns_routines_and_import_while_keeping_bootstr
         .unwrap();
     assert_eq!(archive_resp.status(), StatusCode::OK);
 }
+
+#[test]
+fn import_checks_every_gzip_trailer_byte_and_rejects_truncation() {
+    let archive = finish_raw_tar_gz(&raw_tar_header("notes", "", 0, b'0'));
+    for index in archive.len() - 8..archive.len() {
+        let mut damaged = archive.clone();
+        damaged[index] ^= 1;
+        for bad in [damaged.as_slice(), &archive[..index]] {
+            let out = tempfile::tempdir().unwrap();
+            assert!(extract_tar_gz(bad, out.path()).is_err());
+        }
+    }
+}
+
+#[test]
+fn import_refuses_empty_and_unrelated_sqlite_databases() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join(FILES[0]);
+    fs::write(&db, []).unwrap();
+    assert!(validate_staged_backup(dir.path()).is_err());
+    write_value(db, "not a workbench");
+    assert!(validate_staged_backup(dir.path()).is_err());
+}
+
+#[test]
+fn import_failure_restores_live_database_files_and_account() {
+    for fail_credentials in [true, false] {
+        let home = tempfile::tempdir().unwrap();
+        let staged = tempfile::tempdir().unwrap();
+        let mut a = live_test_app(home.path(), None);
+        let into = app_dir(&a);
+        let marker = a.workspace_root.join("local");
+        let doc = a.space.root.join("local");
+        fs::write(&marker, "local bot").unwrap();
+        fs::write(&doc, "local doc").unwrap();
+        a.db().execute("CREATE TABLE local_marker(id)", []).unwrap();
+        if fail_credentials {
+            let path = home.path().join("offline").join(CREDENTIALS);
+            a.connectors = Arc::new(crate::connectors::Hub::new_for_app(
+                crate::credentials::Store::open(path).unwrap(),
+                false,
+            ));
+        }
+        let incoming = Connection::open(staged.path().join(FILES[0])).unwrap();
+        if fail_credentials {
+            crate::init_db(&incoming).unwrap();
+        } else {
+            incoming.execute("CREATE TABLE bots(id)", []).unwrap();
+            incoming
+                .pragma_update(None, "user_version", crate::schema::CURRENT)
+                .unwrap();
+        }
+        drop(incoming);
+        fs::create_dir(staged.path().join(SPACE)).unwrap();
+        let signins = validate_staged_backup(staged.path()).unwrap();
+        assert!(import_staged_into_live_app(&a, staged.path(), signins, &into).is_err());
+        assert!(crate::schema::table_exists(&a.db(), "local_marker").unwrap());
+        assert!(crate::schema::table_exists(&a.read_db(), "local_marker").unwrap());
+        assert_eq!(fs::read_to_string(marker).unwrap(), "local bot");
+        assert_eq!(fs::read_to_string(doc).unwrap(), "local doc");
+    }
+}
+
+#[test]
+fn import_waits_for_the_last_wal_reader_before_replacing_files() {
+    let home = tempfile::tempdir().unwrap();
+    let staged = tempfile::tempdir().unwrap();
+    let a = live_test_app(home.path(), None);
+    let db = Connection::open(staged.path().join(FILES[0])).unwrap();
+    crate::init_db(&db).unwrap();
+    drop(db);
+    let into = app_dir(&a);
+    let reader = a.read_db();
+    assert!(matches!(reader, crate::db_pool::ReadGuard::Pooled { .. }));
+    let err = import_staged_into_live_app(&a, staged.path(), vec![], &into).unwrap_err();
+    assert_eq!(err.0, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+    drop(reader);
+    import_staged_into_live_app(&a, staged.path(), vec![], &into).unwrap();
+}
+
+#[test]
+fn import_refuses_malformed_optional_entries() {
+    for name in [
+        CREDENTIALS,
+        "market.key",
+        WORKSPACES,
+        SPACE_KEEP,
+        WORK_ELSEWHERE,
+    ] {
+        let staged = tempfile::tempdir().unwrap();
+        let db = Connection::open(staged.path().join(FILES[0])).unwrap();
+        crate::init_db(&db).unwrap();
+        drop(db);
+        if matches!(name, CREDENTIALS | "market.key") {
+            fs::create_dir(staged.path().join(name)).unwrap();
+        } else {
+            fs::write(staged.path().join(name), "not a folder").unwrap();
+        }
+        assert!(validate_staged_backup(staged.path()).is_err(), "{name}");
+    }
+}
