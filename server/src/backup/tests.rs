@@ -1193,12 +1193,16 @@ fn tar_gz_round_trips_nested_utf8_long_pax_paths_and_skips_symlinks() {
     fs::create_dir_all(&mid_dir).unwrap();
     fs::write(mid_dir.join("notes.md"), "ustar-prefix-content").unwrap();
 
-    // Long CJK filename exceeding 256 UTF-8 bytes triggers PAX extended path record.
-    let pax_dir = src.path().join("space").join("资料归档".repeat(15));
-    fs::create_dir_all(&pax_dir).unwrap();
-    let pax_file_name = format!("{}.md", "长文件名测试报告".repeat(12));
+    let pax_folder = "资料归档".repeat(15);
+    let pax_file_name = format!("{}.md", "长文件名测试报告".repeat(8));
+    let parts = ["space", &pax_folder, &pax_file_name];
+    let relative = parts.join("/");
+    assert!(parts.iter().all(|part| part.len() <= 255));
     assert!(pax_file_name.len() > 100);
-    fs::write(pax_dir.join(&pax_file_name), "pax-extended-content").unwrap();
+    assert!(relative.len() > 256);
+    assert!(split_ustar_path(&relative).is_none());
+    fs::create_dir_all(src.path().join("space").join(&pax_folder)).unwrap();
+    fs::write(src.path().join(&relative), "pax-extended-content").unwrap();
 
     #[cfg(unix)]
     {
@@ -1233,13 +1237,7 @@ fn tar_gz_round_trips_nested_utf8_long_pax_paths_and_skips_symlinks() {
         "ustar-prefix-content"
     );
     assert_eq!(
-        fs::read_to_string(
-            dst.path()
-                .join("space")
-                .join("资料归档".repeat(15))
-                .join(&pax_file_name)
-        )
-        .unwrap(),
+        fs::read_to_string(dst.path().join(relative)).unwrap(),
         "pax-extended-content"
     );
     assert!(!dst.path().join("dangling-or-outside-link").exists());
