@@ -1345,7 +1345,7 @@ pub struct State {
     pub(crate) pending_unread_divider: bool,
     /// Global code block soft-wrap preference across Markdown messages.
     pub code_wrap: bool,
-    /// Collapsed long code blocks, keyed by deterministic block hash (`CodeBlock::fold_key`).
+    /// Long code blocks folded or unfolded against their default, keyed by `CodeBlock::fold_key`.
     pub collapsed_code: HashSet<String>,
     pub(crate) company_conversation_model: Value,
     pub(crate) chat_ui_fingerprint: Option<(u64, u64)>,

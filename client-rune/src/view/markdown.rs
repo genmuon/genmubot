@@ -746,10 +746,10 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
                 } else if streaming || !s.developer {
                     el()
                 } else {
-                    code.markdown(s, k)
+                    code.markdown(s, k, message_key)
                 }
             }
-            Segment::Code(code) => code.markdown(s, k),
+            Segment::Code(code) => code.markdown(s, k, message_key),
         });
     }
     body
