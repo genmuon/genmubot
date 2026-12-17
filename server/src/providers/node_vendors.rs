@@ -205,8 +205,7 @@ fn identity(id: &str, form: &VendorForm) -> Result<(String, String, String), Api
             preset.regions[0].0.into(),
         ));
     }
-    let (name, engine, url) = form.custom(&[crate::port()])?;
-    Ok((name.into(), engine.into(), url))
+    form.custom(&[crate::port()])
 }
 
 pub(super) async fn save(a: &App, node: &NodeContext, id: String, form: VendorForm) -> ApiResult {
@@ -223,7 +222,7 @@ async fn discover(
     if a.desktop_primary.is_some() && scoped_preset(&id).is_none() {
         return Err(bad(SCOPED_VENDOR_ONLY));
     }
-    let (name, engine, mut base_url) = identity(&id, &form)?;
+    let (name, mut engine, mut base_url) = identity(&id, &form)?;
     let slot = slot(&node.0, &id);
     let old = a.node_providers.get(&slot);
     let previous = old.as_ref().and_then(NodeVendor::read);
@@ -239,14 +238,19 @@ async fn discover(
     };
     let key = form.api_key.trim();
     valid_vendor_key(&id, key, false)?;
-    if key.is_empty()
-        && !PRESETS.iter().any(|p| p.id == id)
-        && previous.as_ref().is_some_and(|old| {
-            !old.vendor.api_key.is_empty()
-                && (old.vendor.base_url != base_url || old.vendor.engine != engine)
-        })
-    {
-        return Err(bad("更换供应商地址时请重新输入 API Key"));
+    let preset = PRESETS.iter().find(|p| p.id == id);
+    if preset.is_none() {
+        if let Some(old) = &previous {
+            let same = VendorForm::reuse_target(
+                &mut engine,
+                &base_url,
+                &old.vendor.engine,
+                &old.vendor.base_url,
+            );
+            if key.is_empty() && !old.vendor.api_key.is_empty() && !same {
+                return Err(bad("更换供应商地址时请重新输入 API Key"));
+            }
+        }
     }
     let api_key = if key.is_empty() {
         previous
@@ -256,17 +260,15 @@ async fn discover(
     } else {
         key.to_owned()
     };
-    let preset = PRESETS.iter().find(|p| p.id == id);
     valid_vendor_key(&id, &api_key, false)?;
     let discovered = match preset {
         Some(preset) => {
             let (region, listed) = find_region(preset, &api_key).await;
             base_url = region.to_owned();
-            listed
+            listed.and_then(|models| checked_models(models, &api_key))
         }
-        None => probe_custom(&engine, &base_url, &api_key).await,
-    }
-    .and_then(|models| checked_models(models, &api_key));
+        None => form.discover_custom(&mut engine, &base_url, &api_key).await,
+    };
     let (models, error) = match discovered {
         Ok(models) => (models, None),
         Err(error) => {
@@ -275,7 +277,9 @@ async fn discover(
                     && (preset.is_some() || v.vendor.base_url == base_url)
                     && v.vendor.api_key == api_key
             });
-            if unchanged.is_none() && (previous.is_some() || error == KEY_REJECTED) {
+            if engine.is_empty()
+                || (unchanged.is_none() && (previous.is_some() || error == KEY_REJECTED))
+            {
                 return Err(conflict(&error));
             }
             let models = unchanged
@@ -400,7 +404,7 @@ pub async fn import(
         if a.desktop_primary.is_some() && scoped_preset(&v.id).is_none() {
             return Err(bad(SCOPED_VENDOR_ONLY));
         }
-        if v.engine != engine || !allowed {
+        if v.name.trim().is_empty() || engine.is_empty() || v.engine != engine || !allowed {
             return Err(bad("无效的供应商地址"));
         }
     }

@@ -36,7 +36,14 @@ MIXED = {
 
 class Provider(runtime["Fixture"]):
     def do_GET(self):
-        if self.path.startswith("/mixed/"):
+        if self.path.startswith(("/mixed/", "/v1/")):
+            if self.server.catalogue:
+                bearer = self.headers.get("Authorization") == "Bearer fixture-key"
+                messages = self.headers.get("x-api-key") == "fixture-key"
+                assert bearer != messages
+                self.server.probes.append("codex" if bearer else "claude")
+                if self.server.probes[-1] != self.server.catalogue:
+                    return self.reply({}, 401)
             return self.reply({"data": [
                 {"id": model, "supported_endpoint_types": types} if types else {"id": model}
                 for model, (_, types) in MIXED.items()
@@ -46,9 +53,9 @@ class Provider(runtime["Fixture"]):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.calls.append((self.path, body))
-        if self.path.startswith("/mixed/"):
+        if self.path.startswith(("/mixed/", "/v1/")):
             endpoint = MIXED[body["model"]][0]
-            if not endpoint or self.path != "/mixed/v1/" + endpoint:
+            if not endpoint or self.path not in ("/mixed/v1/" + endpoint, "/v1/" + endpoint):
                 return self.reply({"error": {"type": "not_found_error"}}, 404)
         if self.path.startswith("/primary/") and self.server.refusal:
             self.server.pending.set()
@@ -184,6 +191,27 @@ def exercise(binary, work, upstream):
         assert not turn(key, "Explicit Responses")
         assert calls[0][0] == "/wire/v1/responses" and "input" in calls[0][1]
 
+        for expected, prefix in (("codex", "/mixed/v1"), ("claude", "")):
+            upstream.catalogue = expected
+            upstream.probes = []
+            address = f"http://127.0.0.1:{upstream.server_port}{prefix}"
+            calls.clear()
+            saved = api("vendors", {"base_url": address, "api_key": "fixture-key"})
+            assert saved["name"] == "127.0.0.1" and saved["engine"] == expected
+            assert upstream.probes == (["codex"] if expected == "codex" else ["codex", "claude"])
+            assert not calls and "fixture-key" not in json.dumps(saved)
+            key = bot(expected, saved["id"])
+            before = len(upstream.probes)
+            for model in ("claude-opus-5-5", "gpt-6.3-astra", "claude-opus-5-5"):
+                api(f"bots/{key}", {"model": model}, "PATCH")
+                assert not turn(key, f"Auto {expected} {model}")
+                assert [(p, b["model"]) for p, b in calls] == [((prefix or "/v1") + "/" + MIXED[model][0], model)]
+            assert len(upstream.probes) == before
+            calls.clear()
+            api("vendors/" + saved["id"], {"base_url": address, "name": "Renamed"}, "PATCH")
+            assert not calls and upstream.probes[before:] == [expected]
+        upstream.catalogue = None
+
         mixed = {}
         for default in ("claude", "codex"):
             key = mixed[default] = bot(default, vendor("mixed", default, "/v1"))
@@ -243,6 +271,9 @@ def exercise(binary, work, upstream):
         cli.write_text(FAKE_CLI.replace("@record", shlex.quote(str(record))))
         cli.chmod(0o700)
         wait_for(installed, "CLI install")
+        api(f"bots/{mixed['claude']}", {"model": "claude-opus-5-5"}, "PATCH")
+        assert not turn(mixed["claude"], "With Claude CLI installed")
+        assert [p for p, _ in calls] == ["/mixed/v1/messages"] and not record.exists()
         assert not turn(key, "Start CLI") and not calls
         args = record.read_text()
         assert "Before CLI" in args and "Start CLI" in args and "--resume" not in args
@@ -278,6 +309,7 @@ printf '%s\n' '{"type":"system","subtype":"init","session_id":"fixture-cli"}' \
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1", 0), Provider) as service:
         service.calls = []
+        service.catalogue = None
         service.refusal = 0
         service.pending = threading.Event()
         service.release = threading.Event()

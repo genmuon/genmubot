@@ -190,7 +190,8 @@ Genmubot 是装在用户自己电脑上的 Bot 工作台：把 Codex、Claude Co
 - **内置 API 预设**：右侧支持直接填 API Key 接入 Anthropic、OpenAI、OpenRouter、DeepSeek、Kimi、Z.ai、Qwen、Doubao、MiniMax、SiliconFlow、xAI Grok、Google（AI Studio）、Google Vertex AI 等（有{获取 API Key}链接，保存时自动探测模型，Key 加密存在本设备、不回显）。Google（AI Studio）与 Google Vertex AI（支持 Express API Key 与 GCP 服务账号 JSON）走 Genmubot 内置原生 Gemini 引擎，**无需安装任何外部 CLI**，在 Mac、Windows、Linux 和团队版上均可直接使用；高频自动化任务或团队共用场景推荐优先使用 Google AI Studio / Google Vertex AI，而非个人 Antigravity 订阅。
   - Google AI Studio 的 API Key 填在{模型供应商}里的 Google。保存后，回到对话，在输入框旁的模型菜单中选择 Google 下的具体型号。旧版个人 Bot 如果丢失了供应商，本机只配置了一个可用的 Gemini 来源时，发消息会自动恢复。若 Google 和 Vertex AI 都已配置，点{选择模型}指定来源。删除 Google 的 Key 会停止使用它，Bot 不会自行改用 Vertex AI。
   - {快速模式}只有 Anthropic 和走 Codex 的供应商有。
-- **自定义 API**：在个人工作台或团队主服务器的供应商列表里点{自定义}，填写{名称}、选择{接口类型}（Anthropic 或 OpenAI 兼容）、填写{接口地址}和 API Key 后点{保存}。同一中转服务通过共用的 `/v1` 地址提供 GPT 和 Claude 时，只需添加一次。切换模型时会优先采用服务商为该模型列出的接口类型。服务商没标明时，Genmubot 会根据 GPT、Claude、Opus 等型号识别格式，无法识别时沿用所选类型。若服务商指定了 `/v1/messages`、`/v1/chat/completions` 或 `/v1/responses`，请按要求填写完整地址。
+- **自定义 API**：在{模型供应商}中选好运行电脑，点{自定义}，填写{接口地址}和 API Key，点{保存}。{名称}留空时使用地址里的主机名。个人工作台、团队主服务器和支持自定义 API 的执行节点都可以自动识别。保存时只读取模型列表，不发送测试对话。识别失败后可以在{接口类型}里选择服务商指定的 OpenAI 或 Anthropic 再保存。更换地址时请重新填写 API Key。
+  - 同一中转服务通过根地址或共用的 `/v1` 地址提供 GPT 和 Claude 时，只需添加一次。切换模型时优先使用服务商为该模型标明的接口，其次参考 GPT、Claude、Opus 等型号。无法识别时沿用保存的类型。若服务商指定了 `/v1/messages`、`/v1/chat/completions` 或 `/v1/responses`，请填写完整地址。
   - API Key 供应商无需另装 Claude Code 或 Codex CLI。已安装时，部分供应商会使用对应的 CLI。个人 Claude、Codex、Antigravity 订阅仍通过官方 CLI 运行。
 - 团队管理员在{公司}卡片的{团队设置}组点{模型供应商}，选择团队支持的内置或自定义 API 供应商，直接保存或移除团队共用的 Key。模型显示开关决定对团队开放哪些模型。{团队默认}标记当前默认项。在主服务器的共享供应商中选择{设为团队默认}会影响全团队跟随该默认项的 Bot 和对话。CLI 安装和登录仍由各运行电脑管理。
 - 为获准切换个人 Bot 的成员配置供应商时，在该供应商下点{同步到节点}，选择成员在线的执行节点，再输入为这台电脑单独分配的{执行节点专用 API Key}。Bot 在该节点运行时仍遵守团队的模型策略。

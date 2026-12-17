@@ -90,11 +90,7 @@ pub(super) fn row(
     let engine = preset
         .or(vendor)
         .and_then(|v| v["engine"].as_str())
-        .unwrap_or(if s.boot["platform"] == "windows" {
-            "codex"
-        } else {
-            "claude"
-        });
+        .unwrap_or_default();
     let key_optional =
         preset.is_some_and(is_key_optional_vendor) || vendor.is_some_and(is_key_optional_vendor);
     let unavailable = if isolated_primary(s) && (engine != "codex" || key_optional) {
@@ -106,19 +102,14 @@ pub(super) fn row(
     };
     let name_key = format!("vendor-name-{id}");
     let engine_key = format!("vendor-engine-{id}");
+    let attempt_key = format!("vendor-attempt-{id}");
     let url_key = format!("vendor-url-{id}");
     let key_key = format!("vendor-key-{id}");
     let saved_name = vendor.and_then(|v| v["name"].as_str()).unwrap_or("");
     let saved_url = vendor.and_then(|v| v["base_url"].as_str()).unwrap_or("");
-    let chosen_engine = current(s, &engine_key, engine);
     let is_preset = preset.is_some();
-    let effective_engine = if is_preset {
-        engine
-    } else {
-        chosen_engine.as_str()
-    };
-    let direct_api = crate::composition::models::direct_api_engine(effective_engine);
-    let cli = providers.iter().find(|p| p["id"] == effective_engine);
+    let direct_api = !is_preset || crate::composition::models::direct_api_engine(engine);
+    let cli = providers.iter().find(|p| p["id"] == engine);
     let status = vendor
         .and_then(error)
         .or_else(|| unavailable.map(genmubot_client_core::i18n::t_server))
@@ -130,7 +121,7 @@ pub(super) fn row(
                     let install = format!(
                         "{} {}",
                         tr("需要先安装"),
-                        p["name"].as_str().unwrap_or(effective_engine)
+                        p["name"].as_str().unwrap_or(engine)
                     );
                     if isolated_primary(s) && !installable(s, p) {
                         format!("{install} · {}", tr("个人工作台"))
@@ -204,6 +195,19 @@ pub(super) fn row(
         .map(str::to_owned);
     let name = current(s, &name_key, saved_name);
     let url = current(s, &url_key, saved_url);
+    let suggested_name = custom_name(&url);
+    // A successful save clears the draft. Keep a manual choice scoped to the
+    // address that failed, even if the user edits the address before retrying.
+    let attempted = s
+        .edits
+        .get(&attempt_key)
+        .is_some_and(|e| e.text == url.trim());
+    let manual = !is_preset && (attempted || (failed && url.trim() == saved_url));
+    let chosen_engine = if attempted {
+        current(s, &engine_key, "")
+    } else {
+        String::new()
+    };
     let valid = if is_preset {
         if key_optional {
             let trimmed = url.trim();
@@ -212,10 +216,7 @@ pub(super) fn row(
             vendor.is_some() || !key_value.trim().is_empty()
         }
     } else {
-        !name.trim().is_empty()
-            && name.chars().count() <= 60
-            && valid_url(&url)
-            && matches!(chosen_engine.as_str(), "claude" | "codex")
+        name.trim().chars().count() <= 60 && suggested_name.is_some()
     };
     let enabled = !locked(s) && valid;
     let save = {
@@ -226,11 +227,9 @@ pub(super) fn row(
             url_key.clone(),
             key_key.clone(),
         );
-        let (name_base, url_base, engine_base) = (
-            saved_name.to_owned(),
-            saved_url.to_owned(),
-            engine.to_owned(),
-        );
+        let (name_base, url_base) = (saved_name.to_owned(), saved_url.to_owned());
+        let attempt_key = attempt_key.clone();
+        let saved_engine = engine.to_owned();
         move |s: &mut State| {
             if locked(s) || s.providers_computer != computer {
                 return;
@@ -248,16 +247,30 @@ pub(super) fn row(
                 }
             } else {
                 let name = current(s, &name_key, &name_base).trim().to_owned();
-                let engine = current(s, &engine_key, &engine_base);
                 let url = current(s, &url_key, &url_base).trim().to_owned();
-                if name.is_empty()
-                    || name.chars().count() > 60
-                    || !valid_url(&url)
-                    || !matches!(engine.as_str(), "claude" | "codex")
-                {
+                let Some(suggested) = custom_name(&url) else {
+                    return;
+                };
+                if name.chars().count() > 60 {
                     return;
                 }
-                json!({"name":name,"engine":engine,"base_url":url,"api_key":api_key})
+                let name = if name.is_empty() { suggested } else { name };
+                let engine = if s.edits.get(&attempt_key).is_some_and(|e| e.text == url) {
+                    current(s, &engine_key, "")
+                } else {
+                    s.edits.remove(&engine_key);
+                    if url == url_base && !failed && api_key.trim().is_empty() {
+                        saved_engine.clone()
+                    } else {
+                        String::new()
+                    }
+                };
+                s.edits.insert(attempt_key.clone(), TextEdit::new(&url));
+                let mut form = json!({"name":name,"base_url":url,"api_key":api_key});
+                if !engine.is_empty() {
+                    form["engine"] = json!(engine);
+                }
+                form
             };
             s.dispatch(Action::SaveVendor {
                 id: api_id.clone(),
@@ -277,11 +290,15 @@ pub(super) fn row(
                 "名称",
                 saved_name,
                 false,
-                |input| submit_field(input.placeholder("OpenRouter")),
+                |input| {
+                    submit_field(
+                        input.placeholder(suggested_name.clone().unwrap_or_else(|| tr("自动"))),
+                    )
+                },
             ),
             k,
         );
-        if name.chars().count() > 60 {
+        if name.trim().chars().count() > 60 {
             body.push(
                 col().w_full().child(name_row).child(
                     crate::view::field::field_error(k, tr("名称不能超过 60 个字符"))
@@ -292,25 +309,6 @@ pub(super) fn row(
         } else {
             body.push(name_row);
         }
-        let mut options =
-            crate::view::tabs::choices(k, &format!("vendor-engine-group-{id}"), "接口类型");
-        for (value, name) in [("claude", "Anthropic"), ("codex", "OpenAI")] {
-            let field = engine_key.clone();
-            let chosen = chosen_engine == value;
-            options = options.child(crate::view::tabs::choice(
-                k,
-                &format!("vendor-engine-{id}-{value}"),
-                name,
-                chosen,
-                locked(s),
-                move |s: &mut State| {
-                    if !locked(s) {
-                        s.edits.insert(field.clone(), TextEdit::new(value));
-                    }
-                },
-            ));
-        }
-        body.push(form_row("接口类型", rune::row().w_full().child(options), k));
         let url_row = form_row(
             "接口地址",
             field_with(
@@ -321,16 +319,16 @@ pub(super) fn row(
                 saved_url,
                 false,
                 |input| {
-                    submit_field(input.placeholder(if chosen_engine == "codex" {
-                        "https://openrouter.ai/api/v1"
+                    submit_field(input.placeholder(if wide {
+                        "https://api.example.com/v1"
                     } else {
-                        "https://openrouter.ai/api"
+                        "https://…/v1"
                     }))
                 },
             ),
             k,
         );
-        if !url.trim().is_empty() && !valid_url(&url) {
+        if !url.trim().is_empty() && suggested_name.is_none() {
             body.push(
                 col().w_full().child(url_row).child(
                     crate::view::field::field_error(
@@ -343,6 +341,41 @@ pub(super) fn row(
             );
         } else {
             body.push(url_row);
+        }
+        if manual && (!locked(s) || s.edits.contains_key(&engine_key) || failed) {
+            let mut options =
+                crate::view::tabs::choices(k, &format!("vendor-engine-group-{id}"), "接口类型");
+            for (value, name) in [("", "自动"), ("codex", "OpenAI"), ("claude", "Anthropic")] {
+                let field = engine_key.clone();
+                let attempt = attempt_key.clone();
+                let address = url.trim().to_owned();
+                let key = if value.is_empty() { "auto" } else { value };
+                options = options.child(crate::view::tabs::choice(
+                    k,
+                    &format!("vendor-engine-{id}-{key}"),
+                    &tr(name),
+                    chosen_engine == value,
+                    locked(s),
+                    move |s: &mut State| {
+                        if !locked(s) {
+                            s.edits.insert(attempt.clone(), TextEdit::new(&address));
+                            s.edits.insert(field.clone(), TextEdit::new(value));
+                        }
+                    },
+                ));
+            }
+            let choices = rune::row().w_full().child(options);
+            body.push(if wide {
+                form_row("接口类型", choices, k)
+            } else {
+                col()
+                    .w_full()
+                    .px(16.0)
+                    .py(8.0)
+                    .gap(8.0)
+                    .child(label(tr("接口类型"), k))
+                    .child(choices)
+            });
         }
     }
     let has_key = vendor.is_some_and(|v| v["has_key"] == true);
@@ -562,15 +595,16 @@ fn form_row_with_action(name: &str, input: El, action: Option<El>, k: &Kit) -> E
         )
         .child(field_box)
 }
-fn valid_url(value: &str) -> bool {
-    url::Url::parse(value.trim()).is_ok_and(|url| {
-        let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
-        (url.scheme() == "https" || (url.scheme() == "http" && local))
-            && url.username().is_empty()
-            && url.password().is_none()
-            && url.query().is_none()
-            && url.fragment().is_none()
-    })
+fn custom_name(value: &str) -> Option<String> {
+    let url = url::Url::parse(value.trim()).ok()?;
+    let host = url.host_str()?;
+    let local = matches!(host, "localhost" | "127.0.0.1" | "[::1]");
+    ((url.scheme() == "https" || (url.scheme() == "http" && local))
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none())
+    .then(|| host.chars().take(60).collect())
 }
 
 pub(super) fn confirmations(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {

@@ -841,16 +841,83 @@ pub(super) fn clean_url_for(value: &str, blocked_ports: &[u16]) -> Result<String
 }
 
 impl VendorForm {
-    pub(super) fn custom(&self, blocked_ports: &[u16]) -> Result<(&str, &str, String), ApiError> {
-        let name = self.name.trim();
+    pub(super) fn custom(
+        &self,
+        blocked_ports: &[u16],
+    ) -> Result<(String, String, String), ApiError> {
+        let base = clean_url_for(&self.base_url, blocked_ports)?;
+        let mut name = self.name.trim().to_owned();
+        if name.is_empty() {
+            let url = reqwest::Url::parse(&base).map_err(|_| bad("无效的供应商地址"))?;
+            name = url
+                .host_str()
+                .unwrap_or_default()
+                .chars()
+                .take(60)
+                .collect();
+        }
         if name.is_empty() || name.chars().count() > 60 {
             return Err(bad("供应商名字须为 1–60 个字符"));
         }
-        let engine = self.engine.as_str();
-        if !matches!(engine, "claude" | "codex") {
+        if !matches!(self.engine.as_str(), "" | "claude" | "codex") {
             return Err(bad("只有 Claude Code 和 Codex 能用供应商"));
         }
-        Ok((name, engine, clean_url_for(&self.base_url, blocked_ports)?))
+        Ok((name, self.engine.clone(), base))
+    }
+
+    // Reuse a key only with its original address and format. Keep the last
+    // working format first on rotation, so a gateway accepting both doesn't
+    // silently change the engine and reset the Bot's model.
+    pub(super) fn reuse_target(
+        engine: &mut String,
+        base: &str,
+        saved_engine: &str,
+        saved_base: &str,
+    ) -> bool {
+        if base != saved_base {
+            return false;
+        }
+        if engine.is_empty() && matches!(saved_engine, "codex" | "claude") {
+            saved_engine.clone_into(engine);
+        }
+        engine == saved_engine
+    }
+    // Only a new connection or a newly supplied key can try another format.
+    // Never persist a guess or send a generation request to test a credential.
+    pub(super) async fn discover_custom(
+        &self,
+        engine: &mut String,
+        base: &str,
+        key: &str,
+    ) -> Result<Vec<Value>, String> {
+        if !engine.is_empty() && (!self.engine.is_empty() || self.api_key.trim().is_empty()) {
+            return probe_custom(engine, base, key).await.map_err(Into::into);
+        }
+        let preferred = std::mem::take(engine);
+        let url = reqwest::Url::parse(base).map_err(|_| "无效的供应商地址")?;
+        let (first, alternative) = match url.host_str() {
+            Some("api.anthropic.com") => ("claude", None),
+            Some("api.openai.com") => ("codex", None),
+            _ if base.ends_with("/v1/messages") => ("claude", None),
+            _ if base.ends_with("/chat/completions") || base.ends_with("/responses") => {
+                ("codex", None)
+            }
+            _ if preferred == "claude"
+                || (preferred.is_empty() && base.ends_with("/anthropic")) =>
+            {
+                ("claude", Some("codex"))
+            }
+            _ => ("codex", Some("claude")),
+        };
+        let mut selected = first;
+        let mut result = probe_custom(first, base, key).await;
+        if let (Err(CatalogueError::Format(_)), Some(next)) = (&result, alternative) {
+            selected = next;
+            result = probe_custom(next, base, key).await;
+        }
+        let models = result?;
+        *engine = selected.to_owned();
+        Ok(models)
     }
 }
 
@@ -858,7 +925,7 @@ pub(super) async fn probe_custom(
     engine: &str,
     base_url: &str,
     key: &str,
-) -> Result<Vec<Value>, String> {
+) -> Result<Vec<Value>, CatalogueError> {
     let claude = engine == "claude";
     let url = if claude {
         format!(
@@ -868,7 +935,8 @@ pub(super) async fn probe_custom(
     } else {
         format!("{}/models", crate::api_bridge::openai_base_url(base_url))
     };
-    probe(&url, key, claude).await
+    let models = probe(&url, key, claude).await?;
+    checked_models(models, key).map_err(CatalogueError::Format)
 }
 
 /// Preserve the difference between a silent vendor (null) and a model with no selector ([]).
@@ -994,11 +1062,25 @@ pub fn vendor_name(c: &Connection, id: &str) -> Option<String> {
             .ok(),
     }
 }
+#[derive(Debug)]
+pub(super) enum CatalogueError {
+    Format(String),
+    Stop(String),
+}
+
+impl From<CatalogueError> for String {
+    fn from(error: CatalogueError) -> Self {
+        match error {
+            CatalogueError::Format(message) | CatalogueError::Stop(message) => message,
+        }
+    }
+}
+
 async fn with_key(
     request: reqwest::RequestBuilder,
     key: &str,
     anthropic_url: Option<&str>,
-) -> Result<reqwest::Response, String> {
+) -> Result<reqwest::Response, CatalogueError> {
     let mut request = request
         .timeout(Duration::from_secs(10))
         .header(reqwest::header::USER_AGENT, "genmubot/0.1");
@@ -1007,23 +1089,29 @@ async fn with_key(
     } else if !key.is_empty() {
         request = request.bearer_auth(key);
     }
-    let response = request.send().await.map_err(|_| "连不上这个地址")?;
+    let response = request
+        .send()
+        .await
+        .map_err(|_| CatalogueError::Stop("连不上这个地址".into()))?;
     match response.status().as_u16() {
-        401 | 403 => Err(KEY_REJECTED.into()),
+        401 | 403 => Err(CatalogueError::Format(KEY_REJECTED.into())),
         _ => Ok(response),
     }
 }
-async fn model_list(url: &str, key: &str, anthropic: bool) -> Result<Value, String> {
+async fn model_list(url: &str, key: &str, anthropic: bool) -> Result<Value, CatalogueError> {
     let response = with_key(vendor_client().get(url), key, anthropic.then_some(url)).await?;
     match response.status().as_u16() {
         200..=299 => {}
-        404 => return Err("这个地址没有模型列表".into()),
-        status => return Err(format!("这个地址返回了 {status}")),
+        404 => return Err(CatalogueError::Format("这个地址没有模型列表".into())),
+        status @ (400 | 405 | 422) => {
+            return Err(CatalogueError::Format(format!("这个地址返回了 {status}")))
+        }
+        status => return Err(CatalogueError::Stop(format!("这个地址返回了 {status}"))),
     }
     response
         .json()
         .await
-        .map_err(|_| "这个地址返回的不是模型列表".into())
+        .map_err(|_| CatalogueError::Format("这个地址返回的不是模型列表".into()))
 }
 
 const RELAY_ENDPOINTS: [(&str, Protocol); 3] = [
@@ -1033,11 +1121,11 @@ const RELAY_ENDPOINTS: [(&str, Protocol); 3] = [
 ];
 
 /// Saving proves nothing, so the address and key are tried right away.
-async fn probe(url: &str, key: &str, anthropic: bool) -> Result<Vec<Value>, String> {
+async fn probe(url: &str, key: &str, anthropic: bool) -> Result<Vec<Value>, CatalogueError> {
     let body = model_list(url, key, anthropic).await?;
     Ok(body["data"]
         .as_array()
-        .ok_or_else(|| "这个地址返回的不是模型列表".to_owned())?
+        .ok_or_else(|| CatalogueError::Format("这个地址返回的不是模型列表".into()))?
         .iter()
         .filter_map(|model| {
             let mut entry = listed_model(model)?;
@@ -1061,10 +1149,11 @@ async fn probe(url: &str, key: &str, anthropic: bool) -> Result<Vec<Value>, Stri
 /// endpoints and built-in providers (including local daemons) stay explicit.
 pub(super) fn shared_api(id: &str, engine: &str, base: &str) -> bool {
     matches!(engine, "claude" | "codex")
-        && base.trim_end_matches('/').ends_with("/v1")
         && !PRESETS.iter().any(|p| p.id == id)
         && reqwest::Url::parse(base).is_ok_and(|url| {
-            !matches!(url.host_str(), Some("api.anthropic.com" | "api.openai.com"))
+            let path = url.path().trim_end_matches('/');
+            (path.is_empty() || path.ends_with("/v1"))
+                && !matches!(url.host_str(), Some("api.anthropic.com" | "api.openai.com"))
         })
 }
 
@@ -1110,17 +1199,17 @@ pub(super) fn relay_protocols(engine: &str, model: &str, models: &[Value]) -> Ve
             return listed;
         }
     }
+    let offers = |family| {
+        models
+            .iter()
+            .any(|m| m["id"].as_str().and_then(model_family) == Some(family))
+    };
     match (engine, model_family(model)) {
         ("claude", Some(OpenAi)) => vec![OpenAi, Anthropic, Responses],
         ("codex", Some(Anthropic)) => vec![Anthropic, OpenAi, Responses],
-        // A locally installed Codex must not take over a mixed API conversation.
-        ("codex", Some(OpenAi))
-            if models
-                .iter()
-                .any(|m| m["id"].as_str().and_then(model_family) == Some(Anthropic)) =>
-        {
-            vec![OpenAi, Responses]
-        }
+        // A locally installed CLI must not take over a mixed API conversation.
+        ("codex", Some(OpenAi)) if offers(Anthropic) => vec![OpenAi, Responses],
+        ("claude", Some(Anthropic)) if offers(OpenAi) => vec![Anthropic],
         _ => Vec::new(),
     }
 }
@@ -1499,7 +1588,7 @@ pub(super) async fn find_region(
             let messages = crate::api_bridge::anthropic_messages_url(base);
             let request = vendor_client().post(&messages).json(&json!({}));
             if let Err(error) = with_key(request, key, Some(&messages)).await {
-                refused = Err(error);
+                refused = Err(error.into());
                 continue;
             }
         }
@@ -1507,12 +1596,15 @@ pub(super) async fn find_region(
             model_list(list, key, false)
                 .await
                 .map(opencode_console_models)
+                .map_err(String::from)
         } else if preset.id == GOOGLE {
             probe_google(list, key).await
         } else if preset.id == VERTEX {
             probe_vertex(base, list, key).await
         } else {
-            probe(list, key, preset.id == "anthropic").await
+            probe(list, key, preset.id == "anthropic")
+                .await
+                .map_err(String::from)
         };
         match models {
             Ok(models) if !models.is_empty() => return (base, Ok(models)),
@@ -1567,15 +1659,15 @@ pub async fn probe_company_custom_vendor(
     previous_base_url: Option<&str>,
     previous_engine: Option<&str>,
 ) -> Result<(String, String, String, String, Result<Vec<Value>, String>), ApiError> {
-    let (name, engine, base_url) = form.custom(&[crate::port()])?;
+    let (name, mut engine, base_url) = form.custom(&[crate::port()])?;
     let asked = form.api_key.trim();
     if asked.len() > 4096 || asked.chars().any(char::is_control) || asked.starts_with("op://") {
         return Err(bad("API Key 无效"));
     }
-    if asked.is_empty()
-        && previous_key.is_some_and(|key| !key.is_empty())
-        && (previous_base_url != Some(base_url.as_str()) || previous_engine != Some(engine))
-    {
+    let unchanged = previous_engine
+        .zip(previous_base_url)
+        .is_some_and(|(saved, url)| VendorForm::reuse_target(&mut engine, &base_url, saved, url));
+    if asked.is_empty() && previous_key.is_some_and(|key| !key.is_empty()) && !unchanged {
         return Err(bad("更换供应商地址时请重新输入 API Key"));
     }
     let key = if asked.is_empty() {
@@ -1586,10 +1678,11 @@ pub async fn probe_company_custom_vendor(
     } else {
         asked.to_owned()
     };
-    let found = probe_custom(engine, &base_url, &key)
-        .await
-        .and_then(|models| checked_models(models, &key));
-    Ok((name.to_owned(), engine.to_owned(), base_url, key, found))
+    let found = form.discover_custom(&mut engine, &base_url, &key).await;
+    if let (Err(message), true) = (&found, engine.is_empty()) {
+        return Err(conflict(message));
+    }
+    Ok((name, engine, base_url, key, found))
 }
 
 pub(super) async fn save_vendor(a: &App, id: &str, form: VendorForm) -> ApiResult {
@@ -1612,16 +1705,20 @@ async fn save_vendor_in(
     }
     let blocked_ports = own_loopback_ports(a);
     let preset = PRESETS.iter().find(|preset| preset.id == id);
-    let (name, engine, mut base_url) = match preset {
+    let (name, mut engine, mut base_url) = match preset {
         Some(preset) if is_local_vendor(preset.id) => {
             let url = if form.base_url.trim().is_empty() {
                 clean_loopback_url_for(preset.regions[0].0, &blocked_ports)?
             } else {
                 clean_loopback_url_for(&form.base_url, &blocked_ports)?
             };
-            (preset.name, preset.engine, url)
+            (preset.name.to_owned(), preset.engine.to_owned(), url)
         }
-        Some(preset) => (preset.name, preset.engine, preset.regions[0].0.to_owned()),
+        Some(preset) => (
+            preset.name.to_owned(),
+            preset.engine.to_owned(),
+            preset.regions[0].0.to_owned(),
+        ),
         None => form.custom(&blocked_ports)?,
     };
     let key = form.api_key.trim();
@@ -1636,9 +1733,16 @@ async fn save_vendor_in(
     let endpoint_changed = if !company && (preset.is_none() || is_local_vendor(id)) {
         a.db()
             .query_row(
-                "SELECT base_url != ?2 OR engine != ?3 FROM model_vendors WHERE id=?1",
-                params![id, base_url, engine],
-                |r| r.get::<_, bool>(0),
+                "SELECT engine,base_url FROM model_vendors WHERE id=?1",
+                [id],
+                |r| {
+                    Ok(!VendorForm::reuse_target(
+                        &mut engine,
+                        &base_url,
+                        r.get_ref(0)?.as_str()?,
+                        r.get_ref(1)?.as_str()?,
+                    ))
+                },
             )
             .optional()?
             .unwrap_or(false)
@@ -1692,11 +1796,11 @@ async fn save_vendor_in(
                         base_url = region.to_owned();
                         found
                     }
-                    None => probe_custom(engine, &base_url, &secret).await,
+                    None => form.discover_custom(&mut engine, &base_url, &secret).await,
                 };
                 found
                     .and_then(|models| {
-                        if is_local_vendor(id) {
+                        if preset.is_none() || is_local_vendor(id) {
                             Ok(models)
                         } else {
                             checked_models(models, &secret)
@@ -1725,7 +1829,9 @@ async fn save_vendor_in(
         // A retry on the same connection may record its error, but never install a
         // refused key or replace a working vendor with an unverified connection.
         if let Err(reason) = &found {
-            if endpoint_changed || (write_key && (saved_engine.is_some() || reason == KEY_REJECTED))
+            if engine.is_empty()
+                || endpoint_changed
+                || (write_key && (saved_engine.is_some() || reason == KEY_REJECTED))
             {
                 return Err(conflict(reason));
             }

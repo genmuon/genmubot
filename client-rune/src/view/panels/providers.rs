@@ -405,9 +405,8 @@ pub fn clear_node_edits(s: &mut State) {
 }
 
 pub(crate) fn clear_session_edits(s: &mut State) {
-    s.edits.retain(|key, _| {
-        !node_edit(key) || key.starts_with("vendor-name-") || key.starts_with("vendor-engine-")
-    });
+    s.edits
+        .retain(|key, _| !node_edit(key) || key.starts_with("vendor-name-"));
 }
 
 fn node_edit(key: &str) -> bool {
