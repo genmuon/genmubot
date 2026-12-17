@@ -469,7 +469,8 @@ fn backup_row<H: usage::Host>(s: &State, k: &Kit, index: usize, item: &Value) ->
         .or_else(|| item["bytes"].as_u64())
         .unwrap_or_default();
     let size_text = crate::view::composer_attachments::file_size(size);
-    let kind_label = backup_kind_label(item["kind"].as_str().unwrap_or(""));
+    let kind = item["kind"].as_str().unwrap_or("");
+    let kind_label = backup_kind_label(kind);
     let includes_space = item["includes_space"] == true;
     let confirming = !id.is_empty() && s.backup_delete_confirm.as_deref() == Some(id);
 
@@ -528,23 +529,27 @@ fn backup_row<H: usage::Host>(s: &State, k: &Kit, index: usize, item: &Value) ->
                 .press_scale(0.96);
             trailing = trailing.child(confirm_btn).child(cancel_btn);
         } else {
-            let export_target = id.to_owned();
-            let export_btn = crate::theme::Button::new(tr("导出"))
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Mini)
-                .disabled(s.backup_busy || s.busy)
-                .build(k)
-                .key(format!("backup-export-{id}"))
-                .on_press(move |h: &mut H| {
-                    let target = export_target.clone();
-                    h.on_main(move |s| {
-                        if !s.backup_busy && !s.busy {
-                            s.backup_error = None;
-                            s.dispatch(Action::ExportBackup { id: target });
-                        }
+            // Upgrade snapshots contain only the database, not a portable workbench.
+            if matches!(kind, "daily" | "manual") {
+                let export_target = id.to_owned();
+                let export_btn = crate::theme::Button::new(tr("导出"))
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Mini)
+                    .disabled(s.backup_busy || s.busy)
+                    .build(k)
+                    .key(format!("backup-export-{id}"))
+                    .on_press(move |h: &mut H| {
+                        let target = export_target.clone();
+                        h.on_main(move |s| {
+                            if !s.backup_busy && !s.busy {
+                                s.backup_error = None;
+                                s.dispatch(Action::ExportBackup { id: target });
+                            }
+                        })
                     })
-                })
-                .press_scale(0.96);
+                    .press_scale(0.96);
+                trailing = trailing.child(export_btn);
+            }
             let target = id.to_owned();
             let delete_btn = crate::theme::Button::new(tr("删除"))
                 .variant(ButtonVariant::Ghost)
@@ -559,7 +564,7 @@ fn backup_row<H: usage::Host>(s: &State, k: &Kit, index: usize, item: &Value) ->
                     })
                 })
                 .press_scale(0.96);
-            trailing = trailing.child(export_btn).child(delete_btn);
+            trailing = trailing.child(delete_btn);
         }
     }
 
