@@ -668,6 +668,20 @@ fn extract_error_message(body: &str, api_key: &str) -> String {
     )
 }
 
+/// An overload or internal fault in the middle of a stream is replayed once, like a dropped
+/// stream. Its type stays in the text, so a failed replay still reads as an upstream outage.
+/// Known limit: the replay starts at once, without the backoff an HTTP 529 gets.
+fn in_stream_error(error: &Value, detail: &str) -> CallError {
+    let transient = ["code", "type"]
+        .into_iter()
+        .filter_map(|key| error[key].as_str())
+        .find(|kind| matches!(*kind, "overloaded_error" | "api_error" | "server_error"));
+    match transient {
+        Some(kind) => CallError::Interrupted(format!("API Error: stream {kind}: {detail}")),
+        None => CallError::Other(format!("API Error: stream {detail}")),
+    }
+}
+
 fn system_prompt(
     access: Access,
     offline_commands: bool,
@@ -1272,9 +1286,19 @@ async fn send_sse<Compat, Meta>(
     loop {
         let (request, meta) = build(compat);
         call.requests += 1;
-        let response = request.send().await.map_err(|e| {
-            CallError::Other(format!("API Error: network {}", classify_reqwest_error(&e)))
-        })?;
+        let response = match request.send().await {
+            Ok(response) => response,
+            Err(e) => {
+                // A connection that never opened sent nothing. A timeout already waited enough.
+                if e.is_connect() && !e.is_timeout() && call.retry_rate_limit(None, "").await {
+                    continue;
+                }
+                return Err(CallError::Other(format!(
+                    "API Error: network {}",
+                    classify_reqwest_error(&e)
+                )));
+            }
+        };
         let status = response.status();
         if status.is_success() && !is_non_sse_content_type(response.headers()) {
             return Ok(response);
@@ -1298,10 +1322,12 @@ async fn send_sse<Compat, Meta>(
                 continue;
             }
         }
+        if progress::transient_status(status.as_u16())
+            && call.retry_rate_limit(retry_after.as_ref(), &text).await
+        {
+            continue;
+        }
         if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            if call.retry_rate_limit(retry_after.as_ref(), &text).await {
-                continue;
-            }
             if let Some(reason) = progress::limit_reason(&text) {
                 return Err(CallError::Other(format!("API Error: 429 {reason}")));
             }
@@ -1570,7 +1596,7 @@ async fn call_anthropic(
                 "message_stop" => done_marker = true,
                 "error" => {
                     let detail = extract_error_message(trimmed, api_key);
-                    return Err(CallError::Other(format!("API Error: stream {detail}")));
+                    return Err(in_stream_error(&v["error"], &detail));
                 }
                 _ => {}
             }
@@ -1757,7 +1783,7 @@ async fn call_openai(
             saw_any_event = true;
             if !v["error"].is_null() {
                 let detail = extract_error_message(trimmed, api_key);
-                return Err(CallError::Other(format!("API Error: stream {detail}")));
+                return Err(in_stream_error(&v["error"], &detail));
             }
             if responses {
                 if stream

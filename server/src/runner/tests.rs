@@ -3423,6 +3423,13 @@ async fn upstream_error_triggers_failover_from_stream_summary_and_watch_child() 
         "API Error: stream timed out",
         "API Error: network Upstream connection failed",
         "server_error: try again",
+        // What the built-in API runners report once their single stream replay also failed.
+        "API Error: incomplete model stream",
+        "API Error: stream Upstream response stream interrupted",
+        "API Error: stream Upstream connection failed",
+        "API Error: stream Upstream request timed out",
+        "API Error: stream api_error: Internal server error",
+        "API Error: stream overloaded_error: Overloaded",
     ] {
         let mut s = StreamSummary::default();
         s.observe(

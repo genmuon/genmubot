@@ -71,7 +71,7 @@ Google can list a retiring model after a project loses access. Saving or refresh
 
 If an older installation still selects an affected model, the first turn checks the saved catalogue before generation. A desktop checks its own copy and keeps its sync relationship. An unrelated model or vendor skips this check.
 
-The machine running the task resolves an unset API model from that source's preference and catalogue. A 429 response before streaming can retry the current model request twice with backoff. A longer provider delay than 30 seconds or a recognized spending or daily limit ends retries. A retry never repeats an earlier tool call.
+The machine running the task resolves an unset API model from that source's preference and catalogue. A 429, 500, 502, 503, 504 or 529 response, or a connection that could not be opened, before streaming can retry the current model request twice with backoff. A longer provider delay than 30 seconds or a recognized spending or daily limit ends retries, and a timeout is not retried. An overload or server error reported in the middle of a Messages, Chat Completions or Responses stream replays the request once without streaming it again, as a dropped stream does on every built-in runner. If the replay breaks too, the error counts as an upstream outage, so a configured backup can take over. A retry never repeats an earlier tool call.
 
 A non-Anthropic vendor rejects Claude's own model names, so a Claude run on one sets `ANTHROPIC_DEFAULT_OPUS_MODEL`, `_SONNET_MODEL`, `_HAIKU_MODEL` and `CLAUDE_CODE_SUBAGENT_MODEL` to the bot's model, and side jobs and subagents stay on it.
 

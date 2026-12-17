@@ -110,6 +110,12 @@ pub(crate) fn limit_reason(body: &str) -> Option<&'static str> {
         })
 }
 
+/// Overloads and brief outages that providers expect clients to retry. A 429 can
+/// still be a hard cap, which `rate_limit_delay` refuses.
+pub(crate) fn transient_status(status: u16) -> bool {
+    matches!(status, 429 | 500 | 502 | 503 | 504 | 529)
+}
+
 // Retry only an HTTP refusal, before any streamed output or tool dispatch.
 // Never shorten a provider's minimum wait or replay the entire agent turn.
 fn rate_limit_delay(

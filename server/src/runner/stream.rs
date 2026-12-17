@@ -196,11 +196,17 @@ pub(super) fn upstream_error_hit(text: &str) -> bool {
     const UPSTREAM_MARKERS: &[&str] = &[
         "server_error",
         "overloaded_error",
+        "api_error",
         "bad gateway",
         "service unavailable",
         "gateway timeout",
         "stream timed out",
         "api error: network ",
+        // A built-in API runner's stream that broke again on its single replay.
+        "incomplete model stream",
+        "stream interrupted",
+        "upstream connection failed",
+        "upstream request timed out",
     ];
     UPSTREAM_MARKERS.iter().any(|m| lower.contains(m))
         || ["500", "502", "503", "504", "529"]
@@ -1690,6 +1696,15 @@ mod rejection_properties {
                 Just("invalid_api_key".to_owned()),
                 Just("unauthorized".to_owned()),
             ],
+            // A built-in API runner's error after its single stream replay also failed.
+            broken in prop_oneof![
+                Just("API Error: incomplete model stream"),
+                Just("API Error: stream Upstream response stream interrupted"),
+                Just("API Error: stream Upstream connection failed"),
+                Just("API Error: stream Upstream request timed out"),
+                Just("API Error: stream api_error: Internal server error"),
+                Just("API Error: stream overloaded_error: Overloaded"),
+            ],
         ) {
             let msg = format!("{prefix}{status} upstream failure");
             let expected = matches!(status, 500 | 502 | 503 | 504 | 529);
@@ -1697,6 +1712,10 @@ mod rejection_properties {
 
             // Safety/auth exclusions always suppress upstream classification.
             let excluded = format!("{prefix}503 {exclusion}");
+            prop_assert!(!upstream_error_hit(&excluded), "excluded={:?}", excluded);
+
+            prop_assert!(upstream_error_hit(broken), "broken={:?}", broken);
+            let excluded = format!("{broken} {exclusion}");
             prop_assert!(!upstream_error_hit(&excluded), "excluded={:?}", excluded);
         }
     }

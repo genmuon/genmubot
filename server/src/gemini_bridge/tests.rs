@@ -399,10 +399,13 @@ async fn transient_rate_limit_and_rejected_thinking_preserve_the_gemini_turn() {
             let mut seen = seen.lock().unwrap();
             seen.push(body);
             match seen.len() {
-                1 => (StatusCode::TOO_MANY_REQUESTS, Json(json!({"error":{
+                1 => (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error":{
+                    "code":503,"status":"UNAVAILABLE","message":"The model is overloaded. Please try again later."
+                }}))).into_response(),
+                2 => (StatusCode::TOO_MANY_REQUESTS, Json(json!({"error":{
                     "status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"0.01s"}]
                 }}))).into_response(),
-                2 => (StatusCode::BAD_REQUEST, Json(json!({"error":{
+                3 => (StatusCode::BAD_REQUEST, Json(json!({"error":{
                     "status":"INVALID_ARGUMENT","message":"Thinking level is not supported for this model."
                 }}))).into_response(),
                 _ => {
@@ -444,16 +447,51 @@ async fn transient_rate_limit_and_rejected_thinking_preserve_the_gemini_turn() {
     .unwrap();
     assert_eq!(emitted.last().unwrap()["result"], "ok");
     let requests = requests.lock().unwrap();
-    assert_eq!(requests.len(), 3);
+    assert_eq!(requests.len(), 4);
     assert_eq!(requests[0], requests[1]);
-    let mut expected = requests[1].clone();
+    assert_eq!(requests[1], requests[2]);
+    let mut expected = requests[2].clone();
     assert!(expected
         .as_object_mut()
         .unwrap()
         .remove("generationConfig")
         .is_some());
-    assert_eq!(requests[2], expected);
+    assert_eq!(requests[3], expected);
     server.abort();
+}
+
+#[tokio::test]
+async fn a_refused_gemini_connection_is_retried_within_the_same_budget() {
+    let workspace = tempfile::tempdir().unwrap();
+    let args = CliArgs {
+        model: "gemini-test".into(),
+        vendor: VendorKind::Google,
+        // Nothing listens on port 1, so every connection is refused.
+        base_url: "http://127.0.0.1:1".into(),
+        access: Access::ReadOnly,
+        offline_commands: false,
+        effort: None,
+        resume: None,
+        lease: None,
+        sessions_dir: workspace.path().join("sessions"),
+        key_file: None,
+    };
+    let mut emitted = vec![];
+    let err = run_bridge(
+        args,
+        "hello".into(),
+        workspace.path().to_owned(),
+        "fixture".into(),
+        None,
+        &mut |v| {
+            emitted.push(v.clone());
+            Ok(())
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err, "API Error: 502 Upstream connection failed");
+    assert_eq!(emitted.last().unwrap()["runtime"]["retries"], 2);
 }
 
 #[tokio::test]

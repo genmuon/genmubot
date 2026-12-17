@@ -1,8 +1,8 @@
 //! The Responses wire format shares the OpenAI transport, tool loop and local history.
 //! Only the current call chain needs opaque reasoning. Never put it in chat events.
 use super::{
-    scrub_text, truncate_utf8, CallError, ContentBlock, OpenAiStream, OpenAiToolCallAcc, Step,
-    MAX_ERROR_MSG_BYTES,
+    in_stream_error, scrub_text, truncate_utf8, CallError, ContentBlock, OpenAiStream,
+    OpenAiToolCallAcc, Step, MAX_ERROR_MSG_BYTES,
 };
 use crate::bridge_shared::EventSink;
 use serde_json::{json, Value};
@@ -73,7 +73,8 @@ impl OpenAiStream {
                     .and_then(Value::as_str)
                     .unwrap_or("response not completed");
                 let reason = truncate_utf8(&scrub_text(detail, api_key), MAX_ERROR_MSG_BYTES);
-                return Err(CallError::Other(format!("API Error: stream {reason}")));
+                let error = event.pointer("/response/error").unwrap_or(&event);
+                return Err(in_stream_error(error, &reason));
             }
             Some("response.completed") => {
                 let response = &mut event["response"];

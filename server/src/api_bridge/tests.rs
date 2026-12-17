@@ -1053,7 +1053,24 @@ async fn invalid_or_missing_resume_never_starts_an_empty_conversation() {
 
 #[tokio::test]
 async fn replay_of_an_interrupted_step_keeps_results_and_never_replays_tools() {
-    for protocol in [Protocol::OpenAi, Protocol::Anthropic, Protocol::Responses] {
+    // The second answer breaks off, or ends in a mid-stream overload or server fault.
+    for (protocol, cut) in [
+        (Protocol::OpenAi, ""),
+        (Protocol::Anthropic, ""),
+        (Protocol::Responses, ""),
+        (
+            Protocol::OpenAi,
+            "data: {\"error\":{\"type\":\"server_error\",\"message\":\"The server had an error\"}}\n\n",
+        ),
+        (
+            Protocol::Anthropic,
+            "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n",
+        ),
+        (
+            Protocol::Responses,
+            "data: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"server_error\",\"message\":\"The server had an error\"}}}\n\n",
+        ),
+    ] {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let received = requests.clone();
         let app = Router::new().fallback(post(move |Json(body): Json<Value>| {
@@ -1078,6 +1095,7 @@ async fn replay_of_an_interrupted_step_keeps_results_and_never_replays_tools() {
                     (Protocol::Anthropic, 2) => "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n",
                     (Protocol::Anthropic, _) => "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"full\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n",
                 };
+                let sse = if n == 2 { format!("{sse}{cut}") } else { sse.to_owned() };
                 ([("content-type", "text/event-stream")], sse)
             }
         }));
@@ -1605,6 +1623,135 @@ async fn transient_rate_limit_replays_only_the_rejected_request() {
 }
 
 #[tokio::test]
+async fn transient_5xx_and_529_replay_only_the_rejected_request() {
+    let requests = Arc::new(Mutex::new(BTreeMap::<u16, Vec<Value>>::new()));
+    let seen = requests.clone();
+    let app = Router::new()
+        .route(
+            "/{status}",
+            post(
+                move |axum::extract::Path(status): axum::extract::Path<u16>,
+                      Json(body): Json<Value>| {
+                    let seen = seen.clone();
+                    async move {
+                        let mut seen = seen.lock().unwrap();
+                        let calls = seen.entry(status).or_default();
+                        calls.push(body);
+                        if calls.len() == 1 {
+                            (StatusCode::from_u16(status).unwrap(), "Overloaded").into_response()
+                        } else {
+                            ([("content-type", "text/event-stream")], "data: [DONE]\n\n")
+                                .into_response()
+                        }
+                    }
+                },
+            ),
+        )
+        .route(
+            "/capped",
+            post(|| async {
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({"error":{"code":"insufficient_quota","message":"private project name"}})),
+                )
+            }),
+        );
+    let (url, server) = spawn_mock_server(app).await;
+    let url = &url;
+    let client = crate::http_client::no_proxy_no_redirect();
+    let statuses = [500, 502, 503, 504, 529];
+    let retries = futures_util::future::join_all(statuses.map(|status| async move {
+        let mut call = ModelCall::start();
+        let body = json!({"model":"test", "messages":[{"role":"user","content":status}]});
+        let result = send_sse(
+            "k",
+            &mut (),
+            &mut call,
+            |_| (client.post(format!("{url}/{status}")).json(&body), ()),
+            |_, _, _| panic!("an outage does not change model options"),
+        )
+        .await;
+        assert!(result
+            .map_err(CallError::into_message)
+            .unwrap()
+            .status()
+            .is_success());
+        call.metrics(None)["retries"].clone()
+    }))
+    .await;
+    assert_eq!(retries, vec![json!(1); statuses.len()]);
+    for (status, bodies) in requests.lock().unwrap().iter() {
+        assert_eq!(bodies.len(), 2, "{status}");
+        assert_eq!(bodies[0], bodies[1], "{status}");
+    }
+    // A hard spending cap is not retried, and a 5xx never reads as a 429 limit.
+    let mut call = ModelCall::start();
+    let err = send_sse(
+        "k",
+        &mut (),
+        &mut call,
+        |_| (client.post(format!("{url}/capped")), ()),
+        |_, _, _| false,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.into_message(), "API Error: 503 private project name");
+    assert_eq!(call.requests, 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn client_errors_and_other_5xx_are_sent_once() {
+    let app = Router::new().route(
+        "/{status}",
+        post(
+            |axum::extract::Path(status): axum::extract::Path<u16>| async move {
+                (StatusCode::from_u16(status).unwrap(), "busy")
+            },
+        ),
+    );
+    let (url, server) = spawn_mock_server(app).await;
+    let client = crate::http_client::no_proxy_no_redirect();
+    // Exhaustive over the remaining error statuses, each with a body that allows a retry.
+    for status in (400..=599).filter(|s| ![429, 500, 502, 503, 504, 529].contains(s)) {
+        let mut call = ModelCall::start();
+        let err = send_sse(
+            "k",
+            &mut (),
+            &mut call,
+            |_| (client.post(format!("{url}/{status}")), ()),
+            |_, _, _| false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(call.requests, 1, "{status}");
+        assert_eq!(err.into_message(), format!("API Error: {status} busy"));
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_refused_connection_is_retried_within_the_same_budget() {
+    let client = crate::http_client::no_proxy_no_redirect();
+    let mut call = ModelCall::start();
+    // Nothing listens on port 1, so every connection is refused.
+    let err = send_sse(
+        "k",
+        &mut (),
+        &mut call,
+        |_| (client.post("http://127.0.0.1:1/"), ()),
+        |_, _, _| false,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        err.into_message(),
+        "API Error: network Upstream connection failed"
+    );
+    assert_eq!(call.requests, 3);
+}
+
+#[tokio::test]
 async fn mixed_relay_negotiates_only_on_initial_http_not_found() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("note"), "from-the-tool").unwrap();
@@ -1640,7 +1787,7 @@ async fn mixed_relay_negotiates_only_on_initial_http_not_found() {
         ("401", 1),
         ("403", 1),
         ("429", 1),
-        ("500", 1),
+        ("500", 3),
     ] {
         let config = Config::parse(
             &[
