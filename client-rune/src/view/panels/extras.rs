@@ -647,7 +647,7 @@ pub(in crate::view) fn model_chips(s: &State, k: &Kit, narrow: bool) -> El {
                     .shrink(),
             );
             if !narrow {
-                chip = chip.child(icon(&super::super::icons::CHEVRON_DOWN, 16.0).color(ink));
+                chip = chip.child(crate::view::menu_chevron(open, 16.0).color(ink));
             }
             chip = chip
                 .min_w(0.0)
@@ -917,6 +917,7 @@ pub(in crate::view) fn composer_speed(s: &State, k: &Kit, key: f32) -> Option<El
                 if index > 1 { 15.0 } else { 16.0 },
             )
             .key(format!("composer-speed-bolt-{i}"))
+            .transition(crate::view::motion::mark_enter())
             .color(ink)
             .group_color(hover_ink),
         );

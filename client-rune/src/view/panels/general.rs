@@ -6,7 +6,7 @@ use rune_kit::{ButtonVariant, ControlSize, Kit};
 use serde_json::{Value, json};
 
 use super::{note, tr};
-pub(in crate::view) use crate::view::tabs::{choice, choices};
+pub(in crate::view) use crate::view::tabs::{choice_on, choices};
 
 impl State {
     pub(crate) fn owner_avatar_saved(&mut self, avatar: String) {
@@ -203,8 +203,9 @@ pub(super) fn general(s: &State, k: &Kit) -> El {
     let languages = language_select(s, k, None);
     let mut currencies = choices(k, "general-currencies", "货币");
     for (code, name) in CURRENCIES {
-        currencies = currencies.child(choice(
+        currencies = currencies.child(choice_on(
             k,
+            "general-currencies",
             &format!("general-currency-{code}"),
             &tr(name),
             currency == code,
@@ -218,16 +219,18 @@ pub(super) fn general(s: &State, k: &Kit) -> El {
         "Ctrl Enter"
     };
     let send_keys = choices(k, "general-send-keys", "发送消息")
-        .child(choice(
+        .child(choice_on(
             k,
+            "general-send-keys",
             "general-send-enter",
             "Enter",
             s.send_key == "enter",
             false,
             |s| s.send_key = "enter".into(),
         ))
-        .child(choice(
+        .child(choice_on(
             k,
+            "general-send-keys",
             "general-send-mod",
             mod_label,
             s.send_key == "mod",

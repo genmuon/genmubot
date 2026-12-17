@@ -1515,8 +1515,9 @@ fn actions_bar(s: &State, k: &Kit, pull: &Pull, pull_data: &Value) -> El {
     if can_merge && pull.confirm_merge {
         let mut methods = super::super::tabs::choices(k, "pull-merge-methods", "合并方式");
         for method in [MergeMethod::Squash, MergeMethod::Merge, MergeMethod::Rebase] {
-            methods = methods.child(super::super::tabs::choice(
+            methods = methods.child(super::super::tabs::choice_on(
                 k,
+                "pull-merge-methods",
                 &format!("pull-merge-method-{}", method.as_str()),
                 method.label(),
                 pull.merge_method == method,

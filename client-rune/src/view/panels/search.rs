@@ -780,8 +780,9 @@ fn status_filter(s: &State, k: &Kit) -> El {
         ),
         (Some(BotStatus::Failed), "search-status-failed", tr("失败")),
     ] {
-        strip = strip.child(tabs::choice(
+        strip = strip.child(tabs::choice_on(
             k,
+            "search-bot-status",
             key,
             &title,
             s.search.bot_status == status,

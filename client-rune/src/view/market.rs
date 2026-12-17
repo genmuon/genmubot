@@ -400,7 +400,15 @@ pub(crate) fn body(s: &State, k: &Kit, wide: bool) -> El {
         } else if market.listing.is_null() {
             body.child(crate::view::reading(s, k))
         } else {
-            body.child(detail(s, &market.listing, k))
+            body.child(
+                col()
+                    .key("market-detail")
+                    .w_full()
+                    .animated_changes()
+                    .transition(super::motion::page_enter(12.0, 0.0))
+                    .enter_in_instant()
+                    .child(detail(s, &market.listing, k).instant_entrances()),
+            )
         }
     } else if let Some(error) = market.status_error.as_ref() {
         body.child(read_error("market-status-retry", error, k, |s| {
@@ -601,7 +609,6 @@ fn detail(s: &State, item: &Value, k: &Kit) -> El {
         );
     }
     let mut body = col()
-        .key("market-detail")
         .w_full()
         .gap(12.0)
         .child(super::grouped(k, overview).key("market-detail-overview"))

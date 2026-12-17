@@ -1833,6 +1833,11 @@ pub(super) fn view(s: &State, k: &Kit, bot: &Value) -> El {
     };
     col()
         .key(format!("access-{page:?}"))
+        .transition(crate::view::motion::page_enter(
+            if page == Page::Home { -10.0 } else { 10.0 },
+            0.0,
+        ))
+        .enter_in_instant()
         .w_full()
         .min_w(0.0)
         .child(content)

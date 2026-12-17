@@ -37,8 +37,12 @@ fn face(k: &Kit, checked: bool, mixed: bool) -> El {
         } else {
             &super::icons::MINUS
         };
-        mark.fill(accent)
-            .child(rune::icon(glyph, TICK).color(k.c.submit_fg))
+        mark.fill(accent).child(
+            rune::icon(glyph, TICK)
+                .color(k.c.submit_fg)
+                .animated_changes()
+                .transition(crate::view::motion::mark_enter()),
+        )
     } else {
         mark.fill(accent.alpha(0.1)).box_shadow(rune::Shadow {
             spread: 1.0,

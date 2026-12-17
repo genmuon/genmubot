@@ -1025,6 +1025,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         if s.panel.is_none() && !on_bots_tab && !stage_alone {
             window = window.child(
                 island_dock::shelf(s, &k, true, 36.0)
+                    .transition(motion::page_enter(10.0, 0.0))
                     .absolute(12.0, narrow_shelf_top)
                     .w((width - 24.0).max(0.0)),
             );
@@ -1104,7 +1105,10 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             )),
         );
         window = window.child(crate::theme::page_probe(s));
-        let sheet_motion = if pinned && !reduced {
+        let sheet_motion = if narrow && panels::is_settings_page(panel) && !reduced {
+            // A full phone sheet covers another list. Keep both sets of text from blending.
+            motion::page_enter(0.0, 14.0)
+        } else if pinned && !reduced {
             // Native WebView and PDF previews keep their final host rectangle.
             rune::Transition::opacity()
         } else {
@@ -1154,6 +1158,12 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             .on_pointer_move_local(track_window_pointer)
             .on_selection_change(|s: &mut State, change, _| selection_bar::heard(s, change))
             .transition(sheet_motion);
+        // With reduced motion, the default child fades would still reveal the list underneath.
+        let sheet = if reduced && panels::is_settings_page(panel) {
+            sheet.instant_entrances()
+        } else {
+            sheet
+        };
         // A press beside the remote screen is one that missed it, not a wish to leave.
         window = window.child(
             sheet
@@ -1488,7 +1498,7 @@ pub fn nav_row(
     };
     let over = icons::action_hover_ink(k, ink);
     let over = if over == ink { k.c.text_weak } else { over };
-    let symbol = icons::hover_glyph(glyph, 15.0, 1.8, [ink, over], current);
+    let symbol = icons::hover_glyph(glyph, 15.0, 1.8, [ink, over], current).instant_changes();
     let entry = row()
         .key(key)
         .label(title)
@@ -1502,12 +1512,7 @@ pub fn nav_row(
         .hover_group()
         .hover(crate::theme::hover_fill(k));
     let entry = crate::theme::focus_ring(k, entry, crate::theme::radius::MD);
-    let entry = if current {
-        crate::theme::chosen(k, entry)
-    } else {
-        entry
-    };
-    entry
+    let entry = entry
         .child(if current {
             symbol.group_color(over)
         } else {
@@ -1518,7 +1523,24 @@ pub fn nav_row(
                 .font(crate::theme::font(k, 13.0, 500.0))
                 .color(ink)
                 .truncate(),
-        )
+        );
+    if current {
+        // Navigation keys are prefixed by surface (settings, market, bot, ...).
+        // A nested permissions list must not pick up the outer page's selection.
+        let id = entry.key_ref().unwrap_or("navigation");
+        let scope = id.split_once('-').map_or(id, |(prefix, _)| prefix);
+        let face = motion::selection(
+            crate::theme::chosen(k, rune::el()),
+            &format!("nav-{scope}"),
+            crate::theme::radius::MD,
+        );
+        entry
+            .paint_order(-1)
+            .hover(rune::Color::TRANSPARENT)
+            .child(face)
+    } else {
+        entry
+    }
 }
 
 fn calendar_locale(language: &str) -> chrono::Locale {
@@ -1609,13 +1631,18 @@ fn select_trigger(
     .focus_halo(k, crate::theme::radius::MD)
     .hover(crate::theme::key_hover(k))
     .child(value.grow(1.0).min_w(0.0))
-    .child(
-        rune::icon(&icons::CHEVRON_DOWN, 14.0)
-            .key("chevron")
-            .color(k.c.text_weak),
-    )
+    .child(menu_chevron(open, 14.0).key("chevron").color(k.c.text_weak))
     .on_press(toggle);
     if disabled { field.opacity(0.45) } else { field }
+}
+
+fn menu_chevron(open: bool, size: f32) -> El {
+    rune::icon(&icons::CHEVRON_DOWN, size)
+        .animated_changes()
+        .transition(rune::Transition::none())
+        .rotate(if open { std::f32::consts::PI } else { 0.0 })
+        .rotate_motion(motion::CONTROL_SPRING)
+        .a11y_hidden()
 }
 
 /// Input.css .ui-select: --gm-raised-fill. While its list is open the key keeps the fill it had
@@ -1864,6 +1891,8 @@ fn link_capsule(
 pub fn disclosure_chevron(k: &Kit, open: bool) -> El {
     rune::icon(icons::stroked(&icons::CHEVRON_RIGHT, 2.4), 14.0)
         .color(k.c.text_muted)
+        .animated_changes()
+        .transition(rune::Transition::none())
         .rotate(if open {
             std::f32::consts::FRAC_PI_2
         } else {
@@ -1942,6 +1971,7 @@ pub fn disclosure(
                 .py(8.0)
                 .px(10.0)
                 .fill(crate::theme::well_fill(k))
+                .transition(motion::page_enter(0.0, -5.0))
                 .child(content()),
         );
     }

@@ -551,8 +551,9 @@ fn detail_body(s: &State, k: &Kit, card: &Card, event: &Value) -> El {
             ("tentative", "calendar-rsvp-tentative", "待定"),
             ("declined", "calendar-rsvp-declined", "拒绝"),
         ] {
-            strip = strip.child(super::super::tabs::choice(
+            strip = strip.child(super::super::tabs::choice_on(
                 k,
+                "calendar-rsvp-strip",
                 key,
                 &tr(label),
                 self_status == status,

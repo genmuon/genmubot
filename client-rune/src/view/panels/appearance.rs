@@ -1,7 +1,7 @@
 //! The appearance settings page and its swatch rows.
 use super::{
     copy,
-    general::{choice, choices},
+    general::{choice_on, choices},
     note, tr,
 };
 use crate::theme::FocusHalo as _;
@@ -65,6 +65,7 @@ pub(crate) fn palette_bar(s: &State, k: &Kit, offer_follow: bool) -> El {
         let id = palette.id;
         bar = bar.child(crate::view::tabs::swatch(
             k,
+            "flow-palette",
             &format!("palette-{id}"),
             &tr(palette.name),
             palette.swatch(k.dark),
@@ -78,8 +79,9 @@ pub(crate) fn palette_bar(s: &State, k: &Kit, offer_follow: bool) -> El {
     if !offer_follow {
         return bar;
     }
-    bar.child(choice(
+    bar.child(choice_on(
         k,
+        "flow-palette",
         "palette-follow",
         &tr("跟随主题"),
         follows,
@@ -105,8 +107,9 @@ pub(crate) fn colour_controls(
 ) -> El {
     let mut material = choices(k, "glass-material", "主题");
     for (mode, name) in [("flow", "流光"), ("solid", "纯色"), ("clay", "软陶")] {
-        material = material.child(choice(
+        material = material.child(choice_on(
             k,
+            "glass-material",
             &format!("glass-mode-{mode}"),
             &tr(name),
             s.glass_mode == mode,
@@ -125,8 +128,9 @@ pub(crate) fn colour_controls(
     if s.glass_mode == "flow" {
         let mut theme = choices(k, "appearance-theme", "明暗");
         for (mode, name) in [("system", "系统"), ("dark", "深色"), ("light", "浅色")] {
-            theme = theme.child(choice(
+            theme = theme.child(choice_on(
                 k,
+                "appearance-theme",
                 &format!("theme-{mode}"),
                 &tr(name),
                 s.theme_mode == mode,

@@ -210,12 +210,7 @@ fn settings_body(s: &View<'_>, k: &Kit) -> El {
                 },
                 k,
             ))
-            .child(
-                rune::icon(&super::icons::CHEVRON_DOWN, 14.0)
-                    .color(k.c.text_muted)
-                    .rotate(if expanded { std::f32::consts::PI } else { 0.0 })
-                    .a11y_hidden(),
-            );
+            .child(super::menu_chevron(expanded, 14.0).color(k.c.text_muted));
         let mut account = group(k).child(heading);
         if expanded {
             account = account.child(crate::theme::hairline(k));
@@ -2308,7 +2303,18 @@ fn folder_tab(
     pick: impl Fn(&mut State) + 'static,
 ) -> El {
     let disabled = view.mail.busy || !view.ready || view.mail.session.is_none();
-    super::tabs::compact(k, &key, &name, glyph, selected, disabled, view.action(pick))
+    super::tabs::compact(
+        k,
+        &format!(
+            "mail-folders-{}",
+            view.mail.current.as_deref().unwrap_or_default()
+        ),
+        &key,
+        (&name, glyph),
+        selected,
+        disabled,
+        view.action(pick),
+    )
 }
 
 fn list_tools(s: &View<'_>, k: &Kit, pane_w: f32) -> El {

@@ -22,7 +22,8 @@ pub(super) fn states(k: &Kit, e: El, selected: bool) -> El {
     let e = e
         .hover_group()
         .press(super::menu::sunken(k))
-        .press_scale(0.985);
+        .press_scale(0.985)
+        .press_motion(super::motion::PRESS, super::motion::CONTROL_SPRING);
     let e = if selected {
         crate::theme::chosen(k, e)
     } else {

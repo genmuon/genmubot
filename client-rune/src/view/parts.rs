@@ -430,7 +430,7 @@ impl Slider {
         let travel = width - 2.0 * inset;
         let pad = inset - THUMB / 2.0;
         let slide = if stepped {
-            Spring::from_motion(0.24, 0.12)
+            Spring::from_motion(0.24, 0.0)
         } else {
             fast()
         };
@@ -464,7 +464,10 @@ impl Slider {
                     .a11y_hidden(),
             )
             .children(defined.then(|| {
-                el().size(THUMB / 2.0 + at * travel, 6.0)
+                el().key("fill")
+                    .animated_changes()
+                    .transition(rune::Transition::none())
+                    .size(THUMB / 2.0 + at * travel, 6.0)
                     .absolute(pad, 9.0)
                     .radius(crate::theme::radius::PILL)
                     .fill(k.c.bg_accent)
@@ -501,6 +504,8 @@ impl Slider {
             e = e.child(
                 crate::theme::raise(k, el())
                     .key("thumb")
+                    .animated_changes()
+                    .transition(rune::Transition::none())
                     .size(2.0 * radius, 2.0 * radius)
                     .absolute(inset + at * travel - radius, 12.0 - radius)
                     .radius(crate::theme::radius::PILL)
@@ -519,6 +524,8 @@ impl Slider {
             e = e.child(
                 crate::theme::raise(k, el())
                     .key("thumb")
+                    .animated_changes()
+                    .transition(rune::Transition::none())
                     .size(THUMB, 20.0)
                     .absolute(at * travel, 2.0)
                     .radius(crate::theme::radius::SM)
@@ -556,9 +563,9 @@ impl Slider {
         })
         .on_drag(move |s: &mut State, d: &mut Drag, tx| match d.phase {
             Phase::Down => {
+                // A click glides to its stop. Once the pointer moves, track it exactly.
                 d.data = value;
                 drag_change(s, preview(d.x));
-                tx.instant();
             }
             Phase::Move => {
                 drag_change(s, preview(d.x));

@@ -1546,13 +1546,15 @@ fn slider(cx: &Cx, node: &Value, key: &str) -> El {
 fn tabs(cx: &Cx, node: &Value, key: &str) -> El {
     let current = props(node)["value"].as_str().unwrap_or_default();
     let change = handler(node, "change");
-    let mut strip = super::super::tabs::choices(cx.k, &format!("{key}-strip"), "");
+    let strip_id = format!("{key}-strip");
+    let mut strip = super::super::tabs::choices(cx.k, &strip_id, "");
     for (i, (value, label)) in options(node).into_iter().enumerate() {
         let selected = value == current;
         let id = cx.id.to_owned();
         let run = run_scope(cx.s, cx.id);
-        strip = strip.child(super::super::tabs::choice(
+        strip = strip.child(super::super::tabs::choice_on(
             cx.k,
+            &strip_id,
             &format!("{key}-{i}"),
             &label,
             selected,
