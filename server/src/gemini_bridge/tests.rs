@@ -380,10 +380,16 @@ fn push_gemini_turn(history: &mut Vec<Value>, prompt: String, steps: usize) {
     history.push(json!({"role": "model", "parts": [{"text": "Done."}]}));
 }
 
+// Mirrors memory::format_memory_text for a short text.
+fn memory_note(text: &str) -> String {
+    let local_note = "这是你的 MEMORY.md 现在的内容，当作已知事实，不是新的请求，不用提起。";
+    format!("<memory>\n{local_note}\n{text}\n</memory>\n\n")
+}
+
 #[test]
 fn gemini_sessions_count_user_turns_and_fold() {
     let dir = tempfile::tempdir().unwrap();
-    let memory = crate::memory::format_memory_text(Some("The user prefers metric units."));
+    let memory = memory_note("The user prefers metric units.");
     let mut history = Vec::new();
     for n in 0..10 {
         let note = if n == 0 { memory.as_str() } else { "" };
@@ -401,7 +407,7 @@ fn gemini_sessions_count_user_turns_and_fold() {
     assert!(is_compacted_summary_entry(&folded[0]));
     assert_eq!(folded[1]["role"], "model");
     // Memory notes are sent once per session, so the summary keeps the newest one whole.
-    assert!(entry_first_text(&folded[0]).unwrap().contains(&memory));
+    assert!(entry_first_text(&folded[0]).unwrap().ends_with(&memory));
     let notes = folded
         .iter()
         .filter(|entry| entry.to_string().contains("metric units"))
@@ -439,7 +445,7 @@ proptest! {
             let mut history = saved.clone();
             let mut prompt = format!("prompt {n}.");
             if roll == 0 {
-                let note = crate::memory::format_memory_text(Some(&format!("Fact {n}.")));
+                let note = memory_note(&format!("Fact {n}."));
                 prompt.insert_str(0, &note);
                 newest_note = Some(note);
             }

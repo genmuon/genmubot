@@ -911,7 +911,7 @@ pub(crate) fn compact_notes<'a>(mut prompts: impl Iterator<Item = &'a mut String
 const MEMORY_FILES: [&str; 2] = ["MEMORY.md", "AGENTS.md"];
 /// The CLIs read their own instructions file unasked, never `MEMORY.md`: without it in the turn a
 /// greeting is answered as if the bot remembered nothing.
-pub(crate) fn format_memory_text(raw: Option<&str>) -> String {
+fn format_memory_text(raw: Option<&str>) -> String {
     let Some(raw) = raw else {
         return String::new();
     };

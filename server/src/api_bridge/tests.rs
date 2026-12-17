@@ -1177,10 +1177,16 @@ fn without_thinking(turns: &[Turn]) -> Vec<Turn> {
     turns
 }
 
+// Mirrors memory::format_memory_text for a short text.
+fn memory_note(text: &str) -> String {
+    let local_note = "这是你的 MEMORY.md 现在的内容，当作已知事实，不是新的请求，不用提起。";
+    format!("<memory>\n{local_note}\n{text}\n</memory>\n\n")
+}
+
 #[test]
 fn long_sessions_fold_the_oldest_half_and_keep_notes() {
     let dir = tempfile::tempdir().unwrap();
-    let memory = crate::memory::format_memory_text(Some("The user prefers metric units."));
+    let memory = memory_note("The user prefers metric units.");
     let mut turns: Vec<Turn> = (0..=MAX_SAVED_TURNS)
         .map(|n| saved_turn(format!("prompt {n}."), true))
         .collect();
@@ -1191,7 +1197,7 @@ fn long_sessions_fold_the_oldest_half_and_keep_notes() {
     assert_eq!(folded.len(), kept + 1);
     assert!(folded[0].user.starts_with(COMPACT_SUMMARY_PREFIX));
     // Memory notes are sent once per session, so the summary keeps the newest one whole.
-    assert!(folded[0].user.contains(&memory));
+    assert!(folded[0].user.ends_with(&memory));
     let notes: usize = folded
         .iter()
         .map(|turn| turn.user.matches("metric units").count())
@@ -1233,7 +1239,7 @@ proptest! {
             let mut turns = saved.clone();
             let mut user = format!("prompt {n}.");
             if roll == 0 {
-                let note = crate::memory::format_memory_text(Some(&format!("Fact {n}.")));
+                let note = memory_note(&format!("Fact {n}."));
                 user.insert_str(0, &note);
                 newest_note = Some(note);
             }
