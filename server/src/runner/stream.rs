@@ -569,7 +569,7 @@ pub fn final_reply(provider: &str, v: &Value) -> Option<String> {
     text.filter(|s| !s.trim().is_empty()).map(str::to_owned)
 }
 
-const USAGE_COUNTERS: [&str; 8] = [
+const USAGE_COUNTERS: [&str; 10] = [
     "input_tokens",
     "output_tokens",
     "cached_input_tokens",
@@ -578,9 +578,11 @@ const USAGE_COUNTERS: [&str; 8] = [
     "cache_read_input_tokens",
     "reported_cache_read_tokens",
     "thinking_tokens",
+    "context_tokens",
+    "context_window",
 ];
 
-const USAGE_KEYS: [&str; 9] = [
+const USAGE_KEYS: [&str; 11] = [
     "input_tokens",
     "output_tokens",
     "cached_input_tokens",
@@ -589,10 +591,13 @@ const USAGE_KEYS: [&str; 9] = [
     "cache_read_input_tokens",
     "reported_cache_read_tokens",
     "thinking_tokens",
+    "context_tokens",
+    "context_window",
     "api_bridge",
 ];
 
-/// Keep only the protocol name and the numeric counters that the usage ledger reads.
+/// Keep only the protocol name and the numeric counters that the usage ledger and the context
+/// ring read.
 pub fn terminal_usage(value: &Value) -> Option<Value> {
     let kind = value["type"].as_str()?;
     if !matches!(kind, "result" | "turn.completed") {
@@ -1323,16 +1328,19 @@ async fn a_codex_terminal_event_keeps_its_usage_after_the_output_limit() {
     };
     let terminal = json!({
         "type":"turn.completed","usage":{"input_tokens":91,"cached_input_tokens":30,
-        "output_tokens":8,"other":"private"},"extra":"private",
+        "output_tokens":8,"context_tokens":40,"context_window":258_400,"other":"private"},
+        "extra":"private",
     });
     sink.take(terminal.to_string().into_bytes(), false).await;
     assert!(sink.summary.terminal_success);
+    // The context ring reads the last call's size and the window from the same line.
     assert_eq!(
         rx.recv().await.unwrap(),
         (
             "output".into(),
             json!({
-                "type":"turn.completed","usage":{"input_tokens":91,"cached_input_tokens":30,"output_tokens":8}
+                "type":"turn.completed","usage":{"input_tokens":91,"cached_input_tokens":30,
+                "output_tokens":8,"context_tokens":40,"context_window":258_400}
             })
         )
     );

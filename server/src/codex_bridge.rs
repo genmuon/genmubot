@@ -171,8 +171,9 @@ struct Bridge {
     prompt: String,
     /// Ours: a sub-agent's turn has its own thread, and its end is not ours.
     id: Option<String>,
-    /// Input, cached input, output and reasoning over the turn's calls, then the last call's input.
-    usage: [i64; 5],
+    /// Input, cached input, output and reasoning over the turn's calls, then the last call's input
+    /// and the model's context window.
+    usage: [i64; 6],
     ids: RequestIds,
     monotonic: bool,
     next_id: u64,
@@ -242,7 +243,7 @@ impl Bridge {
             resume: ask.resume.clone(),
             prompt: ask.prompt.clone(),
             id: None,
-            usage: [0; 5],
+            usage: [0; 6],
             ids: RequestIds::default(),
             monotonic: false,
             next_id: 5,
@@ -259,7 +260,7 @@ impl Bridge {
         bridge
     }
     fn reset_turn(&mut self, prompt: &str) {
-        self.usage = [0; 5];
+        self.usage = [0; 6];
         self.files.clear();
         self.prompt = prompt.to_owned();
         self.ids.turn = None;
@@ -646,6 +647,9 @@ impl Bridge {
                 }
                 if !theirs {
                     self.usage[4] = n("inputTokens");
+                    if let Some(window) = params["tokenUsage"]["modelContextWindow"].as_i64() {
+                        self.usage[5] = window;
+                    }
                 }
             }
             // A reconnect Codex will try again (`willRetry`) is not why a turn failed.
@@ -678,13 +682,14 @@ impl Bridge {
                     }
                 }
                 if turn["status"] == "completed" {
-                    let [input, cached, output, reasoning, context] = self.usage;
+                    let [input, cached, output, reasoning, context, window] = self.usage;
                     step.print.push(json!({"type":"turn.completed","usage":{
                         "input_tokens": input,
                         "cached_input_tokens": cached,
                         "output_tokens": output,
                         "reasoning_output_tokens": reasoning,
                         "context_tokens": context,
+                        "context_window": (window > 0).then_some(window),
                     }}));
                     step.done = Some(true);
                 } else {
@@ -1824,10 +1829,10 @@ mod tests {
             json!({"method":"turn/plan/updated","params":{"threadId":"t1","turnId":"u1","plan":[{"step":"查","status":"completed"},{"step":"改","status":"inProgress"}]}}),
             json!({"method":"item/completed","params":{"item":{"type":"commandExecution","id":"c1","command":"ls","aggregatedOutput":"a","exitCode":0,"status":"completed"}}}),
             json!({"method":"item/completed","params":{"item":{"type":"fileChange","id":"f1","status":"completed","changes":[{"path":"a.txt","kind":{"type":"add"},"diff":""}]}}}),
-            json!({"method":"thread/tokenUsage/updated","params":{"tokenUsage":{"last":{"inputTokens":100,"cachedInputTokens":80,"outputTokens":5,"reasoningOutputTokens":0}}}}),
-            json!({"method":"thread/tokenUsage/updated","params":{"tokenUsage":{"last":{"inputTokens":120,"cachedInputTokens":100,"outputTokens":7,"reasoningOutputTokens":1}}}}),
+            json!({"method":"thread/tokenUsage/updated","params":{"tokenUsage":{"last":{"inputTokens":100,"cachedInputTokens":80,"outputTokens":5,"reasoningOutputTokens":0},"modelContextWindow":258400}}}),
+            json!({"method":"thread/tokenUsage/updated","params":{"tokenUsage":{"last":{"inputTokens":120,"cachedInputTokens":100,"outputTokens":7,"reasoningOutputTokens":1},"modelContextWindow":258400}}}),
             json!({"method":"item/completed","params":{"threadId":"sub","item":{"type":"agentMessage","id":"m2","text":"子任务的话"}}}),
-            json!({"method":"thread/tokenUsage/updated","params":{"threadId":"sub","tokenUsage":{"last":{"inputTokens":30,"cachedInputTokens":0,"outputTokens":1,"reasoningOutputTokens":0}}}}),
+            json!({"method":"thread/tokenUsage/updated","params":{"threadId":"sub","tokenUsage":{"last":{"inputTokens":30,"cachedInputTokens":0,"outputTokens":1,"reasoningOutputTokens":0},"modelContextWindow":128000}}}),
             json!({"id":9,"method":"item/commandExecution/requestApproval","params":{"threadId":"sub"}}),
             json!({"method":"turn/completed","params":{"threadId":"sub","turn":{"status":"completed"}}}),
             json!({"method":"turn/completed","params":{"threadId":"t1","turn":{"status":"completed"}}}),
@@ -1873,6 +1878,8 @@ mod tests {
         assert_eq!(end["type"], "turn.completed");
         assert_eq!(end["usage"]["input_tokens"], 250);
         assert_eq!(end["usage"]["context_tokens"], 120);
+        // The main thread's window, not the sub-agent's.
+        assert_eq!(end["usage"]["context_window"], 258_400);
         assert_eq!(done, Some(true));
         assert_eq!(
             printed
@@ -2048,7 +2055,7 @@ mod tests {
 
         // Turn 2 resets usage & files, emits synthetic thread.started, and allocates monotonic id 5.
         bridge.reset_turn("turn 2");
-        assert_eq!(bridge.usage, [0; 5]);
+        assert_eq!(bridge.usage, [0; 6]);
         assert!(bridge.files.is_empty());
         let mut turn2 = Step::default();
         bridge.start_turn(&mut turn2, &json!("t-warm"));
@@ -2090,6 +2097,7 @@ mod tests {
             let mut expected_in = 0u64;
             let mut expected_out = 0u64;
             let mut last_main_context = 0u64;
+            let mut last_main_window = 0u64;
             let mut sub_texts = Vec::new();
             let mut req_id = 100i64;
 
@@ -2111,8 +2119,11 @@ mod tests {
                     1 => {
                         expected_in += tokens;
                         expected_out += tokens / 2;
+                        // Some updates leave the window out; the last one known stands.
+                        let window = (tokens % 4 != 0).then_some(tokens * 1_000);
                         if !is_sub {
                             last_main_context = tokens;
+                            last_main_window = window.unwrap_or(last_main_window);
                         }
                         json!({
                             "method": "thread/tokenUsage/updated",
@@ -2123,7 +2134,7 @@ mod tests {
                                     "cachedInputTokens": 0,
                                     "outputTokens": tokens / 2,
                                     "reasoningOutputTokens": 0
-                                }}
+                                }, "modelContextWindow": window}
                             }
                         })
                     }
@@ -2188,6 +2199,10 @@ mod tests {
                 proptest::prop_assert_eq!(&usage["input_tokens"], &json!(expected_in));
                 proptest::prop_assert_eq!(&usage["output_tokens"], &json!(expected_out));
                 proptest::prop_assert_eq!(&usage["context_tokens"], &json!(last_main_context));
+                proptest::prop_assert_eq!(
+                    &usage["context_window"],
+                    &json!((last_main_window > 0).then_some(last_main_window))
+                );
             }
         }
     }

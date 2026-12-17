@@ -227,7 +227,7 @@ async fn dev_context_reports_context_meter_from_usage_and_char_fallback() {
         )
         .unwrap();
 
-        // Thread with no usage event -> rough char / 3 fallback
+        // Thread with no usage event -> text estimate fallback
         let long_prompt = "a".repeat(300);
         c.execute(
             "INSERT INTO tasks(id, bot_id, prompt, status, idempotency_key)
@@ -278,10 +278,350 @@ async fn dev_context_reports_context_meter_from_usage_and_char_fallback() {
     .await
     .unwrap()
     .0;
-    assert_eq!(res_est["context"]["used_tokens"], 300);
+    // 300 ASCII characters in the prompt and 600 in the reply, at about four per token.
+    assert_eq!(res_est["context"]["used_tokens"], 225);
     assert_eq!(res_est["context"]["max_tokens"], 200_000);
     assert_eq!(res_est["context"]["turns"], 1);
     assert_eq!(res_est["context"]["continuation"], true);
+}
+
+/// One task in `thread` with these events, in order.
+fn context_turn(c: &Connection, thread: &str, task: &str, events: &[(&str, Value)]) {
+    c.execute(
+        "INSERT INTO tasks(id, bot_id, prompt, status, idempotency_key)
+         VALUES(?1, 'b1', 'work', 'completed', ?1)",
+        [task],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT OR IGNORE INTO bot_threads(id, bot_id) VALUES(?1, 'b1')",
+        [thread],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO thread_tasks(task_id, thread_id) VALUES(?1, ?2)",
+        [task, thread],
+    )
+    .unwrap();
+    for (kind, data) in events {
+        crate::event(c, task, kind, data.clone()).unwrap();
+    }
+}
+
+async fn thread_context(a: &App, thread: &str) -> Value {
+    let res = dev_context(
+        State(a.clone()),
+        Path("b1".into()),
+        Query(ThreadQuery {
+            thread: thread.into(),
+        }),
+        HeaderMap::new(),
+    )
+    .await
+    .unwrap()
+    .0;
+    res["context"].clone()
+}
+
+#[tokio::test]
+async fn context_meter_reads_the_last_main_call_not_the_turn_sum() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = test_app(dir.path());
+    let claude_call = |parent: Value, input: u64, read: u64| {
+        json!({"type": "assistant", "parent_tool_use_id": parent, "message": {
+            "content": [{"type": "text", "text": "step"}],
+            "usage": {"input_tokens": input, "cache_read_input_tokens": read,
+                      "cache_creation_input_tokens": 2_000, "output_tokens": 300}}})
+    };
+    let built_in_call = |input: u64, read: u64| {
+        json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "step"}]},
+            "runtime": {"duration_ms": 9.0, "retries": 0, "usage": {"input_tokens": input,
+                "cache_read_input_tokens": read, "cache_creation_input_tokens": 0,
+                "output_tokens": 300, "api_bridge": true}}})
+    };
+    let result = |usage: Value| json!({"type": "result", "subtype": "success", "result": "done", "usage": usage});
+    {
+        let c = a.db();
+        // Two main-thread calls of 30k and 40k, then a sub-agent's 150k call. The result sums
+        // the main calls, as Claude Code does.
+        context_turn(
+            &c,
+            "th-claude",
+            "tc",
+            &[
+                ("output", claude_call(Value::Null, 2_000, 26_000)),
+                ("output", claude_call(Value::Null, 2_000, 36_000)),
+                ("output", claude_call(json!("toolu_1"), 148_000, 0)),
+                (
+                    "output",
+                    result(
+                        json!({"input_tokens": 4_000, "cache_read_input_tokens": 62_000,
+                        "cache_creation_input_tokens": 4_000, "output_tokens": 600}),
+                    ),
+                ),
+            ],
+        );
+        // The Codex bridge sums the turn's input and keeps the last main-thread call apart.
+        context_turn(
+            &c,
+            "th-codex",
+            "tx",
+            &[(
+                "output",
+                json!({"type": "turn.completed", "usage": {"input_tokens": 250,
+                    "cached_input_tokens": 180, "output_tokens": 12, "context_tokens": 120}}),
+            )],
+        );
+        // The built-in runners put each call's usage on its assistant event.
+        context_turn(
+            &c,
+            "th-api",
+            "ta",
+            &[
+                ("output", built_in_call(2_000, 8_000)),
+                ("output", built_in_call(1_000, 11_000)),
+                (
+                    "output",
+                    result(
+                        json!({"input_tokens": 3_000, "cache_read_input_tokens": 19_000,
+                        "cache_creation_input_tokens": 0, "output_tokens": 600, "api_bridge": true}),
+                    ),
+                ),
+            ],
+        );
+        // A newer turn on an engine without per-call usage reads its own result.
+        context_turn(
+            &c,
+            "th-switch",
+            "ts1",
+            &[
+                ("output", claude_call(Value::Null, 2_000, 36_000)),
+                ("output", result(json!({"input_tokens": 40_000}))),
+            ],
+        );
+        context_turn(
+            &c,
+            "th-switch",
+            "ts2",
+            &[
+                (
+                    "output",
+                    json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "done"}]}}),
+                ),
+                ("output", result(json!({"input_tokens": 9_000}))),
+            ],
+        );
+        // So does a backup engine that took over the turn.
+        context_turn(
+            &c,
+            "th-takeover",
+            "tf",
+            &[
+                ("output", claude_call(Value::Null, 2_000, 36_000)),
+                ("fallback", json!({"provider": "cursor", "model": "auto"})),
+                ("output", result(json!({"input_tokens": 7_000}))),
+            ],
+        );
+    }
+    for (thread, used) in [
+        ("th-claude", 40_000),
+        ("th-codex", 120),
+        ("th-api", 12_000),
+        ("th-switch", 9_000),
+        ("th-takeover", 7_000),
+    ] {
+        assert_eq!(
+            thread_context(&a, thread).await["used_tokens"],
+            used,
+            "{thread}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn context_meter_uses_the_engine_reported_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = test_app(dir.path());
+    // The Bot names no model, as one on its CLI's default model does.
+    let init = json!({"type": "system", "subtype": "init", "session_id": "s", "model": "claude-sonnet-4-6"});
+    {
+        let c = a.db();
+        context_turn(
+            &c,
+            "th-codex",
+            "tx",
+            &[
+                ("running", json!({"provider": "codex"})),
+                (
+                    "output",
+                    json!({"type": "turn.completed", "usage": {"input_tokens": 90_000,
+                        "context_tokens": 25_840, "context_window": 258_400}}),
+                ),
+            ],
+        );
+        context_turn(
+            &c,
+            "th-claude",
+            "tc",
+            &[
+                ("output", init.clone()),
+                (
+                    "output",
+                    json!({"type": "result", "subtype": "success", "result": "done",
+                    "usage": {"input_tokens": 50_000},
+                    "modelUsage": {
+                        "claude-haiku-4-5": {"inputTokens": 900, "contextWindow": 200_000},
+                        "claude-sonnet-4-6": {"inputTokens": 49_100, "contextWindow": 1_000_000}
+                    }}),
+                ),
+            ],
+        );
+        context_turn(
+            &c,
+            "th-default",
+            "td",
+            &[
+                ("output", init),
+                (
+                    "output",
+                    json!({"type": "result", "subtype": "success", "result": "done",
+                        "usage": {"input_tokens": 50_000}}),
+                ),
+            ],
+        );
+    }
+    let codex = thread_context(&a, "th-codex").await;
+    assert_eq!(
+        (&codex["used_tokens"], &codex["max_tokens"], &codex["pct"]),
+        (&json!(25_840), &json!(258_400), &json!(10))
+    );
+    let claude = thread_context(&a, "th-claude").await;
+    assert_eq!(
+        (&claude["max_tokens"], &claude["pct"], &claude["model"]),
+        (&json!(1_000_000), &json!(5), &json!("claude-sonnet-4-6"))
+    );
+    // Without a reported window, the model the engine started with still finds one.
+    let default = thread_context(&a, "th-default").await;
+    assert_eq!(
+        (&default["max_tokens"], &default["pct"], &default["model"]),
+        (&json!(200_000), &json!(25), &json!("claude-sonnet-4-6"))
+    );
+}
+
+/// What the ring shows for the test Bot's `thread`.
+fn ring(a: &App, thread: &str) -> u64 {
+    let c = a.read_db();
+    let access = crate::runner::Access::Workspace;
+    compute_thread_context(a, &c, "b1", thread, "Dev Bot", "", access, None, true)
+        .unwrap()
+        .used_tokens
+}
+
+/// The ring of a fresh workbench whose Bot ran `calls` in one turn, then optionally a newer turn
+/// on an engine without per-call usage.
+fn ring_after(calls: &[(u8, u64, u64, u64)], newer: Option<u64>) -> u64 {
+    let dir = tempfile::tempdir().unwrap();
+    let a = test_app(dir.path());
+    {
+        let c = a.db();
+        let mut events = Vec::new();
+        let mut sum = 0;
+        for &(kind, input, read, write) in calls {
+            let (input, read, write) = if kind == 3 {
+                (0, 0, 0)
+            } else {
+                (input, read, write)
+            };
+            sum += input + read + write;
+            let usage = json!({"input_tokens": input, "cache_read_input_tokens": read,
+                "cache_creation_input_tokens": write, "output_tokens": 10});
+            events.push((
+                "output",
+                match kind {
+                    // A built-in runner's call; its sub-agents' calls never reach the stream.
+                    2 => json!({"type": "assistant", "runtime": {"usage": usage},
+                        "message": {"content": [{"type": "text", "text": "step"}]}}),
+                    // A Claude main-thread call, a sub-agent's call, or a synthetic message.
+                    _ => json!({"type": "assistant",
+                        "parent_tool_use_id": if kind == 1 { json!("toolu_1") } else { Value::Null },
+                        "message": {"content": [{"type": "text", "text": "step"}], "usage": usage}}),
+                },
+            ));
+        }
+        events.push((
+            "output",
+            json!({"type": "result", "subtype": "success", "result": "done",
+                "usage": {"input_tokens": sum}}),
+        ));
+        context_turn(&c, "th", "t1", &events);
+        if let Some(input) = newer {
+            context_turn(
+                &c,
+                "th",
+                "t2",
+                &[(
+                    "output",
+                    json!({"type": "result", "subtype": "success", "result": "done",
+                        "usage": {"input_tokens": input}}),
+                )],
+            );
+        }
+    }
+    ring(&a, "th")
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(48))]
+
+    /// However much a turn adds up, the ring shows the prompt of its newest main-thread call:
+    /// sub-agent calls and empty synthetic messages never count, and a newer turn without
+    /// per-call usage reads its own result.
+    #[test]
+    fn context_meter_is_the_newest_main_call_whatever_the_turn_adds_up(
+        // (0 Claude main, 1 Claude sub-agent, 2 built-in, 3 synthetic; input; cache read; cache write)
+        calls in proptest::collection::vec((0u8..4, 0u64..50_000, 0u64..150_000, 0u64..5_000), 1..8),
+        newer in proptest::option::of(1u64..100_000),
+    ) {
+        let newest_main = calls
+            .iter()
+            .filter(|(kind, ..)| matches!(kind, 0 | 2))
+            .map(|&(_, input, read, write)| input + read + write)
+            .rfind(|&n| n > 0);
+        let sum: u64 = calls
+            .iter()
+            .filter(|(kind, ..)| *kind != 3)
+            .map(|&(_, input, read, write)| input + read + write)
+            .sum();
+        // A turn that reports nothing falls back to the text estimate, covered below.
+        proptest::prop_assume!(newer.is_some() || sum > 0);
+        let want = newer.or(newest_main).unwrap_or(sum);
+        proptest::prop_assert_eq!(ring_after(&calls, newer), want);
+    }
+
+    /// With no usage to read, the ring estimates prompts and replies the way the breakdown
+    /// does, about 0.67 tokens for each CJK character rather than one per three characters.
+    #[test]
+    fn context_meter_estimates_text_without_usage_at_the_cjk_aware_rate(
+        prompt in "[a-z 你好上下文]{0,60}",
+        reply in "[a-z 你好上下文。]{1,60}",
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let a = test_app(dir.path());
+        {
+            let c = a.db();
+            c.execute(
+                "INSERT INTO tasks(id, bot_id, prompt, status, idempotency_key)
+                 VALUES('t', 'b1', ?1, 'completed', 't')",
+                [&prompt],
+            )
+            .unwrap();
+            crate::event(&c, "t", "output", json!({"type": "result", "result": reply})).unwrap();
+        }
+        proptest::prop_assert_eq!(
+            ring(&a, ""),
+            estimate_text_tokens(&prompt) + estimate_text_tokens(&reply)
+        );
+    }
 }
 
 #[tokio::test]
