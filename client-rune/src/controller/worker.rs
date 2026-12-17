@@ -314,9 +314,9 @@ struct Chat {
     live_etag: Option<(String, String)>,
 }
 
-/// The task, block index and delta type of a streamed content delta without an error. The chat
-/// reads only the text of a text delta, so adjacent deltas with one key render as one delta
-/// carrying their joined text.
+/// The task, block index and delta type of a streamed content delta without an error or a memory
+/// receipt. The chat reads only the text of a text delta, so adjacent deltas with one key render
+/// as one delta carrying their joined text.
 fn delta_key(entry: &Value) -> Option<(&str, i64, &str)> {
     let data = &entry["event"]["data"];
     let frame = &data["event"];
@@ -328,6 +328,7 @@ fn delta_key(entry: &Value) -> Option<(&str, i64, &str)> {
             .all(|key| value[*key].is_null())
     };
     (entry["event"]["kind"] == "output"
+        && entry["memory_receipt"].is_null()
         && data["type"] == "stream_event"
         && frame["type"] == "content_block_delta"
         && clean(data)
@@ -474,7 +475,8 @@ impl Chat {
             for mut entry in incoming {
                 // Engines stream a frame per token, and every update reads every entry. A
                 // block's adjacent deltas stay one entry: the first frame, with all the text
-                // so far and the newest time.
+                // so far and the newest time. It keeps the first frame's ID because older pages
+                // (`path`) and `PreparedChat::older` read back from the first entry's ID.
                 if let Some(last) = self.entries.last_mut()
                     && delta_key(last).is_some_and(|key| delta_key(&entry) == Some(key))
                 {
@@ -576,6 +578,8 @@ impl Chat {
     fn trim_for_park(&mut self) {
         // A running turn stays whole. Its frames without their prompt and message_start would
         // come back as one empty bubble until older pages load.
+        // Known limit: a running turn is kept whole however long it is, so a parked chat can
+        // hold more than MAX_PARKED_ENTRIES.
         let running = self.entries.iter().position(|entry| {
             entry["task_id"]
                 .as_str()

@@ -776,8 +776,9 @@ fn history_and_replayed_entries_preserve_the_live_deletion_cursor() {
 proptest::proptest! {
     #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
 
-    /// A block's adjacent deltas fold into one entry as pages arrive, however the frames are
-    /// split into pages or replayed, and the chat renders exactly as with one entry per frame.
+    /// A block's adjacent deltas fold into one entry as forward pages arrive, however the frames
+    /// are split into pages, replayed or read back from a chat opened mid-reply, and the chat
+    /// renders exactly as with one entry per frame.
     #[test]
     fn folded_deltas_render_the_same_chat_as_one_frame_per_page(
         turns in 0usize..4,
@@ -796,11 +797,18 @@ proptest::proptest! {
             ),
             1..4,
         ),
-        pages in proptest::collection::vec((0usize..8, 1usize..40), 1..30),
+        opened in proptest::prelude::any::<proptest::sample::Index>(),
+        latest in 1usize..40,
+        pages in proptest::collection::vec(
+            (0usize..8, 1usize..40, proptest::prelude::any::<bool>()),
+            1..30,
+        ),
+        receipt in proptest::option::of(proptest::prelude::any::<proptest::sample::Index>()),
         running in proptest::prelude::any::<bool>(),
     ) {
         let mut all = history_then_prompt(turns);
-        let mut folded = all.len();
+        // The block each entry is a delta of, if any.
+        let mut deltas = vec![None; all.len()];
         for (message, blocks) in messages.iter().enumerate() {
             // A running reply is still writing the last block of its last message.
             let live = running && message + 1 == messages.len();
@@ -823,39 +831,62 @@ proptest::proptest! {
                     }
                     frames.push(json!({"type":"content_block_delta","index":index,"delta":delta}));
                 }
-                folded += 1 + words.len().min(1);
                 if !live || index + 1 < blocks.len() {
                     frames.push(json!({"type":"content_block_stop","index":index}));
-                    folded += 1;
                 }
             }
-            folded += 1;
             if !live {
                 frames.extend([json!({"type":"message_delta"}), json!({"type":"message_stop"})]);
-                folded += 2;
             }
             for frame in frames {
+                let delta = frame["type"] == "content_block_delta";
+                deltas.push(delta.then(|| (message, frame["index"].clone())));
                 all.push(streamed(all.len() as i64 + 1, "current", frame));
             }
+        }
+        // The server may attach the turn's memory receipt to any entry of a page.
+        if let Some(at) = receipt.map(|at| at.index(all.len())) {
+            all[at]["memory_receipt"] = json!({"memory_updated":true});
+            deltas[at] = None;
         }
         let tasks = turn_tasks(turns, if running { "running" } else { "completed" });
         let last = all.len() as i64;
         let mut reference = chat_with(json!([]), tasks.clone(), last);
         reference.entries = all.clone();
-        // A page may reach back over entries already merged, as a replayed read does.
+        let id = |at: usize| all[at]["id"].as_i64().unwrap();
+        let read = |from: usize, to: usize| {
+            let mut answer = page(json!(all[from..to]), tasks.clone(), id(to - 1));
+            answer["older"] = (from > 0).into();
+            answer
+        };
+        // The chat opens on the newest entries so far, then reads older pages back and newer
+        // ones forward. A forward page may reach back over entries already merged, as a
+        // replayed read does.
+        let open = opened.index(all.len()) + 1;
+        let start = open.saturating_sub(latest);
+        let (mut first, mut merged) = (start, open);
         let mut chat = Chat::default();
-        let mut merged = 0usize;
-        for (back, len) in pages {
-            let from = merged.saturating_sub(back);
-            let to = (from + len).min(all.len());
-            if from < to {
-                let cursor = all[to - 1]["id"].as_i64().unwrap();
-                merge_page(&mut chat, json!(all[from..to]), tasks.clone(), cursor);
-                merged = merged.max(to);
+        chat.merge(read(start, open), false).unwrap();
+        let mut steps = pages.into_iter();
+        while chat.older || merged < all.len() {
+            // Once the random pages run out, whole pages read the rest, older ones first.
+            let (back, len, older) = steps.next().unwrap_or((0, all.len(), true));
+            if older && chat.older {
+                // A folded delta keeps its first frame's ID, so no older page repeats a frame.
+                let before = format!("/bots/b/chat?before={}&history_only=true", id(first));
+                proptest::prop_assert_eq!(chat.path("b", None, true), Some(before));
+                proptest::prop_assert_eq!(chat.prepare("b", None, false).older, Some(id(first)));
+                let to = first;
+                first = first.saturating_sub(len);
+                chat.merge(read(first, to), true).unwrap();
+            } else {
+                let from = merged.saturating_sub(back);
+                let to = (from + len).min(all.len());
+                if from < to {
+                    chat.merge(read(from, to), false).unwrap();
+                    merged = merged.max(to);
+                }
             }
-        }
-        if merged < all.len() {
-            merge_page(&mut chat, json!(all[merged..]), tasks, last);
         }
         let (want, got) = (reference.prepare("b", None, false), chat.prepare("b", None, false));
         let said = |messages: &[Value]| {
@@ -875,7 +906,10 @@ proptest::proptest! {
         proptest::prop_assert_eq!(&got.thinking, &want.thinking);
         proptest::prop_assert_eq!((got.running, got.older), (want.running, want.older));
         proptest::prop_assert_eq!(got.ui_fingerprint, want.ui_fingerprint);
-        proptest::prop_assert_eq!(chat.entries.len(), folded);
+        // Older pages keep one entry per frame. Read forward, a run of a block's deltas is one.
+        let mut runs = deltas[start..].to_vec();
+        runs.dedup_by(|delta, kept| delta.is_some() && delta == kept);
+        proptest::prop_assert_eq!(chat.entries.len(), start + runs.len());
         proptest::prop_assert_eq!(chat.cursor, last);
     }
 }
