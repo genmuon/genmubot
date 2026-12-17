@@ -1244,6 +1244,30 @@ fn tar_gz_round_trips_nested_utf8_long_pax_paths_and_skips_symlinks() {
 }
 
 #[test]
+fn large_backup_files_use_the_same_pax_size_record_as_the_reader() {
+    // Check the first unrepresentable ustar length without writing 8 GiB.
+    let size = 1u64 << 33;
+    for name in [
+        "database.sqlite".to_owned(),
+        "目录/".to_owned() + &"x".repeat(150),
+    ] {
+        let mut header = vec![];
+        write_tar_entry_header(&mut header, &name, 0o600, size, 1, b'0').unwrap();
+        assert_eq!(header[156], b'x');
+        let n = parse_tar_octal(&header[124..136]).unwrap() as usize;
+        let (path, length) = parse_pax_headers(&header[512..512 + n], false).unwrap();
+        assert_eq!(length, Some(size));
+        let fallback = <&[u8; 512]>::try_from(&header[header.len() - 512..]).unwrap();
+        assert!(verify_tar_checksum(fallback));
+        assert_eq!(
+            path.or_else(|| ustar_path(fallback)).as_deref(),
+            Some(name.as_str())
+        );
+        assert_eq!(parse_tar_octal(&fallback[124..136]), Some(0));
+    }
+}
+
+#[test]
 fn extract_tar_gz_rejects_traversal_absolute_links_devices_and_oversized_entries() {
     // 1. Path traversal via regular header, nested `..`, absolute paths, backslashes, drive letters.
     for bad_path in [
@@ -1748,9 +1772,16 @@ async fn protected_backup_omits_signins_by_default_and_resumes_over_chunk_bounda
     let name = "20261208-120000-manual";
     let dir = app_dir(&a).join(name);
     fs::create_dir_all(dir.join(WORKSPACES)).unwrap();
+    let database = dir.join(FILES[0]);
+    Connection::open(&database).unwrap().execute_batch(
+        "CREATE TABLE market_state(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+         INSERT INTO market_state VALUES ('token','private-market-session'), ('key','private-market-signing-data'), ('setting','keep');"
+    ).unwrap();
+    let source = fs::read(&database).unwrap();
     for path in [
         CREDENTIALS,
         "market.key",
+        "market.sqlite3",
         "vault-items.bin",
         "vault-items.key",
     ] {
@@ -1778,16 +1809,35 @@ async fn protected_backup_omits_signins_by_default_and_resumes_over_chunk_bounda
     for path in [
         CREDENTIALS,
         "market.key",
+        "market.sqlite3",
         "vault-items.bin",
         "vault-items.key",
     ] {
         assert!(!target.path().join(path).exists());
     }
+    assert_eq!(fs::read(&database).unwrap(), source);
+    let exported = target.path().join(FILES[0]);
+    let marker = b"private-market-";
+    assert!(source.windows(marker.len()).any(|s| s == marker));
+    assert!(!fs::read(&exported)
+        .unwrap()
+        .windows(marker.len())
+        .any(|s| s == marker));
+    let copy = Connection::open(&exported).unwrap();
+    let value: String = copy
+        .query_row(
+            "SELECT value FROM market_state WHERE key='setting'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(value, "keep");
+    drop(copy);
     assert_eq!(
         fs::read(target.path().join(WORKSPACES).join("payload")).unwrap(),
         data
     );
-    // The incomplete fixture intentionally lacks the main database. It must
+    // The incomplete fixture intentionally lacks the Bot schema. It must
     // survive transport and authentication but fail validation before restore.
     assert_eq!(restore_archive(&a, &bytes, Some(PASSWORD)).await, 400);
 }

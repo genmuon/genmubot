@@ -1668,11 +1668,19 @@ fn write_tar_entry_header(
     mtime: u64,
     typeflag: u8,
 ) -> io::Result<()> {
-    if let Some((prefix, name)) = split_ustar_path(rel_path) {
-        let header = build_ustar_header(prefix, name, mode, size, mtime, typeflag)?;
-        return out.write_all(&header);
+    // The ustar size field has eleven octal digits. Use the reader's PAX
+    // size override for an individual file of 8 GiB or more.
+    let large = size >= 1 << 33;
+    if !large {
+        if let Some((prefix, name)) = split_ustar_path(rel_path) {
+            let header = build_ustar_header(prefix, name, mode, size, mtime, typeflag)?;
+            return out.write_all(&header);
+        }
     }
-    let pax_payload = format_pax_record("path", rel_path);
+    let mut pax_payload = format_pax_record("path", rel_path);
+    if large {
+        pax_payload.extend(format_pax_record("size", &size.to_string()));
+    }
     let pax_header = build_ustar_header(
         "",
         "PaxHeaders/entry",
@@ -1690,7 +1698,14 @@ fn write_tar_entry_header(
     } else {
         &rel_path[..fallback_end]
     };
-    let header = build_ustar_header("", fallback, mode, size, mtime, typeflag)?;
+    let header = build_ustar_header(
+        "",
+        fallback,
+        mode,
+        if large { 0 } else { size },
+        mtime,
+        typeflag,
+    )?;
     out.write_all(&header)
 }
 
@@ -1733,6 +1748,44 @@ pub fn write_tar_gz_dir(source_dir: &Path, writer: impl io::Write) -> io::Result
     write_tar_gz(source_dir, writer, true)
 }
 
+/// The local market also stores its client credentials inside the main database.
+/// Keep the original snapshot intact. Only snapshots that need redaction require
+/// a private working copy next to the backup, outside the directory being packed.
+fn portable_database(path: &Path) -> io::Result<fs::File> {
+    let source = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(io::Error::other)?;
+    if !crate::schema::table_exists(&source, "market_state").map_err(io::Error::other)?
+        || !source
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM market_state WHERE key IN ('token','key'))",
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(io::Error::other)?
+    {
+        return fs::File::open(path);
+    }
+    let dir = path
+        .parent()
+        .and_then(Path::parent)
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    let copy = tempfile::NamedTempFile::new_in(dir)?;
+    source
+        .execute("VACUUM INTO ?1", [copy.path().to_string_lossy()])
+        .map_err(io::Error::other)?;
+    {
+        let db = Connection::open(copy.path()).map_err(io::Error::other)?;
+        db.execute_batch(
+            "PRAGMA trusted_schema=OFF;
+            PRAGMA journal_mode=DELETE;
+            PRAGMA secure_delete=ON;
+            DELETE FROM market_state WHERE key IN ('token','key');",
+        )
+        .map_err(io::Error::other)?;
+    }
+    Ok(copy.into_file())
+}
+
 fn write_tar_gz(
     source_dir: &Path,
     writer: impl io::Write,
@@ -1741,9 +1794,10 @@ fn write_tar_gz(
     use std::io::Write;
     let vault = crate::vault::personal_path(source_dir);
     let mut encoder = flate2::write::GzEncoder::new(writer, flate2::Compression::fast());
-    let mut stack: Vec<(PathBuf, String, usize)> =
-        vec![(source_dir.to_path_buf(), String::new(), 0)];
-    while let Some((dir, rel_prefix, depth)) = stack.pop() {
+    let mut remaining_entries = MAX_ARCHIVE_ENTRIES;
+    let mut remaining_size = transfer::MAX_SIZE;
+    let mut stack = vec![(source_dir.to_path_buf(), String::new())];
+    while let Some((dir, rel_prefix)) = stack.pop() {
         let mut entries: Vec<(String, PathBuf)> = Vec::new();
         for entry in fs::read_dir(&dir)? {
             let entry = entry?;
@@ -1761,9 +1815,10 @@ fn write_tar_gz(
         let mut subdirs = Vec::new();
         for (name, path) in entries {
             if !include_secrets
-                && depth == 0
+                && rel_prefix.is_empty()
                 && (name == CREDENTIALS
                     || name == "market.key"
+                    || name == "market.sqlite3"
                     || path == vault.with_extension("key")
                     || path == vault.with_extension("bin"))
             {
@@ -1784,13 +1839,15 @@ fn write_tar_gz(
             };
             let ft = meta.file_type();
             let mtime = entry_mtime_secs(&meta);
+            if !ft.is_dir() && !ft.is_file() {
+                continue;
+            }
+            remaining_entries = remaining_entries
+                .checked_sub(1)
+                .ok_or(io::ErrorKind::FileTooLarge)?;
+            sanitize_archive_rel_path(&rel, ft.is_dir())
+                .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
             if ft.is_dir() {
-                if depth >= MAX_DIR_DEPTH {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "backup directory nesting exceeds maximum depth",
-                    ));
-                }
                 let dir_header_path = format!("{rel}/");
                 write_tar_entry_header(
                     &mut encoder,
@@ -1800,11 +1857,18 @@ fn write_tar_gz(
                     mtime,
                     b'5',
                 )?;
-                subdirs.push((path, rel, depth + 1));
-            } else if ft.is_file() {
-                let mut file = fs::File::open(&path)?;
+                subdirs.push((path, rel));
+            } else {
+                let mut file = if !include_secrets && rel == FILES[0] {
+                    portable_database(&path)?
+                } else {
+                    fs::File::open(&path)?
+                };
                 let file_meta = file.metadata()?;
                 let len = file_meta.len();
+                remaining_size = remaining_size
+                    .checked_sub(len)
+                    .ok_or(io::ErrorKind::FileTooLarge)?;
                 write_tar_entry_header(
                     &mut encoder,
                     &rel,

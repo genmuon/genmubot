@@ -19,14 +19,18 @@ use uuid::Uuid;
 
 #[path = "../../../shared/backup_transfer.rs"]
 mod wire;
+use wire::valid_passphrase;
 pub(crate) use wire::CHUNK;
-use wire::{valid_passphrase, MAX_SIZE};
+pub(super) use wire::MAX_SIZE;
 
 // Bound both new archives and untrusted age headers to 128 MiB of scrypt memory.
 const LOG_N: u8 = 17;
 const IDLE: Duration = Duration::from_secs(15 * 60);
 
-fn storage_error(_: io::Error) -> ApiError {
+fn storage_error(error: io::Error) -> ApiError {
+    if error.kind() == io::ErrorKind::FileTooLarge {
+        return crate::bad("备份文件太大或磁盘空间不足。");
+    }
     ApiError(
         StatusCode::INTERNAL_SERVER_ERROR,
         "备份文件读写失败，请检查可用空间。".into(),
@@ -193,6 +197,11 @@ impl Transfers {
                 let Some(store) = weak.upgrade() else { break };
                 let mut map = store.0.lock().await;
                 let Some(item) = map.get(&id) else { break };
+                // Never recycle a job ID while a worker can still publish to it.
+                if matches!(item.phase, Phase::Packing | Phase::Restoring) {
+                    wait = IDLE;
+                    continue;
+                }
                 wait = IDLE.saturating_sub(item.touched.elapsed());
                 if wait.is_zero() {
                     map.remove(&id);
