@@ -37,7 +37,7 @@ pub(crate) async fn follow_up<T>(
 
 const CHANGE: &str = "No progress: identical operations keep returning the same observation. Change the approach and revise any active task plan. If blocked, describe the blocker. Do not repeat a write.";
 pub(crate) const STOP: &str = "No progress after repeated identical tool results. Stopped to avoid more calls. Check the last result before continuing.";
-const REVISE: &str = "A tool failed. Check what actually completed, revise any active task plan, and use a different approach if necessary. Verify uncertain writes before retrying.";
+pub(crate) const REVISE: &str = "A tool failed. Check what actually completed, revise any active task plan, and use a different approach if necessary. Verify uncertain writes before retrying.";
 
 /// Only compare entire observation rounds. A new result anywhere in a batch
 /// counts as progress. A successful command, wait or remote mutation is never

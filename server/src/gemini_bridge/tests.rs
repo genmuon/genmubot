@@ -689,6 +689,110 @@ async fn end_to_end_mock_http_tool_loop_mcp_and_session_resume() {
     assert_eq!(emitted2.last().unwrap()["result"], "Resumed turn complete.");
 }
 
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
+
+    // A failed tool never adds a systemInstruction or edits earlier contents.
+    // The progress hint joins the last functionResponse of that round.
+    #[test]
+    fn gemini_contents_are_append_only_across_failed_tool_rounds(
+        rounds in prop::collection::vec(prop::collection::vec(any::<bool>(), 1..4), 1..5)
+    ) {
+        let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let seen = requests.clone();
+        let script = rounds.clone();
+        // Each round reads one new path per call, so no round repeats an earlier one.
+        let app = Router::new().route("/models/{model}", post(move |Json(body): Json<Value>| {
+            let mut seen = seen.lock().unwrap();
+            seen.push(body);
+            let n = seen.len() - 1;
+            let parts: Vec<Value> = match script.get(n) {
+                Some(tools) => tools
+                    .iter()
+                    .enumerate()
+                    .map(|(i, failed)| {
+                        let path = format!("{}-{n}-{i}", if *failed { "missing" } else { "ok" });
+                        json!({"functionCall":{"name":"read_file","args":{"path":path}}})
+                    })
+                    .collect(),
+                None => vec![json!({"text":"done"})],
+            };
+            let data = json!({"candidates":[{"content":{"role":"model","parts":parts},"finishReason":"STOP"}]});
+            async move { ([("content-type", "text/event-stream")], format!("data: {data}\n\n")) }
+        }));
+        let emitted = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+                let workspace = tempfile::tempdir().unwrap();
+                for (n, tools) in rounds.iter().enumerate() {
+                    for i in 0..tools.len() {
+                        std::fs::write(workspace.path().join(format!("ok-{n}-{i}")), format!("{n} {i}"))
+                            .unwrap();
+                    }
+                }
+                let args = CliArgs {
+                    model: "gemini-test".into(),
+                    vendor: VendorKind::Google,
+                    base_url: format!("http://{addr}"),
+                    access: Access::ReadOnly,
+                    offline_commands: true,
+                    effort: None,
+                    resume: None,
+                    lease: None,
+                    sessions_dir: workspace.path().join("sessions"),
+                    key_file: None,
+                };
+                let mut emitted = Vec::new();
+                run_bridge(
+                    args,
+                    "inspect".into(),
+                    workspace.path().to_owned(),
+                    "fixture".into(),
+                    None,
+                    &mut |v| {
+                        emitted.push(v.clone());
+                        Ok(())
+                    },
+                )
+                .await
+                .unwrap();
+                server.abort();
+                emitted
+            });
+        prop_assert_eq!(&emitted.last().unwrap()["result"], "done");
+        // The chat shows the tool output itself, never the hint.
+        prop_assert!(!emitted.iter().any(|event| event.to_string().contains(progress::REVISE)));
+
+        let requests = requests.lock().unwrap();
+        prop_assert_eq!(requests.len(), rounds.len() + 1);
+        prop_assert!(requests.iter().all(|body| body.get("systemInstruction").is_none()));
+        for pair in requests.windows(2) {
+            let before = pair[0]["contents"].as_array().unwrap();
+            let after = pair[1]["contents"].as_array().unwrap();
+            prop_assert!(after.starts_with(before), "rewrote {:?}", before);
+            prop_assert_eq!(&pair[1]["tools"], &pair[0]["tools"]);
+        }
+        let last = requests.last().unwrap();
+        let failed_rounds = rounds.iter().filter(|tools| tools.contains(&true)).count();
+        prop_assert_eq!(last.to_string().matches(progress::REVISE).count(), failed_rounds);
+        // contents: the prompt, then one model entry and one result entry per round.
+        for (n, tools) in rounds.iter().enumerate() {
+            let parts = last["contents"][2 * n + 2]["parts"].as_array().unwrap();
+            prop_assert_eq!(parts.len(), tools.len());
+            for (i, part) in parts.iter().enumerate() {
+                let hinted = tools.contains(&true) && i + 1 == tools.len();
+                let hint = part["functionResponse"]["response"].get("hint").cloned();
+                prop_assert_eq!(hint, hinted.then(|| json!(progress::REVISE)));
+            }
+        }
+    }
+}
+
 #[test]
 fn gemini_key_rejections_use_structured_details_in_http_and_stream_errors() {
     let chunk = json!({"error":{"code":400,"message":"private detail",
