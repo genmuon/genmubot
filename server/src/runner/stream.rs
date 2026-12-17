@@ -132,7 +132,10 @@ fn trim_denials(value: &mut Value) {
 }
 /// How each CLI words a spent plan window or a refused rate.
 pub(super) fn limit_hit(text: &str) -> bool {
-    let text = text.to_ascii_lowercase();
+    // A full context window is not a spent plan.
+    let text = text
+        .to_ascii_lowercase()
+        .replace("context limit reached", "");
     [
         "usage limit",
         "hit your limit",
