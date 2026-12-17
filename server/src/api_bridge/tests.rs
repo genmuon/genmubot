@@ -1668,6 +1668,90 @@ fn merge_as_the_chat_does(events: &[Value]) -> Vec<Merged> {
     merged
 }
 
+/// A stream that drops after typing part of a reply is replayed without typing. Its message
+/// closes before the replay's assistant event, which writes the answer over the typed text.
+#[tokio::test]
+async fn a_dropped_stream_closes_its_message_before_the_silent_replay() {
+    use futures_util::StreamExt;
+    for protocol in [Protocol::OpenAi, Protocol::Responses, Protocol::Anthropic] {
+        let (partial, full) = match protocol {
+            Protocol::OpenAi => (
+                "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"full\"},\"finish_reason\":\"stop\"}]}\n\n",
+            ),
+            Protocol::Responses => (
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n",
+                "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"full\"}]}]}}\n\n",
+            ),
+            Protocol::Anthropic => (
+                "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n",
+                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"full\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n",
+            ),
+        };
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let app = Router::new().fallback(post(move |Json(request): Json<Value>| {
+            let mut seen = seen.lock().unwrap();
+            seen.push(request);
+            let body = if seen.len() == 1 {
+                // The connection drops a moment after the partial reply goes out.
+                let cut = futures_util::stream::once(async {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    Err(std::io::Error::other("connection reset"))
+                });
+                Body::from_stream(futures_util::stream::iter([Ok(partial)]).chain(cut))
+            } else {
+                Body::from(full)
+            };
+            async move { ([("content-type", "text/event-stream")], body) }
+        }));
+        let (base_url, server) = spawn_mock_server(app).await;
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config {
+            protocol,
+            fallback_protocols: Vec::new(),
+            base_url,
+            model: "fixture".into(),
+            access: Access::ReadOnly,
+            offline_commands: true,
+            no_builtin_tools: true,
+            effort: None,
+            resume: None,
+            lease: None,
+            sessions_dir: None,
+            key_file: None,
+            blocked_loopback_ports: Vec::new(),
+        };
+        let mut out = Vec::new();
+        execute_run(
+            &config,
+            dir.path(),
+            "go",
+            "fixture",
+            None,
+            crate::http_client::no_proxy_no_redirect(),
+            &mut out,
+        )
+        .await
+        .unwrap();
+        server.abort();
+        let calls = requests.lock().unwrap();
+        assert_eq!(calls.len(), 2, "{protocol:?}");
+        assert_eq!(calls[0], calls[1]);
+        let events: Vec<Value> = std::str::from_utf8(&out)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let merged = merge_as_the_chat_does(&events);
+        let ids: Vec<&str> = merged.iter().map(|reply| reply.id.as_str()).collect();
+        assert_eq!(ids, ["api-1"], "{protocol:?}");
+        assert_eq!(merged[0].streamed, BTreeMap::from([(0, "partial".into())]));
+        assert_eq!(merged[0].kept, BTreeMap::from([(0, "full".into())]));
+        assert_eq!(events.last().unwrap()["result"], "full");
+    }
+}
+
 #[derive(Clone, Debug)]
 enum Block {
     Text(String, Vec<String>),

@@ -2122,6 +2122,10 @@ pub(crate) async fn run_agent_turn_loop<A: ProviderAdapter>(
                     break Err(err);
                 }
                 Err(CallError::Interrupted(_)) if !retried_stream => {
+                    // The replay types nothing, so close the message the broken stream may
+                    // have opened. The chat ignores a stop when no message is open.
+                    sink.emit(&json!({"type": "stream_event", "event": {"type": "message_stop"}}))
+                        .await?;
                     retried_stream = true;
                     continue;
                 }
