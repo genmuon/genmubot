@@ -127,6 +127,15 @@ fn a_backup_hears_what_the_spent_engine_already_did() {
         json!({"type":"assistant","message":{"content":[{"type":"text","text":"found the bug"}]}}),
     ]);
     assert!(claude.unwrap().unwrap().contains("found the bug"));
+    // Claude's notice that the request failed is not progress either.
+    assert_eq!(
+        done_so_far(&[
+            json!({"type":"system","subtype":"init","session_id":"s"}),
+            json!({"type":"rate_limit_event","rate_limit_info":{"status":"rejected"}}),
+            json!({"type":"assistant","error":"rate_limit","message":{"content":[{"type":"text","text":"You've hit your limit · resets 3pm"}]}}),
+        ]),
+        Ok(None)
+    );
     let codex = done_so_far(&[
         json!({"type":"item.updated","item":{"id":"turn","type":"todo_list","items":[{"text":"build","status":"in_progress"}]}}),
         json!({"type":"item.completed","item":{"id":"5","type":"command_execution","command":"make","exit_code":0}}),
@@ -137,8 +146,14 @@ proptest::proptest! {
     #[test]
     fn status_notices_never_change_what_a_backup_hears(
         record in proptest::collection::vec(0..5usize, 0..8),
-        notices in proptest::collection::vec((0..3usize, proptest::num::usize::ANY), 0..6),
-        unknown in proptest::option::of(proptest::num::usize::ANY),
+        notices in proptest::collection::vec((0..4usize, proptest::num::usize::ANY), 0..6),
+        unknown in proptest::option::of((
+            proptest::sample::select(vec![
+                json!({"type":"unknown_tool_event"}),
+                json!({"type":"item.updated","item":{"id":"x","type":"command_execution"}}),
+            ]),
+            proptest::num::usize::ANY,
+        )),
     ) {
         let record: Vec<Value> = record
             .into_iter()
@@ -156,14 +171,15 @@ proptest::proptest! {
             let notice = match kind {
                 0 => json!({"type":"rate_limit_event","rate_limit_info":{"status":"allowed"}}),
                 1 => json!({"type":"rate_limit_event","rate_limit_info":{"status":"rejected"}}),
+                2 => json!({"type":"assistant","error":"rate_limit","message":{"content":[{"type":"text","text":"You've hit your limit"}]}}),
                 _ => json!({"type":"item.updated","item":{"id":"plan","type":"todo_list","items":[]}}),
             };
             noisy.insert(at % (noisy.len() + 1), notice);
         }
         proptest::prop_assert_eq!(done_so_far(&noisy), done_so_far(&record));
-        // Any event the handoff cannot read still refuses it.
-        if let Some(at) = unknown {
-            noisy.insert(at % (noisy.len() + 1), json!({"type":"unknown_tool_event"}));
+        // Any event the handoff cannot read still refuses it, an update of a real operation too.
+        if let Some((event, at)) = unknown {
+            noisy.insert(at % (noisy.len() + 1), event);
             proptest::prop_assert_eq!(done_so_far(&noisy), Err(UNSAFE_FALLBACK.to_owned()));
         }
     }

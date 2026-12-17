@@ -1262,9 +1262,11 @@ pub(crate) fn done_so_far_for(seen: &[Value], reason: &str) -> Result<Option<Str
                         let id = block["id"].as_str().ok_or(UNSAFE_FALLBACK)?;
                         calls.entry((hop, id)).or_insert((order, block, None));
                     }
-                    Some("text") => {
+                    Some("text") if v["error"].is_null() => {
                         texts.push(block["text"].as_str().unwrap_or(""));
                     }
+                    // Claude's notice that a request failed is not progress.
+                    Some("text") => {}
                     Some("thinking" | "redacted_thinking") => {}
                     _ => return Err(UNSAFE_FALLBACK.into()),
                 }
