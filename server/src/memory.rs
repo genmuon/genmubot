@@ -9,8 +9,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path as FsPath, PathBuf};
 
 pub const BOT_LIMIT: usize = 64 * 1024;
-/// What a new session is given of `MEMORY.md` or `AGENTS.md`: a full file would take much of the
-/// context a session has for its work. The rest stays in the file for the bot to read.
+/// What a new session is given of it: a session is renewed at 60k tokens, a full file would use
+/// most of them. The rest stays in the file for the bot to read.
 pub(crate) const PROMPT_LIMIT: usize = 8 * 1024;
 pub const SHARED_LIMIT: usize = 8 * 1024;
 const NEAR_LIMIT: usize = 6 * 1024;
@@ -182,6 +182,12 @@ pub(crate) fn guide(name: &str, projects: Option<&FsPath>) -> String {
 "
     )
 }
+fn setting(c: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
+    c.query_row("SELECT value FROM app_settings WHERE key=?1", [key], |r| {
+        r.get(0)
+    })
+    .optional()
+}
 /// The cat's [`guide`]. Its tools are `ask_user`, `lookup_manual` and `report_problem` and it works
 /// with no other Bot, so of the files and tools it keeps only its memory, where attachments are and
 /// which links to give.
@@ -203,12 +209,6 @@ fn cat_guide(name: &str) -> String {
         }
     }
     text
-}
-fn setting(c: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
-    c.query_row("SELECT value FROM app_settings WHERE key=?1", [key], |r| {
-        r.get(0)
-    })
-    .optional()
 }
 pub fn shared_text(c: &Connection) -> rusqlite::Result<String> {
     Ok(setting(c, SHARED)?.unwrap_or_default())
@@ -1000,7 +1000,8 @@ fn format_memory_text(raw: Option<&str>) -> String {
         "太长，后面的没放进来，要用时去读文件；下次更新记忆前先合并重复的、删掉过时的，压到 8 KB 以内。",
     )
 }
-/// A file's text in `<tag>`, cut at [`PROMPT_LIMIT`] on a character boundary, with `cut` saying so.
+/// A file's text (`MEMORY.md` or `AGENTS.md`) in `<tag>`, cut at [`PROMPT_LIMIT`] on a character
+/// boundary, with `cut` saying so.
 fn file_note(raw: Option<&str>, tag: &str, about: &str, cut: &str) -> String {
     let Some(raw) = raw else {
         return String::new();
