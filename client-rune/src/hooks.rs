@@ -148,6 +148,7 @@ pub struct EditionPolicy {
     pub team_vault_available: bool,
     pub account_status_path: Option<&'static str>,
     pub company_me_path: Option<&'static str>,
+    pub primary_server_path: Option<&'static str>,
     pub team_org_path: Option<&'static str>,
     pub team_status_path: Option<&'static str>,
 }
@@ -165,6 +166,7 @@ impl EditionPolicy {
         team_vault_available: false,
         account_status_path: None,
         company_me_path: None,
+        primary_server_path: None,
         team_org_path: None,
         team_status_path: None,
     };
@@ -491,8 +493,14 @@ pub trait SessionHooks: Send + Sync {
 
     /// True when the active workbench runs on a remote server (Cloud Workbench, remote PC/NAS, or Team)
     /// rather than this device's own local backend.
-    fn is_remote_workbench(&self, _s: &State) -> bool {
-        false
+    fn is_remote_workbench(&self, s: &State) -> bool {
+        let policy = s.hooks.policy();
+        !crate::view::panels::storage::personal_desktop(s)
+            || (!policy.primary_server_always_local
+                && policy
+                    .primary_server_path
+                    .and_then(|path| s.panel_cache.get(path))
+                    .is_none_or(|progress| progress["here"] != true))
     }
 
     /// True when the active workbench is a headless Personal Cloud Workbench VM.
@@ -534,6 +542,27 @@ pub trait NavigationHooks: Send + Sync {
     }
 
     fn company_stage(&self) -> Option<&dyn CompanyStageHooks> {
+        None
+    }
+
+    // ---- Primary server migration ----
+
+    fn primary_server_step_back(&self, _s: &mut State) -> bool {
+        false
+    }
+
+    fn primary_server_clear(&self, _s: &mut State) {}
+
+    fn primary_server_section(
+        &self,
+        _s: &State,
+        _k: &Kit,
+        _server: Option<El>,
+    ) -> Option<(El, Option<El>)> {
+        None
+    }
+
+    fn primary_server_words(&self, _progress: &Value) -> Option<String> {
         None
     }
 
@@ -895,7 +924,10 @@ mod tests {
         assert!(!policy.startup_updates_enabled);
         assert!(hooks.session().allows_startup_snapshot(Path::new("/tmp")));
         assert!(hooks.session().team_login().is_none());
-        assert!(!hooks.session().is_remote_workbench(&State::default()));
+        assert_eq!(
+            hooks.session().is_remote_workbench(&State::default()),
+            crate::view::quota::PHONE
+        );
         assert!(!hooks.session().is_cloud_workbench(&State::default()));
         assert!(policy.local_only_skips_login);
         assert!(!policy.shows_owned_team_management);
@@ -919,6 +951,59 @@ mod tests {
         assert!(!hooks.decorators().cat_account_available(&State::default()));
         assert!(hooks.decorators().approval_card(&Value::Null).is_none());
         assert!(hooks.decorators().receipt_route(1).is_none());
+    }
+
+    #[test]
+    fn only_a_confirmed_local_primary_can_read_personal_folders() {
+        use crate::view::panels::storage;
+        const ROUTE: &str = "/test/primary";
+        struct Routed;
+        impl ClientHooks for Routed {
+            fn policy(&self) -> &'static EditionPolicy {
+                &EditionPolicy {
+                    primary_server_always_local: false,
+                    primary_server_path: Some(ROUTE),
+                    ..EditionPolicy::OSS
+                }
+            }
+            fn session(&self) -> &dyn SessionHooks {
+                &NoopClientHooks
+            }
+            fn navigation(&self) -> &dyn NavigationHooks {
+                &NoopClientHooks
+            }
+            fn decorators(&self) -> &dyn DecoratorHooks {
+                &NoopClientHooks
+            }
+            fn runtime(&self) -> &dyn RuntimeHooks {
+                &NoopClientHooks
+            }
+        }
+
+        for team in [false, true] {
+            for here in [None, Some(false), Some(true)] {
+                let mut s = State {
+                    hooks: Arc::new(Routed),
+                    ..State::default()
+                };
+                if team {
+                    s.boot["team"] = serde_json::json!({"user":"owner"});
+                }
+                if let Some(local) = here {
+                    s.panel_cache
+                        .insert(ROUTE.into(), serde_json::json!({"here":local}));
+                }
+                s.with_hooks(|h, s| h.navigation().on_surface_opened(s, storage::PAGE));
+                let local = !team && !crate::view::quota::PHONE && here == Some(true);
+                assert_eq!(!s.hooks.session().is_remote_workbench(&s), local);
+                assert_eq!(
+                    s.actions
+                        .iter()
+                        .any(|a| matches!(a, Action::ReadPanel(p) if p == storage::PATH)),
+                    local
+                );
+            }
+        }
     }
 
     #[test]

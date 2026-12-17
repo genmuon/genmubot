@@ -1182,6 +1182,15 @@ pub fn release_notes(s: &mut State) {
         .map(|(version, _, lines)| (version.clone(), lines.clone()));
 }
 
+/// A replaced primary asking to import what only it kept.
+pub fn old_data(s: &mut State) {
+    chat(s);
+    s.put(
+        view::old_data::PATH,
+        json!({"state":"offer","bots":2,"conversations":14}),
+    );
+}
+
 pub fn about_history(s: &mut State) {
     settings(s);
     s.panel = Some("about".into());

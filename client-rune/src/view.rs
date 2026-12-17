@@ -49,6 +49,7 @@ pub mod menu;
 pub mod money;
 pub(crate) mod motion;
 pub mod notice;
+pub(crate) mod old_data;
 pub mod panels;
 pub mod parts;
 mod progress;

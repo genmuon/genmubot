@@ -170,6 +170,7 @@ pub fn workbench(poll: fn(&mut State, f64, &mut Tx) -> bool) -> AppSpec<State> {
             ("animated-long-chat", fixtures::animated_long_chat),
             ("update-ready", fixtures::update_ready),
             ("release-notes", fixtures::release_notes),
+            ("old-data", fixtures::old_data),
             ("about-history", fixtures::about_history),
             ("update-downloading", fixtures::update_downloading),
             ("update-failed", fixtures::update_failed),

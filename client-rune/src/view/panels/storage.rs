@@ -86,19 +86,11 @@ pub(super) fn page(s: &State, k: &Kit) -> El {
     let mut common_rows = Vec::new();
     let mut advanced_rows = Vec::new();
     let machine = s.panel_cache.get("/settings");
-    // A team sub-account's data sits in its workbench on the company's machine, out of its reach.
-    let workbench = s.team().is_some_and(|team| team["user"] != "owner");
-    if let Some(data_dir) = machine
-        .and_then(|machine| machine["data_dir"].as_str())
-        .filter(|_| !workbench)
-    {
+    let here = personal_desktop(s) && !s.hooks.session().is_remote_workbench(s);
+    if here && let Some(data_dir) = machine.and_then(|machine| machine["data_dir"].as_str()) {
         advanced_rows.push(copy_row(s, k, "storage-data", "应用数据位置", data_dir));
     }
-    let here = !s.hooks.session().is_remote_workbench(s);
-    if personal_desktop(s)
-        && here
-        && let Some(kept) = s.panel_cache.get(PATH)
-    {
+    if here && let Some(kept) = s.panel_cache.get(PATH) {
         let location = kept["path"]
             .as_str()
             .map(str::to_owned)
@@ -184,6 +176,18 @@ pub(super) fn page(s: &State, k: &Kit) -> El {
                 .child(super::list(k, advanced_rows)),
         );
     }
+    if personal_desktop(s)
+        && let Some((line, below)) = s.hooks.navigation().primary_server_section(s, k, None)
+    {
+        let server_rows: Vec<El> = [line].into_iter().chain(below).collect();
+        page = page.child(
+            col()
+                .w_full()
+                .gap(5.0)
+                .child(super::heading(k, "主服务器迁移", None))
+                .child(super::list(k, server_rows)),
+        );
+    }
     page
 }
 
@@ -197,7 +201,7 @@ pub(super) fn backup_section_in<H: usage::Host>(h: &H, k: &Kit) -> El {
     let last_backup = data
         .and_then(|d| d["last_backup_at"].as_i64())
         .and_then(format_backup_time);
-    let directory = (!s.hooks.session().is_remote_workbench(s))
+    let directory = (personal_desktop(s) && !s.hooks.session().is_remote_workbench(s))
         .then(|| {
             data.and_then(|d| d["directory"].as_str())
                 .filter(|dir| !dir.is_empty())
@@ -903,6 +907,9 @@ mod tests {
             PATH.into(),
             json!({"path": "/srv/genmubot-cloud/home/Genmubot"}),
         );
+        remote_state
+            .panel_cache
+            .insert("/settings".into(), json!({"data_dir": "/srv/remote"}));
         let mut remote_rt = Runtime::new(
             remote_state,
             |s, _| page(s, &crate::theme::kit(false)),
@@ -912,6 +919,7 @@ mod tests {
         remote_rt.frame(0.0);
         assert!(remote_rt.find("space-folder-move").is_none());
         assert!(remote_rt.find("backup-dir").is_none());
+        assert!(remote_rt.find("storage-data").is_none());
     }
 
     #[test]

@@ -1129,6 +1129,45 @@ fn the_avatar_pencil_shows_at_once() {
 }
 
 #[test]
+fn an_old_primary_offers_its_data_once_and_says_how_it_went() {
+    use crate::view::old_data::PATH;
+    let mut s = state();
+    s.put(PATH, json!({"state":"offer","bots":2,"conversations":5}));
+    let mut rt = runtime(s, (1120.0, 780.0));
+    let words = |rt: &Runtime<State>, words: &str| rt.has_text(words);
+    assert!(words(
+        &rt,
+        "这台电脑以前做主服务器时的 2 个 Bot、5 段对话不在现在的主服务器上，要导入吗？"
+    ));
+    rt.tap_key("old-data-1");
+    assert!(matches!(
+        rt.state.actions.as_slice(),
+        [Action::OldData(true)]
+    ));
+    rt.upd(|s| {
+        s.actions.clear();
+        s.put(PATH, json!({"state":"working"}));
+    });
+    assert!(rt.no("old-data-0"));
+    rt.upd(|s| {
+        s.put(PATH, json!({"state":"failed","error":"传输中断，请重试"}));
+    });
+    assert!(words(&rt, "传输中断，请重试"));
+    rt.tap_key("old-data-0");
+    assert!(matches!(
+        rt.state.actions.as_slice(),
+        [Action::OldData(false)]
+    ));
+    rt.upd(|s| {
+        s.actions.clear();
+        s.put(PATH, json!({"state":"done","bots":2,"conversations":5}));
+    });
+    assert!(words(&rt, "已导入 2 个 Bot、5 段对话"));
+    rt.tap_key("old-data-0");
+    assert!(rt.state.actions.is_empty() && rt.no("old-data"));
+}
+
+#[test]
 fn a_run_quiet_for_ten_minutes_says_it_may_be_stuck_with_stop_at_hand() {
     let mut s = state();
     s.running = true;

@@ -1022,6 +1022,11 @@ impl MutationJob {
                     },
                 )
             }
+            Action::OldData(import) => Self::panel_mutation(
+                Action::OldData(import),
+                crate::view::old_data::PATH,
+                UiApply::noop,
+            ),
             Action::MoveSpace(folder) => Self::panel_mutation(
                 Action::MoveSpace(folder),
                 crate::view::panels::storage::PATH,
@@ -1484,11 +1489,13 @@ impl MutationJob {
                                     if s.panel.as_deref()
                                         == Some(crate::view::panels::storage::PAGE)
                                         && crate::view::panels::storage::personal_desktop(s)
-                                        && !s.hooks.session().is_remote_workbench(s)
                                     {
-                                        s.dispatch(Action::ReadPanel(
-                                            crate::view::panels::storage::PATH.into(),
-                                        ));
+                                        s.with_hooks(|h, s| {
+                                            h.navigation().on_surface_opened(
+                                                s,
+                                                crate::view::panels::storage::PAGE,
+                                            );
+                                        });
                                     }
                                 } else if s.panel_cache.contains_key(USAGE_STORAGE)
                                     && !s.usage.storage_pending
@@ -2987,6 +2994,15 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
             read_once(state, WAITING);
         } else {
             tx.wake_after(at - now);
+        }
+    }
+    if let Some(due) = state.old_data_due {
+        let now = Instant::now();
+        if due <= now {
+            state.old_data_due = None;
+            read_once(state, crate::view::old_data::PATH);
+        } else {
+            tx.wake_after(due - now);
         }
     }
     crate::view::changes::poll(state, Instant::now(), tx);
@@ -4592,6 +4608,9 @@ fn apply_snapshot(
             },
         )
     });
+    if !state.bots_loaded && crate::view::old_data::asks(state) {
+        read_once(state, crate::view::old_data::PATH);
+    }
     state.bots_loaded = true;
     if was_preview && !state.onboarding.active() {
         state.settled = true;
@@ -5472,6 +5491,15 @@ pub fn apply_panel(state: &mut State, path: String, value: Result<Value, String>
     }
     if let Some(handled) = state.with_runtime(|rt, s| rt.filter_panel_reply(s, &path, &value)) {
         return handled;
+    }
+    if path == crate::view::old_data::PATH {
+        state.old_data_due = value
+            .as_ref()
+            .is_ok_and(crate::view::old_data::working)
+            .then(|| Instant::now() + Duration::from_secs(2));
+        if value.is_err() {
+            return state.panel_cache.remove(&path).is_some();
+        }
     }
     if path == WAITING {
         // A failed read keeps the cards (the server still refuses a decided action) and

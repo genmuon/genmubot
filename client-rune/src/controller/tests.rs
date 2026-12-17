@@ -3341,6 +3341,28 @@ fn the_open_providers_page_reads_its_list_again_every_few_seconds() {
 }
 
 #[test]
+fn an_old_primary_import_is_asked_after_while_it_runs() {
+    use crate::view::old_data::PATH;
+    let mut state = State::default();
+    answer_panel(
+        &mut state,
+        &mut Tx::default(),
+        PATH,
+        json!({"state":"working"}),
+    );
+    assert!(state.old_data_due.is_some());
+    answer_panel(
+        &mut state,
+        &mut Tx::default(),
+        PATH,
+        json!({"state":"done","bots":1,"conversations":1}),
+    );
+    assert!(state.old_data_due.is_none());
+    assert!(apply_ev(&mut state, panel_ev(PATH, Err("offline"))));
+    assert!(!state.panel_cache.contains_key(PATH));
+}
+
+#[test]
 fn chat_keystrokes_and_idle_polls_do_not_reexport_mail_cache() {
     use crate::mail_operations::{Folder, MailStatus, Page, Summary};
 

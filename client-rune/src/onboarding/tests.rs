@@ -407,6 +407,7 @@ fn online_personal_workbenches_are_peers_even_when_the_last_one_is_offline() {
                         json!({"id":"mac","name":"Laptop","workbench":true,"online":true,"local":true}),
                         json!({"id":"notes","name":"Notes","workbench":true,"online":true,"cloud":true}),
                     ],
+                    supports_offline_replace: true,
                     quiet: false,
                     ..Onboarding::desktop()
                 },
@@ -416,6 +417,7 @@ fn online_personal_workbenches_are_peers_even_when_the_last_one_is_offline() {
         );
         assert!(shown(&rt, "Laptop") && shown(&rt, "Notes"));
         assert!(rt.find("onboarding-local").is_none());
+        assert!(rt.find("onboarding-replace").is_none());
         press(&mut rt, key);
         assert!(matches!(
             rt.state.onboarding.take_request(),
@@ -520,12 +522,35 @@ fn an_offline_primary_is_asked_again_joined_when_back_and_replaced_only_when_gon
     ));
     rt.update(|s, _| s.onboarding.busy = false);
 
-    // It answers again: the page joins it on its own.
-    rt.update(|s, _| s.onboarding.reply(Kind::Hosts, Ok(offline)));
+    // Replacing the gone primary, from a backup or empty.
+    let mut supported = offline;
+    supported["supports_offline_replace"] = true.into();
+    rt.update(|s, _| s.onboarding.reply(Kind::Hosts, Ok(supported)));
+    if PHONE {
+        rt.frame(0.0);
+        assert!(rt.find("onboarding-replace").is_none());
+    } else {
+        redraw(&mut rt);
+        press(&mut rt, "onboarding-replace");
+        assert!(rt.find("onboarding-move-backup").is_some());
+        press(&mut rt, "onboarding-move-empty");
+        assert!(matches!(
+            rt.state.onboarding.take_request(),
+            Some(Request::Call { session: 1, call: Call::Move(Some(body)) }) if body == json!({"empty": true, "offline_from":"mac"})
+        ));
+        rt.update(|s, _| {
+            s.onboarding.reply(
+                Kind::Move,
+                Ok(json!({"state":"failed","error":"传输中断，请重试","supports_replace":true})),
+            )
+        });
+    }
+
+    // It answers again: the page joins it on its own, and nothing offers to replace it.
     rt.update(|s, _| {
         s.onboarding.reply(
             Kind::Hosts,
-            Ok(json!({"primary":{"id":"mac"},"hosts":[{"id":"mac","online":true}]})),
+            Ok(json!({"primary":{"id":"mac"},"supports_offline_replace":true,"hosts":[{"id":"mac","online":true}]})),
         )
     });
     assert!(matches!(
@@ -533,6 +558,8 @@ fn an_offline_primary_is_asked_again_joined_when_back_and_replaced_only_when_gon
         Some(Request::Call { session: 1, call: Call::Select(Some(id)) }) if id == "mac"
     ));
     rt.frame(0.0);
+    assert!(rt.find("onboarding-replace").is_none());
+    assert!(rt.find("onboarding-move-empty").is_none());
 }
 
 #[test]
