@@ -974,6 +974,7 @@ pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
     };
     let from_header = *from_header;
     let desktop = from_header && detached(s, id);
+    let compact = from_header && !desktop && narrow(s);
     let dock = |list: super::menu::Menu| {
         list.item_tx("widget-island", tr("灵动岛"), windows::show_island)
             .item_tx("widget-dock", tr("放回侧边栏"), windows::dock_current)
@@ -1000,9 +1001,30 @@ pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
         }
     };
     let mut list = super::menu::Menu::new(200.0);
-    if desktop {
+    if compact && mail {
+        list = super::mail::header_menu(s, id);
+    } else if compact && let Some(kind) = super::connector_widget::kind(item) {
+        list = list
+            .item(format!("island-refresh-{id}"), tr("刷新"), move |s| {
+                super::panels::close(s);
+                super::connector_widget::manual_refresh(s, kind);
+            })
+            .disabled(!s.ready);
+    } else if compact && let Some(enabled) = super::widget::refresh_enabled(s, id) {
+        list = list
+            .item(
+                format!("island-refresh-{id}"),
+                tr("刷新"),
+                pick(|s, id| {
+                    close_popup(s);
+                    super::widget::refresh_sources(s, id);
+                }),
+            )
+            .disabled(!enabled);
+    }
+    if desktop || compact && !mail {
         if mail {
-            return Some(dock(super::mail::desktop_menu(s, id)));
+            return Some(dock(super::mail::header_menu(s, id)));
         }
         if super::connector_widget::read_only(item) {
             return Some(dock(list));
@@ -1021,7 +1043,9 @@ pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
                 )
                 .disabled(!s.ready);
         }
-        list = dock(list).sep();
+        if desktop {
+            list = dock(list).sep();
+        }
     }
     if !narrow(s) && !detached(s, id) && windows::allowed(s, id) {
         let target = id.clone();
@@ -1074,7 +1098,7 @@ pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
             pick(|s, id| edit(s, id, Menu::Icon)),
         )
         .disabled(blocked);
-    if page && (!from_header || desktop) {
+    if page && (!from_header || desktop || compact) {
         list = list
             .item("island-ask", tr("让 AI 改"), pick(open_ask))
             .disabled(blocked);
@@ -1282,11 +1306,11 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
     let natural_height = (visible.len() as f32 + 1.0) * STEP + 8.0 + 5.0;
     let scrolling = !narrow && natural_height > height;
     let mut list = if narrow {
-        row().gap(6.0)
+        row().gap(4.0)
     } else {
         col().py(4.0)
     };
-    for (at, item) in visible.iter().enumerate() {
+    for item in &visible {
         let id = item.id.to_owned();
         let open = id.clone();
         let key_name = if id == BOT {
@@ -1308,9 +1332,9 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
                 .key(key_name)
                 .role("button")
                 .focusable(true)
-                .h(36.0)
-                .px(10.0)
-                .gap(6.0)
+                .h(32.0)
+                .px(6.0)
+                .gap(4.0)
                 .center_y()
                 .min_w(0.0)
                 .radius(crate::theme::radius::MD)
@@ -1320,7 +1344,7 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
                 .child(mark)
                 .child(
                     text(item.name.clone())
-                        .font(font(k, 13.0, 500.0))
+                        .font(font(k, 12.0, 500.0))
                         .max_lines(1)
                         .max_w(100.0)
                         .color(k.c.text_base),
@@ -1372,21 +1396,12 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
             let context = id.clone();
             key = key
                 .on_secondary_press(move |s: &mut State, at, _| open_menu(s, &context, Some(at)));
-            if narrow {
-                let menu = id.clone();
-                key = row().center_y().child(key).child(
-                    button(format!("island-more-{id}"), "…", k, move |s| {
-                        open_menu(s, &menu, None)
-                    })
-                    .label(tr("挂件菜单")),
-                );
-            }
         }
         if !scrolling && !narrow {
             key = key.wheel_passes_below();
         }
         let key = if narrow {
-            crate::theme::surface(key, s, k, 200 + at as u32)
+            key
         } else {
             let tab = gesture::bind(s, key, &id, true);
             if gesture::carried(s, &id) {
@@ -1411,7 +1426,7 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
             "island-add",
             tr("新建挂件"),
             &icons::PLUS,
-            36.0,
+            32.0,
             k,
             open_new_widget,
         );
@@ -1421,9 +1436,10 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
             .label(tr("挂件"))
             .h(height)
             .w_full()
-            .gap(6.0)
+            .center_y()
+            .gap(4.0)
             .child(row().min_w(0.0).grow(1.0).scroll_x().child(list))
-            .child(crate::theme::surface(add.size(36.0, 36.0), s, k, 199));
+            .child(add);
     }
 
     let add = rail_key(
@@ -2628,6 +2644,52 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.find("island-template-5").is_some());
         assert!(!rt.state.island_dock.input.focused);
+    }
+
+    #[test]
+    fn phone_headers_keep_secondary_actions_in_the_visible_widgets_menu() {
+        for (scene, id, actions) in [
+            (
+                crate::fixtures::phone_widgets as fn(&mut State),
+                "fixture-widget",
+                ["island-refresh-fixture-widget", "island-ask"],
+            ),
+            (
+                crate::fixtures::github_widget,
+                "fixture-github",
+                [
+                    "island-refresh-fixture-github",
+                    "island-repositories-fixture-github",
+                ],
+            ),
+            (
+                crate::fixtures::mail_inbox,
+                "fixture-mail",
+                ["mail-refresh", "mail-assistant"],
+            ),
+        ] {
+            let mut s = State::default();
+            scene(&mut s);
+            s.selected = None;
+            s.ui_size = 130.;
+            s.island_dock.layout.columns = vec![vec![id.into()]];
+            let mut rt = Runtime::new(s, crate::view::view, (320., 670.), Env::new(false, 1.));
+            rt.frame(0.);
+            rt.settle_all();
+            rt.frame(0.);
+            for key in actions {
+                assert!(rt.find(key).is_none(), "{key}");
+            }
+            let (x, y) = rt.find(&format!("island-more-{id}")).unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.);
+            rt.settle_all();
+            rt.frame(0.);
+            for key in actions {
+                assert!(rt.find(key).is_some(), "{key}");
+            }
+        }
     }
 
     #[test]

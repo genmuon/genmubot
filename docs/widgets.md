@@ -2,6 +2,8 @@
 
 Choose **+** next to the bookmarks to add a widget. On a phone the button stays on the right as you scroll through bookmarks. Add a mailbox, pick a connected app or open its connection settings. GitHub is available in developer mode. Team widgets use the team's own connections.
 
+On a phone, open the widget and tap **More actions** for refresh, repository selection or AI editing. Touch and hold a bookmark to move it. On a computer, right-click the bookmark. Removing a widget requires confirmation.
+
 To make a custom widget, choose a template or describe what you need. A Bot writes a JavaScript program using Genmubot's components. The Rune client renders these natively. The website playground runs the same prelude in the browser for demonstration.
 
 ## Desktop widgets
@@ -57,6 +59,8 @@ In `view(ctx)` and in every event handler:
 | `dark` | Whether the panel is currently dark. Theme color names follow it on their own; you only need it when writing `#rrggbb` in `draw` |
 
 ## Parts
+
+A row of badges uses colored dots and labels. Adjacent buttons in a `columns` or `spread` group share an action bar. An immediately following link can join that bar. Mixed rows with fields or images keep their original layout.
 
 `view` returns one part or an array of parts (wrapped in a `stack`). Strings and numbers are treated as `text`; `null`, `false` and `""` are skipped, so you can write `cond && part`. Parts have no color, font size or spacing parameters.
 

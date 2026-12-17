@@ -1198,6 +1198,70 @@ fn a_spread_wider_than_its_card_wraps_instead_of_running_past_the_edge() {
 }
 
 #[test]
+fn grouped_actions_keep_their_keys_disabled_state_and_link_checks() {
+    fn scene(s: &State, _: &mut rune::Cx<State>) -> El {
+        body(s, &crate::theme::kit(false), "w")
+    }
+    let code = r#"widget({ view: () => card({title:"Counter"},
+        columns(button("Add", () => keep({n:1})),
+                button("Delete", () => keep({n:0}), {disabled:true, tone:"danger"}), spacer()),
+        link("More", "https://example.org/list")) })"#;
+    let mut rt = rune::Runtime::new(
+        state(code),
+        scene,
+        (246.0, 420.0),
+        rune::Env::new(false, 1.0),
+    );
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    let first = rt.presented("widget-button-r.0.0").unwrap().0;
+    for key in ["widget-button-r.0.1", "widget-link-r.1"] {
+        let rect = rt.presented(key).unwrap().0;
+        assert_eq!(rect[1], first[1]);
+        assert!((rect[2] - first[2]).abs() <= 0.5);
+        assert_eq!(rect[3], first[3]);
+        assert!(rect[0] + rect[2] <= 246.5);
+    }
+    press(&mut rt, "widget-button-r.0.1");
+    assert_eq!(rt.state.widgets.live["w"].kept, Value::Null);
+    press(&mut rt, "widget-button-r.0.0");
+    assert_eq!(rt.state.widgets.live["w"].kept, json!({"n":1}));
+    press(&mut rt, "widget-link-r.1");
+    assert!(
+        rt.state.actions.iter().any(
+            |action| matches!(action, Action::OpenUrl(url) if url == "https://example.org/list")
+        )
+    );
+}
+
+#[test]
+fn a_phone_keeps_four_statuses_in_pairs_even_on_the_first_frame() {
+    for (width, scale, dark) in [(320., 100., true), (320., 130., false), (390., 100., false)] {
+        let mut s = State::default();
+        crate::fixtures::phone_widgets(&mut s);
+        s.ui_size = scale;
+        let mut rt = rune::Runtime::new(
+            s,
+            crate::view::view,
+            (width, 740.),
+            rune::Env::new(dark, 1.),
+        );
+        for _ in 0..2 {
+            rt.frame(0.);
+            let cells =
+                [0, 1, 2, 3].map(|i| rt.presented(&format!("widget-badge-r.0.1.{i}")).unwrap().0);
+            assert!(cells[1][0] >= cells[0][0] + cells[0][2]);
+            assert!(cells[2][1] >= cells[0][1] + cells[0][3]);
+            assert_eq!(cells[2][0], cells[0][0]);
+            assert_eq!(cells[3][0], cells[1][0]);
+            assert_eq!(cells[3][1], cells[2][1]);
+            rt.settle_all();
+        }
+    }
+}
+
+#[test]
 fn ctx_includes_bot_id_and_island_id_and_updates_bot_id_live() {
     let code = r#"widget({ view: ({ bot_id, island_id }) => text(`${bot_id}:${island_id}`) })"#;
     let mut s = State {

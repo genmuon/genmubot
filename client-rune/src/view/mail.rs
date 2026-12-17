@@ -608,7 +608,11 @@ fn tool(
         key,
         tr(label),
         glyph,
-        28.0,
+        if view.docked {
+            super::widget::header_key_size(view)
+        } else {
+            28.0
+        },
         k,
         super::icon_key::Look::default().disabled(disabled),
         view.action(action),
@@ -857,7 +861,7 @@ fn delete_mailbox(s: &mut State) {
     }
 }
 
-pub(super) fn desktop_menu(state: &State, id: &str) -> super::menu::Menu {
+pub(super) fn header_menu(state: &State, id: &str) -> super::menu::Menu {
     let fallback = MailUi::default();
     let s = View::new(state, Some(id.to_owned()), false, &fallback);
     let blocked = s.mail.busy || !s.ready || s.mail.session.is_none();
@@ -891,6 +895,7 @@ pub(super) fn desktop_menu(state: &State, id: &str) -> super::menu::Menu {
 fn head(s: &View<'_>, k: &Kit, id: &str) -> El {
     let blocked = s.mail.busy || !s.ready || s.mail.session.is_none();
     let desktop = super::island_dock::detached(s, id);
+    let compact = !desktop && super::island_dock::narrow(s);
     let name = island_name(s, id);
     let name = name.as_str();
     if !s.docked {
@@ -973,7 +978,7 @@ fn head(s: &View<'_>, k: &Kit, id: &str) -> El {
     head = head.child(
         text(name.to_owned())
             .role("heading")
-            .font(crate::theme::title_font(s, k))
+            .font(crate::theme::font(k, 15.0, 600.0))
             .color(k.c.text_base)
             .help(name.to_owned())
             .truncate()
@@ -981,7 +986,7 @@ fn head(s: &View<'_>, k: &Kit, id: &str) -> El {
             .min_w(0.0),
     );
     if signed_in(s) {
-        if !desktop {
+        if !desktop && !compact {
             head = head.child(tool(
                 s,
                 "mail-assistant",
@@ -1017,7 +1022,7 @@ fn head(s: &View<'_>, k: &Kit, id: &str) -> El {
                 open_card(s);
             },
         ));
-    } else if !desktop && can_delete_mailbox(s) {
+    } else if !desktop && !compact && can_delete_mailbox(s) {
         head = head.child(super::icon_key::icon_key(
             "mail-delete-mailbox",
             t("删除 {0}", &[name]),
@@ -1035,6 +1040,9 @@ fn head(s: &View<'_>, k: &Kit, id: &str) -> El {
             "mail-minimize",
             28.0,
         ));
+    }
+    if compact {
+        head = head.child(super::island_dock::more_key(k, id, 32.0, blocked));
     }
     let minimize = id.to_owned();
     head.child(tool(

@@ -962,7 +962,7 @@ fn reload(s: &mut State, path: String) {
     }
 }
 
-fn manual_refresh(s: &mut State, kind: &str) {
+pub(super) fn manual_refresh(s: &mut State, kind: &str) {
     if app(kind) == "github" {
         let idx = slot(kind);
         s.dev_overview[idx].fetched_at = None;
@@ -1331,7 +1331,7 @@ pub(super) fn menu_widget(s: &State) -> Option<&str> {
 
 pub(super) fn menu_anchor(s: &State) -> Option<String> {
     menu_widget(s).map(|id| {
-        if super::island_dock::detached(s, id) {
+        if super::island_dock::detached(s, id) || super::island_dock::narrow(s) {
             format!("island-more-{id}")
         } else {
             format!("island-repositories-{id}")
