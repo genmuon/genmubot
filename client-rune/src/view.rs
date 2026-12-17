@@ -302,7 +302,7 @@ pub(crate) fn clear_render_caches() {
 }
 
 fn primary_command_char(event: &rune::KeyEvent) -> Option<char> {
-    if event.mods.shift || event.mods.alt {
+    if event.mods.alt {
         return None;
     }
     match &event.key {
@@ -322,6 +322,36 @@ fn primary_command_char(event: &rune::KeyEvent) -> Option<char> {
         }
         _ => None,
     }
+    .filter(|c| !event.mods.shift || matches!(c, '+' | '='))
+}
+
+/// Share the appearance slider with detached windows, without routing chat shortcuts to them.
+fn zoom_key(s: &mut State, event: &rune::KeyEvent, tx: &mut rune::Tx) -> bool {
+    use crate::model::{UI_SIZE, UI_SIZE_MAX, UI_SIZE_MIN, UI_SIZE_STEP};
+    let next = match primary_command_char(event) {
+        Some('+' | '=') => s.ui_size + UI_SIZE_STEP,
+        Some('-') => s.ui_size - UI_SIZE_STEP,
+        Some('0') => UI_SIZE,
+        _ => return false,
+    };
+    if cfg!(any(target_os = "ios", target_os = "android"))
+        || !s.ready
+        || s.startup_update
+        || s.fatal.is_some()
+        || s.onboarding.active()
+        || s.snapshot_preview
+        || s.ui_size_held.is_some()
+        || s.chat_side_drag.is_some()
+        || s.composer_drag_height.is_some()
+        || island_dock::covers_content(s)
+        || has_modal_overlay(s)
+        || has_active_preedit(s)
+    {
+        return false;
+    }
+    s.ui_size = next.clamp(UI_SIZE_MIN, UI_SIZE_MAX);
+    tx.instant();
+    true
 }
 
 fn has_active_preedit(s: &State) -> bool {
@@ -412,6 +442,9 @@ pub fn window_key(s: &mut State, event: &rune::KeyEvent, tx: &mut rune::Tx) -> b
     if event.key == rune::Key::Command('a') {
         s.selection_keys.0 = true;
         return false;
+    }
+    if zoom_key(s, event, tx) {
+        return true;
     }
     if has_active_preedit(s) {
         return false;
@@ -982,11 +1015,12 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         );
     } else if s.selected.is_none() {
         if !showing_target {
-            window = window.child(
-                tab_bar(s, &k)
-                    .pin(Some(10.0), None, Some(10.0), Some(8.0))
-                    .w(width - 20.0),
-            );
+            window = window.child(tab_bar(s, &k, width - 20.0).pin(
+                Some(10.0),
+                None,
+                Some(10.0),
+                Some(8.0),
+            ));
         }
         if s.panel.is_none() && !on_bots_tab && !stage_alone {
             window = window.child(

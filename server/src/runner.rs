@@ -269,7 +269,7 @@ fn route(provider: &str, vendor: Option<(&str, &str)>, installed: impl FnOnce() 
             Protocol::Anthropic,
             base.ends_with("/v1/messages") || base.ends_with("/v1"),
         ),
-        "codex" if base.ends_with("/responses") => (Protocol::Responses, false),
+        "codex" if base.ends_with("/responses") => (Protocol::Responses, true),
         "codex" => (Protocol::OpenAi, base.ends_with("/chat/completions")),
         "opencode" if id == crate::providers::OPENCODE_CONSOLE => (Protocol::OpenAi, false),
         _ => return Route::Cli,
@@ -1150,6 +1150,9 @@ impl Launch<'_> {
     }
 
     pub fn route(&self) -> Result<Route, String> {
+        if let Some(protocol) = self.vendor.and_then(|v| v.protocols.first()) {
+            return Ok(Route::Api(*protocol));
+        }
         local_route(self.app, self.provider, self.vendor, self.team_opencode())
     }
 }
@@ -2068,6 +2071,12 @@ async fn run_cold(
             "--access".to_owned(),
             launch.access.as_str().to_owned(),
         ];
+        for fallback in vendor.protocols.iter().skip(1) {
+            args.extend([
+                "--fallback-protocol".to_owned(),
+                fallback.as_str().to_owned(),
+            ]);
+        }
         if !blocked_ports.is_empty() {
             let ports = blocked_ports
                 .iter()

@@ -1554,6 +1554,10 @@ pub struct State {
     pub artwork: RefCell<HashMap<String, rune::Image>>,
 }
 
+pub(crate) const UI_SIZE_MIN: f32 = 80.;
+pub(crate) const UI_SIZE_MAX: f32 = 130.;
+pub(crate) const UI_SIZE_STEP: f32 = 5.;
+
 /// UI size before the owner touches it. A phone is read at arm's length and tapped with a
 /// thumb, so everything starts a notch larger there: 14pt text lands on 16, a 28pt key on 32.
 pub(crate) const UI_SIZE: f32 = if cfg!(any(target_os = "ios", target_os = "android")) {
@@ -1832,15 +1836,16 @@ pub(crate) fn message_entry_id(message: &Value) -> Option<i64> {
         .filter(|id| *id > 0)
 }
 
-pub(crate) fn max_message_entry_id(messages: &[Value]) -> Option<i64> {
-    messages
-        .iter()
-        .flat_map(|m| {
-            crate::presentation::entry_ids(m)
-                .chain(m["id"].as_i64())
-                .filter(|id| *id > 0)
-        })
+// A single displayed reply can contain several entries, including a later completion.
+pub(crate) fn last_message_entry_id(message: &Value) -> Option<i64> {
+    crate::presentation::entry_ids(message)
+        .chain(message["id"].as_i64())
+        .filter(|id| *id > 0)
         .max()
+}
+
+pub(crate) fn max_message_entry_id(messages: &[Value]) -> Option<i64> {
+    messages.iter().filter_map(last_message_entry_id).max()
 }
 
 impl State {
@@ -1876,10 +1881,14 @@ impl State {
         if self.selected.is_none() {
             return;
         }
-        if self.chat_away
-            && let Some(anchor) = self.chat_anchor.take()
-        {
-            self.chat_positions.insert(self.draft_key(), anchor);
+        let key = self.draft_key();
+        if self.chat_away {
+            if let Some(anchor) = self.chat_anchor.take() {
+                self.chat_positions.insert(key.clone(), anchor);
+            }
+            if self.last_read_entries.contains_key(&key) {
+                return;
+            }
         }
         let seen = max_message_entry_id(&self.messages).or_else(|| {
             self.chat_read_point
@@ -1888,7 +1897,7 @@ impl State {
                 .filter(|&cursor| cursor > 0)
         });
         if let Some(id) = seen {
-            self.record_last_read_for(self.draft_key(), id, false);
+            self.record_last_read_for(key, id, false);
         }
         self.chat_positions
             .retain(|key, _| self.last_read_entries.contains_key(key));
@@ -1897,14 +1906,13 @@ impl State {
         if id <= 0 {
             return;
         }
-        self.last_read_entries
-            .entry(key)
-            .and_modify(|seen| {
-                if reset_stale || *seen < id {
-                    *seen = id;
-                }
-            })
-            .or_insert(id);
+        if let Some(seen) = self.last_read_entries.get_mut(&key) {
+            if reset_stale || *seen < id {
+                *seen = id;
+            }
+            return;
+        }
+        self.last_read_entries.insert(key, id);
         self.bound_last_read_entries();
     }
     pub(crate) fn bound_last_read_entries(&mut self) {
@@ -2380,7 +2388,7 @@ impl State {
             {
                 snapshot.replaces = Some(edit.task.clone());
             }
-            if origin != SendOrigin::Widget {
+            if !matches!(origin, SendOrigin::Widget | SendOrigin::QueuedComposer) {
                 self.unread_divider_after = None;
                 self.pending_unread_divider = false;
             }

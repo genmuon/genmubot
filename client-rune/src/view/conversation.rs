@@ -402,7 +402,17 @@ pub(super) fn chat(
         .grow(1.0)
         .min_h(0.0)
         .scroll(ScrollSpec { stick_bottom: true })
-        .on_at_bottom(|s: &mut State, at| s.chat_away = !at)
+        .on_at_bottom_if(|s: &mut State, at| {
+            if s.chat_away != at {
+                return false;
+            }
+            s.chat_away = !at;
+            if at {
+                s.chat_anchor = None;
+            }
+            s.record_last_read_entry();
+            true
+        })
         .drawn_rect_into(&s.composer_drag_scroll.chat_rect)
         .on_scroll_offset(move |pos| {
             chat_scroll.set([pos.offset[1], pos.max[1], pos.viewport[1], pos.drawn[1]]);
@@ -605,6 +615,13 @@ pub(super) fn chat(
         .child(super::motion::chat_viewport(s, viewport));
     if s.chat_away {
         // Reading further up: one key back down to the newest message.
+        let unread = s.last_read_entries.get(&s.draft_key()).is_some_and(|seen| {
+            s.messages
+                .iter()
+                .rev()
+                .find_map(crate::model::last_message_entry_id)
+                .is_some_and(|id| id > *seen)
+        });
         page = page.child(
             row()
                 .pin(Some(0.0), None, Some(0.0), Some(8.0))
@@ -618,7 +635,12 @@ pub(super) fn chat(
                             32.0,
                             k,
                             |_: &mut State, tx| tx.scroll_to_bottom("chat-scroll"),
-                        ),
+                        )
+                        .children(unread.then(|| {
+                            super::badge::dot(tr("未读"), k)
+                                .key("chat-new-below")
+                                .absolute(22., 2.)
+                        })),
                         s,
                         k,
                         19,

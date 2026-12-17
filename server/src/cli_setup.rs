@@ -1389,6 +1389,22 @@ async fn perform_logout(
     }
 }
 
+fn antigravity_token(home: &std::path::Path) -> Option<std::path::PathBuf> {
+    updates::safe_target_under(
+        home,
+        &[".gemini", "antigravity-cli", "antigravity-oauth-token"],
+    )
+}
+
+/// A change invalidates cached discovery. Only the CLI determines whether the login works.
+pub(crate) fn antigravity_login_time(a: &App) -> Option<std::time::SystemTime> {
+    antigravity_token(&cli_home_of_app(a))?
+        .symlink_metadata()
+        .ok()?
+        .modified()
+        .ok()
+}
+
 /// Standalone ACP sign-in keeps its credential in one file under `~/.gemini/antigravity-cli`.
 /// The rest of that directory is the CLI's own state (conversations, brain, MCP, plugins), and
 /// `~/.gemini/antigravity` belongs to the IDE, so only the token file is removed.
@@ -1398,10 +1414,7 @@ async fn antigravity_logout_in(
     home: &std::path::Path,
     still_signed_in: impl std::future::Future<Output = Vec<Value>>,
 ) -> Result<(), ApiError> {
-    if let Some(token) = updates::safe_target_under(
-        home,
-        &[".gemini", "antigravity-cli", "antigravity-oauth-token"],
-    ) {
+    if let Some(token) = antigravity_token(home) {
         if !remove_paths(a, &[token]).await {
             return Err(conflict("退出登录没有完成，请重试。"));
         }

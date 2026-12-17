@@ -940,6 +940,50 @@ fn reading_further_up_offers_a_key_back_to_the_newest_message() {
 }
 
 #[test]
+fn zooming_a_long_chat_keeps_the_reading_row_and_draft() {
+    let mut s = state();
+    s.messages = (1..=60).map(|i| json!({"id":i,"role":"assistant","text":format!("Reply {i}. {}", "A wrapped reply. ".repeat(20))})).collect();
+    s.composer = TextEdit::new("Unsent");
+    let mut rt = runtime(s, (1280., 820.));
+    rt.on_key = Some(window_key);
+    rt.tap_key("composer-input");
+    rt.state.composer.set_selection(2, 4);
+    rt.update(|_, tx| tx.scroll_key_to("message-35", -8.));
+    for _ in 0..6 {
+        rt.frame(0.);
+    }
+    let y = rect(&rt, "message-35")[1] - rect(&rt, "chat-scroll")[1];
+    for (k, expected) in (105..=130)
+        .step_by(5)
+        .map(|size| ('+', size))
+        .chain((80..130).step_by(5).rev().map(|size| ('-', size)))
+        .chain([('0', 100)])
+    {
+        key_mods(
+            &mut rt,
+            Key::Command(k),
+            Mods {
+                cmd: true,
+                ..Default::default()
+            },
+        );
+        for _ in 0..4 {
+            rt.frame(0.);
+        }
+        assert_eq!(rt.state.ui_size, expected as f32);
+        assert!(rt.state.chat_away);
+        let next = rect(&rt, "message-35")[1] - rect(&rt, "chat-scroll")[1];
+        assert!(
+            (y - next).abs() < 16.,
+            "{}% zoom: {y} -> {next}",
+            rt.state.ui_size
+        );
+    }
+    assert_eq!(rt.state.composer.range(), (2, 4));
+    assert_eq!(rt.state.composer.text, "Unsent");
+}
+
+#[test]
 fn long_reply_contents_jump_to_prose_headings_and_skip_code() {
     let mut s = state();
     let body = format!(
@@ -988,9 +1032,11 @@ fn switching_bots_restores_a_reading_anchor_after_new_messages() {
     }
     let y = rect(&rt, "message-15")[1];
     assert!(rt.state.chat_away);
+    assert!(rt.no("chat-new-below"));
     rt.upd(|s| s.select_bot("beta".into()));
     assert!(!rt.state.chat_away);
-    messages.push(json!({"id": 61, "role":"assistant", "text": "New reply"}));
+    // A streamed reply can gain entries without gaining a row.
+    messages.last_mut().unwrap()["entry_ids"] = json!([60, 61]);
     rt.upd(move |s| {
         s.select_bot("alpha".into());
         s.replace_messages(messages);
@@ -1000,6 +1046,10 @@ fn switching_bots_restores_a_reading_anchor_after_new_messages() {
     }
     assert!(rt.state.chat_away);
     assert!((rect(&rt, "message-15")[1] - y).abs() < 1.0);
+    assert!(rt.has("chat-new-below"));
+    rt.upd(|s| s.select_bot("beta".into()));
+    assert_eq!(rt.state.last_read_entries["alpha"], 60);
+    assert!(rt.no("chat-new-below"));
 }
 
 #[test]
@@ -1833,6 +1883,7 @@ fn cancelling_a_chat_side_corner_drag_preserves_auto_sizing() {
     rt.tap_key("chat-side-tab-terminal");
     let baseline_terminal = rect(&rt, "chat-side");
     rt.tap_key("chat-side-tab-overview");
+    rt.tap_key("chat-side-resize-bottom");
     assert_eq!(rt.state.chat_side_width, 0.0);
     assert_eq!(rt.state.chat_side_height, 0.0);
 

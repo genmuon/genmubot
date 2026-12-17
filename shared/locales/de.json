@@ -500,6 +500,7 @@
     "保存当前布局": "Aktuelles Layout speichern",
     "保存文件没有完成，请重试。": "Die Datei wurde nicht vollständig gespeichert. Versuche es erneut.",
     "保存模板": "Vorlage speichern",
+    "保存的凭据会被删除。使用它的 Bot 需要重新连接此供应商或切换模型。": "Die gespeicherten Zugangsdaten werden gelöscht. Betroffene Bots müssen den Anbieter erneut verbinden oder das Modell wechseln.",
     "保存目录不可用。": "Der Speicherordner ist nicht verfügbar.",
     "保存结果未确认，请检查草稿箱，原稿已保留。": "Das Speichern wurde nicht bestätigt. Sieh in den Entwürfen nach; dein Original bleibt erhalten.",
     "保存邮箱设置": "E-Mail-Einstellungen speichern",

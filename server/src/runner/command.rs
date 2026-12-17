@@ -1407,6 +1407,8 @@ pub(super) const VENDOR_MODEL_SLOTS: [&str; 7] = [
 ];
 /// A model vendor a bot runs on instead of the CLI's own account.
 pub struct Vendor {
+    /// Per-model API formats on this host. Empty keeps normal CLI/API selection.
+    pub protocols: Vec<Protocol>,
     pub company: bool,
     pub id: String,
     pub name: String,
@@ -1919,6 +1921,7 @@ mod command_properties {
             let lease = dir.path().join("leases").join("turn.lease");
 
             let bad_vendor = Vendor {
+                protocols: Vec::new(),
                 company: false,
                 id: hostile_id.clone(),
                 name: "Bad".into(),
@@ -1938,6 +1941,7 @@ mod command_properties {
             );
 
             let vendor = Vendor {
+                protocols: Vec::new(),
                 company: false,
                 id: valid_id.clone(),
                 name: "TestVendor".into(),

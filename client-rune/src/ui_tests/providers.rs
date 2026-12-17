@@ -2,6 +2,136 @@
 use super::*;
 
 #[test]
+fn custom_api_asks_for_a_format_only_after_an_unsuccessful_save() {
+    for (platform, size) in [
+        ("windows", (1180.0, 800.0)),
+        ("macos", (390.0, 740.0)),
+        ("macos", (320.0, 700.0)),
+    ] {
+        let mut s = provider_state();
+        s.boot["platform"] = json!(platform);
+        s.ed("providers-open", "new");
+        s.ed("settings-mobile-reading", "on");
+        s.ed("vendor-url-new", "https://relay.example/service/v1");
+        s.edits.insert(
+            "vendor-key-new".into(),
+            TextEdit::new("fixture-only").secure(),
+        );
+        let mut rt = runtime(s, size);
+        assert!(rt.no("vendor-engine-group-new") && !rt.shows("fixture-only"));
+        rt.tap_key("vendor-save-new");
+        assert!(
+            matches!(last_act(&rt),Some(Action::SaveVendor{id:None,body,computer:None})
+            if body == &json!({"name":"relay.example","base_url":"https://relay.example/service/v1","api_key":"fixture-only"}))
+        );
+        assert!(rt.no("vendor-engine-group-new"));
+
+        // A rejected mutation keeps the draft; a successful one clears it.
+        rt.upd(|s| {
+            s.actions.clear();
+            s.error = Some("这个地址没有模型列表".into());
+        });
+        assert!(rt.has("vendor-engine-new-auto") && !rt.shows("fixture-only"));
+        assert!(rt.find("vendor-engine-new-claude").unwrap().0 < size.0 - 12.0);
+        rt.tap_key("vendor-engine-new-claude");
+        set_ed(&mut rt, "vendor-name-new", "My relay");
+        rt.tap_key("vendor-save-new");
+        assert!(matches!(last_act(&rt),Some(Action::SaveVendor{body,..})
+            if body["engine"] == "claude" && body["name"] == "My relay" && body["api_key"] == "fixture-only"));
+        rt.upd(|s| s.actions.clear());
+        set_ed(&mut rt, "vendor-url-new", "https://next.example/v1");
+        assert!(rt.no("vendor-engine-group-new"));
+        rt.tap_key("vendor-save-new");
+        assert!(matches!(last_act(&rt),Some(Action::SaveVendor{body,..})
+            if body.get("engine").is_none() && body["name"] == "My relay"));
+    }
+}
+
+#[test]
+fn a_saved_custom_api_keeps_its_format_until_the_address_or_key_changes() {
+    let mut s = provider_state();
+    s.panel_cache.get_mut("/providers").unwrap()["vendors"] = json!([{
+        "id":"relay","engine":"claude","name":"Relay","has_key":true,"base_url":"https://relay.example/v1"
+    }]);
+    s.ed("providers-open", "relay");
+    let mut rt = runtime(s, (1180.0, 800.0));
+    assert!(rt.no("vendor-engine-group-relay"));
+    rt.tap_key("vendor-save-relay");
+    assert!(rt.no("vendor-engine-group-relay"));
+    assert!(matches!(last_act(&rt),Some(Action::SaveVendor{body,..})
+        if body["engine"] == "claude" && body["api_key"] == ""));
+    rt.upd(|s| s.actions.clear());
+    set_ed(&mut rt, "vendor-key-relay", "new-credential");
+    rt.tap_key("vendor-save-relay");
+    assert!(matches!(last_act(&rt),Some(Action::SaveVendor{body,..})
+        if body.get("engine").is_none() && body["api_key"] == "new-credential"));
+    rt.upd(|s| s.actions.clear());
+    rt.tap_key("vendor-engine-relay-codex");
+    rt.tap_key("vendor-engine-relay-auto");
+    rt.tap_key("vendor-save-relay");
+    assert!(
+        matches!(last_act(&rt),Some(Action::SaveVendor{body,..}) if body.get("engine").is_none())
+    );
+}
+
+#[test]
+fn a_custom_node_api_defaults_to_discovery_without_changing_its_target() {
+    let mut s = provider_state();
+    let mut target = s.panel_cache["/providers"].clone();
+    target["node_vendors"] = json!(true);
+    s.put("/providers?computer=studio", target);
+    s.put(
+        "/computers",
+        json!({"computers":[{"id":"primary"},{"id":"studio","name":"Studio","online":true}]}),
+    );
+    s.providers_computer = Some("studio".into());
+    s.ed("providers-open", "new");
+    s.ed("vendor-url-new", "https://node.example/v1/messages");
+    let mut rt = runtime(s, (1180.0, 800.0));
+    assert!(rt.no("vendor-engine-group-new"));
+    rt.tap_key("vendor-save-new");
+    assert!(
+        !rt.state
+            .actions
+            .iter()
+            .any(|a| matches!(a, Action::SaveVendor { .. }))
+    );
+    set_ed(&mut rt, "vendor-key-new", "fixture-key");
+    rt.tap_key("vendor-save-new");
+    assert!(
+        matches!(last_act(&rt),Some(Action::SaveVendor{body,computer:Some(id),..})
+        if id == "studio" && body["name"] == "node.example" && body.get("engine").is_none())
+    );
+}
+
+#[test]
+fn a_keyless_custom_endpoint_stays_editable_on_its_execution_node() {
+    let mut s = provider_state();
+    let mut target = s.panel_cache["/providers"].clone();
+    target["node_vendors"] = json!(true);
+    target["vendors"] = json!([{
+        "id":"relay","name":"Local","engine":"codex","base_url":"http://localhost:58351/v1",
+        "models":[{"id":"example","name":"Example"}],"has_key":false,"key_optional":true
+    }]);
+    let groups = crate::composition::models::node_api_groups(
+        &json!({}),
+        &[],
+        target["vendors"].as_array().unwrap(),
+    );
+    assert_eq!(groups[0]["vendor"], "relay");
+    s.put("/providers?computer=studio", target);
+    s.providers_computer = Some("studio".into());
+    s.ed("providers-open", "relay");
+    let mut rt = runtime(s, (1180.0, 800.0));
+    assert!(rt.has("vendor-key-relay") && rt.has("vendor-url-relay"));
+    rt.tap_key("vendor-save-relay");
+    assert!(
+        matches!(last_act(&rt),Some(Action::SaveVendor{body,computer:Some(id),..})
+        if id == "studio" && body["api_key"] == "" && body["name"] == "Local")
+    );
+}
+
+#[test]
 fn api_key_sync_is_explicit_and_remote_api_edits_stay_on_the_selected_node() {
     let mut s = provider_state();
     let source = s.panel_cache.get_mut("/providers").unwrap();
@@ -852,6 +982,20 @@ fn deleting_a_vendor_requires_its_explicit_confirmation() {
     assert!(
         matches!(last_act(&rt),Some(Action::DeleteVendor { id, computer: None })if id=="vendor-test")
     );
+}
+
+#[test]
+fn removing_a_gemini_source_does_not_promise_a_cli_fallback() {
+    for id in ["google", "vertex"] {
+        let mut s = provider_state();
+        let data = s.panel_cache.get_mut("/providers").unwrap();
+        data["vendors"] = json!([{"id":id,"name":id,"engine":"gemini","has_key":true,"models":[]}]);
+        s.ed("providers-open", id);
+        s.ed(format!("vendor-confirm-{id}"), "on");
+        let rt = runtime(s, (390.0, 740.0));
+        assert!(rt.has("vendor-confirmation"));
+        assert!(rt.has_text("保存的凭据会被删除。使用它的 Bot 需要重新连接此供应商或切换模型。"));
+    }
 }
 
 #[test]

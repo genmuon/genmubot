@@ -87,6 +87,7 @@ impl Protocol {
 #[derive(Clone, Debug)]
 struct Config {
     protocol: Protocol,
+    fallback_protocols: Vec<Protocol>,
     base_url: String,
     model: String,
     access: Access,
@@ -193,6 +194,7 @@ pub fn validate_base_url(raw: &str) -> Result<String, String> {
 impl Config {
     fn parse(args: &[String]) -> Result<Self, String> {
         let mut protocol = None;
+        let mut fallback_protocols = Vec::new();
         let mut base_url = None;
         let mut model = None;
         let mut access = None;
@@ -215,12 +217,15 @@ impl Config {
                     .ok_or_else(|| format!("Missing value for {flag}"))
             };
             match flag {
-                "--protocol" => {
+                "--protocol" | "--fallback-protocol" => {
                     let v = next(&mut i)?;
-                    protocol = Some(
-                        Protocol::parse(&v)
-                            .ok_or_else(|| format!("Unsupported api-bridge protocol: {v}"))?,
-                    );
+                    let parsed = Protocol::parse(&v)
+                        .ok_or_else(|| format!("Unsupported api-bridge protocol: {v}"))?;
+                    if flag == "--protocol" {
+                        protocol = Some(parsed);
+                    } else {
+                        fallback_protocols.push(parsed);
+                    }
                 }
                 "--base-url" => base_url = Some(next(&mut i)?),
                 "--model" => model = Some(next(&mut i)?),
@@ -283,6 +288,7 @@ impl Config {
 
         Ok(Self {
             protocol,
+            fallback_protocols,
             base_url,
             model,
             access,
@@ -449,6 +455,13 @@ impl ToolContext {
                 })
             })
             .collect()
+    }
+
+    fn wire_tools(&self, protocol: Protocol) -> Vec<Value> {
+        match protocol {
+            Protocol::Anthropic => self.anthropic_tools(),
+            Protocol::OpenAi | Protocol::Responses => self.openai_tools(protocol),
+        }
     }
 
     fn openai_tools(&self, protocol: Protocol) -> Vec<Value> {
@@ -1287,6 +1300,9 @@ async fn send_sse<Compat, Meta>(
             }
         }
         let detail = extract_error_message(&text, api_key);
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Err(CallError::NotFound(format!("API Error: 404 {detail}")));
+        }
         return Err(CallError::Other(if status.is_success() {
             format!("API Error: unexpected non-SSE response: {detail}")
         } else {
@@ -1861,7 +1877,7 @@ async fn call_openai(
 }
 
 struct ApiAdapter<'a> {
-    config: &'a Config,
+    config: Config,
     workspace: &'a Path,
     api_key: &'a str,
     client: &'a reqwest::Client,
@@ -1895,7 +1911,7 @@ impl ProviderAdapter for ApiAdapter<'_> {
 
     fn call_model<'b>(
         &'b mut self,
-        _iteration: usize,
+        iteration: usize,
         hint: Option<&'static str>,
         _suppress_stream: bool,
         model_call: &'b mut ModelCall,
@@ -1904,37 +1920,57 @@ impl ProviderAdapter for ApiAdapter<'_> {
         Box::pin(async move {
             let reminder = hint.map(|h| format!("{}\n{h}", self.system));
             let instructions = reminder.as_deref().unwrap_or(&self.system);
-            let outcome = match self.config.protocol {
-                Protocol::Anthropic => {
-                    call_anthropic(
-                        self.client,
-                        self.config,
-                        self.api_key,
-                        instructions,
-                        &self.turns,
-                        &self.active_attachments,
-                        &self.tools,
-                        &mut self.anthropic_compat,
-                        model_call,
-                        sink,
-                    )
-                    .await?
+            // Only negotiate while every request was an initial HTTP 404. An
+            // option retry, interrupted stream or tool call locks the format.
+            let mut fallback = self.config.fallback_protocols.iter().copied();
+            let mut negotiate = iteration == 0 && model_call.requests == 0;
+            let outcome = loop {
+                let before = model_call.requests;
+                let result = match self.config.protocol {
+                    Protocol::Anthropic => {
+                        call_anthropic(
+                            self.client,
+                            &self.config,
+                            self.api_key,
+                            instructions,
+                            &self.turns,
+                            &self.active_attachments,
+                            &self.tools,
+                            &mut self.anthropic_compat,
+                            model_call,
+                            sink,
+                        )
+                        .await
+                    }
+                    Protocol::OpenAi | Protocol::Responses => {
+                        call_openai(
+                            self.client,
+                            &self.config,
+                            self.api_key,
+                            instructions,
+                            &self.turns,
+                            &self.active_attachments,
+                            &self.tools,
+                            &mut self.openai_compat,
+                            model_call,
+                            sink,
+                        )
+                        .await
+                    }
+                };
+                negotiate &= model_call.requests == before + 1;
+                if let (true, Err(CallError::NotFound(_)), Some(protocol)) =
+                    (negotiate, &result, fallback.next())
+                {
+                    self.config.protocol = protocol;
+                    self.tools = self.tool_ctx.wire_tools(protocol);
+                    self.prefix_bytes = self
+                        .system
+                        .len()
+                        .saturating_add(crate::bridge_extras::json_entries_bytes(&self.tools));
+                    continue;
                 }
-                Protocol::OpenAi | Protocol::Responses => {
-                    call_openai(
-                        self.client,
-                        self.config,
-                        self.api_key,
-                        instructions,
-                        &self.turns,
-                        &self.active_attachments,
-                        &self.tools,
-                        &mut self.openai_compat,
-                        model_call,
-                        sink,
-                    )
-                    .await?
-                }
+                break result?;
             };
             let step_text: String = outcome
                 .blocks
@@ -2043,7 +2079,7 @@ impl ProviderAdapter for ApiAdapter<'_> {
     ) -> LocalBoxFuture<'b, (AdapterToolReply<Self::ToolRecord>, UsageTotals)> {
         Box::pin(async move {
             let (content, is_error, sub_usage) = run_spawn_subagent(
-                self.config,
+                &self.config,
                 self.workspace,
                 self.api_key,
                 self.client,
@@ -2100,8 +2136,8 @@ impl ProviderAdapter for ApiAdapter<'_> {
         &'b mut self,
         session_id: &'b str,
     ) -> LocalBoxFuture<'b, Result<bool, String>> {
-        let sessions_dir = self.config.sessions_dir.as_deref();
         Box::pin(async move {
+            let sessions_dir = self.config.sessions_dir.as_deref();
             progress::follow_up(
                 self.tool_ctx.proxy.as_ref(),
                 &mut self.turns,
@@ -2136,6 +2172,7 @@ async fn run_spawn_subagent(
 ) -> (String, bool, UsageTotals) {
     let sub_config = Config {
         protocol: parent_config.protocol,
+        fallback_protocols: Vec::new(),
         base_url: parent_config.base_url.clone(),
         model: parent_config.model.clone(),
         access: Access::ReadOnly,
@@ -2251,10 +2288,7 @@ fn execute_run_inner<'a>(
             tool_ctx.allow_web,
             subagent_depth,
         );
-        let tools = match config.protocol {
-            Protocol::Anthropic => tool_ctx.anthropic_tools(),
-            Protocol::OpenAi | Protocol::Responses => tool_ctx.openai_tools(config.protocol),
-        };
+        let tools = tool_ctx.wire_tools(config.protocol);
         let prefix_bytes = system
             .len()
             .saturating_add(crate::bridge_extras::json_entries_bytes(&tools));
@@ -2270,7 +2304,7 @@ fn execute_run_inner<'a>(
         });
 
         let mut adapter = ApiAdapter {
-            config,
+            config: config.clone(),
             workspace,
             api_key,
             client,

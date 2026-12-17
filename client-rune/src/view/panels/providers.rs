@@ -405,9 +405,8 @@ pub fn clear_node_edits(s: &mut State) {
 }
 
 pub(crate) fn clear_session_edits(s: &mut State) {
-    s.edits.retain(|key, _| {
-        !node_edit(key) || key.starts_with("vendor-name-") || key.starts_with("vendor-engine-")
-    });
+    s.edits
+        .retain(|key, _| !node_edit(key) || key.starts_with("vendor-name-"));
 }
 
 fn node_edit(key: &str) -> bool {
@@ -467,7 +466,7 @@ fn listing(s: &State, k: &Kit, mobile: bool) -> El {
         .flatten()
         .filter(|preset| {
             preset["id"] != vendor::OPENCODE_CONSOLE
-                && (local_presets || !vendor::is_key_optional_vendor(preset))
+                && (local_presets || !vendor::is_local_preset(preset))
         })
         .map(|preset| {
             let saved = vendors.and_then(|items| items.iter().find(|v| v["id"] == preset["id"]));
@@ -480,7 +479,7 @@ fn listing(s: &State, k: &Kit, mobile: bool) -> El {
                 .into_iter()
                 .flatten()
                 .filter(|v| {
-                    (local_presets || !vendor::is_key_optional_vendor(v))
+                    (local_presets || !vendor::is_local_preset(v))
                         && !presets.is_some_and(|items| items.iter().any(|p| p["id"] == v["id"]))
                 })
                 .map(|saved| (Some(saved), None)),
@@ -831,7 +830,7 @@ fn more_menu(s: &State, k: &Kit) -> Option<[El; 2]> {
         let is_preset = data["presets"]
             .as_array()
             .is_some_and(|items| items.iter().any(|p| p["id"] == open));
-        let key_optional = vendor::is_key_optional_vendor(saved_vendor);
+        let key_optional = vendor::is_local_preset(saved_vendor);
         let has_key = saved_vendor["has_key"] == true;
         let unsaved = vendor::pending_changes(s, &id);
         if has_key
@@ -960,7 +959,7 @@ fn unlisted_vendors<'a>(s: &State, data: &'a Value) -> (Vec<&'a Value>, bool) {
         .flatten()
         .filter(|preset| {
             preset["id"] != vendor::OPENCODE_CONSOLE
-                && (local_presets || !vendor::is_key_optional_vendor(preset))
+                && (local_presets || !vendor::is_local_preset(preset))
         })
         .filter(|preset| preset["id"] != open)
         .filter(|preset| !preset["id"].as_str().is_some_and(|id| PINNED.contains(&id)))

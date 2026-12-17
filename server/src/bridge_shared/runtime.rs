@@ -1041,13 +1041,17 @@ pub(crate) struct ToolResultBlock {
 pub(crate) enum CallError {
     Interrupted(String),
     ContextLength(String),
+    NotFound(String),
     Other(String),
 }
 
 impl CallError {
     pub(crate) fn into_message(self) -> String {
         match self {
-            Self::ContextLength(msg) | Self::Interrupted(msg) | Self::Other(msg) => msg,
+            Self::ContextLength(msg)
+            | Self::Interrupted(msg)
+            | Self::NotFound(msg)
+            | Self::Other(msg) => msg,
         }
     }
 }

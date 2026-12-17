@@ -9,18 +9,31 @@ async fn vendor_reply(
     status: u16,
     body: &'static str,
 ) -> (String, tokio::task::JoinHandle<String>) {
+    vendor_replies(vec![(status, body)]).await
+}
+async fn vendor_replies(
+    replies: Vec<(u16, &'static str)>,
+) -> (String, tokio::task::JoinHandle<String>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
     let served = tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let mut seen = vec![0; 4096];
-        let n = stream.read(&mut seen).await.unwrap();
-        let reply = format!(
-            "HTTP/1.1 {status} Reply\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        stream.write_all(reply.as_bytes()).await.unwrap();
-        String::from_utf8_lossy(&seen[..n]).into_owned()
+        let mut requests = String::new();
+        for (status, body) in replies {
+            let (mut stream, _) =
+                tokio::time::timeout(std::time::Duration::from_secs(5), listener.accept())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let mut seen = vec![0; 4096];
+            let n = stream.read(&mut seen).await.unwrap();
+            let reply = format!(
+                "HTTP/1.1 {status} Reply\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(reply.as_bytes()).await.unwrap();
+            requests.push_str(&String::from_utf8_lossy(&seen[..n]));
+        }
+        requests
     });
     (url, served)
 }
@@ -66,9 +79,12 @@ async fn failed_personal_credential_changes_leave_the_vendor_and_selection_consi
         .unwrap();
     let moved = dir.path().join("credentials-moved");
     std::fs::rename(&credential_dir, &moved).unwrap();
+    let revisions = || (a.sync.bots_revision(), a.sync.chat_revision("b"));
+    let initial = revisions();
     assert!(delete_vendor(State(a.clone()), Path(id.into()))
         .await
         .is_err());
+    assert_eq!(revisions(), initial);
     assert_eq!(count(), 1);
     assert_eq!(
         bot_config::model_choice(&a.db(), "b").vendor.as_deref(),
@@ -81,6 +97,7 @@ async fn failed_personal_credential_changes_leave_the_vendor_and_selection_consi
         .unwrap();
     assert_eq!(count(), 0);
     assert!(bot_config::model_choice(&a.db(), "b").vendor.is_none());
+    assert_eq!(revisions(), (initial.0 + 1, initial.1 + 1));
 }
 
 #[test]
@@ -407,6 +424,317 @@ async fn local_model_discovery_uses_the_generation_prefix() {
             format!("{root}{prefix}/chat/completions")
         );
     }
+}
+
+#[tokio::test]
+async fn loopback_catalogue_keys_bypass_the_system_proxy() {
+    // A child owns the proxy environment and the process-wide HTTP client.
+    if std::env::var_os("GENMUBOT_TEST_MODEL_PROXY").is_none() {
+        let proxy = region("502 Bad Gateway", "{}").await;
+        let status = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .arg("loopback_catalogue_keys_bypass_the_system_proxy")
+            .env("GENMUBOT_TEST_MODEL_PROXY", "1")
+            .env("http_proxy", &proxy)
+            .env("HTTP_PROXY", &proxy)
+            .env("no_proxy", "unrelated.invalid")
+            .env("NO_PROXY", "unrelated.invalid")
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    for (engine, header) in [
+        ("codex", "authorization: bearer fixture-key"),
+        ("claude", "x-api-key: fixture-key"),
+    ] {
+        let (url, served) = vendor_stub(r#"{"data":[{"id":"chat"}]}"#).await;
+        let models = probe_custom(engine, &url, "fixture-key").await.unwrap();
+        assert_eq!(models[0]["id"], "chat");
+        assert!(served.await.unwrap().to_ascii_lowercase().contains(header));
+    }
+}
+
+#[tokio::test]
+async fn automatic_catalogue_discovery_only_retries_format_errors() {
+    const LIST: &str = r#"{"data":[{"id":"chat"}]}"#;
+    let auto = VendorForm {
+        api_key: "fixture-key".into(),
+        ..Default::default()
+    };
+    for (code, body) in [
+        (400, "{}"),
+        (401, "{}"),
+        (403, "{}"),
+        (404, "{}"),
+        (405, "{}"),
+        (422, "{}"),
+        (200, "not-json"),
+        (200, "{}"),
+        (200, r#"{"data":[]}"#),
+        (200, r#"{"data":[{"id":"fixture-key"}]}"#),
+    ] {
+        let (url, served) = vendor_replies(vec![(code, body), (200, LIST)]).await;
+        let mut engine = String::new();
+        let list = auto
+            .discover_custom(&mut engine, &format!("{url}/gateway/v1"), "fixture-key")
+            .await
+            .unwrap();
+        assert_eq!(engine, "claude");
+        assert_eq!(list[0]["id"], "chat");
+        let requests = served.await.unwrap().to_ascii_lowercase();
+        let (first, second) = requests.split_once("\r\n\r\n").unwrap();
+        assert!(first.starts_with("get /gateway/v1/models "));
+        assert!(first.contains("authorization: bearer fixture-key"));
+        assert!(second.starts_with("get /gateway/v1/models?limit=1000 "));
+        assert!(second.contains("x-api-key: fixture-key"));
+        assert_eq!(requests.matches("fixture-key").count(), 2);
+    }
+    for status in [302, 408, 429, 500, 503] {
+        let (url, served) = vendor_reply(status, "{}").await;
+        let mut engine = String::new();
+        let reason = auto
+            .discover_custom(&mut engine, &url, "fixture-key")
+            .await
+            .unwrap_err();
+        assert!(reason.contains(&status.to_string()));
+        assert!(engine.is_empty());
+        assert!(served.await.unwrap().starts_with("GET /v1/models "));
+    }
+    for (suffix, engine, expected) in [
+        ("/v1/messages", "", "GET /v1/models?limit=1000 "),
+        ("/v1/chat/completions", "", "GET /v1/models "),
+        ("/v1/responses", "", "GET /v1/models "),
+        ("/v1", "claude", "GET /v1/models?limit=1000 "),
+        ("/v1", "codex", "GET /v1/models "),
+    ] {
+        let (url, served) = vendor_reply(401, "{}").await;
+        let mut selection = engine.to_owned();
+        assert_eq!(
+            VendorForm {
+                engine: engine.into(),
+                ..Default::default()
+            }
+            .discover_custom(&mut selection, &format!("{url}{suffix}"), "fixture-key")
+            .await
+            .unwrap_err(),
+            KEY_REJECTED
+        );
+        assert_eq!(selection, engine);
+        assert!(served.await.unwrap().starts_with(expected));
+    }
+}
+
+#[tokio::test]
+async fn automatic_saves_reuse_the_detected_format_and_never_install_a_failed_draft() {
+    let (a, _dir) = crate::tests::with_bot();
+    let (url, served) = vendor_replies(vec![(401, "{}"), (404, "{}")]).await;
+    let auto = |url: &str| VendorForm {
+        base_url: format!("{url}/v1"),
+        api_key: "fixture-key".into(),
+        ..Default::default()
+    };
+    assert!(create_vendor(State(a.clone()), Json(auto(&url)))
+        .await
+        .is_err());
+    served.await.unwrap();
+    assert!(vendor_rows(&a, &a.db()).unwrap().is_empty());
+    assert!(a.connectors.store.ids("vendor:").is_empty());
+
+    let list = r#"{"data":[{"id":"claude-opus"}]}"#;
+    let (url, served) = vendor_replies(vec![
+        (401, "{}"),
+        (200, list), // Initial discovery
+        (200, list), // Rename
+        (200, list), // The new key accepts the previous format
+        (401, "{}"),
+        (200, list), // The next key requires the other format
+        (200, list), // The owner corrects the format explicitly
+    ])
+    .await;
+    let saved = create_vendor(State(a.clone()), Json(auto(&url)))
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(saved["name"], "127.0.0.1");
+    assert_eq!(saved["engine"], "claude");
+    assert!(!saved.to_string().contains("fixture-key"));
+    let id = saved["id"].as_str().unwrap();
+    let mut refresh = auto(&url);
+    refresh.api_key.clear();
+    refresh.name = "Custom".into();
+    let refreshed = save_vendor(&a, id, refresh).await.unwrap().0;
+    assert_eq!(refreshed["engine"], "claude");
+    assert_eq!(refreshed["name"], "Custom");
+    a.db()
+        .execute(
+            "INSERT INTO bot_metadata(bot_id,vendor,model) VALUES('b',?1,'claude-opus')
+         ON CONFLICT(bot_id) DO UPDATE SET vendor=excluded.vendor,model=excluded.model",
+            [id],
+        )
+        .unwrap();
+    let mut rotated = auto(&url);
+    rotated.api_key = "rotated-key".into();
+    let same = save_vendor(&a, id, rotated).await.unwrap().0;
+    assert_eq!(same["engine"], "claude");
+    let choice = bot_config::model_choice(&a.db(), "b");
+    assert_eq!(choice.vendor.as_deref(), Some(id));
+    assert_eq!(choice.model.as_deref(), Some("claude-opus"));
+    let mut replaced = auto(&url);
+    replaced.api_key = "other-key".into();
+    a.db()
+        .execute_batch(
+            "UPDATE bots SET provider='claude' WHERE id='b';
+         INSERT INTO bot_threads(id,bot_id) VALUES('tab','b');
+         INSERT INTO thread_models(thread_id,provider,vendor,model)
+            SELECT 'tab','claude',vendor,model FROM bot_metadata WHERE bot_id='b';",
+        )
+        .unwrap();
+    let before = a.sync.chat_revision("b");
+    let saved = save_vendor(&a, id, replaced).await.unwrap().0;
+    assert_eq!(a.sync.chat_revision("b"), before + 1);
+    assert_eq!(saved["engine"], "codex");
+    {
+        let c = a.db();
+        let choice = bot_config::model_choice(&c, "b");
+        assert_eq!(choice.vendor.as_deref(), Some(id));
+        assert_eq!(choice.model.as_deref(), Some("claude-opus"));
+        for sql in [
+            "SELECT provider FROM bots WHERE id='b'",
+            "SELECT provider FROM thread_models WHERE thread_id='tab'",
+        ] {
+            assert_eq!(
+                c.query_row(sql, [], |r| r.get::<_, String>(0)).unwrap(),
+                "codex"
+            );
+        }
+    }
+    let mut manual = auto(&url);
+    manual.engine = "claude".into();
+    manual.api_key.clear();
+    assert_eq!(
+        save_vendor(&a, id, manual).await.unwrap_err().0,
+        StatusCode::BAD_REQUEST
+    );
+    let mut manual = auto(&url);
+    manual.engine = "claude".into();
+    let corrected = save_vendor(&a, id, manual).await.unwrap().0;
+    assert_eq!(corrected["engine"], "claude");
+    assert_eq!(
+        bot_config::model_choice(&a.db(), "b").vendor.as_deref(),
+        Some(id)
+    );
+    assert_eq!(
+        a.db()
+            .query_row(
+                "SELECT provider FROM thread_models WHERE thread_id='tab'",
+                [],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+        "claude"
+    );
+    let requests = served.await.unwrap().to_ascii_lowercase();
+    assert_eq!(requests.matches("authorization:").count(), 2);
+    assert!(requests.contains("authorization: bearer other-key"));
+    assert!(requests.contains("x-api-key: rotated-key"));
+    assert_eq!(requests.matches("x-api-key:").count(), 5);
+    let mut changed = auto("https://other.example");
+    changed.api_key.clear();
+    assert_eq!(
+        save_vendor(&a, id, changed).await.unwrap_err().0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        vendor_rows(&a, &a.db()).unwrap()[0]["base_url"],
+        saved["base_url"]
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn company_auto_discovery_returns_a_concrete_provider_and_filters_echoed_secrets() {
+    let (url, served) = vendor_replies(vec![
+        (403, "{}"),
+        (200, r#"{"data":[{"id":"ok"},{"id":"fixture-key"}]}"#),
+    ])
+    .await;
+    let form: VendorForm =
+        serde_json::from_value(json!({"base_url":url,"api_key":"fixture-key"})).unwrap();
+    let (name, engine, _, _, models) = probe_company_custom_vendor(&form, None, None, None)
+        .await
+        .unwrap();
+    assert_eq!((name.as_str(), engine.as_str()), ("127.0.0.1", "claude"));
+    let models = models.unwrap();
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0]["id"], "ok");
+    served.await.unwrap();
+}
+
+#[tokio::test]
+async fn mixed_models_only_override_custom_shared_api_bases() {
+    use crate::api_bridge::Protocol::{Anthropic, OpenAi};
+    for (engine, expected) in [("claude", Anthropic), ("codex", OpenAi)] {
+        let (url, served) = vendor_stub(
+            r#"{"data":[
+            {"id":"both","supported_endpoint_types":["openai","anthropic"]},
+            {"id":"alias","supported_endpoint_types":["https://other.example"]},
+            {"id":"anthropic/Claude-Opus-5-5"},{"id":"openai/GPT-6.3-Astra"}
+        ]}"#,
+        )
+        .await;
+        let models = probe_custom(engine, &format!("{url}/v1"), "fixture-key")
+            .await
+            .unwrap();
+        served.await.unwrap();
+        let route = |id| relay_protocols(engine, id, &models).first().copied();
+        assert_eq!(route("both"), Some(expected));
+        assert_eq!(relay_protocols(engine, "both", &models).len(), 2);
+        for id in ["gpt6.3", "openai/GPT-6.3-Astra", "GPT_6"] {
+            assert_eq!(route(id), Some(OpenAi));
+        }
+        assert_eq!(route("anthropic/Claude-Opus-5-5"), Some(Anthropic));
+        if engine == "codex" {
+            for id in [
+                "anthropic/Claude-Opus-5-5",
+                "Opus5.5",
+                "sonnet-5",
+                "haiku_5",
+            ] {
+                assert_eq!(route(id), Some(Anthropic));
+            }
+        }
+        for id in ["alias", "not-gpt-6", "gptish", "claudette", "opusplus"] {
+            assert_eq!(route(id), Some(expected));
+        }
+        for url in [
+            "https://models.example",
+            "https://models.example/",
+            "https://models.example/relay/v1/",
+        ] {
+            assert!(shared_api("custom", engine, url));
+        }
+        for url in [
+            "https://models.example/v1/messages",
+            "https://models.example/v1/chat/completions",
+            "https://models.example/v1/responses",
+            "https://models.example/anthropic",
+            "https://api.anthropic.com",
+            "https://api.openai.com",
+            "https://api.openai.com/v1",
+            "https://api.anthropic.com/v1",
+        ] {
+            assert!(!shared_api("custom", engine, url));
+        }
+        for preset in PRESETS {
+            assert!(!shared_api(preset.id, engine, "https://models.example/v1"));
+        }
+    }
+    assert_eq!(
+        relay_protocols("codex", "gpt-6", &[json!({"id":"gpt-6"})]),
+        [OpenAi, crate::api_bridge::Protocol::Responses, Anthropic]
+    );
+    assert!(!shared_api("custom", "gemini", "https://models.example/v1"));
 }
 
 #[tokio::test]
@@ -870,6 +1198,42 @@ async fn google_distinguishes_key_rejection_from_other_http_errors() {
 }
 
 #[test]
+fn only_a_retired_catalogue_default_moves_to_the_next_model() {
+    let (a, _dir) = crate::tests::with_bot();
+    let c = a.db();
+    c.execute_batch(
+        r#"INSERT INTO model_vendors(id,name,engine,base_url,models) VALUES
+           ('local','Local','codex','http://127.0.0.2/v1','[{"id":"old"},{"id":"selected"}]');
+           INSERT OR REPLACE INTO bot_metadata(bot_id,vendor,model) VALUES ('b','local','selected');
+           INSERT INTO bot_threads(id,bot_id) VALUES('tab','b');
+           INSERT INTO thread_models(thread_id,provider,vendor,model) VALUES('tab','codex','local','old');"#
+    ).unwrap();
+    assert!(cat_vendor_candidates(&a, &c)
+        .iter()
+        .any(|(id, _, _)| id == "local"));
+    let next = [json!({"id":"new"})];
+    assert!(refresh_vendor_choices(&c, "local", &[]).unwrap().is_empty());
+    let affected = refresh_vendor_choices(&c, "local", &next).unwrap();
+    assert_eq!(affected, BTreeSet::from(["b".to_owned()]));
+    assert_eq!(
+        bot_config::model_choice(&c, "b").model.as_deref(),
+        Some("selected")
+    );
+    assert_eq!(
+        c.query_row(
+            "SELECT model FROM thread_models WHERE thread_id='tab'",
+            [],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "new"
+    );
+    assert!(refresh_vendor_choices(&c, "local", &next)
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
 fn a_google_refresh_repairs_local_choices_without_touching_other_sources() {
     let (a, _root) = crate::tests::with_bot();
     let c = a.db();
@@ -897,13 +1261,13 @@ fn a_google_refresh_repairs_local_choices_without_touching_other_sources() {
             .model
             .unwrap()
     };
-    refresh_google_choices(&c, &[]).unwrap();
+    refresh_vendor_choices(&c, GOOGLE, &[]).unwrap();
     assert_eq!(selected("b"), "gemini-2.5-flash-lite");
     let models = [
         json!({"id":"gemini-4-argon"}),
         json!({"id":"gemini-selected"}),
     ];
-    refresh_google_choices(&c, &models).unwrap();
+    refresh_vendor_choices(&c, GOOGLE, &models).unwrap();
     assert_eq!(selected("b"), "gemini-selected");
     assert_eq!(tab("tab"), "gemini-selected");
     assert_eq!(tab("custom"), "gemini-2.5-pro");
@@ -1585,6 +1949,53 @@ fn the_page_shows_the_last_answers_and_asks_again_only_when_due() {
     assert!(!keep(&mut heard, 3, &stale, start + RECHECK));
     assert_eq!(heard.found["claude"].signed_in, Some(true));
 }
+#[tokio::test]
+async fn a_public_catalogue_cannot_enable_a_keyless_remote_vendor() {
+    let (a, _dir) = crate::tests::with_bot();
+    let form = VendorForm {
+        base_url: "https://models.example/v1".into(),
+        ..Default::default()
+    };
+    assert_eq!(
+        create_vendor(State(a), Json(form)).await.unwrap_err().0,
+        StatusCode::BAD_REQUEST
+    );
+}
+
+#[tokio::test]
+async fn antigravity_login_cannot_outlive_its_models_probe() {
+    let cache = Mutex::new(Heard::default());
+    let old = vec![json!({"id":"signed-in"})];
+    let at = Instant::now() - RECHECK;
+    for provider in ["antigravity", "claude"] {
+        cache
+            .lock()
+            .unwrap()
+            .models
+            .insert(provider, (at, old.clone()));
+        let models = remembered_in(&cache, provider, async { vec![] }).await;
+        assert_eq!(models.is_empty(), provider == "antigravity");
+    }
+    assert!(!cache.lock().unwrap().models.contains_key("antigravity"));
+    let login = Some(std::time::SystemTime::now());
+    {
+        let mut heard = cache.lock().unwrap();
+        heard.check_antigravity(login);
+        heard.models.insert("antigravity", (at, old.clone()));
+        heard.found.insert("antigravity".into(), Found::default());
+        heard.check_antigravity(login);
+    }
+    assert_eq!(
+        remembered_in(&cache, "antigravity", async { vec![] }).await,
+        old
+    );
+    let mut heard = cache.lock().unwrap();
+    heard.check_antigravity(None);
+    assert!(!heard.models.contains_key("antigravity"));
+    assert!(!heard.found.contains_key("antigravity"));
+    assert!(heard.models.contains_key("claude"));
+}
+
 #[tokio::test]
 async fn a_model_lookup_discarded_by_sign_in_cannot_populate_the_new_cache() {
     let cache = Mutex::new(Heard {

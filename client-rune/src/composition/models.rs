@@ -274,9 +274,13 @@ fn runs(cli: &Value) -> bool {
     cli["installed"] == true && cli["enabled"] == true
 }
 
-/// Whether a vendor preset or saved vendor does not require an API key (e.g. local Ollama / LM Studio).
+/// Custom loopback APIs can also be keyless, but still have editable custom settings.
+pub fn is_local_preset(vendor: &Value) -> bool {
+    matches!(vendor["id"].as_str(), Some("ollama" | "lmstudio"))
+}
+
 pub fn is_key_optional_vendor(vendor: &Value) -> bool {
-    vendor["key_optional"] == true || matches!(vendor["id"].as_str(), Some("ollama" | "lmstudio"))
+    vendor["key_optional"] == true || is_local_preset(vendor)
 }
 
 /// Whether a saved vendor satisfies credential readiness (has a saved key or is key-optional).

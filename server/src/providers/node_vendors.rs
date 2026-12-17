@@ -148,12 +148,34 @@ impl NodeVendor {
         row["name"] = json!(v.name);
         row["base_url"] = json!(v.base_url);
         row["has_key"] = json!(!v.api_key.is_empty());
+        row["key_optional"] = json!(v.api_key.is_empty() && key_optional(&v.id, &v.base_url));
         row["error"] = json!(self.error);
         if let Some(synced) = &v.synced {
             row["synced"] = json!(synced);
         }
         add_choices(&mut row, Some(&json!(self.choices)));
         row
+    }
+
+    // Only the primary consumes this part of a successful save or copy.
+    // Neither credentials nor the previous catalogue travel back with it.
+    fn note_changes(&self, next: &SyncVendor, reply: &mut Value) {
+        let v = &self.vendor;
+        if v.id != next.id || v.base_url != next.base_url || next.models.is_empty() {
+            return;
+        }
+        if v.engine != next.engine {
+            reply["changes"][&v.id]["rebind"] = json!(true);
+        }
+        let choices = json!(self.choices);
+        if let Some(old) = preferred_vendor_model(&v.models, Some(&choices), false)
+            .filter(|old| retired_default(old, &next.models, &choices))
+            .filter(|old| next.api_key.is_empty() || !old.contains(&next.api_key))
+        {
+            reply["changes"][&v.id]["old"] = json!(old);
+            reply["changes"][&v.id]["next"] =
+                json!(preferred_vendor_model(&next.models, Some(&choices), false));
+        }
     }
 }
 
@@ -205,8 +227,7 @@ fn identity(id: &str, form: &VendorForm) -> Result<(String, String, String), Api
             preset.regions[0].0.into(),
         ));
     }
-    let (name, engine, url) = form.custom(&[crate::port()])?;
-    Ok((name.into(), engine.into(), url))
+    form.custom(&[crate::port()])
 }
 
 pub(super) async fn save(a: &App, node: &NodeContext, id: String, form: VendorForm) -> ApiResult {
@@ -223,7 +244,7 @@ async fn discover(
     if a.desktop_primary.is_some() && scoped_preset(&id).is_none() {
         return Err(bad(SCOPED_VENDOR_ONLY));
     }
-    let (name, engine, mut base_url) = identity(&id, &form)?;
+    let (name, mut engine, mut base_url) = identity(&id, &form)?;
     let slot = slot(&node.0, &id);
     let old = a.node_providers.get(&slot);
     let previous = old.as_ref().and_then(NodeVendor::read);
@@ -239,14 +260,19 @@ async fn discover(
     };
     let key = form.api_key.trim();
     valid_vendor_key(&id, key, false)?;
-    if key.is_empty()
-        && !PRESETS.iter().any(|p| p.id == id)
-        && previous.as_ref().is_some_and(|old| {
-            !old.vendor.api_key.is_empty()
-                && (old.vendor.base_url != base_url || old.vendor.engine != engine)
-        })
-    {
-        return Err(bad("更换供应商地址时请重新输入 API Key"));
+    let preset = PRESETS.iter().find(|p| p.id == id);
+    if preset.is_none() {
+        if let Some(old) = &previous {
+            let same = VendorForm::reuse_target(
+                &mut engine,
+                &base_url,
+                &old.vendor.engine,
+                &old.vendor.base_url,
+            );
+            if key.is_empty() && !old.vendor.api_key.is_empty() && !same {
+                return Err(bad("更换供应商地址时请重新输入 API Key"));
+            }
+        }
     }
     let api_key = if key.is_empty() {
         previous
@@ -256,17 +282,18 @@ async fn discover(
     } else {
         key.to_owned()
     };
-    let preset = PRESETS.iter().find(|p| p.id == id);
     valid_vendor_key(&id, &api_key, false)?;
+    if api_key.is_empty() && !key_optional(&id, &base_url) {
+        return Err(bad("API Key 无效"));
+    }
     let discovered = match preset {
         Some(preset) => {
             let (region, listed) = find_region(preset, &api_key).await;
             base_url = region.to_owned();
-            listed
+            listed.and_then(|models| checked_models(models, &api_key))
         }
-        None => probe_custom(&engine, &base_url, &api_key).await,
-    }
-    .and_then(|models| checked_models(models, &api_key));
+        None => form.discover_custom(&mut engine, &base_url, &api_key).await,
+    };
     let (models, error) = match discovered {
         Ok(models) => (models, None),
         Err(error) => {
@@ -275,7 +302,9 @@ async fn discover(
                     && (preset.is_some() || v.vendor.base_url == base_url)
                     && v.vendor.api_key == api_key
             });
-            if unchanged.is_none() && (previous.is_some() || error == KEY_REJECTED) {
+            if engine.is_empty()
+                || (unchanged.is_none() && (previous.is_some() || error == KEY_REJECTED))
+            {
                 return Err(conflict(&error));
             }
             let models = unchanged
@@ -287,17 +316,22 @@ async fn discover(
             (models, Some(error))
         }
     };
+    let updated = SyncVendor {
+        id,
+        name,
+        engine,
+        base_url,
+        api_key,
+        models,
+        synced,
+        replaces: None,
+    };
+    let mut reply = Value::Null;
+    if let Some(old) = previous.as_ref().filter(|_| error.is_none()) {
+        old.note_changes(&updated, &mut reply);
+    }
     let vendor = NodeVendor {
-        vendor: SyncVendor {
-            id,
-            name,
-            engine,
-            base_url,
-            api_key,
-            models,
-            synced,
-            replaces: None,
-        },
+        vendor: updated,
         error,
         choices: previous.map(|old| old.choices).unwrap_or_default(),
     };
@@ -317,7 +351,11 @@ async fn discover(
         if vendor.vendor.id == GOOGLE {
             a.probes.bump_vendor_version(&slot);
         }
-        Ok(Json(vendor.row()))
+        let mut row = vendor.row();
+        if let Some(changes) = reply.get_mut("changes") {
+            row["changes"] = changes.take();
+        }
+        Ok(Json(row))
     })
 }
 
@@ -400,11 +438,12 @@ pub async fn import(
         if a.desktop_primary.is_some() && scoped_preset(&v.id).is_none() {
             return Err(bad(SCOPED_VENDOR_ONLY));
         }
-        if v.engine != engine || !allowed {
+        if v.name.trim().is_empty() || engine.is_empty() || v.engine != engine || !allowed {
             return Err(bad("无效的供应商地址"));
         }
     }
     node.save(&a, || {
+        let mut reply = json!({"copied":copied});
         store
             .update_entries("", |entries| {
                 for mut vendor in vendors {
@@ -423,6 +462,9 @@ pub async fn import(
                     {
                         return Err(CHANGED_ADDRESS.into());
                     }
+                    if let Some(previous) = &prior {
+                        previous.note_changes(&vendor, &mut reply);
+                    }
                     NodeVendor {
                         vendor,
                         error: None,
@@ -439,7 +481,7 @@ pub async fn import(
                     ApiError(StatusCode::INTERNAL_SERVER_ERROR, "没能保存".into())
                 }
             })?;
-        Ok(Json(json!({"copied":copied})))
+        Ok(Json(reply))
     })
 }
 
@@ -562,8 +604,7 @@ pub fn node_launch(
         .filter(|node| {
             node.vendor.engine == engine
                 && valid_vendor_key(&node.vendor.id, &node.vendor.api_key, false).is_ok()
-                && (!node.vendor.api_key.is_empty()
-                    || !PRESETS.iter().any(|preset| preset.id == id))
+                && (!node.vendor.api_key.is_empty() || key_optional(id, &node.vendor.base_url))
                 && (a.desktop_primary.is_none()
                     || (!node.vendor.api_key.is_empty() && scoped_vendor(&node.vendor)))
         })
@@ -592,7 +633,14 @@ pub fn node_launch(
         }
     }
     let vendor = saved.vendor;
+    let protocols = match choice.model.as_deref() {
+        Some(model) if vendors::shared_api(&vendor.id, engine, &vendor.base_url) => {
+            vendors::relay_protocols(engine, model, &vendor.models)
+        }
+        _ => Vec::new(),
+    };
     Ok(runner::Vendor {
+        protocols,
         id: vendor.id,
         name: vendor.name,
         base_url: vendor.base_url,
@@ -600,6 +648,61 @@ pub fn node_launch(
         company: false,
         version: 0,
     })
+}
+
+#[test]
+fn a_node_save_only_moves_its_own_verified_default() {
+    let (a, _dir) = crate::tests::with_bot();
+    a.db().execute_batch(
+        "CREATE TABLE IF NOT EXISTS bot_computers(bot_id TEXT PRIMARY KEY,computer TEXT NOT NULL);
+         INSERT INTO bots(id,name,provider,project) VALUES ('away','Away','codex','away');
+         INSERT INTO bot_computers VALUES('away','desktop');
+         INSERT OR REPLACE INTO bot_metadata(bot_id,vendor,model) VALUES
+           ('b','mine','old'),('away','mine','old');
+         INSERT INTO bot_threads(id,bot_id) VALUES ('tab','away');
+         INSERT INTO thread_models(thread_id,provider,vendor,model) VALUES ('tab','codex','mine','old');"
+    ).unwrap();
+    let mut before: NodeVendor = serde_json::from_value(json!({
+        "vendor":{"id":"mine","name":"Source","engine":"codex","base_url":"https://example.test/v1",
+                  "api_key":"first-key","models":[{"id":"old"}]},"choices":{}
+    }))
+    .unwrap();
+    let mut next: SyncVendor = serde_json::from_value(json!({
+        "id":"mine","name":"Source","engine":"claude","base_url":"https://another.test/v1",
+        "api_key":"next-key","models":[{"id":"new"}]
+    }))
+    .unwrap();
+    let mut reply = Value::Null;
+    before.note_changes(&next, &mut reply);
+    assert!(reply.is_null());
+    next.base_url.clone_from(&before.vendor.base_url);
+    before.note_changes(&next, &mut reply);
+    let change = &reply["changes"]["mine"];
+    assert_eq!(change, &json!({"rebind":true,"old":"old","next":"new"}));
+    apply_node_changes(&a, "desktop", "mine", "claude", &next.models, change).unwrap();
+    let c = a.db();
+    assert_eq!(
+        bot_config::model_choice(&c, "b").model.as_deref(),
+        Some("old")
+    );
+    assert_eq!(
+        bot_config::model_choice(&c, "away").model.as_deref(),
+        Some("new")
+    );
+    assert_eq!(
+        c.query_row(
+            "SELECT provider,model FROM thread_models WHERE thread_id='tab'",
+            [],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        )
+        .unwrap(),
+        ("claude".into(), "new".into())
+    );
+    next.engine.clone_from(&before.vendor.engine);
+    before.choices.added = vec!["old".into()];
+    let mut manual = Value::Null;
+    before.note_changes(&next, &mut manual);
+    assert!(manual.is_null());
 }
 
 #[test]
@@ -645,6 +748,54 @@ fn api_node_defaults_stay_with_the_selected_source() {
     assert_eq!(choice.model.as_deref(), Some("gemini-second"));
     assert!(node_launch(&a, &target, "gemini", &mut select(VERTEX)).is_err());
     assert!(node_launch(&a, &target, "opencode", &mut select(GOOGLE)).is_err());
+    for (base, local) in [
+        ("http://127.0.0.2/v1", true),
+        ("https://relay.example/v1", false),
+    ] {
+        a.node_providers
+            .update(&slot(&target, "loop"), |entry| {
+                entry.fields.insert(
+                    "vendor".into(),
+                    json!({
+                        "vendor":{"id":"loop","name":"Local","engine":"codex","base_url":base,
+                            "api_key":"","models":[{"id":"example"}]}, "choices":{}
+                    })
+                    .to_string(),
+                );
+            })
+            .unwrap();
+        assert_eq!(
+            node_launch(&a, &target, "codex", &mut select("loop")).is_ok(),
+            local
+        );
+    }
+    a.node_providers
+        .update(&slot(&target, "relay"), |entry| {
+            entry.fields.insert(
+                "vendor".into(),
+                json!({
+                    "vendor":{"id":"relay","name":"Relay","engine":"claude",
+                        "base_url":"https://models.example/v1","api_key":"fixture-key",
+                        "models":[{"id":"alias","supported_endpoint_types":["openai-response"]},{"id":"other"}]},
+                    "choices":{}
+                })
+                .to_string(),
+            );
+        })
+        .unwrap();
+    let mut choice = select("relay");
+    for model in ["alias", "other", "alias"] {
+        choice.model = Some(model.into());
+        let vendor = node_launch(&a, &target, "claude", &mut choice).unwrap();
+        assert_eq!(
+            vendor.protocols.first().copied(),
+            Some(if model == "alias" {
+                crate::api_bridge::Protocol::Responses
+            } else {
+                crate::api_bridge::Protocol::Anthropic
+            })
+        );
+    }
     for preset in PRESETS.iter().filter(|p| !is_local_vendor(p.id)) {
         a.node_providers
             .update(&slot(&target, preset.id), |entry| {

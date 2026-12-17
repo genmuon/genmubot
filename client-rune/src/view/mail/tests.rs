@@ -77,9 +77,11 @@ fn view(s: &State, _: &mut Cx<State>) -> El {
     } else {
         // The widget's list, and the card a letter or a draft opens in beside it.
         let id = s.mail.current.clone().unwrap_or_default();
-        row().child(widget(s, &k, &id).w(560.0).h(2000.0)).children(
-            (s.panel.as_deref() == Some(CARD)).then(|| card(s, &k, 600.0).w(600.0).h(2000.0)),
-        )
+        row()
+            .child(widget(s, &k, &id, [560.0, 2000.0]).w(560.0).h(2000.0))
+            .children(
+                (s.panel.as_deref() == Some(CARD)).then(|| card(s, &k, 600.0).w(600.0).h(2000.0)),
+            )
     };
     let menu = (s.panel.as_deref() == Some(FOLDERS_MENU))
         .then(|| folders_menu(s, &k))
@@ -1766,7 +1768,7 @@ fn bulk_actions_wrap_inside_a_narrow_widget() {
         let k = Kit::neutral(false);
         let id = s.mail.current.clone().unwrap_or_default();
         el().size(1200.0, 2000.0)
-            .child(widget(s, &k, &id).w(WIDE).h(2000.0))
+            .child(widget(s, &k, &id, [WIDE, 2000.0]).w(WIDE).h(2000.0))
     }
     let mut s = docked_inbox();
     let b = s.mail.mailbox_mut().unwrap();

@@ -549,7 +549,7 @@ fn local_presets_are_hidden_on_team_company_remote_and_isolated_catalogues() {
         json!({"providers": [], "presets": presets.clone(), "vendors": []}),
     );
     let (unlisted, _) = unlisted_vendors(&team_state, team_state.providers_data());
-    assert!(unlisted.iter().all(|p| !vendor::is_key_optional_vendor(p)));
+    assert!(unlisted.iter().all(|p| !vendor::is_local_preset(p)));
     team_state
         .edits
         .insert("providers-open".into(), TextEdit::new("ollama"));
@@ -568,7 +568,7 @@ fn local_presets_are_hidden_on_team_company_remote_and_isolated_catalogues() {
         json!({"company": true, "providers": [], "presets": presets.clone(), "vendors": []}),
     );
     let (unlisted, _) = unlisted_vendors(&company_state, company_state.providers_data());
-    assert!(unlisted.iter().all(|p| !vendor::is_key_optional_vendor(p)));
+    assert!(unlisted.iter().all(|p| !vendor::is_local_preset(p)));
 
     // 3. Remote work computer & isolated primary
     for isolated in [false, true] {
@@ -590,7 +590,7 @@ fn local_presets_are_hidden_on_team_company_remote_and_isolated_catalogues() {
             }),
         );
         let (unlisted, _) = unlisted_vendors(&remote, remote.providers_data());
-        assert!(unlisted.iter().all(|p| !vendor::is_key_optional_vendor(p)));
+        assert!(unlisted.iter().all(|p| !vendor::is_local_preset(p)));
         remote
             .edits
             .insert("providers-open".into(), TextEdit::new("ollama"));

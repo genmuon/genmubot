@@ -2,7 +2,7 @@
 use super::*;
 use layout::Placement;
 
-const SLOP: f32 = 6.0;
+pub(super) const SLOP: f32 = 6.0;
 const NEEDS_BESIDE: f32 = 600.0;
 
 pub(super) struct Carry {
@@ -147,41 +147,42 @@ pub(super) fn bind(s: &State, element: El, id: &str, shelf: bool) -> El {
     if s.island_dock.space.get().narrow {
         return element;
     }
-    let measured = id.to_owned();
     let id = id.to_owned();
     let zoom = crate::theme::zoom(s);
-    // A bookmark keeps the plain arrow; only a panel's header shows it can be picked up.
+    // Only the bookmark sort marker needs another row's drawn bounds.
     let element = if shelf {
-        element
+        let measured = id.clone();
+        element.on_drawn_layout_tx(move |s: &mut State, rect, tx| {
+            s.island_dock.drag_rects.insert(measured.clone(), rect);
+            tx.live_only();
+        })
     } else {
-        element.cursor(rune::Cursor::Grab)
+        element
     };
     element
-        .on_drawn_layout_tx(move |s: &mut State, rect, tx| {
-            if preview_id(s, tx.window_key()).is_none() {
-                s.island_dock.drag_rects.insert(measured.clone(), rect);
-            }
-            tx.live_only();
+        .cursor(if shelf {
+            rune::Cursor::Default
+        } else {
+            rune::Cursor::Grab
         })
         .on_drag(move |s: &mut State, drag, tx| {
             if drag.phase == Phase::Down {
                 s.island_dock.dropped = None;
-                if let Some(rect) = s.island_dock.drag_rects.get(&id) {
-                    s.island_dock.carry = Some(Carry {
-                        id: id.clone(),
-                        preview: None,
-                        moved: false,
-                        sort: None,
-                        start: [rect[0] + drag.start_x * zoom, rect[1] + drag.start_y * zoom],
-                        shift: rune::Live::new([0.0, 0.0]),
-                        opacity: rune::Live::new(1.0),
-                        over: None,
-                        session: s.backend_session,
-                        owner: edit_owner(s, &id).map(str::to_owned),
-                    });
-                    tx.local_only();
-                    tx.instant();
-                }
+                drag.set_data_xy([drag.start_x, drag.w]);
+                s.island_dock.carry = Some(Carry {
+                    id: id.clone(),
+                    preview: None,
+                    moved: false,
+                    sort: None,
+                    start: drag.window_point(),
+                    shift: rune::Live::new([0.0, 0.0]),
+                    opacity: rune::Live::new(1.0),
+                    over: None,
+                    session: s.backend_session,
+                    owner: edit_owner(s, &id).map(str::to_owned),
+                });
+                tx.local_only();
+                tx.instant();
                 return;
             }
             let Some(mut carry) = s.island_dock.carry.take() else {
@@ -207,65 +208,62 @@ pub(super) fn bind(s: &State, element: El, id: &str, shelf: bool) -> El {
                     || y < SLOP
                     || x >= space.width * zoom - SLOP
                     || y >= space.height * zoom - SLOP);
-            let offset = ((drag.y - drag.start_y) / STEP).round() as isize;
-            let sorting =
-                !detach && shelf && offset != 0 && (-12.0..=drag.w + 12.0).contains(&drag.x);
-            carry.moved = moved;
-            carry.sort = (moved && sorting)
-                .then(|| sort_to(s, &id, offset))
-                .flatten()
-                .and_then(|(to, after)| {
-                    let [x, y, w, h] = s.island_dock.drag_rects.get(&to)?.map(|v| v / zoom);
-                    Some([x, if after { y + h + 2.0 } else { y - 4.0 }, w, 2.0])
-                });
+            // The lifted tab moves under the pointer. Its local coordinates
+            // change each frame, but travel from the original press does not.
+            let [start_x, width] = drag.data_xy();
+            let offset = (drag.dy / (zoom * STEP)).round() as isize;
+            // A return to the original slot cancels a drop. The rail sits over
+            // the right-hand dock target, which would otherwise open the widget.
+            let on_rail =
+                !detach && shelf && (-12.0..=width + 12.0).contains(&(start_x + drag.dx / zoom));
+            let sorting = on_rail && offset != 0;
+            let sort =
+                sorting
+                    .then(|| sort_to(s, &id, offset))
+                    .flatten()
+                    .and_then(|(to, after)| {
+                        let [x, y, w, h] = s.island_dock.drag_rects.get(&to)?.map(|v| v / zoom);
+                        Some([x, if after { y + h + 2.0 } else { y - 4.0 }, w, 2.0])
+                    });
             // Measure once for both the drop target and the initial grab offset.
-            let lanes = if moved && !sorting && (!detach || carry.preview.is_none()) {
+            let lanes = if moved && !on_rail && (!detach || carry.preview.is_none()) {
                 positioned(s, &columns(s))
             } else {
                 Vec::new()
             };
-            let over = if moved && !sorting && !detach {
-                let point = [
-                    (carry.start[0] + drag.dx) / zoom,
-                    (carry.start[1] + drag.dy) / zoom,
-                ];
-                target(s, &id, point, &lanes)
+            let over = if moved && !on_rail && !detach {
+                target(s, &id, [x / zoom, y / zoom], &lanes)
             } else {
                 None
             };
             let pane = lanes.iter().flatten().find(|p| p.id == id);
-            let mut only_position = !shelf && carry.over == over;
+            let only_position = carry.over == over && carry.sort == sort && (!shelf || carry.moved);
+            carry.moved |= moved;
+            carry.sort = sort;
             if can_detach
-                && !sorting
+                && !on_rail
                 && !detached(s, &id)
                 && let Some(point) = drag.screen_point()
             {
                 let preview = carry.preview.get_or_insert_with(|| {
                     windows::Preview::begin(s, pane, carry.start, point, tx.scale())
                 });
-                let external = preview.live();
                 preview.follow(point, tx.scale());
                 // A bookmark needs a full pane immediately. An existing pane can ride
                 // its own surface until its leading edge reaches the window boundary.
                 let viewport = [space.width * zoom, space.height * zoom];
-                if !external
+                if !preview.live()
                     && drag.phase == Phase::Move
                     && (shelf || detach || preview.reaches_edge([x, y], viewport))
                 {
                     preview.show(s, &id, tx);
-                } else if external && carry.over == over {
-                    only_position = true;
                 }
             } else {
                 carry.preview = None;
             }
             carry.over = over;
             if drag.phase == Phase::Move {
-                let [mut dx, mut dy] = if moved {
-                    [drag.dx / zoom, drag.dy / zoom]
-                } else {
-                    [0., 0.]
-                };
+                let [mut dx, mut dy] = [drag.dx / zoom, drag.dy / zoom];
                 // Wayland controls global placement. Keep the pane intact at the
                 // edge while the actual pointer continues to decide the drop.
                 if carry.preview.is_none()
@@ -276,13 +274,13 @@ pub(super) fn bind(s: &State, element: El, id: &str, shelf: bool) -> El {
                     dy = dy.clamp(-b.top, b.bottom.max(-b.top));
                 }
                 carry.shift.set([dx, dy]);
-                carry.opacity.set(if !moved {
-                    1.
-                } else if carry.preview.as_ref().is_some_and(windows::Preview::live) {
-                    0.
-                } else {
-                    0.9
-                });
+                carry.opacity.set(
+                    if carry.preview.as_ref().is_some_and(windows::Preview::live) {
+                        0.
+                    } else {
+                        0.9
+                    },
+                );
                 s.island_dock.carry = Some(carry);
                 // Neither a live offset nor a native move requires rebuilding the workbench.
                 if only_position {
@@ -297,7 +295,7 @@ pub(super) fn bind(s: &State, element: El, id: &str, shelf: bool) -> El {
             // Let go: the piece glides from under the pointer into its new place (or back home),
             // and the panes it displaced slide aside, instead of everything snapping.
             tx.animated();
-            if moved {
+            if carry.moved {
                 s.island_dock.dropped = Some(id.clone());
             }
             if detach {

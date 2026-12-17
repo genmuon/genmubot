@@ -2015,7 +2015,7 @@ pub(super) fn pane(s: &State, k: &Kit) -> El {
         .child(if inside.is_none() && deep {
             crumbs(s, k, name)
         } else {
-            heading(s, k, "space-title", name, deep)
+            heading(k, "space-title", name, deep)
         })
         .children((!desktop && space.show_recent()).then(|| {
             icon_button(
@@ -2246,11 +2246,11 @@ fn header(key: &str) -> El {
         .pb(4.0)
 }
 
-fn heading(s: &State, k: &Kit, key: &str, name: String, after_key: bool) -> El {
+fn heading(k: &Kit, key: &str, name: String, after_key: bool) -> El {
     text(name)
         .key(key)
         .role("heading")
-        .font(crate::theme::title_font(s, k))
+        .font(crate::theme::font(k, 15.0, 600.0))
         .color(k.c.text_base)
         // A title after a leading key keeps 4pt from it.
         .ml(if after_key { 4.0 } else { 0.0 })
@@ -2264,7 +2264,7 @@ fn heading(s: &State, k: &Kit, key: &str, name: String, after_key: bool) -> El {
 /// own: the pane is narrow, and the line never wraps.
 fn crumbs(s: &State, k: &Kit, name: String) -> El {
     let depth = s.space.trail.len();
-    let font = crate::theme::title_font(s, k);
+    let font = crate::theme::font(k, 15.0, 600.0);
     let chevron = || {
         rune::icon(&icons::CHEVRON_RIGHT, 13.0)
             .color(k.c.text_muted)

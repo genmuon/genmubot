@@ -500,6 +500,7 @@
     "保存当前布局": "Zapisz bieżący układ",
     "保存文件没有完成，请重试。": "Plik nie został w pełni zapisany. Spróbuj ponownie.",
     "保存模板": "Zapisz szablon",
+    "保存的凭据会被删除。使用它的 Bot 需要重新连接此供应商或切换模型。": "Zapisane dane logowania zostaną usunięte. Połącz dostawcę ponownie lub zmień model w Botach, które z niego korzystają.",
     "保存目录不可用。": "Folder zapisu jest niedostępny.",
     "保存结果未确认，请检查草稿箱，原稿已保留。": "Nie potwierdzono zapisu. Sprawdź Szkice; oryginał został zachowany.",
     "保存邮箱设置": "Zapisz ustawienia poczty",

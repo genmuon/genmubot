@@ -745,6 +745,38 @@ fn widget_drops_adapt_to_the_connected_server_without_losing_the_local_quote() {
 }
 
 #[test]
+fn send_receipts_preserve_the_next_selection_and_ime_composition() {
+    for (sent, draft, next, at) in [
+        ("Done", "Reply", "Reply", 2),
+        ("Done", "DoneReply", "Reply", 2),
+        ("Done", "DoneDone", "Done", 2),
+        ("Done", "Done", "", 0),
+        ("", "  Reply", "  Reply", 2),
+    ] {
+        let (mut state, _, _) = connected();
+        let key = state.draft_key();
+        let scope = state.composition_scope().unwrap();
+        let files: Vec<String> = sent.is_empty().then(|| "file".into()).into_iter().collect();
+        let snapshot = state.composition.capture(scope, sent, &files).unwrap();
+        state.composer = TextEdit::new(draft);
+        let cursor = draft.len() - next.len() + at;
+        state.composer.set_selection(cursor, cursor);
+        state
+            .composer
+            .ime(&rune::Ime::Preedit("ni".into(), Some((0, 2)), vec![]));
+        apply_sent(&mut state, key, sent.into(), files, snapshot);
+        assert_eq!(state.composer.text, next);
+        assert_eq!(state.composer.range(), (at, at));
+        assert_eq!(state.composer.preedit(), Some(("ni", Some((0, 2)))));
+        state.composer.ime(&rune::Ime::Commit("你".into()));
+        assert_eq!(
+            state.composer.text,
+            format!("{}你{}", &next[..at], &next[at..])
+        );
+    }
+}
+
+#[test]
 fn click_snapshot_sends_the_original_refs_after_switching_bots_and_only_success_clears_them() {
     let (mut state, receive, events) = connected();
     state.composer = TextEdit::new(" 原文 ");

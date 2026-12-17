@@ -500,6 +500,7 @@
     "保存当前布局": "Guardar diseño actual",
     "保存文件没有完成，请重试。": "El archivo no se guardó por completo. Inténtalo de nuevo.",
     "保存模板": "Guardar plantilla",
+    "保存的凭据会被删除。使用它的 Bot 需要重新连接此供应商或切换模型。": "Se eliminarán las credenciales guardadas. Vuelve a conectar el proveedor o cambia el modelo de los Bots que lo usan.",
     "保存目录不可用。": "La carpeta de destino no está disponible.",
     "保存结果未确认，请检查草稿箱，原稿已保留。": "No se confirmó el guardado. Revisa Borradores; se conserva tu original.",
     "保存邮箱设置": "Guardar ajustes de correo",

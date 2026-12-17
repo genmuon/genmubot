@@ -1301,10 +1301,10 @@ pub(super) fn height(s: &State, room: f32) -> Option<f32> {
 /// `y` 1 its bottom. The panel sits against the window's right, so the left edge pulled left
 /// widens it. Only what the grip holds is kept; the other side keeps following its tab.
 fn pull(s: &mut State, from: [f32; 2], [x, y]: [i8; 2], [dx, dy]: [f32; 2], room: f32) {
-    if x != 0 {
+    if x != 0 && dx.abs() > 1.0 {
         s.chat_side_width = (from[0] - dx).clamp(MIN_WIDTH, MAX_WIDTH);
     }
-    if y != 0 {
+    if y != 0 && dy.abs() > 1.0 {
         s.chat_side_height = (from[1] + dy).clamp(MIN_HEIGHT.min(room), room);
     }
 }
@@ -1330,27 +1330,31 @@ fn grips(s: &State, k: &Kit, room: f32, zoom: f32) -> [El; 3] {
             } else {
                 rune::Cursor::ResizeRow
             })
+            .local_only(true)
             .on_drag(move |s: &mut State, drag, tx| {
                 let from = match drag.phase {
                     rune::Phase::Down => {
                         s.chat_side_drag = Some((start, [s.chat_side_width, s.chat_side_height]));
+                        tx.live_only();
                         return;
                     }
                     rune::Phase::Move => s.chat_side_drag,
                     rune::Phase::Up => s.chat_side_drag.take(),
                 };
                 let Some((from, saved)) = from else { return };
-                if drag.cancelled() {
-                    if x != 0 {
-                        s.chat_side_width = saved[0];
-                    }
-                    if y != 0 {
-                        s.chat_side_height = saved[1];
-                    }
-                } else {
+                // A click or a purely horizontal pull must leave automatic height alone.
+                let before = [s.chat_side_width, s.chat_side_height];
+                [s.chat_side_width, s.chat_side_height] = saved;
+                if !drag.cancelled() {
                     pull(s, from, [x, y], [drag.dx / zoom, drag.dy / zoom], room);
                 }
-                tx.instant();
+                if drag.phase == rune::Phase::Move
+                    && before == [s.chat_side_width, s.chat_side_height]
+                {
+                    tx.live_only();
+                } else {
+                    tx.instant();
+                }
             })
             .on_double_press(move |s: &mut State| {
                 s.chat_side_drag = None;

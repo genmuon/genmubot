@@ -500,6 +500,7 @@
     "保存当前布局": "Simpan tata letak saat ini",
     "保存文件没有完成，请重试。": "File tidak tersimpan sepenuhnya. Coba lagi.",
     "保存模板": "Simpan templat",
+    "保存的凭据会被删除。使用它的 Bot 需要重新连接此供应商或切换模型。": "Kredensial tersimpan akan dihapus. Hubungkan kembali penyedia ini atau ganti model untuk Bot yang menggunakannya.",
     "保存目录不可用。": "Folder penyimpanan tidak tersedia.",
     "保存结果未确认，请检查草稿箱，原稿已保留。": "Penyimpanan tidak terkonfirmasi. Periksa Draf; aslinya tetap tersimpan.",
     "保存邮箱设置": "Simpan pengaturan email",

@@ -1,6 +1,64 @@
 use super::*;
 
 #[test]
+fn filtering_hides_unmatched_repositories_without_hiding_errors_or_changing_coverage() {
+    let repos = ["org/a".into(), "org/b".into(), "org/c".into()];
+    let mut reply = json!({"projects":[
+        {"repo":"org/a","status":"ok","updates":[{"subject":"Release","number":1}]},
+        {"repo":"org/b","status":"ok","updates":[]},
+        {"repo":"org/c","status":"unauthorized"}
+    ]});
+    let (received, found) = project_cards(&repos, &reply, PrFilter::All, "release");
+    assert_eq!(received, 3);
+    assert_eq!(found.len(), 2);
+    assert!(found[0]["p"]["fold"].is_null());
+    assert_eq!(found[1]["c"][0]["t"], "text");
+    reply["projects"].as_array_mut().unwrap().pop();
+    assert_eq!(
+        project_cards(&repos, &reply, PrFilter::All, "not-found"),
+        (2, Vec::new())
+    );
+    let (_, restored) = project_cards(&repos, &reply, PrFilter::All, "");
+    assert_eq!(restored.len(), 2);
+    assert_eq!(restored[0]["p"]["fold"], "org/a");
+}
+
+#[test]
+fn search_stays_visible_on_long_feeds_but_can_scroll_away_in_a_short_pane() {
+    for height in [160.0, 380.0] {
+        let mut s = State::default();
+        crate::fixtures::github_widget(&mut s);
+        let mut rt = rune::Runtime::new(
+            s,
+            |s, cx| {
+                let (w, h) = cx.window_size();
+                col().w_full().h_full().padding(12.0).child(body(
+                    s,
+                    &crate::theme::kit(false),
+                    "fixture-github",
+                    "github",
+                    [w, h],
+                ))
+            },
+            (300.0, height),
+            rune::Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        let top = |rt: &rune::Runtime<State>, key: &str| rt.presented(key).unwrap().0[1];
+        let search = top(&rt, "github-pr-search");
+        let card = top(&rt, "widget-card-r.0");
+        rt.wheel(150.0, height - 32.0, -90.0);
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        assert!(top(&rt, "widget-card-r.0") < card);
+        assert_eq!(top(&rt, "github-pr-search") == search, height > 200.0);
+    }
+}
+
+#[test]
 fn pr_rows_follow_repository_page_scope_filter_and_feed_updates() {
     let mut s = State::default();
     for (path, subject) in [
@@ -20,7 +78,7 @@ fn pr_rows_follow_repository_page_scope_filter_and_feed_updates() {
         // Reading the same rows twice does not replace the borrowed tree.
         let same = project_stack(s, idx, path, &picked, &s.panel_cache[path]);
         assert!(std::ptr::eq(&*view, &*same));
-        view["c"][0]["c"][0]["c"][0]["p"]["title"].clone()
+        view.stack["c"][0]["c"][0]["c"][0]["p"]["title"].clone()
     };
     assert_eq!(show(&s, 0, "page1"), "First");
     assert_eq!(show(&s, 0, "page2"), "Second");
@@ -54,8 +112,8 @@ fn pr_rows_ignore_other_panels_but_follow_each_feed_write() {
     };
     for (idx, path) in ["personal", TEAM_FEED].into_iter().enumerate() {
         let render = |s: &State, expected: &str| {
-            let stack = project_stack(s, idx, path, &picked, &s.panel_cache[path]);
-            assert_eq!(stack["c"][0]["c"][0]["c"][0]["p"]["title"], expected);
+            let feed = project_stack(s, idx, path, &picked, &s.panel_cache[path]);
+            assert_eq!(feed.stack["c"][0]["c"][0]["c"][0]["p"]["title"], expected);
             s.connector_widgets.pr_cards[idx]
                 .borrow()
                 .as_ref()
@@ -175,6 +233,7 @@ fn large_connector_lists_mount_on_demand_and_keep_the_full_quote() {
                 &crate::theme::kit(false),
                 "fixture-github",
                 "github",
+                [360.0, 480.0],
             ))
         },
         (320.0, 480.0),
@@ -663,7 +722,7 @@ fn background_poll_failure_keeps_cached_data_and_shows_stale_banner() {
         s,
         |s, _| {
             let k = crate::theme::kit(false);
-            calendar(s, &k, "cal-1", "calendar")
+            body(s, &k, "cal-1", "calendar", [380.0, 280.0])
         },
         (380.0, 280.0),
         rune::Env::new(false, 1.0),
@@ -888,7 +947,9 @@ fn calendar_path_day_cards_and_open_wire_week_calendar_and_detail_card() {
     assert_eq!(cards.len(), 1);
     assert!(cards[0]["p"]["fold"].is_string());
     let row = &cards[0]["c"][0]["c"][0]["p"];
-    assert_eq!(row["notes"][0], json!([tr("视频会议"), "iris"]));
+    assert_eq!(cards[0]["c"][0]["p"]["lined"], true);
+    assert!(row["meta"].as_str().unwrap().ends_with(&tr("视频会议")));
+    assert!(row["notes"].is_null());
     assert!(row["calendar_event"].is_object());
     assert!(open(&mut s, "cal", row));
     assert_eq!(s.panel.as_deref(), Some(calendar::CARD));
@@ -1069,7 +1130,15 @@ fn broken_secondary_calendar_keeps_switcher_to_return_to_primary() {
 
     let mut rt = rune::Runtime::new(
         s,
-        |s, _| calendar(s, &crate::theme::kit(false), "cal-1", "calendar"),
+        |s, _| {
+            body(
+                s,
+                &crate::theme::kit(false),
+                "cal-1",
+                "calendar",
+                [380.0, 280.0],
+            )
+        },
         (380.0, 320.0),
         rune::Env::new(false, 1.0),
     );

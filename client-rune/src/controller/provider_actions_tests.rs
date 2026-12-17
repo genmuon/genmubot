@@ -92,11 +92,20 @@ fn successful_vendor_creation_opens_the_saved_vendor_and_forgets_the_key() {
         TextEdit::new("synthetic-key").secure(),
     );
 
+    state.edits.insert(
+        "vendor-attempt-new".into(),
+        TextEdit::new("https://relay.example"),
+    );
+    state
+        .edits
+        .insert("vendor-engine-new".into(), TextEdit::new("claude"));
     apply_saved(&mut state, "saved-vendor", "vendor-save", true);
 
     assert_eq!(state.edits["providers-open"].text, "saved-vendor");
     assert!(!state.edits.contains_key("vendor-name-new"));
     assert!(!state.edits.contains_key("vendor-key-new"));
+    assert!(!state.edits.contains_key("vendor-attempt-new"));
+    assert!(!state.edits.contains_key("vendor-engine-new"));
     apply_saved(&mut state, "saved-vendor", "vendor-delete", false);
     assert!(!state.edits.contains_key("providers-open"));
 }
