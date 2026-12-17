@@ -879,6 +879,93 @@ fn a_reply_bubble_updates_its_words_and_only_the_current_model_shows_the_steps()
 }
 
 #[test]
+fn a_long_code_block_keeps_its_fold_choice_while_its_reply_streams_and_ends() {
+    use crate::presentation::{dialogue_with_models, reply_bubbles};
+
+    // Claude-style frames: a 30-line fence streams open, gains a line, then the snapshot,
+    // result and completion close the reply. The reply part keeps its anchor's key throughout.
+    let lines = |n: usize| {
+        (1..=n)
+            .map(|i| format!("let line_{i} = {i};\n"))
+            .collect::<String>()
+    };
+    let event = |id, kind, data, status| {
+        json!({"id":id,"kind":"task_event","task_id":"t","task":{"id":"t","status":status},
+               "event":{"kind":kind,"data":data}})
+    };
+    let frame = |id, body| {
+        event(
+            id,
+            "output",
+            json!({"type":"stream_event","event":body}),
+            "running",
+        )
+    };
+    let delta = |id, text: String| {
+        frame(
+            id,
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":text}}),
+        )
+    };
+    let update = |rt: &mut Runtime<State>, entries: &[Value]| {
+        rt.update(|s, _| {
+            let (rows, models) = dialogue_with_models(entries);
+            s.replace_messages(reply_bubbles(rows, &[], &models));
+        });
+        settle_rt(rt);
+    };
+    // The reply part holding the block: the id its key is made of, and whether it streams.
+    let part = |rt: &Runtime<State>| {
+        let reply = rt.state.messages.iter().find(|m| m["parts"].is_array());
+        let part = &reply.expect("the reply")["parts"][0];
+        (part["id"].clone(), part["streaming"] == true)
+    };
+    for developer in [false, true] {
+        let mut timeline = vec![
+            json!({"id":1,"kind":"user_message","task_id":"t","content":"Write it"}),
+            frame(2, json!({"type":"message_start","message":{"id":"m"}})),
+            frame(
+                3,
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+            ),
+            delta(4, format!("Example:\n\n```rust\n{}", lines(30))),
+        ];
+        let mut s = state();
+        s.developer = developer;
+        let mut rt = runtime(s, (1180.0, 1600.0));
+        update(&mut rt, &timeline);
+        let (anchor, streaming) = part(&rt);
+        assert!(streaming);
+        assert_eq!(rt.has("code-expand-1"), !developer);
+        let (toggle, chosen) = if developer {
+            ("code-fold-1", "code-expand-1")
+        } else {
+            ("code-expand-1", "code-fold-1")
+        };
+        rt.tap_key(toggle);
+        assert!(rt.has(chosen));
+
+        timeline.push(delta(5, "let line_31 = 31;\n".into()));
+        update(&mut rt, &timeline);
+        assert_eq!(part(&rt), (anchor.clone(), true));
+        assert!(rt.has(chosen), "developer {developer}, after a chunk");
+
+        let text = format!("Example:\n\n```rust\n{}```", lines(31));
+        let snapshot = json!({"type":"assistant","message":{"id":"m","content":[{"type":"text","text":text}]}});
+        let result = json!({"type":"result","subtype":"success","result":text});
+        timeline.extend([
+            event(6, "output", snapshot, "running"),
+            event(7, "output", result, "running"),
+            event(8, "completed", json!({}), "completed"),
+        ]);
+        update(&mut rt, &timeline);
+        assert_eq!(part(&rt), (anchor, false));
+        assert!(rt.has(chosen), "developer {developer}, finished");
+        assert_eq!(rt.state.collapsed_code.len(), 1);
+    }
+}
+
+#[test]
 fn a_run_s_changes_share_the_line_with_its_time_and_open_their_code_under_it() {
     let mut s = state();
     s.developer = true;
