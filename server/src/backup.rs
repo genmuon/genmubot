@@ -617,10 +617,57 @@ fn restore_into_with_lock(
     } else {
         None
     };
+    let mut kept = Kept {
+        copy,
+        new_vault_had_key,
+        space_replaced: false,
+        aside_space: None,
+        had_empty_space: false,
+        space_keep_replaced: false,
+        aside_space_keep: None,
+    };
+    let installed = install_backup_files(
+        from,
+        data,
+        space,
+        workspaces,
+        has_space,
+        has_local_space,
+        &mut kept,
+    )
+    .and_then(|()| {
+        if let Some(vault) = vault {
+            vault
+                .persist(crate::vault::personal_path(data).with_extension("bin"))
+                .map_err(|error| error.error)?;
+        }
+        Ok(())
+    });
+    if let Err(err) = installed {
+        if backups.is_some() {
+            put_back(&kept, data, space, workspaces)?;
+        }
+        return Err(err);
+    }
+    Ok(kept)
+}
+
+fn install_backup_files(
+    from: &Path,
+    data: &Path,
+    space: &Path,
+    workspaces: &Path,
+    has_space: bool,
+    has_local_space: bool,
+    kept: &mut Kept,
+) -> Result<(), Box<dyn Error>> {
     for file in FILES.iter().chain(&[USAGE, MARKET_KEY]) {
         let target = data.join(file);
         for leftover in ["", "-wal", "-shm"] {
-            let _ = fs::remove_file(format!("{}{leftover}", target.display()));
+            match fs::remove_file(format!("{}{leftover}", target.display())) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+                _ => {}
+            }
         }
         let source = from.join(Path::new(file).file_name().unwrap_or_default());
         if source.exists() {
@@ -640,8 +687,6 @@ fn restore_into_with_lock(
             |r| r.get(0),
         )
     };
-    let mut aside_space = None;
-    let mut had_empty_space = false;
     if has_space {
         // A space already on this computer is set aside under a dated name, never mixed in.
         if has_local_space {
@@ -649,26 +694,26 @@ fn restore_into_with_lock(
                 let name = space.file_name().unwrap_or_default().to_string_lossy();
                 let aside = space.with_file_name(format!("{name}-{}", stamp()?));
                 fs::rename(space, &aside)?;
-                aside_space = Some(aside);
+                kept.aside_space = Some(aside);
             } else {
                 fs::remove_dir(space)?;
-                had_empty_space = true;
+                kept.had_empty_space = true;
             }
         }
+        kept.space_replaced = true;
         fs::create_dir(space)?;
-        copy_tree(&incoming_space, space)?;
+        copy_tree(&from.join(SPACE), space)?;
     }
     // The space's history and trash come with it, or with the Bots' own pages when it never
     // was; this computer's are set aside the same way, never deleted.
-    let space_keep_replaced = has_space || from.join(SPACE_KEEP).exists();
-    let mut aside_space_keep = None;
-    if space_keep_replaced {
+    if has_space || from.join(SPACE_KEEP).exists() {
         let keep = data.join(SPACE_KEEP);
         if keep.exists() {
             let aside = data.join(format!("{SPACE_KEEP}-{}", stamp()?));
             fs::rename(&keep, &aside)?;
-            aside_space_keep = Some(aside);
+            kept.aside_space_keep = Some(aside);
         }
+        kept.space_keep_replaced = true;
         copy_tree(&from.join(SPACE_KEEP), &keep)?;
     }
     // After the space, which may hold them (`space::root`).
@@ -709,26 +754,15 @@ fn restore_into_with_lock(
         conn.busy_timeout(Duration::from_secs(5))?;
         repoint(&conn, at.as_deref().map(Path::new), &canonical)?;
     }
-    if let Some(vault) = vault {
-        vault
-            .persist(crate::vault::personal_path(data).with_extension("bin"))
-            .map_err(|error| error.error)?;
-    }
-    Ok(Kept {
-        copy,
-        new_vault_had_key,
-        space_replaced: has_space,
-        aside_space,
-        had_empty_space,
-        space_keep_replaced,
-        aside_space_keep,
-    })
+    Ok(())
 }
 
 /// The sign-ins in the copy at `from`, without this computer's own.
 pub fn credentials(from: &Path) -> Result<Vec<(String, serde_json::Value)>, Box<dyn Error>> {
-    let Ok(bytes) = fs::read(from.join(CREDENTIALS)) else {
-        return Ok(Vec::new());
+    let bytes = match fs::read(from.join(CREDENTIALS)) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err.into()),
     };
     let entries: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&bytes)?;
     Ok(entries
@@ -2226,6 +2260,8 @@ pub fn extract_tar_gz(reader: impl io::Read, dest: &Path) -> Result<(), crate::A
         }
     }
 
+    // Consume padding through EOF so the gzip decoder verifies the stream CRC and length.
+    io::copy(&mut tar, &mut io::sink()).map_err(map_extract_io_err)?;
     if pax_path.is_some() || pax_size.is_some() || gnu_long_path.is_some() {
         return Err(crate::bad("无效的备份归档文件"));
     }
@@ -2269,6 +2305,9 @@ fn verify_sqlite_file(path: &Path, check_main_schema: bool) -> Result<(), crate:
         return Err(crate::bad("备份中的数据库文件损坏或无效"));
     }
     if check_main_schema {
+        if !crate::schema::table_exists(&conn, "bots")? {
+            return Err(crate::bad("备份中的数据库文件损坏或无效"));
+        }
         crate::schema::check(&conn).map_err(|e| {
             eprintln!("backup import schema check refused: {e}");
             crate::bad("备份来自不兼容的 Genmubot 版本，请先升级后再导入")
@@ -2281,6 +2320,16 @@ type ImportedSignins = Vec<(String, crate::credentials::Entry)>;
 
 fn validate_staged_backup(staged_root: &Path) -> Result<ImportedSignins, crate::ApiError> {
     verify_sqlite_file(&staged_root.join(FILES[0]), true)?;
+    for dir in [SPACE, SPACE_KEEP, WORKSPACES, WORK_ELSEWHERE] {
+        space_directory(&staged_root.join(dir)).map_err(|_| crate::bad("无效的备份归档文件"))?;
+    }
+    for file in ["market.key", WORKSPACES_AT] {
+        match fs::symlink_metadata(staged_root.join(file)) {
+            Ok(meta) if meta.is_file() && !workspace_fs::is_link(&meta) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            _ => return Err(crate::bad("无效的备份归档文件")),
+        }
+    }
     for extra in ["market.sqlite3", USAGE] {
         let candidate = staged_root.join(extra);
         if fs::symlink_metadata(&candidate).is_ok() {
@@ -2380,9 +2429,15 @@ fn import_staged_into_live_app(
 
     // Suspend pooled WAL readers and close the active writer FD before unlinking or replacing
     // SQLite files on disk so `-wal` and `-shm` state is never corrupted.
-    a.read_db.set_paused(true);
+    let placeholder = Connection::open_in_memory()?;
+    if !a.read_db.try_pause() {
+        return Err(crate::ApiError(
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "工作台正在重新载入，请稍后再试".into(),
+        ));
+    }
     a.space.live.close_all();
-    *db_guard = Connection::open_in_memory()?;
+    *db_guard = placeholder;
 
     let reopen_existing = |db_guard: &mut Connection| {
         if main_db_path.exists() {
@@ -2421,20 +2476,30 @@ fn import_staged_into_live_app(
         if let Some((code, _)) = crate::settings::language(&conn) {
             let _ = crate::memory::localize(&conn, code);
         }
+        a.connectors.store.update_entries("1password", |entries| {
+            entries.retain(|id, _| MACHINE.contains(&id.as_str()));
+            entries.extend(signins);
+            Ok(true)
+        })?;
         Ok(conn)
     })();
 
     let new_conn = match opened {
         Ok(conn) => conn,
         Err(err) => {
-            eprintln!("backup import db initialization failed, rolling back: {err}");
-            let _ = a
+            eprintln!("backup import initialization failed, rolling back: {err}");
+            let rolled_back = a
                 .usage
                 .with_exclusive_file(|| put_back(&kept, &data, &space, &workspaces));
             reopen_existing(&mut db_guard);
             return Err(crate::ApiError(
                 axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                "导入备份失败，已恢复原数据".into(),
+                if rolled_back.is_ok() {
+                    "导入备份失败，已恢复原数据"
+                } else {
+                    "导入备份失败"
+                }
+                .into(),
             ));
         }
     };
@@ -2442,14 +2507,6 @@ fn import_staged_into_live_app(
     *db_guard = new_conn;
     a.read_db.rebind(&db_guard);
     *a.cached_language.write().unwrap_or_else(|e| e.into_inner()) = None;
-
-    let _ = a.connectors.store.update_entries("1password", |entries| {
-        entries.retain(|id, _| MACHINE.contains(&id.as_str()));
-        for (id, entry) in signins {
-            entries.insert(id, entry);
-        }
-        Ok(true)
-    });
 
     Ok(())
 }
