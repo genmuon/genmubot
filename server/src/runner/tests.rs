@@ -1612,6 +1612,44 @@ async fn short_secrets_preserve_stream_labels_but_not_output_text() {
     }
 }
 #[tokio::test]
+async fn stream_event_lines_keep_only_type_and_event() {
+    let session = "f6e1a3c0-162a-4abd-8312-056fabcb1432";
+    let frame = json!({"type":"content_block_delta","index":0,
+        "delta":{"type":"text_delta","text":"done"}});
+    let events = [
+        json!({"type":"system","subtype":"init","session_id":session}),
+        json!({"type":"stream_event","event":frame,"session_id":session,
+            "uuid":"9c1d2e3f-0000-4000-8000-000000000001","parent_tool_use_id":"toolu_1"}),
+        json!({"type":"assistant","message":{"id":"m","content":[{"type":"text","text":"done"}]},
+            "session_id":session,"parent_tool_use_id":null}),
+        json!({"type":"result","subtype":"success","result":"done","session_id":session}),
+    ];
+    let bytes = events
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let (tx, mut rx) = mpsc::channel(8);
+    pump(
+        bytes.as_bytes(),
+        "output",
+        tx,
+        "claude".into(),
+        vec![],
+        None,
+    )
+    .await
+    .unwrap();
+    let mut saved = Vec::new();
+    while let Some((_, value)) = rx.recv().await {
+        saved.push(value);
+    }
+    let mut expected = events.to_vec();
+    expected[1] = json!({"type":"stream_event","event":frame});
+    assert_eq!(saved, expected);
+    assert_saved_session_and_reply("claude", &saved, session, "done");
+}
+#[tokio::test]
 async fn escaped_secrets_are_redacted_from_truncated_command_output() {
     for token in ["dummy\"password", r"dummy\password"] {
         let encoded = serde_json::to_string(token).unwrap();

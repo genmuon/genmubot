@@ -502,6 +502,9 @@ impl Retell {
         let mut out = self.begin(&v["sessionID"]);
         let part = &v["part"];
         match v["type"].as_str() {
+            // Known limit: `opencode run --format json` reports a text part only once it is
+            // finished, so each part shows at once instead of typing. Live text would need
+            // OpenCode's server event stream.
             Some("text") => {
                 let text = part["text"].as_str().unwrap_or_default().to_owned();
                 if !text.trim().is_empty() {
@@ -796,6 +799,17 @@ pub fn thinking_counter(value: &Value) -> bool {
     value["type"] == "system" && value["subtype"] == "thinking_tokens"
 }
 
+/// Thinking, signature and tool-input deltas: nothing shows them, and the finished message
+/// carries the whole block. Saved, they would use up the room meant for the reply's text.
+fn unseen_delta(value: &Value) -> bool {
+    value["type"] == "stream_event"
+        && value["event"]["type"] == "content_block_delta"
+        && matches!(
+            value["event"]["delta"]["type"].as_str(),
+            Some("thinking_delta" | "signature_delta" | "input_json_delta")
+        )
+}
+
 /// Scrub the sandbox's durable output before it can be replayed or backed up.
 #[cfg(unix)]
 pub fn redact_journal_line(
@@ -1025,7 +1039,7 @@ impl Sink {
                     }
                 }
             }
-            if thinking_counter(value) {
+            if thinking_counter(value) || unseen_delta(value) {
                 return;
             }
             if value["type"] == "result" && value["permission_denials"].is_array() {
@@ -1036,6 +1050,17 @@ impl Sink {
             if self.summary.terminal_success {
                 if let Some(ended) = &self.ended {
                     ended.notify_one();
+                }
+            }
+            // Claude wraps every frame in its session_id, uuid and parent_tool_use_id, about half
+            // of each saved row. Nothing reads them there; resume reads the init and result lines.
+            if value["type"] == "stream_event" {
+                if let Some(fields) = value.as_object_mut() {
+                    let all = fields.len();
+                    fields.retain(|key, _| key == "type" || key == "event");
+                    if fields.len() < all {
+                        line = value.to_string().into_bytes();
+                    }
                 }
             }
         } else if self.kind == "stderr" {
@@ -1212,6 +1237,107 @@ async fn thinking_counters_leave_room_for_the_reply_when_replaying_a_journal() {
         );
     }
     assert!(received.recv().await.is_none());
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn invisible_deltas_do_not_spend_the_delta_allowance() {
+    let frame = |event: &Value| format!("{}\n", json!({"type":"stream_event","event":event}));
+    let tool_input = json!({"type":"content_block_delta","index":0,
+                "delta":{"type":"input_json_delta","partial_json":"{\"content\":\"x"}});
+    let second = json!({"type":"message_start","message":{"id":"second"}});
+    let text = json!({"type":"content_block_delta","index":0,
+                "delta":{"type":"text_delta","text":"typed"}});
+    let bytes = [
+        frame(&json!({"type":"message_start","message":{"id":"first"}})),
+        frame(&json!({"type":"content_block_start","index":0,
+                "content_block":{"type":"tool_use","id":"tool","name":"Write","input":{}}})),
+        frame(&tool_input).repeat(MAX_EVENTS),
+        frame(&json!({"type":"content_block_stop","index":0})),
+        frame(&second),
+        frame(&json!({"type":"content_block_start","index":0,
+                "content_block":{"type":"text","text":""}})),
+        frame(&text).repeat(5),
+    ]
+    .concat();
+    let (send, mut received) = mpsc::channel(MAX_EVENTS + 16);
+    pump(
+        bytes.as_bytes(),
+        "output",
+        send,
+        "claude".into(),
+        vec![],
+        None,
+    )
+    .await
+    .unwrap();
+    let mut forwarded = Vec::new();
+    while let Some((_, value)) = received.recv().await {
+        forwarded.push(value["event"].clone());
+    }
+    let count = |event: &Value| forwarded.iter().filter(|e| *e == event).count();
+    let seen = (count(&tool_input), count(&second), count(&text));
+    assert_eq!((seen, forwarded.len()), ((0, 1, 5), 10));
+}
+
+#[cfg(test)]
+mod delta_properties {
+    use super::*;
+    use proptest::prelude::*;
+
+    /// One frame of each kind Claude streams; kinds 3 to 5 are the deltas nothing shows.
+    fn frame(kind: usize) -> Value {
+        let delta = |i: u8, d: Value| json!({"type":"content_block_delta","index":i,"delta":d});
+        match kind {
+            0 => json!({"type":"message_start","message":{"id":"m"}}),
+            1 => json!({"type":"content_block_start","index":0,"content_block":{"type":"text"}}),
+            2 => delta(0, json!({"type":"text_delta","text":"t"})),
+            3 => delta(1, json!({"type":"thinking_delta","thinking":"h"})),
+            4 => delta(1, json!({"type":"signature_delta","signature":"s"})),
+            5 => delta(2, json!({"type":"input_json_delta","partial_json":"{"})),
+            6 => json!({"type":"content_block_stop","index":0}),
+            _ => json!({"type":"message_stop"}),
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn saved_frames_are_the_visible_ones_without_their_envelope(
+            kinds in prop::collection::vec(0usize..8, 0..64),
+            parent in prop::option::of("toolu_[a-z0-9]{4}"),
+        ) {
+            let bytes = kinds
+                .iter()
+                .enumerate()
+                .map(|(n, kind)| {
+                    json!({"type":"stream_event","event":frame(*kind),"session_id":"session",
+                        "uuid":format!("uuid-{n}"),"parent_tool_use_id":parent})
+                    .to_string()
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let forwarded = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let (send, mut received) = mpsc::channel(kinds.len() + 1);
+                    pump(bytes.as_bytes(), "output", send, "claude".into(), vec![], None)
+                        .await
+                        .unwrap();
+                    let mut forwarded = Vec::new();
+                    while let Some((_, value)) = received.recv().await {
+                        forwarded.push(value);
+                    }
+                    forwarded
+                });
+            let visible: Vec<Value> = kinds
+                .iter()
+                .filter(|kind| !(3..=5).contains(*kind))
+                .map(|kind| json!({"type":"stream_event","event":frame(*kind)}))
+                .collect();
+            prop_assert_eq!(forwarded, visible);
+        }
+    }
 }
 
 #[cfg(all(test, unix))]
