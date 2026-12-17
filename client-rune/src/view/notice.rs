@@ -229,17 +229,23 @@ pub(super) fn recovery_button(
         ));
     }
     // Compacting in place lets Retry start a fresh session. It runs the model again, so only
-    // the latest failed turn offers it.
+    // the latest failed turn offers it, and only until a compaction after it has finished: the
+    // server then has nothing left to compact.
     if mentions(message, &[crate::presentation::CONTEXT_FULL])
         && s.selected.as_deref() == Some(id)
         && turn.is_some_and(|m| m["retryable"] == true)
         && s.can_compact_thread(id)
+        && !s
+            .messages
+            .iter()
+            .skip_while(|m| m["task_id"] != task)
+            .any(|m| m["origin"] == "compact" && m["running"] != true)
     {
         return Some(super::button_off(
             format!("compact-error-{task}"),
             tr("压缩上下文"),
             k,
-            disabled || s.compact_running(),
+            disabled || s.running || s.handoff_in_flight.is_some() || s.compact_running(),
             |s| {
                 s.queue_handoff_thread();
             },
@@ -253,7 +259,8 @@ pub(super) fn recovery_button(
             crate::presentation::SPEND_LIMIT,
         ],
     ) && !provider_setup_error(message);
-    let usage = (limit && s.selected.as_deref() == Some(id)).then(|| {
+    // The usage page leaves the conversation and its draft alone, so a room's member offers it too.
+    let usage = limit.then(|| {
         super::button_off(
             format!("open-usage-error-{task}"),
             tr("用量"),
@@ -539,7 +546,13 @@ mod tests {
                 );
             }
         }
-        // A room's member never compacts or reroutes the room it speaks in.
+        // Only the latest failed turn compacts.
+        let mut rt = render(&personal, FULL);
+        rt.update(|s, _| s.messages[0]["retryable"] = json!(false));
+        rt.frame(0.0);
+        assert!(rt.find(compact).is_none());
+        // A room's member never compacts or reroutes the room it speaks in, but the usage page
+        // opens without leaving the room.
         let mut rt = render(&personal, FULL);
         rt.update(|s, _| {
             s.bots = vec![json!({"id":"room","members":["helper"]}), personal.clone()];
@@ -549,7 +562,16 @@ mod tests {
         });
         rt.frame(0.0);
         assert!(rt.find("retry-t").is_some());
-        assert!(all.iter().all(|key| rt.find(key).is_none()));
+        for key in all {
+            assert_eq!(rt.find(key).is_some(), key == usage, "{key}");
+        }
+        let (x, y) = rt.find(usage).unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert_eq!(rt.state.panel.as_deref(), Some("usage"));
+        assert_eq!(rt.state.selected.as_deref(), Some("room"));
+        assert_eq!(rt.state.composer.text, "draft");
 
         // Compacting keeps the draft and runs once, never while a compaction is under way. A
         // scene gives the conversation the scope a backend session would.
@@ -575,8 +597,13 @@ mod tests {
                 .is_some_and(|e| e.disabled)
         };
         assert!(off(&rt));
+        // Nor while a fork is under way.
+        rt.update(|s, _| s.handoff_is_fork = true);
+        rt.frame(0.0);
+        assert!(off(&rt));
         rt.update(|s, _| {
             s.handoff_in_flight = None;
+            s.handoff_is_fork = false;
             s.messages
                 .push(json!({"role":"assistant","origin":"compact","running":true}));
         });
@@ -586,6 +613,16 @@ mod tests {
         rt.pointer_up(x, y);
         rt.frame(0.0);
         assert_eq!(handoffs(&rt), 1);
+        // Once it has finished the server has nothing left to compact: only Retry is left.
+        rt.update(|s, _| s.messages[1]["running"] = json!(false));
+        rt.frame(0.0);
+        assert!(rt.find(compact).is_none());
+        assert!(rt.find("retry-t").is_some());
+        // A reply under way disables it as well.
+        let mut rt = render(&personal, FULL);
+        rt.update(|s, _| s.running = true);
+        rt.frame(0.0);
+        assert!(off(&rt));
 
         // Usage and the Bot's access settings open without touching the run or the draft.
         let mut rt = render(&personal, LIMIT);

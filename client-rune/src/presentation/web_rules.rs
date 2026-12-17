@@ -506,6 +506,9 @@ fn plain_cause(text: &str, vendor: bool, http_status: Option<u16>) -> String {
     }
     // Compacting fixes a full context whatever status came with it: the server's
     // `is_context_length_error` words, plus Claude Code's and Codex's own notices.
+    // Known limit: the stderr fallback in `ending` reads its lines through here too, so on a run
+    // that failed with no stated reason, a warning that merely mentions these words names a full
+    // context. The spend, limit and network words below share this.
     let said = text.to_lowercase();
     if [
         "context length",
@@ -524,6 +527,13 @@ fn plain_cause(text: &str, vendor: bool, http_status: Option<u16>) -> String {
     .any(|words| said.contains(words))
     {
         return t(CONTEXT_FULL, &[]);
+    }
+    // A spent balance also outranks any status: Anthropic sends it as a 400.
+    if ["billing_error", "credit balance"]
+        .iter()
+        .any(|words| said.contains(words))
+    {
+        return t(SPEND_LIMIT, &[]);
     }
     // Only exact bridge categories refine the status. Never echo an upstream body.
     if vendor {
@@ -582,8 +592,6 @@ fn plain_cause(text: &str, vendor: bool, http_status: Option<u16>) -> String {
         }
     } else if text.starts_with("Cannot launch ") {
         "这个模型的程序还没装好，到设置的模型页安装"
-    } else if any(&["billing_error", "credit balance"]) {
-        SPEND_LIMIT
     } else if http_status == Some(429)
         || rate_limit
         || standalone_429

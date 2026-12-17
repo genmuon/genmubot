@@ -2575,7 +2575,7 @@ fn every_failure_needle_maps_to_a_localized_cause() {
         &limit,
         &vendor_400,
     ];
-    // A full context names itself whatever status comes with it.
+    // A full context or a spent balance names itself whatever status comes with it.
     let full = [
         "Prompt is too long",
         "Context limit reached · /compact or /clear to continue",
@@ -2590,6 +2590,7 @@ fn every_failure_needle_maps_to_a_localized_cause() {
         "The prompt exceeds the context window",
         "Context window exceeded",
     ];
+    let spent = ["Credit balance is too low", "billing_error"];
     // Any other cause yields to an HTTP status: (what was said, on a CLI run, on a vendor run).
     let other = [
         ("Request timed out", &network, &network),
@@ -2628,8 +2629,6 @@ fn every_failure_needle_maps_to_a_localized_cause() {
             &glitch,
             &vendor_glitch,
         ),
-        ("Credit balance is too low", &spend, &spend),
-        ("billing_error", &spend, &spend),
     ];
     let carriers: [fn(&str) -> Vec<Value>; 5] = [
         |said| vec![json!({"type":"result","is_error":true,"result":said})],
@@ -2648,7 +2647,7 @@ fn every_failure_needle_maps_to_a_localized_cause() {
             ]
         },
     ];
-    let cases = full.iter().map(|said| (*said, None)).chain(
+    let cases = full.iter().chain(&spent).map(|said| (*said, None)).chain(
         other
             .iter()
             .map(|(said, cli, vendor)| (*said, Some((*cli, *vendor)))),
@@ -2680,6 +2679,7 @@ fn every_failure_needle_maps_to_a_localized_cause() {
                         let refs = records.iter().collect::<Vec<_>>();
                         let reasons = web_rules::ending(&refs).unwrap().reasons;
                         let expected = match (yields, status) {
+                            (None, _) if spent.contains(&said) => &spend,
                             (None, _) => &context,
                             (Some((cli, vendor_cause)), None) => {
                                 if vendor {
@@ -2712,7 +2712,7 @@ fn every_failure_needle_maps_to_a_localized_cause() {
             }
         }
     }
-    assert_eq!(checked, (12 + 10) * 2 * 4 * 2 * 5);
+    assert_eq!(checked, (12 + 2 + 8) * 2 * 4 * 2 * 5);
 }
 
 #[test]
