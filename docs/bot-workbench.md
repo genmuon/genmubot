@@ -52,6 +52,8 @@ An open approval stays actionable. A direct answer to an open question keeps its
 
 In a personal workbench group chat, a member can propose another Bot with `room_invite {bot}`. Only the workbench owner can approve that invitation. The invited Bot joins last, within the 2–6 a room holds, and receives recent messages and shared attachments when called into the discussion.
 
+A room member with no session to resume, after an engine switch for example, hears the room's earlier lines in order rather than a handoff of only its own turns.
+
 Work that takes more than a few minutes goes to a background run: the Bot calls `background_start {task, title}` and its turn goes on at once (`server/src/fleet/background.rs`). It is a delegation to the same Bot with the asking turn's scope ceiling, author and daily cap, queued in a tab of its own (`bg:<task>`) that no list shows. It runs beside the Bot's other runs, without the workspace lock or a checkpoint, and a Bot keeps at most three going. The conversation shows In the background with Stop for each; a message sent there, or stopping that turn, leaves it going. Its last reply comes back as a `report` turn in that conversation, so the reply shows, the owner is notified and the next turn knows it.
 
 Asking another Bot works the same way (`bot_ask {bot, task}`, `server/src/fleet/delegation.rs`). `bot_list` gives each Bot's `about`, the first 200 characters of its `AGENTS.md` without headings (empty for a Bot bought on the market), so the asking Bot can tell who suits a job; a new Bot's greeting writes its duties at the top of that file. The guide tells a Bot to suggest the other Bot to the user first and ask it once the user agrees, then say who answered and put the answer in its own words. The returned `report` shows the question as a quote above the reply.
@@ -67,7 +69,7 @@ What a run picks up is decided when it leaves the queue:
 | `continuation` | When |
 |---|---|
 | `native` | The engine can resume its last session. However long it grows, the CLI compacts it itself, as Claude Code and Codex do |
-| `handoff` | No session to resume, for example after an engine switch, the last turn ended over 14 days ago (Claude Code clears old sessions after 30 days by default), or the session holds a turn the owner deleted. Up to 48 KiB of recent turns, each the user's message and the final reply, go in as background, marked as not to be executed again. The newest stay whole; only the oldest that fits is cut. Deleted turns are left out. A group member that starts over hears the room's earlier lines instead of its own turns |
+| `handoff` | No session to resume, for example after an engine switch, the last turn ended over 14 days ago (Claude Code clears old sessions after 30 days by default), or the session holds a turn the owner deleted. Up to 48 KiB of recent turns, each the user's message and the final reply, go in as background, marked as not to be executed again. The newest stay whole; only the oldest that fits is cut. Deleted turns are left out |
 | `fresh` | Nothing before it |
 
 Retry of a turn that failed, was cut off or was stopped sends its message again with `retry_of`. The server takes the old turn out of the chat in the same transaction and marks it `retried` in its message payload: it is left out of handoffs like a deleted turn, but its session is still resumed, so the Bot goes on from where it stopped. A turn that was answered (Regenerate, Edit) is deleted by the app before the message is sent again, and the Bot forgets it. A retried turn sent with files stays in the chat.
