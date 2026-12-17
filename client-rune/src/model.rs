@@ -1016,7 +1016,6 @@ pub enum Action {
     /// Adds the connector's own widget (`github`, `notion`, `calendar`), or finds the one there is.
     CreateConnectorIsland(String),
     SaveSettings(Value),
-    OldData(bool),
     MoveSpace(String),
     SaveUsageBudget {
         daily_usd: Option<f64>,
@@ -1031,6 +1030,13 @@ pub enum Action {
     },
     DeleteBackup {
         id: String,
+    },
+    ExportBackup {
+        id: String,
+    },
+    PickImportBackup,
+    ImportBackup {
+        path: String,
     },
     AccountSignOut,
     Team {
@@ -1160,11 +1166,11 @@ impl Action {
                 | Self::DeleteIsland(_)
                 | Self::CreateConnectorIsland(_)
                 | Self::SaveSettings(_)
-                | Self::OldData(_)
                 | Self::MoveSpace(_)
                 | Self::SaveUsageBudget { .. }
                 | Self::CreateBackup { .. }
                 | Self::DeleteBackup { .. }
+                | Self::ImportBackup { .. }
                 | Self::AccountSignOut
                 | Self::Team { .. }
                 | Self::ProviderOperation { .. }
@@ -1301,8 +1307,6 @@ pub struct State {
     pub waiting_retry: Option<(Instant, u32)>,
     /// Frozen batch confirmation snapshot for the desktop waiting tray: `(decision, items)`.
     pub(crate) waiting_batch_confirm: Option<(String, Vec<BatchActionItem>)>,
-    /// When to ask again how importing the old primary's data is going.
-    pub old_data_due: Option<Instant>,
     /// While the providers page shows: when to read its list again.
     pub providers_due: Option<Instant>,
     pub bots_loaded: bool,
@@ -1420,6 +1424,7 @@ pub struct State {
     pub backup_include_space: bool,
     pub backup_busy: bool,
     pub backup_delete_confirm: Option<String>,
+    pub backup_import_confirm: Option<String>,
     pub backup_error: Option<String>,
     pub pending: HashMap<String, Vec<String>>,
     pub ready: bool,
@@ -1648,7 +1653,6 @@ impl Default for State {
             waiting: vec![],
             waiting_retry: None,
             waiting_batch_confirm: None,
-            old_data_due: None,
             providers_due: None,
             bots_loaded: false,
             snapshot_preview: false,
@@ -1737,6 +1741,7 @@ impl Default for State {
             backup_include_space: false,
             backup_busy: false,
             backup_delete_confirm: None,
+            backup_import_confirm: None,
             backup_error: None,
             pending: HashMap::new(),
             ready: false,

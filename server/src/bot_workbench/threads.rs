@@ -1301,7 +1301,7 @@ fn source_provider(
         ));
     }
     let policy = a.hooks.policy();
-    policy.require_admission(a)?;
+    a.require_admission()?;
     policy.require_policy(a)?;
     let bot_info = super::bot(a, c, bot)?;
     let provider = bot_info["provider"].as_str().unwrap_or_default();

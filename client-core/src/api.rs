@@ -574,21 +574,36 @@ impl Api {
 
     /// Bytes as they are (pictures, files), for the image cache and file previews.
     pub fn bytes(&self, path: &str) -> Result<Vec<u8>, String> {
-        self.read_bytes(path, None)
+        self.read_bytes(path, None, 60)
     }
 
     /// Bound a preview's allocation even if the backend returns a larger body than expected.
     pub fn bytes_limited(&self, path: &str, maximum: usize) -> Result<Vec<u8>, String> {
-        self.read_bytes(path, Some(maximum))
+        self.read_bytes(path, Some(maximum), 60)
     }
 
-    fn read_bytes(&self, path: &str, maximum: Option<usize>) -> Result<Vec<u8>, String> {
+    /// Bound a large archive download with an explicit timeout in seconds.
+    pub fn bytes_limited_slow(
+        &self,
+        path: &str,
+        maximum: usize,
+        seconds: u64,
+    ) -> Result<Vec<u8>, String> {
+        self.read_bytes(path, Some(maximum), seconds)
+    }
+
+    fn read_bytes(
+        &self,
+        path: &str,
+        maximum: Option<usize>,
+        timeout: u64,
+    ) -> Result<Vec<u8>, String> {
         let response = self.exchange(
             "GET",
             path,
             &[("X-CSRF-Token", &self.csrf)],
             None,
-            60,
+            timeout,
             maximum,
         );
         if !self.is_current() {
@@ -605,8 +620,14 @@ impl Api {
                 said.unwrap_or_else(|| t("请求失败 ({0})", &[&response.status.to_string()]))
             );
         }
-        if maximum.is_some_and(|maximum| response.body.len() > maximum) {
-            return Err(t("文件太大，单个不能超过 25 MB。", &[]));
+        if let Some(maximum) = maximum {
+            if response.body.len() > maximum {
+                return Err(if maximum >= 512 * 1024 * 1024 {
+                    t("备份文件超过 512 MB 上限。", &[])
+                } else {
+                    t("文件太大，单个不能超过 25 MB。", &[])
+                });
+            }
         }
         Ok(response.body)
     }

@@ -121,6 +121,7 @@ pub async fn compact(
     headers: HeaderMap,
     Json(body): Json<Compact>,
 ) -> ApiResult {
+    a.require_admission()?;
     let policy = a.hooks.policy();
     check_bot_allowed(&a, &headers, &bot)?;
     if policy.shared(&a) && (body.shared || !policy.admin(&headers)) {

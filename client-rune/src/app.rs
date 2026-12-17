@@ -33,7 +33,6 @@ fn can_defer_business_poll(state: &State, time: f64, motion_changed: bool) -> bo
         || state.mail.notice.is_some()
         || state.island_dock.has_mail_window(&state.islands)
         || state.waiting_retry.is_some_and(|(at, _)| now >= at)
-        || state.old_data_due.is_some_and(|due| now >= due)
     {
         return false;
     }

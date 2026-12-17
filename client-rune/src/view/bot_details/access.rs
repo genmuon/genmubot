@@ -334,7 +334,7 @@ fn select_width(k: &Kit) -> f32 {
         "不问",
         "全公司",
         "不共享",
-        "主服务器",
+        "当前工作台",
         "不限",
         "不用",
     ]
@@ -526,7 +526,7 @@ fn runtime_selects(
                 rows.push(line("", k).child(panels::small_action(
                     k,
                     "bot-computer-return",
-                    "迁回主服务器",
+                    "迁回当前工作台",
                     disabled || stop_pending,
                     move |s| {
                         if s.bots.iter().any(|bot| {
@@ -799,7 +799,7 @@ fn folder_move(s: &State, k: &Kit, bot: &Value, disabled: bool) -> Option<El> {
     let target = moving["target"].as_str();
     let computers = s.panel_cache.get(&crate::model::computers_for(bot));
     let target_name = target.map_or_else(
-        || tr("主服务器"),
+        || tr("当前工作台"),
         |id| {
             computers
                 .and_then(|list| list["computers"].as_array())
@@ -852,7 +852,7 @@ fn folder_move(s: &State, k: &Kit, bot: &Value, disabled: bool) -> Option<El> {
 fn node_choices(s: &State, bot: &Value) -> (Vec<Option<String>>, Vec<String>, usize) {
     let current = bot["computer"].as_str();
     let mut ids: Vec<Option<String>> = vec![None];
-    let mut names = vec![tr("主服务器")];
+    let mut names = vec![tr("当前工作台")];
     let computers = s
         .panel_cache
         .get(&crate::model::computers_for(bot))
@@ -889,7 +889,7 @@ fn node_choices(s: &State, bot: &Value) -> (Vec<Option<String>>, Vec<String>, us
 fn node_row(s: &State, k: &Kit, bot: &Value, width: f32, layer: Option<&mut Vec<El>>) -> El {
     let (ids, names, chosen) = node_choices(s, bot);
     if names.len() == 1 {
-        return line("执行节点", k).child(muted(tr("主服务器"), k).min_w(0.0).wrap_anywhere());
+        return line("执行节点", k).child(muted(tr("当前工作台"), k).min_w(0.0).wrap_anywhere());
     }
     let shown = names.clone();
     let field = super::super::select_sm(
@@ -964,7 +964,7 @@ pub(in crate::view) fn development_readiness(s: &State, k: &Kit, bot: &Value) ->
                     genmubot_client_core::i18n::t("{0}（不在线）", &[&name])
                 }
             } else {
-                tr("主服务器")
+                tr("当前工作台")
             };
             items.push(line("执行节点", k).child(muted(name, k).wrap_anywhere()));
             let access = match report["access"].as_str() {

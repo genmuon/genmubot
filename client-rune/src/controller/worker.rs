@@ -1076,6 +1076,14 @@ impl<'a> MutationContext<'a> {
         });
     }
 
+    pub(super) fn after_backup_imported(&mut self) {
+        *self.chat = Chat::default();
+        *self.cache = ChatCache::default();
+        let backups = crate::view::panels::storage::BACKUPS;
+        self.refresh_panel(backups, backups);
+        self.refresh_panel("/settings", "/settings");
+    }
+
     pub(super) fn defer(&mut self, lifecycle: MutationLifecycle) -> Result<UiApply, String> {
         self.lifecycle = lifecycle;
         Ok(UiApply::noop())
@@ -1132,8 +1140,7 @@ impl<'a> MutationContext<'a> {
         path: &'static str,
         result: &Result<Value, String>,
     ) -> bool {
-        if (path == crate::view::panels::storage::PATH
-            || Some(path) == self.hooks.policy().primary_server_path)
+        if path == crate::view::panels::storage::PATH
             && result
                 .as_ref()
                 .is_ok_and(|value| value["restart_required"] == true)
@@ -2910,15 +2917,6 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
         } else {
             Err("这个页面尚未接通。".into())
         };
-        // Its data is in place: the backend starts again as the primary.
-        if self.hooks.policy().primary_server_path == Some(path.as_str())
-            && value
-                .as_ref()
-                .is_ok_and(|value| value["restart_required"] == true)
-        {
-            self.restart_session();
-            return LoopStep::SkipPoll;
-        }
         let path = if crate::view::panels::routines::reads_runs(&path) {
             crate::view::panels::routines::runs_cache_path(&path).to_owned()
         } else {
@@ -4997,7 +4995,6 @@ fn mutate(
             api.post(&path, json!({"connector": connector}))
         }
         Action::SaveSettings(body) => api.patch("/settings", body),
-        Action::OldData(import) => api.post(crate::view::old_data::PATH, json!({"import": import})),
         Action::MoveSpace(folder) => {
             api.post(crate::view::panels::storage::PATH, json!({"path": folder}))
         }
@@ -5022,6 +5019,25 @@ fn mutate(
             &format!("{}/{}", crate::view::panels::storage::BACKUPS, encode(&id)),
             None,
         ),
+        Action::ImportBackup { path } => {
+            let meta = std::fs::metadata(&path)
+                .map_err(|_| genmubot_client_core::i18n::t("无法读取所选备份文件。", &[]))?;
+            if !meta.is_file() {
+                return Err(genmubot_client_core::i18n::t("无法读取所选备份文件。", &[]));
+            }
+            if meta.len() > (crate::desktop::downloads::BACKUP_ARCHIVE_MAX_BYTES as u64) {
+                return Err(genmubot_client_core::i18n::t(
+                    "备份文件超过 512 MB 上限。",
+                    &[],
+                ));
+            }
+            let bytes = std::fs::read(&path)
+                .map_err(|_| genmubot_client_core::i18n::t("无法读取所选备份文件。", &[]))?;
+            api.upload(
+                &format!("{}/import", crate::view::panels::storage::BACKUPS),
+                bytes,
+            )
+        }
         Action::AccountSignOut => api.post("/genmu/signout", json!({})),
         Action::Team { path, change, .. } => match change {
             // Workbench handoff, restart and upgrade can wait on a container.
@@ -5370,7 +5386,6 @@ fn plain_read(path: &str) -> bool {
     crate::hooks::default_hooks().runtime().panel_route(path).plain_read
         || [
             "/genmu",
-            crate::view::old_data::PATH,
             crate::view::panels::storage::PATH,
             crate::view::panels::storage::BACKUPS,
             crate::model::USAGE_BUDGET,

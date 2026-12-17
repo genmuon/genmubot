@@ -536,6 +536,21 @@ impl Sessions {
         }
     }
 
+    /// Closes all active live sessions after `flush()` when replacing workbench data from a backup.
+    pub fn close_all(&self) {
+        let drained: Vec<_> = self
+            .open
+            .lock()
+            .unwrap()
+            .drain()
+            .map(|(_, session)| session)
+            .collect();
+        for session in drained {
+            session.closed.store(true, Ordering::Relaxed);
+            send(&session, None, json!({"gone": true}));
+        }
+    }
+
     /// Synchronizes an open live session for `key` with an authoritative out-of-band write
     /// (such as `memory::restore`), holding the session state lock across `write` so `tick()`
     /// cannot race or overwrite the restored content with stale dirty edits.

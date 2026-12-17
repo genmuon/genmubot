@@ -255,7 +255,7 @@ pub(super) fn startup(s: &State, k: &Kit, width: f32, height: f32, reduced: bool
 }
 
 pub(super) fn notice(s: &State, k: &Kit, width: f32, reduced: bool) -> Option<El> {
-    let body = content(s, k, width).or_else(|| super::old_data::card(s, k, width))?;
+    let body = content(s, k, width)?;
     Some(
         crate::theme::surface(body, s, k, 15)
             .key("desktop-update-notice")

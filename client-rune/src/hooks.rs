@@ -148,7 +148,6 @@ pub struct EditionPolicy {
     pub team_vault_available: bool,
     pub account_status_path: Option<&'static str>,
     pub company_me_path: Option<&'static str>,
-    pub primary_server_path: Option<&'static str>,
     pub team_org_path: Option<&'static str>,
     pub team_status_path: Option<&'static str>,
 }
@@ -166,7 +165,6 @@ impl EditionPolicy {
         team_vault_available: false,
         account_status_path: None,
         company_me_path: None,
-        primary_server_path: None,
         team_org_path: None,
         team_status_path: None,
     };
@@ -490,6 +488,17 @@ pub trait SessionHooks: Send + Sync {
     fn team_account_label<'a>(&self, _s: &'a State) -> Option<&'a str> {
         None
     }
+
+    /// True when the active workbench runs on a remote server (Cloud Workbench, remote PC/NAS, or Team)
+    /// rather than this device's own local backend.
+    fn is_remote_workbench(&self, _s: &State) -> bool {
+        false
+    }
+
+    /// True when the active workbench is a headless Personal Cloud Workbench VM.
+    fn is_cloud_workbench(&self, _s: &State) -> bool {
+        false
+    }
 }
 
 /// Company stage, management pages, overlays, and record navigation returned by [`NavigationHooks::company_stage`].
@@ -512,7 +521,10 @@ pub trait CompanyStageHooks: Send + Sync {
 /// Edition-specific navigation visibility, panel rendering, and panel-open side effects.
 pub trait NavigationHooks: Send + Sync {
     fn on_surface_opened(&self, s: &mut State, surface: &str) {
-        if surface == crate::view::panels::storage::PAGE {
+        if surface == crate::view::panels::storage::PAGE
+            && crate::view::panels::storage::personal_desktop(s)
+            && !s.hooks.session().is_remote_workbench(s)
+        {
             s.dispatch(Action::ReadPanel(crate::view::panels::storage::PATH.into()));
         }
     }
@@ -522,27 +534,6 @@ pub trait NavigationHooks: Send + Sync {
     }
 
     fn company_stage(&self) -> Option<&dyn CompanyStageHooks> {
-        None
-    }
-
-    // ---- Primary server migration ----
-
-    fn primary_server_step_back(&self, _s: &mut State) -> bool {
-        false
-    }
-
-    fn primary_server_clear(&self, _s: &mut State) {}
-
-    fn primary_server_section(
-        &self,
-        _s: &State,
-        _k: &Kit,
-        _server: Option<El>,
-    ) -> Option<(El, Option<El>)> {
-        None
-    }
-
-    fn primary_server_words(&self, _progress: &Value) -> Option<String> {
         None
     }
 
@@ -904,6 +895,8 @@ mod tests {
         assert!(!policy.startup_updates_enabled);
         assert!(hooks.session().allows_startup_snapshot(Path::new("/tmp")));
         assert!(hooks.session().team_login().is_none());
+        assert!(!hooks.session().is_remote_workbench(&State::default()));
+        assert!(!hooks.session().is_cloud_workbench(&State::default()));
         assert!(policy.local_only_skips_login);
         assert!(!policy.shows_owned_team_management);
         assert!(!policy.shows_account_entry);

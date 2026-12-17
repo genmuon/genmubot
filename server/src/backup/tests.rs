@@ -1051,7 +1051,7 @@ fn manual_backups_avoid_overwrite_and_try_lock_reports_busy() {
     assert!(third.exists());
 
     // Holding the backup lock causes try_create_manual_backup to fail fast with Busy.
-    let _held = lock_backup();
+    let _held = lock_backup(into.path());
     let busy = try_create_manual_backup(data.path(), &workspaces, space.path(), into.path(), false);
     assert!(matches!(busy, Err(ManualBackupError::Busy)));
 }
@@ -1119,4 +1119,683 @@ fn dir_size_is_iterative_depth_bounded_and_upgrade_suffix_is_strict() {
     ] {
         assert_eq!(backup_kind(bad), None, "{bad}");
     }
+}
+
+fn finish_raw_tar_gz(blocks: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    enc.write_all(blocks).unwrap();
+    enc.write_all(&[0u8; 1024]).unwrap();
+    enc.finish().unwrap()
+}
+
+fn raw_tar_header(name: &str, linkname: &str, size: u64, typeflag: u8) -> [u8; 512] {
+    let mut header = build_ustar_header("", name, 0o600, size, 0, typeflag).unwrap();
+    let link_bytes = linkname.as_bytes();
+    header[157..157 + link_bytes.len()].copy_from_slice(link_bytes);
+    header[148..156].fill(b' ');
+    let sum: u32 = header.iter().map(|&b| u32::from(b)).sum();
+    let chk = format!("{sum:06o}\0 ");
+    header[148..156].copy_from_slice(chk.as_bytes());
+    header
+}
+
+fn live_test_app(home: &Path, hooks: Option<Arc<dyn crate::hooks::ServerHooks>>) -> crate::App {
+    let data = home.join(".genmubot/data");
+    let workspaces = data.join("bot-workspaces");
+    let space = home.join("Genmubot");
+    service::private_dir(fs::DirBuilder::new().recursive(true))
+        .create(&workspaces)
+        .unwrap();
+    fs::create_dir_all(&space).unwrap();
+    let db_path = data.join("genmubot.sqlite3");
+    let conn = Connection::open(&db_path).unwrap();
+    crate::init_db(&conn).unwrap();
+    let mut bundle = crate::ServerBundle::oss();
+    if let Some(h) = hooks {
+        bundle.hooks = h;
+    }
+    let mut a = crate::app_with_bundle(conn, bundle);
+    a.data = Arc::new(data.clone());
+    a.workspace_root = Arc::new(workspaces);
+    a.space = Arc::new(crate::space::Hub::kept(
+        space,
+        PathBuf::from(crate::hooks::TEAM_FILES),
+        data.join("space-keep"),
+    ));
+    a.connectors = Arc::new(crate::connectors::Hub::new_for_app(
+        crate::credentials::Store::open(data.join(CREDENTIALS)).unwrap(),
+        false,
+    ));
+    a.usage = Arc::new(crate::usage::Usage::new(
+        data.join(USAGE),
+        Vec::new(),
+        a.shutting_down.clone(),
+    ));
+    a.profile = Arc::new(crate::service::Profile {
+        home: home.to_path_buf(),
+        codex: home.join(".codex"),
+        claude: home.join(".claude"),
+        history: None,
+    });
+    a
+}
+
+#[test]
+fn tar_gz_round_trips_nested_utf8_long_pax_paths_and_skips_symlinks() {
+    let src = tempfile::tempdir().unwrap();
+    fs::write(src.path().join("genmubot.sqlite3"), b"sqlite-placeholder").unwrap();
+    let mid_dir = src
+        .path()
+        .join("bot-workspaces")
+        .join("写作助手")
+        .join("a".repeat(80));
+    fs::create_dir_all(&mid_dir).unwrap();
+    fs::write(mid_dir.join("notes.md"), "ustar-prefix-content").unwrap();
+
+    // Long CJK filename exceeding 256 UTF-8 bytes triggers PAX extended path record.
+    let pax_dir = src.path().join("space").join("资料归档".repeat(15));
+    fs::create_dir_all(&pax_dir).unwrap();
+    let pax_file_name = format!("{}.md", "长文件名测试报告".repeat(12));
+    assert!(pax_file_name.len() > 100);
+    fs::write(pax_dir.join(&pax_file_name), "pax-extended-content").unwrap();
+
+    #[cfg(unix)]
+    {
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("secret.txt"), "do-not-pack").unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("secret.txt"),
+            src.path().join("dangling-or-outside-link"),
+        )
+        .unwrap();
+    }
+
+    let mut archive = Vec::new();
+    write_tar_gz_dir(src.path(), &mut archive).unwrap();
+    assert!(!archive.is_empty());
+
+    let dst = tempfile::tempdir().unwrap();
+    extract_tar_gz(archive.as_slice(), dst.path()).unwrap();
+    assert_eq!(
+        fs::read(dst.path().join("genmubot.sqlite3")).unwrap(),
+        b"sqlite-placeholder"
+    );
+    assert_eq!(
+        fs::read_to_string(
+            dst.path()
+                .join("bot-workspaces")
+                .join("写作助手")
+                .join("a".repeat(80))
+                .join("notes.md")
+        )
+        .unwrap(),
+        "ustar-prefix-content"
+    );
+    assert_eq!(
+        fs::read_to_string(
+            dst.path()
+                .join("space")
+                .join("资料归档".repeat(15))
+                .join(&pax_file_name)
+        )
+        .unwrap(),
+        "pax-extended-content"
+    );
+    assert!(!dst.path().join("dangling-or-outside-link").exists());
+}
+
+#[test]
+fn extract_tar_gz_rejects_traversal_absolute_links_devices_and_oversized_entries() {
+    // 1. Path traversal via regular header, nested `..`, absolute paths, backslashes, drive letters.
+    for bad_path in [
+        "../escape.txt",
+        "bot-workspaces/../../escape.txt",
+        "/etc/passwd",
+        "\\windows\\system32\\cmd.exe",
+        "C:/escape.txt",
+    ] {
+        let mut tar = Vec::new();
+        tar.extend_from_slice(&raw_tar_header(bad_path, "", 4, b'0'));
+        let mut payload = [0u8; 512];
+        payload[..4].copy_from_slice(b"evil");
+        tar.extend_from_slice(&payload);
+        let gz = finish_raw_tar_gz(&tar);
+        let dst = tempfile::tempdir().unwrap();
+        let err = extract_tar_gz(gz.as_slice(), dst.path()).unwrap_err();
+        assert_eq!(
+            err.0,
+            axum::http::StatusCode::BAD_REQUEST,
+            "must reject {bad_path}"
+        );
+        assert_eq!(fs::read_dir(dst.path()).unwrap().count(), 0);
+    }
+
+    // 2. Path traversal hidden inside a PAX `path=` extended header.
+    {
+        let pax = format_pax_record("path", "space/../../outside.txt");
+        let mut tar = Vec::new();
+        tar.extend_from_slice(&raw_tar_header(
+            "PaxHeaders/entry",
+            "",
+            pax.len() as u64,
+            b'x',
+        ));
+        tar.extend_from_slice(&pax);
+        let rem = pax.len() % 512;
+        if rem != 0 {
+            tar.extend_from_slice(&vec![0u8; 512 - rem]);
+        }
+        tar.extend_from_slice(&raw_tar_header("safe.txt", "", 0, b'0'));
+        let gz = finish_raw_tar_gz(&tar);
+        let dst = tempfile::tempdir().unwrap();
+        let err = extract_tar_gz(gz.as_slice(), dst.path()).unwrap_err();
+        assert_eq!(err.0, axum::http::StatusCode::BAD_REQUEST);
+    }
+
+    // 3. Symlinks, hardlinks, device nodes, FIFOs, and non-empty linkname on regular file.
+    for (typeflag, link) in [
+        (b'2', "/etc/passwd"),
+        (b'1', "genmubot.sqlite3"),
+        (b'3', ""),
+        (b'4', ""),
+        (b'6', ""),
+        (b'0', "sneaky-link"),
+    ] {
+        let mut tar = Vec::new();
+        tar.extend_from_slice(&raw_tar_header("entry", link, 0, typeflag));
+        let gz = finish_raw_tar_gz(&tar);
+        let dst = tempfile::tempdir().unwrap();
+        let err = extract_tar_gz(gz.as_slice(), dst.path()).unwrap_err();
+        assert_eq!(
+            err.0,
+            axum::http::StatusCode::BAD_REQUEST,
+            "typeflag={typeflag}"
+        );
+    }
+
+    // 4. Uncompressed payload size > 512 MiB rejected before reading payload bytes.
+    {
+        let mut tar = Vec::new();
+        tar.extend_from_slice(&raw_tar_header(
+            "genmubot.sqlite3",
+            "",
+            (ARCHIVE_LIMIT as u64) + 1,
+            b'0',
+        ));
+        let gz = finish_raw_tar_gz(&tar);
+        let dst = tempfile::tempdir().unwrap();
+        let err = extract_tar_gz(gz.as_slice(), dst.path()).unwrap_err();
+        assert_eq!(err.0, axum::http::StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    // 5. Archive missing genmubot.sqlite3 rejected by resolve_staged_backup_root.
+    {
+        let mut tar = Vec::new();
+        tar.extend_from_slice(&raw_tar_header("notes.txt", "", 0, b'0'));
+        let gz = finish_raw_tar_gz(&tar);
+        let dst = tempfile::tempdir().unwrap();
+        extract_tar_gz(gz.as_slice(), dst.path()).unwrap();
+        let err = resolve_staged_backup_root(dst.path()).unwrap_err();
+        assert_eq!(err.0, axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(err.1, "备份归档缺少 genmubot.sqlite3");
+    }
+}
+
+#[tokio::test]
+async fn http_export_and_import_round_trip_restores_live_wal_db_workspaces_and_keeps_safety_copy() {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    let home = tempfile::tempdir().unwrap();
+    let a = live_test_app(home.path(), None);
+    let csrf = a.csrf.clone();
+    let origin = a.origins()[0].clone();
+
+    // Seed initial workbench state: Bot Alpha, workspace file, space file, personal vault, machine + connector creds.
+    crate::bot_config::ensure_main(&a).await.unwrap();
+    let alpha_ws = a.workspace_root.join("alpha");
+    fs::create_dir_all(&alpha_ws).unwrap();
+    fs::write(alpha_ws.join("MEMORY.md"), "alpha-memory-v1").unwrap();
+    fs::write(a.space.root.join("handbook.md"), "space-v1").unwrap();
+    save_vault_item(&a.data_dir(), "Vault-V1");
+    a.connectors
+        .store
+        .update("genmu", |e| {
+            e.fields
+                .insert("token".into(), "machine-session-stay".into());
+        })
+        .unwrap();
+    a.connectors
+        .store
+        .update("github", |e| {
+            e.fields.insert("token".into(), "gh-token-v1".into());
+        })
+        .unwrap();
+    {
+        let c = a.db();
+        c.execute(
+            "INSERT INTO bots(id,name,provider,project) VALUES('alpha','Alpha V1','codex',?1)",
+            [alpha_ws.to_string_lossy()],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO managed_bot_workspaces(bot_id,project) VALUES('alpha',?1)",
+            [alpha_ws.to_string_lossy()],
+        )
+        .unwrap();
+    }
+    // Exercise pooled WAL reader before taking backup so read_db has active pooled FDs.
+    let before_count: i64 = a
+        .read_db()
+        .query_row("SELECT COUNT(*) FROM bots WHERE id='alpha'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(before_count, 1);
+
+    let router = crate::router(a.clone());
+
+    // 1. Create a full manual backup via POST /api/backups.
+    let create_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/backups")
+                .header("host", origin.strip_prefix("http://").unwrap())
+                .header("x-csrf-token", &csrf)
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"include_space":true}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), StatusCode::OK);
+    let create_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(create_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let backup_id = create_json["backup"]["id"].as_str().unwrap().to_owned();
+
+    // 2. Reject invalid backup IDs on GET /api/backups/{id}/archive.
+    let bad_export = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/backups/not-a-managed-backup/archive")
+                .header("host", origin.strip_prefix("http://").unwrap())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_export.status(), StatusCode::BAD_REQUEST);
+
+    // 3. Export the backup archive via GET /api/backups/{id}/archive.
+    let export_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/backups/{backup_id}/archive"))
+                .header("host", origin.strip_prefix("http://").unwrap())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(export_resp.status(), StatusCode::OK);
+    assert_eq!(
+        export_resp.headers().get("content-type").unwrap(),
+        "application/gzip"
+    );
+    assert_eq!(
+        export_resp.headers().get("content-disposition").unwrap(),
+        &format!("attachment; filename=\"genmubot-backup-{backup_id}.tar.gz\"")
+    );
+    let archive_bytes = axum::body::to_bytes(export_resp.into_body(), 32 * 1024 * 1024)
+        .await
+        .unwrap();
+    assert!(!archive_bytes.is_empty());
+
+    // 4. Mutate live workbench state significantly (rename/delete Alpha, add Beta, alter files & creds).
+    {
+        let c = a.db();
+        c.execute("UPDATE bots SET name='Alpha Mutated' WHERE id='alpha'", [])
+            .unwrap();
+        c.execute(
+            "INSERT INTO bots(id,name,provider,project) VALUES('beta','Beta Later','codex',?1)",
+            [a.workspace_root.join("beta").to_string_lossy()],
+        )
+        .unwrap();
+    }
+    fs::write(alpha_ws.join("MEMORY.md"), "alpha-memory-MUTATED").unwrap();
+    fs::write(a.space.root.join("handbook.md"), "space-MUTATED").unwrap();
+    a.connectors
+        .store
+        .update("github", |e| {
+            e.fields.insert("token".into(), "gh-token-MUTATED".into());
+        })
+        .unwrap();
+
+    // 5. While a task is running, POST /api/backups/import must return 409 Conflict without touching live data.
+    {
+        let c = a.db();
+        c.execute(
+            "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('t-live','alpha','hi','running','idem-live')",
+            [],
+        )
+        .unwrap();
+    }
+    let busy_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/backups/import")
+                .header("host", origin.strip_prefix("http://").unwrap())
+                .header("x-csrf-token", &csrf)
+                .body(Body::from(archive_bytes.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(busy_resp.status(), StatusCode::CONFLICT);
+    {
+        let c = a.db();
+        c.execute("UPDATE tasks SET status='completed' WHERE id='t-live'", [])
+            .unwrap();
+    }
+
+    // 6. Import the archive into the live running workbench via POST /api/backups/import.
+    let boot_rev_before = a.sync.boot_revision();
+    let bots_rev_before = a.sync.bots_revision();
+    let import_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/backups/import")
+                .header("host", origin.strip_prefix("http://").unwrap())
+                .header("x-csrf-token", &csrf)
+                .body(Body::from(archive_bytes))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(import_resp.status(), StatusCode::OK);
+    let import_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(import_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(import_json, serde_json::json!({"restored": true}));
+    assert!(a.sync.boot_revision() > boot_rev_before);
+    assert!(a.sync.bots_revision() > bots_rev_before);
+
+    // 7. Verify both writer DB and pooled ReadDbPool observe restored V1 state and allow clean WAL writes.
+    let alpha_name: String = a
+        .read_db()
+        .query_row("SELECT name FROM bots WHERE id='alpha'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(alpha_name, "Alpha V1");
+    let beta_exists: bool = a
+        .read_db()
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM bots WHERE id='beta')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(!beta_exists);
+    a.db()
+        .execute(
+            "INSERT INTO app_settings(key,value) VALUES('post_restore_probe','ok')
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            [],
+        )
+        .unwrap();
+    let post_probe: String = a
+        .read_db()
+        .query_row(
+            "SELECT value FROM app_settings WHERE key='post_restore_probe'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(post_probe, "ok");
+
+    // 8. Verify workspace files, Space files, vault, credentials, and `before-move` safety snapshot.
+    assert_eq!(
+        fs::read_to_string(alpha_ws.join("MEMORY.md")).unwrap(),
+        "alpha-memory-v1"
+    );
+    assert_eq!(
+        fs::read_to_string(a.space.root.join("handbook.md")).unwrap(),
+        "space-v1"
+    );
+    assert_eq!(vault_title(&a.data_dir()), "Vault-V1");
+    assert_eq!(
+        a.connectors
+            .store
+            .get("genmu")
+            .unwrap()
+            .fields
+            .get("token")
+            .map(String::as_str),
+        Some("machine-session-stay"),
+        "machine credentials must survive backup import"
+    );
+    assert_eq!(
+        a.connectors
+            .store
+            .get("github")
+            .unwrap()
+            .fields
+            .get("token")
+            .map(String::as_str),
+        Some("gh-token-v1")
+    );
+    let backup_folders = names(&app_dir(&a));
+    assert!(
+        backup_folders.iter().any(|n| n.ends_with("-before-move")),
+        "expected before-move safety snapshot in {backup_folders:?}"
+    );
+}
+
+struct ExportOnlyTestHooks;
+impl crate::hooks::LifecycleHooks for ExportOnlyTestHooks {}
+impl crate::hooks::EnrichmentHooks for ExportOnlyTestHooks {}
+impl crate::hooks::PolicyHooks for ExportOnlyTestHooks {}
+impl crate::hooks::VaultHooks for ExportOnlyTestHooks {}
+impl crate::hooks::ExecutionHooks for ExportOnlyTestHooks {
+    fn export_only_reason(&self, _a: &crate::App) -> Option<&'static str> {
+        Some("云工作台订阅已到期，当前处于 15 分钟备份导出窗口")
+    }
+}
+impl crate::hooks::ServerHooks for ExportOnlyTestHooks {
+    fn lifecycle(&self) -> &dyn crate::hooks::LifecycleHooks {
+        self
+    }
+    fn enrichment(&self) -> &dyn crate::hooks::EnrichmentHooks {
+        self
+    }
+    fn policy(&self) -> &dyn crate::hooks::PolicyHooks {
+        self
+    }
+    fn execution(&self) -> &dyn crate::hooks::ExecutionHooks {
+        self
+    }
+    fn vault(&self) -> &dyn crate::hooks::VaultHooks {
+        self
+    }
+    fn fork_fresh(&self) -> Arc<dyn crate::hooks::ServerHooks> {
+        Arc::new(ExportOnlyTestHooks)
+    }
+}
+
+#[tokio::test]
+async fn export_only_hook_blocks_turns_routines_and_import_while_keeping_bootstrap_and_export_open()
+{
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    let home = tempfile::tempdir().unwrap();
+    let a = live_test_app(home.path(), Some(Arc::new(ExportOnlyTestHooks)));
+    crate::bot_config::ensure_main(&a).await.unwrap();
+    let main_id = crate::bot_config::main_bot(&a.db()).unwrap().unwrap();
+    let routine =
+        crate::routines::create(&a.db(), &main_id, "Daily", "0 9 * * *", "hi", false).unwrap();
+    let routine_id = routine["id"].as_str().unwrap().to_owned();
+    a.db()
+        .execute(
+            "UPDATE routines SET next_run_at=1 WHERE id=?1",
+            [&routine_id],
+        )
+        .unwrap();
+
+    assert!(!a.accepting_work());
+    crate::routines::tick(&a, 1_000_000).unwrap();
+    let fired_tasks: i64 = a
+        .read_db()
+        .query_row("SELECT COUNT(*) FROM tasks", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        fired_tasks, 0,
+        "background scheduler must stay idle in export_only mode"
+    );
+
+    let host = a.origins()[0].strip_prefix("http://").unwrap().to_owned();
+    let csrf = a.csrf.clone();
+    let router = crate::router(a.clone());
+
+    // Starting a chat turn returns 402 Payment Required with the hook's message.
+    let msg_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/bots/{main_id}/messages"))
+                .header("host", &host)
+                .header("x-csrf-token", &csrf)
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"content":"hello","request_id":"req-1"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(msg_resp.status(), StatusCode::PAYMENT_REQUIRED);
+    let msg_err: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(msg_resp.into_body(), 16 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        msg_err["error"],
+        "云工作台订阅已到期，当前处于 15 分钟备份导出窗口"
+    );
+
+    // Manually firing a routine returns 402 Payment Required.
+    let run_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/routines/{routine_id}/run"))
+                .header("host", &host)
+                .header("x-csrf-token", &csrf)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(run_resp.status(), StatusCode::PAYMENT_REQUIRED);
+
+    // Importing a backup returns 402 Payment Required.
+    let import_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/backups/import")
+                .header("host", &host)
+                .header("x-csrf-token", &csrf)
+                .body(Body::from("not-used"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(import_resp.status(), StatusCode::PAYMENT_REQUIRED);
+
+    // /api/bootstrap, POST /api/backups, GET /api/backups, and GET /api/backups/{id}/archive remain 100% open!
+    let boot_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/bootstrap")
+                .header("host", &host)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(boot_resp.status(), StatusCode::OK);
+
+    let create_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/backups")
+                .header("host", &host)
+                .header("x-csrf-token", &csrf)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), StatusCode::OK);
+    let created: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(create_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let backup_id = created["backup"]["id"].as_str().unwrap();
+
+    let list_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/backups")
+                .header("host", &host)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_resp.status(), StatusCode::OK);
+
+    let archive_resp = router
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/backups/{backup_id}/archive"))
+                .header("host", &host)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(archive_resp.status(), StatusCode::OK);
 }

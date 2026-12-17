@@ -1023,9 +1023,14 @@ pub fn business_router(a: &App, extra: Router<App>) -> Router<App> {
             get(backup::list_route).post(backup::create_route),
         )
         .route(
+            "/api/backups/import",
+            post(backup::import_route).layer(DefaultBodyLimit::max(backup::ARCHIVE_LIMIT)),
+        )
+        .route(
             "/api/backups/{id}",
             axum::routing::delete(backup::delete_route),
         )
+        .route("/api/backups/{id}/archive", get(backup::archive_route))
         .route("/api/settings", get(settings::get).patch(settings::patch))
         .route("/api/providers", get(providers::list))
         .merge(providers::management(a))

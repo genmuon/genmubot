@@ -6,7 +6,7 @@ mod cron;
 mod scheduler;
 
 pub use cron::next_after;
-pub use scheduler::{finish, settle, spawn_scheduler};
+pub use scheduler::{finish, settle, spawn_scheduler, tick};
 use scheduler::{fire, fire_in};
 
 /// A check with nothing to report answers with this. The client knows it too (client-rune/src/presentation.rs).
@@ -479,7 +479,7 @@ pub async fn create_route(
             }
         };
         if req.now {
-            a.hooks.policy().require_admission(&a)?;
+            a.require_admission()?;
             let routine = get(&tx, &id)?;
             fire_in(&a, &tx, &routine, now, 0)?;
         }
@@ -673,7 +673,7 @@ pub async fn run_now(
 ) -> ApiResult {
     let bot = {
         let mut c = a.db.lock().unwrap();
-        a.hooks.policy().require_admission(&a)?;
+        a.require_admission()?;
         let (routine, bot) = authorized_routine(&a, &c, &headers, &id, true)?;
         if rooms::is_room(&c, &bot)? {
             return Err(bad("定时任务无效"));
@@ -694,7 +694,7 @@ pub async fn retry_now(
 ) -> ApiResult {
     let (bot, updated) = {
         let c = a.db.lock().unwrap();
-        a.hooks.policy().require_admission(&a)?;
+        a.require_admission()?;
         let tx = c.unchecked_transaction()?;
         let (routine, bot) = authorized_routine(&a, &tx, &headers, &id, true)?;
         if special::is(&tx, &bot)? {

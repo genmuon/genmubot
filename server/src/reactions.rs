@@ -192,10 +192,7 @@ pub(crate) async fn quick(a: &App, bot: &str, prompt: &str, kind: Quick) -> Resu
     if !runner::ENABLED && !compact {
         return Err(runner::UNAVAILABLE.into());
     }
-    a.hooks
-        .policy()
-        .admit_unqueued(a)
-        .map_err(|error| error.1)?;
+    a.admit_unqueued().map_err(|error| error.1)?;
     let fail = |e: rusqlite::Error| e.to_string();
     let (provider, project, choice, traded, managed, company, access) = {
         let c = a.db.lock().unwrap();

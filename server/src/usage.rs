@@ -655,6 +655,15 @@ impl Usage {
         self
     }
 
+    /// Holds the exclusive file-open lock while replacing `usage.sqlite3` from a backup and
+    /// clears the last-scan timestamp so the next usage read refreshes immediately.
+    pub fn with_exclusive_file<T>(&self, action: impl FnOnce() -> T) -> T {
+        let _one = self.opening.lock().unwrap_or_else(|e| e.into_inner());
+        let out = action();
+        *self.scanned.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        out
+    }
+
     fn open(&self) -> rusqlite::Result<Connection> {
         // Turning on WAL takes an exclusive lock without waiting, so a new file opens one at a time.
         let _one = self.opening.lock().unwrap();

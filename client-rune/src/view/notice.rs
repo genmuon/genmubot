@@ -262,7 +262,7 @@ pub(super) fn recovery_button(
     let run = turn.map_or(Value::Null, |m| m["run"].clone());
     let device = run["execution_node"].as_str().map(|node| {
         if node == "server" {
-            return tr("主服务器");
+            return tr("当前工作台");
         }
         s.panel_cache
             .get(&crate::model::computers_for(bot))
@@ -469,7 +469,7 @@ mod tests {
     fn provider_recovery_respects_the_recorded_device_after_a_move() {
         for (recorded, current, expected, label) in [
             ("studio", None, Some("studio"), "Mac Studio".into()),
-            ("server", Some("studio"), None, tr("主服务器")),
+            ("server", Some("studio"), None, tr("当前工作台")),
         ] {
             let mut s = State {
                 ready: true,

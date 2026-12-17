@@ -181,7 +181,6 @@ impl SyncHub {
         self.wait_permits.try_acquire()
     }
 
-    #[cfg(test)]
     pub fn bump_all(&self) {
         self.boot.fetch_add(1, Ordering::SeqCst);
         self.bots.fetch_add(1, Ordering::SeqCst);
@@ -195,6 +194,10 @@ impl SyncHub {
                 *rev = rev.saturating_add(1);
             }
         }
+        self.etag_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         self.notify.notify_waiters();
     }
 

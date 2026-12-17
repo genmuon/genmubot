@@ -558,7 +558,7 @@ pub async fn retry(State(a): State<App>, Path((room, task)): Path<(String, Strin
                 "服务器正在关闭".into(),
             ));
         }
-        a.hooks.policy().require_admission(&a)?;
+        a.require_admission()?;
         a.hooks.policy().require_policy(&a)?;
         let failed: Option<(String, i64)> = c
             .query_row(

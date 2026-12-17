@@ -341,6 +341,30 @@ impl App {
         }
         all
     }
+    pub fn export_only_error(&self) -> Option<ApiError> {
+        self.hooks
+            .execution()
+            .export_only_reason(self)
+            .map(|reason| ApiError(StatusCode::PAYMENT_REQUIRED, reason.into()))
+    }
+    pub fn require_admission(&self) -> Result<(), ApiError> {
+        self.hooks.policy().require_admission(self)?;
+        if let Some(error) = self.export_only_error() {
+            return Err(error);
+        }
+        Ok(())
+    }
+    pub fn accepting_work(&self) -> bool {
+        self.hooks.policy().accepting_work(self)
+            && self.hooks.execution().export_only_reason(self).is_none()
+    }
+    pub fn admit_unqueued(&self) -> Result<(), ApiError> {
+        self.hooks.policy().admit_unqueued(self)?;
+        if let Some(error) = self.export_only_error() {
+            return Err(error);
+        }
+        Ok(())
+    }
 }
 // Registration outlives every resource held by a task (child, capability lease,
 // output writer, project lock). Shutdown waits until all registrations drop.

@@ -446,13 +446,9 @@ pub fn step_back(s: &mut State) -> bool {
     if s.panel.as_deref() == Some(routines::PAGE) && routines::step_back(s) {
         return true;
     }
-    if s.panel.as_deref() == Some(storage::PAGE)
-        && s.with_hooks(|h, s| h.navigation().primary_server_step_back(s))
-    {
-        return true;
-    }
     let before = s.edits.len();
-    let had_confirm = s.backup_delete_confirm.take().is_some();
+    let had_confirm =
+        s.backup_delete_confirm.take().is_some() || s.backup_import_confirm.take().is_some();
     let had_budget_edit = std::mem::take(&mut s.usage.budget_editing);
     if had_budget_edit {
         s.usage.budget_error = None;
@@ -535,7 +531,6 @@ pub fn close(s: &mut State) {
         return;
     }
     // A question left open goes with the sheet, so Escape never has a hidden one to put away.
-    s.with_hooks(|h, s| h.navigation().primary_server_clear(s));
     step_back(s);
     s.panel = None;
     s.edits.remove("settings-mobile-reading");
@@ -852,8 +847,6 @@ pub fn open(s: &mut State, panel: &str, path: Option<&str>) {
     }
     if panel == storage::PAGE && storage::personal_desktop(s) {
         s.with_hooks(|h, s| h.navigation().on_surface_opened(s, storage::PAGE));
-    } else if panel != storage::PAGE {
-        s.with_hooks(|h, s| h.navigation().primary_server_clear(s));
     }
     s.with_hooks(|h, s| h.navigation().team_cards_put_away(s));
     choose_owned_team_settings(s, None);

@@ -534,7 +534,7 @@ pub fn drain(a: &App, bot_id: &str) {
     // Check-then-launch must be one step, or two callers could start two runs.
     let _gate = a.drain_lock.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if !a.hooks.policy().accepting_work(a) {
+        if !a.accepting_work() {
             return;
         }
         let next = {
