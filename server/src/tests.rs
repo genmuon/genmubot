@@ -1434,6 +1434,127 @@ async fn unused_backups_never_consume_a_turns_feedback_or_memory() {
     }
 }
 
+/// A Bot on a folder Genmubot made, so a session is given the guide and MEMORY.md.
+fn bot_with_memory() -> (App, tempfile::TempDir) {
+    let (a, d) = with_bot();
+    a.db()
+        .execute(
+            "INSERT INTO managed_bot_workspaces(bot_id,project) VALUES('b',?1)",
+            [d.path().to_str().unwrap()],
+        )
+        .unwrap();
+    std::fs::write(d.path().join("MEMORY.md"), "The owner keeps bees.").unwrap();
+    (a, d)
+}
+
+/// One turn of the Bot's first tab, taken the way the run loop takes it: whether it is told the
+/// guide and MEMORY.md, and whether it is told the connector directory. Its run prints `output`.
+fn told_on_turn(a: &App, id: &str, resumed: bool, output: &[(&str, Value)]) -> (bool, bool) {
+    a.db()
+        .execute(
+            "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES(?1,'b','hi','completed',?1)",
+            [id],
+        )
+        .unwrap();
+    let directory = bot_tools::connector_prompt(a, "b", id, None);
+    let c = a.db();
+    let disk = memory::NoteDiskPaths::from_conn(a, &c, "b").unwrap().load();
+    let input = TurnInput::capture(a, &c, "b", id, Some(disk), resumed);
+    let notes = input.render(a, "claude", "hi", None, false, false);
+    let connectors = input.tell_connectors(&c, "b", id, &directory);
+    event(&c, id, "running", json!({})).unwrap();
+    for (kind, data) in output {
+        event(&c, id, kind, data.clone()).unwrap();
+    }
+    (
+        notes.contains("<genmubot_guide>") && notes.contains("The owner keeps bees."),
+        connectors,
+    )
+}
+
+#[test]
+fn notes_return_after_the_cli_compacts_the_session() {
+    let (a, _d) = bot_with_memory();
+    let notes =
+        |id: &str, resumed: bool, output: &[(&str, Value)]| told_on_turn(&a, id, resumed, output).0;
+    let claude = json!({"type":"system","subtype":"compact_boundary","session_id":"s",
+        "compact_metadata":{"trigger":"auto","pre_tokens":170000}});
+    let codex = json!({"type":"item.completed","item":{"type":"context_compaction","id":"c"}});
+    let unfinished = json!({"type":"item.started","item":{"type":"context_compaction","id":"d"}});
+    assert!(notes("t1", false, &[]));
+    // A resumed session still holds them, until the engine compacts it in a turn.
+    assert!(!notes("t2", true, &[("output", claude)]));
+    assert!(notes("t3", true, &[]));
+    assert!(!notes("t4", true, &[("output", codex)]));
+    assert!(notes("t5", true, &[("output", unfinished)]));
+    // A compaction that never finished left the session as it was.
+    assert!(!notes("t6", true, &[]));
+}
+
+#[test]
+fn the_connector_note_rides_once_per_session_and_again_when_it_changes() {
+    let (a, _d) = with_bot();
+    let told =
+        |id: &str, resumed: bool, output: &[(&str, Value)]| told_on_turn(&a, id, resumed, output).1;
+    // A session that began before the note was counted hears it once more.
+    assert!(told("t1", true, &[]));
+    assert!(!told("t2", true, &[]));
+    a.connectors
+        .store
+        .update("github", |entry| {
+            entry.fields.insert("access_token".into(), "fixture".into());
+            entry.verified_at = Some("verified".into());
+        })
+        .unwrap();
+    assert!(bot_tools::connector_prompt(&a, "b", "t2", None).contains("github"));
+    let compacted = json!({"type":"system","subtype":"compact_boundary"});
+    assert!(told("t3", true, &[("output", compacted)]));
+    assert!(told("t4", true, &[]));
+    assert!(!told("t5", true, &[]));
+    // A new session is told.
+    assert!(told("t6", false, &[]));
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(48))]
+    /// Whatever else the turn before printed, a resumed session is told its notes again exactly
+    /// when that turn finished a compaction, and the connector directory also when it changed.
+    #[test]
+    fn a_resumed_session_is_told_again_only_after_a_finished_compaction(
+        printed in proptest::collection::vec(0usize..8, 0..6),
+        connected in proptest::bool::ANY,
+    ) {
+        let lines = [
+            ("output", json!({"type":"system","subtype":"compact_boundary"}), true),
+            ("output", json!({"type":"item.completed","item":{"type":"context_compaction","id":"c"}}), true),
+            ("output", json!({"type":"system","subtype":"microcompact_boundary"}), false),
+            ("output", json!({"type":"item.started","item":{"type":"context_compaction","id":"c"}}), false),
+            ("output", json!({"type":"item.completed","item":{"type":"agent_message","text":"context_compaction"}}), false),
+            ("output", json!({"type":"result","subtype":"success","result":"compact_boundary"}), false),
+            ("stderr", json!({"text":"{\"type\":\"system\",\"subtype\":\"compact_boundary\"}"}), false),
+            ("warning", json!({"type":"system","subtype":"compact_boundary"}), false),
+        ];
+        let (a, _d) = bot_with_memory();
+        let output: Vec<(&str, Value)> =
+            printed.iter().map(|&i| (lines[i].0, lines[i].1.clone())).collect();
+        let compacted = printed.iter().any(|&i| lines[i].2);
+        proptest::prop_assert_eq!(told_on_turn(&a, "t1", false, &output), (true, true));
+        if connected {
+            a.connectors
+                .store
+                .update("github", |entry| {
+                    entry.fields.insert("access_token".into(), "fixture".into());
+                    entry.verified_at = Some("verified".into());
+                })
+                .unwrap();
+        }
+        proptest::prop_assert_eq!(
+            told_on_turn(&a, "t2", true, &[]),
+            (compacted, compacted || connected)
+        );
+    }
+}
+
 #[tokio::test]
 async fn an_explicit_http_turn_is_independent_of_an_upgrading_cli() {
     let (mut a, _d) = with_bot();
@@ -2425,6 +2546,38 @@ fn compact_mode_clamps_local_access_strips_connectors_and_skips_prompt_notes() {
     assert_eq!(claimed.access, runner::Access::ReadOnly);
     assert_eq!(claimed.connectors, Some(Vec::new()));
     assert!(!claimed.computer_use);
+}
+
+#[test]
+fn a_plan_mode_turn_carries_one_plan_mode_block() {
+    // Every mode a message can be sent in. The runner adds its own `<plan_mode>` block only to a
+    // prompt that has none.
+    for (mode, blocks) in [(None, 0), (Some("execute"), 0), (Some("plan"), 1)] {
+        let (a, _d) = with_bot();
+        {
+            let c = a.db();
+            c.execute_batch(
+                "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('t','b','go','queued','k');
+                 INSERT INTO task_execution_prompts(task_id,prompt) VALUES('t','go');",
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO bot_messages(id,bot_id,request_id,task_id,payload,continuation,continuation_reason)
+                 VALUES('m','b','r','t',?1,'fresh','')",
+                [json!({ "mode": mode }).to_string()],
+            )
+            .unwrap();
+        }
+        let mut meta = load_worker_task_meta(&a, "t", "b");
+        let (_stop, rx) = watch::channel(false);
+        let claimed = claim_and_plan_turn(&a, "t", "b", &mut meta, &rx).unwrap();
+        assert_eq!(claimed.plan_mode, blocks == 1, "{mode:?}");
+        assert_eq!(
+            claimed.asked.matches("<plan_mode>").count(),
+            blocks,
+            "{mode:?}"
+        );
+    }
 }
 
 #[test]
