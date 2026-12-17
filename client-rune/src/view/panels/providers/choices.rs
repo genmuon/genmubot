@@ -528,18 +528,7 @@ pub(super) fn choices(
                         .truncate()
                         .shrink(),
                 )
-                .child(
-                    rune::icon(
-                        if open {
-                            &crate::view::icons::CHEVRON_UP
-                        } else {
-                            &crate::view::icons::CHEVRON_DOWN
-                        },
-                        14.0,
-                    )
-                    .color(k.c.text_faint)
-                    .a11y_hidden(),
-                );
+                .child(crate::view::menu_chevron(open, 14.0).color(k.c.text_faint));
             let header = crate::theme::focus_ring(k, header, crate::theme::radius::SM);
             let mut section = col().w_full().child(header);
             if open {

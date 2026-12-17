@@ -405,6 +405,11 @@ pub(super) fn panels(s: &State, k: &Kit, narrow: bool, width: f32) -> Option<El>
             .h_full()
             .min_h(0.0)
             .gap(PANEL_GAP);
+        if narrow {
+            // Reserve the bookmark row before moving the pane. Its title must
+            // never pass under the incoming bookmarks.
+            lane = lane.frame_motion(rune::Spring::NONE);
+        }
         for (at, id) in column.into_iter().enumerate() {
             // A separate optical surface for each pane, including while two lanes are visible.
             let glass = 64 + (32 * index + at) as u32;
@@ -426,7 +431,13 @@ pub(super) fn panels(s: &State, k: &Kit, narrow: bool, width: f32) -> Option<El>
             let cell = if let Some(height) = pane_height {
                 cell.h(height)
             } else {
+                // A phone replaces the entire pane. Never cross-fade two lists of text.
                 cell.grow(1.0)
+                    .instant_entrances()
+                    .transition(super::motion::page_enter(
+                        if id == BOT { -12.0 } else { 12.0 },
+                        0.0,
+                    ))
             };
             lane = lane.child(gesture::lift(s, id, cell));
         }

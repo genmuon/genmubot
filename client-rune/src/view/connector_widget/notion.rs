@@ -607,8 +607,9 @@ fn writer(s: &State, k: &Kit) -> El {
         if !parents.is_empty() {
             let mut strip =
                 super::super::tabs::choices(k, "notion-parent-picker", "创建位置").gap(0.0);
-            strip = strip.child(super::super::tabs::choice(
+            strip = strip.child(super::super::tabs::choice_on(
                 k,
+                "notion-parent-picker",
                 "notion-parent-private",
                 &tr("私人页面"),
                 card.parent_id.is_none(),
@@ -617,8 +618,9 @@ fn writer(s: &State, k: &Kit) -> El {
             ));
             for (idx, (pid, label)) in parents.into_iter().enumerate() {
                 let selected = card.parent_id.as_deref() == Some(pid.as_str());
-                strip = strip.child(super::super::tabs::choice(
+                strip = strip.child(super::super::tabs::choice_on(
                     k,
+                    "notion-parent-picker",
                     &format!("notion-parent-{idx}"),
                     &label,
                     selected,

@@ -1,4 +1,4 @@
-//! Desktop chat motion and the web aurora's independent 15 Hz step animations.
+//! Navigation, controls, chat motion and the aurora's independent 15 Hz updates.
 use crate::model::State;
 use rune::{Curve, Easing, El, Live, Spring, SpringPair, Transition, Tx};
 use std::{
@@ -22,7 +22,25 @@ pub(crate) fn band() -> Live<[f32; 2]> {
     thread_local!(static BAND: Live<[f32; 2]> = Live::new([0.0, 0.0]));
     BAND.with(Live::clone)
 }
+pub(crate) const PRESS: Curve = Curve::tween(0.08, Easing::EASE_OUT);
 pub(crate) const CONTROL_SPRING: Curve = Curve::tween(0.26, Easing::cubic(0.2, 1.12, 0.32, 1.0));
+
+/// Only the non-interactive face travels. Its label, focus ring and hit target
+/// belong to the live button even when a second press reverses the flight.
+pub(super) fn selection(face: El, strip: &str, radius: f32) -> El {
+    let key = format!("selection-{strip}");
+    face.key(key.clone())
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .radius(radius)
+        .inert()
+        .a11y_hidden()
+        .paint_order(-1)
+        .animated_changes()
+        .transition(Transition::none())
+        .matched(key)
+        .matched_in_place()
+        .matched_motion(Curve::tween(0.24, Easing::cubic(0.2, 0.76, 0.22, 1.0)))
+}
 
 #[derive(Default)]
 struct PageSlide {
@@ -39,19 +57,19 @@ impl PageSlide {
             *previous = page.map(str::to_owned);
         }
     }
+}
 
-    fn transition(&self, reduced: bool) -> Transition {
-        if self.switched.get() && !reduced {
-            Transition::offset(0.0, 10.0)
-                .combined(Transition::opacity())
-                .springs(SpringPair::new(
-                    Spring::from_motion(0.32, 0.0),
-                    Spring::NONE,
-                ))
-        } else {
-            Transition::none()
-        }
-    }
+pub(super) fn mark_enter() -> Transition {
+    Transition::scale(0.7).springs(SpringPair::new(super::parts::fast(), Spring::NONE))
+}
+
+/// The incoming pane moves alone. Its surface is opaque from the first frame,
+/// even over live glass, and an interrupted pane never lingers on top.
+pub(super) fn page_enter(dx: f32, dy: f32) -> Transition {
+    Transition::offset(dx, dy).springs(SpringPair::new(
+        Spring::from_motion(0.25, 0.0),
+        Spring::NONE,
+    ))
 }
 
 #[derive(Default)]
@@ -332,15 +350,17 @@ pub(super) fn observe(s: &State, width: f32, reduced: bool) {
     }
 }
 
-pub(super) fn settings_page(s: &State, page: &str, content: El, desktop: bool) -> El {
-    s.motion.settings.observe(desktop.then_some(page));
-    if desktop {
-        content
-            .key(format!("settings-page-{page}"))
-            .transition(s.motion.settings.transition(s.motion.reduced.get()))
+pub(super) fn settings_page(s: &State, page: &str, content: El, dx: f32) -> El {
+    let track = &s.motion.settings;
+    track.observe(Some(page));
+    let enter = if track.switched.get() && !s.motion.reduced_motion() {
+        page_enter(dx, if dx == 0.0 { 8.0 } else { 0.0 })
     } else {
-        content
-    }
+        Transition::none()
+    };
+    content
+        .key(format!("settings-page-{page}"))
+        .transition(enter)
 }
 
 /// Land the whole viewport on a conversation switch, including its scrollbar wrapper.
@@ -668,6 +688,164 @@ mod tests {
     }
 
     #[test]
+    fn form_thumbs_move_on_press_but_track_dragging_without_delay() {
+        fn form(s: &State, _: &mut rune::Cx<State>) -> El {
+            let kit = crate::theme::kit(false);
+            let toggle = crate::theme::Toggle::new(s.developer)
+                .hide_label()
+                .on_toggle(|s| s.developer = !s.developer)
+                .build(&kit)
+                .key("toggle");
+            let rail = crate::view::parts::Slider {
+                key: "rail".into(),
+                label: "Opacity".into(),
+                value: s.composer_height.unwrap_or(0.0),
+                min: 0.0,
+                max: 100.0,
+                step: 1.0,
+                width: 116.0,
+                value_text: String::new(),
+                ticks: None,
+                disabled: false,
+            }
+            .build(&kit, |s, v| s.composer_height = Some(v), |_, _| {});
+            rune::col()
+                .w_full()
+                .h_full()
+                .instant_changes()
+                .child(toggle)
+                .child(rail)
+        }
+        for reduced in [false, true] {
+            let mut rt = Runtime::new(State::default(), form, (300.0, 96.0), Env::new(false, 1.0));
+            rt.set_system_reduced_motion(reduced);
+            rt.frame(0.0);
+            rt.settle_all();
+            rt.frame(0.0);
+            for (key, thumb, travel) in [
+                ("toggle", "toggle/control/thumb", 14.0),
+                ("rail", "rail/thumb", 50.0),
+            ] {
+                let start = rt.presented(thumb).unwrap().0[0];
+                let (x, y) = rt.find(key).unwrap();
+                rt.pointer_down(x, y);
+                if key == "toggle" {
+                    rt.pointer_up(x, y);
+                }
+                rt.frame(0.0);
+                rt.frame(0.04);
+                let dx = rt.presented(thumb).unwrap().0[0] - start;
+                if reduced {
+                    assert!((dx - travel).abs() < 0.01, "{key} {dx}");
+                } else {
+                    assert!(0.0 < dx && dx < travel, "{key} {dx}");
+                }
+                if key == "rail" {
+                    rt.pointer_move(x + 37.0, y);
+                    rt.frame(0.0);
+                    assert!((rt.presented(thumb).unwrap().0[0] - start - 87.0).abs() < 0.01);
+                    rt.pointer_up(x + 37.0, y);
+                    rt.frame(0.0);
+                }
+                rt.settle_all();
+                rt.frame(0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn phone_tab_switch_replaces_the_pane_and_preserves_the_bar() {
+        for reduced in [false, true] {
+            let mut s = State::default();
+            crate::fixtures::bot_list(&mut s);
+            let mut rt = Runtime::new(s, crate::view::view, (390.0, 810.0), Env::new(false, 1.0));
+            rt.set_system_reduced_motion(reduced);
+            rt.frame(0.0);
+            rt.settle_all();
+            rt.frame(0.0);
+            let bar = rt.presented("tab-bar").unwrap();
+            let first = rt.presented("tab-bots").unwrap().0[0];
+            let second = rt.presented("tab-widgets").unwrap().0[0];
+            for key in ["tab-widgets", "tab-bots"] {
+                let (x, y) = rt.find(key).unwrap();
+                rt.pointer_down(x, y);
+                rt.pointer_up(x, y);
+                rt.frame(0.0);
+                rt.frame(0.05);
+                let panes: Vec<_> = rt
+                    .elements()
+                    .into_iter()
+                    .filter(|e| {
+                        e.key
+                            .as_deref()
+                            .is_some_and(|key| key.starts_with("island-pane-"))
+                    })
+                    .collect();
+                assert_eq!(panes.len(), 1);
+                assert!(!panes[0].exiting);
+                assert_eq!(panes[0].opacity, 1.0);
+                if key == "tab-widgets" {
+                    let ([_, y, _, h], _) = rt.presented("island-shelf").unwrap();
+                    assert!(
+                        panes[0].rect[1] >= y + h - 0.5,
+                        "the widget title overlaps bookmarks"
+                    );
+                } else {
+                    assert!(rt.presented("island-shelf").is_none());
+                }
+                assert_eq!(bar, rt.presented("tab-bar").unwrap());
+                let now = rt.presented("selection-mobile-nav").unwrap().0[0];
+                if reduced {
+                    assert_eq!(now, rt.presented(key).unwrap().0[0]);
+                } else {
+                    assert!(first < now && now < second, "{first} {now} {second}");
+                }
+                rt.settle_all();
+                rt.frame(0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn sidebar_highlight_can_reverse_without_moving_the_controls() {
+        for reduced in [false, true] {
+            let mut rt = chat_runtime(reduced);
+            rt.update(|s, _| s.panel = Some("settings".into()));
+            rt.frame(0.0);
+            rt.settle_all();
+            rt.frame(0.0);
+            let target = "selection-nav-settings";
+            let start = rt.presented("settings-settings").unwrap().0;
+            let end = rt.presented("settings-storage").unwrap().0;
+            assert_eq!(rt.presented(target).unwrap().0, start);
+            for (key, expected) in [("settings-storage", end), ("settings-settings", start)] {
+                let (x, y) = rt.find(key).unwrap();
+                rt.pointer_down(x, y);
+                rt.pointer_up(x, y);
+                rt.frame(0.0);
+                rt.frame(0.05);
+                let (rect, alpha) = rt.presented(target).unwrap();
+                assert_eq!(alpha, 1.0);
+                assert_eq!(rt.presented(key).unwrap().0, expected);
+                assert!(
+                    !rt.elements()
+                        .iter()
+                        .any(|e| e.exiting && e.path.contains("/settings-navigation/"))
+                );
+                if reduced {
+                    assert_eq!(rect, expected);
+                } else {
+                    assert!(rect[1] > start[1] && rect[1] < end[1], "{key}: {rect:?}");
+                }
+            }
+            rt.settle_all();
+            rt.frame(0.0);
+            assert_eq!(rt.presented(target).unwrap().0, start);
+            assert_eq!(rt.state.panel.as_deref(), Some("settings"));
+        }
+    }
+
+    #[test]
     fn desktop_settings_moves_only_the_incoming_page() {
         for reduced in [false, true] {
             let mut rt = chat_runtime(reduced);
@@ -686,13 +864,18 @@ mod tests {
             assert_eq!(rt.state.panel.as_deref(), Some("appearance"));
             assert_eq!(rt.presented("settings-navigation").unwrap(), nav);
             assert!(rt.find("settings-page-settings").is_none());
+            assert_eq!(opacity, 1.0);
             if reduced {
                 assert_eq!(page, previous);
-                assert_eq!(opacity, 1.0);
             } else {
                 assert!(page[1] > previous[1]);
-                assert!(opacity < 1.0);
             }
+            rt.settle_all();
+            rt.frame(0.0);
+            assert_eq!(
+                rt.presented("settings-page-appearance").unwrap().0,
+                previous
+            );
         }
     }
 

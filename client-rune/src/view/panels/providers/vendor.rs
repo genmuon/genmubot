@@ -806,8 +806,9 @@ pub(super) fn sync_dialog(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
         let name = computer["name"].as_str().unwrap_or(computer_id);
         let key = format!("vendor-sync-computer-{computer_id}");
         let id = computer_id.to_owned();
-        choices = choices.child(crate::view::tabs::choice(
+        choices = choices.child(crate::view::tabs::choice_on(
             k,
+            "vendor-sync-computers",
             &key,
             name,
             checked,

@@ -1779,7 +1779,7 @@ fn bot_row(s: &State, bot: &Value, k: &Kit, draggable: bool) -> El {
         &id,
     );
     s.motion.mark_mounted_anchor(&anchor_id);
-    let line = super::list_row::pressable(k, selected)
+    let line = super::list_row::pressable(k, false)
         .on_hover_change(move |s: &mut State, inside, tx| {
             crate::art::hover_control(s, &hover_id, inside);
             tx.wake_after(std::time::Duration::ZERO);
@@ -1814,6 +1814,17 @@ fn bot_row(s: &State, bot: &Value, k: &Kit, draggable: bool) -> El {
         .on_secondary_press(move |s: &mut State, p, _| row_menu(s, &menu_id, p))
         .children(unread_dot(bot["unread"] == true, k))
         .children(pending_badge(bot, k));
+    let line = if selected {
+        line.paint_order(-1)
+            .hover(rune::Color::TRANSPARENT)
+            .child(super::motion::selection(
+                crate::theme::chosen(k, rune::el()),
+                "bot-list",
+                crate::theme::radius::MD,
+            ))
+    } else {
+        line
+    };
     // A phone's finger scrolls the list; it moves a Bot from the Bot's menu.
     if draggable && !bot["team"].is_object() {
         carry(line, bot)
@@ -2116,8 +2127,11 @@ fn tab(
         .on_press(move |s: &mut State| press(s))
         .press_scale(0.96);
     let tab = if selected && !super::lens::lifted(key) {
-        // The chosen tab, as Tabs draws it.
-        crate::theme::chosen(k, tab)
+        tab.paint_order(-1).child(super::motion::selection(
+            crate::theme::chosen(k, rune::el()),
+            "mobile-nav",
+            crate::theme::radius::PILL,
+        ))
     } else if !selected {
         tab.hover(crate::theme::hover_fill(k))
     } else {

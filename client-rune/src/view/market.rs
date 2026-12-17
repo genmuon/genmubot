@@ -602,6 +602,10 @@ fn detail(s: &State, item: &Value, k: &Kit) -> El {
     }
     let mut body = col()
         .key("market-detail")
+        .animated_changes()
+        .instant_entrances()
+        .transition(super::motion::page_enter(12.0, 0.0))
+        .enter_in_instant()
         .w_full()
         .gap(12.0)
         .child(super::grouped(k, overview).key("market-detail-overview"))

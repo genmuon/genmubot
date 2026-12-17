@@ -315,9 +315,15 @@ pub(crate) fn ranges<H: Host>(h: &H, k: &Kit) -> Option<El> {
     let s = h.usage_state();
     let storage = s.usage.storage && storage_shown(s);
     let page = |key: &str, name: &str, chosen: bool, to: bool| {
-        crate::view::tabs::choice_in(k, key, &tr(name), chosen, false, move |h: &mut H| {
-            h.on_main(move |s| s.show_usage_storage(to))
-        })
+        crate::view::tabs::choice_in(
+            k,
+            "usage-pages",
+            key,
+            &tr(name),
+            chosen,
+            false,
+            move |h: &mut H| h.on_main(move |s| s.show_usage_storage(to)),
+        )
         .checked(chosen)
     };
     let mut line = row()
@@ -351,6 +357,7 @@ pub(crate) fn ranges<H: Host>(h: &H, k: &Kit) -> Option<El> {
                 .children(USAGE_RANGES.iter().map(|&(days, label, _)| {
                     crate::view::tabs::choice_in(
                         k,
+                        "usage-ranges",
                         &format!("usage-range-{days}"),
                         &tr(label),
                         s.usage.days == days,
@@ -367,6 +374,7 @@ pub(crate) fn ranges<H: Host>(h: &H, k: &Kit) -> Option<El> {
                 .child(
                     crate::view::tabs::choice_in(
                         k,
+                        "usage-unit",
                         "usage-unit-cost",
                         &tr("金额"),
                         priced,
@@ -378,6 +386,7 @@ pub(crate) fn ranges<H: Host>(h: &H, k: &Kit) -> Option<El> {
                 .child(
                     crate::view::tabs::choice_in(
                         k,
+                        "usage-unit",
                         "usage-unit-tokens",
                         &tr("Token"),
                         !priced,
@@ -1027,6 +1036,7 @@ fn breakdown<H: Host>(h: &H, priced: bool, currency: &Currency<'_>, k: &Kit) -> 
     let switch = crate::view::tabs::choices_in(k, "usage-breakdown", "明细")
         .child(crate::view::tabs::choice_in(
             k,
+            "usage-breakdown",
             "usage-by-model",
             &tr("按模型"),
             mode == UsageBreakdown::Models,
@@ -1035,6 +1045,7 @@ fn breakdown<H: Host>(h: &H, priced: bool, currency: &Currency<'_>, k: &Kit) -> 
         ))
         .child(crate::view::tabs::choice_in(
             k,
+            "usage-breakdown",
             "usage-by-day",
             &tr("按天"),
             mode == UsageBreakdown::Daily,
@@ -1043,6 +1054,7 @@ fn breakdown<H: Host>(h: &H, priced: bool, currency: &Currency<'_>, k: &Kit) -> 
         ))
         .child(crate::view::tabs::choice_in(
             k,
+            "usage-breakdown",
             "usage-by-bot",
             &tr("按 Bot"),
             mode == UsageBreakdown::Bots,

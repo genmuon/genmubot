@@ -2621,8 +2621,9 @@ fn calendar(s: &State, k: &Kit, id: &str, kind: &'static str) -> (Option<El>, El
             let selected = active_id == cid || (active_id == "primary" && is_primary);
             let target_id = (!is_primary).then(|| cid.to_owned());
             strip = strip.child(
-                super::tabs::choice(
+                super::tabs::choice_on(
                     k,
+                    &format!("calendar-list{tail}"),
                     &format!("calendar-select-{i}{tail}"),
                     cname,
                     selected,

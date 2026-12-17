@@ -1026,8 +1026,9 @@ fn builder_view(s: &State, k: &Kit, form: &RoutineForm) -> El {
             ];
             let mut weekdays = tabs::choices(k, "routines-weekdays", "星期");
             for (day, label) in DAYS {
-                weekdays = weekdays.child(tabs::choice(
+                weekdays = weekdays.child(tabs::choice_on(
                     k,
+                    "routines-weekdays",
                     &format!("routines-weekday-{day}"),
                     &tr(label),
                     form.weekday % 7 == day,
@@ -1277,8 +1278,9 @@ fn mode_tab(
     current: ScheduleMode,
     disabled: bool,
 ) -> El {
-    tabs::choice(
+    tabs::choice_on(
         k,
+        "routines-mode-tabs",
         &format!("routines-mode-{slug}"),
         &tr(label),
         current == mode,

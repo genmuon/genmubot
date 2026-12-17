@@ -559,7 +559,12 @@ fn overview(s: &State, k: &Kit, bot: Option<&Value>) -> El {
     if let Some(bot) = settings {
         // A page gone into is all the panel holds, until its way back in the title bar.
         if let Some((tab, page)) = super::bot_details::side_page(s, k, bot) {
-            let page = page.key("chat-side-page").pt(4.0).pb(8.0);
+            let page = page
+                .key("chat-side-page")
+                .pt(4.0)
+                .pb(8.0)
+                .transition(super::motion::page_enter(12.0, 0.0))
+                .enter_in_instant();
             let page = if tab == super::bot_details::Tab::Access {
                 page
             } else {
@@ -567,9 +572,12 @@ fn overview(s: &State, k: &Kit, bot: Option<&Value>) -> El {
             };
             return body.child(page);
         }
-        body = body
-            .instant_changes()
-            .child(super::bot_details::side_home(s, k, bot).pb(10.0));
+        body = body.instant_changes().child(
+            super::bot_details::side_home(s, k, bot)
+                .pb(10.0)
+                .transition(super::motion::page_enter(-12.0, 0.0))
+                .enter_in_instant(),
+        );
     } else if let Some(readiness) =
         bot.and_then(|bot| super::bot_details::development_readiness(s, k, bot))
     {
@@ -1223,26 +1231,32 @@ fn tab_keys(
     use crate::model::ChatSideTab;
     let tab = |tab: ChatSideTab, key: &str, name: &str, glyph: &'static rune::Icon| {
         let chosen = active == tab;
-        super::icon_key::round_icon_key_tx(
+        let button = super::icon_key::round_icon_key(
             key,
             tr(name),
             glyph,
             28.0,
             k,
-            if chosen {
-                super::icon_key::Look::secondary()
-            } else {
-                super::icon_key::Look::default()
-            },
-            move |s: &mut State, tx: &mut rune::Tx| {
-                open_tab(s, tab);
-                tx.instant();
-            },
-        )
-        .role("tab")
-        .checked(chosen)
-        .focus_selected(chosen)
-        .help(tr(name))
+            super::icon_key::Look::default(),
+            move |s: &mut State| open_tab(s, tab),
+        );
+        let button = if chosen {
+            button
+                .fill(rune::Color::TRANSPARENT)
+                .paint_order(-1)
+                .child(super::motion::selection(
+                    crate::theme::chosen(k, rune::el()),
+                    "chat-side-tabs",
+                    crate::theme::radius::PILL,
+                ))
+        } else {
+            button
+        };
+        button
+            .role("tab")
+            .checked(chosen)
+            .focus_selected(chosen)
+            .help(tr(name))
     };
     row()
         .key("chat-side-tabs")
@@ -1590,7 +1604,11 @@ pub(super) fn panel(s: &State, k: &Kit, room: f32) -> El {
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })
-                .child(body.px(4.0).pb(12.0));
+                .child(
+                    body.px(4.0)
+                        .pb(12.0)
+                        .transition(super::motion::page_enter(0.0, 6.0)),
+                );
             let scroll = if page == Some(super::bot_details::Tab::Access) {
                 super::bot_details::track_access_scroll(s, scroll)
             } else {
