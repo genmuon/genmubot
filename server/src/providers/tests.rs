@@ -427,6 +427,35 @@ async fn local_model_discovery_uses_the_generation_prefix() {
 }
 
 #[tokio::test]
+async fn loopback_catalogue_keys_bypass_the_system_proxy() {
+    // A child owns the proxy environment and the process-wide HTTP client.
+    if std::env::var_os("GENMUBOT_TEST_MODEL_PROXY").is_none() {
+        let proxy = region("502 Bad Gateway", "{}").await;
+        let status = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .arg("loopback_catalogue_keys_bypass_the_system_proxy")
+            .env("GENMUBOT_TEST_MODEL_PROXY", "1")
+            .env("http_proxy", &proxy)
+            .env("HTTP_PROXY", &proxy)
+            .env("no_proxy", "unrelated.invalid")
+            .env("NO_PROXY", "unrelated.invalid")
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    for (engine, header) in [
+        ("codex", "authorization: bearer fixture-key"),
+        ("claude", "x-api-key: fixture-key"),
+    ] {
+        let (url, served) = vendor_stub(r#"{"data":[{"id":"chat"}]}"#).await;
+        let models = probe_custom(engine, &url, "fixture-key").await.unwrap();
+        assert_eq!(models[0]["id"], "chat");
+        assert!(served.await.unwrap().to_ascii_lowercase().contains(header));
+    }
+}
+
+#[tokio::test]
 async fn automatic_catalogue_discovery_only_retries_format_errors() {
     const LIST: &str = r#"{"data":[{"id":"chat"}]}"#;
     let auto = VendorForm {
