@@ -496,7 +496,15 @@ fn cost_for_vendor(
     if vendor.is_some_and(providers::is_local_vendor) {
         return Some(Costs::default());
     }
-    cost(table, tally, model, speed)
+    cost(table, tally, model, speed).or_else(|| {
+        // LiteLLM lists many vendors' models only under its name for the provider: `zai/glm-5.1`.
+        let provider = match vendor? {
+            "zhipu" => "zai",
+            "ark" => "volcengine",
+            id => id,
+        };
+        cost(table, tally, &format!("{provider}/{}", model.trim()), speed)
+    })
 }
 
 fn cost(table: &HashMap<String, Price>, tally: &Tally, model: &str, speed: &str) -> Option<Costs> {
