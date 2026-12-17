@@ -140,8 +140,8 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
     pane(s, k, None)
 }
 
-pub(super) fn widget(s: &State, k: &Kit, id: &str) -> El {
-    pane(s, k, Some(id))
+pub(super) fn widget(s: &State, k: &Kit, id: &str, size: [f32; 2]) -> El {
+    pane(s, k, Some((id, size)))
 }
 
 fn take_link(s: &mut State, widget: Option<&str>) -> Option<String> {
@@ -221,11 +221,13 @@ fn download(s: &State, k: &Kit) -> Option<El> {
     ))
 }
 
-fn pane(s: &State, k: &Kit, widget: Option<&str>) -> El {
+fn pane(s: &State, k: &Kit, placement: Option<(&str, [f32; 2])>) -> El {
+    let widget = placement.map(|(id, _)| id);
     let item = widget.and_then(|id| s.islands.iter().find(|item| item["id"] == id));
     let read_only = item.is_some_and(super::connector_widget::read_only);
     let desktop = widget.filter(|id| super::island_dock::detached(s, id));
     let inline = widget.filter(|_| desktop.is_none());
+    let compact = inline.is_some() && !read_only && super::island_dock::narrow(s);
     let title = match widget {
         Some(_) => item
             .and_then(super::connector_widget::name)
@@ -252,8 +254,8 @@ fn pane(s: &State, k: &Kit, widget: Option<&str>) -> El {
             super::space::sheet::attachment(request).is_some()
                 || matches!(request, Request::Page(_))
         });
-    let slot = if let Some(kind) = connector {
-        super::connector_widget::body(s, k, widget.unwrap_or_default(), kind)
+    let slot = if let (Some(kind), Some((id, size))) = (connector, placement) {
+        super::connector_widget::body(s, k, id, kind, size)
     } else if let Some(id) = widget {
         super::widget::body(s, k, id)
     } else if let Some(p) = &s.source_preview {
@@ -294,8 +296,11 @@ fn pane(s: &State, k: &Kit, widget: Option<&str>) -> El {
                     .gap(4.0)
                     .center_y()
                     .child(
-                        text(title)
-                            .font(crate::theme::title_font(s, k))
+                        text(title.clone())
+                            .key("widget-heading")
+                            .role("heading")
+                            .help(title)
+                            .font(font(k, 15.0, 600.0))
                             .color(k.c.text_base)
                             .min_w(0.0)
                             .shrink()
@@ -313,31 +318,38 @@ fn pane(s: &State, k: &Kit, widget: Option<&str>) -> El {
     .children(
         inline
             .zip(connector)
-            .filter(|(_, kind)| !read_only && super::connector_widget::app(kind) == "github")
+            .filter(|(_, kind)| {
+                !compact && !read_only && super::connector_widget::app(kind) == "github"
+            })
             .map(|(id, kind)| super::connector_widget::repositories_key(s, k, id, kind)),
     )
     .children(
         widget
+            .filter(|_| !compact)
             .zip(connector)
             .map(|(id, kind)| super::connector_widget::refresh_key(s, k, id, kind)),
     )
     .children(
         widget
-            .filter(|_| connector.is_none())
+            .filter(|_| !compact && connector.is_none())
             .and_then(|id| super::widget::refresh_key(s, k, id)),
     )
-    .children(inline.filter(|_| connector.is_none()).map(|id| {
-        let id = id.to_owned();
-        icon_button_off(
-            format!("island-edit-{id}"),
-            tr("让 AI 改"),
-            &icons::SPARKLES,
-            key_size,
-            k,
-            !s.ready || s.busy,
-            move |s| super::island_dock::open_ask(s, &id),
-        )
-    }))
+    .children(
+        inline
+            .filter(|_| !compact && connector.is_none())
+            .map(|id| {
+                let id = id.to_owned();
+                icon_button_off(
+                    format!("island-edit-{id}"),
+                    tr("让 AI 改"),
+                    &icons::SPARKLES,
+                    key_size,
+                    k,
+                    !s.ready || s.busy,
+                    move |s| super::island_dock::open_ask(s, &id),
+                )
+            }),
+    )
     .children(
         inline
             .filter(|_| !read_only)
@@ -651,7 +663,12 @@ mod tests {
                 rt.frame(0.0);
                 let elements = rt.elements();
                 for key in keys {
+                    let tucked = side == 32.0 && !matches!(*key, "more" | "minimize");
                     let key = format!("island-{key}-{id}");
+                    if tucked {
+                        assert!(rt.find(&key).is_none(), "{key} at {size:?}");
+                        continue;
+                    }
                     let rect = elements
                         .iter()
                         .find(|e| e.key.as_deref() == Some(key.as_str()))

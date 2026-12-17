@@ -34,7 +34,10 @@ pub(super) fn base(s: &State, panel: &str) -> Option<(&'static str, [f32; 2])> {
     } else if panel == notion::CARD {
         (notion::CARD, [720.0, 760.0])
     } else if panel == super::connector_widget::calendar::CARD {
-        (super::connector_widget::calendar::CARD, [640.0, 680.0])
+        (
+            super::connector_widget::calendar::CARD,
+            super::connector_widget::calendar::preferred_size(s),
+        )
     } else if panel == space::CARD {
         let width = space::card_width(s);
         // A table and a page keep their own sizes: one is wide, the other reads in a column.
@@ -61,6 +64,9 @@ pub(super) fn base(s: &State, panel: &str) -> Option<(&'static str, [f32; 2])> {
 
 /// The least a card can be, when the window has the room.
 pub(super) fn floor(panel: &str) -> [f32; 2] {
+    if panel == super::connector_widget::calendar::CARD {
+        return [MIN[0], 180.0];
+    }
     if panels::is_settings_page(panel)
         || matches!(panel, super::stage::CARD | super::stage::MARKET_CARD)
     {

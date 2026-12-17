@@ -1997,8 +1997,15 @@ const TAB: f32 = 48.0;
 
 /// The phone's bottom bar, where the desktop has the owner bar: the Bot list, the widgets and
 /// the owner's own pages, each one tap from anywhere.
-pub(super) fn tab_bar(s: &State, k: &Kit) -> El {
+pub(super) fn tab_bar(s: &State, k: &Kit, width: f32) -> El {
     let company = super::stage::shows(s, super::stage::COMPANY);
+    let has_company = s.hooks.policy().shows_company_stage && s.team().is_some();
+    // Keep long widget labels clear of the rounded ends without shrinking
+    // any other tab below a 44pt hit target.
+    let widgets = tr("挂件");
+    let label_width = rune::text::measure(&widgets, &[], font(k, 12.0, 500.0), None).0;
+    let room = width - 8.0 - 44.0 * if has_company { 3.0 } else { 2.0 };
+    let widget_min = (label_width + 20.0).min(room.max(0.0));
     let bots = !company && island_dock::on_bots_tab(s);
     let news = news(s);
     let mut bar = row()
@@ -2006,6 +2013,7 @@ pub(super) fn tab_bar(s: &State, k: &Kit) -> El {
         .role("tablist")
         .label(tr("主导航"))
         .focus_group()
+        .w(width)
         .h(TAB_BAR)
         .padding(4.0)
         .center_y()
@@ -2022,19 +2030,22 @@ pub(super) fn tab_bar(s: &State, k: &Kit) -> El {
                 super::island_dock::show_bots(s)
             },
         ))
-        .child(tab(
-            k,
-            "tab-widgets",
-            &tr("挂件"),
-            &icons::LAYOUT_DASHBOARD,
-            !bots && !company,
-            None,
-            |s| {
-                super::stage::close(s);
-                super::island_dock::show_widgets(s)
-            },
-        ));
-    if s.hooks.policy().shows_company_stage && s.team().is_some() {
+        .child(
+            tab(
+                k,
+                "tab-widgets",
+                &widgets,
+                &icons::LAYOUT_DASHBOARD,
+                !bots && !company,
+                None,
+                |s| {
+                    super::stage::close(s);
+                    super::island_dock::show_widgets(s)
+                },
+            )
+            .min_w(widget_min),
+        );
+    if has_company {
         let name = s.hooks.navigation().company_stage_title(s);
         bar = bar.child(tab(
             k,

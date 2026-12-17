@@ -1198,6 +1198,94 @@ fn a_spread_wider_than_its_card_wraps_instead_of_running_past_the_edge() {
 }
 
 #[test]
+fn grouped_actions_keep_their_keys_disabled_state_and_link_checks() {
+    fn scene(s: &State, _: &mut rune::Cx<State>) -> El {
+        body(s, &crate::theme::kit(false), "w")
+    }
+    let code = r#"widget({ view: () => card({title:"Counter"},
+        columns(button("Add", () => keep({n:1})),
+                button("Delete", () => keep({n:0}), {disabled:true, tone:"danger"}), spacer()),
+        link("More", "https://example.org/list")) })"#;
+    let mut rt = rune::Runtime::new(
+        state(code),
+        scene,
+        (246.0, 420.0),
+        rune::Env::new(false, 1.0),
+    );
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    let first = rt.presented("widget-button-r.0.0").unwrap().0;
+    for key in ["widget-button-r.0.1", "widget-link-r.1"] {
+        let rect = rt.presented(key).unwrap().0;
+        assert_eq!(rect[1], first[1]);
+        assert!((rect[2] - first[2]).abs() <= 0.5);
+        assert_eq!(rect[3], first[3]);
+        assert!(rect[0] + rect[2] <= 246.5);
+    }
+    press(&mut rt, "widget-button-r.0.1");
+    assert_eq!(rt.state.widgets.live["w"].kept, Value::Null);
+    press(&mut rt, "widget-button-r.0.0");
+    assert_eq!(rt.state.widgets.live["w"].kept, json!({"n":1}));
+    press(&mut rt, "widget-link-r.1");
+    assert!(
+        rt.state.actions.iter().any(
+            |action| matches!(action, Action::OpenUrl(url) if url == "https://example.org/list")
+        )
+    );
+}
+
+#[test]
+fn a_phone_keeps_status_pairs_and_a_single_action_row_even_on_the_first_frame() {
+    for (width, scale, dark, language) in [
+        (320., 100., true, "zh"),
+        (320., 130., false, "en"),
+        (320., 130., false, "ja"),
+        (390., 100., false, "zh"),
+    ] {
+        let mut s = State::default();
+        crate::fixtures::phone_widgets(&mut s);
+        // Localize the widget without changing the process-wide UI language.
+        fixture_load(
+            &mut s,
+            "fixture-widget",
+            crate::fixtures::widget_demo(language),
+            json!({}),
+        );
+        s.ui_size = scale;
+        s.font_size = if scale > 100. { 18. } else { 14. };
+        let mut rt = rune::Runtime::new(
+            s,
+            crate::view::view,
+            (width, 740.),
+            rune::Env::new(dark, 1.),
+        );
+        for _ in 0..2 {
+            rt.frame(0.);
+            let cells =
+                [0, 1, 2, 3].map(|i| rt.presented(&format!("widget-badge-r.0.1.{i}")).unwrap().0);
+            assert!(cells[1][0] >= cells[0][0] + cells[0][2]);
+            assert!(cells[2][1] >= cells[0][1] + cells[0][3]);
+            assert_eq!(cells[2][0], cells[0][0]);
+            assert_eq!(cells[3][0], cells[1][0]);
+            assert_eq!(cells[3][1], cells[2][1]);
+            let [add, delete, link] = [
+                "widget-button-r.0.2.0",
+                "widget-button-r.0.2.1",
+                "widget-link-r.0.3",
+            ]
+            .map(|key| rt.presented(key).unwrap().0);
+            for action in [delete, link] {
+                assert_eq!(action[1], add[1], "{language}");
+                assert_eq!(action[3], add[3], "{language}");
+            }
+            assert!(link[0] + link[2] <= width);
+            rt.settle_all();
+        }
+    }
+}
+
+#[test]
 fn ctx_includes_bot_id_and_island_id_and_updates_bot_id_live() {
     let code = r#"widget({ view: ({ bot_id, island_id }) => text(`${bot_id}:${island_id}`) })"#;
     let mut s = State {

@@ -1910,12 +1910,24 @@ pub(super) fn header_key_size(s: &State) -> f32 {
     }
 }
 
-/// The header key that reads a widget's sources again, as its program's `refresh()` does.
-pub(super) fn refresh_key(s: &State, k: &Kit, id: &str) -> Option<El> {
+/// A source can be refreshed only while its current widget can read it.
+pub(super) fn refresh_enabled(s: &State, id: &str) -> Option<bool> {
     let live = s.widgets.live.get(id)?;
-    if live.sources().is_empty() || !readable(island(s, id)?, live) {
-        return None;
+    (!live.sources().is_empty() && readable(island(s, id)?, live))
+        .then_some(s.ready && live.fetching.is_empty())
+}
+
+pub(super) fn refresh_sources(s: &mut State, id: &str) {
+    if refresh_enabled(s, id) == Some(true)
+        && let Some(live) = s.widgets.live.get_mut(id)
+    {
+        let now = Instant::now();
+        live.due.values_mut().for_each(|at| *at = now);
     }
+}
+
+pub(super) fn refresh_key(s: &State, k: &Kit, id: &str) -> Option<El> {
+    let enabled = refresh_enabled(s, id)?;
     let id = id.to_owned();
     Some(icon_button_off(
         format!("island-refresh-{id}"),
@@ -1923,13 +1935,8 @@ pub(super) fn refresh_key(s: &State, k: &Kit, id: &str) -> Option<El> {
         &icons::REFRESH,
         header_key_size(s),
         k,
-        !s.ready || !live.fetching.is_empty(),
-        move |s| {
-            if let Some(live) = s.widgets.live.get_mut(&id) {
-                let now = Instant::now();
-                live.due.values_mut().for_each(|at| *at = now);
-            }
-        },
+        !enabled,
+        move |s| refresh_sources(s, &id),
     ))
 }
 

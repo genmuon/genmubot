@@ -1485,6 +1485,32 @@ pub fn github_widget_new(s: &mut State) {
     s.repositories.chosen.clear();
 }
 
+/// A local week with a video call, an in-person meeting and an all-day event.
+pub fn calendar_widget(s: &mut State) {
+    chat(s);
+    s.islands = vec![json!({"id":"fixture-calendar","kind":"calendar",
+        "name":loc(s,"Google 日历","Google Calendar","Google カレンダー")})];
+    let today = chrono::Local::now().date_naive();
+    let time = |hour| {
+        today
+            .and_hms_opt(hour, 0, 0)
+            .and_then(|at| at.and_local_timezone(chrono::Local).earliest())
+            .map(|at| at.to_rfc3339())
+    };
+    let tomorrow = today + chrono::Duration::days(1);
+    s.put("/connector-widgets/calendar", json!({
+        "events": [
+            {"id":"sync","title":loc(s,"产品周会","Product sync","プロダクト定例"),
+             "start":time(10),"end":time(11),"meeting_url":"https://meet.example.org/sync"},
+            {"id":"review","title":loc(s,"设计评审","Design review","デザインレビュー"),
+             "start":time(14),"end":time(15),"place":loc(s,"会议室 A","Room A","会議室 A")},
+            {"id":"launch","title":loc(s,"网站上线","Website launch","サイト公開"),
+             "start":tomorrow.to_string(),"end":(tomorrow + chrono::Duration::days(1)).to_string(),"all_day":true}
+        ]
+    }));
+    view::island_dock::fixture_show(s, "fixture-calendar");
+}
+
 /// The Notion widget docked: the pages the owner opened last.
 pub fn notion_widget(s: &mut State) {
     chat(s);
@@ -3885,6 +3911,36 @@ mod localization_tests {
 
     #[test]
     #[ignore = "changes the process language; run localization_tests serially"]
+    fn long_widget_labels_clear_the_rounded_phone_tab_in_every_language() {
+        let _guard = LanguageGuard;
+        for &(lang, _) in &genmubot_client_core::i18n::LANGUAGES {
+            let mut s = State {
+                language: lang.into(),
+                ..State::default()
+            };
+            phone_widgets(&mut s);
+            s.ui_size = 130.0;
+            s.font_size = 18.0;
+            let mut rt = Runtime::new(s, window, (320.0, 670.0), Env::new(false, 1.0));
+            rt.frame(0.0);
+            rt.settle_all();
+            rt.frame(0.0);
+            let [left, _, width, _] = rt.presented("tab-widgets").unwrap().0;
+            let label = rt
+                .elements()
+                .into_iter()
+                .find(|el| el.path.contains("/tab-widgets/") && el.text.is_some())
+                .unwrap();
+            let [x, _, w, _] = label.rect;
+            assert!(
+                !label.text_cut && x >= left + 9.0 && x + w <= left + width - 9.0,
+                "{lang}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "changes the process language; run localization_tests serially"]
     fn the_full_effort_value_fits_beside_the_heading_in_every_language() {
         let _guard = LanguageGuard;
         let style = crate::theme::font(&crate::theme::kit(false), 13.0, 600.0);
@@ -4281,6 +4337,7 @@ mod localization_tests {
             ("pull-card-bots", Box::new(pull_card_bots)),
             ("github-repositories", Box::new(github_repositories)),
             ("github-widget-new", Box::new(github_widget_new)),
+            ("calendar-widget", Box::new(calendar_widget)),
             ("notion-widget", Box::new(notion_widget)),
             ("notion-page", Box::new(notion_page)),
             ("notion-page-edit", Box::new(notion_page_edit)),

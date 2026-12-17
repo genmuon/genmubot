@@ -101,7 +101,27 @@ fn children(cx: &Cx, node: &Value, path: &str) -> Vec<El> {
     };
     let mut previous_field = false;
     let mut items = Vec::new();
-    for (i, child) in node["c"].as_array().into_iter().flatten().enumerate() {
+    let mut parts = node["c"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .peekable();
+    while let Some((i, child)) = parts.next() {
+        // A trailing link belongs in the action bar. Retain each original key and handler.
+        if vertical
+            && actions(child)
+            && let Some((j, link)) = parts.next_if(|(_, next)| next["t"] == "link")
+        {
+            let group = child_path(path, i, child);
+            let kind = child["t"].as_str().unwrap_or_default();
+            items.push(
+                action_group(cx, child, &group, Some((child_path(path, j, link), link)))
+                    .key(format!("widget-{kind}-{group}")),
+            );
+            previous_field = false;
+            continue;
+        }
         let field = vertical
             && (control(child)
                 || (matches!(child["t"].as_str(), Some("columns" | "spread"))
@@ -135,8 +155,12 @@ fn part(cx: &Cx, node: &Value, path: &str) -> El {
         "text" => words(k, node),
         // Stretched, not `w_full`: with the margins out, a row's tint reaches both card edges.
         "rows" => {
-            // An app's own widget rules its rows off from one another, as the mailbox does.
-            let lined = props(node)["lined"] == true;
+            // Match the built-in lists for ordinary rows, leaving mixed layouts alone.
+            let lined = props(node)["lined"].as_bool().unwrap_or_else(|| {
+                node["c"]
+                    .as_array()
+                    .is_some_and(|items| items.iter().all(|item| item["t"] == "row"))
+            });
             let stack = |column: El| column.self_stretch().mx(-8.0);
             // Only built-in connector lists have a guaranteed scrolling ancestor and
             // independent rows. Scripted and embedded reply cards can have arbitrary children.
@@ -198,6 +222,14 @@ fn part(cx: &Cx, node: &Value, path: &str) -> El {
         "icon" => row().child(icon(k, node)),
         "stat" => stat(cx, node),
         "stack" => col().w_full().gap(GAP).children(children(cx, node, path)),
+        "columns" | "spread"
+            if node["c"].as_array().is_some_and(|items| {
+                items.len() > 1 && items.iter().all(|cell| cell["t"] == "badge")
+            }) =>
+        {
+            status_group(cx, node, path)
+        }
+        "columns" | "spread" if actions(node) => action_group(cx, node, path, None),
         // A button or an icon keeps its own width; the other parts share what is left. A drawing or a
         // picture sits in a column of its own, so it keeps its shape beside a taller part.
         "columns" => row().w_full().gap(GAP).children(
@@ -286,6 +318,163 @@ fn part(cx: &Cx, node: &Value, path: &str) -> El {
     e.key(key)
 }
 
+// Multiple states form a legend. Only the dot carries the tone so a row of
+// statuses stays distinct from controls and still reads without color.
+fn status_group(cx: &Cx, node: &Value, path: &str) -> El {
+    let k = cx.k;
+    let face = font(k, 12.0, 500.0);
+    let items = node["c"].as_array().unwrap();
+    let label = |item| str_of(item, "value").unwrap_or_default();
+    let width = items
+        .iter()
+        .map(|item| rune::text::measure(label(item), &[], face, None).0 + 13.0)
+        .fold(64.0, f32::max);
+    // A reply may be narrower than its host. Keep compact legends in pairs
+    // and wrap the words within their cell, including on the first frame.
+    let fit = ((cx.room + GAP) / (width + GAP)) as usize;
+    let columns = if fit >= items.len()
+        && (items.len() < 4 || !cx.id.is_empty() && !super::super::island_dock::narrow(cx.s))
+    {
+        items.len()
+    } else {
+        fit.clamp(1, 2)
+    };
+    el().w_full()
+        .gaps(3.0, GAP)
+        .equal_columns(columns)
+        .children(items.iter().enumerate().map(|(i, item)| {
+            let dot = ink(k, str_of(item, "tone")).unwrap_or(k.c.text_muted);
+            row()
+                .min_w(0.0)
+                .min_h(20.0)
+                .gap(6.0)
+                .center_y()
+                .key(format!("widget-badge-{}", child_path(path, i, item)))
+                .role("status")
+                .label(label(item).to_owned())
+                .child(
+                    el().size(6.0, 6.0)
+                        .radius(crate::theme::radius::PILL)
+                        .fill(dot)
+                        .a11y_hidden(),
+                )
+                .child(
+                    text(label(item).to_owned())
+                        .min_w(0.0)
+                        .font(face)
+                        .color(k.c.text_muted)
+                        .wrap_anywhere()
+                        .a11y_hidden(),
+                )
+        }))
+}
+
+// Preserve mixed layouts and explicit gaps between actions.
+fn actions(node: &Value) -> bool {
+    matches!(node["t"].as_str(), Some("columns" | "spread"))
+        && node["c"].as_array().is_some_and(|items| {
+            let cells = match items.last() {
+                Some(last) if last["t"] == "spacer" => &items[..items.len() - 1],
+                _ => items,
+            };
+            cells.len() > 1
+                && cells
+                    .iter()
+                    .all(|item| matches!(item["t"].as_str(), Some("button" | "link")))
+        })
+}
+
+fn action_group(cx: &Cx, node: &Value, path: &str, tail: Option<(String, &Value)>) -> El {
+    let k = cx.k;
+    let face = font(k, 12.0, 550.0);
+    let label = |item| {
+        str_of(item, "label")
+            .or_else(|| str_of(item, "url"))
+            .unwrap_or_default()
+    };
+    let actions = node["c"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter(|(_, item)| item["t"] != "spacer")
+        .map(|(i, item)| (child_path(path, i, item), item))
+        .chain(tail)
+        .map(|(key, item)| {
+            let icon = if str_of(item, "icon").is_some() {
+                19.0
+            } else {
+                0.0
+            };
+            let width = rune::text::measure(label(item), &[], face, None).0 + 12.0 + icon;
+            (key, item, width.clamp(48.0, 160.0).min(cx.room.max(0.0)))
+        })
+        .collect::<Vec<_>>();
+    let mut group = row()
+        .w_full()
+        .flex_wrap()
+        .center_y()
+        .fill(crate::theme::tint(k))
+        .radius(crate::theme::radius::MD);
+    let one_line = actions.iter().map(|(_, _, width)| width).sum::<f32>() <= cx.room;
+    for (index, (key, item, width)) in actions.into_iter().enumerate() {
+        let link = item["t"] == "link";
+        let kind = if link { "link" } else { "button" };
+        let words = label(item).to_owned();
+        let color = if props(item)["tone"] == "danger" {
+            crate::theme::danger(k)
+        } else if link || props(item)["variant"] == "primary" {
+            k.c.text_accent
+        } else {
+            k.c.text_base
+        };
+        let cell = row()
+            .key(format!("widget-{kind}-{key}"))
+            .role(kind)
+            .label(words.clone())
+            // Share space evenly until a longer label needs part of a shorter cell.
+            .w(0.0)
+            .min_w(width)
+            .grow(1.0)
+            .min_h(32.0)
+            .px(6.0)
+            .gap(5.0)
+            .center()
+            .radius(crate::theme::radius::MD)
+            .children((one_line && index > 0).then(|| {
+                el().absolute(0.0, 9.0)
+                    .size(1.0, 14.0)
+                    .fill(crate::theme::separator(k))
+                    .a11y_hidden()
+            }))
+            .children(
+                str_of(item, "icon")
+                    .and_then(glyph)
+                    .map(|g| rune::icon(g, 14.0).color(color)),
+            )
+            .children((!words.is_empty()).then(|| {
+                text(words)
+                    .font(face)
+                    .color(color)
+                    .min_w(0.0)
+                    .wrap_anywhere()
+            }));
+        let active = |cell: El| super::super::list_row::states(k, cell.focusable(true), false);
+        group = group.child(if link {
+            let url = str_of(item, "url").unwrap_or_default().to_owned();
+            let id = cx.id.to_owned();
+            active(cell).on_press(move |s: &mut State| super::open_url(s, &id, url.clone()))
+        } else if let Some(h) = handler(item, "press")
+            && props(item)["disabled"] != true
+        {
+            active(cell).on_press(fire_on(cx, h, Value::Null))
+        } else {
+            cell.disabled(true).opacity(0.45)
+        });
+    }
+    group
+}
+
 fn tone(name: Option<&str>) -> Tone {
     match name {
         Some("success") => Tone::Success,
@@ -318,6 +507,8 @@ fn card(cx: &Cx, node: &Value, path: &str) -> El {
             None,
         ));
     }
+    // Keep short figures on the source line when there is room for both.
+    let mut hero = str_of(node, "hero");
     if ["source", "logo", "icon"]
         .iter()
         .any(|key| str_of(node, key).is_some())
@@ -332,10 +523,33 @@ fn card(cx: &Cx, node: &Value, path: &str) -> El {
         if let Some(words) = str_of(node, "source") {
             source = source.child(
                 text(words.to_owned())
+                    .min_w(0.0)
                     .font(font(k, 12.0, 500.0))
                     .color(k.c.text_muted)
                     .max_lines(1),
             );
+        }
+        let value_face = crate::theme::tnum(font(k, 20.0, 600.0));
+        if let Some(value) = hero
+            && str_of(node, "title").is_some()
+            && rune::text::measure(value, &[], value_face, None).0
+                + rune::text::measure(
+                    str_of(node, "source").unwrap_or_default(),
+                    &[],
+                    font(k, 12.0, 500.0),
+                    None,
+                )
+                .0
+                + 80.0
+                <= cx.room
+        {
+            source = source.w_full().child(el().grow(1.0)).child(
+                text(value.to_owned())
+                    .font(value_face)
+                    .color(k.c.text_base)
+                    .max_lines(1),
+            );
+            hero = None;
         }
         body = body.child(source);
     }
@@ -343,7 +557,7 @@ fn card(cx: &Cx, node: &Value, path: &str) -> El {
     let mut shut = false;
     if let Some(title) = str_of(node, "title") {
         let words = text(title.to_owned())
-            .font(font(k, 15.0, 600.0))
+            .font(font(k, 14.0, 600.0))
             .color(k.c.text_base)
             .wrap_anywhere();
         let fold_key = str_of(node, "fold").or_else(|| {
@@ -378,7 +592,7 @@ fn card(cx: &Cx, node: &Value, path: &str) -> El {
             }
         });
     }
-    if let Some(hero) = str_of(node, "hero") {
+    if let Some(hero) = hero {
         body = body.child(
             text(hero.to_owned())
                 .font(crate::theme::tnum(font(k, 32.0, 600.0)))

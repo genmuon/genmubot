@@ -194,6 +194,7 @@ pub fn workbench(poll: fn(&mut State, f64, &mut Tx) -> bool) -> AppSpec<State> {
             ("pull-card-bots", fixtures::pull_card_bots),
             ("github-repositories", fixtures::github_repositories),
             ("github-widget-new", fixtures::github_widget_new),
+            ("calendar-widget", fixtures::calendar_widget),
             ("notion-widget", fixtures::notion_widget),
             ("notion-page", fixtures::notion_page),
             ("notion-page-edit", fixtures::notion_page_edit),

@@ -906,11 +906,12 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         );
     } else if s.selected.is_none() {
         if !showing_target {
-            window = window.child(
-                tab_bar(s, &k)
-                    .pin(Some(10.0), None, Some(10.0), Some(8.0))
-                    .w(width - 20.0),
-            );
+            window = window.child(tab_bar(s, &k, width - 20.0).pin(
+                Some(10.0),
+                None,
+                Some(10.0),
+                Some(8.0),
+            ));
         }
         if s.panel.is_none() && !on_bots_tab && !stage_alone {
             window = window.child(

@@ -145,12 +145,7 @@ fn bookmark<'a>(s: &State, item: &'a Value) -> Option<Bookmark<'a>> {
     let mail = item["kind"] == "mail";
     Some(Bookmark {
         id,
-        // Signing in names a mailbox after its address; the bookmark says what it is instead.
-        name: if mail && name.contains('@') {
-            tr("邮件")
-        } else {
-            name
-        },
+        name,
         // Empty: drawn as the kind's line icon, not a text glyph the system
         // turns into a colour emoji.
         emoji: item["emoji"].as_str().unwrap_or(""),
@@ -184,6 +179,15 @@ fn items(s: &State) -> Vec<Bookmark<'_>> {
         .filter_map(|id| pane_bookmark(s, id))
         .collect();
     rows.extend(s.islands.iter().filter_map(|item| bookmark(s, item)));
+    // One mailbox needs just a short label. Keep account identities when
+    // several mailboxes share the shelf, including the one in an open pane.
+    let mut mailboxes = rows.iter_mut().filter(|row| row.mail);
+    if let Some(single) = mailboxes.next()
+        && mailboxes.next().is_none()
+        && single.name.contains('@')
+    {
+        single.name = tr("邮件");
+    }
     rows.sort_by_key(|item| {
         (
             !item.pinned,
@@ -361,13 +365,13 @@ fn positioned<'a>(s: &State, columns: &[Vec<&'a str>]) -> Vec<Vec<Pane<'a>>> {
         .collect()
 }
 
-fn widget_pane(s: &State, k: &Kit, id: &str) -> El {
+fn widget_pane(s: &State, k: &Kit, id: &str, size: [f32; 2]) -> El {
     if id == SPACE {
         super::space::pane(s, k)
     } else if island(s, id).is_some_and(|item| item["kind"] == "mail") {
-        super::mail::widget(s, k, id)
+        super::mail::widget(s, k, id, size)
     } else {
-        super::content::widget(s, k, id)
+        super::content::widget(s, k, id, size)
     }
 }
 
@@ -404,17 +408,23 @@ pub(super) fn panels(s: &State, k: &Kit, narrow: bool, width: f32) -> Option<El>
         for (at, id) in column.into_iter().enumerate() {
             // A separate optical surface for each pane, including while two lanes are visible.
             let glass = 64 + (32 * index + at) as u32;
+            let pane_height = sizes.as_ref().map(|sizes| sizes[index][at].height(space));
             let pane = if id == BOT {
                 super::sidebar(s, k, narrow, pane_width)
             } else {
-                crate::theme::surface(widget_pane(s, k, id), s, k, glass)
+                crate::theme::surface(
+                    widget_pane(s, k, id, [pane_width, pane_height.unwrap_or(space.height)]),
+                    s,
+                    k,
+                    glass,
+                )
             };
             let cell = col()
                 .key(format!("island-pane-{id}"))
                 .min_h(MIN_HEIGHT)
                 .child(pane);
-            let cell = if let Some(sizes) = &sizes {
-                cell.h(sizes[index][at].height(space))
+            let cell = if let Some(height) = pane_height {
+                cell.h(height)
             } else {
                 cell.grow(1.0)
             };
@@ -492,7 +502,8 @@ pub(super) fn open_new_widget(s: &mut State) {
     close_popup(s);
     s.error = None;
     s.island_dock.input = TextEdit::new("");
-    s.island_dock.input.focused = true;
+    // A touch keyboard would cover the choices before the reader asks to type.
+    s.island_dock.input.focused = !narrow(s);
     s.island_dock.popup = Some(Popup::Add);
     // An admin may add the team Bots' connectors' widgets too: which are signed in.
     if s.hooks.session().is_team_admin(s) {
@@ -963,6 +974,7 @@ pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
     };
     let from_header = *from_header;
     let desktop = from_header && detached(s, id);
+    let compact = from_header && !desktop && narrow(s);
     let dock = |list: super::menu::Menu| {
         list.item_tx("widget-island", tr("灵动岛"), windows::show_island)
             .item_tx("widget-dock", tr("放回侧边栏"), windows::dock_current)
@@ -989,9 +1001,30 @@ pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
         }
     };
     let mut list = super::menu::Menu::new(200.0);
-    if desktop {
+    if compact && mail {
+        list = super::mail::header_menu(s, id);
+    } else if compact && let Some(kind) = super::connector_widget::kind(item) {
+        list = list
+            .item(format!("island-refresh-{id}"), tr("刷新"), move |s| {
+                super::panels::close(s);
+                super::connector_widget::manual_refresh(s, kind);
+            })
+            .disabled(!s.ready);
+    } else if compact && let Some(enabled) = super::widget::refresh_enabled(s, id) {
+        list = list
+            .item(
+                format!("island-refresh-{id}"),
+                tr("刷新"),
+                pick(|s, id| {
+                    close_popup(s);
+                    super::widget::refresh_sources(s, id);
+                }),
+            )
+            .disabled(!enabled);
+    }
+    if desktop || compact && !mail {
         if mail {
-            return Some(dock(super::mail::desktop_menu(s, id)));
+            return Some(dock(super::mail::header_menu(s, id)));
         }
         if super::connector_widget::read_only(item) {
             return Some(dock(list));
@@ -1010,7 +1043,9 @@ pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
                 )
                 .disabled(!s.ready);
         }
-        list = dock(list).sep();
+        if desktop {
+            list = dock(list).sep();
+        }
     }
     if !narrow(s) && !detached(s, id) && windows::allowed(s, id) {
         let target = id.clone();
@@ -1063,7 +1098,7 @@ pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
             pick(|s, id| edit(s, id, Menu::Icon)),
         )
         .disabled(blocked);
-    if page {
+    if page && (!from_header || desktop || compact) {
         list = list
             .item("island-ask", tr("让 AI 改"), pick(open_ask))
             .disabled(blocked);
@@ -1271,11 +1306,11 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
     let natural_height = (visible.len() as f32 + 1.0) * STEP + 8.0 + 5.0;
     let scrolling = !narrow && natural_height > height;
     let mut list = if narrow {
-        row().gap(6.0)
+        row().gap(4.0)
     } else {
         col().py(4.0)
     };
-    for (at, item) in visible.iter().enumerate() {
+    for item in &visible {
         let id = item.id.to_owned();
         let open = id.clone();
         let key_name = if id == BOT {
@@ -1297,9 +1332,9 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
                 .key(key_name)
                 .role("button")
                 .focusable(true)
-                .h(36.0)
-                .px(10.0)
-                .gap(6.0)
+                .h(32.0)
+                .px(6.0)
+                .gap(4.0)
                 .center_y()
                 .min_w(0.0)
                 .radius(crate::theme::radius::MD)
@@ -1309,7 +1344,7 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
                 .child(mark)
                 .child(
                     text(item.name.clone())
-                        .font(font(k, 13.0, 500.0))
+                        .font(font(k, 12.0, 500.0))
                         .max_lines(1)
                         .max_w(100.0)
                         .color(k.c.text_base),
@@ -1361,21 +1396,12 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
             let context = id.clone();
             key = key
                 .on_secondary_press(move |s: &mut State, at, _| open_menu(s, &context, Some(at)));
-            if narrow {
-                let menu = id.clone();
-                key = row().center_y().child(key).child(
-                    button(format!("island-more-{id}"), "…", k, move |s| {
-                        open_menu(s, &menu, None)
-                    })
-                    .label(tr("挂件菜单")),
-                );
-            }
         }
         if !scrolling && !narrow {
             key = key.wheel_passes_below();
         }
         let key = if narrow {
-            crate::theme::surface(key, s, k, 200 + at as u32)
+            key
         } else {
             let tab = gesture::bind(s, key, &id, true);
             if gesture::carried(s, &id) {
@@ -1400,7 +1426,7 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
             "island-add",
             tr("新建挂件"),
             &icons::PLUS,
-            36.0,
+            32.0,
             k,
             open_new_widget,
         );
@@ -1410,8 +1436,10 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
             .label(tr("挂件"))
             .h(height)
             .w_full()
-            .scroll_x()
-            .child(list.child(crate::theme::surface(add.size(36.0, 36.0), s, k, 199)));
+            .center_y()
+            .gap(4.0)
+            .child(row().min_w(0.0).grow(1.0).scroll_x().child(list))
+            .child(add);
     }
 
     let add = rail_key(
@@ -1419,7 +1447,13 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
         k,
         "island-add",
         &tr("新建挂件"),
-        rune::icon(&icons::PLUS, 16.0).color(k.c.text_muted),
+        super::icons::hover_glyph(
+            &icons::PLUS,
+            16.0,
+            1.8,
+            [k.c.text_muted, k.c.text_accent],
+            false,
+        ),
     )
     .label(tr("新建挂件"))
     .on_press(open_new_widget)
@@ -1550,36 +1584,32 @@ fn github_attention(s: &State, kind: &str) -> GithubAttention {
 }
 
 fn calendar_upcoming(s: &State, kind: &str, now: chrono::DateTime<chrono::Utc>) -> bool {
-    let prefix = if kind == "team-calendar" {
-        "/team/connector-widgets/calendar"
-    } else {
-        "/connector-widgets/calendar"
+    // Only the selected calendar's current week can signal an event. The cache
+    // also holds other calendars and the weeks the reader has browsed.
+    let path = super::connector_widget::calendar_week_path(s, kind, 0);
+    let Some(value) = s.panel_cache.get(&path).filter(|v| v["error"].is_null()) else {
+        return false;
     };
     let window = chrono::Duration::minutes(15);
-    for (path, value) in &s.panel_cache {
-        if !path.starts_with(prefix) || !value["error"].is_null() {
+    for event in value["events"].as_array().into_iter().flatten() {
+        if event["all_day"] == true || event["self_status"] == "declined" {
             continue;
         }
-        for event in value["events"].as_array().into_iter().flatten() {
-            if event["all_day"] == true || event["self_status"] == "declined" {
-                continue;
-            }
-            let Some(start) = event["start"]
-                .as_str()
-                .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
-                .map(|dt| dt.with_timezone(&chrono::Utc))
-            else {
-                continue;
-            };
-            let end = event["end"]
-                .as_str()
-                .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
-                .map(|dt| dt.with_timezone(&chrono::Utc));
-            let ongoing = start <= now && end.is_some_and(|end| now < end);
-            let soon = start >= now && (start - now) <= window;
-            if ongoing || soon {
-                return true;
-            }
+        let Some(start) = event["start"]
+            .as_str()
+            .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
+            .map(|dt| dt.with_timezone(&chrono::Utc))
+        else {
+            continue;
+        };
+        let end = event["end"]
+            .as_str()
+            .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
+            .map(|dt| dt.with_timezone(&chrono::Utc));
+        let ongoing = start <= now && end.is_some_and(|end| now < end);
+        let soon = start >= now && (start - now) <= window;
+        if ongoing || soon {
+            return true;
         }
     }
     false
@@ -1816,46 +1846,113 @@ pub(super) fn choose_icon(s: &mut State, id: &str, emoji: &str) {
     }
 }
 
-/// The new-widget dialog: a small Dialog with the ask line over a list of what to start from.
+const ADD_ROW: f32 = 36.0;
+
+fn add_choices(s: &State) -> impl Iterator<Item = (&'static str, &'static str, &'static str)> + '_ {
+    use super::connector_widget as connector;
+    connector::KINDS.into_iter().filter(|(kind, _, _)| {
+        if connector::team(kind) {
+            connector::addable(s, kind)
+        } else {
+            (*kind != "github" || s.developer)
+                && !s.islands.iter().any(|item| item["kind"] == *kind)
+        }
+    })
+}
+
+fn add_height(lines: usize, mobile: bool) -> f32 {
+    // Header, form insets, template heading and prompt, then the desktop actions.
+    154.0 + (ADD_ROW + 1.0) * lines as f32 + if mobile { 0.0 } else { 45.0 }
+}
+
+/// Show what each tap does. A connector that needs setup opens its own connection
+/// page, while a template starts a conversation with the main Bot.
 fn add_dialog(s: &State, k: &Kit, width: f32, height: f32) -> El {
-    let row_of = |key: String,
-                  glyph: &'static rune::Icon,
-                  name: &str,
-                  brief: &str,
-                  trailing: Option<El>,
-                  enabled: bool| {
-        let line = super::list_row(
-            k,
-            key,
-            super::icons::hover_glyph(glyph, 20.0, 1.8, [k.c.text_base, k.c.text_accent], false),
-            &tr(name),
-            k.c.text_base,
-            Some(tr(brief)),
-            trailing,
-        )
-        .px(8.0)
-        .role("button")
-        .label(tr(name))
-        .focusable(enabled);
+    use super::connector_widget as connector;
+    // Sheet insets, scrollbar and group padding leave 52pt outside the rows.
+    let room = if super::popout::in_prompt(s) {
+        width
+    } else {
+        400.0_f32.min(width - 40.0)
+    } - 52.0;
+    let face = font(k, 13.0, 500.0);
+    let action = |key: String, enabled: bool| {
+        let line = row()
+            .key(key)
+            .min_h(ADD_ROW)
+            .center_y()
+            .px(6.0)
+            .gap(8.0)
+            .radius(crate::theme::radius::MD)
+            .role("button")
+            .focusable(enabled);
         if enabled {
             super::list_row::states(k, line, false)
         } else {
-            line.disabled(true).opacity(0.45)
+            line.disabled(true).opacity(0.55)
         }
     };
-    let mail_ready = s.ready && !s.mail.busy && s.mail.session.is_some();
-    let mail_brief = if s.mail.session.is_none() {
-        "当前环境暂不可用"
-    } else {
-        "收信和回信"
+    let entry = |key, mark: El, name: String, brief: &str, verb: &str, enabled| {
+        let label = tr(verb);
+        let hint = format!("{name} · {label}");
+        let small = font(k, 12.0, 550.0);
+        let ink = if enabled {
+            k.c.text_accent
+        } else {
+            k.c.text_muted
+        };
+        let fits = room >= 210.0
+            && rune::text::measure(&name, &[], face, None).0
+                + rune::text::measure(&label, &[], small, None).0
+                + 48.0
+                <= room;
+        let trailing = if fits {
+            text(label).font(small).color(ink)
+        } else {
+            let icon = match verb {
+                "添加" => &icons::PLUS,
+                "去连接" => &icons::CHEVRON_RIGHT,
+                _ => &icons::CIRCLE_ALERT,
+            };
+            rune::icon(icon, 14.0).color(ink)
+        };
+        action(key, enabled)
+            .w_full()
+            .label(hint.clone())
+            .help(if fits { tr(brief) } else { hint })
+            .child(mark)
+            .child(
+                text(name)
+                    .font(face)
+                    .color(k.c.text_base)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate(),
+            )
+            .child(trailing)
     };
-    let mut list = col().w_full().gap(2.0).role("list").child(
-        row_of(
+    let mail_ready = s.ready && !s.mail.busy && s.mail.session.is_some();
+    let mut rows = vec![
+        entry(
             "island-add-mail".into(),
-            &super::panels::icons::MAIL,
-            "邮箱",
-            mail_brief,
-            None,
+            super::icons::hover_glyph(
+                &super::panels::icons::MAIL,
+                20.0,
+                1.8,
+                [k.c.text_base, k.c.text_accent],
+                false,
+            ),
+            tr("邮箱"),
+            if s.mail.session.is_none() {
+                "当前环境暂不可用"
+            } else {
+                "收信和回信"
+            },
+            if s.mail.session.is_none() {
+                "不可用"
+            } else {
+                "添加"
+            },
             mail_ready,
         )
         .on_press(|s: &mut State| {
@@ -1865,101 +1962,144 @@ fn add_dialog(s: &State, k: &Kit, width: f32, height: f32) -> El {
                     .enqueue(crate::mail_operations::MailAction::CreateMailbox { settings: false });
             }
         }),
-    );
-    for (kind, name, brief) in super::connector_widget::KINDS {
-        let app = super::connector_widget::app(kind);
+    ];
+    let mut setup = Vec::new();
+    for (kind, name, brief) in add_choices(s) {
+        let app = connector::app(kind);
         let enabled = s.ready && !s.busy;
-        if super::connector_widget::addable(s, kind) {
-            let name = genmubot_client_core::i18n::t_server(name);
-            let line = super::list_row(
-                k,
-                format!("island-add-{kind}"),
-                super::panels::connections::brand_mark_sized(app, 18.0, k),
-                &name,
-                k.c.text_base,
-                Some(if super::connector_widget::team(kind) {
-                    format!("{} · {}", tr("团队连接器"), tr(brief))
-                } else {
-                    tr(brief)
+        let mark = || super::panels::connections::brand_mark_sized(app, 20.0, k);
+        let name = if room < 210.0 && app == "calendar" {
+            tr("日历")
+        } else {
+            genmubot_client_core::i18n::t_server(name)
+        };
+        if connector::team(kind) || connector::addable(s, kind) {
+            let name = if connector::team(kind) {
+                format!("{} · {name}", tr("团队"))
+            } else {
+                name
+            };
+            rows.push(
+                entry(
+                    format!("island-add-{kind}"),
+                    mark(),
+                    name,
+                    brief,
+                    "添加",
+                    enabled,
+                )
+                .on_press(move |s: &mut State| {
+                    close_popup(s);
+                    connector::add(s, kind);
                 }),
-                None,
-            )
-            .px(8.0)
-            .role("button")
-            .label(name.clone())
-            .focusable(enabled);
-            let line = if enabled {
-                super::list_row::states(k, line, false).on_press(move |s: &mut State| {
-                    close_popup(s);
-                    super::connector_widget::add(s, kind);
-                })
-            } else {
-                line.disabled(true).opacity(0.45)
-            };
-            list = list.child(line);
-        } else if !super::connector_widget::team(kind)
-            && (app != "github" || s.developer)
-            && !s.islands.iter().any(|item| item["kind"] == *kind)
-        {
-            let name = genmubot_client_core::i18n::t_server(name);
-            let connect_tag = text(tr("去连接"))
-                .font(font(k, 12.0, 500.0))
-                .color(k.c.text_muted);
-            let line = super::list_row(
-                k,
-                format!("island-connect-{kind}"),
-                super::panels::connections::brand_mark_sized(app, 18.0, k),
-                &name,
-                k.c.text_base,
-                Some(format!("{} · {}", tr(brief), tr("未连接"))),
-                Some(connect_tag),
-            )
-            .px(8.0)
-            .role("button")
-            .label(format!("{name} · {}", tr("去连接")))
-            .focusable(enabled);
-            let line = if enabled {
-                super::list_row::states(k, line, false).on_press(move |s: &mut State| {
-                    close_popup(s);
-                    super::market::sheet::open(s, super::market::sheet::APPS);
-                    super::panels::connections::select(s, Some(app.to_owned()));
-                })
-            } else {
-                line.disabled(true).opacity(0.45)
-            };
-            list = list.child(line);
+            );
+        } else {
+            setup.push(
+                entry(
+                    format!("island-connect-{kind}"),
+                    mark(),
+                    name,
+                    brief,
+                    "去连接",
+                    enabled,
+                )
+                .on_press(move |s: &mut State| {
+                    if s.ready && !s.busy {
+                        close_popup(s);
+                        super::market::sheet::open(s, super::market::sheet::APPS);
+                        super::panels::connections::select(s, Some(app.to_owned()));
+                    }
+                }),
+            );
         }
     }
-    for (index, template) in prompts::TEMPLATES.iter().enumerate() {
-        let glyph = match template.name {
-            "比赛" => &icons::TROPHY,
-            "待办" => &icons::LIST_CHECKS,
-            "日程" => &icons::CALENDAR_DAYS,
-            "行情" => &icons::TRENDING_UP,
-            "资讯" => &icons::NEWSPAPER,
-            _ => &icons::REPEAT,
-        };
-        list = list.child(
-            row_of(
-                format!("island-template-{index}"),
-                glyph,
-                template.name,
-                template.brief,
-                None,
-                prompts::available(s),
-            )
-            .on_press(move |s: &mut State| {
-                if prompts::available(s) {
-                    prompts::send(s, Some(template))
+    rows.extend(setup);
+    // Keep the label before the decoration. Very long translations get a row
+    // of their own on the narrowest phones.
+    let widest = prompts::TEMPLATES
+        .iter()
+        .map(|item| rune::text::measure(&tr(item.name), &[], face, None).0)
+        .fold(0.0_f32, f32::max);
+    let columns = if room >= (widest + 12.0) * 2.0 + 1.0 {
+        2
+    } else {
+        1
+    };
+    let icons_fit = columns == 1 || room >= (widest + 36.0) * 2.0 + 1.0;
+    let templates = prompts::TEMPLATES
+        .chunks(columns)
+        .enumerate()
+        .map(|(i, pair)| {
+            let mut line = row().w_full();
+            for (j, template) in pair.iter().enumerate() {
+                if j > 0 {
+                    line = line.child(crate::theme::column_rule(k, 0.0));
                 }
-            }),
-        );
-    }
+                let glyph = match template.name {
+                    "比赛" => &icons::TROPHY,
+                    "待办" => &icons::LIST_CHECKS,
+                    "日程" => &icons::CALENDAR_DAYS,
+                    "行情" => &icons::TRENDING_UP,
+                    "资讯" => &icons::NEWSPAPER,
+                    _ => &icons::REPEAT,
+                };
+                let name = tr(template.name);
+                let key = action(
+                    format!("island-template-{}", i * columns + j),
+                    prompts::available(s),
+                )
+                .w(0.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .label(name.clone())
+                .help(tr(template.brief));
+                let key = if icons_fit {
+                    key.child(super::icons::hover_glyph(
+                        glyph,
+                        16.0,
+                        1.8,
+                        [k.c.text_muted, k.c.text_accent],
+                        false,
+                    ))
+                } else {
+                    key.center()
+                };
+                line = line.child(
+                    key.child(
+                        text(name)
+                            .font(face)
+                            .color(k.c.text_base)
+                            .min_w(0.0)
+                            .truncate(),
+                    )
+                    .on_press(move |s: &mut State| {
+                        if prompts::available(s) {
+                            prompts::send(s, Some(template))
+                        }
+                    }),
+                );
+            }
+            line
+        })
+        .collect::<Vec<_>>();
+    let preferred_height = add_height(rows.len() + templates.len(), narrow(s));
     let mut body = col()
         .w_full()
         .gap(8.0)
-        .child(prompts::ask(s, k, "想要什么挂件？"))
-        .child(list);
+        .child(super::grouped(k, rows))
+        .child(
+            row()
+                .center_y()
+                .gap(6.0)
+                .child(rune::icon(&icons::SPARKLES, 14.0).color(k.c.text_muted))
+                .child(
+                    text(tr("模板"))
+                        .font(font(k, 12.0, 550.0))
+                        .color(k.c.text_muted),
+                ),
+        )
+        .child(super::grouped(k, templates))
+        .child(prompts::ask(s, k, "想要什么挂件？"));
     if let Some(error) = &s.error {
         body = body.child(if s.island_dock.server_error {
             super::notice::danger(k, error.as_str())
@@ -1985,7 +2125,7 @@ fn add_dialog(s: &State, k: &Kit, width: f32, height: f32) -> El {
         },
         dismiss,
     );
-    super::panels::stacked(s, k, sheet, 410.0, [width, height], dismiss)
+    super::panels::stacked(s, k, sheet, preferred_height, [width, height], dismiss)
 }
 
 fn valid_name(name: &str) -> bool {
@@ -2167,7 +2307,16 @@ fn layouts_dialog(s: &State, k: &Kit, width: f32, height: f32) -> El {
 
 pub(super) fn dialog_size(s: &State) -> Option<(&'static str, [f32; 2])> {
     Some(match s.island_dock.popup.as_ref()? {
-        Popup::Add => ("widget-add", [400., 410.]),
+        Popup::Add => (
+            "widget-add",
+            [
+                400.,
+                add_height(
+                    1 + add_choices(s).count() + prompts::TEMPLATES.len().div_ceil(2),
+                    narrow(s),
+                ),
+            ],
+        ),
         Popup::Layouts => (
             "widget-layouts",
             [
@@ -2474,6 +2623,92 @@ mod tests {
             backend_session: Some(4),
             ..State::default()
         }
+    }
+
+    #[test]
+    fn a_crowded_phone_shelf_keeps_add_available_without_focusing_the_keyboard() {
+        let mut s = State::default();
+        crate::fixtures::phone_widgets(&mut s);
+        for i in 0..8 {
+            s.islands
+                .push(json!({"id":format!("widget-{i}"), "name":"Weekly review"}));
+        }
+        let mut rt = Runtime::new(s, crate::view::view, (320.0, 680.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        let (x, y) = rt.find("island-add").unwrap();
+        assert!(x + 18.0 <= 320.0);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert!(rt.find("island-template-5").is_some());
+        assert!(!rt.state.island_dock.input.focused);
+    }
+
+    #[test]
+    fn phone_headers_keep_secondary_actions_in_the_visible_widgets_menu() {
+        for (scene, id, actions) in [
+            (
+                crate::fixtures::phone_widgets as fn(&mut State),
+                "fixture-widget",
+                ["island-refresh-fixture-widget", "island-ask"],
+            ),
+            (
+                crate::fixtures::github_widget,
+                "fixture-github",
+                [
+                    "island-refresh-fixture-github",
+                    "island-repositories-fixture-github",
+                ],
+            ),
+            (
+                crate::fixtures::mail_inbox,
+                "fixture-mail",
+                ["mail-refresh", "mail-assistant"],
+            ),
+        ] {
+            let mut s = State::default();
+            scene(&mut s);
+            s.selected = None;
+            s.ui_size = 130.;
+            s.island_dock.layout.columns = vec![vec![id.into()]];
+            let mut rt = Runtime::new(s, crate::view::view, (320., 670.), Env::new(false, 1.));
+            rt.frame(0.);
+            rt.settle_all();
+            rt.frame(0.);
+            for key in actions {
+                assert!(rt.find(key).is_none(), "{key}");
+            }
+            let (x, y) = rt.find(&format!("island-more-{id}")).unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.);
+            rt.settle_all();
+            rt.frame(0.);
+            for key in actions {
+                assert!(rt.find(key).is_some(), "{key}");
+            }
+        }
+    }
+
+    #[test]
+    fn multiple_mail_bookmarks_keep_their_identity_and_custom_names() {
+        let mut s = workbench();
+        s.islands = vec![json!({"id":"a","name":"a@example.org","kind":"mail"})];
+        let names = |s: &State| {
+            items(s)
+                .into_iter()
+                .filter(|row| row.mail)
+                .map(|row| row.name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&s), [tr("邮件")]);
+        s.islands
+            .push(json!({"id":"b","name":"b@example.org","kind":"mail"}));
+        assert_eq!(names(&s), ["a@example.org", "b@example.org"]);
+        s.islands[1]["name"] = json!("Billing");
+        assert_eq!(names(&s), ["a@example.org", "Billing"]);
     }
 
     #[test]
@@ -4022,6 +4257,10 @@ mod tests {
             }),
         );
         assert!(calendar_upcoming(&s, "calendar", now));
+        assert!(!calendar_upcoming(&s, "team-calendar", now));
+        s.connector_widgets.calendar_id[0] = Some("another@example.org".into());
+        assert!(!calendar_upcoming(&s, "calendar", now));
+        s.connector_widgets.calendar_id[0] = None;
 
         let mut rt = Runtime::new(s, crate::view::view, (1180.0, 800.0), Env::new(false, 1.0));
         rt.frame(0.0);
@@ -4119,6 +4358,12 @@ mod tests {
         assert!(rt.find("island-connect-calendar").is_some());
         assert!(rt.find("island-connect-notion").is_some());
         assert!(rt.find("island-add-calendar").is_none());
+        let (_, footer) = rt.find("island-layouts").unwrap();
+        for index in 0..prompts::TEMPLATES.len() {
+            let key = format!("island-template-{index}");
+            let (_, y) = rt.find(&key).unwrap();
+            assert!(y + 32.0 <= footer, "{key} is hidden under the footer");
+        }
 
         // Mail remains freely addable at custom-widget limit.
         click(&mut rt, "island-add-mail");
@@ -4220,13 +4465,13 @@ mod tests {
         for expected in [
             "island-rename",
             "island-icon",
-            "island-ask",
             "island-pin",
             "island-clear",
             "island-delete",
         ] {
             assert!(menu.contains(expected), "missing {expected}");
         }
+        assert!(!menu.contains("island-ask"));
         assert!(!menu.contains("island-earlier"));
         assert!(!menu.contains("island-later"));
 
