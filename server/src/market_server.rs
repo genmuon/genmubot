@@ -47,7 +47,15 @@ pub enum Accounts {
     Genmu,
 }
 pub const SESSION_SECONDS: i64 = 30 * 24 * 3600;
+const AVATAR_LIMIT: usize = 48 * 1024;
 const REVIEW_LIMIT: usize = 500;
+/// Who an author can point to, and where each one lives.
+const NETWORKS: [(&str, &str, &[&str]); 4] = [
+    ("linkedin", "LinkedIn", &["linkedin.com"]),
+    ("facebook", "Facebook", &["facebook.com", "fb.com"]),
+    ("x", "X", &["x.com", "twitter.com"]),
+    ("github", "GitHub", &["github.com"]),
+];
 
 /// Extension hooks for commercial/enterprise market behavior.
 /// OSS uses `NoopMarketHooks`; enterprise registers `EnterpriseMarketHooks`.
@@ -277,7 +285,8 @@ pub fn router(m: Market) -> Router {
         .route("/v1/listings/{id}/buy", post(buy))
         .route("/v1/listings/{id}/status", post(set_status))
         .route("/v1/listings/{id}/report", post(report))
-        .route("/v1/listings/{id}/review", post(review_listing));
+        .route("/v1/listings/{id}/review", post(review_listing))
+        .route("/v1/profile", post(set_profile));
     let pages = Router::new()
         .route("/signin", get(sign_in_page).post(sign_in))
         .route("/admin", get(admin_page))
