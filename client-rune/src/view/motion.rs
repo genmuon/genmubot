@@ -784,14 +784,16 @@ mod tests {
                 assert_eq!(panes.len(), 1);
                 assert!(!panes[0].exiting);
                 assert_eq!(panes[0].opacity, 1.0);
+                let shelf = rt.presented("island-shelf");
                 if key == "tab-widgets" {
-                    let ([_, y, _, h], _) = rt.presented("island-shelf").unwrap();
+                    let ([_, y, _, h], opacity) = shelf.unwrap();
+                    assert_eq!(opacity, 1.0);
                     assert!(
                         panes[0].rect[1] >= y + h - 0.5,
                         "the widget title overlaps bookmarks"
                     );
                 } else {
-                    assert!(rt.presented("island-shelf").is_none());
+                    assert!(shelf.is_none());
                 }
                 assert_eq!(bar, rt.presented("tab-bar").unwrap());
                 let now = rt.presented("selection-mobile-nav").unwrap().0[0];
@@ -800,8 +802,50 @@ mod tests {
                 } else {
                     assert!(first < now && now < second, "{first} {now} {second}");
                 }
+                let pane = panes[0].key.as_deref().unwrap();
+                let x = panes[0].rect[0];
                 rt.settle_all();
                 rt.frame(0.0);
+                if let Some(([left, ..], _)) = shelf {
+                    let finish = rt.presented("island-shelf").unwrap().0[0];
+                    assert_eq!(left > finish, !reduced);
+                }
+                let end = rt.presented(pane).unwrap().0[0];
+                if reduced {
+                    assert_eq!(x, end);
+                } else if key == "tab-widgets" {
+                    assert!(x > end, "{pane} should slide in from the right");
+                } else {
+                    assert!(x < end, "{pane} should slide in from the left");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn market_detail_moves_with_its_content_already_visible() {
+        for reduced in [false, true] {
+            let mut rt = chat_runtime(reduced);
+            rt.update(|s, _| crate::view::market::scenes::fixture_page(s, ""));
+            rt.frame(0.0);
+            rt.settle_all();
+            rt.frame(0.0);
+            rt.update(|s, tx| {
+                crate::view::market::scenes::fixture_page(s, "detail");
+                tx.animated();
+            });
+            rt.frame(0.0);
+            rt.frame(0.04);
+            let (during, opacity) = rt.presented("market-detail").unwrap();
+            assert_eq!(opacity, 1.0);
+            assert_eq!(rt.presented("market-detail-overview").unwrap().1, 1.0);
+            rt.settle_all();
+            rt.frame(0.0);
+            let (end, _) = rt.presented("market-detail").unwrap();
+            if reduced {
+                assert_eq!(during, end);
+            } else {
+                assert!(during[0] > end[0]);
             }
         }
     }

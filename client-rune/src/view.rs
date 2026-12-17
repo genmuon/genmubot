@@ -1025,7 +1025,6 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         if s.panel.is_none() && !on_bots_tab && !stage_alone {
             window = window.child(
                 island_dock::shelf(s, &k, true, 36.0)
-                    .instant_entrances()
                     .transition(motion::page_enter(10.0, 0.0))
                     .absolute(12.0, narrow_shelf_top)
                     .w((width - 24.0).max(0.0)),

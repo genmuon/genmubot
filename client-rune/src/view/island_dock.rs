@@ -424,20 +424,14 @@ pub(super) fn panels(s: &State, k: &Kit, narrow: bool, width: f32) -> Option<El>
                     glass,
                 )
             };
-            let cell = col()
-                .key(format!("island-pane-{id}"))
-                .min_h(MIN_HEIGHT)
-                .child(pane);
+            let cell = col().key(format!("island-pane-{id}")).min_h(MIN_HEIGHT);
             let cell = if let Some(height) = pane_height {
-                cell.h(height)
+                cell.h(height).child(pane)
             } else {
-                // A phone replaces the entire pane. Never cross-fade two lists of text.
-                cell.grow(1.0)
-                    .instant_entrances()
-                    .transition(super::motion::page_enter(
-                        if id == BOT { -12.0 } else { 12.0 },
-                        0.0,
-                    ))
+                // The outer pane slides. Its text arrives fully painted on the first frame.
+                cell.grow(1.0).child(pane.instant_entrances()).transition(
+                    super::motion::page_enter(if id == BOT { -12.0 } else { 12.0 }, 0.0),
+                )
             };
             lane = lane.child(gesture::lift(s, id, cell));
         }
@@ -1449,8 +1443,15 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
             .w_full()
             .center_y()
             .gap(4.0)
-            .child(row().min_w(0.0).grow(1.0).scroll_x().child(list))
-            .child(add);
+            .child(
+                row()
+                    .min_w(0.0)
+                    .grow(1.0)
+                    .scroll_x()
+                    .child(list)
+                    .instant_entrances(),
+            )
+            .child(add.instant_entrances());
     }
 
     let add = rail_key(
