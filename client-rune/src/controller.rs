@@ -5625,6 +5625,9 @@ fn apply_panel_usage(state: &mut State, path: &str, value: &Result<Value, String
         let Ok(budget) = value else {
             return Some(false);
         };
+        // Known limit: a read sent just before a save on the usage card can answer after the save
+        // and put the old limits back until the next read, as a `/usage?days=N` reply can. When
+        // there were none, run ends stop reading the budget until the usage page reads it again.
         state.panel_cache.insert(path.to_owned(), budget.clone());
         if state.usage.report.is_object() {
             state.usage.report["budget"] = budget.clone();
