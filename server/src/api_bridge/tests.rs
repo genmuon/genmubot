@@ -3159,13 +3159,13 @@ async fn thinking_signature_400_retries_without_replayed_thinking() {
         assert_eq!(signatures(3), ["sig_new"]);
         // The retry keeps the requested effort and drops nothing but the replayed thinking.
         assert_eq!(calls[2]["output_config"]["effort"], json!(effort));
-        let mut without_thinking = calls[1].clone();
-        for message in without_thinking["messages"].as_array_mut().unwrap() {
+        let mut expected = calls[1].clone();
+        for message in expected["messages"].as_array_mut().unwrap() {
             if let Some(blocks) = message["content"].as_array_mut() {
                 blocks.retain(|b| b["type"] != "thinking");
             }
         }
-        assert_eq!(calls[2], without_thinking, "{effort:?}");
+        assert_eq!(calls[2], expected, "{effort:?}");
         // Later turns resume without the rejected block.
         let first: Value =
             serde_json::from_slice(out.split(|b| *b == b'\n').next().unwrap()).unwrap();
