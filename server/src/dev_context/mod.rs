@@ -467,8 +467,8 @@ fn prompt_tokens(usage: &Value) -> u64 {
 /// The prompt of a task's newest main-thread model call: Claude's per-message usage outside its
 /// sub-agents, or a built-in runner's per-call usage. Engines without per-call usage have none,
 /// and the search stops where a backup engine took the turn over.
-/// Known limit: a Claude run past its transcript allowance saves no more calls, so the newest
-/// saved call can be an earlier, smaller one.
+/// Known limit: a Claude run past its transcript allowance, or a call whose line was cut at
+/// 64 KiB, saves no usage for that call, so the newest saved call can be an earlier, smaller one.
 fn last_call_prompt(c: &Connection, task: &str) -> rusqlite::Result<Option<u64>> {
     let mut stmt = c.prepare_cached(
         "SELECT kind,
@@ -496,6 +496,28 @@ fn last_call_prompt(c: &Connection, task: &str) -> rusqlite::Result<Option<u64>>
         }
     }
     Ok(None)
+}
+
+/// The model that the engine which ran a task last said it started with. Codex, OpenCode and
+/// Antigravity name none, and a backup engine that took the task over never inherits the model of
+/// the engine it replaced.
+fn started_model(c: &Connection, task: &str) -> rusqlite::Result<Option<String>> {
+    c.prepare_cached(
+        "SELECT CASE kind WHEN 'output' THEN json_extract(data, '$.model') END
+         FROM events
+         WHERE task_id = ?1
+           AND (kind = 'fallback'
+                OR (kind = 'output'
+                    AND json_extract(data, '$.type') = 'system'
+                    AND json_extract(data, '$.subtype') = 'init'
+                    AND json_type(data, '$.model') = 'text'
+                    AND json_extract(data, '$.model') <> ''))
+         ORDER BY id DESC
+         LIMIT 1",
+    )?
+    .query_row([task], |r| r.get(0))
+    .optional()
+    .map(Option::flatten)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -598,31 +620,7 @@ fn compute_thread_context(
     let configured_model = crate::bot_workbench::thread_choice(a, c, bot, thread)
         .model
         .filter(|m| !m.trim().is_empty());
-    let model = match latest_event_model.or(configured_model) {
-        Some(model) => Some(model),
-        // A Bot on its CLI's default model names none, but the engine says which one it started.
-        None => c
-            .query_row(
-                &format!(
-                    "SELECT json_extract(e.data, '$.model')
-                     FROM events e
-                     JOIN tasks t ON t.id = e.task_id
-                     WHERE t.bot_id = ?1
-                       AND {thread_sql} = ?2
-                       AND e.kind = 'output'
-                       AND json_extract(e.data, '$.type') = 'system'
-                       AND json_extract(e.data, '$.subtype') = 'init'
-                       AND json_type(e.data, '$.model') = 'text'
-                       AND json_extract(e.data, '$.model') <> ''
-                       AND NOT EXISTS(SELECT 1 FROM forgotten_turns f WHERE f.task_id = t.id)
-                     ORDER BY e.id DESC
-                     LIMIT 1"
-                ),
-                params![bot, thread],
-                |r| r.get(0),
-            )
-            .optional()?,
-    };
+    let mut model = latest_event_model.or(configured_model);
 
     // The newest turn with usage: its task, protocol name, usage and Claude's usage per model.
     let latest_usage: Option<(String, String, String, Option<String>)> =
@@ -673,6 +671,12 @@ fn compute_thread_context(
             .optional()?
         };
 
+    // A Bot on its CLI's default model names none, but the engine that ran the newest turn with
+    // usage says which one it started.
+    if let (None, Some((task, ..))) = (&model, &latest_usage) {
+        model = started_model(c, task)?;
+    }
+
     let mut used_tokens: u64 = 0;
     let mut reported_window = None;
     if let Some((task, kind, usage_str, model_usage)) = latest_usage {
@@ -695,12 +699,16 @@ fn compute_thread_context(
             };
             reported_window = Some(tok("context_window")).filter(|&w| w > 0);
         }
-        // Claude reports the window of each model it used; the main model's is the largest.
+        // Claude reports the window of each model it used: take the main model's.
+        // Known limit: a model named by an alias such as `sonnet` has no entry, so the largest
+        // counts, and a sub-agent's larger window can make the ring read too empty.
         reported_window = reported_window.or_else(|| {
             let model_usage = serde_json::from_str::<Value>(model_usage.as_deref()?).ok()?;
-            let windows = model_usage.as_object()?.values();
-            let largest = windows.filter_map(|m| m["contextWindow"].as_u64()).max();
-            largest.filter(|&w| w > 0)
+            let windows = model_usage.as_object()?;
+            let window = |m: &Value| m["contextWindow"].as_u64().filter(|&w| w > 0);
+            let main = model.as_deref().and_then(|m| windows.get(m));
+            main.and_then(window)
+                .or_else(|| windows.values().filter_map(window).max())
         });
     }
 

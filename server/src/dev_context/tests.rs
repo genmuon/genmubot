@@ -442,7 +442,7 @@ async fn context_meter_reads_the_last_main_call_not_the_turn_sum() {
 async fn context_meter_uses_the_engine_reported_window() {
     let dir = tempfile::tempdir().unwrap();
     let a = test_app(dir.path());
-    // The Bot names no model, as one on its CLI's default model does.
+    // Where the Bot names no model, as one on its CLI's default model does, the engine's init does.
     let init = json!({"type": "system", "subtype": "init", "session_id": "s", "model": "claude-sonnet-4-6"});
     {
         let c = a.db();
@@ -459,11 +459,13 @@ async fn context_meter_uses_the_engine_reported_window() {
                 ),
             ],
         );
+        // An alias names no entry in Claude's model usage, so the largest window counts.
         context_turn(
             &c,
             "th-claude",
             "tc",
             &[
+                ("running", json!({"provider": "claude", "model": "sonnet"})),
                 ("output", init.clone()),
                 (
                     "output",
@@ -472,6 +474,24 @@ async fn context_meter_uses_the_engine_reported_window() {
                     "modelUsage": {
                         "claude-haiku-4-5": {"inputTokens": 900, "contextWindow": 200_000},
                         "claude-sonnet-4-6": {"inputTokens": 49_100, "contextWindow": 1_000_000}
+                    }}),
+                ),
+            ],
+        );
+        // A sub-agent ran on a larger window than the main loop's.
+        context_turn(
+            &c,
+            "th-sub",
+            "tb",
+            &[
+                ("output", init.clone()),
+                (
+                    "output",
+                    json!({"type": "result", "subtype": "success", "result": "done",
+                    "usage": {"input_tokens": 50_000},
+                    "modelUsage": {
+                        "claude-sonnet-4-6": {"inputTokens": 49_100, "contextWindow": 200_000},
+                        "claude-opus-4-6": {"inputTokens": 900, "contextWindow": 1_000_000}
                     }}),
                 ),
             ],
@@ -498,7 +518,13 @@ async fn context_meter_uses_the_engine_reported_window() {
     let claude = thread_context(&a, "th-claude").await;
     assert_eq!(
         (&claude["max_tokens"], &claude["pct"], &claude["model"]),
-        (&json!(1_000_000), &json!(5), &json!("claude-sonnet-4-6"))
+        (&json!(1_000_000), &json!(5), &json!("sonnet"))
+    );
+    // The main model's own window, not the sub-agent's larger one.
+    let sub = thread_context(&a, "th-sub").await;
+    assert_eq!(
+        (&sub["max_tokens"], &sub["pct"], &sub["model"]),
+        (&json!(200_000), &json!(25), &json!("claude-sonnet-4-6"))
     );
     // Without a reported window, the model the engine started with still finds one.
     let default = thread_context(&a, "th-default").await;
@@ -506,6 +532,78 @@ async fn context_meter_uses_the_engine_reported_window() {
         (&default["max_tokens"], &default["pct"], &default["model"]),
         (&json!(200_000), &json!(25), &json!("claude-sonnet-4-6"))
     );
+}
+
+/// Every thread of one or two turns on engines that run their CLI's default model names the
+/// model that the engine of its newest turn with usage started with, and the ring falls back to
+/// that model's window. An earlier turn's engine, or one a backup engine took over from, never
+/// counts.
+#[test]
+fn context_meter_names_the_model_of_the_engine_whose_usage_it_shows() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = test_app(dir.path());
+    let init = |model: Option<&str>| json!({"type": "system", "subtype": "init", "model": model});
+    // A turn: whether a backup engine took it over, the init its engine sent (0: none, as from
+    // Codex; 1: one naming a model; 2: one naming none, as from OpenCode), and whether it
+    // reported usage.
+    let mut turns = Vec::new();
+    for takeover in [false, true] {
+        for started in 0..3 {
+            for usage in [false, true] {
+                turns.push((takeover, started, usage));
+            }
+        }
+    }
+    let threads: Vec<Vec<_>> = turns
+        .iter()
+        .map(|&turn| vec![turn])
+        .chain(
+            turns
+                .iter()
+                .flat_map(|&first| turns.iter().map(move |&turn| vec![first, turn])),
+        )
+        .collect();
+    let models = ["claude-sonnet-4-6", "claude-opus-4-6"];
+    {
+        let c = a.db();
+        for (n, turns) in threads.iter().enumerate() {
+            for (i, &(takeover, started, usage)) in turns.iter().enumerate() {
+                let mut events = Vec::new();
+                if takeover {
+                    events.push(("output", init(Some("claude-haiku-4-5"))));
+                    events.push(("fallback", json!({"provider": "opencode", "model": null})));
+                }
+                match started {
+                    1 => events.push(("output", init(Some(models[i])))),
+                    2 => events.push(("output", init(None))),
+                    _ => {}
+                }
+                if usage {
+                    events.push((
+                        "output",
+                        json!({"type": "result", "subtype": "success", "result": "done",
+                            "usage": {"input_tokens": 1_000}}),
+                    ));
+                }
+                context_turn(&c, &format!("th{n}"), &format!("t{n}-{i}"), &events);
+            }
+        }
+    }
+    let c = a.read_db();
+    let access = crate::runner::Access::Workspace;
+    for (n, turns) in threads.iter().enumerate() {
+        let newest = turns.iter().rposition(|&(_, _, usage)| usage);
+        let want = newest.filter(|&i| turns[i].1 == 1).map(|i| models[i]);
+        let thread = format!("th{n}");
+        let context =
+            compute_thread_context(&a, &c, "b1", &thread, "Dev Bot", "", access, None, true)
+                .unwrap();
+        assert_eq!(
+            (context.model.as_deref(), context.max_tokens),
+            (want, want.map(|_| 200_000)),
+            "{turns:?}"
+        );
+    }
 }
 
 /// What the ring shows for the test Bot's `thread`.
