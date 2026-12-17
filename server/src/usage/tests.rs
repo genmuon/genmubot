@@ -342,7 +342,7 @@ fn costs_use_each_models_tier_and_unknown_models_stay_unpriced() {
 
 #[test]
 fn vendor_models_priced_only_under_a_provider_prefix_get_a_price() {
-    // LiteLLM files a preset's models under the preset's id, but for these two.
+    // The prefix the retry tries: the preset's own id, except for these two.
     fn provider(vendor: &str) -> &str {
         match vendor {
             "zhipu" => "zai",
