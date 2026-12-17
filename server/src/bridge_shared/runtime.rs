@@ -1263,6 +1263,7 @@ fn step_summary_text_inner(step: &Step) -> Option<&str> {
 
 /// Providers bill an image by its pixels and scale a large one down, to about 1,600 tokens on
 /// Claude, so its encoded size says little. The byte estimate counts three bytes per token.
+/// Known limit: Gemini's in-loop estimate still counts `inlineData` by its encoded size.
 const INLINE_IMAGE_BYTES: usize = 1_600 * 3;
 
 fn estimate_attachments_bytes(active_attachments: &[InlineAttachment]) -> usize {

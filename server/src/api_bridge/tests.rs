@@ -1274,9 +1274,14 @@ proptest! {
                     if let Some(note) = &newest_note {
                         prop_assert_eq!(users.matches(note.as_str()).count(), 1);
                     }
-                    for k in 0..=n {
-                        let prompt = format!("prompt {k}.");
-                        prop_assert!(users.contains(&prompt), "{} was dropped", prompt);
+                    // Past its 6 KiB cap the summary keeps only its head and tail, so every
+                    // prompt is there only while the summary stays under the cap, as it does
+                    // with these short prompts.
+                    if !loaded[0].user.contains("[... omitted ") {
+                        for k in 0..=n {
+                            let prompt = format!("prompt {k}.");
+                            prop_assert!(users.contains(&prompt), "{} was dropped", prompt);
+                        }
                     }
                 }
                 // Every checkpoint of one run saves the same first message, unless that

@@ -365,9 +365,7 @@ fn gemini_long_turns_keep_the_user_and_last_complete_tool_pair() {
         }
         save_session(dir.path(), "long", &history).unwrap();
         let restored = load_session(dir.path(), "long").unwrap();
-        assert_eq!(restored[0], history[0]);
         assert_eq!(restored, history);
-        assert!(restored.ends_with(&history[history.len() - 2..]));
     }
 }
 
@@ -427,7 +425,7 @@ fn gemini_sessions_count_user_turns_and_fold() {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(8))]
     #[test]
-    fn gemini_saves_keep_every_prompt_and_their_first_entry_until_a_fold(
+    fn gemini_saves_change_their_first_entry_only_when_they_fold(
         runs in prop::collection::vec(
             (0usize..5, 0u8..10),
             MAX_HISTORY_TURNS + 1..MAX_HISTORY_TURNS * 2 + 10,
@@ -462,9 +460,15 @@ proptest! {
                 if let Some(note) = &newest_note {
                     prop_assert_eq!(texts.matches(note.as_str()).count(), 1);
                 }
-                for k in 0..=n {
-                    let prompt = format!("prompt {k}.");
-                    prop_assert!(texts.contains(&prompt), "{} was dropped", prompt);
+                // Past its 6 KiB cap the summary keeps only its head and tail, so every
+                // prompt is there only while the summary stays under the cap, as it does
+                // with these short prompts.
+                let cut = entry_first_text(&loaded[0]).is_some_and(|t| t.contains("[... omitted "));
+                if !cut {
+                    for k in 0..=n {
+                        let prompt = format!("prompt {k}.");
+                        prop_assert!(texts.contains(&prompt), "{} was dropped", prompt);
+                    }
                 }
             }
             saved = loaded;
