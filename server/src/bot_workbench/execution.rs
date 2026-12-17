@@ -122,12 +122,21 @@ fn handed_off(
     bot: &str,
     task: &str,
 ) -> rusqlite::Result<(Option<String>, Vec<String>)> {
-    // The prompt the Bot was sent, else the message (a follow-up has none of its own). A check or
-    // group member with nothing to say left the chat (`routines::settle`) and is no turn.
+    // The prompt the Bot was sent, else the message (a follow-up has none of its own). A routine
+    // run or check is the message as shown: it was sent with no files or quotes, only a note on
+    // running unattended. A check or group member with nothing to say left the chat
+    // (`routines::settle`) and is no turn.
+    // Known limit: settled runs do not count toward the LIMIT, so when a tab's turns neither
+    // reach 100 nor fill the budget, this walks every task of the Bot, as turns in other tabs
+    // already make it do (about 8 ms per 10,000 tasks in a debug build). Scan a capped
+    // newest-first subquery if it shows in timings.
     let mut q = c.prepare_cached(&format!(
-        "SELECT t.id,COALESCE(NULLIF(p.prompt,''),t.prompt),x.provider,m.origin,t.status,
+        "SELECT t.id,CASE WHEN m.origin IN ('routine','quiet') THEN t.prompt
+                     ELSE COALESCE(NULLIF(p.prompt,''),t.prompt) END,
+                x.provider,m.origin,t.status,
                 m.author IS (SELECT author FROM bot_messages WHERE task_id=?2) AS same_author,
-                m.continuation_reason IS 'follow_up' AS follow_up
+                m.continuation_reason IS 'follow_up' AND NOT EXISTS(SELECT 1 FROM forgotten_turns f
+                    WHERE f.task_id=json_extract(m.payload,'$.follow_up')) AS follow_up
          FROM tasks t JOIN task_context x ON x.task_id=t.id
          JOIN bot_messages m ON m.task_id=t.id
          LEFT JOIN task_execution_prompts p ON p.task_id=t.id WHERE t.bot_id=?1 AND t.id<>?2
@@ -192,7 +201,10 @@ fn handed_off(
         {
             state.push_str(&recovery(c, std::slice::from_ref(&id))?);
         }
-        // A follow-up went into the turn it was sent during; that turn's reply answers it.
+        // A follow-up went into the turn it was sent during; that turn's reply answers it. Once
+        // that turn is deleted or sent again, the follow-up is a message of its own.
+        // Known limit: the label names the turn above, which is another one when a message
+        // queued during that turn sorts between them or the budget leaves that turn out.
         let follow_up = row.get::<_, bool>("follow_up")?;
         let render = |prompt: &str, reply: &str| {
             if follow_up {

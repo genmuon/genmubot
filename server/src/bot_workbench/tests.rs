@@ -2463,15 +2463,15 @@ fn settled_silent_checks_never_push_real_turns_out_of_the_handoff() {
         |text: &str| json!({"type":"item.completed","item":{"type":"agent_message","text":text}});
     let real = saved_task(&a, &mut c, "real", "real question", "completed");
     event(&c, &real, "output", said("real answer")).unwrap();
-    // A check every ten minutes for 20 hours, each with nothing to report.
-    for i in 0..120 {
+    // A check every ten minutes for 20 hours with nothing to report, then one that has.
+    for i in 0..=120 {
         let message = enqueue(
             &a,
             &mut c,
             "b",
             &format!("check{i}"),
             "check the inbox",
-            "check the inbox, or reply only with the silent marker",
+            "check the inbox\n\n(nobody is watching this run)",
             "quiet",
         )
         .unwrap();
@@ -2484,15 +2484,25 @@ fn settled_silent_checks_never_push_real_turns_out_of_the_handoff() {
             .unwrap();
         c.execute("UPDATE tasks SET status='completed' WHERE id=?1", [&task])
             .unwrap();
-        event(&c, &task, "output", said(crate::routines::SILENT)).unwrap();
-        assert!(crate::routines::settle(&c, &task, "codex"));
+        let reply = if i < 120 {
+            crate::routines::SILENT
+        } else {
+            "one new mail"
+        };
+        event(&c, &task, "output", said(reply)).unwrap();
+        assert_eq!(crate::routines::settle(&c, &task, "codex"), i < 120);
     }
     let text = handoff(&c, "b", "none").unwrap().unwrap();
     assert!(
         text.contains("用户：real question\n助手：real answer"),
         "{text}"
     );
-    assert!(!text.contains("check the inbox") && !text.contains(crate::routines::SILENT));
+    // The check that reported is replayed as shown, without the note on how it was run.
+    assert!(
+        text.contains("用户：check the inbox\n助手：one new mail"),
+        "{text}"
+    );
+    assert!(!text.contains("nobody is watching") && !text.contains(crate::routines::SILENT));
 }
 #[test]
 fn retry_recovers_only_the_last_valid_plan_and_action_status_for_its_author() {
@@ -2584,9 +2594,16 @@ fn an_interrupted_run_hands_off_its_visible_progress_without_replaying_it() {
 fn handoff_labels_every_status_origin_and_follow_up() {
     let (a, _d) = fixture();
     let mut c = a.db.lock().unwrap();
+    // A follow-up joined a turn that is still kept ("live") or was deleted ("gone").
+    let gone = saved_task(&a, &mut c, "gone", "gone", "completed");
+    c.execute(
+        "INSERT INTO forgotten_turns(task_id,bot_id) VALUES(?1,'b')",
+        [&gone],
+    )
+    .unwrap();
     for status in ["completed", "failed", "interrupted", "stopped"] {
         for origin in ["user", "quiet", "room"] {
-            for follow_up in [false, true] {
+            for follow_up in ["no", "live", "gone"] {
                 for entries in [false, true] {
                     let case = format!("{status} {origin} {follow_up} {entries}");
                     let task = saved_task(&a, &mut c, &case, &format!("asked {case}"), status);
@@ -2597,10 +2614,16 @@ fn handoff_labels_every_status_origin_and_follow_up() {
                         json!({"type":"item.completed","item":{"type":"agent_message","text":format!("said {case}")}}),
                     )
                     .unwrap();
-                    let reason = if follow_up { "follow_up" } else { "" };
+                    let parent = match follow_up {
+                        "live" => Some("live"),
+                        "gone" => Some(gone.as_str()),
+                        _ => None,
+                    };
+                    let reason = if parent.is_some() { "follow_up" } else { "" };
                     c.execute(
-                        "UPDATE bot_messages SET origin=?2,continuation_reason=?3 WHERE task_id=?1",
-                        params![task, origin, reason],
+                        "UPDATE bot_messages SET origin=?2,continuation_reason=?3,
+                         payload=json_set(payload,'$.follow_up',?4) WHERE task_id=?1",
+                        params![task, origin, reason, parent],
                     )
                     .unwrap();
                     if !entries {
@@ -2615,13 +2638,13 @@ fn handoff_labels_every_status_origin_and_follow_up() {
                         _ => "",
                     };
                     let turn = match (follow_up, status) {
-                        (true, _) => format!(
+                        ("live", _) => format!(
                             "{marker}用户（上一轮进行中的补充，已并入上面那一轮）：asked {case}\n\n"
                         ),
-                        (false, "failed") => {
+                        (_, "failed") => {
                             format!("{marker}用户：asked {case}\n助手（出错）：said {case}\n\n")
                         }
-                        (false, _) => format!("{marker}用户：asked {case}\n助手：said {case}\n\n"),
+                        _ => format!("{marker}用户：asked {case}\n助手：said {case}\n\n"),
                     };
                     // A check or group turn that said nothing left the chat (`routines::settle`).
                     let settled = origin != "user" && status == "completed" && !entries;
@@ -2662,7 +2685,11 @@ fn handoff_keeps_long_recent_turns_whole_and_cuts_only_the_oldest() {
     }
     let text = handoff(&c, "b", "none").unwrap().unwrap();
     assert!(text.len() <= HANDOFF_LIMIT + 300);
-    assert!(text.contains(&asked("new")) && text.contains(&asked("mid")));
+    assert!(
+        text.contains(&asked("top"))
+            && text.contains(&asked("new"))
+            && text.contains(&asked("mid"))
+    );
     assert!(text.contains("old") && !text.contains(&asked("old")));
     assert!(text.find("old").unwrap() < text.find("mid").unwrap());
 }
