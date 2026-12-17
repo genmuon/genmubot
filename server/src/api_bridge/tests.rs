@@ -9,6 +9,26 @@ use axum::{
 use proptest::prelude::*;
 use std::sync::{Arc, Mutex};
 
+#[test]
+fn anthropic_messages_normalizes_only_trailing_version_segments() {
+    for (path, expected_root) in [
+        ("/v1/v1", ""),
+        ("/v1/v1/v1/messages///", ""),
+        ("/gateway/v1/v1/messages", "/gateway"),
+        ("/v1/tenant/v1/v1/", "/v1/tenant"),
+        ("/v10", "/v10"),
+        ("/custom/v10/v1/messages", "/custom/v10"),
+        ("/custom/messages", "/custom/messages"),
+    ] {
+        let base = format!("https://a0.com{path}");
+        let root = format!("https://a0.com{expected_root}");
+        assert_eq!(anthropic_root(&base), root);
+        let built = anthropic_messages_url(&base);
+        assert_eq!(built, format!("{root}/v1/messages"));
+        assert_eq!(anthropic_messages_url(&built), built);
+    }
+}
+
 proptest! {
     #[test]
     fn anthropic_messages_url_never_doubles_v1_and_handles_slashes(
