@@ -640,6 +640,12 @@ async fn anthropic_e2e_thinking_tools_mcp_resume_400_fallback_and_scrubbed_error
     assert_eq!(final_ev["usage"]["cache_read_input_tokens"], 25);
     assert_eq!(final_ev["usage"]["cache_creation_input_tokens"], 10);
     assert_eq!(final_ev["usage"]["api_bridge"], true);
+    // The thinking step and the answer each type under their own id.
+    let merged = merge_as_the_chat_does(&lines);
+    let ids: Vec<&str> = merged.iter().map(|reply| reply.id.as_str()).collect();
+    assert_eq!(ids, ["api-1", "api-2"]);
+    assert!(merged.iter().all(|reply| reply.streamed == reply.kept));
+    assert_eq!(merged[1].kept, BTreeMap::from([(0, "All done!".into())]));
 
     // Verify session file exists with 0o600 permissions on Unix.
     let session_path = sessions_dir.path().join(format!("{session_id}.json"));
@@ -854,6 +860,15 @@ async fn openai_e2e_reasoning_incremental_tools_usage_400_fallback_and_scrubbed_
     assert_eq!(final_ev["usage"]["cache_read_input_tokens"], 20);
     assert_eq!(final_ev["usage"]["output_tokens"], 45);
     assert_eq!(final_ev["usage"]["api_bridge"], true);
+    // The reasoning step and the answer each type under their own id.
+    let merged = merge_as_the_chat_does(&lines);
+    let ids: Vec<&str> = merged.iter().map(|reply| reply.id.as_str()).collect();
+    assert_eq!(ids, ["api-1", "api-2"]);
+    assert!(merged.iter().all(|reply| reply.streamed == reply.kept));
+    assert_eq!(
+        merged[1].kept,
+        BTreeMap::from([(0, "File says: world".into())])
+    );
 
     // Verify read_only mode did not expose write tools.
     {
@@ -1124,6 +1139,13 @@ async fn replay_of_an_interrupted_step_keeps_results_and_never_replays_tools() {
             .map(|s| serde_json::from_str(s).unwrap())
             .collect();
         assert_eq!(records.iter().filter(|e| e["type"] == "user").count(), 1);
+        // The replay types nothing, and its answer replaces what the broken stream typed.
+        let merged = merge_as_the_chat_does(&records);
+        assert_eq!(merged.last().unwrap().id, "api-2");
+        assert_eq!(
+            merged.last().unwrap().kept,
+            BTreeMap::from([(0, "full".into())])
+        );
         let result = records.last().unwrap();
         if protocol == Protocol::Responses {
             let input = calls[1]["input"].as_array().unwrap();
@@ -1554,8 +1576,306 @@ async fn openai_block_indices_do_not_collide_when_content_precedes_reasoning_and
         .unwrap()
         .contains("Invalid JSON arguments"));
     assert_eq!(received_reqs.lock().unwrap().len(), 2);
+    // The chat typed "Checking..." at index 0, so the final event keeps it there.
+    let merged = merge_as_the_chat_does(&events);
+    assert_eq!(merged[0].kept, BTreeMap::from([(0, "Checking...".into())]));
+    assert!(merged.iter().all(|reply| reply.streamed == reply.kept));
 
     server_handle.abort();
+}
+
+/// What the chat keeps of one model call: the id its assistant event repeats, then the
+/// non-empty texts by index that the chat typed live and that the event holds.
+struct Merged {
+    id: String,
+    streamed: BTreeMap<u64, String>,
+    kept: BTreeMap<u64, String>,
+}
+
+/// Plays the output back as the chat merges a live reply. Every block frame belongs to the
+/// message its model call opened, the call's assistant event follows `message_stop` with
+/// the same id, and each index that typed text holds text in the event. The chat then
+/// writes the final text over what it typed instead of showing it a second time.
+fn merge_as_the_chat_does(events: &[Value]) -> Vec<Merged> {
+    let mut typed = BTreeMap::<String, BTreeMap<u64, (String, String)>>::new();
+    let mut open: Option<String> = None;
+    let mut merged = Vec::new();
+    for (at, event) in events.iter().enumerate() {
+        let frame = &event["event"];
+        match (event["type"].as_str(), frame["type"].as_str()) {
+            (Some("stream_event"), Some("message_start")) => {
+                let id = frame["message"]["id"].as_str().unwrap().to_owned();
+                assert_eq!(frame["message"]["role"], "assistant");
+                assert!(
+                    typed.insert(id.clone(), BTreeMap::new()).is_none(),
+                    "{id} opened twice"
+                );
+                open = Some(id);
+            }
+            (Some("stream_event"), Some("message_stop")) => open = None,
+            (Some("stream_event"), Some(kind)) => {
+                let id = open
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("{kind} outside a message"));
+                let blocks = typed.get_mut(id).unwrap();
+                let index = frame["index"].as_u64().unwrap();
+                if kind == "content_block_start" {
+                    let block = &frame["content_block"];
+                    let kind = block["type"].as_str().unwrap();
+                    let text = block[kind].as_str().unwrap().to_owned();
+                    blocks.insert(index, (kind.to_owned(), text));
+                } else if kind == "content_block_delta" {
+                    let (kind, text) = blocks.get_mut(&index).unwrap();
+                    text.push_str(frame["delta"][kind.as_str()].as_str().unwrap());
+                } else {
+                    assert!(blocks.contains_key(&index), "{kind} of an unknown block");
+                }
+            }
+            (Some("assistant"), _) => {
+                let id = event["message"]["id"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                let streamed: BTreeMap<u64, String> = typed
+                    .get(&id)
+                    .into_iter()
+                    .flatten()
+                    .filter(|(_, (kind, text))| kind == "text" && !text.is_empty())
+                    .map(|(index, (_, text))| (*index, text.clone()))
+                    .collect();
+                let kept: BTreeMap<u64, String> = event["message"]["content"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .zip(0..)
+                    .filter(|(block, _)| block["type"] == "text")
+                    .filter_map(|(block, index)| {
+                        let text = block["text"].as_str().filter(|text| !text.is_empty())?;
+                        Some((index, text.to_owned()))
+                    })
+                    .collect();
+                if typed.contains_key(&id) {
+                    assert_eq!(events[at - 1]["event"]["type"], "message_stop", "{id}");
+                }
+                assert!(
+                    streamed.keys().all(|index| kept.contains_key(index)),
+                    "{id} typed {streamed:?} but kept {kept:?}"
+                );
+                merged.push(Merged { id, streamed, kept });
+            }
+            _ => {}
+        }
+    }
+    merged
+}
+
+#[derive(Clone, Debug)]
+enum Block {
+    Text(String, Vec<String>),
+    Thinking(Vec<String>, bool),
+    Redacted,
+    Tool,
+}
+
+fn sse_data(events: &[Value]) -> String {
+    events
+        .iter()
+        .map(|event| format!("data: {event}\n\n"))
+        .collect()
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(48))]
+
+    /// A built-in API reply types live under one message per model call, and the call's
+    /// assistant event holds each typed text at the index the chat typed it under.
+    #[test]
+    fn streamed_block_indexes_match_the_final_assistant_content(
+        protocol in prop_oneof![
+            Just(Protocol::OpenAi),
+            Just(Protocol::Responses),
+            Just(Protocol::Anthropic),
+        ],
+        mut deltas in prop::collection::vec((any::<bool>(), "[a-z]{0,3}"), 0..8),
+        mut blocks in prop::collection::vec(
+            prop_oneof![
+                ("[a-z]{0,2}", prop::collection::vec("[a-z]{0,3}", 0..4))
+                    .prop_map(|(initial, pieces)| Block::Text(initial, pieces)),
+                (prop::collection::vec("[a-z]{0,3}", 0..4), any::<bool>())
+                    .prop_map(|(pieces, signed)| Block::Thinking(pieces, signed)),
+                Just(Block::Redacted),
+                Just(Block::Tool),
+            ],
+            0..6,
+        ),
+        answer_at in 0usize..8,
+        tool in any::<bool>(),
+    ) {
+        // Every reply holds some text, wherever it falls among the other blocks.
+        deltas.insert(answer_at.min(deltas.len()), (false, "answer".into()));
+        let answer = Block::Text(String::new(), vec!["answer".into()]);
+        blocks.insert(answer_at.min(blocks.len()), answer);
+        let read = json!({"path": "missing.txt"}).to_string();
+        let said: String = deltas
+            .iter()
+            .filter(|(reasoning, _)| !reasoning)
+            .map(|(_, piece)| piece.as_str())
+            .collect();
+        let (first, text, calls_tool) = match protocol {
+            Protocol::OpenAi => {
+                let mut events: Vec<Value> = deltas
+                    .iter()
+                    .map(|(reasoning, piece)| {
+                        let key = if *reasoning { "reasoning_content" } else { "content" };
+                        json!({"choices": [{"delta": {key: piece}}]})
+                    })
+                    .collect();
+                if tool {
+                    let call = json!({"index": 0, "id": "call_1",
+                        "function": {"name": "read_file", "arguments": read}});
+                    events.push(json!({"choices": [{"delta": {"tool_calls": [call]}}]}));
+                }
+                (sse_data(&events) + "data: [DONE]\n\n", said, tool)
+            }
+            Protocol::Responses => {
+                let mut events: Vec<Value> = deltas
+                    .iter()
+                    .map(|(reasoning, piece)| {
+                        let kind = if *reasoning {
+                            "response.reasoning_summary_text.delta"
+                        } else {
+                            "response.output_text.delta"
+                        };
+                        json!({"type": kind, "delta": piece})
+                    })
+                    .collect();
+                let mut output =
+                    vec![json!({"type": "message", "content": [{"type": "output_text", "text": said}]})];
+                if tool {
+                    output.push(json!({"type": "function_call", "call_id": "call_1",
+                        "name": "read_file", "arguments": read}));
+                }
+                events.push(json!({"type": "response.completed",
+                    "response": {"status": "completed", "output": output}}));
+                (sse_data(&events), said, tool)
+            }
+            Protocol::Anthropic => {
+                let mut events = vec![json!({"type": "message_start",
+                    "message": {"usage": {"input_tokens": 1}}})];
+                let mut text = String::new();
+                for (index, block) in blocks.iter().enumerate() {
+                    let (start, deltas) = match block {
+                        Block::Text(initial, pieces) => {
+                            text += initial;
+                            text.extend(pieces.iter().map(String::as_str));
+                            let deltas = pieces
+                                .iter()
+                                .map(|piece| json!({"type": "text_delta", "text": piece}))
+                                .collect();
+                            (json!({"type": "text", "text": initial}), deltas)
+                        }
+                        Block::Thinking(pieces, signed) => {
+                            let mut deltas: Vec<Value> = pieces
+                                .iter()
+                                .map(|piece| json!({"type": "thinking_delta", "thinking": piece}))
+                                .collect();
+                            if *signed {
+                                deltas.push(json!({"type": "signature_delta", "signature": "sig"}));
+                            }
+                            (json!({"type": "thinking", "thinking": ""}), deltas)
+                        }
+                        Block::Redacted => {
+                            (json!({"type": "redacted_thinking", "data": "opaque"}), Vec::new())
+                        }
+                        Block::Tool => (
+                            json!({"type": "tool_use", "id": format!("tu_{index}"),
+                                "name": "read_file", "input": {}}),
+                            vec![json!({"type": "input_json_delta", "partial_json": read})],
+                        ),
+                    };
+                    events.push(json!({"type": "content_block_start", "index": index,
+                        "content_block": start}));
+                    events.extend(deltas.into_iter().map(|delta| {
+                        json!({"type": "content_block_delta", "index": index, "delta": delta})
+                    }));
+                    events.push(json!({"type": "content_block_stop", "index": index}));
+                }
+                let calls_tool = blocks.iter().any(|block| matches!(block, Block::Tool));
+                let stop_reason = if calls_tool { "tool_use" } else { "end_turn" };
+                events.push(json!({"type": "message_delta",
+                    "delta": {"stop_reason": stop_reason}, "usage": {"output_tokens": 1}}));
+                events.push(json!({"type": "message_stop"}));
+                (sse_data(&events), text, calls_tool)
+            }
+        };
+        // The call after the tool results answers "ok".
+        let last = match protocol {
+            Protocol::OpenAi => vec![
+                json!({"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]}),
+            ],
+            Protocol::Responses => vec![json!({"type": "response.completed", "response": {
+                "status": "completed",
+                "output": [{"type": "message", "content": [{"type": "output_text", "text": "ok"}]}],
+            }})],
+            Protocol::Anthropic => vec![
+                json!({"type": "content_block_start", "index": 0,
+                    "content_block": {"type": "text", "text": ""}}),
+                json!({"type": "content_block_delta", "index": 0,
+                    "delta": {"type": "text_delta", "text": "ok"}}),
+                json!({"type": "message_stop"}),
+            ],
+        };
+        let replies = Arc::new(Mutex::new(vec![sse_data(&last), first]));
+        let app = Router::new().fallback(post(move || {
+            let reply = replies.lock().unwrap().pop().unwrap_or_default();
+            async move { ([("content-type", "text/event-stream")], reply) }
+        }));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let out = rt.block_on(async {
+            let (base_url, server) = spawn_mock_server(app).await;
+            let dir = tempfile::tempdir().unwrap();
+            let config = Config {
+                protocol,
+                fallback_protocols: Vec::new(),
+                base_url,
+                model: "fixture".into(),
+                access: Access::ReadOnly,
+                offline_commands: true,
+                no_builtin_tools: false,
+                effort: None,
+                resume: None,
+                lease: None,
+                sessions_dir: None,
+                key_file: None,
+                blocked_loopback_ports: Vec::new(),
+            };
+            // A pooled connection must not outlive the runtime of its case.
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            let mut out = Vec::new();
+            execute_run(&config, dir.path(), "go", "fixture", None, &client, &mut out)
+                .await
+                .unwrap();
+            server.abort();
+            out
+        });
+        let events: Vec<Value> = std::str::from_utf8(&out)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let merged = merge_as_the_chat_does(&events);
+        let ids: Vec<&str> = merged.iter().map(|reply| reply.id.as_str()).collect();
+        prop_assert_eq!(ids, if calls_tool { vec!["api-1", "api-2"] } else { vec!["api-1"] });
+        for reply in &merged {
+            prop_assert_eq!(&reply.streamed, &reply.kept, "{}", reply.id);
+        }
+        prop_assert_eq!(merged[0].kept.values().map(String::as_str).collect::<String>(), text.clone());
+        let result = if calls_tool { "ok" } else { text.as_str() };
+        prop_assert_eq!(events.last().unwrap()["result"].as_str(), Some(result));
+    }
 }
 
 #[tokio::test]
