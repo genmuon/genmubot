@@ -706,6 +706,7 @@ async fn owner_input_rejected_unless_held_and_maps_normalized_coords() {
                     right: false,
                     button: None,
                     count: 1,
+                    display: None,
                 },
             },
         )
@@ -730,6 +731,7 @@ async fn owner_input_rejected_unless_held_and_maps_normalized_coords() {
                     right: false,
                     button: None,
                     count: 1,
+                    display: None,
                 },
             },
         )
@@ -1177,19 +1179,25 @@ async fn extended_owner_inputs_dispatch_move_middle_smooth_scroll_and_key_hold()
         .unwrap();
 
     for input in [
-        SurfaceInput::Move { x: 0.25, y: 0.5 },
+        SurfaceInput::Move {
+            x: 0.25,
+            y: 0.5,
+            display: None,
+        },
         SurfaceInput::MouseDown {
             x: 0.5,
             y: 0.5,
             button: SurfaceButton::Middle,
             count: 1,
             modifiers: vec!["ctrl".into()],
+            display: None,
         },
         SurfaceInput::MouseUp {
             x: 0.5,
             y: 0.5,
             button: SurfaceButton::Middle,
             modifiers: vec!["ctrl".into()],
+            display: None,
         },
         SurfaceInput::Scroll {
             x: 0.5,
@@ -1198,6 +1206,7 @@ async fn extended_owner_inputs_dispatch_move_middle_smooth_scroll_and_key_hold()
             dy: 25.0,
             smooth: true,
             modifiers: vec!["shift".into()],
+            display: None,
         },
         SurfaceInput::KeyDown {
             key: "delete".into(),

@@ -1,5 +1,6 @@
 //! Exact ComposerMentions trigger, ordering, filtering and replacement rules.
 use super::*;
+use crate::model::JsonExt;
 use regex::Regex;
 use std::sync::OnceLock;
 
@@ -186,11 +187,7 @@ fn matches(query: &str, labels: &[&str]) -> bool {
             .any(|label| label.to_lowercase().contains(query))
 }
 fn strings(value: &Value) -> impl Iterator<Item = &str> {
-    value
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
+    value.as_list().iter().filter_map(Value::as_str)
 }
 fn source<'a>(context: &'a MentionContext<'_>) -> Option<&'a Value> {
     if let Some(vendor) = context.bot["vendor"].as_str() {
@@ -356,7 +353,7 @@ pub fn choices(
                         let provider = group["provider"].as_str().unwrap_or_default();
                         let vendor = group["vendor"].as_str().unwrap_or_default();
                         let label = group["name"].as_str().unwrap_or(vendor);
-                        for row in group["rows"].as_array().into_iter().flatten() {
+                        for row in group.list("rows") {
                             let Some(id) = row["id"].as_str() else {
                                 continue;
                             };
@@ -376,8 +373,8 @@ pub fn choices(
                         }
                     }
                 } else if let Some(source) = source(context) {
-                    for option in source["models"].as_array().into_iter().flatten() {
-                        let Some(id) = option["id"].as_str().filter(|id| !id.is_empty()) else {
+                    for option in source.list("models") {
+                        let Some(id) = option.str_nonempty("id") else {
                             continue;
                         };
                         let name = option["name"].as_str().unwrap_or(id);

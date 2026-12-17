@@ -497,19 +497,20 @@ pub(super) fn link_layer(s: &State, k: &Kit, view: [f32; 2], reduced: bool) -> V
     let link = url.to_owned();
     let cancel = widget.map(str::to_owned);
     let (confirm, dismiss) = (cancel.clone(), cancel.clone());
-    let dialog = super::confirm_dialog::Confirm {
-        title: &title,
-        body: super::confirm_dialog::consequence(k, leads.clone()),
-        confirm: &tr("打开"),
-        danger: false,
-        busy: false,
-        blocked: false,
-        cancel_key: "content-link-cancel",
-        confirm_key: "content-link-open",
-    }
-    .build(
-        s,
+    super::confirm_dialog::Confirm::ask(
         k,
+        (&title, &leads, &tr("打开")),
+        ("content-link-cancel", "content-link-open"),
+        (false, false, false),
+    )
+    .layer(
+        (s, k, &leads),
+        (
+            "content-link-shade",
+            "content-link-confirmation",
+            "content-link",
+        ),
+        (view, reduced),
         move |s| {
             take_link(s, cancel.as_deref());
         },
@@ -518,40 +519,10 @@ pub(super) fn link_layer(s: &State, k: &Kit, view: [f32; 2], reduced: bool) -> V
                 s.dispatch(Action::OpenUrl(link.clone()));
             }
         },
-    );
-    if super::popout::in_prompt(s) {
-        return vec![
-            dialog
-                .key("content-link-confirmation")
-                .role("alertdialog")
-                .label(title)
-                .window_drag(),
-        ];
-    }
-    // As mail's own confirmations: a blurred scrim, then the solid sheet risen into place.
-    let w = 400.0_f32.min(view[0] - 32.0);
-    let h = super::confirm_dialog::height(s, k, &title, &leads, w).min(view[1] - 32.0);
-    super::panels::modal_layer(
-        s,
-        k,
-        dialog,
-        super::panels::ModalShell {
-            shade_key: Some("content-link-shade"),
-            sheet_key: "content-link-confirmation",
-            role: "alertdialog",
-            label: title,
-            width: w,
-            height: h,
-            fixed_height: true,
-        },
-        "content-link",
-        view,
-        reduced,
         move |s: &mut State| {
             take_link(s, dismiss.as_deref());
         },
     )
-    .into()
 }
 
 /// True when any modal, overlay, or delete confirmation sits above the Mail WebView slot so

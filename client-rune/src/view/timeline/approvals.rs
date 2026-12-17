@@ -66,10 +66,9 @@ pub(super) fn why(action: &Value, k: &Kit) -> Option<El> {
 }
 
 pub(in crate::view) fn connector<'a>(s: &'a State, id: &'a str) -> &'a str {
-    s.boot["connectors"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    s.boot
+        .list("connectors")
+        .iter()
         .find(|connector| connector["id"] == id)
         .and_then(|connector| connector["name"].as_str())
         .unwrap_or(id)
@@ -131,7 +130,7 @@ fn rows(name: &str, value: &Value, depth: usize, out: &mut Vec<(usize, String, S
         }),
     };
     out.push((depth, name.clone(), said));
-    for (index, item) in value.as_array().into_iter().flatten().enumerate() {
+    for (index, item) in value.as_list().iter().enumerate() {
         rows(&(index + 1).to_string(), item, depth + 1, out);
     }
     for (name, item) in value.as_object().into_iter().flatten() {
@@ -214,7 +213,7 @@ fn gmail(letter: &Value, k: &Kit) -> El {
         }
         rows.copy("approval-mail-plain", plain.trim());
     }
-    for (i, name) in letter["files"].as_array().into_iter().flatten().enumerate() {
+    for (i, name) in letter.list("files").iter().enumerate() {
         rows.line(
             format!("approval-mail-file-{i}"),
             t("附件：{0}", &[name.as_str().unwrap_or_default()]),
@@ -635,9 +634,8 @@ pub(super) fn details(s: &State, action: &Value, k: &Kit) -> Parts {
     let method = value(request, "method");
     let path = value(request, "path");
     let id = value(action, "connector");
-    let name = action["connector_name"]
-        .as_str()
-        .filter(|name| !name.is_empty())
+    let name = action
+        .str_nonempty("connector_name")
         .unwrap_or_else(|| connector(s, id));
     let mut rows = DetailRows::new(k);
     rows.opt_dot(
@@ -746,9 +744,7 @@ pub(super) fn details(s: &State, action: &Value, k: &Kit) -> Parts {
                             .label(tr("SSH + SFTP"))
                             .disabled(!s.ready || s.busy)
                             .on_toggle(move |s| {
-                                if s.edits.remove(&key).is_none() {
-                                    s.edits.insert(key.clone(), rune::TextEdit::default());
-                                }
+                                s.toggle_edit_flag(&key);
                             })
                             .build(k)
                             .key("approval-ssh-import-command"),
@@ -775,11 +771,7 @@ pub(super) fn details(s: &State, action: &Value, k: &Kit) -> Parts {
         let computer = if device == "mac" {
             tr("这台 Mac")
         } else {
-            app["computer_name"]
-                .as_str()
-                .filter(|name| !name.is_empty())
-                .unwrap_or(device)
-                .into()
+            app.str_nonempty("computer_name").unwrap_or(device).into()
         };
         // Its commands and files, not an app: the card says what that lets the Bot do.
         // `shell`, or `shell:<member>` for a team Bot on that member's own computer.
@@ -1227,10 +1219,7 @@ pub(super) fn rule_preview(s: &State, action: &Value, k: &Kit) -> Option<El> {
                     open,
                 )
                 .on_press(move |s: &mut State| {
-                    if s.edits.remove(&toggle_flag).is_none() {
-                        s.edits
-                            .insert(toggle_flag.clone(), rune::TextEdit::default());
-                    }
+                    s.toggle_edit_flag(&toggle_flag);
                 }),
             )
             .children(open.then_some(preview)),
@@ -1501,9 +1490,8 @@ fn people(value: &Value) -> String {
         single.to_owned()
     } else {
         value
-            .as_array()
-            .into_iter()
-            .flatten()
+            .as_list()
+            .iter()
             .filter_map(Value::as_str)
             .collect::<Vec<_>>()
             .join(", ")
@@ -1559,9 +1547,8 @@ fn letter(s: &State, request: &Value, pending: bool, k: &Kit) -> El {
         sender
     };
     let forward = body.get("forward").is_some_and(|id| !id.is_null());
-    let subject = body["subject"]
-        .as_str()
-        .filter(|line| !line.is_empty())
+    let subject = body
+        .str_nonempty("subject")
         .map(str::to_owned)
         // The server titles it "Fwd: " and the original's subject.
         .unwrap_or_else(|| {
@@ -1581,11 +1568,8 @@ fn letter(s: &State, request: &Value, pending: bool, k: &Kit) -> El {
     rows.push(sender);
     rows.line("approval-mail-recipients", recipients);
     let folders = live.map(|b| b.folders.as_slice()).unwrap_or_default();
-    let reply = if let Some(id) = body["reply_to"].as_str().filter(|id| !id.is_empty()) {
-        let folder = request["query"]["folder"]
-            .as_str()
-            .filter(|name| !name.is_empty())
-            .unwrap_or("INBOX");
+    let reply = if let Some(id) = body.str_nonempty("reply_to") {
+        let folder = request["query"].str_nonempty("folder").unwrap_or("INBOX");
         Some(mail_target(
             live,
             Some(folder),
@@ -1593,15 +1577,12 @@ fn letter(s: &State, request: &Value, pending: bool, k: &Kit) -> El {
             id,
         ))
     } else {
-        body["in_reply_to"]
-            .as_str()
-            .filter(|id| !id.is_empty())
-            .map(str::to_owned)
+        body.str_nonempty("in_reply_to").map(str::to_owned)
     };
     if let Some(reply) = reply {
         rows.dot("approval-mail-reply-target", "回复", reply);
     }
-    if let Some(id) = body["draft"].as_str().filter(|id| !id.is_empty()) {
+    if let Some(id) = body.str_nonempty("draft") {
         let folder = live.and_then(|b| b.named("drafts"));
         let target = mail_target(live, folder, &tr("草稿箱"), id);
         rows.dot("approval-mail-draft-target", "替换草稿", target);
@@ -1624,10 +1605,9 @@ fn letter(s: &State, request: &Value, pending: bool, k: &Kit) -> El {
         );
     }
     // Every file by its full path: these leave this computer once approved.
-    for (i, path) in body["files"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    for (i, path) in body
+        .list("files")
+        .iter()
         .filter_map(Value::as_str)
         .enumerate()
     {
@@ -1716,10 +1696,7 @@ fn mail_change(s: &State, action: &Value) -> Option<MailChange> {
     if (method != "POST" && path.next().is_some()) || ids.is_empty() {
         return None;
     }
-    let folder = request["query"]["folder"]
-        .as_str()
-        .filter(|name| !name.is_empty())
-        .unwrap_or("INBOX");
+    let folder = request["query"].str_nonempty("folder").unwrap_or("INBOX");
     let pending = action["status"] == "pending";
     let base = format!("/mail/{}", crate::mail_operations::encode(island));
     let folders_path = format!("{base}/folders");
@@ -1791,7 +1768,7 @@ fn mail_change(s: &State, action: &Value) -> Option<MailChange> {
         if let Some(flagged) = body["flagged"].as_bool() {
             changes.push(tr(if flagged { "加星标" } else { "取消星标" }));
         }
-        if let Some(to) = body["move_to"].as_str().filter(|to| !to.is_empty()) {
+        if let Some(to) = body.str_nonempty("move_to") {
             changes.push(t("移到「{0}」", &[&folder_name(to, &folders)]));
         }
         if changes.is_empty() {

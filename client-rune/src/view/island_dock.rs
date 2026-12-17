@@ -1523,12 +1523,11 @@ fn github_attention(s: &State, kind: &str) -> GithubAttention {
         return GithubAttention::None;
     };
     let mut review = false;
-    for project in feed["projects"].as_array().into_iter().flatten() {
-        for pr in project["updates"].as_array().into_iter().flatten() {
-            let labels: Vec<&str> = pr["labels"]
-                .as_array()
-                .into_iter()
-                .flatten()
+    for project in feed.list("projects") {
+        for pr in project.list("updates") {
+            let labels: Vec<&str> = pr
+                .list("labels")
+                .iter()
                 .filter_map(|entry| entry["label"].as_str())
                 .collect();
             if labels
@@ -1567,7 +1566,7 @@ fn calendar_upcoming(s: &State, kind: &str, now: chrono::DateTime<chrono::Utc>) 
         if !path.starts_with(prefix) || !value["error"].is_null() {
             continue;
         }
-        for event in value["events"].as_array().into_iter().flatten() {
+        for event in value.list("events") {
             if event["all_day"] == true || event["self_status"] == "declined" {
                 continue;
             }
@@ -2212,53 +2211,33 @@ fn confirm(s: &State, k: &Kit, width: f32, height: f32, id: &str, menu: Menu, ti
         "将从侧栏移除该挂件，不会影响已连接的外部数据，之后可重新添加。"
     });
     let id = id.to_owned();
-    let dialog = super::confirm_dialog::Confirm {
-        title,
-        body: super::confirm_dialog::consequence(k, details.clone()),
-        confirm: &tr(if clearing { "清空" } else { "删除" }),
-        danger: true,
-        busy: s.busy,
-        blocked: !s.ready,
-        cancel_key: "island-popup-close",
-        confirm_key: if clearing {
-            "island-clear-confirm"
-        } else {
-            "island-delete-confirm"
-        },
-    }
-    .build(s, k, close_popup, move |s| {
-        if clearing {
-            clear(s, &id)
-        } else {
-            mutate(s, &id, Menu::Delete, Action::DeleteIsland(id.clone()));
-        }
-    });
-    if super::popout::in_prompt(s) {
-        return dialog
-            .key("island-popup")
-            .role("alertdialog")
-            .label(title)
-            .window_drag();
-    }
-    let w = 400.0_f32.min(width - 32.0).max(1.0);
-    let h = super::confirm_dialog::height(s, k, title, &details, w)
-        .min(height - 32.0)
-        .max(1.0);
-    // As every dialog: the widget behind dims and blurs, so none of it shows through the sheet.
-    super::panels::modal_overlay(
-        s,
+    let confirm_label = tr(if clearing { "清空" } else { "删除" });
+    let confirm_key = if clearing {
+        "island-clear-confirm"
+    } else {
+        "island-delete-confirm"
+    };
+    super::confirm_dialog::Confirm::ask(
         k,
-        dialog,
-        super::panels::ModalShell {
-            shade_key: Some("island-confirm-shade"),
-            sheet_key: "island-popup",
-            role: "alertdialog",
-            label: title.to_owned(),
-            width: w,
-            height: h,
-            fixed_height: true,
+        (title, &details, &confirm_label),
+        ("island-popup-close", confirm_key),
+        (true, s.busy, !s.ready),
+    )
+    .overlay(
+        (s, k, &details),
+        (
+            Some("island-confirm-shade"),
+            "island-popup",
+            [width, height],
+        ),
+        close_popup,
+        move |s| {
+            if clearing {
+                clear(s, &id)
+            } else {
+                mutate(s, &id, Menu::Delete, Action::DeleteIsland(id.clone()));
+            }
         },
-        [width, height],
         |s: &mut State| {
             if popup_dismissible(s) {
                 close_popup(s);

@@ -15,6 +15,30 @@ pub(crate) const MAX_PANEL_CACHE: usize = 64;
 pub(crate) const MAX_PANEL_CACHE_BYTES: usize = 16 * 1024 * 1024;
 const MIN_PANEL_CACHE_ENTRIES: usize = 4;
 
+pub(crate) trait JsonExt {
+    fn as_nonempty_str(&self) -> Option<&str>;
+    fn str_nonempty(&self, key: &str) -> Option<&str>;
+    fn list(&self, key: &str) -> &[Value];
+    fn as_list(&self) -> &[Value];
+}
+
+impl JsonExt for Value {
+    fn as_nonempty_str(&self) -> Option<&str> {
+        self.as_str().filter(|s| !s.is_empty())
+    }
+    fn str_nonempty(&self, key: &str) -> Option<&str> {
+        self.get(key).and_then(Self::as_nonempty_str)
+    }
+    fn list(&self, key: &str) -> &[Value] {
+        self.get(key)
+            .and_then(Self::as_array)
+            .map_or(&[], Vec::as_slice)
+    }
+    fn as_list(&self) -> &[Value] {
+        self.as_array().map_or(&[], Vec::as_slice)
+    }
+}
+
 pub(crate) fn bookmarks_path(bot: &str) -> String {
     format!("/bots/{}/bookmarks", crate::composition::encode(bot))
 }
@@ -405,6 +429,7 @@ pub(crate) enum BotStatus {
     Failed,
 }
 
+#[derive(Default)]
 pub(crate) struct SearchState {
     pub input: TextEdit,
     pub scope: SearchScope,
@@ -422,29 +447,6 @@ pub(crate) struct SearchState {
     pub location: Option<SearchLocation>,
     pub reading_history: bool,
     pub highlight: Option<(i64, Instant)>,
-}
-
-impl Default for SearchState {
-    fn default() -> Self {
-        Self {
-            input: TextEdit::new(""),
-            scope: SearchScope::All,
-            bot_status: None,
-            selected_index: 0,
-            hits: Vec::new(),
-            space_hits: Vec::new(),
-            memory_hits: Vec::new(),
-            widget_hits: Vec::new(),
-            error: None,
-            serial: 0,
-            read: None,
-            due: None,
-            loading: false,
-            location: None,
-            reading_history: false,
-            highlight: None,
-        }
-    }
 }
 
 impl SearchState {
@@ -675,20 +677,16 @@ impl GroupPick {
             Self::New(name) => name.trim(),
         };
         let listed = api.get("/bot-groups")?;
-        let found = listed["groups"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|group| {
-                group["name"] == name && group["id"].as_str().is_some_and(|id| !id.is_empty())
-            });
+        let found = listed
+            .list("groups")
+            .iter()
+            .find(|group| group["name"] == name && group.str_nonempty("id").is_some());
         let group = match found {
             Some(group) => group.clone(),
             None => api.post("/bot-groups", serde_json::json!({"name": name}))?,
         };
-        group["id"]
-            .as_str()
-            .filter(|id| !id.is_empty())
+        group
+            .str_nonempty("id")
             .map(str::to_owned)
             .ok_or_else(|| "分组请求已提交，但返回结果不完整。请先刷新分组。".into())
     }
@@ -1848,6 +1846,31 @@ pub(crate) fn max_message_entry_id(messages: &[Value]) -> Option<i64> {
 impl State {
     pub(crate) const MAX_LAST_READ_ENTRIES: usize = 256;
     pub(crate) const MAX_COLLAPSED_CODE: usize = 256;
+
+    pub(crate) fn with_hooks<R>(
+        &mut self,
+        f: impl FnOnce(&dyn crate::hooks::ClientHooks, &mut Self) -> R,
+    ) -> R {
+        let hooks = std::sync::Arc::clone(&self.hooks);
+        f(hooks.as_ref(), self)
+    }
+
+    pub(crate) fn with_runtime<R>(
+        &mut self,
+        f: impl FnOnce(&dyn crate::hooks::RuntimeHooks, &mut Self) -> R,
+    ) -> R {
+        let hooks = std::sync::Arc::clone(&self.hooks);
+        f(hooks.runtime(), self)
+    }
+
+    pub(crate) fn toggle_edit_flag(&mut self, key: &str) -> bool {
+        if self.edits.remove(key).is_none() {
+            self.edits.insert(key.to_owned(), TextEdit::default());
+            true
+        } else {
+            false
+        }
+    }
 
     pub(crate) fn record_last_read_entry(&mut self) {
         if self.selected.is_none() {
@@ -3102,8 +3125,7 @@ impl State {
         self.usage.error = None;
         self.usage.pending = true;
         self.dispatch(Action::ReadPanel((*path).into()));
-        let hooks = std::sync::Arc::clone(&self.hooks);
-        hooks.runtime().on_read_usage_report(self, days);
+        self.with_runtime(|rt, s| rt.on_read_usage_report(s, days));
     }
 
     pub fn open_search(&mut self) {
@@ -3793,7 +3815,7 @@ pub(crate) fn development_readiness_read(path: &str) -> bool {
 }
 
 pub fn deployment_address(target: &Value) -> Option<String> {
-    let host = target["host"].as_str().filter(|host| !host.is_empty())?;
+    let host = target.str_nonempty("host")?;
     let port = target["port"]
         .as_u64()
         .filter(|port| (1..=65535).contains(port))?;

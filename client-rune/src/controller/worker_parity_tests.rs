@@ -2751,7 +2751,7 @@ fn desktop_reports_its_connection_and_restores_only_the_authenticated_workbench_
         let owner = Owner::new();
         let mut prefs = Preferences::load(Some(owner._home.path())).unwrap();
         prefs
-            .save_navigation(
+            .save_snapshot(
                 &PreferenceScope {
                     owner: account.clone(),
                     primary: if saved_workbench == connection {

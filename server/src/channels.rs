@@ -83,202 +83,37 @@ pub trait ChannelAdapter: Send + Sync {
     }
 }
 
-impl ExternalChannel for Api {
-    fn kind(&self) -> &'static str {
-        "telegram"
-    }
-    fn me(&self) -> BoxFuture<'_, Result<Me, ApiError>> {
-        Box::pin(Api::me(self))
-    }
-    fn text<'a>(&'a self, chat: &'a str, text: &'a str) -> BoxFuture<'a, Result<(), u16>> {
-        Box::pin(Api::text(self, chat, text))
-    }
-    fn approval<'a>(
-        &'a self,
-        chat: &'a str,
-        text: &'a str,
-        action_id: &'a str,
-        lang: &'a str,
-    ) -> BoxFuture<'a, Result<(), u16>> {
-        Box::pin(Api::approval(self, chat, text, action_id, lang))
-    }
-    fn file<'a>(
-        &'a self,
-        chat: &'a str,
-        name: &'a str,
-        bytes: Vec<u8>,
-    ) -> BoxFuture<'a, Result<(), u16>> {
-        Box::pin(Api::file(self, chat, name, bytes))
-    }
-    fn typing<'a>(&'a self, chat: &'a str) -> BoxFuture<'a, ()> {
-        Box::pin(Api::typing(self, chat))
-    }
-    fn download<'a>(&'a self, url: &'a str) -> BoxFuture<'a, Result<Vec<u8>, u16>> {
-        Box::pin(Api::download(self, url))
-    }
-    fn spawn_listener(&self, a: App, bot: String, id: String) -> tokio::task::JoinHandle<()> {
-        tokio::spawn(telegram::listen(a, bot, id, self.clone()))
-    }
-    fn after_connect(&self) -> BoxFuture<'_, ()> {
-        Box::pin(Api::clear_webhook(self))
-    }
-    fn is_duplicate(&self, _id: &str, _seen: Option<&str>) -> bool {
-        // Telegram's poll already hands each update once, and its numbers restart after a quiet week.
-        false
-    }
-    fn map_download_error(&self, status: u16) -> AttachError {
-        if status == 400 {
-            AttachError::Refused("Telegram 只让机器人下载 20 MB 以内的文件".into())
-        } else {
-            AttachError::Refused("文件没能从 Telegram 下载下来，请再发一次".into())
-        }
-    }
+struct BuiltinAdapter {
+    kind: &'static str,
+    create: fn(&str) -> String,
+    steps: &'static [&'static str],
+    app_token: bool,
+    conflict: &'static str,
+    room_refused: &'static str,
+    build: fn(&str, &str) -> Arc<dyn ExternalChannel>,
 }
 
-impl ExternalChannel for Slack {
+impl ChannelAdapter for BuiltinAdapter {
     fn kind(&self) -> &'static str {
-        "slack"
-    }
-    fn me(&self) -> BoxFuture<'_, Result<Me, ApiError>> {
-        Box::pin(Slack::me(self))
-    }
-    fn text<'a>(&'a self, chat: &'a str, text: &'a str) -> BoxFuture<'a, Result<(), u16>> {
-        Box::pin(Slack::text(self, chat, text))
-    }
-    fn file<'a>(
-        &'a self,
-        chat: &'a str,
-        name: &'a str,
-        bytes: Vec<u8>,
-    ) -> BoxFuture<'a, Result<(), u16>> {
-        Box::pin(Slack::file(self, chat, name, bytes))
-    }
-    fn download<'a>(&'a self, url: &'a str) -> BoxFuture<'a, Result<Vec<u8>, u16>> {
-        Box::pin(Slack::download(self, url))
-    }
-    fn missed<'a>(
-        &'a self,
-        chat: &'a str,
-        seen: &'a str,
-    ) -> BoxFuture<'a, Result<Vec<Heard>, u16>> {
-        Box::pin(Slack::missed(self, chat, seen))
-    }
-    fn spawn_listener(&self, a: App, bot: String, id: String) -> tokio::task::JoinHandle<()> {
-        tokio::spawn(slack::listen(a, bot, id, self.clone()))
-    }
-    fn is_duplicate(&self, id: &str, seen: Option<&str>) -> bool {
-        !newer(id, seen)
-    }
-}
-
-impl ExternalChannel for Discord {
-    fn kind(&self) -> &'static str {
-        "discord"
-    }
-    fn me(&self) -> BoxFuture<'_, Result<Me, ApiError>> {
-        Box::pin(Discord::me(self))
-    }
-    fn text<'a>(&'a self, chat: &'a str, text: &'a str) -> BoxFuture<'a, Result<(), u16>> {
-        Box::pin(Discord::text(self, chat, text))
-    }
-    fn file<'a>(
-        &'a self,
-        chat: &'a str,
-        name: &'a str,
-        bytes: Vec<u8>,
-    ) -> BoxFuture<'a, Result<(), u16>> {
-        Box::pin(Discord::file(self, chat, name, bytes))
-    }
-    fn typing<'a>(&'a self, chat: &'a str) -> BoxFuture<'a, ()> {
-        Box::pin(Discord::typing(self, chat))
-    }
-    fn download<'a>(&'a self, url: &'a str) -> BoxFuture<'a, Result<Vec<u8>, u16>> {
-        Box::pin(Discord::download(self, url))
-    }
-    fn missed<'a>(
-        &'a self,
-        chat: &'a str,
-        seen: &'a str,
-    ) -> BoxFuture<'a, Result<Vec<Heard>, u16>> {
-        Box::pin(Discord::missed(self, chat, seen))
-    }
-    fn spawn_listener(&self, a: App, bot: String, id: String) -> tokio::task::JoinHandle<()> {
-        tokio::spawn(discord::listen(a, bot, id, self.clone()))
-    }
-    fn is_duplicate(&self, id: &str, seen: Option<&str>) -> bool {
-        !newer(id, seen)
-    }
-    fn map_download_error(&self, _status: u16) -> AttachError {
-        AttachError::Refused("文件没能下载下来，请再发一次".into())
-    }
-}
-
-struct TelegramAdapter;
-impl ChannelAdapter for TelegramAdapter {
-    fn kind(&self) -> &'static str {
-        "telegram"
-    }
-    fn create_link(&self, _bot_name: &str) -> String {
-        String::new()
-    }
-    fn setup_steps(&self) -> &'static [&'static str] {
-        &[]
-    }
-    fn conflict_error(&self) -> &'static str {
-        "这个 Telegram 机器人已经连着别的 Bot"
-    }
-    fn room_refused_error(&self) -> &'static str {
-        "群不能连接 Telegram"
-    }
-    fn build_client(&self, token: &str, _app_token: &str) -> Arc<dyn ExternalChannel> {
-        Arc::new(Api::new(token))
-    }
-}
-
-struct SlackAdapter;
-impl ChannelAdapter for SlackAdapter {
-    fn kind(&self) -> &'static str {
-        "slack"
+        self.kind
     }
     fn create_link(&self, bot_name: &str) -> String {
-        slack::create_link(bot_name)
+        (self.create)(bot_name)
     }
     fn setup_steps(&self) -> &'static [&'static str] {
-        slack::STEPS
+        self.steps
     }
     fn uses_app_token(&self) -> bool {
-        true
+        self.app_token
     }
     fn conflict_error(&self) -> &'static str {
-        "这个 Slack 应用已经连着别的 Bot"
+        self.conflict
     }
     fn room_refused_error(&self) -> &'static str {
-        "群不能连接 Slack"
+        self.room_refused
     }
     fn build_client(&self, token: &str, app_token: &str) -> Arc<dyn ExternalChannel> {
-        Arc::new(Slack::new(token, app_token))
-    }
-}
-
-struct DiscordAdapter;
-impl ChannelAdapter for DiscordAdapter {
-    fn kind(&self) -> &'static str {
-        "discord"
-    }
-    fn create_link(&self, _bot_name: &str) -> String {
-        discord::CREATE.to_owned()
-    }
-    fn setup_steps(&self) -> &'static [&'static str] {
-        discord::STEPS
-    }
-    fn conflict_error(&self) -> &'static str {
-        "这个 Discord 机器人已经连着别的 Bot"
-    }
-    fn room_refused_error(&self) -> &'static str {
-        "群不能连接 Discord"
-    }
-    fn build_client(&self, token: &str, _app_token: &str) -> Arc<dyn ExternalChannel> {
-        Arc::new(Discord::new(token))
+        (self.build)(token, app_token)
     }
 }
 
@@ -297,9 +132,33 @@ impl ChannelRegistry {
     pub fn new() -> Self {
         Self {
             adapters: vec![
-                Arc::new(TelegramAdapter),
-                Arc::new(SlackAdapter),
-                Arc::new(DiscordAdapter),
+                Arc::new(BuiltinAdapter {
+                    kind: "telegram",
+                    create: |_| String::new(),
+                    steps: &[],
+                    app_token: false,
+                    conflict: "这个 Telegram 机器人已经连着别的 Bot",
+                    room_refused: "群不能连接 Telegram",
+                    build: |token, _| Arc::new(Api::new(token)),
+                }),
+                Arc::new(BuiltinAdapter {
+                    kind: "slack",
+                    create: slack::create_link,
+                    steps: slack::STEPS,
+                    app_token: true,
+                    conflict: "这个 Slack 应用已经连着别的 Bot",
+                    room_refused: "群不能连接 Slack",
+                    build: |token, app| Arc::new(Slack::new(token, app)),
+                }),
+                Arc::new(BuiltinAdapter {
+                    kind: "discord",
+                    create: |_| discord::CREATE.to_owned(),
+                    steps: discord::STEPS,
+                    app_token: false,
+                    conflict: "这个 Discord 机器人已经连着别的 Bot",
+                    room_refused: "群不能连接 Discord",
+                    build: |token, _| Arc::new(Discord::new(token)),
+                }),
             ],
         }
     }
@@ -355,98 +214,147 @@ const ASKED: &str = "❓ Bot 在 Genmubot 里问你一件事，等你回答";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ChannelPhrase {
-    Waiting,
-    Asked,
-    Failed,
-    FileUnavailable,
+    Waiting = 0,
+    Asked = 1,
+    Failed = 2,
+    FileUnavailable = 3,
 }
 
 pub fn channel_text(lang: &str, key: ChannelPhrase) -> &'static str {
-    match (lang, key) {
-        ("zh", ChannelPhrase::Waiting) => WAITING,
-        ("zh", ChannelPhrase::Asked) => ASKED,
-        ("zh", ChannelPhrase::FileUnavailable) => "附件不可用，未发送。",
-        ("zh", ChannelPhrase::Failed) => "执行失败",
-
-        ("zh-Hant", ChannelPhrase::Waiting) => "⏳ 有一步操作需要你在 Genmubot 裡批准",
-        ("zh-Hant", ChannelPhrase::Asked) => "❓ Bot 在 Genmubot 裡問你一件事，等你回答",
-        ("zh-Hant", ChannelPhrase::FileUnavailable) => "附件無法使用，未傳送。",
-        ("zh-Hant", ChannelPhrase::Failed) => "執行失敗",
-
-        ("en", ChannelPhrase::Waiting) => "⏳ An action is waiting for your approval in Genmubot",
-        ("en", ChannelPhrase::Asked) => "❓ Your Bot asked you a question in Genmubot",
-        ("en", ChannelPhrase::FileUnavailable) => "Attachment unavailable. File not sent.",
-        ("en", ChannelPhrase::Failed) => "Failed",
-
-        ("ja", ChannelPhrase::Waiting) => "⏳ Genmubot で承認待ちの操作があります",
-        ("ja", ChannelPhrase::Asked) => "❓ Bot が Genmubot で質問しています",
-        ("ja", ChannelPhrase::FileUnavailable) => {
-            "添付ファイルを利用できないため、送信できませんでした。"
-        }
-        ("ja", ChannelPhrase::Failed) => "失敗しました",
-
-        ("ko", ChannelPhrase::Waiting) => "⏳ Genmubot에서 승인을 기다리는 작업이 있습니다",
-        ("ko", ChannelPhrase::Asked) => "❓ Bot이 Genmubot에서 답변을 기다리고 있습니다",
-        ("ko", ChannelPhrase::FileUnavailable) => "첨부 파일을 사용할 수 없어 보내지 못했습니다.",
-        ("ko", ChannelPhrase::Failed) => "실패했습니다",
-
-        ("de", ChannelPhrase::Waiting) => "⏳ Eine Aktion wartet in Genmubot auf deine Genehmigung",
-        ("de", ChannelPhrase::Asked) => "❓ Dein Bot hat dir in Genmubot eine Frage gestellt",
-        ("de", ChannelPhrase::FileUnavailable) => "Anhang nicht verfügbar. Datei nicht gesendet.",
-        ("de", ChannelPhrase::Failed) => "Fehlgeschlagen",
-
-        ("es", ChannelPhrase::Waiting) => "⏳ Hay una acción esperando tu aprobación en Genmubot",
-        ("es", ChannelPhrase::Asked) => "❓ Tu Bot te hizo una pregunta en Genmubot",
-        ("es", ChannelPhrase::FileUnavailable) => "Adjunto no disponible. No se envió el archivo.",
-        ("es", ChannelPhrase::Failed) => "Error",
-
-        ("fr", ChannelPhrase::Waiting) => "⏳ Une action attend votre approbation dans Genmubot",
-        ("fr", ChannelPhrase::Asked) => "❓ Votre Bot vous a posé une question dans Genmubot",
-        ("fr", ChannelPhrase::FileUnavailable) => "Pièce jointe indisponible. Fichier non envoyé.",
-        ("fr", ChannelPhrase::Failed) => "Échec",
-
-        ("id", ChannelPhrase::Waiting) => "⏳ Ada tindakan yang menunggu persetujuanmu di Genmubot",
-        ("id", ChannelPhrase::Asked) => "❓ Bot mengajukan pertanyaan di Genmubot",
-        ("id", ChannelPhrase::FileUnavailable) => "Lampiran tidak tersedia. File tidak terkirim.",
-        ("id", ChannelPhrase::Failed) => "Gagal",
-
-        ("it", ChannelPhrase::Waiting) => "⏳ Un'azione attende la tua approvazione in Genmubot",
-        ("it", ChannelPhrase::Asked) => "❓ Il tuo Bot ti ha fatto una domanda in Genmubot",
-        ("it", ChannelPhrase::FileUnavailable) => "Allegato non disponibile. File non inviato.",
-        ("it", ChannelPhrase::Failed) => "Operazione non riuscita",
-
-        ("nl", ChannelPhrase::Waiting) => "⏳ Een actie wacht op je goedkeuring in Genmubot",
-        ("nl", ChannelPhrase::Asked) => "❓ Je Bot heeft je een vraag gesteld in Genmubot",
-        ("nl", ChannelPhrase::FileUnavailable) => {
-            "Bijlage niet beschikbaar. Bestand niet verzonden."
-        }
-        ("nl", ChannelPhrase::Failed) => "Mislukt",
-
-        ("pl", ChannelPhrase::Waiting) => "⏳ Działanie czeka na Twoje zatwierdzenie w Genmubot",
-        ("pl", ChannelPhrase::Asked) => "❓ Twój Bot zadał Ci pytanie w Genmubot",
-        ("pl", ChannelPhrase::FileUnavailable) => "Załącznik niedostępny. Plik nie został wysłany.",
-        ("pl", ChannelPhrase::Failed) => "Niepowodzenie",
-
-        ("pt", ChannelPhrase::Waiting) => "⏳ Uma ação aguarda sua aprovação no Genmubot",
-        ("pt", ChannelPhrase::Asked) => "❓ Seu Bot fez uma pergunta no Genmubot",
-        ("pt", ChannelPhrase::FileUnavailable) => "Anexo indisponível. O arquivo não foi enviado.",
-        ("pt", ChannelPhrase::Failed) => "Falha",
-
-        ("ru", ChannelPhrase::Waiting) => "⏳ Действие ожидает вашего подтверждения в Genmubot",
-        ("ru", ChannelPhrase::Asked) => "❓ Бот задал вам вопрос в Genmubot",
-        ("ru", ChannelPhrase::FileUnavailable) => "Вложение недоступно. Файл не отправлен.",
-        ("ru", ChannelPhrase::Failed) => "Ошибка",
-
-        ("tr", ChannelPhrase::Waiting) => "⏳ Genmubot'ta onayını bekleyen bir işlem var",
-        ("tr", ChannelPhrase::Asked) => "❓ Botun Genmubot'ta sana bir soru sordu",
-        ("tr", ChannelPhrase::FileUnavailable) => "Ek kullanılamıyor. Dosya gönderilmedi.",
-        ("tr", ChannelPhrase::Failed) => "Başarısız",
-
-        (_, ChannelPhrase::Waiting) => WAITING,
-        (_, ChannelPhrase::Asked) => ASKED,
-        (_, ChannelPhrase::FileUnavailable) => "附件不可用，未发送。",
-        (_, ChannelPhrase::Failed) => "执行失败",
-    }
+    const ROWS: [(&str, [&str; 4]); 15] = [
+        ("zh", [WAITING, ASKED, "执行失败", "附件不可用，未发送。"]),
+        (
+            "zh-Hant",
+            [
+                "⏳ 有一步操作需要你在 Genmubot 裡批准",
+                "❓ Bot 在 Genmubot 裡問你一件事，等你回答",
+                "執行失敗",
+                "附件無法使用，未傳送。",
+            ],
+        ),
+        (
+            "en",
+            [
+                "⏳ An action is waiting for your approval in Genmubot",
+                "❓ Your Bot asked you a question in Genmubot",
+                "Failed",
+                "Attachment unavailable. File not sent.",
+            ],
+        ),
+        (
+            "ja",
+            [
+                "⏳ Genmubot で承認待ちの操作があります",
+                "❓ Bot が Genmubot で質問しています",
+                "失敗しました",
+                "添付ファイルを利用できないため、送信できませんでした。",
+            ],
+        ),
+        (
+            "ko",
+            [
+                "⏳ Genmubot에서 승인을 기다리는 작업이 있습니다",
+                "❓ Bot이 Genmubot에서 답변을 기다리고 있습니다",
+                "실패했습니다",
+                "첨부 파일을 사용할 수 없어 보내지 못했습니다.",
+            ],
+        ),
+        (
+            "de",
+            [
+                "⏳ Eine Aktion wartet in Genmubot auf deine Genehmigung",
+                "❓ Dein Bot hat dir in Genmubot eine Frage gestellt",
+                "Fehlgeschlagen",
+                "Anhang nicht verfügbar. Datei nicht gesendet.",
+            ],
+        ),
+        (
+            "es",
+            [
+                "⏳ Hay una acción esperando tu aprobación en Genmubot",
+                "❓ Tu Bot te hizo una pregunta en Genmubot",
+                "Error",
+                "Adjunto no disponible. No se envió el archivo.",
+            ],
+        ),
+        (
+            "fr",
+            [
+                "⏳ Une action attend votre approbation dans Genmubot",
+                "❓ Votre Bot vous a posé une question dans Genmubot",
+                "Échec",
+                "Pièce jointe indisponible. Fichier non envoyé.",
+            ],
+        ),
+        (
+            "id",
+            [
+                "⏳ Ada tindakan yang menunggu persetujuanmu di Genmubot",
+                "❓ Bot mengajukan pertanyaan di Genmubot",
+                "Gagal",
+                "Lampiran tidak tersedia. File tidak terkirim.",
+            ],
+        ),
+        (
+            "it",
+            [
+                "⏳ Un'azione attende la tua approvazione in Genmubot",
+                "❓ Il tuo Bot ti ha fatto una domanda in Genmubot",
+                "Operazione non riuscita",
+                "Allegato non disponibile. File non inviato.",
+            ],
+        ),
+        (
+            "nl",
+            [
+                "⏳ Een actie wacht op je goedkeuring in Genmubot",
+                "❓ Je Bot heeft je een vraag gesteld in Genmubot",
+                "Mislukt",
+                "Bijlage niet beschikbaar. Bestand niet verzonden.",
+            ],
+        ),
+        (
+            "pl",
+            [
+                "⏳ Działanie czeka na Twoje zatwierdzenie w Genmubot",
+                "❓ Twój Bot zadał Ci pytanie w Genmubot",
+                "Niepowodzenie",
+                "Załącznik niedostępny. Plik nie został wysłany.",
+            ],
+        ),
+        (
+            "pt",
+            [
+                "⏳ Uma ação aguarda sua aprovação no Genmubot",
+                "❓ Seu Bot fez uma pergunta no Genmubot",
+                "Falha",
+                "Anexo indisponível. O arquivo não foi enviado.",
+            ],
+        ),
+        (
+            "ru",
+            [
+                "⏳ Действие ожидает вашего подтверждения в Genmubot",
+                "❓ Бот задал вам вопрос в Genmubot",
+                "Ошибка",
+                "Вложение недоступно. Файл не отправлен.",
+            ],
+        ),
+        (
+            "tr",
+            [
+                "⏳ Genmubot'ta onayını bekleyen bir işlem var",
+                "❓ Botun Genmubot'ta sana bir soru sordu",
+                "Başarısız",
+                "Ek kullanılamıyor. Dosya gönderilmedi.",
+            ],
+        ),
+    ];
+    let row = ROWS
+        .iter()
+        .find_map(|(code, texts)| (*code == lang).then_some(texts))
+        .unwrap_or(&ROWS[0].1);
+    row[key as usize]
 }
 
 static HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
@@ -941,18 +849,13 @@ pub fn channel_locale<'a>(lang: &str, zh: &'a str, zh_hant: &'a str, en: &'a str
 }
 
 pub fn format_approval_prompt(lang: &str, summary: &str, code: &str) -> String {
-    match lang {
-        "zh-Hant" => format!(
-            "⏳ 需要你批准：{summary}\n回覆「允許」或「拒絕」（有多條待審批時可回覆「允許 {code}」/「拒絕 {code}」）。"
-        ),
-        "en" | "ja" | "ko" | "de" | "es" | "fr" | "id" | "it" | "nl" | "pl" | "pt" | "ru"
-        | "tr" => format!(
-            "⏳ Approval needed: {summary}\nReply 'approve' or 'reject' (or 'approve {code}' / 'reject {code}')."
-        ),
-        _ => format!(
-            "⏳ 需要你批准：{summary}\n回复「允许」或「拒绝」（有多条待审批时可回复「允许 {code}」/「拒绝 {code}」）。"
-        ),
-    }
+    channel_locale(
+        lang,
+        &format!("⏳ 需要你批准：{summary}\n回复「允许」或「拒绝」（有多条待审批时可回复「允许 {code}」/「拒绝 {code}」）。"),
+        &format!("⏳ 需要你批准：{summary}\n回覆「允許」或「拒絕」（有多條待審批時可回覆「允許 {code}」/「拒絕 {code}」）。"),
+        &format!("⏳ Approval needed: {summary}\nReply 'approve' or 'reject' (or 'approve {code}' / 'reject {code}')."),
+    )
+    .to_owned()
 }
 
 enum PendingApprovalState {
@@ -1414,6 +1317,18 @@ pub fn backoff(wait: Duration, began: Instant) -> Duration {
         wait.clamp(FIRST_WAIT / 2, LONGEST_WAIT / 2) * 2
     }
 }
+
+pub(super) async fn sleep_reconnect(
+    wait: &mut Duration,
+    began: Instant,
+    retry_after: Option<Duration>,
+) {
+    *wait = backoff(*wait, began);
+    let delay = retry_after.map_or(*wait, |d| (*wait).max(d));
+    #[cfg(test)]
+    let delay = delay.min(RETRY_TEST_CAP);
+    tokio::time::sleep(delay).await;
+}
 /// Message ids there grow with time; a longer one is later.
 fn newer(id: &str, seen: Option<&str>) -> bool {
     seen.is_none_or(|seen| (id.len(), id) > (seen.len(), seen))
@@ -1788,12 +1703,15 @@ fn format_disambiguation_list(
         .collect();
     if items.len() > shown.len() {
         let more = items.len() - shown.len();
-        lines.push(match lang {
-            "zh-Hant" => format!("… 以及另外 {more} 筆（請在 Genmubot 中查看全部）"),
-            "en" | "ja" | "ko" | "de" | "es" | "fr" | "id" | "it" | "nl" | "pl" | "pt" | "ru"
-            | "tr" => format!("… and {more} more (view all in Genmubot)"),
-            _ => format!("… 以及另外 {more} 条（请在 Genmubot 中查看全部）"),
-        });
+        lines.push(
+            channel_locale(
+                lang,
+                &format!("… 以及另外 {more} 条（请在 Genmubot 中查看全部）"),
+                &format!("… 以及另外 {more} 筆（請在 Genmubot 中查看全部）"),
+                &format!("… and {more} more (view all in Genmubot)"),
+            )
+            .to_owned(),
+        );
     }
     let list = lines.join("\n");
     let example_code: String = shown[0]
@@ -1802,36 +1720,21 @@ fn format_disambiguation_list(
         .take(code_len)
         .collect::<String>()
         .to_ascii_lowercase();
-    match (lang, ambiguous_prefix) {
-        ("zh-Hant", Some(prefix)) => format!(
-            "編號「{prefix}」符合多筆待審批操作，請提供更長編號：\n{list}\n回覆「允許 {example_code}」或「拒絕 {example_code}」。"
-        ),
-        ("zh-Hant", None) => format!(
-            "目前有 {} 筆待批准操作，請指定編號：\n{list}\n回覆「允許 {example_code}」或「拒絕 {example_code}」。",
-            items.len()
-        ),
-        (
-            "en" | "ja" | "ko" | "de" | "es" | "fr" | "id" | "it" | "nl" | "pl" | "pt" | "ru"
-            | "tr",
-            Some(prefix),
-        ) => format!(
-            "Code '{prefix}' matches multiple pending approvals. Please specify a longer prefix:\n{list}\nReply 'approve {example_code}' or 'reject {example_code}'."
-        ),
-        (
-            "en" | "ja" | "ko" | "de" | "es" | "fr" | "id" | "it" | "nl" | "pl" | "pt" | "ru"
-            | "tr",
-            None,
-        ) => format!(
-            "There are {} pending approvals. Please specify which one:\n{list}\nReply 'approve {example_code}' or 'reject {example_code}'.",
-            items.len()
-        ),
-        (_, Some(prefix)) => format!(
-            "编号「{prefix}」匹配到多条待审批操作，请提供更长编号：\n{list}\n回复「允许 {example_code}」或「拒绝 {example_code}」。"
-        ),
-        (_, None) => format!(
-            "当前有 {} 条待批准操作，请指定编号：\n{list}\n回复「允许 {example_code}」或「拒绝 {example_code}」。",
-            items.len()
-        ),
+    match ambiguous_prefix {
+        Some(prefix) => channel_locale(
+            lang,
+            &format!("编号「{prefix}」匹配到多条待审批操作，请提供更长编号：\n{list}\n回复「允许 {example_code}」或「拒绝 {example_code}」。"),
+            &format!("編號「{prefix}」符合多筆待審批操作，請提供更長編號：\n{list}\n回覆「允許 {example_code}」或「拒絕 {example_code}」。"),
+            &format!("Code '{prefix}' matches multiple pending approvals. Please specify a longer prefix:\n{list}\nReply 'approve {example_code}' or 'reject {example_code}'."),
+        )
+        .to_owned(),
+        None => channel_locale(
+            lang,
+            &format!("当前有 {} 条待批准操作，请指定编号：\n{list}\n回复「允许 {example_code}」或「拒绝 {example_code}」。", items.len()),
+            &format!("目前有 {} 筆待批准操作，請指定編號：\n{list}\n回覆「允許 {example_code}」或「拒絕 {example_code}」。", items.len()),
+            &format!("There are {} pending approvals. Please specify which one:\n{list}\nReply 'approve {example_code}' or 'reject {example_code}'.", items.len()),
+        )
+        .to_owned(),
     }
 }
 
@@ -1912,75 +1815,53 @@ async fn try_channel_approval(
             )
             .to_owned()
         };
-        let not_found = |prefix: &str| match lang {
-            "zh-Hant" => format!("沒找到編號 {prefix} 對應的待批准操作"),
-            "en" | "ja" | "ko" | "de" | "es" | "fr" | "id" | "it" | "nl" | "pl" | "pt" | "ru"
-            | "tr" => format!("No pending approval found matching '{prefix}'."),
-            _ => format!("没找到编号 {prefix} 对应的待批准操作"),
-        };
-        if approvable.is_empty() {
-            if let Some(prefix) = decision.code.as_deref() {
-                if refused
-                    .iter()
-                    .any(|item| item.id.to_ascii_lowercase().starts_with(prefix))
-                {
-                    Resolution::Notice(app_only())
-                } else if non_pending_action_matches_prefix(&c, bot, channel_kind, prefix)
-                    .unwrap_or(false)
-                {
-                    Resolution::Notice(already_handled())
-                } else {
-                    Resolution::Notice(not_found(prefix))
-                }
-            } else if !refused.is_empty() && is_explicit_approval_keyword(text) {
-                Resolution::Notice(app_only())
-            } else if is_explicit_approval_keyword(text)
-                && latest_bot_event_was_action_decision(&c, bot, channel_kind).unwrap_or(false)
-            {
-                Resolution::Notice(already_handled())
-            } else {
-                Resolution::NotHandled
-            }
-        } else {
-            match decision.code.as_deref() {
-                Some(prefix) => {
-                    let matches: Vec<PendingActionItem> = approvable
-                        .into_iter()
-                        .filter(|item| item.id.to_ascii_lowercase().starts_with(prefix))
-                        .collect();
-                    match matches.as_slice() {
-                        [] => {
-                            if refused
-                                .iter()
-                                .any(|item| item.id.to_ascii_lowercase().starts_with(prefix))
-                            {
-                                Resolution::Notice(app_only())
-                            } else if non_pending_action_matches_prefix(
-                                &c,
-                                bot,
-                                channel_kind,
-                                prefix,
-                            )
-                            .unwrap_or(false)
-                            {
-                                Resolution::Notice(already_handled())
-                            } else {
-                                Resolution::Notice(not_found(prefix))
-                            }
-                        }
-                        [only] => Resolution::Execute(only.id.clone()),
-                        _ => Resolution::Notice(format_disambiguation_list(
+        match decision.code.as_deref() {
+            Some(prefix) => {
+                let matches: Vec<PendingActionItem> = approvable
+                    .into_iter()
+                    .filter(|item| item.id.to_ascii_lowercase().starts_with(prefix))
+                    .collect();
+                match matches.as_slice() {
+                    [] if refused
+                        .iter()
+                        .any(|item| item.id.to_ascii_lowercase().starts_with(prefix)) =>
+                    {
+                        Resolution::Notice(app_only())
+                    }
+                    [] if non_pending_action_matches_prefix(&c, bot, channel_kind, prefix)
+                        .unwrap_or(false) =>
+                    {
+                        Resolution::Notice(already_handled())
+                    }
+                    [] => Resolution::Notice(
+                        channel_locale(
                             lang,
-                            &matches,
-                            Some(prefix),
-                        )),
+                            &format!("没找到编号 {prefix} 对应的待批准操作"),
+                            &format!("沒找到編號 {prefix} 對應的待批准操作"),
+                            &format!("No pending approval found matching '{prefix}'."),
+                        )
+                        .to_owned(),
+                    ),
+                    [only] => Resolution::Execute(only.id.clone()),
+                    _ => {
+                        Resolution::Notice(format_disambiguation_list(lang, &matches, Some(prefix)))
                     }
                 }
-                None => match approvable.as_slice() {
-                    [only] => Resolution::Execute(only.id.clone()),
-                    _ => Resolution::Notice(format_disambiguation_list(lang, &approvable, None)),
-                },
             }
+            None => match approvable.as_slice() {
+                [] if !refused.is_empty() && is_explicit_approval_keyword(text) => {
+                    Resolution::Notice(app_only())
+                }
+                [] if is_explicit_approval_keyword(text)
+                    && latest_bot_event_was_action_decision(&c, bot, channel_kind)
+                        .unwrap_or(false) =>
+                {
+                    Resolution::Notice(already_handled())
+                }
+                [] => Resolution::NotHandled,
+                [only] => Resolution::Execute(only.id.clone()),
+                _ => Resolution::Notice(format_disambiguation_list(lang, &approvable, None)),
+            },
         }
     };
     match resolution {

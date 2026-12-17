@@ -1,4 +1,5 @@
 use super::*;
+use crate::model::JsonExt;
 use crate::model::{TeamChange, TeamReply};
 use crate::theme::FocusHalo as _;
 use crate::view::{icons, menu, panels};
@@ -597,7 +598,7 @@ fn runtime_selects(
             ));
         }
         let allows_vendor_backup = allows_backup && on_primary && !company_models;
-        let current_vendor = bot["vendor"].as_str().filter(|v| !v.is_empty());
+        let current_vendor = bot.str_nonempty("vendor");
         let current_provider = bot["provider"].as_str().unwrap_or("");
         let catalogue_vendors = catalogue["vendors"].as_array();
         let mut others: Vec<(String, String)> = Vec::new();
@@ -617,7 +618,7 @@ fn runtime_selects(
             // 2. Eligible saved API / local vendors on the primary personal catalogue.
             if allows_vendor_backup && let Some(vendors) = catalogue_vendors {
                 for vendor in vendors {
-                    let Some(vid) = vendor["id"].as_str().filter(|v| !v.is_empty()) else {
+                    let Some(vid) = vendor.str_nonempty("id") else {
                         continue;
                     };
                     if current_vendor == Some(vid) {
@@ -635,11 +636,7 @@ fn runtime_selects(
                     if others.iter().any(|(existing, _)| existing == &token) {
                         continue;
                     }
-                    let display_name = vendor["name"]
-                        .as_str()
-                        .filter(|n| !n.is_empty())
-                        .unwrap_or(vid)
-                        .to_owned();
+                    let display_name = vendor.str_nonempty("name").unwrap_or(vid).to_owned();
                     others.push((token, display_name));
                 }
             }
@@ -647,12 +644,7 @@ fn runtime_selects(
         let mut preserved_names: Vec<(String, String)> = Vec::new();
         let mut backups: Vec<String> = Vec::new();
         if allows_backup {
-            for token in bot["backups"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-            {
+            for token in bot.list("backups").iter().filter_map(Value::as_str) {
                 if backups.len() >= crate::bot_operations::MAX_BACKUPS
                     || backups.iter().any(|existing| existing == token)
                 {
@@ -825,7 +817,7 @@ fn folder_move(s: &State, k: &Kit, bot: &Value, disabled: bool) -> Option<El> {
         .gap(4.0)
         .key("bot-computer-copy-status")
         .child(muted(format!("{caption} · {target_name}"), k).wrap_anywhere());
-    if let Some(error) = moving["error"].as_str().filter(|s| !s.is_empty()) {
+    if let Some(error) = moving.str_nonempty("error") {
         let translated = genmubot_client_core::i18n::t_server(error);
         let translated = error
             .rsplit_once('：')
@@ -1146,7 +1138,7 @@ fn ssh_target_row(
     editable: bool,
     disabled: bool,
 ) -> Option<El> {
-    let name = target["name"].as_str().filter(|name| !name.is_empty())?;
+    let name = target.str_nonempty("name")?;
     let address = crate::model::deployment_address(target)?;
     let production = target["production"] == true;
     if !editable {
@@ -1197,7 +1189,7 @@ fn ssh_target_row(
                 })),
         );
     }
-    let id = target["id"].as_str().filter(|id| !id.is_empty())?;
+    let id = target.str_nonempty("id")?;
     let user = target["user"].as_str().unwrap_or_default();
     let key_title = target["key_title"].as_str().unwrap_or_default();
     let can_command = target["can_command"] == true;
@@ -1533,9 +1525,8 @@ fn grants_card(s: &State, k: &Kit, bot: &Value) -> Option<El> {
         let current_bot = s.selected.as_deref() == Some(id.as_str());
         let lines = grants.iter().enumerate().map(|(index, grant)| {
             let connector = grant["connector"].as_str().unwrap_or("");
-            let thread = grant["thread"]
-                .as_str()
-                .filter(|t| !t.is_empty())
+            let thread = grant
+                .str_nonempty("thread")
                 .or_else(|| connector.strip_prefix("permission@"))
                 .unwrap_or("");
             let thread_label = current_bot
@@ -1711,7 +1702,7 @@ fn overview(s: &State, k: &Kit, bot: &Value) -> El {
             None => (tr("加载中"), false),
             Some(answer) if answer["ssh_enabled"] == false => (tr("已关闭"), false),
             Some(answer) => {
-                let count = answer["deployments"].as_array().map_or(0, Vec::len);
+                let count = answer.list("deployments").len();
                 if count == 0 {
                     (tr("未配置"), true)
                 } else {
@@ -1956,10 +1947,8 @@ fn own_computer_grants<'a>(s: &State, bot: &'a Value) -> Option<impl Iterator<It
     let me = s.team()?["me"].as_str()?;
     let app = format!("shell:{me}");
     Some(
-        bot["computer_grants"]
-            .as_array()
-            .into_iter()
-            .flatten()
+        bot.list("computer_grants")
+            .iter()
             .filter(move |grant| grant["app"] == app),
     )
 }
@@ -2066,7 +2055,7 @@ fn computers(s: &State, k: &Kit, bot: &str) -> El {
     // A Linux computer gives the owner its shell (Remote screen); no bot works there. The owner's
     // other Macs and Windows PCs take bots' calls, as this Mac does.
     let for_bots = |computer: &&Value| computer["owner_only"] != true;
-    let listed = found["computers"].as_array().into_iter().flatten();
+    let listed = found.list("computers").iter();
     let mut items = Vec::new();
     for computer in listed.filter(for_bots) {
         let id = computer["id"].as_str().unwrap_or("").to_owned();

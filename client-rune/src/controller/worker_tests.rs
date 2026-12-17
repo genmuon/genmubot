@@ -834,11 +834,9 @@ fn navigation_never_restores_another_primary_or_shared_appearance() {
         primary: "mac".into(),
     };
     prefs
-        .save_navigation(
+        .save_snapshot(
             &scope,
-            &genmubot_client_core::navigation_preferences(
-                &json!({"selected":"bot","drafts":{"bot":"unsent"},"glassMode":"clay"}),
-            ),
+            &json!({"selected":"bot","drafts":{"bot":"unsent"},"glassMode":"clay"}),
         )
         .unwrap();
     let restored = prefs.navigation(&scope);

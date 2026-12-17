@@ -424,12 +424,11 @@ fn submit_rsvp(s: &mut State, status: &'static str) {
         let Mode::Detail(event) = &card.mode else {
             return;
         };
-        let Some(event_id) = event["id"].as_str().filter(|id| !id.is_empty()) else {
+        let Some(event_id) = event.str_nonempty("id") else {
             return;
         };
-        let cal_id = event["calendar_id"]
-            .as_str()
-            .filter(|id| !id.is_empty())
+        let cal_id = event
+            .str_nonempty("calendar_id")
             .or_else(|| s.connector_widgets.calendar_id[super::slot(card.kind)].as_deref());
         let mut body = json!({
             "event_id": event_id,
@@ -544,7 +543,7 @@ fn detail_body(s: &State, k: &Kit, card: &Card, event: &Value) -> El {
         .unwrap_or_default();
 
     if event["id"].as_str().is_some_and(|id| !id.is_empty())
-        && let Some(self_status) = event["self_status"].as_str().filter(|st| !st.is_empty())
+        && let Some(self_status) = event.str_nonempty("self_status")
     {
         let mut strip = super::super::tabs::choices(k, "calendar-rsvp-strip", "回复邀请");
         for (status, key, label) in [
@@ -862,23 +861,13 @@ pub(crate) fn card(s: &State, k: &Kit) -> El {
         Mode::Closed => col(),
     };
 
-    col()
-        .key("calendar-card")
-        .w_full()
-        .h_full()
-        .min_h(0.0)
-        .child(super::super::reader::head(k, header))
-        .child(super::super::parts::scrollbar(
-            k,
-            col()
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .scroll(ScrollSpec {
-                    stick_bottom: false,
-                })
-                .child(super::super::reader::column(content.child(body))),
-        ))
+    super::super::reader::card_shell(
+        k,
+        "calendar-card",
+        super::super::reader::head(k, header),
+        content.child(body),
+        false,
+    )
 }
 
 #[cfg(test)]

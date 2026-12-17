@@ -25,12 +25,20 @@ struct CachedTimestamp {
 const TIMESTAMP_CACHE_CAP: usize = 512;
 const TZ_OFFSET_REFRESH: std::time::Duration = std::time::Duration::from_secs(10);
 
-#[derive(Default)]
 struct TimestampCache {
     tz_offset_secs: i32,
     tz_checked_at: Option<std::time::Instant>,
-    entries: std::collections::HashMap<String, CachedTimestamp>,
-    order: std::collections::VecDeque<String>,
+    entries: super::BoundedCache<String, CachedTimestamp>,
+}
+
+impl Default for TimestampCache {
+    fn default() -> Self {
+        Self {
+            tz_offset_secs: 0,
+            tz_checked_at: None,
+            entries: super::BoundedCache::with_cap(TIMESTAMP_CACHE_CAP),
+        }
+    }
 }
 
 impl TimestampCache {
@@ -47,7 +55,6 @@ impl TimestampCache {
         if offset != self.tz_offset_secs {
             self.tz_offset_secs = offset;
             self.entries.clear();
-            self.order.clear();
         }
     }
 
@@ -68,21 +75,10 @@ impl TimestampCache {
             raw.get(..10)
                 .and_then(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
         });
-        let hhmm = naive.map(|t| {
-            let formatted = format!("{:02}:{:02}", t.hour(), t.minute());
-            std::sync::Arc::<str>::from(formatted)
-        });
+        let hhmm = naive
+            .map(|t| std::sync::Arc::<str>::from(format!("{:02}:{:02}", t.hour(), t.minute())));
         let parsed = CachedTimestamp { date, hhmm };
-        let key = raw.to_owned();
-        if self.entries.insert(key.clone(), parsed.clone()).is_none() {
-            self.order.push_back(key);
-            while self.entries.len() > TIMESTAMP_CACHE_CAP {
-                let Some(evict) = self.order.pop_front() else {
-                    break;
-                };
-                self.entries.remove(&evict);
-            }
-        }
+        self.entries.insert(raw.to_owned(), parsed.clone(), 0);
         parsed
     }
 }
@@ -186,11 +182,8 @@ fn system_note(s: &State, message: &Value, k: &Kit) -> El {
         let toggle = key.clone();
         let can_open = !running && !body_text.is_empty();
         let change = move |s: &mut State| {
-            if !can_open {
-                return;
-            }
-            if s.edits.remove(&toggle).is_none() {
-                s.edits.insert(toggle.clone(), rune::TextEdit::default());
+            if can_open {
+                s.toggle_edit_flag(&toggle);
             }
         };
         let mut chip = row()
@@ -275,9 +268,7 @@ fn system_note(s: &State, message: &Value, k: &Kit) -> El {
     let opened = s.edits.contains_key(&key);
     let toggle = key.clone();
     let change = move |s: &mut State| {
-        if s.edits.remove(&toggle).is_none() {
-            s.edits.insert(toggle.clone(), rune::TextEdit::default());
-        }
+        s.toggle_edit_flag(&toggle);
     };
     let summary = row()
         .key(key.clone())
@@ -558,7 +549,7 @@ impl TimelineIndex {
             } else if role == "user" {
                 last_user = Some(i);
             }
-            if let Some(task) = m["task_id"].as_str().filter(|id| !id.is_empty()) {
+            if let Some(task) = m.str_nonempty("task_id") {
                 if matches!(role, "assistant" | "plan") && m["notice"] != true {
                     let rich = m["activity"].is_object() || m["steps"].is_array();
                     task_host
@@ -612,13 +603,13 @@ impl TimelineIndex {
     }
 
     pub(super) fn host<'a>(&self, s: &'a State, task: &Value) -> Option<&'a Value> {
-        let task = task.as_str().filter(|id| !id.is_empty())?;
+        let task = task.as_nonempty_str()?;
         let (idx, _) = *self.task_host.get(task)?;
         s.messages.get(idx)
     }
 
     pub(super) fn changes<'a>(&self, s: &'a State, task: &Value) -> Option<&'a Value> {
-        let task = task.as_str().filter(|id| !id.is_empty())?;
+        let task = task.as_nonempty_str()?;
         let idx = *self.task_changes.get(task)?;
         s.messages.get(idx)
     }
@@ -806,7 +797,7 @@ pub(super) fn message_row_indexed(
         && m["run_steps"].is_null()
         && m["end_note"].is_null()
         && m["memory_receipt"].is_null()
-        && m["attachments"].as_array().is_none_or(Vec::is_empty)
+        && m.list("attachments").is_empty()
         && emoji_only(body);
     // An owner message with only pictures shows them with no bubble.
     let bare = big
@@ -984,10 +975,7 @@ pub(super) fn message_row_indexed(
                         open,
                     )
                     .on_press(move |s: &mut State| {
-                        if s.edits.remove(&toggle_flag).is_none() {
-                            s.edits
-                                .insert(toggle_flag.clone(), rune::TextEdit::default());
-                        }
+                        s.toggle_edit_flag(&toggle_flag);
                     }),
                 )
                 .children(open.then_some(details));
@@ -1014,12 +1002,7 @@ pub(super) fn message_row_indexed(
         content = content.child(message_quote(s, quote, bot_name, false, k));
     }
     let sent_file = (role == "file").then_some(&m["file"]);
-    for file in m["attachments"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .chain(sent_file)
-    {
+    for file in m.list("attachments").iter().chain(sent_file) {
         content = content.child(file_card(s, file, k, 320.0));
     }
     if let Some(note) = m["end_note"].as_str() {
@@ -1447,10 +1430,9 @@ fn memory_receipt_pills(
     let receipt = m.get("memory_receipt").filter(|v| v.is_object())?;
     let memory_updated = receipt["memory_updated"] == true;
     let shared_updated = receipt["shared_updated"] == true;
-    let skills: Vec<&str> = receipt["skills"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    let skills: Vec<&str> = receipt
+        .list("skills")
+        .iter()
         .filter_map(Value::as_str)
         .map(str::trim)
         .filter(|name| crate::presentation::valid_receipt_skill(name))
@@ -2000,9 +1982,7 @@ fn edit_turn(s: &mut State, task: &str) {
 
 fn deletable(message: &Value) -> Option<(&str, Option<&str>)> {
     let status = message["task_status"].as_str();
-    let task = message["task_id"]
-        .as_str()
-        .filter(|task| !task.is_empty())?;
+    let task = message.str_nonempty("task_id")?;
     (!matches!(status, Some("queued" | "running")) && message["streaming"] != true)
         .then_some((task, status))
 }
@@ -2287,16 +2267,12 @@ pub(super) fn tools_panel(s: &State, k: &Kit) -> El {
             super::panels::close,
         ));
     };
-    super::confirm_dialog::Confirm {
-        title: &tr(DELETE_TITLE),
-        body: super::confirm_dialog::consequence(k, tr(DELETE_DETAILS)),
-        confirm: &tr("删除"),
-        danger: true,
-        busy: s.busy,
-        blocked: !s.ready || deletable(message).is_none(),
-        cancel_key: "message-tools-cancel",
-        confirm_key: "message-delete-confirm",
-    }
+    super::confirm_dialog::Confirm::ask(
+        k,
+        (&tr(DELETE_TITLE), &tr(DELETE_DETAILS), &tr("删除")),
+        ("message-tools-cancel", "message-delete-confirm"),
+        (true, s.busy, !s.ready || deletable(message).is_none()),
+    )
     .build(s, k, super::panels::close, |s| {
         let Some((task, status)) = tools_target(s)
             .and_then(|(_, message)| deletable(message))
@@ -2464,9 +2440,7 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
                         .self_start()
                         .ml(-6.0)
                         .on_press(move |s: &mut State| {
-                            if s.edits.remove(&toggle).is_none() {
-                                s.edits.insert(toggle.clone(), rune::TextEdit::default());
-                            }
+                            s.toggle_edit_flag(&toggle);
                         }),
                 );
                 if open {
@@ -2531,10 +2505,9 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
                         .multiple(multiple)
                         .disabled(!s.ready || s.busy);
                 let mut has_options = false;
-                for (option_index, option) in q["options"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
+                for (option_index, option) in q
+                    .list("options")
+                    .iter()
                     .filter_map(Value::as_str)
                     .enumerate()
                 {
@@ -2596,9 +2569,7 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
                     )
                     .ml(-6.0)
                     .on_press(move |s: &mut State| {
-                        if s.edits.remove(&toggle).is_none() {
-                            s.edits.insert(toggle.clone(), rune::TextEdit::new("open"));
-                        }
+                        s.toggle_edit_flag(&toggle);
                     }),
                 );
                 footer.push(el().grow(1.0));
@@ -2740,9 +2711,7 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
                     .self_start()
                     .ml(-6.0)
                     .on_press(move |s: &mut State| {
-                        if s.edits.remove(&toggle).is_none() {
-                            s.edits.insert(toggle.clone(), rune::TextEdit::default());
-                        }
+                        s.toggle_edit_flag(&toggle);
                     }),
             );
             if open {
@@ -3020,9 +2989,7 @@ fn terminal_card(
         )
         .ml(-6.0)
         .on_press(move |s: &mut State| {
-            if s.edits.remove(&toggle).is_none() {
-                s.edits.insert(toggle.clone(), rune::TextEdit::new("open"));
-            }
+            s.toggle_edit_flag(&toggle);
         }),
     );
     footer.push(el().grow(1.0));

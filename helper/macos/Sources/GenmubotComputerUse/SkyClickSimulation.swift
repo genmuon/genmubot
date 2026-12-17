@@ -90,8 +90,7 @@ func skyClickWindowMatchesTarget(
 }
 
 enum SkyClickDispatcher {
-    private static let primerScreenPoint = CGPoint(x: -1, y: -1)
-    private static let primerWindowPoint = CGPoint(x: -1, y: -1)
+    private static let primerPoint = CGPoint(x: -1, y: -1)
     private static let dispatchLock = NSLock()
 
     // Raw private event fields used by the Chromium-compatible path.
@@ -107,53 +106,60 @@ enum SkyClickDispatcher {
         static let handlingWindowUnderPointer: UInt32 = 92
     }
 
+    private static func withSession(
+        target: SkyClickTarget,
+        spi: SkyLightSPI,
+        feature: String,
+        settleBeforeRelease: TimeInterval = 0,
+        _ body: (CGEventSource, Int64) throws -> Void
+    ) throws {
+        try requireUsableComputerUseSession()
+        guard spi.capability.isAvailable else {
+            throw ComputerUseError.message("\(feature) is unavailable: \(spi.capability.unavailableReason)")
+        }
+        dispatchLock.lock()
+        defer { dispatchLock.unlock() }
+
+        try validate(target: target)
+        guard let source = CGEventSource(stateID: .hidSystemState) else {
+            throw ComputerUseError.message("Failed to create SkyLight HID event source.")
+        }
+        // Cua uses the nanosecond component of wall-clock time here (< 1e9).
+        let clickGroupID = Int64(DispatchTime.now().uptimeNanoseconds % 1_000_000_000)
+        let focusContext = NSWorkspace.shared.frontmostApplication?.processIdentifier == target.pid
+            ? nil
+            : try spi.beginSyntheticTargetFocus(targetPID: target.pid, targetWindowID: target.windowID)
+        do {
+            try body(source, clickGroupID)
+        } catch {
+            if let focusContext { try? spi.endSyntheticTargetFocus(focusContext) }
+            throw error
+        }
+        if let focusContext {
+            if settleBeforeRelease > 0 { Thread.sleep(forTimeInterval: settleBeforeRelease) }
+            try spi.endSyntheticTargetFocus(focusContext)
+        }
+    }
+
     static func click(
         target: SkyClickTarget,
         clickCount: Int,
         spi: SkyLightSPI = .shared
     ) throws {
-        try requireUsableComputerUseSession()
-        guard spi.capability.isAvailable else {
-            throw ComputerUseError.message(
-                "click_method 'sky_click' is unavailable: \(spi.capability.unavailableReason)"
-            )
-        }
-
-        dispatchLock.lock()
-        let start = TimingLog.now()
-        defer {
-            TimingLog.log("sky_click.total", since: start)
-            dispatchLock.unlock()
-        }
-
-        try validate(target: target)
         let recipe = try skyClickEventRecipe(clickCount: clickCount)
-        guard let source = CGEventSource(stateID: .hidSystemState) else {
-            throw ComputerUseError.message("Failed to create SkyLight HID event source.")
-        }
-
-        // Cua uses the nanosecond component of wall-clock time here, which is
-        // always below one billion. Keep the same narrow raw-field range;
-        // WindowServer does not publish field 58's accepted width.
-        let clickGroupID = Int64(DispatchTime.now().uptimeNanoseconds % 1_000_000_000)
-
-        let frontmostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
-        let focusContext: SkyLightSyntheticFocusContext?
-        if frontmostPID == target.pid {
-            focusContext = nil
-        } else {
-            focusContext = try spi.beginSyntheticTargetFocus(
-                targetPID: target.pid,
-                targetWindowID: target.windowID
-            )
-        }
-
-        do {
+        let start = TimingLog.now()
+        defer { TimingLog.log("sky_click.total", since: start) }
+        try withSession(
+            target: target,
+            spi: spi,
+            feature: "click_method 'sky_click'",
+            settleBeforeRelease: 0.100 * InputTiming.skyClickDelayScale
+        ) { source, clickGroupID in
             for step in recipe {
                 if step.kind.cgEventType == .leftMouseDown { try computerOperation.check() }
                 try requireUsableComputerUseSession()
-                let screenPoint = step.pointKind == .target ? target.screenPoint : primerScreenPoint
-                let windowPoint = step.pointKind == .target ? target.windowPoint : primerWindowPoint
+                let screenPoint = step.pointKind == .target ? target.screenPoint : primerPoint
+                let windowPoint = step.pointKind == .target ? target.windowPoint : primerPoint
                 guard let event = CGEvent(
                     mouseEventSource: source,
                     mouseType: step.kind.cgEventType,
@@ -164,109 +170,57 @@ enum SkyClickDispatcher {
                         "Failed to create sky_click mouse event \(step.kind.cgEventType.rawValue)."
                     )
                 }
-
-                try stamp(
-                    event,
-                    target: target,
-                    windowPoint: windowPoint,
-                    clickState: step.clickState,
-                    phase: step.phase,
-                    clickGroupID: clickGroupID,
-                    spi: spi
-                )
-
-                // The Chromium recipe deliberately posts through
-                // both channels: SkyLight reaches Chromium/Catalyst while the public
-                // path preserves AppKit compatibility. This is one dispatch policy,
-                // not a retry after an observed failure.
+                try stamp(event, target: target, windowPoint: windowPoint, clickState: step.clickState, phase: step.phase, clickGroupID: clickGroupID, spi: spi)
+                // SkyLight reaches Chromium/Catalyst while public postToPid preserves AppKit compatibility.
                 try spi.postToPid(event, pid: target.pid)
                 event.postToPid(target.pid)
-
                 let delay = step.delayAfter * InputTiming.skyClickDelayScale
-                if delay > 0 {
-                    Thread.sleep(forTimeInterval: delay)
-                }
+                if delay > 0 { Thread.sleep(forTimeInterval: delay) }
             }
-        } catch {
-            if let focusContext {
-                try? spi.endSyntheticTargetFocus(focusContext)
-            }
-            throw error
-        }
-
-        if let focusContext {
-            // SkyLight delivery is asynchronous. Keep the target's AppKit
-            // synthetic active state long enough for Chromium's renderer hop
-            // to consume the final mouse-up before deactivating only the target.
-            let rendererSettle = 0.100 * InputTiming.skyClickDelayScale
-            if rendererSettle > 0 {
-                Thread.sleep(forTimeInterval: rendererSettle)
-            }
-            try spi.endSyntheticTargetFocus(focusContext)
         }
     }
 
     /// A click's primer, then a press that travels before it lets go.
     static func drag(target: SkyClickTarget, to end: CGPoint, spi: SkyLightSPI = .shared) throws {
-        try requireUsableComputerUseSession()
-        guard spi.capability.isAvailable else {
-            throw ComputerUseError.message("background drag is unavailable: \(spi.capability.unavailableReason)")
-        }
+        try withSession(target: target, spi: spi, feature: "background drag") { source, clickGroupID in
+            let start = target.screenPoint
+            let offset = CGPoint(x: target.windowPoint.x - start.x, y: target.windowPoint.y - start.y)
+            let gesture = InputSimulation.dragGestureEventNumber()
 
-        dispatchLock.lock()
-        defer { dispatchLock.unlock() }
-
-        try validate(target: target)
-        guard let source = CGEventSource(stateID: .hidSystemState) else {
-            throw ComputerUseError.message("Failed to create SkyLight HID event source.")
-        }
-
-        let clickGroupID = Int64(DispatchTime.now().uptimeNanoseconds % 1_000_000_000)
-        let start = target.screenPoint
-        let offset = CGPoint(x: target.windowPoint.x - start.x, y: target.windowPoint.y - start.y)
-
-        let gesture = InputSimulation.dragGestureEventNumber()
-
-        func post(_ type: CGEventType, _ screen: CGPoint, _ window: CGPoint, clickState: Int64, phase: Int64, delta: CGSize? = nil, primer: Bool = false, delay: TimeInterval) throws {
-            try requireUsableComputerUseSession()
-            guard let event = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: screen, mouseButton: .left) else {
-                throw ComputerUseError.message("Failed to create drag event \(type.rawValue).")
+            func post(_ type: CGEventType, _ screen: CGPoint, _ window: CGPoint, clickState: Int64, phase: Int64, delta: CGSize? = nil, primer: Bool = false, delay: TimeInterval) throws {
+                try requireUsableComputerUseSession()
+                guard let event = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: screen, mouseButton: .left) else {
+                    throw ComputerUseError.message("Failed to create drag event \(type.rawValue).")
+                }
+                try stamp(event, target: target, windowPoint: window, clickState: clickState, phase: phase, clickGroupID: clickGroupID, spi: spi)
+                if !primer { InputSimulation.applyDragMotionFields(to: event, delta: delta, eventNumber: gesture) }
+                // One channel only, unlike a click: a second press would clear what the first selected.
+                event.postToPid(target.pid)
+                Thread.sleep(forTimeInterval: delay)
             }
-            try stamp(event, target: target, windowPoint: window, clickState: clickState, phase: phase, clickGroupID: clickGroupID, spi: spi)
-            if !primer { InputSimulation.applyDragMotionFields(to: event, delta: delta, eventNumber: gesture) }
-            // One channel only, unlike a click: a second press would clear what the first selected.
-            event.postToPid(target.pid)
-            Thread.sleep(forTimeInterval: delay)
-        }
 
-        let frontmostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
-        let focusContext = frontmostPID == target.pid ? nil : try spi.beginSyntheticTargetFocus(targetPID: target.pid, targetWindowID: target.windowID)
-        defer {
-            if let focusContext { try? spi.endSyntheticTargetFocus(focusContext) }
-        }
-
-        try computerOperation.check()
-        try post(.mouseMoved, start, target.windowPoint, clickState: 0, phase: 2, delay: 0.015)
-        try post(.leftMouseDown, primerScreenPoint, primerWindowPoint, clickState: 1, phase: 1, primer: true, delay: 0.001)
-        try post(.leftMouseUp, primerScreenPoint, primerWindowPoint, clickState: 1, phase: 2, primer: true, delay: 0.1)
-        // Clear the OS drag threshold before motion, or the gesture reads as a click.
-        try computerOperation.check()
-        try post(.leftMouseDown, start, target.windowPoint, clickState: 1, phase: 3, delay: 0.05)
-
-        var previous = start
-        defer {
-            try? post(.leftMouseUp, previous, CGPoint(x: previous.x + offset.x, y: previous.y + offset.y), clickState: 1, phase: 3, delay: 0.1)
-        }
-        let steps = InputSimulation.dragStepCount(from: start, to: end)
-        for step in 1...steps {
             try computerOperation.check()
-            let progress = CGFloat(step) / CGFloat(steps)
-            let point = CGPoint(x: start.x + (end.x - start.x) * progress, y: start.y + (end.y - start.y) * progress)
-            let delta = CGSize(width: point.x - previous.x, height: point.y - previous.y)
-            try post(.leftMouseDragged, point, CGPoint(x: point.x + offset.x, y: point.y + offset.y), clickState: 1, phase: 3, delta: delta, delay: 0.03)
-            previous = point
-        }
+            try post(.mouseMoved, start, target.windowPoint, clickState: 0, phase: 2, delay: 0.015)
+            try post(.leftMouseDown, primerPoint, primerPoint, clickState: 1, phase: 1, primer: true, delay: 0.001)
+            try post(.leftMouseUp, primerPoint, primerPoint, clickState: 1, phase: 2, primer: true, delay: 0.1)
+            // Clear the OS drag threshold before motion, or the gesture reads as a click.
+            try computerOperation.check()
+            try post(.leftMouseDown, start, target.windowPoint, clickState: 1, phase: 3, delay: 0.05)
 
+            var previous = start
+            defer {
+                try? post(.leftMouseUp, previous, CGPoint(x: previous.x + offset.x, y: previous.y + offset.y), clickState: 1, phase: 3, delay: 0.1)
+            }
+            let steps = InputSimulation.dragStepCount(from: start, to: end)
+            for step in 1...steps {
+                try computerOperation.check()
+                let progress = CGFloat(step) / CGFloat(steps)
+                let point = CGPoint(x: start.x + (end.x - start.x) * progress, y: start.y + (end.y - start.y) * progress)
+                let delta = CGSize(width: point.x - previous.x, height: point.y - previous.y)
+                try post(.leftMouseDragged, point, CGPoint(x: point.x + offset.x, y: point.y + offset.y), clickState: 1, phase: 3, delta: delta, delay: 0.03)
+                previous = point
+            }
+        }
     }
 
     private static func validate(target: SkyClickTarget) throws {

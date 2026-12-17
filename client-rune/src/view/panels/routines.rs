@@ -1,4 +1,5 @@
 //! Global Automation Center and reusable Visual Schedule Builder.
+use crate::model::JsonExt;
 use std::collections::{HashMap, HashSet};
 
 use chrono::{Local, NaiveDate, TimeZone};
@@ -582,22 +583,16 @@ pub(crate) fn overlays(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
         let details = tr("删除后将不再按计划自动运行，无法恢复。");
         let accept_rid = rid.clone();
         let accept_bot = bot_id.clone();
-        let dialog = confirm_dialog::Confirm {
-            title: &title,
-            body: confirm_dialog::consequence(k, details.clone()),
-            confirm: &tr("删除"),
-            danger: true,
-            busy: s.busy,
-            blocked: !s.ready,
-            cancel_key: "routines-delete-cancel",
-            confirm_key: "routines-delete-confirm",
-        }
-        .build(
+        let dialog = confirm_dialog::Confirm::ask(
+            k,
+            (&title, &details, &tr("删除")),
+            ("routines-delete-cancel", "routines-delete-confirm"),
+            (true, s.busy, !s.ready),
+        )
+        .alert(
             s,
             k,
-            |s| {
-                s.routines.confirm_delete = None;
-            },
+            |s| s.routines.confirm_delete = None,
             move |s| {
                 s.routines.confirm_delete = None;
                 s.dispatch(Action::Routine {
@@ -605,9 +600,7 @@ pub(crate) fn overlays(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
                     change: RoutineChange::Delete(accept_rid.clone()),
                 });
             },
-        )
-        .role("alertdialog")
-        .label(title.clone());
+        );
         let width = 400.0_f32.min(view[0] - 40.0);
         let height = confirm_dialog::height(s, k, &title, &details, width);
         layer.push(
@@ -679,10 +672,9 @@ pub(super) fn page(s: &State, k: &Kit) -> El {
             ));
     };
 
-    let routines: Vec<&Value> = data["routines"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    let routines: Vec<&Value> = data
+        .list("routines")
+        .iter()
         .filter(|r| has_valid_id(r))
         .collect();
     let (total, enabled_count, failing_count, paused_count) = counts(&routines);
@@ -948,125 +940,76 @@ fn builder_view(s: &State, k: &Kit, form: &RoutineForm) -> El {
             .child(bot_picker(s, k, form, None))
     };
 
-    let name_field = col()
-        .w_full()
-        .gap(4.0)
-        .child(field_label("任务名称"))
-        .child(
+    let form_input = |heading,
+                      (edit, label, ph, key): (&TextEdit, &str, String, &str),
+                      grow: bool,
+                      field: fn(&mut RoutineForm) -> &mut TextEdit| {
+        let base = if grow {
+            col().grow(1.0).min_w(0.0)
+        } else {
+            col().w_full()
+        };
+        base.gap(4.0).child(field_label(heading)).child(
             crate::theme::well(
                 k,
-                TextInput::new(&form.name)
-                    .label(tr("任务名称"))
-                    .placeholder(tr("例如：每日简报"))
+                TextInput::new(edit)
+                    .label(tr(label))
+                    .placeholder(ph)
                     .width(None)
                     .height(32.0)
                     .disabled(locked)
-                    .on_edit(|s: &mut State| {
-                        &mut s
-                            .routines
-                            .form
-                            .get_or_insert_with(|| RoutineForm::new(String::new(), false))
-                            .name
+                    .on_edit(move |s: &mut State| {
+                        field(
+                            s.routines
+                                .form
+                                .get_or_insert_with(|| RoutineForm::new(String::new(), false)),
+                        )
                     })
                     .plain()
                     .build(k),
-                form.name.focused,
+                edit.focused,
             )
-            .key("routines-form-name"),
-        );
+            .key(key),
+        )
+    };
+    let name_field = form_input(
+        "任务名称",
+        (
+            &form.name,
+            "任务名称",
+            tr("例如：每日简报"),
+            "routines-form-name",
+        ),
+        false,
+        |f| &mut f.name,
+    );
 
     let market_bot = is_market_bot(s, &form.bot_id);
-    let mut mode_strip = tabs::choices(k, "routines-mode-tabs", "执行计划")
-        .child(mode_tab(
-            k,
-            "daily",
-            "每天",
-            ScheduleMode::Daily,
-            form.mode,
-            locked,
-        ))
-        .child(mode_tab(
-            k,
-            "workdays",
-            "工作日",
-            ScheduleMode::Workdays,
-            form.mode,
-            locked,
-        ))
-        .child(mode_tab(
-            k,
-            "weekly",
-            "每周",
-            ScheduleMode::Weekly,
-            form.mode,
-            locked,
-        ))
-        .child(mode_tab(
-            k,
-            "hourly",
-            "每小时",
-            ScheduleMode::Hourly,
-            form.mode,
-            locked,
-        ))
-        .child(mode_tab(
-            k,
-            "once",
-            "一次性",
-            ScheduleMode::Once,
-            form.mode,
-            locked,
-        ));
-    if !market_bot {
-        mode_strip = mode_strip.child(mode_tab(
-            k,
-            "watch",
-            "资料变更",
-            ScheduleMode::Watch,
-            form.mode,
-            locked,
-        ));
+    let mut mode_strip = tabs::choices(k, "routines-mode-tabs", "执行计划");
+    for (id, label, mode) in [
+        ("daily", "每天", ScheduleMode::Daily),
+        ("workdays", "工作日", ScheduleMode::Workdays),
+        ("weekly", "每周", ScheduleMode::Weekly),
+        ("hourly", "每小时", ScheduleMode::Hourly),
+        ("once", "一次性", ScheduleMode::Once),
+        ("watch", "资料变更", ScheduleMode::Watch),
+        ("custom", "自定义", ScheduleMode::Custom),
+    ] {
+        if !(market_bot && mode == ScheduleMode::Watch) {
+            mode_strip = mode_strip.child(mode_tab(k, id, label, mode, form.mode, locked));
+        }
     }
-    mode_strip = mode_strip.child(mode_tab(
-        k,
-        "custom",
-        "自定义",
-        ScheduleMode::Custom,
-        form.mode,
-        locked,
-    ));
     let mode_strip = row()
         .w_full()
         .child(mode_strip.shrink().min_w(0.0).scroll_x());
 
     let time_input = || {
-        col()
-            .grow(1.0)
-            .min_w(0.0)
-            .gap(4.0)
-            .child(field_label("时间 (HH:MM)"))
-            .child(
-                crate::theme::well(
-                    k,
-                    TextInput::new(&form.time)
-                        .label(tr("时间"))
-                        .placeholder("09:00")
-                        .width(None)
-                        .height(32.0)
-                        .disabled(locked)
-                        .on_edit(|s: &mut State| {
-                            &mut s
-                                .routines
-                                .form
-                                .get_or_insert_with(|| RoutineForm::new(String::new(), false))
-                                .time
-                        })
-                        .plain()
-                        .build(k),
-                    form.time.focused,
-                )
-                .key("routines-form-time"),
-            )
+        form_input(
+            "时间 (HH:MM)",
+            (&form.time, "时间", "09:00".into(), "routines-form-time"),
+            true,
+            |f| &mut f.time,
+        )
     };
 
     let schedule_inputs = match form.mode {
@@ -1104,92 +1047,43 @@ fn builder_view(s: &State, k: &Kit, form: &RoutineForm) -> El {
         ScheduleMode::Hourly => text(tr("每小时整点运行（0 * * * *）"))
             .font(font(k, 12.0, 400.0))
             .color(k.c.text_muted),
-        ScheduleMode::Once => {
-            let date_input = col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(4.0)
-                .child(field_label("日期 (YYYY-MM-DD)"))
-                .child(
-                    crate::theme::well(
-                        k,
-                        TextInput::new(&form.date)
-                            .label(tr("日期"))
-                            .placeholder("2026-12-08")
-                            .width(None)
-                            .height(32.0)
-                            .disabled(locked)
-                            .on_edit(|s: &mut State| {
-                                &mut s
-                                    .routines
-                                    .form
-                                    .get_or_insert_with(|| RoutineForm::new(String::new(), false))
-                                    .date
-                            })
-                            .plain()
-                            .build(k),
-                        form.date.focused,
-                    )
-                    .key("routines-form-date"),
-                );
-            row()
-                .w_full()
-                .gap(10.0)
-                .child(date_input)
-                .child(time_input())
-        }
-        ScheduleMode::Watch => col()
+        ScheduleMode::Once => row()
             .w_full()
-            .gap(4.0)
-            .child(field_label("监听路径"))
-            .child(
-                crate::theme::well(
-                    k,
-                    TextInput::new(&form.watch_path)
-                        .label(tr("监听路径"))
-                        .placeholder("mine/...")
-                        .width(None)
-                        .height(32.0)
-                        .disabled(locked)
-                        .on_edit(|s: &mut State| {
-                            &mut s
-                                .routines
-                                .form
-                                .get_or_insert_with(|| RoutineForm::new(String::new(), false))
-                                .watch_path
-                        })
-                        .plain()
-                        .build(k),
-                    form.watch_path.focused,
-                )
-                .key("routines-form-watch"),
+            .gap(10.0)
+            .child(form_input(
+                "日期 (YYYY-MM-DD)",
+                (
+                    &form.date,
+                    "日期",
+                    "2026-12-08".into(),
+                    "routines-form-date",
+                ),
+                true,
+                |f| &mut f.date,
+            ))
+            .child(time_input()),
+        ScheduleMode::Watch => form_input(
+            "监听路径",
+            (
+                &form.watch_path,
+                "监听路径",
+                "mine/...".into(),
+                "routines-form-watch",
             ),
-        ScheduleMode::Custom => col()
-            .w_full()
-            .gap(4.0)
-            .child(field_label("Cron 表达式（5 段）"))
-            .child(
-                crate::theme::well(
-                    k,
-                    TextInput::new(&form.custom_cron)
-                        .label(tr("Cron 表达式"))
-                        .placeholder("0 9 * * 1-5")
-                        .width(None)
-                        .height(32.0)
-                        .disabled(locked)
-                        .on_edit(|s: &mut State| {
-                            &mut s
-                                .routines
-                                .form
-                                .get_or_insert_with(|| RoutineForm::new(String::new(), false))
-                                .custom_cron
-                        })
-                        .plain()
-                        .build(k),
-                    form.custom_cron.focused,
-                )
-                .key("routines-form-cron"),
+            false,
+            |f| &mut f.watch_path,
+        ),
+        ScheduleMode::Custom => form_input(
+            "Cron 表达式（5 段）",
+            (
+                &form.custom_cron,
+                "Cron 表达式",
+                "0 9 * * 1-5".into(),
+                "routines-form-cron",
             ),
+            false,
+            |f| &mut f.custom_cron,
+        ),
     };
 
     let preview_result = if form.mode == ScheduleMode::Watch && market_bot {
@@ -1198,50 +1092,36 @@ fn builder_view(s: &State, k: &Kit, form: &RoutineForm) -> El {
         form.preview()
     };
     let preview_error = preview_result.as_ref().err().cloned();
-    let preview_el = match preview_result {
-        Ok(summary) => row()
-            .key("routines-schedule-preview")
-            .w_full()
-            .gap(6.0)
-            .px(10.0)
-            .py(6.0)
-            .center_y()
-            .radius(crate::theme::radius::MD)
-            .fill(crate::theme::tint(k))
-            .child(
-                icon(&icons::CLOCK, 14.0)
-                    .color(k.c.text_accent)
-                    .a11y_hidden(),
-            )
-            .child(
-                text(t("预览：{0}", &[&summary]))
-                    .font(font(k, 12.0, 500.0))
-                    .color(k.c.text_base)
-                    .grow(1.0)
-                    .min_w(0.0),
-            ),
-        Err(reason) => row()
-            .key("routines-schedule-preview")
-            .w_full()
-            .gap(6.0)
-            .px(10.0)
-            .py(6.0)
-            .center_y()
-            .radius(crate::theme::radius::MD)
-            .fill(crate::theme::tint(k))
-            .child(
-                icon(&icons::CIRCLE_ALERT, 14.0)
-                    .color(crate::theme::danger(k))
-                    .a11y_hidden(),
-            )
-            .child(
-                text(reason)
-                    .font(font(k, 12.0, 400.0))
-                    .color(crate::theme::danger(k))
-                    .grow(1.0)
-                    .min_w(0.0),
-            ),
+    let (glyph, g_col, msg, wgt, t_col) = match preview_result {
+        Ok(s) => (
+            &icons::CLOCK,
+            k.c.text_accent,
+            t("预览：{0}", &[&s]),
+            500.0,
+            k.c.text_base,
+        ),
+        Err(e) => {
+            let d = crate::theme::danger(k);
+            (&icons::CIRCLE_ALERT, d, e, 400.0, d)
+        }
     };
+    let preview_el = row()
+        .key("routines-schedule-preview")
+        .w_full()
+        .gap(6.0)
+        .px(10.0)
+        .py(6.0)
+        .center_y()
+        .radius(crate::theme::radius::MD)
+        .fill(crate::theme::tint(k))
+        .child(icon(glyph, 14.0).color(g_col).a11y_hidden())
+        .child(
+            text(msg)
+                .font(font(k, 12.0, wgt))
+                .color(t_col)
+                .grow(1.0)
+                .min_w(0.0),
+        );
 
     let prompt_field = col()
         .w_full()

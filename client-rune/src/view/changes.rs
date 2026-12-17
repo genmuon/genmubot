@@ -80,27 +80,21 @@ pub(crate) fn apply_preview(s: &mut State, bot: &str, task: &str, reply: Result<
 
 pub(super) fn reverted_info(m: &Value) -> (bool, HashSet<String>) {
     let mut set = HashSet::new();
-    for path in m["reverted_files"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    for path in m.list("reverted_files").iter().filter_map(Value::as_str) {
+        if !path.is_empty() {
+            set.insert(path.to_owned());
+        }
+    }
+    for path in m["reverted"]
+        .list("reverted")
+        .iter()
         .filter_map(Value::as_str)
     {
         if !path.is_empty() {
             set.insert(path.to_owned());
         }
     }
-    for path in m["reverted"]["reverted"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-    {
-        if !path.is_empty() {
-            set.insert(path.to_owned());
-        }
-    }
-    let files_len = m["files"].as_array().map_or(0, Vec::len);
+    let files_len = m.list("files").len();
     let all = m["reverted"] == true
         || (files_len > 0 && set.len() >= files_len)
         || (m["reverted"].is_object() && set.is_empty() && files_len > 0);
@@ -199,9 +193,7 @@ fn open(s: &State, key: &str) -> bool {
 
 fn toggle(key: String) -> impl Fn(&mut State) + Clone + 'static {
     move |s: &mut State| {
-        if s.edits.remove(&key).is_none() {
-            s.edits.insert(key.clone(), rune::TextEdit::default());
-        }
+        s.toggle_edit_flag(&key);
     }
 }
 
@@ -359,7 +351,7 @@ fn file(
     let path = file["path"].as_str().unwrap_or_default();
     let key = format!("{card}-{path}");
     let opened = only != open(s, &key);
-    let shown = file["diff"].as_str().filter(|diff| !diff.is_empty());
+    let shown = file.str_nonempty("diff");
     let what = if file["change"] == "added" || file.get("before").is_some_and(Value::is_null) {
         Some(tr("新文件"))
     } else if file["change"] == "deleted" || file.get("after").is_some_and(Value::is_null) {
@@ -449,7 +441,7 @@ fn file(
 fn title(m: &Value) -> String {
     let files = m["file_count"]
         .as_u64()
-        .unwrap_or_else(|| m["files"].as_array().map_or(0, Vec::len) as u64);
+        .unwrap_or_else(|| m.list("files").len() as u64);
     if files == 0 {
         tr("本轮结果")
     } else {
@@ -651,7 +643,7 @@ pub(crate) fn poll(s: &mut State, now: Instant, tx: &mut rune::Tx) {
     let mut active = Vec::new();
     let mut seen = HashSet::new();
     let mut visit = |message: &Value| {
-        let Some(task) = message["task_id"].as_str().filter(|id| !id.is_empty()) else {
+        let Some(task) = message.str_nonempty("task_id") else {
             return;
         };
         let Some(pulls) = message["result"]["pulls"].as_array() else {
@@ -764,7 +756,7 @@ fn preview_result(s: &State, k: &Kit, path: &str, result: &Value) -> Option<El> 
     let preview = &result["preview"];
     let message = match preview["status"].as_str()? {
         "ready" => {
-            if let Some(head_sha) = result["head_sha"].as_str().filter(|sha| !sha.is_empty())
+            if let Some(head_sha) = result.str_nonempty("head_sha")
                 && preview_url(preview).is_some()
             {
                 let read = crate::model::GithubPreviewRead {
@@ -840,8 +832,8 @@ fn ci_details(k: &Kit, loaded: &Value, mut result: El) -> El {
     if loaded["incomplete"] == true && loaded["status"] != "unavailable" {
         result = result.child(ci_line(k, &tr("部分检查结果暂不可用")));
     }
-    let checks = loaded["checks"].as_array().into_iter().flatten();
-    let workflows = loaded["workflows"].as_array().into_iter().flatten();
+    let checks = loaded.list("checks").iter();
+    let workflows = loaded.list("workflows").iter();
     for item in checks.chain(workflows.clone()) {
         if let Some(name) = item["name"].as_str() {
             result = result.child(ci_line(
@@ -851,7 +843,7 @@ fn ci_details(k: &Kit, loaded: &Value, mut result: El) -> El {
         }
     }
     for workflow in workflows {
-        for job in workflow["jobs"].as_array().into_iter().flatten() {
+        for job in workflow.list("jobs") {
             let Some(name) = job["name"].as_str() else {
                 continue;
             };
@@ -861,7 +853,7 @@ fn ci_details(k: &Kit, loaded: &Value, mut result: El) -> El {
                     &format!("{name} · {}", ci_status(&job["status"])),
                 ));
             }
-            for step in job["failed_steps"].as_array().into_iter().flatten() {
+            for step in job.list("failed_steps") {
                 if let Some(step) = step["name"].as_str() {
                     result = result.child(ci_line(k, &format!("{name} · {step}")));
                 }
@@ -1270,21 +1262,16 @@ fn total(k: &Kit, m: &Value) -> El {
 /// Fold retries by exact command only in the summary. Developer details keep every execution.
 fn latest_checks(result: &Value) -> impl Iterator<Item = bool> + '_ {
     let mut seen = HashSet::new();
-    result["checks"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .rev()
-        .filter_map(move |check| {
-            let passed = check["passed"].as_bool()?;
-            if let Some(cmd) = check["command"].as_str()
-                && super::run_steps::can_identify_retry(cmd)
-                && !seen.insert(cmd)
-            {
-                return None;
-            }
-            Some(passed)
-        })
+    result.list("checks").iter().rev().filter_map(move |check| {
+        let passed = check["passed"].as_bool()?;
+        if let Some(cmd) = check["command"].as_str()
+            && super::run_steps::can_identify_retry(cmd)
+            && !seen.insert(cmd)
+        {
+            return None;
+        }
+        Some(passed)
+    })
 }
 
 fn failed_checks(result: &Value) -> Option<String> {
@@ -1317,7 +1304,7 @@ pub(super) fn shown<'a>(s: &State, m: &'a Value) -> Option<std::borrow::Cow<'a, 
 
 /// The row of the run's reply (or of its steps, with no reply) that carries its changes.
 pub(super) fn host<'a>(s: &'a State, task: &Value) -> Option<&'a Value> {
-    let task = task.as_str().filter(|id| !id.is_empty())?;
+    let task = task.as_nonempty_str()?;
     s.messages
         .iter()
         .filter(|m| {
@@ -1390,7 +1377,7 @@ fn inline_pulls(s: &State, k: &Kit, key: &str, task: &str, m: &Value) -> Vec<El>
         }
         match loaded["preview"]["status"].as_str() {
             Some("ready") => {
-                if let Some(head_sha) = loaded["head_sha"].as_str().filter(|sha| !sha.is_empty())
+                if let Some(head_sha) = loaded.str_nonempty("head_sha")
                     && preview_url(&loaded["preview"]).is_some()
                 {
                     let read = crate::model::GithubPreviewRead {
@@ -1493,10 +1480,9 @@ pub(super) fn line(s: &State, m: &Value, k: &Kit) -> (El, Option<El>) {
         );
     }
     let press = key.clone();
-    let current_check = m["result"]["pulls"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    let current_check = m["result"]
+        .list("pulls")
+        .iter()
         .find(|item| item["verified"] == true)
         .and_then(|item| item["url"].as_str())
         .map(str::to_owned);

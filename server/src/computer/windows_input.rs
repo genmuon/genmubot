@@ -329,6 +329,36 @@ impl<D: Desktop> Operation<'_, D> {
         self.desktop.at(x, y, display)
     }
 
+    fn with_modifiers<F: FnMut() -> bool>(
+        &mut self,
+        x: f64,
+        y: f64,
+        display: Option<&str>,
+        modifiers: &[String],
+        current: &mut F,
+        act: impl FnOnce(&mut Self, &mut F) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let mods = modifier_vks(modifiers)?;
+        self.at(x, y, display, current)?;
+        if !mods.is_empty() {
+            let downs: Vec<_> = mods
+                .iter()
+                .map(|&vk| Event::Down(Button::Key(vk)))
+                .collect();
+            self.send(&downs, current)?;
+        }
+        act(self, current)?;
+        if !mods.is_empty() {
+            let ups: Vec<_> = mods
+                .iter()
+                .rev()
+                .map(|&vk| Event::Up(Button::Key(vk)))
+                .collect();
+            self.send(&ups, current)?;
+        }
+        Ok(())
+    }
+
     fn run(&mut self, input: Input, current: &mut impl FnMut() -> bool) -> Result<(), String> {
         check(current)?;
         match input {
@@ -397,27 +427,12 @@ impl<D: Desktop> Operation<'_, D> {
                 modifiers,
                 display,
             } => {
-                let mods = modifier_vks(&modifiers)?;
-                self.at(x, y, display.as_deref(), current)?;
-                if !mods.is_empty() {
-                    let downs: Vec<_> = mods
-                        .iter()
-                        .map(|&vk| Event::Down(Button::Key(vk)))
-                        .collect();
-                    self.send(&downs, current)?;
-                }
-                for _ in 1..count {
-                    self.send(&press(Button::Mouse(button)), current)?;
-                }
-                self.send_held_down(Button::Mouse(button), current)?;
-                if !mods.is_empty() {
-                    let ups: Vec<_> = mods
-                        .iter()
-                        .rev()
-                        .map(|&vk| Event::Up(Button::Key(vk)))
-                        .collect();
-                    self.send(&ups, current)?;
-                }
+                self.with_modifiers(x, y, display.as_deref(), &modifiers, current, |op, cur| {
+                    for _ in 1..count {
+                        op.send(&press(Button::Mouse(button)), cur)?;
+                    }
+                    op.send_held_down(Button::Mouse(button), cur)
+                })?;
             }
             Input::MouseUp {
                 x,
@@ -426,24 +441,9 @@ impl<D: Desktop> Operation<'_, D> {
                 modifiers,
                 display,
             } => {
-                let mods = modifier_vks(&modifiers)?;
-                self.at(x, y, display.as_deref(), current)?;
-                if !mods.is_empty() {
-                    let downs: Vec<_> = mods
-                        .iter()
-                        .map(|&vk| Event::Down(Button::Key(vk)))
-                        .collect();
-                    self.send(&downs, current)?;
-                }
-                self.send_held_up(Button::Mouse(button), current)?;
-                if !mods.is_empty() {
-                    let ups: Vec<_> = mods
-                        .iter()
-                        .rev()
-                        .map(|&vk| Event::Up(Button::Key(vk)))
-                        .collect();
-                    self.send(&ups, current)?;
-                }
+                self.with_modifiers(x, y, display.as_deref(), &modifiers, current, |op, cur| {
+                    op.send_held_up(Button::Mouse(button), cur)
+                })?;
             }
             Input::Scroll {
                 x,
@@ -454,44 +454,30 @@ impl<D: Desktop> Operation<'_, D> {
                 modifiers,
                 display,
             } => {
-                let mods = modifier_vks(&modifiers)?;
-                self.at(x, y, display.as_deref(), current)?;
-                if !mods.is_empty() {
-                    let downs: Vec<_> = mods
-                        .iter()
-                        .map(|&vk| Event::Down(Button::Key(vk)))
-                        .collect();
-                    self.send(&downs, current)?;
-                }
-                let scale = |v: f64| -> i32 {
-                    if smooth {
-                        let scaled = (v * 15.0).round() as i32;
-                        if scaled == 0 && v != 0.0 {
-                            if v > 0.0 {
-                                1
+                self.with_modifiers(x, y, display.as_deref(), &modifiers, current, |op, cur| {
+                    let scale = |v: f64| -> i32 {
+                        if smooth {
+                            let scaled = (v * 15.0).round() as i32;
+                            if scaled == 0 && v != 0.0 {
+                                if v > 0.0 {
+                                    1
+                                } else {
+                                    -1
+                                }
                             } else {
-                                -1
+                                scaled.clamp(-2400, 2400)
                             }
                         } else {
-                            scaled.clamp(-2400, 2400)
+                            (v.round() as i32) * 40
                         }
-                    } else {
-                        (v.round() as i32) * 40
+                    };
+                    for (horizontal, amount) in [(false, scale(dy)), (true, -scale(dx))] {
+                        if amount != 0 {
+                            op.send(&[Event::Wheel { horizontal, amount }], cur)?;
+                        }
                     }
-                };
-                for (horizontal, amount) in [(false, scale(dy)), (true, -scale(dx))] {
-                    if amount != 0 {
-                        self.send(&[Event::Wheel { horizontal, amount }], current)?;
-                    }
-                }
-                if !mods.is_empty() {
-                    let ups: Vec<_> = mods
-                        .iter()
-                        .rev()
-                        .map(|&vk| Event::Up(Button::Key(vk)))
-                        .collect();
-                    self.send(&ups, current)?;
-                }
+                    Ok(())
+                })?;
             }
             Input::Text { text } => {
                 let events: Vec<_> = text

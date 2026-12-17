@@ -29,7 +29,7 @@ rune-fx = { git = "https://github.com/genmuon/rune", rev = "aa8ae9550d9471c49d71
 parley = { version = "0.12", default-features = false, features = ["std", "complex-scripts"] }
 wgpu = { version = "~30.0.1", default-features = false, features = ["std", "wgsl"] }
 bytemuck = { version = "1", features = ["derive"] }
-getrandom = "0.3"
+getrandom = "0.4"
 base64 = "0.23"
 # An approval reads a Gmail letter out of its source instead of showing the source.
 mail-parser = { version = "0.11", features = ["full_encoding"] }
@@ -41,7 +41,6 @@ pulldown-cmark = { version = "0.13", default-features = false }
 # A Linux computer's shell, drawn from what its terminal says.
 vt100 = "0.16"
 tempfile = "3"
-pollster = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "unstable-locales"] }
 image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 # Only CatArrival's finite affine composition; the same rasterizer Rune already uses.
@@ -60,6 +59,7 @@ crc32fast = "1"
 ring = "0.17"
 
 [target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
+pollster = "1"
 rfd = "0.17"
 
 [target.'cfg(target_os = "linux")'.dependencies]

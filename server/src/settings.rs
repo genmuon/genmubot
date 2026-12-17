@@ -525,32 +525,9 @@ mod tests {
             include_str!("cat.rs"),
             include_str!("bot_config.rs"),
         ] {
-            let mut rest = text;
-            while let Some(start) = rest.find('{') {
-                let after = &rest[start + 1..];
-                let Some(end) = after.find('}') else {
-                    break;
-                };
-                let label = &after[..end];
-                if !label.is_empty() && !label.contains('\n') && !label.contains('{') {
-                    required_ui.insert(label.to_owned());
-                }
-                rest = &after[end + 1..];
-            }
+            crate::packed::collect_braced_labels(text, &mut required_ui);
         }
-        for line in include_str!("cat/manual.md").lines() {
-            let trimmed = line.trim();
-            if !trimmed.starts_with('#') {
-                continue;
-            }
-            let title = trimmed.trim_start_matches('#').trim();
-            let chars: Vec<char> = title.chars().collect();
-            for start in 0..chars.len() {
-                for end in (start + 2)..=chars.len() {
-                    required_ui.insert(chars[start..end].iter().collect());
-                }
-            }
-        }
+        crate::packed::collect_heading_substrings(include_str!("cat/manual.md"), &mut required_ui);
         let browser: Value = serde_json::from_str(include_str!("browser_words.json")).unwrap();
         for key in browser["setup"]
             .as_object()

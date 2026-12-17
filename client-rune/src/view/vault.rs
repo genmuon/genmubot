@@ -1,4 +1,5 @@
 //! Personal, shared team, and Bot vaults share metadata and secure detail handling.
+use crate::model::JsonExt;
 use rune::{El, Icon, TextEdit, col, row, text};
 use rune_kit::{ButtonVariant, ControlSize, Kit, TextInput};
 use serde_json::{Value, json};
@@ -146,7 +147,7 @@ impl<'a> Item<'a> {
             id: item["id"].as_str()?,
             kind: Kind::read(item["kind"].as_str()?)?,
             title: item["title"].as_str()?,
-            subtitle: item["subtitle"].as_str().filter(|line| !line.is_empty()),
+            subtitle: item.str_nonempty("subtitle"),
             legacy: false,
             ssh: item.get("ssh").filter(|ssh| ssh.is_array()),
             public_key: item["public_key"]
@@ -157,7 +158,7 @@ impl<'a> Item<'a> {
 }
 
 fn items(answer: &Value) -> Vec<Item<'_>> {
-    let array = |key| answer[key].as_array().into_iter().flatten();
+    let array = |key| answer[key].as_list().iter();
     array("items")
         .filter_map(Item::read)
         .chain(array("secrets").filter_map(|item| {
@@ -516,7 +517,7 @@ fn start_form(s: &mut State, scope: Scope<'_>, item: Item<'_>, existing: bool) {
         s.edits.insert(SECRET.into(), TextEdit::new("").secure());
     }
     if let Some(ssh) = item.ssh {
-        for (row, entry) in ssh.as_array().into_iter().flatten().enumerate() {
+        for (row, entry) in ssh.as_list().iter().enumerate() {
             set_text(
                 s,
                 &ssh_field(row, "name"),
@@ -653,8 +654,7 @@ pub(crate) fn open_chat_form(s: &mut State, bot: &str, kind: Option<Kind>) {
             if !s.hooks.policy().team_vault_available {
                 return;
             }
-            let hooks = std::sync::Arc::clone(&s.hooks);
-            hooks.decorators().open_team_vault(s);
+            s.with_hooks(|h, s| h.decorators().open_team_vault(s));
             set_text(s, SCOPE, "bots");
             set_text(s, BOT, bot);
             read(s);
@@ -1889,7 +1889,7 @@ const BOT_TRIGGER: &str = "vault-bot-picker";
 fn bot_entries(answer: &Value) -> impl Iterator<Item = (&str, &Value)> {
     value_list(&answer["bots"])
         .iter()
-        .filter_map(|bot| Some((bot["id"].as_str().filter(|id| !id.is_empty())?, bot)))
+        .filter_map(|bot| Some((bot.str_nonempty("id")?, bot)))
 }
 
 fn showing_bots(s: &State, team_page: bool) -> bool {
@@ -2489,8 +2489,7 @@ mod oss_tests {
                 .extension_menu_trigger(&s, kind, ADD_MENU)
                 .is_some()
         );
-        let hooks = std::sync::Arc::clone(&s.hooks);
-        hooks.navigation().extension_close_menu(&mut s, kind);
+        s.with_hooks(|h, s| h.navigation().extension_close_menu(s, kind));
         assert_eq!(s.hooks.navigation().extension_active_menu(&s, kind), None);
     }
 }

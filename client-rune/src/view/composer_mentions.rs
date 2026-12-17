@@ -553,12 +553,12 @@ pub(in crate::view) fn sent_chips(s: &State, mentions: &Value, k: &Kit) -> Optio
     if let Some(model) = mentions["model"]["model"].as_str() {
         chips.push((model.to_owned(), Some(tr("模型 · 仅本条"))));
     }
-    for id in mentions["plugins"].as_array().into_iter().flatten() {
+    for id in mentions.list("plugins") {
         if let Some(id) = id.as_str() {
             chips.push((plugin_name(s, id), Some(tr("插件 · 仅本条"))));
         }
     }
-    for widget in mentions["widgets"].as_array().into_iter().flatten() {
+    for widget in mentions.list("widgets") {
         if let Some(name) = widget["name"].as_str() {
             chips.push((name.to_owned(), None));
         }
@@ -819,13 +819,10 @@ pub(super) fn slash_choices(s: &State, called: &Trigger) -> Vec<SlashCommand> {
             .and_then(|value| value["skills"].as_array())
         {
             for skill in skills {
-                let Some(name) = skill["name"].as_str().filter(|v| !v.is_empty()) else {
+                let Some(name) = skill.str_nonempty("name") else {
                     continue;
                 };
-                let title = skill["title"]
-                    .as_str()
-                    .filter(|v| !v.is_empty())
-                    .unwrap_or(name);
+                let title = skill.str_nonempty("title").unwrap_or(name);
                 let summary = skill["summary"].as_str().unwrap_or("");
                 all.push(SlashCommand {
                     id: format!("skill:{name}"),

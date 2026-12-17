@@ -25,8 +25,7 @@ fn open_owner_menu(s: &mut State) {
     s.menu_at = None;
     s.edits.remove(SIGN_OUT_CONFIRM);
     s.panel = Some(OWNER_MENU.into());
-    let hooks = std::sync::Arc::clone(&s.hooks);
-    hooks.navigation().on_surface_opened(s, OWNER_MENU);
+    s.with_hooks(|h, s| h.navigation().on_surface_opened(s, OWNER_MENU));
 }
 
 pub(super) const SIGN_OUT_CONFIRM: &str = "signout-confirm";
@@ -49,9 +48,7 @@ pub(super) fn sign_out_name(s: &State) -> String {
 }
 
 pub(super) fn sign_out(s: &mut State) {
-    if s.edits.remove(SIGN_OUT_CONFIRM).is_none() {
-        s.edits
-            .insert(SIGN_OUT_CONFIRM.into(), rune::TextEdit::new("on"));
+    if s.toggle_edit_flag(SIGN_OUT_CONFIRM) {
         return;
     }
     if s.panel.as_deref() == Some(OWNER_MENU) {
@@ -149,10 +146,11 @@ fn stage_key(
     size: f32,
 ) -> El {
     let button = icon_button_off(key, tr(name), glyph, size, k, !s.ready, |s| {
-        let hooks = std::sync::Arc::clone(&s.hooks);
-        if let Some(company) = hooks.navigation().company_stage() {
-            company.press_key(s);
-        }
+        s.with_hooks(|h, s| {
+            if let Some(company) = h.navigation().company_stage() {
+                company.press_key(s);
+            }
+        });
     })
     .label(tr(name));
     if super::stage::shows(s, super::stage::COMPANY) {
@@ -336,8 +334,7 @@ pub(super) fn add_menu(s: &State) -> super::menu::Menu {
     if s.hooks.session().can_create_team_bot(s) {
         menu = menu.item("bot-add-team", tr("创建团队 Bot"), |s| {
             super::panels::close(s);
-            let hooks = std::sync::Arc::clone(&s.hooks);
-            hooks.navigation().open_new_team_bot(s);
+            s.with_hooks(|h, s| h.navigation().open_new_team_bot(s));
         });
     }
     menu.item("bot-add-room", tr("拉群"), |s| {
@@ -373,9 +370,8 @@ enum Contact {
 const WAITING_TRAY_GROUP: &str = "waiting-approvals-tray";
 
 fn waiting_home(action: &Value) -> &str {
-    action["home"]
-        .as_str()
-        .filter(|id| !id.is_empty())
+    action
+        .str_nonempty("home")
         .or_else(|| action["bot_id"].as_str())
         .unwrap_or_default()
 }
@@ -419,7 +415,7 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
     let bot_by_id: std::collections::HashMap<&str, &Value> = if !s.waiting.is_empty() {
         s.bots
             .iter()
-            .filter_map(|bot| Some((bot["id"].as_str().filter(|id| !id.is_empty())?, bot)))
+            .filter_map(|bot| Some((bot.str_nonempty("id")?, bot)))
             .collect()
     } else {
         std::collections::HashMap::new()
@@ -557,7 +553,7 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
     let mut by_group: std::collections::HashMap<Option<&str>, Vec<usize>> =
         std::collections::HashMap::with_capacity(s.groups.len() + 1);
     for &i in &normal {
-        let gid = s.bots[i]["group_id"].as_str().filter(|v| !v.is_empty());
+        let gid = s.bots[i].str_nonempty("group_id");
         by_group.entry(gid).or_default().push(i);
     }
     let carrying = s.bot_carried.is_some();
@@ -793,8 +789,7 @@ fn guest_banner(s: &State, k: &Kit) -> Option<El> {
                     s.busy,
                     |s| {
                         island_dock::show_workbench(s, BOT);
-                        let hooks = std::sync::Arc::clone(&s.hooks);
-                        hooks.navigation().open_handed_workbench(s, None);
+                        s.with_hooks(|h, s| h.navigation().open_handed_workbench(s, None));
                     },
                 )
                 .self_start(),
@@ -970,15 +965,11 @@ pub(super) fn tray_action_summary(s: &State, action: &Value) -> String {
         let name = request["body"]["name"].as_str().unwrap_or(app);
         return genmubot_client_core::i18n::t("操作 {0}", &[name]);
     }
-    let name = action["connector_name"]
-        .as_str()
-        .filter(|v| !v.is_empty())
+    let name = action
+        .str_nonempty("connector_name")
         .unwrap_or_else(|| super::timeline::approvals::connector(s, connector));
     let doing = super::timeline::approvals::doing(request["method"].as_str().unwrap_or(""), path);
-    if let Some(account) = action["connector_account"]
-        .as_str()
-        .filter(|v| !v.is_empty())
-    {
+    if let Some(account) = action.str_nonempty("connector_account") {
         format!("{name} · {doing} · {account}")
     } else if name.is_empty() {
         doing
@@ -1096,10 +1087,7 @@ fn waiting_tray(s: &State, k: &Kit, indices: &[usize]) -> El {
         let id = action["id"].as_str().unwrap_or("").to_owned();
         let payload_hash = action["payload_hash"].as_str().unwrap_or("").to_owned();
         let home = waiting_home(action).to_owned();
-        let action_bot = action["bot_id"]
-            .as_str()
-            .filter(|b| !b.is_empty())
-            .unwrap_or(&home);
+        let action_bot = action.str_nonempty("bot_id").unwrap_or(&home);
         let team_bot = bot_by_id
             .get(action_bot)
             .is_some_and(|b| b["team"].is_object())
@@ -1115,10 +1103,7 @@ fn waiting_tray(s: &State, k: &Kit, indices: &[usize]) -> El {
             }
             decidable_reject_items.push(item);
         }
-        let thread = action["thread"]
-            .as_str()
-            .filter(|t| !t.is_empty())
-            .map(str::to_owned);
+        let thread = action.str_nonempty("thread").map(str::to_owned);
         let bot_name = bot_by_id
             .get(home.as_str())
             .and_then(|b| b["name"].as_str())
@@ -1484,7 +1469,7 @@ pub(super) fn ordered_visible_bot_ids(s: &State) -> Vec<String> {
     let mut by_group: std::collections::HashMap<Option<&str>, Vec<usize>> =
         std::collections::HashMap::with_capacity(s.groups.len() + 1);
     for &i in &normal {
-        let gid = s.bots[i]["group_id"].as_str().filter(|v| !v.is_empty());
+        let gid = s.bots[i].str_nonempty("group_id");
         by_group.entry(gid).or_default().push(i);
     }
     for gid in
@@ -1646,11 +1631,7 @@ fn landing(s: &State, at: [f32; 2]) -> Option<String> {
 fn carry(line: El, bot: &Value) -> El {
     let id = bot["id"].as_str().unwrap_or("").to_owned();
     let name = bot["name"].as_str().unwrap_or("Bot").to_owned();
-    let now = bot["group_id"]
-        .as_str()
-        .filter(|g| !g.is_empty())
-        .unwrap_or("none")
-        .to_owned();
+    let now = bot.str_nonempty("group_id").unwrap_or("none").to_owned();
     line.on_drag(
         move |s: &mut State, d: &mut rune::Drag, tx: &mut rune::Tx| {
             let zoom = crate::theme::zoom(s);

@@ -1,6 +1,7 @@
 use super::protocol::{Call, Kind, Request};
 use super::providers;
 use super::view::owned_team_counts;
+use crate::model::JsonExt;
 use crate::theme::tr;
 use genmubot_client_core::Reply;
 use rune::{Color, TextEdit};
@@ -174,11 +175,7 @@ impl TeamForm {
 }
 
 pub(super) fn primary_bot(value: &Value) -> Option<&Value> {
-    value["bots"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|bot| bot["main"] == true)
+    value.list("bots").iter().find(|bot| bot["main"] == true)
 }
 
 pub const TERMS_URL: &str = "https://account.genmugame.com/terms/";
@@ -1262,10 +1259,9 @@ impl Onboarding {
                 self.email = TextEdit::new(&email);
                 self.code_recipient = Some(email);
                 self.retry_at = retry_at(&value);
-                self.policies = value["policies"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
+                self.policies = value
+                    .list("policies")
+                    .iter()
                     .filter_map(|p| Some((p["title"].as_str()?.into(), p["body"].as_str()?.into())))
                     .collect();
                 self.policy_open = None;
@@ -1423,17 +1419,15 @@ impl Onboarding {
                     && self.own_models.is_none()
                     && !self.vendor_open
                     && self.main["vendor"].is_null();
-                self.providers = value["providers"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
+                self.providers = value
+                    .list("providers")
+                    .iter()
                     .filter(|item| providers::available(item))
                     .cloned()
                     .collect();
-                self.presets = value["presets"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
+                self.presets = value
+                    .list("presets")
+                    .iter()
                     .filter(|item| {
                         item["id"].as_str().is_some_and(|id| {
                             !id.is_empty() && !matches!(id, "opencode-console" | "vertex")
@@ -1500,36 +1494,33 @@ impl Onboarding {
                     self.vendor_error = Some(error.to_owned());
                     return;
                 }
-                let id = value["id"]
-                    .as_str()
-                    .filter(|id| !id.is_empty())
+                let id = value
+                    .str_nonempty("id")
                     .or_else(|| self.selected_preset().and_then(|p| p["id"].as_str()))
                     .map(str::to_owned);
-                let engine = value["engine"]
-                    .as_str()
-                    .filter(|engine| !engine.is_empty())
+                let engine = value
+                    .str_nonempty("engine")
                     .or_else(|| {
                         id.as_deref()
                             .and_then(|id| self.presets.iter().find(|p| p["id"] == id))
                             .and_then(|p| p["engine"].as_str())
                     })
                     .map(str::to_owned);
-                let hidden: Vec<&str> = value["hidden"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
+                let hidden: Vec<&str> = value
+                    .list("hidden")
+                    .iter()
                     .filter_map(Value::as_str)
                     .collect();
                 let mut available: Vec<&str> = Vec::new();
-                for item in value["models"].as_array().into_iter().flatten() {
-                    if let Some(mid) = item["id"].as_str().filter(|mid| !mid.is_empty())
+                for item in value.list("models") {
+                    if let Some(mid) = item.str_nonempty("id")
                         && !available.contains(&mid)
                     {
                         available.push(mid);
                     }
                 }
-                for item in value["added"].as_array().into_iter().flatten() {
-                    if let Some(mid) = item.as_str().filter(|mid| !mid.is_empty())
+                for item in value.list("added") {
+                    if let Some(mid) = item.as_nonempty_str()
                         && !available.contains(&mid)
                     {
                         available.push(mid);

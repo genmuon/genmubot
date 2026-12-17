@@ -242,16 +242,12 @@ fn confirmation(
         .border(0.5, k.c.border_muted)
         .shadow(8.0, 24.0, rune::Color::BLACK.alpha(0.18))
         .child(
-            super::confirm_dialog::Confirm {
-                title: &title,
-                body: super::confirm_dialog::consequence(k, tr("确认要更换吗？")),
-                confirm: &tr("更换"),
-                danger: false,
-                busy: false,
-                blocked: disabled,
-                cancel_key: "bot-avatar-reroll-cancel",
-                confirm_key: "bot-avatar-reroll-confirm",
-            }
+            super::confirm_dialog::Confirm::ask(
+                k,
+                (&title, &tr("确认要更换吗？"), &tr("更换")),
+                ("bot-avatar-reroll-cancel", "bot-avatar-reroll-confirm"),
+                (false, false, disabled),
+            )
             .build(
                 s,
                 k,
@@ -1072,9 +1068,7 @@ fn tint(
             ],
         )
         .on_press(move |s: &mut State| {
-            if s.edits.remove(&flag).is_none() {
-                s.edits.insert(flag.clone(), TextEdit::new("on"));
-            }
+            s.toggle_edit_flag(&flag);
         });
     if custom && !value.is_empty() {
         wheel = wheel.outline(1.5, 2.0, k.c.text_base);

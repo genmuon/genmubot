@@ -63,7 +63,8 @@ pub(crate) const ROOM: f32 = 8.0;
 fn data() -> &'static Value {
     static DATA: OnceLock<Value> = OnceLock::new();
     DATA.get_or_init(|| {
-        serde_json::from_str(include_str!("../assets/art/bot-art.json")).expect("exported web art")
+        serde_json::from_str(&genmubot_client_core::packed!("bot-art.json"))
+            .expect("exported web art")
     })
 }
 fn color(value: Option<&str>, fallback: &str) -> String {

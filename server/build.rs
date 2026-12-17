@@ -44,13 +44,12 @@ fn localized_assets() {
             .collect();
         setup.insert(locale.to_owned(), Value::Object(lines));
     }
-    let out = env::var_os("OUT_DIR").unwrap();
     // Keep dictionary text inside the script even when a translated line contains HTML.
     let json = Value::Object(setup).to_string().replace('<', "\\u003c");
     let script = fs::read_to_string("src/setup.html")
         .unwrap()
         .replace("/* bundled words */{}", &json);
-    packed::write_if_changed(&Path::new(&out).join("setup.html"), script);
+    packed::pack_bytes("setup.html", script.as_bytes());
     println!("cargo:rerun-if-changed=src/setup.html");
     println!("cargo:rerun-if-changed=src/browser_words.json");
 }
@@ -138,6 +137,22 @@ fn pack_server_dictionaries() {
     }
 }
 
+fn pack_emoji_allowlist() {
+    println!("cargo:rerun-if-changed=../shared/emoji/catalog.json");
+    let entries: Vec<serde_json::Value> =
+        serde_json::from_slice(&fs::read("../shared/emoji/catalog.json").unwrap()).unwrap();
+    let mut lines = Vec::new();
+    for entry in &entries {
+        lines.push(entry[0].as_str().unwrap());
+        if let Some(variants) = entry.get(4).and_then(serde_json::Value::as_array) {
+            for v in variants {
+                lines.push(v[0].as_str().unwrap());
+            }
+        }
+    }
+    packed::pack_bytes("emoji-allowed.txt", lines.join("\n").as_bytes());
+}
+
 fn main() {
     println!("cargo:rerun-if-env-changed=GENMUBOT_EMBED_GIT_STAMP");
     println!("cargo:rerun-if-changed=../shared/packed.rs");
@@ -179,5 +194,11 @@ fn main() {
     );
     localized_assets();
     pack_server_dictionaries();
+    pack_emoji_allowlist();
+    packed::pack("src/cat/manual.md");
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        packed::pack("../helper/windows/bridge.ps1");
+        packed::pack("../helper/windows/runtime.ps1");
+    }
     println!("cargo:rerun-if-changed=build.rs");
 }

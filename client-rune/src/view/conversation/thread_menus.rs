@@ -77,16 +77,11 @@ pub(in crate::view) fn close_thread_panel(s: &State, k: &Kit) -> El {
     if let Some(error) = s.error.as_ref() {
         body = body.child(super::notice::danger(k, error));
     }
-    super::confirm_dialog::Confirm {
-        title: &tr(CLOSE_THREAD_TITLE),
-        body,
-        confirm: &tr("关掉这个对话"),
-        danger: false,
-        busy: s.busy,
-        blocked: !available,
-        cancel_key: "thread-close-cancel",
-        confirm_key: "thread-close-confirm",
-    }
+    super::confirm_dialog::Confirm::body(
+        (&tr(CLOSE_THREAD_TITLE), body, &tr("关掉这个对话")),
+        ("thread-close-cancel", "thread-close-confirm"),
+        (false, s.busy, !available),
+    )
     .build(s, k, super::panels::close, |s: &mut State| {
         if let Some(scope) = s.closing_thread.clone()
             && can_close_target(s, &scope)
@@ -163,25 +158,22 @@ pub(super) fn choice_title(
             "返回"
         });
     };
-    let title = thread["title"]
-        .as_str()
-        .filter(|v| !v.is_empty())
-        .map_or_else(
-            || {
-                tr(if thread["archived"] == true {
-                    "主对话"
-                } else {
-                    "新对话"
-                })
-            },
-            str::to_owned,
-        );
+    let title = thread.str_nonempty("title").map_or_else(
+        || {
+            tr(if thread["archived"] == true {
+                "主对话"
+            } else {
+                "新对话"
+            })
+        },
+        str::to_owned,
+    );
     let title = if thread["archived"] == true {
         format!("{} · {title}", tr("归档"))
     } else {
         title
     };
-    match thread["owner"].as_str().filter(|v| !v.is_empty()) {
+    match thread.str_nonempty("owner") {
         Some(owner) => format!("{owner} · {title}"),
         None => title,
     }

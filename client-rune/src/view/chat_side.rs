@@ -221,11 +221,7 @@ fn files(s: &State) -> Vec<&Value> {
         // What the owner attached, and what a Bot sent as a message of its own.
         .flat_map(|m| {
             let sent = (m["role"] == "file").then_some(&m["file"]);
-            m["attachments"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .chain(sent)
+            m.list("attachments").iter().chain(sent)
         })
         .filter(|file| file["id"].as_str().is_some_and(|id| seen.insert(id)))
         .collect()
@@ -466,10 +462,7 @@ fn bookmarks_section(s: &State, k: &Kit) -> Option<El> {
             preview_raw.to_owned()
         };
         let from = item["from"].as_str().unwrap_or("bot").to_owned();
-        let thread = item["thread"]
-            .as_str()
-            .filter(|t| !t.is_empty())
-            .map(str::to_owned);
+        let thread = item.str_nonempty("thread").map(str::to_owned);
         let hit_bot = bot_id.to_owned();
         let hit_preview = preview.clone();
         let del_bot = bot_id.to_owned();
@@ -651,9 +644,7 @@ fn fold(s: &State, k: &Kit, key: &str, title: String, extra: El, default_open: b
     .hover(crate::theme::hover_fill(k))
     .focus_halo(k, crate::theme::radius::XS)
     .on_press(move |s: &mut State| {
-        if s.edits.remove(&folded).is_none() {
-            s.edits.insert(folded.clone(), rune::TextEdit::default());
-        }
+        s.toggle_edit_flag(&folded);
     });
     (head, open)
 }
@@ -907,10 +898,7 @@ fn context_body(s: &State, k: &Kit, meter: &super::conversation::DevContextMeter
                         .max_lines(1),
                 )
                 .on_press(move |s: &mut State| {
-                    if s.edits.remove(&toggle_key).is_none() {
-                        s.edits
-                            .insert(toggle_key.clone(), rune::TextEdit::default());
-                    }
+                    s.toggle_edit_flag(&toggle_key);
                 });
             list = list.child(head);
             if open {

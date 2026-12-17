@@ -2,7 +2,7 @@
 use super::code_block::CodeBlock;
 use super::*;
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -72,23 +72,11 @@ impl RenderedCacheEntry {
     }
 }
 
-struct RenderedMarkdownCache {
-    entries: HashMap<RenderedCacheKey, RenderedCacheEntry>,
-    order: VecDeque<RenderedCacheKey>,
-    total_bytes: usize,
-    cap: usize,
-    max_bytes: usize,
-}
+struct RenderedMarkdownCache(super::BoundedCache<RenderedCacheKey, RenderedCacheEntry>);
 
 impl RenderedMarkdownCache {
     fn new(cap: usize, max_bytes: usize) -> Self {
-        Self {
-            entries: HashMap::new(),
-            order: VecDeque::new(),
-            total_bytes: 0,
-            cap,
-            max_bytes,
-        }
+        Self(super::BoundedCache::new(cap, max_bytes))
     }
 
     fn get(
@@ -98,7 +86,7 @@ impl RenderedMarkdownCache {
         from: Option<&str>,
         block_keys: &[(usize, String)],
     ) -> Option<El> {
-        self.entries
+        self.0
             .get(key)
             .filter(|entry| entry.matches(source, from, block_keys))
             .map(|entry| entry.el.clone())
@@ -112,8 +100,7 @@ impl RenderedMarkdownCache {
         block_keys: Vec<(usize, String)>,
         el: &El,
     ) {
-        let bytes = source.len();
-        if bytes > SEGMENTS_ENTRY_MAX_BYTES {
+        if source.len() > SEGMENTS_ENTRY_MAX_BYTES {
             return;
         }
         let entry = RenderedCacheEntry {
@@ -122,75 +109,19 @@ impl RenderedMarkdownCache {
             block_keys,
             el: el.clone(),
         };
-        if let Some(old) = self.entries.insert(key, entry) {
-            self.total_bytes = self.total_bytes.saturating_sub(old.source.len());
-            self.total_bytes += bytes;
-        } else {
-            self.order.push_back(key);
-            self.total_bytes += bytes;
-        }
-        while self.entries.len() > self.cap
-            || (self.total_bytes > self.max_bytes && self.entries.len() > 1)
-        {
-            let Some(evict_key) = self.order.pop_front() else {
-                break;
-            };
-            if let Some(old) = self.entries.remove(&evict_key) {
-                self.total_bytes = self.total_bytes.saturating_sub(old.source.len());
-            }
-        }
+        self.0.insert(key, entry, source.len());
     }
 }
 
-#[derive(Default)]
-struct BreakableCache {
-    entries: HashMap<(u64, usize), (Arc<str>, Arc<str>)>,
-    order: VecDeque<(u64, usize)>,
-    total_bytes: usize,
-}
+struct SegmentsCache(super::BoundedCache<SegmentsCacheKey, SegmentsCacheEntry>);
 
-impl BreakableCache {
-    fn get(&self, key: (u64, usize), raw: &str) -> Option<Arc<str>> {
-        self.entries
-            .get(&key)
-            .filter(|(cached_raw, _)| cached_raw.as_ref() == raw)
-            .map(|(_, out)| Arc::clone(out))
+impl Default for SegmentsCache {
+    fn default() -> Self {
+        Self(super::BoundedCache::new(
+            SEGMENTS_CACHE_CAP,
+            SEGMENTS_CACHE_MAX_BYTES,
+        ))
     }
-
-    fn insert(&mut self, key: (u64, usize), raw: Arc<str>, out: Arc<str>) {
-        let bytes = raw.len() + out.len();
-        if bytes > BREAKABLE_CACHE_MAX_BYTES {
-            return;
-        }
-        if let Some((old_raw, old_out)) = self.entries.insert(key, (raw, out)) {
-            self.total_bytes = self
-                .total_bytes
-                .saturating_sub(old_raw.len() + old_out.len());
-            self.total_bytes += bytes;
-        } else {
-            self.order.push_back(key);
-            self.total_bytes += bytes;
-        }
-        while self.entries.len() > BREAKABLE_CACHE_CAP
-            || (self.total_bytes > BREAKABLE_CACHE_MAX_BYTES && self.entries.len() > 1)
-        {
-            let Some(evict_key) = self.order.pop_front() else {
-                break;
-            };
-            if let Some((old_raw, old_out)) = self.entries.remove(&evict_key) {
-                self.total_bytes = self
-                    .total_bytes
-                    .saturating_sub(old_raw.len() + old_out.len());
-            }
-        }
-    }
-}
-
-#[derive(Default)]
-struct SegmentsCache {
-    entries: HashMap<SegmentsCacheKey, SegmentsCacheEntry>,
-    order: VecDeque<SegmentsCacheKey>,
-    total_bytes: usize,
 }
 
 impl SegmentsCache {
@@ -198,34 +129,8 @@ impl SegmentsCache {
         if source.len() > SEGMENTS_ENTRY_MAX_BYTES {
             return Arc::from(segments(source));
         }
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        source.hash(&mut hasher);
-        let key = (hasher.finish(), source.len());
-        if let Some((cached_source, cached_segments)) = self.entries.get(&key)
-            && cached_source.as_ref() == source
-        {
-            return Arc::clone(cached_segments);
-        }
-        let parsed: Arc<[Segment]> = Arc::from(segments(source));
-        let owned: Arc<str> = Arc::from(source);
-        if let Some((old_source, _)) = self.entries.insert(key, (owned, Arc::clone(&parsed))) {
-            self.total_bytes = self.total_bytes.saturating_sub(old_source.len());
-            self.total_bytes += source.len();
-        } else {
-            self.order.push_back(key);
-            self.total_bytes += source.len();
-        }
-        while self.entries.len() > SEGMENTS_CACHE_CAP
-            || (self.total_bytes > SEGMENTS_CACHE_MAX_BYTES && self.entries.len() > 1)
-        {
-            let Some(evict_key) = self.order.pop_front() else {
-                break;
-            };
-            if let Some((old_source, _)) = self.entries.remove(&evict_key) {
-                self.total_bytes = self.total_bytes.saturating_sub(old_source.len());
-            }
-        }
-        parsed
+        self.0
+            .get_or_insert_str(source, |_| 0, |_| Arc::from(segments(source)))
     }
 }
 
@@ -237,7 +142,9 @@ thread_local! {
         const { RefCell::new(None) };
     // Bounded cache for `breakable()` prose segments containing inline code so settled prose
     // before fenced code blocks does not re-run pulldown-cmark on every streaming token.
-    static BREAKABLE_CACHE: RefCell<BreakableCache> = RefCell::new(BreakableCache::default());
+    static BREAKABLE_CACHE: RefCell<super::StrCache<Arc<str>>> = RefCell::new(
+        super::BoundedCache::new(BREAKABLE_CACHE_CAP, BREAKABLE_CACHE_MAX_BYTES),
+    );
     // Bounded cache of rendered `Segment::Markdown` `El` subtrees. `rune-kit`'s internal memo
     // skips caching whenever `on_link` / `on_link_secondary` handlers are attached; caching the
     // rendered `El` here lets unchanged chat messages skip `pulldown-cmark` and tree rebuilds.
@@ -258,19 +165,11 @@ thread_local! {
 }
 
 pub(super) fn clear_cache() {
-    SEGMENTS_CACHE.with(|cache| *cache.borrow_mut() = SegmentsCache::default());
+    SEGMENTS_CACHE.with(|cache| cache.borrow_mut().0.clear());
     STREAMING_SEGMENTS_CACHE.with(|cache| *cache.borrow_mut() = None);
-    BREAKABLE_CACHE.with(|cache| *cache.borrow_mut() = BreakableCache::default());
-    RENDERED_MARKDOWN_CACHE.with(|cache| {
-        *cache.borrow_mut() =
-            RenderedMarkdownCache::new(RENDERED_CACHE_CAP, RENDERED_CACHE_MAX_BYTES);
-    });
-    STREAMING_RENDERED_CACHE.with(|cache| {
-        *cache.borrow_mut() = RenderedMarkdownCache::new(
-            STREAMING_RENDERED_CACHE_CAP,
-            STREAMING_RENDERED_CACHE_MAX_BYTES,
-        );
-    });
+    BREAKABLE_CACHE.with(|cache| cache.borrow_mut().clear());
+    RENDERED_MARKDOWN_CACHE.with(|cache| cache.borrow_mut().0.clear());
+    STREAMING_RENDERED_CACHE.with(|cache| cache.borrow_mut().0.clear());
 }
 
 #[cfg(test)]
@@ -286,13 +185,11 @@ pub(crate) fn markdown_render_misses() -> usize {
 
 #[cfg(test)]
 pub(crate) fn segments_cache_contains(source: &str) -> bool {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    source.hash(&mut hasher);
-    let key = (hasher.finish(), source.len());
+    let key = super::str_cache_key(source);
     SEGMENTS_CACHE.with(|cache| {
         cache
             .borrow()
-            .entries
+            .0
             .get(&key)
             .is_some_and(|(cached, _)| cached.as_ref() == source)
     })
@@ -306,9 +203,7 @@ fn cached_segments_for(source: &str, streaming: bool) -> Arc<[Segment]> {
     if !streaming {
         return cached_segments(source);
     }
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    source.hash(&mut hasher);
-    let key = (hasher.finish(), source.len());
+    let key = super::str_cache_key(source);
     STREAMING_SEGMENTS_CACHE.with(|slot| {
         let mut slot = slot.borrow_mut();
         if let Some((cached_key, (cached_source, cached_segments))) = slot.as_ref()
@@ -412,14 +307,13 @@ fn breakable_cached(source: String) -> Arc<str> {
     if !source.contains('`') {
         return Arc::from(source);
     }
-    let key = (hash_str(&source), source.len());
-    if let Some(hit) = BREAKABLE_CACHE.with(|cache| cache.borrow().get(key, &source)) {
-        return hit;
-    }
-    let raw: Arc<str> = Arc::from(source.as_str());
-    let out: Arc<str> = Arc::from(breakable(source));
-    BREAKABLE_CACHE.with(|cache| cache.borrow_mut().insert(key, raw, Arc::clone(&out)));
-    out
+    BREAKABLE_CACHE.with(|cache| {
+        cache.borrow_mut().get_or_insert_str(
+            &source,
+            |out: &Arc<str>| out.len(),
+            |_| Arc::from(breakable(source.clone())),
+        )
+    })
 }
 
 fn segments(source: &str) -> Vec<Segment> {
@@ -721,9 +615,7 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
                 super::quiet_disclosure(k, key.clone(), tr("目录"), open)
                     .self_start()
                     .on_press(move |s: &mut State| {
-                        if s.edits.remove(&key).is_none() {
-                            s.edits.insert(key.clone(), rune::TextEdit::default());
-                        }
+                        s.toggle_edit_flag(&key);
                     }),
             );
             for (i, (segment, offset, title)) in sections.into_iter().enumerate() {
@@ -792,14 +684,14 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
                     from_hash,
                     block_keys_hash,
                 };
-                let cached = if streaming {
-                    STREAMING_RENDERED_CACHE
-                        .with(|cache| cache.borrow().get(&cache_key, source, from, &block_keys))
+                let render_cache = if streaming {
+                    &STREAMING_RENDERED_CACHE
                 } else {
-                    RENDERED_MARKDOWN_CACHE
-                        .with(|cache| cache.borrow().get(&cache_key, source, from, &block_keys))
+                    &RENDERED_MARKDOWN_CACHE
                 };
-                if let Some(el) = cached {
+                if let Some(el) = render_cache
+                    .with(|cache| cache.borrow().get(&cache_key, source, from, &block_keys))
+                {
                     el
                 } else {
                     #[cfg(test)]
@@ -838,19 +730,11 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
                             }
                         })
                         .render_str(&style, md_src);
-                    if streaming {
-                        STREAMING_RENDERED_CACHE.with(|cache| {
-                            cache
-                                .borrow_mut()
-                                .insert(cache_key, source, from, block_keys, &built);
-                        });
-                    } else {
-                        RENDERED_MARKDOWN_CACHE.with(|cache| {
-                            cache
-                                .borrow_mut()
-                                .insert(cache_key, source, from, block_keys, &built);
-                        });
-                    }
+                    render_cache.with(|cache| {
+                        cache
+                            .borrow_mut()
+                            .insert(cache_key, source, from, block_keys, &built);
+                    });
                     built
                 }
             }
@@ -922,17 +806,17 @@ mod tests {
         for i in 0..(SEGMENTS_CACHE_CAP + 16) {
             let _ = cache.get_or_insert(&format!("entry-{i}"));
         }
-        assert!(cache.entries.len() <= SEGMENTS_CACHE_CAP);
+        assert!(cache.0.len() <= SEGMENTS_CACHE_CAP);
 
         // Byte cap (2 MiB) evicts oldest entries, and entries > 1 MiB bypass caching.
         let mut byte_cache = SegmentsCache::default();
         for i in 0..8 {
             let chunk = format!("{i:04}-{}", "x".repeat(512 * 1024));
             let _ = byte_cache.get_or_insert(&chunk);
-            assert!(byte_cache.total_bytes <= SEGMENTS_CACHE_MAX_BYTES);
-            assert!(byte_cache.entries.len() <= SEGMENTS_CACHE_CAP);
+            assert!(byte_cache.0.total_bytes <= SEGMENTS_CACHE_MAX_BYTES);
+            assert!(byte_cache.0.len() <= SEGMENTS_CACHE_CAP);
         }
-        assert!(byte_cache.entries.len() <= 4);
+        assert!(byte_cache.0.len() <= 4);
 
         let oversized = "y".repeat(SEGMENTS_ENTRY_MAX_BYTES + 1);
         let a = byte_cache.get_or_insert(&oversized);

@@ -1,6 +1,7 @@
 //! Transcript usage, subscription limits and today's activity from the workbench API.
 use super::super::money::{Currency, compact, count};
 use super::{note, tr};
+use crate::model::JsonExt;
 use crate::model::{
     Action, State, USAGE_BUDGET, USAGE_LIMITS, USAGE_RANGES, USAGE_STORAGE, USAGE_TODAY,
     UsageBreakdown, UsageUnit,
@@ -72,10 +73,9 @@ fn chart_is_priced(report: &Value) -> bool {
     // Antigravity reports tokens, not billed spend. When it is present, comparing token usage
     // across providers is meaningful; a cost chart would hide Google completely.
     report["priced"] == true
-        && !report["daily"]
-            .as_array()
-            .into_iter()
-            .flatten()
+        && !report
+            .list("daily")
+            .iter()
             .any(|row| row["provider"] == "antigravity")
 }
 
@@ -94,10 +94,9 @@ fn unpriced_tokens(report: &Value) -> u64 {
     if let Some(n) = report["totals"]["unpriced_tokens"].as_u64() {
         return n;
     }
-    report["models"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    report
+        .list("models")
+        .iter()
         .filter(|m| m["cost"].is_null())
         .map(|m| number(m, "tokens"))
         .sum()
@@ -186,7 +185,7 @@ fn daily(
 ) -> Vec<(String, [Option<f64>; N], Option<f64>)> {
     let first = fixed_range_start(report, today).unwrap_or(NaiveDate::MIN);
     let mut days: std::collections::BTreeMap<NaiveDate, [DailyUsage; N]> = Default::default();
-    for row in report["daily"].as_array().into_iter().flatten() {
+    for row in report.list("daily") {
         let Some(day) = row["day"]
             .as_str()
             .and_then(|day| NaiveDate::parse_from_str(day, "%Y-%m-%d").ok())
@@ -838,7 +837,7 @@ fn overview(s: &State, priced: bool, currency: &Currency<'_>, k: &Kit, width: f3
         }
         // Whose keys the paid part went to. A vendor's models the price list does not have are
         // missing from its amount, which says how many tokens that leaves out.
-        let vendors = report["vendors"].as_array().into_iter().flatten();
+        let vendors = report.list("vendors").iter();
         let vendors = vendors.enumerate().map(|(i, vendor)| -> El {
             let unpriced = number(vendor, "unpriced");
             row()
@@ -919,10 +918,10 @@ fn overview(s: &State, priced: bool, currency: &Currency<'_>, k: &Kit, width: f3
 /// What the vendor of a line paid on a key is called: its name where the report has one, else
 /// whether it is a vendor since deleted or one nothing could tell.
 fn vendor_name(report: &Value, vendor: &Value) -> String {
-    let Some(id) = vendor.as_str().filter(|id| !id.is_empty()) else {
+    let Some(id) = vendor.as_nonempty_str() else {
         return tr("未知供应商");
     };
-    let mut vendors = report["vendors"].as_array().into_iter().flatten();
+    let mut vendors = report.list("vendors").iter();
     vendors
         .find(|row| row["vendor"] == id)
         .and_then(|row| row["name"].as_str())
@@ -1138,9 +1137,8 @@ fn breakdown<H: Host>(h: &H, priced: bool, currency: &Currency<'_>, k: &Kit) -> 
                         let value = figure(bot, priced);
                         let share =
                             value.map_or(0.0, |v| if whole > 0.0 { v / whole } else { 0.0 });
-                        let name = bot["bot_name"]
-                            .as_str()
-                            .filter(|name| !name.is_empty())
+                        let name = bot
+                            .str_nonempty("bot_name")
                             .or_else(|| bot["bot_id"].as_str())
                             .unwrap_or("Bot");
                         let runs = t("{0} 次", &[&count(number(bot, "runs"))]);
@@ -1843,52 +1841,45 @@ fn limit_group(group: &Value, k: &Kit) -> El {
         ))
         .gap(8.0)
         .child(text(name).font(font(k, 13.0, 600.0)).color(k.c.text_base))
-        .children(
-            group["rows"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .enumerate()
-                .map(|(i, value)| {
-                    let (left, low) = left_of(value, k);
-                    let label = value["label"].as_str().unwrap_or("");
-                    let remaining = t("剩 {0}%", &[&left.to_string()]);
-                    // When it resets rides on the window's own line, not one of its own.
-                    let label = match value["reset"].as_str().filter(|reset| !reset.is_empty()) {
-                        Some(reset) => format!("{label} · {reset}"),
-                        None => label.to_owned(),
-                    };
-                    col()
-                        .key(format!("window-{i}"))
+        .children(group.list("rows").iter().enumerate().map(|(i, value)| {
+            let (left, low) = left_of(value, k);
+            let label = value["label"].as_str().unwrap_or("");
+            let remaining = t("剩 {0}%", &[&left.to_string()]);
+            // When it resets rides on the window's own line, not one of its own.
+            let label = match value.str_nonempty("reset") {
+                Some(reset) => format!("{label} · {reset}"),
+                None => label.to_owned(),
+            };
+            col()
+                .key(format!("window-{i}"))
+                .w_full()
+                .gap(6.0)
+                .child(
+                    row()
                         .w_full()
-                        .gap(6.0)
+                        .gap(12.0)
+                        .justify_between()
                         .child(
-                            row()
-                                .w_full()
-                                .gap(12.0)
-                                .justify_between()
-                                .child(
-                                    text(&label)
-                                        .font(font(k, 12.0, 400.0))
-                                        .color(k.c.text_weak)
-                                        .grow(1.0)
-                                        .min_w(0.0)
-                                        .wrap_anywhere(),
-                                )
-                                .child(
-                                    text(&remaining)
-                                        .font(tnum(font(k, 12.0, 500.0)))
-                                        .color(low.unwrap_or(k.c.text_base)),
-                                ),
+                            text(&label)
+                                .font(font(k, 12.0, 400.0))
+                                .color(k.c.text_weak)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .wrap_anywhere(),
                         )
-                        .child(crate::view::parts::progress(
-                            k,
-                            left as f32 / 100.0,
-                            low.unwrap_or(color),
-                            format!("{name} {label}"),
-                        ))
-                }),
-        )
+                        .child(
+                            text(&remaining)
+                                .font(tnum(font(k, 12.0, 500.0)))
+                                .color(low.unwrap_or(k.c.text_base)),
+                        ),
+                )
+                .child(crate::view::parts::progress(
+                    k,
+                    left as f32 / 100.0,
+                    low.unwrap_or(color),
+                    format!("{name} {label}"),
+                ))
+        }))
 }
 
 /// What is left of a window, 0 to 100, and the ink it takes once low.
@@ -1964,18 +1955,13 @@ fn limit_list_with(
                         .shrink(),
                 ),
             )
-            .children(
-                window["reset"]
-                    .as_str()
-                    .filter(|reset| !reset.is_empty())
-                    .map(|reset| {
-                        text(reset)
-                            .font(font(k, 12.0, 400.0))
-                            .color(k.c.text_muted)
-                            .max_lines(1)
-                            .shrink()
-                    }),
-            );
+            .children(window.str_nonempty("reset").map(|reset| {
+                text(reset)
+                    .font(font(k, 12.0, 400.0))
+                    .color(k.c.text_muted)
+                    .max_lines(1)
+                    .shrink()
+            }));
         let figure = row().min_w(figure_min_w).justify_end().child(
             text(remaining(&left.to_string()))
                 .font(figure_font)
@@ -2063,10 +2049,9 @@ fn storage<H: Host>(h: &H, k: &Kit, width: f32) -> El {
     let kinds: Vec<(&str, &str, Color, u64)> = STORAGE_KINDS
         .iter()
         .map(|&(id, name, color)| {
-            let bytes = report["kinds"]
-                .as_array()
-                .into_iter()
-                .flatten()
+            let bytes = report
+                .list("kinds")
+                .iter()
                 .find(|kind| kind["id"] == id)
                 .and_then(|kind| kind["bytes"].as_u64())
                 .unwrap_or_default();

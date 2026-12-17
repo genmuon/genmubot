@@ -1,4 +1,5 @@
 //! General preferences.
+use crate::model::JsonExt;
 use crate::model::{Action, State};
 use rune::{El, TextEdit, col, row, text};
 use rune_kit::{ButtonVariant, ControlSize, Kit};
@@ -534,10 +535,7 @@ pub(in crate::view) fn avatar_dialog(s: &State, k: &Kit, view: [f32; 2]) -> Vec<
     if !is_open(s, "general-avatar-open") {
         return Vec::new();
     }
-    let current = s.boot["owner_avatar"]
-        .as_str()
-        .filter(|value| !value.is_empty())
-        .unwrap_or("🙂");
+    let current = s.boot.str_nonempty("owner_avatar").unwrap_or("🙂");
     let chosen = s
         .edits
         .get("general-avatar")

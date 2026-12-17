@@ -1,4 +1,5 @@
 use super::*;
+use crate::model::JsonExt;
 use crate::model::RoutineChange;
 use crate::theme::FocusHalo as _;
 use serde_json::json;
@@ -216,9 +217,8 @@ pub(in crate::view) fn routine_card(s: &State, k: &Kit, routine: &Value, mode: C
     }
 
     let bot_pill = (mode == CardMode::Center).then(|| {
-        let bot_name = routine["bot_name"]
-            .as_str()
-            .filter(|n| !n.is_empty())
+        let bot_name = routine
+            .str_nonempty("bot_name")
             .or_else(|| bot_value.and_then(|b| b["name"].as_str()))
             .unwrap_or(&bot_id)
             .to_owned();
@@ -495,13 +495,10 @@ pub(in crate::view) fn routine_card(s: &State, k: &Kit, routine: &Value, mode: C
                 let raw_status = run["status"].as_str().unwrap_or("");
                 let status_text = run_status(raw_status);
                 let reply = run["reply"].as_str();
-                let run_error = run["error"].as_str().filter(|e| !e.is_empty());
+                let run_error = run.str_nonempty("error");
                 let duration = run["duration_ms"].as_i64().map(format_duration);
                 let jump_bot = bot_id.clone();
-                let jump_thread = run["thread"]
-                    .as_str()
-                    .filter(|thread| !thread.is_empty())
-                    .map(str::to_owned);
+                let jump_thread = run.str_nonempty("thread").map(str::to_owned);
                 let time_label = run["at"].as_i64().map(|at| match &duration {
                     Some(dur) => format!("{} · {dur}", moment(at)),
                     None => moment(at),

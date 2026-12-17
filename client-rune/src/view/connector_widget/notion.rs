@@ -495,58 +495,21 @@ fn shown(content: &str) -> String {
 
 const SHOWN_CACHE_CAP: usize = 64;
 
-#[derive(Default)]
-struct ShownCache {
-    entries: std::collections::HashMap<(u64, usize), (std::sync::Arc<str>, std::sync::Arc<str>)>,
-    order: std::collections::VecDeque<(u64, usize)>,
-}
-
-impl ShownCache {
-    fn get_or_clean(&mut self, content: &str) -> std::sync::Arc<str> {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        content.hash(&mut h);
-        let key = (h.finish(), content.len());
-        if let Some((cached_src, cached_out)) = self.entries.get(&key)
-            && cached_src.as_ref() == content
-        {
-            return std::sync::Arc::clone(cached_out);
-        }
-        let cleaned: std::sync::Arc<str> = shown(content).into();
-        let existed = self
-            .entries
-            .insert(
-                key,
-                (
-                    std::sync::Arc::from(content),
-                    std::sync::Arc::clone(&cleaned),
-                ),
-            )
-            .is_some();
-        if !existed {
-            self.order.push_back(key);
-        }
-        while self.entries.len() > SHOWN_CACHE_CAP {
-            let Some(evict) = self.order.pop_front() else {
-                break;
-            };
-            self.entries.remove(&evict);
-        }
-        cleaned
-    }
-}
-
 thread_local! {
-    static SHOWN_CACHE: std::cell::RefCell<ShownCache> =
-        std::cell::RefCell::new(ShownCache::default());
+    static SHOWN_CACHE: std::cell::RefCell<crate::view::StrCache<std::sync::Arc<str>>> =
+        std::cell::RefCell::new(crate::view::BoundedCache::with_cap(SHOWN_CACHE_CAP));
 }
 
 pub(in crate::view) fn clear_cache() {
-    SHOWN_CACHE.with(|cache| *cache.borrow_mut() = ShownCache::default());
+    SHOWN_CACHE.with(|cache| cache.borrow_mut().clear());
 }
 
 fn shown_cached(content: &str) -> std::sync::Arc<str> {
-    SHOWN_CACHE.with(|cache| cache.borrow_mut().get_or_clean(content))
+    SHOWN_CACHE.with(|cache| {
+        cache
+            .borrow_mut()
+            .get_or_insert_str(content, |_| 0, |_| shown(content).into())
+    })
 }
 
 pub(crate) fn layer(s: &State, k: &Kit, [width, height]: [f32; 2]) -> Option<El> {
@@ -561,46 +524,25 @@ pub(crate) fn layer(s: &State, k: &Kit, [width, height]: [f32; 2]) -> Option<El>
     );
     let title = t("删除「{0}」？", &[&name]);
     let details = tr("会放进 Notion 的废纸篓，可以在 Notion 里恢复。");
-    let dialog = super::super::confirm_dialog::Confirm {
-        title: &title,
-        body: super::super::confirm_dialog::consequence(k, details.clone()),
-        confirm: &tr("删除"),
-        danger: true,
-        busy: writing(s),
-        blocked: !s.ready,
-        cancel_key: "notion-delete-cancel",
-        confirm_key: "notion-delete-confirm",
-    }
-    .build(
-        s,
-        k,
-        |s| s.connector_widgets.notion.deleting = false,
-        delete,
-    );
-    let w = 400.0_f32.min(width - 32.0).max(1.0);
-    let h = super::super::confirm_dialog::height(s, k, &title, &details, w)
-        .min(height - 32.0)
-        .max(1.0);
-    Some(super::super::panels::modal_overlay(
-        s,
-        k,
-        dialog,
-        super::super::panels::ModalShell {
-            shade_key: None,
-            sheet_key: "notion-delete",
-            role: "alertdialog",
-            label: title,
-            width: w,
-            height: h,
-            fixed_height: true,
-        },
-        [width, height],
-        |s: &mut State| {
-            if !writing(s) {
-                s.connector_widgets.notion.deleting = false;
-            }
-        },
-    ))
+    Some(
+        super::super::confirm_dialog::Confirm::ask(
+            k,
+            (&title, &details, &tr("删除")),
+            ("notion-delete-cancel", "notion-delete-confirm"),
+            (true, writing(s), !s.ready),
+        )
+        .overlay(
+            (s, k, &details),
+            (None, "notion-delete", [width, height]),
+            |s| s.connector_widgets.notion.deleting = false,
+            delete,
+            |s: &mut State| {
+                if !writing(s) {
+                    s.connector_widgets.notion.deleting = false;
+                }
+            },
+        ),
+    )
 }
 
 /// Cached sidebar pages that can serve as a parent for a newly created page.
@@ -611,11 +553,10 @@ fn parent_candidates(s: &State, kind: &str) -> Vec<(String, String)> {
     };
     let mut seen = HashSet::new();
     let mut out = Vec::new();
-    for section in sidebar["sections"].as_array().into_iter().flatten() {
-        for item in section["pages"].as_array().into_iter().flatten() {
-            let Some(id) = item["id"]
-                .as_str()
-                .filter(|id| !id.is_empty())
+    for section in sidebar.list("sections") {
+        for item in section.list("pages") {
+            let Some(id) = item
+                .str_nonempty("id")
                 .or_else(|| item["url"].as_str().filter(|u| u.starts_with("https://")))
             else {
                 continue;
@@ -957,23 +898,13 @@ pub(crate) fn card(s: &State, k: &Kit) -> El {
         (true, Some(Err(status))) => *status,
         (true, None) => col(),
     };
-    col()
-        .key("notion-card")
-        .w_full()
-        .h_full()
-        .min_h(0.0)
-        .child(super::super::reader::head(k, header))
-        .child(super::super::parts::scrollbar(
-            k,
-            col()
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .scroll(ScrollSpec {
-                    stick_bottom: false,
-                })
-                .child(super::super::reader::column(content.child(body))),
-        ))
+    super::super::reader::card_shell(
+        k,
+        "notion-card",
+        super::super::reader::head(k, header),
+        content.child(body),
+        false,
+    )
 }
 
 #[cfg(test)]

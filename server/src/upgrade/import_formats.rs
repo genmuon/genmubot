@@ -97,6 +97,28 @@ impl ParsedFiles {
         self.memory.push((label, stored));
         true
     }
+
+    fn push_imported_source(
+        &mut self,
+        provider: impl Into<String>,
+        raw_title: Option<&str>,
+        sort_ts: i64,
+        messages: Vec<Value>,
+    ) {
+        let title = raw_title
+            .map(first_line)
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| first_line(messages[0]["text"].as_str().unwrap_or("")));
+        self.sources.push(TimestampedSource {
+            sort_ts,
+            source: Source {
+                provider: provider.into(),
+                title,
+                cwd: None,
+                messages,
+            },
+        });
+    }
 }
 
 pub(super) fn safe_label(raw: &str) -> String {
@@ -644,20 +666,7 @@ fn try_parse_community_schema(label: &str, value: &Value, out: &mut ParsedFiles)
                 })
                 .filter(|&t| t > 0)
                 .unwrap_or(last_ts);
-            let title = conv["title"]
-                .as_str()
-                .map(first_line)
-                .filter(|t| !t.is_empty())
-                .unwrap_or_else(|| first_line(messages[0]["text"].as_str().unwrap_or("")));
-            out.sources.push(TimestampedSource {
-                sort_ts,
-                source: Source {
-                    provider: provider.clone(),
-                    title,
-                    cwd: None,
-                    messages,
-                },
-            });
+            out.push_imported_source(&provider, conv["title"].as_str(), sort_ts, messages);
             added = true;
         }
     }
@@ -747,21 +756,12 @@ fn try_parse_chatgpt_conversations(value: &Value, out: &mut ParsedFiles) -> bool
                     .and_then(clamp_unix_secs)
             })
             .unwrap_or(0);
-        let title = conv
-            .get("title")
-            .and_then(Value::as_str)
-            .map(first_line)
-            .filter(|t| !t.is_empty())
-            .unwrap_or_else(|| first_line(messages[0]["text"].as_str().unwrap_or("")));
-        out.sources.push(TimestampedSource {
+        out.push_imported_source(
+            "chatgpt",
+            conv.get("title").and_then(Value::as_str),
             sort_ts,
-            source: Source {
-                provider: "chatgpt".into(),
-                title,
-                cwd: None,
-                messages,
-            },
-        });
+            messages,
+        );
     }
     true
 }
@@ -834,21 +834,12 @@ fn try_parse_claude_conversations(value: &Value, out: &mut ParsedFiles) -> bool 
             .or_else(|| conv.get("created_at").and_then(Value::as_str))
             .map(iso_to_unix)
             .unwrap_or(0);
-        let title = conv
-            .get("name")
-            .and_then(Value::as_str)
-            .map(first_line)
-            .filter(|t| !t.is_empty())
-            .unwrap_or_else(|| first_line(messages[0]["text"].as_str().unwrap_or("")));
-        out.sources.push(TimestampedSource {
+        out.push_imported_source(
+            "claude-web",
+            conv.get("name").and_then(Value::as_str),
             sort_ts,
-            source: Source {
-                provider: "claude-web".into(),
-                title,
-                cwd: None,
-                messages,
-            },
-        });
+            messages,
+        );
     }
     true
 }

@@ -5,75 +5,8 @@ import Foundation
 import ImageIO
 
 extension ComputerUseService {
-    func copyActions(for element: AXUIElement) -> [String]? {
-        var actions: CFArray?
-        let result = AXUIElementCopyActionNames(element, &actions)
-        guard result == .success else {
-            return nil
-        }
-
-        return actions as? [String]
-    }
-
-    func copyChildren(of element: AXUIElement) -> [AXUIElement] {
-        var value: CFTypeRef?
-        let result = AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &value)
-        guard result == .success, let value else {
-            return []
-        }
-
-        return value as? [AXUIElement] ?? []
-    }
-
-    func copyParent(of element: AXUIElement) -> AXUIElement? {
-        var value: CFTypeRef?
-        let result = AXUIElementCopyAttributeValue(element, kAXParentAttribute as CFString, &value)
-        guard result == .success, let value else {
-            return nil
-        }
-
-        return (value as! AXUIElement)
-    }
-
     func stringValue(of element: AXUIElement, attribute: String) -> String? {
-        var value: CFTypeRef?
-        let result = AXUIElementCopyAttributeValue(element, attribute as CFString, &value)
-        guard result == .success, let value else {
-            return nil
-        }
-
-        return value as? String
-    }
-
-    func localFrame(of element: AXUIElement, windowBounds: CGRect?) -> CGRect? {
-        var positionValue: CFTypeRef?
-        var sizeValue: CFTypeRef?
-        let positionResult = AXUIElementCopyAttributeValue(element, kAXPositionAttribute as CFString, &positionValue)
-        let sizeResult = AXUIElementCopyAttributeValue(element, kAXSizeAttribute as CFString, &sizeValue)
-
-        guard
-            positionResult == .success,
-            sizeResult == .success,
-            let positionValue,
-            let sizeValue
-        else {
-            return nil
-        }
-
-        let positionAXValue = positionValue as! AXValue
-        let sizeAXValue = sizeValue as! AXValue
-        var position = CGPoint.zero
-        var size = CGSize.zero
-        guard AXValueGetValue(positionAXValue, .cgPoint, &position), AXValueGetValue(sizeAXValue, .cgSize, &size) else {
-            return nil
-        }
-
-        let frame = CGRect(origin: position, size: size)
-        guard let windowBounds else {
-            return frame
-        }
-
-        return windowRelativeFrame(elementFrame: frame, windowBounds: windowBounds)
+        attributeValue(of: element, attribute: attribute) as? String
     }
 
     func globalPoint(for record: ElementRecord, snapshot: AppSnapshot) throws -> CGPoint? {

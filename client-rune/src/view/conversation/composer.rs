@@ -347,9 +347,7 @@ pub(super) fn latest_editable_turn(s: &State) -> Option<String> {
         return None;
     }
     let status = message["task_status"].as_str();
-    let task = message["task_id"]
-        .as_str()
-        .filter(|task| !task.is_empty())?;
+    let task = message.str_nonempty("task_id")?;
     if matches!(status, Some("queued" | "running")) || message["streaming"] == true {
         return None;
     }

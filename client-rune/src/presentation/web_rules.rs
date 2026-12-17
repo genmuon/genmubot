@@ -1,4 +1,5 @@
 use super::{Value, json, replies::RunModel, string, t};
+use crate::model::JsonExt;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 fn envelope(value: &Value) -> Option<Value> {
@@ -77,10 +78,9 @@ fn message_text(value: &Value) -> String {
 }
 
 fn text_content(message: &Value) -> String {
-    message["content"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    message
+        .list("content")
+        .iter()
         .filter_map(|block| {
             let block = envelope(block)?;
             (block["type"] == "text")
@@ -655,10 +655,9 @@ fn failure_reason(entry: &Value, vendor: bool) -> (String, Option<u16>) {
         .get("error")
         .filter(|value| !value.is_null())
         .unwrap_or(&frame["error"]);
-    let errors = value["errors"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    let errors = value
+        .list("errors")
+        .iter()
         .filter_map(Value::as_str)
         .filter(|text| !text.is_empty())
         .collect::<Vec<_>>()
@@ -968,12 +967,7 @@ pub fn run_steps(entries: &[Value], task: &str) -> Vec<Value> {
                 match value["type"].as_str().unwrap_or("") {
                     "assistant" | "user" => {
                         let message = envelope(&value["message"]).unwrap_or_default();
-                        for (at, block) in message["content"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .enumerate()
-                        {
+                        for (at, block) in message.list("content").iter().enumerate() {
                             let block = envelope(block).unwrap_or_default();
                             let name = block["name"].as_str().unwrap_or("");
                             match block["type"].as_str().unwrap_or("") {
@@ -991,9 +985,8 @@ pub fn run_steps(entries: &[Value], task: &str) -> Vec<Value> {
                                     let short = name.rsplit("__").next().unwrap_or(name);
                                     let kind = step_kind(name, &input);
                                     let browser_tool = browser_tool_name(name);
-                                    let text = block["brief"]
-                                        .as_str()
-                                        .filter(|s| !s.is_empty())
+                                    let text = block
+                                        .str_nonempty("brief")
                                         .map(str::to_owned)
                                         .or_else(|| {
                                             browser_tool
@@ -1027,18 +1020,16 @@ pub fn run_steps(entries: &[Value], task: &str) -> Vec<Value> {
                         {
                             continue;
                         }
-                        let id = item["id"]
-                            .as_str()
-                            .filter(|id| !id.is_empty())
+                        let id = item
+                            .str_nonempty("id")
                             .map_or_else(|| entry["id"].to_string(), str::to_owned);
                         if !steps.iter().any(|(seen, _)| *seen == id) {
                             let name = if what == "mcp_tool_call" { tool } else { what };
                             let input = envelope(&item["arguments"]).unwrap_or_default();
                             let kind = step_kind(name, &input);
                             let browser_tool = browser_tool_name(name);
-                            let text = item["brief"]
-                                .as_str()
-                                .filter(|s| !s.is_empty())
+                            let text = item
+                                .str_nonempty("brief")
                                 .map(str::to_owned)
                                 .or_else(|| {
                                     browser_tool.map(|tool| browser_fallback_text(tool, &input))
@@ -1254,9 +1245,8 @@ pub type Step = (String, String, u64, Vec<String>);
 /// When an entry was written: the engine's event time, else the entry's.
 pub(super) fn event_time(entry: &Value) -> Option<chrono::DateTime<chrono::Utc>> {
     use chrono::{DateTime, NaiveDateTime, Utc};
-    let at = entry["event"]["created_at"]
-        .as_str()
-        .filter(|at| !at.is_empty())
+    let at = entry["event"]
+        .str_nonempty("created_at")
         .or_else(|| entry["created_at"].as_str())?;
     DateTime::parse_from_rfc3339(at)
         .map(|time| time.with_timezone(&Utc))
@@ -1268,9 +1258,8 @@ pub(super) fn event_time(entry: &Value) -> Option<chrono::DateTime<chrono::Utc>>
 
 /// One write of a task list, as (text, status).
 fn written(list: &Value) -> Vec<(String, String)> {
-    list.as_array()
-        .into_iter()
-        .flatten()
+    list.as_list()
+        .iter()
         .filter_map(|step| {
             let text = step["text"].as_str().or(step["content"].as_str())?.trim();
             let status = match step["status"].as_str() {
@@ -1306,7 +1295,7 @@ pub fn plan(entries: &[Value], task: &str) -> Vec<Step> {
         match value["type"].as_str().unwrap_or("") {
             "assistant" => {
                 let message = envelope(&value["message"]).unwrap_or_default();
-                for block in message["content"].as_array().into_iter().flatten() {
+                for block in message.list("content") {
                     let block = envelope(block).unwrap_or_default();
                     if !matches!(block["type"].as_str(), Some("tool_use" | "server_tool_use")) {
                         continue;
@@ -1420,7 +1409,7 @@ pub fn running_step(entries: &[Value], task: &str) -> Option<String> {
             }
             "assistant" | "user" => {
                 let message = envelope(&value["message"]).unwrap_or_default();
-                for block in message["content"].as_array().into_iter().flatten() {
+                for block in message.list("content") {
                     let block = envelope(block).unwrap_or_default();
                     match block["type"].as_str().unwrap_or("") {
                         // Writing the task list is not a step of the work.

@@ -109,12 +109,12 @@ extension ComputerUseService {
         var directChild = element
 
         for _ in 0..<8 {
-            guard let parent = copyParent(of: current) else {
+            guard let parent = copyElement(current, attribute: kAXParentAttribute) else {
                 return nil
             }
 
             if stringValue(of: parent, attribute: kAXRoleAttribute) == kAXListRole as String,
-               isSettable(element: parent, attribute: kAXSelectedChildrenAttribute)
+               isSettable(of: parent, attribute: kAXSelectedChildrenAttribute)
             {
                 return (parent, directChild)
             }
@@ -305,11 +305,11 @@ extension ComputerUseService {
             return nil
         }
 
-        let rawActions = copyActions(for: hitElement) ?? []
+        let rawActions = copyActions(hitElement) ?? []
         return ElementRecord(
             index: -1,
             element: hitElement,
-            localFrame: localFrame(of: hitElement, windowBounds: snapshot.windowBounds),
+            localFrame: resolveLocalFrame(of: hitElement, windowBounds: snapshot.windowBounds),
             rawActions: rawActions,
             prettyActions: rawActions
         )
@@ -326,8 +326,8 @@ extension ComputerUseService {
         }
 
         if let element = record.element,
-           isSettable(element: element, attribute: kAXMainAttribute) ||
-           isSettable(element: element, attribute: kAXFocusedAttribute) {
+           isSettable(of: element, attribute: kAXMainAttribute) ||
+           isSettable(of: element, attribute: kAXFocusedAttribute) {
             return 1
         }
 
@@ -389,13 +389,13 @@ extension ComputerUseService {
         }
 
         var results: [ElementRecord] = []
-        for child in copyChildren(of: element) {
-            let rawActions = copyActions(for: child) ?? []
+        for child in copyArray(element, attribute: kAXChildrenAttribute) ?? [] {
+            let rawActions = copyActions(child) ?? []
             results.append(
                 ElementRecord(
                     index: -1,
                     element: child,
-                    localFrame: localFrame(of: child, windowBounds: windowBounds),
+                    localFrame: resolveLocalFrame(of: child, windowBounds: windowBounds),
                     rawActions: rawActions,
                     prettyActions: rawActions
                 )
@@ -458,15 +458,15 @@ extension ComputerUseService {
         var current = element
 
         for _ in 0..<6 {
-            guard let parent = copyParent(of: current) else {
+            guard let parent = copyElement(current, attribute: kAXParentAttribute) else {
                 return false
             }
 
-            let rawActions = copyActions(for: parent) ?? []
+            let rawActions = copyActions(parent) ?? []
             let candidate = ElementRecord(
                 index: -1,
                 element: parent,
-                localFrame: localFrame(of: parent, windowBounds: snapshot.windowBounds),
+                localFrame: resolveLocalFrame(of: parent, windowBounds: snapshot.windowBounds),
                 rawActions: rawActions,
                 prettyActions: rawActions
             )
@@ -500,7 +500,7 @@ extension ComputerUseService {
         var current = element
 
         for _ in 0..<12 {
-            guard let parent = copyParent(of: current) else {
+            guard let parent = copyElement(current, attribute: kAXParentAttribute) else {
                 return false
             }
 
@@ -552,11 +552,11 @@ extension ComputerUseService {
         var current = element
 
         for _ in 0..<4 {
-            guard let parent = copyParent(of: current) else {
+            guard let parent = copyElement(current, attribute: kAXParentAttribute) else {
                 return nil
             }
 
-            if let frame = localFrame(of: parent, windowBounds: windowBounds),
+            if let frame = resolveLocalFrame(of: parent, windowBounds: windowBounds),
                frame.insetBy(dx: -2, dy: -2).contains(textCenter),
                frame.width >= textFrame.width + 40,
                frame.height >= textFrame.height,

@@ -76,10 +76,7 @@ pub fn open(s: &mut State, which: &'static str) {
     if which == MARKET {
         super::market::sheet::visited(s);
     } else {
-        let hooks = std::sync::Arc::clone(&s.hooks);
-        if let Some(company) = hooks.navigation().company_stage() {
-            company.on_opened(s);
-        }
+        s.with_hooks(|h, s| h.navigation().company_stage().map(|c| c.on_opened(s)));
     }
 }
 
@@ -87,10 +84,7 @@ pub fn close(s: &mut State) {
     if s.stage.open == Some(MARKET) {
         super::market::sheet::leave(s);
     } else {
-        let hooks = std::sync::Arc::clone(&s.hooks);
-        if let Some(company) = hooks.navigation().company_stage() {
-            company.on_closed(s);
-        }
+        s.with_hooks(|h, s| h.navigation().company_stage().map(|c| c.on_closed(s)));
     }
     s.stage.open = None;
     s.stage.reading = false;

@@ -2049,7 +2049,7 @@ fn team_reconnect_keeps_live_edits_until_server_or_workbench_changes() {
     let home = tempfile::tempdir().unwrap();
     let mut prefs = Preferences::load(Some(home.path())).unwrap();
     prefs
-        .save_navigation(&own, &json!({"drafts":{"alpha":"saved chat"}}))
+        .save_snapshot(&own, &json!({"drafts":{"alpha":"saved chat"}}))
         .unwrap();
 
     let (mut state, _, events) = connected();

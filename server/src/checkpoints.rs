@@ -449,7 +449,7 @@ fn describe_change(
         return;
     }
     let deadline = (now + FILE_TIME).min(until);
-    let diff = similar::TextDiff::configure()
+    let diff = genmubot_collab::similar::TextDiff::configure()
         .deadline(deadline)
         .diff_lines(old, new);
     // similar can return approximate edits after its deadline.
@@ -459,7 +459,7 @@ fn describe_change(
     let (mut added, mut removed) = (0, 0);
     for op in diff.ops() {
         let (tag, before, after) = op.as_tag_tuple();
-        if tag != similar::DiffTag::Equal {
+        if tag != genmubot_collab::similar::DiffTag::Equal {
             added += after.len();
             removed += before.len();
         }
@@ -1200,6 +1200,109 @@ fn affected_turns_json(plan: &[(TurnCheckpoint, BTreeSet<String>)]) -> Vec<Value
         .collect()
 }
 
+struct PreparedRollback {
+    project: String,
+    _held: Vec<tokio::sync::OwnedRwLockWriteGuard<()>>,
+    plan: Vec<(TurnCheckpoint, BTreeSet<String>)>,
+    target_thread: String,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_turn_rollback(
+    a: &App,
+    headers: &HeaderMap,
+    bot: &str,
+    task: &str,
+    files: &[String],
+    is_reapply: bool,
+    dry_run: bool,
+    cumulative: bool,
+) -> Result<PreparedRollback, ApiError> {
+    let (who_msg, busy_msg, empty_msg) = if is_reapply {
+        (
+            "这是别人那一轮，只有发起的人和负责人能重新应用",
+            "Bot 正在运行，等它停下再重新应用",
+            "这一轮还没有被撤回的改动",
+        )
+    } else {
+        (
+            "这是别人那一轮，只有发起的人和负责人能撤回",
+            "Bot 正在运行，等它停下再撤回",
+            "这一轮的改动已经撤回过了",
+        )
+    };
+    if a.hooks.policy().shared(a) && !a.hooks.policy().central_bot_allowed(headers, bot) {
+        return Err(unknown("这一轮没有可撤回的改动"));
+    }
+    let project: String = {
+        let c = a.db.lock().unwrap();
+        a.hooks
+            .policy()
+            .not_someone_elses(a, &c, headers, task, who_msg)?;
+        if load_turn_checkpoint(&c, bot, task)?.is_none() {
+            return Err(unknown("这一轮没有可撤回的改动"));
+        }
+        crate::task_context::get(&c, task)?.1
+    };
+    let _held = if dry_run {
+        Vec::new()
+    } else {
+        acquire_project_locks(a, &project, busy_msg)?
+    };
+    let (plan, target_thread) = {
+        let c = a.db.lock().unwrap();
+        a.hooks
+            .policy()
+            .not_someone_elses(a, &c, headers, task, who_msg)?;
+        let target_cp = load_turn_checkpoint(&c, bot, task)?
+            .ok_or_else(|| unknown("这一轮没有可撤回的改动"))?;
+        if is_reapply && target_cp.reverted_files.is_empty() {
+            return Err(conflict(empty_msg));
+        }
+        let turn_path_set: BTreeSet<&str> =
+            target_cp.all_paths.iter().map(String::as_str).collect();
+        for p in files {
+            if !turn_path_set.contains(p.as_str()) {
+                return Err(bad("所选文件不在这一轮的改动里"));
+            }
+        }
+        let source = if files.is_empty() {
+            &target_cp.all_paths
+        } else {
+            files
+        };
+        let target_paths: BTreeSet<String> = source
+            .iter()
+            .filter(|p| target_cp.reverted_files.contains(*p) == is_reapply)
+            .cloned()
+            .collect();
+        if target_paths.is_empty() {
+            return Err(conflict(empty_msg));
+        }
+        if !dry_run {
+            // In a group the turn is a member's run: that Bot is the one that must be idle.
+            let busy: bool = c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM tasks WHERE bot_id=(SELECT bot_id FROM tasks WHERE id=?1)
+                 AND status IN ('queued','running'))",
+                [task],
+                |r| r.get(0),
+            )?;
+            if busy {
+                return Err(conflict(busy_msg));
+            }
+        }
+        let target_thread = crate::bot_workbench::thread_of(&c, task)?;
+        let plan = build_rollback_plan(a, &c, headers, bot, target_cp, target_paths, cumulative)?;
+        (plan, target_thread)
+    };
+    Ok(PreparedRollback {
+        project,
+        _held,
+        plan,
+        target_thread,
+    })
+}
+
 /// `POST /api/bots/{id}/turns/{task}/revert`: the Withdraw on a run's changes.
 /// Supports optional JSON body `{ "files": [...], "cumulative": bool, "dry_run": bool }`.
 pub async fn revert_route(
@@ -1209,87 +1312,21 @@ pub async fn revert_route(
     body: Option<Json<RevertRequest>>,
 ) -> ApiResult {
     let req = body.map(|Json(r)| r).unwrap_or_default();
-    if a.hooks.policy().shared(&a) && !a.hooks.policy().central_bot_allowed(&headers, &bot) {
-        return Err(unknown("这一轮没有可撤回的改动"));
-    }
-    let project: String = {
-        let c = a.db.lock().unwrap();
-        a.hooks.policy().not_someone_elses(
-            &a,
-            &c,
-            &headers,
-            &task,
-            "这是别人那一轮，只有发起的人和负责人能撤回",
-        )?;
-        if load_turn_checkpoint(&c, &bot, &task)?.is_none() {
-            return Err(unknown("这一轮没有可撤回的改动"));
-        }
-        crate::task_context::get(&c, &task)?.1
-    };
-    let _held = if req.dry_run {
-        Vec::new()
-    } else {
-        acquire_project_locks(&a, &project, "Bot 正在运行，等它停下再撤回")?
-    };
-    let (plan, target_thread) = {
-        let c = a.db.lock().unwrap();
-        a.hooks.policy().not_someone_elses(
-            &a,
-            &c,
-            &headers,
-            &task,
-            "这是别人那一轮，只有发起的人和负责人能撤回",
-        )?;
-        let target_cp = load_turn_checkpoint(&c, &bot, &task)?
-            .ok_or_else(|| unknown("这一轮没有可撤回的改动"))?;
-        let turn_path_set: BTreeSet<&str> =
-            target_cp.all_paths.iter().map(String::as_str).collect();
-        let target_paths: BTreeSet<String> = if req.files.is_empty() {
-            target_cp
-                .all_paths
-                .iter()
-                .filter(|p| !target_cp.reverted_files.contains(*p))
-                .cloned()
-                .collect()
-        } else {
-            for p in &req.files {
-                if !turn_path_set.contains(p.as_str()) {
-                    return Err(bad("所选文件不在这一轮的改动里"));
-                }
-            }
-            req.files
-                .iter()
-                .filter(|p| !target_cp.reverted_files.contains(*p))
-                .cloned()
-                .collect()
-        };
-        if target_paths.is_empty() {
-            return Err(conflict("这一轮的改动已经撤回过了"));
-        }
-        if !req.dry_run {
-            // In a group the turn is a member's run: that Bot is the one that must be idle.
-            let busy: bool = c.query_row(
-                "SELECT EXISTS(SELECT 1 FROM tasks WHERE bot_id=(SELECT bot_id FROM tasks WHERE id=?1)
-                 AND status IN ('queued','running'))",
-                [&task],
-                |r| r.get(0),
-            )?;
-            if busy {
-                return Err(conflict("Bot 正在运行，等它停下再撤回"));
-            }
-        }
-        let target_thread = crate::bot_workbench::thread_of(&c, &task)?;
-        let plan = build_rollback_plan(
-            &a,
-            &c,
-            &headers,
-            &bot,
-            target_cp,
-            target_paths,
-            req.cumulative,
-        )?;
-        (plan, target_thread)
-    };
+    let PreparedRollback {
+        project,
+        _held,
+        plan,
+        target_thread,
+    } = prepare_turn_rollback(
+        &a,
+        &headers,
+        &bot,
+        &task,
+        &req.files,
+        false,
+        req.dry_run,
+        req.cumulative,
+    )?;
 
     let root = PathBuf::from(&project);
     let store = store(&a.data_dir(), &root);
@@ -1463,69 +1500,13 @@ async fn reapply_inner(
     body: Option<Json<ReapplyRequest>>,
 ) -> Result<Value, ReapplyError> {
     let req = body.map(|Json(r)| r).unwrap_or_default();
-    if a.hooks.policy().shared(&a) && !a.hooks.policy().central_bot_allowed(&headers, &bot) {
-        return Err(unknown("这一轮没有可撤回的改动").into());
-    }
-    let project: String = {
-        let c = a.db.lock().unwrap();
-        a.hooks.policy().not_someone_elses(
-            &a,
-            &c,
-            &headers,
-            &task,
-            "这是别人那一轮，只有发起的人和负责人能重新应用",
-        )?;
-        if load_turn_checkpoint(&c, &bot, &task)?.is_none() {
-            return Err(unknown("这一轮没有可撤回的改动").into());
-        }
-        crate::task_context::get(&c, &task)?.1
-    };
-    let _held = acquire_project_locks(&a, &project, "Bot 正在运行，等它停下再重新应用")?;
-    let (target_cp, target_paths, target_thread) = {
-        let c = a.db.lock().unwrap();
-        a.hooks.policy().not_someone_elses(
-            &a,
-            &c,
-            &headers,
-            &task,
-            "这是别人那一轮，只有发起的人和负责人能重新应用",
-        )?;
-        let target_cp = load_turn_checkpoint(&c, &bot, &task)?
-            .ok_or_else(|| unknown("这一轮没有可撤回的改动"))?;
-        if target_cp.reverted_files.is_empty() {
-            return Err(conflict("这一轮还没有被撤回的改动").into());
-        }
-        let turn_path_set: BTreeSet<&str> =
-            target_cp.all_paths.iter().map(String::as_str).collect();
-        let target_paths: BTreeSet<String> = if req.files.is_empty() {
-            target_cp.reverted_files.clone()
-        } else {
-            for p in &req.files {
-                if !turn_path_set.contains(p.as_str()) {
-                    return Err(bad("所选文件不在这一轮的改动里").into());
-                }
-            }
-            req.files
-                .iter()
-                .filter(|p| target_cp.reverted_files.contains(*p))
-                .cloned()
-                .collect()
-        };
-        if target_paths.is_empty() {
-            return Err(conflict("这一轮还没有被撤回的改动").into());
-        }
-        let busy: bool = c.query_row(
-            "SELECT EXISTS(SELECT 1 FROM tasks WHERE bot_id=(SELECT bot_id FROM tasks WHERE id=?1)
-             AND status IN ('queued','running'))",
-            [&task],
-            |r| r.get(0),
-        )?;
-        if busy {
-            return Err(conflict("Bot 正在运行，等它停下再重新应用").into());
-        }
-        let target_thread = crate::bot_workbench::thread_of(&c, &task)?;
-        (target_cp, target_paths, target_thread)
-    };
+    let PreparedRollback {
+        project,
+        _held,
+        mut plan,
+        target_thread,
+    } = prepare_turn_rollback(&a, &headers, &bot, &task, &req.files, true, false, false)?;
+    let (target_cp, target_paths) = plan.pop().unwrap();
 
     let root = PathBuf::from(&project);
     let store = store(&a.data_dir(), &root);

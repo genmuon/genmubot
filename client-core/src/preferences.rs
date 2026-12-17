@@ -211,26 +211,15 @@ impl Preferences {
         self.values.get("look")?.get("flowPalette")?.as_str()
     }
 
-    /// Replace the active device navigation snapshot, keeping the saved look.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn save_navigation(
-        &mut self,
-        scope: &PreferenceScope,
-        navigation: &Value,
-    ) -> io::Result<()> {
-        let mut look = self.look();
-        if self.values.get("navigationScope") != Some(&scope.value()) {
-            if let Some(object) = look.as_object_mut() {
-                object.remove("flowPalette");
-            }
-        }
-        self.write(scope, navigation, look)
-    }
-
     /// Save a whole UI snapshot: its navigation for `scope`, and its look for this device.
     pub fn save_snapshot(&mut self, scope: &PreferenceScope, snapshot: &Value) -> io::Result<()> {
-        let look = look_preferences(snapshot);
-        let look = if valid_look(&look) { look } else { self.look() };
+        let mut look = look_preferences(snapshot);
+        if !valid_look(&look) || look.as_object().is_none_or(Map::is_empty) {
+            look = self.look();
+            if self.values.get("navigationScope") != Some(&scope.value()) {
+                look.as_object_mut().map(|o| o.remove("flowPalette"));
+            }
+        }
         self.write(scope, &navigation_preferences(snapshot), look)
     }
 
@@ -352,7 +341,7 @@ mod tests {
             primary: "mac-b".into(),
         };
         profile
-            .save_navigation(
+            .save_snapshot(
                 &a,
                 &serde_json::json!({"modelHistory":[{"model":"version-a"}],"drafts":{"bot":"private-a"},"selected":"bot","selectionBar":["copy","bot:b"],"desktopWidgets":{"timer":{"frame":null}},"dockLayouts":{"writing":{"columns":[["bots"]]}}}),
             )
@@ -382,7 +371,7 @@ mod tests {
         assert_eq!(loaded.navigation(&other_host), serde_json::json!({}));
         let mut profile = loaded;
         profile
-            .save_navigation(&b, &serde_json::json!({"selected":"other"}))
+            .save_snapshot(&b, &serde_json::json!({"selected":"other"}))
             .unwrap();
         assert_eq!(profile.navigation(&a), serde_json::json!({}));
         assert_eq!(
@@ -513,12 +502,12 @@ mod tests {
         let archive = path.with_file_name("desktop-before-workbench.json");
         fs::create_dir(&archive).unwrap();
         let new_draft = json!({"drafts":{"main":"new personal draft"}});
-        assert!(profile.save_navigation(&personal, &new_draft).is_err());
+        assert!(profile.save_snapshot(&personal, &new_draft).is_err());
         assert_eq!(fs::read(&path).unwrap(), original);
         assert_eq!(profile.navigation(&personal), json!({}));
 
         fs::remove_dir(&archive).unwrap();
-        profile.save_navigation(&personal, &new_draft).unwrap();
+        profile.save_snapshot(&personal, &new_draft).unwrap();
         assert_eq!(fs::read(&archive).unwrap(), original);
         assert_eq!(profile.navigation(&personal), new_draft);
 
@@ -529,13 +518,13 @@ mod tests {
         profile.reload().unwrap();
         let second = path.with_file_name("desktop-before-workbench-2.json");
         fs::create_dir(&second).unwrap();
-        assert!(profile.save_navigation(&personal, &new_draft).is_err());
+        assert!(profile.save_snapshot(&personal, &new_draft).is_err());
         assert_eq!(fs::read(&path).unwrap(), edited);
         assert_eq!(fs::read(&archive).unwrap(), original);
         assert_eq!(profile.navigation(&personal), json!({}));
 
         fs::remove_dir(&second).unwrap();
-        profile.save_navigation(&personal, &new_draft).unwrap();
+        profile.save_snapshot(&personal, &new_draft).unwrap();
         assert_eq!(fs::read(&second).unwrap(), edited);
         assert_eq!(fs::read(&archive).unwrap(), original);
     }
@@ -586,10 +575,14 @@ mod tests {
         };
         assert_eq!(profile.navigation(&scope), serde_json::json!({}));
         assert!(profile
-            .save_navigation(&scope, &serde_json::json!({"token":"synthetic"}))
+            .write(
+                &scope,
+                &serde_json::json!({"token":"synthetic"}),
+                Value::Null
+            )
             .is_err());
         profile
-            .save_navigation(&scope, &serde_json::json!({"selected":"new"}))
+            .save_snapshot(&scope, &serde_json::json!({"selected":"new"}))
             .unwrap();
         let written = fs::read_to_string(path).unwrap();
         for old in ["theme", "old-private", "api_key"] {
@@ -612,9 +605,13 @@ mod tests {
             serde_json::json!({"selected":"bot","pending":{},"mailDrafts":{}})
         );
         assert!(profile
-            .save_navigation(&scope, &serde_json::json!({"composerHeight":240}))
+            .write(
+                &scope,
+                &serde_json::json!({"composerHeight":240}),
+                Value::Null
+            )
             .is_err());
-        profile.save_navigation(&scope, &navigation).unwrap();
+        profile.save_snapshot(&scope, &navigation).unwrap();
         assert!(profile.navigation(&scope).get("composerHeight").is_none());
         assert_eq!(NAVIGATION_KEYS.len(), 13);
     }
@@ -699,12 +696,12 @@ mod tests {
             primary: "mac".into(),
         };
         profile
-            .save_navigation(&scope, &serde_json::json!({"selected":"before"}))
+            .save_snapshot(&scope, &serde_json::json!({"selected":"before"}))
             .unwrap();
         fs::remove_dir_all(home.path().join(".genmubot/app")).unwrap();
         fs::write(home.path().join(".genmubot/app"), "blocked").unwrap();
         assert!(profile
-            .save_navigation(&scope, &serde_json::json!({"selected":"after"}))
+            .save_snapshot(&scope, &serde_json::json!({"selected":"after"}))
             .is_err());
         assert_eq!(profile.navigation(&scope)["selected"], "before");
     }
@@ -734,7 +731,7 @@ mod tests {
             profile.look()["glassColors"],
             serde_json::json!(["#3a4fd1"])
         );
-        profile.save_navigation(&b, &serde_json::json!({})).unwrap();
+        profile.save_snapshot(&b, &serde_json::json!({})).unwrap();
         assert_eq!(profile.local_flow_palette(&b), None);
     }
 
@@ -759,7 +756,7 @@ mod tests {
             primary: "mac".into(),
         };
         profile
-            .save_navigation(&b, &serde_json::json!({"selected":"other"}))
+            .save_snapshot(&b, &serde_json::json!({"selected":"other"}))
             .unwrap();
         let loaded = Preferences::load(Some(home.path())).unwrap();
         assert_eq!(

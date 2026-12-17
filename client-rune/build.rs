@@ -59,6 +59,7 @@ fn main() {
     brands(&out);
     for file in [
         "release-notes.json",
+        "assets/art/bot-art.json",
         "assets/progress-lines.json",
         "assets/documents/pdf.js",
         "assets/documents/pdf.cmaps.json",

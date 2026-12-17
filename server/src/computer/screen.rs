@@ -443,37 +443,53 @@ pub(super) const OWNER: [&str; 10] = [
     "files",
 ];
 
-pub(super) fn target(a: &App, id: &str, peer: Option<&crate::hooks::Peer>) -> Result<(), ApiError> {
+fn target_with(
+    a: &App,
+    id: &str,
+    peer: Option<&crate::hooks::Peer>,
+    allow_terminal: bool,
+) -> Result<(), ApiError> {
     if routes::here(a, peer).as_deref() == Some(id) {
         return Err(bad("不能远程控制本设备。"));
     }
     let remotes = a.computers.remotes.lock().unwrap();
     // A helper installed before it could do this says nothing, and stays out.
-    if id != LOCAL && !remotes.get(id).is_some_and(|remote| remote.screen) {
-        return Err(bad("这台电脑还不支持远程屏幕。"));
-    }
-    Ok(())
-}
-
-fn file_target(a: &App, id: &str, peer: Option<&crate::hooks::Peer>) -> Result<(), ApiError> {
-    if routes::here(a, peer).as_deref() == Some(id) {
-        return Err(bad("不能远程控制本设备。"));
-    }
-    let remotes = a.computers.remotes.lock().unwrap();
     if id != LOCAL
         && !remotes
             .get(id)
-            .is_some_and(|remote| remote.screen || remote.terminal)
+            .is_some_and(|remote| remote.screen || (allow_terminal && remote.terminal))
     {
         return Err(bad("这台电脑还不支持远程屏幕。"));
     }
     Ok(())
 }
 
+pub(super) fn target(a: &App, id: &str, peer: Option<&crate::hooks::Peer>) -> Result<(), ApiError> {
+    target_with(a, id, peer, false)
+}
+
+async fn with_active_takeover<T, F>(a: &App, id: &str, run: F) -> Result<T, ApiError>
+where
+    F: std::future::Future<Output = Result<T, ApiError>>,
+{
+    let control = a.computers.control(a, id).map_err(bad)?;
+    let changed = control.held.subscribe();
+    let _turn = control.turn.lock().await;
+    let held = *control.held.borrow();
+    let returning = matches!(
+        *control.looked.lock().unwrap(),
+        Some(ScreenLease::Returning(_))
+    );
+    if !held || returning || changed.has_changed().unwrap_or(true) {
+        return Err(conflict("先接管这台电脑，再操作。"));
+    }
+    run.await
+}
+
 pub use crate::virtual_browser::types::SurfaceButton as Button;
 
 /// Positions are fractions of the screen, so they hold at whatever size the picture was shown.
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, tag = "kind", rename_all = "snake_case")]
 pub enum Input {
     Click {
@@ -671,43 +687,30 @@ pub async fn input(
         return Ok(Json(reply));
     }
     target(&a, &id, peer.as_ref().map(|peer| &peer.0))?;
-    let control = a.computers.control(&a, &id).map_err(bad)?;
-    let changed = control.held.subscribe();
-    let _turn = control.turn.lock().await;
-    let held = *control.held.borrow();
-    let returning = matches!(
-        *control.looked.lock().unwrap(),
-        Some(ScreenLease::Returning(_))
-    );
-    if !held || returning || changed.has_changed().unwrap_or(true) {
-        return Err(conflict("先接管这台电脑，再操作。"));
-    }
     let payload = json!(r);
-    if id != LOCAL {
-        if let Some(channel) = a.computers.direct_control(&id) {
-            match channel.input(payload.clone()).await {
-                Ok(Ok(())) => return Ok(Json(json!({"ok":true}))),
-                Ok(Err((400, msg))) => return Err(bad(msg)),
-                Ok(Err((409, _))) => {
-                    if channel.is_closed() {
-                        a.computers.clear_direct_control(&id);
+    with_active_takeover(&a, &id, async {
+        if id != LOCAL {
+            if let Some(channel) = a.computers.direct_control(&id) {
+                match channel.input(payload.clone()).await {
+                    Ok(Ok(())) => return Ok(Json(json!({"ok":true}))),
+                    Ok(Err((400, msg))) => return Err(bad(msg)),
+                    Ok(Err((409, _))) | Err(_) => {
+                        if channel.is_closed() {
+                            a.computers.clear_direct_control(&id);
+                        }
                     }
-                }
-                Ok(Err((status, msg))) => {
-                    let code =
-                        StatusCode::from_u16(status).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
-                    return Err(ApiError(code, msg));
-                }
-                Err(_) => {
-                    if channel.is_closed() {
-                        a.computers.clear_direct_control(&id);
+                    Ok(Err((status, msg))) => {
+                        let code =
+                            StatusCode::from_u16(status).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
+                        return Err(ApiError(code, msg));
                     }
                 }
             }
         }
-    }
-    helper(&a, &id, "input", payload).await?;
-    Ok(Json(json!({"ok":true})))
+        helper(&a, &id, "input", payload).await?;
+        Ok(Json(json!({"ok":true})))
+    })
+    .await
 }
 
 fn fallback_displays() -> Value {
@@ -780,19 +783,11 @@ pub async fn clipboard(
     }
     target(&a, &id, peer.as_ref().map(|peer| &peer.0))?;
     if r.action == "write" {
-        let control = a.computers.control(&a, &id).map_err(bad)?;
-        let changed = control.held.subscribe();
-        let _turn = control.turn.lock().await;
-        let held = *control.held.borrow();
-        let returning = matches!(
-            *control.looked.lock().unwrap(),
-            Some(ScreenLease::Returning(_))
-        );
-        if !held || returning || changed.has_changed().unwrap_or(true) {
-            return Err(conflict("先接管这台电脑，再操作。"));
-        }
-        helper(&a, &id, "clipboard", json!(r)).await?;
-        return Ok(Json(json!({"ok":true})));
+        return with_active_takeover(&a, &id, async {
+            helper(&a, &id, "clipboard", json!(r)).await?;
+            Ok(Json(json!({"ok":true})))
+        })
+        .await;
     }
     let reply = helper(&a, &id, "clipboard", json!(r)).await?;
     let parsed = text_of(&reply)
@@ -832,7 +827,7 @@ pub async fn files_route(
     // Validate request shape before forwarding.
     let _: files::FileRequest =
         serde_json::from_value(body.clone()).map_err(|_| bad("输入无效"))?;
-    file_target(&a, &id, peer.as_ref().map(|peer| &peer.0))?;
+    target_with(&a, &id, peer.as_ref().map(|peer| &peer.0), true)?;
     if id == LOCAL {
         let out = files::handle_json(body).await.map_err(bad)?;
         return Ok(Json(out));

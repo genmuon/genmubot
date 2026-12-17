@@ -343,7 +343,7 @@ pub async fn calendar(State(a): State<App>, Query(query): Query<CalendarQuery>) 
     ]);
     let events_path = format!("/calendars/{}/events", encode_path_segment(cal_id));
     let list_query = BTreeMap::from([("maxResults".to_owned(), json!(50))]);
-    let (events_reply, list_reply) = futures_util::join!(
+    let (events_reply, list_reply) = tokio::join!(
         read(&a, "calendar", "GET", &events_path, events_query, None),
         read(
             &a,
@@ -563,7 +563,7 @@ pub async fn notion(State(a): State<App>, Query(search): Query<Search>) -> ApiRe
         let tool = tool(name);
         async move { call(tool?, json!({})).await.ok() }
     };
-    let (tabs, teams_reply) = futures_util::join!(reply("get-sidebar-tabs"), reply("get-teams"));
+    let (tabs, teams_reply) = tokio::join!(reply("get-sidebar-tabs"), reply("get-teams"));
     let mut wanted = tabs.as_ref().map(sidebar).unwrap_or_default();
     // Teamspaces Notion would not name are left out; the other sections still come.
     let teams = teams_reply.as_ref().map(joined).unwrap_or_default();

@@ -16,7 +16,38 @@ pub struct Confirm<'a> {
     pub confirm_key: &'a str,
 }
 
-impl Confirm<'_> {
+impl<'a> Confirm<'a> {
+    pub(in crate::view) fn body(
+        (title, body, confirm): (&'a str, El, &'a str),
+        (cancel_key, confirm_key): (&'a str, &'a str),
+        (danger, busy, blocked): (bool, bool, bool),
+    ) -> Self {
+        Self {
+            title,
+            body,
+            confirm,
+            danger,
+            busy,
+            blocked,
+            cancel_key,
+            confirm_key,
+        }
+    }
+
+    pub(in crate::view) fn ask(
+        k: &Kit,
+        (title, details, confirm): (&'a str, &str, &'a str),
+        keys: (&'a str, &'a str),
+        flags: (bool, bool, bool),
+    ) -> Self {
+        let body = if details.is_empty() {
+            el()
+        } else {
+            consequence(k, details.to_owned())
+        };
+        Self::body((title, body, confirm), keys, flags)
+    }
+
     pub fn build(
         self,
         s: &State,
@@ -24,15 +55,19 @@ impl Confirm<'_> {
         cancel: impl Fn(&mut State) + 'static,
         accept: impl Fn(&mut State) + 'static,
     ) -> El {
+        let variant = if self.danger {
+            ButtonVariant::Danger
+        } else {
+            ButtonVariant::Submit
+        };
         let action = crate::theme::Button::new(self.confirm.to_owned())
-            .variant(if self.danger {
-                ButtonVariant::Danger
-            } else {
-                ButtonVariant::Submit
-            })
+            .variant(variant)
             .control_size(ControlSize::Regular)
             .disabled(self.blocked)
-            .loading(self.busy);
+            .loading(self.busy)
+            .on_press(accept)
+            .build(k)
+            .key(self.confirm_key);
         let footer = row()
             .w_full()
             .mt(18.0)
@@ -48,13 +83,10 @@ impl Confirm<'_> {
                     .build(k)
                     .key(self.cancel_key),
             )
-            .child({
-                let action = action.on_press(accept).build(k).key(self.confirm_key);
-                if self.danger {
-                    action
-                } else {
-                    action.default_button()
-                }
+            .child(if self.danger {
+                action
+            } else {
+                action.default_button()
             });
         col()
             .w_full()
@@ -70,6 +102,113 @@ impl Confirm<'_> {
             .child(col().w_full().mt(6.0).gap(10.0).child(self.body))
             .child(el().grow(1.0))
             .child(footer)
+    }
+
+    pub(in crate::view) fn alert(
+        self,
+        s: &State,
+        k: &Kit,
+        cancel: impl Fn(&mut State) + 'static,
+        accept: impl Fn(&mut State) + 'static,
+    ) -> El {
+        let label = self.title.to_owned();
+        self.build(s, k, cancel, accept)
+            .role("alertdialog")
+            .label(label)
+    }
+
+    pub(in crate::view) fn card(
+        self,
+        s: &State,
+        k: &Kit,
+        cancel: impl Fn(&mut State) + 'static,
+        accept: impl Fn(&mut State) + 'static,
+    ) -> El {
+        let label = self.title.to_owned();
+        crate::theme::card(k)
+            .role("alertdialog")
+            .label(label)
+            .child(
+                self.build(s, k, cancel, accept)
+                    .clip_rounded(crate::theme::radius::MD),
+            )
+    }
+
+    fn prompt_or_shell(
+        self,
+        (s, k, details, clamp): (&State, &Kit, &str, bool),
+        (shade_key, sheet_key, [bw, bh]): (Option<&'static str>, &'static str, [f32; 2]),
+        cancel: impl Fn(&mut State) + 'static,
+        accept: impl Fn(&mut State) + 'static,
+    ) -> (El, Option<super::panels::ModalShell>) {
+        let label = self.title.to_owned();
+        let dialog = self.build(s, k, cancel, accept);
+        if super::popout::in_prompt(s) {
+            return (
+                dialog
+                    .key(sheet_key)
+                    .role("alertdialog")
+                    .label(label)
+                    .window_drag(),
+                None,
+            );
+        }
+        let min = if clamp { 1.0 } else { f32::NEG_INFINITY };
+        let width = 400.0_f32.min(bw - 32.0).max(min);
+        let height = height(s, k, &label, details, width).min(bh - 32.0).max(min);
+        (
+            dialog,
+            Some(super::panels::ModalShell {
+                shade_key,
+                sheet_key,
+                role: "alertdialog",
+                label,
+                width,
+                height,
+                fixed_height: true,
+            }),
+        )
+    }
+
+    pub(in crate::view) fn overlay(
+        self,
+        (s, k, details): (&State, &Kit, &str),
+        (shade_key, sheet_key, bounds): (Option<&'static str>, &'static str, [f32; 2]),
+        cancel: impl Fn(&mut State) + 'static,
+        accept: impl Fn(&mut State) + 'static,
+        dismiss: impl Fn(&mut State) + 'static,
+    ) -> El {
+        match self.prompt_or_shell(
+            (s, k, details, true),
+            (shade_key, sheet_key, bounds),
+            cancel,
+            accept,
+        ) {
+            (d, Some(sh)) => super::panels::modal_overlay(s, k, d, sh, bounds, dismiss),
+            (prompt, None) => prompt,
+        }
+    }
+
+    pub(in crate::view) fn layer(
+        self,
+        (s, k, details): (&State, &Kit, &str),
+        (shade_key, sheet_key, anchor): (&'static str, &'static str, &str),
+        (view, reduced): ([f32; 2], bool),
+        cancel: impl Fn(&mut State) + 'static,
+        accept: impl Fn(&mut State) + 'static,
+        dismiss: impl Fn(&mut State) + 'static,
+    ) -> Vec<El> {
+        match self.prompt_or_shell(
+            (s, k, details, false),
+            (Some(shade_key), sheet_key, view),
+            cancel,
+            accept,
+        ) {
+            (d, Some(sh)) => {
+                super::panels::modal_layer(s, k, d, sh, anchor, view, reduced, dismiss).into()
+            }
+            (prompt, None) => vec![prompt],
+        }
     }
 }
 

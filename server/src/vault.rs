@@ -1407,19 +1407,87 @@ pub async fn list(State(a): State<App>, headers: HeaderMap) -> ApiResult {
     .map_err(|_| unavailable())?
 }
 
+fn resolve_vault_target(
+    a: &App,
+    headers: &HeaderMap,
+    bot: Option<&str>,
+    load_candidates: bool,
+) -> Result<(String, String, Vec<CardCandidate>), ApiError> {
+    match bot {
+        Some(bot) => {
+            let c = a.read_db();
+            let scope = bot_owner(a, &c, headers, bot)?;
+            let account = personal(a)?;
+            let candidates = if load_candidates {
+                let bots = std::collections::BTreeSet::from([bot.to_owned()]);
+                query_card_candidates(&c, &bots, Some(bot))?
+            } else {
+                Vec::new()
+            };
+            Ok((scope, account, candidates))
+        }
+        None => {
+            let account = owner(a, headers)?;
+            let candidates = if load_candidates {
+                let c = a.read_db();
+                let bots: std::collections::BTreeSet<String> = personal_bots(&c, None)?
+                    .into_iter()
+                    .map(|(id, _)| id)
+                    .collect();
+                query_card_candidates(&c, &bots, None)?
+            } else {
+                Vec::new()
+            };
+            Ok((account.clone(), account, candidates))
+        }
+    }
+}
+
+async fn read_vault_detail(
+    a: App,
+    headers: HeaderMap,
+    bot: Option<&str>,
+    raw_id: &str,
+) -> Result<Response, ApiError> {
+    let (scope, _, _) = resolve_vault_target(&a, &headers, bot, false)?;
+    let item_id = id(raw_id)?;
+    tokio::task::spawn_blocking(move || store(&a)?.detail(&scope, &item_id))
+        .await
+        .map_err(|_| unavailable())?
+}
+
+async fn mutate_vault(
+    a: App,
+    target: (String, String, Vec<CardCandidate>),
+    raw_id: &str,
+    evict_warm: bool,
+    op: impl FnOnce(&mut Vault, &str, &str) -> Result<(), ApiError> + Send + 'static,
+) -> ApiResult {
+    let (scope, account, candidates) = target;
+    let item_id = id(raw_id)?;
+    let app = a.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), ApiError> {
+        let _guard = vault_lock(&personal_path(&app.data_dir()));
+        let mut vault = store(&app)?;
+        if !candidates.is_empty() {
+            vault.consolidate_card_candidates(&app, &account, &candidates)?;
+        }
+        op(&mut vault, &scope, &item_id)
+    })
+    .await
+    .map_err(|_| unavailable())??;
+    if evict_warm {
+        a.warm_pool.evict_all();
+    }
+    Ok(Json(json!({"ok":true})))
+}
+
 async fn bot_item_detail(
     State(a): State<App>,
     headers: HeaderMap,
     Path((bot, raw_id)): Path<(String, String)>,
 ) -> Result<Response, ApiError> {
-    let owner = {
-        let c = a.read_db();
-        bot_owner(&a, &c, &headers, &bot)?
-    };
-    let item_id = id(&raw_id)?;
-    tokio::task::spawn_blocking(move || store(&a)?.detail(&owner, &item_id))
-        .await
-        .map_err(|_| unavailable())?
+    read_vault_detail(a, headers, Some(&bot), &raw_id).await
 }
 
 async fn save_bot_item(
@@ -1428,31 +1496,13 @@ async fn save_bot_item(
     Path((bot, raw_id)): Path<(String, String)>,
     body: Bytes,
 ) -> ApiResult {
-    let (owner, account, candidates) = {
-        let c = a.read_db();
-        let owner = bot_owner(&a, &c, &headers, &bot)?;
-        let account = personal(&a)?;
-        let bots = std::collections::BTreeSet::from([bot]);
-        let candidates = query_card_candidates(&c, &bots, Some(bots.iter().next().unwrap()))?;
-        (owner, account, candidates)
-    };
+    let target = resolve_vault_target(&a, &headers, Some(&bot), true)?;
     let item = Item::parse_ordinary(&body)?;
-    let id = id(&raw_id)?;
-    let app = a.clone();
-    tokio::task::spawn_blocking(move || -> Result<(), ApiError> {
-        let _guard = vault_lock(&personal_path(&app.data_dir()));
-        let mut vault = store(&app)?;
-        if !candidates.is_empty() {
-            vault.consolidate_card_candidates(&app, &account, &candidates)?;
-        }
-        vault.check_key_name(&owner, &id, &item)?;
-        vault.put(&owner, &id, item, |_, _| Ok(()))?;
-        Ok(())
+    mutate_vault(a, target, &raw_id, true, move |vault, scope, id| {
+        vault.check_key_name(scope, id, &item)?;
+        vault.put(scope, id, item, |_, _| Ok(()))
     })
     .await
-    .map_err(|_| unavailable())??;
-    a.warm_pool.evict_all();
-    Ok(Json(json!({"ok":true})))
 }
 
 async fn remove_bot_item(
@@ -1460,27 +1510,11 @@ async fn remove_bot_item(
     headers: HeaderMap,
     Path((bot, raw_id)): Path<(String, String)>,
 ) -> ApiResult {
-    let (owner, account, candidates) = {
-        let c = a.read_db();
-        let owner = bot_owner(&a, &c, &headers, &bot)?;
-        let account = personal(&a)?;
-        let bots = std::collections::BTreeSet::from([bot]);
-        let candidates = query_card_candidates(&c, &bots, Some(bots.iter().next().unwrap()))?;
-        (owner, account, candidates)
-    };
-    let id = id(&raw_id)?;
-    tokio::task::spawn_blocking(move || -> Result<(), ApiError> {
-        let _guard = vault_lock(&personal_path(&a.data_dir()));
-        let mut vault = store(&a)?;
-        if !candidates.is_empty() {
-            vault.consolidate_card_candidates(&a, &account, &candidates)?;
-        }
-        vault.remove(&owner, &id)?;
-        Ok(())
+    let target = resolve_vault_target(&a, &headers, Some(&bot), true)?;
+    mutate_vault(a, target, &raw_id, false, |vault, scope, id| {
+        vault.remove(scope, id)
     })
     .await
-    .map_err(|_| unavailable())??;
-    Ok(Json(json!({"ok":true})))
 }
 
 async fn detail(
@@ -1488,11 +1522,7 @@ async fn detail(
     headers: HeaderMap,
     Path(raw_id): Path<String>,
 ) -> Result<Response, ApiError> {
-    let owner = owner(&a, &headers)?;
-    let item_id = id(&raw_id)?;
-    tokio::task::spawn_blocking(move || store(&a)?.detail(&owner, &item_id))
-        .await
-        .map_err(|_| unavailable())?
+    read_vault_detail(a, headers, None, &raw_id).await
 }
 
 async fn save(
@@ -1501,56 +1531,20 @@ async fn save(
     Path(raw_id): Path<String>,
     body: Bytes,
 ) -> ApiResult {
-    let owner = owner(&a, &headers)?;
-    let candidates = {
-        let c = a.read_db();
-        let bots: std::collections::BTreeSet<String> = personal_bots(&c, None)?
-            .into_iter()
-            .map(|(id, _)| id)
-            .collect();
-        query_card_candidates(&c, &bots, None)?
-    };
+    let target = resolve_vault_target(&a, &headers, None, true)?;
     let item = Item::parse_ordinary(&body)?;
-    let id = id(&raw_id)?;
-    let app = a.clone();
-    tokio::task::spawn_blocking(move || -> Result<(), ApiError> {
-        let _guard = vault_lock(&personal_path(&app.data_dir()));
-        let mut vault = store(&app)?;
-        if !candidates.is_empty() {
-            vault.consolidate_card_candidates(&app, &owner, &candidates)?;
-        }
-        vault.put(&owner, &id, item, |_, _| Ok(()))?;
-        Ok(())
+    mutate_vault(a, target, &raw_id, true, move |vault, scope, id| {
+        vault.put(scope, id, item, |_, _| Ok(()))
     })
     .await
-    .map_err(|_| unavailable())??;
-    a.warm_pool.evict_all();
-    Ok(Json(json!({"ok":true})))
 }
 
 async fn remove(State(a): State<App>, headers: HeaderMap, Path(raw_id): Path<String>) -> ApiResult {
-    let owner = owner(&a, &headers)?;
-    let candidates = {
-        let c = a.read_db();
-        let bots: std::collections::BTreeSet<String> = personal_bots(&c, None)?
-            .into_iter()
-            .map(|(id, _)| id)
-            .collect();
-        query_card_candidates(&c, &bots, None)?
-    };
-    let id = id(&raw_id)?;
-    tokio::task::spawn_blocking(move || -> Result<(), ApiError> {
-        let _guard = vault_lock(&personal_path(&a.data_dir()));
-        let mut vault = store(&a)?;
-        if !candidates.is_empty() {
-            vault.consolidate_card_candidates(&a, &owner, &candidates)?;
-        }
-        vault.remove(&owner, &id)?;
-        Ok(())
+    let target = resolve_vault_target(&a, &headers, None, true)?;
+    mutate_vault(a, target, &raw_id, false, |vault, scope, id| {
+        vault.remove(scope, id)
     })
     .await
-    .map_err(|_| unavailable())??;
-    Ok(Json(json!({"ok":true})))
 }
 
 #[cfg(test)]

@@ -218,76 +218,7 @@ pub fn parse_surface_input(input_json: &Value) -> Result<SurfaceInput, String> {
             String::deserialize(display).map_err(invalid)?;
         }
     }
-    surface_input(ScreenInput::deserialize(input_json).map_err(invalid)?)
-}
-
-fn surface_input(parsed: ScreenInput) -> Result<SurfaceInput, String> {
-    let input = match parsed {
-        ScreenInput::Click {
-            x,
-            y,
-            right,
-            button,
-            count,
-            ..
-        } => SurfaceInput::Click {
-            x,
-            y,
-            right,
-            button,
-            count,
-        },
-        ScreenInput::Move { x, y, .. } => SurfaceInput::Move { x, y },
-        ScreenInput::MouseDown {
-            x,
-            y,
-            button,
-            count,
-            modifiers,
-            ..
-        } => SurfaceInput::MouseDown {
-            x,
-            y,
-            button,
-            count,
-            modifiers,
-        },
-        ScreenInput::MouseUp {
-            x,
-            y,
-            button,
-            modifiers,
-            ..
-        } => SurfaceInput::MouseUp {
-            x,
-            y,
-            button,
-            modifiers,
-        },
-        ScreenInput::Drag {
-            x, y, to_x, to_y, ..
-        } => SurfaceInput::Drag { x, y, to_x, to_y },
-        ScreenInput::Scroll {
-            x,
-            y,
-            dx,
-            dy,
-            smooth,
-            modifiers,
-            ..
-        } => SurfaceInput::Scroll {
-            x,
-            y,
-            dx,
-            dy,
-            smooth,
-            modifiers,
-        },
-        ScreenInput::Text { text } => SurfaceInput::Text { text },
-        ScreenInput::Key { key } => SurfaceInput::Key { key },
-        ScreenInput::KeyDown { key } => SurfaceInput::KeyDown { key },
-        ScreenInput::KeyUp { key } => SurfaceInput::KeyUp { key },
-    };
+    let input = ScreenInput::deserialize(input_json).map_err(invalid)?;
     validate_surface_input(&input).map_err(|err| err.to_string())?;
     Ok(input)
 }
@@ -298,14 +229,7 @@ pub(crate) async fn handle_screen_input(
     bot_id: &str,
     input: ScreenInput,
 ) -> Result<Value, String> {
-    send_owner_input(surfaces, bot_id, surface_input(input)?).await
-}
-
-async fn send_owner_input(
-    surfaces: &VirtualSurfaceManager,
-    bot_id: &str,
-    input: SurfaceInput,
-) -> Result<Value, String> {
+    validate_surface_input(&input).map_err(|err| err.to_string())?;
     surfaces.touch_owner(bot_id);
     let surface_id = surface_id_for(bot_id);
     let reply = surfaces
@@ -534,6 +458,7 @@ pub async fn execute_browser_tool(
                 right,
                 button: None,
                 count,
+                display: None,
             };
             send_input(input).await?;
             Ok(json!({ "ok": true }))
@@ -592,6 +517,7 @@ mod tests {
                 right: false,
                 button: None,
                 count: 1,
+                display: None,
             }
         );
 
@@ -626,16 +552,25 @@ mod tests {
         let move_event = json!({"kind":"move", "x":0.4, "y":0.6, "display":2});
         assert!(parse_surface_input(&move_event).is_err());
         let screen = ScreenInput::deserialize(&move_event).unwrap();
+        validate_surface_input(&screen).unwrap();
         assert_eq!(
-            surface_input(screen).unwrap(),
-            SurfaceInput::Move { x: 0.4, y: 0.6 }
+            screen,
+            SurfaceInput::Move {
+                x: 0.4,
+                y: 0.6,
+                display: Some("2".into()),
+            }
         );
 
         // Extended pointer/scroll/key variants matching computer::screen::Input.
         assert_eq!(
             parse_surface_input(&json!({"kind": "move", "x": 0.4, "y": 0.6, "display": "main"}))
                 .unwrap(),
-            SurfaceInput::Move { x: 0.4, y: 0.6 }
+            SurfaceInput::Move {
+                x: 0.4,
+                y: 0.6,
+                display: Some("main".into()),
+            }
         );
         assert_eq!(
             parse_surface_input(&json!({
@@ -653,6 +588,7 @@ mod tests {
                 button: SurfaceButton::Middle,
                 count: 1,
                 modifiers: vec!["cmd".into()],
+                display: None,
             }
         );
         assert_eq!(
@@ -668,6 +604,7 @@ mod tests {
                 y: 0.5,
                 button: SurfaceButton::Middle,
                 modifiers: vec![],
+                display: None,
             }
         );
         assert_eq!(
@@ -688,6 +625,7 @@ mod tests {
                 dy: 240.0,
                 smooth: true,
                 modifiers: vec!["ctrl".into()],
+                display: None,
             }
         );
         assert_eq!(

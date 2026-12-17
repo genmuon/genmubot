@@ -5,7 +5,7 @@ use super::super::menu::Menu;
 use super::{action, note, tr};
 use crate::composition::models;
 use crate::model::{
-    Action, CatalogueRead, ModelChangeStatus, ModelTarget, NODE_API_UPGRADE, State,
+    Action, CatalogueRead, JsonExt, ModelChangeStatus, ModelTarget, NODE_API_UPGRADE, State,
     node_catalogue_needs_api_upgrade,
 };
 use crate::theme::FocusHalo as _;
@@ -113,10 +113,8 @@ fn history(s: &State, k: &Kit) -> El {
             .color(k.c.text_base),
         Some(count.to_string()),
         open,
-        move |s: &mut State| {
-            if s.edits.remove(OLDER).is_none() {
-                s.edits.insert(OLDER.into(), rune::TextEdit::new("on"));
-            }
+        |s| {
+            s.toggle_edit_flag(OLDER);
         },
         move || {
             let mut list = col().w_full().gap(4.0);
@@ -754,11 +752,7 @@ fn model_action(s: &State, bot: &Value, body: &Value) -> Action {
 }
 
 fn room_member_ids(bot: &Value) -> impl Iterator<Item = &str> {
-    bot["members"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
+    bot.list("members").iter().filter_map(Value::as_str)
 }
 
 pub(crate) fn chat_model_node_changed(s: &mut State, bot: &str) {
@@ -829,7 +823,7 @@ fn speed_step(s: &State, id: &str) -> Option<(usize, String, ModelTarget, Action
     let groups = catalogue(s, &bot, s.catalogue(Some(id)));
     let current = models::current(&bot, &groups);
     let mut speeds = vec![(None, "标准")];
-    for tier in current["speeds"].as_array().into_iter().flatten() {
+    for tier in current.list("speeds") {
         let Some(value) = tier["id"].as_str() else {
             continue;
         };
@@ -1120,16 +1114,12 @@ pub(in crate::view) fn model_menu(s: &State, k: &Kit, height: f32) -> Menu {
         let details = tr(details);
         let height = crate::view::confirm_dialog::height(s, k, &title, &details, 296.0);
         let id = id.to_owned();
-        let dialog = crate::view::confirm_dialog::Confirm {
-            title: &title,
-            body: crate::view::confirm_dialog::consequence(k, details),
-            confirm: &tr("切换"),
-            danger: false,
-            busy: false,
-            blocked,
-            cancel_key,
-            confirm_key,
-        }
+        let dialog = crate::view::confirm_dialog::Confirm::ask(
+            k,
+            (&title, &details, &tr("切换")),
+            (cancel_key, confirm_key),
+            (false, false, blocked),
+        )
         .build(
             s,
             k,
@@ -1156,14 +1146,9 @@ pub(in crate::view) fn model_menu(s: &State, k: &Kit, height: f32) -> Menu {
         .filter(|group| {
             if recover {
                 group["vendor"].is_null()
-                    || data["vendors"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .any(|vendor| {
-                            vendor["id"] == group["vendor"]
-                                && models::vendor_has_credentials(vendor)
-                        })
+                    || data.list("vendors").iter().any(|vendor| {
+                        vendor["id"] == group["vendor"] && models::vendor_has_credentials(vendor)
+                    })
             } else {
                 !in_tab
                     || (group["provider"] == bot["provider"] && group["vendor"] == bot["vendor"])

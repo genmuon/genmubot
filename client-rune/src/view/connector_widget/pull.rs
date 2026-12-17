@@ -833,10 +833,9 @@ fn byline(s: &State, k: &Kit, pull: &Value, login: &str, when: String) -> El {
 }
 
 fn failed_check_names(pull_data: &Value) -> Vec<String> {
-    pull_data["checks"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    pull_data
+        .list("checks")
+        .iter()
         .filter(|check| check["status"] == "failed")
         .filter_map(|check| check["name"].as_str())
         .filter(|name| !name.trim().is_empty())
@@ -846,12 +845,9 @@ fn failed_check_names(pull_data: &Value) -> Vec<String> {
 
 fn target_bot(s: &State, pull_data: &Value) -> Option<(String, Option<String>)> {
     if let Some(tracker) = super::tracked_bot(pull_data)
-        && let Some(bot_id) = tracker["bot_id"].as_str().filter(|id| !id.is_empty())
+        && let Some(bot_id) = tracker.str_nonempty("bot_id")
     {
-        let thread_id = tracker["thread_id"]
-            .as_str()
-            .filter(|id| !id.is_empty())
-            .map(str::to_owned);
+        let thread_id = tracker.str_nonempty("thread_id").map(str::to_owned);
         return Some((bot_id.to_owned(), thread_id));
     }
     if let Some(selected) = s.selected.as_deref().filter(|id| !id.is_empty()) {
@@ -945,8 +941,8 @@ fn handoff_bots<'a>(s: &'a State, pull: &Pull) -> Vec<(&'a str, &'a str)> {
         .iter()
         .filter(|bot| bot["team"].is_object() == team && !bot["members"].is_array())
         .filter_map(|bot| {
-            let id = bot["id"].as_str().filter(|id| !id.is_empty())?;
-            let name = bot["name"].as_str().filter(|name| !name.is_empty());
+            let id = bot.str_nonempty("id")?;
+            let name = bot.str_nonempty("name");
             Some((id, name.unwrap_or(id)))
         })
         .collect()
@@ -1120,10 +1116,7 @@ fn tracking_bar(k: &Kit, pull_data: &Value) -> Option<El> {
         .map(str::trim)
         .filter(|name| !name.is_empty())
         .unwrap_or("Bot");
-    let thread_id = tracker["thread_id"]
-        .as_str()
-        .filter(|id| !id.is_empty())
-        .map(str::to_owned);
+    let thread_id = tracker.str_nonempty("thread_id").map(str::to_owned);
     let active = tracker["following"] == true || tracker["working"] == true;
     let caption = if active {
         t("由 {0} 自动跟进中", &[bot_name])
@@ -1161,7 +1154,7 @@ fn tracking_bar(k: &Kit, pull_data: &Value) -> Option<El> {
 
 fn tabs_bar(s: &State, k: &Kit, pull: &Pull, pull_data: &Value) -> El {
     let files_count = pull_data["files"].as_u64().unwrap_or(0);
-    let checks_count = pull_data["checks"].as_array().map_or(0, Vec::len);
+    let checks_count = pull_data.list("checks").len();
     let files_label = if files_count > 0 {
         format!("{} ({files_count})", tr("改动文件"))
     } else {
@@ -1264,9 +1257,8 @@ fn thread_card(
         .as_array()
         .and_then(|c| c.first())
         .and_then(|c| c["id"].as_u64());
-    let thread_id = thread["id"]
-        .as_str()
-        .filter(|id| !id.is_empty())
+    let thread_id = thread
+        .str_nonempty("id")
         .map(str::to_owned)
         .or_else(|| root_id.map(|id| id.to_string()));
     let mut head = row().w_full().gap(6.0).center_y().flex_wrap();
@@ -1315,7 +1307,7 @@ fn thread_card(
         ));
     }
     card = card.child(head);
-    for comment in thread["comments"].as_array().into_iter().flatten() {
+    for comment in thread.list("comments") {
         let body = shown(comment["body"].as_str().unwrap_or(""));
         if body.is_empty() {
             continue;
@@ -1408,10 +1400,7 @@ fn actions_bar(s: &State, k: &Kit, pull: &Pull, pull_data: &Value) -> El {
     let has_text = !draft.text.trim().is_empty();
     let repo = pull.repo.clone();
     let number = pull.number;
-    let head_sha = pull_data["head_sha"]
-        .as_str()
-        .filter(|sha| !sha.is_empty())
-        .map(str::to_owned);
+    let head_sha = pull_data.str_nonempty("head_sha").map(str::to_owned);
     let can_merge = is_open_non_draft(pull_data) && head_sha.is_some();
 
     let editor = multiline_editor(
@@ -1612,7 +1601,7 @@ fn discussion_tab(s: &State, k: &Kit, pull: &Pull, pull_data: &Value) -> El {
     let said = |key: &str| pull_data[key].as_str().unwrap_or("").to_owned();
     let count = |key: &str| pull_data[key].as_u64().unwrap_or(0).to_string();
     let mut labels = row().w_full().gaps(6.0, 6.0).flex_wrap();
-    for label in pull_data["labels"].as_array().into_iter().flatten() {
+    for label in pull_data.list("labels") {
         let label = label["label"].as_str().unwrap_or("");
         let tone = match mark(label) {
             Mark::Unreported => continue,
@@ -1660,10 +1649,7 @@ fn discussion_tab(s: &State, k: &Kit, pull: &Pull, pull_data: &Value) -> El {
         page = page.child(sheet(k).child(super::super::markdown::render(s, &body, false, 13.0, k)));
     }
 
-    let reviews = pull_data["reviews"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or_default();
+    let reviews = pull_data.list("reviews");
     if !reviews.is_empty() {
         page = page.child(section_heading(k, "审阅记录"));
         for review in reviews {
@@ -1700,7 +1686,7 @@ fn discussion_tab(s: &State, k: &Kit, pull: &Pull, pull_data: &Value) -> El {
         }
     }
 
-    for comment in pull_data["comments"].as_array().into_iter().flatten() {
+    for comment in pull_data.list("comments") {
         let told = shown(comment["body"].as_str().unwrap_or(""));
         if told.is_empty() {
             continue;
@@ -1728,10 +1714,7 @@ fn inline_editor(s: &State, k: &Kit, pull: &Pull, pull_data: &Value, target: &In
     let blocked = !s.ready || writing(s);
     let draft = s.edit(INLINE_BODY_KEY);
     let has_text = !draft.text.trim().is_empty();
-    let head_sha = pull_data["head_sha"]
-        .as_str()
-        .filter(|sha| !sha.is_empty())
-        .map(str::to_owned);
+    let head_sha = pull_data.str_nonempty("head_sha").map(str::to_owned);
     let writable = can_write(s, pull) && head_sha.is_some();
     let handoff = can_handoff(s, pull, pull_data);
 
@@ -1879,7 +1862,7 @@ fn diff_block(
             threads_by_target.entry((side, n)).or_default().push(ti);
         }
     }
-    let head_sha = pull_data["head_sha"].as_str().filter(|sha| !sha.is_empty());
+    let head_sha = pull_data.str_nonempty("head_sha");
     let can_comment = (can_write(s, pull) && head_sha.is_some()) || can_handoff(s, pull, pull_data);
     let mut matched_threads: HashSet<usize> = HashSet::new();
     let mut rows = diff::render_body(k, patch, true, |parsed, idx, line, mut shown_row| {
@@ -2084,12 +2067,12 @@ fn files_tab(s: &State, k: &Kit, pull: &Pull, pull_data: &Value, private: bool) 
 
     for (idx, file) in all_files.iter().enumerate() {
         let file_path = file["path"].as_str().unwrap_or("");
-        let prev_path = file["previous_path"].as_str().filter(|p| !p.is_empty());
+        let prev_path = file.str_nonempty("previous_path");
         let status = file["status"].as_str().unwrap_or("modified");
         let additions = file["additions"].as_u64().unwrap_or(0);
         let deletions = file["deletions"].as_u64().unwrap_or(0);
         let binary = file["binary"] == true;
-        let patch = file["patch"].as_str().filter(|p| !p.is_empty());
+        let patch = file.str_nonempty("patch");
         let expanded = !pull.collapsed_files.contains(file_path);
 
         let file_threads: Vec<&Value> = threads
@@ -2348,10 +2331,7 @@ fn header_preview(s: &State, k: &Kit, pull: &Pull, pull_data: &Value) -> Option<
     }
     match data["preview"]["status"].as_str()? {
         "ready" => {
-            let head_sha = data["head_sha"]
-                .as_str()
-                .filter(|sha| !sha.is_empty())?
-                .to_owned();
+            let head_sha = data.str_nonempty("head_sha")?.to_owned();
             crate::view::changes::preview_url(&data["preview"])?;
             Some(super::super::panels::small_primary(
                 k,
@@ -2456,26 +2436,16 @@ pub(crate) fn card(s: &State, k: &Kit) -> El {
         Err(status) => *status,
     };
 
-    col()
-        .key("pull-card")
-        .w_full()
-        .h_full()
-        .min_h(0.0)
-        .child(match tabs {
+    super::super::reader::card_shell(
+        k,
+        "pull-card",
+        match tabs {
             Some(tabs) => col().w_full().child(header).child(tabs),
             None => super::super::reader::head(k, header),
-        })
-        .child(super::super::parts::scrollbar(
-            k,
-            col()
-                .grow(1.0)
-                .min_h(0.0)
-                .instant_changes()
-                .scroll(ScrollSpec {
-                    stick_bottom: false,
-                })
-                .child(super::super::reader::column(body)),
-        ))
+        },
+        body,
+        true,
+    )
 }
 
 #[cfg(test)]

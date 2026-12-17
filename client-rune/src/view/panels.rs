@@ -1,6 +1,6 @@
 //! Workbench sheets. Only connected actions are offered.
 use super::{copy, vault};
-use crate::model::{Action, State};
+use crate::model::{Action, JsonExt, State};
 use crate::theme::{FocusHalo as _, tr};
 use genmubot_client_core::i18n::t;
 use rune::{El, ScrollSpec, TextEdit, col, el, row, text};
@@ -164,78 +164,26 @@ pub fn settings_row(label: &str, trailing: El, k: &Kit) -> El {
         .child(row().grow(1.0).min_w(0.0).justify_end().child(trailing))
 }
 
-pub fn action(
-    k: &Kit,
-    key: &str,
-    label: &str,
-    disabled: bool,
-    f: impl Fn(&mut State) + 'static,
-) -> El {
-    button(
-        k,
-        key,
-        label,
-        ButtonVariant::Neutral,
-        ControlSize::Regular,
-        disabled,
-        f,
-    )
+macro_rules! panel_buttons {
+    ($($(#[$m:meta])* $name:ident($variant:ident, $size:ident, $def:literal);)*) => {$(
+        $(#[$m])*
+        pub fn $name(k: &Kit, key: &str, label: &str, disabled: bool, f: impl Fn(&mut State) + 'static) -> El {
+            plain(k, key, label, ButtonVariant::$variant, ControlSize::$size, disabled, f, $def)
+        }
+    )*};
 }
-
-/// `action` for a Cancel beside a dialog's primary: the Ghost look of `confirm_dialog`.
-pub fn ghost_action(
-    k: &Kit,
-    key: &str,
-    label: &str,
-    disabled: bool,
-    f: impl Fn(&mut State) + 'static,
-) -> El {
-    button(
-        k,
-        key,
-        label,
-        ButtonVariant::Ghost,
-        ControlSize::Regular,
-        disabled,
-        f,
-    )
-}
-
-/// A row's own button: Button size="sm".
-pub fn small_action(
-    k: &Kit,
-    key: &str,
-    label: &str,
-    disabled: bool,
-    f: impl Fn(&mut State) + 'static,
-) -> El {
-    button(
-        k,
-        key,
-        label,
-        ButtonVariant::Neutral,
-        ControlSize::Small,
-        disabled,
-        f,
-    )
-}
-
-pub fn small_primary(
-    k: &Kit,
-    key: &str,
-    label: &str,
-    disabled: bool,
-    f: impl Fn(&mut State) + 'static,
-) -> El {
-    button(
-        k,
-        key,
-        label,
-        ButtonVariant::Submit,
-        ControlSize::Small,
-        disabled,
-        f,
-    )
+panel_buttons! {
+    action(Neutral, Regular, false);
+    /// `action` for a Cancel beside a dialog's primary: the Ghost look of `confirm_dialog`.
+    ghost_action(Ghost, Regular, false);
+    /// A row's own button: Button size="sm".
+    small_action(Neutral, Small, false);
+    small_primary(Submit, Small, false);
+    /// A toolbar key beside the page's coloured one: its words, no colour of its own.
+    quiet_action(Ghost, Small, false);
+    primary(Submit, Regular, false);
+    /// `primary` that Return presses too, from any box of its form.
+    submit(Submit, Regular, true);
 }
 
 /// A page's action key, drawn as the stage's close key is: a glyph on a rounded square, its
@@ -288,25 +236,6 @@ pub fn primary_key_tx(
     if disabled { e } else { e.on_press(f) }
 }
 
-/// A toolbar key beside the page's coloured one: its words, no colour of its own.
-pub fn quiet_action(
-    k: &Kit,
-    key: &str,
-    label: &str,
-    disabled: bool,
-    f: impl Fn(&mut State) + 'static,
-) -> El {
-    button(
-        k,
-        key,
-        label,
-        ButtonVariant::Ghost,
-        ControlSize::Small,
-        disabled,
-        f,
-    )
-}
-
 /// An icon key's one size, the stage's close key's: a page's action keys stand beside it.
 /// Liquid Glass UI's compact row: every key of a panel row is 32pt tall.
 pub const KEY: f32 = 32.0;
@@ -337,6 +266,47 @@ pub fn search_well(s: &State, k: &Kit, key: &str, name: &str, trailing: Vec<El>)
     search_well_with(s, k, key, name, trailing, |input| input)
 }
 
+fn bound_text_input(
+    s: &State,
+    k: &Kit,
+    key: &str,
+    name: &str,
+    initial: &str,
+    height: f32,
+    configure: impl FnOnce(TextInput) -> TextInput,
+) -> (El, bool) {
+    let current = s
+        .edits
+        .get(key)
+        .cloned()
+        .unwrap_or_else(|| TextEdit::new(initial));
+    let (edited, init) = (key.to_owned(), initial.to_owned());
+    let field = configure(
+        TextInput::new(&current)
+            .label(tr(name))
+            .width(None)
+            .height(height)
+            .on_edit(move |s: &mut State| {
+                s.edits
+                    .entry(edited.clone())
+                    .or_insert_with(|| TextEdit::new(&init))
+            }),
+    )
+    .plain()
+    .build(k);
+    #[cfg(target_os = "android")]
+    let field = {
+        let (held, init) = (key.to_owned(), initial.to_owned());
+        field.on_secondary_press(move |s: &mut State, at, _| {
+            s.edits
+                .entry(held.clone())
+                .or_insert_with(|| TextEdit::new(&init));
+            super::context_menu::open(s, super::context_menu::Target::Field(held.clone()), at)
+        })
+    };
+    (field, current.focused)
+}
+
 /// [`search_well`], the field set up further: what Enter does, say.
 pub fn search_well_with(
     s: &State,
@@ -346,87 +316,12 @@ pub fn search_well_with(
     trailing: Vec<El>,
     configure: impl FnOnce(TextInput) -> TextInput,
 ) -> El {
-    let current = s
-        .edits
-        .get(key)
-        .cloned()
-        .unwrap_or_else(|| TextEdit::new(""));
-    let edited = key.to_owned();
-    let field = configure(TextInput::new(&current))
-        .label(tr(name))
-        .placeholder(tr(name))
-        .width(None)
-        .height(TOOLBAR)
-        .leading_icon(&super::icons::SEARCH)
-        .on_edit(move |s: &mut State| {
-            s.edits
-                .entry(edited.clone())
-                .or_insert_with(|| TextEdit::new(""))
-        })
-        .plain()
-        .build(k);
-    // A phone has no right click: a long press opens cut, copy, paste, as [`input_well`]'s does.
-    #[cfg(target_os = "android")]
-    let field = {
-        let held = key.to_owned();
-        field.on_secondary_press(move |s: &mut State, at, _| {
-            s.edits
-                .entry(held.clone())
-                .or_insert_with(|| TextEdit::new(""));
-            super::context_menu::open(s, super::context_menu::Target::Field(held.clone()), at)
-        })
-    };
-    filter_well(k, field, current.focused, trailing).key(format!("field-{key}"))
-}
-
-pub fn primary(
-    k: &Kit,
-    key: &str,
-    label: &str,
-    disabled: bool,
-    f: impl Fn(&mut State) + 'static,
-) -> El {
-    button(
-        k,
-        key,
-        label,
-        ButtonVariant::Submit,
-        ControlSize::Regular,
-        disabled,
-        f,
-    )
-}
-
-fn button(
-    k: &Kit,
-    key: &str,
-    label: &str,
-    variant: ButtonVariant,
-    size: ControlSize,
-    disabled: bool,
-    f: impl Fn(&mut State) + 'static,
-) -> El {
-    plain(k, key, label, variant, size, disabled, f, false)
-}
-
-/// `primary` that Return presses too, from any box of its form.
-pub fn submit(
-    k: &Kit,
-    key: &str,
-    label: &str,
-    disabled: bool,
-    f: impl Fn(&mut State) + 'static,
-) -> El {
-    plain(
-        k,
-        key,
-        label,
-        ButtonVariant::Submit,
-        ControlSize::Regular,
-        disabled,
-        f,
-        true,
-    )
+    let (field, focused) = bound_text_input(s, k, key, name, "", TOOLBAR, |input| {
+        configure(input)
+            .placeholder(tr(name))
+            .leading_icon(&super::icons::SEARCH)
+    });
+    filter_well(k, field, focused, trailing).key(format!("field-{key}"))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -498,35 +393,8 @@ pub fn input_well(
     initial: &str,
     configure: impl FnOnce(TextInput) -> TextInput,
 ) -> El {
-    let current = s
-        .edits
-        .get(key)
-        .cloned()
-        .unwrap_or_else(|| TextEdit::new(initial));
-    let initial = initial.to_string();
-    let field_key = format!("field-{key}");
-    let key = key.to_owned();
-    #[cfg(target_os = "android")]
-    let (held_key, held_initial) = (key.clone(), initial.clone());
-    let input = TextInput::new(&current)
-        .label(tr(name))
-        .width(None)
-        .height(32.0)
-        .on_edit(move |s: &mut State| {
-            s.edits
-                .entry(key.to_owned())
-                .or_insert_with(|| TextEdit::new(&initial))
-        });
-    let field =
-        crate::theme::well(k, configure(input).plain().build(k), current.focused).key(field_key);
-    #[cfg(target_os = "android")]
-    let field = field.on_secondary_press(move |s: &mut State, at, _| {
-        s.edits
-            .entry(held_key.clone())
-            .or_insert_with(|| TextEdit::new(&held_initial));
-        super::context_menu::open(s, super::context_menu::Target::Field(held_key.clone()), at)
-    });
-    field
+    let (field, focused) = bound_text_input(s, k, key, name, initial, 32.0, configure);
+    crate::theme::well(k, field, focused).key(format!("field-{key}"))
 }
 
 pub fn value(s: &State, key: &str, fallback: &str) -> String {
@@ -578,10 +446,9 @@ pub fn step_back(s: &mut State) -> bool {
     if s.panel.as_deref() == Some(routines::PAGE) && routines::step_back(s) {
         return true;
     }
-    if s.panel.as_deref() == Some(storage::PAGE) && {
-        let hooks = std::sync::Arc::clone(&s.hooks);
-        hooks.navigation().primary_server_step_back(s)
-    } {
+    if s.panel.as_deref() == Some(storage::PAGE)
+        && s.with_hooks(|h, s| h.navigation().primary_server_step_back(s))
+    {
         return true;
     }
     let before = s.edits.len();
@@ -591,10 +458,7 @@ pub fn step_back(s: &mut State) -> bool {
         s.usage.budget_error = None;
     }
     appearance::close_colour_card(s);
-    {
-        let hooks = std::sync::Arc::clone(&s.hooks);
-        hooks.navigation().team_put_away_questions(s);
-    }
+    s.with_hooks(|h, s| h.navigation().team_put_away_questions(s));
     s.edits.remove(storage::PICKED);
     s.edits.remove(super::SELECT_OPEN);
     connections::put_away_questions(s) || had_confirm || had_budget_edit || s.edits.len() != before
@@ -619,13 +483,9 @@ pub fn close(s: &mut State) {
         Some(super::connector_widget::calendar::CARD) => {
             return super::connector_widget::calendar::close(s);
         }
-        Some("account" | "appearance") => {
-            let hooks = std::sync::Arc::clone(&s.hooks);
-            hooks.session().account_reset(s);
-        }
+        Some("account" | "appearance") => s.with_hooks(|h, s| h.session().account_reset(s)),
         Some(OWNED_TEAMS_PAGE) => {
-            let hooks = std::sync::Arc::clone(&s.hooks);
-            hooks.navigation().team_cards_put_away(s);
+            s.with_hooks(|h, s| h.navigation().team_cards_put_away(s));
             choose_owned_team_settings(s, None);
         }
         Some("providers") => providers::clear_node_edits(s),
@@ -675,10 +535,7 @@ pub fn close(s: &mut State) {
         return;
     }
     // A question left open goes with the sheet, so Escape never has a hidden one to put away.
-    {
-        let hooks = std::sync::Arc::clone(&s.hooks);
-        hooks.navigation().primary_server_clear(s);
-    }
+    s.with_hooks(|h, s| h.navigation().primary_server_clear(s));
     step_back(s);
     s.panel = None;
     s.edits.remove("settings-mobile-reading");
@@ -735,8 +592,7 @@ pub fn open_owned_teams(s: &mut State) {
 }
 
 pub fn choose_owned_team_settings(s: &mut State, id: Option<String>) {
-    let hooks = std::sync::Arc::clone(&s.hooks);
-    hooks.navigation().set_owned_team_settings(s, id);
+    s.with_hooks(|h, s| h.navigation().set_owned_team_settings(s, id));
 }
 
 /// The first-run server chooser opens available teams and lets the owner resume a reserved deletion.
@@ -748,7 +604,7 @@ pub(crate) fn owned_team_rows(
     retry_deletion: fn(&mut State, String, bool),
 ) -> El {
     let mut rows = Vec::new();
-    for team in directory["teams"].as_array().into_iter().flatten() {
+    for team in directory.list("teams") {
         let (Some(id), Some(name)) = (team["id"].as_str(), team["name"].as_str()) else {
             continue;
         };
@@ -808,24 +664,21 @@ pub(crate) fn confirm_offline_team_removal(
     cancel: impl Fn(&mut State) + 'static,
     accept: impl Fn(&mut State) + 'static,
 ) -> El {
-    use super::confirm_dialog::{Confirm, consequence};
+    use super::confirm_dialog::Confirm;
     let title = t("删除「{0}」？", &[name]);
     let details = tr(
         "团队服务器现在连不上，上面的资料不会被清空，需要你自己到那台机器上删除。这个团队会从账号里删除，无法恢复。",
     );
-    Confirm {
-        title: &title,
-        body: consequence(k, details),
-        confirm: &tr("删除团队"),
-        danger: true,
-        busy: false,
-        blocked: false,
-        cancel_key: "onboarding-team-delete-cancel",
-        confirm_key: "onboarding-team-delete-confirm",
-    }
-    .build(s, k, cancel, accept)
-    .role("alertdialog")
-    .label(title)
+    Confirm::ask(
+        k,
+        (&title, &details, &tr("删除团队")),
+        (
+            "onboarding-team-delete-cancel",
+            "onboarding-team-delete-confirm",
+        ),
+        (true, false, false),
+    )
+    .alert(s, k, cancel, accept)
 }
 
 pub fn owned_team_server_status(team: &Value) -> &'static str {
@@ -961,33 +814,28 @@ pub fn open(s: &mut State, panel: &str, path: Option<&str>) {
     if s.panel.as_deref() == Some(routines::PAGE) && panel != routines::PAGE {
         routines::close(s);
     }
-    if panel == "providers" {
-        let hooks = std::sync::Arc::clone(&s.hooks);
-        if hooks
-            .navigation()
-            .company_stage()
-            .is_some_and(|c| c.open_providers(s))
-        {
-            return;
-        }
+    if panel == "providers"
+        && s.with_hooks(|h, s| {
+            h.navigation()
+                .company_stage()
+                .is_some_and(|c| c.open_providers(s))
+        })
+    {
+        return;
     }
     s.edits.remove(super::sidebar::SIGN_OUT_CONFIRM);
     s.mail.cancel_assistant();
-    {
-        let hooks = std::sync::Arc::clone(&s.hooks);
-        hooks.navigation().account_leave_team(s);
-    }
+    s.with_hooks(|h, s| h.navigation().account_leave_team(s));
     if panel != "providers" {
         s.edits.remove(providers::OPENCODE_KEY);
     }
-    {
-        let hooks = std::sync::Arc::clone(&s.hooks);
-        if hooks.session().account_active(s) != (panel == "account")
+    s.with_hooks(|h, s| {
+        if h.session().account_active(s) != (panel == "account")
             || (s.panel.as_deref() == Some("appearance")) != (panel == "appearance")
         {
-            hooks.session().account_reset(s);
+            h.session().account_reset(s);
         }
-    }
+    });
     if matches!(s.panel.as_deref(), Some("mail" | "mail-card")) && s.panel.as_deref() != Some(panel)
     {
         s.mail.hide();
@@ -1003,16 +851,11 @@ pub fn open(s: &mut State, panel: &str, path: Option<&str>) {
         }
     }
     if panel == storage::PAGE && storage::personal_desktop(s) {
-        let hooks = std::sync::Arc::clone(&s.hooks);
-        hooks.navigation().on_surface_opened(s, storage::PAGE);
+        s.with_hooks(|h, s| h.navigation().on_surface_opened(s, storage::PAGE));
     } else if panel != storage::PAGE {
-        let hooks = std::sync::Arc::clone(&s.hooks);
-        hooks.navigation().primary_server_clear(s);
+        s.with_hooks(|h, s| h.navigation().primary_server_clear(s));
     }
-    {
-        let hooks = std::sync::Arc::clone(&s.hooks);
-        hooks.navigation().team_cards_put_away(s);
-    }
+    s.with_hooks(|h, s| h.navigation().team_cards_put_away(s));
     choose_owned_team_settings(s, None);
     super::bot_pulls::dismiss(s);
     super::popout::show(s, panel);
@@ -1021,8 +864,7 @@ pub fn open(s: &mut State, panel: &str, path: Option<&str>) {
     s.edits
         .insert("settings-mobile-reading".into(), TextEdit::new("on"));
     if panel == BILLING_PAGE {
-        let hooks = std::sync::Arc::clone(&s.hooks);
-        hooks.navigation().billing_read(s);
+        s.with_hooks(|h, s| h.navigation().billing_read(s));
     } else if let Some(path) = path {
         s.dispatch(Action::ReadPanel(path.to_string()));
         if panel == "providers"
@@ -1032,8 +874,7 @@ pub fn open(s: &mut State, panel: &str, path: Option<&str>) {
             s.dispatch(Action::ReadPanel(crate::model::USAGE_LIMITS.into()));
         }
     } else if panel == "appearance" {
-        let hooks = std::sync::Arc::clone(&s.hooks);
-        hooks.navigation().on_surface_opened(s, "appearance");
+        s.with_hooks(|h, s| h.navigation().on_surface_opened(s, "appearance"));
     }
 }
 
@@ -1170,16 +1011,14 @@ pub fn panel(s: &State, k: &Kit, width: f32) -> El {
                     vault::discard_personal(s);
                 }
                 if s.panel.as_deref() == Some(OWNED_TEAMS_PAGE) {
-                    let hooks = std::sync::Arc::clone(&s.hooks);
-                    hooks.navigation().team_cards_put_away(s);
+                    s.with_hooks(|h, s| h.navigation().team_cards_put_away(s));
                     choose_owned_team_settings(s, None);
                 }
-                {
-                    let hooks = std::sync::Arc::clone(&s.hooks);
-                    if hooks.navigation().account_plan_page(s) {
-                        hooks.session().account_reset(s);
+                s.with_hooks(|h, s| {
+                    if h.navigation().account_plan_page(s) {
+                        h.session().account_reset(s);
                     }
-                }
+                });
                 s.edits.remove(providers::OPENCODE_KEY);
                 s.edits.remove("settings-mobile-reading");
             },
@@ -1646,28 +1485,9 @@ fn new_bot(s: &State, k: &Kit) -> El {
     if locked {
         face = face.opacity(0.45);
     }
-    let current = s
-        .edits
-        .get("new-bot-name")
-        .cloned()
-        .unwrap_or_else(|| TextEdit::new(""));
-    let name_field = crate::theme::well(
-        k,
-        TextInput::new(&current)
-            .label(tr("Bot 名称"))
-            .placeholder(tr("名称"))
-            .width(None)
-            .height(32.0)
-            .on_edit(|s: &mut State| {
-                s.edits
-                    .entry("new-bot-name".to_owned())
-                    .or_insert_with(|| TextEdit::new(""))
-            })
-            .plain()
-            .build(k),
-        current.focused,
-    )
-    .key("field-new-bot-name")
+    let name_field = input_well(s, k, "new-bot-name", "Bot 名称", "", |input| {
+        input.placeholder(tr("名称"))
+    })
     .grow(1.0)
     .disabled(locked);
     let purpose = s.edits.get(PURPOSE).cloned().unwrap_or_default();
@@ -1800,9 +1620,7 @@ fn new_bot(s: &State, k: &Kit) -> El {
                     private,
                     locked,
                     |s| {
-                        if s.edits.remove(SHUT).is_none() {
-                            s.edits.insert(SHUT.into(), TextEdit::new("on"));
-                        }
+                        s.toggle_edit_flag(SHUT);
                     },
                 ),
             ),
@@ -1816,9 +1634,7 @@ fn new_bot(s: &State, k: &Kit) -> El {
                     start_private,
                     locked,
                     |s| {
-                        if s.edits.remove(START_PRIVATE).is_none() {
-                            s.edits.insert(START_PRIVATE.into(), TextEdit::new("on"));
-                        }
+                        s.toggle_edit_flag(START_PRIVATE);
                     },
                 ),
             ),
@@ -1843,29 +1659,10 @@ fn new_bot(s: &State, k: &Kit) -> El {
                 .child(half("批准方式", new_bot_approval(s, k, None))),
         );
         if value(s, "new-bot-group-id", "") == NEW_GROUP {
-            let name = s
-                .edits
-                .get("new-bot-group-name")
-                .cloned()
-                .unwrap_or_else(|| TextEdit::new(""));
             rows.push(
-                crate::theme::well(
-                    k,
-                    TextInput::new(&name)
-                        .label(tr("新分组名称"))
-                        .placeholder(tr("新分组"))
-                        .width(None)
-                        .height(32.0)
-                        .disabled(locked)
-                        .on_edit(|s: &mut State| {
-                            s.edits
-                                .entry("new-bot-group-name".to_owned())
-                                .or_insert_with(|| TextEdit::new(""))
-                        })
-                        .plain()
-                        .build(k),
-                    name.focused,
-                )
+                input_well(s, k, "new-bot-group-name", "新分组名称", "", |input| {
+                    input.placeholder(tr("新分组")).disabled(locked)
+                })
                 .key("new-bot-group-name"),
             );
         }
@@ -1912,8 +1709,7 @@ fn new_bot(s: &State, k: &Kit) -> El {
                     if s.edits.contains_key(START_PRIVATE) {
                         body["start_private"] = true.into();
                     }
-                    let hooks = std::sync::Arc::clone(&s.hooks);
-                    hooks.navigation().create_team_bot(s, body);
+                    s.with_hooks(|h, s| h.navigation().create_team_bot(s, body));
                 }
                 return;
             }
@@ -2364,7 +2160,7 @@ fn new_bot_provider_choices(s: &State) -> Vec<(String, String)> {
         .as_array()
         .or_else(|| s.boot["providers"].as_array());
     for provider in list.into_iter().flatten() {
-        let Some(id) = provider["id"].as_str().filter(|id| !id.is_empty()) else {
+        let Some(id) = provider.str_nonempty("id") else {
             continue;
         };
         let available = provider["installed"] != false
@@ -2373,10 +2169,7 @@ fn new_bot_provider_choices(s: &State) -> Vec<(String, String)> {
         if id == "gemini" || !available || choices.iter().any(|(existing, _)| existing == id) {
             continue;
         }
-        let name = provider["name"]
-            .as_str()
-            .filter(|n| !n.is_empty())
-            .unwrap_or(id);
+        let name = provider.str_nonempty("name").unwrap_or(id);
         choices.push((id.to_owned(), name.to_owned()));
     }
     choices

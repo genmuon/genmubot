@@ -523,10 +523,9 @@ fn notes_in(
 ) -> Result<Reply, String> {
     let (base, rest) = route(folder);
     let listing = get(&format!("{base}?path={}", query(rest)))?;
-    if let Some(existing) = listing["items"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    if let Some(existing) = listing
+        .list("items")
+        .iter()
         .find(|item| {
             item["name"]
                 .as_str()
@@ -830,7 +829,7 @@ fn pack(
     let mut folders = vec![folder.to_owned()];
     while let Some(at) = folders.pop() {
         let listing = list(&at)?;
-        for item in listing["items"].as_array().into_iter().flatten() {
+        for item in listing.list("items") {
             let Some(inner) = item["path"].as_str() else {
                 continue;
             };
@@ -1046,10 +1045,9 @@ pub(crate) fn receive(s: &mut State, request: Request, reply: Result<Reply, Stri
             notes.read_at = Some(std::time::Instant::now());
             match reply {
                 Ok(Reply::Json(value)) => {
-                    notes.people = value["people"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
+                    notes.people = value
+                        .list("people")
+                        .iter()
                         .filter_map(Value::as_str)
                         .map(str::to_owned)
                         .collect();
@@ -1152,10 +1150,9 @@ pub(crate) fn receive(s: &mut State, request: Request, reply: Result<Reply, Stri
             for folder in affected {
                 space.remove_listing(&folder);
             }
-            let succeeded: Vec<String> = value["succeeded"]
-                .as_array()
-                .into_iter()
-                .flatten()
+            let succeeded: Vec<String> = value
+                .list("succeeded")
+                .iter()
                 .filter_map(Value::as_str)
                 .map(str::to_owned)
                 .collect();
@@ -1236,10 +1233,9 @@ pub(crate) fn receive(s: &mut State, request: Request, reply: Result<Reply, Stri
         (Op::HistoryVersion { path, id }, reply) => {
             if space.history_of(&path) && space.looked.as_ref() == Some(&id) {
                 space.owners = match &reply {
-                    Ok(Reply::Json(value)) => value["owners"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
+                    Ok(Reply::Json(value)) => value
+                        .list("owners")
+                        .iter()
                         .map(|who| who.as_str().unwrap_or_default().to_owned())
                         .collect(),
                     _ => Vec::new(),
@@ -3525,67 +3521,37 @@ pub(super) fn layer(s: &State, k: &Kit, [width, height]: [f32; 2]) -> Option<El>
         (None, true) => "里面的东西会一起放进回收站，30 天内可以恢复。",
         (None, false) => "会放进回收站，30 天内可以恢复。",
     });
-    let dialog = super::confirm_dialog::Confirm {
-        title: &title,
-        body: super::confirm_dialog::consequence(k, details.clone()),
-        confirm: &tr(if purge.is_some() {
-            "彻底删除"
-        } else {
-            "删除"
-        }),
-        danger: true,
-        busy: s.space.busy(),
-        blocked: !s.ready,
-        cancel_key: "space-delete-cancel",
-        confirm_key: "space-delete-confirm",
-    }
-    .build(
-        s,
-        k,
-        |s| s.space.deleting = None,
-        move |s| {
-            let op = match &purge {
-                Some(id) => Op::Purge {
-                    path: path.clone(),
-                    id: id.clone(),
-                },
-                None => Op::Delete(path.clone()),
-            };
-            if let Some(action) = s.space.queue(op) {
-                s.dispatch(action);
-            }
-        },
-    );
-    if super::popout::in_prompt(s) {
-        return Some(
-            dialog
-                .key("space-delete")
-                .role("alertdialog")
-                .label(title)
-                .window_drag(),
-        );
-    }
-    let w = 400.0_f32.min(width - 32.0).max(1.0);
-    let h = super::confirm_dialog::height(s, k, &title, &details, w)
-        .min(height - 32.0)
-        .max(1.0);
-    // As every dialog: what is behind dims and blurs.
-    Some(super::panels::modal_overlay(
-        s,
-        k,
-        dialog,
-        super::panels::ModalShell {
-            shade_key: None,
-            sheet_key: "space-delete",
-            role: "alertdialog",
-            label: title,
-            width: w,
-            height: h,
-            fixed_height: true,
-        },
-        [width, height],
-        dismiss_delete,
-    ))
+    let confirm_label = tr(if purge.is_some() {
+        "彻底删除"
+    } else {
+        "删除"
+    });
+    Some(
+        super::confirm_dialog::Confirm::ask(
+            k,
+            (&title, &details, &confirm_label),
+            ("space-delete-cancel", "space-delete-confirm"),
+            (true, s.space.busy(), !s.ready),
+        )
+        .overlay(
+            (s, k, &details),
+            (None, "space-delete", [width, height]),
+            |s| s.space.deleting = None,
+            move |s| {
+                let op = match &purge {
+                    Some(id) => Op::Purge {
+                        path: path.clone(),
+                        id: id.clone(),
+                    },
+                    None => Op::Delete(path.clone()),
+                };
+                if let Some(action) = s.space.queue(op) {
+                    s.dispatch(action);
+                }
+            },
+            dismiss_delete,
+        ),
+    )
 }
 
 fn search(s: &State, k: &Kit, edit: &TextEdit) -> El {
@@ -3838,9 +3804,8 @@ fn recent_source(s: &State, item: &Value) -> (String, super::badge::Tone) {
     match source {
         "company" => (tr("公司空间"), super::badge::Tone::Success),
         "outputs" => {
-            let bot_name = item["bot_name"]
-                .as_str()
-                .filter(|name| !name.is_empty())
+            let bot_name = item
+                .str_nonempty("bot_name")
                 .map(str::to_owned)
                 .or_else(|| {
                     let bot_id = item["bot"]
@@ -3990,10 +3955,9 @@ fn history(s: &State, k: &Kit, path: &str) -> El {
                 .map(|version| {
                     let id = version["id"].as_str().unwrap_or_default().to_owned();
                     let at = when(version["at"].as_i64().unwrap_or_default());
-                    let who: Vec<&str> = version["who"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
+                    let who: Vec<&str> = version
+                        .list("who")
+                        .iter()
                         .filter_map(Value::as_str)
                         .collect();
                     let lead = rune::icon(&HISTORY, 20.0)

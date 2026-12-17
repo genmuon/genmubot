@@ -198,10 +198,9 @@ pub(super) fn native_files(
         "pick",
         kind,
         Box::new(move |answer| {
-            let files: Vec<PathBuf> = answer["paths"]
-                .as_array()
-                .into_iter()
-                .flatten()
+            let files: Vec<PathBuf> = answer
+                .list("paths")
+                .iter()
                 .filter_map(|path| path.as_str().map(PathBuf::from))
                 .collect();
             let boxed: Option<Box<dyn Any + Send>> =
@@ -479,7 +478,7 @@ pub(super) fn chips(s: &State, k: &Kit) -> El {
         );
     }
     for file in s.selected_attachments() {
-        let Some(id) = file["id"].as_str().filter(|v| !v.is_empty()) else {
+        let Some(id) = file.str_nonempty("id") else {
             continue;
         };
         let fallback = tr("附件");

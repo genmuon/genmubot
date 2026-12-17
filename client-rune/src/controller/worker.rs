@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{
     composition::{HttpAction, Method, Scope, encode},
-    model::{SearchLocation, TeamChange, TeamReply},
+    model::{JsonExt, SearchLocation, TeamChange, TeamReply},
 };
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 use genmubot_client_core::server;
@@ -204,6 +204,19 @@ fn spawn_sync_waiter(
             let mut errors: u32 = 0;
             let mut fast_idle_streak: u32 = 0;
             let mut current_bot = desired_bot.lock().unwrap().clone();
+            let sleep_until = |wait: Duration, step_ms: u64| -> bool {
+                let until = Instant::now() + wait;
+                while Instant::now() < until {
+                    if cancel_flag.load(Ordering::Acquire) || !api.is_current() {
+                        return false;
+                    }
+                    std::thread::sleep(
+                        Duration::from_millis(step_ms)
+                            .min(until.saturating_duration_since(Instant::now())),
+                    );
+                }
+                true
+            };
             while !cancel_flag.load(Ordering::Acquire) && api.is_current() {
                 let next_bot = desired_bot.lock().unwrap().clone();
                 if next_bot != current_bot {
@@ -244,15 +257,8 @@ fn spawn_sync_waiter(
                                     Duration::from_secs(1)
                                 };
                                 fast_idle_streak = fast_idle_streak.saturating_add(1);
-                                let until = Instant::now() + wait;
-                                while Instant::now() < until {
-                                    if cancel_flag.load(Ordering::Acquire) || !api.is_current() {
-                                        return;
-                                    }
-                                    std::thread::sleep(
-                                        Duration::from_millis(50)
-                                            .min(until.saturating_duration_since(Instant::now())),
-                                    );
+                                if !sleep_until(wait, 50) {
+                                    return;
                                 }
                             } else {
                                 fast_idle_streak = 0;
@@ -281,12 +287,8 @@ fn spawn_sync_waiter(
                         wake_worker(&wake);
                         let wait = backoff(1_000, errors).min(Duration::from_secs(10));
                         errors = errors.saturating_add(1);
-                        let until = Instant::now() + wait;
-                        while Instant::now() < until {
-                            if cancel_flag.load(Ordering::Acquire) || !api.is_current() {
-                                return;
-                            }
-                            std::thread::sleep(Duration::from_millis(100).min(until.saturating_duration_since(Instant::now())));
+                        if !sleep_until(wait, 100) {
+                            return;
                         }
                     }
                 }
@@ -357,7 +359,7 @@ impl Chat {
         !before
             && self.body.is_object()
             && result["has_more"] != true
-            && result["entries"].as_array().is_none_or(Vec::is_empty)
+            && result.list("entries").is_empty()
             && result["next_cursor"].as_i64().unwrap_or(self.cursor) == self.cursor
             && [
                 "actions",
@@ -378,10 +380,9 @@ impl Chat {
             ]
             .iter()
             .all(|key| result[*key] == self.body[*key])
-            && result["tasks"]
-                .as_array()
-                .into_iter()
-                .flatten()
+            && result
+                .list("tasks")
+                .iter()
                 .all(|task| task["id"].as_str().and_then(|id| self.tasks.get(id)) == Some(task))
     }
 
@@ -543,10 +544,7 @@ impl Chat {
     }
 
     fn thinking_entries(&self, bot: &str, thread: Option<&str>, room: bool) -> Vec<Value> {
-        let actions = self.body["actions"]
-            .as_array()
-            .map(Vec::as_slice)
-            .unwrap_or_default();
+        let actions = self.body.list("actions");
         self.replying_tasks(bot, thread, room)
             .map(|task| {
                 let id = task["id"].as_str().unwrap_or("");
@@ -654,9 +652,8 @@ struct SendPoll {
 fn send_message(api: &Api, request: HttpAction) -> Result<String, String> {
     ensure_current(api, &request)?;
     let body = request.body.ok_or("消息格式无效")?;
-    let key = body["request_id"]
-        .as_str()
-        .filter(|id| !id.is_empty())
+    let key = body
+        .str_nonempty("request_id")
         .ok_or("消息格式无效")?
         .to_owned();
     let chat = &request.scope.conversation;
@@ -1070,6 +1067,15 @@ impl<'a> MutationContext<'a> {
         (self.emit)(event);
     }
 
+    pub(super) fn refresh_panel(&self, cache: impl Into<String>, fetch: &str) {
+        let value = self.api().and_then(|c| c.get(fetch));
+        self.emit(Event::PanelFor {
+            session: self.session,
+            path: cache.into(),
+            value,
+        });
+    }
+
     pub(super) fn defer(&mut self, lifecycle: MutationLifecycle) -> Result<UiApply, String> {
         self.lifecycle = lifecycle;
         Ok(UiApply::noop())
@@ -1227,12 +1233,7 @@ impl<'a> MutationContext<'a> {
                 if result.is_ok()
                     && let Some(status) = self.hooks.policy().team_status_path
                 {
-                    self.emit(Event::PanelFor {
-                        session,
-                        path: status.into(),
-                        value: mutation_api(self.api, session)
-                            .and_then(|client| client.get(status)),
-                    });
+                    self.refresh_panel(status, status);
                 }
                 (page.into(), result.clone())
             }
@@ -1479,6 +1480,22 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
         self.sync_waiter_chat_synced = false;
     }
 
+    fn cap_fallback_deadlines(&mut self) {
+        let now = Instant::now();
+        self.next_lists = self.next_lists.min(now + Duration::from_millis(2500));
+        self.next_chat = self.next_chat.min(now + Duration::from_millis(1300));
+    }
+
+    fn park_current_chat(&mut self, session: u32) {
+        self.chat_poll = None;
+        self.cache.park(
+            session,
+            &mut self.chat,
+            self.selected.as_deref(),
+            &self.thread,
+        );
+    }
+
     fn poll_sync_wait(&mut self) {
         let Some(client_session) = self.api.as_ref().and_then(Api::session) else {
             return;
@@ -1498,15 +1515,7 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
                     self.sync_wait_supported = false;
                     self.sync_wait_retry_at = None;
                     self.stop_sync_waiter();
-                    let now = Instant::now();
-                    let list_cap = now + Duration::from_millis(2500);
-                    if self.next_lists > list_cap {
-                        self.next_lists = list_cap;
-                    }
-                    let chat_cap = now + Duration::from_millis(1300);
-                    if self.next_chat > chat_cap {
-                        self.next_chat = chat_cap;
-                    }
+                    self.cap_fallback_deadlines();
                 }
                 SyncWaitMsg::Error { waiter_id, session } => {
                     if waiter_id != self.sync_waiter_id || session != Some(client_session) {
@@ -1516,15 +1525,7 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
                     if self.sync_wait_errors >= SYNC_WAIT_ERROR_THRESHOLD {
                         self.stop_sync_waiter();
                         self.sync_wait_retry_at = Some(Instant::now() + sync_wait_retry_cooldown());
-                        let now = Instant::now();
-                        let list_cap = now + Duration::from_millis(2500);
-                        if self.next_lists > list_cap {
-                            self.next_lists = list_cap;
-                        }
-                        let chat_cap = now + Duration::from_millis(1300);
-                        if self.next_chat > chat_cap {
-                            self.next_chat = chat_cap;
-                        }
+                        self.cap_fallback_deadlines();
                     }
                 }
                 SyncWaitMsg::Update {
@@ -2255,26 +2256,18 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
         };
         let result = (|| {
             let boot = client.connect()?;
-            let owner = boot["owner"]
-                .as_str()
-                .filter(|v| !v.is_empty())
-                .ok_or("主服务器未返回账号。")?;
-            let primary = boot["primary"]
-                .as_str()
-                .filter(|v| !v.is_empty())
-                .ok_or("主服务器未返回身份。")?;
+            let owner = boot.str_nonempty("owner").ok_or("主服务器未返回账号。")?;
+            let primary = boot.str_nonempty("primary").ok_or("主服务器未返回身份。")?;
             // A team workbench belongs to the person it serves, including when
             // an administrator or another member is using it under delegation.
             let workbench_id = if boot["team"].is_null() {
                 primary.to_owned()
             } else {
-                let team = boot["team"]["company"]
-                    .as_str()
-                    .filter(|team| !team.is_empty())
+                let team = boot["team"]
+                    .str_nonempty("company")
                     .ok_or("主服务器未返回身份。")?;
-                let user = boot["team"]["user"]
-                    .as_str()
-                    .filter(|user| !user.is_empty())
+                let user = boot["team"]
+                    .str_nonempty("user")
                     .ok_or("主服务器未返回身份。")?;
                 format!("team:{team}/{user}")
             };
@@ -2716,13 +2709,7 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
                 });
             }
             Action::SelectBot(id, tab, view) => {
-                self.chat_poll = None;
-                self.cache.park(
-                    session,
-                    &mut self.chat,
-                    self.selected.as_deref(),
-                    &self.thread,
-                );
+                self.park_current_chat(session);
                 self.selected_is_room = self.cache.room(&id);
                 self.chat = self.cache.unpark(session, &id, &tab, view, &self.emit);
                 self.selected = Some(id);
@@ -2736,26 +2723,14 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
                 }
             }
             Action::DeselectBot => {
-                self.chat_poll = None;
-                self.cache.park(
-                    session,
-                    &mut self.chat,
-                    self.selected.as_deref(),
-                    &self.thread,
-                );
+                self.park_current_chat(session);
                 self.selected = None;
                 self.thread = None;
                 self.selected_is_room = false;
                 self.chat_failures = 0;
             }
             Action::SelectThread(tab, view) => {
-                self.chat_poll = None;
-                self.cache.park(
-                    session,
-                    &mut self.chat,
-                    self.selected.as_deref(),
-                    &self.thread,
-                );
+                self.park_current_chat(session);
                 if let Some(bot) = &self.selected {
                     self.chat = self.cache.unpark(session, bot, &tab, view, &self.emit);
                 }
@@ -3222,7 +3197,7 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
                             Ok(reply) => {
                                 // Switched away while it was asked: the old account's stays quiet.
                                 if self.mentions.is_some() && !self.control.is_quitting() {
-                                    for said in reply["mentions"].as_array().into_iter().flatten() {
+                                    for said in reply.list("mentions") {
                                         crate::desktop::mentioned(
                                             self.worker_id,
                                             session,
@@ -4077,8 +4052,8 @@ impl ChatCache {
         selected: Option<&str>,
     ) -> bool {
         let scope = session.and_then(|session| {
-            let owner = boot["owner"].as_str().filter(|value| !value.is_empty())?;
-            let primary = boot["primary"].as_str().filter(|value| !value.is_empty())?;
+            let owner = boot.str_nonempty("owner")?;
+            let primary = boot.str_nonempty("primary")?;
             let team = boot["team"].clone();
             let team_key = canonical_json_key(&team);
             Some(ChatScope {
@@ -4381,10 +4356,9 @@ impl CliStatusWatch {
         match reply {
             Ok(value) if self.remote() && cli_busy(value) => {
                 self.until.get_or_insert(now + Self::REMOTE_LIMIT);
-                let confirming = value["cli_jobs"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
+                let confirming = value
+                    .list("cli_jobs")
+                    .iter()
                     .any(|job| job["confirming"] == true);
                 self.retry_at = Some(
                     now + if confirming {
@@ -4412,22 +4386,16 @@ impl CliStatusWatch {
 
 /// A CLI install, sign-in or upgrade still running in `listed`'s jobs.
 fn cli_busy(listed: &Value) -> bool {
-    listed["cli_jobs"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .any(|job| {
-            matches!(
-                job["stage"].as_str(),
-                Some("installing" | "signing_in" | "upgrading")
-            )
-        })
+    listed.list("cli_jobs").iter().any(|job| {
+        matches!(
+            job["stage"].as_str(),
+            Some("installing" | "signing_in" | "upgrading")
+        )
+    })
 }
 fn cli_stages(boot: &Value) -> String {
-    boot["cli_jobs"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    boot.list("cli_jobs")
+        .iter()
         .map(|job| json!([job["id"], job["stage"], job["confirming"] == true]).to_string())
         .collect::<Vec<_>>()
         .join(",")
@@ -4854,9 +4822,8 @@ fn mutate(
                 settings.insert("approval".into(), approval.into());
             }
             if !settings.is_empty() {
-                let id = result["id"]
-                    .as_str()
-                    .filter(|id| !id.is_empty())
+                let id = result
+                    .str_nonempty("id")
                     .ok_or("未收到 Bot 编号，请重新读取后再试。")?;
                 result = api.patch(&format!("/bots/{}", encode(id)), Value::Object(settings))?;
             }

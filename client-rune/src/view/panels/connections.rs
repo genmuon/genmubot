@@ -855,10 +855,9 @@ impl Request {
                 }
                 added.push(row);
             }
-            let skipped = value["skipped"]
-                .as_array()
-                .into_iter()
-                .flatten()
+            let skipped = value
+                .list("skipped")
+                .iter()
                 .map(|entry| SkippedImport {
                     name: self.redact(entry["name"].as_str().unwrap_or_default().to_owned()),
                     reason: self.redact(entry["reason"].as_str().unwrap_or_default().to_owned()),
@@ -1270,9 +1269,8 @@ pub(crate) fn poll(s: &mut State, now: Instant, tx: &mut Tx) -> bool {
 
 fn status(item: &Value) -> String {
     match item["status"].as_str() {
-        Some("connected") => item["account"]
-            .as_str()
-            .filter(|account| !account.is_empty())
+        Some("connected") => item
+            .str_nonempty("account")
             .map_or_else(|| tr("已连接"), |account| t("已连接 · {0}", &[account])),
         Some("configured_unverified") => tr("已保存，未通过验证"),
         _ => tr("未连接"),
@@ -1303,10 +1301,7 @@ fn app_card(item: &Value, key: String, k: &Kit) -> El {
     let connected = item["status"] == "connected";
     // Connected, the badge says so and the line under the name is the account, if any.
     let caption = if connected {
-        item["account"]
-            .as_str()
-            .filter(|account| !account.is_empty())
-            .map(str::to_owned)
+        item.str_nonempty("account").map(str::to_owned)
     } else {
         Some(status(item))
     };
@@ -1651,11 +1646,7 @@ pub(crate) fn tools(s: &State, k: &Kit) -> Option<El> {
 }
 
 fn vendor_steps(item: &Value) -> impl Iterator<Item = &str> {
-    item["steps"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
+    item.list("steps").iter().filter_map(Value::as_str)
 }
 
 fn step_list(item: &Value, phone: bool) -> Vec<String> {
@@ -2065,10 +2056,9 @@ fn detail(s: &State, k: &Kit, item: &Value) -> El {
                 k,
             ));
         }
-        let args: Vec<&str> = item["custom"]["args"]
-            .as_array()
-            .into_iter()
-            .flatten()
+        let args: Vec<&str> = item["custom"]
+            .list("args")
+            .iter()
             .filter_map(Value::as_str)
             .collect();
         if !args.is_empty() {
@@ -2081,10 +2071,9 @@ fn detail(s: &State, k: &Kit, item: &Value) -> El {
                 k,
             ));
         }
-        let env_keys: Vec<&str> = item["custom"]["env_keys"]
-            .as_array()
-            .into_iter()
-            .flatten()
+        let env_keys: Vec<&str> = item["custom"]
+            .list("env_keys")
+            .iter()
             .filter_map(Value::as_str)
             .collect();
         if !env_keys.is_empty() {
@@ -2357,53 +2346,56 @@ fn add_form(s: &State, k: &Kit, width: f32) -> El {
     if !s.connections.team {
         const STRIP: &str = "connection-add-mode";
         let iconic = width < 260.0 + (s.font_size - 14.0).max(0.0) * 12.0;
-        let mut modes = crate::view::tabs::choices(k, STRIP, "添加方式")
-            .self_start()
-            .child(crate::view::tabs::named(
-                s,
-                k,
-                STRIP,
+        let mut modes = crate::view::tabs::choices(k, STRIP, "添加方式").self_start();
+        for (key, label, glyph, target) in [
+            (
                 "connection-add-mode-https",
-                &tr("远程 HTTPS"),
+                "远程 HTTPS",
                 &crate::view::icons::GLOBE,
-                iconic,
-                mode == AddMode::Https,
-                locked,
-                |s| set_add_mode(s, AddMode::Https),
-            ));
-        if !PHONE {
-            modes = modes.child(crate::view::tabs::named(
-                s,
-                k,
-                STRIP,
+                AddMode::Https,
+            ),
+            (
                 "connection-add-mode-stdio",
-                &tr("本地命令 (Stdio)"),
+                "本地命令 (Stdio)",
                 &crate::view::icons::TERMINAL,
-                iconic,
-                mode == AddMode::Stdio,
-                locked,
-                |s| set_add_mode(s, AddMode::Stdio),
-            ));
+                AddMode::Stdio,
+            ),
+            (
+                "connection-add-mode-json",
+                "导入 JSON",
+                &crate::view::icons::UPLOAD,
+                AddMode::Json,
+            ),
+        ] {
+            if !(PHONE && target == AddMode::Stdio) {
+                modes = modes.child(crate::view::tabs::named(
+                    s,
+                    k,
+                    STRIP,
+                    key,
+                    &tr(label),
+                    glyph,
+                    iconic,
+                    mode == target,
+                    locked,
+                    move |s| set_add_mode(s, target),
+                ));
+            }
         }
-        modes = modes.child(crate::view::tabs::named(
-            s,
-            k,
-            STRIP,
-            "connection-add-mode-json",
-            &tr("导入 JSON"),
-            &crate::view::icons::UPLOAD,
-            iconic,
-            mode == AddMode::Json,
-            locked,
-            |s| set_add_mode(s, AddMode::Json),
-        ));
         form = form.child(modes).child(crate::theme::hairline(k));
     }
+    let field_spec = |key, label, placeholder: String, optional, secure| AddField {
+        key,
+        label,
+        placeholder,
+        optional,
+        secure,
+    };
     let mut fields = Vec::new();
     match mode {
         AddMode::Https => {
             // The key is the one field that is hidden as it is typed, and the one that may stay empty.
-            for (key, label, placeholder, secure) in [
+            for (key, label, ph, sec) in [
                 ("name", "名字", "", false),
                 ("url", "地址", "https://", false),
                 ("api_token", "API Key", "", true),
@@ -2411,88 +2403,57 @@ fn add_form(s: &State, k: &Kit, width: f32) -> El {
                 fields.push(add_text_field(
                     s,
                     k,
-                    AddField {
-                        key,
-                        label,
-                        placeholder: placeholder.into(),
-                        optional: secure,
-                        secure,
-                    },
+                    field_spec(key, label, ph.into(), sec, sec),
                     locked,
                 ));
             }
         }
         AddMode::Stdio => {
-            fields.push(add_text_field(
-                s,
-                k,
-                AddField {
-                    key: "name",
-                    label: "名字",
-                    placeholder: tr("例如 Playwright"),
-                    optional: false,
-                    secure: false,
-                },
-                locked,
-            ));
-            fields.push(add_text_field(
-                s,
-                k,
-                AddField {
-                    key: "command",
-                    label: "命令",
-                    placeholder: tr("例如 npx / uvx / node"),
-                    optional: false,
-                    secure: false,
-                },
-                locked,
-            ));
-            fields.push(add_text_field(
-                s,
-                k,
-                AddField {
-                    key: "args",
-                    label: "启动参数",
-                    placeholder: tr("例如 -y @playwright/mcp@latest"),
-                    optional: true,
-                    secure: false,
-                },
-                locked,
-            ));
+            for (key, label, ph, opt) in [
+                ("name", "名字", "例如 Playwright", false),
+                ("command", "命令", "例如 npx / uvx / node", false),
+                ("args", "启动参数", "例如 -y @playwright/mcp@latest", true),
+            ] {
+                fields.push(add_text_field(
+                    s,
+                    k,
+                    field_spec(key, label, tr(ph), opt, false),
+                    locked,
+                ));
+            }
             fields.push(add_textarea_field(
                 s,
                 k,
-                AddField {
-                    key: "env",
-                    label: "环境变量",
-                    placeholder: tr("每行一项，格式 KEY=VALUE（仅本地保存，不上传云端）"),
-                    optional: true,
-                    secure: false,
-                },
+                field_spec(
+                    "env",
+                    "环境变量",
+                    tr("每行一项，格式 KEY=VALUE（仅本地保存，不上传云端）"),
+                    true,
+                    false,
+                ),
                 3,
                 locked,
             ));
         }
         AddMode::Json => {
-            fields.push(col().w_full().gap(6.0).child(add_textarea_field(
-                    s,
-                    k,
-                    AddField {
-                        key: "json",
-                        label: "JSON 配置",
-                        placeholder: tr("粘贴 Claude Desktop / Cursor 格式的 JSON（包含 mcpServers）"),
-                        optional: false,
-                        secure: false,
-                    },
-                    6,
-                    locked,
-                ))
-                .child(
-                    text(r#"{"mcpServers": {"playwright": {"command": "npx", "args": ["-y", "@playwright/mcp@latest"]}}}"#)
-                        .font(crate::theme::font(k, 12.0, 400.0).lh(crate::theme::line(k, 16.8)))
-                        .color(k.c.text_muted)
-                        .wrap_anywhere(),
-                ));
+            fields.push(
+                col()
+                    .w_full()
+                    .gap(6.0)
+                    .child(add_textarea_field(
+                        s,
+                        k,
+                        field_spec("json", "JSON 配置", tr("粘贴 Claude Desktop / Cursor 格式的 JSON（包含 mcpServers）"), false, false),
+                        6,
+                        locked,
+                    ))
+                    .child(
+                        text(r#"{"mcpServers": {"playwright": {"command": "npx", "args": ["-y", "@playwright/mcp@latest"]}}}"#)
+                            .font(crate::theme::font(k, 12.0, 400.0).lh(crate::theme::line(k, 16.8)))
+                            .color(k.c.text_muted)
+                            .wrap_anywhere(),
+                    ),
+            );
         }
     }
     if locked {
@@ -2547,9 +2508,8 @@ fn repositories(s: &State, k: &Kit) -> El {
         };
     };
     let names: Vec<&str> = rows
-        .as_array()
-        .into_iter()
-        .flatten()
+        .as_list()
+        .iter()
         .filter_map(|row| row["name"].as_str())
         .collect();
     if names.is_empty() {
@@ -2587,65 +2547,44 @@ fn confirm(s: &State, k: &Kit, item: &Value) -> El {
     } else {
         "主服务器上的授权会删除，Bot 不能再用它。"
     });
-    prompt(
+    crate::view::confirm_dialog::Confirm::ask(
         k,
-        &title,
-        crate::view::confirm_dialog::Confirm {
-            title: &title,
-            body: crate::view::confirm_dialog::consequence(k, words),
-            confirm: &tr(if custom { "移除" } else { "断开" }),
-            danger: true,
-            busy: working,
-            blocked: !available(s),
-            cancel_key: "connection-disconnect-cancel",
-            confirm_key: "connection-disconnect-confirm",
-        }
-        .build(
-            s,
-            k,
-            |s| s.connections.confirm = false,
-            |s| request(s, Kind::Disconnect),
+        (&title, &words, &tr(if custom { "移除" } else { "断开" })),
+        (
+            "connection-disconnect-cancel",
+            "connection-disconnect-confirm",
         ),
+        (true, working, !available(s)),
+    )
+    .card(
+        s,
+        k,
+        |s| s.connections.confirm = false,
+        |s| request(s, Kind::Disconnect),
     )
 }
 
 fn invite(s: &State, k: &Kit) -> El {
-    let title = tr("开启开发者模式？");
-    prompt(
+    crate::view::confirm_dialog::Confirm::ask(
         k,
-        &title,
-        crate::view::confirm_dialog::Confirm {
-            title: &title,
-            body: crate::view::confirm_dialog::consequence(
-                k,
-                tr("GitHub 已连接。开启后可使用项目短更新、PR 审核和代码工具。"),
-            ),
-            confirm: &tr("开启"),
-            danger: false,
-            busy: false,
-            blocked: false,
-            cancel_key: "connection-invite-no",
-            confirm_key: "connection-invite-yes",
-        }
-        .build(
-            s,
-            k,
-            |s| s.connections.invite = false,
-            |s: &mut State| {
-                s.developer = true;
-                s.connections.invite = false;
-                read_repositories(s);
-            },
+        (
+            &tr("开启开发者模式？"),
+            &tr("GitHub 已连接。开启后可使用项目短更新、PR 审核和代码工具。"),
+            &tr("开启"),
         ),
+        ("connection-invite-no", "connection-invite-yes"),
+        (false, false, false),
     )
-}
-
-/// A question asked inside the panel: the confirm card on a card of its own, as in Bot settings.
-fn prompt(k: &Kit, title: &str, dialog: El) -> El {
-    crate::theme::card(k)
-        .role("alertdialog")
-        .label(title.to_owned())
-        .child(dialog.clip_rounded(crate::theme::radius::MD))
+    .card(
+        s,
+        k,
+        |s| s.connections.invite = false,
+        |s: &mut State| {
+            s.developer = true;
+            s.connections.invite = false;
+            read_repositories(s);
+        },
+    )
 }
 
 pub(crate) fn has_detail(s: &State) -> bool {

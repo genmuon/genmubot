@@ -462,107 +462,95 @@ pub struct Provider {
     pub help: &'static str,
     pub help_label: &'static str,
 }
-pub const PROVIDERS: [Provider; 11] = [
-    Provider {
-        id: "gmail",
-        name: "Gmail",
-        incoming: "imap.gmail.com:993",
-        outgoing: "smtp.gmail.com:465",
-        secret: "应用专用密码",
-        help: "https://myaccount.google.com/apppasswords",
-        help_label: "生成应用密码或授权码",
-    },
-    // Outlook takes no password from another app: the owner signs in at Microsoft in the browser.
-    Provider {
-        id: "outlook",
-        name: "Outlook",
-        incoming: "outlook.office365.com:993",
-        outgoing: "smtp-mail.outlook.com:587",
-        secret: "",
-        help: "",
-        help_label: "",
-    },
-    Provider {
-        id: "icloud",
-        name: "iCloud",
-        incoming: "imap.mail.me.com:993",
-        outgoing: "smtp.mail.me.com:587",
-        secret: "App 专用密码",
-        help: "https://account.apple.com/account/manage",
-        help_label: "生成应用密码或授权码",
-    },
-    Provider {
-        id: "yahoo",
-        name: "Yahoo",
-        incoming: "imap.mail.yahoo.com:993",
-        outgoing: "smtp.mail.yahoo.com:465",
-        secret: "应用专用密码",
-        help: "https://login.yahoo.com/account/security",
-        help_label: "生成应用密码或授权码",
-    },
-    Provider {
-        id: "yahoojp",
-        name: "Yahoo! JAPAN",
-        incoming: "imap.mail.yahoo.co.jp:993",
-        outgoing: "smtp.mail.yahoo.co.jp:465",
-        secret: "Yahoo! JAPAN ID 密码",
-        help: "https://support.yahoo-net.jp/PccMail/s/article/H000007321",
-        help_label: "先开启 IMAP 访问",
-    },
-    Provider {
-        id: "qq",
-        name: "QQ 邮箱",
-        incoming: "imap.qq.com:993",
-        outgoing: "smtp.qq.com:465",
-        secret: "授权码",
-        help: "https://wx.mail.qq.com/",
-        help_label: "生成应用密码或授权码",
-    },
-    Provider {
-        id: "163",
-        name: "网易 163",
-        incoming: "imap.163.com:993",
-        outgoing: "smtp.163.com:465",
-        secret: "授权码",
-        help: "https://mail.163.com/",
-        help_label: "生成应用密码或授权码",
-    },
-    Provider {
-        id: "126",
-        name: "网易 126",
-        incoming: "imap.126.com:993",
-        outgoing: "smtp.126.com:465",
-        secret: "授权码",
-        help: "https://mail.126.com/",
-        help_label: "生成应用密码或授权码",
-    },
-    Provider {
-        id: "aliyun",
-        name: "阿里邮箱",
-        incoming: "imap.aliyun.com:993",
-        outgoing: "smtp.aliyun.com:465",
-        secret: "密码",
-        help: "",
-        help_label: "",
-    },
-    Provider {
-        id: "imap",
-        name: "其他 IMAP",
-        incoming: "",
-        outgoing: "",
-        secret: "密码",
-        help: "",
-        help_label: "",
-    },
-    Provider {
-        id: "pop",
-        name: "其他 POP3",
-        incoming: "",
-        outgoing: "",
-        secret: "密码",
-        help: "",
-        help_label: "",
-    },
+macro_rules! providers {
+    ($(($id:literal, $name:literal, $in:literal, $out:literal, $sec:literal $(, $help:literal $(, $label:literal)?)?)),* $(,)?) => {[
+        $(Provider {
+            id: $id, name: $name, incoming: $in, outgoing: $out, secret: $sec,
+            help: providers!(@h $($help)?),
+            help_label: providers!(@l $($help $(, $label)?)?),
+        }),*
+    ]};
+    (@h) => { "" };
+    (@h $h:literal) => { $h };
+    (@l) => { "" };
+    (@l $h:literal) => { "生成应用密码或授权码" };
+    (@l $h:literal, $l:literal) => { $l };
+}
+// Outlook takes no password from another app: the owner signs in at Microsoft in the browser.
+pub const PROVIDERS: [Provider; 11] = providers![
+    (
+        "gmail",
+        "Gmail",
+        "imap.gmail.com:993",
+        "smtp.gmail.com:465",
+        "应用专用密码",
+        "https://myaccount.google.com/apppasswords"
+    ),
+    (
+        "outlook",
+        "Outlook",
+        "outlook.office365.com:993",
+        "smtp-mail.outlook.com:587",
+        ""
+    ),
+    (
+        "icloud",
+        "iCloud",
+        "imap.mail.me.com:993",
+        "smtp.mail.me.com:587",
+        "App 专用密码",
+        "https://account.apple.com/account/manage"
+    ),
+    (
+        "yahoo",
+        "Yahoo",
+        "imap.mail.yahoo.com:993",
+        "smtp.mail.yahoo.com:465",
+        "应用专用密码",
+        "https://login.yahoo.com/account/security"
+    ),
+    (
+        "yahoojp",
+        "Yahoo! JAPAN",
+        "imap.mail.yahoo.co.jp:993",
+        "smtp.mail.yahoo.co.jp:465",
+        "Yahoo! JAPAN ID 密码",
+        "https://support.yahoo-net.jp/PccMail/s/article/H000007321",
+        "先开启 IMAP 访问"
+    ),
+    (
+        "qq",
+        "QQ 邮箱",
+        "imap.qq.com:993",
+        "smtp.qq.com:465",
+        "授权码",
+        "https://wx.mail.qq.com/"
+    ),
+    (
+        "163",
+        "网易 163",
+        "imap.163.com:993",
+        "smtp.163.com:465",
+        "授权码",
+        "https://mail.163.com/"
+    ),
+    (
+        "126",
+        "网易 126",
+        "imap.126.com:993",
+        "smtp.126.com:465",
+        "授权码",
+        "https://mail.126.com/"
+    ),
+    (
+        "aliyun",
+        "阿里邮箱",
+        "imap.aliyun.com:993",
+        "smtp.aliyun.com:465",
+        "密码"
+    ),
+    ("imap", "其他 IMAP", "", "", "密码"),
+    ("pop", "其他 POP3", "", "", "密码"),
 ];
 pub fn provider(id: &str) -> Option<&'static Provider> {
     PROVIDERS.iter().find(|p| p.id == id)

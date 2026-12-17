@@ -107,10 +107,8 @@ impl PrFilter {
 
     pub(crate) fn matches(self, pr: &Value) -> bool {
         self.state().is_none_or(|zh| {
-            pr["labels"]
-                .as_array()
-                .into_iter()
-                .flatten()
+            pr.list("labels")
+                .iter()
                 .filter_map(|label| label["label"].as_str())
                 .any(|label| is(label, zh))
         })
@@ -1736,13 +1734,9 @@ fn bot_prs(bot: &Value) -> Vec<(&str, u64, String)> {
         .filter_map(|pr| {
             let number = pr["number"].as_u64().filter(|&n| n > 0)?;
             let repo = pr["repo"].as_str().unwrap_or("");
-            let url = pr["url"]
-                .as_str()
-                .filter(|u| !u.is_empty())
-                .map(str::to_owned)
-                .or_else(|| {
-                    (!repo.is_empty()).then(|| format!("https://github.com/{repo}/pull/{number}"))
-                })?;
+            let url = pr.str_nonempty("url").map(str::to_owned).or_else(|| {
+                (!repo.is_empty()).then(|| format!("https://github.com/{repo}/pull/{number}"))
+            })?;
             Some((repo, number, url))
         })
         .take(PR_TURNS)
@@ -1866,19 +1860,13 @@ fn dev_overview_strip(s: &State, k: &Kit, id: &str, kind: &'static str) -> Optio
     };
 
     for bot in bots {
-        let Some(bot_id) = bot["bot_id"].as_str().filter(|id| !id.is_empty()) else {
+        let Some(bot_id) = bot.str_nonempty("bot_id") else {
             continue;
         };
-        let name = bot["name"]
-            .as_str()
-            .filter(|n| !n.is_empty())
-            .unwrap_or(bot_id);
+        let name = bot.str_nonempty("name").unwrap_or(bot_id);
         let status = bot["status"].as_str().unwrap_or("idle");
         let working = status == "running";
-        let thread_id = bot["thread_id"]
-            .as_str()
-            .filter(|t| !t.is_empty())
-            .map(str::to_owned);
+        let thread_id = bot.str_nonempty("thread_id").map(str::to_owned);
         let jump_id = bot_id.to_owned();
         let jump_thread = thread_id.clone();
 
@@ -2082,7 +2070,7 @@ fn github(s: &State, k: &Kit, id: &str, kind: &'static str) -> El {
     };
     let expected = picked.len();
     let stack = project_stack(s, slot(kind), &path, &picked, value);
-    let count = stack["c"].as_array().map_or(0, Vec::len);
+    let count = stack.list("c").len();
     if count > 0 {
         page = page
             .child(pr_search_box(s, k, kind))
@@ -2152,10 +2140,9 @@ fn team_project_visible(feed: &Value, repo: &str) -> bool {
 }
 
 fn team_projects(value: &Value) -> Vec<String> {
-    value["projects"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    value
+        .list("projects")
+        .iter()
         .filter_map(|project| project["repo"].as_str().map(str::to_owned))
         .collect()
 }
@@ -2293,10 +2280,9 @@ pub(super) fn tracked_bot(pr: &Value) -> Option<&Value> {
 /// The rest of its labels are in its card.
 fn pull_row(repo: &str, private: bool, pr: &Value) -> Option<Value> {
     let number = pr["number"].as_u64().filter(|&n| n > 0)?;
-    let mut labels = pr["labels"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    let mut labels = pr
+        .list("labels")
+        .iter()
         .filter_map(|label| label["label"].as_str());
     let state = labels.next().unwrap_or("");
     let status = mark(state);
@@ -2355,7 +2341,7 @@ fn project(value: &Value, picked: &[String], filter: PrFilter, query: &str) -> V
         parts.push(json!({"t": "text", "p": {"value": tr(warning), "tone": "muted"}}));
     }
     if matches!(status, "ok" | "partial") {
-        let updates = value["updates"].as_array().into_iter().flatten();
+        let updates = value.list("updates").iter();
         let rows: Vec<Value> = updates
             .filter(|pr| filter.matches(pr) && pr_matches_query(pr, query))
             .filter_map(|pr| pull_row(repo, private, pr))
@@ -2430,7 +2416,7 @@ fn day_cards(value: &Value, kind: &str) -> Vec<Value> {
     let today = chrono::Local::now().date_naive();
     let tomorrow = today.succ_opt().unwrap_or(today);
     let mut days: Vec<(Option<chrono::NaiveDate>, Vec<Value>)> = Vec::new();
-    for event in value["events"].as_array().into_iter().flatten() {
+    for event in value.list("events") {
         let date = day_of(event);
         let time = if event["all_day"] == true {
             tr("全天")
@@ -2452,17 +2438,15 @@ fn day_cards(value: &Value, kind: &str) -> Vec<Value> {
             .filter(|part| !part.is_empty())
             .collect::<Vec<_>>()
             .join(" · ");
-        let title = event["title"]
-            .as_str()
-            .filter(|t| !t.is_empty())
+        let title = event
+            .str_nonempty("title")
             .map_or_else(|| tr("（无标题）"), str::to_owned);
         let url = event["url"]
             .as_str()
             .filter(|url| url.starts_with("https://"))
             .or_else(|| {
-                event["id"]
-                    .as_str()
-                    .filter(|id| !id.is_empty())
+                event
+                    .str_nonempty("id")
                     .map(|_| "https://calendar.google.com")
             });
         let mut row = row_of(&title, &meta, url);
@@ -2604,7 +2588,7 @@ fn calendar(s: &State, k: &Kit, id: &str, kind: &'static str) -> El {
         let mut strip =
             super::tabs::choices(k, &format!("calendar-list{tail}"), "选择日历").gap(0.0);
         for (i, cal) in calendars.iter().enumerate() {
-            let Some(cid) = cal["id"].as_str().filter(|id| !id.is_empty()) else {
+            let Some(cid) = cal.str_nonempty("id") else {
                 continue;
             };
             let cname = cal["name"]
@@ -2657,15 +2641,11 @@ fn search(s: &mut State, kind: &str) {
 /// One card of pages, under the shelf's name when it has one; no card for no pages.
 fn page_card(title: Option<&str>, pages: &Value) -> Option<Value> {
     let rows: Vec<Value> = pages
-        .as_array()
-        .into_iter()
-        .flatten()
+        .as_list()
+        .iter()
         .map(|item| {
             let untitled = tr("未命名");
-            let name = item["title"]
-                .as_str()
-                .filter(|t| !t.is_empty())
-                .unwrap_or(&untitled);
+            let name = item.str_nonempty("title").unwrap_or(&untitled);
             // Notion's emoji for the page; a custom icon is an address, which is not drawn.
             let name = match item["icon"].as_str().filter(|icon| !icon.contains('/')) {
                 Some(icon) => format!("{icon} {name}"),
@@ -2693,7 +2673,7 @@ fn page_card(title: Option<&str>, pages: &Value) -> Option<Value> {
 
 /// What a search found, or with none every shelf of the owner's sidebar.
 fn page_cards(value: &Value) -> Vec<Value> {
-    let shelves = value["sections"].as_array().into_iter().flatten();
+    let shelves = value.list("sections").iter();
     shelves
         .filter_map(|shelf| page_card(shelf["label"].as_str(), &shelf["pages"]))
         .chain(page_card(None, &value["pages"]))

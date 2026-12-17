@@ -1236,7 +1236,7 @@ pub(super) fn task_summary_indexed(
     index: Option<&super::timeline::TimelineIndex>,
 ) -> Option<El> {
     use genmubot_client_core::i18n::t;
-    let task = m["task_id"].as_str().filter(|id| !id.is_empty())?;
+    let task = m.str_nonempty("task_id")?;
     let live = m["streaming"] == true;
     let steps = m["run_steps"]
         .as_array()
@@ -1342,9 +1342,7 @@ pub(super) fn task_summary_indexed(
                     tx.instant();
                     tx.keep_on_screen(flag.clone());
                 }
-                if s.edits.remove(&flag).is_none() {
-                    s.edits.insert(flag.clone(), rune::TextEdit::default());
-                }
+                s.toggle_edit_flag(&flag);
             });
     }
     let (changed, files) = match changes.map(|row| super::changes::line(s, &row, k)) {

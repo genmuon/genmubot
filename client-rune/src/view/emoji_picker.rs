@@ -35,20 +35,54 @@ struct Emoji {
     search: String,
 }
 
-#[derive(Deserialize)]
 struct Base {
-    #[serde(flatten)]
     value: Emoji,
     group: i8,
     variants: Vec<Emoji>,
 }
 
+fn emoji_tuple(a: &[Value]) -> Option<Emoji> {
+    let (emoji, label) = (a.first()?.as_str()?, a.get(1)?.as_str()?);
+    let extra = a.get(2).and_then(Value::as_str).unwrap_or("");
+    Some(Emoji {
+        search: format!("{} {extra} {emoji}", label.to_lowercase()),
+        emoji: emoji.to_owned(),
+        label: label.to_owned(),
+    })
+}
+
+fn parse_catalog(raw: &str) -> Vec<Base> {
+    serde_json::from_str::<Vec<Value>>(raw)
+        .expect("checked-in Unicode emoji catalogue")
+        .into_iter()
+        .filter_map(|row| match row {
+            Value::Array(a) => Some(Base {
+                value: emoji_tuple(&a)?,
+                group: a.get(3)?.as_i64()? as i8,
+                variants: a
+                    .get(4)
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| emoji_tuple(v.as_array()?))
+                    .collect(),
+            }),
+            Value::Object(mut m) => Some(Base {
+                group: m.get("group")?.as_i64()? as i8,
+                variants: m
+                    .remove("variants")
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .unwrap_or_default(),
+                value: serde_json::from_value(Value::Object(m)).ok()?,
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
 fn catalog() -> &'static [Base] {
     static CATALOG: OnceLock<Vec<Base>> = OnceLock::new();
-    CATALOG.get_or_init(|| {
-        serde_json::from_str(&genmubot_client_core::packed!("catalog.json"))
-            .expect("checked-in Unicode emoji catalogue")
-    })
+    CATALOG.get_or_init(|| parse_catalog(&genmubot_client_core::packed!("catalog.json")))
 }
 
 #[derive(Clone, Copy)]
@@ -604,5 +638,12 @@ mod tests {
         let variants = results(0, "", Some(thumb));
         assert_eq!(variants.first().unwrap().value.emoji, "👍");
         assert!(variants.iter().any(|item| item.value.emoji == "👍🏿"));
+
+        let compact = parse_catalog(
+            r#"[["😀","嘿嘿","grinning face",0],["👋","挥手","wave",1,[["👋🏿","挥手: 较深肤色","dark skin"]]]]"#,
+        );
+        assert_eq!(compact.len(), 2);
+        assert!(compact[0].value.search.contains("grinning"));
+        assert!(compact[1].variants[0].search.contains("👋🏿"));
     }
 }

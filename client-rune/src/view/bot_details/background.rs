@@ -169,6 +169,63 @@ pub(crate) fn selected(s: &State) -> Option<&Pixels> {
     image(s, &key)?.as_ref().ok()
 }
 
+fn preview_thumb(pixels: &Pixels, h: f32) -> El {
+    el().key("bot-background-preview")
+        .size(42.0, h)
+        .radius(crate::theme::radius::SM)
+        .pixels_fit(pixels, SurfaceFit::Fill)
+        .a11y_hidden()
+}
+
+fn choose_label(has_key: bool) -> String {
+    tr(if has_key {
+        "更换图片"
+    } else {
+        "选择图片"
+    })
+}
+
+fn clear_bg(s: &mut State, bot: &str) {
+    queue(
+        s,
+        BotAction::SetBackground {
+            bot: bot.to_owned(),
+            file: None,
+        },
+    );
+}
+
+fn with_notes(
+    s: &State,
+    k: &Kit,
+    shown: Option<&Result<Pixels, String>>,
+    line: El,
+    pad: bool,
+) -> El {
+    let solid_note = (s.glass_mode == "solid").then(|| {
+        let note = super::muted(
+            tr("纯色主题下不显示聊天背景，可在外观设置中切换为流光或软陶主题"),
+            k,
+        )
+        .wrap_anywhere();
+        if pad { note.px(10.0).pb(6.0) } else { note }
+    });
+    let error_note = shown.and_then(|res| res.as_ref().err()).map(|error| {
+        let err = copy(error, k);
+        if pad { err.px(10.0) } else { err }
+    });
+    if solid_note.is_some() || error_note.is_some() {
+        rune::col()
+            .w_full()
+            .gap(4.0)
+            .child(line)
+            .children(solid_note)
+            .children(error_note)
+    } else {
+        line
+    }
+}
+
 pub(super) fn profile(s: &State, k: &Kit, bot: &Value) -> El {
     let id = bot["id"].as_str().unwrap_or("").to_owned();
     let key = Key::from_bot(bot);
@@ -176,13 +233,7 @@ pub(super) fn profile(s: &State, k: &Kit, bot: &Value) -> El {
     let disabled = locked(s) || s.file_picker.is_some();
     let mut line = row().w_full().gap(8.0).center_y();
     if let Some(Ok(pixels)) = shown {
-        line = line.child(
-            el().key("bot-background-preview")
-                .size(42.0, 30.0)
-                .radius(crate::theme::radius::SM)
-                .pixels_fit(pixels, SurfaceFit::Fill)
-                .a11y_hidden(),
-        );
+        line = line.child(preview_thumb(pixels, 30.0));
     }
     line = line.child(
         rune::text(tr("聊天背景"))
@@ -197,50 +248,18 @@ pub(super) fn profile(s: &State, k: &Kit, bot: &Value) -> El {
             "bot-background-clear",
             tr("移除"),
             disabled,
-            move |s| {
-                queue(
-                    s,
-                    BotAction::SetBackground {
-                        bot: target.clone(),
-                        file: None,
-                    },
-                );
-            },
+            move |s| clear_bg(s, &target),
         ));
     }
-    let title = tr(if key.is_some() {
-        "更换图片"
-    } else {
-        "选择图片"
-    });
     line = line.child(
-        crate::theme::Button::new(title)
+        crate::theme::Button::new(choose_label(key.is_some()))
             .control_size(rune_kit::ControlSize::Small)
             .disabled(disabled)
             .on_press_tx(move |s: &mut State, tx| pick(s, tx, id.clone()))
             .build(k)
             .key("bot-background-choose"),
     );
-    let solid_note = (s.glass_mode == "solid").then(|| {
-        super::muted(
-            tr("纯色主题下不显示聊天背景，可在外观设置中切换为流光或软陶主题"),
-            k,
-        )
-        .wrap_anywhere()
-    });
-    let error_note = shown
-        .and_then(|res| res.as_ref().err())
-        .map(|error| copy(error, k));
-    if solid_note.is_some() || error_note.is_some() {
-        rune::col()
-            .w_full()
-            .gap(4.0)
-            .child(line)
-            .children(solid_note)
-            .children(error_note)
-    } else {
-        line
-    }
+    with_notes(s, k, shown, line, false)
 }
 
 pub(super) fn side_row(s: &State, k: &Kit, bot: &Value) -> El {
@@ -248,6 +267,7 @@ pub(super) fn side_row(s: &State, k: &Kit, bot: &Value) -> El {
     let key = Key::from_bot(bot);
     let shown = key.as_ref().and_then(|key| image(s, key));
     let disabled = locked(s) || s.file_picker.is_some();
+    let label = choose_label(key.is_some());
     let mut line = rune::row()
         .key("bot-background-choose")
         .w_full()
@@ -260,29 +280,13 @@ pub(super) fn side_row(s: &State, k: &Kit, bot: &Value) -> El {
                 .font(crate::theme::font(k, 13.0, 500.0))
                 .color(k.c.text_base)
                 .grow(1.0),
-        );
-    match shown {
-        Some(Ok(pixels)) => {
-            line = line.child(
-                el().key("bot-background-preview")
-                    .size(42.0, 28.0)
-                    .radius(crate::theme::radius::SM)
-                    .pixels_fit(pixels, SurfaceFit::Fill)
-                    .a11y_hidden(),
-            );
-        }
-        _ => {
-            line = line.child(
-                rune::text(tr(if key.is_some() {
-                    "更换图片"
-                } else {
-                    "选择图片"
-                }))
+        )
+        .child(match shown {
+            Some(Ok(pixels)) => preview_thumb(pixels, 28.0),
+            _ => rune::text(label.clone())
                 .font(crate::theme::font(k, 13.0, 400.0))
                 .color(k.c.text_muted),
-            );
-        }
-    }
+        });
     if key.is_some() {
         let target = id.clone();
         line = line.child(super::super::icon_button(
@@ -293,52 +297,23 @@ pub(super) fn side_row(s: &State, k: &Kit, bot: &Value) -> El {
             k,
             move |s: &mut State| {
                 if !locked(s) {
-                    queue(
-                        s,
-                        BotAction::SetBackground {
-                            bot: target.clone(),
-                            file: None,
-                        },
-                    );
+                    clear_bg(s, &target);
                 }
             },
         ));
     }
     if !disabled {
-        line = line
-            .role("button")
-            .label(tr(if key.is_some() {
-                "更换图片"
-            } else {
-                "选择图片"
-            }))
-            .focusable(true)
-            .hover(crate::theme::hover_fill(k))
-            .on_press(move |s: &mut State, tx: &mut rune::Tx| pick(s, tx, id.clone()));
-        line = crate::theme::focus_ring(k, line, crate::theme::radius::MD);
-    }
-    let solid_note = (s.glass_mode == "solid").then(|| {
-        super::muted(
-            tr("纯色主题下不显示聊天背景，可在外观设置中切换为流光或软陶主题"),
+        line = crate::theme::focus_ring(
             k,
-        )
-        .wrap_anywhere()
-        .px(10.0)
-        .pb(6.0)
-    });
-    let error_note = shown
-        .and_then(|res| res.as_ref().err())
-        .map(|error| copy(error, k).px(10.0));
-    if solid_note.is_some() || error_note.is_some() {
-        rune::col()
-            .w_full()
-            .gap(4.0)
-            .child(line)
-            .children(solid_note)
-            .children(error_note)
-    } else {
-        line
+            line.role("button")
+                .label(label)
+                .focusable(true)
+                .hover(crate::theme::hover_fill(k))
+                .on_press(move |s: &mut State, tx: &mut rune::Tx| pick(s, tx, id.clone())),
+            crate::theme::radius::MD,
+        );
     }
+    with_notes(s, k, shown, line, true)
 }
 
 fn chosen(s: &mut State, bot: String, session: u32, epoch: u64, file: PathBuf) {

@@ -1,3 +1,4 @@
+use crate::model::JsonExt;
 use crate::model::segment;
 use crate::theme::tr;
 use genmubot_client_core::{Api, Reply};
@@ -141,9 +142,8 @@ pub(crate) enum Kind {
 
 pub(crate) fn session(api: &mut Api) -> Reply {
     let data = api.get_slow(SESSION, 65)?;
-    let csrf = data["csrf_token"]
-        .as_str()
-        .filter(|token| !token.is_empty())
+    let csrf = data
+        .str_nonempty("csrf_token")
         .ok_or_else(|| tr("桌面服务未返回会话令牌。"))?;
     api.set_native_csrf(csrf.to_owned());
     Ok(data)
@@ -337,10 +337,9 @@ impl Call {
                     session: api.session(),
                 },
                 api.get("/bootstrap").map(|value| {
-                    value["cli_jobs"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
+                    value
+                        .list("cli_jobs")
+                        .iter()
                         .find(|item| item["id"] == job)
                         .cloned()
                         .unwrap_or(Value::Null)

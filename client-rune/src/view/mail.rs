@@ -3446,24 +3446,16 @@ struct CachedLetterBody {
 
 type LetterCacheKey = (String, bool, u64, usize);
 
-#[derive(Default)]
-struct LetterTextCache {
-    entries: std::collections::HashMap<LetterCacheKey, std::sync::Arc<CachedLetterBody>>,
-    order: std::collections::VecDeque<LetterCacheKey>,
-}
-
-impl LetterTextCache {
-    fn get_or_parse(
-        &mut self,
-        letter_id: &str,
-        show_quote: bool,
-        shown: &str,
-    ) -> std::sync::Arc<CachedLetterBody> {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        shown.hash(&mut h);
-        let key = (letter_id.to_owned(), show_quote, h.finish(), shown.len());
-        if let Some(cached) = self.entries.get(&key)
+fn cached_letter_text(
+    letter_id: &str,
+    show_quote: bool,
+    shown: &str,
+) -> std::sync::Arc<CachedLetterBody> {
+    let (h, len) = super::str_cache_key(shown);
+    let key = (letter_id.to_owned(), show_quote, h, len);
+    LETTER_TEXT_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(cached) = cache.get(&key)
             && cached.body.as_ref() == shown
         {
             return std::sync::Arc::clone(cached);
@@ -3476,30 +3468,19 @@ impl LetterTextCache {
             has_quote,
             quoted: (show_quote && has_quote).then(|| parse_letter_text(&quoted_raw)),
         });
-        let existed = self
-            .entries
-            .insert(key.clone(), std::sync::Arc::clone(&parsed))
-            .is_some();
-        if !existed {
-            self.order.push_back(key);
-        }
-        while self.entries.len() > LETTER_CACHE_CAP {
-            let Some(evict) = self.order.pop_front() else {
-                break;
-            };
-            self.entries.remove(&evict);
-        }
+        cache.insert(key, std::sync::Arc::clone(&parsed), 0);
         parsed
-    }
+    })
 }
 
 thread_local! {
-    static LETTER_TEXT_CACHE: std::cell::RefCell<LetterTextCache> =
-        std::cell::RefCell::new(LetterTextCache::default());
+    static LETTER_TEXT_CACHE: std::cell::RefCell<
+        super::BoundedCache<LetterCacheKey, std::sync::Arc<CachedLetterBody>>,
+    > = std::cell::RefCell::new(super::BoundedCache::with_cap(LETTER_CACHE_CAP));
 }
 
 pub(super) fn clear_cache() {
-    LETTER_TEXT_CACHE.with(|cache| *cache.borrow_mut() = LetterTextCache::default());
+    LETTER_TEXT_CACHE.with(|cache| cache.borrow_mut().clear());
 }
 
 fn parse_letter_text(text: &str) -> ParsedLetterText {
@@ -3692,8 +3673,7 @@ fn letter_text(
     if shown.trim().is_empty() && !truncated {
         return None;
     }
-    let parsed =
-        LETTER_TEXT_CACHE.with(|cache| cache.borrow_mut().get_or_parse(&l.id, expanded, shown));
+    let parsed = cached_letter_text(&l.id, expanded, shown);
     let mut letter = col();
     let has_plain = !parsed.plain.content.trim().is_empty();
     if has_plain {
@@ -4194,64 +4174,25 @@ pub(super) fn confirm_layer(state: &State, k: &Kit, view: [f32; 2], reduced: boo
             true,
         ),
     };
-    let body = if details.is_empty() {
-        el()
-    } else {
-        super::confirm_dialog::consequence(k, details.clone())
-    };
     let cancel = s.action(|s: &mut State| s.mail.confirmation = None);
     let close = std::rc::Rc::new(dismiss_confirm);
-    let dialog = super::confirm_dialog::Confirm {
-        title: &title,
-        body,
-        confirm: &tr(action),
-        danger,
-        busy: s.mail.busy,
-        blocked: !s.ready || s.mail.session.is_none(),
-        cancel_key: "mail-confirm-cancel",
-        confirm_key: "mail-confirm-accept",
-    }
-    .build(
-        &s,
+    super::confirm_dialog::Confirm::ask(
         k,
+        (&title, &details, &tr(action)),
+        ("mail-confirm-cancel", "mail-confirm-accept"),
+        (danger, s.mail.busy, !s.ready || s.mail.session.is_none()),
+    )
+    .layer(
+        (state, k, &details),
+        ("mail-confirm-shade", "mail-confirmation", "mail-confirm"),
+        (view, reduced),
         cancel,
         s.action(|s: &mut State| {
             let result = s.mail.confirm();
             action_result(s, result);
         }),
-    );
-    if super::popout::in_prompt(state) {
-        return vec![
-            dialog
-                .key("mail-confirmation")
-                .role("alertdialog")
-                .label(title)
-                .window_drag(),
-        ];
-    }
-    let w = 400.0_f32.min(view[0] - 32.0);
-    let h = super::confirm_dialog::height(&s, k, &title, &details, w).min(view[1] - 32.0);
-    // ConfirmDialog is Dialog sm, as the window draws every dialog: a blurred scrim, then the
-    // solid sheet risen into place. 13 is the sheet a dialog over another dialog uses.
-    super::panels::modal_layer(
-        &s,
-        k,
-        dialog,
-        super::panels::ModalShell {
-            shade_key: Some("mail-confirm-shade"),
-            sheet_key: "mail-confirmation",
-            role: "alertdialog",
-            label: title,
-            width: w,
-            height: h,
-            fixed_height: true,
-        },
-        "mail-confirm",
-        view,
-        reduced,
         move |s: &mut State| close(s),
     )
-    .into()
 }
 
 fn chat_target(s: &State) -> Option<ChatTarget> {

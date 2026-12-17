@@ -225,12 +225,12 @@ enum SkyKeyboardDispatcher {
 
     private static func menuItem(matching equivalent: SkyMenuKeyEquivalent, pid: pid_t) -> AXUIElement? {
         let application = AXUIElementCreateApplication(pid)
-        guard let menuBar = copyValue(application, kAXMenuBarAttribute) else {
+        guard let menuBar = copyElement(application, attribute: kAXMenuBarAttribute) else {
             return nil
         }
 
         // The first menu is Apple's: lock, log out and shut down are not the app's to press.
-        for menu in (copyValue(menuBar as! AXUIElement, kAXChildrenAttribute) as? [AXUIElement] ?? []).dropFirst() {
+        for menu in (copyArray(menuBar, attribute: kAXChildrenAttribute) ?? []).dropFirst() {
             if let item = firstMenuItem(in: menu, matching: equivalent, depth: 1) {
                 return item
             }
@@ -244,13 +244,13 @@ enum SkyKeyboardDispatcher {
             return nil
         }
 
-        for child in copyValue(element, kAXChildrenAttribute) as? [AXUIElement] ?? [] {
-            let role = copyValue(child, kAXRoleAttribute) as? String
+        for child in copyArray(element, attribute: kAXChildrenAttribute) ?? [] {
+            let role = attributeValue(of: child, attribute: kAXRoleAttribute) as? String
             if role == kAXMenuItemRole as String,
                skyMenuItemMatches(
-                   cmdChar: copyValue(child, "AXMenuItemCmdChar") as? String,
-                   cmdModifiers: (copyValue(child, "AXMenuItemCmdModifiers") as? NSNumber)?.intValue,
-                   enabled: (copyValue(child, kAXEnabledAttribute) as? NSNumber)?.boolValue,
+                   cmdChar: attributeValue(of: child, attribute: "AXMenuItemCmdChar") as? String,
+                   cmdModifiers: (attributeValue(of: child, attribute: "AXMenuItemCmdModifiers") as? NSNumber)?.intValue,
+                   enabled: (attributeValue(of: child, attribute: kAXEnabledAttribute) as? NSNumber)?.boolValue,
                    equivalent: equivalent
                ) {
                 return child
@@ -262,13 +262,5 @@ enum SkyKeyboardDispatcher {
         }
 
         return nil
-    }
-
-    private static func copyValue(_ element: AXUIElement, _ attribute: String) -> CFTypeRef? {
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success else {
-            return nil
-        }
-        return value
     }
 }
