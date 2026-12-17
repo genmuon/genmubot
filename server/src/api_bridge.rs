@@ -54,6 +54,8 @@ const MAX_HTTP_ERROR_BODY_BYTES: usize = 64 * 1024;
 const MAX_ERROR_MSG_BYTES: usize = 4096;
 const STREAM_CHUNK_TIMEOUT: Duration = Duration::from_secs(300);
 const DEFAULT_MAX_TOKENS: u64 = 16_384;
+// Adaptive Claude counts its thinking against max_tokens. This leaves room for the answer.
+const LONG_MAX_TOKENS: u64 = 64_000;
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 
 pub use crate::bridge_extras::LaunchEnvelope;
@@ -777,6 +779,7 @@ fn build_anthropic_messages(
     turns: &[Turn],
     active_attachments: &[crate::bridge_extras::InlineAttachment],
     include_pdf: bool,
+    replay_thinking: bool,
 ) -> (Vec<Value>, bool) {
     let mut messages = Vec::new();
     let mut had_pdf = false;
@@ -817,7 +820,7 @@ fn build_anthropic_messages(
                     ContentBlock::Thinking {
                         thinking,
                         signature: Some(sig),
-                    } if !sig.is_empty() => {
+                    } if replay_thinking && !sig.is_empty() => {
                         content.push(json!({
                             "type": "thinking",
                             "thinking": thinking,
@@ -991,6 +994,9 @@ struct AnthropicCompat {
     thinking: bool,
     cache_control: bool,
     pdf_documents: bool,
+    /// Off only until one call succeeds without the thinking blocks the API rejected.
+    replay_thinking: bool,
+    long_output: bool,
 }
 
 impl Default for AnthropicCompat {
@@ -999,6 +1005,8 @@ impl Default for AnthropicCompat {
             thinking: true,
             cache_control: true,
             pdf_documents: true,
+            replay_thinking: true,
+            long_output: true,
         }
     }
 }
@@ -1093,6 +1101,7 @@ fn is_non_sse_content_type(headers: &reqwest::header::HeaderMap) -> bool {
 struct AnthropicRequestMeta {
     had_pdf: bool,
     had_cache_control: bool,
+    long_output: bool,
 }
 
 fn is_cacheable_anthropic_block(block: &Value) -> bool {
@@ -1124,8 +1133,12 @@ fn build_anthropic_request_body(
     effort: Option<&str>,
     compat: AnthropicCompat,
 ) -> (Value, AnthropicRequestMeta) {
-    let (mut messages, had_pdf) =
-        build_anthropic_messages(turns, active_attachments, compat.pdf_documents);
+    let (mut messages, had_pdf) = build_anthropic_messages(
+        turns,
+        active_attachments,
+        compat.pdf_documents,
+        compat.replay_thinking,
+    );
     let mut had_cache_control = false;
     if compat.cache_control {
         for user_msg in messages.iter_mut().rev().filter(|m| m["role"] == "user") {
@@ -1190,13 +1203,18 @@ fn build_anthropic_request_body(
         body["tools"] = Value::Array(tools_out);
     }
 
-    body["max_tokens"] = json!(DEFAULT_MAX_TOKENS);
+    let id = model
+        .rsplit('/')
+        .next()
+        .unwrap_or(model)
+        .to_ascii_lowercase();
+    let long_output = compat.long_output && crate::providers::adaptive_claude(&id);
+    body["max_tokens"] = json!(if long_output {
+        LONG_MAX_TOKENS
+    } else {
+        DEFAULT_MAX_TOKENS
+    });
     if let Some(effort) = effort.filter(|_| compat.thinking) {
-        let id = model
-            .rsplit('/')
-            .next()
-            .unwrap_or(model)
-            .to_ascii_lowercase();
         if effort == "none" {
             body["thinking"] = json!({"type":"disabled"});
         } else if id.starts_with("claude-") && !crate::providers::adaptive_claude(&id) {
@@ -1218,6 +1236,7 @@ fn build_anthropic_request_body(
         AnthropicRequestMeta {
             had_pdf,
             had_cache_control,
+            long_output,
         },
     )
 }
@@ -1229,12 +1248,22 @@ fn choose_anthropic_400_fallback(
     want_thinking: bool,
 ) -> bool {
     let lower = err_body.to_ascii_lowercase();
+    // A replayed thinking block no longer matches the edited history. Resend once
+    // without earlier thinking, before the broad `thinking` check below drops effort.
+    if compat.replay_thinking && lower.contains("signature") && lower.contains("thinking") {
+        compat.replay_thinking = false;
+        return true;
+    }
     // Honor explicit error hints first so a relay rejecting one feature keeps the others.
     if meta.had_cache_control
         && compat.cache_control
         && (lower.contains("cache_control") || lower.contains("prompt caching"))
     {
         compat.cache_control = false;
+        return true;
+    }
+    if meta.long_output && compat.long_output && lower.contains("max_tokens") {
+        compat.long_output = false;
         return true;
     }
     if want_thinking
@@ -1602,6 +1631,7 @@ async fn call_anthropic(
 
     let mut outcome = ApiStepOutcome {
         usage,
+        truncated: stop_reason.as_deref() == Some("max_tokens"),
         ..Default::default()
     };
     for (_, acc) in blocks {
@@ -1861,6 +1891,7 @@ async fn call_openai(
 
     let mut outcome = ApiStepOutcome {
         usage,
+        truncated: finish_reason.as_deref() == Some("length"),
         ..Default::default()
     };
     if !reasoning_buf.is_empty() {
@@ -1979,6 +2010,15 @@ impl ProviderAdapter for ApiAdapter<'_> {
                 }
                 break result?;
             };
+            if !self.anthropic_compat.replay_thinking {
+                // The call succeeded without earlier thinking. Drop all of it, thinking-only
+                // steps included, so later calls send the new blocks after the same messages.
+                for step in self.turns.iter_mut().flat_map(|turn| &mut turn.steps) {
+                    step.assistant
+                        .retain(|b| !matches!(b, ContentBlock::Thinking { .. }));
+                }
+                self.anthropic_compat.replay_thinking = true;
+            }
             let step_text: String = outcome
                 .blocks
                 .iter()

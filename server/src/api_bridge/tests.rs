@@ -1433,7 +1433,7 @@ fn anthropic_messages_never_emit_consecutive_user_roles_after_unsigned_thinking(
             steps: Vec::new(),
         },
     ];
-    let (messages, had_pdf) = build_anthropic_messages(&turns, &[], true);
+    let (messages, had_pdf) = build_anthropic_messages(&turns, &[], true, true);
     assert!(!had_pdf);
     for pair in messages.windows(2) {
         assert_ne!(
@@ -1556,6 +1556,101 @@ async fn openai_block_indices_do_not_collide_when_content_precedes_reasoning_and
     assert_eq!(received_reqs.lock().unwrap().len(), 2);
 
     server_handle.abort();
+}
+
+#[tokio::test]
+async fn a_tool_input_cut_by_max_tokens_reports_the_output_limit() {
+    for protocol in [Protocol::Anthropic, Protocol::OpenAi] {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let received = requests.clone();
+        let app = Router::new().fallback(post(move |Json(body): Json<Value>| {
+            let mut seen = received.lock().unwrap();
+            seen.push(body);
+            let first = seen.len() == 1;
+            async move {
+                // The first reply reaches the output limit inside the tool input.
+                let sse = match (protocol, first) {
+                    (Protocol::Anthropic, true) => concat!(
+                        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"cut\",\"name\":\"write_file\",\"input\":{}}}\n\n",
+                        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"a.txt\\\",\\\"content\\\":\\\"hel\"}}\n\n",
+                        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"}}\n\n",
+                        "data: {\"type\":\"message_stop\"}\n\n"),
+                    (Protocol::Anthropic, false) => "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"split\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n",
+                    (_, true) => "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"cut\",\"function\":{\"name\":\"write_file\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\",\\\"content\\\":\\\"hel\"}}]},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n",
+                    (_, false) => "data: {\"choices\":[{\"delta\":{\"content\":\"split\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                };
+                ([("content-type", "text/event-stream")], sse)
+            }
+        }));
+        let (base_url, server) = spawn_mock_server(app).await;
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config {
+            protocol,
+            fallback_protocols: Vec::new(),
+            base_url,
+            model: "fixture".into(),
+            access: Access::ReadOnly,
+            offline_commands: true,
+            no_builtin_tools: false,
+            effort: None,
+            resume: None,
+            lease: None,
+            sessions_dir: None,
+            key_file: None,
+            blocked_loopback_ports: Vec::new(),
+        };
+        let mut out = Vec::new();
+        execute_run(
+            &config,
+            dir.path(),
+            "write a long file",
+            "fixture",
+            None,
+            crate::http_client::no_proxy_no_redirect(),
+            &mut out,
+        )
+        .await
+        .unwrap();
+        server.abort();
+        let records: Vec<Value> = std::str::from_utf8(&out)
+            .unwrap()
+            .lines()
+            .map(|s| serde_json::from_str(s).unwrap())
+            .collect();
+        let reply = &records.iter().find(|e| e["type"] == "user").unwrap()["message"]["content"][0];
+        assert_eq!(reply["is_error"], true, "{protocol:?}");
+        assert_eq!(
+            reply["content"],
+            "Output limit reached before the tool input finished; write it in smaller parts.",
+            "{protocol:?}"
+        );
+        // The model reads the same reason in its next request.
+        let calls = requests.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        let next = calls[1].to_string();
+        assert!(next.contains("Output limit reached") && !next.contains("Invalid JSON"));
+    }
+}
+
+proptest! {
+    #[test]
+    fn a_cut_tool_input_names_the_output_limit_only_when_the_reply_hit_it(
+        input in prop::collection::btree_map("[a-z_]{1,8}", any::<String>(), 1..4),
+        cut in any::<prop::sample::Index>(),
+        truncated in any::<bool>(),
+    ) {
+        let raw = serde_json::to_string(&input).unwrap();
+        // Any non-empty prefix that stops at a character boundary before the end.
+        let ends: Vec<usize> = raw.char_indices().skip(1).map(|(i, _)| i).collect();
+        let mut outcome = ApiStepOutcome { truncated, ..Default::default() };
+        outcome.tool("cut".into(), "write_file".into(), &raw[..ends[cut.index(ends.len())]], None);
+        outcome.tool("whole".into(), "write_file".into(), &raw, None);
+        let reason = &outcome.malformed_tools["cut"];
+        prop_assert_eq!(reason.starts_with("Output limit reached"), truncated);
+        prop_assert_eq!(reason.starts_with("Invalid JSON arguments"), !truncated);
+        // A complete input is never reported, even in a reply that was cut.
+        prop_assert!(!outcome.malformed_tools.contains_key("whole"));
+    }
 }
 
 #[tokio::test]
@@ -2109,11 +2204,44 @@ fn anthropic_request_body_applies_and_disables_prompt_caching_cleanly() {
             thinking: false,
             cache_control: false,
             pdf_documents: false,
+            ..AnthropicCompat::default()
         },
     );
     assert!(!plain_meta.had_cache_control);
     assert_eq!(plain["system"], "System instructions");
     assert!(!plain.to_string().contains("cache_control"));
+}
+
+#[test]
+fn adaptive_claude_requests_64k_and_other_anthropic_endpoints_keep_16k() {
+    for (model, effort, max_tokens) in [
+        ("claude-opus-5-5", Some("max"), 64_000),
+        ("claude-opus-5-5", None, 64_000),
+        ("anthropic/claude-sonnet-5-5", Some("xhigh"), 64_000),
+        ("claude-fable-5-2", Some("low"), 64_000),
+        ("claude-sonnet-4-6", Some("high"), 64_000),
+        ("deepseek-v4-pro", Some("max"), 16_384),
+        ("deepseek-v4-pro", None, 16_384),
+        ("claude-opus-4-5", None, 16_384),
+        ("claude-opus-4-5", Some("low"), 2048 + 8192),
+    ] {
+        for long_output in [true, false] {
+            let compat = AnthropicCompat {
+                long_output,
+                ..AnthropicCompat::default()
+            };
+            let (body, meta) =
+                build_anthropic_request_body(model, "", &[], &[], &[], effort, compat);
+            // After a relay rejected 64000, every model gets the default.
+            let expected = if long_output || max_tokens != 64_000 {
+                max_tokens
+            } else {
+                16_384
+            };
+            assert_eq!(body["max_tokens"], expected, "{model} {effort:?}");
+            assert_eq!(meta.long_output, expected == 64_000);
+        }
+    }
 }
 
 #[tokio::test]
@@ -2940,6 +3068,253 @@ async fn anthropic_400_fallback_drops_cache_control_before_pdf_and_thinking() {
 }
 
 #[tokio::test]
+async fn thinking_signature_400_retries_without_replayed_thinking() {
+    // Anthropic's answer when the history before a replayed thinking block changed.
+    const REJECTED: &str = "messages.1.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation.";
+    let reply = |signature: &str, tool: &str, path: &str| {
+        format!(
+            "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"thinking\",\"thinking\":\"plan\"}}}}\n\n\
+             data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"signature_delta\",\"signature\":\"{signature}\"}}}}\n\n\
+             data: {{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"{tool}\",\"name\":\"{tool}\",\"input\":{{\"path\":\"{path}\"}}}}}}\n\n\
+             data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\"}}}}\n\n\
+             data: {{\"type\":\"message_stop\"}}\n\n"
+        )
+    };
+    for effort in [Some("high"), None] {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let received = requests.clone();
+        let app = Router::new().fallback(post(move |Json(body): Json<Value>| {
+            let mut seen = received.lock().unwrap();
+            let rejected = body.to_string().contains("sig_old");
+            seen.push(body);
+            let accepted = seen
+                .iter()
+                .filter(|b| !b.to_string().contains("sig_old"))
+                .count();
+            async move {
+                if rejected {
+                    let error = json!({"type":"error","error":{"type":"invalid_request_error","message":REJECTED}});
+                    return (StatusCode::BAD_REQUEST, Json(error)).into_response();
+                }
+                let sse = match accepted {
+                    1 => reply("sig_old", "read_file", "note"),
+                    2 => reply("sig_new", "list_files", "."),
+                    _ => "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"done\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n".into(),
+                };
+                ([("content-type", "text/event-stream")], sse).into_response()
+            }
+        }));
+        let (base_url, server) = spawn_mock_server(app).await;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("note"), "found").unwrap();
+        let sessions = tempfile::tempdir().unwrap();
+        let config = Config {
+            protocol: Protocol::Anthropic,
+            fallback_protocols: Vec::new(),
+            base_url,
+            model: "claude-opus-5-5".into(),
+            access: Access::ReadOnly,
+            offline_commands: true,
+            no_builtin_tools: false,
+            effort: effort.map(str::to_owned),
+            resume: None,
+            lease: None,
+            sessions_dir: Some(sessions.path().to_owned()),
+            key_file: None,
+            blocked_loopback_ports: Vec::new(),
+        };
+        let mut out = Vec::new();
+        let result = execute_run(
+            &config,
+            dir.path(),
+            "look around",
+            "fixture",
+            None,
+            crate::http_client::no_proxy_no_redirect(),
+            &mut out,
+        )
+        .await;
+        server.abort();
+        assert_eq!(result, Ok(()), "{effort:?}");
+        let calls = requests.lock().unwrap();
+        let signatures = |i: usize| -> Vec<&str> {
+            calls[i]["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|m| m["content"].as_array())
+                .flatten()
+                .filter(|b| b["type"] == "thinking")
+                .map(|b| b["signature"].as_str().unwrap())
+                .collect()
+        };
+        assert_eq!(calls.len(), 4, "{effort:?}");
+        assert_eq!(signatures(1), ["sig_old"]);
+        assert!(signatures(2).is_empty());
+        // A block returned after the retry is replayed as usual.
+        assert_eq!(signatures(3), ["sig_new"]);
+        // The retry keeps the requested effort.
+        assert_eq!(calls[2]["output_config"]["effort"], json!(effort));
+        assert_eq!(calls[2]["thinking"], calls[1]["thinking"]);
+        // Later turns resume without the rejected block.
+        let first: Value =
+            serde_json::from_slice(out.split(|b| *b == b'\n').next().unwrap()).unwrap();
+        let session_id = first["session_id"].as_str().unwrap();
+        let saved =
+            std::fs::read_to_string(sessions.path().join(format!("{session_id}.json"))).unwrap();
+        assert!(saved.contains("sig_new") && !saved.contains("sig_old"));
+    }
+}
+
+#[tokio::test]
+async fn a_relay_rejecting_64k_falls_back_to_16k_once() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let received = requests.clone();
+    let app = Router::new().fallback(post(move |Json(body): Json<Value>| {
+        let mut seen = received.lock().unwrap();
+        let rejected = body["max_tokens"] == 64_000;
+        seen.push(body);
+        let n = seen.len();
+        async move {
+            if rejected {
+                let error = json!({"error":{"type":"invalid_request_error","message":"max_tokens: 64000 > 32000, which is the maximum allowed number of output tokens"}});
+                return (StatusCode::BAD_REQUEST, Json(error)).into_response();
+            }
+            let sse = if n == 2 {
+                "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"one\",\"name\":\"read_file\",\"input\":{\"path\":\"note\"}}}\n\ndata: {\"type\":\"message_stop\"}\n\n"
+            } else {
+                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"done\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n"
+            };
+            ([("content-type", "text/event-stream")], sse).into_response()
+        }
+    }));
+    let (base_url, server) = spawn_mock_server(app).await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("note"), "found").unwrap();
+    let config = Config {
+        protocol: Protocol::Anthropic,
+        fallback_protocols: Vec::new(),
+        base_url,
+        model: "claude-opus-5-5".into(),
+        access: Access::ReadOnly,
+        offline_commands: true,
+        no_builtin_tools: false,
+        effort: Some("max".into()),
+        resume: None,
+        lease: None,
+        sessions_dir: None,
+        key_file: None,
+        blocked_loopback_ports: Vec::new(),
+    };
+    execute_run(
+        &config,
+        dir.path(),
+        "read the note",
+        "fixture",
+        None,
+        crate::http_client::no_proxy_no_redirect(),
+        &mut Vec::new(),
+    )
+    .await
+    .unwrap();
+    server.abort();
+    let calls = requests.lock().unwrap();
+    let limits: Vec<&Value> = calls.iter().map(|c| &c["max_tokens"]).collect();
+    assert_eq!(limits, [&json!(64_000), &json!(16_384), &json!(16_384)]);
+    // Only the limit changed: thinking and effort stay for the rest of the run.
+    for call in &calls[1..] {
+        assert_eq!(call["thinking"]["type"], "adaptive");
+        assert_eq!(call["output_config"]["effort"], "max");
+    }
+}
+
+#[test]
+fn anthropic_400_fallback_clears_one_flag_in_a_fixed_order() {
+    // Each fragment names one optional feature, listed in the order the fallback drops them.
+    const FRAGMENTS: [&str; 6] = [
+        "Invalid `signature` in `thinking` block",
+        "cache_control is not supported",
+        "max_tokens: 64000 > 32000",
+        "output_config.effort is not supported",
+        "document blocks unsupported",
+        "invalid request body",
+    ];
+    let flags = |c: &AnthropicCompat| {
+        [
+            c.replay_thinking,
+            c.cache_control,
+            c.long_output,
+            c.thinking,
+            c.pdf_documents,
+        ]
+    };
+    for fragments in 0..1u32 << FRAGMENTS.len() {
+        let text = (0..FRAGMENTS.len())
+            .filter(|i| fragments >> i & 1 == 1)
+            .map(|i| FRAGMENTS[i])
+            .collect::<Vec<_>>()
+            .join("; ");
+        // Caching goes early on an explicit hint, and last on an opaque body error.
+        let rank = |flag: usize| {
+            if flag == 1 && fragments & 2 == 0 {
+                5
+            } else {
+                flag
+            }
+        };
+        for start in 0..1u32 << 5 {
+            for request in 0..1u32 << 3 {
+                for effort in [false, true] {
+                    let on = |bits: u32, i: usize| bits >> i & 1 == 1;
+                    let meta = AnthropicRequestMeta {
+                        had_cache_control: on(request, 0),
+                        long_output: on(request, 1),
+                        had_pdf: on(request, 2),
+                    };
+                    let mut compat = AnthropicCompat {
+                        replay_thinking: on(start, 0),
+                        cache_control: on(start, 1),
+                        long_output: on(start, 2),
+                        thinking: on(start, 3),
+                        pdf_documents: on(start, 4),
+                    };
+                    let mut cleared = Vec::new();
+                    loop {
+                        let before = flags(&compat);
+                        let want_thinking = compat.thinking && effort;
+                        let retry =
+                            choose_anthropic_400_fallback(&text, &mut compat, meta, want_thinking);
+                        let after = flags(&compat);
+                        let changed: Vec<usize> =
+                            (0..5).filter(|&i| before[i] != after[i]).collect();
+                        // A retry turns exactly one feature off. A refusal changes nothing.
+                        assert_eq!(changed.len(), usize::from(retry), "{text:?}");
+                        let Some(&flag) = changed.first() else { break };
+                        assert!(before[flag] && !after[flag]);
+                        cleared.push(flag);
+                    }
+                    let case =
+                        format!("{text:?} start={start:05b} request={request:03b} effort={effort}");
+                    assert!(
+                        cleared.windows(2).all(|w| rank(w[0]) < rank(w[1])),
+                        "{case} {cleared:?}"
+                    );
+                    // A rejected signature drops replayed thinking first, with or without effort.
+                    if fragments & 1 == 1 && on(start, 0) {
+                        assert_eq!(cleared.first(), Some(&0), "{case}");
+                    }
+                    // Effort goes only when it was sent, and a feature only when the request had it.
+                    assert!(effort || !cleared.contains(&3), "{case}");
+                    assert!(meta.had_cache_control || !cleared.contains(&1), "{case}");
+                    assert!(meta.long_output || !cleared.contains(&2), "{case}");
+                    assert!(meta.had_pdf || !cleared.contains(&4), "{case}");
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn no_builtin_tools_skips_prompt_attachment_reads() {
     let ws = tempfile::tempdir().unwrap();
     let att_dir = ws.path().join(".genmubot/attachments");
@@ -3211,7 +3586,7 @@ fn compact_turns_for_budget_pass1_and_pass2_preserve_protocol_invariants() {
     assert!(many_turns[2].user.starts_with("Turn 4:"));
 
     // Verify Anthropic role alternation & OpenAI message structure stay 100% valid!
-    let (anth_msgs, _) = build_anthropic_messages(&many_turns, &[], false);
+    let (anth_msgs, _) = build_anthropic_messages(&many_turns, &[], false, true);
     assert_eq!(anth_msgs.len(), 6);
     for (idx, msg) in anth_msgs.iter().enumerate() {
         let expected = if idx % 2 == 0 { "user" } else { "assistant" };
@@ -3694,7 +4069,7 @@ fn api_bridge_pass2_non_destructive_at_len_3_and_compacts_single_turn_inputs_thi
     assert_eq!(single_turn[1].steps.len(), 2);
 
     // Verify valid Anthropic & OpenAI message alternation and 1-to-1 tool pairing!
-    let (anth, _) = build_anthropic_messages(&single_turn, &[], false);
+    let (anth, _) = build_anthropic_messages(&single_turn, &[], false, true);
     for (i, m) in anth.iter().enumerate() {
         let expected = if i % 2 == 0 { "user" } else { "assistant" };
         assert_eq!(m["role"], expected, "anthropic role mismatch at {i}");
