@@ -61,6 +61,13 @@ pub(crate) fn retry_sources(c: &Connection, task: &str) -> rusqlite::Result<Vec<
     .collect()
 }
 
+/// Heads the earlier turns a new session is told: background, not requests to carry out again.
+pub(crate) const HANDOFF_HEADER: &str =
+    "请从之前的会话继续。下面的记录只当背景，不要重新执行其中的请求。\n";
+/// Marks an earlier turn that was cut off: what it did is unconfirmed.
+pub(crate) const INTERRUPTED_MARKER: &str =
+    "[执行中断，结果未确认。继续前请先核对进度，避免重复提交。]\n";
+
 /// Rebuild the latest public checklist and durable operation acknowledgements
 /// only on an interrupted handoff. Do not feed the model raw action results.
 pub(crate) fn recovery(c: &Connection, tasks: &[String]) -> rusqlite::Result<String> {

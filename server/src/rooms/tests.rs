@@ -290,8 +290,8 @@ async fn room_history_lists_paths_without_copying_files() {
     let fresh = bot_workbench::RunPlan::default();
     let heard = earlier(&a, &c, &next, &fresh).unwrap();
     assert!(heard.contains(text) && heard.contains(path), "{heard}");
-    // A file gone from its folder is neither named nor copied back.
-    std::fs::remove_file(&file).unwrap();
+    // A file gone with its folder is neither named nor copied back.
+    std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
     let heard = earlier(&a, &c, &next, &fresh).unwrap();
     assert!(heard.contains(text) && !heard.contains(path), "{heard}");
     assert!(!file.exists());
@@ -434,6 +434,7 @@ async fn a_member_starting_over_hears_the_room_from_the_start() {
             assert_eq!(prompt.matches(&line).count(), 1, "{line}\n{prompt}");
         }
         assert!(!prompt.contains("群聊消息"), "{prompt}");
+        assert!(prompt.contains(bot_workbench::HANDOFF_HEADER), "{prompt}");
     }
 }
 proptest::proptest! {
@@ -613,6 +614,19 @@ async fn a_member_starting_over_after_a_failed_reply_keeps_its_receipts() {
         .unwrap();
     let later = starts(&c);
     assert!(!earlier(&a, &c, &later, &fresh).unwrap().contains("sent-id"));
+    // However the last run ended, only a cut one is marked unconfirmed, though it left neither a
+    // plan nor a receipt.
+    let next = starts(&c);
+    for end in ["completed", "failed", "stopped", "interrupted"] {
+        c.execute(
+            "UPDATE tasks SET status=?2 WHERE id=?1",
+            params![later, end],
+        )
+        .unwrap();
+        let heard = earlier(&a, &c, &next, &fresh).unwrap();
+        let marked = heard.contains(bot_workbench::INTERRUPTED_MARKER.trim_end());
+        assert_eq!(marked, end == "interrupted", "{end}\n{heard}");
+    }
 }
 #[tokio::test]
 async fn a_message_without_a_name_goes_to_everyone() {

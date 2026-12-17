@@ -200,6 +200,7 @@ pub fn earlier(
 /// what its last run here left half done. Files are named, not copied: it was handed them when
 /// it first heard them. `None` when `task` is not a room's.
 /// Known limit: it reads the room from its first line, so it takes longer as the room grows.
+/// Known limit: a delegation report is not a room line, so the member hears only its answer to it.
 fn history(a: &App, c: &Connection, task: &str) -> rusqlite::Result<Option<String>> {
     let found = c
         .query_row(
@@ -214,11 +215,11 @@ fn history(a: &App, c: &Connection, task: &str) -> rusqlite::Result<Option<Strin
     let seen = heard_until(c, &room, &member)?;
     let hears = |id, who: &str| id <= seen || (who == member && id <= last);
     let (mut said, _) = lines(a, c, &room, 0, hears, &home, false)?;
-    // The session would have kept the plan and receipts of a run cut short, as its handoff does.
-    // Known limit: the handoff also marks an interrupted run that left neither; this does not.
-    let latest: Option<(String, bool)> = c
+    // The session would have kept what a run cut short left, as its handoff does: the mark that
+    // an interrupted one's result is unconfirmed, and the plan and receipts.
+    let latest: Option<(String, String)> = c
         .query_row(
-            "SELECT t.id,t.status IN ('interrupted','failed','stopped') FROM room_runs r
+            "SELECT t.id,t.status FROM room_runs r
              JOIN tasks t ON t.id=r.task_id WHERE r.room_id=?1 AND t.bot_id=?2 AND t.id<>?3
              AND t.status NOT IN ('queued','running')
              AND NOT EXISTS(SELECT 1 FROM forgotten_turns f WHERE f.task_id=t.id)
@@ -227,10 +228,16 @@ fn history(a: &App, c: &Connection, task: &str) -> rusqlite::Result<Option<Strin
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    if let Some((run, true)) = latest {
-        let progress = bot_workbench::recovery(c, std::slice::from_ref(&run))?;
-        if !progress.is_empty() {
-            said.push(progress.trim_end().to_owned());
+    if let Some((run, status)) = latest {
+        let mut state = String::new();
+        if status == "interrupted" {
+            state.push_str(bot_workbench::INTERRUPTED_MARKER);
+        }
+        if matches!(status.as_str(), "interrupted" | "failed" | "stopped") {
+            state += &bot_workbench::recovery(c, std::slice::from_ref(&run))?;
+        }
+        if !state.is_empty() {
+            said.push(state.trim_end().to_owned());
         }
     }
     let said = newest(said);
@@ -238,7 +245,8 @@ fn history(a: &App, c: &Connection, task: &str) -> rusqlite::Result<Option<Strin
         String::new()
     } else {
         format!(
-            "<previous_conversation>\n{}\n</previous_conversation>\n\n",
+            "{}<previous_conversation>\n{}\n</previous_conversation>\n\n",
+            bot_workbench::HANDOFF_HEADER,
             said.join("\n\n")
         )
     }))
