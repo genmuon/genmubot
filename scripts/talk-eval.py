@@ -126,8 +126,7 @@ def main():
         p.error("no scenarios selected")
     for s in scenarios:
         s.setdefault("language", a.language)
-    base = Path("/Volumes/Blues2/tmp")
-    tmp = Path(tempfile.mkdtemp(prefix="talk-eval.", dir=base if base.is_dir() else None))
+    tmp = Path(tempfile.mkdtemp(prefix="talk-eval."))
     try:
         guides = {lang: seed(tmp / f"seed-{lang}", lang) for lang in sorted({s["language"] for s in scenarios})}
 

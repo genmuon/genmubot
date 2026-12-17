@@ -1344,7 +1344,8 @@ mod tests {
         drop(c);
         (a, text)
     }
-    /// Exhaustive over the app's languages: the talk eval sends what a fresh Claude turn sends.
+    /// Exhaustive over the app's languages: the talk eval sends what the turn renderer gives a
+    /// fresh Claude turn.
     #[test]
     fn talk_eval_replays_what_a_fresh_claude_turn_sends() {
         for (code, name) in settings::LANGUAGES {
