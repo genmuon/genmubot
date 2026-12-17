@@ -1105,7 +1105,10 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             )),
         );
         window = window.child(crate::theme::page_probe(s));
-        let sheet_motion = if pinned && !reduced {
+        let sheet_motion = if narrow && panels::is_settings_page(panel) && !reduced {
+            // A full phone sheet covers another list. Keep both sets of text from blending.
+            motion::page_enter(0.0, 14.0)
+        } else if pinned && !reduced {
             // Native WebView and PDF previews keep their final host rectangle.
             rune::Transition::opacity()
         } else {
@@ -1155,6 +1158,12 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             .on_pointer_move_local(track_window_pointer)
             .on_selection_change(|s: &mut State, change, _| selection_bar::heard(s, change))
             .transition(sheet_motion);
+        // With reduced motion, the default child fades would still reveal the list underneath.
+        let sheet = if reduced && panels::is_settings_page(panel) {
+            sheet.instant_entrances()
+        } else {
+            sheet
+        };
         // A press beside the remote screen is one that missed it, not a wish to leave.
         window = window.child(
             sheet

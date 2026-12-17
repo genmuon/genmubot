@@ -1530,7 +1530,9 @@ pub(super) fn panel(s: &State, k: &Kit, room: f32) -> El {
             .min_w(0.0)
             .grow(1.0)
     };
+    // The back button and the overview title share the same space.
     let header = row()
+        .instant_changes()
         .gap(8.0)
         .center_y()
         .pl(if back.is_some() { 0.0 } else { 6.0 })
@@ -1867,6 +1869,9 @@ mod tests {
         rt.frame(0.0);
         rt.settle_all();
         rt.frame(0.0);
+        let selection = "selection-chat-side-tabs";
+        let start = rt.presented(selection).unwrap().0[0];
+        let target = rt.presented("chat-side-tab-changes").unwrap().0[0];
         let (cx, cy) = rt.find("chat-side-tab-changes").unwrap();
         rt.pointer_down(cx, cy);
         rt.pointer_up(cx, cy);
@@ -1877,6 +1882,12 @@ mod tests {
             .presented("chat-side-changes-empty")
             .expect("changes empty state rendered on first frame");
         assert_eq!(opacity, 1.0);
+        rt.frame(0.05);
+        let during = rt.presented(selection).unwrap().0[0];
+        assert!(start < during && during < target);
+        rt.settle_all();
+        rt.frame(0.0);
+        assert_eq!(rt.presented(selection).unwrap().0[0], target);
     }
 
     #[test]

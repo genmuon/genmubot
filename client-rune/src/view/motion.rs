@@ -753,16 +753,21 @@ mod tests {
         }
     }
 
+    fn phone_runtime(reduced: bool) -> Runtime<State> {
+        let mut s = State::default();
+        crate::fixtures::bot_list(&mut s);
+        let mut rt = Runtime::new(s, crate::view::view, (390.0, 810.0), Env::new(false, 1.0));
+        rt.set_system_reduced_motion(reduced);
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        rt
+    }
+
     #[test]
     fn phone_tab_switch_replaces_the_pane_and_preserves_the_bar() {
         for reduced in [false, true] {
-            let mut s = State::default();
-            crate::fixtures::bot_list(&mut s);
-            let mut rt = Runtime::new(s, crate::view::view, (390.0, 810.0), Env::new(false, 1.0));
-            rt.set_system_reduced_motion(reduced);
-            rt.frame(0.0);
-            rt.settle_all();
-            rt.frame(0.0);
+            let mut rt = phone_runtime(reduced);
             let bar = rt.presented("tab-bar").unwrap();
             let first = rt.presented("tab-bots").unwrap().0[0];
             let second = rt.presented("tab-widgets").unwrap().0[0];
@@ -886,6 +891,55 @@ mod tests {
             rt.frame(0.0);
             assert_eq!(rt.presented(target).unwrap().0, start);
             assert_eq!(rt.state.panel.as_deref(), Some("settings"));
+        }
+    }
+
+    #[test]
+    fn opening_phone_settings_does_not_crossfade_two_lists_of_text() {
+        for reduced in [false, true] {
+            let mut rt = phone_runtime(reduced);
+            let (x, y) = rt.find("tab-me").unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.0);
+            rt.frame(0.04);
+            let (during, opacity) = rt.presented("settings-page-index").unwrap();
+            assert_eq!(opacity, 1.0);
+            assert_eq!(rt.presented("settings-appearance").unwrap().1, 1.0);
+            rt.settle_all();
+            rt.frame(0.0);
+            let end = rt.presented("settings-page-index").unwrap().0;
+            assert_eq!(during[2..], end[2..]);
+            assert_eq!(during[1] > end[1], !reduced);
+        }
+    }
+
+    #[test]
+    fn returning_to_the_bot_overview_removes_the_back_button_before_showing_the_title() {
+        let mut s = State::default();
+        crate::fixtures::chat_gallery(&mut s);
+        s.chat_side = true;
+        s.developer = true;
+        let mut rt = Runtime::new(s, crate::view::view, (1380.0, 850.0), Env::new(false, 1.0));
+        for (key, gone) in [
+            ("bot-tab-access", "chat-side-tabs"),
+            ("chat-side-back", "chat-side-back"),
+        ] {
+            rt.frame(0.0);
+            rt.settle_all();
+            rt.frame(0.0);
+            let (x, y) = rt.find(key).unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.0);
+            rt.frame(0.04);
+            assert_eq!(rt.presented("chat-side-title").unwrap().1, 1.0);
+            assert!(
+                !rt.elements()
+                    .iter()
+                    .any(|el| el.key.as_deref() == Some(gone)),
+                "{gone} still visible after {key}"
+            );
         }
     }
 
