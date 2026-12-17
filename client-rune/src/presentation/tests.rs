@@ -2486,6 +2486,233 @@ fn upstream_server_errors_and_5xx_explain_service_outage_without_raw_codes() {
         "{note}"
     );
     assert!(!note.contains("overloaded_error"), "{note}");
+
+    // Claude's catch-all codes name no cause, so its own words decide: a timeout says to check
+    // the network and a spent balance names the spend limit. The bridges' round cap only says
+    // the run did not finish. No code or English line is shown.
+    let ended = json!({"message":"CLI did not emit a successful terminal result; inspect persisted events"});
+    for (code, said, cause) in [
+        (
+            "unknown",
+            "Request timed out",
+            "连不上模型服务，检查网络后重试",
+        ),
+        (
+            "billing_error",
+            "Credit balance is too low",
+            "当前 API 项目的额度或消费已达上限，请检查用量和账单",
+        ),
+    ] {
+        let rows = dialogue(&[
+            event(
+                1,
+                "t",
+                "running",
+                json!({"provider":"claude","vendor":null}),
+            ),
+            output(
+                2,
+                "t",
+                json!({"type":"assistant","error":code,"message":{"content":[{"type":"text","text":said}]}}),
+            ),
+            output(
+                3,
+                "t",
+                json!({"type":"result","is_error":true,"result":said}),
+            ),
+            event(4, "t", "failed", ended.clone()),
+        ]);
+        let note = rows.iter().find(|row| row["failed"] == true).unwrap()["text"]
+            .as_str()
+            .unwrap();
+        assert!(note.contains(&t(cause, &[])), "{note}");
+        assert!(!note.contains(code) && !note.contains(said), "{note}");
+    }
+    let rows = dialogue(&[
+        event(
+            1,
+            "t",
+            "running",
+            json!({"provider":"claude","vendor":"relay"}),
+        ),
+        output(
+            2,
+            "t",
+            json!({"type":"result","subtype":"error_max_turns","is_error":true,"result":"Reached maximum tool loop limit (40 iterations)"}),
+        ),
+        event(
+            3,
+            "t",
+            "stderr",
+            json!({"text":"Reached maximum tool loop limit (40 iterations)"}),
+        ),
+        event(4, "t", "failed", ended),
+    ]);
+    let note = rows.iter().find(|row| row["failed"] == true).unwrap()["text"]
+        .as_str()
+        .unwrap();
+    assert_eq!(note, t("执行没有完成", &[]));
+}
+
+/// Every wording the CLIs and the HTTP bridges use for a full context, a timeout, a lost
+/// connection, a broken stream or a spent balance becomes a localized cause on CLI and vendor
+/// runs, with or without an HTTP status, and whichever field of the failure carries it.
+#[test]
+fn every_failure_needle_maps_to_a_localized_cause() {
+    let context = t("上下文接近上限", &[]);
+    let network = t("连不上模型服务，检查网络后重试", &[]);
+    let glitch = t("模型服务暂时异常，请稍后重试", &[]);
+    let vendor_glitch = t("模型供应商服务暂时异常，请稍后重试或切换其他模型", &[]);
+    let spend = t("当前 API 项目的额度或消费已达上限，请检查用量和账单", &[]);
+    let limit = t("模型的额度用完了或请求太频繁，过一会儿再试", &[]);
+    let vendor_400 = t("模型供应商无法处理这次请求，请检查所选模型和参数", &[]);
+    let known = [
+        &context,
+        &network,
+        &glitch,
+        &vendor_glitch,
+        &spend,
+        &limit,
+        &vendor_400,
+    ];
+    // A full context names itself whatever status comes with it.
+    let full = [
+        "Prompt is too long",
+        "Context limit reached · /compact or /clear to continue",
+        "Codex ran out of room in the model's context window. Start a new thread or clear earlier history before retrying.",
+        "prompt is too long: 210000 tokens > 200000 maximum",
+        "This model's maximum context length is 128000 tokens.",
+        "Context length exceeded",
+        "context_length_exceeded",
+        "Request has too many tokens",
+        "The input token count exceeds the maximum number of tokens allowed (1048576).",
+        "Input token count exceeds the limit",
+        "The prompt exceeds the context window",
+        "Context window exceeded",
+    ];
+    // Any other cause yields to an HTTP status: (what was said, on a CLI run, on a vendor run).
+    let other = [
+        ("Request timed out", &network, &network),
+        (
+            "Request timed out. Check your internet connection and proxy settings",
+            &network,
+            &network,
+        ),
+        (
+            "API Error: Unable to connect to API (ECONNREFUSED)",
+            &network,
+            &network,
+        ),
+        (
+            "API Error: network Upstream connection failed",
+            &network,
+            &network,
+        ),
+        (
+            "API Error: network Upstream request timed out",
+            &network,
+            &network,
+        ),
+        (
+            "API Error: network Upstream network request failed",
+            &network,
+            &network,
+        ),
+        (
+            "API Error: incomplete model stream",
+            &glitch,
+            &vendor_glitch,
+        ),
+        (
+            "API Error: network Upstream response stream interrupted",
+            &glitch,
+            &vendor_glitch,
+        ),
+        ("Credit balance is too low", &spend, &spend),
+        ("billing_error", &spend, &spend),
+    ];
+    let carriers: [fn(&str) -> Vec<Value>; 5] = [
+        |said| vec![json!({"type":"result","is_error":true,"result":said})],
+        |said| vec![json!({"type":"error","message":said})],
+        |said| vec![json!({"type":"turn.failed","error":{"message":said}})],
+        |said| {
+            vec![
+                json!({"type":"assistant","error":"unknown","message":{"content":[{"type":"text","text":said}]}}),
+                json!({"type":"result","is_error":true,"result":said}),
+            ]
+        },
+        |said| {
+            vec![
+                json!({"type":"assistant","error":"invalid_request","message":{"content":[{"type":"text","text":said}]}}),
+                json!({"type":"result","is_error":true,"result":said}),
+            ]
+        },
+    ];
+    let cases = full.iter().map(|said| (*said, None)).chain(
+        other
+            .iter()
+            .map(|(said, cli, vendor)| (*said, Some((*cli, *vendor)))),
+    );
+    let mut checked = 0;
+    for (said, yields) in cases {
+        for vendor in [false, true] {
+            for status in [None, Some(400), Some(429), Some(500)] {
+                // The runner's own last word: nothing to add, or its generic limit marker.
+                for ended in [
+                    "CLI did not emit a successful terminal result; inspect persisted events",
+                    "The engine's usage limit was reached",
+                ] {
+                    for carrier in carriers {
+                        let raw = match status {
+                            Some(code) => format!("API Error: {code} {said}"),
+                            None => said.to_owned(),
+                        };
+                        let mut records = vec![event(
+                            1,
+                            "t",
+                            "running",
+                            json!({"provider":"claude","vendor":if vendor { json!("relay") } else { Value::Null }}),
+                        )];
+                        for (at, data) in carrier(&raw).into_iter().enumerate() {
+                            records.push(output(2 + at as i64, "t", data));
+                        }
+                        records.push(event(9, "t", "failed", json!({"message":ended})));
+                        let refs = records.iter().collect::<Vec<_>>();
+                        let reasons = web_rules::ending(&refs).unwrap().reasons;
+                        let expected = match (yields, status) {
+                            (None, _) => &context,
+                            (Some((cli, vendor_cause)), None) => {
+                                if vendor {
+                                    vendor_cause
+                                } else {
+                                    cli
+                                }
+                            }
+                            (Some(_), Some(400)) if vendor => &vendor_400,
+                            (Some((cli, _)), Some(400)) => cli,
+                            (Some(_), Some(429)) => &limit,
+                            (Some(_), _) if vendor => &vendor_glitch,
+                            (Some(_), _) => &glitch,
+                        };
+                        let case = format!("{said:?} vendor={vendor} status={status:?} {ended:?}");
+                        assert!(reasons.contains(expected), "{case}: {reasons:?}");
+                        if yields.is_none() {
+                            assert!(!reasons.contains(&limit), "{case}: {reasons:?}");
+                        }
+                        let http = status.map(|code| format!("HTTP {code}"));
+                        assert!(
+                            reasons.iter().all(|reason| reason.is_empty()
+                                || known.contains(&reason)
+                                || http.as_ref() == Some(reason)),
+                            "{case}: {reasons:?}"
+                        );
+                        checked += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(checked, (12 + 10) * 2 * 4 * 2 * 5);
 }
 
 #[test]
