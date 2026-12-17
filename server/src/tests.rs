@@ -119,6 +119,54 @@ fn a_backup_hears_what_the_spent_engine_already_did() {
     assert!(!done.contains("想一想"));
     assert!(done.contains("aggregated_output"));
     assert_eq!(done.matches("routine-42").count(), 1);
+    // A Claude subscription run reports its rate-limit state, and Codex republishes its plan.
+    // Neither is an operation, so neither stops the backup.
+    let claude = done_so_far(&[
+        json!({"type":"system","subtype":"init","session_id":"s"}),
+        json!({"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"five_hour"}}),
+        json!({"type":"assistant","message":{"content":[{"type":"text","text":"found the bug"}]}}),
+    ]);
+    assert!(claude.unwrap().unwrap().contains("found the bug"));
+    let codex = done_so_far(&[
+        json!({"type":"item.updated","item":{"id":"turn","type":"todo_list","items":[{"text":"build","status":"in_progress"}]}}),
+        json!({"type":"item.completed","item":{"id":"5","type":"command_execution","command":"make","exit_code":0}}),
+    ]);
+    assert!(codex.unwrap().unwrap().contains("\"command\":\"make\""));
+}
+proptest::proptest! {
+    #[test]
+    fn status_notices_never_change_what_a_backup_hears(
+        record in proptest::collection::vec(0..5usize, 0..8),
+        notices in proptest::collection::vec((0..3usize, proptest::num::usize::ANY), 0..6),
+        unknown in proptest::option::of(proptest::num::usize::ANY),
+    ) {
+        let record: Vec<Value> = record
+            .into_iter()
+            .enumerate()
+            .map(|(i, kind)| match kind {
+                0 => json!({"type":"system","subtype":"init","session_id":"s"}),
+                1 => json!({"type":"assistant","message":{"content":[{"type":"text","text":format!("step {i}")}]}}),
+                2 => json!({"type":"item.completed","item":{"id":i.to_string(),"type":"command_execution","command":"make","exit_code":0}}),
+                3 => json!({"type":"item.started","item":{"id":i.to_string(),"type":"mcp_tool_call","status":"in_progress"}}),
+                _ => json!({"type":"result","is_error":true}),
+            })
+            .collect();
+        let mut noisy = record.clone();
+        for (kind, at) in notices {
+            let notice = match kind {
+                0 => json!({"type":"rate_limit_event","rate_limit_info":{"status":"allowed"}}),
+                1 => json!({"type":"rate_limit_event","rate_limit_info":{"status":"rejected"}}),
+                _ => json!({"type":"item.updated","item":{"id":"plan","type":"todo_list","items":[]}}),
+            };
+            noisy.insert(at % (noisy.len() + 1), notice);
+        }
+        proptest::prop_assert_eq!(done_so_far(&noisy), done_so_far(&record));
+        // Any event the handoff cannot read still refuses it.
+        if let Some(at) = unknown {
+            noisy.insert(at % (noisy.len() + 1), json!({"type":"unknown_tool_event"}));
+            proptest::prop_assert_eq!(done_so_far(&noisy), Err(UNSAFE_FALLBACK.to_owned()));
+        }
+    }
 }
 #[test]
 fn fallback_keeps_late_success_and_full_return_ids_ahead_of_old_prose() {
@@ -2205,27 +2253,53 @@ fn a_session_claude_could_not_find_is_not_resumed_again() {
         [],
     )
     .unwrap();
-    c.execute("INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('t','b','p','failed','k')",[]).unwrap();
     // What `claude --resume` prints for a session that is gone.
     let lost = json!({"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":0,"session_id":"lost-1"});
-    event(&c, "t", "output", lost.clone()).unwrap();
-    assert!(native_session(&c, "t").unwrap().is_none());
-    // A run that started and then failed still has its session.
-    event(
-        &c,
-        "t",
-        "output",
-        json!({"type":"system","session_id":"live-1"}),
-    )
-    .unwrap();
-    event(&c, "t", "output", lost).unwrap();
-    assert_eq!(
-        native_session(&c, "t")
-            .unwrap()
-            .map(|(id, _)| id)
-            .as_deref(),
-        Some("live-1")
-    );
+    // A run that started and then failed still has its session. Claude closes a failed request
+    // with a message naming its error: a rate limit, sign-in or billing refusal leaves the session
+    // sound, any other error may lie in the session, and a message without one ended a batch that
+    // was never saved.
+    for (t, (closing, resumed)) in [
+        (None, true),
+        (Some(None), false),
+        (Some(Some("rate_limit")), true),
+        (Some(Some("authentication_failed")), true),
+        (Some(Some("billing_error")), true),
+        (Some(Some("invalid_request")), false),
+        (Some(Some("server_error")), false),
+        (Some(Some("max_output_tokens")), false),
+        (Some(Some("unknown")), false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let t = t.to_string();
+        c.execute("INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES(?1,'b','p','failed',?1)",[&t]).unwrap();
+        event(&c, &t, "output", lost.clone()).unwrap();
+        assert!(native_session(&c, &t).unwrap().is_none());
+        event(
+            &c,
+            &t,
+            "output",
+            json!({"type":"system","session_id":"live-1"}),
+        )
+        .unwrap();
+        if let Some(error) = closing {
+            event(
+                &c,
+                &t,
+                "output",
+                json!({"type":"assistant","error":error,"message":{"content":[]}}),
+            )
+            .unwrap();
+        }
+        event(&c, &t, "output", lost.clone()).unwrap();
+        assert_eq!(
+            native_session(&c, &t).unwrap().map(|(id, _)| id).as_deref(),
+            resumed.then_some("live-1"),
+            "{closing:?}"
+        );
+    }
 }
 #[tokio::test]
 async fn stopped_before_registration_cannot_launch() {

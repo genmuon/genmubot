@@ -8,10 +8,14 @@ use tokio::sync::watch;
 
 // After a crash, init can point at an older session. Look up only the latest
 // marker without copying or deserializing potentially large tool results.
+// Claude ends a failed request with a message naming its error. A rate limit, sign-in
+// or billing refusal leaves the session sound; any other error may lie in the session.
 pub(crate) fn last_batch_saved(c: &Connection, id: &str) -> rusqlite::Result<Option<bool>> {
     let latest: Option<(bool, Option<bool>)> = c
         .prepare_cached(
-            "SELECT kind='output' AND json_extract(data,'$.type')='assistant',
+            "SELECT kind='output' AND json_extract(data,'$.type')='assistant'
+                    AND IFNULL(json_extract(data,'$.error'),'')
+                        NOT IN ('rate_limit','authentication_failed','billing_error'),
                     CASE WHEN kind='output' AND json_type(data,'$.checkpoint_saved') IN ('true','false')
                          THEN json_extract(data,'$.checkpoint_saved') END
              FROM events
@@ -1243,6 +1247,12 @@ pub(crate) fn done_so_far_for(seen: &[Value], reason: &str) -> Result<Option<Str
         ) || (v["type"] == "system" && v["subtype"] == "init")
         {
             hop += 1;
+            continue;
+        }
+        // Claude's rate-limit notice and Codex's plan report state, not an operation.
+        if v["type"] == "rate_limit_event"
+            || (v["type"] == "item.updated" && v["item"]["type"] == "todo_list")
+        {
             continue;
         }
         if v["type"] == "assistant" {
