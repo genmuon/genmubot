@@ -5,6 +5,7 @@
 //! blocking HTTP calls and shutdown off the UI thread.
 
 pub mod api;
+pub mod backup;
 pub mod desktop_preferences;
 pub mod i18n;
 pub mod live;

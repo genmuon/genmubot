@@ -1030,7 +1030,25 @@ pub fn business_router(a: &App, extra: Router<App>) -> Router<App> {
             "/api/backups/{id}",
             axum::routing::delete(backup::delete_route),
         )
-        .route("/api/backups/{id}/archive", get(backup::archive_route))
+        .route(
+            "/api/backups/{id}/archive",
+            post(backup::transfer::export).layer(DefaultBodyLimit::max(8192)),
+        )
+        .route("/api/backups/transfers", post(backup::transfer::upload))
+        .route(
+            "/api/backups/transfers/{transfer}",
+            get(backup::transfer::status).delete(backup::transfer::close),
+        )
+        .route(
+            "/api/backups/transfers/{transfer}/chunks/{offset}",
+            get(backup::transfer::download)
+                .post(backup::transfer::append)
+                .layer(DefaultBodyLimit::max(backup::transfer::CHUNK)),
+        )
+        .route(
+            "/api/backups/transfers/{transfer}/restore",
+            post(backup::transfer::restore).layer(DefaultBodyLimit::max(8192)),
+        )
         .route("/api/settings", get(settings::get).patch(settings::patch))
         .route("/api/providers", get(providers::list))
         .merge(providers::management(a))

@@ -1034,10 +1034,13 @@ pub enum Action {
     },
     ExportBackup {
         id: String,
+        passphrase: String,
+        include_secrets: bool,
     },
     PickImportBackup,
     ImportBackup {
         path: String,
+        passphrase: Option<String>,
     },
     AccountSignOut,
     Team {
@@ -1428,6 +1431,8 @@ pub struct State {
     pub backup_include_space: bool,
     pub backup_busy: bool,
     pub backup_delete_confirm: Option<String>,
+    pub backup_export_confirm: Option<String>,
+    pub backup_include_secrets: bool,
     pub backup_import_confirm: Option<String>,
     pub backup_error: Option<String>,
     pub pending: HashMap<String, Vec<String>>,
@@ -1746,6 +1751,8 @@ impl Default for State {
             backup_include_space: false,
             backup_busy: false,
             backup_delete_confirm: None,
+            backup_export_confirm: None,
+            backup_include_secrets: false,
             backup_import_confirm: None,
             backup_error: None,
             pending: HashMap::new(),

@@ -5030,24 +5030,8 @@ fn mutate(
             &format!("{}/{}", crate::view::panels::storage::BACKUPS, encode(&id)),
             None,
         ),
-        Action::ImportBackup { path } => {
-            let meta = std::fs::metadata(&path)
-                .map_err(|_| genmubot_client_core::i18n::t("无法读取所选备份文件。", &[]))?;
-            if !meta.is_file() {
-                return Err(genmubot_client_core::i18n::t("无法读取所选备份文件。", &[]));
-            }
-            if meta.len() > (crate::desktop::downloads::BACKUP_ARCHIVE_MAX_BYTES as u64) {
-                return Err(genmubot_client_core::i18n::t(
-                    "备份文件超过 512 MB 上限。",
-                    &[],
-                ));
-            }
-            let bytes = std::fs::read(&path)
-                .map_err(|_| genmubot_client_core::i18n::t("无法读取所选备份文件。", &[]))?;
-            api.upload(
-                &format!("{}/import", crate::view::panels::storage::BACKUPS),
-                bytes,
-            )
+        Action::ImportBackup { path, passphrase } => {
+            api.restore_backup(std::path::Path::new(&path), passphrase)
         }
         Action::AccountSignOut => api.post("/genmu/signout", json!({})),
         Action::Team { path, change, .. } => match change {

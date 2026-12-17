@@ -5182,6 +5182,7 @@ fn import_backup_rolls_back_when_unconnected_and_waits_for_computer_moves() {
     state.backup_busy = true;
     state.dispatch(Action::ImportBackup {
         path: "/tmp/archive.tar.gz".into(),
+        passphrase: None,
     });
     poll_once(&mut state);
     assert!(!state.backup_busy);
@@ -5193,6 +5194,7 @@ fn import_backup_rolls_back_when_unconnected_and_waits_for_computer_moves() {
     state.pending_computer_moves.insert("b1".into(), 99);
     state.dispatch(Action::ImportBackup {
         path: "/tmp/archive.tar.gz".into(),
+        passphrase: None,
     });
     poll_once(&mut state);
     assert!(state.error.is_some());

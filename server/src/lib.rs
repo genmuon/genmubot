@@ -273,6 +273,7 @@ pub struct App {
     pub node_providers: Arc<credentials::Store>,
     pub usage: Arc<usage::Usage>,
     pub storage_scans: Arc<storage::Scans>,
+    pub backup_transfers: Arc<backup::Transfers>,
     pub limits: Arc<limits::Limits>,
     pub computers: Arc<computer::Hub>,
     /// Isolated background browser surfaces (`virtual_browser`).

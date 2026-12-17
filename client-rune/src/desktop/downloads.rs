@@ -579,6 +579,18 @@ fn save_scoped(
     cancelled: &Mutex<bool>,
     current: impl Fn() -> bool,
 ) -> Result<PathBuf, String> {
+    write_scoped(path, overwrite, cancelled, current, |file| {
+        file.write_all(bytes).map_err(|error| error.to_string())
+    })
+}
+
+fn write_scoped(
+    path: &Path,
+    overwrite: bool,
+    cancelled: &Mutex<bool>,
+    current: impl Fn() -> bool,
+    write: impl FnOnce(&mut std::fs::File) -> Result<(), String>,
+) -> Result<PathBuf, String> {
     if *cancelled.lock().unwrap() || !current() {
         return Err("后台已断开，请检查文件状态后重新下载。".into());
     }
@@ -588,9 +600,10 @@ fn save_scoped(
         .ok_or("保存目录不可用。")?;
     let mut temporary =
         tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
+    write(temporary.as_file_mut())?;
     temporary
-        .write_all(bytes)
-        .and_then(|_| temporary.as_file().sync_all())
+        .as_file()
+        .sync_all()
         .map_err(|error| error.to_string())?;
     let mut candidate = path.to_owned();
     let mut number = 1;
@@ -623,12 +636,12 @@ fn fetch_and_save(
     overwrite: bool,
     cancelled: &Mutex<bool>,
     current: impl Fn() -> bool,
-    fetch: impl FnOnce() -> Result<Vec<u8>, String>,
+    fetch: impl FnOnce(&mut std::fs::File) -> Result<(), String>,
 ) -> Result<Option<PathBuf>, String> {
     if *cancelled.lock().unwrap() || !current() {
         return Ok(None);
     }
-    save_scoped(path, overwrite, &fetch()?, cancelled, current).map(Some)
+    write_scoped(path, overwrite, cancelled, current, fetch).map(Some)
 }
 
 /// Called only from an explicit native download control. Creating the RFD future stays
@@ -683,9 +696,13 @@ pub fn request_mail(
     });
 }
 
-pub const BACKUP_ARCHIVE_MAX_BYTES: usize = 512 * 1024 * 1024;
-
-pub fn request_backup_archive(state: &mut State, id: &str, tx: &mut Tx) {
+pub fn request_backup_archive(
+    state: &mut State,
+    id: &str,
+    passphrase: String,
+    include_secrets: bool,
+    tx: &mut Tx,
+) {
     if id.is_empty() || id.len() > 200 || id.contains(['/', '\\']) {
         state.backup_error = Some(crate::theme::tr("无效的备份名称"));
         return;
@@ -695,10 +712,19 @@ pub fn request_backup_archive(state: &mut State, id: &str, tx: &mut Tx) {
         crate::view::panels::storage::BACKUPS,
         crate::composition::encode(id),
     );
-    let name = format!("genmubot-backup-{id}.tar.gz");
-    request_file(state, &name, false, "save", tx, move |api| {
-        api.bytes_limited_slow(&route, BACKUP_ARCHIVE_MAX_BYTES, 300)
-    });
+    let name = format!("genmubot-backup-{id}.tar.gz.age");
+    request_stream(
+        state,
+        &name,
+        false,
+        "save",
+        tx,
+        move |api, file, cancelled| {
+            api.download_backup(&route, passphrase, include_secrets, file, || {
+                !*cancelled.lock().unwrap()
+            })
+        },
+    );
 }
 
 pub fn request_space(state: &mut State, path: &str, name: &str, tx: &mut Tx) {
@@ -758,7 +784,7 @@ fn spawn_save_job(
     cancelled: Arc<Mutex<bool>>,
     tx: &mut Tx,
     current: impl Fn() -> bool + Send + 'static,
-    fetch: impl FnOnce() -> Result<Vec<u8>, String> + Send + 'static,
+    fetch: impl FnOnce(&mut std::fs::File) -> Result<(), String> + Send + 'static,
 ) -> bool {
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     let (direct, use_dialog) = {
@@ -844,7 +870,7 @@ pub fn save_bytes(
         cancelled,
         tx,
         || true,
-        || Ok(bytes),
+        move |file| file.write_all(&bytes).map_err(|e| e.to_string()),
     )
 }
 
@@ -858,6 +884,19 @@ fn request_file(
     phone: &'static str,
     tx: &mut Tx,
     fetch: impl FnOnce(&Api) -> Result<Vec<u8>, String> + Send + 'static,
+) {
+    request_stream(state, name, open, phone, tx, move |api, file, _| {
+        file.write_all(&fetch(api)?).map_err(|e| e.to_string())
+    });
+}
+
+fn request_stream(
+    state: &mut State,
+    name: &str,
+    open: bool,
+    phone: &'static str,
+    tx: &mut Tx,
+    fetch: impl FnOnce(&Api, &mut std::fs::File, &Mutex<bool>) -> Result<(), String> + Send + 'static,
 ) {
     if state.fixture {
         state.error = Some("合成场景不会保存文件。".into());
@@ -883,6 +922,7 @@ fn request_file(
         }
     };
     let check_api = api.clone();
+    let stop = cancelled.clone();
     if !spawn_save_job(
         state,
         name,
@@ -893,7 +933,7 @@ fn request_file(
         cancelled,
         tx,
         move || check_api.is_current(),
-        move || fetch(&api),
+        move |file| fetch(&api, file, &stop),
     ) {
         state.error = Some("无法打开保存对话框，请重试。".into());
     }
@@ -1016,9 +1056,10 @@ mod tests {
             false,
             &Mutex::default(),
             || true,
-            || {
+            |file| {
                 std::fs::write(&target, b"arrived during download").unwrap();
-                Ok(b"downloaded body".to_vec())
+                file.write_all(b"downloaded body")
+                    .map_err(|e| e.to_string())
             },
         )
         .unwrap();
@@ -1107,7 +1148,7 @@ mod tests {
                 true,
                 &old,
                 || true,
-                || panic!("old dialog fetched a file")
+                |_| panic!("old dialog fetched a file")
             )
             .unwrap()
             .is_none()
@@ -1119,9 +1160,9 @@ mod tests {
             true,
             &old,
             || true,
-            || {
+            |file| {
                 downloads.cancel_pending();
-                Ok(b"old workspace".to_vec())
+                file.write_all(b"old workspace").map_err(|e| e.to_string())
             },
         );
         assert!(result.is_err());
@@ -1133,7 +1174,7 @@ mod tests {
                 true,
                 &downloads.cancelled,
                 || true,
-                || Ok(b"new workspace".to_vec())
+                |file| file.write_all(b"new workspace").map_err(|e| e.to_string())
             )
             .unwrap()
             .is_some()

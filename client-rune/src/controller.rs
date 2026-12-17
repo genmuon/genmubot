@@ -1461,7 +1461,7 @@ impl MutationJob {
                     Ok(UiApply::for_session(session, move |s| {
                         s.backup_busy = false;
                         s.backup_delete_confirm = None;
-                        s.backup_import_confirm = None;
+                        crate::view::panels::storage::clear_transfer(s);
                         match reply {
                             Ok(()) => {
                                 s.backup_error = None;
@@ -3366,8 +3366,18 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                 }
                 changed = true;
             }
-            Action::ExportBackup { id } => {
-                crate::desktop::downloads::request_backup_archive(state, &id, tx);
+            Action::ExportBackup {
+                id,
+                passphrase,
+                include_secrets,
+            } => {
+                crate::desktop::downloads::request_backup_archive(
+                    state,
+                    &id,
+                    passphrase,
+                    include_secrets,
+                    tx,
+                );
                 changed = true;
             }
             Action::PickImportBackup => {
@@ -4497,7 +4507,7 @@ fn apply_session_reset(state: &mut State) -> bool {
     state.usage.export_busy = false;
     state.backup_busy = false;
     state.backup_delete_confirm = None;
-    state.backup_import_confirm = None;
+    crate::view::panels::storage::clear_transfer(state);
     state.backup_error = None;
     if !state.snapshot_preview {
         state.threads.clear();
@@ -6513,6 +6523,10 @@ pub fn reset_for_workbench_switch(state: &mut State) {
 /// Session resets preserve unfinished work until the authenticated owner+primary
 /// is known. A different scope must start with no previous account's business data.
 fn reset_business_state(state: &mut State) {
+    crate::view::panels::storage::clear_transfer(state);
+    state.backup_delete_confirm = None;
+    state.backup_busy = false;
+    state.backup_error = None;
     #[cfg(any(test, target_os = "ios", target_os = "android"))]
     retire_dictation(state);
     state.edits.clear();
