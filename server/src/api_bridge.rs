@@ -1979,8 +1979,9 @@ impl ProviderAdapter for ApiAdapter<'_> {
         sink: &'b mut dyn EventSink,
     ) -> bridge_shared::ModelStepFuture<'b, Self::HistoryStep> {
         // The chat types this call's reply under this id and merges the assistant event into it.
-        // Known limit: a silent replay of an interrupted stream reuses the id, so if it returns
-        // fewer blocks than the first attempt typed, the extra typed text stays in the bubble.
+        // Known limit: a silent replay of an interrupted stream reuses the id. If the replay's
+        // blocks land at other indexes than the first attempt typed (for example it adds or
+        // drops a reasoning block), the typed text at the other indexes stays in the bubble.
         let msg_id = format!("api-{}", iteration + 1);
         Box::pin(async move {
             let reminder = hint.map(|h| format!("{}\n{h}", self.system));

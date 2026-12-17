@@ -1090,7 +1090,7 @@ async fn replay_of_an_interrupted_step_keeps_results_and_never_replays_tools() {
                     (Protocol::OpenAi, 2) => "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n",
                     (Protocol::OpenAi, _) => "data: {\"choices\":[{\"delta\":{\"content\":\"full\"},\"finish_reason\":\"stop\"}]}\n\n",
                     (Protocol::Anthropic, 1) => "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"one\",\"name\":\"read_file\",\"input\":{\"path\":\"note\"}}}\n\ndata: {\"type\":\"message_stop\"}\n\n",
-                    (Protocol::Anthropic, 2) => "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n",
+                    (Protocol::Anthropic, 2) => "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n",
                     (Protocol::Anthropic, _) => "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"full\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n",
                 };
                 ([("content-type", "text/event-stream")], sse)
@@ -1141,11 +1141,10 @@ async fn replay_of_an_interrupted_step_keeps_results_and_never_replays_tools() {
         assert_eq!(records.iter().filter(|e| e["type"] == "user").count(), 1);
         // The replay types nothing, and its answer replaces what the broken stream typed.
         let merged = merge_as_the_chat_does(&records);
-        assert_eq!(merged.last().unwrap().id, "api-2");
-        assert_eq!(
-            merged.last().unwrap().kept,
-            BTreeMap::from([(0, "full".into())])
-        );
+        let replayed = merged.last().unwrap();
+        assert_eq!(replayed.id, "api-2");
+        assert_eq!(replayed.streamed, BTreeMap::from([(0, "partial".into())]));
+        assert_eq!(replayed.kept, BTreeMap::from([(0, "full".into())]));
         let result = records.last().unwrap();
         if protocol == Protocol::Responses {
             let input = calls[1]["input"].as_array().unwrap();
