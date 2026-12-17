@@ -1806,8 +1806,16 @@ fn a_zoomed_composer_wraps_the_draft_and_keeps_the_recipient_accessible() {
     let pill_height = rect(&rt, "composer")[3];
     rt.tap_key("composer-input");
     assert!(rt.state.composer.focused);
-    let text = "确认文字不会被截断啊";
-    commit_ime(&mut rt, text);
+    // A face can substitute narrower glyphs for CJK. Cross the actual line
+    // boundary by one character instead of assuming how many glyphs will fit.
+    let k = crate::theme::with_system(&rt.state, false);
+    let font = crate::theme::font(&k, 15., 400.);
+    let width = rect(&rt, "composer-input")[2] / crate::theme::zoom(&rt.state);
+    let text = (1..=64)
+        .map(|n| format!("确认{}", "M".repeat(n)))
+        .find(|draft| rune::text::measure(draft, &[], font, None).0 > width)
+        .expect("a draft just wider than the editor");
+    commit_ime(&mut rt, &text);
     for _ in 0..12 {
         rt.frame(1. / 60.);
         let frame = rt
