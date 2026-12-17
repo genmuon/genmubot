@@ -4,9 +4,7 @@ use genmubot_client_core::i18n::t;
 
 pub(super) const OPENCODE_CONSOLE: &str = "opencode-console";
 
-pub(crate) fn is_key_optional_vendor(v: &Value) -> bool {
-    crate::composition::models::is_key_optional_vendor(v)
-}
+pub(super) use crate::composition::models::is_local_preset;
 
 fn default_local_url(id: &str, preset: Option<&Value>) -> &'static str {
     match id {
@@ -19,15 +17,19 @@ fn default_local_url(id: &str, preset: Option<&Value>) -> &'static str {
     }
 }
 
-fn valid_loopback_url(value: &str) -> bool {
-    url::Url::parse(value.trim()).is_ok_and(|url| {
-        matches!(url.scheme(), "http" | "https")
-            && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
-            && url.username().is_empty()
-            && url.password().is_none()
-            && url.query().is_none()
-            && url.fragment().is_none()
-    })
+fn api_address(value: &str) -> Option<(url::Url, bool)> {
+    let url = url::Url::parse(value.trim()).ok()?;
+    let local = match url.host()? {
+        url::Host::Domain(name) => matches!(name, "localhost" | "localhost."),
+        url::Host::Ipv4(ip) => ip.is_loopback(),
+        url::Host::Ipv6(ip) => std::net::IpAddr::V6(ip).to_canonical().is_loopback(),
+    };
+    ((url.scheme() == "https" || (url.scheme() == "http" && local))
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none())
+    .then_some((url, local))
 }
 
 const ISOLATED_PRESETS: &str = "个人主服务器上的团队 Bot 只支持 Codex 预设供应商";
@@ -90,35 +92,25 @@ pub(super) fn row(
     let engine = preset
         .or(vendor)
         .and_then(|v| v["engine"].as_str())
-        .unwrap_or(if s.boot["platform"] == "windows" {
-            "codex"
-        } else {
-            "claude"
-        });
-    let key_optional =
-        preset.is_some_and(is_key_optional_vendor) || vendor.is_some_and(is_key_optional_vendor);
-    let unavailable = if isolated_primary(s) && (engine != "codex" || key_optional) {
+        .unwrap_or_default();
+    let local_preset = preset.or(vendor).is_some_and(is_local_preset);
+    let unavailable = if isolated_primary(s) && (engine != "codex" || local_preset) {
         Some(ISOLATED_PRESETS)
-    } else if key_optional && !allows_local_presets(s) {
+    } else if local_preset && !allows_local_presets(s) {
         Some("模型供应商不可用，请重新选择")
     } else {
         (!can_edit_api(s)).then_some(crate::model::NODE_API_UPGRADE)
     };
     let name_key = format!("vendor-name-{id}");
     let engine_key = format!("vendor-engine-{id}");
+    let attempt_key = format!("vendor-attempt-{id}");
     let url_key = format!("vendor-url-{id}");
     let key_key = format!("vendor-key-{id}");
     let saved_name = vendor.and_then(|v| v["name"].as_str()).unwrap_or("");
     let saved_url = vendor.and_then(|v| v["base_url"].as_str()).unwrap_or("");
-    let chosen_engine = current(s, &engine_key, engine);
     let is_preset = preset.is_some();
-    let effective_engine = if is_preset {
-        engine
-    } else {
-        chosen_engine.as_str()
-    };
-    let direct_api = crate::composition::models::direct_api_engine(effective_engine);
-    let cli = providers.iter().find(|p| p["id"] == effective_engine);
+    let direct_api = !is_preset || crate::composition::models::direct_api_engine(engine);
+    let cli = providers.iter().find(|p| p["id"] == engine);
     let status = vendor
         .and_then(error)
         .or_else(|| unavailable.map(genmubot_client_core::i18n::t_server))
@@ -130,7 +122,7 @@ pub(super) fn row(
                     let install = format!(
                         "{} {}",
                         tr("需要先安装"),
-                        p["name"].as_str().unwrap_or(effective_engine)
+                        p["name"].as_str().unwrap_or(engine)
                     );
                     if isolated_primary(s) && !installable(s, p) {
                         format!("{install} · {}", tr("个人工作台"))
@@ -157,7 +149,7 @@ pub(super) fn row(
     let mut header_actions = Vec::new();
     if unavailable.is_none()
         && let Some(page) = preset
-            .filter(|_| !key_optional)
+            .filter(|_| !local_preset)
             .and_then(|p| p["keys_page"].as_str())
             .filter(|v| !v.is_empty())
     {
@@ -204,18 +196,37 @@ pub(super) fn row(
         .map(str::to_owned);
     let name = current(s, &name_key, saved_name);
     let url = current(s, &url_key, saved_url);
+    let address = api_address(&url);
+    let local = address.as_ref().is_some_and(|(_, local)| *local);
+    let suggested_name = address.as_ref().and_then(|(url, _)| custom_name(url));
+    // A successful save clears the draft. Keep a manual choice scoped to the
+    // address that failed, even if the user edits the address before retrying.
+    let attempted = s
+        .edits
+        .get(&attempt_key)
+        .is_some_and(|e| e.text == url.trim());
+    let manual = !is_preset && (attempted || (failed && url.trim() == saved_url));
+    let chosen_engine = if attempted {
+        current(s, &engine_key, "")
+    } else {
+        String::new()
+    };
+    let has_key = vendor.is_some_and(|v| v["has_key"] == true);
+    let target_changed = !is_preset
+        && has_key
+        && (address.as_ref().is_some_and(|(parsed, _)| {
+            parsed.as_str().trim_end_matches('/') != saved_url.trim_end_matches('/')
+        }) || (!chosen_engine.is_empty() && chosen_engine != engine));
     let valid = if is_preset {
-        if key_optional {
-            let trimmed = url.trim();
-            trimmed.is_empty() || valid_loopback_url(trimmed)
+        if local_preset {
+            url.trim().is_empty() || local
         } else {
-            vendor.is_some() || !key_value.trim().is_empty()
+            has_key || !key_value.trim().is_empty()
         }
     } else {
-        !name.trim().is_empty()
-            && name.chars().count() <= 60
-            && valid_url(&url)
-            && matches!(chosen_engine.as_str(), "claude" | "codex")
+        name.trim().chars().count() <= 60
+            && suggested_name.is_some()
+            && (!key_value.trim().is_empty() || (!target_changed && (has_key || local)))
     };
     let enabled = !locked(s) && valid;
     let save = {
@@ -226,20 +237,18 @@ pub(super) fn row(
             url_key.clone(),
             key_key.clone(),
         );
-        let (name_base, url_base, engine_base) = (
-            saved_name.to_owned(),
-            saved_url.to_owned(),
-            engine.to_owned(),
-        );
+        let (name_base, url_base) = (saved_name.to_owned(), saved_url.to_owned());
+        let attempt_key = attempt_key.clone();
+        let saved_engine = engine.to_owned();
         move |s: &mut State| {
-            if locked(s) || s.providers_computer != computer {
+            if !valid || locked(s) || s.providers_computer != computer {
                 return;
             }
             let api_key = current(s, &key_key, "");
             let body = if is_preset {
-                if key_optional {
+                if local_preset {
                     let url = current(s, &url_key, &url_base).trim().to_owned();
-                    if !url.is_empty() && !valid_loopback_url(&url) {
+                    if !url.is_empty() && !api_address(&url).is_some_and(|(_, local)| local) {
                         return;
                     }
                     json!({"api_key": "", "base_url": url})
@@ -248,16 +257,31 @@ pub(super) fn row(
                 }
             } else {
                 let name = current(s, &name_key, &name_base).trim().to_owned();
-                let engine = current(s, &engine_key, &engine_base);
                 let url = current(s, &url_key, &url_base).trim().to_owned();
-                if name.is_empty()
-                    || name.chars().count() > 60
-                    || !valid_url(&url)
-                    || !matches!(engine.as_str(), "claude" | "codex")
-                {
+                let Some(suggested) = api_address(&url).and_then(|(url, _)| custom_name(&url))
+                else {
+                    return;
+                };
+                if name.chars().count() > 60 {
                     return;
                 }
-                json!({"name":name,"engine":engine,"base_url":url,"api_key":api_key})
+                let name = if name.is_empty() { suggested } else { name };
+                let engine = if s.edits.get(&attempt_key).is_some_and(|e| e.text == url) {
+                    current(s, &engine_key, "")
+                } else {
+                    s.edits.remove(&engine_key);
+                    if url == url_base && !failed && api_key.trim().is_empty() {
+                        saved_engine.clone()
+                    } else {
+                        String::new()
+                    }
+                };
+                s.edits.insert(attempt_key.clone(), TextEdit::new(&url));
+                let mut form = json!({"name":name,"base_url":url,"api_key":api_key});
+                if !engine.is_empty() {
+                    form["engine"] = json!(engine);
+                }
+                form
             };
             s.dispatch(Action::SaveVendor {
                 id: api_id.clone(),
@@ -277,11 +301,15 @@ pub(super) fn row(
                 "名称",
                 saved_name,
                 false,
-                |input| submit_field(input.placeholder("OpenRouter")),
+                |input| {
+                    submit_field(
+                        input.placeholder(suggested_name.clone().unwrap_or_else(|| tr("自动"))),
+                    )
+                },
             ),
             k,
         );
-        if name.chars().count() > 60 {
+        if name.trim().chars().count() > 60 {
             body.push(
                 col().w_full().child(name_row).child(
                     crate::view::field::field_error(k, tr("名称不能超过 60 个字符"))
@@ -292,25 +320,6 @@ pub(super) fn row(
         } else {
             body.push(name_row);
         }
-        let mut options =
-            crate::view::tabs::choices(k, &format!("vendor-engine-group-{id}"), "接口类型");
-        for (value, name) in [("claude", "Anthropic"), ("codex", "OpenAI")] {
-            let field = engine_key.clone();
-            let chosen = chosen_engine == value;
-            options = options.child(crate::view::tabs::choice(
-                k,
-                &format!("vendor-engine-{id}-{value}"),
-                name,
-                chosen,
-                locked(s),
-                move |s: &mut State| {
-                    if !locked(s) {
-                        s.edits.insert(field.clone(), TextEdit::new(value));
-                    }
-                },
-            ));
-        }
-        body.push(form_row("接口类型", rune::row().w_full().child(options), k));
         let url_row = form_row(
             "接口地址",
             field_with(
@@ -321,16 +330,16 @@ pub(super) fn row(
                 saved_url,
                 false,
                 |input| {
-                    submit_field(input.placeholder(if chosen_engine == "codex" {
-                        "https://openrouter.ai/api/v1"
+                    submit_field(input.placeholder(if wide {
+                        "https://api.example.com/v1"
                     } else {
-                        "https://openrouter.ai/api"
+                        "https://…/v1"
                     }))
                 },
             ),
             k,
         );
-        if !url.trim().is_empty() && !valid_url(&url) {
+        if !url.trim().is_empty() && suggested_name.is_none() {
             body.push(
                 col().w_full().child(url_row).child(
                     crate::view::field::field_error(
@@ -344,9 +353,43 @@ pub(super) fn row(
         } else {
             body.push(url_row);
         }
+        if manual && (!locked(s) || s.edits.contains_key(&engine_key) || failed) {
+            let mut options =
+                crate::view::tabs::choices(k, &format!("vendor-engine-group-{id}"), "接口类型");
+            for (value, name) in [("", "自动"), ("codex", "OpenAI"), ("claude", "Anthropic")] {
+                let field = engine_key.clone();
+                let attempt = attempt_key.clone();
+                let address = url.trim().to_owned();
+                let key = if value.is_empty() { "auto" } else { value };
+                options = options.child(crate::view::tabs::choice(
+                    k,
+                    &format!("vendor-engine-{id}-{key}"),
+                    &tr(name),
+                    chosen_engine == value,
+                    locked(s),
+                    move |s: &mut State| {
+                        if !locked(s) {
+                            s.edits.insert(attempt.clone(), TextEdit::new(&address));
+                            s.edits.insert(field.clone(), TextEdit::new(value));
+                        }
+                    },
+                ));
+            }
+            let choices = rune::row().w_full().child(options);
+            body.push(if wide {
+                form_row("接口类型", choices, k)
+            } else {
+                col()
+                    .w_full()
+                    .px(16.0)
+                    .py(8.0)
+                    .gap(8.0)
+                    .child(label(tr("接口类型"), k))
+                    .child(choices)
+            });
+        }
     }
-    let has_key = vendor.is_some_and(|v| v["has_key"] == true);
-    let save_label = if key_optional {
+    let save_label = if local_preset {
         if vendor.is_some() {
             "刷新模型"
         } else {
@@ -357,7 +400,7 @@ pub(super) fn row(
     } else {
         "保存"
     };
-    let calm_save = is_preset && !key_optional && has_key && key_value.trim().is_empty();
+    let calm_save = is_preset && !local_preset && has_key && key_value.trim().is_empty();
     let save_btn = settings_default(
         s,
         keyed(
@@ -375,13 +418,13 @@ pub(super) fn row(
         .disabled(!enabled),
     );
     let inline_save = is_preset && id != "vertex";
-    if is_preset && key_optional {
+    if is_preset && local_preset {
         let placeholder = default_local_url(id, preset);
         let input = field_with(s, k, url_key, "本地地址", saved_url, false, |input| {
             submit_field(input.placeholder(placeholder))
         });
         let local_row = form_row_with_action("本地地址", input, Some(save_btn), k);
-        if !url.trim().is_empty() && !valid_loopback_url(&url) {
+        if !url.trim().is_empty() && !local {
             body.push(
                 col().w_full().child(local_row).child(
                     crate::view::field::field_error(k, tr("本地地址仅支持 localhost 或 127.0.0.1"))
@@ -418,7 +461,7 @@ pub(super) fn row(
         );
     } else {
         let key_field = field_with(s, k, key_key, "API Key", "", true, |input| {
-            let input = if has_key {
+            let input = if has_key && !target_changed {
                 input.placeholder(tr("已保存"))
             } else if id == "google" {
                 input.placeholder(tr("粘贴 Google AI Studio API Key"))
@@ -446,8 +489,18 @@ pub(super) fn row(
             );
         }
     }
+    if target_changed && key_value.trim().is_empty() {
+        body.push(
+            crate::view::field::field_error(
+                k,
+                genmubot_client_core::i18n::t_server("更换供应商地址时请重新输入 API Key"),
+            )
+            .px(16.0)
+            .pb(6.0),
+        );
+    }
     if has_key
-        && !key_optional
+        && !local_preset
         && !stale
         && !failed
         && id != OPENCODE_CONSOLE
@@ -562,15 +615,8 @@ fn form_row_with_action(name: &str, input: El, action: Option<El>, k: &Kit) -> E
         )
         .child(field_box)
 }
-fn valid_url(value: &str) -> bool {
-    url::Url::parse(value.trim()).is_ok_and(|url| {
-        let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
-        (url.scheme() == "https" || (url.scheme() == "http" && local))
-            && url.username().is_empty()
-            && url.password().is_none()
-            && url.query().is_none()
-            && url.fragment().is_none()
-    })
+fn custom_name(url: &url::Url) -> Option<String> {
+    Some(url.host_str()?.chars().take(60).collect())
 }
 
 pub(super) fn confirmations(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
@@ -588,7 +634,9 @@ pub(super) fn confirmations(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
         .is_some_and(|items| items.iter().any(|p| p["id"] == vendor["id"]));
     let word = if preset { "移除" } else { "删除" };
     let title = format!("{} {}", tr(word), vendor["name"].as_str().unwrap_or(&id));
-    let details = if is_key_optional_vendor(vendor) {
+    let details = if crate::composition::models::is_gemini_source(vendor) {
+        tr("保存的凭据会被删除。使用它的 Bot 需要重新连接此供应商或切换模型。")
+    } else if vendor["has_key"] == false || is_local_preset(vendor) {
         tr("用它的 Bot 会回到 CLI 自己的默认模型。")
     } else {
         tr("用它的 Bot 会回到 CLI 自己的默认模型，保存的 Key 也一起删掉。")
@@ -664,7 +712,7 @@ fn supports_sync(s: &State, computer: &Value, vendor: &str) -> bool {
             .as_array()
             .into_iter()
             .flatten()
-            .any(|preset| preset["id"] == vendor && is_key_optional_vendor(preset))
+            .any(|preset| preset["id"] == vendor && is_local_preset(preset))
     {
         return false;
     }
@@ -674,9 +722,7 @@ fn supports_sync(s: &State, computer: &Value, vendor: &str) -> bool {
             .into_iter()
             .flatten()
             .any(|preset| {
-                preset["id"] == vendor
-                    && preset["engine"] == "codex"
-                    && !is_key_optional_vendor(preset)
+                preset["id"] == vendor && preset["engine"] == "codex" && !is_local_preset(preset)
             })
 }
 
@@ -730,9 +776,7 @@ pub(super) fn sync_dialog(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
         .as_array()
         .into_iter()
         .flatten()
-        .find(|vendor| {
-            vendor["id"] == id && vendor["has_key"] == true && !is_key_optional_vendor(vendor)
-        })
+        .find(|vendor| vendor["id"] == id && vendor["has_key"] == true && !is_local_preset(vendor))
     else {
         return Vec::new();
     };

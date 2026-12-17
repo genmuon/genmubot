@@ -1034,7 +1034,7 @@ pub(crate) fn backup_target(
     let model = default_model(c, &provider, vendor_id, computer);
     let vendor = if let Some(id) = vendor_id {
         model.as_ref()?;
-        Some(providers::saved_vendor(a, c, id).ok()?)
+        Some(providers::saved_vendor(a, c, id, model.as_deref()).ok()?)
     } else {
         None
     };
@@ -1962,7 +1962,9 @@ pub(crate) async fn prepare_turn_launch(
         }
     }
     let vendor = match (&claimed.computer, &claimed.choice.vendor) {
-        (None, Some(id)) => Some(providers::launch_vendor(a, id).await?),
+        (None, Some(id)) => {
+            Some(providers::launch_model_vendor(a, id, claimed.choice.model.as_deref()).await?)
+        }
         _ => None,
     };
     let (is_cat, disk_paths) = {

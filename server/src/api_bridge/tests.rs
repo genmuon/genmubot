@@ -307,6 +307,7 @@ async fn ordered_calls_keep_ids_and_errors_across_reads_writes_and_resume() {
     let sessions = tempfile::tempdir().unwrap();
     let mut cfg = Config {
         protocol: Protocol::OpenAi,
+        fallback_protocols: Vec::new(),
         base_url,
         model: "fixture".into(),
         access: Access::Workspace,
@@ -571,6 +572,7 @@ async fn anthropic_e2e_thinking_tools_mcp_resume_400_fallback_and_scrubbed_error
     let api_key = "sk-ant-super-secret-999";
     let config = Config {
         protocol: Protocol::Anthropic,
+        fallback_protocols: Vec::new(),
         base_url: base_url.clone(),
         model: "claude-sonnet-test".into(),
         access: Access::Workspace,
@@ -789,6 +791,7 @@ async fn openai_e2e_reasoning_incremental_tools_usage_400_fallback_and_scrubbed_
     let api_key = "sk-openai-secret-777";
     let config = Config {
         protocol: Protocol::OpenAi,
+        fallback_protocols: Vec::new(),
         base_url: format!("{base_url}/v1"),
         model: "gpt-test".into(),
         access: Access::ReadOnly,
@@ -997,6 +1000,7 @@ async fn invalid_or_missing_resume_never_starts_an_empty_conversation() {
         }
         let config = Config {
             protocol: Protocol::OpenAi,
+            fallback_protocols: Vec::new(),
             base_url: "http://127.0.0.1:1/v1".into(),
             model: "fixture".into(),
             access: Access::ReadOnly,
@@ -1063,6 +1067,7 @@ async fn replay_of_an_interrupted_step_keeps_results_and_never_replays_tools() {
         std::fs::write(&note, "found").unwrap();
         let config = Config {
             protocol,
+            fallback_protocols: Vec::new(),
             base_url,
             model: "fixture".into(),
             access: Access::ReadOnly,
@@ -1234,6 +1239,7 @@ async fn keyless_openai_local_run_omits_auth_header_and_decodes_empty_envelope()
     let ws = tempfile::tempdir().unwrap();
     let config = Config {
         protocol: Protocol::OpenAi,
+        fallback_protocols: Vec::new(),
         base_url: format!("{base_url}/v1"),
         model: "llama3.2:latest".into(),
         access: Access::ReadOnly,
@@ -1479,6 +1485,7 @@ async fn openai_block_indices_do_not_collide_when_content_precedes_reasoning_and
     let ws = tempfile::tempdir().unwrap();
     let config = Config {
         protocol: Protocol::OpenAi,
+        fallback_protocols: Vec::new(),
         base_url: format!("{base_url}/v1"),
         model: "gpt-test".into(),
         access: Access::ReadOnly,
@@ -1574,6 +1581,94 @@ async fn transient_rate_limit_replays_only_the_rejected_request() {
         .is_success());
     assert_eq!(*requests.lock().unwrap(), vec![body.clone(), body]);
     assert_eq!(call.metrics(None)["retries"], 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn mixed_relay_negotiates_only_on_initial_http_not_found() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("note"), "from-the-tool").unwrap();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let received = calls.clone();
+    let app = Router::new().fallback(post(move |uri: axum::http::Uri, headers: HeaderMap, Json(body): Json<Value>| {
+        let mut log = received.lock().unwrap();
+        let model = body["model"].as_str().unwrap().to_owned();
+        log.push((uri, headers, body));
+        let n = log.len();
+        async move {
+            let sse = |text| ([("content-type", "text/event-stream")], text).into_response();
+            match (model.as_str(), n) {
+                ("tool", 2) => sse(concat!(
+                    "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"one\",\"name\":\"read_file\",\"input\":{\"path\":\"note\"}}}\n\n",
+                    "data: {\"type\":\"message_stop\"}\n\n")),
+                ("tool", 3) => sse("data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"done\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n"),
+                ("late", 1) => sse("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"one\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"note\\\"}\"}}]}}]}\n\ndata: [DONE]\n\n"),
+                ("partial", 1) => sse("data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n"),
+                ("option", 1) => (StatusCode::BAD_REQUEST, "unsupported stream_options").into_response(),
+                ("429", _) => (StatusCode::TOO_MANY_REQUESTS, Json(json!({"error":{"code":"insufficient_quota"}}))).into_response(),
+                _ => (StatusCode::from_bytes(model.as_bytes()).unwrap_or(StatusCode::NOT_FOUND), "HTTP 404 in body").into_response(),
+            }
+        }
+    }));
+    let (base, server) = spawn_mock_server(app).await;
+    for (model, count) in [
+        ("tool", 3),
+        ("late", 2),
+        ("partial", 2),
+        ("option", 2),
+        ("400", 1),
+        ("401", 1),
+        ("403", 1),
+        ("429", 1),
+        ("500", 1),
+    ] {
+        let config = Config::parse(
+            &[
+                "--protocol",
+                "openai",
+                "--fallback-protocol",
+                "anthropic",
+                "--base-url",
+                &format!("{base}/v1"),
+                "--model",
+                model,
+                "--access",
+                "read_only",
+            ]
+            .map(String::from),
+        )
+        .unwrap();
+        let result = execute_run(
+            &config,
+            dir.path(),
+            "read note",
+            "fixture-key",
+            None,
+            crate::http_client::no_proxy_no_redirect(),
+            &mut Vec::new(),
+        )
+        .await;
+        assert_eq!(result.is_ok(), model == "tool", "{model}: {result:?}");
+        let mut log = calls.lock().unwrap();
+        assert_eq!(log.len(), count, "{model}");
+        for (index, (uri, headers, body)) in log.drain(..).enumerate() {
+            assert_eq!(body["model"], model);
+            if model == "tool" && index > 0 {
+                assert_eq!(uri.path(), "/v1/messages");
+                assert_eq!(headers["x-api-key"], "fixture-key");
+                assert!(!headers.contains_key("authorization"));
+                assert!(body["tools"][0]["input_schema"].is_object());
+            } else {
+                assert_eq!(uri.path(), "/v1/chat/completions");
+                assert_eq!(headers["authorization"], "Bearer fixture-key");
+                assert!(!headers.contains_key("x-api-key"));
+                assert!(body["tools"][0]["function"]["parameters"].is_object());
+            }
+            if matches!(model, "tool" | "late") && index == count - 1 {
+                assert!(body["messages"].to_string().contains("from-the-tool"));
+            }
+        }
+    }
     server.abort();
 }
 
@@ -1690,6 +1785,7 @@ async fn non_sse_json_refusal_and_empty_eof_emit_error_instead_of_success() {
     let ws = tempfile::tempdir().unwrap();
     let mut config = Config {
         protocol: Protocol::OpenAi,
+        fallback_protocols: Vec::new(),
         base_url: format!("{base_url}/v1"),
         model: "gpt-test".into(),
         access: Access::ReadOnly,
@@ -1806,6 +1902,7 @@ async fn openai_400_retry_falls_back_independently_for_reasoning_effort_then_str
     let ws = tempfile::tempdir().unwrap();
     let config = Config {
         protocol: Protocol::OpenAi,
+        fallback_protocols: Vec::new(),
         base_url: format!("{base_url}/v1"),
         model: "gpt-test".into(),
         access: Access::ReadOnly,
@@ -1887,6 +1984,7 @@ async fn keyless_remote_https_and_blocked_loopback_ports_are_rejected() {
     let ws = tempfile::tempdir().unwrap();
     let remote_cfg = Config {
         protocol: Protocol::OpenAi,
+        fallback_protocols: Vec::new(),
         base_url: "https://api.openai.com/v1".into(),
         model: "gpt-4o".into(),
         access: Access::ReadOnly,
@@ -2078,6 +2176,7 @@ async fn anthropic_multimodal_and_400_fallback_order_pdf_thinking_cache_control(
     let (base_url, server_handle) = spawn_mock_server(app).await;
     let config = Config {
         protocol: Protocol::Anthropic,
+        fallback_protocols: Vec::new(),
         base_url,
         model: "claude-sonnet-test".into(),
         access: Access::ReadOnly,
@@ -2198,6 +2297,7 @@ async fn openai_multimodal_attaches_image_and_pdf_and_falls_back_on_400_for_pdf(
     let (base_url, server_handle) = spawn_mock_server(app).await;
     let config = Config {
         protocol: Protocol::OpenAi,
+        fallback_protocols: Vec::new(),
         base_url: format!("{base_url}/v1"),
         model: "gpt-test".into(),
         access: Access::ReadOnly,
@@ -2591,6 +2691,7 @@ async fn multimodal_attachments_load_once_and_resume_does_not_reinline_prior_tur
     let (base_url, server_handle) = spawn_mock_server(app).await;
     let config = Config {
         protocol: Protocol::Anthropic,
+        fallback_protocols: Vec::new(),
         base_url,
         model: "claude-sonnet-test".into(),
         access: Access::Workspace,
@@ -2785,6 +2886,7 @@ async fn anthropic_400_fallback_drops_cache_control_before_pdf_and_thinking() {
     let (base_url, server_handle) = spawn_mock_server(app).await;
     let config = Config {
         protocol: Protocol::Anthropic,
+        fallback_protocols: Vec::new(),
         base_url,
         model: "claude-sonnet-test".into(),
         access: Access::ReadOnly,
@@ -2867,6 +2969,7 @@ async fn no_builtin_tools_skips_prompt_attachment_reads() {
     let (base_url, server_handle) = spawn_mock_server(app).await;
     let config = Config {
         protocol: Protocol::Anthropic,
+        fallback_protocols: Vec::new(),
         base_url,
         model: "claude-sonnet-test".into(),
         access: Access::ReadOnly,
@@ -3297,6 +3400,7 @@ async fn spawn_subagent_anthropic_runs_concurrent_readonly_subagents_and_rolls_u
     let (base_url, server_handle) = spawn_mock_server(app).await;
     let config = Config {
         protocol: Protocol::Anthropic,
+        fallback_protocols: Vec::new(),
         base_url,
         model: "claude-sonnet-4-6".into(),
         access: Access::Workspace,
@@ -3717,6 +3821,7 @@ async fn api_bridge_subagent_caps_usage_on_error_and_reactive_400_compaction() {
     let (base_url, handle) = spawn_mock_server(app).await;
     let config = Config {
         protocol: Protocol::Anthropic,
+        fallback_protocols: Vec::new(),
         base_url,
         model: "claude-sonnet-4-6".into(),
         access: Access::Workspace,
@@ -3832,6 +3937,7 @@ async fn api_bridge_subagent_caps_usage_on_error_and_reactive_400_compaction() {
     let (base_url2, handle2) = spawn_mock_server(app2).await;
     let config2 = Config {
         protocol: Protocol::Anthropic,
+        fallback_protocols: Vec::new(),
         base_url: base_url2,
         model: "claude-sonnet-4-6".into(),
         access: Access::Workspace,

@@ -222,7 +222,15 @@ pub(super) fn apply_saved(state: &mut State, id: &str, operation: &str, new_vend
     match operation {
         "vendor-save" | "vendor-delete" => {
             let draft = if new_vendor { "new" } else { id };
-            for field in ["name", "engine", "url", "key", "confirm", "sync-done"] {
+            for field in [
+                "name",
+                "engine",
+                "attempt",
+                "url",
+                "key",
+                "confirm",
+                "sync-done",
+            ] {
                 state.edits.remove(&format!("vendor-{field}-{draft}"));
             }
             if state

@@ -515,6 +515,7 @@
     "保存当前布局": "Salva layout corrente",
     "保存文件没有完成，请重试。": "Il file non è stato salvato completamente. Riprova.",
     "保存模板": "Salva modello",
+    "保存的凭据会被删除。使用它的 Bot 需要重新连接此供应商或切换模型。": "Le credenziali salvate verranno eliminate. Ricollega il fornitore o cambia modello per i Bot che lo usano.",
     "保存目录不可用。": "La cartella di salvataggio non è disponibile.",
     "保存结果未确认，请检查草稿箱，原稿已保留。": "Il salvataggio non è stato confermato. Controlla le Bozze; l'originale è conservato.",
     "保存邮箱设置": "Salva impostazioni email",
