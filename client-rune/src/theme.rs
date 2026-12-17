@@ -692,6 +692,8 @@ impl Toggle {
         // --ui-motion-fast.
         let knob = raise(k, el())
             .key("thumb")
+            .animated_changes()
+            .transition(rune::Transition::none())
             .size(18.0, 18.0)
             .absolute(2.0, 2.0)
             .offset(if self.on { 14.0 } else { 0.0 }, 0.0)
@@ -899,7 +901,11 @@ impl Button {
         match self.press {
             Some(f) => e
                 .on_press(move |s: &mut crate::model::State, tx: &mut rune::Tx| f(s, tx))
-                .press_scale(0.96),
+                .press_scale(0.96)
+                .press_motion(
+                    crate::view::motion::PRESS,
+                    crate::view::motion::CONTROL_SPRING,
+                ),
             None => e,
         }
     }

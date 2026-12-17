@@ -692,9 +692,14 @@ pub fn panel(s: &State, k: &Kit) -> El {
             },
         ));
     let Some(tab) = tab else {
-        return root
-            .child(header)
-            .child(navigation(k, bot, None).px(12.0).pt(9.0).instant_changes());
+        return root.child(header).child(
+            navigation(k, bot, None)
+                .px(12.0)
+                .pt(9.0)
+                .instant_changes()
+                .transition(super::motion::page_enter(-14.0, 0.0))
+                .enter_in_instant(),
+        );
     };
     let content = body(s, k, bot, tab)
         .gap(18.0)
@@ -710,6 +715,8 @@ pub fn panel(s: &State, k: &Kit) -> El {
     };
     let page = col()
         .key("bot-details-page")
+        .transition(super::motion::page_enter(14.0, 0.0))
+        .enter_in_instant()
         .grow(1.0)
         .min_h(0.0)
         .min_w(0.0)

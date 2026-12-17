@@ -100,7 +100,7 @@ impl ChoiceGroup {
             col().w_full()
         };
         let mut track = track
-            .key(self.key)
+            .key(self.key.as_str())
             .role(if self.multiple { "group" } else { "radiogroup" })
             .label(self.label)
             .focus_group()
@@ -175,6 +175,7 @@ impl ChoiceGroup {
                         let tick = if selected {
                             rune::icon(&icons::CHECK, 14.0)
                                 .color(k.c.text_accent)
+                                .transition(super::motion::mark_enter())
                                 .a11y_hidden()
                         } else {
                             el().size(14.0, 14.0)
@@ -187,7 +188,18 @@ impl ChoiceGroup {
             if capsule {
                 option = option.items_center();
             }
-            if selected {
+            if selected && !self.multiple {
+                let radius = if capsule {
+                    crate::theme::radius::LG
+                } else {
+                    crate::theme::radius::SM
+                };
+                option = option.paint_order(-1).child(super::motion::selection(
+                    crate::theme::chosen(k, el()),
+                    &self.key,
+                    radius,
+                ));
+            } else if selected {
                 option = crate::theme::chosen(k, option);
             } else if !disabled {
                 option = option
@@ -262,7 +274,11 @@ mod tests {
                 let key = format!("/{key}/");
                 let all: Vec<_> = elements.iter().filter(|e| e.path.contains(&key)).collect();
                 let ticks = all.iter().filter(|e| e.role == "icon").count();
-                (all.len(), ticks)
+                let faces = all
+                    .iter()
+                    .filter(|e| e.key.as_deref() == Some("selection-group"))
+                    .count();
+                (all.len() - faces, ticks, faces)
             };
             (under("group-a"), under("group-b"))
         };
@@ -270,8 +286,11 @@ mod tests {
         // Same layout either way: the unchosen option keeps the tick's slot.
         assert_eq!(chosen.0, other.0);
         assert_eq!((chosen.1, other.1), (1, 0));
+        assert_eq!((chosen.2, other.2), (0, 0));
         let (chosen, other) = count(|_, _| group(false));
-        assert_eq!(chosen, other);
-        assert_eq!(chosen.1, 0);
+        // The moving background belongs only to the selected radio.
+        assert_eq!(chosen.0, other.0);
+        assert_eq!((chosen.1, other.1), (0, 0));
+        assert_eq!((chosen.2, other.2), (1, 0));
     }
 }

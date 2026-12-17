@@ -149,7 +149,14 @@ pub fn header_title(s: &State) -> Option<String> {
 
 /// Group providers by connection type. The selected provider opens in the same pane.
 pub fn providers(s: &State, k: &Kit, mobile: bool) -> El {
-    let listing = listing(s, k, mobile);
+    let source = opened(s);
+    let listing = listing(s, k, mobile)
+        .key(format!("provider-pane-{source}"))
+        .transition(crate::view::motion::page_enter(
+            if source.is_empty() { -10.0 } else { 10.0 },
+            0.0,
+        ))
+        .enter_in_instant();
     let tabs = toolbar(s, k);
     let data = s.providers_data();
     let needs_update =

@@ -816,8 +816,9 @@ pub(crate) fn view(s: &State, k: &Kit, key: &str, writable: bool) -> El {
         let mut strip = tabs::choices(k, "sheet-tabs", "工作表");
         for (i, each) in book.sheets.iter().enumerate() {
             let key = key.to_owned();
-            strip = strip.child(tabs::choice(
+            strip = strip.child(tabs::choice_on(
                 k,
+                "sheet-tabs",
                 &format!("sheet-tab-{i}"),
                 &each.name,
                 i == doc.at,

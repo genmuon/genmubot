@@ -1323,7 +1323,10 @@ pub(super) fn composer(
                     .color(k.c.text_base)
                     .max_lines(1),
             )
-            .child(rune::icon(&icons::CHEVRON_DOWN, 13.0).color(k.c.text_muted))
+            .child(
+                crate::view::menu_chevron(s.panel.as_deref() == Some(SEND_MENU), 13.0)
+                    .color(k.c.text_muted),
+            )
             .on_press(|s: &mut State| {
                 if s.running && composer_send_enabled(s) && s.composer.preedit().is_none() {
                     open_panel(s, SEND_MENU, None);

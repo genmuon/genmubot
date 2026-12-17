@@ -1201,20 +1201,22 @@ pub fn panel(s: &State, k: &Kit, width: f32) -> El {
             .then(|| s.hooks.navigation().account_legal(s, k))
             .flatten(),
     );
-    let page_content = super::motion::settings_page(s, page, page_content, settings && !mobile);
     if !settings {
         return page_content.key("settings-sheet");
     }
     if mobile {
-        if s.edits
+        let pane = if s
+            .edits
             .get("settings-mobile-reading")
             .is_some_and(|e| e.text == "on")
         {
-            page_content.key("settings-sheet")
+            super::motion::settings_page(s, page, page_content, 14.0)
         } else {
-            settings_nav(s, page, k, true).key("settings-sheet")
-        }
+            super::motion::settings_page(s, "index", settings_nav(s, page, k, true), -14.0)
+        };
+        col().key("settings-sheet").w_full().h_full().child(pane)
     } else {
+        let page_content = super::motion::settings_page(s, page, page_content, 0.0);
         row()
             .key("settings-sheet")
             .min_h(0.0)

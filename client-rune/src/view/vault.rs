@@ -1633,8 +1633,9 @@ fn ssh_settings(
                 } else {
                     name
                 };
-                tabs::choice(
+                tabs::choice_on(
                     k,
+                    "vault-ssh-targets",
                     &ssh_field(row, "choose"),
                     &label,
                     active == Some(row),

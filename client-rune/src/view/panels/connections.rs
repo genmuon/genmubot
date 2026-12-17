@@ -1453,7 +1453,9 @@ fn section_head(k: &Kit, title: String, count: usize, more: Option<(&str, String
 /// category's all; or what a search found.
 pub(crate) fn body(s: &State, k: &Kit, width: f32) -> El {
     if let Some(body) = detail_body(s, k, width) {
-        return body;
+        return body
+            .transition(crate::view::motion::page_enter(12.0, 0.0))
+            .enter_in_instant();
     }
     if team_loading(s) {
         return crate::view::empty_note(k, "正在加载…")

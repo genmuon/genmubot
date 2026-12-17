@@ -130,13 +130,12 @@ fn history(s: &State, k: &Kit) -> El {
 }
 
 const OLDER: &str = "about-history-older";
-const MODEL_SEARCH: &str = "chat-model-search";
 
 #[derive(Default)]
 pub(crate) struct ModelMenuState {
     pub(crate) target: Option<String>,
-    all: bool,
-    filter: Option<String>,
+    /// None opens the current provider on entry. An empty key closes every group.
+    expanded: Option<String>,
     effort_preview: Option<f32>,
     /// A Bot-wide model choice waiting for confirmation: its name and the change.
     pub(crate) asked: Option<(String, Value)>,
@@ -648,7 +647,7 @@ pub(in crate::view) fn model_chips(s: &State, k: &Kit, narrow: bool) -> El {
                     .shrink(),
             );
             if !narrow {
-                chip = chip.child(icon(&super::super::icons::CHEVRON_DOWN, 16.0).color(ink));
+                chip = chip.child(crate::view::menu_chevron(open, 16.0).color(ink));
             }
             chip = chip
                 .min_w(0.0)
@@ -671,7 +670,6 @@ pub(in crate::view) fn model_chips(s: &State, k: &Kit, narrow: bool) -> El {
 }
 
 pub(in crate::view) fn open_model_picker(s: &mut State, id: &str) {
-    s.edits.remove(MODEL_SEARCH);
     s.model_menu = ModelMenuState {
         target: Some(id.to_owned()),
         ..Default::default()
@@ -700,9 +698,6 @@ fn write_model(s: &mut State, id: &str, body: &Value) {
         {
             previous.remember(&mut s.model_history);
         }
-        s.model_menu.all = false;
-        s.model_menu.filter = None;
-        s.edits.remove(MODEL_SEARCH);
     }
     // Another model has its own levels: a kept slider position no longer applies.
     s.model_menu.effort_preview = None;
@@ -775,7 +770,6 @@ pub(crate) fn chat_model_node_changed(s: &mut State, bot: &str) {
     s.pending_composer_speeds
         .retain(|target, _| target.bot != bot);
     if s.model_menu.target.as_deref() == Some(bot) {
-        s.edits.remove(MODEL_SEARCH);
         s.model_menu = ModelMenuState {
             target: Some(bot.to_owned()),
             ..Default::default()
@@ -923,6 +917,7 @@ pub(in crate::view) fn composer_speed(s: &State, k: &Kit, key: f32) -> Option<El
                 if index > 1 { 15.0 } else { 16.0 },
             )
             .key(format!("composer-speed-bolt-{i}"))
+            .transition(crate::view::motion::mark_enter())
             .color(ink)
             .group_color(hover_ink),
         );
@@ -1276,158 +1271,89 @@ pub(in crate::view) fn model_menu(s: &State, k: &Kit, height: f32) -> Menu {
         .iter()
         .filter(|entry| entry.in_scope(&target, &bot))
         .collect();
-    let choices = picker::Choices::new(&groups, &bot, &current, &recent);
-    let browse = !choices.quick() || s.model_menu.all;
-    let searchable = browse && choices.long();
-    let query = if searchable {
-        s.edits
-            .get(MODEL_SEARCH)
-            .map_or_else(String::new, |edit| edit.text.trim().to_lowercase())
-    } else {
-        String::new()
-    };
     let height = (height - 88.0).clamp(180.0, 480.0);
-    let filtered = !query.is_empty() || choices.filter(s).is_some();
-    // No thread row means inheritance. An explicit null follows the team directly
-    // even if the Bot's own default is later changed.
-    let scoped = company && company_thread(s, &bot).is_some();
-    let base = &bot["company_model"];
-    let matching_name = |choice: &Value| {
-        groups
-            .iter()
-            .find(|group| group["vendor"] == choice["vendor"])
-            .and_then(|group| group["rows"].as_array())
-            .and_then(|rows| rows.iter().find(|row| row["id"] == choice["model"]))
-            .and_then(|row| row["name"].as_str())
-    };
-    let inherited_name = scoped
-        .then(|| matching_name(base))
-        .flatten()
-        .filter(|_| base["available"] == true && chosen["overridden"].is_boolean());
-    let inherited = inherited_name.is_some() && chosen["overridden"] == false;
-    let following = !inherited && chosen["follows_team"] == true;
-    let team_name = matching_name(&data["default_model"]);
-    let active = choices
-        .active()
-        .filter(|_| !filtered && !recover && chosen["available"] != false);
-    if company && !filtered {
-        if let Some(name) = inherited_name {
-            let id = id.to_owned();
-            let follow = genmubot_client_core::i18n::t("跟随 Bot 默认 · {0}", &[name]);
-            menu = menu
-                .item("model-inherit-bot", follow, move |s| {
-                    write_model(s, &id, &json!({"inherit":true}));
-                })
-                .checked(inherited)
-                .disabled(blocked || (inherited && status.is_none()));
-            fixed += 32.0;
-        }
-        if let Some(name) = team_name {
-            let follow = genmubot_client_core::i18n::t("跟随团队默认 · {0}", &[name]);
-            let ask = shared.then(|| follow.clone());
-            let id = id.to_owned();
-            menu = menu
-                .item("model-follow-company", follow, move |s| {
-                    select_model(s, &id, &json!({"model":null}), ask.as_deref());
-                })
-                .checked(following)
-                .disabled(blocked || (following && status.is_none()));
-            fixed += 32.0;
-        }
-    }
-    let show_scope = !filtered && !recover && !groups.is_empty() && (shared || scoped || in_tab);
-    let computer = picker::node_name(s, &bot);
+    let show_scope = !recover && !groups.is_empty() && (shared || target.thread.is_some());
     let choice_base = if recover {
         s.bots.iter().find(|row| row["id"] == id).unwrap_or(&bot)
     } else {
         &bot
     };
-    let pick = |choice: &picker::Choice, header: bool| {
-        let (group, item) = (choice.group, choice.item);
-        let here = models::same_source(&bot, group);
-        let picked = here
-            && !inherited
-            && current["id"] == item["id"]
-            && (!company || (chosen["follows_team"] != true && chosen["available"] != false));
-        let same_model = here
-            && models::resolved_id(&current)
-                .is_some_and(|id| Some(id) == models::resolved_id(item));
-        let level = if choice.active || same_model {
-            bot["effort"]
-                .as_str()
-                .filter(|level| models::supports(item, level))
-        } else {
-            choice.recent.and_then(|entry| entry.level(item))
-        };
-        let body = if company {
-            let mut body = json!({"model":{"vendor":group["vendor"],"model":item["id"]}});
-            if level.is_some() {
-                body["effort"] = json!(level);
-            }
-            Some(body)
-        } else {
-            models::pick_listed(choice_base, group, item)
-                .ok()
-                .map(|mut body| {
-                    if in_tab && !recover {
-                        json!({"model":body["model"], "effort":level})
-                    } else {
-                        body["effort"] = json!(level);
-                        body
+    let (list, rows) = picker::list(
+        s,
+        k,
+        &bot,
+        &groups,
+        &current,
+        |group, item, name, direct| {
+            let here = models::same_source(&bot, group);
+            let picked = here
+                && current["unavailable"] != true
+                && chosen["available"] != false
+                && current["id"] == item["id"];
+            let level = if picked {
+                bot["effort"]
+                    .as_str()
+                    .filter(|level| models::supports(item, level))
+            } else {
+                recent
+                    .iter()
+                    .find(|entry| entry.matches(group, item))
+                    .and_then(|entry| entry.level(item))
+            };
+            let body = if company {
+                let mut body = json!({"model":{"vendor":group["vendor"],"model":item["id"]}});
+                if level.is_some() {
+                    body["effort"] = json!(level);
+                }
+                Some(body)
+            } else {
+                models::pick_listed(choice_base, group, item)
+                    .ok()
+                    .map(|mut body| {
+                        if in_tab && !recover {
+                            json!({"model":body["model"], "effort":level})
+                        } else {
+                            body["effort"] = json!(level);
+                            body
+                        }
+                    })
+            };
+            let off = blocked
+                || body.is_none()
+                || (!company && !here && bot["can_change_provider"] == false);
+            let id = id.to_owned();
+            let ask = (recover || shared).then(|| name.to_owned());
+            let option = picker::row_for(k, group, item, name, direct, picked);
+            if off {
+                option.disabled(true).focusable(false).opacity(0.45)
+            } else if picked && status.is_none() {
+                option.disabled(true)
+            } else {
+                option.on_press(move |s: &mut State| {
+                    if let Some(body) = &body {
+                        select_model(s, &id, body, ask.as_deref());
                     }
                 })
-        };
-        let off =
-            blocked || body.is_none() || (!company && !here && bot["can_change_provider"] == false);
-        let id = id.to_owned();
-        let ask = (recover || (shared && (!picked || status.is_some()))).then(|| choice.label());
-        let detail = header.then_some(if show_scope { "" } else { computer.as_str() });
-        let option = choice.row(k, picked || header, detail, !browse);
-        if off {
-            option.disabled(true).focusable(false).opacity(0.45)
-        } else if (header && company && !picked)
-            || ((header || (company && picked)) && status.is_none())
-        {
-            option.disabled(true)
-        } else {
-            option.on_press(move |s: &mut State| {
-                if let Some(body) = &body {
-                    select_model(s, &id, body, ask.as_deref());
-                }
-            })
-        }
-    };
-    let header = active.is_some();
-    if let Some(active) = active {
-        menu = menu.raw(pick(active, true), 288.0, 48.0);
-        fixed += 52.0;
-    }
-    let (list, rows) = choices.list(s, k, &groups, header, &query, |choice| pick(choice, false));
-    let tail = (header && !filtered)
-        .then(|| effort::control(s, k, &bot, &current, blocked || status.is_some()))
-        .flatten();
-    let manage = !filtered && !s.fixture && s.moves_bots() && (!company || groups.is_empty());
-    let bot_default = show_scope
-        && scoped
-        && !stale
-        && query.is_empty()
-        && chosen["available"] == true
-        && !inherited
-        && matching_name(chosen).is_some()
-        && !matches!(status, Some(ModelChangeStatus::Saving(_)))
-        && ["vendor", "model", "follows_team", "effort", "speed"]
+            }
+        },
+    );
+    let tail = (!recover
+        && chosen["available"] != false
+        && current["unavailable"] != true
+        && groups
             .iter()
-            .any(|key| base[*key] != chosen[*key]);
-    let toolbar = choices.toolbar(s, k);
-    let others = if toolbar.is_some() {
-        super::TOOLBAR + 12.0
-    } else {
-        0.0
-    } + tail.iter().map(|(_, h)| h + 4.0).sum::<f32>()
+            .any(|group| models::same_source(&bot, group) && group["unavailable"].is_null()))
+    .then(|| effort::control(s, k, &bot, &current, blocked || status.is_some()))
+    .flatten();
+    let manage = !s.fixture
+        && s.moves_bots()
+        && (groups.is_empty()
+            || !company && (stale || groups.iter().all(|g| !g["unavailable"].is_null())));
+    let others = tail.iter().map(|(_, h)| h + 4.0).sum::<f32>()
         + if manage { 32.0 } else { 0.0 }
-        + if show_scope { 40.0 } else { 0.0 };
+        + if show_scope { 36.0 } else { 0.0 };
     if rows > 0 {
-        // Leave the current model and effort controls in place while scrolling.
+        // Only the provider list scrolls. The effort slider stays anchored.
         let capacity = ((height - fixed - others) / picker::ROW).floor().max(1.0) as usize;
         let height = rows.min(capacity) as f32 * picker::ROW;
         menu = menu.raw(
@@ -1440,40 +1366,12 @@ pub(in crate::view) fn model_menu(s: &State, k: &Kit, height: f32) -> Menu {
             288.0,
             height,
         );
-    } else if !query.is_empty() {
-        menu = menu.raw(
-            note("无匹配", k).key("model-search-empty").padding(8.0),
-            288.0,
-            36.0,
-        );
-    }
-    if let Some(toolbar) = toolbar {
-        menu = menu.raw(toolbar, 288.0, super::TOOLBAR + 8.0);
     }
     if let Some((content, h)) = tail {
         menu = menu.raw(content, 288.0, h);
     }
-    let save = bot_default.then(|| {
-        let model = if chosen["follows_team"] == true {
-            Value::Null
-        } else {
-            json!({"vendor":chosen["vendor"],"model":chosen["model"]})
-        };
-        let request =
-            json!({"thread":null,"model":model,"effort":chosen["effort"],"speed":chosen["speed"]});
-        let id = id.to_owned();
-        super::small_action(
-            k,
-            "model-set-bot-default",
-            "设为 Bot 默认",
-            blocked,
-            move |s| {
-                write_model(s, &id, &request);
-            },
-        )
-    });
     if show_scope {
-        menu = menu.raw(picker::scope(k, shared, computer, save), 288.0, 36.0);
+        menu = menu.raw(picker::scope(k, shared), 288.0, 32.0);
     }
     if manage {
         let computer = bot["computer"].as_str().map(str::to_owned);

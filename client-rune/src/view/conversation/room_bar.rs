@@ -60,9 +60,8 @@ pub(super) fn room_header_pills(
         )
     }
     .child(
-        rune::icon(&icons::CHEVRON_DOWN, 14.0)
-            .color(k.c.text_weak)
-            .a11y_hidden(),
+        crate::view::menu_chevron(s.panel.as_deref() == Some(ROOM_MODE_MENU), 14.0)
+            .color(k.c.text_weak),
     );
     pills.push(mode_pill);
 

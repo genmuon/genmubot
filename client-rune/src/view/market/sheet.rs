@@ -206,10 +206,7 @@ fn nav(s: &State, k: &Kit, narrow: bool) -> El {
                 },
             )
             .role("button")
-            .on_press(move |s: &mut State, tx: &mut rune::Tx| {
-                choose(s, id);
-                tx.instant();
-            }),
+            .on_press(move |s: &mut State| choose(s, id)),
         );
     }
     super::super::parts::bare_scrollbar(
@@ -224,7 +221,12 @@ fn nav(s: &State, k: &Kit, narrow: bool) -> El {
 /// chosen, then that page with the way back.
 pub(crate) fn page(s: &State, k: &Kit, narrow: bool) -> El {
     if narrow && !s.stage.reading {
-        return nav(s, k, true).key("market-sheet").instant_changes();
+        return col().key("market-sheet").w_full().h_full().child(
+            nav(s, k, true)
+                .instant_changes()
+                .transition(super::super::motion::page_enter(-14.0, 0.0))
+                .enter_in_instant(),
+        );
     }
     let page = current(s);
     let width = if narrow {
@@ -352,7 +354,11 @@ pub(crate) fn page(s: &State, k: &Kit, narrow: bool) -> El {
             k,
             col()
                 .key(format!("market-scroll-{page}"))
-                .transition(rune::Transition::none())
+                .transition(if narrow {
+                    super::super::motion::page_enter(14.0, 0.0)
+                } else {
+                    super::super::motion::page_enter(0.0, 8.0)
+                })
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)

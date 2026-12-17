@@ -52,6 +52,8 @@ pub(in crate::view) fn choices_in(k: &Kit, key: &str, title: &str) -> El {
     row()
         .key(key)
         .role("tablist")
+        .animated_changes()
+        .transition(rune::Transition::none())
         .label(tr(title))
         .focus_group()
         .padding(INSET)
@@ -77,8 +79,23 @@ pub fn choice(
     disabled: bool,
     choose: impl Fn(&mut State) + 'static,
 ) -> El {
+    // Existing callers use a strip prefix and a single choice suffix.
+    let strip = key.rsplit_once('-').map_or(key, |(prefix, _)| prefix);
+    choice_on(k, strip, key, name, selected, disabled, choose)
+}
+
+/// A text tab whose face travels between the choices in this strip.
+pub fn choice_on(
+    k: &Kit,
+    strip: &str,
+    key: &str,
+    name: &str,
+    selected: bool,
+    disabled: bool,
+    choose: impl Fn(&mut State) + 'static,
+) -> El {
     held(key, disabled, choose, |choose| {
-        tab(k, key, name, None, true, selected, disabled, choose)
+        tab(k, strip, key, name, None, true, selected, disabled, choose)
     })
 }
 
@@ -103,13 +120,14 @@ fn held(
 /// [`choice`] in a window that draws from state `S`, such as the screen edge's usage card.
 pub(in crate::view) fn choice_in<S: 'static>(
     k: &Kit,
+    strip: &str,
     key: &str,
     name: &str,
     selected: bool,
     disabled: bool,
     choose: impl Fn(&mut S) + 'static,
 ) -> El {
-    tab(k, key, name, None, true, selected, disabled, choose)
+    tab(k, strip, key, name, None, true, selected, disabled, choose)
 }
 
 /// One tab of a title row in the strip `strip`: the chosen tab stays open with its name (unless
@@ -136,7 +154,17 @@ pub fn named(
     let open = (selected && !iconic) || hovered;
     let here = (strip.to_owned(), key.to_owned());
     let tab = held(key, disabled, choose, |choose| {
-        tab(k, key, name, Some(glyph), open, selected, disabled, choose)
+        tab(
+            k,
+            strip,
+            key,
+            name,
+            Some(glyph),
+            open,
+            selected,
+            disabled,
+            choose,
+        )
     });
     // Closed to its glyph, a rested finger reads its name ([`say_name`](super::icon_key::say_name)).
     // Leaving an individual tab does NOT clear `tab_hover`: `choices` clears it when the pointer
@@ -154,9 +182,9 @@ pub fn named(
 /// Tabs compact, for a narrow pane: every tab's glyph, and only the chosen one's name beside it.
 pub(in crate::view) fn compact(
     k: &Kit,
+    strip: &str,
     key: &str,
-    name: &str,
-    glyph: &'static Icon,
+    (name, glyph): (&str, &'static Icon),
     selected: bool,
     disabled: bool,
     choose: impl Fn(&mut State) + 'static,
@@ -164,6 +192,7 @@ pub(in crate::view) fn compact(
     held(key, disabled, choose, |choose| {
         tab(
             k,
+            strip,
             key,
             name,
             Some(glyph),
@@ -178,6 +207,7 @@ pub(in crate::view) fn compact(
 #[allow(clippy::too_many_arguments)]
 fn tab<S: 'static>(
     k: &Kit,
+    strip: &str,
     key: &str,
     name: &str,
     glyph: Option<&'static Icon>,
@@ -188,6 +218,7 @@ fn tab<S: 'static>(
 ) -> El {
     tab_tx(
         k,
+        strip,
         key,
         name,
         glyph,
@@ -203,6 +234,7 @@ fn tab<S: 'static>(
 #[allow(clippy::too_many_arguments)]
 fn tab_tx<S: 'static>(
     k: &Kit,
+    strip: &str,
     key: &str,
     name: &str,
     glyph: Option<&'static Icon>,
@@ -280,13 +312,14 @@ fn tab_tx<S: 'static>(
         None
     };
     tab_body(
-        k, key, name, content, written, width, selected, disabled, choose,
+        k, strip, key, name, content, written, width, selected, disabled, choose,
     )
 }
 
 /// A swatch shares its track, focus and keyboard handling with the text tabs.
 pub(in crate::view) fn swatch(
     k: &Kit,
+    strip: &str,
     key: &str,
     name: &str,
     colour: rune::Color,
@@ -305,6 +338,7 @@ pub(in crate::view) fn swatch(
     held(key, false, choose, |choose| {
         tab_body(
             k,
+            strip,
             key,
             name,
             dot,
@@ -320,6 +354,7 @@ pub(in crate::view) fn swatch(
 #[allow(clippy::too_many_arguments)]
 fn tab_body<S: 'static>(
     k: &Kit,
+    strip: &str,
     key: &str,
     name: &str,
     content: El,
@@ -343,10 +378,9 @@ fn tab_body<S: 'static>(
         .h(HEIGHT)
         .center()
         .motion(motion)
-        .clip_rounded(crate::theme::radius::PILL)
+        .transition(rune::Transition::none())
         .radius(crate::theme::radius::PILL)
         .focus_halo(k, crate::theme::radius::PILL)
-        .child(content)
         .hover_group()
         .on_key(move |s: &mut S, event, tx| {
             if disabled || event.key != Key::Enter || event.mods != Mods::default() {
@@ -368,8 +402,13 @@ fn tab_body<S: 'static>(
     if !written {
         tab = tab.help(name.to_owned());
     }
+    tab = tab.child(content);
     if selected && !super::lens::lifted(key) {
-        tab = chosen(k, tab);
+        tab = tab.paint_order(-1).child(super::motion::selection(
+            chosen(k, rune::el()),
+            strip,
+            crate::theme::radius::PILL,
+        ));
     } else if !selected {
         tab = tab
             .fill(rune::Color::TRANSPARENT)
@@ -382,6 +421,10 @@ fn tab_body<S: 'static>(
     } else {
         tab.on_press(move |s: &mut S, tx: &mut rune::Tx| press(s, tx))
             .press_scale(0.96)
+            .press_motion(
+                crate::view::motion::PRESS,
+                crate::view::motion::CONTROL_SPRING,
+            )
     }
 }
 
@@ -389,6 +432,70 @@ fn tab_body<S: 'static>(
 mod tests {
     use super::*;
     use rune::{Cx, Env, Runtime, col};
+
+    #[test]
+    fn one_text_strip_moves_inside_an_instant_page_while_its_neighbour_stays_put() {
+        fn view(s: &State, _: &mut Cx<State>) -> El {
+            let k = crate::theme::kit(false);
+            let strip = |id: &str, second: bool| {
+                choices(&k, id, "Filter")
+                    .self_start()
+                    .child(choice_on(
+                        &k,
+                        id,
+                        &format!("{id}-a"),
+                        "A",
+                        !second,
+                        false,
+                        |s| s.developer = false,
+                    ))
+                    .child(choice_on(
+                        &k,
+                        id,
+                        &format!("{id}-b"),
+                        "More",
+                        second,
+                        false,
+                        |s| s.developer = true,
+                    ))
+            };
+            col()
+                .instant_changes()
+                .w_full()
+                .h_full()
+                .child(strip("top", s.developer))
+                .child(strip("bottom", false))
+        }
+        for reduced in [false, true] {
+            let mut rt = Runtime::new(State::default(), view, (320.0, 120.0), Env::new(false, 1.0));
+            rt.set_system_reduced_motion(reduced);
+            rt.frame(0.0);
+            rt.settle_all();
+            rt.frame(0.0);
+            let rest = rt.presented("selection-bottom").unwrap();
+            let start = rt.presented("top-a").unwrap().0;
+            let end = rt.presented("top-b").unwrap().0;
+            let (x, y) = rt.find("top-b").unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.0);
+            rt.frame(0.05);
+            assert!(rt.state.developer);
+            assert_eq!(rest, rt.presented("selection-bottom").unwrap());
+            let moving = rt.presented("selection-top").unwrap().0;
+            if reduced {
+                assert_eq!(moving, end);
+            } else {
+                assert!(
+                    start[0] < moving[0] && moving[0] < end[0],
+                    "{start:?} {moving:?} {end:?}"
+                );
+            }
+            rt.settle_all();
+            rt.frame(0.0);
+            assert_eq!(rt.presented("selection-top").unwrap().0, end);
+        }
+    }
 
     #[test]
     fn tabs_choices_in_centered_row_stays_vertically_centered() {

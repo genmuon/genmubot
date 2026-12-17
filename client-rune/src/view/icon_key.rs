@@ -287,7 +287,11 @@ fn icon_key_in_radius<S: 'static>(
         e.hover_group()
             .press(super::menu::sunken(k))
             .origin(0.5, 1.0)
-            .press_scale((size - 1.0) / size),
+            .press_scale((size - 1.0) / size)
+            .press_motion(
+                crate::view::motion::PRESS,
+                crate::view::motion::CONTROL_SPRING,
+            ),
         corner,
     )
     .on_press(action)
