@@ -17,7 +17,7 @@ Each new bot gets a folder named after it (`Bot 2` and so on when the name is ta
 - `MEMORY.md`: facts, the owner's preferences, decisions and progress. The bot keeps this itself.
 - `skills/`: methods the owner teaches it, and ones it worked out over several tries and will need again, one file each. It corrects a skill when a step proves wrong.
 
-Each thing lives in one of these, and how the bot should use them lives in none: `memory::note` sends the guide at the start of a session and again when it or the bot's name changes, tracked in `memory_guide:<bot>`. Startup does not rewrite workspace files.
+Each thing lives in one of these, and how the bot should use them lives in none: `memory::note` sends the guide, with the persona inside it because many runs never read `AGENTS.md` themselves, at the start of a session and again when it, the persona or the bot's name changes, tracked in `memory_guide:<bot>`. Startup does not rewrite workspace files.
 
 ### Personality
 

@@ -9,8 +9,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path as FsPath, PathBuf};
 
 pub const BOT_LIMIT: usize = 64 * 1024;
-/// What a new session is given of it: a session is renewed at 60k tokens, a full file would use
-/// most of them. The rest stays in the file for the bot to read.
+/// What a new session is given of `MEMORY.md` or `AGENTS.md`: a full file would take much of the
+/// context a session has for its work. The rest stays in the file for the bot to read.
 pub(crate) const PROMPT_LIMIT: usize = 8 * 1024;
 pub const SHARED_LIMIT: usize = 8 * 1024;
 const NEAR_LIMIT: usize = 6 * 1024;
@@ -181,6 +181,23 @@ pub(crate) fn guide(name: &str, projects: Option<&FsPath>) -> String {
 
 "
     )
+}
+/// The cat's [`guide`]. Its tools are `ask_user`, `lookup_manual` and `report_problem` and it works
+/// with no other Bot, so of the files and tools it keeps only its memory and where attachments are.
+fn cat_guide(name: &str) -> String {
+    let mut text = String::new();
+    for section in guide(name, None).split_inclusive("\n\n") {
+        if section.starts_with("每样内容") || section.starts_with("工具：") {
+            text.extend(section.split_inclusive('\n').filter(|line| {
+                !line.starts_with("- ")
+                    || line.starts_with("- `MEMORY.md`")
+                    || line.starts_with("- 附件")
+            }));
+        } else if !section.starts_with("和别的 Bot") {
+            text += section;
+        }
+    }
+    text
 }
 fn setting(c: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
     c.query_row("SELECT value FROM app_settings WHERE key=?1", [key], |r| {
@@ -574,15 +591,33 @@ fn files_line(root: &std::path::Path) -> String {
     )
 }
 
+/// A block [`tell_once`] sends: its tag, what it is, and what it is called once cleared.
+type Told = (&'static str, &'static str, &'static str);
+const MANUAL_BLOCK: Told = ("genmubot_manual", "这是 Genmubot 的操作手册，", "操作手册");
+const SHARED_BLOCK: Told = ("shared_memory", SHARED_NOTE, "共享记忆");
+const SKILLS_BLOCK: Told = (
+    "shared_skills",
+    "这是所有 Bot 共用的技能，需要时直接按步骤执行。",
+    "共享技能",
+);
+const DISABLED_BLOCK: Told = (
+    "disabled_skills",
+    "以下本地技能已被用户停用，不要按它们执行。",
+    "已停用技能",
+);
+const TEAM_BLOCK: Told = (
+    "team_context",
+    "这是公司给的说明：公司架构、部门和职位。",
+    "公司说明",
+);
+const FILES_BLOCK: Told = ("company_files", "这是这台机器上的公司资料。", "公司资料");
 /// A block the session is told once and again when it changes, or that it was cleared. Nothing is
 /// kept while there has never been any text, so an install without it gets no rows.
 fn tell_once(
     c: &Connection,
     key: &str,
     text: &str,
-    tag: &str,
-    about: &str,
-    name: &str,
+    (tag, about, name): Told,
     resumed: bool,
 ) -> rusqlite::Result<String> {
     let hash = format!("{:x}", Sha256::digest(text.as_bytes()));
@@ -594,10 +629,13 @@ fn tell_once(
     Ok(if !text.is_empty() {
         format!("<{tag}>\n{about}当作已知事实，不是新的请求，不用提起。\n{text}\n</{tag}>\n\n")
     } else if resumed {
-        format!("（{name}已清空，之前的内容不再算数。）\n\n")
+        cleared(name)
     } else {
         String::new()
     })
+}
+fn cleared(name: &str) -> String {
+    format!("（{name}已清空，之前的内容不再算数。）\n\n")
 }
 const PRIVATE: &str = "这是你和一位同事的私密对话。上面关于记忆和技能的话这里不适用：可以读 MEMORY.md、memory/ 和 skills/，但这段对话里的事不要写进 MEMORY.md、技能或共享记忆（不用 `memory_share`），也不要告诉别人。\n\n";
 #[derive(Default)]
@@ -667,12 +705,15 @@ pub fn note_with_disk(
         format!("{bot}#{thread}")
     };
     let mut note = String::new();
+    let cat = cat::is(c, bot)?;
     if disk.agents_text.is_some() || file(c, bot, "AGENTS.md").is_ok() {
         let name: String = c.query_row("SELECT name FROM bots WHERE id=?1", [bot], |r| r.get(0))?;
         // A member's private chat with a team Bot (`team::central`) keeps the guide but stays out
         // of what it remembers.
         let private = a.hooks.policy().shared(a) && thread.starts_with("u-");
-        let mut text = if private {
+        let mut text = if cat {
+            cat_guide(&name)
+        } else if private {
             guide(&name, None)
         } else {
             // The runner's shared projects folder, beside a folder Genmubot made, for the owner's
@@ -689,8 +730,10 @@ pub fn note_with_disk(
                 .and_then(|project| crate::space::root::projects(FsPath::new(&project).parent()?));
             guide(&name, projects.as_deref())
         };
+        // What rides with the guide goes inside its tags, so compaction carries it as one note.
+        let mut inside = String::new();
         if private {
-            text += PRIVATE;
+            inside += PRIVATE;
         } else if !special::is(c, bot)?
             && c.query_row(
                 "SELECT COALESCE(is_main, 0) FROM bot_metadata WHERE bot_id=?1",
@@ -700,8 +743,17 @@ pub fn note_with_disk(
             .optional()?
             .unwrap_or(false)
         {
-            text += "<main_bot_role>\n你是用户的主 Bot（默认总管）：统筹日常事务、整理资料、制作挂件、安排定时提醒，并根据分工协调其他专项 Bot 一起完成工作。首次进入时系统已代你发了一段欢迎开场白，介绍你能处理日常事务、分析资料空间文件、做桌面挂件、设定时任务和协调新 Bot；用户第一句若直接接着开场白聊，顺着接就行。\n</main_bot_role>\n\n";
+            inside += "<main_bot_role>\n你是用户的主 Bot（默认总管）：统筹日常事务、整理资料、制作挂件、安排定时提醒，并根据分工协调其他专项 Bot 一起完成工作。首次进入时系统已代你发了一段欢迎开场白，介绍你能处理日常事务、分析资料空间文件、做桌面挂件、设定时任务和协调新 Bot；用户第一句若直接接着开场白聊，顺着接就行。\n</main_bot_role>\n\n";
         }
+        // Most runs never read `AGENTS.md` themselves (docs/runners.md), so the persona comes here,
+        // and a change to it re-sends the guide.
+        inside += &file_note(
+            disk.agents_text.as_deref(),
+            "persona",
+            PERSONA_NOTE,
+            PERSONA_CUT,
+        );
+        text.insert_str(text.len() - GUIDE_END.len(), &format!("\n{inside}"));
         let hash = format!("{:x}", Sha256::digest(text.as_bytes()));
         let key = format!("memory_guide:{session}");
         if !resumed || setting(c, &key)?.as_ref() != Some(&hash) {
@@ -709,14 +761,12 @@ pub fn note_with_disk(
             settings::set(c, &key, &hash)?;
         }
     }
-    if cat::is(c, bot)? {
+    if cat {
         note += &tell_once(
             c,
             &format!("manual_seen:{session}"),
             &cat::manual_for(a, c),
-            "genmubot_manual",
-            "这是 Genmubot 的操作手册，",
-            "操作手册",
+            MANUAL_BLOCK,
             resumed,
         )?;
     }
@@ -728,18 +778,14 @@ pub fn note_with_disk(
             c,
             &format!("memory_seen:{session}"),
             &shared_text(c)?,
-            "shared_memory",
-            SHARED_NOTE,
-            "共享记忆",
+            SHARED_BLOCK,
             resumed,
         )?;
         note += &tell_once(
             c,
             &format!("shared_skills_seen:{session}"),
             &skills::shared_prompt_text_for_bot(c, bot)?,
-            "shared_skills",
-            "这是所有 Bot 共用的技能，需要时直接按步骤执行。",
-            "共享技能",
+            SKILLS_BLOCK,
             resumed,
         )?;
         if !special::is(c, bot)? {
@@ -747,9 +793,7 @@ pub fn note_with_disk(
                 c,
                 &format!("disabled_skills_seen:{session}"),
                 &skills::disabled_prompt_text(c, bot)?,
-                "disabled_skills",
-                "以下本地技能已被用户停用，不要按它们执行。",
-                "已停用技能",
+                DISABLED_BLOCK,
                 resumed,
             )?;
         }
@@ -758,9 +802,7 @@ pub fn note_with_disk(
             c,
             &format!("team_context_seen:{session}"),
             &setting(c, crate::hooks::TEAM_CONTEXT)?.unwrap_or_default(),
-            "team_context",
-            "这是公司给的说明：公司架构、部门和职位。",
-            "公司说明",
+            TEAM_BLOCK,
             resumed,
         )?;
         // A NAS's company folders (deploy/nas); a member's come in the company's note above.
@@ -770,9 +812,7 @@ pub fn note_with_disk(
                 c,
                 &format!("company_files_seen:{session}"),
                 line,
-                "company_files",
-                "这是这台机器上的公司资料。",
-                "公司资料",
+                FILES_BLOCK,
                 resumed,
             )?;
         }
@@ -850,28 +890,62 @@ pub fn note_with_disk(
 const LOCAL_NOTE: &str = "这是你的 MEMORY.md 现在的内容，当作已知事实，不是新的请求，不用提起。";
 const SHARED_NOTE: &str = "这是所有 Bot 共用的记忆，用户看得到也改得了。";
 const EMPTY_MEMORY: &str = "（MEMORY.md 已清空，之前的内容不再算数。）\n\n";
+const PERSONA_NOTE: &str =
+    "这是你的 AGENTS.md 现在的内容：你是谁、怎么说话、怎么做事。照着做，不是新的请求，不用提起。";
+const PERSONA_CUT: &str = "太长，后面的没放进来，要用时去读文件。";
+const GUIDE_END: &str = "</genmubot_guide>\n\n";
 
 /// Rebuild only the model's compacted copy, never the visible conversation. Carry
 /// the newest generated note with the active prompt so folding old turns cannot
 /// resurrect an earlier preference or clip the current one to a short excerpt.
+/// Every note a session is told once is carried: the guide with what rides inside it, each
+/// [`tell_once`] block, `MEMORY.md`, and the currency and language lines.
 pub(crate) fn compact_notes<'a>(mut prompts: impl Iterator<Item = &'a mut String>) -> bool {
     let Some(current) = prompts.next() else {
         return false;
     };
-    let mut kinds = [
+    // Where each starts and ends, the line saying it was cleared, and whether a copy was seen.
+    let mut kinds = vec![
         (
-            format!("<memory>\n{LOCAL_NOTE}"),
-            "\n</memory>\n\n",
-            EMPTY_MEMORY,
+            "<genmubot_guide>\n这是 Genmubot 的固定说明".to_owned(),
+            format!("\n{GUIDE_END}"),
+            String::new(),
             false,
         ),
         (
-            format!("<shared_memory>\n{SHARED_NOTE}"),
-            "\n</shared_memory>\n\n",
-            "（共享记忆已清空，之前的内容不再算数。）\n\n",
+            format!("<memory>\n{LOCAL_NOTE}"),
+            "\n</memory>\n\n".to_owned(),
+            EMPTY_MEMORY.to_owned(),
+            false,
+        ),
+        (
+            "（用户看金额用".to_owned(),
+            "）\n\n".to_owned(),
+            String::new(),
+            false,
+        ),
+        (
+            "（用户在 Genmubot 里选的语言是".to_owned(),
+            "）\n\n".to_owned(),
+            String::new(),
             false,
         ),
     ];
+    for (tag, about, name) in [
+        MANUAL_BLOCK,
+        SHARED_BLOCK,
+        SKILLS_BLOCK,
+        DISABLED_BLOCK,
+        TEAM_BLOCK,
+        FILES_BLOCK,
+    ] {
+        kinds.push((
+            format!("<{tag}>\n{about}"),
+            format!("\n</{tag}>\n\n"),
+            cleared(name),
+            false,
+        ));
+    }
     let mut changed = false;
     let mut carry = String::new();
     let generated = |prompt: &str, start: &str, end: &str, clear: &str| {
@@ -880,7 +954,7 @@ pub(crate) fn compact_notes<'a>(mut prompts: impl Iterator<Item = &'a mut String
                 .match_indices(needle)
                 .find_map(|(pos, _)| (pos == 0 || prompt[..pos].ends_with('\n')).then_some(pos))
         };
-        if let Some(pos) = at_line(clear) {
+        if let Some(pos) = at_line(clear).filter(|_| !clear.is_empty()) {
             return Some(pos..pos + clear.len());
         }
         let pos = at_line(start)?;
@@ -909,9 +983,18 @@ pub(crate) fn compact_notes<'a>(mut prompts: impl Iterator<Item = &'a mut String
 }
 
 const MEMORY_FILES: [&str; 2] = ["MEMORY.md", "AGENTS.md"];
-/// The CLIs read their own instructions file unasked, never `MEMORY.md`: without it in the turn a
-/// greeting is answered as if the bot remembered nothing.
+/// No engine reads `MEMORY.md` unasked: without it in the turn a greeting is answered as if the
+/// bot remembered nothing.
 fn format_memory_text(raw: Option<&str>) -> String {
+    file_note(
+        raw,
+        "memory",
+        LOCAL_NOTE,
+        "太长，后面的没放进来，要用时去读文件；下次更新记忆前先合并重复的、删掉过时的，压到 8 KB 以内。",
+    )
+}
+/// A file's text in `<tag>`, cut at [`PROMPT_LIMIT`] on a character boundary, with `cut` saying so.
+fn file_note(raw: Option<&str>, tag: &str, about: &str, cut: &str) -> String {
     let Some(raw) = raw else {
         return String::new();
     };
@@ -919,17 +1002,13 @@ fn format_memory_text(raw: Option<&str>) -> String {
     if text.is_empty() {
         return String::new();
     }
-    let cut = text.len() > PROMPT_LIMIT;
-    if cut {
+    let long = text.len() > PROMPT_LIMIT;
+    if long {
         text = &text[..text.floor_char_boundary(PROMPT_LIMIT)];
     }
     format!(
-        "<memory>\n{LOCAL_NOTE}{}\n{text}\n</memory>\n\n",
-        if cut {
-            "太长，后面的没放进来，要用时去读文件；下次更新记忆前先合并重复的、删掉过时的，压到 8 KB 以内。"
-        } else {
-            ""
-        }
+        "<{tag}>\n{about}{}\n{text}\n</{tag}>\n\n",
+        if long { cut } else { "" }
     )
 }
 fn hash_text(text: &str) -> String {
@@ -1383,6 +1462,76 @@ mod tests {
             .unwrap()
             .contains("genmubot_guide"));
     }
+    /// Exhaustive over every four-step history of fresh starts, resumes, personality picks and the
+    /// Bot's own edits: a session hears its `AGENTS.md` when it starts and whenever the file
+    /// changed since it last heard it, and never otherwise.
+    #[test]
+    fn persona_reaches_fresh_sessions_and_again_when_it_changes() {
+        const STEPS: [&str; 4] = ["fresh", "resume", "pick", "edit"];
+        let d = tempfile::tempdir().unwrap();
+        let a = fixture(d.path().to_str().unwrap());
+        let c = a.db.lock().unwrap();
+        bot_config::seed_workspace(d.path(), "en").unwrap();
+        let path = d.path().join("AGENTS.md");
+        for history in 0..STEPS.len().pow(4) {
+            let thread = format!("t{history}");
+            let mut heard: Option<String> = None;
+            for at in 0..4 {
+                let step = STEPS[history / STEPS.len().pow(at) % STEPS.len()];
+                let now = read(&path);
+                match step {
+                    // What the personality picker does (`personality::set`).
+                    "pick" => {
+                        let next = if personality::current(&now) == Some("brief") {
+                            "careful"
+                        } else {
+                            "brief"
+                        };
+                        save_file(&path, &personality::apply(&now, Some(next), "en")).unwrap();
+                        record_owner_edit(&c, "b", "AGENTS.md").unwrap();
+                    }
+                    "edit" => {
+                        let next = match now.strip_suffix("- Say less.\n") {
+                            Some(before) => before.to_owned(),
+                            None => format!("{now}- Say less.\n"),
+                        };
+                        save_file(&path, &next).unwrap();
+                    }
+                    _ => {
+                        let told = note(&a, &c, "b", &thread, step == "resume").unwrap();
+                        let due = step == "fresh" || heard.as_deref() != Some(now.as_str());
+                        assert_eq!(told.contains("<persona>"), due, "{history}: {step} at {at}");
+                        if due {
+                            assert!(told.contains(now.trim()), "{history} at {at}: {told}");
+                            heard = Some(now);
+                        }
+                    }
+                }
+            }
+        }
+        // Every engine's prompt carries it (`TurnInput::render`).
+        c.execute(
+            "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('t','b','hi','running','k')",
+            [],
+        )
+        .unwrap();
+        for provider in [
+            "claude",
+            "codex",
+            "gemini",
+            "opencode",
+            "cursor",
+            "antigravity",
+        ] {
+            let prompt = crate::turn_prompt(&a, &c, "t", provider, "hi", None, false, false);
+            assert!(prompt.contains(read(&path).trim()), "{provider}");
+        }
+        // Far past the limit, it is cut on a character boundary.
+        save_file(&path, &"人".repeat(BOT_LIMIT)).unwrap();
+        let long = note(&a, &c, "b", "long", false).unwrap();
+        let block = &long[long.find("<persona>").unwrap()..long.find("</persona>").unwrap()];
+        assert!(block.contains(PERSONA_CUT) && block.len() < PROMPT_LIMIT + 256);
+    }
     #[tokio::test]
     async fn a_tab_hears_what_another_tab_wrote_to_memory() {
         let d = tempfile::tempdir().unwrap();
@@ -1571,6 +1720,159 @@ mod tests {
                 assert!(!compact_notes(history.iter_mut().rev()));
                 assert_eq!(history, before);
             }
+        }
+    }
+    /// What a session is really told, so a note the compactor does not know stays behind and fails.
+    #[test]
+    fn compact_notes_carries_every_once_per_session_note_exactly_once() {
+        let d = tempfile::tempdir().unwrap();
+        let a = fixture(d.path().to_str().unwrap());
+        let c = a.db.lock().unwrap();
+        c.execute_batch(
+            "INSERT INTO bot_metadata(bot_id,is_main) VALUES('b',1);
+             INSERT INTO shared_skills(name,content,enabled) VALUES('deploy','# Deploy',1);
+             INSERT INTO bot_disabled_skills(bot_id,skill) VALUES('b','legacy');",
+        )
+        .unwrap();
+        settings::set(&c, crate::hooks::TEAM_CONTEXT, "Sales reports to Ann").unwrap();
+        settings::set(&c, "language", "en").unwrap();
+        share(&c, "b", "t", "Lives in Osaka").unwrap();
+        let disk = |version: &str| NoteDiskData {
+            memory_text: Some(format!("Remembered {version}")),
+            agents_text: Some(format!("# Persona\nSpeak {version}")),
+            company_files_line: Some(format!("Files {version}")),
+        };
+        let first = note_with_disk(&a, &c, "b", "", false, &disk("one")).unwrap();
+        // The next turn is told only what changed since.
+        settings::set(&c, "currency", "JPY").unwrap();
+        settings::set(&c, "language", "ja").unwrap();
+        settings::set(&c, crate::hooks::TEAM_CONTEXT, "").unwrap();
+        let second = note_with_disk(&a, &c, "b", "", true, &disk("two")).unwrap();
+        let mut history = [
+            format!("{first}ask one"),
+            format!("{second}ask two"),
+            "ask three".to_owned(),
+        ];
+        assert!(compact_notes(history.iter_mut().rev()));
+        let team_cleared = cleared(TEAM_BLOCK.2);
+        for (older, ask) in history[..2].iter().zip(["ask one", "ask two"]) {
+            assert!(older.ends_with(ask), "{older}");
+            for tag in [
+                "<genmubot_guide>",
+                "<memory>",
+                "<shared_memory>",
+                "<company_files>",
+            ] {
+                assert!(!older.contains(tag), "{tag} stayed behind: {older}");
+            }
+            for line in ["（用户看金额用", "选的语言是", &team_cleared] {
+                assert!(!older.contains(line), "{line} stayed behind: {older}");
+            }
+        }
+        let current = &history[2];
+        for once in [
+            "<genmubot_guide>",
+            "<main_bot_role>",
+            "<persona>\n",
+            "Speak two",
+            "<memory>",
+            "Remembered two",
+            "<shared_memory>",
+            "Lives in Osaka",
+            "<shared_skills>",
+            "<disabled_skills>",
+            &team_cleared,
+            "Files two",
+            "（用户看金额用日元",
+            "选的语言是日语",
+        ] {
+            assert_eq!(current.matches(once).count(), 1, "{once}: {current}");
+        }
+        for stale in [
+            "Speak one",
+            "Remembered one",
+            "Sales reports",
+            "Files one",
+            "英语",
+        ] {
+            assert!(!current.contains(stale), "{stale}: {current}");
+        }
+        assert!(current.ends_with("ask three"));
+        let before = history.clone();
+        assert!(!compact_notes(history.iter_mut().rev()));
+        assert_eq!(history, before);
+    }
+    proptest::proptest! {
+        /// Wherever each kind of once-per-session note sits in the turns, compaction leaves one
+        /// copy of it, the newest, in the current turn, and the older turns keep their own words.
+        #[test]
+        fn compaction_leaves_one_copy_of_each_note_the_newest(
+            turns in proptest::collection::vec(proptest::collection::vec(0u8..3, 10), 1..7),
+        ) {
+            // Kind `kind` as `note_with_disk` writes it, told at turn `v`; `2` is its clear line.
+            fn told(kind: usize, v: usize, how: u8) -> String {
+                let blocks = [
+                    MANUAL_BLOCK,
+                    SHARED_BLOCK,
+                    SKILLS_BLOCK,
+                    DISABLED_BLOCK,
+                    TEAM_BLOCK,
+                    FILES_BLOCK,
+                ];
+                match kind {
+                    0 => format!("<genmubot_guide>\n这是 Genmubot 的固定说明 v{v}\n\n<main_bot_role>\nv{v}\n</main_bot_role>\n\n<persona>\nv{v}\n</persona>\n\n{GUIDE_END}"),
+                    1 if how == 2 => EMPTY_MEMORY.into(),
+                    1 => format!("<memory>\n{LOCAL_NOTE}\nv{v}\n</memory>\n\n"),
+                    2 => format!("（用户看金额用日元（JPY）：v{v}。）\n\n"),
+                    3 => format!("（用户在 Genmubot 里选的语言是日语：v{v}。）\n\n"),
+                    _ => {
+                        let (tag, about, name) = blocks[kind - 4];
+                        if how == 2 {
+                            cleared(name)
+                        } else {
+                            format!("<{tag}>\n{about}\nv{v}\n</{tag}>\n\n")
+                        }
+                    }
+                }
+            }
+            let mut history: Vec<String> = turns
+                .iter()
+                .enumerate()
+                .map(|(v, kinds)| {
+                    let notes: String = kinds
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, how)| **how > 0)
+                        .map(|(kind, how)| told(kind, v, *how))
+                        .collect();
+                    format!("{notes}ask {v}")
+                })
+                .collect();
+            compact_notes(history.iter_mut().rev());
+            let last = history.len() - 1;
+            for (v, turn) in history[..last].iter().enumerate() {
+                proptest::prop_assert_eq!(turn, &format!("ask {v}"));
+            }
+            let ask = format!("ask {last}");
+            proptest::prop_assert!(history[last].ends_with(&ask));
+            let columns = (0..10).map(|kind| turns.iter().map(move |row| row[kind]));
+            for (kind, hows) in columns.enumerate() {
+                let hows: Vec<u8> = hows.collect();
+                let Some(newest) = hows.iter().rposition(|how| *how > 0) else {
+                    continue;
+                };
+                let kept = told(kind, newest, hows[newest]);
+                proptest::prop_assert_eq!(history[last].matches(kept.as_str()).count(), 1);
+                for (v, how) in hows[..newest].iter().enumerate().filter(|(_, how)| **how > 0) {
+                    let older = told(kind, v, *how);
+                    if older != kept {
+                        proptest::prop_assert!(!history[last].contains(older.as_str()));
+                    }
+                }
+            }
+            let before = history.clone();
+            proptest::prop_assert!(!compact_notes(history.iter_mut().rev()));
+            proptest::prop_assert_eq!(history, before);
         }
     }
 
