@@ -2299,6 +2299,79 @@ async fn changing_engine_hands_over_the_conversation() {
     assert!(text.contains("不要重新执行"));
 }
 #[tokio::test]
+async fn handoff_replays_the_sent_prompt_with_attachments_and_quotes() {
+    let (a, _d) = fixture();
+    // Queued behind a running turn, the message keeps its files and quote until it starts.
+    let _busy = hold_busy(&a);
+    let file = upload(&a, "report.pdf", "quarterly numbers").await;
+    let mut asked = request("asked");
+    asked.attachment_ids = vec![file];
+    asked.reply = Some(Reply {
+        card: None,
+        entry: 0,
+        from: "bot".into(),
+        text: "the table on page two".into(),
+        name: None,
+    });
+    let sent = send(State(a.clone()), Path("b".into()), Json(asked))
+        .await
+        .unwrap();
+    let task = sent["task"]["id"].as_str().unwrap();
+    let mut c = a.db.lock().unwrap();
+    let tx = c.unchecked_transaction().unwrap();
+    freeze_queued_prompt(&tx, task).unwrap();
+    tx.commit().unwrap();
+    c.execute("UPDATE tasks SET status='completed' WHERE id=?1", [task])
+        .unwrap();
+    event(
+        &c,
+        task,
+        "output",
+        json!({"type":"item.completed","item":{"type":"agent_message","text":"translated"}}),
+    )
+    .unwrap();
+    let prompt: String = c
+        .query_row(
+            "SELECT prompt FROM task_execution_prompts WHERE task_id=?1",
+            [task],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let paths = crate::bridge_extras::extract_prompt_attachment_paths(&prompt);
+    assert_eq!(paths.len(), 1, "{prompt}");
+    // The chat shows a finished job's reply; the Bot was told which worker sent it.
+    let report = insert_from(
+        &a,
+        &c,
+        "b",
+        "report",
+        "worker reply",
+        "(The worker finished the job you gave it. Its reply follows.)\n\nworker reply",
+        "{}",
+        "report",
+    )
+    .unwrap();
+    c.execute("UPDATE tasks SET status='completed' WHERE id=?1", [&report])
+        .unwrap();
+    let next = saved_task(&a, &mut c, "next", "continue", "queued");
+    let switched = plan_start(&c, "b", &next, Some("claude"), None, None).unwrap();
+    assert!(switched.resume_id.is_none());
+    let history = switched.handoff.unwrap();
+    assert!(
+        history.contains(&format!("用户：{prompt}\n助手：translated")),
+        "{history}"
+    );
+    assert!(history.contains("the table on page two") && history.contains(&paths[0]));
+    assert!(
+        history.contains("用户：(The worker finished the job")
+            && !history.contains("用户：worker reply"),
+        "{history}"
+    );
+    // Quoted as history, the old upload is not attached to the new turn again.
+    let next_prompt = format!("{history}continue");
+    assert!(crate::bridge_extras::extract_prompt_attachment_paths(&next_prompt).is_empty());
+}
+#[tokio::test]
 async fn withdrawing_a_queued_message_preserves_only_the_previous_conversation() {
     let (a, _d) = fixture();
     {
@@ -2381,6 +2454,45 @@ fn handoff_keeps_the_newest_turns_within_budget() {
     assert!(!text.contains("q00"));
     assert!(text.find("q20").unwrap() < text.find("q27").unwrap());
     assert_eq!(clip("中文字符", 4), "中…");
+}
+#[test]
+fn settled_silent_checks_never_push_real_turns_out_of_the_handoff() {
+    let (a, _d) = fixture();
+    let mut c = a.db.lock().unwrap();
+    let said =
+        |text: &str| json!({"type":"item.completed","item":{"type":"agent_message","text":text}});
+    let real = saved_task(&a, &mut c, "real", "real question", "completed");
+    event(&c, &real, "output", said("real answer")).unwrap();
+    // A check every ten minutes for 20 hours, each with nothing to report.
+    for i in 0..120 {
+        let message = enqueue(
+            &a,
+            &mut c,
+            "b",
+            &format!("check{i}"),
+            "check the inbox",
+            "check the inbox, or reply only with the silent marker",
+            "quiet",
+        )
+        .unwrap();
+        let task: String = c
+            .query_row(
+                "SELECT task_id FROM bot_messages WHERE id=?1",
+                [message],
+                |r| r.get(0),
+            )
+            .unwrap();
+        c.execute("UPDATE tasks SET status='completed' WHERE id=?1", [&task])
+            .unwrap();
+        event(&c, &task, "output", said(crate::routines::SILENT)).unwrap();
+        assert!(crate::routines::settle(&c, &task, "codex"));
+    }
+    let text = handoff(&c, "b", "none").unwrap().unwrap();
+    assert!(
+        text.contains("用户：real question\n助手：real answer"),
+        "{text}"
+    );
+    assert!(!text.contains("check the inbox") && !text.contains(crate::routines::SILENT));
 }
 #[test]
 fn retry_recovers_only_the_last_valid_plan_and_action_status_for_its_author() {
@@ -2468,13 +2580,79 @@ fn an_interrupted_run_hands_off_its_visible_progress_without_replaying_it() {
     assert!(history.contains("partial note"));
     assert!(history.contains("first request"));
 }
+#[test]
+fn handoff_labels_every_status_origin_and_follow_up() {
+    let (a, _d) = fixture();
+    let mut c = a.db.lock().unwrap();
+    for status in ["completed", "failed", "interrupted", "stopped"] {
+        for origin in ["user", "quiet", "room"] {
+            for follow_up in [false, true] {
+                for entries in [false, true] {
+                    let case = format!("{status} {origin} {follow_up} {entries}");
+                    let task = saved_task(&a, &mut c, &case, &format!("asked {case}"), status);
+                    event(
+                        &c,
+                        &task,
+                        "output",
+                        json!({"type":"item.completed","item":{"type":"agent_message","text":format!("said {case}")}}),
+                    )
+                    .unwrap();
+                    let reason = if follow_up { "follow_up" } else { "" };
+                    c.execute(
+                        "UPDATE bot_messages SET origin=?2,continuation_reason=?3 WHERE task_id=?1",
+                        params![task, origin, reason],
+                    )
+                    .unwrap();
+                    if !entries {
+                        c.execute("DELETE FROM bot_chat_entries WHERE task_id=?1", [&task])
+                            .unwrap();
+                    }
+                    let marker = match status {
+                        "failed" => "[执行失败，结果未确认。继续前请先核对进度，避免重复提交。]\n",
+                        "interrupted" => {
+                            "[执行中断，结果未确认。继续前请先核对进度，避免重复提交。]\n"
+                        }
+                        _ => "",
+                    };
+                    let turn = match (follow_up, status) {
+                        (true, _) => format!(
+                            "{marker}用户（上一轮进行中的补充，已并入上面那一轮）：asked {case}\n\n"
+                        ),
+                        (false, "failed") => {
+                            format!("{marker}用户：asked {case}\n助手（出错）：said {case}\n\n")
+                        }
+                        (false, _) => format!("{marker}用户：asked {case}\n助手：said {case}\n\n"),
+                    };
+                    // A check or group turn that said nothing left the chat (`routines::settle`).
+                    let settled = origin != "user" && status == "completed" && !entries;
+                    let text = handoff(&c, "b", "none").unwrap();
+                    if settled {
+                        assert_eq!(text, None, "{case}");
+                    } else {
+                        let text = text.unwrap();
+                        let expected =
+                            format!("<previous_conversation>\n{turn}</previous_conversation>");
+                        assert!(text.contains(&expected), "{case}: {text}");
+                    }
+                    // Each case stands alone.
+                    c.execute(
+                        "INSERT INTO forgotten_turns(task_id,bot_id) VALUES(?1,'b')",
+                        [&task],
+                    )
+                    .unwrap();
+                }
+            }
+        }
+    }
+}
 
 #[test]
 fn handoff_keeps_long_recent_turns_whole_and_cuts_only_the_oldest() {
     let (a, _d) = fixture();
     let mut c = a.db.lock().unwrap();
-    let asked = |tag: &str| format!("{tag}{}", "x".repeat(20_000));
-    for (i, tag) in ["old", "mid", "new"].into_iter().enumerate() {
+    // Each stays under the 16 KiB prompt cap; four of them overflow the budget.
+    let asked = |tag: &str| format!("{tag}{}", "x".repeat(13_000));
+    for (i, tag) in ["old", "mid", "new", "top"].into_iter().enumerate() {
         let task = saved_task(&a, &mut c, tag, &asked(tag), "completed");
         c.execute(
             "UPDATE tasks SET created_at=?2 WHERE id=?1",
@@ -2487,6 +2665,50 @@ fn handoff_keeps_long_recent_turns_whole_and_cuts_only_the_oldest() {
     assert!(text.contains(&asked("new")) && text.contains(&asked("mid")));
     assert!(text.contains("old") && !text.contains(&asked("old")));
     assert!(text.find("old").unwrap() < text.find("mid").unwrap());
+}
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(24))]
+
+    /// Up to a full message with a file and a 32,000-byte selection, a sent prompt keeps its head
+    /// and the file list at its end, and an older turn still fits beside it.
+    #[test]
+    fn handoff_cuts_long_prompts_head_and_tail_and_keeps_older_turns(
+        quoted in 0usize..=10_666,
+        typed in 1usize..=31_700,
+    ) {
+        let (a, _d) = fixture();
+        let mut c = a.db.lock().unwrap();
+        let older = saved_task(&a, &mut c, "older", "older question", "completed");
+        event(
+            &c,
+            &older,
+            "output",
+            json!({"type":"item.completed","item":{"type":"agent_message","text":"older answer"}}),
+        )
+        .unwrap();
+        let file = crate::attachments::Prepared {
+            metadata: json!({"filename":"report.pdf","size_bytes":3}),
+            path: ".genmubot/attachments/report.pdf".into(),
+            id: "report".into(),
+        };
+        let content = "x".repeat(typed);
+        // `send` puts a selection ahead of the message, and the message's files after it.
+        let selection = "季".repeat(quoted);
+        let prompt = format!(
+            "（用户选中了这段文字：\n{selection}\n）\n\n{}",
+            compose_prompt(&content, &[file]).unwrap()
+        );
+        let newest = insert_from(&a, &c, "b", "newest", &content, &prompt, "{}", "user").unwrap();
+        c.execute("UPDATE tasks SET status='completed' WHERE id=?1", [&newest])
+            .unwrap();
+        let text = handoff(&c, "b", "none").unwrap().unwrap();
+        proptest::prop_assert!(text.len() <= HANDOFF_LIMIT + 300);
+        proptest::prop_assert!(text.contains("用户：older question\n助手：older answer"));
+        let head = format!("用户：（用户选中了这段文字：\n{}", &selection[..selection.len().min(300)]);
+        proptest::prop_assert!(text.contains(&head));
+        proptest::prop_assert!(text.contains(".genmubot/attachments/report.pdf"));
+        proptest::prop_assert_eq!(text.contains(&prompt), prompt.len() <= 16 * 1024);
+    }
 }
 #[tokio::test]
 async fn a_deleted_turn_is_forgotten_by_the_next_turn() {
