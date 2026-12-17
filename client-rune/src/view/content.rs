@@ -350,20 +350,7 @@ fn pane(s: &State, k: &Kit, widget: Option<&str>) -> El {
             .flatten(),
     )
     .children(widget.is_none().then(|| download(s, k)).flatten())
-    .children(widget.is_none().then(|| super::full_key(s, k)))
-    // A detached pane keeps management actions in More.
-    .children(inline.filter(|_| !read_only).map(|id| {
-        let id = id.to_owned();
-        icon_button_off(
-            format!("island-delete-{id}"),
-            tr("删除"),
-            &icons::TRASH_2,
-            key_size,
-            k,
-            !s.ready || s.busy,
-            move |s| super::island_dock::open_delete(s, &id),
-        )
-    }));
+    .children(widget.is_none().then(|| super::full_key(s, k)));
     let header = if let Some(id) = desktop {
         header.children(super::island_dock::desktop_keys(k, id, close_key, key_size))
     } else {
@@ -640,7 +627,7 @@ mod tests {
             (
                 crate::fixtures::phone_widgets as fn(&mut State),
                 "fixture-widget",
-                &["edit", "more", "delete", "minimize"][..],
+                &["edit", "more", "minimize"][..],
             ),
             (
                 |s| {
@@ -650,7 +637,7 @@ mod tests {
                     s.island_dock.layout.columns = vec![vec!["fixture-github".into()]];
                 },
                 "fixture-github",
-                &["repositories", "refresh", "more", "delete", "minimize"],
+                &["repositories", "refresh", "more", "minimize"],
             ),
         ];
         for (fixture, id, keys) in panes {
@@ -672,6 +659,14 @@ mod tests {
                         .rect;
                     assert_eq!(rect[2], side, "{key} at {size:?}");
                 }
+                assert!(rt.find(&format!("island-delete-{id}")).is_none());
+                let (x, y) = rt.find(&format!("island-more-{id}")).unwrap();
+                rt.pointer_down(x, y);
+                rt.pointer_up(x, y);
+                rt.frame(0.);
+                rt.settle_all();
+                rt.frame(0.);
+                assert!(rt.find("island-delete").is_some(), "{id} at {size:?}");
             }
         }
     }

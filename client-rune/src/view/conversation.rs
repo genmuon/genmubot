@@ -2776,7 +2776,17 @@ pub(super) fn chat(
         .grow(1.0)
         .min_h(0.0)
         .scroll(ScrollSpec { stick_bottom: true })
-        .on_at_bottom(|s: &mut State, at| s.chat_away = !at)
+        .on_at_bottom_if(|s: &mut State, at| {
+            if s.chat_away != at {
+                return false;
+            }
+            s.chat_away = !at;
+            if at {
+                s.chat_anchor = None;
+            }
+            s.record_last_read_entry();
+            true
+        })
         .drawn_rect_into(&s.composer_drag_scroll.chat_rect)
         .on_scroll_offset(move |pos| {
             chat_scroll.set([pos.offset[1], pos.max[1], pos.viewport[1], pos.drawn[1]]);
@@ -2979,6 +2989,13 @@ pub(super) fn chat(
         .child(super::motion::chat_viewport(s, viewport));
     if s.chat_away {
         // Reading further up: one key back down to the newest message.
+        let unread = s.last_read_entries.get(&s.draft_key()).is_some_and(|seen| {
+            s.messages
+                .iter()
+                .rev()
+                .find_map(crate::model::last_message_entry_id)
+                .is_some_and(|id| id > *seen)
+        });
         page = page.child(
             row()
                 .pin(Some(0.0), None, Some(0.0), Some(8.0))
@@ -2992,7 +3009,12 @@ pub(super) fn chat(
                             32.0,
                             k,
                             |_: &mut State, tx| tx.scroll_to_bottom("chat-scroll"),
-                        ),
+                        )
+                        .children(unread.then(|| {
+                            super::badge::dot(tr("未读"), k)
+                                .key("chat-new-below")
+                                .absolute(22., 2.)
+                        })),
                         s,
                         k,
                         19,
@@ -3080,6 +3102,7 @@ const COMPOSER_MIN: f32 = 34.0;
 const SEND_GLYPH: f32 = 16.0;
 const STOP_MARK: f32 = 10.0;
 const COMPOSER_PADDING: f32 = 16.0;
+const INLINE_PAD: f32 = 5.0;
 
 /// Minimum, drag-maximum, and auto-grow-maximum heights for the composer at `line_height`.
 fn composer_height_bounds(line_height: f32, window_height: f32) -> (f32, f32, f32) {
@@ -3115,6 +3138,7 @@ fn resize_grip(s: &State, k: &Kit, lowest: f32, highest: f32) -> El {
     let zoom = crate::theme::zoom(s);
     let size = move |height: f32| height.clamp(lowest, highest).round();
     el().key("composer-height-grip")
+        .local_only(true)
         .role("separator")
         .label(tr("调整输入框高度"))
         .focusable(true)
@@ -3148,8 +3172,13 @@ fn resize_grip(s: &State, k: &Kit, lowest: f32, highest: f32) -> El {
         .on_drag(move |s: &mut State, drag, tx| match drag.phase {
             rune::Phase::Down => drag.data = rendered,
             rune::Phase::Move if drag.dy.abs() > 1.0 || s.composer_drag_height.is_some() => {
-                s.composer_drag_height = Some(size(drag.data - drag.dy / zoom));
-                tx.instant();
+                let next = size(drag.data - drag.dy / zoom);
+                if s.composer_drag_height == Some(next) {
+                    tx.live_only();
+                } else {
+                    s.composer_drag_height = Some(next);
+                    tx.instant();
+                }
             }
             rune::Phase::Up => {
                 if s.composer_drag_height.take().is_some() && !drag.cancelled() {
@@ -3163,6 +3192,7 @@ fn resize_grip(s: &State, k: &Kit, lowest: f32, highest: f32) -> El {
         .on_double_press(|s: &mut State| {
             s.composer_drag_height = None;
             s.composer_height = None;
+            s.composer_hold_height = false;
         })
 }
 
@@ -3223,27 +3253,24 @@ fn composer(s: &State, k: &Kit, narrow: bool, width: f32, height: f32, sidebar_w
     // Never one line in a shape yet (a draft at launch, a resize past `disclose`), it tries, and
     // the room it measures there decides from then on.
     let shape = usize::from(disclose) * 2 + usize::from(!empty);
+    // Both the text measurement and the saved room are in unscaled layout points.
+    let zoom = crate::theme::zoom(s);
+    let line_room = s.composer_room[shape]
+        .or(s.composer_room[shape ^ 1])
+        .map(|[room, then]| room + s.composer_width - then);
+    let fits_width = |text: &str, width: f32| {
+        // A huge single-line paste never fits. Skip shaping it on every frame.
+        text.len() <= 512 && rune::text::measure(text, &[], font(k, 15.0, 400.0), None).0 <= width
+    };
     let fits = empty
         || !s.composer.text.contains('\n')
-            && s.composer_room[shape]
-                // The send key can take the voice key's place, leaving the editor as it was.
-                .or(s.composer_room[shape ^ 1])
-                .is_none_or(|[room, then]| {
-                    // Measured while one line; the open box keeps the same sides, so a resize shifts it.
-                    let room = room + s.composer_width - then;
-                    let preedit_len = s.composer.preedit().as_ref().map_or(0, |p| p.0.len());
-                    // Huge single-line pastes can never fit the compact one-line composer; skip
-                    // O(len) HarfBuzz measurement on multi-KB single lines.
-                    if s.composer.text.len().saturating_add(preedit_len) > 512 {
-                        return false;
-                    }
-                    let typed = format!(
-                        "{}{}",
-                        s.composer.text,
-                        s.composer.preedit().map_or("", |p| p.0)
-                    );
-                    rune::text::measure(&typed, &[], font(k, 15.0, 400.0), None).0 <= room
-                });
+            && line_room.is_none_or(|width| match s.composer.preedit() {
+                None => fits_width(&s.composer.text, width),
+                Some((ime, ..)) => {
+                    s.composer.text.len().saturating_add(ime.len()) <= 512
+                        && fits_width(&format!("{}{ime}", s.composer.text), width)
+                }
+            });
     let fixed_height = s.composer_hold_height && s.composer_height.is_some();
     let compact = only_words
         && fits
@@ -3251,18 +3278,25 @@ fn composer(s: &State, k: &Kit, narrow: bool, width: f32, height: f32, sidebar_w
         && s.composer_drag_height.is_none()
         && !options_open
         && !dictating;
-    let show_controls = !compact || !disclose;
+    // At high zoom a docked widget can leave less room than a phone. Keep
+    // the same Input options key when the draft wraps, so Send stays in its row.
+    let tight = !room && (1.0..320.0).contains(&s.composer_width);
+    let show_controls = !disclose || options_open || composer_panel || (!compact && !tight);
 
     let line_height = line(k, 22.5);
+    let label = genmubot_client_core::i18n::t("给 {0} 发消息", &[name]);
+    let placeholder =
+        if empty && compact && line_room.is_some_and(|width| !fits_width(&label, width)) {
+            tr("发送消息")
+        } else {
+            label.clone()
+        };
     let editor = rune::text_input(&s.composer, font(k, 15.0, 400.0).lh(line_height))
         .key("input")
         .w_full()
-        .label(genmubot_client_core::i18n::t("给 {0} 发消息", &[name]))
+        .label(label)
         .color(k.c.text_base)
-        .placeholder(
-            genmubot_client_core::i18n::t("给 {0} 发消息", &[name]),
-            k.c.text_faint,
-        )
+        .placeholder(placeholder, k.c.text_faint)
         .caret(k.c.text_base, k.selection())
         .disabled(!enabled)
         .on_edit(|s: &mut State| &mut s.composer)
@@ -3325,8 +3359,8 @@ fn composer(s: &State, k: &Kit, narrow: bool, width: f32, height: f32, sidebar_w
                     return true;
                 }
             }
-            // Keep the controls mounted as Tab moves from an empty editor to its toolbar.
-            if event.key == rune::Key::Tab && compact && disclose {
+            // Keep the controls mounted as Tab moves from the editor to its toolbar.
+            if event.key == rune::Key::Tab && !show_controls {
                 s.composer_options_open = true;
             }
             if event.key != rune::Key::Enter {
@@ -3378,8 +3412,8 @@ fn composer(s: &State, k: &Kit, narrow: bool, width: f32, height: f32, sidebar_w
     let held = s
         .composer_drag_height
         .or(s.composer_height.filter(|_| fixed_height));
+    let one_line = (line_height + 1.0).ceil();
     let viewport = if compact {
-        let one_line = (line_height + 1.0).ceil();
         rune::auto_grow(editor, 1, 1)
             .min_h(one_line)
             .max_h(one_line)
@@ -3390,11 +3424,9 @@ fn composer(s: &State, k: &Kit, narrow: bool, width: f32, height: f32, sidebar_w
             .min_h(0.0)
             .max_h(content)
     } else {
-        let minimum = s
-            .composer_height
-            .map_or((line_height + 1.0).ceil(), |height| {
-                height.clamp(lowest, highest) - COMPOSER_PADDING
-            });
+        let minimum = s.composer_height.map_or(one_line, |height| {
+            height.clamp(lowest, highest) - COMPOSER_PADDING
+        });
         rune::auto_grow(editor, 1, 200)
             .min_h(minimum)
             .max_h(tallest.max(minimum))
@@ -3417,7 +3449,7 @@ fn composer(s: &State, k: &Kit, narrow: bool, width: f32, height: f32, sidebar_w
         .on_drawn_layout_tx(move |s: &mut State, rect, tx| {
             // The caret takes a couple of points at the end of the line.
             // In either order with the form's own report, the width beside it ends up this frame's.
-            let next = Some([rect[2] - 6.0, s.composer_width]);
+            let next = Some([rect[2] / zoom - 6.0, s.composer_width]);
             if !compact || s.composer_room[shape] == next {
                 tx.live_only();
                 return;
@@ -3451,8 +3483,8 @@ fn composer(s: &State, k: &Kit, narrow: bool, width: f32, height: f32, sidebar_w
     let controls = row()
         .key("composer-controls")
         .px(8.0)
-        .pt(if compact { 5.0 } else { 2.0 })
-        .pb(if compact { 5.0 } else { 8.0 })
+        .pt(if compact { INLINE_PAD } else { 2.0 })
+        .pb(if compact { INLINE_PAD } else { 8.0 })
         .gap(4.0)
         .center_y()
         .flex_wrap()
@@ -3530,6 +3562,7 @@ fn composer(s: &State, k: &Kit, narrow: bool, width: f32, height: f32, sidebar_w
                 chips.grow(1.0)
             }
         }))
+        .children((!show_controls && !compact).then(|| el().grow(1.0)))
         .children(inline);
     let actions = row()
         .key("composer-actions")
@@ -3613,7 +3646,7 @@ fn composer(s: &State, k: &Kit, narrow: bool, width: f32, height: f32, sidebar_w
     } else {
         (actions, None)
     };
-    let actions = actions.children((disclose && (compact || options_open || options)).then(|| {
+    let actions = actions.children((!show_controls || options_open || fold_settings).then(|| {
         super::icon_key::icon_key(
             "composer-options",
             tr("输入选项"),
@@ -3994,7 +4027,9 @@ fn composer(s: &State, k: &Kit, narrow: bool, width: f32, height: f32, sidebar_w
         4,
     )
     .radius(if compact {
-        crate::theme::radius::PILL
+        // Interpolate from the actual pill radius. The renderer clamps PILL
+        // only after interpolation, which would round the entire expanded box.
+        key.max(one_line) / 2.0 + INLINE_PAD
     } else {
         crate::theme::radius::XL
     });
@@ -4007,14 +4042,15 @@ fn composer(s: &State, k: &Kit, narrow: bool, width: f32, height: f32, sidebar_w
     // The message-options menu hangs from the whole form.
     zone = zone.child(form.on_drawn_layout_tx(move |s: &mut State, rect, tx| {
         s.motion.record_anchor("composer", rect);
+        let width = rect[2] / zoom;
         if let (true, Some(room)) = (compact, &mut s.composer_room[shape]) {
-            room[1] = rect[2];
+            room[1] = width;
         }
         // A new width may let the words back onto one line, so the view runs again.
-        if s.composer_width == rect[2] {
+        if s.composer_width == width {
             tx.live_only();
         }
-        s.composer_width = rect[2];
+        s.composer_width = width;
     }));
     zone
 }

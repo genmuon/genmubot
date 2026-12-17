@@ -877,12 +877,14 @@ fn a_long_repository_list_scrolls_in_its_own_box() {
 #[test]
 fn deleting_a_widget_asks_only_whether_to_take_the_widget_away() {
     let mut s = state();
+    s.developer = true;
+    s.boot = json!({"connectors":[{"id":"github","status":"connected"}]});
     s.islands = vec![
         json!({"id":"gh","kind":"github","name":"GitHub"}),
-        json!({"id":"notes","kind":null,"name":"便签"}),
+        json!({"id":"notes","kind":null,"name":"便签","version":"v1"}),
     ];
     let mut rt = runtime(s, (1180.0, 800.0));
-    rt.update(|s, _| super::island_dock::open_delete(s, "gh"));
+    rt.clicks(&["island-bookmark-gh", "island-more-gh", "island-delete"]);
     settle_rt(&mut rt);
     let texts: Vec<String> = all_texts(&rt);
     // Connector widgets clarify that external data is unaffected and never warn of irreversible data loss.
@@ -905,7 +907,12 @@ fn deleting_a_widget_asks_only_whether_to_take_the_widget_away() {
     assert!(rt.has("island-delete-confirm"));
 
     // Custom Bot-built page widgets still warn that local data will be cleared irreversibly.
-    rt.update(|s, _| super::island_dock::open_delete(s, "notes"));
+    rt.clicks(&[
+        "island-popup-close",
+        "island-bookmark-notes",
+        "island-more-notes",
+        "island-delete",
+    ]);
     settle_rt(&mut rt);
     let page_texts: Vec<String> = all_texts(&rt);
     assert!(
