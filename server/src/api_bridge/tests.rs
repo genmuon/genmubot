@@ -1147,26 +1147,148 @@ async fn replay_of_an_interrupted_step_keeps_results_and_never_replays_tools() {
     }
 }
 
+fn saved_turn(user: String, thinking: bool) -> Turn {
+    let mut assistant = Vec::new();
+    if thinking {
+        assistant.push(ContentBlock::Thinking {
+            thinking: format!("Reasoning about {user}"),
+            signature: Some("signed".into()),
+        });
+    }
+    assistant.push(ContentBlock::Text {
+        text: format!("Reply to {user}"),
+    });
+    Turn {
+        user,
+        attachments: Vec::new(),
+        steps: vec![Step {
+            assistant,
+            tool_results: Vec::new(),
+        }],
+    }
+}
+
+fn without_thinking(turns: &[Turn]) -> Vec<Turn> {
+    let mut turns = turns.to_vec();
+    for step in turns.iter_mut().flat_map(|turn| &mut turn.steps) {
+        step.assistant
+            .retain(|block| !matches!(block, ContentBlock::Thinking { .. }));
+    }
+    turns
+}
+
 #[test]
-fn session_persistence_trims_cleanly_to_max_saved_turns() {
+fn long_sessions_fold_the_oldest_half_and_keep_notes() {
     let dir = tempfile::tempdir().unwrap();
-    let turns: Vec<Turn> = (0..100)
-        .map(|i| Turn {
-            user: format!("turn-{i}"),
-            attachments: Vec::new(),
-            steps: vec![Step {
-                assistant: vec![ContentBlock::Text {
-                    text: format!("reply-{i}"),
-                }],
-                tool_results: Vec::new(),
-            }],
-        })
+    let memory = crate::memory::format_memory_text(Some("The user prefers metric units."));
+    let mut turns: Vec<Turn> = (0..=MAX_SAVED_TURNS)
+        .map(|n| saved_turn(format!("prompt {n}."), true))
         .collect();
-    save_session(Some(dir.path()), "sess-trim", &turns).unwrap();
-    let loaded = load_session(Some(dir.path()), "sess-trim").unwrap();
-    assert_eq!(loaded.len(), MAX_SAVED_TURNS);
-    assert_eq!(loaded.first().unwrap().user, "turn-20");
-    assert_eq!(loaded.last().unwrap().user, "turn-99");
+    turns[0].user.insert_str(0, &memory);
+    save_session(Some(dir.path()), "sess-fold", &turns).unwrap();
+    let folded = load_session(Some(dir.path()), "sess-fold").unwrap();
+    let kept = MAX_SAVED_TURNS / 2;
+    assert_eq!(folded.len(), kept + 1);
+    assert!(folded[0].user.starts_with(COMPACT_SUMMARY_PREFIX));
+    // Memory notes are sent once per session, so the summary keeps the newest one whole.
+    assert!(folded[0].user.contains(&memory));
+    let notes: usize = folded
+        .iter()
+        .map(|turn| turn.user.matches("metric units").count())
+        .sum();
+    assert_eq!(notes, 1);
+    for n in 0..=MAX_SAVED_TURNS {
+        let prompt = format!("prompt {n}.");
+        assert!(
+            folded.iter().any(|turn| turn.user.contains(&prompt)),
+            "{prompt} was dropped"
+        );
+    }
+    // The newest half stays whole, minus thinking signed against the old prefix.
+    assert_eq!(folded[1..], without_thinking(&turns[turns.len() - kept..]));
+
+    // Until the next fold, a new turn leaves the first message byte-identical.
+    let mut next = folded.clone();
+    next.push(saved_turn(format!("prompt {}.", MAX_SAVED_TURNS + 1), true));
+    save_session(Some(dir.path()), "sess-fold", &next).unwrap();
+    let resumed = load_session(Some(dir.path()), "sess-fold").unwrap();
+    assert_eq!(resumed, next);
+    let first = |turns: &[Turn]| build_anthropic_messages(turns, &[], false).0[0].to_string();
+    assert_eq!(first(&resumed), first(&folded));
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(12))]
+    #[test]
+    fn saved_sessions_change_their_first_message_only_when_they_fold(
+        runs in prop::collection::vec(
+            (1usize..4, any::<bool>(), 0u8..10),
+            MAX_SAVED_TURNS + 1..MAX_SAVED_TURNS * 2 + 10,
+        ),
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut saved: Vec<Turn> = Vec::new();
+        let mut newest_note = None;
+        for (n, &(steps, thinking, roll)) in runs.iter().enumerate() {
+            let mut turns = saved.clone();
+            let mut user = format!("prompt {n}.");
+            if roll == 0 {
+                let note = crate::memory::format_memory_text(Some(&format!("Fact {n}.")));
+                user.insert_str(0, &note);
+                newest_note = Some(note);
+            }
+            turns.push(Turn { user, attachments: Vec::new(), steps: Vec::new() });
+            if roll == 1 {
+                // A long run that folded its own steps goes on in a continuation turn.
+                turns.last_mut().unwrap().steps.push(Step {
+                    assistant: vec![ContentBlock::Text {
+                        text: format!("{COMPACT_STEP_SUMMARY_PREFIX}- Step: [tools: read_file]"),
+                    }],
+                    tool_results: Vec::new(),
+                });
+                turns.push(Turn {
+                    user: COMPACT_STEPS_CONTINUE.into(),
+                    attachments: Vec::new(),
+                    steps: Vec::new(),
+                });
+            }
+            let mut first: Option<Turn> = None;
+            for step in 0..steps {
+                let reply = saved_turn(format!("step {step} of {n}"), thinking);
+                turns.last_mut().unwrap().steps.extend(reply.steps);
+                save_session(Some(dir.path()), "sess-prop", &turns).unwrap();
+                let loaded = load_session(Some(dir.path()), "sess-prop").unwrap();
+                prop_assert!(loaded.len() <= MAX_SAVED_TURNS);
+                if turns.len() <= MAX_SAVED_TURNS {
+                    // Without a fold the history is saved as it is, first message included.
+                    prop_assert_eq!(&loaded, &turns);
+                } else {
+                    prop_assert!(loaded[0].user.starts_with(COMPACT_SUMMARY_PREFIX));
+                    prop_assert!(loaded[1].user != COMPACT_STEPS_CONTINUE);
+                    prop_assert!(loaded.len() <= MAX_SAVED_TURNS / 2 + 2);
+                    let kept = &turns[turns.len() + 1 - loaded.len()..];
+                    prop_assert_eq!(&loaded[1..], &without_thinking(kept)[..]);
+                    // Only a fold can lose a prompt or a note.
+                    let users: Vec<&str> = loaded.iter().map(|turn| turn.user.as_str()).collect();
+                    let users = users.join("\n");
+                    if let Some(note) = &newest_note {
+                        prop_assert_eq!(users.matches(note.as_str()).count(), 1);
+                    }
+                    for k in 0..=n {
+                        let prompt = format!("prompt {k}.");
+                        prop_assert!(users.contains(&prompt), "{} was dropped", prompt);
+                    }
+                }
+                // Every checkpoint of one run saves the same first message, unless that
+                // message is the run's own prompt.
+                if turns.len() > 1 {
+                    let head = first.get_or_insert_with(|| loaded[0].clone());
+                    prop_assert_eq!(&*head, &loaded[0]);
+                }
+                saved = loaded;
+            }
+        }
+    }
 }
 
 #[test]
@@ -3603,13 +3725,13 @@ fn api_bridge_pass2_non_destructive_at_len_3_and_compacts_single_turn_inputs_thi
     assert!(turns_len3[0].user.contains("original goal"));
     assert!(turns_len3[0].user.contains("Turn 2:"));
 
-    // 2. estimate_turns_bytes accounts for active_attachments base64 size.
+    // 2. estimate_turns_bytes accounts for an active PDF's base64 size.
     let att = crate::bridge_extras::InlineAttachment {
-        filename: "diagram.png".into(),
-        path: ".genmubot/attachments/diagram.png".into(),
-        mime_type: "image/png",
+        filename: "diagram.pdf".into(),
+        path: ".genmubot/attachments/diagram.pdf".into(),
+        mime_type: "application/pdf",
         base64_data: "A".repeat(12_000),
-        kind: crate::bridge_extras::AttachmentKind::Image,
+        kind: crate::bridge_extras::AttachmentKind::Pdf,
     };
     let single_small = vec![Turn {
         user: "Look at image".into(),
@@ -3720,6 +3842,79 @@ fn api_bridge_pass2_non_destructive_at_len_3_and_compacts_single_turn_inputs_thi
     let snap = single_turn.clone();
     assert!(!compact_turns_for_budget(&mut single_turn, 100, &[], 2_000));
     assert_eq!(single_turn, snap);
+}
+
+fn inline_attachment(
+    kind: crate::bridge_extras::AttachmentKind,
+    len: usize,
+) -> crate::bridge_extras::InlineAttachment {
+    crate::bridge_extras::InlineAttachment {
+        filename: "screenshot.png".into(),
+        path: ".genmubot/attachments/screenshot.png".into(),
+        mime_type: "image/png",
+        base64_data: "A".repeat(len),
+        kind,
+    }
+}
+
+#[test]
+fn a_large_screenshot_does_not_fold_a_short_conversation() {
+    let mut turns = vec![
+        Turn {
+            user: "Read the log".into(),
+            attachments: Vec::new(),
+            steps: vec![
+                Step {
+                    assistant: vec![ContentBlock::ToolUse {
+                        id: "tu_log".into(),
+                        name: "read_file".into(),
+                        input: json!({"path": "app.log"}),
+                    }],
+                    tool_results: vec![ToolResultBlock {
+                        tool_use_id: "tu_log".into(),
+                        content: "L".repeat(4_000),
+                        is_error: false,
+                    }],
+                },
+                Step {
+                    assistant: vec![ContentBlock::Text {
+                        text: "The log is clean.".into(),
+                    }],
+                    tool_results: Vec::new(),
+                },
+            ],
+        },
+        Turn {
+            user: "What does this screenshot show?".into(),
+            attachments: vec![".genmubot/attachments/screenshot.png".into()],
+            steps: Vec::new(),
+        },
+    ];
+    let before = turns.clone();
+    // About 700k tokens by its encoded size, but billed by its pixels.
+    let screenshot = inline_attachment(crate::bridge_extras::AttachmentKind::Image, 2 << 20);
+    assert!(!compact_turns_for_budget(
+        &mut turns,
+        1_000,
+        std::slice::from_ref(&screenshot),
+        200_000
+    ));
+    assert_eq!(turns, before);
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
+    #[test]
+    fn inline_images_count_a_fixed_estimate_and_pdfs_their_size(
+        len in 0..=crate::bridge_extras::MAX_INLINE_ATTACHMENT_BYTES / 3 * 4 + 4,
+    ) {
+        use crate::bridge_extras::AttachmentKind::{Image, Pdf};
+        let estimate = |kind, len| estimate_turns_bytes(&[], 0, &[inline_attachment(kind, len)]);
+        prop_assert_eq!(estimate(Image, len), estimate(Image, 0));
+        let tokens = crate::bridge_extras::estimate_tokens_from_bytes(estimate(Image, len));
+        prop_assert!((1_600..1_700).contains(&tokens), "{} tokens", tokens);
+        prop_assert!(estimate(Pdf, len) >= len);
+    }
 }
 
 #[tokio::test]

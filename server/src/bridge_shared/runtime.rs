@@ -1154,8 +1154,87 @@ pub(crate) fn save_turn_session(
     max_saved_turns: usize,
 ) -> Result<(), String> {
     let Some(dir) = dir else { return Ok(()) };
-    let turns = &turns[turns.len().saturating_sub(max_saved_turns)..];
+    let mut turns = std::borrow::Cow::Borrowed(turns);
+    if turns.len() > max_saved_turns {
+        fold_saved_turns(turns.to_mut(), max_saved_turns / 2);
+    }
+    let turns = &*turns;
     bridge_extras::persist_session(dir, id, &SessionFile { version: 1, turns })
+}
+
+/// Folds all but the newest `keep` turns into one leading summary turn, so the saved prefix
+/// changes once per fold instead of on every turn. Memory notes are sent once per session, so
+/// the newest of each kind stays whole in the summary. Kept thinking was signed against the
+/// old prefix, so it is dropped from every step that has other content.
+/// Known limit: only memory notes stay whole; other once-per-session notes shrink to the
+/// summary's 1 KB snippets, as in the in-loop fold.
+fn fold_saved_turns(turns: &mut Vec<Turn>, keep: usize) {
+    let mut split = turns.len() - keep;
+    if is_steps_continue_turn(&turns[split]) {
+        split -= 1;
+    }
+    let notes = lift_notes(
+        turns[..split]
+            .iter_mut()
+            .rev()
+            .filter(|turn| !is_steps_continue_turn(turn))
+            .map(|turn| &mut turn.user),
+    );
+    let mut summary = summarize_folded_turns_inner(&turns[..split]);
+    summary.user.push_str(&notes);
+    turns.splice(..split, [summary]);
+    for step in turns[1..].iter_mut().flat_map(|turn| &mut turn.steps) {
+        if step
+            .assistant
+            .iter()
+            .any(|b| !matches!(b, ContentBlock::Thinking { .. }))
+        {
+            step.assistant
+                .retain(|b| !matches!(b, ContentBlock::Thinking { .. }));
+        }
+    }
+}
+
+/// `fold_saved_turns` for Gemini `contents`: everything before the newest `keep` real user
+/// turns becomes one summary pair. Gemini checks thought signatures only in the current turn,
+/// so kept entries stay as they are.
+pub(crate) fn fold_saved_gemini_contents(contents: &mut Vec<Value>, keep: usize) {
+    let Some(split) = (0..contents.len())
+        .rev()
+        .filter(|&i| is_real_gemini_user_turn(&contents[i]))
+        .nth(keep - 1)
+    else {
+        return;
+    };
+    let notes = lift_notes(
+        contents[..split]
+            .iter_mut()
+            .rev()
+            .filter(|entry| is_real_gemini_user_turn(entry))
+            .filter_map(|entry| match entry.pointer_mut("/parts/0/text")? {
+                Value::String(text) => Some(text),
+                _ => None,
+            }),
+    );
+    let (user, model) = summarize_gemini_prefix(&contents[..split]);
+    contents.splice(
+        ..split,
+        [
+            json!({"role": "user", "parts": [{"text": user + &notes}]}),
+            json!({"role": "model", "parts": [{"text": model}]}),
+        ],
+    );
+}
+
+/// Takes the newest generated note of each kind out of `prompts` (newest first) for a fold
+/// summary, on lines of its own so that the next fold lifts it again.
+fn lift_notes<'a>(prompts: impl Iterator<Item = &'a mut String>) -> String {
+    let mut notes = String::new();
+    crate::memory::compact_notes(std::iter::once(&mut notes).chain(prompts.map(|p| &mut *p)));
+    if !notes.is_empty() {
+        notes.insert(0, '\n');
+    }
+    notes
 }
 
 fn is_summary_turn(turn: &Turn) -> bool {
@@ -1182,13 +1261,20 @@ fn step_summary_text_inner(step: &Step) -> Option<&str> {
     }
 }
 
+/// Providers bill an image by its pixels and scale a large one down, to about 1,600 tokens on
+/// Claude, so its encoded size says little. The byte estimate counts three bytes per token.
+const INLINE_IMAGE_BYTES: usize = 1_600 * 3;
+
 fn estimate_attachments_bytes(active_attachments: &[InlineAttachment]) -> usize {
     active_attachments
         .iter()
         .map(|a| {
-            a.base64_data
-                .len()
-                .saturating_add(a.filename.len())
+            let data = if a.kind == bridge_extras::AttachmentKind::Image {
+                INLINE_IMAGE_BYTES
+            } else {
+                a.base64_data.len()
+            };
+            data.saturating_add(a.filename.len())
                 .saturating_add(a.mime_type.len())
                 .saturating_add(64)
         })
