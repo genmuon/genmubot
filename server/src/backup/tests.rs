@@ -1816,6 +1816,7 @@ fn import_checks_every_gzip_trailer_byte_and_rejects_truncation() {
 #[test]
 fn import_refuses_empty_and_unrelated_sqlite_databases() {
     let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join(WORKSPACES)).unwrap();
     let db = dir.path().join(FILES[0]);
     fs::write(&db, []).unwrap();
     assert!(validate_staged_backup(dir.path()).is_err());
@@ -1853,6 +1854,7 @@ fn import_failure_restores_live_database_files_and_account() {
         }
         drop(incoming);
         fs::create_dir(staged.path().join(SPACE)).unwrap();
+        fs::create_dir(staged.path().join(WORKSPACES)).unwrap();
         let signins = validate_staged_backup(staged.path()).unwrap();
         assert!(import_staged_into_live_app(&a, staged.path(), signins, &into).is_err());
         assert!(crate::schema::table_exists(&a.db(), "local_marker").unwrap());
@@ -1892,6 +1894,9 @@ fn import_refuses_malformed_optional_entries() {
         let db = Connection::open(staged.path().join(FILES[0])).unwrap();
         crate::init_db(&db).unwrap();
         drop(db);
+        if name != WORKSPACES {
+            fs::create_dir(staged.path().join(WORKSPACES)).unwrap();
+        }
         if matches!(name, CREDENTIALS | "market.key") {
             fs::create_dir(staged.path().join(name)).unwrap();
         } else {
@@ -1899,4 +1904,150 @@ fn import_refuses_malformed_optional_entries() {
         }
         assert!(validate_staged_backup(staged.path()).is_err(), "{name}");
     }
+}
+
+#[test]
+fn live_import_never_replaces_the_running_market_or_its_signing_key() {
+    for fail_import in [false, true] {
+        let home = tempfile::tempdir().unwrap();
+        let staged = tempfile::tempdir().unwrap();
+        let a = live_test_app(home.path(), None);
+        let market = a.data_dir().join(FILES[1]);
+        fs::create_dir_all(market.parent().unwrap()).unwrap();
+        write_value(market.clone(), "local");
+        let writer = Connection::open(&market).unwrap();
+        let key = a.data_dir().join(MARKET_KEY);
+        fs::write(&key, b"local").unwrap();
+        let incoming = Connection::open(staged.path().join(FILES[0])).unwrap();
+        if fail_import {
+            incoming.execute("CREATE TABLE bots(id)", []).unwrap();
+            incoming
+                .pragma_update(None, "user_version", crate::schema::CURRENT)
+                .unwrap();
+        } else {
+            crate::init_db(&incoming).unwrap();
+        }
+        drop(incoming);
+        fs::create_dir(staged.path().join(WORKSPACES)).unwrap();
+        a.db()
+            .execute(
+                "INSERT INTO market_state(key,value) VALUES ('token','local')",
+                [],
+            )
+            .unwrap();
+        write_value(staged.path().join("market.sqlite3"), "incoming");
+        fs::write(staged.path().join("market.key"), b"incoming").unwrap();
+        let signins = validate_staged_backup(staged.path()).unwrap();
+        let result = import_staged_into_live_app(&a, staged.path(), signins, &app_dir(&a));
+        assert_eq!(result.is_err(), fail_import);
+        assert_eq!(fs::read(&key).unwrap(), b"local");
+        assert_eq!(
+            a.db()
+                .query_row(
+                    "SELECT value FROM market_state WHERE key='token'",
+                    [],
+                    |r| r.get::<_, String>(0)
+                )
+                .unwrap(),
+            "local"
+        );
+        assert_eq!(read_value(market.clone()), "local");
+        writer.execute("UPDATE t SET v='still live'", []).unwrap();
+        assert_eq!(read_value(market), "still live");
+    }
+}
+
+#[tokio::test]
+async fn import_keeps_unsaved_edits_after_a_failed_flush() {
+    use crate::space::live::Store;
+    use genmubot_collab as collab;
+    let home = tempfile::tempdir().unwrap();
+    let staged = tempfile::tempdir().unwrap();
+    let a = live_test_app(home.path(), None);
+    let file = a.space.root.join("doc.md");
+    fs::write(&file, "a").unwrap();
+    let hub = &a.space.live;
+    let key = "mine/doc.md";
+    let session = hub
+        .open(
+            key,
+            collab::Kind::Page,
+            Store::file(file.clone(), 1, None).unwrap(),
+            true,
+            &a.db,
+        )
+        .unwrap();
+    assert!(session
+        .local("bot", |doc| collab::set(doc, collab::Kind::Page, "long"))
+        .is_err());
+    hub.flush();
+    let db = Connection::open(staged.path().join(FILES[0])).unwrap();
+    crate::init_db(&db).unwrap();
+    drop(db);
+    assert!(import_staged_into_live_app(&a, staged.path(), vec![], &app_dir(&a)).is_err());
+    assert_eq!(hub.get(key).unwrap().text().as_deref(), Some("long"));
+    assert_eq!(fs::read_to_string(file).unwrap(), "a");
+    assert!(matches!(
+        a.read_db(),
+        crate::db_pool::ReadGuard::Pooled { .. }
+    ));
+}
+
+#[test]
+fn upgrade_snapshots_are_not_portable_workbench_backups() {
+    let home = tempfile::tempdir().unwrap();
+    let a = live_test_app(home.path(), None);
+    let into = app_dir(&a);
+    let snapshot = take(
+        &a.data_dir(),
+        &a.workspace_root,
+        &into,
+        "before-v16-from-v15",
+        Scope::Databases,
+    )
+    .unwrap();
+    let id = snapshot.file_name().unwrap().to_str().unwrap();
+    assert!(validate_staged_backup(&snapshot).is_err());
+    assert!(pack_backup_in(&into, id).is_err());
+    let portable = take(
+        &a.data_dir(),
+        &a.workspace_root,
+        &into,
+        MANUAL_LABEL,
+        Scope::Daily,
+    )
+    .unwrap();
+    assert!(validate_staged_backup(&portable).is_ok());
+}
+
+#[test]
+fn online_restore_keeps_the_desktop_owner_and_refuses_another_account() {
+    let home = tempfile::tempdir().unwrap();
+    let staged = tempfile::tempdir().unwrap();
+    let a = live_test_app(home.path(), None);
+    crate::settings::set(&a.db(), "desktop_local_account", "local").unwrap();
+    let incoming = Connection::open(staged.path().join(FILES[0])).unwrap();
+    crate::init_db(&incoming).unwrap();
+    crate::settings::set(&incoming, "desktop_local_account", "other").unwrap();
+    drop(incoming);
+    let err = import_staged_into_live_app(&a, staged.path(), vec![], &app_dir(&a)).unwrap_err();
+    assert_eq!(err.0, axum::http::StatusCode::FORBIDDEN);
+    let incoming = Connection::open(staged.path().join(FILES[0])).unwrap();
+    incoming
+        .execute(
+            "DELETE FROM app_settings WHERE key='desktop_local_account'",
+            [],
+        )
+        .unwrap();
+    drop(incoming);
+    import_staged_into_live_app(&a, staged.path(), vec![], &app_dir(&a)).unwrap();
+    let owner: String = a
+        .db()
+        .query_row(
+            "SELECT value FROM app_settings WHERE key='desktop_local_account'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(owner, "local");
 }

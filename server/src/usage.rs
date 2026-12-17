@@ -8,7 +8,7 @@ use std::{
     fs::File,
     io::{BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path as FsPath, PathBuf},
-    sync::atomic::AtomicUsize,
+    sync::{atomic::AtomicUsize, RwLock, RwLockReadGuard, RwLockWriteGuard},
     time::{Duration, Instant},
 };
 
@@ -574,6 +574,25 @@ impl Tally {
     }
 }
 
+struct UsageConnection<'a> {
+    db: Connection,
+    _lease: RwLockReadGuard<'a, ()>,
+}
+
+impl std::ops::Deref for UsageConnection<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        &self.db
+    }
+}
+
+impl std::ops::DerefMut for UsageConnection<'_> {
+    fn deref_mut(&mut self) -> &mut Connection {
+        &mut self.db
+    }
+}
+
 pub struct Usage {
     path: PathBuf,
     sources: Vec<(&'static str, PathBuf)>,
@@ -584,6 +603,7 @@ pub struct Usage {
     worker: Option<crate::hooks::TeamWorker>,
     stop: Arc<AtomicBool>,
     opening: Mutex<()>,
+    file: RwLock<()>,
     scanning: AtomicBool,
     scanned: Mutex<Option<Instant>>,
     done: AtomicUsize,
@@ -604,6 +624,7 @@ impl Usage {
             worker: None,
             stop,
             opening: Mutex::new(()),
+            file: RwLock::new(()),
             scanning: AtomicBool::new(false),
             scanned: Mutex::new(None),
             done: AtomicUsize::new(0),
@@ -655,16 +676,21 @@ impl Usage {
         self
     }
 
-    /// Holds the exclusive file-open lock while replacing `usage.sqlite3` from a backup and
-    /// clears the last-scan timestamp so the next usage read refreshes immediately.
-    pub fn with_exclusive_file<T>(&self, action: impl FnOnce() -> T) -> T {
-        let _one = self.opening.lock().unwrap_or_else(|e| e.into_inner());
-        let out = action();
+    pub(crate) fn try_pause_for_restore(&self) -> Option<RwLockWriteGuard<'_, ()>> {
+        let exclusive = self.file.try_write().ok()?;
         *self.scanned.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        out
+        Some(exclusive)
     }
 
-    fn open(&self) -> rusqlite::Result<Connection> {
+    fn open_read_only(&self) -> rusqlite::Result<UsageConnection<'_>> {
+        let lease = self.file.read().unwrap();
+        let db =
+            Connection::open_with_flags(&self.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        Ok(UsageConnection { db, _lease: lease })
+    }
+
+    fn open(&self) -> rusqlite::Result<UsageConnection<'_>> {
+        let lease = self.file.read().unwrap();
         // Turning on WAL takes an exclusive lock without waiting, so a new file opens one at a time.
         let _one = self.opening.lock().unwrap();
         let c = Connection::open(&self.path)?;
@@ -679,7 +705,10 @@ impl Usage {
             c.execute_batch("DROP TABLE calls; DROP TABLE IF EXISTS files;")?;
         }
         c.execute_batch(SCHEMA)?;
-        Ok(c)
+        Ok(UsageConnection {
+            db: c,
+            _lease: lease,
+        })
     }
     fn scan(&self) -> rusqlite::Result<()> {
         let mut c = self.open()?;
@@ -788,9 +817,7 @@ impl Usage {
     /// then resolves `model`'s context window.
     pub fn context_window_for(&self, model: &str) -> Option<u64> {
         if CONTEXT_WINDOWS.lock().unwrap().is_empty() && self.path.is_file() {
-            if let Ok(c) =
-                Connection::open_with_flags(&self.path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-            {
+            if let Ok(c) = self.open_read_only() {
                 let _ = c.busy_timeout(Duration::from_secs(5));
                 let loaded = c
                     .query_row(
@@ -869,12 +896,9 @@ impl Usage {
             };
             if let Some(model) = launch["model"].as_str().filter(|model| !model.is_empty()) {
                 let table = prices.get_or_insert_with(|| {
-                    Connection::open_with_flags(
-                        &self.path,
-                        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-                    )
-                    .map(|c| load_prices(&c))
-                    .unwrap_or_default()
+                    self.open_read_only()
+                        .map(|c| load_prices(&c))
+                        .unwrap_or_default()
                 });
                 tally.cost = cost_for_vendor(
                     table,

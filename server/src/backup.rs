@@ -51,6 +51,8 @@ const USAGE: &str = "usage.sqlite3";
 const WORKSPACES: &str = "bot-workspaces";
 const CREDENTIALS: &str = "credentials.json";
 const MARKET_KEY: &str = "market/market.key";
+const MOVE_FILES: &[&str] = &[FILES[0], FILES[1], USAGE, MARKET_KEY];
+const LIVE_FILES: &[&str] = &[FILES[0], USAGE];
 const SPACE: &str = "space";
 const MANUAL_LABEL: &str = "manual";
 const MANUAL_FULL_LABEL: &str = "manual-full";
@@ -250,6 +252,9 @@ fn take_locked(
         }
         copy_personal_vault(data, &partial)?;
         copy_tree(workspaces, &partial.join(WORKSPACES))?;
+        if (matches!(scope, Scope::Daily) || is_manual_label(label)) && !workspaces.try_exists()? {
+            fs::create_dir(partial.join(WORKSPACES))?;
+        }
         // The Bots' folders on the owner's other desktops, as last fetched (work computers): in
         // the daily backup, to a primary taking this one's place, and kept before a move replaces
         // them.
@@ -447,6 +452,7 @@ pub fn copy_tree_to_pinned(from: &Path, target: &Path) -> std::io::Result<()> {
 
 /// What `restore` replaced, so `put_back` can undo it if the switch is refused.
 pub struct Kept {
+    files: &'static [&'static str],
     /// The copy made before replacing this computer's databases and workspaces, if any existed.
     pub copy: Option<PathBuf>,
     /// A newly installed vault has no archived payload for `put_back` to restore.
@@ -500,7 +506,7 @@ pub fn put_back(
         // Put the space back before restoring workspaces, which may live under `space` (`Bot/`).
         Some(copy) => {
             restore_space()?;
-            restore_into(copy, data, space, workspaces, None)?;
+            restore_into_with_lock(copy, data, space, workspaces, None, kept.files)?;
             // It had none of its own: the incoming ones go.
             if !copy.join(WORK_ELSEWHERE).exists() {
                 remove_elsewhere(data)?;
@@ -508,7 +514,7 @@ pub fn put_back(
         }
         // Clear restored files before putting back any pre-existing `space` folder.
         None => {
-            remove_restored_files(data, workspaces)?;
+            remove_restored_files(data, workspaces, kept.files)?;
             restore_space()?;
         }
     }
@@ -540,8 +546,12 @@ fn remove_elsewhere(data: &Path) -> Result<(), Box<dyn Error>> {
     }
 }
 
-fn remove_restored_files(data: &Path, workspaces: &Path) -> Result<(), Box<dyn Error>> {
-    for file in FILES.iter().chain(&[USAGE, MARKET_KEY]) {
+fn remove_restored_files(
+    data: &Path,
+    workspaces: &Path,
+    files: &[&str],
+) -> Result<(), Box<dyn Error>> {
+    for file in files {
         let target = data.join(file);
         for leftover in ["", "-wal", "-shm"] {
             match fs::remove_file(format!("{}{leftover}", target.display())) {
@@ -550,7 +560,9 @@ fn remove_restored_files(data: &Path, workspaces: &Path) -> Result<(), Box<dyn E
             }
         }
     }
-    let _ = fs::remove_dir(data.join("market"));
+    if files.contains(&MARKET_KEY) {
+        let _ = fs::remove_dir(data.join("market"));
+    }
     remove_elsewhere(data)?;
     match fs::remove_dir_all(workspaces) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
@@ -569,9 +581,16 @@ fn restore_into(
     match backups {
         Some(into) => {
             let guard = lock_backup(into);
-            restore_into_with_lock(from, data, space, workspaces, Some((&guard, into)))
+            restore_into_with_lock(
+                from,
+                data,
+                space,
+                workspaces,
+                Some((&guard, into)),
+                MOVE_FILES,
+            )
         }
-        None => restore_into_with_lock(from, data, space, workspaces, None),
+        None => restore_into_with_lock(from, data, space, workspaces, None, MOVE_FILES),
     }
 }
 
@@ -581,6 +600,7 @@ fn restore_into_with_lock(
     space: &Path,
     workspaces: &Path,
     backups: Option<(&BackupGuard, &Path)>,
+    files: &'static [&'static str],
 ) -> Result<Kept, Box<dyn Error>> {
     let vault = incoming_personal_vault(from)?;
     let has_local_vault = vault.is_some() && regular_vault_file(data, "bin")?.is_some();
@@ -618,6 +638,7 @@ fn restore_into_with_lock(
         None
     };
     let mut kept = Kept {
+        files,
         copy,
         new_vault_had_key,
         space_replaced: false,
@@ -661,7 +682,7 @@ fn install_backup_files(
     has_local_space: bool,
     kept: &mut Kept,
 ) -> Result<(), Box<dyn Error>> {
-    for file in FILES.iter().chain(&[USAGE, MARKET_KEY]) {
+    for file in kept.files {
         let target = data.join(file);
         for leftover in ["", "-wal", "-shm"] {
             match fs::remove_file(format!("{}{leftover}", target.display())) {
@@ -1790,7 +1811,7 @@ pub fn write_tar_gz_dir(source_dir: &Path, writer: impl io::Write) -> io::Result
 
 fn pack_backup_in(into: &Path, id: &str) -> Result<(fs::File, u64), crate::ApiError> {
     use std::io::Seek;
-    if !is_managed_backup_name(id) {
+    if !matches!(backup_kind(id), Some("manual" | "daily")) {
         return Err(crate::ApiError(
             axum::http::StatusCode::BAD_REQUEST,
             "无效的备份名称".into(),
@@ -2320,6 +2341,10 @@ type ImportedSignins = Vec<(String, crate::credentials::Entry)>;
 
 fn validate_staged_backup(staged_root: &Path) -> Result<ImportedSignins, crate::ApiError> {
     verify_sqlite_file(&staged_root.join(FILES[0]), true)?;
+    // Upgrade snapshots contain only databases. Importing one would erase all Bot folders.
+    if !staged_root.join(WORKSPACES).is_dir() {
+        return Err(crate::bad("无效的备份归档文件"));
+    }
     for dir in [SPACE, SPACE_KEEP, WORKSPACES, WORK_ELSEWHERE] {
         space_directory(&staged_root.join(dir)).map_err(|_| crate::bad("无效的备份归档文件"))?;
     }
@@ -2406,6 +2431,37 @@ fn import_staged_into_live_app(
             )
         })?;
 
+    let read_owner = |c: &Connection| -> rusqlite::Result<Option<String>> {
+        if !crate::schema::table_exists(c, "app_settings")? {
+            return Ok(None);
+        }
+        c.query_row(
+            "SELECT (SELECT value FROM app_settings WHERE key='desktop_local_account')",
+            [],
+            |r| r.get(0),
+        )
+    };
+    let owner = read_owner(&db_guard)?
+        .or_else(|| a.desktop_primary.as_ref().map(|role| role.owner.clone()));
+    if let Some(ref owner) = owner {
+        let incoming = Connection::open_with_flags(
+            staged_root.join(FILES[0]),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        if read_owner(&incoming)?
+            .as_ref()
+            .is_some_and(|other| other != owner)
+        {
+            return Err(crate::ApiError(
+                axum::http::StatusCode::FORBIDDEN,
+                "这台电脑的工作台已属于另一个 GenmuID".into(),
+            ));
+        }
+    }
+    let market_state = db_guard
+        .prepare("SELECT key,value FROM market_state WHERE key IN ('token','key')")?
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
     let main_db_path = data.join(FILES[0]);
     let is_in_memory = db_guard
         .path()
@@ -2430,13 +2486,20 @@ fn import_staged_into_live_app(
     // Suspend pooled WAL readers and close the active writer FD before unlinking or replacing
     // SQLite files on disk so `-wal` and `-shm` state is never corrupted.
     let placeholder = Connection::open_in_memory()?;
-    if !a.read_db.try_pause() {
-        return Err(crate::ApiError(
+    let busy = || {
+        crate::ApiError(
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
             "工作台正在重新载入，请稍后再试".into(),
-        ));
+        )
+    };
+    let _usage = a.usage.try_pause_for_restore().ok_or_else(busy)?;
+    if !a.read_db.try_pause() {
+        return Err(busy());
     }
-    a.space.live.close_all();
+    let Some(_sessions) = a.space.live.try_pause_for_restore() else {
+        a.read_db.rebind(&db_guard);
+        return Err(busy());
+    };
     *db_guard = placeholder;
 
     let reopen_existing = |db_guard: &mut Connection| {
@@ -2449,15 +2512,14 @@ fn import_staged_into_live_app(
         a.read_db.rebind(db_guard);
     };
 
-    let kept = match a.usage.with_exclusive_file(|| {
-        restore_into_with_lock(
-            staged_root,
-            &data,
-            &space,
-            &workspaces,
-            Some((&backup_guard, into)),
-        )
-    }) {
+    let kept = match restore_into_with_lock(
+        staged_root,
+        &data,
+        &space,
+        &workspaces,
+        Some((&backup_guard, into)),
+        LIVE_FILES,
+    ) {
         Ok(kept) => kept,
         Err(err) => {
             eprintln!("backup import restore failed: {err}");
@@ -2473,6 +2535,19 @@ fn import_staged_into_live_app(
         let conn = Connection::open(&main_db_path).map_err(|e| e.to_string())?;
         crate::schema::upgrade(&conn, |_from| Ok(())).map_err(|e| e.to_string())?;
         crate::init_db(&conn).map_err(|e| e.to_string())?;
+        if let Some(owner) = owner {
+            crate::settings::set(&conn, "desktop_local_account", &owner)
+                .map_err(|e| e.to_string())?;
+        }
+        conn.execute("DELETE FROM market_state WHERE key IN ('token','key')", [])
+            .map_err(|e| e.to_string())?;
+        for (key, value) in market_state {
+            conn.execute(
+                "INSERT INTO market_state(key,value) VALUES(?1,?2)",
+                [key, value],
+            )
+            .map_err(|e| e.to_string())?;
+        }
         if let Some((code, _)) = crate::settings::language(&conn) {
             let _ = crate::memory::localize(&conn, code);
         }
@@ -2488,9 +2563,7 @@ fn import_staged_into_live_app(
         Ok(conn) => conn,
         Err(err) => {
             eprintln!("backup import initialization failed, rolling back: {err}");
-            let rolled_back = a
-                .usage
-                .with_exclusive_file(|| put_back(&kept, &data, &space, &workspaces));
+            let rolled_back = put_back(&kept, &data, &space, &workspaces);
             reopen_existing(&mut db_guard);
             return Err(crate::ApiError(
                 axum::http::StatusCode::INTERNAL_SERVER_ERROR,
