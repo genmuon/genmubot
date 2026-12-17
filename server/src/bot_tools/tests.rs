@@ -837,6 +837,42 @@ fn every_tool_declares_an_input_schema() {
     }
 }
 
+/// Exhaustive over every tool list a Bot can be given, and the cat's: `ask_user` confirms only
+/// what no approval card asks about, a quiet routine is never pitched as fine to run often, and
+/// the MCP instructions ask first only for what is done through `computer_` tools.
+#[test]
+fn tool_texts_never_confirm_twice_or_invite_frequent_checks() {
+    const QUIET: &str = "/inputSchema/properties/quiet/description";
+    let text = |tools: &Value, name: &str, pointer: &str| {
+        let tools = tools.as_array().unwrap();
+        let tool = tools.iter().find(|tool| tool["name"] == name)?;
+        tool.pointer(pointer)?.as_str().map(str::to_owned)
+    };
+    let mut lists = vec![(cat_definitions(), false)];
+    for shape in 0..16 {
+        let on = |bit: u32| shape & (1 << bit) != 0;
+        lists.push((definitions(on(0), on(1), on(2), on(3)), true));
+    }
+    for (tools, routines) in &lists {
+        let ask = text(tools, "ask_user", "/description").unwrap();
+        assert!(ask.contains("没有批准卡片"), "{ask}");
+        assert!(ask.contains("不要先用它再问一遍"), "{ask}");
+        assert!(!ask.contains("要发送、发布、删除或付款之前"), "{ask}");
+        let quiet = text(tools, "routine_create", QUIET);
+        assert_eq!(quiet.is_some(), *routines);
+        let quiet = quiet.unwrap_or_default();
+        assert!(!quiet.contains("频繁"), "{quiet}");
+    }
+    let ask_first: Vec<&str> = crate::mcp::INSTRUCTIONS
+        .split(['。', '；'])
+        .filter(|clause| clause.contains("先问用户"))
+        .collect();
+    assert!(!ask_first.is_empty(), "{}", crate::mcp::INSTRUCTIONS);
+    for clause in ask_first {
+        assert!(clause.contains("computer_"), "{clause}");
+    }
+}
+
 #[tokio::test]
 async fn an_offline_market_bot_cannot_fetch_sources_while_saving() {
     let (a, run) = fixture(Access::ReadOnly, None);
