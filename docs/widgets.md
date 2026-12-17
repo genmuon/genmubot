@@ -1,12 +1,14 @@
 # Widgets
 
-A widget is a JS program written by a Bot. The program can only build its interface from Genmubot's parts, and the Rune client draws them with its own native components (the playground on the website runs the same prelude in the browser, for demonstration only). The logic can be anything; the frame always looks like Genmubot. Old HTML widgets are not supported.
+Choose **+** next to the bookmarks to add a widget. On a phone the button stays on the right as you scroll through bookmarks. Add a mailbox, pick a connected app or open its connection settings. GitHub is available in developer mode. Team widgets use the team's own connections.
+
+To make a custom widget, choose a template or describe what you need. A Bot writes a JavaScript program using Genmubot's components. The Rune client renders these natively. The website playground runs the same prelude in the browser for demonstration.
 
 ## Desktop widgets
 
 Drag a widget header or bookmark to the edge of the desktop app. The full widget follows the pointer across the edge. Release outside to detach it, or bring the pointer back before releasing to keep it docked. You can move a detached widget over Genmubot and leave it there. To dock it, hold Shift as you start dragging the header and drop it on the workbench, or choose **Return to sidebar**. Double-click the header to switch in either direction. On Wayland the compositor controls placement. Use the dock button or double-click the header to return the widget.
 
-Select **Minimize** in the widget header to leave a round icon on the desktop. Click the icon to see the widget name and its status in an island. Mail shows the unread count, GitHub shows pending reviews and the calendar signals upcoming events. Click the name or the workbench bookmark to restore the full window at its previous size. The island's minimize button returns to the icon. Drag either compact form to move it. Shift-drag it onto the workbench to dock it.
+Select **Minimize** in the widget header to leave a round icon on the desktop. Click the icon to restore the full widget. To keep its status visible, choose **More actions → Dynamic Island** in the full widget. Mail shows the unread count, GitHub shows pending reviews and the calendar signals upcoming events. Click the name or the workbench bookmark to restore the full window at its previous size. The island's minimize button returns to the icon. Drag either compact form to move it. Shift-drag it onto the workbench to dock it.
 
 The Bot list can live on the desktop too. Drag the **Bot** header or its bookmark out of the workbench. The list shows work in progress, unread replies and **Needs you** while the workbench is closed. Click a Bot to return to its chat or choose a pending item to open its conversation. The round icon signals new activity. The island shows work in progress, unread replies and the pending count.
 
@@ -64,7 +66,7 @@ A node's JSON is `{"t": type, "p": {props}, "c": [children]}`; an event prop is 
 |---|---|---|---|
 | card | `card({cover, source, logo, icon, title, hero, press}, ...children)` | cover is a cover image URL (flush with the card's top and sides, always cropped to 16:9), source the source line, logo a small image next to the source, icon an icon next to the source (names under icon), title a one-sentence conclusion, hero a big number, press makes the whole card clickable | A card: cover image → source line (small text) → conclusion → hero → child parts. The card and each row inside it can be dragged into the chat |
 | text | `text(value, {tone, size, clamp, align})` | tone: muted, strong, or success, warning, danger, iris (colors with a meaning, such as up/down or over budget); size: small, body, stat, hero; clamp number of lines; align: start, center, end | A run of text in four sizes |
-| rows | `rows(...row)` | | A list |
+| rows | `rows(...row)` | | A list with separators when every child is a `row` |
 | row | `row({title, meta, tag, tone, value, image, round, logo, icon, press, open}, ...trailing)` | meta secondary info, tag a small pill before meta (such as a PR's state), tone its color (success, warning, danger, iris), value a number on the right, image the URL of a 40pt thumbnail at the start of the row (cropped square, or round if round is true, for avatars), logo a 20pt small image at the start, icon an icon at the start, open a URL opened on click; trailing: at most two text, badge, icon, button, toggle or check, placed after value | One list row. A trailing toggle or check draws only the switch or checkmark; title names it |
 | pairs | `pairs([[name, value], ...])` or `pairs([[name, value, color], ...])` | color: accent, success, warning, danger; draws a dot before the name, for use as a chart legend | Two columns of names and values (formerly dl); when a row doesn't fit, the value wraps below the name, right-aligned |
 | steps | `steps([names...], current index)` | | Step progress: a row of dots joined by a line, finished ones checked, names under the dots |

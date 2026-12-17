@@ -805,6 +805,31 @@ fn create_body(s: &State, k: &Kit, form: &CreateForm) -> El {
     body
 }
 
+/// A time-only event needs the header, a fact row and actions. Invitations can
+/// have a long guest list or notes, which still scroll inside the reader.
+pub(crate) fn preferred_size(s: &State) -> [f32; 2] {
+    let Mode::Detail(event) = &s.connector_widgets.calendar_card.mode else {
+        return [520.0, 516.0];
+    };
+    let has = |key: &str| event[key].as_str().is_some_and(|v| !v.trim().is_empty());
+    let mut height = 180.0;
+    for key in ["place", "organizer"] {
+        if has(key) {
+            height += 36.0;
+        }
+    }
+    if has("id") && has("self_status") {
+        height += 64.0;
+    }
+    if let Some(guests) = event["attendees"].as_array().filter(|a| !a.is_empty()) {
+        height += 64.0 + 36.0 * guests.len().min(8) as f32;
+    }
+    if has("description") {
+        height += 160.0;
+    }
+    [520.0, height.min(680.0)]
+}
+
 pub(crate) fn card(s: &State, k: &Kit) -> El {
     let card = &s.connector_widgets.calendar_card;
     let (title, open_url) = match &card.mode {
@@ -868,7 +893,7 @@ pub(crate) fn card(s: &State, k: &Kit) -> El {
         .h_full()
         .min_h(0.0)
         .child(super::super::reader::head(k, header))
-        .child(super::super::parts::scrollbar(
+        .child(super::super::parts::bare_scrollbar(
             k,
             col()
                 .w_full()
@@ -877,7 +902,7 @@ pub(crate) fn card(s: &State, k: &Kit) -> El {
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })
-                .child(super::super::reader::column(content.child(body))),
+                .child(content.px(20.0).py(16.0).child(body)),
         ))
 }
 

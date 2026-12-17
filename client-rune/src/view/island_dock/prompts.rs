@@ -426,14 +426,21 @@ pub(super) fn ask(s: &State, k: &Kit, label: &str) -> El {
             k.c.text_weak
         }));
     let send_key = if ready {
-        send_key.on_press(|s: &mut State| send(s, None))
+        send_key
+            .hover(crate::theme::mix_oklab(
+                k.c.bg_accent,
+                rune::Color::WHITE,
+                0.08,
+            ))
+            .on_press(|s: &mut State| send(s, None))
     } else {
         send_key.disabled(true)
     };
-    row()
+    let field = row()
         .w_full()
         .gap(6.0)
-        .pl(8.0)
+        .pr(4.0)
+        .py(4.0)
         .center_y()
         .child(
             TextInput::new(input)
@@ -449,7 +456,12 @@ pub(super) fn ask(s: &State, k: &Kit, label: &str) -> El {
                 .grow(1.0)
                 .min_w(0.0),
         )
-        .child(send_key)
+        .child(send_key);
+    crate::theme::well_state(
+        k,
+        field,
+        crate::theme::Field::new(input.focused).disabled(!available(s)),
+    )
 }
 
 #[cfg(test)]

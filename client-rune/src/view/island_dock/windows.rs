@@ -798,7 +798,12 @@ fn view(s: &State, cx: &mut rune::Cx<State>) -> El {
                     .w_full()
                     .grow(1.)
                     .min_h(0.)
-                    .child(crate::theme::surface(widget_pane(s, &k, id), s, &k, 64)),
+                    .child(crate::theme::surface(
+                        widget_pane(s, &k, id, size),
+                        s,
+                        &k,
+                        64,
+                    )),
             )
             .children(super::super::widget::overlays_for(s, &k, Some(id)));
     }

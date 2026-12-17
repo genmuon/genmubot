@@ -140,8 +140,8 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
     pane(s, k, None)
 }
 
-pub(super) fn widget(s: &State, k: &Kit, id: &str) -> El {
-    pane(s, k, Some(id))
+pub(super) fn widget(s: &State, k: &Kit, id: &str, size: [f32; 2]) -> El {
+    pane(s, k, Some((id, size)))
 }
 
 fn take_link(s: &mut State, widget: Option<&str>) -> Option<String> {
@@ -221,7 +221,8 @@ fn download(s: &State, k: &Kit) -> Option<El> {
     ))
 }
 
-fn pane(s: &State, k: &Kit, widget: Option<&str>) -> El {
+fn pane(s: &State, k: &Kit, placement: Option<(&str, [f32; 2])>) -> El {
+    let widget = placement.map(|(id, _)| id);
     let item = widget.and_then(|id| s.islands.iter().find(|item| item["id"] == id));
     let read_only = item.is_some_and(super::connector_widget::read_only);
     let desktop = widget.filter(|id| super::island_dock::detached(s, id));
@@ -252,8 +253,8 @@ fn pane(s: &State, k: &Kit, widget: Option<&str>) -> El {
             super::space::sheet::attachment(request).is_some()
                 || matches!(request, Request::Page(_))
         });
-    let slot = if let Some(kind) = connector {
-        super::connector_widget::body(s, k, widget.unwrap_or_default(), kind)
+    let slot = if let (Some(kind), Some((id, size))) = (connector, placement) {
+        super::connector_widget::body(s, k, id, kind, size)
     } else if let Some(id) = widget {
         super::widget::body(s, k, id)
     } else if let Some(p) = &s.source_preview {

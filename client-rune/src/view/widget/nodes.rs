@@ -135,8 +135,12 @@ fn part(cx: &Cx, node: &Value, path: &str) -> El {
         "text" => words(k, node),
         // Stretched, not `w_full`: with the margins out, a row's tint reaches both card edges.
         "rows" => {
-            // An app's own widget rules its rows off from one another, as the mailbox does.
-            let lined = props(node)["lined"] == true;
+            // Match the built-in lists for ordinary rows, leaving mixed layouts alone.
+            let lined = props(node)["lined"].as_bool().unwrap_or_else(|| {
+                node["c"]
+                    .as_array()
+                    .is_some_and(|items| items.iter().all(|item| item["t"] == "row"))
+            });
             let stack = |column: El| column.self_stretch().mx(-8.0);
             // Only built-in connector lists have a guaranteed scrolling ancestor and
             // independent rows. Scripted and embedded reply cards can have arbitrary children.

@@ -184,6 +184,7 @@ struct PrCards {
     query: String,
     language: &'static str,
     date: chrono::NaiveDate,
+    received: usize,
     stack: Value,
 }
 
@@ -477,9 +478,11 @@ fn personal_updates_path(s: &State, repos: &[String]) -> Option<String> {
 
 /// The Calendar read path for `kind`, carrying week offset and calendar selection when non-default.
 fn calendar_path(s: &State, kind: &str) -> String {
-    let idx = slot(kind);
-    let week = s.connector_widgets.calendar_week[idx];
-    let cal_id = s.connector_widgets.calendar_id[idx]
+    calendar_week_path(s, kind, s.connector_widgets.calendar_week[slot(kind)])
+}
+
+pub(super) fn calendar_week_path(s: &State, kind: &str, week: i32) -> String {
+    let cal_id = s.connector_widgets.calendar_id[slot(kind)]
         .as_deref()
         .filter(|id| !id.is_empty() && *id != "primary");
     let mut params = Vec::new();
@@ -997,25 +1000,46 @@ pub(super) fn refresh_key(s: &State, k: &Kit, id: &str, kind: &'static str) -> E
     )
 }
 
-pub(super) fn body(s: &State, k: &Kit, id: &str, kind: &'static str) -> El {
-    let content = match app(kind) {
-        "github" => github(s, k, id, kind),
+pub(super) fn body(
+    s: &State,
+    k: &Kit,
+    id: &str,
+    kind: &'static str,
+    [width, height]: [f32; 2],
+) -> El {
+    let (tools, content) = match app(kind) {
+        "github" => github(s, k, id, kind, width),
         "calendar" => calendar(s, k, id, kind),
         _ => notion(s, k, id, kind),
     };
-    super::parts::scrollbar(
-        k,
-        crate::theme::ring_room(
-            col()
-                .key("connector-widget")
-                .grow(1.0)
-                .min_h(0.0)
-                .scroll(ScrollSpec {
-                    stick_bottom: false,
-                })
-                .child(content.w_full().gap(10.0)),
-        ),
-    )
+    let scroll = |content: El| {
+        super::parts::scrollbar(
+            k,
+            crate::theme::ring_room(
+                col()
+                    .key("connector-widget")
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .child(content.w_full().gap(10.0)),
+            )
+            .mr(-super::parts::SCROLL_ROOM),
+        )
+    };
+    let Some(tools) = tools else {
+        return scroll(content);
+    };
+    // Leave at least a row below the controls, even when panes are stacked. GitHub
+    // has two rows of controls. In a short pane everything can scroll out of the way.
+    let minimum = if app(kind) == "github" { 210.0 } else { 166.0 };
+    let page = col().w_full().gap(8.0).child(tools);
+    if height < minimum {
+        scroll(page.child(content))
+    } else {
+        page.grow(1.0).min_h(0.0).child(scroll(content))
+    }
 }
 
 /// The widget's data as the parts a Bot's widget is built from (`widget::parts`): the same
@@ -1246,13 +1270,13 @@ pub(super) fn cards(s: &State, kind: &str) -> Vec<Value> {
         "github" if team(kind) => s
             .panel_cache
             .get(TEAM_FEED)
-            .map(|value| project_cards(&team_projects(value), value, filter, query))
+            .map(|value| project_cards(&team_projects(value), value, filter, query).1)
             .unwrap_or_default(),
         "github" => {
             let picked = chosen(s, kind, &repositories(s, kind));
             personal_updates_path(s, &picked)
                 .and_then(|path| s.panel_cache.get(&path))
-                .map(|value| project_cards(&picked, value, filter, query))
+                .map(|value| project_cards(&picked, value, filter, query).1)
                 .unwrap_or_default()
         }
         "calendar" => s
@@ -1631,55 +1655,23 @@ pub(super) fn menu(s: &State, k: &Kit) -> Option<super::menu::Menu> {
 }
 
 fn choose_repos(s: &State, k: &Kit, kind: &'static str) -> El {
-    col()
+    crate::theme::Button::new(tr("选择仓库"))
+        .control_size(rune_kit::ControlSize::Small)
+        .variant(rune_kit::ButtonVariant::Neutral)
+        .disabled(!s.ready)
+        .on_press(move |s: &mut State| open_menu(s, kind))
+        .build(k)
+        .key("choose-repositories")
+        .help(tr("选择要关注的 GitHub 仓库"))
         .w_full()
-        .gap(8.0)
-        .child(
-            text(tr("选择要关注的 GitHub 仓库"))
-                .font(font(k, 12.0, 400.0))
-                .color(k.c.text_muted)
-                .wrap_anywhere(),
-        )
-        .child(
-            crate::theme::Button::new(tr("选择仓库"))
-                .control_size(rune_kit::ControlSize::Small)
-                .variant(rune_kit::ButtonVariant::Neutral)
-                .disabled(!s.ready)
-                .on_press(move |s: &mut State| open_menu(s, kind))
-                .build(k)
-                .key("choose-repositories")
-                .self_start(),
-        )
 }
 
-fn pane_width(s: &State, id: &str) -> f32 {
-    if super::island_dock::narrow(s) {
-        return super::island_dock::window_width(s);
-    }
-    let box_ = super::island_dock::geometry(s);
-    let primary = box_.right - box_.left;
-    let in_second = s
-        .island_dock
-        .layout
-        .columns
-        .get(1)
-        .is_some_and(|column| column.iter().any(|item| item == id));
-    if in_second {
-        let secondary =
-            (super::island_dock::width(s) - primary - super::island_dock::PANEL_GAP).max(0.0);
-        if secondary > 0.0 {
-            return secondary;
-        }
-    }
-    primary
-}
-
-fn pr_filter_chips(s: &State, k: &Kit, id: &str, kind: &'static str) -> El {
+fn pr_filter_chips(s: &State, k: &Kit, width: f32, kind: &'static str) -> El {
     let slot = slot(kind);
     let current = s.connector_widgets.pr_filter[slot];
     let tail = if team(kind) { "-team" } else { "" };
     let strip_key = format!("github-pr-filter{tail}");
-    let iconic = pane_width(s, id) < 290.0 + (s.font_size - 14.0).max(0.0) * 10.0;
+    let iconic = width < 290.0 + (s.font_size - 14.0).max(0.0) * 10.0;
     let mut strip = super::tabs::choices(k, &strip_key, "筛选 PR");
     for (filter, key_part, glyph) in [
         (PrFilter::All, "all", &icons::GRID2_X2),
@@ -2018,7 +2010,7 @@ fn project_stack<'a>(
     path: &str,
     picked: &[String],
     value: &Value,
-) -> std::cell::Ref<'a, Value> {
+) -> std::cell::Ref<'a, PrCards> {
     let cache = &s.connector_widgets.pr_cards[idx];
     let revision = s.panel_cache.revision(path);
     let filter = s.connector_widgets.pr_filter[idx];
@@ -2033,7 +2025,7 @@ fn project_stack<'a>(
             && c.language == language
             && c.date == date
     }) {
-        let cards = if path == TEAM_FEED {
+        let (received, cards) = if path == TEAM_FEED {
             project_cards(&team_projects(value), value, filter, query)
         } else {
             project_cards(picked, value, filter, query)
@@ -2045,13 +2037,14 @@ fn project_stack<'a>(
             query: query.to_owned(),
             language,
             date,
+            received,
             stack: with_children(json!({"t": "stack"}), cards),
         }));
     }
-    std::cell::Ref::map(cache.borrow(), |c| &c.as_ref().unwrap().stack)
+    std::cell::Ref::map(cache.borrow(), |c| c.as_ref().unwrap())
 }
 
-fn github(s: &State, k: &Kit, id: &str, kind: &'static str) -> El {
+fn github(s: &State, k: &Kit, id: &str, kind: &'static str, width: f32) -> (Option<El>, El) {
     let mut page = col()
         .gap(10.0)
         .children(stale_banner(s, k, kind))
@@ -2061,54 +2054,72 @@ fn github(s: &State, k: &Kit, id: &str, kind: &'static str) -> El {
     } else {
         let list = match reply(s, k, REPOS, kind) {
             Ok(list) => list,
-            Err(status) => return page.child(*status),
+            Err(status) => return (None, page.child(*status)),
         };
         if !list.is_array() {
-            return page.child(notice::danger(k, tr("无法读取仓库。")));
+            return (None, page.child(notice::danger(k, tr("无法读取仓库。"))));
         }
         let names = repositories(s, kind);
         if names.is_empty() {
-            return page.child(parts(s, k, id, Vec::new(), "还没有已授权的 GitHub 仓库。"));
+            return (
+                None,
+                page.child(parts(s, k, id, Vec::new(), "还没有已授权的 GitHub 仓库。")),
+            );
         }
         let picked = chosen(s, kind, &names);
         let Some(path) = personal_updates_path(s, &picked) else {
-            return page.child(choose_repos(s, k, kind));
+            return (None, page.child(choose_repos(s, k, kind)));
         };
         (path, picked)
     };
     let value = match reply(s, k, &path, kind) {
         Ok(value) => value,
-        Err(status) => return page.child(*status),
+        Err(status) => return (None, page.child(*status)),
     };
     let expected = picked.len();
-    let stack = project_stack(s, slot(kind), &path, &picked, value);
-    let count = stack["c"].as_array().map_or(0, Vec::len);
-    if count > 0 {
-        page = page
-            .child(pr_search_box(s, k, kind))
-            .child(pr_filter_chips(s, k, id, kind));
-    } else if team(kind) {
+    let feed = project_stack(s, slot(kind), &path, &picked, value);
+    let count = feed.received;
+    if count == 0 && team(kind) {
         if s.hooks.session().is_team_admin(s) {
-            return page.child(choose_repos(s, k, kind));
+            return (None, page.child(choose_repos(s, k, kind)));
         }
-        return page
-            .child(parts(s, k, id, Vec::new(), "管理员尚未选择共享仓库。"))
-            .children(synced_footer(s, k, kind));
+        return (
+            None,
+            page.child(parts(s, k, id, Vec::new(), "管理员尚未选择共享仓库。"))
+                .children(synced_footer(s, k, kind)),
+        );
     }
     if !team(kind) && count != expected {
         page = page.child(notice::danger(k, tr("GitHub 只返回了部分信息。")));
         if count == 0 {
-            return page.child(row().w_full().child(super::panels::small_action(
-                k,
-                &format!("connector-retry-{kind}"),
-                "重试",
-                !s.ready,
-                move |s| manual_refresh(s, kind),
-            )));
+            return (
+                None,
+                page.child(row().w_full().child(super::panels::small_action(
+                    k,
+                    &format!("connector-retry-{kind}"),
+                    "重试",
+                    !s.ready,
+                    move |s| manual_refresh(s, kind),
+                ))),
+            );
         }
     }
-    page.child(super::widget::parts(s, k, id, &stack))
-        .children(synced_footer(s, k, kind))
+    let tools = (count > 0).then(|| {
+        col()
+            .w_full()
+            .gap(6.0)
+            .child(pr_search_box(s, k, kind))
+            .child(pr_filter_chips(s, k, width, kind))
+    });
+    let results = if feed.stack["c"].as_array().is_some_and(Vec::is_empty) {
+        parts(s, k, id, Vec::new(), "没有符合筛选条件的 PR")
+    } else {
+        super::widget::parts(s, k, id, &feed.stack)
+    };
+    (
+        tools,
+        page.child(results).children(synced_footer(s, k, kind)),
+    )
 }
 
 fn toggle(s: &mut State, kind: &str, repo: &str) {
@@ -2161,8 +2172,16 @@ fn team_projects(value: &Value) -> Vec<String> {
 }
 
 /// One card for each chosen repository the reply has: its PRs, newest first.
-fn project_cards(picked: &[String], value: &Value, filter: PrFilter, query: &str) -> Vec<Value> {
-    picked
+// Count returned repositories before filtering. An empty search must not report
+// a partial response, hide the search field or offer to reconfigure a team feed.
+fn project_cards(
+    picked: &[String],
+    value: &Value,
+    filter: PrFilter,
+    query: &str,
+) -> (usize, Vec<Value>) {
+    let mut received = 0;
+    let cards = picked
         .iter()
         .filter_map(|repo| {
             value["projects"]
@@ -2170,8 +2189,12 @@ fn project_cards(picked: &[String], value: &Value, filter: PrFilter, query: &str
                 .iter()
                 .find(|project| project["repo"] == repo.as_str())
         })
-        .map(|found| project(found, picked, filter, query))
-        .collect()
+        .filter_map(|found| {
+            received += 1;
+            project(found, picked, filter, query)
+        })
+        .collect();
+    (received, cards)
 }
 
 fn pr_matches_query(pr: &Value, query: &str) -> bool {
@@ -2340,7 +2363,8 @@ fn pull_row(repo: &str, private: bool, pr: &Value) -> Option<Value> {
     Some(row)
 }
 
-fn project(value: &Value, picked: &[String], filter: PrFilter, query: &str) -> Value {
+fn project(value: &Value, picked: &[String], filter: PrFilter, query: &str) -> Option<Value> {
+    let filtered = filter != PrFilter::All || !query.trim().is_empty();
     let repo = value["repo"].as_str().unwrap_or("");
     let status = value["status"].as_str().unwrap_or("");
     let private = value["private"] == true;
@@ -2361,12 +2385,10 @@ fn project(value: &Value, picked: &[String], filter: PrFilter, query: &str) -> V
             .filter_map(|pr| pull_row(repo, private, pr))
             .collect();
         if rows.is_empty() && status == "ok" {
-            let empty = if filter == PrFilter::All && query.trim().is_empty() {
-                "还没有 PR"
-            } else {
-                "没有符合筛选条件的 PR"
-            };
-            parts.push(json!({"t": "text", "p": {"value": tr(empty), "tone": "muted"}}));
+            if filtered {
+                return None;
+            }
+            parts.push(json!({"t": "text", "p": {"value": tr("还没有 PR"), "tone": "muted"}}));
         } else if !rows.is_empty() {
             parts.push(with_children(
                 json!({"t": "rows", "p": {"lined": true}}),
@@ -2374,10 +2396,11 @@ fn project(value: &Value, picked: &[String], filter: PrFilter, query: &str) -> V
             ));
         }
     }
-    with_children(
-        json!({"t": "card", "p": {"title": short(repo, picked), "fold": repo}}),
+    // Clearing the filter restores the reader's previous collapsed groups.
+    Some(with_children(
+        json!({"t": "card", "p": {"title": short(repo, picked), "fold": (!filtered).then_some(repo)}}),
         parts,
-    )
+    ))
 }
 
 fn when(at: &str) -> Option<chrono::DateTime<chrono::Local>> {
@@ -2447,11 +2470,19 @@ fn day_cards(value: &Value, kind: &str) -> Vec<Value> {
                 _ => String::new(),
             }
         };
-        let meta = [time.as_str(), event["place"].as_str().unwrap_or("")]
-            .into_iter()
-            .filter(|part| !part.is_empty())
-            .collect::<Vec<_>>()
-            .join(" · ");
+        let video = event["meeting_url"]
+            .as_str()
+            .filter(|url| url.starts_with("https://"))
+            .map(|_| tr("视频会议"));
+        let meta = [
+            time.as_str(),
+            event["place"].as_str().unwrap_or(""),
+            video.as_deref().unwrap_or(""),
+        ]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ");
         let title = event["title"]
             .as_str()
             .filter(|t| !t.is_empty())
@@ -2468,12 +2499,6 @@ fn day_cards(value: &Value, kind: &str) -> Vec<Value> {
         let mut row = row_of(&title, &meta, url);
         row["p"]["calendar_event"] = event.clone();
         row["p"]["calendar_kind"] = json!(kind);
-        if event["meeting_url"]
-            .as_str()
-            .is_some_and(|u| u.starts_with("https://"))
-        {
-            row["p"]["notes"] = json!([[tr("视频会议"), "iris"]]);
-        }
         match days.last_mut() {
             Some((day, rows)) if *day == date => rows.push(row),
             _ => days.push((date, vec![row])),
@@ -2499,13 +2524,13 @@ fn day_cards(value: &Value, kind: &str) -> Vec<Value> {
             if let Some(key) = fold {
                 props["fold"] = json!(key);
             }
-            let rows = with_children(json!({"t": "rows"}), rows);
+            let rows = with_children(json!({"t": "rows", "p": {"lined":true}}), rows);
             with_children(json!({"t": "card", "p": props}), vec![rows])
         })
         .collect()
 }
 
-fn calendar(s: &State, k: &Kit, id: &str, kind: &'static str) -> El {
+fn calendar(s: &State, k: &Kit, id: &str, kind: &'static str) -> (Option<El>, El) {
     let idx = slot(kind);
     let tail = if team(kind) { "-team" } else { "" };
     let week = s.connector_widgets.calendar_week[idx];
@@ -2578,10 +2603,7 @@ fn calendar(s: &State, k: &Kit, id: &str, kind: &'static str) -> El {
             move |s: &mut State| calendar::create(s, kind),
         ));
 
-    let mut page = col()
-        .gap(10.0)
-        .children(stale_banner(s, k, kind))
-        .child(toolbar);
+    let mut page = col().gap(10.0).children(stale_banner(s, k, kind));
     let path = calendar_path(s, kind);
     let current_ok = s.panel_cache.get(&path).filter(|v| v["error"].is_null());
     let calendars: &[Value] = current_ok
@@ -2633,15 +2655,18 @@ fn calendar(s: &State, k: &Kit, id: &str, kind: &'static str) -> El {
     }
     let value = match reply(s, k, &path, kind) {
         Ok(value) => value,
-        Err(status) => return page.child(*status),
+        Err(status) => return (Some(toolbar), page.child(*status)),
     };
     let none = if week == 0 {
         "未来 7 天没有日程。"
     } else {
         "这一周没有日程。"
     };
-    page.child(parts(s, k, id, day_cards(value, kind), none))
-        .children(synced_footer(s, k, kind))
+    (
+        Some(toolbar),
+        page.child(parts(s, k, id, day_cards(value, kind), none))
+            .children(synced_footer(s, k, kind)),
+    )
 }
 
 fn search(s: &mut State, kind: &str) {
@@ -2700,7 +2725,7 @@ fn page_cards(value: &Value) -> Vec<Value> {
         .collect()
 }
 
-fn notion(s: &State, k: &Kit, id: &str, kind: &'static str) -> El {
+fn notion(s: &State, k: &Kit, id: &str, kind: &'static str) -> (Option<El>, El) {
     let state = &s.connector_widgets;
     let slot = slot(kind);
     // Both Notion widgets may be open at once: the team one's keys are its own.
@@ -2759,26 +2784,84 @@ fn notion(s: &State, k: &Kit, id: &str, kind: &'static str) -> El {
         !s.ready,
         move |s: &mut State| notion::create(s, kind),
     ));
-    let page = col()
-        .gap(10.0)
-        .children(stale_banner(s, k, kind))
-        .child(top);
+    let page = col().gap(10.0).children(stale_banner(s, k, kind));
     let value = match reply(s, k, &notion_path(s, kind), kind) {
         Ok(value) => value,
-        Err(status) => return page.child(*status),
+        Err(status) => return (Some(top), page.child(*status)),
     };
     let none = if state.searched[slot].is_some() {
         "没有找到"
     } else {
         "没有页面"
     };
-    page.child(parts(s, k, id, page_cards(value), none))
-        .children(synced_footer(s, k, kind))
+    (
+        Some(top),
+        page.child(parts(s, k, id, page_cards(value), none))
+            .children(synced_footer(s, k, kind)),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn filtering_hides_unmatched_repositories_without_hiding_errors_or_changing_coverage() {
+        let repos = ["org/a".into(), "org/b".into(), "org/c".into()];
+        let mut reply = json!({"projects":[
+            {"repo":"org/a","status":"ok","updates":[{"subject":"Release","number":1}]},
+            {"repo":"org/b","status":"ok","updates":[]},
+            {"repo":"org/c","status":"unauthorized"}
+        ]});
+        let (received, found) = project_cards(&repos, &reply, PrFilter::All, "release");
+        assert_eq!(received, 3);
+        assert_eq!(found.len(), 2);
+        assert!(found[0]["p"]["fold"].is_null());
+        assert_eq!(found[1]["c"][0]["t"], "text");
+        reply["projects"].as_array_mut().unwrap().pop();
+        assert_eq!(
+            project_cards(&repos, &reply, PrFilter::All, "not-found"),
+            (2, Vec::new())
+        );
+        let (_, restored) = project_cards(&repos, &reply, PrFilter::All, "");
+        assert_eq!(restored.len(), 2);
+        assert_eq!(restored[0]["p"]["fold"], "org/a");
+    }
+
+    #[test]
+    fn search_stays_visible_on_long_feeds_but_can_scroll_away_in_a_short_pane() {
+        for height in [160.0, 380.0] {
+            let mut s = State::default();
+            crate::fixtures::github_widget(&mut s);
+            let mut rt = rune::Runtime::new(
+                s,
+                |s, cx| {
+                    let (w, h) = cx.window_size();
+                    col().w_full().h_full().padding(12.0).child(body(
+                        s,
+                        &crate::theme::kit(false),
+                        "fixture-github",
+                        "github",
+                        [w, h],
+                    ))
+                },
+                (300.0, height),
+                rune::Env::new(false, 1.0),
+            );
+            rt.frame(0.0);
+            rt.settle_all();
+            rt.frame(0.0);
+            let top = |rt: &rune::Runtime<State>, key: &str| rt.presented(key).unwrap().0[1];
+            let search = top(&rt, "github-pr-search");
+            let card = top(&rt, "widget-card-r.0");
+            rt.wheel(150.0, height - 32.0, -90.0);
+            rt.frame(0.0);
+            rt.settle_all();
+            rt.frame(0.0);
+            assert!(top(&rt, "widget-card-r.0") < card);
+            assert_eq!(top(&rt, "github-pr-search") == search, height > 200.0);
+        }
+    }
 
     #[test]
     fn pr_rows_follow_repository_page_scope_filter_and_feed_updates() {
@@ -2800,7 +2883,7 @@ mod tests {
             // Reading the same rows twice does not replace the borrowed tree.
             let same = project_stack(s, idx, path, &picked, &s.panel_cache[path]);
             assert!(std::ptr::eq(&*view, &*same));
-            view["c"][0]["c"][0]["c"][0]["p"]["title"].clone()
+            view.stack["c"][0]["c"][0]["c"][0]["p"]["title"].clone()
         };
         assert_eq!(show(&s, 0, "page1"), "First");
         assert_eq!(show(&s, 0, "page2"), "Second");
@@ -2834,8 +2917,8 @@ mod tests {
         };
         for (idx, path) in ["personal", TEAM_FEED].into_iter().enumerate() {
             let render = |s: &State, expected: &str| {
-                let stack = project_stack(s, idx, path, &picked, &s.panel_cache[path]);
-                assert_eq!(stack["c"][0]["c"][0]["c"][0]["p"]["title"], expected);
+                let feed = project_stack(s, idx, path, &picked, &s.panel_cache[path]);
+                assert_eq!(feed.stack["c"][0]["c"][0]["c"][0]["p"]["title"], expected);
                 s.connector_widgets.pr_cards[idx]
                     .borrow()
                     .as_ref()
@@ -2955,6 +3038,7 @@ mod tests {
                     &crate::theme::kit(false),
                     "fixture-github",
                     "github",
+                    [360.0, 480.0],
                 ))
             },
             (320.0, 480.0),
@@ -3445,7 +3529,7 @@ mod tests {
             s,
             |s, _| {
                 let k = crate::theme::kit(false);
-                calendar(s, &k, "cal-1", "calendar")
+                body(s, &k, "cal-1", "calendar", [380.0, 280.0])
             },
             (380.0, 280.0),
             rune::Env::new(false, 1.0),
@@ -3671,7 +3755,9 @@ mod tests {
         assert_eq!(cards.len(), 1);
         assert!(cards[0]["p"]["fold"].is_string());
         let row = &cards[0]["c"][0]["c"][0]["p"];
-        assert_eq!(row["notes"][0], json!([tr("视频会议"), "iris"]));
+        assert_eq!(cards[0]["c"][0]["p"]["lined"], true);
+        assert!(row["meta"].as_str().unwrap().ends_with(&tr("视频会议")));
+        assert!(row["notes"].is_null());
         assert!(row["calendar_event"].is_object());
         assert!(open(&mut s, "cal", row));
         assert_eq!(s.panel.as_deref(), Some(calendar::CARD));
@@ -3852,7 +3938,15 @@ mod tests {
 
         let mut rt = rune::Runtime::new(
             s,
-            |s, _| calendar(s, &crate::theme::kit(false), "cal-1", "calendar"),
+            |s, _| {
+                body(
+                    s,
+                    &crate::theme::kit(false),
+                    "cal-1",
+                    "calendar",
+                    [380.0, 280.0],
+                )
+            },
             (380.0, 320.0),
             rune::Env::new(false, 1.0),
         );

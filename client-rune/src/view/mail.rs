@@ -519,12 +519,18 @@ pub(super) fn drop_into_draft(s: &mut State, id: &str, attach: impl FnOnce(&mut 
     open_card(s);
 }
 
-pub(super) fn widget(state: &State, k: &Kit, id: &str) -> El {
+pub(super) fn widget(state: &State, k: &Kit, id: &str, [width, height]: [f32; 2]) -> El {
     let fallback = MailUi::default();
     let mut view = View::new(state, Some(id.to_owned()), false, &fallback);
     view.docked = true;
     let header = super::island_dock::drag_header(state, head(&view, k, id), id);
     let island = id.to_owned();
+    let mut tools = signed_in(&view).then(|| list_tools(&view, k, width).px(12.0).pt(4.0));
+    // Multi-select can grow to several rows. Keep the whole pane scrollable then,
+    // and when the user stacks the mailbox in a very short space.
+    let pinned = height >= 260.0 && view.mail.mailbox().is_some_and(|b| !b.selecting);
+    let fixed = if pinned { tools.take() } else { None };
+    let gap = if fixed.is_some() { 8.0 } else { 4.0 };
     let body = col()
         .grow(1.0)
         .min_h(0.0)
@@ -535,8 +541,9 @@ pub(super) fn widget(state: &State, k: &Kit, id: &str) -> El {
             s.mail_bottoms.insert(island.clone(), y + h);
             tx.live_only();
         })
-        .child(panel_body(&view, k).px(12.0).pt(4.0).pb(12.0));
-    let body = super::parts::scrollbar(k, body);
+        .children(tools)
+        .child(panel_body(&view, k).px(12.0).pt(gap).pb(12.0));
+    let body = super::parts::bare_scrollbar(k, body);
     let target = id.to_owned();
     let scope = view.mail.scope();
     col()
@@ -553,6 +560,7 @@ pub(super) fn widget(state: &State, k: &Kit, id: &str) -> El {
         .h_full()
         .min_h(0.0)
         .child(header)
+        .children(fixed)
         .child(body)
 }
 
@@ -967,7 +975,8 @@ fn head(s: &View<'_>, k: &Kit, id: &str) -> El {
             .role("heading")
             .font(crate::theme::title_font(s, k))
             .color(k.c.text_base)
-            .max_lines(1)
+            .help(name.to_owned())
+            .truncate()
             .grow(1.0)
             .min_w(0.0),
     );
@@ -2294,10 +2303,10 @@ fn folder_tab(
     super::tabs::compact(k, &key, &name, glyph, selected, disabled, view.action(pick))
 }
 
-fn list(s: &View<'_>, k: &Kit) -> El {
+fn list_tools(s: &View<'_>, k: &Kit, pane_w: f32) -> El {
     let b = s.mail.mailbox().unwrap();
     let blocked = s.mail.busy || !s.ready || s.mail.session.is_none();
-    let mut body = col().key("mail-folder-body").w_full().gap(12.0);
+    let mut body = col().key("mail-folder-body").w_full().gap(8.0);
     // The four everyday boxes and the folders pinned beside them are tabs; every other folder
     // (Notes, Junk, labels, a Sent with a name of its own) waits under Other folders at the end.
     let shown = tab_folders(b);
@@ -2478,14 +2487,13 @@ fn list(s: &View<'_>, k: &Kit) -> El {
         ));
     }
     body = body.child(search_bar);
-    let starred_only = b.filter == Filter::Starred;
-    let visible_count = b.page().map_or(0, |page| {
-        page.list
-            .iter()
-            .filter(|item| !starred_only || item.flagged == Some(true))
-            .count()
+    let empty = b.page().is_none_or(|page| {
+        if b.filter == Filter::Starred {
+            !page.list.iter().any(|item| item.flagged == Some(true))
+        } else {
+            page.list.is_empty()
+        }
     });
-    let empty = visible_count == 0;
     if !b.pop() {
         let tools = if b.selecting {
             let none = blocked || b.selected.is_empty();
@@ -2617,29 +2625,6 @@ fn list(s: &View<'_>, k: &Kit) -> El {
                 .child(actions.flex_wrap())
         } else {
             const STRIP: &str = "mail-filters";
-            let pane_w = if super::island_dock::narrow(s) {
-                super::island_dock::window_width(s)
-            } else if !s.docked {
-                super::island_dock::window_width(s).min(720.0)
-            } else {
-                let box_ = super::island_dock::geometry(s);
-                let primary = box_.right - box_.left;
-                let in_second = s.mail.current.as_deref().is_some_and(|id| {
-                    s.island_dock
-                        .layout
-                        .columns
-                        .get(1)
-                        .is_some_and(|column| column.iter().any(|item| item == id))
-                });
-                if in_second {
-                    let secondary =
-                        (super::island_dock::width(s) - primary - super::island_dock::PANEL_GAP)
-                            .max(0.0);
-                    if secondary > 0.0 { secondary } else { primary }
-                } else {
-                    primary
-                }
-            };
             let iconic = pane_w < 270.0 + (s.font_size - 14.0).max(0.0) * 10.0;
             let mut filters = super::tabs::choices(k, STRIP, "筛选");
             for (filter, label, glyph) in [
@@ -2685,6 +2670,13 @@ fn list(s: &View<'_>, k: &Kit) -> El {
         };
         body = body.child(tools);
     }
+    body
+}
+
+fn list(s: &View<'_>, k: &Kit) -> El {
+    let b = s.mail.mailbox().unwrap();
+    let body = col().w_full().gap(8.);
+    let starred_only = b.filter == Filter::Starred;
     let Some(page) = b.page() else {
         if s.mail.error.is_some() {
             return body;
@@ -2696,6 +2688,14 @@ fn list(s: &View<'_>, k: &Kit) -> El {
                 .label(tr("正在读取邮件"))
                 .instant_changes(),
         );
+    };
+    let visible_count = if starred_only {
+        page.list
+            .iter()
+            .filter(|item| item.flagged == Some(true))
+            .count()
+    } else {
+        page.list.len()
     };
     if visible_count == 0 && !(starred_only && page.more) {
         let empty_label = if !b.query.is_empty() {
@@ -2818,6 +2818,15 @@ fn list(s: &View<'_>, k: &Kit) -> El {
                 .map(|item| mail_row(s, k, item))
                 .collect(),
         )
+    };
+    let list = if visible_count > 0 {
+        crate::theme::card(k)
+            .key("mail-messages")
+            .px(8.0)
+            .py(4.0)
+            .child(list)
+    } else {
+        list
     };
     let mut rows = col().w_full().gap(4.0).instant_changes().child(list);
     if page.more {
