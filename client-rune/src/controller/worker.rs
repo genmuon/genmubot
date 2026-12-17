@@ -314,6 +314,28 @@ struct Chat {
     live_etag: Option<(String, String)>,
 }
 
+/// The task, block index and delta type of a streamed content delta without an error. The chat
+/// reads only the text of a text delta, so adjacent deltas with one key render as one delta
+/// carrying their joined text.
+fn delta_key(entry: &Value) -> Option<(&str, i64, &str)> {
+    let data = &entry["event"]["data"];
+    let frame = &data["event"];
+    let delta = &frame["delta"];
+    let kind = delta["type"].as_str()?;
+    let clean = |value: &Value| {
+        ["is_error", "error", "errors"]
+            .iter()
+            .all(|key| value[*key].is_null())
+    };
+    (entry["event"]["kind"] == "output"
+        && data["type"] == "stream_event"
+        && frame["type"] == "content_block_delta"
+        && clean(data)
+        && clean(frame)
+        && (kind != "text_delta" || delta["text"].is_string()))
+    .then_some((entry["task_id"].as_str()?, frame["index"].as_i64()?, kind))
+}
+
 impl Chat {
     fn path(&self, bot: &str, thread: Option<&str>, before: bool) -> Option<String> {
         let tab = thread
@@ -405,6 +427,11 @@ impl Chat {
             // Normal pages have increasing, disjoint IDs. Only a replay needs to
             // walk the retained history. Keep the fallback for overlapping pages.
             let id = |v: &Value| v["id"].as_i64();
+            // A folded delta keeps only its first frame's ID, so the check below cannot see
+            // the frames folded into it. A forward page adds only what is past the cursor.
+            if !before {
+                incoming.retain(|entry| id(entry).is_none_or(|id| id > self.cursor));
+            }
             let ordered = incoming.iter().all(|v| id(v).is_some())
                 && incoming.windows(2).all(|w| id(&w[0]) < id(&w[1]));
             let disjoint = self.entries.is_empty()
@@ -435,6 +462,8 @@ impl Chat {
             }
         }
         if before {
+            // Known limit: older pages are not folded. A chat opened mid-reply keeps one entry
+            // per frame for the part of the reply it reads back.
             incoming.append(&mut self.entries);
             self.entries = incoming;
             self.older = metadata.get("older") == Some(&Value::Bool(true));
@@ -442,8 +471,29 @@ impl Chat {
             if self.cursor == 0 {
                 self.older = metadata.get("older") == Some(&Value::Bool(true));
             }
-            self.entries.extend(incoming);
-            self.cursor = next;
+            for mut entry in incoming {
+                // Engines stream a frame per token, and every update reads every entry. A
+                // block's adjacent deltas stay one entry: the first frame, with all the text
+                // so far and the newest time.
+                if let Some(last) = self.entries.last_mut()
+                    && delta_key(last).is_some_and(|key| delta_key(&entry) == Some(key))
+                {
+                    let text = "/event/data/event/delta/text";
+                    if let (Some(Value::String(kept)), Some(more)) = (
+                        last.pointer_mut(text),
+                        entry.pointer(text).and_then(Value::as_str),
+                    ) {
+                        kept.push_str(more);
+                    }
+                    if let Some(at) = entry.get_mut("created_at") {
+                        last["created_at"] = at.take();
+                    }
+                    continue;
+                }
+                self.entries.push(entry);
+            }
+            // A stale page must not move the cursor back: what follows it is folded in already.
+            self.cursor = self.cursor.max(next);
         }
         if !before {
             let deleted = metadata.get("forgotten").and_then(Value::as_array);
@@ -524,8 +574,20 @@ impl Chat {
     }
 
     fn trim_for_park(&mut self) {
-        if self.entries.len() > MAX_PARKED_ENTRIES {
-            let drop_count = self.entries.len() - MAX_PARKED_ENTRIES;
+        // A running turn stays whole. Its frames without their prompt and message_start would
+        // come back as one empty bubble until older pages load.
+        let running = self.entries.iter().position(|entry| {
+            entry["task_id"]
+                .as_str()
+                .and_then(|id| self.tasks.get(id))
+                .is_some_and(|task| task["status"] == "running")
+        });
+        let drop_count = self
+            .entries
+            .len()
+            .saturating_sub(MAX_PARKED_ENTRIES)
+            .min(running.unwrap_or(usize::MAX));
+        if drop_count > 0 {
             self.entries.drain(..drop_count);
             self.older = true;
             let live_tasks: HashSet<&str> = self
