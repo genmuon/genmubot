@@ -183,8 +183,12 @@ pub(crate) fn guide(name: &str, projects: Option<&FsPath>) -> String {
     )
 }
 /// The cat's [`guide`]. Its tools are `ask_user`, `lookup_manual` and `report_problem` and it works
-/// with no other Bot, so of the files and tools it keeps only its memory and where attachments are.
+/// with no other Bot, so of the files and tools it keeps only its memory, where attachments are and
+/// which links to give.
 fn cat_guide(name: &str) -> String {
+    // Known limit: it goes by section headings and line openings, so a line added to the files or
+    // tools sections is dropped until it is listed here, and one added to another section is kept
+    // even if it names a tool the cat lacks; the cat's test only catches names in backticks.
     let mut text = String::new();
     for section in guide(name, None).split_inclusive("\n\n") {
         if section.starts_with("每样内容") || section.starts_with("工具：") {
@@ -192,6 +196,7 @@ fn cat_guide(name: &str) -> String {
                 !line.starts_with("- ")
                     || line.starts_with("- `MEMORY.md`")
                     || line.starts_with("- 附件")
+                    || line.starts_with("- 给用户的链接")
             }));
         } else if !section.starts_with("和别的 Bot") {
             text += section;
@@ -918,6 +923,8 @@ pub(crate) fn compact_notes<'a>(mut prompts: impl Iterator<Item = &'a mut String
             EMPTY_MEMORY.to_owned(),
             false,
         ),
+        // Known limit: the currency and language lines end at their first full-width closing
+        // parenthesis before a blank line, so a wording with one inside would be carried cut short.
         (
             "（用户看金额用".to_owned(),
             "）\n\n".to_owned(),
