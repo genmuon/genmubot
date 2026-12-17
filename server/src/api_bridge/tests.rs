@@ -1560,7 +1560,11 @@ async fn openai_block_indices_do_not_collide_when_content_precedes_reasoning_and
 
 #[tokio::test]
 async fn a_tool_input_cut_by_max_tokens_reports_the_output_limit() {
-    for protocol in [Protocol::Anthropic, Protocol::OpenAi] {
+    for (protocol, stop) in [
+        (Protocol::Anthropic, "max_tokens"),
+        (Protocol::Anthropic, "model_context_window_exceeded"),
+        (Protocol::OpenAi, "length"),
+    ] {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let received = requests.clone();
         let app = Router::new().fallback(post(move |Json(body): Json<Value>| {
@@ -1570,14 +1574,14 @@ async fn a_tool_input_cut_by_max_tokens_reports_the_output_limit() {
             async move {
                 // The first reply reaches the output limit inside the tool input.
                 let sse = match (protocol, first) {
-                    (Protocol::Anthropic, true) => concat!(
+                    (Protocol::Anthropic, true) => [
                         "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"cut\",\"name\":\"write_file\",\"input\":{}}}\n\n",
                         "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"a.txt\\\",\\\"content\\\":\\\"hel\"}}\n\n",
-                        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"}}\n\n",
-                        "data: {\"type\":\"message_stop\"}\n\n"),
-                    (Protocol::Anthropic, false) => "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"split\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n",
-                    (_, true) => "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"cut\",\"function\":{\"name\":\"write_file\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\",\\\"content\\\":\\\"hel\"}}]},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n",
-                    (_, false) => "data: {\"choices\":[{\"delta\":{\"content\":\"split\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                        &format!("data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{stop}\"}}}}\n\n"),
+                        "data: {\"type\":\"message_stop\"}\n\n"].concat(),
+                    (Protocol::Anthropic, false) => "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"split\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n".into(),
+                    (_, true) => format!("data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"cut\",\"function\":{{\"name\":\"write_file\",\"arguments\":\"{{\\\"path\\\":\\\"a.txt\\\",\\\"content\\\":\\\"hel\"}}}}]}},\"finish_reason\":\"{stop}\"}}]}}\n\ndata: [DONE]\n\n"),
+                    (_, false) => "data: {\"choices\":[{\"delta\":{\"content\":\"split\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".into(),
                 };
                 ([("content-type", "text/event-stream")], sse)
             }
@@ -1618,11 +1622,11 @@ async fn a_tool_input_cut_by_max_tokens_reports_the_output_limit() {
             .map(|s| serde_json::from_str(s).unwrap())
             .collect();
         let reply = &records.iter().find(|e| e["type"] == "user").unwrap()["message"]["content"][0];
-        assert_eq!(reply["is_error"], true, "{protocol:?}");
+        assert_eq!(reply["is_error"], true, "{stop}");
         assert_eq!(
             reply["content"],
             "Output limit reached before the tool input finished; write it in smaller parts.",
-            "{protocol:?}"
+            "{stop}"
         );
         // The model reads the same reason in its next request.
         let calls = requests.lock().unwrap();
@@ -1808,7 +1812,7 @@ async fn sse_retries_only_non_context_400s_and_scrubs_final_errors() {
     let (url, server) = spawn_mock_server(app).await;
     let client = crate::http_client::no_proxy_no_redirect();
     for (path, expected_retries, expected) in [
-        ("unsupported", 3, "API Error: 400 unsupported [REDACTED]"),
+        ("unsupported", 5, "API Error: 400 unsupported [REDACTED]"),
         ("long", 0, "API Error: 400 prompt is too long"),
         ("busy", 0, "API Error: 429 busy"),
         ("cap", 0, "API Error: 429 insufficient_quota"),
@@ -3168,63 +3172,73 @@ async fn thinking_signature_400_retries_without_replayed_thinking() {
 
 #[tokio::test]
 async fn a_relay_rejecting_64k_falls_back_to_16k_once() {
-    let requests = Arc::new(Mutex::new(Vec::new()));
-    let received = requests.clone();
-    let app = Router::new().fallback(post(move |Json(body): Json<Value>| {
-        let mut seen = received.lock().unwrap();
-        let rejected = body["max_tokens"] == 64_000;
-        seen.push(body);
-        let n = seen.len();
-        async move {
-            if rejected {
-                let error = json!({"error":{"type":"invalid_request_error","message":"max_tokens: 64000 > 32000, which is the maximum allowed number of output tokens"}});
-                return (StatusCode::BAD_REQUEST, Json(error)).into_response();
+    // One relay names the field. The other words its limit its own way.
+    for message in [
+        "max_tokens: 64000 > 32000, which is the maximum allowed number of output tokens",
+        "Requested maximum tokens exceed this model's limit of 32000",
+    ] {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let received = requests.clone();
+        let app = Router::new().fallback(post(move |Json(body): Json<Value>| {
+            let mut seen = received.lock().unwrap();
+            let rejected = body["max_tokens"] == 64_000;
+            seen.push(body);
+            let n = seen.len();
+            async move {
+                if rejected {
+                    let error = json!({"error":{"type":"invalid_request_error","message":message}});
+                    return (StatusCode::BAD_REQUEST, Json(error)).into_response();
+                }
+                let sse = if n == 2 {
+                    "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"one\",\"name\":\"read_file\",\"input\":{\"path\":\"note\"}}}\n\ndata: {\"type\":\"message_stop\"}\n\n"
+                } else {
+                    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"done\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n"
+                };
+                ([("content-type", "text/event-stream")], sse).into_response()
             }
-            let sse = if n == 2 {
-                "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"one\",\"name\":\"read_file\",\"input\":{\"path\":\"note\"}}}\n\ndata: {\"type\":\"message_stop\"}\n\n"
-            } else {
-                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"done\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n"
-            };
-            ([("content-type", "text/event-stream")], sse).into_response()
+        }));
+        let (base_url, server) = spawn_mock_server(app).await;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("note"), "found").unwrap();
+        let config = Config {
+            protocol: Protocol::Anthropic,
+            fallback_protocols: Vec::new(),
+            base_url,
+            model: "claude-opus-5-5".into(),
+            access: Access::ReadOnly,
+            offline_commands: true,
+            no_builtin_tools: false,
+            effort: Some("max".into()),
+            resume: None,
+            lease: None,
+            sessions_dir: None,
+            key_file: None,
+            blocked_loopback_ports: Vec::new(),
+        };
+        let result = execute_run(
+            &config,
+            dir.path(),
+            "read the note",
+            "fixture",
+            None,
+            crate::http_client::no_proxy_no_redirect(),
+            &mut Vec::new(),
+        )
+        .await;
+        server.abort();
+        assert_eq!(result, Ok(()), "{message}");
+        let calls = requests.lock().unwrap();
+        let limits: Vec<&Value> = calls.iter().map(|c| &c["max_tokens"]).collect();
+        assert_eq!(
+            limits,
+            [&json!(64_000), &json!(16_384), &json!(16_384)],
+            "{message}"
+        );
+        // Only the limit changed: thinking and effort stay for the rest of the run.
+        for call in &calls[1..] {
+            assert_eq!(call["thinking"]["type"], "adaptive");
+            assert_eq!(call["output_config"]["effort"], "max");
         }
-    }));
-    let (base_url, server) = spawn_mock_server(app).await;
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("note"), "found").unwrap();
-    let config = Config {
-        protocol: Protocol::Anthropic,
-        fallback_protocols: Vec::new(),
-        base_url,
-        model: "claude-opus-5-5".into(),
-        access: Access::ReadOnly,
-        offline_commands: true,
-        no_builtin_tools: false,
-        effort: Some("max".into()),
-        resume: None,
-        lease: None,
-        sessions_dir: None,
-        key_file: None,
-        blocked_loopback_ports: Vec::new(),
-    };
-    execute_run(
-        &config,
-        dir.path(),
-        "read the note",
-        "fixture",
-        None,
-        crate::http_client::no_proxy_no_redirect(),
-        &mut Vec::new(),
-    )
-    .await
-    .unwrap();
-    server.abort();
-    let calls = requests.lock().unwrap();
-    let limits: Vec<&Value> = calls.iter().map(|c| &c["max_tokens"]).collect();
-    assert_eq!(limits, [&json!(64_000), &json!(16_384), &json!(16_384)]);
-    // Only the limit changed: thinking and effort stay for the rest of the run.
-    for call in &calls[1..] {
-        assert_eq!(call["thinking"]["type"], "adaptive");
-        assert_eq!(call["output_config"]["effort"], "max");
     }
 }
 
@@ -3254,22 +3268,22 @@ fn anthropic_400_fallback_clears_one_flag_in_a_fixed_order() {
             .map(|i| FRAGMENTS[i])
             .collect::<Vec<_>>()
             .join("; ");
-        // Caching goes early on an explicit hint, and last on an opaque body error.
-        let rank = |flag: usize| {
-            if flag == 1 && fragments & 2 == 0 {
-                5
-            } else {
-                flag
-            }
+        // Caching goes early on an explicit hint, and late on an opaque body error.
+        // The larger output limit goes last when no error names max_tokens.
+        let rank = |flag: usize| match flag {
+            1 if fragments & 2 == 0 => 5,
+            2 if fragments & 4 == 0 => 6,
+            _ => flag,
         };
         for start in 0..1u32 << 5 {
-            for request in 0..1u32 << 3 {
+            for request in 0..1u32 << 4 {
                 for effort in [false, true] {
                     let on = |bits: u32, i: usize| bits >> i & 1 == 1;
                     let meta = AnthropicRequestMeta {
                         had_cache_control: on(request, 0),
                         long_output: on(request, 1),
                         had_pdf: on(request, 2),
+                        had_thinking: on(request, 3),
                     };
                     let mut compat = AnthropicCompat {
                         replay_thinking: on(start, 0),
@@ -3294,20 +3308,23 @@ fn anthropic_400_fallback_clears_one_flag_in_a_fixed_order() {
                         cleared.push(flag);
                     }
                     let case =
-                        format!("{text:?} start={start:05b} request={request:03b} effort={effort}");
+                        format!("{text:?} start={start:05b} request={request:04b} effort={effort}");
                     assert!(
                         cleared.windows(2).all(|w| rank(w[0]) < rank(w[1])),
                         "{case} {cleared:?}"
                     );
                     // A rejected signature drops replayed thinking first, with or without effort.
-                    if fragments & 1 == 1 && on(start, 0) {
+                    if fragments & 1 == 1 && on(start, 0) && meta.had_thinking {
                         assert_eq!(cleared.first(), Some(&0), "{case}");
                     }
                     // Effort goes only when it was sent, and a feature only when the request had it.
                     assert!(effort || !cleared.contains(&3), "{case}");
+                    assert!(meta.had_thinking || !cleared.contains(&0), "{case}");
                     assert!(meta.had_cache_control || !cleared.contains(&1), "{case}");
                     assert!(meta.long_output || !cleared.contains(&2), "{case}");
                     assert!(meta.had_pdf || !cleared.contains(&4), "{case}");
+                    // A request that carried 64,000 is retried at the default before giving up.
+                    assert!(!(meta.long_output && compat.long_output), "{case}");
                 }
             }
         }
@@ -4372,6 +4389,9 @@ async fn api_bridge_subagent_caps_usage_on_error_and_reactive_400_compaction() {
         // Must NOT have stripped thinking or cache_control on context-length 400!
         assert!(reqs2[3].get("thinking").is_some());
         assert!(reqs2[3]["system"].to_string().contains("cache_control"));
+        // Some relays count the output limit against the window, so the retry asks for less.
+        assert_eq!(reqs2[2]["max_tokens"], 64_000);
+        assert_eq!(reqs2[3]["max_tokens"], 16_384);
     }
     handle2.abort();
 

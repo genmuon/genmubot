@@ -1074,6 +1074,7 @@ pub(crate) struct StepOutcome<U> {
     pub(crate) usage: U,
     pub(crate) malformed_tools: BTreeMap<String, String>,
     /// The reply stopped at the output limit, so its last tool input may be cut.
+    // Known limit: only a cut tool input reports it. A cut text answer is not flagged yet.
     pub(crate) truncated: bool,
 }
 

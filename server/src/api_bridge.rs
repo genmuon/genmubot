@@ -1102,6 +1102,7 @@ struct AnthropicRequestMeta {
     had_pdf: bool,
     had_cache_control: bool,
     long_output: bool,
+    had_thinking: bool,
 }
 
 fn is_cacheable_anthropic_block(block: &Value) -> bool {
@@ -1139,6 +1140,11 @@ fn build_anthropic_request_body(
         compat.pdf_documents,
         compat.replay_thinking,
     );
+    let had_thinking = messages
+        .iter()
+        .filter_map(|m| m["content"].as_array())
+        .flatten()
+        .any(|b| b["type"] == "thinking");
     let mut had_cache_control = false;
     if compat.cache_control {
         for user_msg in messages.iter_mut().rev().filter(|m| m["role"] == "user") {
@@ -1237,6 +1243,7 @@ fn build_anthropic_request_body(
             had_pdf,
             had_cache_control,
             long_output,
+            had_thinking,
         },
     )
 }
@@ -1250,7 +1257,11 @@ fn choose_anthropic_400_fallback(
     let lower = err_body.to_ascii_lowercase();
     // A replayed thinking block no longer matches the edited history. Resend once
     // without earlier thinking, before the broad `thinking` check below drops effort.
-    if compat.replay_thinking && lower.contains("signature") && lower.contains("thinking") {
+    if meta.had_thinking
+        && compat.replay_thinking
+        && lower.contains("signature")
+        && lower.contains("thinking")
+    {
         compat.replay_thinking = false;
         return true;
     }
@@ -1283,6 +1294,12 @@ fn choose_anthropic_400_fallback(
     // narrow case only, retry without the hint, preserving the user's input.
     if meta.had_cache_control && compat.cache_control && lower.contains("invalid request body") {
         compat.cache_control = false;
+        return true;
+    }
+    // Known limit: a relay's output cap is guessed from its 400. Any other rejection of a
+    // 64,000 request also retries once at the default, which then holds for the whole run.
+    if meta.long_output && compat.long_output {
+        compat.long_output = false;
         return true;
     }
     false
@@ -1322,7 +1339,7 @@ async fn send_sse<Compat, Meta>(
                 let detail = extract_error_message(&text, api_key);
                 return Err(CallError::ContextLength(format!("API Error: 400 {detail}")));
             }
-            if retries < 3 && fallback(compat, meta, &text) {
+            if retries < 5 && fallback(compat, meta, &text) {
                 retries += 1;
                 continue;
             }
@@ -1631,7 +1648,10 @@ async fn call_anthropic(
 
     let mut outcome = ApiStepOutcome {
         usage,
-        truncated: stop_reason.as_deref() == Some("max_tokens"),
+        truncated: matches!(
+            stop_reason.as_deref(),
+            Some("max_tokens" | "model_context_window_exceeded")
+        ),
         ..Default::default()
     };
     for (_, acc) in blocks {
@@ -1944,6 +1964,9 @@ impl ProviderAdapter for ApiAdapter<'_> {
     }
 
     fn compact_emergency(&mut self) -> bool {
+        // Some relays count max_tokens against the window or word an output cap like a
+        // context error, so the request after compaction asks for the default.
+        self.anthropic_compat.long_output = false;
         compact_turns_emergency(&mut self.turns, self.prefix_bytes, &self.active_attachments)
     }
 
