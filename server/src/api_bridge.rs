@@ -779,7 +779,6 @@ fn build_anthropic_messages(
     turns: &[Turn],
     active_attachments: &[crate::bridge_extras::InlineAttachment],
     include_pdf: bool,
-    replay_thinking: bool,
 ) -> (Vec<Value>, bool) {
     let mut messages = Vec::new();
     let mut had_pdf = false;
@@ -820,7 +819,7 @@ fn build_anthropic_messages(
                     ContentBlock::Thinking {
                         thinking,
                         signature: Some(sig),
-                    } if replay_thinking && !sig.is_empty() => {
+                    } if !sig.is_empty() => {
                         content.push(json!({
                             "type": "thinking",
                             "thinking": thinking,
@@ -1125,6 +1124,14 @@ fn is_cacheable_anthropic_block(block: &Value) -> bool {
     }
 }
 
+/// Removes every thinking block from the history.
+fn drop_thinking(turns: &mut [Turn]) {
+    for step in turns.iter_mut().flat_map(|turn| &mut turn.steps) {
+        step.assistant
+            .retain(|b| !matches!(b, ContentBlock::Thinking { .. }));
+    }
+}
+
 fn build_anthropic_request_body(
     model: &str,
     system: &str,
@@ -1134,12 +1141,13 @@ fn build_anthropic_request_body(
     effort: Option<&str>,
     compat: AnthropicCompat,
 ) -> (Value, AnthropicRequestMeta) {
-    let (mut messages, had_pdf) = build_anthropic_messages(
-        turns,
-        active_attachments,
-        compat.pdf_documents,
-        compat.replay_thinking,
-    );
+    // Only the retry after a rejected signature copies the history, without earlier thinking.
+    let mut turns = std::borrow::Cow::Borrowed(turns);
+    if !compat.replay_thinking {
+        drop_thinking(turns.to_mut());
+    }
+    let (mut messages, had_pdf) =
+        build_anthropic_messages(&turns, active_attachments, compat.pdf_documents);
     let had_thinking = messages
         .iter()
         .filter_map(|m| m["content"].as_array())
@@ -2036,10 +2044,7 @@ impl ProviderAdapter for ApiAdapter<'_> {
             if !self.anthropic_compat.replay_thinking {
                 // The call succeeded without earlier thinking. Drop all of it, thinking-only
                 // steps included, so later calls send the new blocks after the same messages.
-                for step in self.turns.iter_mut().flat_map(|turn| &mut turn.steps) {
-                    step.assistant
-                        .retain(|b| !matches!(b, ContentBlock::Thinking { .. }));
-                }
+                drop_thinking(&mut self.turns);
                 self.anthropic_compat.replay_thinking = true;
             }
             let step_text: String = outcome

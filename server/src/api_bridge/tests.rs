@@ -1433,7 +1433,7 @@ fn anthropic_messages_never_emit_consecutive_user_roles_after_unsigned_thinking(
             steps: Vec::new(),
         },
     ];
-    let (messages, had_pdf) = build_anthropic_messages(&turns, &[], true, true);
+    let (messages, had_pdf) = build_anthropic_messages(&turns, &[], true);
     assert!(!had_pdf);
     for pair in messages.windows(2) {
         assert_ne!(
@@ -3157,9 +3157,15 @@ async fn thinking_signature_400_retries_without_replayed_thinking() {
         assert!(signatures(2).is_empty());
         // A block returned after the retry is replayed as usual.
         assert_eq!(signatures(3), ["sig_new"]);
-        // The retry keeps the requested effort.
+        // The retry keeps the requested effort and drops nothing but the replayed thinking.
         assert_eq!(calls[2]["output_config"]["effort"], json!(effort));
-        assert_eq!(calls[2]["thinking"], calls[1]["thinking"]);
+        let mut without_thinking = calls[1].clone();
+        for message in without_thinking["messages"].as_array_mut().unwrap() {
+            if let Some(blocks) = message["content"].as_array_mut() {
+                blocks.retain(|b| b["type"] != "thinking");
+            }
+        }
+        assert_eq!(calls[2], without_thinking, "{effort:?}");
         // Later turns resume without the rejected block.
         let first: Value =
             serde_json::from_slice(out.split(|b| *b == b'\n').next().unwrap()).unwrap();
@@ -3603,7 +3609,7 @@ fn compact_turns_for_budget_pass1_and_pass2_preserve_protocol_invariants() {
     assert!(many_turns[2].user.starts_with("Turn 4:"));
 
     // Verify Anthropic role alternation & OpenAI message structure stay 100% valid!
-    let (anth_msgs, _) = build_anthropic_messages(&many_turns, &[], false, true);
+    let (anth_msgs, _) = build_anthropic_messages(&many_turns, &[], false);
     assert_eq!(anth_msgs.len(), 6);
     for (idx, msg) in anth_msgs.iter().enumerate() {
         let expected = if idx % 2 == 0 { "user" } else { "assistant" };
@@ -4086,7 +4092,7 @@ fn api_bridge_pass2_non_destructive_at_len_3_and_compacts_single_turn_inputs_thi
     assert_eq!(single_turn[1].steps.len(), 2);
 
     // Verify valid Anthropic & OpenAI message alternation and 1-to-1 tool pairing!
-    let (anth, _) = build_anthropic_messages(&single_turn, &[], false, true);
+    let (anth, _) = build_anthropic_messages(&single_turn, &[], false);
     for (i, m) in anth.iter().enumerate() {
         let expected = if i % 2 == 0 { "user" } else { "assistant" };
         assert_eq!(m["role"], expected, "anthropic role mismatch at {i}");
