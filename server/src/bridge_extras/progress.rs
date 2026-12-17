@@ -195,7 +195,12 @@ pub(crate) async fn timed<F: Future>(future: F) -> (F::Output, f64) {
 
 /// Keep confirmation fields even when the middle of a large response is dropped.
 /// The excerpt remains quoted data, never a new instruction or proof of success.
+/// The hint a failed round appended is left out, so the result's own tail stays.
 pub(crate) fn excerpt(text: &str) -> String {
+    let text = [REVISE, CHANGE]
+        .into_iter()
+        .find_map(|hint| text.strip_suffix(&format!("\n\n[{hint}]")))
+        .unwrap_or(text);
     let mut short = super::compact_tool_output(text, 320);
     if text.len() > 320 && text.trim_start().starts_with('{') {
         if let Ok(Value::Object(fields)) = serde_json::from_str::<Value>(text) {
@@ -221,6 +226,19 @@ pub(crate) fn excerpt(text: &str) -> String {
         }
     }
     short
+}
+
+/// A Gemini response as text for an excerpt, without the hint a failed round
+/// added to it. A tool's own `hint` field is kept.
+pub(crate) fn without_hint(response: &Value) -> String {
+    match (response, response["hint"].as_str()) {
+        (Value::Object(fields), Some(REVISE | CHANGE)) => {
+            let mut fields = fields.clone();
+            fields.remove("hint");
+            Value::Object(fields).to_string()
+        }
+        _ => response.to_string(),
+    }
 }
 
 /// Keep the latest *reported* plan at the head of a bounded tool summary.
@@ -353,6 +371,33 @@ mod tests {
         let compact = excerpt(&text);
         assert!(compact.len() < 512 && compact.contains("mid-confirmation"));
         assert!(compact.contains("文") && compact.contains("界"));
+    }
+
+    proptest! {
+        // Compaction quotes an older result without the hint its failed round
+        // added, so an error keeps its tail and a JSON result keeps its fields.
+        // A Gemini tool's own `hint` field is kept.
+        #[test]
+        fn a_progress_hint_never_changes_an_excerpt(
+            text in prop_oneof![
+                any::<String>(),
+                ".{0,900}".prop_map(|log| format!("{log}\ntest result: FAILED\n[exit code: 101]")),
+                ".{0,900}".prop_map(|log| json!({"log":log,"receipt":"r-42","status":"executed"}).to_string()),
+            ],
+            own_hint in prop::option::of(any::<String>()),
+        ) {
+            let mut response = json!({"exit_code":1,"stderr":&text});
+            if let Some(own) = own_hint {
+                response["hint"] = json!(own);
+            }
+            for hint in [REVISE, CHANGE] {
+                prop_assert_eq!(excerpt(&format!("{text}\n\n[{hint}]")), excerpt(&text));
+                // Stored as the Gemini runner does, where a tool's own `hint` wins.
+                let mut hinted = response.clone();
+                hinted.as_object_mut().unwrap().entry("hint").or_insert(hint.into());
+                prop_assert_eq!(without_hint(&hinted), response.to_string());
+            }
+        }
     }
 
     #[test]

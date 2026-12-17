@@ -1532,6 +1532,52 @@ fn compact_gemini_contents_for_budget_pass1_and_pass2_preserve_pairing() {
     }
 }
 
+#[test]
+fn gemini_compaction_quotes_a_failed_round_without_its_progress_hint() {
+    // `hint` sorts before `stderr`, so it would fill the head of an excerpt.
+    let failed = json!({
+        "exit_code": 101,
+        "stderr": format!("error[E0425]: cannot find value `total`\n{}", "  = note: context\n".repeat(60)),
+        "stdout": "",
+        "truncated": false,
+    });
+    let mut hinted = failed.clone();
+    hinted["hint"] = json!(progress::REVISE);
+    let compact = |response: &Value| {
+        let mut contents = vec![json!({"role":"user","parts":[{"text":"Fix the build"}]})];
+        for (name, response) in [
+            ("run_command", response.clone()),
+            ("read_file", json!({"content":"a"})),
+            ("read_file", json!({"content":"b"})),
+        ] {
+            contents
+                .push(json!({"role":"model","parts":[{"functionCall":{"name":name,"args":{}}}]}));
+            contents.push(json!({"role":"user","parts":[{"functionResponse":{"name":name,"response":response}}]}));
+        }
+        // Pass 1 shrinks the oldest result, and nothing is folded.
+        assert!(compact_gemini_contents_for_budget(&mut contents, 600));
+        assert_eq!(contents.len(), 7);
+        contents[2]["parts"][0]["functionResponse"]["response"].take()
+    };
+    let (plain, with_hint) = (compact(&failed), compact(&hinted));
+    assert!(plain["excerpt"].as_str().unwrap().contains("error[E0425]"));
+    assert_eq!(with_hint["excerpt"], plain["excerpt"]);
+    assert_eq!(with_hint["original_bytes"], hinted.to_string().len());
+
+    // A step summary quotes it the same way, but keeps a tool's own `hint`.
+    let summary = |response: &Value| {
+        summarize_gemini_tool_steps(
+            &[
+                json!({"role":"model","parts":[{"functionCall":{"name":"run_command","args":{}}}]}),
+                json!({"role":"user","parts":[{"functionResponse":{"name":"run_command","response":response}}]}),
+            ],
+            None,
+        )
+    };
+    assert_eq!(summary(&hinted), summary(&failed));
+    assert!(summary(&json!({"hint":"Try a broader pattern."})).contains("Try a broader pattern."));
+}
+
 #[tokio::test]
 async fn gemini_spawn_subagent_runs_concurrent_readonly_subagents_and_rolls_up_usage() {
     let workspace = tempfile::tempdir().unwrap();

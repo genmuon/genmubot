@@ -1670,7 +1670,7 @@ fn append_gemini_entries(entries: &[Value], summary: &mut String, mut model: Opt
                     if result["compacted"] == true {
                         progress::observation(summary, result["excerpt"].as_str().unwrap_or(""));
                     } else if result.get("error").is_none() {
-                        progress::observation(summary, &result.to_string());
+                        progress::observation(summary, &progress::without_hint(result));
                     }
                 }
             }
@@ -1802,7 +1802,7 @@ pub(crate) fn compact_gemini_contents_inner(
                 *resp = json!({
                     "compacted": true,
                     "original_bytes": serialized.len(),
-                    "excerpt": progress::excerpt(&serialized),
+                    "excerpt": progress::excerpt(&progress::without_hint(resp)),
                 });
                 compacted = true;
             }

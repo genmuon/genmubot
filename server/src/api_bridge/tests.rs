@@ -3028,7 +3028,9 @@ proptest! {
             for ((id, text), (want, hinted)) in results.into_iter().zip(&expected) {
                 prop_assert_eq!(id, want);
                 prop_assert_eq!(text.matches(progress::REVISE).count(), usize::from(*hinted));
-                prop_assert_eq!(text.ends_with(&format!("\n\n{}", progress::REVISE)), *hinted);
+                prop_assert_eq!(text.ends_with(&format!("\n\n[{}]", progress::REVISE)), *hinted);
+                // Compaction quotes the result without the hint.
+                prop_assert!(!progress::excerpt(text).contains(progress::REVISE));
             }
         }
     }

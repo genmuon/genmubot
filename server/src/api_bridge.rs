@@ -2119,7 +2119,9 @@ impl ProviderAdapter for ApiAdapter<'_> {
         hint: Option<&'static str>,
     ) {
         if let (Some(hint), Some(last)) = (hint, records.last_mut()) {
-            last.content = format!("{}\n\n{hint}", last.content);
+            // Bracketed like the runtime's other suffixes, so it reads as a note, not file text.
+            // `progress::excerpt` strips this exact form.
+            last.content = format!("{}\n\n[{hint}]", last.content);
         }
         if let Some(current) = self.turns.last_mut() {
             current.steps.push(Step {
