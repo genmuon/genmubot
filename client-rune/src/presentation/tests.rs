@@ -1107,35 +1107,55 @@ fn a_run_cut_off_by_a_restart_says_so_and_can_be_retried() {
 fn ending_notes_for_every_failed_stopped_interrupted_combination() {
     let foreign = "Error: EACCES: permission denied, open '/Users/someone/.claude/settings.json'";
     let server = "执行节点不在线。";
-    for case in 0..64u8 {
-        let [failed, stopped, interrupted, ran, server_line, latest] =
-            std::array::from_fn(|bit| case & (1 << bit) != 0);
+    for case in 0..128u8 {
+        let [
+            failed,
+            stopped,
+            interrupted,
+            ran,
+            server_line,
+            latest,
+            marked,
+        ] = std::array::from_fn(|bit| case & (1 << bit) != 0);
         let said = if server_line { server } else { foreign };
-        let mut entries = vec![prompt(1, "t", "Tidy up the settings")];
+        // What the server writes: every message is queued first, and Stop marks the run it
+        // halts before it looks at its status, so a queued run gets the mark as well.
+        let mut entries = vec![
+            prompt(1, "t", "Tidy up the settings"),
+            event(2, "t", "queued", json!({"message":"Bot message saved"})),
+        ];
         if ran {
-            entries.push(event(2, "t", "running", json!({"provider":"claude"})));
+            entries.push(event(3, "t", "running", json!({"provider":"claude"})));
         }
         if interrupted {
             entries.push(event(
-                3,
+                4,
                 "t",
                 "interrupted",
                 json!({"message":"Server restarted; send a new message to continue"}),
             ));
         }
+        if stopped && marked {
+            entries.push(event(
+                5,
+                "t",
+                "delegation_stopped",
+                json!({"message":"Source and delegated work stopped by the owner"}),
+            ));
+        }
         if stopped {
             entries.push(event(
-                4,
+                6,
                 "t",
                 "stopped",
                 json!({"message":"Stopped by user"}),
             ));
         }
         if failed {
-            entries.push(event(5, "t", "failed", json!({"message":said})));
+            entries.push(event(7, "t", "failed", json!({"message":said})));
         }
         if !latest {
-            entries.push(prompt(6, "next", "One more look"));
+            entries.push(prompt(8, "next", "One more look"));
         }
         let rows = bubbles(&entries, &[]);
         let reply = rows
@@ -1154,13 +1174,13 @@ fn ending_notes_for_every_failed_stopped_interrupted_combination() {
             (t("已停止", &[]), Value::Null)
         } else {
             // Nothing ended, or a run stopped while still queued: it never started.
-            assert!(field("end_note").is_null(), "{case:06b} {rows:?}");
+            assert!(reply.is_none(), "{case:07b} {rows:?}");
             continue;
         };
-        assert_eq!(field("end_note"), json!(note), "{case:06b}");
-        assert_eq!(field("end_detail"), detail, "{case:06b}");
-        assert_eq!(field("failed"), json!(failed || interrupted), "{case:06b}");
-        assert_eq!(field("retryable"), json!(latest), "{case:06b}");
+        assert_eq!(field("end_note"), json!(note), "{case:07b}");
+        assert_eq!(field("end_detail"), detail, "{case:07b}");
+        assert_eq!(field("failed"), json!(failed || interrupted), "{case:07b}");
+        assert_eq!(field("retryable"), json!(latest), "{case:07b}");
     }
 }
 

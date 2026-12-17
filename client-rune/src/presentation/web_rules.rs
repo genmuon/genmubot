@@ -777,14 +777,18 @@ pub fn ending(records: &[&Value]) -> Option<Ending> {
     // failed, those steps say why.
     let ended_failed = after.iter().any(|entry| kind(entry) == "failed");
     let interrupted = !ended_failed && after.iter().any(|entry| kind(entry) == "interrupted");
-    // A run stopped while still queued never started: it left nothing but its queue places.
-    // Any other event says it did, even when its `running` event is on an older page.
+    // A run stopped while still queued never started: all it has is its `queued` event and what
+    // Stop wrote, which marks every run it halts `delegation_stopped`, queued ones included. Any
+    // other event says the run started, even when its `running` event is on an older page.
     let stopped = !ended_failed
         && !interrupted
         && after.iter().any(|entry| kind(entry) == "stopped")
-        && records
-            .iter()
-            .any(|entry| !matches!(kind(entry), "" | "queued" | "stopped"));
+        && records.iter().any(|entry| {
+            !matches!(
+                kind(entry),
+                "" | "queued" | "delegation_stopped" | "stopped"
+            )
+        });
     let failures = after
         .iter()
         .filter(|entry| ended_failed && failed(entry))
