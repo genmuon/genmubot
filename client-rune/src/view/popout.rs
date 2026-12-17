@@ -63,6 +63,7 @@ pub(super) fn shared_window(
 ) -> SharedWindowSpec<State> {
     let spec = SharedWindowSpec::new(key, title, size, view)
         .poll(poll)
+        .on_key(super::zoom_key)
         .on_focus(focused);
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     let spec = spec.on_popup_menu(context_menu::open_popup);

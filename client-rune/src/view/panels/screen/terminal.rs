@@ -512,6 +512,7 @@ pub(super) fn page(s: &State, k: &Kit, docked: bool) -> El {
         k,
         rune::text_input(&term.keyboard, style)
             .key("terminal-keyboard")
+            .label(tr("终端"))
             .without_field_menu()
             .w_full()
             .min_h(0.0)
