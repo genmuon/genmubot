@@ -636,7 +636,7 @@ fn status_for_plain_cause(vendor: bool, status: Option<u16>) -> Option<u16> {
     status.filter(|&code| vendor || matches!(code, 401 | 403 | 429 | 500..=599))
 }
 
-fn failure_reason(entry: &Value, vendor: bool) -> (String, Option<u16>) {
+fn failure_reason(entry: &Value, vendor: bool, foreign: &mut Vec<String>) -> (String, Option<u16>) {
     let value = envelope(&entry["event"]["data"]).unwrap_or(Value::Null);
     if value["type"] == "result" && value["subtype"] == "error_no_progress" {
         return (
@@ -712,7 +712,20 @@ fn failure_reason(entry: &Value, vendor: bool) -> (String, Option<u16>) {
         .chars()
         .take(300)
         .collect();
-    (genmubot_client_core::i18n::t_server(&first), None)
+    let shown = genmubot_client_core::i18n::t_server(&first);
+    // The server writes its own lines in Chinese, and the dictionary translates the ones it
+    // knows. Anything else is an engine's or a CLI's own words: details, not the reason.
+    // Known limit: a foreign line that quotes Chinese, such as a path, still reads as a reason.
+    let chinese = first
+        .chars()
+        .any(|ch| ('\u{4E00}'..='\u{9FFF}').contains(&ch));
+    if shown == first && !first.is_empty() && !chinese {
+        if !foreign.contains(&first) {
+            foreign.push(first);
+        }
+        return (String::new(), None);
+    }
+    (shown, None)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -728,8 +741,12 @@ pub struct Ending {
     /// Details of the last automatic fallback during this turn, if any.
     pub fallback: Option<FallbackNotice>,
     pub reasons: Vec<String>,
+    /// Failure lines an engine or CLI wrote in its own words, kept out of `reasons`.
+    pub detail: Vec<String>,
     /// Genmubot stopped or restarted under the run (the server's `interrupted` event).
     pub interrupted: bool,
+    /// Someone stopped the run after it had started.
+    pub stopped: bool,
 }
 
 pub fn ending(records: &[&Value]) -> Option<Ending> {
@@ -760,14 +777,23 @@ pub fn ending(records: &[&Value]) -> Option<Ending> {
     // failed, those steps say why.
     let ended_failed = after.iter().any(|entry| kind(entry) == "failed");
     let interrupted = !ended_failed && after.iter().any(|entry| kind(entry) == "interrupted");
+    // A run stopped while still queued never started: it left nothing but its queue places.
+    // Any other event says it did, even when its `running` event is on an older page.
+    let stopped = !ended_failed
+        && !interrupted
+        && after.iter().any(|entry| kind(entry) == "stopped")
+        && records
+            .iter()
+            .any(|entry| !matches!(kind(entry), "" | "queued" | "stopped"));
     let failures = after
         .iter()
         .filter(|entry| ended_failed && failed(entry))
         .collect::<Vec<_>>();
     let mut reasons = Vec::new();
+    let mut detail = Vec::new();
     let mut http_status = None;
     for entry in &failures {
-        let (reason, status) = failure_reason(entry, vendor);
+        let (reason, status) = failure_reason(entry, vendor, &mut detail);
         http_status = status.or(http_status);
         if !reasons.contains(&reason) {
             reasons.push(reason);
@@ -816,10 +842,12 @@ pub fn ending(records: &[&Value]) -> Option<Ending> {
     if let Some(status) = http_status {
         reasons.push(format!("HTTP {status}"));
     }
-    (!reasons.is_empty() || fallback.is_some() || interrupted).then_some(Ending {
+    (!reasons.is_empty() || fallback.is_some() || interrupted || stopped).then_some(Ending {
         fallback,
         reasons,
+        detail,
         interrupted,
+        stopped,
     })
 }
 
@@ -1106,7 +1134,7 @@ fn only_a_connected_app_is_not_a_built_in_kind() {
 #[test]
 fn no_progress_failure_reports_what_to_check_instead_of_raw_output() {
     let event = json!({"event":{"kind":"output","data":{"type":"result","subtype":"error_no_progress","is_error":true,"result":"raw output"}}});
-    let (why, status) = failure_reason(&event, true);
+    let (why, status) = failure_reason(&event, true, &mut Vec::new());
     assert_eq!(
         why,
         t(

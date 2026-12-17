@@ -941,62 +941,21 @@ pub(super) fn message_row_indexed(
             content = content.child(words);
         }
     } else if role != "file" && !body.is_empty() {
-        let technical_failure = !s.developer
-            && m["failed"] == true
-            && m["end_note"].is_null()
-            && (body.chars().count() > 160
-                || body.contains("HTTP 5")
-                || body.contains("HTTP 4")
-                || body.contains("CLI")
-                || body.contains("stderr")
-                || body.contains("ENOENT")
-                || body.contains("Cannot launch"));
-        if technical_failure {
-            let task = m["task_id"].as_str().unwrap_or("");
-            let flag = format!("error-details-open-{task}-{i}");
-            let open = s.edits.contains_key(&flag);
-            let toggle_flag = flag.clone();
-            let details =
-                super::markdown::reply(s, body, false, k, m["speaker"].as_str(), false, None);
-            let summary = col()
-                .w_full()
-                .gap(6.0)
-                .child(
-                    text(tr("执行遇到问题，你可以重试或点击下方按钮排查。"))
-                        .font(font(k, 14.0, 400.0))
-                        .color(k.c.text_base)
-                        .wrap_anywhere(),
-                )
-                .child(
-                    super::quiet_disclosure(
-                        k,
-                        format!("error-details-{task}-{i}"),
-                        tr("查看错误详情"),
-                        open,
-                    )
-                    .on_press(move |s: &mut State| {
-                        s.toggle_edit_flag(&toggle_flag);
-                    }),
-                )
-                .children(open.then_some(details));
-            content = content.child(reply_warning(k, summary, true));
-        } else {
-            let words = super::markdown::reply(
-                s,
-                body,
-                m["streaming"] == true,
-                k,
-                m["speaker"].as_str(),
-                cat_actions,
-                Some(&s.message_key_at(i)),
-            );
-            // A run that stopped early says so behind a warning mark.
-            content = content.child(reply_warning(
-                k,
-                words,
-                m["failed"] == true && m["end_note"].is_null(),
-            ));
-        }
+        let words = super::markdown::reply(
+            s,
+            body,
+            m["streaming"] == true,
+            k,
+            m["speaker"].as_str(),
+            cat_actions,
+            Some(&s.message_key_at(i)),
+        );
+        // A run that stopped early says so behind a warning mark.
+        content = content.child(reply_warning(
+            k,
+            words,
+            m["failed"] == true && m["end_note"].is_null(),
+        ));
     }
     if let Some(quote) = reference.as_ref().filter(|quote| quote.card.is_some()) {
         content = content.child(message_quote(s, quote, bot_name, false, k));
@@ -1006,7 +965,36 @@ pub(super) fn message_row_indexed(
         content = content.child(file_card(s, file, k, 320.0));
     }
     if let Some(note) = m["end_note"].as_str() {
-        let words = super::markdown::reply(s, note, false, k, m["speaker"].as_str(), false, None);
+        let mut words =
+            super::markdown::reply(s, note, false, k, m["speaker"].as_str(), false, None);
+        // What the engine itself said: in view for developers, one press away for everyone else.
+        if let Some(detail) = m["end_detail"].as_str() {
+            let task = m["task_id"].as_str().unwrap_or("");
+            let flag = format!("error-details-open-{task}-{i}");
+            let open = s.developer || s.edits.contains_key(&flag);
+            let toggle = (!s.developer).then(|| {
+                super::quiet_disclosure(
+                    k,
+                    format!("error-details-{task}-{i}"),
+                    tr("查看错误详情"),
+                    open,
+                )
+                .self_start()
+                .ml(-6.0)
+                .on_press(move |s: &mut State| {
+                    s.toggle_edit_flag(&flag);
+                })
+            });
+            let detail = open.then(|| {
+                super::markdown::reply(s, detail, false, k, m["speaker"].as_str(), false, None)
+            });
+            words = col()
+                .min_w(0.0)
+                .gap(4.0)
+                .child(words)
+                .children(toggle)
+                .children(detail);
+        }
         content = content.child(reply_warning(k, words, m["failed"] == true));
     }
     if m["failed"] == true {
@@ -1029,15 +1017,10 @@ pub(super) fn message_row_indexed(
                 },
             )
         });
-        let error_text = m["end_note"]
-            .as_str()
-            .filter(|t| !t.trim().is_empty())
-            .or_else(|| m["text"].as_str())
-            .unwrap_or("");
         let setup_models = if user {
             None
         } else {
-            super::notice::recovery_button(s, k, error_text, speaker.or(bot), Some(m))
+            super::notice::recovery_button(s, k, &failure_words(m), speaker.or(bot), Some(m))
         };
         let ask_cat = (!user
             && bot.is_none_or(|b| b["special"] != "cat")
@@ -1063,6 +1046,19 @@ pub(super) fn message_row_indexed(
                     .children(ask_cat),
             );
         }
+    } else if m["retryable"] == true {
+        // A reply someone stopped: Continue sends its message again, as a resend of this turn.
+        let task = m["task_id"].as_str().unwrap_or("").to_owned();
+        content = content.child(
+            button_off(
+                format!("retry-{task}"),
+                tr("继续"),
+                k,
+                !s.ready || s.busy,
+                move |s| s.dispatch(Action::Retry(task.clone())),
+            )
+            .self_start(),
+        );
     }
     if role == "assistant"
         && m["notice"] != true
@@ -3197,8 +3193,9 @@ fn secret_card(
     );
 }
 
-fn failed_turn_cat_prompt(m: &Value) -> String {
-    let raw = m["end_note"]
+/// What a failed turn said: its end note and the engine's own words, or else its text.
+fn failure_words(m: &Value) -> String {
+    let said = m["end_note"]
         .as_str()
         .map(str::trim)
         .filter(|text| !text.is_empty())
@@ -3209,7 +3206,15 @@ fn failed_turn_cat_prompt(m: &Value) -> String {
                 .filter(|text| !text.is_empty())
         })
         .unwrap_or("");
-    let cleaned = crate::presentation::redact_text(raw, &[]);
+    match m["end_detail"].as_str() {
+        Some(detail) => format!("{said}\n{detail}"),
+        None => said.to_owned(),
+    }
+}
+
+fn failed_turn_cat_prompt(m: &Value) -> String {
+    let raw = failure_words(m);
+    let cleaned = crate::presentation::redact_text(&raw, &[]);
     let excerpt: String = cleaned
         .chars()
         .filter(|&c| !c.is_control() || c == '\n')
