@@ -196,13 +196,14 @@ pub(super) fn upstream_error_hit(text: &str) -> bool {
     const UPSTREAM_MARKERS: &[&str] = &[
         "server_error",
         "overloaded_error",
-        "api_error",
         "bad gateway",
         "service unavailable",
         "gateway timeout",
         "stream timed out",
         "api error: network ",
-        // A built-in API runner's stream that broke again on its single replay.
+        // A built-in API runner's stream that broke again on its single replay. The colon
+        // keeps out Claude Code's own `is_api_error_message` and `api_error_*` keys.
+        "api_error:",
         "incomplete model stream",
         "stream interrupted",
         "upstream connection failed",
@@ -1705,6 +1706,11 @@ mod rejection_properties {
                 Just("API Error: stream api_error: Internal server error"),
                 Just("API Error: stream overloaded_error: Overloaded"),
             ],
+            kind in prop_oneof![
+                Just("invalid_request_error"),
+                Just("not_found_error"),
+                Just("request_too_large"),
+            ],
         ) {
             let msg = format!("{prefix}{status} upstream failure");
             let expected = matches!(status, 500 | 502 | 503 | 504 | 529);
@@ -1717,6 +1723,22 @@ mod rejection_properties {
             prop_assert!(upstream_error_hit(broken), "broken={:?}", broken);
             let excluded = format!("{broken} {exclusion}");
             prop_assert!(!upstream_error_hit(&excluded), "excluded={:?}", excluded);
+
+            // Claude Code's own API error keys never change how the error reads.
+            let mut summary = StreamSummary::default();
+            summary.observe(
+                "claude",
+                &json!({
+                    "type": "result",
+                    "is_error": true,
+                    "is_api_error_message": true,
+                    "api_error_status": status,
+                    "api_error_type": kind,
+                    "api_error": kind,
+                    "result": msg,
+                }),
+            );
+            prop_assert_eq!(summary.upstream_error, expected, "kind={:?} msg={:?}", kind, msg);
         }
     }
 

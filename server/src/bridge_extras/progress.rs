@@ -116,8 +116,8 @@ pub(crate) fn transient_status(status: u16) -> bool {
     matches!(status, 429 | 500 | 502 | 503 | 504 | 529)
 }
 
-// Retry only an HTTP refusal, before any streamed output or tool dispatch.
-// Never shorten a provider's minimum wait or replay the entire agent turn.
+// Retry only an HTTP refusal or a connection that never opened, before any streamed output
+// or tool dispatch. Never shorten a provider's minimum wait or replay the entire agent turn.
 fn rate_limit_delay(
     attempt: u8,
     after: Option<&reqwest::header::HeaderValue>,
