@@ -38,6 +38,8 @@ enum Mode {
     Island,
 }
 
+const FULL_MIN: (f32, f32) = (280., 240.);
+
 impl Mode {
     fn size(self) -> (f32, f32) {
         match self {
@@ -57,25 +59,44 @@ impl WidgetWindow {
         if !self.compact() {
             return self.frame?.placement();
         }
-        // Keep the right edge by the minimize button, even when the island changes width.
-        let f = self.compact.or(self.frame)?;
-        let mut p = f.validated()?;
-        let (w, h) = self.mode.size();
-        let size = (
-            (w as f64 * f.scale).round() as u32,
-            (h as f64 * f.scale).round() as u32,
-        );
-        p.position.0 += f.size.0 as i32 - size.0 as i32;
-        p.content_size = size;
-        // Fit a new icon or a widening island. A saved icon may live on a different
-        // display from the full window, so don't pull it back to the latter's screen.
-        if (self.compact.is_none() || self.mode == Mode::Island)
-            && let Some(display) = self.handle.as_ref().and_then(|w| w.display())
-        {
-            let (origin, area) = display.work_area();
-            p.position = fit(p.position, size, origin, area);
+        self.compact
+            .and_then(Frame::validated)
+            .or_else(|| self.frame?.validated())
+            .map(|p| self.anchored(p, self.mode))
+    }
+
+    // Keep the top right (the minimize button) on the display where the user left the widget.
+    fn anchored(&self, mut p: WindowPlacement, mode: Mode) -> WindowPlacement {
+        let right = p.position.0 + p.content_size.0 as i32;
+        let work = self
+            .handle
+            .as_ref()
+            .and_then(|w| w.display())
+            .map(|d| d.work_area())
+            .or(p.work_area);
+        let pixel = |n: f32| (f64::from(n) * p.scale).round() as u32;
+        let (w, h) = mode.size();
+        p.content_size = if mode == Mode::Full {
+            let (w, h) = self
+                .frame
+                .and_then(Frame::placement)
+                .map_or((w, h), |f| f.logical_content_size());
+            let (_, (width, height)) = work.unwrap_or(((0, 0), (u32::MAX, u32::MAX)));
+            // Round the *minimum* up. At fractional scaling one pixel less
+            // would invalidate the placement and reopen the window at the default size.
+            let minimum = |n: f32| (f64::from(n) * p.scale).ceil() as u32;
+            (
+                pixel(w).min(width).max(minimum(FULL_MIN.0)),
+                pixel(h).min(height).max(minimum(FULL_MIN.1)),
+            )
+        } else {
+            (pixel(w), pixel(h))
+        };
+        p.position.0 = right - p.content_size.0 as i32;
+        if let Some((origin, area)) = work {
+            p.position = fit(p.position, p.content_size, origin, area);
         }
-        Some(p)
+        p
     }
 }
 
@@ -84,6 +105,16 @@ struct Frame {
     position: (i32, i32),
     size: (u32, u32),
     scale: f64,
+}
+
+impl From<WindowPlacement> for Frame {
+    fn from(p: WindowPlacement) -> Self {
+        Self {
+            position: p.position,
+            size: p.content_size,
+            scale: p.scale,
+        }
+    }
 }
 
 impl Frame {
@@ -106,7 +137,7 @@ impl Frame {
     fn placement(self) -> Option<WindowPlacement> {
         self.validated().filter(|p| {
             let (w, h) = p.logical_content_size();
-            w >= 280.0 && h >= 240.0
+            w >= FULL_MIN.0 && h >= FULL_MIN.1
         })
     }
 }
@@ -316,8 +347,8 @@ impl Preview {
         let (size, grab) = pane
             .map(|p| {
                 let size = (
-                    (p.box_.width() * zoom).max(280.),
-                    (p.height(s.island_dock.space.get()) * zoom).max(240.),
+                    (p.box_.width() * zoom).max(FULL_MIN.0),
+                    (p.height(s.island_dock.space.get()) * zoom).max(FULL_MIN.1),
                 );
                 let grab = [start[0] - p.box_.left * zoom, start[1] - p.box_.top * zoom];
                 (size, grab)
@@ -402,7 +433,7 @@ fn window_options(mode: Mode, preview: bool) -> rune::WindowOptions {
         .click_through(preview)
         .always_on_top(preview);
     if mode == Mode::Full {
-        options.min_size((280.0, 240.0))
+        options.min_size(FULL_MIN)
     } else {
         options
             // Clip AppKit's material layer as well as Rune's transparent content.
@@ -480,6 +511,11 @@ fn change_mode(s: &mut State, id: &str, mode: Mode, tx: &mut Tx) {
     if entry.mode == mode {
         return;
     }
+    if mode == Mode::Full
+        && let Some(parked) = entry.compact.and_then(Frame::validated)
+    {
+        entry.frame = Some(Frame::from(entry.anchored(parked, mode)));
+    }
     // Install the new content and native bounds together. Resizing a transparent shared
     // surface in place can leave the old viewport drawn and hit-tested until the next focus.
     entry.mode = mode;
@@ -546,11 +582,7 @@ fn placed(s: &mut State, p: WindowPlacement, tx: &mut Tx) -> bool {
                 .is_some_and(|h| Some(h.key()) == tx.window_key())
         })
     {
-        let frame = Frame {
-            position: p.position,
-            size: p.content_size,
-            scale: p.scale,
-        };
+        let frame = Frame::from(p);
         if entry.compact() {
             if frame.validated().is_none() {
                 return false;
@@ -566,6 +598,13 @@ fn placed(s: &mut State, p: WindowPlacement, tx: &mut Tx) -> bool {
         } else {
             if frame.placement().is_none() {
                 return false;
+            }
+            // A manual move of the full window supersedes the previous parking spot.
+            if entry
+                .frame
+                .is_some_and(|old| old.position != frame.position || old.scale != frame.scale)
+            {
+                entry.compact = None;
             }
             entry.frame = Some(frame);
         }
@@ -719,7 +758,12 @@ fn movable(header: El, id: &str) -> El {
                 return;
             }
             let (dx, dy) = (x - px, y - py);
-            if drag.data == 1.0 && dx.hypot(dy) < 6.0 {
+            let unit = if cfg!(target_os = "macos") {
+                1.
+            } else {
+                tx.scale()
+            };
+            if drag.data == 1.0 && dx.hypot(dy) < gesture::SLOP * unit {
                 return;
             }
             if drag.data != 2.0 {
@@ -1102,6 +1146,45 @@ mod tests {
             assert!(rt.shared_window_keys().is_empty());
             assert!(rt.state.island_dock.windows.is_empty());
         }
+    }
+
+    #[test]
+    fn moving_a_resize_grip_only_updates_the_workbench() {
+        let (mut rt, key) = opened(|_| {}, "item");
+        rt.settle_all();
+        rt.check_live_only(false);
+        let commits = |w: &mut rune::Runtime<State>| {
+            w.frame(0.);
+            w.stats.commits
+        };
+        let (x, y) = rt.find("dock-resize-right").unwrap();
+        rt.with_window(&key, commits).unwrap();
+        rt.frame(0.);
+        let before = rt.with_window(&key, commits).unwrap();
+        rt.pointer_down(x, y);
+        rt.frame(0.);
+        assert_eq!(rt.with_window(&key, commits), Some(before), "on press");
+        for dx in [8., 30., 60., 90.] {
+            rt.pointer_move(x + dx, y);
+            rt.frame(0.);
+            assert_eq!(rt.with_window(&key, commits), Some(before), "after {dx}");
+        }
+        rt.pointer_up(x + 90., y);
+        rt.frame(0.);
+        assert_eq!(rt.with_window(&key, commits), Some(before), "after up");
+        assert_eq!(
+            rt.state.island_dock.panel.width(),
+            super::super::OWNER_WIDTH + 90.
+        );
+        let (x, y) = rt.find("dock-resize-right").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_move(x + 250., y);
+        rt.frame(0.);
+        let before = rt.stats.commits;
+        rt.pointer_move(x + 300., y);
+        rt.frame(0.);
+        assert_eq!(rt.stats.commits, before, "already at maximum width");
+        rt.pointer_up(x + 300., y);
     }
 
     #[test]
@@ -2186,6 +2269,134 @@ mod tests {
         assert_eq!(fit_island(-440, 1800), (-448, 1792));
         assert_eq!(fit_island(-640, 10), (-640, 80));
         assert_eq!(fit_island(-600, 560), (-600, 560));
+    }
+
+    #[test]
+    fn a_fractional_display_scale_keeps_the_minimum_widget_size_valid() {
+        let mut w = WidgetWindow {
+            frame: Some(Frame {
+                position: (40, 40),
+                size: (280, 240),
+                scale: 1.,
+            }),
+            mode: Mode::Icon,
+            compact: None,
+            handle: None,
+        };
+        let park = WindowPlacement {
+            position: (-500, 50),
+            content_size: (59, 59),
+            scale: 4. / 3.,
+            work_area: Some(((-1280, 20), (1280, 800))),
+            ..Default::default()
+        };
+        let expanded = w.anchored(park, Mode::Full);
+        assert!(Frame::from(expanded).placement().is_some());
+        assert_eq!(expanded.position.0 + expanded.content_size.0 as i32, -441);
+        w.frame.as_mut().unwrap().size = (1500, 900);
+        let expanded = w.anchored(park, Mode::Full);
+        assert_eq!(expanded.position, (-1280, 20));
+        assert_eq!(expanded.content_size, (1280, 800));
+    }
+
+    #[test]
+    fn moving_a_compact_widget_moves_its_expansion_to_the_same_display() {
+        for (mode, scale) in [(Mode::Icon, 1.), (Mode::Island, 1.25), (Mode::Icon, 2.)] {
+            let (mut rt, mut key) = opened(|_| {}, "item");
+            let mut change = |p: WindowPlacement, next| {
+                rt.with_window(&key, |w| {
+                    w.update(|s, tx| {
+                        placed(s, p, tx);
+                        change_mode(s, "item", next, tx);
+                    });
+                })
+                .unwrap();
+                rt.frame(0.);
+                assert_eq!(rt.shared_window_keys().len(), 1);
+                key = rt.shared_window_keys()[0].to_owned();
+                rt.state.island_dock.windows["item"].placement().unwrap()
+            };
+            let mut small = change(
+                WindowPlacement {
+                    position: (120, 90),
+                    content_size: (1000, 960),
+                    scale: 2.,
+                    ..Default::default()
+                },
+                mode,
+            );
+            small.position = (-880, 145);
+            small.scale = scale;
+            small.content_size = (
+                (mode.size().0 as f64 * scale) as u32,
+                (mode.size().1 as f64 * scale) as u32,
+            );
+            let mut full = change(small, Mode::Full);
+            assert_eq!(full.logical_content_size(), (500., 480.));
+            assert_eq!(full.scale, scale);
+            assert_eq!(full.position.1, small.position.1);
+            assert_eq!(
+                full.position.0 + full.content_size.0 as i32,
+                small.position.0 + small.content_size.0 as i32
+            );
+            let again = change(full, mode);
+            assert_eq!(again.position, small.position);
+            full = change(again, Mode::Full);
+            full.position = (120, 180);
+            let moved = change(full, mode);
+            assert_eq!(moved.position.1, 180);
+            assert_eq!(
+                moved.position.0 + moved.content_size.0 as i32,
+                120 + full.content_size.0 as i32
+            );
+        }
+    }
+
+    #[test]
+    fn zoom_shortcuts_follow_the_workbench_without_stealing_chat_keys() {
+        use rune::{Key, KeyEvent, Mods};
+        let (mut rt, key) = opened(|s| s.composer = TextEdit::new("next"), "item");
+        let cmd = |key| KeyEvent {
+            key: Key::Command(key),
+            mods: Mods::default(),
+        };
+        rt.with_window(&key, |w| {
+            w.frame(0.);
+            w.key(cmd('='));
+            w.frame(0.);
+            assert_eq!(w.state.ui_size, 105.);
+            w.key(cmd('k'));
+            assert!(w.state.panel.is_none());
+        })
+        .unwrap();
+        let mut tx = Tx::default();
+        let s = &mut rt.state;
+        let send = |s: &mut State, key, tx: &mut Tx| super::super::super::window_key(s, &key, tx);
+        let mut plus = cmd('+');
+        plus.mods.shift = true;
+        for _ in 0..10 {
+            assert!(send(s, plus.clone(), &mut tx));
+        }
+        assert_eq!(s.ui_size, 130.);
+        for _ in 0..12 {
+            assert!(send(s, cmd('-'), &mut tx));
+        }
+        assert_eq!(s.ui_size, 80.);
+        assert!(send(s, cmd('0'), &mut tx));
+        assert_eq!(s.ui_size, 100.);
+        assert!(!send(
+            s,
+            KeyEvent {
+                key: Key::Text("=".into()),
+                mods: Mods::default()
+            },
+            &mut tx
+        ));
+        s.composer
+            .ime(&rune::Ime::Preedit("ni".into(), None, vec![]));
+        assert!(!send(s, cmd('-'), &mut tx));
+        assert_eq!(s.ui_size, 100.);
+        assert_eq!(s.composer.text, "next");
     }
 
     #[test]

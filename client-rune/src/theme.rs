@@ -1614,7 +1614,9 @@ fn with_system_uncached(s: &crate::model::State, dark: bool) -> Kit {
 
 pub fn zoom(s: &crate::model::State) -> f32 {
     if s.ui_size.is_finite() {
-        (s.ui_size / 100.0).clamp(0.8, 1.3)
+        s.ui_size
+            .clamp(crate::model::UI_SIZE_MIN, crate::model::UI_SIZE_MAX)
+            / 100.0
     } else {
         1.0
     }

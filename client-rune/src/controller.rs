@@ -2158,10 +2158,9 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                 }
                 state.busy = true;
                 state.error = None;
-                if state.selected.as_deref() == Some(bot.as_str()) && state.thread == thread {
-                    state.unread_divider_after = None;
-                    state.pending_unread_divider = false;
-                }
+                let follow = !matches!(origin, SendOrigin::Widget | SendOrigin::QueuedComposer)
+                    && state.selected.as_deref() == Some(bot.as_str())
+                    && state.thread == thread;
                 changed = true;
                 bridge.next_operation += 1;
                 let operation = bridge.next_operation;
@@ -2195,6 +2194,11 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                         crate::view::selection_bar::outcome(state, &key, Err(message.clone()));
                     }
                     state.error = Some(message);
+                } else if follow {
+                    // Follow the explicit send, never a late receipt after the reader scrolled up.
+                    state.unread_divider_after = None;
+                    state.pending_unread_divider = false;
+                    tx.scroll_to_bottom("chat-scroll");
                 }
             }
             Action::BotOperation(action @ crate::bot_operations::BotAction::SetComputer { .. }) => {
@@ -3103,12 +3107,11 @@ fn apply(state: &mut State, event: Event, tx: &mut Tx) -> bool {
             sent,
             attachment_ids,
             snapshot,
-        } => apply_sent(state, key, sent, attachment_ids, snapshot, tx),
+        } => apply_sent(state, key, sent, attachment_ids, snapshot),
         Event::QueuedPromoted { scope } => {
-            if state.composition_scope().as_ref() == Some(&scope) {
+            if !state.chat_away && state.composition_scope().as_ref() == Some(&scope) {
                 state.unread_divider_after = None;
                 state.pending_unread_divider = false;
-                tx.scroll_to_bottom("chat-scroll");
             }
             true
         }
@@ -3121,7 +3124,8 @@ fn apply(state: &mut State, event: Event, tx: &mut Tx) -> bool {
                 return false;
             }
             if key.starts_with(quick_action::REQUEST_PREFIX) {
-                if quick_action::sending(state, &key)
+                if !state.chat_away
+                    && quick_action::sending(state, &key)
                     && state.composition_scope().as_ref() == Some(&scope)
                 {
                     tx.scroll_to_bottom("chat-scroll");
@@ -3133,7 +3137,9 @@ fn apply(state: &mut State, event: Event, tx: &mut Tx) -> bool {
             crate::view::selection_bar::outcome_with_task(state, &key, Ok(()), task_id);
             if state.bots.iter().any(|item| item["id"] == bot.as_str()) {
                 state.select_main(bot);
-                tx.scroll_to_bottom("chat-scroll");
+                if !state.chat_away {
+                    tx.scroll_to_bottom("chat-scroll");
+                }
             }
             true
         }
@@ -4349,9 +4355,13 @@ fn apply_prepared_chat(
         return true;
     }
     let first_load = state.chat_ui_fingerprint.is_none_or(|(v, _)| v != view);
+    let fingerprint_matched = state.chat_ui_fingerprint == Some((view, prepared.ui_fingerprint))
+        && state.messages.len() == prepared.messages.len();
     let prev_divider = state.unread_divider_after;
     let draft_key = state.draft_key();
-    let max_entry = crate::model::max_message_entry_id(&prepared.messages);
+    let max_entry = (!fingerprint_matched)
+        .then(|| crate::model::max_message_entry_id(&prepared.messages))
+        .flatten();
     let mut reset_stale_seen = false;
     if first_load {
         if let Some(prev) = state.unread_divider_after
@@ -4376,20 +4386,25 @@ fn apply_prepared_chat(
                 .or_else(|| unread_fallback_after(&prepared.messages));
         }
     }
-    if let Some(max_id) = max_entry.or_else(|| {
-        prepared
-            .chat_read_point
-            .as_ref()
-            .map(|point| point.cursor)
-            .filter(|&cursor| cursor > 0)
-    }) {
+    if !fingerprint_matched
+        && let Some(max_id) = max_entry.or_else(|| {
+            prepared
+                .chat_read_point
+                .as_ref()
+                .map(|point| point.cursor)
+                .filter(|&cursor| cursor > 0)
+        })
+    {
         let stale_seen = reset_stale_seen
             || (first_load
                 && state
                     .last_read_entries
                     .get(&draft_key)
                     .is_some_and(|&seen| seen > max_id));
-        state.record_last_read_for(draft_key, max_id, stale_seen);
+        // Restoring a saved row takes one layout. Keep its read cursor until the user catches up.
+        if stale_seen || !(state.chat_away || state.chat_positions.contains_key(&draft_key)) {
+            state.record_last_read_for(draft_key, max_id, stale_seen);
+        }
     }
     if !first_load && !state.chat_loading {
         crate::view::steps::advance(state, &prepared.plans, &prepared.messages, tx);
@@ -4450,8 +4465,6 @@ fn apply_prepared_chat(
     }) {
         state.queue_editor = None;
     }
-    let fingerprint_matched = state.chat_ui_fingerprint == Some((view, prepared.ui_fingerprint))
-        && state.messages.len() == prepared.messages.len();
     // Compare messages from the tail so streaming updates detect the modified last message
     // in O(1) instead of deep-comparing hundreds of settled historical messages first.
     let messages_differ = |old: &[Value], new: &[Value]| {
@@ -5044,7 +5057,6 @@ fn apply_sent(
     sent: String,
     attachment_ids: Vec<String>,
     snapshot: crate::composition::SendSnapshot,
-    tx: &mut Tx,
 ) -> bool {
     state.composition.sent(&snapshot);
     if let Some(repos) = state.draft_repositories.get_mut(&key) {
@@ -5062,15 +5074,14 @@ fn apply_sent(
         });
     }
     *state.attachment_revisions.entry(key.clone()).or_default() += 1;
-    let now = if state.draft_key() == key {
-        state.composer.text.clone()
+    let current = state.draft_key() == key;
+    let now = if current {
+        state.composer.text.as_str()
     } else {
-        state.drafts.get(&key).cloned().unwrap_or_default()
+        state.drafts.get(&key).map_or("", String::as_str)
     };
-    let mut remaining = now
-        .strip_prefix(&sent)
-        .map(|s| s.trim_start().to_owned())
-        .unwrap_or(now);
+    let mut remaining = now.strip_prefix(&sent).unwrap_or(now).to_owned();
+    let removed = now.len() - remaining.len();
     if let Some(edit) = state
         .editing_turn
         .as_ref()
@@ -5091,11 +5102,22 @@ fn apply_sent(
             remaining = edit.saved_text;
         }
     }
-    state.drafts.insert(key.clone(), remaining.clone());
-    if state.draft_key() == key {
-        state.composer = TextEdit::new(remaining);
-        tx.scroll_to_bottom("chat-scroll");
+    if current && state.composer.text != remaining {
+        // Repeated text makes a generic diff ambiguous. Only the sent prefix was removed.
+        let editor = &mut state.composer;
+        let (anchor, focus) = if editor.text.len() == removed {
+            (remaining.len(), remaining.len())
+        } else {
+            (
+                editor.anchor.saturating_sub(removed),
+                editor.focus.saturating_sub(removed),
+            )
+        };
+        editor.amend_text(remaining.clone());
+        editor.set_selection(anchor, focus);
+        editor.clear_history();
     }
+    state.drafts.insert(key, remaining);
     // The worker never automatically retries a write; the same signature keeps its ID.
     true
 }
@@ -6081,7 +6103,10 @@ pub(crate) fn apply_shared_preferences(state: &mut State, value: &Value) {
         state.ui_size = value
             .as_f64()
             .unwrap_or(crate::model::UI_SIZE as f64)
-            .clamp(80.0, 130.0) as f32;
+            .clamp(
+                crate::model::UI_SIZE_MIN.into(),
+                crate::model::UI_SIZE_MAX.into(),
+            ) as f32;
     }
     if let Some(value) = value.get("avatarsOwner") {
         state.avatars_owner = value.as_bool().unwrap_or(true);
@@ -6268,6 +6293,97 @@ mod unread_divider_tests {
         assert!(!state.last_read_entries.contains_key("missing-bot#t1"));
         assert!(state.last_read_entries.len() <= State::MAX_LAST_READ_ENTRIES);
         assert_eq!(state.last_read_entries.len(), State::MAX_LAST_READ_ENTRIES);
+    }
+
+    #[test]
+    fn late_send_receipts_leave_a_reader_and_their_next_draft_in_place() {
+        for promoted in [false, true] {
+            let (mut state, receive, _events) = super::tests::connected();
+            state.settled = true;
+            state.bots_loaded = true;
+            state
+                .bridge
+                .as_mut()
+                .unwrap()
+                .set_preferences_loaded_for_test();
+            state.bots = vec![json!({"id":"alpha","name":"Alpha"})];
+            state.messages = (1..=60)
+                .map(|i| json!({"id": i, "role": "assistant", "text": format!("Reply {i}")}))
+                .collect();
+            state.composer = rune::TextEdit::new("Next draft");
+            state.chat_ui_fingerprint = Some((state.chat_view, 1));
+            let mut rt = rune::Runtime::new(
+                state,
+                crate::view::view,
+                (1120., 780.),
+                rune::Env::new(false, 1.),
+            );
+            rt.frame(0.);
+            rt.settle_all();
+            rt.frame(0.);
+            assert!(rt.find("chat-scroll").is_some());
+            rt.update(|_, tx| tx.scroll_key_to("message-15", -8.));
+            for _ in 0..5 {
+                rt.frame(0.);
+            }
+            assert!(rt.state.chat_away);
+            let y = rt.presented("message-15").unwrap().0[1];
+            rt.update(|s, tx| {
+                let scope = s.composition_scope().unwrap();
+                let event = if promoted {
+                    Event::QueuedPromoted { scope }
+                } else {
+                    Event::Sent {
+                        key: s.draft_key(),
+                        sent: "Earlier".into(),
+                        attachment_ids: vec![],
+                        snapshot: s.composition.capture(scope, "Earlier", &[]).unwrap(),
+                    }
+                };
+                apply(s, event, tx);
+            });
+            for _ in 0..60 {
+                rt.frame(1. / 60.);
+            }
+            assert!(rt.state.chat_away, "promoted={promoted}");
+            assert!((rt.presented("message-15").unwrap().0[1] - y).abs() < 1.);
+            assert_eq!(rt.state.composer.text, "Next draft");
+            assert!(rt.find("chat-new-below").is_none());
+            rt.update(|s, tx| {
+                let mut next = prepare_chat_from_body(json!({"bot":{"id":"alpha"}}));
+                next.messages = s.messages.clone();
+                next.messages
+                    .push(json!({"id":61, "role":"assistant","text":"New answer"}));
+                apply_prepared_chat(s, s.chat_view, "alpha".into(), None, next, tx);
+            });
+            for _ in 0..5 {
+                rt.frame(0.);
+            }
+            assert!(rt.find("chat-new-below").is_some());
+            assert_eq!(rt.state.last_read_entries.get("alpha"), Some(&60));
+            assert!((rt.presented("message-15").unwrap().0[1] - y).abs() < 1.);
+            if promoted {
+                let (x, y) = rt.find("chat-new-below").unwrap();
+                rt.pointer_down(x, y);
+                rt.pointer_up(x, y);
+            } else {
+                rt.update(|s, tx| {
+                    s.queue_send();
+                    poll(s, 0., tx);
+                });
+                assert!(
+                    receive
+                        .try_iter()
+                        .any(|command| matches!(command, Command::Send { .. }))
+                );
+            }
+            for _ in 0..90 {
+                rt.frame(1. / 60.);
+            }
+            assert!(!rt.state.chat_away);
+            assert!(rt.find("chat-latest").is_none());
+            assert_eq!(rt.state.last_read_entries.get("alpha"), Some(&61));
+        }
     }
 
     #[test]

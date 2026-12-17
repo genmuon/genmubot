@@ -82,7 +82,7 @@ impl PanelBox {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 pub(super) struct Change {
     pub panel: Option<PanelBox>,
     pub second: Option<f32>,
@@ -307,6 +307,7 @@ impl Grip {
             } else {
                 Cursor::ResizeRow
             })
+            .local_only(true)
             .on_drag(move |s: &mut State, drag, tx| {
                 let dock = &mut s.island_dock;
                 let (dx, dy) = (drag.dx / zoom, drag.dy / zoom);
@@ -319,7 +320,12 @@ impl Grip {
                     }
                     Phase::Move => {
                         if let Some(pull) = &mut dock.pulling {
-                            pull.preview = pull.start.change(self, space, dx, dy);
+                            let next = pull.start.change(self, space, dx, dy);
+                            if next == pull.preview {
+                                tx.live_only();
+                                return;
+                            }
+                            pull.preview = next;
                         }
                     }
                     Phase::Up => {

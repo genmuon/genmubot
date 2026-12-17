@@ -1793,6 +1793,70 @@ fn desktop_widget_bookmarks_share_one_surface_past_sixty_four() {
 }
 
 #[test]
+fn a_zoomed_composer_wraps_the_draft_and_keeps_the_recipient_accessible() {
+    let mut rt = open_rt((1180., 800.), |s| {
+        fixtures::github_widget(s);
+        s.ui_size = 130.;
+        s.bots
+            .iter_mut()
+            .find(|b| b["id"].as_str() == s.selected.as_deref())
+            .unwrap()["name"] = json!("Customer support and translations");
+    });
+    let initial = rt.accessibility_json();
+    let pill_height = rect(&rt, "composer")[3];
+    rt.tap_key("composer-input");
+    assert!(rt.state.composer.focused);
+    let text = "确认文字不会被截断啊";
+    commit_ime(&mut rt, text);
+    for _ in 0..12 {
+        rt.frame(1. / 60.);
+        let frame = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("composer"))
+            .unwrap();
+        assert!(
+            frame.radius <= pill_height / 2. + 1.,
+            "radius {}",
+            frame.radius
+        );
+    }
+    assert_eq!(rt.state.composer.text, text);
+    assert!(
+        rt.has("composer-height-grip"),
+        "room {:?}",
+        rt.state.composer_room
+    );
+    fn editor(node: &Value) -> Option<&Value> {
+        if node["role"] == "multiline-text-input" {
+            return Some(node);
+        }
+        node["children"].as_array()?.iter().find_map(editor)
+    }
+    let input = editor(&initial).unwrap();
+    assert_eq!(input["name"], "给 Customer support and translations 发消息");
+    assert_eq!(input["placeholder"], "发送消息");
+    settle_rt(&mut rt);
+    let same_row = |rt: &Runtime<State>| {
+        let top = rect(rt, "composer-plus")[1];
+        for key in ["send", "composer-voice", "composer-options"] {
+            assert!((rect(rt, key)[1] - top).abs() < 1., "{key} wrapped");
+        }
+    };
+    same_row(&rt);
+    rt.tap_key("composer-options");
+    assert!(rt.has("composer-model") && rt.has("composer-approval"));
+    rt.tap_key("composer-options");
+    same_row(&rt);
+    rt.set_viewport((1800., 800.), 1.);
+    for _ in 0..4 {
+        rt.frame(0.);
+    }
+    assert!(rt.no("composer-height-grip"));
+    assert_eq!(rt.state.composer.text, text);
+}
+
+#[test]
 fn desktop_composer_resizes_by_key_and_drag_and_double_click_restores_auto_height() {
     let mut rt = open_rt((1180.0, 800.0), |s| {
         s.composer = TextEdit::new("未提交的草稿\n第二行")
@@ -1803,12 +1867,21 @@ fn desktop_composer_resizes_by_key_and_drag_and_double_click_restores_auto_heigh
     let (x, y) = rt.find("composer-height-grip").unwrap();
     rt.pointer_down(x, y);
     rt.pointer_move(x, y - 600.0);
+    rt.frame(0.);
+    let before = rt.stats.commits;
+    rt.pointer_move(x, y - 650.);
+    rt.frame(0.);
+    assert_eq!(
+        rt.stats.commits, before,
+        "the composer already reached its height limit"
+    );
     rt.pointer_up(x, y - 600.0);
     rt.frame(0.0);
     assert_eq!(rt.state.composer_height, Some(480.0));
     assert!(rt.state.composer_drag_height.is_none());
     rt.clicks(&["composer-height-grip", "composer-height-grip"]);
     assert!(rt.state.composer_height.is_none());
+    assert!(!rt.state.composer_hold_height);
     assert_eq!(rt.state.composer.text, "未提交的草稿\n第二行");
 }
 

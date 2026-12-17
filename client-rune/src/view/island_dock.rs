@@ -1120,13 +1120,6 @@ pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
     Some(list)
 }
 
-/// The open widget's own Delete: the same confirmation as its
-/// bookmark menu.
-pub(super) fn open_delete(s: &mut State, id: &str) {
-    manage(s, id);
-    edit(s, id, Menu::Delete);
-}
-
 /// The bookmark `id` would take the place of, moved `offset` keys along its own partition.
 fn sort_to(s: &State, id: &str, offset: isize) -> Option<(String, bool)> {
     let shown = columns(s);
@@ -3034,6 +3027,86 @@ mod tests {
     }
 
     #[test]
+    fn a_bookmark_sorts_by_pointer_travel_even_after_the_row_moves() {
+        for zoom in [80., 100., 130.] {
+            let mut s = workbench();
+            s.ui_size = zoom;
+            s.fixture = true;
+            let mut rt = Runtime::new(s, crate::view::view, (1440., 860.), Env::new(false, 1.));
+            rt.check_live_only(false);
+            rt.frame(0.);
+            let (x, y) = rt.find("island-bookmark-one").unwrap();
+            rt.pointer_down(x, y);
+            rt.frame(0.);
+            let before = rt.stats.commits;
+            for dy in [22., 28., 30., 32.] {
+                rt.pointer_move(x, y + dy * zoom / 100.);
+                rt.frame(0.);
+                assert!(rt.find("dock-sort-indicator").is_some(), "{zoom}%, {dy}");
+            }
+            assert_eq!(rt.stats.commits - before, 1, "same destination");
+            rt.pointer_up(x, y + STEP * zoom / 100.);
+            rt.frame(0.);
+            assert!(
+                rt.state
+                    .island_dock
+                    .order
+                    .ends_with(&["two".into(), "one".into()])
+            );
+            assert!(rt.find("dock-sort-indicator").is_none());
+        }
+    }
+
+    #[test]
+    fn a_bookmark_can_leave_the_rail_return_and_cancel_without_opening() {
+        let size = (1440., 860.);
+        let mut rt = rune::App::new(rune::AppSpec::new(
+            "Dock",
+            size,
+            workbench,
+            crate::view::view,
+        ))
+        .headless_runtime(size, Env::new(false, 2.));
+        rt.state.fixture = true;
+        rt.set_window_pixels(Some((-1200, 40)));
+        rt.frame(0.);
+        rt.settle_all();
+        assert!(rt.find("widget-one").is_none(), "initially a bookmark");
+        let order = rt.state.island_dock.order.clone();
+        let (x, y) = rt.find("island-bookmark-one").unwrap();
+        for escape in [true, false] {
+            rt.pointer_down(x, y);
+            rt.frame(0.);
+            for dx in [0., 240., 0.] {
+                rt.pointer_move(x + dx, y + STEP);
+                rt.frame(0.);
+                assert_eq!(rt.find("dock-sort-indicator").is_some(), dx == 0.);
+                assert_eq!(rt.shared_window_keys().len(), usize::from(dx != 0.));
+            }
+            if escape {
+                rt.key(rune::KeyEvent {
+                    key: rune::Key::Escape,
+                    mods: Default::default(),
+                });
+            } else {
+                rt.pointer_move(x, y);
+            }
+            rt.frame(0.);
+            rt.pointer_up(x, y);
+            rt.frame(0.);
+            rt.settle_all();
+            assert!(rt.state.island_dock.carry.is_none());
+            assert!(rt.find("dock-sort-indicator").is_none());
+            assert!(rt.shared_window_keys().is_empty());
+            assert_eq!(rt.state.island_dock.order, order);
+            assert!(
+                rt.find("widget-one").is_none(),
+                "opened after escape={escape}"
+            );
+        }
+    }
+
+    #[test]
     fn a_dragged_bookmark_follows_the_pointer() {
         let mut s = workbench();
         s.fixture = true;
@@ -3240,7 +3313,7 @@ mod tests {
     }
 
     #[test]
-    fn an_open_widget_deletes_from_its_title_bar_after_the_same_confirmation() {
+    fn an_open_widget_keeps_delete_in_more_away_from_minimize_and_still_confirms() {
         let mut s = workbench();
         s.fixture = true;
         s.ready = true;
@@ -3260,7 +3333,9 @@ mod tests {
         };
         rt.frame(0.0);
         click(&mut rt, "island-bookmark-one");
-        click(&mut rt, "island-delete-one");
+        assert!(rt.find("island-delete-one").is_none());
+        click(&mut rt, "island-more-one");
+        click(&mut rt, "island-delete");
         assert!(
             rt.state.actions.is_empty(),
             "nothing is deleted before the confirmation"
@@ -3468,7 +3543,8 @@ mod tests {
                 changes: json!({"pinned":true}),
             },
         );
-        open_delete(&mut s, ID);
+        manage(&mut s, ID);
+        edit(&mut s, ID, Menu::Delete);
         assert!(s.island_dock.popup.is_none());
         assert!(s.actions.is_empty());
 
