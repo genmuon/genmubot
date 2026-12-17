@@ -5386,6 +5386,8 @@ fn usage_read(path: &str) -> bool {
         .panel_route(path)
         .usage_read
         || path == crate::model::USAGE_STORAGE
+        // The budget can wait on other desktops' reports; it is read after runs (`poll_budget`).
+        || path == crate::model::USAGE_BUDGET
         || path.starts_with(crate::model::USAGE_LIMITS)
         || crate::model::USAGE_RANGES
             .iter()

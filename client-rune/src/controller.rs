@@ -2974,6 +2974,7 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     changed |= crate::view::panels::connections::poll(state, Instant::now(), tx);
     changed |= state.with_runtime(|rt, s| rt.poll(s, Instant::now(), tx));
     poll_usage(state, tx);
+    poll_budget(state, Instant::now(), tx);
     poll_providers(state, Instant::now(), tx);
     // An icon key's name leaves by itself ([`crate::view::icon_key::say_name`]).
     if let Some(due) = state.key_name.as_ref().map(|name| name.2) {
@@ -3852,6 +3853,34 @@ fn poll_usage(state: &mut State, tx: &mut Tx) {
             tx.wake_after(due - now);
         }
     }
+}
+
+/// After a run the spend budget is read twice, so its alert reaches the owner outside the usage
+/// page. The first read starts a usage scan and answers with the earlier count; the second, once
+/// the scan is done, includes the run. The server rescans at most once a minute, so reads that can
+/// start a scan stay further apart. A team seat has no budget card, and an unset budget needs no
+/// reminder.
+/// Known limit: only a run in the open conversation starts a check, and a scan slower than
+/// `SCANNED` is counted by the next check.
+fn poll_budget(state: &mut State, now: Instant, tx: &mut Tx) {
+    use crate::view::panels::usage::{budget_data, has_budget_limits};
+    const RESCAN: Duration = Duration::from_secs(65);
+    const SCANNED: Duration = Duration::from_secs(5);
+    let (owed, scan) = state.budget_reads;
+    if owed == 0 || !state.ready || state.backend_session.is_none() {
+        return;
+    }
+    if state.team().is_some() || (budget_data(state).is_some() && !has_budget_limits(state)) {
+        state.budget_reads.0 = 0;
+        return;
+    }
+    let due = scan.map_or(now, |at| at + if owed > 1 { RESCAN } else { SCANNED });
+    if due > now {
+        tx.wake_after(due - now);
+        return;
+    }
+    read_once(state, USAGE_BUDGET);
+    state.budget_reads = (owed - 1, if owed > 1 { Some(now) } else { scan });
 }
 
 /// While the providers page shows this computer's CLIs, their list is read again every few
@@ -5331,6 +5360,10 @@ pub(crate) fn apply_prepared_chat(
     } else if was_running && !state.running {
         state.panel_cache.remove(&ctx_path);
     }
+    // A finished run may have spent past the budget (`poll_budget`).
+    if was_running && !state.running {
+        state.budget_reads.0 = 2;
+    }
     if let Some(pending) = state.pending.get_mut(&bot) {
         pending.retain(|id| !state.threads.iter().any(|t| t["id"] == id.as_str()));
     }
@@ -5587,7 +5620,36 @@ fn apply_panel_usage(state: &mut State, path: &str, value: &Result<Value, String
         }
         return Some(true);
     }
+    if path == USAGE_BUDGET {
+        // Read in the background after a run (`poll_budget`): a failure stays quiet.
+        let Ok(budget) = value else {
+            return Some(false);
+        };
+        state.panel_cache.insert(path.to_owned(), budget.clone());
+        if state.usage.report.is_object() {
+            state.usage.report["budget"] = budget.clone();
+        }
+        remind_budget(state, budget, chrono::Local::now().date_naive());
+        return Some(true);
+    }
     None
+}
+
+/// A budget alert above the one already shown today becomes the notice, in the usage page's words.
+fn remind_budget(state: &mut State, budget: &Value, today: chrono::NaiveDate) {
+    let (level, words) = match budget["alert"].as_str() {
+        Some("exceeded") => (2, "已超出设定的花费预算"),
+        Some("warning") => (1, "已接近设定的花费预算"),
+        _ => return,
+    };
+    if state
+        .budget_alert
+        .is_some_and(|(day, shown)| day == today && shown >= level)
+    {
+        return;
+    }
+    state.budget_alert = Some((today, level));
+    state.notice = Some(crate::theme::tr(words));
 }
 
 fn apply_panel_default(
@@ -6607,6 +6669,8 @@ fn reset_business_state(state: &mut State) {
     state.handoff_is_fork = false;
     state.last_seen_compact.clear();
     state.notice = None;
+    state.budget_alert = None;
+    state.budget_reads = (0, None);
     state.actions.clear();
     state.error = None;
 }

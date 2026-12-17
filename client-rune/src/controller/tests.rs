@@ -2513,6 +2513,137 @@ fn usage_ignores_a_stale_range_and_polls_scanning_and_today_only_while_open() {
 }
 
 #[test]
+fn a_run_end_raises_each_budget_alert_once_a_day() {
+    let (mut state, commands, _events) = connected();
+    let session = state.backend_session.unwrap();
+    state.bots = vec![json!({"id": "alpha", "name": "Alpha"})];
+    state.panel_cache.insert(
+        USAGE_BUDGET.into(),
+        json!({"daily_usd": 10.0, "alert": "none"}),
+    );
+    let mut tx = Tx::default();
+    let view = state.chat_view;
+    let run = |state: &mut State, tx: &mut Tx| {
+        for replying in [true, false] {
+            let chat = json!({"bot": {"id": "alpha"}, "entries": [], "replying": replying});
+            apply_fixture_chat(state, view, "alpha".into(), None, chat, tx);
+        }
+    };
+    let reply = |state: &mut State, budget: Value| {
+        apply_ev(state, panel_for(session, USAGE_BUDGET, Ok(budget)))
+    };
+    let warning = crate::theme::tr("已接近设定的花费预算");
+    let exceeded = crate::theme::tr("已超出设定的花费预算");
+
+    // The whole loop: a run end is read by the worker and its warning reaches the chat.
+    run(&mut state, &mut tx);
+    poll_once(&mut state);
+    let sent = commands
+        .try_iter()
+        .filter(|command| {
+            matches!(command, Command::Action(Action::Scoped { action, .. })
+                if matches!(action.as_ref(), Action::ReadPanel(path) if path == USAGE_BUDGET))
+        })
+        .count();
+    assert_eq!(sent, 1);
+    assert!(reply(
+        &mut state,
+        json!({"daily_usd": 10.0, "alert": "warning"})
+    ));
+    assert_eq!(state.notice.as_deref(), Some(warning.as_str()));
+
+    // Once the scan that read started has counted the run, a second read; the same alert is quiet.
+    state.notice = None;
+    let first = state.budget_reads.1.expect("the first read starts a scan");
+    let reads_at = |state: &mut State, seconds: u64, tx: &mut Tx| {
+        state.actions.clear();
+        poll_budget(state, first + Duration::from_secs(seconds), tx);
+        count_reads(state, USAGE_BUDGET)
+    };
+    assert_eq!(reads_at(&mut state, 4, &mut tx), 0);
+    assert_eq!(reads_at(&mut state, 5, &mut tx), 1);
+    reply(&mut state, json!({"daily_usd": 10.0, "alert": "warning"}));
+    assert_eq!(state.notice, None);
+    assert_eq!(reads_at(&mut state, 6, &mut tx), 0);
+
+    // Another run waits until the server would scan again, and the limit shows once more.
+    run(&mut state, &mut tx);
+    assert_eq!(reads_at(&mut state, 30, &mut tx), 0);
+    assert_eq!(reads_at(&mut state, 65, &mut tx), 1);
+    state.usage.report = json!({"days": 30, "totals": {}});
+    reply(&mut state, json!({"daily_usd": 10.0, "alert": "exceeded"}));
+    assert_eq!(state.notice.as_deref(), Some(exceeded.as_str()));
+    assert_eq!(state.usage.report["budget"]["alert"], "exceeded");
+    state.notice = None;
+    assert_eq!(reads_at(&mut state, 70, &mut tx), 1);
+    reply(&mut state, json!({"daily_usd": 10.0, "alert": "warning"}));
+    assert_eq!(state.notice, None);
+
+    // With no budget set, a run asks nothing more.
+    state.usage.report = Value::Null;
+    reply(
+        &mut state,
+        json!({"daily_usd": null, "monthly_usd": null, "alert": "none"}),
+    );
+    run(&mut state, &mut tx);
+    assert_eq!(reads_at(&mut state, 1_000, &mut tx), 0);
+    assert_eq!(state.budget_reads.0, 0);
+
+    // A guest or company seat has no budget card and never asks, even before one is known.
+    state.panel_cache.remove(USAGE_BUDGET);
+    state.boot["team"] = json!({"user": "guest-1", "guest": true});
+    run(&mut state, &mut tx);
+    assert_eq!(reads_at(&mut state, 2_000, &mut tx), 0);
+    state.boot["team"] = json!({"user": "member-1"});
+    run(&mut state, &mut tx);
+    assert_eq!(reads_at(&mut state, 3_000, &mut tx), 0);
+}
+
+#[test]
+fn a_budget_alert_becomes_the_notice_only_when_it_rises_that_day() {
+    // Every sequence of up to four replies over two days, the days in order.
+    const ALERTS: [&str; 3] = ["none", "warning", "exceeded"];
+    let words = [
+        None,
+        Some(crate::theme::tr("已接近设定的花费预算")),
+        Some(crate::theme::tr("已超出设定的花费预算")),
+    ];
+    let day = |n: u32| chrono::NaiveDate::from_ymd_opt(2026, 1, 1 + n).unwrap();
+    let mut state = State::default();
+    let mut checked = 0;
+    for len in 0..=4u32 {
+        for code in 0..6u32.pow(len) {
+            let replies: Vec<(u32, usize)> = (0..len)
+                .map(|i| code / 6u32.pow(i) % 6)
+                .map(|digit| (digit / 3, (digit % 3) as usize))
+                .collect();
+            if replies.windows(2).any(|pair| pair[0].0 > pair[1].0) {
+                continue;
+            }
+            checked += 1;
+            state.budget_alert = None;
+            let mut shown: Option<(u32, usize)> = None;
+            for &(on, level) in &replies {
+                state.notice = None;
+                remind_budget(&mut state, &json!({"alert": ALERTS[level]}), day(on));
+                let below = shown.filter(|(seen, _)| *seen == on).map_or(0, |(_, l)| l);
+                let rises = level > below;
+                assert_eq!(
+                    state.notice,
+                    words[level].clone().filter(|_| rises),
+                    "{replies:?}"
+                );
+                if rises {
+                    shown = Some((on, level));
+                }
+            }
+        }
+    }
+    // n replies: n + 1 ways to split them over the two days, three alerts each.
+    assert_eq!(checked, (0..=4).map(|n| (n + 1) * 3u32.pow(n)).sum::<u32>());
+}
+
+#[test]
 fn a_closed_tab_waits_for_main_chat_confirmation_without_mixing_drafts() {
     let (mut state, _, _) = connected();
     state.thread = Some("closed".into());
