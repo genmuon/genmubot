@@ -1322,8 +1322,51 @@ mod tests {
         };
         let dir = std::path::Path::new(&dir);
         let language = std::env::var("GENMUBOT_REPLAY_LANGUAGE").unwrap_or_else(|_| "zh".into());
-        crate::bot_config::seed_workspace(dir, &language).unwrap();
-        std::fs::write(dir.join(".guide"), guide("小助手", None)).unwrap();
+        std::fs::write(dir.join(".guide"), replay(dir, &language).1).unwrap();
+    }
+    /// A new Bot in `dir` with the app in `language`, and the note its fresh session gets.
+    fn replay(dir: &FsPath, language: &str) -> (App, String) {
+        bot_config::seed_workspace(dir, language).unwrap();
+        let a = fixture(dir.to_str().unwrap());
+        let c = a.db.lock().unwrap();
+        c.execute("UPDATE bots SET name='小助手' WHERE id='b'", [])
+            .unwrap();
+        settings::set_language(&c, language).unwrap();
+        // Known limit: the owner's country picks the currency (`settings::place_currency`); here
+        // the language stands in for it.
+        let currency = match language {
+            "zh" => "CNY",
+            "ja" => "JPY",
+            _ => "USD",
+        };
+        settings::set(&c, "currency", currency).unwrap();
+        let text = note(&a, &c, "b", "", false).unwrap();
+        drop(c);
+        (a, text)
+    }
+    /// Exhaustive over the app's languages: the talk eval sends what a fresh Claude turn sends.
+    #[test]
+    fn talk_eval_replays_what_a_fresh_claude_turn_sends() {
+        for (code, name) in settings::LANGUAGES {
+            let d = tempfile::tempdir().unwrap();
+            let (a, replayed) = replay(d.path(), code);
+            let c = a.db.lock().unwrap();
+            c.execute(
+                "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('t','b','hi','running','k')",
+                [],
+            )
+            .unwrap();
+            let sent = crate::turn_prompt(&a, &c, "t", "claude", "hi", None, false, false);
+            assert_eq!(sent, format!("{replayed}hi"), "{code}");
+            for part in [
+                "你叫「小助手」",
+                "<memory>",
+                "（用户看金额用",
+                &format!("选的语言是{name}"),
+            ] {
+                assert!(replayed.contains(part), "{code}: {part}");
+            }
+        }
     }
     pub(super) fn fixture(project: &str) -> App {
         let c = Connection::open_in_memory().unwrap();
