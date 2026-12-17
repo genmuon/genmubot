@@ -1110,7 +1110,17 @@ async fn with_key(
     }
 }
 async fn model_list(url: &str, key: &str, anthropic: bool) -> Result<Value, CatalogueError> {
-    let response = with_key(vendor_client().get(url), key, anthropic.then_some(url)).await?;
+    let parsed =
+        reqwest::Url::parse(url).map_err(|_| CatalogueError::Stop("无效的供应商地址".into()))?;
+    let request = if crate::api_bridge::is_loopback_host(&parsed) {
+        local_probe_client_for(&parsed)
+            .await
+            .map_err(CatalogueError::Stop)?
+            .get(parsed)
+    } else {
+        vendor_client().get(parsed)
+    };
+    let response = with_key(request, key, anthropic.then_some(url)).await?;
     match response.status().as_u16() {
         200..=299 => {}
         404 => return Err(CatalogueError::Format("这个地址没有模型列表".into())),
