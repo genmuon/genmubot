@@ -919,40 +919,46 @@ impl TurnInput {
         }
     }
 
-    /// The session still holds what it was told: it is resumed, the engine has not compacted it
-    /// since, and no takeover started over.
-    pub(crate) fn resumed(&self) -> bool {
-        self.resume_disk.is_some()
-    }
-
-    /// The connector directory rides like the notes: once a session, and again when it changes.
-    pub(crate) fn tell_connectors(
+    /// The connector directory to hand this attempt's engine, which puts it in front of the prompt.
+    /// On the Claude Code and Codex CLIs it rides like the notes, once a session and again when it
+    /// changes, because they report a compaction (`compacted_since_last_turn`). The built-in HTTP
+    /// runners and the other CLIs report none, so they are handed it every turn.
+    /// Known limit: direct `codex exec` runs report none either, so after one compacts, the
+    /// directory is back only when it changes.
+    pub(crate) fn connector_directory<'d>(
         &self,
         c: &Connection,
         bot: &str,
         task: &str,
-        directory: &str,
-    ) -> bool {
+        engine: &str,
+        api_session: bool,
+        directory: Option<&'d str>,
+    ) -> Option<&'d str> {
         use sha2::Digest;
+        let text = directory?;
+        if api_session || !matches!(engine, "claude" | "codex") {
+            return Some(text);
+        }
         let thread = bot_workbench::thread_of(c, task).unwrap_or_default();
         let key = if thread.is_empty() {
             format!("connectors_seen:{bot}")
         } else {
             format!("connectors_seen:{bot}#{thread}")
         };
-        let hash = format!("{:x}", sha2::Sha256::digest(directory));
-        let seen: Option<String> = c
-            .query_row("SELECT value FROM app_settings WHERE key=?1", [&key], |r| {
-                r.get(0)
-            })
-            .optional()
-            .unwrap_or_default();
-        if self.resumed() && seen.as_ref() == Some(&hash) {
-            return false;
+        let hash = format!("{:x}", sha2::Sha256::digest(text));
+        // The disk snapshot stays while the session still holds what it was told: it is resumed,
+        // the engine has not compacted it since, and no takeover started over.
+        if self.resume_disk.is_some()
+            && memory::setting(c, &key)
+                .ok()
+                .flatten()
+                .is_some_and(|seen| seen == hash)
+        {
+            return None;
         }
         // Unsaved, it is simply told again next turn.
         let _ = settings::set(c, &key, &hash);
-        true
+        Some(text)
     }
 
     pub(crate) fn render(
@@ -991,6 +997,9 @@ impl TurnInput {
 /// `compact_boundary`, or a `context_compaction` item Codex finished. The notes ride on a session's
 /// first message, and a compaction keeps only the engine's own summary of them.
 /// Known limit: Cursor, Antigravity, OpenCode and direct `codex exec` runs report no compaction.
+/// Only the newest turn that ran is read, so one that ended before its engine read the prompt, say
+/// stopped at once, hides a compaction in the turn before it. A compaction line past a turn's save
+/// budget (`runner::stream`) is never saved.
 fn compacted_since_last_turn(c: &Connection, task: &str) -> rusqlite::Result<bool> {
     c.prepare_cached(&format!(
         "SELECT EXISTS(SELECT 1 FROM events e INDEXED BY events_task_cursor
@@ -2374,14 +2383,11 @@ async fn run_turn_engine_loop(
         let (prompt, mut directory);
         if !prepared.compact_mode {
             if runner::project_tools_unavailable(now.provider, now.managed_project.is_some()) {
-                // A fixed note, told once a session like the notes.
-                if !input.resumed() {
-                    prompt = format!(
-                        "（本次会话在用户已有的目录中运行，无法使用 Genmubot 工具。如果接入第三方 API 或 MCP 需要密钥，告诉用户本次不会弹出 Genmubot 安全输入框。不要让用户把密钥发在聊天里或去终端填写，也不要替用户改项目或全局凭据配置。普通 API 密钥可以在由 Genmubot 创建工作目录的 Bot 中用安全输入框填写；如果服务有 HTTPS MCP 地址，可以到「连接器」→「添加 MCP」配置，并用支持 Genmubot 工具的 Bot 调用。）\n\n{}",
-                        now.prompt
-                    );
-                    now.prompt = &prompt;
-                }
+                prompt = format!(
+                    "（本次会话在用户已有的目录中运行，无法使用 Genmubot 工具。如果接入第三方 API 或 MCP 需要密钥，告诉用户本次不会弹出 Genmubot 安全输入框。不要让用户把密钥发在聊天里或去终端填写，也不要替用户改项目或全局凭据配置。普通 API 密钥可以在由 Genmubot 创建工作目录的 Bot 中用安全输入框填写；如果服务有 HTTPS MCP 地址，可以到「连接器」→「添加 MCP」配置，并用支持 Genmubot 工具的 Bot 调用。）\n\n{}",
+                    now.prompt
+                );
+                now.prompt = &prompt;
             } else if !cat::is(&a.read_db(), bot).unwrap_or(false) {
                 directory = bot_tools::connector_prompt(a, bot, id, prepared.connectors.clone());
                 if team_workspace {
@@ -2389,15 +2395,15 @@ async fn run_turn_engine_loop(
                 }
                 now.connector_directory = Some(&directory);
             }
-            // Every runner path puts the directory it is given in front of the prompt, so one the
-            // session already holds is left out. Known limit: a run that then loses its tools
-            // (`runner_notice`) still counts it as told.
-            if now
-                .connector_directory
-                .is_some_and(|text| !input.tell_connectors(&a.db(), bot, id, text))
-            {
-                now.connector_directory = None;
-            }
+            // Known limit: a run that then loses its tools (`runner_notice`) still counts it as told.
+            now.connector_directory = input.connector_directory(
+                &a.db(),
+                bot,
+                id,
+                engine,
+                plan.api_session,
+                now.connector_directory,
+            );
         }
         engine_ran = true;
         let run = |sink| {

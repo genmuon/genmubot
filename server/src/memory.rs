@@ -182,7 +182,7 @@ pub(crate) fn guide(name: &str, projects: Option<&FsPath>) -> String {
 "
     )
 }
-fn setting(c: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
+pub(crate) fn setting(c: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
     c.query_row("SELECT value FROM app_settings WHERE key=?1", [key], |r| {
         r.get(0)
     })

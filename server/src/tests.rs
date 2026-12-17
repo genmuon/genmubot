@@ -1447,9 +1447,29 @@ fn bot_with_memory() -> (App, tempfile::TempDir) {
     (a, d)
 }
 
-/// One turn of the Bot's first tab, taken the way the run loop takes it: whether it is told the
-/// guide and MEMORY.md, and whether it is told the connector directory. Its run prints `output`.
-fn told_on_turn(a: &App, id: &str, resumed: bool, output: &[(&str, Value)]) -> (bool, bool) {
+/// Engines a turn runs on: the engine, whether it resumes a built-in HTTP runner's session, and
+/// whether it reports a compaction.
+const RUNS: [(&str, bool, bool); 8] = [
+    ("claude", false, true),
+    ("codex", false, true),
+    ("claude", true, false),
+    ("codex", true, false),
+    ("gemini", false, false),
+    ("cursor", false, false),
+    ("opencode", false, false),
+    ("antigravity", false, false),
+];
+
+/// One turn of the Bot's first tab on `engine`, taken the way the run loop takes it: whether it
+/// is told the guide and MEMORY.md, and whether it is handed the connector directory. `api` marks
+/// a built-in HTTP runner's session. Its run prints `output`.
+fn told_on_turn(
+    a: &App,
+    id: &str,
+    (engine, api): (&str, bool),
+    resumed: bool,
+    output: &[(&str, Value)],
+) -> (bool, bool) {
     a.db()
         .execute(
             "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES(?1,'b','hi','completed',?1)",
@@ -1460,8 +1480,10 @@ fn told_on_turn(a: &App, id: &str, resumed: bool, output: &[(&str, Value)]) -> (
     let c = a.db();
     let disk = memory::NoteDiskPaths::from_conn(a, &c, "b").unwrap().load();
     let input = TurnInput::capture(a, &c, "b", id, Some(disk), resumed);
-    let notes = input.render(a, "claude", "hi", None, false, false);
-    let connectors = input.tell_connectors(&c, "b", id, &directory);
+    let notes = input.render(a, engine, "hi", None, false, false);
+    let connectors = input
+        .connector_directory(&c, "b", id, engine, api, Some(&directory))
+        .is_some();
     event(&c, id, "running", json!({})).unwrap();
     for (kind, data) in output {
         event(&c, id, kind, data.clone()).unwrap();
@@ -1475,8 +1497,9 @@ fn told_on_turn(a: &App, id: &str, resumed: bool, output: &[(&str, Value)]) -> (
 #[test]
 fn notes_return_after_the_cli_compacts_the_session() {
     let (a, _d) = bot_with_memory();
-    let notes =
-        |id: &str, resumed: bool, output: &[(&str, Value)]| told_on_turn(&a, id, resumed, output).0;
+    let notes = |id: &str, resumed: bool, output: &[(&str, Value)]| {
+        told_on_turn(&a, id, ("claude", false), resumed, output).0
+    };
     let claude = json!({"type":"system","subtype":"compact_boundary","session_id":"s",
         "compact_metadata":{"trigger":"auto","pre_tokens":170000}});
     let codex = json!({"type":"item.completed","item":{"type":"context_compaction","id":"c"}});
@@ -1494,8 +1517,9 @@ fn notes_return_after_the_cli_compacts_the_session() {
 #[test]
 fn the_connector_note_rides_once_per_session_and_again_when_it_changes() {
     let (a, _d) = with_bot();
-    let told =
-        |id: &str, resumed: bool, output: &[(&str, Value)]| told_on_turn(&a, id, resumed, output).1;
+    let told = |id: &str, resumed: bool, output: &[(&str, Value)]| {
+        told_on_turn(&a, id, ("claude", false), resumed, output).1
+    };
     // A session that began before the note was counted hears it once more.
     assert!(told("t1", true, &[]));
     assert!(!told("t2", true, &[]));
@@ -1513,16 +1537,28 @@ fn the_connector_note_rides_once_per_session_and_again_when_it_changes() {
     assert!(!told("t5", true, &[]));
     // A new session is told.
     assert!(told("t6", false, &[]));
+    // Only the Claude Code and Codex CLIs report a compaction. Every other engine is handed it
+    // every turn, so it is never lost to one.
+    for (n, (engine, api, reports)) in RUNS.into_iter().enumerate() {
+        let id = format!("e{n}");
+        assert_eq!(
+            told_on_turn(&a, &id, (engine, api), true, &[]).1,
+            !reports,
+            "{engine} {api}"
+        );
+    }
 }
 
 proptest::proptest! {
-    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(48))]
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(128))]
     /// Whatever else the turn before printed, a resumed session is told its notes again exactly
-    /// when that turn finished a compaction, and the connector directory also when it changed.
+    /// when that turn finished a compaction, and the connector directory also when it changed or
+    /// when its engine reports no compaction.
     #[test]
     fn a_resumed_session_is_told_again_only_after_a_finished_compaction(
         printed in proptest::collection::vec(0usize..8, 0..6),
         connected in proptest::bool::ANY,
+        (engine, api, reports) in proptest::sample::select(RUNS.to_vec()),
     ) {
         let lines = [
             ("output", json!({"type":"system","subtype":"compact_boundary"}), true),
@@ -1538,7 +1574,10 @@ proptest::proptest! {
         let output: Vec<(&str, Value)> =
             printed.iter().map(|&i| (lines[i].0, lines[i].1.clone())).collect();
         let compacted = printed.iter().any(|&i| lines[i].2);
-        proptest::prop_assert_eq!(told_on_turn(&a, "t1", false, &output), (true, true));
+        proptest::prop_assert_eq!(
+            told_on_turn(&a, "t1", (engine, api), false, &output),
+            (true, true)
+        );
         if connected {
             a.connectors
                 .store
@@ -1549,8 +1588,8 @@ proptest::proptest! {
                 .unwrap();
         }
         proptest::prop_assert_eq!(
-            told_on_turn(&a, "t2", true, &[]),
-            (compacted, compacted || connected)
+            told_on_turn(&a, "t2", (engine, api), true, &[]),
+            (compacted, compacted || connected || !reports)
         );
     }
 }

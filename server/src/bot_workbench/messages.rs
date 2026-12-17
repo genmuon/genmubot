@@ -3,7 +3,7 @@ use super::*;
 
 /// Read-only planning instruction prepended at execution time when a turn was sent in `"plan"` mode.
 /// The runner adds its own `<plan_mode>` block only to a prompt that has none.
-pub const PLAN_MODE_PROMPT: &str = "<plan_mode>\n【方案模式（只读）】本次回合处于方案规划模式：请先阅读和分析相关代码与上下文，给出清晰、可执行的分步实现方案与关键风险点，不要修改任何文件或执行写操作/提交命令。\n</plan_mode>\n\n";
+pub const PLAN_MODE_PROMPT: &str = "<plan_mode>\n【方案模式（只读）】本次回合处于方案规划模式：请先阅读和分析相关代码与上下文，给出清晰、可执行的分步实现方案与关键风险点，不要修改任何文件、不要执行写操作、提交或其他有副作用的命令。\n</plan_mode>\n\n";
 
 /// Instruction used by in-place context compaction (`POST /api/bots/{id}/threads/compact`).
 /// Runs inside the current session in read-only mode so the model summarizes the real context
