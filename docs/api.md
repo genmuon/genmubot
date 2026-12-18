@@ -81,9 +81,9 @@ Downloads are `application/octet-stream` with a fixed attachment name. `inline=t
 | Method | Path | Notes |
 |---|---|---|
 | GET | `/api/bots/:id/routines` | Includes `failure_count` and `last_error`; three consecutive failures disable the routine |
-| PATCH, DELETE | `/api/routines/:id` | PATCH `{enabled?,quiet?}`. Enabling resets failures and schedules the next future slot. A quiet routine stays out of the chat unless it has something to report |
+| PATCH, DELETE | `/api/routines/:id` | PATCH `{enabled?,quiet?,name?,prompt?,schedule?,at?,watch?}`, with at most one of `schedule`, `at` and `watch`. Enabling resets failures and schedules the next future slot. A new `name` renames a check's own tab unless the owner renamed it. A quiet routine stays out of the chat unless it has something to report |
 | POST | `/api/routines/:id/run` | Run now; refuses overlap and requires a failure-paused routine to be resumed first |
-| GET | `/api/routines/:id/runs` | `{runs:[{status,at,reply}]}`, the last 20. `status` is `silent` when a quiet routine had nothing to report |
+| GET | `/api/routines/:id/runs` | `{runs:[{task_id,thread,status,at,finished_at,duration_ms,error,reply}]}`, the last 20. `thread` is the tab the run is in, `""` for the main conversation. `status` is `silent` when a quiet routine had nothing to report |
 | GET | `/api/islands` | Names and versions, no code. Each has `manifest`, `approval:{needed,granted,asks}` and, if it needs any, `secrets:{name:filled}`. Widgets are described in [widgets.md](widgets.md) |
 | PATCH | `/api/islands/:id` | Any of `name`, `emoji`, `pinned`. Answers with the list, pinned first |
 | DELETE | `/api/islands/:id` | Also forgets its secrets |

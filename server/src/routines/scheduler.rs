@@ -207,24 +207,32 @@ fn fire_with_request_id(
         if quiet { "quiet" } else { "routine" },
         None,
     )?;
-    let closed_archive: Option<String> = c
+    // A personal Bot's repeating check talks in a tab of its own, named after it, so it neither
+    // resumes nor grows the main conversation's session. Closing that tab does not stop the
+    // routine: its next run opens another.
+    let own = quiet && routine["schedule"] != ONCE && !a.hooks.policy().shared(a);
+    let closed: Option<bool> = c
         .query_row(
-            "SELECT r.thread_id FROM routine_threads r JOIN closed_bot_threads th
-             ON th.thread_id=r.thread_id WHERE r.routine_id=?1",
+            "SELECT EXISTS(SELECT 1 FROM closed_bot_threads th WHERE th.thread_id=r.thread_id)
+             FROM routine_threads r WHERE r.routine_id=?1",
             [id],
             |r| r.get(0),
         )
         .optional()?;
-    if let Some(closed_archive) = closed_archive {
-        // Closing the old history does not stop the routines that report to it.
+    if closed.unwrap_or(own) {
         let tab = format!("a-{}", Uuid::new_v4());
         c.execute(
             "INSERT INTO bot_threads(id,bot_id) VALUES(?1,?2)",
             params![tab, bot],
         )?;
         c.execute(
-            "UPDATE routine_threads SET thread_id=?1 WHERE thread_id=?2",
-            params![tab, closed_archive],
+            "INSERT INTO thread_meta(thread_id,title) VALUES(?1,?2)",
+            params![tab, crate::bot_workbench::threads::title_from(name)],
+        )?;
+        c.execute(
+            "INSERT INTO routine_threads(routine_id,thread_id) VALUES(?1,?2)
+             ON CONFLICT(routine_id) DO UPDATE SET thread_id=excluded.thread_id",
+            params![id, tab],
         )?;
     }
     c.execute(

@@ -584,11 +584,22 @@ pub async fn set_enabled(
         return Err(bad("定时任务无效"));
     }
     let tx = c.unchecked_transaction()?;
+    let mut retitled = false;
     if let Some(trimmed) = name {
         tx.execute(
             "UPDATE routines SET name=?2 WHERE id=?1",
             params![id, trimmed],
         )?;
+        // A check's own tab is renamed with it, unless the owner renamed the tab.
+        retitled = tx.execute(
+            "UPDATE thread_meta SET title=?2 WHERE title=?3
+             AND thread_id=(SELECT thread_id FROM routine_threads WHERE routine_id=?1)",
+            params![
+                id,
+                bot_workbench::threads::title_from(trimmed),
+                bot_workbench::threads::title_from(routine["name"].as_str().unwrap_or_default()),
+            ],
+        )? > 0;
     }
     if let Some(ref prompt) = change.prompt {
         tx.execute(
@@ -655,6 +666,9 @@ pub async fn set_enabled(
         )?;
     }
     tx.commit()?;
+    if retitled {
+        a.sync.bump_chat(&bot);
+    }
     Ok(Json(get(&c, &id)?))
 }
 pub async fn delete_route(
