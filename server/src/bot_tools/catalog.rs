@@ -60,7 +60,7 @@ fn ask_user_tool() -> Value {
         "options":{"type":"array","items":{"type":"string"},"description":"2 到 5 个常见答案，每个几个字"},
         "multiple":{"type":"boolean","description":"用户可以选多个时为 true"}
     });
-    let ask_user = "向用户提问。需要用户选择或补充信息时一律用这个工具，不要把问题写成文字：每个问题都会显示成选择框，用户可以点选项，也可以直接打字回答。一轮需要问的放进一次调用。要发送、发布、删除或付款之前请用户确认时也用它，选项写成具体动作，比如「发送」「改一下」「先存草稿」。用户回答「跳过」就是不想答，你自己决定。不要让用户把密钥贴在聊天里。".to_owned();
+    let ask_user = "向用户提问。需要用户选择或补充信息时一律用这个工具，不要把问题写成文字：每个问题都会显示成选择框，用户可以点选项，也可以直接打字回答。一轮需要问的放进一次调用。没有批准卡片的发送、发布、删除或付款（比如在电脑上的应用里操作、跑命令、删「我的资料」里的文件），动手前也用它请用户确认，选项写成具体动作，比如「发送」「改一下」「先存草稿」；connector_request、connector_call 这类写操作有自己的批准卡片，直接提交，不要先用它再问一遍。用户回答「跳过」就是不想答，你自己决定。不要让用户把密钥贴在聊天里。".to_owned();
     question["secret"] = json!({"type":"string","description":"需要 API 密钥、令牌、密码或 SSH 私钥时，填要存入保险箱的名称，例如 WEATHER_API_KEY。只问这一个问题，options 给空数组。用户填写的值不会进对话。仅当前管理员发起的团队 Bot 任务可以请求团队密钥。请勿打印或复制密钥。"});
     question["command"] = json!({"type":"string","description":"需要用户在本机终端自行执行的命令（例如 sudo、系统级安装或交互式认证命令）。只问这一个问题，options 给空数组，不要和 secret 同时使用。命令会完整展示在终端卡片里，用户自行在终端执行后再点继续。"});
     question["cwd"] =
@@ -220,7 +220,7 @@ pub fn definitions_with_provider(
                 "at":{"type":"string","description":"只运行一次时的本机时间，YYYY-MM-DD HH:MM，比如 2026-12-05 09:00。运行后自动停用"},
                 "watch":{"type":"string","description":"我的资料里的文件或文件夹路径，和 space_list 的一样。有人改了它（或往文件夹里放了文件）大约一分钟后运行，你自己的改动不算"},
                 "prompt":{"type":"string","description":"到点时发给自己的指令"},
-                "quiet":{"type":"boolean","description":"有事才说。盯着某件事等变化时用，比如新邮件、价格、比分：可以设得频繁，没变化时用户什么也看不到"}
+                "quiet":{"type":"boolean","description":"有事才说。盯着某件事等变化时用，比如新邮件、价格、比分：没变化时用户什么也看不到"}
             }
         })),
         tool("routine_delete", "删除一个定时任务。", json!({

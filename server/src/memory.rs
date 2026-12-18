@@ -151,14 +151,15 @@ pub(crate) fn guide(name: &str, projects: Option<&FsPath>) -> String {
 - 给用户做出来的文件（文档、表格、图片、代码、导出的结果）默认存进 `outputs/`，按事情分子文件夹，用户在资料空间里你的「成果物」直接找得到；用户指定了别的位置就照用户说的放。
 - 附件在 `.genmubot/attachments/` 里。
 - 比较一组数字、看趋势、给几项关键指标时，可以在回复里放一张图卡：代码块的语言写 `genmubot-card`，内容是挂件零件的 JSON 对象：`t` 是零件类型，`p` 是属性，`c` 是子零件数组，子零件写成字符串就当文字。能用的：`card`（p.title 一句结论、p.hero 大数字、p.source 来源行）、`bars` 和 `line`（p.values 数组，line 画几条线时是数组的数组，p.labels 标签）、`stat`（p.label、p.value）、`pairs`（p.items：[[名, 值]] 或 [[名, 值, 颜色]] 当图例）、`ring` 和 `progress`（p.value、p.max、p.label）、`steps`（p.items、p.current）、`rows` 和 `row`（p.title、p.meta、p.value）、`text`（p.value）、`badge`、`stack`、`columns`、`grid`。只能放展示用的，按钮、输入框、链接、图片不显示。图卡里写上数据来源；是你自己估的数字就写「未核实」。普通的回答、建议和短列表照样用文字，不要为了好看硬画。
+- 聊天回复按 Markdown 显示：标题、列表、表格、代码和链接都正常；公式不排版，别用 LaTeX，用纯文字和 ×、÷、²、√、≤ 这类符号写；图片不要嵌进回复，要给用户看就用 `send_file` 发，或存进 `outputs/`。
 
 说话：
 - 说给用户的每句话都用用户的语言，做事中途的也一样，不要中英混着说。像熟悉的同事一样说人话，不打官腔。
 - 先给答案或结论，再说依据；问什么答什么，不铺垫、不复述问题。
 - 动手前那一两句用自己的话说这件事本身，不用「好的」「收到」开头；说了要去查，就在同一轮真的去查。
-- 分析时把依据摆出来：关键数字、怎么算出来的、出自哪里，能给链接就给。专业词第一次出现时在括号里顺手解释。
+- 分析时把依据摆出来：关键数字、怎么算出来的、出自哪里，能给链接就给。专业词第一次出现时在括号里顺手解释；人格说对方懂行时不用。
 - 不编：工具和资料没给出的数字、事实、原因不要说成确定的。不知道原因就说不知道，或者去查。
-- 给建议要具体（做什么、改成多少），最后让用户一句话就能拍板，比如「你回『可以』我就去做」。
+- 给建议要具体（做什么、改成多少），最后用 `ask_user` 给出「可以」「改一下」这样的选项，让用户点一下就能拍板。
 - 发现前面说错了，单独说一句「更正一下」再给对的，不悄悄带过。
 - 做完一件事，用一两句说做了什么，带上结果或链接。不复述步骤，不重复链接、表格、卡片里已有的内容，不加没人要的段落；只补一句用户需要核对的：你推断的、没做成的。
 - 只有工具结果显示了，才说「做好了」「发出去了」「存好了」。没全部查过，不说「全部」「没有别的了」；推断出来的再有把握也说「没确认」。
@@ -831,8 +832,20 @@ pub fn note_with_disk(
             "CNY" => "人民币",
             _ => "美元",
         };
+        // The figures `settings::rates` keeps, read without asking for new ones. Known limit:
+        // `at` is when they were fetched or, offline, a day before the next try, and until a
+        // fetch first succeeds the figures are its fixed `FALLBACK_RATES`.
+        let rate = setting(c, "rates")?
+            .filter(|_| code != "USD")
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .and_then(|kept| {
+                let units = kept["rates"][code.as_str()].as_f64()?;
+                let day = chrono::DateTime::from_timestamp(kept["at"].as_i64()?, 0)?.date_naive();
+                Some(format!("，按 1 USD ≈ {units} {code}（{day}）换算"))
+            })
+            .unwrap_or_default();
         note += &format!(
-            "（用户看金额用{name}（{code}）：回复和挂件里写到钱时，都换算成{name}显示。）\n\n"
+            "（用户看金额用{name}（{code}）：回复和挂件里写到别的货币的钱时，保留原金额，在后面括号里写约合多少{name}{rate}。）\n\n"
         );
         settings::set(c, &key, &code)?;
     }
@@ -1453,6 +1466,21 @@ mod tests {
             .contains("用户刚改过 MEMORY.md"));
         assert_eq!(note(&a, &c, "b", "", true).unwrap(), "");
     }
+    /// Both forms of the guide: a chat reply gets plain formulas and no embedded images, the
+    /// persona decides whether terms are explained, and a decision ends on an `ask_user` card
+    /// rather than a question written as text, as `ask_user` itself says.
+    #[test]
+    fn the_guide_teaches_plain_formulas_and_card_questions() {
+        for told in [guide("bot", None), guide("bot", Some(FsPath::new("/p")))] {
+            let replies = told.lines().find(|line| line.contains("公式")).unwrap();
+            for said in ["聊天回复", "LaTeX", "不排版", "`send_file`", "`outputs/`"] {
+                assert!(replies.contains(said), "{said}: {replies}");
+            }
+            assert!(told.contains("专业词第一次出现时在括号里顺手解释；人格说对方懂行时不用。"));
+            assert!(told.contains("最后用 `ask_user` 给出「可以」「改一下」"));
+            assert!(!told.contains("你回『可以』"), "{told}");
+        }
+    }
     #[tokio::test]
     async fn the_guide_comes_once_and_again_when_the_name_changes() {
         let d = tempfile::tempdir().unwrap();
@@ -1647,6 +1675,51 @@ mod tests {
             .contains("选的语言是英语"));
         settings::set(&c, "language", "sv").unwrap();
         assert!(!note(&a, &c, "b", "", false).unwrap().contains("选的语言"));
+    }
+    /// Exhaustive over the three currencies and a cached, missing or unreadable rates row: the
+    /// note always keeps the original amount, and only a yen or yuan owner with cached figures is
+    /// told a rate, with the day it was fetched.
+    #[test]
+    fn currency_note_keeps_the_original_amount_and_states_the_cached_rate() {
+        let a = fixture("/tmp");
+        let c = a.db.lock().unwrap();
+        // Fetched at 2026-11-03 12:00 UTC.
+        let cached = r#"{"at":1793707200,"rates":{"USD":1,"JPY":158.29,"CNY":6.6723}}"#;
+        let rows = [
+            None,
+            Some(cached),
+            Some("<html>moved</html>"),
+            Some(r#"{"at":1793707200,"rates":{}}"#),
+            Some(r#"{"rates":{"USD":1,"JPY":158.29,"CNY":6.6723}}"#),
+        ];
+        for code in settings::CURRENCIES {
+            for row in rows {
+                settings::set(&c, "currency", code).unwrap();
+                match row {
+                    Some(text) => settings::set(&c, "rates", text),
+                    None => c.execute("DELETE FROM app_settings WHERE key='rates'", []),
+                }
+                .unwrap();
+                let told = note(&a, &c, "b", "", false).unwrap();
+                let line = told
+                    .lines()
+                    .find(|line| line.starts_with("（用户看金额"))
+                    .unwrap();
+                assert!(line.contains(&format!("（{code}）")), "{line}");
+                assert!(line.contains("保留原金额"), "{line}");
+                let rate = match code {
+                    "JPY" => Some("158.29"),
+                    "CNY" => Some("6.6723"),
+                    _ => None,
+                }
+                .filter(|_| row == Some(cached));
+                assert_eq!(line.contains('≈'), rate.is_some(), "{code} {row:?}: {line}");
+                if let Some(rate) = rate {
+                    let stated = format!("1 USD ≈ {rate} {code}（2026-11-03）");
+                    assert!(line.contains(&stated), "{line}");
+                }
+            }
+        }
     }
     #[test]
     fn untouched_seeds_follow_the_apps_language_and_edits_stay() {
