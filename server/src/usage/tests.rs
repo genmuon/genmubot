@@ -1841,7 +1841,8 @@ fn vendor_key_runs_are_paid_wherever_they_ran() {
                         if bridge {
                             used["api_bridge"] = json!(true);
                         }
-                        let kind = if engine == "codex" {
+                        // The bridge ends every run with a `result`, whatever the engine.
+                        let kind = if engine == "codex" && !bridge {
                             "turn.completed"
                         } else {
                             "result"

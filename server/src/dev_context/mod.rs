@@ -937,9 +937,9 @@ fn compute_thread_context(
 
     // Everything the conversation spent, read and priced as a usage report reads runs. Compactions
     // and deleted or resent turns count: their tokens were spent. So do the background runs it
-    // started, which run in hidden tabs of their own (`fleet::background`).
-    // Known limit: Claude's result leaves out its subagents' tokens, and a background run started
-    // from another background run is followed one level only.
+    // started, which run in hidden tabs of their own (`fleet::background`). One level covers them:
+    // a background run cannot start another, and its continuations keep the turn that asked.
+    // Known limit: Claude's result leaves out its subagents' tokens.
     let spend = {
         let owner = crate::bot_workbench::thread_sql(
             "COALESCE((SELECT b.parent_task FROM background_runs b WHERE b.task_id = t.id), t.id)",
