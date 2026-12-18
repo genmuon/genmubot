@@ -7,7 +7,9 @@ use std::collections::BTreeSet;
 
 mod conversation;
 
-pub use conversation::{brief, heard, pass, react, release, retry, supplement, supplement_target};
+pub use conversation::{
+    brief, earlier, heard, pass, react, release, retry, supplement, supplement_target,
+};
 
 pub const PROVIDER: &str = "room";
 pub const MODE_AUTO: &str = "auto";
@@ -18,7 +20,8 @@ const VALID_MODES: [&str; 3] = [MODE_AUTO, MODE_MENTIONS_ONLY, MODE_ROUND_ROBIN]
 const MAX_HOPS: i64 = 8;
 /// What a member reads of what was said since it last spoke: the newest lines, as many as fit.
 /// A line is cut only when it is very long. The brief shares the member's prompt with the session
-/// handoff (`bot_workbench::HANDOFF_LIMIT`, 48 KiB) and the memory notes. Cursor and Antigravity
+/// handoff (`bot_workbench::HANDOFF_LIMIT`, 48 KiB), or with the room's earlier lines cut the same
+/// way when the member starts over ([`earlier`]), and the memory notes. Cursor and Antigravity
 /// get that prompt as one argument, which Linux caps at 128 KiB; the others read a long one from
 /// standard input (`runner::command::pipe_prompt`).
 const BACKLOG: usize = 100;

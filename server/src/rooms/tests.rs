@@ -254,6 +254,49 @@ async fn group_attachment_paths_survive_a_long_message() {
     assert_eq!(std::fs::read(d.path().join(path)).unwrap(), b"hi");
 }
 #[tokio::test]
+async fn room_history_lists_paths_without_copying_files() {
+    let (a, dir, room) = room_fixture().await;
+    let mut c = a.db();
+    let text = "Look at this file.";
+    let said = bot_workbench::enqueue(&a, &mut c, &room, "said", text, text, "user").unwrap();
+    let said = task_for(&c, &said);
+    c.execute("UPDATE tasks SET status='completed' WHERE id=?1", [&said])
+        .unwrap();
+    c.execute("INSERT INTO attachments(id,bot_id,filename,content,size_bytes,sha256,status) VALUES('f',?1,'a.txt',x'6869',2,'x','draft')", [&room]).unwrap();
+    c.execute("UPDATE attachments SET status='sent' WHERE id='f'", [])
+        .unwrap();
+    c.execute(
+        "INSERT INTO task_attachments(task_id,attachment_id,position) VALUES(?1,'f',0)",
+        [&said],
+    )
+    .unwrap();
+    // b hears the message once and is handed the file then.
+    let first = task_for(
+        &c,
+        &bot_workbench::room_turn(&a, &c, "b", &room, 0).unwrap(),
+    );
+    brief(&a, &c, &first).unwrap().unwrap();
+    c.execute("UPDATE tasks SET status='completed' WHERE id=?1", [&first])
+        .unwrap();
+    let path = ".genmubot/attachments/f/a.txt";
+    let file = dir.path().join(path);
+    assert!(file.exists());
+    // Starting over, it hears the message again with the file it already has.
+    let next = task_for(
+        &c,
+        &bot_workbench::room_turn(&a, &c, "b", &room, 0).unwrap(),
+    );
+    brief(&a, &c, &next).unwrap().unwrap();
+    let fresh = bot_workbench::RunPlan::default();
+    let heard = earlier(&a, &c, &next, &fresh).unwrap();
+    assert!(heard.contains(text) && heard.contains(path), "{heard}");
+    // A file gone with its folder is neither named nor copied back.
+    std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
+    let heard = earlier(&a, &c, &next, &fresh).unwrap();
+    assert!(heard.contains(text) && !heard.contains(path), "{heard}");
+    assert!(!file.exists());
+}
+#[tokio::test]
 async fn a_members_own_chat_and_its_group_turns_run_apart_and_never_stop_each_other() {
     let (a, _dir, room) = room_fixture().await;
     let mut c = a.db.lock().unwrap();
@@ -303,6 +346,161 @@ async fn a_long_group_message_reaches_the_members_whole() {
     );
     let brief = brief(&a, &c, &turn).unwrap().unwrap();
     assert!(brief.contains("结尾"));
+}
+#[tokio::test]
+async fn a_member_starting_over_hears_the_room_from_the_start() {
+    let (a, _dir, room) = room_fixture().await;
+    let question = "Which colour should the logo be?";
+    {
+        let mut c = a.db();
+        let said =
+            bot_workbench::enqueue(&a, &mut c, &room, "ask", question, question, "user").unwrap();
+        let said = task_for(&c, &said);
+        c.execute("UPDATE tasks SET status='completed' WHERE id=?1", [&said])
+            .unwrap();
+        // Each member hears the room as its turn starts, answers in its own session and is done.
+        for (member, reply) in [
+            ("a", "Blue, like the sky."),
+            ("b", "Green feels calmer."),
+            ("a", "Green works too."),
+        ] {
+            let turn = task_for(
+                &c,
+                &bot_workbench::room_turn(&a, &c, member, &room, 0).unwrap(),
+            );
+            brief(&a, &c, &turn).unwrap().unwrap();
+            let session = Uuid::new_v4().to_string();
+            event(
+                &c,
+                &turn,
+                "output",
+                json!({"type":"thread.started","thread_id":session}),
+            )
+            .unwrap();
+            event(
+                &c,
+                &turn,
+                "output",
+                json!({"type":"item.completed","item":{"type":"agent_message","text":reply}}),
+            )
+            .unwrap();
+            c.execute("UPDATE tasks SET status='completed' WHERE id=?1", [&turn])
+                .unwrap();
+        }
+        // A's engine changes: its room session can't be resumed.
+        c.execute(
+            "INSERT INTO bot_execution_versions VALUES('a',1) ON CONFLICT(bot_id) DO UPDATE SET generation=generation+1",
+            [],
+        )
+        .unwrap();
+    }
+    let next = {
+        let c = a.db();
+        task_for(
+            &c,
+            &bot_workbench::room_turn(&a, &c, "a", &room, 0).unwrap(),
+        )
+    };
+    let mut meta = load_worker_task_meta(&a, &next, "a");
+    let (_stop, rx) = watch::channel(false);
+    let claimed = claim_and_plan_turn(&a, &next, "a", &mut meta, &rx).unwrap();
+    assert!(claimed.plan.resume_id.is_none());
+    // A session it resumes has heard the room already.
+    let resumed = bot_workbench::RunPlan {
+        resume_id: Some("session".into()),
+        ..Default::default()
+    };
+    assert!(earlier(&a, &a.db(), &next, &resumed).is_none());
+    // A backup engine taking the turn over starts from a fresh plan too.
+    let takeover = bot_workbench::plan_without_cli_session(&a.db(), "a", &next).unwrap();
+    for plan in [&claimed.plan, &takeover] {
+        let earlier = earlier(&a, &a.db(), &next, plan);
+        let prompt = turn_prompt(
+            &a,
+            &a.db(),
+            &next,
+            "codex",
+            &claimed.asked,
+            earlier.as_deref(),
+            false,
+            true,
+        );
+        for line in [
+            format!("用户：{question}"),
+            "a：Blue, like the sky.".into(),
+            "b：Green feels calmer.".into(),
+            "a：Green works too.".into(),
+        ] {
+            assert_eq!(prompt.matches(&line).count(), 1, "{line}\n{prompt}");
+        }
+        assert!(!prompt.contains("群聊消息"), "{prompt}");
+        assert!(prompt.contains(bot_workbench::HANDOFF_HEADER), "{prompt}");
+    }
+}
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(32))]
+    /// Whoever speaks and however their runs end, a member starting over hears every line said
+    /// before its turn exactly once and in order: in the room's earlier lines or in its brief.
+    #[test]
+    fn a_member_starting_over_hears_each_earlier_line_once(
+        said in proptest::collection::vec((0usize..4, proptest::bool::ANY), 1..10),
+        listener in 0usize..3,
+    ) {
+        let members = ["a", "b", "c"];
+        block_on_current_thread(async {
+            let (a, _dir, room) = room_fixture().await;
+            let mut c = a.db();
+            let mut lines = Vec::new();
+            for (n, (speaker, finished)) in said.into_iter().enumerate() {
+                let text = format!("line-{n}-end");
+                if speaker == 3 {
+                    let message =
+                        bot_workbench::enqueue(&a, &mut c, &room, &text, &text, &text, "user")
+                            .unwrap();
+                    let message = task_for(&c, &message);
+                    c.execute("UPDATE tasks SET status='completed' WHERE id=?1", [&message])
+                        .unwrap();
+                    lines.push(format!("用户：{text}"));
+                    continue;
+                }
+                let member = members[speaker];
+                let turn = task_for(
+                    &c,
+                    &bot_workbench::room_turn(&a, &c, member, &room, 0).unwrap(),
+                );
+                brief(&a, &c, &turn).unwrap().unwrap();
+                event(
+                    &c,
+                    &turn,
+                    "output",
+                    json!({"type":"item.completed","item":{"type":"agent_message","text":text}}),
+                )
+                .unwrap();
+                let status = if finished { "completed" } else { "failed" };
+                c.execute("UPDATE tasks SET status=?2 WHERE id=?1", params![turn, status])
+                    .unwrap();
+                lines.push(format!("{member}：{text}"));
+            }
+            let turn = task_for(
+                &c,
+                &bot_workbench::room_turn(&a, &c, members[listener], &room, 0).unwrap(),
+            );
+            let told = brief(&a, &c, &turn).unwrap().unwrap();
+            let heard = earlier(&a, &c, &turn, &bot_workbench::RunPlan::default()).unwrap();
+            for line in &lines {
+                let times = heard.matches(line.as_str()).count()
+                    + told.matches(line.as_str()).count();
+                proptest::prop_assert_eq!(times, 1, "{}\n{}\n{}", line, heard, told);
+            }
+            let at = lines
+                .iter()
+                .filter_map(|line| heard.find(line.as_str()))
+                .collect::<Vec<_>>();
+            proptest::prop_assert!(at.windows(2).all(|w| w[0] < w[1]), "{}", heard);
+            Ok::<_, proptest::test_runner::TestCaseError>(())
+        })
+        .unwrap()?;
+    }
 }
 #[tokio::test]
 async fn retry_wakes_the_member_whose_group_reply_failed_once() {
@@ -390,6 +588,45 @@ async fn retry_wakes_the_member_whose_group_reply_failed_once() {
         .optional()
         .unwrap();
     assert_eq!(report_room.as_deref(), Some(room.as_str()));
+}
+#[tokio::test]
+async fn a_member_starting_over_after_a_failed_reply_keeps_its_receipts() {
+    let (a, _dir, room) = room_fixture().await;
+    let c = a.db();
+    let starts = |c: &Connection| {
+        let turn = task_for(c, &bot_workbench::room_turn(&a, c, "a", &room, 0).unwrap());
+        brief(&a, c, &turn).unwrap().unwrap();
+        turn
+    };
+    let failed = starts(&c);
+    c.execute("INSERT INTO connector_actions(id,bot_id,task_id,connector,request,payload_hash,status,result,expires_at) VALUES('sent-id','a',?1,'mail','{}','hash','executed','hidden-result',123)", [&failed]).unwrap();
+    c.execute("UPDATE tasks SET status='failed' WHERE id=?1", [&failed])
+        .unwrap();
+    let fresh = bot_workbench::RunPlan::default();
+    let again = starts(&c);
+    let heard = earlier(&a, &c, &again, &fresh).unwrap();
+    assert!(
+        heard.contains("sent-id") && !heard.contains("hidden-result"),
+        "{heard}"
+    );
+    // Once a later run finished, they are behind it.
+    c.execute("UPDATE tasks SET status='completed' WHERE id=?1", [&again])
+        .unwrap();
+    let later = starts(&c);
+    assert!(!earlier(&a, &c, &later, &fresh).unwrap().contains("sent-id"));
+    // However the last run ended, only a cut one is marked unconfirmed, though it left neither a
+    // plan nor a receipt.
+    let next = starts(&c);
+    for end in ["completed", "failed", "stopped", "interrupted"] {
+        c.execute(
+            "UPDATE tasks SET status=?2 WHERE id=?1",
+            params![later, end],
+        )
+        .unwrap();
+        let heard = earlier(&a, &c, &next, &fresh).unwrap();
+        let marked = heard.contains(bot_workbench::INTERRUPTED_MARKER.trim_end());
+        assert_eq!(marked, end == "interrupted", "{end}\n{heard}");
+    }
 }
 #[tokio::test]
 async fn a_message_without_a_name_goes_to_everyone() {
