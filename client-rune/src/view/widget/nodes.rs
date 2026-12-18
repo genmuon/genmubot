@@ -1464,7 +1464,10 @@ fn input(cx: &Cx, node: &Value, key: &str) -> El {
                 {
                     s.edits.remove(&store);
                     s.error = Some(if text.len() > reply::INPUT_BYTES {
-                        tr("一次粘贴的内容太长")
+                        genmubot_client_core::i18n::t_server(&format!(
+                            "太长了，最多 {} KB",
+                            reply::INPUT_BYTES / 1024
+                        ))
                     } else {
                         crate::composition::protected_chat_notice()
                     });

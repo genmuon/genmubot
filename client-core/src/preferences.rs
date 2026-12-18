@@ -638,7 +638,7 @@ mod tests {
             .is_err());
         profile.save_snapshot(&scope, &navigation).unwrap();
         assert!(profile.navigation(&scope).get("composerHeight").is_none());
-        assert_eq!(NAVIGATION_KEYS.len(), 13);
+        assert_eq!(NAVIGATION_KEYS.len(), 14);
     }
 
     #[test]
