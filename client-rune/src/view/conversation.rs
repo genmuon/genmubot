@@ -800,7 +800,16 @@ fn starter(
     if disabled {
         pill
     } else {
-        pill.on_press(move |s: &mut State| super::quick_action::start(s, &key, &prompt))
+        pill.on_press(move |s: &mut State| {
+            // A room starter names no topic, and a room message without an @mention wakes
+            // every member: it waits in the draft for the topic.
+            if s.is_room_selected() {
+                s.ask_in_composer(&prompt);
+                s.composer.focused = true;
+            } else {
+                super::quick_action::start(s, &key, &prompt);
+            }
+        })
     }
 }
 

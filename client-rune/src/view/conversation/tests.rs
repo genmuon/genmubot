@@ -640,9 +640,11 @@ fn empty_chat_renders_starters_and_hint_for_bots_and_rooms_only() {
             .any(|a| matches!(a, Action::Send { sent, .. } if sent == &tr("梳理今天的待办和日程")))
     );
 
-    // Room shows 3 room-specific starter chips.
-    let room_rt = render(State {
+    // Room shows 3 room-specific starter chips. They name no topic, and a room message
+    // without an @mention wakes every member, so a chip waits in the draft instead.
+    let mut room_rt = render(State {
         ready: true,
+        backend_session: Some(1),
         bots: vec![json!({"id": "r1", "name": "项目群", "members": ["b1", "b2"]})],
         selected: Some("r1".into()),
         ..State::default()
@@ -651,6 +653,17 @@ fn empty_chat_renders_starters_and_hint_for_bots_and_rooms_only() {
         assert!(room_rt.find(&format!("empty-starter-{i}")).is_some());
     }
     assert!(room_rt.find("empty-starter-3").is_none());
+    assert!(room_rt.find("chat-empty-hint").is_some());
+    let (x, y) = room_rt.find("empty-starter-0").unwrap();
+    room_rt.pointer_down(x, y);
+    room_rt.pointer_up(x, y);
+    room_rt.frame(0.0);
+    assert!(!sends(&room_rt.state));
+    let chip = tr("大家先各自说说看法");
+    let draft = &room_rt.state.composer;
+    assert_eq!(draft.text, chip);
+    assert_eq!((draft.anchor, draft.focus), (chip.len(), chip.len()));
+    assert!(draft.focused);
 
     // Cat hides generic empty-chat starters.
     let cat_rt = render(State {
@@ -704,6 +717,81 @@ fn empty_chat_renders_starters_and_hint_for_bots_and_rooms_only() {
         assert!(hint_text.contains("Cmd+K"), "{hint_text}");
     } else {
         assert!(hint_text.contains("Ctrl+K"), "{hint_text}");
+    }
+}
+
+fn sends(s: &State) -> bool {
+    s.actions.iter().any(|action| match action {
+        Action::Scoped { action, .. } => matches!(action.as_ref(), Action::Send { .. }),
+        action => matches!(action, Action::Send { .. }),
+    })
+}
+
+mod room_starter_properties {
+    use super::*;
+    use proptest::prelude::*;
+    use rune::{Env, Runtime};
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(32))]
+
+        /// Whatever the draft and staged files, a room starter only adds its words after the
+        /// draft and leaves the caret there: it never sends and never drops a file.
+        #[test]
+        fn room_starters_fill_the_draft_and_never_send(
+            index in 0usize..3,
+            draft in "(\\PC|\\n){0,24}",
+            staged in any::<bool>(),
+        ) {
+            let mut s = State {
+                ready: true,
+                backend_session: Some(1),
+                bots: vec![json!({"id": "r1", "name": "Room", "members": ["b1", "b2"]})],
+                selected: Some("r1".into()),
+                composer: rune::TextEdit::new(&draft),
+                ..State::default()
+            };
+            let key = s.draft_key();
+            s.attachment_ready.insert(key.clone());
+            if staged {
+                s.draft_attachments
+                    .insert(key, vec![json!({"id": "att-1", "name": "doc.txt"})]);
+            }
+            let mut rt = Runtime::new(
+                s,
+                |s, _| {
+                    let k = crate::theme::kit(false);
+                    chat(s, &k, false, 960.0, 720.0, 260.0).w_full().h_full()
+                },
+                (960.0, 720.0),
+                Env::new(false, 1.0),
+            );
+            rt.frame(0.0);
+            let chip = format!("empty-starter-{index}");
+            let words = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(chip.as_str()))
+                .and_then(|e| e.label)
+                .unwrap();
+            let (x, y) = rt.find(&chip).unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.0);
+            let kept = draft.trim_end();
+            let composer = &rt.state.composer;
+            let text = composer.text.as_str();
+            prop_assert!(!sends(&rt.state));
+            prop_assert!(
+                text.starts_with(kept)
+                    && text.ends_with(&words)
+                    && text.len() >= kept.len() + words.len(),
+                "{text:?}"
+            );
+            prop_assert_eq!((composer.anchor, composer.focus), (text.len(), text.len()));
+            prop_assert!(composer.focused);
+            prop_assert_eq!(rt.state.selected_attachments().len(), usize::from(staged));
+        }
     }
 }
 
