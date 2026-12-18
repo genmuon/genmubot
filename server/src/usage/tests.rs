@@ -341,6 +341,59 @@ fn costs_use_each_models_tier_and_unknown_models_stay_unpriced() {
 }
 
 #[test]
+fn vendor_models_priced_only_under_a_provider_prefix_get_a_price() {
+    // The prefix the retry tries: the preset's own id, except for these two.
+    fn provider(vendor: &str) -> &str {
+        match vendor {
+            "zhipu" => "zai",
+            "ark" => "volcengine",
+            vendor => vendor,
+        }
+    }
+    let presets: Vec<&str> = providers::presets()
+        .map(|(id, _)| id)
+        .chain([providers::OLLAMA, providers::LMSTUDIO])
+        .collect();
+    let tally = Tally {
+        requests: 1,
+        input: 1,
+        cached: 0,
+        write: 0,
+        output: 0,
+        cost: None,
+    };
+    let usd = |prices: &Value, model: &str, vendor: Option<&str>| {
+        cost_for_vendor(&parse_prices(prices), &tally, model, "", vendor).map(|c| c.total())
+    };
+    let rate = |usd: f64| json!({"input_cost_per_token": usd, "output_cost_per_token": usd});
+    // GLM on Z.ai's key, which LiteLLM lists only as `zai/glm-5.1`.
+    let zai = json!({"zai/glm-5.1": rate(2.0)});
+    assert_eq!(usd(&zai, "glm-5.1", Some("zhipu")), Some(2.0));
+    assert_eq!(usd(&zai, "glm-5.1", None), None);
+    // Every preset and no vendor, against each provider's key alone and beside the bare name.
+    for (model, listed) in [
+        ("glm-5.1", "glm-5.1"),
+        (" GLM-5.1[1m]", "glm-5.1"),
+        ("moonshotai/kimi-k2", "moonshotai/kimi-k2"),
+    ] {
+        for vendor in presets.iter().copied().map(Some).chain([None]) {
+            let local = vendor.is_some_and(providers::is_local_vendor);
+            for prefix in presets.iter().copied().map(provider) {
+                let case = format!("{model} on {vendor:?} listed under {prefix}/");
+                let mut prices = json!({});
+                prices[format!("{prefix}/{listed}")] = rate(2.0);
+                let own = vendor.is_some_and(|vendor| provider(vendor) == prefix);
+                let only_prefixed = if local { Some(0.0) } else { own.then_some(2.0) };
+                assert_eq!(usd(&prices, model, vendor), only_prefixed, "{case}");
+                prices[listed] = rate(3.0);
+                let bare = Some(if local { 0.0 } else { 3.0 });
+                assert_eq!(usd(&prices, model, vendor), bare, "{case} and bare");
+            }
+        }
+    }
+}
+
+#[test]
 fn opencode_replies_count_once_and_take_their_finished_tokens() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("opencode/opencode.db");
