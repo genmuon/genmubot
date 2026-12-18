@@ -25,7 +25,7 @@ pub use messages::{
     room_turn, room_turn_told, send, send_route, steer_as, supplement_target,
 };
 pub use messages::{enqueue_mail_watch, turn_compact_mode, turn_plan_mode, PLAN_MODE_PROMPT};
-pub(crate) use messages::{follow_up_at_checkpoint, hold_after_stop};
+pub(crate) use messages::{follow_up_at_checkpoint, hold_after_stop, noted};
 pub use receipts::ReadRequest;
 pub use threads::{
     choice as thread_choice, close as close_thread, compact_thread, fork_thread,

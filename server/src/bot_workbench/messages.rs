@@ -291,6 +291,19 @@ pub fn supplement_target(
         .is_empty()
         .then_some(task))
 }
+/// `task` was sent with a note on what `halted` was doing (`steering_prompt`), and so with the turns
+/// that turn's own note named. Deleting any of them leaves the note out of later runs
+/// (`execution::handed_off`).
+pub(crate) fn noted(c: &Connection, task: &str, halted: &str) -> rusqlite::Result<()> {
+    c.execute(
+        "UPDATE bot_messages SET payload=json_set(payload,'$.halted',json((SELECT json_group_array(id)
+             FROM (SELECT ?2 AS id UNION SELECT h.value FROM bot_messages b
+                   JOIN json_each(b.payload,'$.halted') h WHERE b.task_id=?2))))
+         WHERE task_id=?1",
+        params![task, halted],
+    )?;
+    Ok(())
+}
 /// The turn `halted` stopped goes on as `task` at once, ahead of anything that queued behind it.
 pub fn go_first(c: &Connection, halted: &str, task: &str) -> rusqlite::Result<usize> {
     c.execute(
@@ -898,6 +911,8 @@ async fn send_as(
                 fields.remove("workbench_guest");
                 fields.remove("handed_off");
                 fields.remove("retried");
+                fields.remove("halted");
+                fields.remove("cut");
                 if let Some(original) = fields.remove("queued_original_content") {
                     fields.insert("content".into(), original);
                 }
@@ -1091,6 +1106,7 @@ async fn send_as(
             retried(&tx, &bot_id, &m.thread, old)?;
         }
         if let Some(halted) = halted {
+            noted(&tx, &task, &halted)?;
             go_first(&tx, &halted, &task)?;
         }
         if let Some(previous) = pull_answer {
@@ -1157,6 +1173,7 @@ fn take_next(
                 WHERE task_id=?1",
         [next, prefix],
     )?;
+    noted(tx, next, active)?;
     go_first(tx, active, next)?;
     Ok(())
 }
