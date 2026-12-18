@@ -3107,6 +3107,200 @@ async fn multimodal_attachments_load_once_and_resume_does_not_reinline_prior_tur
     server_handle.abort();
 }
 
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
+
+    // A failed tool must not edit the system text or an earlier message. The
+    // progress hint joins the last result of that round, so every request
+    // extends the cached prefix of the one before it.
+    #[test]
+    fn request_history_is_append_only_across_failed_tool_rounds(
+        rounds in prop::collection::vec(prop::collection::vec(any::<bool>(), 1..4), 1..5)
+    ) {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        for protocol in [Protocol::Anthropic, Protocol::OpenAi, Protocol::Responses] {
+            let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
+            let seen = requests.clone();
+            let script = rounds.clone();
+            // Each round reads one new path per call, so no round repeats an earlier one.
+            let app = Router::new().fallback(post(move |Json(body): Json<Value>| {
+                let mut log = seen.lock().unwrap();
+                log.push(body);
+                let n = log.len() - 1;
+                let calls: Vec<(String, Value)> = script
+                    .get(n)
+                    .into_iter()
+                    .flatten()
+                    .enumerate()
+                    .map(|(i, failed)| {
+                        let path = format!("{}-{n}-{i}", if *failed { "missing" } else { "ok" });
+                        (format!("r{n}t{i}"), json!({ "path": path }))
+                    })
+                    .collect();
+                let frames: Vec<Value> = match (protocol, calls.is_empty()) {
+                    (Protocol::Anthropic, true) => vec![
+                        json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"done"}}),
+                        json!({"type":"message_stop"}),
+                    ],
+                    (Protocol::Anthropic, false) => calls
+                        .iter()
+                        .enumerate()
+                        .flat_map(|(i, (id, input))| {
+                            [
+                                json!({"type":"content_block_start","index":i,"content_block":{"type":"tool_use","id":id,"name":"read_file","input":input}}),
+                                json!({"type":"content_block_stop","index":i}),
+                            ]
+                        })
+                        .chain([json!({"type":"message_stop"})])
+                        .collect(),
+                    (Protocol::OpenAi, true) => vec![json!({"choices":[{"delta":{"content":"done"}}]})],
+                    (Protocol::OpenAi, false) => {
+                        let calls: Vec<Value> = calls
+                            .iter()
+                            .enumerate()
+                            .map(|(i, (id, input))| {
+                                json!({"index":i,"id":id,"type":"function","function":{"name":"read_file","arguments":input.to_string()}})
+                            })
+                            .collect();
+                        vec![json!({"choices":[{"delta":{"tool_calls":calls}}]})]
+                    }
+                    (Protocol::Responses, true) => vec![json!({"type":"response.completed","response":{"status":"completed","output":[
+                        {"type":"message","content":[{"type":"output_text","text":"done"}]}
+                    ]}})],
+                    (Protocol::Responses, false) => {
+                        let output: Vec<Value> = calls
+                            .iter()
+                            .map(|(id, input)| {
+                                json!({"type":"function_call","id":format!("fc_{id}"),"call_id":id,"name":"read_file","arguments":input.to_string()})
+                            })
+                            .collect();
+                        vec![json!({"type":"response.completed","response":{"status":"completed","output":output}})]
+                    }
+                };
+                let mut sse: String = frames.iter().map(|frame| format!("data: {frame}\n\n")).collect();
+                if protocol == Protocol::OpenAi {
+                    sse.push_str("data: [DONE]\n\n");
+                }
+                async move { ([("content-type", "text/event-stream")], sse) }
+            }));
+            let out = rt.block_on(async {
+                let (base_url, server) = spawn_mock_server(app).await;
+                let dir = tempfile::tempdir().unwrap();
+                for (n, tools) in rounds.iter().enumerate() {
+                    for i in 0..tools.len() {
+                        std::fs::write(dir.path().join(format!("ok-{n}-{i}")), format!("{n} {i}"))
+                            .unwrap();
+                    }
+                }
+                let config = Config {
+                    protocol,
+                    fallback_protocols: Vec::new(),
+                    base_url,
+                    model: "fixture".into(),
+                    access: Access::ReadOnly,
+                    offline_commands: true,
+                    no_builtin_tools: false,
+                    effort: None,
+                    resume: None,
+                    lease: None,
+                    sessions_dir: None,
+                    key_file: None,
+                    blocked_loopback_ports: Vec::new(),
+                };
+                let mut out = Vec::new();
+                execute_run(
+                    &config,
+                    dir.path(),
+                    "inspect",
+                    "fixture",
+                    None,
+                    crate::http_client::no_proxy_no_redirect(),
+                    &mut out,
+                )
+                .await
+                .unwrap();
+                server.abort();
+                String::from_utf8(out).unwrap()
+            });
+            let result: Value = serde_json::from_str(out.lines().last().unwrap()).unwrap();
+            prop_assert_eq!(&result["result"], "done");
+            // The chat shows the tool output itself, never the hint.
+            prop_assert!(!out.contains(progress::REVISE));
+
+            let requests = requests.lock().unwrap();
+            prop_assert_eq!(requests.len(), rounds.len() + 1);
+            let system = |body: &Value| match protocol {
+                Protocol::Anthropic => body["system"].clone(),
+                Protocol::OpenAi => body["messages"][0].clone(),
+                Protocol::Responses => body["instructions"].clone(),
+            };
+            let history = |body: &Value| {
+                let key = if protocol == Protocol::Responses { "input" } else { "messages" };
+                let mut items = body[key].as_array().unwrap().clone();
+                if protocol == Protocol::Anthropic {
+                    // The breakpoint moves to the newest user message, which is
+                    // sent as blocks to carry it. A string is shorthand for one
+                    // text block. Neither changes the cached content.
+                    for message in &mut items {
+                        if let Some(text) = message["content"].as_str().map(str::to_owned) {
+                            message["content"] = json!([{"type": "text", "text": text}]);
+                        }
+                        for block in message["content"].as_array_mut().into_iter().flatten() {
+                            block.as_object_mut().unwrap().remove("cache_control");
+                        }
+                    }
+                }
+                items
+            };
+            for pair in requests.windows(2) {
+                prop_assert_eq!(system(&pair[1]), system(&pair[0]));
+                prop_assert_eq!(&pair[1]["tools"], &pair[0]["tools"]);
+                let (before, after) = (history(&pair[0]), history(&pair[1]));
+                prop_assert!(after.starts_with(&before), "{:?} rewrote {:?}", protocol, before);
+            }
+
+            let last = history(requests.last().unwrap());
+            let results: Vec<(&Value, &str)> = match protocol {
+                Protocol::Anthropic => last
+                    .iter()
+                    .flat_map(|m| m["content"].as_array().into_iter().flatten())
+                    .filter(|block| block["type"] == "tool_result")
+                    .map(|block| (&block["tool_use_id"], block["content"].as_str().unwrap()))
+                    .collect(),
+                Protocol::OpenAi => last
+                    .iter()
+                    .filter(|m| m["role"] == "tool")
+                    .map(|m| (&m["tool_call_id"], m["content"].as_str().unwrap()))
+                    .collect(),
+                Protocol::Responses => last
+                    .iter()
+                    .filter(|item| item["type"] == "function_call_output")
+                    .map(|item| (&item["call_id"], item["output"].as_str().unwrap()))
+                    .collect(),
+            };
+            let expected: Vec<(Value, bool)> = rounds
+                .iter()
+                .enumerate()
+                .flat_map(|(n, tools)| {
+                    let failed = tools.contains(&true);
+                    (0..tools.len()).map(move |i| (json!(format!("r{n}t{i}")), failed && i + 1 == tools.len()))
+                })
+                .collect();
+            prop_assert_eq!(results.len(), expected.len());
+            for ((id, text), (want, hinted)) in results.into_iter().zip(&expected) {
+                prop_assert_eq!(id, want);
+                prop_assert_eq!(text.matches(progress::REVISE).count(), usize::from(*hinted));
+                prop_assert_eq!(text.ends_with(&format!("\n\n[{}]", progress::REVISE)), *hinted);
+                // Compaction quotes the result without the hint.
+                prop_assert!(!progress::excerpt(text).contains(progress::REVISE));
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn anthropic_400_fallback_drops_cache_control_before_pdf_and_thinking() {
     let ws = tempfile::tempdir().unwrap();

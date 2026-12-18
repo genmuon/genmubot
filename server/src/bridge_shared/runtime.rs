@@ -1763,7 +1763,7 @@ fn append_gemini_entries(entries: &[Value], summary: &mut String, mut model: Opt
                     if result["compacted"] == true {
                         progress::observation(summary, result["excerpt"].as_str().unwrap_or(""));
                     } else if result.get("error").is_none() {
-                        progress::observation(summary, &result.to_string());
+                        progress::observation(summary, &progress::without_hint(result));
                     }
                 }
             }
@@ -1895,7 +1895,7 @@ pub(crate) fn compact_gemini_contents_inner(
                 *resp = json!({
                     "compacted": true,
                     "original_bytes": serialized.len(),
-                    "excerpt": progress::excerpt(&serialized),
+                    "excerpt": progress::excerpt(&progress::without_hint(resp)),
                 });
                 compacted = true;
             }
@@ -2089,7 +2089,6 @@ pub(crate) trait ProviderAdapter {
     fn call_model<'a>(
         &'a mut self,
         iteration: usize,
-        hint: Option<&'static str>,
         suppress_stream: bool,
         model_call: &'a mut ModelCall,
         sink: &'a mut dyn EventSink,
@@ -2141,7 +2140,13 @@ pub(crate) trait ProviderAdapter {
 
     fn is_builtin_for_progress(&self, name: &str) -> bool;
 
-    fn record_tool_step(&mut self, history_step: Self::HistoryStep, records: Vec<Self::ToolRecord>);
+    /// Adds `hint` to the last record only, never to the chat's tool output.
+    fn record_tool_step(
+        &mut self,
+        history_step: Self::HistoryStep,
+        records: Vec<Self::ToolRecord>,
+        hint: Option<&'static str>,
+    );
 
     fn user_tool_results_message(&self, result_blocks: Vec<Value>) -> Value;
 
@@ -2197,13 +2202,7 @@ pub(crate) async fn run_agent_turn_loop<A: ProviderAdapter>(
                 &mut *sink
             };
             let res = adapter
-                .call_model(
-                    iteration,
-                    progress.hint,
-                    retried_stream,
-                    &mut model_call,
-                    active_sink,
-                )
+                .call_model(iteration, retried_stream, &mut model_call, active_sink)
                 .await;
             match res {
                 Ok(step) => break Ok(step),
@@ -2377,7 +2376,10 @@ pub(crate) async fn run_agent_turn_loop<A: ProviderAdapter>(
             tool_records.push(reply.record);
         }
 
-        adapter.record_tool_step(step.history_step, tool_records);
+        // The hint is saved with this round's results, not sent as system text,
+        // so every request extends the cached prefix of the one before it.
+        let stalled = progress.stalled();
+        adapter.record_tool_step(step.history_step, tool_records, progress.hint);
 
         checkpointed = opts.persist_session
             && adapter
@@ -2391,7 +2393,6 @@ pub(crate) async fn run_agent_turn_loop<A: ProviderAdapter>(
         }))
         .await?;
 
-        let stalled = progress.stalled();
         if !stalled
             && iteration + 1 < opts.max_iterations
             && checkpointed

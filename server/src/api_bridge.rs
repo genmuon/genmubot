@@ -1981,14 +1981,11 @@ impl ProviderAdapter for ApiAdapter<'_> {
     fn call_model<'b>(
         &'b mut self,
         iteration: usize,
-        hint: Option<&'static str>,
         _suppress_stream: bool,
         model_call: &'b mut ModelCall,
         sink: &'b mut dyn EventSink,
     ) -> bridge_shared::ModelStepFuture<'b, Self::HistoryStep> {
         Box::pin(async move {
-            let reminder = hint.map(|h| format!("{}\n{h}", self.system));
-            let instructions = reminder.as_deref().unwrap_or(&self.system);
             // Only negotiate while every request was an initial HTTP 404. An
             // option retry, interrupted stream or tool call locks the format.
             let mut fallback = self.config.fallback_protocols.iter().copied();
@@ -2001,7 +1998,7 @@ impl ProviderAdapter for ApiAdapter<'_> {
                             self.client,
                             &self.config,
                             self.api_key,
-                            instructions,
+                            &self.system,
                             &self.turns,
                             &self.active_attachments,
                             &self.tools,
@@ -2016,7 +2013,7 @@ impl ProviderAdapter for ApiAdapter<'_> {
                             self.client,
                             &self.config,
                             self.api_key,
-                            instructions,
+                            &self.system,
                             &self.turns,
                             &self.active_attachments,
                             &self.tools,
@@ -2186,8 +2183,14 @@ impl ProviderAdapter for ApiAdapter<'_> {
     fn record_tool_step(
         &mut self,
         history_step: Self::HistoryStep,
-        records: Vec<Self::ToolRecord>,
+        mut records: Vec<Self::ToolRecord>,
+        hint: Option<&'static str>,
     ) {
+        if let (Some(hint), Some(last)) = (hint, records.last_mut()) {
+            // Bracketed like the runtime's other suffixes, so it reads as a note, not file text.
+            // `progress::excerpt` strips this exact form.
+            last.content = format!("{}\n\n[{hint}]", last.content);
+        }
         if let Some(current) = self.turns.last_mut() {
             current.steps.push(Step {
                 assistant: history_step,

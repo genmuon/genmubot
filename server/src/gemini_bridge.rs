@@ -1490,7 +1490,6 @@ impl ProviderAdapter for GeminiAdapter {
     fn call_model<'a>(
         &'a mut self,
         iteration: usize,
-        hint: Option<&'static str>,
         suppress_stream: bool,
         model_call: &'a mut ModelCall,
         sink: &'a mut dyn EventSink,
@@ -1517,15 +1516,12 @@ impl ProviderAdapter for GeminiAdapter {
                     }
                 };
 
-                let mut body = build_request_body(
+                let body = build_request_body(
                     &self.contents,
                     &self.declarations,
                     &self.cli.model,
                     self.effort.as_deref(),
                 );
-                if let Some(h) = hint {
-                    body["systemInstruction"] = json!({"parts":[{"text":h}]});
-                }
                 model_call.requests += 1;
                 let mut resp = self
                     .client
@@ -1838,8 +1834,16 @@ impl ProviderAdapter for GeminiAdapter {
     fn record_tool_step(
         &mut self,
         history_step: Self::HistoryStep,
-        records: Vec<Self::ToolRecord>,
+        mut records: Vec<Self::ToolRecord>,
+        hint: Option<&'static str>,
     ) {
+        let response = records
+            .last_mut()
+            .and_then(|record| record.pointer_mut("/functionResponse/response"));
+        if let (Some(hint), Some(Value::Object(response))) = (hint, response) {
+            // Known limit: a tool's own `hint` field wins, and this round's hint is dropped.
+            response.entry("hint").or_insert(hint.into());
+        }
         if !history_step.model_parts.is_empty() {
             self.contents.push(json!({
                 "role": "model",
