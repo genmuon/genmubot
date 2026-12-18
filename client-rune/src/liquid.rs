@@ -55,6 +55,8 @@ fn mark(id: u32, weight: Weight) -> u32 {
 /// the filters' edge taps. The lens itself only bends inwards. Each glass then copies that much
 /// of the frame instead of all of it, which on a 4K screen is a whole frame's pixels per glass.
 const BACKDROP_REACH: f32 = 96.0;
+pub(crate) const BOOKMARK_RAIL: u32 = 199;
+pub(crate) const BOOKMARK_TAB: u32 = 0x5441_4200;
 
 /// An optical background slot. Add children afterwards; do not put an ordinary blur/fill
 /// in front of it. Negative radius follows the final element's top-right corner, as web does.
@@ -66,9 +68,14 @@ pub fn slot(e: El, id: u32, weight: Weight, tint: f32) -> El {
         Weight::Sheet => 14.0,
         Weight::Composer => 12.0,
     };
+    let reach = if id == BOOKMARK_RAIL {
+        BACKDROP_REACH + crate::view::island_dock::TAB_REACH
+    } else {
+        BACKDROP_REACH
+    };
     e.effect(mark(id, weight))
         .effect_backdrop(true)
-        .effect_backdrop_reach(BACKDROP_REACH)
+        .effect_backdrop_reach(reach)
         .effect_data([-1.0, bezel, 0.0, tint])
 }
 
@@ -183,6 +190,46 @@ struct Paint {
 }
 
 impl Paint {
+    /// Let the lens shade the whole silhouette. A rectangular veil, inset or
+    /// shadow over either half would draw a seam through the extended label.
+    fn rail_lens(
+        &self,
+        mut glass: LensParams,
+        rail: &Instance,
+        tab: Option<&Instance>,
+    ) -> LensParams {
+        let k = rail.params[3];
+        let [left, top, width, height] = rail.rect;
+        glass.second = tab.and_then(|arm| {
+            let [x, y, w, h] = arm.rect;
+            let start = y.max(top);
+            let end = (y + h).min(top + height);
+            let tip = x + w;
+            let x = x.max(left + width - crate::view::island_dock::TAB_OVERLAP * k);
+            let reach = (tip - left - width) / k;
+            // The first and last tabs have only a few points to blend into.
+            // Ease out the join as the tip disappears into the rail.
+            let margin = (start - top).min(top + height - end) / k;
+            glass.union_k = 13.0_f32.min(margin + 2.0).min(reach * 1.25);
+            (end > start && reach > 0.0).then(|| {
+                Shape::rounded(
+                    x / k,
+                    start / k,
+                    (tip - x) / k,
+                    (end - start) / k,
+                    arm.radii[1] / k,
+                )
+            })
+        });
+        glass.rim *= 0.65;
+        glass.shadow = if self.dark { 0.28 } else { 0.16 };
+        if !self.dark {
+            glass.tint = rune_fx::Rgb([self.sheet.r, self.sheet.g, self.sheet.b]);
+            glass.veil = milk(self.tint, false);
+        }
+        glass
+    }
+
     fn premul(&self, color: rune::Color, alpha: f32) -> [f32; 4] {
         if self.srgb {
             color.premul_srgb(alpha)
@@ -424,7 +471,30 @@ impl Compositor<State> for Liquid {
         let mut stops = Vec::new();
         let mut slots = Vec::with_capacity(mounted.len());
         let mut from = 0;
+        let mut rail_edge = None;
+        let mut tab: Option<Instance> = None;
         for (i, slot) in raw_instances.iter().enumerate() {
+            if let Some(edge) = rail_edge
+                && slot.params[1] == KIND_RECT
+                && f.rt.marks.get(i) == Some(&BOOKMARK_TAB)
+                && slot.rect[0] < edge
+            {
+                // Use the spring's current position, including its scroll and zoom.
+                // Solid, clay and non-optical targets keep the original paper fill.
+                // On a fast exit and re-entry the old row may still be
+                // retracting. Follow the exposed tip in either list order.
+                let tip = slot.rect[0] + slot.rect[2];
+                if tip > edge
+                    && tab
+                        .as_ref()
+                        .is_none_or(|old| tip > old.rect[0] + old.rect[2])
+                {
+                    tab = Some(*slot);
+                }
+                instances.extend_from_slice(&raw_instances[from..i]);
+                from = i + 1;
+                continue;
+            }
             if slot.params[1] != KIND_EFFECT || mark_of(slot) & PREFIX == 0 {
                 continue;
             }
@@ -440,7 +510,11 @@ impl Compositor<State> for Liquid {
             if id != crate::view::lens::GLASS {
                 let edge = f.rt.state.motion.glass_edge(id);
                 let opaque_fallback = !can_backdrop || slot.params[0] == 0.0;
-                paint.over(slot, edge, opaque_fallback, &mut instances);
+                if id == BOOKMARK_RAIL && !opaque_fallback {
+                    rail_edge = Some(slot.rect[0] + slot.rect[2]);
+                } else {
+                    paint.over(slot, edge, opaque_fallback, &mut instances);
+                }
             }
         }
         instances.extend_from_slice(&raw_instances[from..]);
@@ -476,10 +550,12 @@ impl Compositor<State> for Liquid {
                 let r = i.radii.iter().fold(0.0f32, |a, v| a.max(v.abs())) / k;
                 let mark = mark_of(i);
                 let clear = crate::theme::clear(surface_id(mark));
-                Fx::lens(if surface_id(mark) == crate::view::lens::GLASS {
-                    drop(dark, [w, h])
-                } else {
-                    lens(tint, dark, clear, [w, h])
+                Fx::lens(match surface_id(mark) {
+                    crate::view::lens::GLASS => drop(dark, [w, h]),
+                    BOOKMARK_RAIL => {
+                        paint.rail_lens(lens(tint, dark, clear, [w, h]), i, tab.as_ref())
+                    }
+                    _ => lens(tint, dark, clear, [w, h]),
                 })
                 .on(Shape::rounded(x, y, w, h, r))
                 .at(1.0)
