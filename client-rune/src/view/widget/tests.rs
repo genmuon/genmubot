@@ -617,6 +617,65 @@ fn the_header_refresh_reads_every_source_again() {
 }
 
 #[test]
+fn reply_card_live_dashboard_refreshes_the_existing_run_and_keeps_the_chat_snapshot() {
+    fn scene(s: &State, _: &mut rune::Cx<State>) -> El {
+        let k = crate::theme::kit(false);
+        let source = r#"{"t":"card","p":{"title":"Status","live":"w"},"c":["Snapshot 11"]}"#;
+        col()
+            .w_full()
+            .h_full()
+            .child(reply_card(s, &k, source, false, "reply-test", None).unwrap())
+            .child(refresh_key(s, &k, "w").unwrap_or_else(el))
+            .child(body(s, &k, "w"))
+    }
+    let mut s = state(
+        r#"widget({sources:{load:{connector:"github",get:"/metrics"}},view:({data})=>text("Live "+String(data.load))})"#,
+    );
+    s.bots = vec![json!({"id":"alpha"})];
+    s.selected = Some("alpha".into());
+    s.islands[0]["bot_id"] = json!("alpha");
+    let run = run_scope(&s, "w").unwrap();
+    poll(&mut s, Instant::now(), true);
+    let job = take_job(&mut s);
+    finish(&mut s, job, Ok(json!({"data":11})));
+    super::super::island_dock::collapse(&mut s);
+    poll(&mut s, Instant::now(), true);
+    assert!(!current(&s, "w", &run));
+    let mut rt = rune::Runtime::new(s, scene, (480.0, 640.0), rune::Env::new(false, 1.0));
+    press(&mut rt, "answer-pin-reply-test");
+    poll(&mut rt.state, Instant::now(), true);
+    assert!(rt.state.replies.pins.is_empty());
+    assert!(current(&rt.state, "w", &run));
+    press(&mut rt, "island-refresh-w");
+    poll(&mut rt.state, Instant::now(), true);
+    let job = take_job(&mut rt.state);
+    rt.update(|s, _| finish(s, job, Ok(json!({"data":42}))));
+    assert_eq!(rt.state.widgets.live["w"].tree["p"]["value"], "Live 42");
+    rt.frame(0.0);
+    for expected in ["Snapshot 11", "Live 42"] {
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some(expected)),
+            "{expected}"
+        );
+    }
+    refresh_sources(&mut rt.state, "w");
+    poll(&mut rt.state, Instant::now(), true);
+    let pending = take_job(&mut rt.state);
+    rt.state.islands[0]["approval"] = json!({"needed":true,"granted":false});
+    finish(&mut rt.state, pending, Ok(json!({"data":99})));
+    assert_eq!(rt.state.widgets.live["w"].tree["p"]["value"], "Live 42");
+    assert_eq!(refresh_enabled(&rt.state, "w"), None);
+    refresh_sources(&mut rt.state, "w");
+    poll(&mut rt.state, Instant::now(), true);
+    assert!(rt.state.widgets.jobs.is_empty());
+    close(&mut rt.state);
+    assert!(rt.state.widgets.jobs.is_empty());
+    assert!(run_scope(&rt.state, "w").is_none());
+}
+
+#[test]
 fn a_code_response_for_another_version_is_not_loaded() {
     let mut s = state(COUNTER);
     close(&mut s);

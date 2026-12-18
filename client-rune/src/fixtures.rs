@@ -559,6 +559,48 @@ pub fn chat_side(s: &mut State, tab: view::bot_details::Tab) {
     );
 }
 
+pub fn reply_chart(s: &mut State) {
+    chat(s);
+    s.messages[0]["text"] = json!(loc(
+        s,
+        "本周负载如何？",
+        "How is this week's load?",
+        "今週の負荷は？"
+    ));
+    let card = json!({"t":"card","p":{"title":loc(s,"过去 7 天","Last 7 days","過去 7 日間")},"c":[
+        {"t":"line","p":{"labels":["Mon","Tue","Wed","Thu","Fri","Sat","Sun"],"values":[32,28,41,37,51,84,62]}},
+        {"t":"pairs","p":{"items":[["CPU","62%"],["RAM","8.4 GB"],["SSD","215 GB"]]}}
+    ]});
+    s.messages[1]["text"] = json!(format!("```genmubot-card\n{card}\n```"));
+}
+
+pub fn reply_cards(s: &mut State) {
+    chat(s);
+    let t = |zh, en, ja| loc(s, zh, en, ja);
+    let question = t(
+        "每天多投 500 美元，30 天要多花多少？",
+        "What would an extra $500 a day cost over 30 days?",
+        "広告費を毎日500ドル増やすと、30日間でいくらかかる？",
+    );
+    let summary = t(
+        "30 天会多花 **15,000 美元**。拖动滑块可以试算其他预算。",
+        "That adds **$15,000** over 30 days. Drag the slider to try a different budget.",
+        "30日間で **15,000ドル** 増えます。スライダーで他の金額も試せます。",
+    );
+    let card = json!({"t":"card","p":{"title":t("广告预算试算","Ad budget estimate","広告費の試算")},"c":[
+        {"t":"slider","p":{"key":"daily","label":t("每日增额（美元）","Daily increase (USD)","1日あたりの増額（ドル）"),"min":0,"max":1000,"step":50,"value":500}},
+        {"t":"columns","c":[
+            {"t":"stat","p":{"label":t("7 天","7 days","7日間"),"value":{"field":"daily","mul":7,"suffix":" USD"}}},
+            {"t":"stat","p":{"label":t("30 天","30 days","30日間"),"value":{"field":"daily","mul":30,"suffix":" USD"}}}
+        ]},
+        {"t":"details","p":{"key":"info","label":t("计算方式","How it works","計算方法")},"c":[
+            t("每日增额 × 投放天数。试算不会修改广告。","Daily increase × days. This estimate leaves your ads unchanged.","1日あたりの増額 × 配信日数。広告の設定は変わりません。")
+        ]}
+    ]});
+    s.messages[0]["text"] = json!(question);
+    s.messages[1]["text"] = json!(format!("{summary}\n\n```genmubot-card\n{card}\n```"));
+}
+
 /// Everyday conversations, to judge the chat from pictures: GENMUBOT_SCENE_GALLERY picks
 /// 0 a long written answer, 1 a run in progress, 2 the small things around a message,
 /// 3 a conversation not yet begun, 4 a message being written during a run, 5 a group,

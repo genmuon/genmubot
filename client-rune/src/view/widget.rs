@@ -4,95 +4,108 @@
 use super::*;
 use crate::composition::{MessageReply, ReplyFrom, trim_js};
 use crate::model::segment;
-use genmubot_widget::Widget;
+use genmubot_widget::{Widget, reply};
 use serde_json::{Map, json};
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet, VecDeque},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
+pub(super) mod answers;
 mod nodes;
+pub(crate) use answers::Replies;
 #[cfg(test)]
 mod tests;
 pub(super) use nodes::{carried, overlays, overlays_for};
 
-/// A fenced block in a Bot's reply with this language is drawn as a card of widget parts.
-pub(crate) const REPLY_CARD: &str = "genmubot-card";
-/// The parts a reply's card may use: the ones that only show something. A reply has no program
-/// to answer a press, a typed value or a link check, so buttons, fields, links and pictures stay
-/// out, as do press and open on the rest.
-const SHOWN: [&str; 19] = [
-    "card", "text", "rows", "row", "pairs", "steps", "badge", "icon", "stat", "stack", "columns",
-    "spread", "grid", "spacer", "bars", "line", "ring", "progress", "empty",
-];
-const REPLY_PARTS: usize = 400;
-const REPLY_DEPTH: usize = 12;
+pub(crate) use genmubot_widget::reply::REPLY_CARD;
+#[cfg(test)]
+use genmubot_widget::reply::{REPLY_DEPTH, REPLY_PARTS, display_only};
 
 const REPLY_CARD_CACHE_CAP: usize = 128;
 
-type CachedReplyCard = Option<(std::sync::Arc<Value>, std::sync::Arc<str>)>;
+// Share the original with the default view when no projection was needed. Local edits
+// never enter a thread-wide cache, even for two identical replies.
+type CachedReplyCard = Option<(Arc<Value>, Arc<Value>)>;
 
 thread_local! {
     static REPLY_CARD_CACHE: RefCell<super::StrCache<CachedReplyCard>> =
-        RefCell::new(super::BoundedCache::with_cap(REPLY_CARD_CACHE_CAP));
+        RefCell::new(super::BoundedCache::new(REPLY_CARD_CACHE_CAP, 4 * 1024 * 1024));
+    static STREAM_CARD_CACHE: RefCell<super::StrCache<CachedReplyCard>> =
+        RefCell::new(super::BoundedCache::new(4,1024*1024));
 }
 
 pub(super) fn clear_cache() {
     REPLY_CARD_CACHE.with(|cache| cache.borrow_mut().clear());
+    STREAM_CARD_CACHE.with(|cache| cache.borrow_mut().clear());
 }
 
-/// `source` drawn as a reply's card, or `None` when it is not a part tree (yet, while it streams).
-pub(crate) fn reply_card(s: &State, k: &Kit, source: &str) -> Option<El> {
-    let (node, path) = REPLY_CARD_CACHE.with(|cache| {
+fn parsed(source: &str, streaming: bool, edits: Option<&Value>) -> Option<Arc<Value>> {
+    if source.len() > reply::MAX_BYTES {
+        return None;
+    }
+    let cache = if streaming {
+        &STREAM_CARD_CACHE
+    } else {
+        &REPLY_CARD_CACHE
+    };
+    let (root, initial) = cache.with(|cache| {
         cache.borrow_mut().get_or_insert_str(
             source,
-            |_| 0,
-            |(hash, _)| {
-                let value = serde_json::from_str::<Value>(source).ok()?;
-                let node = match value {
-                    Value::Array(parts) => json!({"t":"stack","c":parts}),
-                    node => node,
+            |v| {
+                if v.as_ref()
+                    .is_some_and(|(raw, view)| !Arc::ptr_eq(raw, view))
+                {
+                    source.len() * 2
+                } else {
+                    source.len()
+                }
+            },
+            |_| {
+                let root = Arc::new(reply::parse(source, streaming)?);
+                let initial = match reply::resolve(&root, None, false) {
+                    std::borrow::Cow::Borrowed(_) => root.clone(),
+                    std::borrow::Cow::Owned(tree) => Arc::new(tree),
                 };
-                let mut left = REPLY_PARTS;
-                let sanitized = display_only(&node, 0, &mut left)?;
-                Some((
-                    std::sync::Arc::new(sanitized),
-                    format!("reply-{hash:x}").into(),
-                ))
+                Some((root, initial))
             },
         )
     })?;
-    Some(nodes::still(s, k, &node, &path))
+    if let Some(edits) = edits
+        && let std::borrow::Cow::Owned(tree) = reply::resolve(&root, Some(edits), false)
+    {
+        return Some(Arc::new(tree));
+    }
+    Some(initial)
 }
 
-/// `node` with only [`SHOWN`] parts and no handlers; a bare string or number is a `text`.
-fn display_only(node: &Value, depth: usize, left: &mut usize) -> Option<Value> {
-    if depth > REPLY_DEPTH || *left == 0 {
-        return None;
-    }
-    *left -= 1;
-    if node.is_string() || node.is_number() {
-        let value = node
-            .as_str()
-            .map_or_else(|| node.to_string(), str::to_owned);
-        return Some(json!({"t":"text","p":{"value":value}}));
-    }
-    let kind = node["t"].as_str().filter(|t| SHOWN.contains(t))?;
-    let mut props = node["p"].as_object().cloned().unwrap_or_default();
-    props.retain(|key, value| {
-        !matches!(
-            key.as_str(),
-            "press" | "open" | "fold" | "folded" | "cover" | "logo" | "image" | "selected"
-        ) && value.get("$h").is_none()
+pub(crate) fn reply_card(
+    s: &State,
+    k: &Kit,
+    source: &str,
+    streaming: bool,
+    id: &str,
+    from: Option<&str>,
+) -> Option<El> {
+    let node = parsed(source, streaming, s.replies.values(id))?;
+    let owner = s
+        .selected
+        .as_deref()
+        .and_then(|chat| answers::author(&s.bots, chat, from))
+        .unwrap_or_default();
+    // Keep the same row and control keys across the last token. Reserving the handle
+    // also prevents the last line from wrapping underneath a newly inserted button.
+    let handle = (s.ready && !owner.is_empty()).then(|| {
+        if streaming {
+            el().w(28.).h(28.)
+        } else {
+            answers::handle(s, k, id, source, &node, owner)
+        }
     });
-    let parts: Vec<Value> = node["c"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|part| display_only(part, depth + 1, left))
-        .collect();
-    Some(json!({"t":kind,"p":props,"c":parts}))
+    let room = s.widgets.reply_room.get().max(120.);
+    Some(nodes::answer(s, k, (&node, owner), id, id, room, handle).min_w(room.min(400.)))
 }
 
 /// A source without `every` is read once per opening.
@@ -103,6 +116,7 @@ const MAX_WIDGET_IMAGES: usize = 24;
 
 #[derive(Default)]
 pub(crate) struct Widgets {
+    pub(super) reply_room: Cell<f32>,
     live: HashMap<String, Live>,
     /// Requests waiting for `pump`; tests read and answer them with `finish`.
     pub(crate) jobs: Vec<Job>,
@@ -1122,10 +1136,19 @@ pub(crate) fn finish(s: &mut State, job: Job, result: Result<Value, String>) {
             }
         }
         Job::Source { island, name, .. } => {
+            // Access can change while a connector read is in flight. Drain the request
+            // but never hand its data to a widget that can no longer read this source.
+            let allowed = self::island(s, &island)
+                .zip(s.widgets.live.get(&island))
+                .is_some_and(|(item, live)| readable(item, live));
             let Some(live) = s.widgets.live.get_mut(&island) else {
                 return;
             };
             live.fetching.remove(&name);
+            if !allowed && result.is_ok() {
+                live.due.remove(&name);
+                return;
+            }
             match result {
                 Ok(reply) => {
                     live.data.insert(name.clone(), reply["data"].clone());

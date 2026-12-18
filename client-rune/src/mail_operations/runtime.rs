@@ -344,10 +344,17 @@ fn apply_owned(state: &mut MailState, scope: Option<&Scope>, kind: Kind, outcome
                 b.list_revision = b.list_revision.wrapping_add(1);
             }
         }
-        Outcome::Read(mut letter) => {
+        Outcome::Read(mut letter, card) => {
             if let Some(scope) = scope.filter(|s| state.matches_account(s)) {
                 let visible = matching(state, scope);
                 let b = state.boxes.get_mut(&scope.island).unwrap();
+                if let Some(card) = &card
+                    && (state.card.as_ref() != Some(&scope.island)
+                        || b.needs_refresh
+                        || !b.status.as_ref().is_some_and(|s| s.allows_bot(&card.owner)))
+                {
+                    return;
+                }
                 if letter.seen.is_some() {
                     b.update_rows(
                         &scope.folder,
@@ -378,6 +385,9 @@ fn apply_owned(state: &mut MailState, scope: Option<&Scope>, kind: Kind, outcome
                 });
                 if !superseded {
                     b.letter = Some(letter);
+                    if let Some(body) = card.and_then(|card| card.proposal) {
+                        state.propose_reply(&body);
+                    }
                     state
                         .effects
                         .push_back(MailEffect::Opened(scope.island.clone()));
@@ -922,11 +932,14 @@ mod tests {
             reply(
                 state,
                 Kind::Read,
-                Ok(Outcome::Read(Letter {
-                    id: id.into(),
-                    seen: Some(true),
-                    ..Default::default()
-                })),
+                Ok(Outcome::Read(
+                    Letter {
+                        id: id.into(),
+                        seen: Some(true),
+                        ..Default::default()
+                    },
+                    None,
+                )),
             )
         };
         let first = opened(&state, "41");
@@ -967,11 +980,14 @@ mod tests {
         let done = reply(
             &state,
             Kind::Read,
-            Ok(Outcome::Read(Letter {
-                id: "7".into(),
-                seen: Some(true),
-                ..Default::default()
-            })),
+            Ok(Outcome::Read(
+                Letter {
+                    id: "7".into(),
+                    seen: Some(true),
+                    ..Default::default()
+                },
+                None,
+            )),
         );
         complete(&mut state, done);
         let pages = &state.mailbox().unwrap().pages;

@@ -49,6 +49,15 @@ pub struct MailStatus {
     #[serde(default)]
     pub microsoft: bool,
 }
+impl MailStatus {
+    pub(crate) fn allows_bot(&self, id: &str) -> bool {
+        self.address.is_some()
+            && self.bots.as_ref().map_or_else(
+                || self.bot.as_deref() == Some(id),
+                |bots| bots.iter().any(|bot| bot == id),
+            )
+    }
+}
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct Folder {
     pub name: String,
@@ -605,6 +614,12 @@ pub enum Confirmation {
     MakeBot(Scope),
     DiscardDraft(String),
 }
+/// Carried only by the read that was clicked. Never a recipient, a send instruction,
+/// or a pending flag that could apply to an unrelated letter.
+pub struct CardRead {
+    pub owner: String,
+    pub proposal: Option<String>,
+}
 pub enum MailAction {
     CreateMailbox {
         settings: bool,
@@ -632,6 +647,7 @@ pub enum MailAction {
         id: String,
         /// From the drafts folder: its formatting comes along, to write on.
         draft: bool,
+        card: Option<CardRead>,
     },
     Login {
         scope: Scope,
@@ -764,7 +780,7 @@ pub enum Outcome {
         page: Page,
         skip: usize,
     },
-    Read(Letter),
+    Read(Letter, Option<CardRead>),
     Islands(Vec<Value>),
     /// Microsoft's sign-in page for the owner's browser, and the attempt it belongs to.
     Authorization {
@@ -1606,12 +1622,36 @@ impl MailState {
         }
     }
     pub fn read(&mut self, id: String) {
+        self.read_letter(id, None)
+    }
+    pub(crate) fn read_letter(&mut self, id: String, card: Option<CardRead>) {
         if let Some(scope) = self.scope() {
             let b = self.mailbox_mut().unwrap();
             let draft = b.role() == Some("drafts");
             b.letter = None;
-            self.enqueue(MailAction::Letter { scope, id, draft });
+            self.enqueue(MailAction::Letter {
+                scope,
+                id,
+                draft,
+                card,
+            });
         }
+    }
+    pub(crate) fn propose_reply(&mut self, body: &str) -> bool {
+        if self.compose().is_some()
+            || self.mailbox().is_none_or(|b| b.role() == Some("drafts"))
+            || crate::composition::protected_chat_text(body)
+            || self.reply().is_err()
+        {
+            return false;
+        }
+        if !body.is_empty()
+            && let Some(draft) = self.compose_mut()
+        {
+            draft.text = TextEdit::new(body);
+            draft.changed();
+        }
+        true
     }
     pub fn start_compose(&mut self) {
         let Some(id) = self.current.clone() else {

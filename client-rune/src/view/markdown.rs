@@ -220,31 +220,7 @@ fn cached_segments_for(source: &str, streaming: bool) -> Arc<[Segment]> {
     })
 }
 
-/// A line without its line break, and the same without up to its leading spaces, and how many.
-fn spaced(line: &str) -> (&str, usize) {
-    let trimmed = line.trim_end_matches(['\r', '\n']);
-    let start = trimmed.trim_start_matches(' ');
-    (start, trimmed.len() - start.len())
-}
-
-/// The fence this line opens a code block with: its character and how many.
-pub(super) fn fence_opens(line: &str) -> Option<(char, usize)> {
-    let (start, indent) = spaced(line);
-    let marker = start.chars().next()?;
-    let count = start.chars().take_while(|c| *c == marker).count();
-    (indent <= 3
-        && matches!(marker, '`' | '~')
-        && count >= 3
-        && !(marker == '`' && start[count..].contains('`')))
-    .then_some((marker, count))
-}
-
-/// Whether this line closes the code block `fence` opened.
-pub(super) fn fence_closes(line: &str, (marker, count): (char, usize)) -> bool {
-    let (start, indent) = spaced(line);
-    let closing = start.chars().take_while(|c| *c == marker).count();
-    indent <= 3 && closing >= count && start[closing..].trim().is_empty()
-}
+pub(super) use genmubot_widget::reply::{fence_closes, fence_opens, spaced};
 
 /// Rune glues inline code to its padding with no-break spaces, so 「、`a`、`b`」 written
 /// without spaces is one unbreakable word that runs out of the bubble. A zero-width space on each
@@ -647,6 +623,7 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
         }
     }
     let mut rendered_cat_actions = false;
+    let mut card_ordinal = 0;
     for (index, segment) in parsed.iter().enumerate() {
         // Whitelisted Cat guide pills: enabled only for Cat replies, never raw JSON on invalid or
         // streaming blocks, and capped at one rendered strip per reply.
@@ -738,20 +715,31 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
                     built
                 }
             }
-            // A Bot's chart or figures, drawn with the widget parts. JSON that is not a card shows
-            // nothing while the reply streams; once it is done, a developer sees the code and
-            // anyone else a note.
-            Segment::Code(code) if reply && code.language == super::widget::REPLY_CARD => {
-                if let Some(card) = super::widget::reply_card(s, k, code.source()) {
+            // A completed child is useful before the rest of the reply arrives.
+            Segment::Code(code)
+                if reply && message_key.is_some() && code.language == super::widget::REPLY_CARD =>
+            {
+                let id = genmubot_client_core::preferences::reply_card_id(
+                    &s.draft_key(),
+                    message_key.unwrap_or_default(),
+                    card_ordinal,
+                );
+                card_ordinal += 1;
+                if let Some(card) =
+                    super::widget::reply_card(s, k, code.source(), streaming, &id, from)
+                {
                     card
                 } else if streaming {
                     el()
                 } else if s.developer {
                     code.markdown(s, k, message_key)
                 } else {
-                    text(tr("卡片没能显示"))
-                        .font(font(k, 13.0, 400.0))
-                        .color(k.c.text_muted)
+                    text(
+                        genmubot_widget::reply::fallback(code.source())
+                            .unwrap_or_else(|| tr("卡片没能显示")),
+                    )
+                    .font(font(k, 13.0, 400.0))
+                    .color(k.c.text_muted)
                 }
             }
             Segment::Code(code) => code.markdown(s, k, message_key),

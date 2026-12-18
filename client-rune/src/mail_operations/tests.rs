@@ -429,11 +429,14 @@ fn two_mailboxes_keep_transient_credentials_and_completion_ownership_separate() 
         &mut state,
         Some(&first_scope),
         super::runtime::Kind::Read,
-        Outcome::Read(Letter {
-            id: "1".into(),
-            text: "First mailbox".into(),
-            ..Default::default()
-        }),
+        Outcome::Read(
+            Letter {
+                id: "1".into(),
+                text: "First mailbox".into(),
+                ..Default::default()
+            },
+            None,
+        ),
     );
     assert_eq!(
         state.boxes["mail-1"].letter.as_ref().unwrap().text,
@@ -695,6 +698,7 @@ fn foreign_session_and_invalid_ids_do_not_touch_transport() {
                 scope: s,
                 id: "1".into(),
                 draft: false,
+                card: None,
             }
         )
         .is_err()
@@ -809,6 +813,7 @@ fn message_reads_reject_an_account_change_before_fetching_the_same_uid() {
                 scope: scope(),
                 id: "1".into(),
                 draft: false,
+                card: None,
             }
         } else {
             MailAction::List {
@@ -838,6 +843,7 @@ fn message_reads_reject_an_account_change_during_plaintext_or_page_fetch() {
                     scope: scope(),
                     id: "1".into(),
                     draft: false,
+                    card: None,
                 },
             )
         } else {
@@ -1407,12 +1413,15 @@ fn successful_relogin_clears_old_letter_before_another_account_reuses_its_uid() 
         &mut app.mail,
         Some(&old),
         super::runtime::Kind::Read,
-        Outcome::Read(Letter {
-            id: "1".into(),
-            html: true,
-            subject: Some("Late account A read".into()),
-            ..Default::default()
-        }),
+        Outcome::Read(
+            Letter {
+                id: "1".into(),
+                html: true,
+                subject: Some("Late account A read".into()),
+                ..Default::default()
+            },
+            None,
+        ),
     );
     assert!(app.mail.mailbox().unwrap().letter.is_none());
     assert!(app.mail.mailbox().unwrap().selected.is_empty());
@@ -2028,7 +2037,7 @@ fn a_saved_draft_comes_back_with_its_formatting() {
         json!({"id":"9","text":"hello","html":true,"draft_html":"<p><b>hello</b></p>"}),
     );
     t.reply("GET", "/mail/mail-1/status", capable);
-    let Outcome::Read(letter) = execute(&t, state.actions.pop_front().unwrap()).unwrap() else {
+    let Outcome::Read(letter, _) = execute(&t, state.actions.pop_front().unwrap()).unwrap() else {
         panic!("expected a letter");
     };
     state.busy = false;
@@ -2061,7 +2070,8 @@ fn older_server_can_continue_plain_drafts_and_preserves_formatted_mailbox_drafts
             json!({"id":"9","text":"hello","html":has_html}),
         );
         t.reply("GET", "/mail/mail-1/status", status());
-        let Outcome::Read(letter) = execute(&t, state.actions.pop_front().unwrap()).unwrap() else {
+        let Outcome::Read(letter, _) = execute(&t, state.actions.pop_front().unwrap()).unwrap()
+        else {
             panic!("expected a letter");
         };
         state.mailbox_mut().unwrap().letter = Some(letter);
@@ -2396,4 +2406,77 @@ fn search_prunes_old_non_empty_search_query_pages() {
     assert!(!b.pages.contains_key("INBOX\0All\0q1"));
     assert!(!b.pages.contains_key("INBOX\0All\0q2"));
     assert!(!b.pages.contains_key("INBOX\0All\0q3"));
+}
+
+#[test]
+fn reply_card_mail_draft_follows_only_the_requested_letter_and_current_grant() {
+    for change in [
+        "ok", "revoked", "closed", "other", "draft", "changed", "stale",
+    ] {
+        let mut s = state();
+        let mut granted = status();
+        granted["bots"] = json!(["alpha"]);
+        s.mailbox_mut().unwrap().status = Some(serde_json::from_value(granted.clone()).unwrap());
+        s.card = s.current.clone();
+        let t = Fake::new();
+        t.reply("GET", "/mail/mail-1/status", granted.clone());
+        t.reply(
+            "GET",
+            "/mail/mail-1/messages/1?folder=INBOX",
+            json!({
+                "id":if change=="changed" {"2"}else{"1"},
+                "reply_to":"sender@example.invalid","subject":"Subject","text":"Hello","html":false
+            }),
+        );
+        t.reply(
+            "GET",
+            "/mail/mail-1/status",
+            if change == "revoked" {
+                status()
+            } else {
+                granted
+            },
+        );
+        let scope = s.scope().unwrap();
+        s.read_letter(
+            "1".into(),
+            Some(CardRead {
+                owner: "alpha".into(),
+                proposal: Some("Proposal".into()),
+            }),
+        );
+        let result = execute(&t, s.actions.pop_front().unwrap());
+        assert!(t.calls.borrow().iter().all(|(verb, _, _)| verb == "GET"));
+        if matches!(change, "revoked" | "changed") {
+            assert!(result.is_err());
+            continue;
+        }
+        match change {
+            "closed" => s.card = None,
+            "other" => s.read("2".into()),
+            "stale" => s.mailbox_mut().unwrap().needs_refresh = true,
+            "draft" => {
+                s.start_compose();
+                s.compose_mut().unwrap().text = rune::TextEdit::new("My draft");
+            }
+            _ => {}
+        }
+        super::runtime::apply(
+            &mut s,
+            Some(&scope),
+            super::runtime::Kind::Read,
+            result.unwrap(),
+        );
+        match change {
+            "ok" => {
+                let draft = s.compose().unwrap();
+                assert_eq!(draft.text.text, "Proposal");
+                assert_eq!(draft.to.text, "sender@example.invalid");
+                assert_eq!(draft.reply_to.as_deref(), Some("1"));
+                assert!(s.ui.writing);
+            }
+            "draft" => assert_eq!(s.compose().unwrap().text.text, "My draft"),
+            _ => assert!(s.compose().is_none(), "{change}"),
+        }
+    }
 }

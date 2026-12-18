@@ -279,15 +279,30 @@ pub fn execute(t: &impl MailTransport, action: MailAction) -> Result<Outcome, St
             account(t, &scope)?;
             Outcome::Listed { page, skip }
         }
-        MailAction::Letter { scope, id, draft } => {
-            let status = account(t, &scope)?;
-            let mut path = message_path(&scope, &[id])?;
+        MailAction::Letter {
+            scope,
+            id,
+            draft,
+            card,
+        } => {
+            let authorized = || {
+                let status = account(t, &scope)?;
+                if card.as_ref().is_some_and(|c| !status.allows_bot(&c.owner)) {
+                    return Err("暂时打不开，请检查数据来源和访问权限。".to_owned());
+                }
+                Ok(status)
+            };
+            let status = authorized()?;
+            let mut path = message_path(&scope, std::slice::from_ref(&id))?;
             if draft && status.rich_text {
                 path.push_str("&draft=1");
             }
-            let letter = parsed(t.get(&path)?)?;
-            account(t, &scope)?;
-            Outcome::Read(letter)
+            let letter: Letter = parsed(t.get(&path)?)?;
+            authorized()?;
+            if card.is_some() && letter.id != id {
+                return Err("暂时打不开，请检查数据来源和访问权限。".to_owned());
+            }
+            Outcome::Read(letter, card)
         }
         MailAction::Login { scope, attempt } => Outcome::Islands(islands(
             t.post(&format!("{}/login", scope.base()?), attempt.body())?,

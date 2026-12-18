@@ -266,6 +266,15 @@ pub(crate) fn poll_windows(s: &mut State, tx: &mut Tx) -> bool {
     true
 }
 
+/// An action in an independent window must work even if the main window is hidden.
+pub(in crate::view) fn show_related(s: &mut State, id: &str, tx: &mut Tx) {
+    if current(s, tx.window_key()).is_some() {
+        open(s, id, tx);
+    } else {
+        super::show(s, id);
+    }
+}
+
 pub(super) fn open(s: &mut State, id: &str, tx: &mut Tx) {
     tear_off(s, id, None, tx);
 }
@@ -2635,6 +2644,152 @@ mod tests {
         next.frame(0.0);
         assert!(next.state.island_dock.windows.is_empty());
         assert!(next.shared_window_keys().is_empty());
+    }
+
+    #[test]
+    fn reply_card_connector_popouts_are_owned_by_the_detached_answer() {
+        for action in ["github", "reply"] {
+            let id = "reply-reference";
+            let (mut rt, key) = opened(
+                |s| {
+                    let props = if action == "github" {
+                        crate::fixtures::member_team_github(s);
+                        s.bots[0]["team"] = json!({"owner":"fixture"});
+                        json!({"action":"github","repo":"team/wiki","number":21})
+                    } else {
+                        crate::fixtures::mail_inbox(s);
+                        s.backend_session = s.mail.session;
+                        let b = s.mail.boxes.get_mut("fixture-mail").unwrap();
+                        b.status.as_mut().unwrap().bots = Some(vec!["fixture-main".into()]);
+                        b.letter = Some(crate::mail_operations::Letter {
+                            id: "42".into(),
+                            reply_to: "test@example.invalid".into(),
+                            ..Default::default()
+                        });
+                        json!({"action":"reply","mailbox":"fixture-mail","id":"42","folder":"INBOX","field":"note"})
+                    };
+                    let source = json!([
+                        {"t":"input","p":{"key":"note","label":"Notes","value":"Draft"}},
+                        {"t":"button","p":props}
+                    ]);
+                    s.replies.pins.push(json!({"kind":"reply","id":id,"name":"Reference","bot_id":"fixture-main","chat_id":"fixture-main","source":source.to_string()}));
+                },
+                id,
+            );
+            rt.with_window(&key, |w| {
+                w.frame(0.);
+                let button = w
+                    .elements()
+                    .iter()
+                    .find_map(|e| e.key.as_deref().filter(|k| k.starts_with("widget-button-")))
+                    .unwrap()
+                    .to_owned();
+                press(w, &button);
+            })
+            .unwrap();
+            rt.frame(0.);
+            let reader = rt
+                .state
+                .popouts
+                .panel()
+                .unwrap_or_else(|| panic!("missing {action} window"));
+            assert_eq!(
+                rt.state.popouts.child(Some(&key)).unwrap().key(),
+                reader.key()
+            );
+            assert_eq!(rt.shared_window_keys().len(), 2);
+            assert!(rt.find("pull-card").is_none() && rt.find("mail-card").is_none());
+            if action == "reply" {
+                assert_eq!(rt.state.mail.compose().unwrap().text.text, "Draft");
+            }
+        }
+    }
+
+    #[test]
+    fn reply_card_keeps_its_local_state_in_all_desktop_modes_and_opens_a_live_sibling() {
+        let id = "reply-local";
+        let (mut rt, mut key) = opened(
+            |s| {
+                s.bots = vec![json!({"id":"author","name":"Test"})];
+                s.selected = Some("author".into());
+                s.islands[0]["bot_id"] = json!("author");
+                let source = json!({"t":"card","p":{"title":"Snapshot"},"c":[
+                    {"t":"check","p":{"key":"done","label":"Reviewed"}},
+                    {"t":"text","p":{"value":"Confirmed","when":{"field":"done","eq":true}}},
+                    {"t":"button","p":{"action":"widget","widget":"item"}}
+                ]});
+                s.replies.pins.push(json!({"id":id,"kind":"reply","name":"Snapshot","bot_id":"author","chat_id":"author","source":source.to_string()}));
+            },
+            id,
+        );
+        let run = crate::view::widget::run_scope(&rt.state, "item").unwrap();
+        rt.with_window(&key, |w| {
+            w.frame(0.);
+            let action = w
+                .elements()
+                .iter()
+                .find_map(|e| {
+                    e.key
+                        .as_deref()
+                        .filter(|name| name.starts_with("widget-check-"))
+                        .map(str::to_owned)
+                })
+                .unwrap();
+            press(w, &action);
+            assert!(
+                w.elements()
+                    .iter()
+                    .any(|e| e.text.as_deref() == Some("Confirmed"))
+            );
+        })
+        .unwrap();
+        for mode in [Mode::Island, Mode::Icon, Mode::Full] {
+            rt.with_window(&key, |w| w.update(|s, tx| change_mode(s, id, mode, tx)))
+                .unwrap();
+            rt.frame(0.);
+            assert_eq!(rt.shared_window_keys().len(), 1);
+            key = rt.state.island_dock.window(id).unwrap().key().to_owned();
+            rt.with_window(&key, |w| {
+                w.frame(0.);
+                assert_eq!(
+                    w.elements()
+                        .iter()
+                        .any(|e| e.text.as_deref() == Some("Confirmed")),
+                    mode == Mode::Full,
+                    "{mode:?}"
+                );
+                assert_eq!(
+                    w.find("widget-face").is_some(),
+                    mode != Mode::Full,
+                    "{mode:?}"
+                );
+            })
+            .unwrap();
+        }
+        rt.with_window(&key, |w| {
+            assert!(
+                w.elements()
+                    .iter()
+                    .any(|e| e.text.as_deref() == Some("Confirmed"))
+            );
+            let action = w
+                .elements()
+                .iter()
+                .find_map(|e| {
+                    e.key
+                        .as_deref()
+                        .filter(|name| name.starts_with("widget-button-"))
+                        .map(str::to_owned)
+                })
+                .unwrap();
+            press(w, &action);
+        })
+        .unwrap();
+        rt.frame(0.);
+        assert!(detached(&rt.state, "item"));
+        assert!(detached(&rt.state, id));
+        assert_eq!(rt.shared_window_keys().len(), 2);
+        assert_eq!(crate::view::widget::run_scope(&rt.state, "item"), Some(run));
     }
 
     #[test]

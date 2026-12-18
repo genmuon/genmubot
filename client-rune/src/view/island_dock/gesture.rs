@@ -144,6 +144,25 @@ fn target(s: &State, from: &str, point: [f32; 2], lanes: &[Vec<Pane<'_>>]) -> Op
 }
 
 pub(super) fn bind(s: &State, element: El, id: &str, shelf: bool) -> El {
+    bind_source(s, element, id, shelf, None)
+}
+
+pub(in crate::view) fn answer_handle(
+    s: &State,
+    element: El,
+    id: &str,
+    pin: Option<std::sync::Arc<Value>>,
+) -> El {
+    bind_source(s, element, id, false, pin)
+}
+
+fn bind_source(
+    s: &State,
+    element: El,
+    id: &str,
+    shelf: bool,
+    pin: Option<std::sync::Arc<Value>>,
+) -> El {
     if s.island_dock.space.get().narrow {
         return element;
     }
@@ -167,6 +186,7 @@ pub(super) fn bind(s: &State, element: El, id: &str, shelf: bool) -> El {
         })
         .on_drag(move |s: &mut State, drag, tx| {
             if drag.phase == Phase::Down {
+                s.replies.preview = None;
                 s.island_dock.dropped = None;
                 drag.set_data_xy([drag.start_x, drag.w]);
                 s.island_dock.carry = Some(Carry {
@@ -189,6 +209,7 @@ pub(super) fn bind(s: &State, element: El, id: &str, shelf: bool) -> El {
                 return;
             };
             if carry.session != s.backend_session || carry.id != id || drag.cancelled() {
+                s.replies.preview = None;
                 tx.instant();
                 return;
             }
@@ -197,6 +218,12 @@ pub(super) fn bind(s: &State, element: El, id: &str, shelf: bool) -> El {
                 s.island_dock.carry = Some(carry);
                 tx.live_only();
                 return;
+            }
+            if moved
+                && !carry.moved
+                && let Some(pin) = &pin
+            {
+                s.replies.preview = Some(pin.clone());
             }
             let can_detach = moved && windows::allowed(s, &id);
             // A maximized window may fill the display. Accept the last few
@@ -254,7 +281,7 @@ pub(super) fn bind(s: &State, element: El, id: &str, shelf: bool) -> El {
                 let viewport = [space.width * zoom, space.height * zoom];
                 if !preview.live()
                     && drag.phase == Phase::Move
-                    && (shelf || detach || preview.reaches_edge([x, y], viewport))
+                    && (shelf || pin.is_some() || detach || preview.reaches_edge([x, y], viewport))
                 {
                     preview.show(s, &id, tx);
                 }
@@ -297,6 +324,12 @@ pub(super) fn bind(s: &State, element: El, id: &str, shelf: bool) -> El {
             tx.animated();
             if carry.moved {
                 s.island_dock.dropped = Some(id.clone());
+            }
+            if let Some(pin) = s.replies.preview.take()
+                && (detach || matches!(carry.over, Some(Drop::Place { .. })))
+                && !super::super::widget::answers::pin_card(s, &pin)
+            {
+                return;
             }
             if detach {
                 windows::tear_off(s, &id, carry.preview, tx);
@@ -346,7 +379,7 @@ pub(super) fn lift(s: &State, id: &str, element: El) -> El {
 }
 
 /// A keyboard or accessibility press never belongs to an earlier pointer drag.
-pub(super) fn ends_drag(s: &mut State, id: &str, tx: &rune::Tx) -> bool {
+pub(in crate::view) fn ends_drag(s: &mut State, id: &str, tx: &rune::Tx) -> bool {
     tx.press_point().is_some()
         && (carried(s, id) || s.island_dock.dropped.take().as_deref() == Some(id))
 }

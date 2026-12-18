@@ -660,6 +660,24 @@ impl TimelineIndex {
     }
 }
 
+/// Engine parts are separate Markdown documents; an unclosed fence in one cannot
+/// swallow the next. Only the assistant's output is interpreted.
+fn message_text(message: &Value) -> String {
+    let text = message["text"].as_str().unwrap_or_default();
+    if message["role"] != "assistant" || !text.contains(super::widget::REPLY_CARD) {
+        return text.to_owned();
+    }
+    if let Some(parts) = message["parts"].as_array().filter(|v| !v.is_empty()) {
+        return parts
+            .iter()
+            .filter_map(|p| p["text"].as_str())
+            .map(genmubot_widget::reply::readable)
+            .collect::<Vec<_>>()
+            .join("\n\n");
+    }
+    genmubot_widget::reply::readable(text).into_owned()
+}
+
 #[cfg(test)]
 pub(super) fn message_row(s: &State, i: usize, k: &Kit, settings_width: f32) -> El {
     message_row_indexed(s, i, k, settings_width, None)
@@ -930,7 +948,16 @@ pub(super) fn message_row_indexed(
         content = content.child(large(body, k));
     } else if let Some(parts) = m["parts"].as_array() {
         for (index, part) in parts.iter().enumerate() {
-            let part_key = crate::presentation::message_key(part, index);
+            // The transient stream ID can be replaced when history arrives. Keep an
+            // answer in its slot within this task and phase, even across a reconnect.
+            let part_key = if part["text"]
+                .as_str()
+                .is_some_and(|t| t.contains(super::widget::REPLY_CARD))
+            {
+                format!("{}-part-{index}", s.message_key_at(i))
+            } else {
+                crate::presentation::message_key(part, index)
+            };
             let mut words = super::markdown::reply(
                 s,
                 part["text"].as_str().unwrap_or(""),
@@ -1111,7 +1138,7 @@ pub(super) fn message_row_indexed(
         let action_text = move |s: &State| {
             let message = s.messages.get(i)?;
             (s.chat_view == chat && tools_entry(s, message) == Some(id))
-                .then(|| message["text"].as_str().unwrap_or_default().to_owned())
+                .then(|| message_text(message))
         };
         let from = if user {
             ReplyFrom::User
@@ -2100,7 +2127,7 @@ pub(super) fn tools_menu(s: &State, k: &Kit) -> Option<super::menu::Menu> {
             };
             let entry = menu.entry;
             let user = message["role"] == "user";
-            let text = message["text"].as_str().unwrap_or_default().to_owned();
+            let text = message_text(message);
             let name = (!user).then(|| {
                 message["from"]
                     .as_str()
@@ -2127,8 +2154,9 @@ pub(super) fn tools_menu(s: &State, k: &Kit) -> Option<super::menu::Menu> {
                 .message_menu
                 .as_ref()
                 .and_then(|menu| menu.selected.clone());
-            let body = tools_target(s).and_then(|(_, message)| message["text"].as_str());
-            if let Some(text) = picked.or_else(|| body.map(str::to_owned)) {
+            if let Some(text) =
+                picked.or_else(|| tools_target(s).map(|(_, message)| message_text(message)))
+            {
                 tx.copy(text);
                 super::panels::close(s);
             }

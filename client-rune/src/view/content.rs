@@ -223,7 +223,8 @@ fn download(s: &State, k: &Kit) -> Option<El> {
 
 fn pane(s: &State, k: &Kit, placement: Option<(&str, [f32; 2])>) -> El {
     let widget = placement.map(|(id, _)| id);
-    let item = widget.and_then(|id| s.islands.iter().find(|item| item["id"] == id));
+    let item = widget.and_then(|id| super::island_dock::island(s, id));
+    let answer = item.is_some_and(|item| item["kind"] == "reply");
     let read_only = item.is_some_and(super::connector_widget::read_only);
     let desktop = widget.filter(|id| super::island_dock::detached(s, id));
     let inline = widget.filter(|_| desktop.is_none());
@@ -256,6 +257,10 @@ fn pane(s: &State, k: &Kit, placement: Option<(&str, [f32; 2])>) -> El {
         });
     let slot = if let (Some(kind), Some((id, size))) = (connector, placement) {
         super::connector_widget::body(s, k, id, kind, size)
+    } else if let Some((id, size)) = placement
+        && answer
+    {
+        super::widget::answers::pane(s, k, id, size[0] - 24.)
     } else if let Some(id) = widget {
         super::widget::body(s, k, id)
     } else if let Some(p) = &s.source_preview {
@@ -331,12 +336,12 @@ fn pane(s: &State, k: &Kit, placement: Option<(&str, [f32; 2])>) -> El {
     )
     .children(
         widget
-            .filter(|_| !compact && connector.is_none())
+            .filter(|_| !compact && !answer && connector.is_none())
             .and_then(|id| super::widget::refresh_key(s, k, id)),
     )
     .children(
         inline
-            .filter(|_| !compact && connector.is_none())
+            .filter(|_| !compact && !answer && connector.is_none())
             .map(|id| {
                 let id = id.to_owned();
                 icon_button_off(

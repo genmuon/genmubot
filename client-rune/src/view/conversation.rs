@@ -529,6 +529,16 @@ pub(super) fn chat(
             desktop_chat_left(width, sidebar_width)
         };
         let pad_right = if narrow { 16.0 } else { 20.0 };
+        // The workbench has a 10pt inset on each side (or a dock gap on the left).
+        // Use the same column and bubble insets as the virtual rows.
+        s.widgets.reply_room.set(
+            ((width - sidebar_width - 20.0).min(CHAT_COLUMN)
+                - pad_left
+                - pad_right
+                - super::timeline::owner_gutter(s))
+            .min(super::timeline::REPLY_WIDTH)
+                - 20.0,
+        );
         let row_kit = k.clone();
         let timeline_index = std::rc::Rc::new(std::cell::OnceCell::<
             std::sync::Arc<super::timeline::TimelineIndex>,

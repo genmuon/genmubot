@@ -13,6 +13,9 @@ struct Cx<'a> {
     s: &'a State,
     k: &'a Kit,
     id: &'a str,
+    /// Only host-rendered reply data gets local bindings. A script cannot set this.
+    reply: Option<(&'a Arc<Value>, &'a str)>,
+    handle: Option<&'a El>,
     /// The card this part sits in: pressable rows and stats carry it too.
     card: Option<&'a Value>,
     /// The width this part has to itself: the pane's, less what cards, columns and grids
@@ -40,6 +43,8 @@ pub(super) fn tree(s: &State, k: &Kit, id: &str, node: &Value) -> El {
             s,
             k,
             id,
+            reply: None,
+            handle: None,
             card: None,
             room: s.widgets.live.get(id).map_or(270.0, |live| live.width),
         },
@@ -48,20 +53,53 @@ pub(super) fn tree(s: &State, k: &Kit, id: &str, node: &Value) -> El {
     )
 }
 
-/// A reply's card ([`super::reply_card`]): no island behind it, so nothing in it fires.
-pub(super) fn still(s: &State, k: &Kit, node: &Value, path: &str) -> El {
+pub(super) fn answer(
+    s: &State,
+    k: &Kit,
+    (node, owner): (&Arc<Value>, &str),
+    id: &str,
+    path: &str,
+    room: f32,
+    handle: Option<El>,
+) -> El {
+    let titled = node["t"] == "card" && str_of(node, "title").is_some();
+    let mut cx = Cx {
+        s,
+        k,
+        id,
+        reply: Some((node, owner)),
+        handle: None,
+        card: None,
+        room,
+    };
     let root = root_path(path, node);
-    part(
-        &Cx {
-            s,
-            k,
-            id: "",
-            card: None,
-            room: 460.0,
-        },
-        node,
-        &root,
-    )
+    // A pinned pane already supplies the title and padding. Render its content in place.
+    if path != id
+        && !id.is_empty()
+        && node["t"] == "card"
+        && node["p"]["hero"].is_null()
+        && node["p"]["source"].is_null()
+    {
+        return col().w_full().gap(GAP).children(children(&cx, node, &root));
+    }
+    if let Some(handle) = handle {
+        if titled {
+            cx.handle = Some(&handle);
+            return part(&cx, node, &root);
+        }
+        cx.room = (room - 36.).max(80.);
+        return row()
+            .w_full()
+            .gap(GAP)
+            .child(part(&cx, node, &root).grow(1.).min_w(0.).w(0.))
+            .child(handle);
+    }
+    part(&cx, node, &root)
+}
+
+#[cfg(test)]
+pub(super) fn still(s: &State, k: &Kit, node: &Value, path: &str) -> El {
+    answer(s, k, (&Arc::new(node.clone()), ""), "", path, 460.0, None)
 }
 
 fn props(node: &Value) -> &Value {
@@ -142,11 +180,81 @@ fn fire_on(cx: &Cx, h: u64, value: Value) -> impl Fn(&mut State) + Clone + 'stat
     move |s: &mut State| super::fire(s, run.as_ref(), &id, h, value.clone())
 }
 
+fn field_event(
+    cx: &Cx,
+    node: &Value,
+    event: &str,
+) -> Option<impl Fn(&mut State, Value) + Clone + 'static + use<>> {
+    let id = cx.id.to_owned();
+    let session = cx.s.backend_session;
+    let local = cx.reply.is_some() && event == "change";
+    let name = local
+        .then(|| str_of(node, "key"))
+        .flatten()
+        .map(str::to_owned);
+    let script = handler(node, event).filter(|_| cx.reply.is_none());
+    if name.is_none() && script.is_none() {
+        return None;
+    }
+    let run = run_scope(cx.s, cx.id);
+    Some(move |s: &mut State, value: Value| {
+        if s.backend_session != session {
+            return;
+        }
+        if let Some(field) = &name {
+            s.replies.set(&id, field, value);
+        } else if let Some(h) = script {
+            super::fire(s, run.as_ref(), &id, h, value);
+        }
+    })
+}
+
 fn part(cx: &Cx, node: &Value, path: &str) -> El {
     let k = cx.k;
     let key = format!("widget-{}-{path}", node["t"].as_str().unwrap_or("part"));
     let e = match node["t"].as_str().unwrap_or_default() {
         "card" => card(cx, node, path),
+        "details" if cx.reply.is_some() => {
+            let open = props(node)["value"] == true;
+            let label = str_of(node, "label")
+                .map(str::to_owned)
+                .unwrap_or_else(|| tr("查看详情"));
+            let change = field_event(cx, node, "change");
+            let title = super::super::list_row::pressable(k, false)
+                .min_h(28.0)
+                .center_y()
+                .gap(GAP)
+                .label(label.clone())
+                .expanded(open)
+                .child(
+                    text(label)
+                        .font(font(k, 13.0, 500.0))
+                        .color(k.c.text_base)
+                        .wrap_anywhere()
+                        .min_w(0.0)
+                        .grow(1.0),
+                )
+                .child(crate::view::disclosure_chevron(k, open))
+                .on_press(move |s: &mut State| {
+                    if let Some(f) = &change {
+                        f(s, Value::Bool(!open))
+                    }
+                });
+            col()
+                .w_full()
+                .gap(GAP)
+                .child(title)
+                .children(children(cx, node, path))
+        }
+        "diff" if cx.reply.is_some() => {
+            let diff = crate::view::diff::render_body(
+                k,
+                str_of(node, "patch").unwrap_or_default(),
+                true,
+                |_, _, _, e| (e, Vec::new()),
+            );
+            crate::view::diff::wrap_card(k, diff, true)
+        }
         "text" => words(k, node),
         // Stretched, not `w_full`: with the margins out, a row's tint reaches both card edges.
         "rows" => {
@@ -156,7 +264,11 @@ fn part(cx: &Cx, node: &Value, path: &str) -> El {
                     .as_array()
                     .is_some_and(|items| items.iter().all(|item| item["t"] == "row"))
             });
-            let stack = |column: El| column.self_stretch().mx(-8.0);
+            let stack = |column: El| {
+                column
+                    .self_stretch()
+                    .mx(if cx.reply.is_some() { 0.0 } else { -8.0 })
+            };
             // Only built-in connector lists have a guaranteed scrolling ancestor and
             // independent rows. Scripted and embedded reply cards can have arbitrary children.
             if let Some(rows) = node["c"].as_array()
@@ -182,6 +294,8 @@ fn part(cx: &Cx, node: &Value, path: &str) -> El {
                             s,
                             k: &kit,
                             id: &id,
+                            reply: None,
+                            handle: None,
                             card: card.as_ref(),
                             room,
                         };
@@ -223,6 +337,15 @@ fn part(cx: &Cx, node: &Value, path: &str) -> El {
             }) =>
         {
             status_group(cx, node, path)
+        }
+        "columns" | "spread" if cx.reply.is_some() && actions(node) => row()
+            .flex_wrap()
+            .w_full()
+            .gap(GAP)
+            .center_y()
+            .children(children(cx, node, path)),
+        "columns" if cx.reply.is_some() && each_of(cx, node.list("c").len()) < 128.0 => {
+            col().w_full().gap(GAP).children(children(cx, node, path))
         }
         "columns" | "spread" if actions(node) => action_group(cx, node, path, None),
         // A button or an icon keeps its own width; the other parts share what is left. A drawing or a
@@ -278,7 +401,7 @@ fn part(cx: &Cx, node: &Value, path: &str) -> El {
         "toggle" => toggle(cx, node).build(k).w_full(),
         "check" => check(cx, node, true),
         "slider" => slider(cx, node, &key),
-        "tabs" => tabs(cx, node, &key),
+        "tabs" | "filter" => tabs(cx, node, &key),
         "bars" => bars(cx, node, &key),
         "line" => line(cx, node, &key),
         "ring" => ring(k, node),
@@ -480,11 +603,17 @@ fn tone(name: Option<&str>) -> Tone {
 
 fn card(cx: &Cx, node: &Value, path: &str) -> El {
     let k = cx.k;
-    let mut body = crate::theme::raise_on(k, col(), crate::theme::face_fill(k))
-        .w_full()
-        .gap(GAP)
-        .padding(12.0)
-        .radius(crate::theme::radius::MD);
+    // The chat bubble already provides an elevated surface. One quiet divider is
+    // enough to separate a new section from the preceding sentence.
+    let mut body = if cx.reply.is_some() {
+        col().child(crate::theme::hairline(k).a11y_hidden())
+    } else {
+        crate::theme::raise_on(k, col(), crate::theme::face_fill(k))
+            .padding(12.0)
+            .radius(crate::theme::radius::MD)
+    }
+    .w_full()
+    .gap(GAP);
     // A cover reaches the card's top and side edges, cut to one shape so cards line up.
     if let Some(cover) = str_of(node, "cover") {
         let top = crate::theme::radius::MD;
@@ -560,6 +689,12 @@ fn card(cx: &Cx, node: &Value, path: &str) -> El {
         });
         let initial_folded = props(node)["folded"] == true;
         body = body.child(match fold_key {
+            None if cx.handle.is_some() => row()
+                .w_full()
+                .center_y()
+                .gap(GAP)
+                .child(words.min_w(0.).grow(1.))
+                .children(cx.handle.cloned()),
             None => words,
             Some(fold) => {
                 let (toggled, flip) = crate::view::connector_widget::folding(cx.s, cx.id, fold);
@@ -595,8 +730,13 @@ fn card(cx: &Cx, node: &Value, path: &str) -> El {
     }
     let inside = Cx {
         card: Some(node),
+        handle: None,
         // Less the card's own padding on both sides.
-        room: cx.room - 24.0,
+        room: if cx.reply.is_some() {
+            cx.room
+        } else {
+            cx.room - 24.0
+        },
         ..*cx
     };
     if !shut {
@@ -622,6 +762,9 @@ fn card_title(card: &Value) -> Option<&str> {
 /// a part with none (`inert`) passes the click on to the card's press, as before it took the
 /// pointer.
 fn carry_card(cx: &Cx, e: El, node: &Value, inert: bool) -> El {
+    if cx.reply.is_some() {
+        return e;
+    }
     match cx.card {
         Some(card) => {
             let source = card_title(card);
@@ -636,7 +779,10 @@ fn carry_card(cx: &Cx, e: El, node: &Value, inert: bool) -> El {
 /// The part carries `card` into the chat; a press without moving is `press`.
 fn carry(cx: &Cx, body: El, card: &Value, press: Option<u64>) -> El {
     let s = cx.s;
-    if cx.id.is_empty() || island(s, cx.id).is_some_and(crate::view::connector_widget::read_only) {
+    if cx.reply.is_some()
+        || cx.id.is_empty()
+        || island(s, cx.id).is_some_and(crate::view::connector_widget::read_only)
+    {
         return body;
     }
     let id = cx.id.to_owned();
@@ -867,8 +1013,8 @@ fn icon(k: &Kit, node: &Value) -> El {
 fn toggle(cx: &Cx, node: &Value) -> crate::theme::Toggle {
     let on = props(node)["value"] == true;
     let toggle = crate::theme::Toggle::new(on).label(str_of(node, "label").unwrap_or_default());
-    match handler(node, "change") {
-        Some(h) => toggle.on_toggle(fire_on(cx, h, Value::Bool(!on))),
+    match field_event(cx, node, "change") {
+        Some(f) => toggle.on_toggle(move |s: &mut State| f(s, Value::Bool(!on))),
         None => toggle,
     }
 }
@@ -901,12 +1047,9 @@ fn check(cx: &Cx, node: &Value, worded: bool) -> El {
         // The tint runs past the words to the card's padding, as a row's does.
         e = e.self_stretch().min_h(28.0).px(8.0).mx(-8.0).child(words);
     }
-    match handler(node, "change") {
-        Some(h) => super::super::list_row::states(k, e.focusable(true), false).on_press(fire_on(
-            cx,
-            h,
-            Value::Bool(!on),
-        )),
+    match field_event(cx, node, "change") {
+        Some(f) => super::super::list_row::states(k, e.focusable(true), false)
+            .on_press(move |s: &mut State| f(s, Value::Bool(!on))),
         None => e,
     }
 }
@@ -1155,30 +1298,51 @@ fn steps(k: &Kit, node: &Value) -> El {
 /// A stat: a label in caption ink, the figure 20/600; selected stands on the accent.
 fn stat(cx: &Cx, node: &Value) -> El {
     let k = cx.k;
+    let value = str_of(node, "value").unwrap_or_default();
+    // Match the slider's grouping for currency amounts. Keep version strings, percentages,
+    // IDs and authored formatting verbatim.
+    let amount = if cx.reply.is_some()
+        && let Some((number, unit)) = value.split_once(' ')
+        && unit.len() == 3
+        && unit.bytes().all(|b| b.is_ascii_uppercase())
+        && let digits = number.strip_prefix('-').unwrap_or(number)
+        && digits.split('.').next().is_some_and(|n| n.len() > 3)
+        && digits.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        && digits.parse::<f64>().is_ok()
+    {
+        let sign = if number.starts_with('-') { "-" } else { "" };
+        format!("{sign}{} {unit}", super::super::money::grouped(digits))
+    } else {
+        value.to_owned()
+    };
     let selected = props(node)["selected"] == true;
     let fill = if selected {
         crate::theme::accent_wash(k, crate::theme::face_fill(k))
     } else {
         crate::theme::face_fill(k)
     };
-    let mut e = crate::theme::raise_on(k, col(), fill)
-        .min_w(72.0)
-        .gap(2.0)
-        .px(10.0)
-        .py(8.0)
-        .radius(crate::theme::radius::MD)
-        .child(
-            text(str_of(node, "label").unwrap_or_default().to_owned())
-                .font(font(k, 12.0, 400.0))
-                .color(k.c.text_muted)
-                .max_lines(1),
-        )
-        .child(
-            text(str_of(node, "value").unwrap_or_default().to_owned())
-                .font(crate::theme::tnum(font(k, 20.0, 600.0)))
-                .color(k.c.text_base)
-                .wrap_anywhere(),
-        );
+    let mut e = if cx.reply.is_some() {
+        col().py(4.0)
+    } else {
+        crate::theme::raise_on(k, col(), fill)
+            .px(10.0)
+            .py(8.0)
+            .radius(crate::theme::radius::MD)
+    }
+    .min_w(72.0)
+    .gap(2.0)
+    .child(
+        text(str_of(node, "label").unwrap_or_default().to_owned())
+            .font(font(k, 12.0, 400.0))
+            .color(k.c.text_muted)
+            .max_lines(1),
+    )
+    .child(
+        text(amount)
+            .font(crate::theme::tnum(font(k, 20.0, 600.0)))
+            .color(k.c.text_base)
+            .wrap_anywhere(),
+    );
     if selected {
         e = e.border(1.0, k.c.border_focus);
     }
@@ -1198,6 +1362,9 @@ fn stat(cx: &Cx, node: &Value) -> El {
 fn button(cx: &Cx, node: &Value) -> El {
     use rune_kit::ButtonVariant as V;
     let p = props(node);
+    if let Some((root, owner)) = cx.reply {
+        return answers::button(cx.s, cx.k, cx.id, root, owner, p);
+    }
     let variant = if p["tone"] == "danger" {
         V::Danger
     } else if p["variant"] == "primary" {
@@ -1265,7 +1432,9 @@ fn input(cx: &Cx, node: &Value, key: &str) -> El {
             .filter(|edit| edit.focused)
             .cloned()
             .unwrap_or_else(|| TextEdit::new(&value));
-    let number = p["kind"] == "number";
+    // Local formulas parse the text themselves. Keep the exact draft across focus and
+    // restarts, including a trailing decimal point or a partially typed number.
+    let number = cx.reply.is_none() && p["kind"] == "number";
     let typed = move |s: &State, store: &str| {
         let text = s
             .edits
@@ -1278,19 +1447,37 @@ fn input(cx: &Cx, node: &Value, key: &str) -> El {
         }
     };
     let (edit_store, change_store, submit_store) = (store.clone(), store.clone(), store);
-    let hint = str_of(node, "placeholder").unwrap_or_default().to_owned();
+    let hint = str_of(node, "placeholder")
+        .or_else(|| str_of(node, "label"))
+        .unwrap_or_default()
+        .to_owned();
     let editing = follows(edit_store, value);
-    let fire_with = |h: u64, store: String| {
-        let (id, typed, run) = (cx.id.to_owned(), typed, run_scope(cx.s, cx.id));
-        move |s: &mut State, _: &mut rune::Tx| {
-            let value = typed(s, &store);
-            super::fire(s, run.as_ref(), &id, h, value);
-        }
+    let local = cx.reply.is_some();
+    let fire_with = |event: &str, store: String| {
+        field_event(cx, node, event).map(move |f| {
+            move |s: &mut State, _: &mut rune::Tx| {
+                let value = typed(s, &store);
+                if local
+                    && let Some(text) = value.as_str()
+                    && (text.len() > reply::INPUT_BYTES
+                        || crate::composition::protected_chat_text(text))
+                {
+                    s.edits.remove(&store);
+                    s.error = Some(if text.len() > reply::INPUT_BYTES {
+                        tr("一次粘贴的内容太长")
+                    } else {
+                        crate::composition::protected_chat_notice()
+                    });
+                    return;
+                }
+                f(s, value);
+            }
+        })
     };
     // Several lines: three to begin with, growing to eight. Rune's own Return submits a
     // paragraph; here it is a new line, and Cmd/Ctrl+Return is left to submit.
     if p["kind"] == "multiline" {
-        let changed = handler(node, "change").map(|h| fire_with(h, change_store));
+        let changed = fire_with("change", change_store);
         let (line, typing) = (editing.clone(), changed.clone());
         let mut area = rune_kit::TextArea::new(&edit)
             .label(hint.clone())
@@ -1311,8 +1498,8 @@ fn input(cx: &Cx, node: &Value, key: &str) -> El {
         if let Some(changed) = changed {
             area = area.on_change(changed);
         }
-        if let Some(h) = handler(node, "submit") {
-            area = area.on_submit(fire_with(h, submit_store));
+        if let Some(f) = fire_with("submit", submit_store) {
+            area = area.on_submit(f);
         }
         return area.build(cx.k).w_full();
     }
@@ -1324,11 +1511,11 @@ fn input(cx: &Cx, node: &Value, key: &str) -> El {
     if p["kind"] == "password" {
         field = field.secure();
     }
-    if let Some(h) = handler(node, "change") {
-        field = field.on_change(fire_with(h, change_store));
+    if let Some(f) = fire_with("change", change_store) {
+        field = field.on_change(f);
     }
-    if let Some(h) = handler(node, "submit") {
-        field = field.on_submit(fire_with(h, submit_store));
+    if let Some(f) = fire_with("submit", submit_store) {
+        field = field.on_submit(f);
     }
     field.build(cx.k).w_full()
 }
@@ -1487,12 +1674,11 @@ fn slider(cx: &Cx, node: &Value, key: &str) -> El {
     let label = str_of(node, "label").filter(|label| !label.trim().is_empty());
     // In a card the track stops at the card's padding.
     let width = cx.room.clamp(80.0, 480.0);
-    let change = handler(node, "change");
-    let id = cx.id.to_owned();
-    let run = run_scope(cx.s, cx.id);
+    let change = field_event(cx, node, "change");
+    let disabled = change.is_none();
     let send = move |s: &mut State, v: f32| {
-        if let Some(h) = change {
-            super::fire(s, run.as_ref(), &id, h, json!(v));
+        if let Some(f) = &change {
+            f(s, json!(v));
         }
     };
     let control = super::super::parts::Slider {
@@ -1511,7 +1697,7 @@ fn slider(cx: &Cx, node: &Value, key: &str) -> El {
         width,
         value_text: value_text.clone(),
         ticks: None,
-        disabled: change.is_none(),
+        disabled,
     }
     .build(k, send.clone(), send);
     match label {
@@ -1545,13 +1731,26 @@ fn slider(cx: &Cx, node: &Value, key: &str) -> El {
 /// Tabs: the app's own tab strip; choosing one sends its value.
 fn tabs(cx: &Cx, node: &Value, key: &str) -> El {
     let current = props(node)["value"].as_str().unwrap_or_default();
-    let change = handler(node, "change");
+    let change = field_event(cx, node, "change");
     let strip_id = format!("{key}-strip");
-    let mut strip = super::super::tabs::choices(cx.k, &strip_id, "");
-    for (i, (value, label)) in options(node).into_iter().enumerate() {
+    let mut strip = super::super::tabs::choices(
+        cx.k,
+        &strip_id,
+        str_of(node, "label").unwrap_or(&tr("筛选")),
+    );
+    let choices = if node["t"] == "filter" {
+        props(node)
+            .list("items")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .map(|s| (s.to_owned(), s.to_owned()))
+            .collect()
+    } else {
+        options(node)
+    };
+    for (i, (value, label)) in choices.into_iter().enumerate() {
         let selected = value == current;
-        let id = cx.id.to_owned();
-        let run = run_scope(cx.s, cx.id);
+        let change = change.clone();
         strip = strip.child(super::super::tabs::choice_on(
             cx.k,
             &strip_id,
@@ -1560,13 +1759,17 @@ fn tabs(cx: &Cx, node: &Value, key: &str) -> El {
             selected,
             change.is_none(),
             move |s: &mut State| {
-                if let Some(h) = change {
-                    super::fire(s, run.as_ref(), &id, h, Value::String(value.clone()));
+                if let Some(f) = &change {
+                    f(s, Value::String(value.clone()));
                 }
             },
         ));
     }
-    row().w_full().child(strip.shrink().min_w(0.0).scroll_x())
+    if cx.reply.is_some() {
+        strip.flex_wrap().self_start().min_w(0.0)
+    } else {
+        row().w_full().child(strip.shrink().min_w(0.0).scroll_x())
+    }
 }
 
 const MAX_BARS: usize = 64;
@@ -2049,7 +2252,9 @@ fn draw(cx: &Cx, node: &Value, key: &str) -> El {
         cx.s.widgets
             .live
             .get(cx.id)
-            .map_or(width, |l| (l.width - 24.0).max(40.0))
+            .map_or(if cx.reply.is_some() { cx.room } else { width }, |l| {
+                (l.width - 24.0).max(40.0)
+            })
             / width,
         |r| r[2] / zoom / width,
     );
@@ -2193,6 +2398,9 @@ fn draw(cx: &Cx, node: &Value, key: &str) -> El {
                         .max_lines(1),
                 ),
         );
+    }
+    if cx.reply.is_some() {
+        return e.label(str_of(node, "label").unwrap_or_default().to_owned());
     }
     let measured = format!("{}\n{key}", cx.id);
     e = e.on_drawn_layout_tx(move |s: &mut State, rect, tx| {
@@ -2384,111 +2592,7 @@ fn fetched(cx: &Cx, src: &str) -> Option<rune::Image> {
 }
 
 /// A card as Markdown for the chat: source, conclusion, the hero, then its parts' words.
-pub(super) fn markdown(node: &Value) -> String {
-    let mut lines = Vec::new();
-    md(node, &mut lines);
-    lines.join("\n")
-}
-
-fn md(node: &Value, out: &mut Vec<String>) {
-    let p = props(node);
-    let s = |key: &str| p[key].as_nonempty_str();
-    let kids = |out: &mut Vec<String>| {
-        for child in node.list("c") {
-            md(child, out);
-        }
-    };
-    match node["t"].as_str().unwrap_or_default() {
-        "card" => {
-            out.extend(
-                s("cover")
-                    .filter(|src| src.starts_with("https://"))
-                    .map(|src| format!("![]({src})")),
-            );
-            out.extend(s("source").map(str::to_owned));
-            out.extend(s("title").map(|t| format!("**{t}**")));
-            out.extend(s("hero").map(|h| format!("# {h}")));
-            kids(out);
-        }
-        "text" | "badge" | "empty" => out.extend(s("value").map(str::to_owned)),
-        "row" => {
-            let title = s("title").unwrap_or_default();
-            let mut line = match s("open") {
-                Some(url) => format!("- [{title}]({url})"),
-                None => format!("- {title}"),
-            };
-            let notes = p.list("notes").iter();
-            for words in s("tag")
-                .into_iter()
-                .chain(s("meta"))
-                .chain(notes.filter_map(|note| note[0].as_str()))
-            {
-                line.push_str(&format!(" · {words}"));
-            }
-            let ends = node.list("c").iter();
-            for value in s("value")
-                .into_iter()
-                .chain(ends.filter_map(|c| c["p"]["value"].as_str()))
-            {
-                line.push_str(&format!(" — {value}"));
-            }
-            out.push(line);
-        }
-        "pairs" => {
-            for pair in p.list("items") {
-                out.push(format!(
-                    "- {}: {}",
-                    pair[0].as_str().unwrap_or_default(),
-                    pair[1].as_str().unwrap_or_default()
-                ));
-            }
-        }
-        "steps" => {
-            let current = p["current"].as_u64().unwrap_or(0) as usize;
-            let items: Vec<String> = p
-                .list("items")
-                .iter()
-                .enumerate()
-                .map(|(i, v)| {
-                    let name = v.as_str().unwrap_or_default();
-                    if i == current {
-                        format!("**{name}**")
-                    } else {
-                        name.to_owned()
-                    }
-                })
-                .collect();
-            out.push(items.join(" → "));
-        }
-        "stat" => out.push(format!(
-            "{}: {}",
-            s("label").unwrap_or_default(),
-            s("value").unwrap_or_default()
-        )),
-        "ring" | "progress" => out.push(format!(
-            "{}{}/{}",
-            s("label").map(|l| format!("{l}: ")).unwrap_or_default(),
-            p["value"],
-            p["max"].as_f64().unwrap_or(100.0)
-        )),
-        "link" => {
-            let url = s("url").unwrap_or_default();
-            out.push(format!("[{}]({url})", s("label").unwrap_or(url)));
-        }
-        "image" => {
-            if let Some(src) = s("src").filter(|src| src.starts_with("https://")) {
-                out.push(format!("![{}]({src})", s("alt").unwrap_or_default()));
-            }
-            out.extend(s("caption").map(str::to_owned));
-        }
-        "toggle" | "check" => out.push(format!(
-            "- [{}] {}",
-            if p["value"] == true { "x" } else { " " },
-            s("label").unwrap_or_default()
-        )),
-        _ => kids(out),
-    }
-}
+pub(super) use genmubot_widget::reply::markdown;
 
 #[cfg(test)]
 mod tests {
@@ -2746,6 +2850,8 @@ mod tests {
             s: &s,
             k: &crate::theme::kit(false),
             id: "w",
+            reply: None,
+            handle: None,
             card: None,
             room: 270.0,
         };
