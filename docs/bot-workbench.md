@@ -116,7 +116,7 @@ A routine pauses automatically after three consecutive failed runs. The first fa
 
 ## Everyday actions
 
-Reading a personal Bot conversation acknowledges its delivered replies through the displayed message on all devices connected to the same primary. Other conversations keep their dots.
+Reading a personal Bot conversation acknowledges its delivered replies through the displayed message on all devices connected to the same primary. Other conversations keep their dots. Clicking an idle personal Bot with an unread reply opens the conversation that reply is in.
 
 Pin, group, mark unread, rename, hide and delete are in the bot menu: right-click, or long press on touch. Deleting is refused while the bot is busy; it hides the bot and keeps its data.
 

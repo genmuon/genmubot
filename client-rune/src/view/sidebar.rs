@@ -1727,6 +1727,12 @@ pub(crate) fn select_status_bot(s: &mut State, id: &str) {
         Some(BotStatus::Failed) => bot
             .get("unread_tab")
             .map(|tab| tab.as_str().map(str::to_owned)),
+        // An idle personal Bot opens the tab its newest unread reply is in; with none, the
+        // remembered one. A team Bot's main conversation depends on the reader (`:shared` for a
+        // private member), so an idle one keeps the remembered tab.
+        None if !bot["team"].is_object() => {
+            bot["unread_tab"].as_str().map(|tab| Some(tab.to_owned()))
+        }
         _ => None,
     };
     if let Some(thread) = tab {
@@ -2388,6 +2394,42 @@ mod tests {
         s.select_thread(Some("active".into()));
         select_status_bot(&mut s, "beta");
         assert_eq!(s.thread.as_deref(), Some("active"));
+        // Every status of a personal Bot and of a private member's team Bot, against no unread
+        // reply (null), one in the main conversation ("") and one in a tab. `None` is the main
+        // conversation.
+        for case in 0..16 {
+            let [waiting, working, failed, team] = [1, 2, 4, 8].map(|bit| case & bit != 0);
+            for unread_tab in [json!(null), json!(""), json!("a-check")] {
+                let mut s = waiting_state();
+                s.thread_of.insert("beta".into(), "previous".into());
+                let bot = &mut s.bots[1];
+                if !waiting {
+                    bot["pending_actions"] = 0.into();
+                }
+                if team {
+                    bot["team"] = json!({"role":"member","private":true});
+                }
+                bot["working"] = working.into();
+                bot["unread_failed"] = failed.into();
+                bot["unread_tab"] = unread_tab.clone();
+                select_status_bot(&mut s, "beta");
+                let expected = match (waiting, working, failed, team, unread_tab.as_str()) {
+                    (true, ..) => Some("thread-42"),
+                    (_, true, ..) => Some("previous"),
+                    // An idle team Bot keeps the remembered tab.
+                    (_, _, false, true, _) => Some("previous"),
+                    (.., Some("")) => None,
+                    (.., Some(tab)) => Some(tab),
+                    (_, _, true, _, None) => None,
+                    (.., None) => Some("previous"),
+                };
+                assert_eq!(
+                    s.thread.as_deref(),
+                    expected,
+                    "waiting {waiting}, working {working}, failed {failed}, team {team}, tab {unread_tab}"
+                );
+            }
+        }
     }
 
     #[test]
