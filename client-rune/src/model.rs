@@ -1450,6 +1450,12 @@ pub struct State {
     pub status: String,
     pub error: Option<String>,
     pub notice: Option<String>,
+    /// The highest spend-budget alert shown as a notice, and on which local day.
+    /// Known limit: kept in memory, so a restart can show that day's alert once more.
+    pub(crate) budget_alert: Option<(chrono::NaiveDate, u8)>,
+    /// Budget reads owed after a run, and when the last one that could start a usage scan went
+    /// out (`controller::poll_budget`).
+    pub(crate) budget_reads: (u8, Option<Instant>),
     pub(crate) handoff_in_flight: Option<crate::composition::Scope>,
     pub(crate) handoff_is_fork: bool,
     /// Latest completed in-place compact message ID seen per dev-context path, used to invalidate
@@ -1761,6 +1767,8 @@ impl Default for State {
             status: "正在启动 Genmubot…".into(),
             error: None,
             notice: None,
+            budget_alert: None,
+            budget_reads: (0, None),
             handoff_in_flight: None,
             handoff_is_fork: false,
             last_seen_compact: HashMap::new(),

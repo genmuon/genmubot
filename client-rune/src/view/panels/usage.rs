@@ -1216,7 +1216,7 @@ const BUDGET_DAILY_KEY: &str = "usage-budget-daily";
 const BUDGET_MONTHLY_KEY: &str = "usage-budget-monthly";
 const BUDGET_WARN_KEY: &str = "usage-budget-warn";
 
-fn budget_data(s: &State) -> Option<&Value> {
+pub(crate) fn budget_data(s: &State) -> Option<&Value> {
     Some(&s.usage.report["budget"])
         .filter(|value| value.is_object())
         .or_else(|| {
@@ -1320,7 +1320,7 @@ fn budget_input<H: Host>(
         .child(crate::theme::well(k, input, current.focused).key(format!("field-{key}")))
 }
 
-fn has_budget_limits(s: &State) -> bool {
+pub(crate) fn has_budget_limits(s: &State) -> bool {
     budget_data(s).is_some_and(|b| {
         b["daily_usd"].as_f64().is_some_and(|v| v > 0.0)
             || b["monthly_usd"].as_f64().is_some_and(|v| v > 0.0)
