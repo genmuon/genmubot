@@ -4227,11 +4227,102 @@ fn claude_readonly_clears_setting_sources_when_os_sandboxed() {
     assert!(!args.iter().any(|arg| arg == "--strict-mcp-config"));
 }
 
+/// `run_cold` cuts a session only on a Claude Code new enough to make the cut and only with the
+/// session's `--resume` pair: the flags follow it, and the run waits for the model to answer
+/// before it takes follow-ups. Anything else is refused and leaves the arguments as they were.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_cut_needs_a_claude_code_that_can_make_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = "5d0e3b52-4c55-4a37-9a4a-1f1b5a4b6c7d";
+    let (at, id) = (
+        "0f5e6c1a-2b3d-4e8f-9a0b-1c2d3e4f5a6b",
+        "7a8b9c0d-1e2f-4a3b-8c4d-5e6f7a8b9c0d",
+    );
+    let dir = tempfile::tempdir().unwrap();
+    // A `claude` in a folder of its own that says `version` and counts how often it was asked.
+    let cli = |name: &str, version: &str| {
+        let folder = dir.path().join(name);
+        std::fs::create_dir(&folder).unwrap();
+        let count = folder.join("count");
+        let bin = folder.join("claude");
+        let script = format!(
+            "#!/bin/sh\necho x >> \"{}\"\necho \"{version}\"\n",
+            count.display()
+        );
+        std::fs::write(&bin, script).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        (folder, count)
+    };
+    let (old, old_asked) = cli("old", "2.1.350 (Claude Code)");
+    let (new, new_asked) = cli("new", "2.1.351 (Claude Code)");
+    let none = dir.path().join("none");
+    std::fs::create_dir(&none).unwrap();
+    let (_, resumed) = adapter("claude", "ask", Some(s), Access::ReadOnly).unwrap();
+    async fn cut(
+        resumed: &[String],
+        resume: Option<&str>,
+        fork: Option<(&str, &str)>,
+        folder: &Path,
+    ) -> (Result<bool, String>, Vec<String>) {
+        let mut args = resumed.to_vec();
+        let result = cut_args(&mut args, resume, fork, "claude", Some(folder.as_os_str())).await;
+        (result, args)
+    }
+    let refused = Err(FORK_REFUSED.to_owned());
+
+    // No fork: the CLI is not even asked.
+    assert_eq!(
+        cut(&resumed, Some(s), None, &old).await,
+        (Ok(false), resumed.clone())
+    );
+    assert!(!old_asked.exists());
+    // No session to cut, a CLI too old, none at all.
+    assert_eq!(
+        cut(&resumed, None, Some((at, id)), &new).await,
+        (refused.clone(), resumed.clone())
+    );
+    assert!(!new_asked.exists());
+    for folder in [&old, &none] {
+        assert_eq!(
+            cut(&resumed, Some(s), Some((at, id)), folder).await,
+            (refused.clone(), resumed.clone()),
+            "{folder:?}"
+        );
+    }
+    assert!(old_asked.exists());
+    // An ID that is no canonical UUID.
+    assert_eq!(
+        cut(&resumed, Some(s), Some((at, "not-a-uuid")), &new).await,
+        (Err("Invalid session cut".to_owned()), resumed.clone())
+    );
+    let (result, args) = cut(&resumed, Some(s), Some((at, id)), &new).await;
+    assert_eq!(result, Ok(true));
+    let cut_at = args
+        .windows(7)
+        .position(|w| {
+            w.iter().map(String::as_str).eq([
+                "--resume",
+                s,
+                "--resume-session-at",
+                at,
+                "--fork-session",
+                "--session-id",
+                id,
+            ])
+        })
+        .expect("the cut follows the resume pair");
+    let mut uncut = args.clone();
+    uncut.drain(cut_at + 2..cut_at + 7);
+    assert_eq!(uncut, resumed);
+}
+
 /// Claude Code as installed here, against a synthetic Messages API on this computer, with a home,
 /// settings and key of its own and no other network: the fork cut after an earlier reply holds
 /// that reply and not the one after it, runs under the session ID it was given, and resumes
-/// plainly once the session it came from is gone. A cut it cannot make ends the run before any
-/// request. This is what `CLAUDE_CUT_MIN` stands on; run it by hand with `--ignored`.
+/// plainly once the session it came from is gone, with the prompt as an argument and as a chat
+/// turn sends it, on standard input with a follow-up. A cut it cannot make ends the run before
+/// any request. This is what `CLAUDE_CUT_MIN` stands on; run it by hand with `--ignored`.
 #[cfg(target_os = "macos")]
 #[ignore = "runs the installed Claude Code against a synthetic API on this computer"]
 #[tokio::test]
@@ -4314,6 +4405,65 @@ async fn official_claude_code_forks_before_the_deleted_reply() {
             .collect();
         let said = String::from_utf8_lossy(&output.stderr).into_owned();
         (output.status.success(), lines, said)
+    }
+    /// [`cli`] as a chat turn runs it: `first` on standard input as stream-json, and `then` once
+    /// the first result is in, before the input closes.
+    async fn live(
+        claude: &Path,
+        project: &Path,
+        env: &[(&str, String)],
+        args: &[String],
+        first: &str,
+        then: &str,
+    ) -> (bool, Vec<Value>, String) {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+        let message = |text: &str| {
+            format!(
+                "{}\n",
+                json!({"type":"user","uuid":uuid::Uuid::new_v4().to_string(),
+                       "parent_tool_use_id":null,"message":{"role":"user","content":text}})
+            )
+        };
+        let mut child = tokio::process::Command::new("/usr/bin/sandbox-exec")
+            .args(["-p", WALL])
+            .arg(claude)
+            .args(args)
+            .current_dir(project)
+            .env_clear()
+            .envs(env.iter().map(|(k, v)| (k, v)))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut errors = child.stderr.take().unwrap();
+        let said = tokio::spawn(async move {
+            let mut said = String::new();
+            let _ = errors.read_to_string(&mut said).await;
+            said
+        });
+        let mut input = child.stdin.take();
+        let stdin = input.as_mut().unwrap();
+        stdin.write_all(message(first).as_bytes()).await.unwrap();
+        let mut printed = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+        let mut lines = Vec::new();
+        let read = async {
+            while let Some(line) = printed.next_line().await.unwrap() {
+                let line = serde_json::from_str(&line).unwrap_or_else(|_| json!(line));
+                if line["type"] == "result" {
+                    if let Some(mut stdin) = input.take() {
+                        stdin.write_all(message(then).as_bytes()).await.unwrap();
+                    }
+                }
+                lines.push(line);
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(180), read)
+            .await
+            .expect("Claude Code ran too long");
+        let status = child.wait().await.unwrap();
+        (status.success(), lines, said.await.unwrap())
     }
     /// The session the run's `init` or `result` line names.
     fn session_of(lines: &[Value], kind: &str) -> String {
@@ -4454,6 +4604,48 @@ async fn official_claude_code_forks_before_the_deleted_reply() {
             "{held}"
         );
     }
+
+    // So does a chat turn, which sends its message and a follow-up on standard input
+    // (`run_cold`): the cut holds for the follow-up too.
+    let id = uuid::Uuid::new_v4().to_string();
+    let mut args = turn(Some(&s), "third question L-MARKER");
+    command::fork_at(&mut args, &s, &at, &id).unwrap();
+    let prompt = args.pop().unwrap();
+    assert_eq!(args.pop().as_deref(), Some("--"));
+    args.extend(["--input-format", "stream-json", "--replay-user-messages"].map(str::to_owned));
+    let before = asked_so_far();
+    let (ok, lines, said) = live(
+        &claude,
+        &project,
+        &env,
+        &args,
+        &prompt,
+        "follow-up F-MARKER",
+    )
+    .await;
+    assert!(ok, "{said}");
+    let sent = sent_since(before);
+    assert!(sent.len() >= 2, "{sent:?}");
+    for (_, held) in &sent {
+        assert!(
+            held.contains("P-MARKER") && held.contains("L-MARKER") && !held.contains("D-MARKER"),
+            "{held}"
+        );
+    }
+    assert!(
+        sent.iter().any(|(_, held)| held.contains("F-MARKER")),
+        "{sent:?}"
+    );
+    assert_eq!(session_of(&lines, "init"), id);
+    let results: Vec<_> = lines
+        .iter()
+        .filter(|line| line["type"] == "result")
+        .collect();
+    assert_eq!(results.len(), 2, "{lines:?}");
+    assert!(results.iter().all(|line| line["session_id"] == id.as_str()));
+    let fork = std::fs::read_to_string(session_file(&config, &id)).unwrap();
+    assert!(fork.contains("F-MARKER"));
+    assert!(!fork.lines().any(|line| line.contains("D-MARKER")));
 
     // A reply the session does not have, or a session that is not there, asks nothing.
     let unknown = || uuid::Uuid::new_v4().to_string();

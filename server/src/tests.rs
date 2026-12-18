@@ -1251,8 +1251,9 @@ fn the_model_has_answered_only_after_its_first_frame_reply_or_success() {
 }
 
 /// A fork the CLI or the API refuses before the model answers leaves none of its lines and goes
-/// again as a handoff in the same turn. A stop, a refused key or a spent engine is handled as on
-/// any run, and so is everything once the model has answered or the hold is full.
+/// again as a handoff in the same turn. A stop (the owner's, or for a change of the company's
+/// policy), a refused key or a spent engine is handled as on any run, and so is everything once
+/// the model has answered or the hold is full.
 #[test]
 fn a_refused_cut_is_retried_as_a_handoff_only_before_the_model_answers() {
     use turn_engine::{Held, HOLD_LINES};
@@ -1267,13 +1268,14 @@ fn a_refused_cut_is_retried_as_a_handoff_only_before_the_model_answers() {
         json!({"type":"stream_event","event":{"type":"message_start"}}),
     );
     // How a run ends, and whether a fork that ended so goes again.
-    let results: [(Result<(), String>, bool); 10] = [
+    let results: [(Result<(), String>, bool); 11] = [
         (Ok(()), false),
         (Err(runner::LIMITED.into()), false),
         (Err(runner::UPSTREAM_ERROR.into()), false),
         (Err("API Error: 529 overloaded_error".into()), false),
         (Err(runner::KEY_REFUSED.into()), false),
         (Err(runner::STOPPED.into()), false),
+        (Err(crate::hooks::TEAM_POLICY_CHANGED.into()), false),
         (Err("API Error: 400 prompt is too long".into()), true),
         (Err("No conversation found with session ID: s".into()), true),
         (Err("No message found with message.uuid of: x".into()), true),
@@ -1385,6 +1387,55 @@ async fn a_cut_runs_only_on_this_computers_cli() {
         plan_mode: false,
         compact_mode: false,
     };
+    // The turn engine plans a fork again as a handoff before it sends it to a desktop or a
+    // sandbox; an ordinary resume goes there as it is.
+    crate::init_db(&a.db()).unwrap();
+    for (i, node) in nodes.iter().enumerate() {
+        for cut in [None, fork] {
+            let turn = turn_engine::ClaimedTurn {
+                plan: bot_workbench::RunPlan {
+                    resume_id: Some(session.into()),
+                    fork: cut.map(|(at, id)| (at.into(), id.into())),
+                    ..Default::default()
+                },
+                asked: String::new(),
+                in_room: false,
+                access: runner::Access::Full,
+                bot_access: runner::Access::Full,
+                connectors: None,
+                computer_use: false,
+                managed: None,
+                choice: bot_config::ModelChoice::default(),
+                blocked: None,
+                company: false,
+                plan_mode: false,
+                compact_mode: false,
+                keep_awake: false,
+                traded: None,
+                backup: Vec::new(),
+                isolated_desktop: false,
+                computer: None,
+                desktop_owner: None,
+                team_author: None,
+                language: "en",
+            };
+            let mut fresh = None;
+            let here = launch("claude", Some(session));
+            assert!(turn
+                .dispatch("t", "b", node, &here, false, &mut fresh)
+                .is_ok());
+            let case = format!("node {i}, fork {}", cut.is_some());
+            assert_eq!(
+                fresh.is_some(),
+                cut.is_some() && !matches!(node, node::Node::Here),
+                "{case}"
+            );
+            if let Some(plan) = fresh {
+                assert!(plan.resume_id.is_none() && plan.fork.is_none(), "{case}");
+            }
+        }
+    }
+
     let execute: tool_proxy::Executor = Arc::new(|_, _| Box::pin(async { Ok(json!({})) }));
     let (tx, _said) = tokio::sync::mpsc::channel(8);
     let (_stop, stop) = watch::channel(false);
@@ -1448,6 +1499,26 @@ async fn a_cut_runs_only_on_this_computers_cli() {
             assert_eq!(result, refused, "{case}");
         }
     }
+    // Nor a team's run on this computer's own sign-in, which never resumes the owner's sessions.
+    assert_eq!(
+        runner::run_local(
+            runner::Launch {
+                scoped_desktop_profile: Some(runner::ScopedDesktopProfile::Machine {
+                    profile: &a.profile,
+                    codex_auth_store: None,
+                }),
+                team_desktop: true,
+                ..launch("claude", Some(session))
+            },
+            Route::Cli,
+            None,
+            fork,
+            stop.clone(),
+            tx.clone(),
+        )
+        .await,
+        refused
+    );
     // Nor Codex's warm app server.
     let tools = json!([]);
     let warm = runner::WarmTurn {

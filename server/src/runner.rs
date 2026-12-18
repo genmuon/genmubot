@@ -1726,6 +1726,26 @@ async fn run_warm_codex_unix(
     Ok(())
 }
 
+/// Cuts the session `args` resume when `fork` asks for it, on Claude Code `CLAUDE_CUT_MIN` or
+/// newer only. Returns whether the run waits for the model to answer before it takes follow-ups.
+async fn cut_args(
+    args: &mut Vec<String>,
+    resume: Option<&str>,
+    fork: Option<(&str, &str)>,
+    binary: &str,
+    cli_path: Option<&std::ffi::OsStr>,
+) -> Result<bool, String> {
+    let Some((at, id)) = fork else {
+        return Ok(false);
+    };
+    let resume = resume.ok_or(FORK_REFUSED)?;
+    local_vault::check_native_executable(Path::new(binary), CLAUDE_CUT_MIN, cli_path)
+        .await
+        .map_err(|_| FORK_REFUSED)?;
+    command::fork_at(args, resume, at, id)?;
+    Ok(true)
+}
+
 async fn run_cold(
     mut launch: Launch<'_>,
     route: Route,
@@ -1861,17 +1881,7 @@ async fn run_cold(
     };
     let keyed = !launch.vault_keys.is_empty();
     let cli_path = launch.app.hooks.execution().cli_path(launch.app);
-    if let Some((at, id)) = fork {
-        let resume = resume.ok_or(FORK_REFUSED)?;
-        local_vault::check_native_executable(
-            Path::new(binary),
-            CLAUDE_CUT_MIN,
-            cli_path.as_deref(),
-        )
-        .await
-        .map_err(|_| FORK_REFUSED)?;
-        command::fork_at(&mut args, resume, at, id)?;
-    }
+    let wait_for_answer = cut_args(&mut args, resume, fork, binary, cli_path.as_deref()).await?;
     let vault_boundary = if use_api_bridge {
         local_vault::api_bridge_boundary(vault_root.is_some(), launch.access)?
     } else {
@@ -2526,7 +2536,7 @@ async fn run_cold(
             proxy,
             child.stdin.take().ok_or("Missing Claude input pipe")?,
             piped.ok_or("Missing Claude input")?,
-            fork.is_some(),
+            wait_for_answer,
         ))
     } else {
         feed_prompt(&mut child, piped);

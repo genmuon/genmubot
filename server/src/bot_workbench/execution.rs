@@ -3,9 +3,11 @@
 //! No turn the owner deleted reaches a run: not in the session it resumes, not in the part of a
 //! session it forks, not among the turns it carries, and not inside a summary or an interruption
 //! note made from it before it was deleted. Group conversations, files a Bot wrote and text the
-//! owner quoted are outside this. A cut plan's session ID never leaves without its cut point.
+//! owner quoted are outside this. A cut plan's session ID never leaves without its cut point. A
+//! turn sent again after it failed is deleted with the message sent in its place.
 //! Known limit: a turn deleted after a run was planned (when it left the queue), or after a
 //! message that interrupted it was sent, still reaches that one run.
+//! Known limit: a reply carried as background can quote a deleted turn.
 //! Known limit: only the newest turns can be cut away; deleting an older one, or a newest kept
 //! turn that failed, was interrupted or stopped, still hands off.
 //! Known limit: Claude Code versions newer than the one tested are trusted to keep the public
@@ -26,7 +28,8 @@ const HANDOFF_PART_MIN: usize = 1024;
 const HANDOFF_PROMPT_MAX: usize = 16 * 1024;
 
 /// A turn its owner deleted, which the Bot is to forget. One sent again after it failed only left
-/// the chat (`messages::retried`): the Bot goes on in the session that holds it.
+/// the chat (`messages::retried`): the Bot goes on in the session that holds it, until the turn
+/// sent in its place is deleted too (`super::unretry`).
 fn deleted(task: &str) -> String {
     format!(
         "EXISTS(SELECT 1 FROM forgotten_turns f LEFT JOIN bot_messages r ON r.task_id=f.task_id
@@ -64,8 +67,9 @@ fn withdrawn(t: &str, m: &str) -> String {
 /// Whether a summary was made before a turn it covers was deleted. A compaction covers the turns
 /// of its tab sent before it, those that ran before it and those its own handoff carried; a fork's
 /// seed covers its source tab up to the turn it was forked at. `$.mark` is the newest deletion
-/// (`forgotten_turns` rowids only grow) when the summary was made. A summary inside it counts
-/// against the same mark: one already gone then was left out of it.
+/// (`forgotten_turns` rowids only grow) when the summary was made; a turn sent again is deleted
+/// as of its `$.forgotten_at`. A summary inside it counts against the same mark: one already gone
+/// then was left out of it.
 pub(super) fn derived_gone(c: &Connection, summary: &str) -> rusqlite::Result<bool> {
     let Some((bot, mark)) = c
         .prepare_cached(
@@ -100,11 +104,13 @@ pub(super) fn derived_gone(c: &Connection, summary: &str) -> rusqlite::Result<bo
              FROM tasks t JOIN bot_messages m ON m.task_id=t.id
              LEFT JOIN tasks a ON a.id=json_extract(m.payload,'$.forked_from_task') WHERE t.id=?3)
          SELECT d.id,EXISTS(SELECT 1 FROM forgotten_turns f LEFT JOIN bot_messages r ON r.task_id=f.task_id
-                    WHERE f.task_id=d.id AND f.rowid>?2 AND json_extract(r.payload,'$.retried') IS NULL),
+                    WHERE f.task_id=d.id AND COALESCE(json_extract(r.payload,'$.forgotten_at'),f.rowid)>?2
+                      AND json_extract(r.payload,'$.retried') IS NULL),
                 {}
          FROM n,tasks d LEFT JOIN bot_messages dm ON dm.task_id=d.id
          WHERE d.id IN (SELECT task_id FROM forgotten_turns WHERE bot_id=?1 AND rowid>?2
-                 UNION ALL SELECT task_id FROM bot_messages WHERE bot_id=?1 AND origin IN ('compact','handoff'))
+                 UNION ALL SELECT task_id FROM bot_messages WHERE bot_id=?1
+                     AND (origin IN ('compact','handoff') OR json_extract(payload,'$.forgotten_at')>?2))
            AND d.id<>n.id AND {}=n.tab
            AND (d.created_at<n.at OR (d.created_at=n.at AND d.rowid<n.below)
                 OR {} BETWEEN 1 AND n.claim-1 OR d.id IN (SELECT value FROM json_each(n.carried)))
@@ -169,6 +175,14 @@ fn notes(c: &Connection, task: &str) -> rusqlite::Result<Vec<String>> {
     )?
     .query_map([task], |r| r.get(0))?
     .collect()
+}
+/// Whether the note message `m` was sent with names a deleted turn: from then on the message
+/// goes on as shown, without its note.
+pub(super) fn note_gone(m: &str) -> String {
+    format!(
+        "EXISTS(SELECT 1 FROM json_each({m}.payload,'$.halted') h WHERE {})",
+        deleted("h.value")
+    )
 }
 
 pub fn clip(text: &str, limit: usize) -> String {
@@ -296,10 +310,7 @@ fn handed_off(
     // newest-first subquery if it shows in timings.
     // A message that interrupted a turn was sent with a note on what that turn was doing
     // (`messages::noted`): once a turn the note names is deleted, it is the message as shown.
-    let note_gone = format!(
-        "EXISTS(SELECT 1 FROM json_each(m.payload,'$.halted') h WHERE {})",
-        deleted("h.value")
-    );
+    let note_gone = note_gone("m");
     let mut q = c.prepare_cached(&format!(
         "SELECT t.id,CASE WHEN m.origin IN ('routine','quiet') OR {note_gone} THEN t.prompt
                      ELSE COALESCE(NULLIF(p.prompt,''),t.prompt) END,
@@ -832,18 +843,21 @@ fn plan(
             skip.extend(left_out);
         }
         // In the order turns ran, not the order they were sent: a held turn or a report can run
-        // in a session started after it was sent. With no start found, every turn counts.
+        // in a session started after it was sent. With no start found, every turn counts. A
+        // message's note goes in with it, whether or not the turn it names ran in the session.
         let mut ran_since = c.prepare_cached(&format!(
-            "SELECT t.id,{} AS deleted,{} AS derived FROM tasks t
-             LEFT JOIN bot_messages m ON m.task_id=t.id
+            "SELECT t.id,{} AS deleted,{} AS derived,{} AS note_gone
+             FROM tasks t LEFT JOIN bot_messages m ON m.task_id=t.id
              WHERE t.id IN (SELECT task_id FROM forgotten_turns WHERE bot_id=?1
-                 UNION ALL SELECT task_id FROM bot_messages WHERE bot_id=?1 AND origin IN ('compact','handoff'))
+                 UNION ALL SELECT task_id FROM bot_messages WHERE bot_id=?1
+                     AND (origin IN ('compact','handoff') OR json_type(payload,'$.halted') IS NOT NULL))
              AND t.id<>?2 AND NOT {} AND {}={} AND {}>=?3
              AND t.id NOT IN (SELECT value FROM json_each(?4))
              AND NOT (m.continuation_reason IS 'follow_up'
                  AND json_extract(m.payload,'$.follow_up') IN (SELECT value FROM json_each(?4)))",
             deleted("t.id"),
             derived("t", "m"),
+            note_gone("m"),
             withdrawn("t", "m"),
             super::threads::of("t.id"),
             super::threads::of("?2"),
@@ -853,6 +867,7 @@ fn plan(
         let mut rows = ran_since.query(params![bot_id, task, since, skipped])?;
         while let Some(row) = rows.next()? {
             if row.get::<_, bool>("deleted")?
+                || row.get::<_, bool>("note_gone")?
                 || row.get::<_, bool>("derived")? && derived_gone(c, row.get_ref(0)?.as_str()?)?
             {
                 break 'resume None;

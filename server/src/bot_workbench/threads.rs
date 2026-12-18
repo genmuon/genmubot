@@ -957,6 +957,7 @@ pub async fn close(
         crate::approvals::cancel_task(&tx, task)?;
         crate::search::delete_task(&tx, task)?;
     }
+    super::unretry(&tx, &tasks)?;
     tx.execute(
         "INSERT OR IGNORE INTO forgotten_turns(task_id,bot_id) SELECT x.task_id,t.bot_id FROM thread_tasks x JOIN tasks t ON t.id=x.task_id WHERE x.thread_id=?1 AND t.bot_id=?2",
         params![thread, bot],

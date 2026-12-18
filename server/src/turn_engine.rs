@@ -1256,12 +1256,16 @@ impl Held {
         Vec::new()
     }
     /// Whether a run that ended with `result` before the model answered goes again as a handoff:
-    /// not when stopped, refused for its key, or spent, which a backup takes over.
+    /// not when stopped (by the owner or a change of the company's policy), refused for its key,
+    /// or spent, which a backup takes over.
+    /// Known limit: a refused sign-in reads like any other failure here, so it costs one more
+    /// start as a handoff before the turn fails.
     pub(crate) fn retry(&self, result: &Result<(), String>, stopped: bool) -> bool {
         self.0.is_some()
             && !stopped
             && result.as_ref().is_err_and(|err| {
                 err != runner::STOPPED
+                    && err != hooks::TEAM_POLICY_CHANGED
                     && err != runner::KEY_REFUSED
                     && failover_reason(err).is_none()
             })
@@ -2326,7 +2330,7 @@ impl ClaimedTurn {
         )
     }
 
-    fn dispatch<'n>(
+    pub(crate) fn dispatch<'n>(
         &self,
         id: &str,
         bot: &str,

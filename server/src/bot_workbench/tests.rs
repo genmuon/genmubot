@@ -3234,24 +3234,54 @@ async fn a_turn_that_ran_late_is_checked_in_run_order() {
     }
 }
 
+/// Compacts `tab`. Held, the tab keeps the compaction waiting until the test runs it.
+async fn compact_tab(a: &App, tab: &str) -> String {
+    let Json(made) = compact_thread(
+        State(a.clone()),
+        Path("b".into()),
+        HeaderMap::new(),
+        Json(threads::CompactThreadRequest {
+            source_thread: (!tab.is_empty()).then(|| tab.into()),
+        }),
+    )
+    .await
+    .unwrap();
+    made["task_id"].as_str().unwrap().to_owned()
+}
+/// Forks a tab off `source` at `anchor` and returns it.
+async fn fork_tab(a: &App, source: &str, anchor: &str) -> String {
+    let Json(forked) = fork_thread(
+        State(a.clone()),
+        Path("b".into()),
+        HeaderMap::new(),
+        Json(threads::ForkThreadRequest {
+            source_thread: Some(source.into()),
+            up_to_task_id: anchor.into(),
+            title: None,
+        }),
+    )
+    .await
+    .unwrap();
+    forked["thread"].as_str().unwrap().to_owned()
+}
+/// Sends `ask {key}` of the turn `failed` again in `tab`, as Retry does, and returns its turn.
+async fn send_again(a: &App, tab: &str, failed: &str, key: &str) -> String {
+    let mut m = request(&format!("again {key}"));
+    m.content = format!("ask {key}");
+    m.thread = tab.into();
+    m.retry_of = Some(failed.into());
+    let sent = send(State(a.clone()), Path("b".into()), Json(m))
+        .await
+        .unwrap();
+    sent["task"]["id"].as_str().unwrap().to_owned()
+}
+
 /// A compaction's summary made before a turn it covers was deleted is not resumed or carried
-/// again: the turns before it go in instead. A turn deleted before it was made keeps it.
+/// again: the turns before it go in instead. A turn deleted before it was made keeps it. That
+/// holds for a failed turn sent again once the message sent in its place goes, for a turn the
+/// compaction's own handoff carried, and for a compaction a backup took over.
 #[tokio::test]
 async fn a_summary_made_before_a_deletion_is_never_used_after_it() {
-    let compact = |a: &App| {
-        let a = a.clone();
-        async move {
-            let Json(made) = compact_thread(
-                State(a),
-                Path("b".into()),
-                HeaderMap::new(),
-                Json(threads::CompactThreadRequest::default()),
-            )
-            .await
-            .unwrap();
-            made["task_id"].as_str().unwrap().to_owned()
-        }
-    };
     // The model failed, so the summary is put together from the turns.
     let fall_back = |a: &App, compaction: &str| {
         plan(a, compaction);
@@ -3281,7 +3311,7 @@ async fn a_summary_made_before_a_deletion_is_never_used_after_it() {
                 forget_turn(&a, &early).await;
             }
             hold_tab(&a, &summed);
-            let compaction = compact(&a).await;
+            let compaction = compact_tab(&a, "").await;
             // Sent while the compaction waits, so it runs after it, with its summary.
             let after = queued_turn(&a, "", "after");
             let summary = if fallback {
@@ -3320,7 +3350,7 @@ async fn a_summary_made_before_a_deletion_is_never_used_after_it() {
             );
             // A later summary walks past it as well.
             run_turn(&a, &next, Some("s4"), "reply next");
-            let again = compact(&a).await;
+            let again = compact_tab(&a, "").await;
             let summary = fall_back(&a, &again);
             assert!(
                 summary.contains("ask older") && !summary.contains("summed"),
@@ -3328,10 +3358,166 @@ async fn a_summary_made_before_a_deletion_is_never_used_after_it() {
             );
         }
     }
+
+    // A failed turn sent again goes once the message sent in its place is deleted or its tab
+    // closed, and so does a summary made from it before: a compaction, made before or after it
+    // was sent again, or the seed of a tab forked at it.
+    for case in [
+        "compacted",
+        "sent again while the compaction waited",
+        "forked",
+        "forked, the source closed",
+    ] {
+        let (a, _d) = fixture();
+        let compacted = !case.starts_with("forked");
+        if compacted {
+            let older = queued_turn(&a, "src", "older");
+            run_turn(&a, &older, Some("s1"), "reply older");
+        }
+        let failed = queued_turn(&a, "src", "O_SECRET");
+        start_turn(&a, &failed, Some("s1"), "half of O_SECRET");
+        a.db()
+            .execute("UPDATE tasks SET status='failed' WHERE id=?1", [&failed])
+            .unwrap();
+        hold_tab(&a, &failed);
+        let (forked, again) = if compacted {
+            let compaction = compact_tab(&a, "src").await;
+            // Sent again first, it waits behind the compaction, which goes on in the session.
+            let early = case == "sent again while the compaction waited";
+            let again = if early {
+                Some(send_again(&a, "src", &failed, "O_SECRET").await)
+            } else {
+                None
+            };
+            let run = run_turn(&a, &compaction, None, "summary of ask O_SECRET");
+            assert_eq!(run.resume_id.as_deref(), Some("s1"), "{case}");
+            (None, again)
+        } else {
+            let tab = fork_tab(&a, "src", &failed).await;
+            let one = queued_turn(&a, &tab, "one");
+            let seeded = run_turn(&a, &one, Some("f1"), "reply one");
+            assert!(seeded.handoff.unwrap().contains("O_SECRET"), "{case}");
+            (Some(tab), None)
+        };
+        let again = match again {
+            Some(again) => again,
+            None => send_again(&a, "src", &failed, "O_SECRET").await,
+        };
+        run_turn(&a, &again, Some("s3"), "reply again");
+        // A deletion in between: a reader caught up to the failed turn still gets it.
+        let other = queued_turn(&a, "src", "other");
+        run_turn(&a, &other, Some("s4"), "reply other");
+        forget_turn(&a, &other).await;
+        if case == "forked, the source closed" {
+            let _ = close_thread(
+                State(a.clone()),
+                Path(("b".into(), "src".into())),
+                HeaderMap::new(),
+            )
+            .await
+            .unwrap();
+        } else {
+            forget_turn(&a, &again).await;
+            let read = forgotten(&a.db(), "b", Some(&failed)).unwrap();
+            assert_eq!(read, [json!(other), json!(again)], "{case}");
+        }
+        let next = queued_turn(&a, forked.as_deref().unwrap_or("src"), "next");
+        let run = plan(&a, &next);
+        assert!(run.resume_id.is_none(), "{case}");
+        let text = run.handoff.unwrap();
+        let kept = if compacted { "ask older" } else { "ask one" };
+        assert!(
+            text.contains(kept) && !text.contains("O_SECRET"),
+            "{case}: {text}"
+        );
+    }
+
+    // A turn stopped behind a waiting compaction is carried by its handoff, so its summary can
+    // hold it.
+    let (a, _d) = fixture();
+    let turn = |key: &str| {
+        let task = queued_turn(&a, "", key);
+        run_turn(&a, &task, Some("s1"), &format!("reply {key}"));
+        task
+    };
+    let older = turn("older");
+    let early = turn("early");
+    forget_turn(&a, &early).await;
+    hold_tab(&a, &older);
+    let compaction = compact_tab(&a, "").await;
+    let stopped = queued_turn(&a, "", "U_SECRET");
+    a.db()
+        .execute("UPDATE tasks SET status='stopped' WHERE id=?1", [&stopped])
+        .unwrap();
+    let run = run_turn(&a, &compaction, Some("s2"), "summary of ask U_SECRET");
+    assert!(run.handoff.unwrap().contains("U_SECRET"));
+    let carried = payload(&a, &compaction)["handed_off"].clone();
+    assert!(carried.as_array().unwrap().contains(&json!(stopped)));
+    forget_turn(&a, &stopped).await;
+    let next = queued_turn(&a, "", "next");
+    let text = plan(&a, &next).handoff.unwrap();
+    assert!(
+        text.contains("ask older") && !text.contains("U_SECRET"),
+        "{text}"
+    );
+
+    // A compaction taken over by a backup keeps the mark of its first plan: a turn deleted while
+    // the first engine ran still counts as deleted after the summary was made.
+    let (a, _d) = fixture();
+    let turn = |key: &str| {
+        let task = queued_turn(&a, "", key);
+        run_turn(&a, &task, Some("s1"), &format!("reply {key}"));
+        task
+    };
+    turn("older");
+    let summed = turn("X_SECRET");
+    hold_tab(&a, &summed);
+    let compaction = compact_tab(&a, "").await;
+    assert_eq!(plan(&a, &compaction).resume_id.as_deref(), Some("s1"));
+    {
+        let c = a.db();
+        event(&c, &compaction, "running", json!({"provider":"codex"})).unwrap();
+        event(
+            &c,
+            &compaction,
+            "output",
+            json!({"type":"thread.started","thread_id":"s1"}),
+        )
+        .unwrap();
+    }
+    forget_turn(&a, &summed).await;
+    {
+        let c = a.db();
+        event(
+            &c,
+            &compaction,
+            "fallback",
+            json!({"from":"codex","provider":"claude","reason":"limited"}),
+        )
+        .unwrap();
+        plan_without_cli_session(&c, "b", &compaction).unwrap();
+        task_context::hand_to(&c, &compaction, "claude").unwrap();
+        // The backup heard how far the first engine got.
+        for line in engine_said("claude", "s2", "summary of ask X_SECRET") {
+            event(&c, &compaction, "output", line).unwrap();
+        }
+        c.execute(
+            "UPDATE tasks SET status='completed' WHERE id=?1",
+            [&compaction],
+        )
+        .unwrap();
+    }
+    let next = queued_turn(&a, "", "next");
+    let text = plan(&a, &next).handoff.unwrap();
+    assert!(
+        text.contains("ask older") && !text.contains("X_SECRET"),
+        "{text}"
+    );
 }
 
 /// A forked tab starts from a summary of its source tab up to the turn it was forked at. Deleting
-/// a turn in that summary after the fork, or closing the source tab, drops it.
+/// a turn in that summary after the fork, or closing the source tab, drops it, and a summary of
+/// the forked tab made since.
 #[tokio::test]
 async fn a_forked_tab_forgets_a_source_turn_deleted_after_the_fork() {
     for case in [
@@ -3341,6 +3527,7 @@ async fn a_forked_tab_forgets_a_source_turn_deleted_after_the_fork() {
         "before the anchor",
         "after the anchor",
         "the source closed",
+        "compacted after the fork",
     ] {
         let (a, _d) = fixture();
         let turn = |key: &str| {
@@ -3374,6 +3561,13 @@ async fn a_forked_tab_forgets_a_source_turn_deleted_after_the_fork() {
         match case {
             "the anchor" => forget_turn(&a, &anchor).await,
             "before the anchor" => forget_turn(&a, &first).await,
+            "compacted after the fork" => {
+                // Its summary holds the fork's seed, and through it the source tab's turns.
+                hold_tab(&a, &one);
+                let compaction = compact_tab(&a, &tab).await;
+                run_turn(&a, &compaction, Some("f2"), "summary of ask first");
+                forget_turn(&a, &first).await;
+            }
             "after the anchor" => forget_turn(&a, &later).await,
             "the source closed" => {
                 let _ = close_thread(
@@ -3572,6 +3766,31 @@ async fn a_message_that_interrupted_a_deleted_turn_is_carried_as_shown() {
         "{text}"
     );
     a.stops.lock().unwrap().clear();
+
+    // A note on a message whose own note names a deleted turn is a note on that message as shown:
+    // the deleted turn's words do not pass on.
+    for path in ["supplement", "display", "queued", "answer"] {
+        let (a, _d) = fixture();
+        let first = busy_turn(&a, "H0_SECRET", Some("s1"));
+        let second = interrupt(&a, &first, "supplement", "second").await;
+        start_turn(&a, &second, None, "partial second");
+        hold_tab(&a, &second);
+        forget_turn(&a, &first).await;
+        let third = interrupt(&a, &second, path, "third").await;
+        let prompt: String = a
+            .db()
+            .query_row(
+                "SELECT prompt FROM task_execution_prompts WHERE task_id=?1",
+                [&third],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            prompt.contains("message second") && !prompt.contains("H0_SECRET"),
+            "{path}: {prompt}"
+        );
+        a.stops.lock().unwrap().clear();
+    }
 }
 
 /// A personal Claude Code Bot, whose session can be cut before deleted turns.
@@ -4117,20 +4336,34 @@ enum Step {
     /// A report or a held turn sent now that runs after the next turn.
     Late,
     Compact,
-    /// A message sent while the tab's newest turn ran, with a note on what that turn was doing.
+    /// A compaction waits while a message sent behind it is stopped, then runs.
+    CompactPastStopped,
+    /// A compaction whose engine ran out once it had started, summed up by a backup engine that
+    /// heard how far it got. The tab's turn this far from the newest may be deleted in between.
+    CompactFailover(Option<usize>),
+    /// A message sent while the tab's turn ran, with a note on what that turn was doing.
     Interrupt,
+    /// A turn that fails once it has started.
+    Fail,
+    /// Retry: the tab's newest turn that failed or was stopped is sent again.
+    Retry,
     /// Forks a tab off the first one at its turn this far from the newest, and goes there.
     Fork(usize),
     /// Goes to the other tab.
     Tab,
 }
 /// A turn the owner sent, by the word only its message and its reply have.
+#[derive(Default)]
 struct Sent {
     task: String,
     tab: String,
     word: String,
     /// Whether its run went on in a session.
     resumed: bool,
+    /// It failed or was stopped, so Retry can send it again.
+    unfinished: bool,
+    /// Sent again: it left the chat for the turn sent in its place, which has its word.
+    retried: bool,
 }
 /// A session's runs in order: the reply a fork can be cut after and the words the run added.
 type Runs = Vec<(Option<String>, BTreeSet<String>)>;
@@ -4145,6 +4378,8 @@ struct World {
     forked: Option<String>,
     /// Tabs that only sent and regenerated messages since their session started.
     clean: std::collections::HashMap<String, bool>,
+    /// Each tab's turn that ran last, which a message sent now interrupts (`running_turn`).
+    running: std::collections::HashMap<String, usize>,
     count: usize,
 }
 /// The words a text holds.
@@ -4231,29 +4466,69 @@ impl World {
         let word = self.word();
         (queued_turn(a, &self.tab, &word), word)
     }
+    /// Keeps a turn that ran: the newest of the tab, which a message sent now would interrupt.
+    fn ran(&mut self, sent: Sent) {
+        self.running.insert(self.tab.clone(), self.turns.len());
+        self.turns.push(sent);
+    }
     fn send(&mut self, a: &App) -> RunPlan {
         let (task, word) = self.queue(a);
         let run = self.run(a, &task, std::slice::from_ref(&word), false);
-        self.turns.push(Sent {
+        self.ran(Sent {
             task,
             tab: self.tab.clone(),
             word,
             resumed: run.resume_id.is_some(),
+            ..Default::default()
         });
         run
     }
-    /// The tab's turns not deleted, oldest first.
+    /// The tab's turns in the chat, oldest first.
     fn shown(&self, tab: &str) -> Vec<usize> {
         (0..self.turns.len())
-            .filter(|&i| self.turns[i].tab == tab && !self.deleted.contains(&self.turns[i].word))
+            .filter(|&i| {
+                let turn = &self.turns[i];
+                turn.tab == tab && !turn.retried && !self.deleted.contains(&turn.word)
+            })
             .collect()
     }
-    fn forget(&mut self, a: &App, turn: usize) {
-        leave_chat(&a.db(), "b", &self.turns[turn].task).unwrap();
+    /// Deletes a turn as the owner does.
+    fn delete(&mut self, a: &App, runtime: &tokio::runtime::Runtime, turn: usize) {
+        let task = self.turns[turn].task.clone();
+        let _ = runtime
+            .block_on(forget(
+                State(a.clone()),
+                Path(("b".into(), task)),
+                HeaderMap::new(),
+            ))
+            .unwrap();
         self.deleted.insert(self.turns[turn].word.clone());
     }
     fn not_clean(&mut self) {
         self.clean.insert(self.tab.clone(), false);
+    }
+    /// A compaction of the tab, waiting in the queue.
+    fn compaction(&mut self, a: &App) -> String {
+        self.count += 1;
+        let c = a.db();
+        let task = insert_from(
+            a,
+            &c,
+            "b",
+            &format!("compact{}", self.count),
+            "压缩上下文",
+            messages::COMPACT_CONTEXT_PROMPT,
+            r#"{"compact":true,"mode":"compact"}"#,
+            "compact",
+        )
+        .unwrap();
+        threads::place(&c, "b", &self.tab, &task).unwrap();
+        task
+    }
+    /// A compaction ran last: nothing in the tab runs now.
+    fn compacted(&mut self) {
+        self.running.remove(&self.tab);
+        self.not_clean();
     }
     fn step(&mut self, a: &App, runtime: &tokio::runtime::Runtime, step: &Step) {
         let shown = self.shown(&self.tab.clone());
@@ -4268,7 +4543,7 @@ impl World {
                 };
                 let cut = self.clean.get(&self.tab).copied().unwrap_or(true)
                     && self.turns[newest].resumed;
-                self.forget(a, newest);
+                self.delete(a, runtime, newest);
                 let run = self.send(a);
                 assert!(
                     !cut || run.fork.is_some(),
@@ -4279,7 +4554,7 @@ impl World {
                 if shown.is_empty() {
                     return;
                 }
-                self.forget(a, shown[shown.len() - 1 - back % shown.len()]);
+                self.delete(a, runtime, shown[shown.len() - 1 - back % shown.len()]);
                 for clean in self.clean.values_mut() {
                     *clean = false;
                 }
@@ -4321,11 +4596,11 @@ impl World {
                         .unwrap();
                 }
                 self.sessions.insert(session, vec![(None, prompt)]);
-                self.turns.push(Sent {
+                self.ran(Sent {
                     task,
                     tab: self.tab.clone(),
                     word,
-                    resumed: false,
+                    ..Default::default()
                 });
                 self.not_clean();
             }
@@ -4338,72 +4613,206 @@ impl World {
                     task,
                     tab: self.tab.clone(),
                     word,
-                    resumed: false,
+                    unfinished: true,
+                    ..Default::default()
                 });
                 self.not_clean();
             }
             Step::Late => {
                 let (late, word) = self.queue(a);
+                let held = self.turns.len();
                 self.turns.push(Sent {
                     task: late.clone(),
                     tab: self.tab.clone(),
                     word: word.clone(),
-                    resumed: false,
+                    ..Default::default()
                 });
                 self.send(a);
                 self.run(a, &late, &[word], false);
+                self.running.insert(self.tab.clone(), held);
                 self.not_clean();
             }
             Step::Compact => {
-                self.count += 1;
-                let task = {
+                let task = self.compaction(a);
+                self.run(a, &task, &[], true);
+                self.compacted();
+            }
+            Step::CompactPastStopped => {
+                let task = self.compaction(a);
+                let (stopped, word) = self.queue(a);
+                a.db()
+                    .execute("UPDATE tasks SET status='stopped' WHERE id=?1", [&stopped])
+                    .unwrap();
+                self.turns.push(Sent {
+                    task: stopped,
+                    tab: self.tab.clone(),
+                    word,
+                    unfinished: true,
+                    ..Default::default()
+                });
+                self.run(a, &task, &[], true);
+                self.compacted();
+            }
+            Step::CompactFailover(back) => {
+                let task = self.compaction(a);
+                let (_, session, mut runs, prompt, heard) = self.start(a, &task, &[]);
+                {
                     let c = a.db();
-                    let task = insert_from(
-                        a,
+                    event(&c, &task, "running", json!({"provider":"claude"})).unwrap();
+                    event(
                         &c,
-                        "b",
-                        &format!("compact{}", self.count),
-                        "压缩上下文",
-                        messages::COMPACT_CONTEXT_PROMPT,
-                        r#"{"compact":true,"mode":"compact"}"#,
-                        "compact",
+                        &task,
+                        "output",
+                        json!({"type":"system","subtype":"init","session_id":session}),
                     )
                     .unwrap();
-                    threads::place(&c, "b", &self.tab, &task).unwrap();
-                    task
-                };
-                self.run(a, &task, &[], true);
-                self.not_clean();
+                    event(&c, &task, "fallback", json!({"provider":"codex"})).unwrap();
+                }
+                runs.push((None, prompt));
+                self.sessions.insert(session, runs);
+                // Deleted while the first engine ran: that run heard it, and so may the summary.
+                if let (Some(back), false) = (back, shown.is_empty()) {
+                    self.delete(a, runtime, shown[shown.len() - 1 - back % shown.len()]);
+                    for clean in self.clean.values_mut() {
+                        *clean = false;
+                    }
+                }
+                let backup = plan_without_cli_session(&a.db(), "b", &task).unwrap();
+                let prompt = words(backup.handoff.as_deref().unwrap_or_default());
+                assert!(
+                    prompt.is_disjoint(&self.deleted),
+                    "a backup hears a deleted turn"
+                );
+                let mut summary = heard;
+                summary.extend(prompt);
+                self.count += 1;
+                let session = format!("compact{}-backup", self.count);
+                {
+                    let c = a.db();
+                    task_context::hand_to(&c, &task, "codex").unwrap();
+                    let said = format!(
+                        "summary {}",
+                        summary.iter().cloned().collect::<Vec<_>>().join(" ")
+                    );
+                    for line in engine_said("codex", &session, &said) {
+                        event(&c, &task, "output", line).unwrap();
+                    }
+                    c.execute("UPDATE tasks SET status='completed' WHERE id=?1", [&task])
+                        .unwrap();
+                }
+                self.sessions.insert(session, vec![(None, summary)]);
+                self.compacted();
             }
             Step::Interrupt => {
-                let Some(&halted) = shown.last() else {
+                let Some(halted) = self
+                    .running
+                    .get(&self.tab)
+                    .copied()
+                    .filter(|turn| shown.contains(turn))
+                else {
                     self.send(a);
                     return;
                 };
                 let word = self.word();
-                let noted = self.turns[halted].word.clone();
-                let task = {
+                let halted = self.turns[halted].task.clone();
+                // Sent as the app sends it while that turn runs, with a note on what it was doing.
+                let (task, prompt) = {
                     let c = a.db();
+                    c.execute("UPDATE tasks SET status='running' WHERE id=?1", [&halted])
+                        .unwrap();
+                    let (prompt, stopped) =
+                        messages::steer_as(a, &c, "b", &self.tab, &format!("ask {word}"), None)
+                            .unwrap();
+                    assert_eq!(stopped.as_ref(), Some(&halted));
                     let task = insert_from(
                         a,
                         &c,
                         "b",
                         &word,
                         &format!("ask {word}"),
-                        &format!("note {noted}\nask {word}"),
-                        &json!({"halted":[self.turns[halted].task]}).to_string(),
+                        &prompt,
+                        "{}",
                         "user",
                     )
                     .unwrap();
                     threads::place(&c, "b", &self.tab, &task).unwrap();
-                    task
+                    messages::noted(&c, &task, &halted).unwrap();
+                    messages::go_first(&c, &halted, &task).unwrap();
+                    (task, prompt)
                 };
-                self.run(a, &task, &[word.clone(), noted], false);
+                for turn in &mut self.turns {
+                    turn.unfinished |= turn.task == halted;
+                }
+                let mut own = vec![word.clone()];
+                own.extend(words(&prompt).into_iter().filter(|w| *w != word));
+                self.run(a, &task, &own, false);
+                self.ran(Sent {
+                    task,
+                    tab: self.tab.clone(),
+                    word,
+                    ..Default::default()
+                });
+                self.not_clean();
+            }
+            Step::Fail => {
+                let (task, word) = self.queue(a);
+                let own = [word.clone()];
+                let (_, session, mut runs, prompt, _) = self.start(a, &task, &own);
+                {
+                    let c = a.db();
+                    event(&c, &task, "running", json!({"provider":"claude"})).unwrap();
+                    event(
+                        &c,
+                        &task,
+                        "output",
+                        json!({"type":"system","subtype":"init","session_id":session}),
+                    )
+                    .unwrap();
+                    c.execute("UPDATE tasks SET status='failed' WHERE id=?1", [&task])
+                        .unwrap();
+                }
+                runs.push((None, prompt));
+                self.sessions.insert(session, runs);
                 self.turns.push(Sent {
                     task,
                     tab: self.tab.clone(),
                     word,
-                    resumed: false,
+                    unfinished: true,
+                    ..Default::default()
+                });
+                self.running.remove(&self.tab);
+                self.not_clean();
+            }
+            Step::Retry => {
+                let Some(&failed) = shown.iter().rev().find(|&&i| self.turns[i].unfinished) else {
+                    self.send(a);
+                    return;
+                };
+                // The same words, without a note: it interrupts nothing.
+                let word = self.turns[failed].word.clone();
+                self.count += 1;
+                let request = format!("again{}", self.count);
+                let task = {
+                    let mut c = a.db.lock().unwrap();
+                    let task = saved_task(a, &mut c, &request, &format!("ask {word}"), "queued");
+                    threads::place(&c, "b", &self.tab, &task).unwrap();
+                    c.execute(
+                        "UPDATE bot_messages SET payload=json_set(payload,'$.retry_of',?2)
+                         WHERE task_id=?1",
+                        params![task, self.turns[failed].task],
+                    )
+                    .unwrap();
+                    messages::retried(&c, "b", &self.tab, &self.turns[failed].task).unwrap();
+                    task
+                };
+                self.turns[failed].retried = true;
+                let run = self.run(a, &task, std::slice::from_ref(&word), false);
+                self.ran(Sent {
+                    task,
+                    tab: self.tab.clone(),
+                    word,
+                    resumed: run.resume_id.is_some(),
+                    ..Default::default()
                 });
                 self.not_clean();
             }
@@ -4454,32 +4863,176 @@ fn owner_step() -> impl proptest::strategy::Strategy<Value = Step> {
         1 => Just(Step::StopQueued),
         1 => Just(Step::Late),
         1 => Just(Step::Compact),
+        1 => Just(Step::CompactPastStopped),
+        1 => proptest::option::of(0usize..4).prop_map(Step::CompactFailover),
         1 => Just(Step::Interrupt),
+        1 => Just(Step::Fail),
+        1 => Just(Step::Retry),
         1 => (0usize..4).prop_map(Step::Fork),
         1 => Just(Step::Tab),
     ]
 }
+/// Runs the owner's steps, after two messages so that most cases have a session to cut.
+fn owner_does(steps: &[Step]) {
+    let (a, _d) = claude_fixture();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut world = World::default();
+    for step in [Step::Send, Step::Send].iter().chain(steps) {
+        world.step(&a, &runtime, step);
+    }
+}
 proptest::proptest! {
-    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(256))]
 
     /// Whatever the owner does, no run of a personal Claude Code Bot hears a turn deleted before
     /// it was planned: not in the session it resumes or forks, not in what it is handed, not
     /// inside a summary or a note. Regenerating the newest turn of a clean session cuts it.
     #[test]
     fn no_deleted_turn_reaches_a_resumed_or_forked_session(
-        steps in proptest::collection::vec(owner_step(), 1..=8),
+        steps in proptest::collection::vec(owner_step(), 1..=12),
     ) {
-        let (a, _d) = claude_fixture();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let mut world = World::default();
-        // Two messages first, so that most cases have a session to cut.
-        for step in [Step::Send, Step::Send].iter().chain(&steps) {
-            world.step(&a, &runtime, step);
-        }
+        owner_does(&steps);
     }
+}
+/// Steps the property shrank failures to, in the code, in the code with one of its checks taken
+/// out, or in the model: a message interrupting a turn stopped in the queue, a summary of a forked
+/// tab compacted after the fork, a summary of a turn sent again, a summary carrying a turn stopped
+/// behind it, a compaction taken over after a deletion, a note on a message whose own note names a
+/// deleted turn, and a turn sent again twice.
+#[test]
+fn owner_steps_found_before_still_hold() {
+    for steps in [
+        vec![
+            Step::StopQueued,
+            Step::Interrupt,
+            Step::Send,
+            Step::Delete(2),
+            Step::Send,
+        ],
+        vec![
+            Step::Send,
+            Step::Send,
+            Step::StopQueued,
+            Step::Interrupt,
+            Step::Delete(1),
+            Step::Send,
+        ],
+        vec![
+            Step::Fork(0),
+            Step::Compact,
+            Step::Tab,
+            Step::Redo,
+            Step::Tab,
+            Step::Failover,
+        ],
+        vec![
+            Step::Fail,
+            Step::Compact,
+            Step::Retry,
+            Step::Delete(0),
+            Step::Send,
+        ],
+        vec![
+            Step::CompactPastStopped,
+            Step::Send,
+            Step::Retry,
+            Step::Redo,
+        ],
+        vec![Step::Delete(0), Step::CompactPastStopped, Step::Redo],
+        vec![Step::CompactFailover(Some(0)), Step::Send],
+        vec![Step::Interrupt, Step::Delete(1), Step::Interrupt],
+        vec![Step::StopQueued, Step::Retry, Step::Interrupt, Step::Retry],
+    ] {
+        owner_does(&steps);
+    }
+}
+/// A message's note on the turn it interrupted keeps the session the message ran in from being
+/// resumed once that turn is deleted, whether or not the turn ever ran there.
+#[tokio::test]
+async fn a_note_on_a_deleted_turn_keeps_its_session_from_being_resumed() {
+    for claimed in [false, true] {
+        let (a, _d) = fixture();
+        let first = queued_turn(&a, "", "first");
+        run_turn(&a, &first, Some("s1"), "reply first");
+        let halted = queued_turn(&a, "", "H_SECRET");
+        if claimed {
+            start_turn(&a, &halted, None, "half of H_SECRET");
+        }
+        let note = {
+            let c = a.db();
+            c.execute("UPDATE tasks SET status='stopped' WHERE id=?1", [&halted])
+                .unwrap();
+            let note = insert_from(
+                &a,
+                &c,
+                "b",
+                "note",
+                "ask note",
+                "doing ask H_SECRET\nask note",
+                "{}",
+                "user",
+            )
+            .unwrap();
+            threads::place(&c, "b", "", &note).unwrap();
+            messages::noted(&c, &note, &halted).unwrap();
+            note
+        };
+        let run = run_turn(&a, &note, None, "reply note");
+        assert_eq!(run.resume_id.as_deref(), Some("s1"), "{claimed}");
+        forget_turn(&a, &halted).await;
+        let next = queued_turn(&a, "", "next");
+        let run = plan(&a, &next);
+        assert!(run.resume_id.is_none(), "{claimed}");
+        let text = run.handoff.unwrap();
+        assert!(
+            text.contains("ask note") && !text.contains("H_SECRET"),
+            "{claimed}: {text}"
+        );
+    }
+}
+/// A failed turn sent again goes with the message sent in its place when that message is
+/// withdrawn while it waits, as when it is deleted: the session that holds the failed turn is no
+/// longer resumed.
+#[tokio::test]
+async fn a_turn_sent_again_goes_when_its_message_is_withdrawn_from_the_queue() {
+    let (a, _d) = fixture();
+    let older = queued_turn(&a, "", "older");
+    run_turn(&a, &older, Some("s1"), "reply older");
+    let failed = queued_turn(&a, "", "O_SECRET");
+    start_turn(&a, &failed, Some("s1"), "half of O_SECRET");
+    a.db()
+        .execute("UPDATE tasks SET status='failed' WHERE id=?1", [&failed])
+        .unwrap();
+    let _busy = hold_busy(&a);
+    let mut m = request("again O_SECRET");
+    m.content = "ask O_SECRET".into();
+    m.retry_of = Some(failed.clone());
+    m.queue = true;
+    let sent = send(State(a.clone()), Path("b".into()), Json(m))
+        .await
+        .unwrap();
+    let again = sent["task"]["id"].as_str().unwrap().to_owned();
+    let next = queued_turn(&a, "", "next");
+    assert_eq!(plan(&a, &next).resume_id.as_deref(), Some("s1"));
+    let _ = cancel_queued(
+        State(a.clone()),
+        Path(("b".into(), again)),
+        Query(serde_json::from_value(json!({})).unwrap()),
+        HeaderMap::new(),
+        Json(serde_json::from_value(json!({"expected":"ask O_SECRET"})).unwrap()),
+    )
+    .await
+    .unwrap();
+    let run = plan(&a, &next);
+    assert!(run.resume_id.is_none());
+    let text = run.handoff.unwrap();
+    assert!(
+        text.contains("ask older") && !text.contains("O_SECRET"),
+        "{text}"
+    );
 }
 
 /// The server marks a message after it is sent (`halted`, and a fork's `cut` with the turns it
