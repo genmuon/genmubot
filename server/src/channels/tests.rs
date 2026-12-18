@@ -2062,6 +2062,156 @@ mod inline_approval_tests {
         wait_workers(&a).await;
     }
 
+    /// A run of `b` in `tab` ("" for the main conversation) that waits on a question card.
+    fn asking(a: &App, c: &mut Connection, request: &str, tab: &str) -> String {
+        let message = bot_workbench::enqueue(a, c, "b", request, "run", "run", "quiet").unwrap();
+        let task: String = c
+            .query_row(
+                "SELECT task_id FROM bot_messages WHERE id=?1",
+                [message],
+                |r| r.get(0),
+            )
+            .unwrap();
+        bot_workbench::threads::place(c, "b", tab, &task).unwrap();
+        let q = approvals::ask(
+            a,
+            c,
+            "b",
+            &task,
+            json!([{"question":"继续吗？","options":["同意","取消"],"multiple":false}]),
+        )
+        .unwrap();
+        q["id"].as_str().unwrap().to_owned()
+    }
+
+    #[tokio::test]
+    async fn a_channel_reply_answers_a_checks_question_in_its_tab_not_an_approval() {
+        let d = tempfile::tempdir().unwrap();
+        let a = fixture(d.path().to_str().unwrap(), "slack", Some("D1"), Some("1.0"));
+        let calls = Calls::default();
+        let base = serve(|_| recorded(&calls, |_, _| json!({"ok":true}))).await;
+        let client: Client = Arc::new(Slack {
+            base,
+            bot: "xoxb-1".into(),
+            app: "xapp-1".into(),
+        });
+
+        let (approval_id, question_id) = {
+            let mut c = a.db.lock().unwrap();
+            // A run started from Slack waits on a permission card in the main conversation.
+            bot_workbench::enqueue(&a, &mut c, "b", "slack:1.1", "task", "task", "user").unwrap();
+            let task: String = c
+                .query_row(
+                    "SELECT task_id FROM bot_messages WHERE request_id='slack:1.1'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let req = json!({
+                "connector": "permission",
+                "method": "TOOL",
+                "path": "/Bash",
+                "body": {"input": {"command": "echo hi"}, "rule": ""}
+            });
+            let approval_id = "6666ffff-6666-4666-8666-666666666666".to_owned();
+            c.execute(
+                "INSERT INTO connector_actions(id,bot_id,task_id,connector,request,payload_hash,status,expires_at)
+                 VALUES(?1,'b',?2,'permission',?3,'h','pending',?4)",
+                params![approval_id, task, req.to_string(), crate::time_util::now() + 3600],
+            )
+            .unwrap();
+            event(
+                &c,
+                &task,
+                "connector_action",
+                json!({"action_id": approval_id, "connector": "permission", "method": "TOOL", "path": "/Bash"}),
+            )
+            .unwrap();
+            // A check asks in its own tab, and the main conversation asks nothing.
+            let routine =
+                crate::routines::create(&c, "b", "Check", "* * * * *", "look", true).unwrap();
+            let question_id = asking(&a, &mut c, "routine:check:1", "a-check");
+            c.execute(
+                "INSERT INTO routine_threads(routine_id,thread_id) VALUES(?1,'a-check')",
+                [routine["id"].as_str().unwrap()],
+            )
+            .unwrap();
+            let top = latest_event(&c).unwrap();
+            c.execute(
+                "UPDATE channel_links SET event_cursor=?1 WHERE id='l'",
+                [top],
+            )
+            .unwrap();
+            (approval_id, question_id)
+        };
+
+        assert!(hear(&a, "b", "l", &client, said("D1", "1.2", "同意")).await);
+        {
+            let c = a.db.lock().unwrap();
+            let status = |id: &str| -> String {
+                c.query_row(
+                    "SELECT status FROM connector_actions WHERE id=?1",
+                    [id],
+                    |r| r.get(0),
+                )
+                .unwrap()
+            };
+            assert_eq!(
+                status(&approval_id),
+                "pending",
+                "approval must NOT be hijacked"
+            );
+            assert_eq!(status(&question_id), "answered");
+            let reply: String = c
+                .query_row(
+                    "SELECT task_id FROM bot_messages WHERE request_id='slack:1.2'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(bot_workbench::thread_of(&c, &reply).unwrap(), "a-check");
+        }
+        wait_workers(&a).await;
+    }
+
+    #[test]
+    fn a_reply_goes_to_a_checks_question_only_while_the_main_conversation_asks_nothing() {
+        // Every combination of: main asks or not, the asking tab is a check's or not, and that
+        // check's tab is open or closed.
+        for main_asks in [false, true] {
+            for (a_check, closed) in [(false, false), (true, false), (true, true)] {
+                let a = fixture("/tmp", "slack", Some("D1"), Some("1.0"));
+                let mut c = a.db.lock().unwrap();
+                asking(&a, &mut c, "routine:check:1", "a-tab");
+                if a_check {
+                    let routine =
+                        crate::routines::create(&c, "b", "Check", "* * * * *", "look", true)
+                            .unwrap();
+                    c.execute(
+                        "INSERT INTO routine_threads(routine_id,thread_id) VALUES(?1,'a-tab')",
+                        [routine["id"].as_str().unwrap()],
+                    )
+                    .unwrap();
+                }
+                if closed {
+                    c.execute(
+                        "INSERT INTO closed_bot_threads(thread_id) VALUES('a-tab')",
+                        [],
+                    )
+                    .unwrap();
+                }
+                if main_asks {
+                    asking(&a, &mut c, "slack:1.1", "");
+                }
+                assert_eq!(
+                    check_asking(&c, "b", ""),
+                    (!main_asks && a_check && !closed).then(|| "a-tab".to_owned()),
+                    "main asks: {main_asks}, a check's tab: {a_check}, closed: {closed}"
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn replay_after_crash_catch_up_and_timestamp_guards_prevent_approving_future_action() {
         let d = tempfile::tempdir().unwrap();

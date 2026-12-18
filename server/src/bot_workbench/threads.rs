@@ -1,6 +1,7 @@
 //! Tabs in one bot's chat: separate conversations with the same bot, its memory and its workspace.
 //! A run belongs to the tab it was asked in; one in no tab is the bot's first conversation (""),
-//! which routines, Telegram and other bots keep talking to.
+//! which report routines, Telegram and other bots keep talking to. A personal bot's repeating
+//! check talks in a tab of its own (`routine_threads`, opened by `routines::scheduler`).
 use super::*;
 
 pub fn init(c: &Connection) -> rusqlite::Result<()> {
@@ -592,6 +593,17 @@ pub(super) fn effective_title(
 
 const THREAD_TITLE_MAX_CHARS: usize = 60;
 const FORK_TITLE_SUFFIX: &str = " (分支)";
+
+/// A tab title from text the owner did not type as one, such as a routine's name: without
+/// control characters and cut to what `set_meta` takes.
+pub(crate) fn title_from(text: &str) -> String {
+    let title: String = text
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(THREAD_TITLE_MAX_CHARS)
+        .collect();
+    title.trim().to_owned()
+}
 
 pub async fn set_meta(
     State(a): State<App>,

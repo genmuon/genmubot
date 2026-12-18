@@ -1428,8 +1428,16 @@ async fn hear_incoming(
         let _ = client.text(&owner, "✅").await;
         return true;
     }
-    let Ok(thread) = a.hooks.policy().central_main_thread(a, bot) else {
+    let Ok(main) = a.hooks.policy().central_main_thread(a, bot) else {
         return false;
+    };
+    // A personal Bot's check asks in its own tab (`routines::scheduler`). With no question open
+    // in the main conversation, the message goes to the check's newest open question, as when
+    // checks ran in main, so a bare "yes" meant for it never reaches an approval card instead.
+    let thread = if a.hooks.policy().shared(a) {
+        main
+    } else {
+        check_asking(&a.db(), bot, &main).unwrap_or(main)
     };
     // Inline approval / rejection from the already-paired private chat on personal bots only.
     // Skip interception whenever a pending QUESTION card is open on this bot/thread so the
@@ -1536,6 +1544,31 @@ struct PendingActionItem {
     summary: String,
     created_at: i64,
     inline_refused: bool,
+}
+
+/// The tab of a check (`routine_threads`) with the newest open question, while the main
+/// conversation has none.
+fn check_asking(c: &Connection, bot: &str, main: &str) -> Option<String> {
+    if !approvals::workbench_questions(c, bot, main, None)
+        .ok()?
+        .is_empty()
+    {
+        return None;
+    }
+    c.query_row(
+        "SELECT r.thread_id FROM connector_actions a
+         JOIN thread_tasks x ON x.task_id=a.task_id
+         JOIN routine_threads r ON r.thread_id=x.thread_id
+         WHERE a.bot_id=?1 AND a.connector=?2 AND a.status='pending'
+           AND NOT EXISTS(SELECT 1 FROM delegations d WHERE d.task_id=a.task_id AND d.from_bot IS NOT NULL)
+           AND NOT EXISTS(SELECT 1 FROM closed_bot_threads th WHERE th.thread_id=r.thread_id)
+         ORDER BY a.created_at DESC LIMIT 1",
+        params![bot, approvals::QUESTION],
+        |r| r.get(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
 }
 
 fn pending_approvals_for_channel(

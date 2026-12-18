@@ -1863,3 +1863,310 @@ async fn retry_now_guards_disabled_running_once_and_same_second_dedupe() {
     assert_eq!(list.len(), 3);
     assert!(list.iter().all(|item| item["at"].as_i64().is_some()));
 }
+
+/// A check named `name` that runs every minute and only speaks when there is news.
+fn check(a: &App, name: &str) -> String {
+    create(
+        &a.db.lock().unwrap(),
+        "b",
+        name,
+        "* * * * *",
+        "看看有没有新消息",
+        true,
+    )
+    .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+fn tab_of(a: &App, task: &str) -> String {
+    bot_workbench::thread_of(&a.db.lock().unwrap(), task).unwrap()
+}
+fn title_of(a: &App, tab: &str) -> Option<String> {
+    a.db.lock()
+        .unwrap()
+        .query_row(
+            "SELECT title FROM thread_meta WHERE thread_id=?1",
+            [tab],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+fn count(a: &App, sql: &str, params: impl rusqlite::Params) -> i64 {
+    a.db.lock()
+        .unwrap()
+        .query_row(sql, params, |r| r.get(0))
+        .unwrap()
+}
+/// Marks a run finished in `session`, the native session it started.
+fn ran(a: &App, task: &str, session: &str) {
+    let c = a.db.lock().unwrap();
+    event(
+        &c,
+        task,
+        "output",
+        json!({"type":"thread.started","thread_id":session}),
+    )
+    .unwrap();
+    c.execute("UPDATE tasks SET status='completed' WHERE id=?1", [task])
+        .unwrap();
+}
+fn plan_of(a: &App, task: &str) -> bot_workbench::RunPlan {
+    bot_workbench::plan_start(&a.db.lock().unwrap(), "b", task, None, None, None).unwrap()
+}
+
+#[test]
+fn only_a_personal_bots_repeating_check_runs_in_a_tab_of_its_own() {
+    let a = fixture();
+    let mut at = 0;
+    for kind in ["cron", "once", "watch"] {
+        for quiet in [false, true] {
+            at += 100;
+            let name = format!("{kind} {quiet}");
+            let id = {
+                let c = a.db.lock().unwrap();
+                let made = if kind == "once" {
+                    create_once(&c, "b", &name, &future_local_time(3600), "p", quiet)
+                } else {
+                    create(&c, "b", &name, "* * * * *", "p", quiet)
+                }
+                .unwrap()["id"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                if kind == "watch" {
+                    c.execute(
+                        "UPDATE routines SET schedule='',next_run_at=?2 WHERE id=?1",
+                        params![made, IDLE],
+                    )
+                    .unwrap();
+                    c.execute(
+                        "INSERT INTO routine_watch(routine_id,path) VALUES(?1,'mine/x')",
+                        [&made],
+                    )
+                    .unwrap();
+                }
+                made
+            };
+            let tab = tab_of(&a, &fired(&a, &id, at));
+            let own = quiet && kind != "once";
+            assert_eq!(tab.starts_with("a-"), own, "{name}: {tab}");
+            if !own {
+                assert_eq!(tab, "", "{name}");
+            }
+            let rows = count(
+                &a,
+                "SELECT count(*) FROM routine_threads WHERE routine_id=?1",
+                [&id],
+            );
+            assert_eq!(rows, own as i64, "{name}");
+            if own {
+                assert_eq!(title_of(&a, &tab), Some(name));
+            }
+        }
+    }
+    assert_eq!(count(&a, "SELECT count(*) FROM bot_threads", []), 2);
+}
+
+#[tokio::test]
+async fn a_checks_tab_keeps_its_own_session_apart_from_the_main_one() {
+    let a = fixture();
+    let report = made(&a);
+    let news = check(&a, "看新闻");
+    let first_report = fired(&a, &report, 100);
+    ran(&a, &first_report, "main-session");
+
+    let first = fired(&a, &news, 200);
+    let tab = tab_of(&a, &first);
+    assert!(tab.starts_with("a-"), "{tab}");
+    assert_eq!(title_of(&a, &tab).as_deref(), Some("看新闻"));
+    let fresh = plan_of(&a, &first);
+    assert!(fresh.resume_id.is_none() && fresh.handoff.is_none());
+
+    // The next run goes on in the same tab and session.
+    ran(&a, &first, "check-session");
+    let second = fired(&a, &news, 300);
+    assert_eq!(tab_of(&a, &second), tab);
+    assert_eq!(count(&a, "SELECT count(*) FROM bot_threads", []), 1);
+    assert_eq!(
+        plan_of(&a, &second).resume_id.as_deref(),
+        Some("check-session")
+    );
+    // A report still goes on in the main conversation's session.
+    let second_report = fired(&a, &report, 400);
+    assert_eq!(tab_of(&a, &second_report), "");
+    assert_eq!(
+        plan_of(&a, &second_report).resume_id.as_deref(),
+        Some("main-session")
+    );
+
+    let Json(news_runs) = runs(State(a.clone()), HeaderMap::new(), Path(news))
+        .await
+        .unwrap();
+    let news_runs = news_runs["runs"].as_array().unwrap();
+    assert_eq!(news_runs.len(), 2);
+    assert!(news_runs.iter().all(|run| run["thread"] == tab.as_str()));
+    let Json(report_runs) = runs(State(a), HeaderMap::new(), Path(report))
+        .await
+        .unwrap();
+    let report_runs = report_runs["runs"].as_array().unwrap();
+    assert_eq!(report_runs.len(), 2);
+    assert!(report_runs.iter().all(|run| run["thread"] == ""));
+}
+
+#[tokio::test]
+async fn closing_a_checks_tab_moves_its_next_run_to_a_new_one() {
+    let mut a = fixture();
+    // Closing a tab looks for clones under the profile's home; keep that out of the real one.
+    let home = tempfile::tempdir().unwrap();
+    let mut profile = (*a.profile).clone();
+    profile.home = home.path().to_owned();
+    a.profile = Arc::new(profile);
+    let id = check(&a, "看新闻");
+    let first = fired(&a, &id, 100);
+    let old = tab_of(&a, &first);
+    ran(&a, &first, "check-session");
+    let _ = bot_workbench::close_thread(
+        State(a.clone()),
+        Path(("b".into(), old.clone())),
+        HeaderMap::new(),
+    )
+    .await
+    .unwrap();
+
+    let next = fired(&a, &id, 200);
+    let tab = tab_of(&a, &next);
+    assert!(tab.starts_with("a-") && tab != old, "{old} -> {tab}");
+    assert_eq!(title_of(&a, &tab).as_deref(), Some("看新闻"));
+    assert_eq!(
+        count(
+            &a,
+            "SELECT count(*) FROM routine_threads WHERE thread_id=?1",
+            [&tab]
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            &a,
+            "SELECT count(*) FROM closed_bot_threads WHERE thread_id=?1",
+            [&old]
+        ),
+        1
+    );
+    let plan = plan_of(&a, &next);
+    assert!(plan.resume_id.is_none() && plan.handoff.is_none());
+}
+
+#[tokio::test]
+async fn a_checks_tab_follows_the_routine_name_until_renamed_by_hand() {
+    let a = fixture();
+    let id = check(&a, "看新闻");
+    let task = fired(&a, &id, 100);
+    let tab = tab_of(&a, &task);
+    let rename = |name: String| {
+        set_enabled(
+            State(a.clone()),
+            HeaderMap::new(),
+            Path(id.clone()),
+            Json(Change {
+                name: Some(name),
+                ..Default::default()
+            }),
+        )
+    };
+    // 100 bytes is the longest name; a tab title stops at 60 characters.
+    let seen = a.sync.chat_revision("b");
+    let _ = rename("x".repeat(100)).await.unwrap();
+    assert_eq!(title_of(&a, &tab), Some("x".repeat(60)));
+    assert!(a.sync.chat_revision("b") > seen);
+
+    a.db.lock()
+        .unwrap()
+        .execute(
+            "UPDATE thread_meta SET title='我的标题' WHERE thread_id=?1",
+            [&tab],
+        )
+        .unwrap();
+    let seen = a.sync.chat_revision("b");
+    let _ = rename("新名字".into()).await.unwrap();
+    assert_eq!(title_of(&a, &tab).as_deref(), Some("我的标题"));
+    assert_eq!(a.sync.chat_revision("b"), seen);
+
+    // Deleting the routine leaves its tab and what it said there.
+    remove(&a.db.lock().unwrap(), "b", &id).unwrap();
+    assert_eq!(
+        count(
+            &a,
+            "SELECT count(*) FROM routine_threads WHERE routine_id=?1",
+            [&id]
+        ),
+        0
+    );
+    assert_eq!(
+        count(&a, "SELECT count(*) FROM bot_threads WHERE id=?1", [&tab]),
+        1
+    );
+    assert_eq!(title_of(&a, &tab).as_deref(), Some("我的标题"));
+    assert_eq!(tab_of(&a, &task), tab);
+}
+
+#[test]
+fn a_team_bots_check_stays_where_team_runs_go() {
+    struct SharedHooks;
+    impl crate::hooks::PolicyHooks for SharedHooks {
+        fn shared(&self, _a: &App) -> bool {
+            true
+        }
+        fn central_lookup_thread(
+            &self,
+            lookup: crate::hooks::CentralThreadLookup<'_>,
+        ) -> rusqlite::Result<String> {
+            Ok(match lookup {
+                crate::hooks::CentralThreadLookup::MainForBot { .. } => "team-main".into(),
+                _ => String::new(),
+            })
+        }
+    }
+    impl crate::hooks::ServerHooks for SharedHooks {
+        fn lifecycle(&self) -> &dyn crate::hooks::LifecycleHooks {
+            &crate::hooks::NoopServerHooks
+        }
+        fn enrichment(&self) -> &dyn crate::hooks::EnrichmentHooks {
+            &crate::hooks::NoopServerHooks
+        }
+        fn policy(&self) -> &dyn crate::hooks::PolicyHooks {
+            self
+        }
+        fn execution(&self) -> &dyn crate::hooks::ExecutionHooks {
+            &crate::hooks::NoopServerHooks
+        }
+        fn vault(&self) -> &dyn crate::hooks::VaultHooks {
+            &crate::hooks::NoopServerHooks
+        }
+        fn fork_fresh(&self) -> std::sync::Arc<dyn crate::hooks::ServerHooks> {
+            std::sync::Arc::new(SharedHooks)
+        }
+    }
+
+    let mut a = fixture();
+    a.hooks = Arc::new(SharedHooks);
+    let id = check(&a, "看新闻");
+    assert_eq!(tab_of(&a, &fired(&a, &id, 100)), "team-main");
+    assert_eq!(
+        count(
+            &a,
+            "SELECT count(*) FROM routine_threads WHERE routine_id=?1",
+            [&id]
+        ),
+        0
+    );
+    assert_eq!(
+        count(
+            &a,
+            "SELECT count(*) FROM bot_threads WHERE id LIKE ?1",
+            ["a-%"]
+        ),
+        0
+    );
+}

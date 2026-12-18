@@ -219,7 +219,7 @@ pub fn definitions_with_provider(
                 "schedule":{"type":"string"},
                 "at":{"type":"string","description":"只运行一次时的本机时间，YYYY-MM-DD HH:MM，比如 2026-12-05 09:00。运行后自动停用"},
                 "watch":{"type":"string","description":"我的资料里的文件或文件夹路径，和 space_list 的一样。有人改了它（或往文件夹里放了文件）大约一分钟后运行，你自己的改动不算"},
-                "prompt":{"type":"string","description":"到点时发给自己的指令"},
+                "prompt":{"type":"string","description":"到点时发给自己的指令。要写得单独能看懂：到时候不一定看得到现在这段对话"},
                 "quiet":{"type":"boolean","description":"有事才说。盯着某件事等变化时用，比如新邮件、价格、比分：没变化时用户什么也看不到"}
             }
         })),
