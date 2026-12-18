@@ -3443,6 +3443,72 @@ async fn a_summary_made_before_a_deletion_is_never_used_after_it() {
         );
     }
 
+    // A tab forked after a failed turn was sent again is seeded from the chat without it, so
+    // deleting the message sent in its place keeps the tab's session and its own summary. Forked
+    // before, the seed holds the failed turn, and a summary made in the tab after it was sent
+    // again still goes.
+    for case in [
+        "forked after it was sent again",
+        "forked after it was sent again, compacted",
+        "forked before it was sent again, compacted",
+    ] {
+        let (a, _d) = fixture();
+        let older = queued_turn(&a, "src", "older");
+        run_turn(&a, &older, Some("s1"), "reply older");
+        let failed = queued_turn(&a, "src", "O_SECRET");
+        start_turn(&a, &failed, Some("s1"), "half of O_SECRET");
+        a.db()
+            .execute("UPDATE tasks SET status='failed' WHERE id=?1", [&failed])
+            .unwrap();
+        hold_tab(&a, &failed);
+        let later = queued_turn(&a, "src", "later");
+        run_turn(&a, &later, Some("s2"), "reply later");
+        let after = case.starts_with("forked after");
+        let before = if after {
+            None
+        } else {
+            Some(fork_tab(&a, "src", &later).await)
+        };
+        let again = send_again(&a, "src", &failed, "O_SECRET").await;
+        run_turn(&a, &again, Some("s3"), "reply again");
+        let tab = match before {
+            Some(tab) => tab,
+            None => fork_tab(&a, "src", &later).await,
+        };
+        let one = queued_turn(&a, &tab, "one");
+        let seed = run_turn(&a, &one, Some("f1"), "reply one").handoff.unwrap();
+        assert!(seed.contains("ask later"), "{case}: {seed}");
+        assert_eq!(seed.contains("O_SECRET"), !after, "{case}: {seed}");
+        let mut session = "f1";
+        if case.ends_with("compacted") {
+            let compaction = compact_tab(&a, &tab).await;
+            let said = if after {
+                "summary B_HISTORY"
+            } else {
+                "summary B_HISTORY O_SECRET"
+            };
+            let run = run_turn(&a, &compaction, None, said);
+            assert_eq!(run.resume_id.as_deref(), Some("f1"), "{case}");
+            let two = queued_turn(&a, &tab, "two");
+            let run = run_turn(&a, &two, Some("f2"), "reply two");
+            assert!(run.handoff.unwrap().contains("B_HISTORY"), "{case}");
+            session = "f2";
+        }
+        forget_turn(&a, &again).await;
+        let next = queued_turn(&a, &tab, "next");
+        let run = plan(&a, &next);
+        if after {
+            assert_eq!(run.resume_id.as_deref(), Some(session), "{case}");
+            continue;
+        }
+        assert!(run.resume_id.is_none(), "{case}");
+        let text = run.handoff.unwrap();
+        assert!(
+            text.contains("ask two") && !text.contains("O_SECRET"),
+            "{case}: {text}"
+        );
+    }
+
     // A turn stopped behind a waiting compaction is carried by its handoff, so its summary can
     // hold it.
     let (a, _d) = fixture();

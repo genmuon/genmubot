@@ -68,8 +68,9 @@ fn withdrawn(t: &str, m: &str) -> String {
 /// of its tab sent before it, those that ran before it and those its own handoff carried; a fork's
 /// seed covers its source tab up to the turn it was forked at. `$.mark` is the newest deletion
 /// (`forgotten_turns` rowids only grow) when the summary was made; a turn sent again is deleted
-/// as of its `$.forgotten_at`. A summary inside it counts against the same mark: one already gone
-/// then was left out of it.
+/// as of its `$.forgotten_at`. A seed is built from the chat, so a turn sent again before it was
+/// made is not in it; a compaction's session can still hold one. A summary inside it counts against
+/// the same mark: one already gone then was left out of it.
 /// Known limit: the candidates read the payload of each of the Bot's turns (only the `bot_id`
 /// prefix of its index applies). Fine at a Bot's size; index `$.forgotten_at` if plans slow down.
 pub(super) fn derived_gone(c: &Connection, summary: &str) -> rusqlite::Result<bool> {
@@ -102,12 +103,13 @@ pub(super) fn derived_gone(c: &Connection, summary: &str) -> rusqlite::Result<bo
                     CASE WHEN m.origin IS 'compact' THEN t.created_at ELSE a.created_at END AS at,
                     CASE WHEN m.origin IS 'compact' THEN t.rowid ELSE a.rowid+1 END AS below,
                     CASE WHEN m.origin IS 'compact' THEN COALESCE({},0) ELSE 0 END AS claim,
-                    CASE WHEN m.origin IS 'compact' THEN json_extract(m.payload,'$.handed_off') END AS carried
+                    CASE WHEN m.origin IS 'compact' THEN json_extract(m.payload,'$.handed_off') END AS carried,
+                    CASE WHEN m.origin IS 'compact' THEN 0 ELSE COALESCE(json_extract(m.payload,'$.mark'),0) END AS built
              FROM tasks t JOIN bot_messages m ON m.task_id=t.id
              LEFT JOIN tasks a ON a.id=json_extract(m.payload,'$.forked_from_task') WHERE t.id=?3)
          SELECT d.id,EXISTS(SELECT 1 FROM forgotten_turns f LEFT JOIN bot_messages r ON r.task_id=f.task_id
                     WHERE f.task_id=d.id AND COALESCE(json_extract(r.payload,'$.forgotten_at'),f.rowid)>?2
-                      AND json_extract(r.payload,'$.retried') IS NULL),
+                      AND f.rowid>n.built AND json_extract(r.payload,'$.retried') IS NULL),
                 {}
          FROM n,tasks d LEFT JOIN bot_messages dm ON dm.task_id=d.id
          WHERE d.id IN (SELECT task_id FROM forgotten_turns WHERE bot_id=?1 AND rowid>?2
