@@ -634,9 +634,11 @@ async fn a_member_starting_over_after_a_failed_reply_keeps_its_receipts() {
         }
     }
 }
-/// Exhaustive over how a run ends in what it said (a reply, an error result, Claude's failure
-/// notice with its error result, and that notice before a backup engine's reply) and over who
-/// hears it: another member's brief and the member's own history. An error reads as one, once.
+/// Exhaustive over how a run ends in what it said (a reply; an error result; Claude's failure
+/// notice alone in a stopped run, with its error result, and with both before a backup engine's
+/// reply; and the Gemini runner's last reply, repeated as the error result at its iteration cap)
+/// and over who hears it: another member's brief and the member's own history. An error reads as
+/// one, once.
 #[tokio::test]
 async fn room_lines_label_an_error_as_one() {
     let notice = json!({"type":"assistant","error":"rate_limit","message":{"content":[{"type":"text","text":"error-text"}]}});
@@ -645,18 +647,32 @@ async fn room_lines_label_an_error_as_one() {
         json!({"type":"item.completed","item":{"type":"agent_message","text":"reply-text"}}),
         json!({"type":"result","is_error":false,"result":"reply-text"}),
     ];
+    let capped = vec![
+        json!({"type":"assistant","message":{"content":[{"type":"text","text":"reply-text"},{"type":"tool_use","id":"t1","name":"read","input":{}}]}}),
+        json!({"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok","is_error":false}]}}),
+        json!({"type":"result","subtype":"error_max_turns","is_error":true,"result":"reply-text"}),
+    ];
     let shapes = [
-        (reply.to_vec(), "completed", false, true),
-        (vec![error.clone()], "failed", true, false),
-        (vec![notice.clone(), error.clone()], "failed", true, false),
+        (reply.to_vec(), "completed", vec!["b：reply-text"]),
+        (vec![error.clone()], "failed", vec!["b（出错）：error-text"]),
+        (
+            vec![notice.clone()],
+            "stopped",
+            vec!["b（出错）：error-text"],
+        ),
+        (
+            vec![notice.clone(), error.clone()],
+            "failed",
+            vec!["b（出错）：error-text"],
+        ),
         (
             [vec![notice, error], reply.to_vec()].concat(),
             "completed",
-            true,
-            true,
+            vec!["b（出错）：error-text", "b：reply-text"],
         ),
+        (capped, "failed", vec!["b（出错）：reply-text"]),
     ];
-    for (events, status, errs, replies) in shapes {
+    for (events, status, said) in shapes {
         for own in [false, true] {
             let case = format!("{events:?} {status} own={own}");
             let (a, _dir, room) = room_fixture().await;
@@ -684,19 +700,19 @@ async fn room_lines_label_an_error_as_one() {
             } else {
                 starts("a").1
             };
-            let count = |line: &str| heard.matches(line).count();
-            assert_eq!(
-                count("b（出错）：error-text"),
-                usize::from(errs),
-                "{case}\n{heard}"
-            );
-            assert_eq!(
-                count("b：reply-text"),
-                usize::from(replies),
-                "{case}\n{heard}"
-            );
-            assert_eq!(count("b：error-text"), 0, "{case}\n{heard}");
-            assert_eq!(count("b（出错）：reply-text"), 0, "{case}\n{heard}");
+            // Each of these lines appears once if the shape lists it, and otherwise never.
+            for line in [
+                "b：reply-text",
+                "b（出错）：reply-text",
+                "b：error-text",
+                "b（出错）：error-text",
+            ] {
+                assert_eq!(
+                    heard.matches(line).count(),
+                    usize::from(said.contains(&line)),
+                    "{case} {line}\n{heard}"
+                );
+            }
         }
     }
 }

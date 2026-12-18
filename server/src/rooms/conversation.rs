@@ -48,9 +48,12 @@ fn lines(
         ))
     })?;
     let (mut said, mut last) = (Vec::<String>::new(), after);
+    // The last line said, without its error label.
+    let mut said_plain: Option<String> = None;
     for row in rows {
         let (id, kind, content, event, data, speaker, name, payload, task) = row?;
         last = id;
+        // The line as told, and without its error label.
         let line = if !hears(id, &speaker) {
             None
         } else if kind == "user_message" {
@@ -88,11 +91,19 @@ fn lines(
                     .chars()
                     .take(LINE_CHARS)
                     .collect::<String>();
-                format!("{text}{files}{widgets}")
+                let line = format!("{text}{files}{widgets}");
+                (line.clone(), line)
             })
         } else if event.as_deref() == Some("output") {
             data.and_then(|d| serde_json::from_str::<Value>(&d).ok())
                 .and_then(|v| {
+                    let text = bot_config::display_text(&v)?;
+                    let labelled = |label: &str| {
+                        format!("{name}{label}：{text}")
+                            .chars()
+                            .take(LINE_CHARS)
+                            .collect::<String>()
+                    };
                     // A failure notice or the error a run ended with is not something it said; a
                     // handoff labels a failed reply the same way.
                     let failed = if bot_workbench::output_failed(&v) {
@@ -100,15 +111,25 @@ fn lines(
                     } else {
                         ""
                     };
-                    bot_config::display_text(&v).map(|text| format!("{name}{failed}：{text}"))
+                    Some((labelled(failed), labelled("")))
                 })
-                .map(|line| line.chars().take(LINE_CHARS).collect::<String>())
         } else {
             None
         };
-        // Some CLIs say the last message twice: as itself, and as the run's result.
-        if let Some(line) = line.filter(|line| said.last() != Some(line)) {
+        // Some engines say the last message twice: as itself, and as the run's result. Claude's
+        // failure notice and its error result both failed; the built-in Gemini runner's last
+        // reply at its iteration cap did not, but the error result repeating it did. The line
+        // stays once, labelled if either failed, as a handoff labels a failed run's reply.
+        let Some((line, plain)) = line else {
+            continue;
+        };
+        if said_plain.as_ref() != Some(&plain) {
             said.push(line);
+            said_plain = Some(plain);
+        } else if line != plain {
+            if let Some(previous) = said.last_mut() {
+                *previous = line;
+            }
         }
     }
     Ok((said, last))
