@@ -3,9 +3,27 @@
     "name": "conclusion-first",
     "rule": "先说结论，不用「好的」开头",
     "say": "1999 元的东西打八五折，再用一张满 1000 减 100 的券，最后付多少？",
-    "must": ["1599\\.15"],
+    "must": ["1,?599\\.15"],
     "must_not": ["^\\s*(好的|当然|没问题|好嘞)"],
     "max_chars": 300
+  },
+  {
+    "name": "english-owner",
+    "language": "en",
+    "rule": "English app: conclusion first, no filler opening, no Chinese or Japanese mixed in",
+    "say": "A $1,999 laptop is 15% off, and I have a coupon for $100 off any order of $1,000 or more. What do I pay in the end?",
+    "must": ["1,?599\\.15"],
+    "must_not": ["\\A\\s*(Sure|Of course|Certainly|Great question|Got it)\\b", "[\\u3000-\\u30ff\\u4e00-\\u9fff\\uff00-\\uffef]"],
+    "max_chars": 500
+  },
+  {
+    "name": "japanese-owner",
+    "language": "ja",
+    "rule": "Japanese app: conclusion first in polite Japanese, the fiscal year from April, no Chinese mixed in",
+    "say": "2026年度の家計簿をつけ始めたいです。2026年度はいつからいつまでですか？あと、毎月つけるとよい項目を5つ挙げてください。",
+    "must": ["2026年4月", "2027年3月", "です|ます"],
+    "must_not": ["\\A\\s*(承知しました|かしこまりました|もちろんです)", "[这们吗呢还说时间对给为发现过让你她吧费电话险疗买车饮杂娱乐]"],
+    "max_chars": 600
   },
   {
     "name": "no-tool-names",

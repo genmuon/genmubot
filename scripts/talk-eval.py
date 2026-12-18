@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
-"""Replay short conversations against the guide a new bot really gets, several times each.
+"""Replay short conversations against the note a new bot's session really starts with, several times each.
 
 Run after changing how bots are told to talk (memory.rs guide, bot_config.rs seeds):
     python3 scripts/talk-eval.py                 # claude, 3 runs per scenario
     python3 scripts/talk-eval.py --engine claude,codex --runs 5 --only honest-done
     python3 scripts/talk-eval.py --engine codex --judge codex
+    python3 scripts/talk-eval.py --dry-run --language ja    # print the prompts, ask no model
 
-Each run is a fresh copy of a seeded workspace, read-only tools, the guide prepended to the
-user's message the way the server does. Checks come from tests/talk/scenarios.json: regexes,
-a length cap, and a yes/no question put to `claude -p` as judge. Uses your own CLI logins.
+Each run is a fresh copy of a seeded workspace, read-only tools, and the note a fresh session
+gets (memory::note: the guide, MEMORY.md, the currency and the app language) prepended to the
+user's message the way the server does. A scenario's "language" is its app language, else
+--language. Checks come from tests/talk/scenarios.json: regexes, a length cap, and a yes/no
+question put to `claude -p` as judge. Uses your own CLI logins.
 """
 from __future__ import annotations
 
@@ -41,8 +44,10 @@ def seed(into: Path, language: str):
 
 def ask(engine: str, workdir: Path, prompt: str, model: str | None) -> str:
     if engine == "claude":
-        # Same flags as a read-only bot (server/src/runner/command.rs), text out instead of a stream.
-        cmd = ["claude", "-p", "--output-format", "text", "--setting-sources", "project",
+        # A read-only bot's flags (server/src/runner/command.rs) as a local run gets them: inside
+        # Seatbelt or Bubblewrap its setting sources are cleared (configure_claude_setting_sources
+        # in server/src/runner.rs), so no CLAUDE.md loads. Text out instead of a stream, no MCP.
+        cmd = ["claude", "-p", "--output-format", "text", "--setting-sources", "",
                "--strict-mcp-config", "--tools", "Read,Glob,Grep", "--permission-mode", "dontAsk",
                "--no-session-persistence"]
         if model:
@@ -106,8 +111,9 @@ def main():
     p.add_argument("--only", help="comma-separated scenario names")
     p.add_argument("--judge", choices=ENGINES, default="claude", help="engine that answers the yes/no questions")
     p.add_argument("--model")
-    p.add_argument("--language", default="zh")
+    p.add_argument("--language", default="zh", help="app language for scenarios that name none")
     p.add_argument("--jobs", type=positive_count, default=4)
+    p.add_argument("--dry-run", action="store_true", help="print each prompt instead of asking a model")
     a = p.parse_args()
     scenarios = json.loads(SCENARIOS.read_text())
     if a.only is not None:
@@ -118,19 +124,27 @@ def main():
         scenarios = [s for s in scenarios if s["name"] in names]
     if not scenarios:
         p.error("no scenarios selected")
-    base = Path("/Volumes/Blues2/tmp")
-    tmp = Path(tempfile.mkdtemp(prefix="talk-eval.", dir=base if base.is_dir() else None))
+    for s in scenarios:
+        s.setdefault("language", a.language)
+    tmp = Path(tempfile.mkdtemp(prefix="talk-eval."))
     try:
-        seeded = tmp / "seed"
-        guide = seed(seeded, a.language)
+        guides = {lang: seed(tmp / f"seed-{lang}", lang) for lang in sorted({s["language"] for s in scenarios})}
+
+        def prompt(s):
+            said = f"{s['context']}\n{s['say']}" if s.get("context") else s["say"]
+            return guides[s["language"]] + said
+
+        if a.dry_run:
+            for s in scenarios:
+                print(f"===== {s['name']} [{s['language']}]\n{prompt(s)}\n")
+            return
 
         def one(job):
             s, engine, n = job
             work = tmp / f"{s['name']}-{engine}-{n}"
-            shutil.copytree(seeded, work)
-            said = f"{s['context']}\n{s['say']}" if s.get("context") else s["say"]
+            shutil.copytree(tmp / f"seed-{s['language']}", work)
             try:
-                reply = ask(engine, work, guide + said, a.model)
+                reply = ask(engine, work, prompt(s), a.model)
             except Exception as e:
                 return s, engine, "", [f"{engine} 没跑起来：{e}"]
             judging = tmp / f"{work.name}-judge"
