@@ -204,10 +204,15 @@ fn open_object(s: &mut State, owner: &str, p: &Value, body: &str) -> bool {
             let Some(b) = s.mail.boxes.get(account) else {
                 return false;
             };
+            let switch = b.folder != folder;
+            let destination = b.folders.iter().find(|f| f.name == folder);
             if s.mail.session.is_none()
                 || s.mail.session != s.backend_session
                 || b.needs_refresh
-                || b.folder != folder
+                || b.relogin
+                || (switch && destination.is_none())
+                || crate::mail_operations::encode_id(uid).is_err()
+                || (!b.pop() && uid.parse::<u32>().is_err())
                 || !island(s, account).is_some_and(|v| v["kind"] == "mail")
                 || !b
                     .status
@@ -216,23 +221,21 @@ fn open_object(s: &mut State, owner: &str, p: &Value, body: &str) -> bool {
             {
                 return false;
             }
-            let loaded = b.letter.as_ref().is_some_and(|l| l.id == uid);
-            if !loaded
-                && !b
-                    .page()
-                    .is_some_and(|page| page.list.iter().any(|l| l.id == uid))
-            {
-                return false;
-            }
+            // IDs are local to a folder. A Bot may have found a message beyond the
+            // current page. Use the normal verified read, even for matching IDs in it.
+            let loaded = !switch && b.letter.as_ref().is_some_and(|l| l.id == uid);
             let reply = p["action"] == "reply";
             if reply
-                && (b.role() == Some("drafts")
+                && (destination.and_then(|f| f.role.as_deref()) == Some("drafts")
                     || s.mail.drafts.contains_key(account)
                     || crate::composition::protected_chat_text(body))
             {
                 return false;
             }
             s.mail.activate(Some(account.to_owned()));
+            if switch {
+                s.mail.folder(folder.to_owned());
+            }
             if !loaded {
                 s.mail.read_letter(
                     uid.to_owned(),
@@ -592,6 +595,26 @@ mod tests {
         s.islands.retain(|i| i["kind"] != "team-github");
         assert!(!open_object(&mut s, "fixture-main", &target, ""));
         assert!(s.connector_widgets.pull.is_none());
+    }
+
+    #[test]
+    fn reply_card_mail_reads_the_known_folder_even_if_the_list_is_on_another_page() {
+        use crate::mail_operations::MailAction;
+        let mut s = State::default();
+        crate::fixtures::mail_letter(&mut s);
+        s.backend_session = s.mail.session;
+        let b = s.mail.boxes.get_mut("fixture-mail").unwrap();
+        b.status.as_mut().unwrap().bots = Some(vec!["fixture-main".into()]);
+        let mut p = json!({"action":"mail","mailbox":"fixture-mail","folder":"Unknown","id":"321"});
+        assert!(!open_object(&mut s, "fixture-main", &p, ""));
+        p["folder"] = json!("Archive");
+        assert!(open_object(&mut s, "fixture-main", &p, ""));
+        assert!(matches!(s.mail.actions.back(),
+            Some(MailAction::Letter { scope, id, card: Some(card), .. })
+                if scope.folder == "Archive" && id == "321" && card.owner == "fixture-main"
+        ));
+        assert!(s.mail.boxes["fixture-mail"].letter.is_none());
+        assert!(s.mail.drafts.is_empty());
     }
 
     #[test]

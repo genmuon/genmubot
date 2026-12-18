@@ -4603,8 +4603,9 @@ mod localization_tests {
     fn all_languages_keep_keyed_controls_within_window_bounds() {
         type SceneSetup = (&'static str, fn(&mut State));
         let _guard = LanguageGuard;
-        let scenes: [SceneSetup; 8] = [
+        let scenes: [SceneSetup; 9] = [
             ("chat", chat),
+            ("reply-cards", reply_cards),
             ("chat-side-access", |s| chat_side(s, Tab::Access)),
             ("github-widget", github_widget),
             ("pull-card", pull_card),
