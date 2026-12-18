@@ -2043,6 +2043,25 @@ fn reply_card_handle_pins_once_and_a_drag_tears_off_only_the_explicit_handle() {
 }
 
 #[test]
+fn reply_card_open_on_a_phone_reveals_the_pin_and_keeps_the_composer_draft() {
+    let mut s = state();
+    s.messages[0]["text"] = json!(
+        "```genmubot-card\n{\"t\":\"card\",\"p\":{\"title\":\"Review\"},\"c\":[\"Checklist\"]}\n```"
+    );
+    s.composer = TextEdit::new("Unsent");
+    let draft = s.draft_key();
+    let mut rt = runtime(s, (390., 844.));
+    let handle = answer_key(&rt, "answer-pin-");
+    let id = handle.strip_prefix("answer-pin-").unwrap();
+    rt.tap_key(&handle);
+    assert!(rt.state.selected.is_none());
+    assert!(crate::view::island_dock::is_shown(&rt.state, id));
+    assert!(rt.shows("Checklist"));
+    assert_eq!(rt.state.drafts[&draft], "Unsent");
+    assert_eq!(rt.state.replies.pins.len(), 1);
+}
+
+#[test]
 fn reply_card_slider_updates_the_drawing_and_form_without_a_request() {
     let mut s = state();
     let card = json!({"t":"card","p":{"title":"Estimate"},"c":[

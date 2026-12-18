@@ -765,6 +765,11 @@ pub(crate) fn show(s: &mut State, id: &str) {
         super::connector_widget::read(s);
     } else if item["kind"] == "reply" || super::widget::is_widget(item) {
         reveal(s, id);
+        // A phone shows the conversation instead of the dock. Only an explicit open
+        // leaves the chat here (open_saved never opens a new widget on a phone).
+        if narrow(s) && s.selected.is_some() {
+            s.deselect_bot();
+        }
     }
 }
 
