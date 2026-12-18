@@ -1118,6 +1118,8 @@ impl SseAssembler {
 
     fn process_chunk(&mut self, chunk: &Value, out: &mut Vec<Value>) {
         if let Some(err_obj) = chunk.get("error").filter(|v| v.is_object()) {
+            // Known limit: an in-stream 5xx is not replayed like a dropped stream. Its status
+            // still lets the turn fail over to a backup.
             let code = err_obj["code"].as_i64();
             let msg = if invalid_api_key(err_obj) {
                 "invalid_api_key"
@@ -1523,17 +1525,30 @@ impl ProviderAdapter for GeminiAdapter {
                     self.effort.as_deref(),
                 );
                 model_call.requests += 1;
-                let mut resp = self
+                let sent = self
                     .client
                     .post(&endpoint)
                     .header(hdr_name, hdr_val)
                     .header(reqwest::header::ACCEPT, "text/event-stream")
                     .json(&body)
                     .send()
-                    .await
-                    .map_err(|err| {
-                        CallError::Other(format!("API Error: 502 {}", classify_reqwest_error(&err)))
-                    })?;
+                    .await;
+                let mut resp = match sent {
+                    Ok(resp) => resp,
+                    Err(err) => {
+                        // A connection that never opened sent nothing. A timeout waited enough.
+                        if err.is_connect()
+                            && !err.is_timeout()
+                            && model_call.retry_rate_limit(None, "").await
+                        {
+                            continue;
+                        }
+                        return Err(CallError::Other(format!(
+                            "API Error: 502 {}",
+                            classify_reqwest_error(&err)
+                        )));
+                    }
+                };
 
                 let status = resp.status();
                 if !status.is_success() {
@@ -1543,7 +1558,7 @@ impl ProviderAdapter for GeminiAdapter {
                         .await
                         .unwrap_or_default();
                     let err_body = String::from_utf8_lossy(&err_bytes);
-                    if status_code == 429
+                    if progress::transient_status(status_code)
                         && model_call
                             .retry_rate_limit(retry_after.as_ref(), &err_body)
                             .await

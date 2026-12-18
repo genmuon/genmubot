@@ -3492,6 +3492,13 @@ async fn upstream_error_triggers_failover_from_stream_summary_and_watch_child() 
         "API Error: stream timed out",
         "API Error: network Upstream connection failed",
         "server_error: try again",
+        // What the built-in API runners report once their single stream replay also failed.
+        "API Error: incomplete model stream",
+        "API Error: stream Upstream response stream interrupted",
+        "API Error: stream Upstream connection failed",
+        "API Error: stream Upstream request timed out",
+        "API Error: stream api_error: Internal server error",
+        "API Error: stream overloaded_error: Overloaded",
     ] {
         let mut s = StreamSummary::default();
         s.observe(
@@ -3536,6 +3543,43 @@ async fn upstream_error_triggers_failover_from_stream_summary_and_watch_child() 
             !s.upstream_error,
             "permanent/restriction error must not set upstream_error: {permanent:?}"
         );
+    }
+
+    // Claude Code tags an API error's events with `is_api_error_message` and `api_error_*`
+    // keys, and words the error without its status. The key names must not turn a permanent
+    // error into an outage.
+    for (status, kind, error) in [
+        (404, "not_found_error", "model_not_found"),
+        (400, "invalid_request_error", "invalid_request"),
+        (413, "request_too_large", "invalid_request"),
+    ] {
+        let text = "There's an issue with the selected model or the request";
+        let mut s = StreamSummary::default();
+        s.observe(
+            "claude",
+            &json!({
+                "type": "assistant",
+                "message": {"role": "assistant", "content": [{"type": "text", "text": text}]},
+                "error": error,
+                "is_api_error_message": true,
+                "api_error_status": status,
+                "api_error_type": kind,
+                "api_error": kind
+            }),
+        );
+        s.observe(
+            "claude",
+            &json!({
+                "type": "result",
+                "subtype": "success",
+                "is_error": true,
+                "terminal_reason": "api_error",
+                "api_error_status": status,
+                "api_error_type": kind,
+                "result": text
+            }),
+        );
+        assert!(s.failed && !s.upstream_error, "{status} {kind}: {s:?}");
     }
 
     // Normal successful output mentioning 502 never sets upstream_error.
