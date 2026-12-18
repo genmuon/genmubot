@@ -9,8 +9,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path as FsPath, PathBuf};
 
 pub const BOT_LIMIT: usize = 64 * 1024;
-/// What a new session is given of it: a session is renewed at 60k tokens, a full file would use
-/// most of them. The rest stays in the file for the bot to read.
+/// What a session is given of it, at its start and again after the engine compacts it: a full
+/// file would crowd its context. The rest stays in the file for the bot to read.
 pub(crate) const PROMPT_LIMIT: usize = 8 * 1024;
 pub const SHARED_LIMIT: usize = 8 * 1024;
 const NEAR_LIMIT: usize = 6 * 1024;
@@ -182,7 +182,7 @@ pub(crate) fn guide(name: &str, projects: Option<&FsPath>) -> String {
 "
     )
 }
-fn setting(c: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
+pub(crate) fn setting(c: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
     c.query_row("SELECT value FROM app_settings WHERE key=?1", [key], |r| {
         r.get(0)
     })

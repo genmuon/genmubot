@@ -887,6 +887,8 @@ impl TurnInput {
             feedback,
             resume_disk: disk,
         };
+        // After a compaction the session holds only the engine's summary of what it was told.
+        let resumed = resumed && !compacted_since_last_turn(c, task).unwrap_or(false);
         input.read_notes(a, c, bot, task, resumed);
         input
     }
@@ -915,6 +917,48 @@ impl TurnInput {
         if !resumed {
             self.resume_disk = None;
         }
+    }
+
+    /// The connector directory to hand this attempt's engine, which puts it in front of the prompt.
+    /// On the Claude Code and Codex CLIs it rides like the notes, once a session and again when it
+    /// changes, because they report a compaction (`compacted_since_last_turn`). The built-in HTTP
+    /// runners and the other CLIs report none, so they are handed it every turn.
+    /// Known limit: direct `codex exec` runs report none either, so after one compacts, the
+    /// directory is back only when it changes.
+    pub(crate) fn connector_directory<'d>(
+        &self,
+        c: &Connection,
+        bot: &str,
+        task: &str,
+        engine: &str,
+        api_session: bool,
+        directory: Option<&'d str>,
+    ) -> Option<&'d str> {
+        use sha2::Digest;
+        let text = directory?;
+        if api_session || !matches!(engine, "claude" | "codex") {
+            return Some(text);
+        }
+        let thread = bot_workbench::thread_of(c, task).unwrap_or_default();
+        let key = if thread.is_empty() {
+            format!("connectors_seen:{bot}")
+        } else {
+            format!("connectors_seen:{bot}#{thread}")
+        };
+        let hash = format!("{:x}", sha2::Sha256::digest(text));
+        // The disk snapshot stays while the session still holds what it was told: it is resumed,
+        // the engine has not compacted it since, and no takeover started over.
+        if self.resume_disk.is_some()
+            && memory::setting(c, &key)
+                .ok()
+                .flatten()
+                .is_some_and(|seen| seen == hash)
+        {
+            return None;
+        }
+        // Unsaved, it is simply told again next turn.
+        let _ = settings::set(c, &key, &hash);
+        Some(text)
     }
 
     pub(crate) fn render(
@@ -947,6 +991,30 @@ impl TurnInput {
         ]
         .concat()
     }
+}
+
+/// Whether the engine compacted the session in the tab's last turn that ran: Claude Code's
+/// `compact_boundary`, or a `context_compaction` item Codex finished. The notes ride on a session's
+/// first message, and a compaction keeps only the engine's own summary of them.
+/// Known limit: Cursor, Antigravity, OpenCode and direct `codex exec` runs report no compaction.
+/// Only the newest turn that ran is read, so one that ended before its engine read the prompt, say
+/// stopped at once, hides a compaction in the turn before it. A compaction line past a turn's save
+/// budget (`runner::stream`) is never saved.
+fn compacted_since_last_turn(c: &Connection, task: &str) -> rusqlite::Result<bool> {
+    c.prepare_cached(&format!(
+        "SELECT EXISTS(SELECT 1 FROM events e INDEXED BY events_task_cursor
+           WHERE e.task_id=(SELECT t.id FROM tasks n JOIN tasks t ON t.bot_id=n.bot_id AND t.id<>n.id
+               WHERE n.id=?1 AND {}={} AND EXISTS(SELECT 1 FROM events r INDEXED BY events_task_cursor
+                   WHERE r.task_id=t.id AND r.kind='running')
+               ORDER BY t.created_at DESC,t.rowid DESC LIMIT 1)
+           AND e.kind='output' AND CASE json_extract(e.data,'$.type')
+               WHEN 'system' THEN json_extract(e.data,'$.subtype')='compact_boundary'
+               WHEN 'item.completed' THEN json_extract(e.data,'$.item.type')='context_compaction'
+           END)",
+        bot_workbench::threads::of("t.id"),
+        bot_workbench::threads::of("n.id"),
+    ))?
+    .query_row([task], |r| r.get(0))
 }
 
 #[cfg(test)]
@@ -2327,6 +2395,15 @@ async fn run_turn_engine_loop(
                 }
                 now.connector_directory = Some(&directory);
             }
+            // Known limit: a run that then loses its tools (`runner_notice`) still counts it as told.
+            now.connector_directory = input.connector_directory(
+                &a.db(),
+                bot,
+                id,
+                engine,
+                plan.api_session,
+                now.connector_directory,
+            );
         }
         engine_ran = true;
         let run = |sink| {
