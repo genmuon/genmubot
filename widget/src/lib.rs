@@ -8,6 +8,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub mod reply;
+
 pub const PRELUDE: &str = include_str!("../prelude.js");
 /// Code a bot may save.
 pub const CODE_LIMIT: usize = 256 * 1024;

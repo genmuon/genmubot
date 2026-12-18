@@ -223,7 +223,9 @@ pub fn render_thread_markdown(
                         turns.push(ExportTurn::BotSpoken {
                             speaker,
                             ts,
-                            body: crate::upgrade::without_secrets(text),
+                            body: crate::upgrade::without_secrets(
+                                &genmubot_widget::reply::readable(text),
+                            ),
                         });
                     }
                 }
@@ -235,7 +237,9 @@ pub fn render_thread_markdown(
                             task_id,
                             speaker,
                             ts,
-                            body: crate::upgrade::without_secrets(text),
+                            body: crate::upgrade::without_secrets(
+                                &genmubot_widget::reply::readable(text),
+                            ),
                         });
                     }
                 }

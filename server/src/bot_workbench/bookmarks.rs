@@ -108,14 +108,14 @@ fn extract_output_text(data: &str) -> Option<String> {
     if v["type"] == "assistant" {
         if let Some(text) = v.pointer("/message/content").and_then(Value::as_str) {
             if !text.trim().is_empty() {
-                return Some(text.to_owned());
+                return Some(genmubot_widget::reply::readable(text).into_owned());
             }
         }
     }
     if v["type"] == "result" && !super::output_failed(&v) {
         if let Some(text) = crate::runner::final_reply("claude", &v) {
             if !text.trim().is_empty() {
-                return Some(text);
+                return Some(crate::search::readable_reply(text));
             }
         }
     }
