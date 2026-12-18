@@ -1,5 +1,6 @@
 //! Choose native continuation or a handoff when the next queued run starts.
 use super::*;
+use crate::bridge_extras::compact_tool_output;
 use std::collections::HashSet;
 
 /// About 12k to 16k tokens, a small part of any engine's window. Cursor and Antigravity get the
@@ -9,6 +10,9 @@ use std::collections::HashSet;
 pub(super) const HANDOFF_LIMIT: usize = 48 * 1024;
 /// Below this the oldest turn that does not fit whole is left out rather than cut to a stub.
 const HANDOFF_PART_MIN: usize = 1024;
+/// A sent prompt can hold a 32,000-byte selection before the message and its file list after it.
+/// A longer prompt keeps its head and tail, so one turn cannot push every older one out.
+const HANDOFF_PROMPT_MAX: usize = 16 * 1024;
 
 /// A turn its owner deleted, which the Bot is to forget. One sent again after it failed only left
 /// the chat (`messages::retried`): the Bot goes on in the session that holds it.
@@ -112,8 +116,9 @@ pub(crate) fn recovery(c: &Connection, tasks: &[String]) -> rusqlite::Result<Str
     Ok(format!("上轮进度（仅作记录，计划不代表执行成功）。继续时先核对回执，更新未完成的步骤，不要重复提交或重试结果不明的写入。\n{}\n", clip(&snapshot.to_string(), 6144)))
 }
 
-/// Newest turns win and stay whole; only the oldest one that fits is cut. The engine taking over
-/// gets them as background, not as requests. Deleted turns are left out.
+/// Each turn as the Bot was sent it, with its files, quotes and author. Newest turns win and stay
+/// whole; only the oldest one that fits is cut. The engine taking over gets them as background,
+/// not as requests. Deleted turns are left out.
 pub fn handoff(c: &Connection, bot: &str, task: &str) -> rusqlite::Result<Option<String>> {
     Ok(handed_off(c, bot, task)?.0)
 }
@@ -124,13 +129,28 @@ fn handed_off(
     bot: &str,
     task: &str,
 ) -> rusqlite::Result<(Option<String>, Vec<String>)> {
+    // The prompt the Bot was sent, else the message (a follow-up has none of its own). A routine
+    // run or check is the message as shown: it was sent with no files or quotes, only a note on
+    // running unattended. A check or group member with nothing to say left the chat
+    // (`routines::settle`) and is no turn.
+    // Known limit: settled runs do not count toward the LIMIT, so when a tab's turns neither
+    // reach 100 nor fill the budget, this walks every task of the Bot, as turns in other tabs
+    // already make it do (about 8 ms per 10,000 tasks in a debug build). Scan a capped
+    // newest-first subquery if it shows in timings.
     let mut q = c.prepare_cached(&format!(
-        "SELECT t.id,t.prompt,x.provider,m.origin,t.status,
-                m.author IS (SELECT author FROM bot_messages WHERE task_id=?2) AS same_author
+        "SELECT t.id,CASE WHEN m.origin IN ('routine','quiet') THEN t.prompt
+                     ELSE COALESCE(NULLIF(p.prompt,''),t.prompt) END,
+                x.provider,m.origin,t.status,
+                m.author IS (SELECT author FROM bot_messages WHERE task_id=?2) AS same_author,
+                m.continuation_reason IS 'follow_up' AND NOT EXISTS(SELECT 1 FROM forgotten_turns f
+                    WHERE f.task_id=json_extract(m.payload,'$.follow_up')) AS follow_up
          FROM tasks t JOIN task_context x ON x.task_id=t.id
-         JOIN bot_messages m ON m.task_id=t.id WHERE t.bot_id=?1 AND t.id<>?2
+         JOIN bot_messages m ON m.task_id=t.id
+         LEFT JOIN task_execution_prompts p ON p.task_id=t.id WHERE t.bot_id=?1 AND t.id<>?2
          AND t.status NOT IN ('queued','running') AND m.origin<>'notice'
          AND NOT EXISTS(SELECT 1 FROM forgotten_turns f WHERE f.task_id=t.id)
+         AND NOT (m.origin IN ('quiet','room') AND t.status='completed'
+             AND NOT EXISTS(SELECT 1 FROM bot_chat_entries e WHERE e.task_id=t.id))
          AND {}={} ORDER BY t.created_at DESC,t.rowid DESC LIMIT 100",
         super::threads::of("t.id"),
         super::threads::of("?2"),
@@ -173,11 +193,13 @@ fn handed_off(
             // Never walk past a completed compaction boundary into pre-compaction turns.
             break;
         }
-        let prompt = row.get_ref(1)?.as_str()?;
+        let prompt = compact_tool_output(row.get_ref(1)?.as_str()?, HANDOFF_PROMPT_MAX);
         let status = row.get_ref(4)?.as_str()?;
         let mut state = String::new();
         if status == "interrupted" {
             state.push_str("[执行中断，结果未确认。继续前请先核对进度，避免重复提交。]\n");
+        } else if status == "failed" {
+            state.push_str("[执行失败，结果未确认。继续前请先核对进度，避免重复提交。]\n");
         }
         if turns.is_empty()
             && retries.is_empty()
@@ -186,7 +208,21 @@ fn handed_off(
         {
             state.push_str(&recovery(c, std::slice::from_ref(&id))?);
         }
-        let turn = format!("{state}用户：{prompt}\n助手：{reply}\n\n");
+        // A follow-up went into the turn it was sent during; that turn's reply answers it. Once
+        // that turn is deleted or sent again, the follow-up is a message of its own.
+        // Known limit: the label names the turn above, which is another one when a message
+        // queued during that turn sorts between them or the budget leaves that turn out.
+        let follow_up = row.get::<_, bool>("follow_up")?;
+        let render = |prompt: &str, reply: &str| {
+            if follow_up {
+                format!("{state}用户（上一轮进行中的补充，已并入上面那一轮）：{prompt}\n\n")
+            } else if status == "failed" {
+                format!("{state}用户：{prompt}\n助手（出错）：{reply}\n\n")
+            } else {
+                format!("{state}用户：{prompt}\n助手：{reply}\n\n")
+            }
+        };
+        let turn = render(&prompt, &reply);
         let left = HANDOFF_LIMIT - used;
         if turn.len() <= left {
             used += turn.len();
@@ -196,11 +232,12 @@ fn handed_off(
         }
         if left >= HANDOFF_PART_MIN {
             carried.push(id);
-            let half = left.saturating_sub(state.len() + 32) / 2;
-            turns.push(format!(
-                "{state}用户：{}\n助手：{}\n\n",
-                clip(prompt, half),
-                clip(&reply, half)
+            // What the labels leave, split between the prompt and the reply (`clip` adds an
+            // ellipsis of 3 bytes).
+            let half = left.saturating_sub(render("", "").len() + 3) / 2;
+            turns.push(render(
+                &compact_tool_output(&prompt, half),
+                &clip(&reply, half),
             ));
         }
         break;
