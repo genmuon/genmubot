@@ -589,6 +589,114 @@ fn deduplicated_chat_prepare_matches_embedded_task_output_and_parks_bounded_entr
             .is_some()
     );
 }
+
+/// Entry `id` was written `id` seconds into the day, so a later entry is newer.
+fn written_at(id: i64) -> String {
+    format!(
+        "2026-12-18T{:02}:{:02}:{:02}Z",
+        10 + id / 3600,
+        id / 60 % 60,
+        id % 60
+    )
+}
+
+/// The prompt that starts `task`, as the server sends it.
+fn asked(id: i64, task: &str) -> Value {
+    json!({"id":id,"task_id":task,"kind":"user_message","origin":"user",
+        "content":format!("Question for {task}"),"created_at":written_at(id),"event":null})
+}
+
+/// A slimmed engine output of `task`, as the server sends it.
+fn engine_output(id: i64, task: &str, data: Value) -> Value {
+    json!({"id":id,"task_id":task,"kind":"task_event","origin":"user","created_at":written_at(id),
+        "event":{"id":id,"task_id":task,"kind":"output","created_at":written_at(id),"data":data}})
+}
+
+fn streamed(id: i64, task: &str, frame: Value) -> Value {
+    engine_output(id, task, json!({"type":"stream_event","event":frame}))
+}
+
+/// `turns` finished turns, a prompt and a final reply each, then the prompt of `current`.
+fn history_then_prompt(turns: usize) -> Vec<Value> {
+    let mut entries: Vec<Value> = (0..turns as i64)
+        .flat_map(|turn| {
+            let task = format!("done-{turn}");
+            let reply = json!({"type":"assistant","message":{"id":format!("reply-{turn}"),
+                "content":[{"type":"text","text":format!("Answer {turn}")}]}});
+            [
+                asked(2 * turn + 1, &task),
+                engine_output(2 * turn + 2, &task, reply),
+            ]
+        })
+        .collect();
+    entries.push(asked(entries.len() as i64 + 1, "current"));
+    entries
+}
+
+fn turn_tasks(turns: usize, status: &str) -> Value {
+    (0..turns)
+        .map(|turn| json!({"id":format!("done-{turn}"),"bot_id":"b","status":"completed"}))
+        .chain([json!({"id":"current","bot_id":"b","status":status})])
+        .collect()
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(48))]
+
+    /// Parking keeps a running turn whole from its prompt on, however long its reply, so it
+    /// comes back as it was. Otherwise the newest MAX_PARKED_ENTRIES entries stay, as before.
+    #[test]
+    fn a_parked_running_reply_keeps_its_prompt_and_partial_text(
+        turns in 0usize..150,
+        frames in 0usize..1000,
+        running in proptest::prelude::any::<bool>(),
+    ) {
+        let mut entries = history_then_prompt(turns);
+        let start = entries.len() - 1;
+        let words = (0..frames).map(|word| {
+            json!({"type":"content_block_delta","index":0,
+                "delta":{"type":"text_delta","text":format!("w{word} ")}})
+        });
+        let block = json!({"type":"text","text":""});
+        for frame in [
+            json!({"type":"message_start","message":{"id":"live"}}),
+            json!({"type":"content_block_start","index":0,"content_block":block}),
+        ]
+        .into_iter()
+        .chain(words)
+        {
+            entries.push(streamed(entries.len() as i64 + 1, "current", frame));
+        }
+        let total = entries.len();
+        let status = if running { "running" } else { "completed" };
+        let mut chat = chat_with(json!([]), turn_tasks(turns, status), total as i64);
+        // One entry per frame, as older pages and long tool runs still leave them.
+        chat.entries = entries;
+        let current = |messages: Vec<Value>| {
+            messages
+                .into_iter()
+                .filter(|message| message["task_id"] == "current")
+                .collect::<Vec<_>>()
+        };
+        let before = current(chat.prepare("b", None, false).messages);
+        let spoken = before.iter().any(|message| {
+            message["role"] == "assistant"
+                && message["text"].as_str().is_some_and(|text| text.starts_with("w0"))
+        });
+        proptest::prop_assert_eq!(spoken, frames > 0);
+        chat.trim_for_park();
+        let kept = chat.entries.len();
+        if running {
+            proptest::prop_assert_eq!(kept, (total - start).max(total.min(MAX_PARKED_ENTRIES)));
+            let after = current(chat.prepare("b", None, false).messages);
+            proptest::prop_assert!(after.iter().any(|message| message["role"] == "user"));
+            proptest::prop_assert_eq!(after, before);
+        } else {
+            proptest::prop_assert_eq!(kept, total.min(MAX_PARKED_ENTRIES));
+        }
+    }
+}
+
 #[test]
 fn evict_thread_drops_closed_parked_chat_and_prunes_sibling_thread_lists() {
     let mut cache = ChatCache::default();
@@ -663,6 +771,147 @@ fn history_and_replayed_entries_preserve_the_live_deletion_cursor() {
         chat.path("b", None, false).unwrap(),
         "/bots/b/chat?after=40&forgotten_after=last"
     );
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+
+    /// A block's adjacent deltas fold into one entry as forward pages arrive, however the frames
+    /// are split into pages, replayed or read back from a chat opened mid-reply, and the chat
+    /// renders exactly as with one entry per frame.
+    #[test]
+    fn folded_deltas_render_the_same_chat_as_one_frame_per_page(
+        turns in 0usize..4,
+        messages in proptest::collection::vec(
+            proptest::collection::vec(
+                (
+                    0usize..3,
+                    proptest::collection::vec(
+                        proptest::sample::select(
+                            vec!["Hello", " ", "world", "\n", "café", "😀"],
+                        ),
+                        0..30,
+                    ),
+                ),
+                1..4,
+            ),
+            1..4,
+        ),
+        opened in proptest::prelude::any::<proptest::sample::Index>(),
+        latest in 1usize..40,
+        pages in proptest::collection::vec(
+            (0usize..8, 1usize..40, proptest::prelude::any::<bool>()),
+            1..30,
+        ),
+        receipt in proptest::option::of(proptest::prelude::any::<proptest::sample::Index>()),
+        running in proptest::prelude::any::<bool>(),
+    ) {
+        let mut all = history_then_prompt(turns);
+        // The block each entry is a delta of, if any.
+        let mut deltas = vec![None; all.len()];
+        for (message, blocks) in messages.iter().enumerate() {
+            // A running reply is still writing the last block of its last message.
+            let live = running && message + 1 == messages.len();
+            let start = json!({"type":"message_start","message":{"id":format!("m{message}")}});
+            let mut frames = vec![start];
+            for (index, (kind, words)) in blocks.iter().enumerate() {
+                let tool = format!("tool-{message}-{index}");
+                let (block, delta) = match kind {
+                    0 => (json!({"type":"text","text":""}), "text_delta"),
+                    1 => (json!({"type":"thinking"}), "thinking_delta"),
+                    _ => (json!({"type":"tool_use","id":tool,"name":"Read"}), "input_json_delta"),
+                };
+                frames.push(
+                    json!({"type":"content_block_start","index":index,"content_block":block}),
+                );
+                for word in words {
+                    let mut delta = json!({"type":delta});
+                    if *kind == 0 {
+                        delta["text"] = json!(word);
+                    }
+                    frames.push(json!({"type":"content_block_delta","index":index,"delta":delta}));
+                }
+                if !live || index + 1 < blocks.len() {
+                    frames.push(json!({"type":"content_block_stop","index":index}));
+                }
+            }
+            if !live {
+                frames.extend([json!({"type":"message_delta"}), json!({"type":"message_stop"})]);
+            }
+            for frame in frames {
+                let delta = frame["type"] == "content_block_delta";
+                deltas.push(delta.then(|| (message, frame["index"].clone())));
+                all.push(streamed(all.len() as i64 + 1, "current", frame));
+            }
+        }
+        // The server may attach the turn's memory receipt to any entry of a page.
+        if let Some(at) = receipt.map(|at| at.index(all.len())) {
+            all[at]["memory_receipt"] = json!({"memory_updated":true});
+            deltas[at] = None;
+        }
+        let tasks = turn_tasks(turns, if running { "running" } else { "completed" });
+        let last = all.len() as i64;
+        let mut reference = chat_with(json!([]), tasks.clone(), last);
+        reference.entries = all.clone();
+        let id = |at: usize| all[at]["id"].as_i64().unwrap();
+        let read = |from: usize, to: usize| {
+            let mut answer = page(json!(all[from..to]), tasks.clone(), id(to - 1));
+            answer["older"] = (from > 0).into();
+            answer
+        };
+        // The chat opens on the newest entries so far, then reads older pages back and newer
+        // ones forward. A forward page may reach back over entries already merged, as a
+        // replayed read does.
+        let open = opened.index(all.len()) + 1;
+        let start = open.saturating_sub(latest);
+        let (mut first, mut merged) = (start, open);
+        let mut chat = Chat::default();
+        chat.merge(read(start, open), false).unwrap();
+        let mut steps = pages.into_iter();
+        while chat.older || merged < all.len() {
+            // Once the random pages run out, whole pages read the rest, older ones first.
+            let (back, len, older) = steps.next().unwrap_or((0, all.len(), true));
+            if older && chat.older {
+                // A folded delta keeps its first frame's ID, so no older page repeats a frame.
+                let before = format!("/bots/b/chat?before={}&history_only=true", id(first));
+                proptest::prop_assert_eq!(chat.path("b", None, true), Some(before));
+                proptest::prop_assert_eq!(chat.prepare("b", None, false).older, Some(id(first)));
+                let to = first;
+                first = first.saturating_sub(len);
+                chat.merge(read(first, to), true).unwrap();
+            } else {
+                let from = merged.saturating_sub(back);
+                let to = (from + len).min(all.len());
+                if from < to {
+                    chat.merge(read(from, to), false).unwrap();
+                    merged = merged.max(to);
+                }
+            }
+        }
+        let (want, got) = (reference.prepare("b", None, false), chat.prepare("b", None, false));
+        let said = |messages: &[Value]| {
+            messages
+                .iter()
+                .filter(|message| message["role"] == "assistant" && message["task_id"] == "current")
+                .filter_map(|message| message["text"].as_str())
+                .collect::<String>()
+        };
+        let hello = messages
+            .iter()
+            .flatten()
+            .any(|(kind, words)| *kind == 0 && words.contains(&"Hello"));
+        proptest::prop_assert_eq!(said(&want.messages).contains("Hello"), hello);
+        proptest::prop_assert_eq!(&got.messages, &want.messages);
+        proptest::prop_assert_eq!(&got.heard, &want.heard);
+        proptest::prop_assert_eq!(&got.thinking, &want.thinking);
+        proptest::prop_assert_eq!((got.running, got.older), (want.running, want.older));
+        proptest::prop_assert_eq!(got.ui_fingerprint, want.ui_fingerprint);
+        // Older pages keep one entry per frame. Read forward, a run of a block's deltas is one.
+        let mut runs = deltas[start..].to_vec();
+        runs.dedup_by(|delta, kept| delta.is_some() && delta == kept);
+        proptest::prop_assert_eq!(chat.entries.len(), start + runs.len());
+        proptest::prop_assert_eq!(chat.cursor, last);
+    }
 }
 
 #[test]
