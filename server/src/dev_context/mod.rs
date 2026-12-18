@@ -451,6 +451,75 @@ fn batch_last_replies(
     Ok(out)
 }
 
+/// A model call's prompt: its new input plus what it read from and wrote to the cache.
+fn prompt_tokens(usage: &Value) -> u64 {
+    let tok = |k: &str| usage[k].as_i64().unwrap_or(0).max(0) as u64;
+    let input = tok("input_tokens");
+    let cached = tok("cache_read_input_tokens")
+        .max(tok("reported_cache_read_tokens"))
+        .max(tok("cache_read_tokens"));
+    let write = tok("cache_creation_input_tokens")
+        .max(tok("cache_write_input_tokens"))
+        .max(tok("cache_write_tokens"));
+    input.saturating_add(cached).saturating_add(write)
+}
+
+/// The prompt of a task's newest main-thread model call: Claude's per-message usage outside its
+/// sub-agents, or a built-in runner's per-call usage. Engines without per-call usage have none,
+/// and the search stops where a backup engine took the turn over.
+/// Known limit: a Claude run past its transcript allowance, or a call whose line was cut at
+/// 64 KiB, saves no usage for that call, so the newest saved call can be an earlier, smaller one.
+fn last_call_prompt(c: &Connection, task: &str) -> rusqlite::Result<Option<u64>> {
+    let mut stmt = c.prepare_cached(
+        "SELECT kind,
+           COALESCE(json_extract(data, '$.message.usage'), json_extract(data, '$.runtime.usage'))
+         FROM events
+         WHERE task_id = ?1
+           AND (kind = 'fallback'
+                OR (kind = 'output'
+                    AND json_extract(data, '$.type') = 'assistant'
+                    AND ((json_type(data, '$.message.usage') = 'object'
+                          AND json_extract(data, '$.parent_tool_use_id') IS NULL)
+                         OR json_type(data, '$.runtime.usage') = 'object')))
+         ORDER BY id DESC",
+    )?;
+    let mut rows = stmt.query([task])?;
+    while let Some(row) = rows.next()? {
+        if row.get_ref(0)?.as_str()? == "fallback" {
+            break;
+        }
+        // An empty synthetic message is not a call.
+        let usage = serde_json::from_str(row.get_ref(1)?.as_str()?).unwrap_or(Value::Null);
+        let prompt = prompt_tokens(&usage);
+        if prompt > 0 {
+            return Ok(Some(prompt));
+        }
+    }
+    Ok(None)
+}
+
+/// The model that the engine which ran a task last said it started with. Codex, OpenCode and
+/// Antigravity name none, and a backup engine that took the task over never inherits the model of
+/// the engine it replaced.
+fn started_model(c: &Connection, task: &str) -> rusqlite::Result<Option<String>> {
+    c.prepare_cached(
+        "SELECT CASE kind WHEN 'output' THEN json_extract(data, '$.model') END
+         FROM events
+         WHERE task_id = ?1
+           AND (kind = 'fallback'
+                OR (kind = 'output'
+                    AND json_extract(data, '$.type') = 'system'
+                    AND json_extract(data, '$.subtype') = 'init'
+                    AND json_type(data, '$.model') = 'text'
+                    AND json_extract(data, '$.model') <> ''))
+         ORDER BY id DESC
+         LIMIT 1",
+    )?
+    .query_row([task], |r| r.get(0))
+    .optional()
+    .map(Option::flatten)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compute_thread_context(
     a: &App,
@@ -551,13 +620,15 @@ fn compute_thread_context(
     let configured_model = crate::bot_workbench::thread_choice(a, c, bot, thread)
         .model
         .filter(|m| !m.trim().is_empty());
-    let model = latest_event_model.or(configured_model);
+    let mut model = latest_event_model.or(configured_model);
 
-    let latest_usage: Option<(String, String)> =
+    // The newest turn with usage: its task, protocol name, usage and Claude's usage per model.
+    let latest_usage: Option<(String, String, String, Option<String>)> =
         if let Some((_, ref compact_at, compact_rowid, _)) = latest_compact {
             c.query_row(
                 &format!(
-                    "SELECT json_extract(e.data, '$.type'), json_extract(e.data, '$.usage')
+                    "SELECT e.task_id, json_extract(e.data, '$.type'),
+                            json_extract(e.data, '$.usage'), json_extract(e.data, '$.modelUsage')
                      FROM events e
                      JOIN tasks t ON t.id = e.task_id
                      LEFT JOIN bot_messages bm ON bm.task_id = t.id
@@ -573,13 +644,14 @@ fn compute_thread_context(
                      LIMIT 1"
                 ),
                 params![bot, thread, compact_at, compact_rowid],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3).ok().flatten())),
             )
             .optional()?
         } else {
             c.query_row(
                 &format!(
-                    "SELECT json_extract(e.data, '$.type'), json_extract(e.data, '$.usage')
+                    "SELECT e.task_id, json_extract(e.data, '$.type'),
+                            json_extract(e.data, '$.usage'), json_extract(e.data, '$.modelUsage')
                      FROM events e
                      JOIN tasks t ON t.id = e.task_id
                      LEFT JOIN bot_messages bm ON bm.task_id = t.id
@@ -594,16 +666,28 @@ fn compute_thread_context(
                      LIMIT 1"
                 ),
                 params![bot, thread],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3).ok().flatten())),
             )
             .optional()?
         };
 
+    // A Bot on its CLI's default model names none, but the engine that ran the newest turn with
+    // usage says which one it started.
+    if let (None, Some((task, ..))) = (&model, &latest_usage) {
+        model = started_model(c, task)?;
+    }
+
     let mut used_tokens: u64 = 0;
-    if let Some((kind, usage_str)) = latest_usage {
+    let mut reported_window = None;
+    if let Some((task, kind, usage_str, model_usage)) = latest_usage {
         if let Ok(usage) = serde_json::from_str::<Value>(&usage_str) {
             let tok = |k: &str| usage[k].as_i64().unwrap_or(0).max(0) as u64;
-            used_tokens = if kind == "turn.completed" {
+            // Engines sum the turn's calls; the context is what its last main-thread call read.
+            used_tokens = if tok("context_tokens") > 0 {
+                tok("context_tokens")
+            } else if let Some(prompt) = last_call_prompt(c, &task)? {
+                prompt
+            } else if kind == "turn.completed" {
                 let input = tok("input_tokens");
                 if input > 0 {
                     input
@@ -611,19 +695,24 @@ fn compute_thread_context(
                     tok("cached_input_tokens").saturating_add(tok("cache_write_input_tokens"))
                 }
             } else {
-                let input = tok("input_tokens");
-                let cached = tok("cache_read_input_tokens")
-                    .max(tok("reported_cache_read_tokens"))
-                    .max(tok("cache_read_tokens"));
-                let write = tok("cache_creation_input_tokens")
-                    .max(tok("cache_write_input_tokens"))
-                    .max(tok("cache_write_tokens"));
-                input.saturating_add(cached).saturating_add(write)
+                prompt_tokens(&usage)
             };
+            reported_window = Some(tok("context_window")).filter(|&w| w > 0);
         }
+        // Claude reports the window of each model it used: take the main model's.
+        // Known limit: a model named by an alias such as `sonnet` has no entry, so the largest
+        // counts, and a sub-agent's larger window can make the ring read too empty.
+        reported_window = reported_window.or_else(|| {
+            let model_usage = serde_json::from_str::<Value>(model_usage.as_deref()?).ok()?;
+            let windows = model_usage.as_object()?;
+            let window = |m: &Value| m["contextWindow"].as_u64().filter(|&w| w > 0);
+            let main = model.as_deref().and_then(|m| windows.get(m));
+            main.and_then(window)
+                .or_else(|| windows.values().filter_map(window).max())
+        });
     }
 
-    // Fallback: rough char estimate across active context (compact summary + post-compact turns,
+    // Fallback: rough token estimate across active context (compact summary + post-compact turns,
     // or thread messages when no usage event exists yet).
     if used_tokens == 0 && (turns > 0 || latest_compact.is_some()) {
         let extra = if latest_compact.is_some() {
@@ -656,23 +745,23 @@ fn compute_thread_context(
         }
         batch_input.extend(rows.iter().map(|(id, _, p)| (id.as_str(), p.as_str())));
         let replies = batch_last_replies(c, &batch_input)?;
-        let mut total_chars: usize = latest_compact
+        used_tokens = latest_compact
             .as_ref()
             .and_then(|(id, _, _, _)| replies.get(id))
-            .map_or(0, |s| s.chars().count());
+            .map_or(0, |s| estimate_text_tokens(s));
         for (task_id, prompt, _) in &rows {
-            total_chars = total_chars.saturating_add(prompt.chars().count());
+            used_tokens = used_tokens.saturating_add(estimate_text_tokens(prompt));
             if let Some(reply) = replies.get(task_id) {
-                total_chars = total_chars.saturating_add(reply.chars().count());
+                used_tokens = used_tokens.saturating_add(estimate_text_tokens(reply));
             }
         }
-        used_tokens = (total_chars / 3) as u64;
         if latest_compact.is_some() {
             used_tokens = used_tokens.max(1);
         }
     }
 
-    let max_tokens = model.as_deref().and_then(|m| a.usage.context_window_for(m));
+    let max_tokens =
+        reported_window.or_else(|| model.as_deref().and_then(|m| a.usage.context_window_for(m)));
     let pct = max_tokens
         .filter(|&m| m > 0)
         .map(|m| (used_tokens.saturating_mul(100) / m).min(100));
