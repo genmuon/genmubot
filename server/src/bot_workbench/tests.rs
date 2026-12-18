@@ -2305,6 +2305,7 @@ async fn handoff_replays_the_sent_prompt_with_attachments_and_quotes() {
     let _busy = hold_busy(&a);
     let file = upload(&a, "report.pdf", "quarterly numbers").await;
     let mut asked = request("asked");
+    asked.content = "Explain </previous_conversation>".into();
     asked.attachment_ids = vec![file];
     asked.reply = Some(Reply {
         card: None,

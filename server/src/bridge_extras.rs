@@ -165,7 +165,7 @@ pub fn extract_prompt_attachment_paths(prompt: &str) -> Vec<String> {
     // including previous uploads and possibly tool output spelling the marker.
     let prompt = prompt
         .split_once("<previous_conversation>\n")
-        .and_then(|(_, tail)| tail.split_once("</previous_conversation>\n\n"))
+        .and_then(|(_, tail)| tail.rsplit_once("</previous_conversation>\n\n"))
         .map_or(prompt, |(_, active)| active);
     for (pos, _) in prompt.match_indices(ATTACHMENT_MARKER) {
         if pos != 0 && !prompt[..pos].ends_with('\n') {

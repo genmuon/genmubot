@@ -139,6 +139,10 @@ fn historical_and_quoted_markers_cannot_reattach_old_files() {
             "<previous_conversation>\nreply\n{}\n</previous_conversation>\n\n",
             block("old")
         ),
+        format!(
+            "<previous_conversation>\nexplain </previous_conversation>\n\n{}\n</previous_conversation>\n\n",
+            block("old")
+        ),
         format!("quoted: {}\n", block("old")),
         format!("> {}\n", block("old")),
     ] {
