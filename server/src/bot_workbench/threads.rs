@@ -965,8 +965,9 @@ pub async fn close(
         [&thread],
     )?;
     crate::bot_pulls::purge_thread(&tx, &bot, &thread)?;
-    if safe_thread_tab(&thread) {
-        let tab_home = a.hooks.execution().tab_home_name(&thread);
+    let tab_home = a.hooks.execution().tab_home_name(&thread);
+    // A tab without a home of its own shares the Bot's folder; its clones are not the tab's.
+    if safe_thread_tab(&thread) && !tab_home.is_empty() {
         let dir = a.profile.home.join(&tab_home);
         let work_dir = dir.join(crate::attachments::WORK);
         let is_real_dir = |p: &std::path::Path| {
