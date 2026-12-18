@@ -469,6 +469,37 @@ fn assistant_reply_cards_and_their_rows_cannot_be_dragged_like_widgets() {
 }
 
 #[test]
+fn a_reply_card_that_cannot_be_drawn_shows_code_to_developers_and_a_note_to_everyone_else() {
+    let note = crate::theme::tr("卡片没能显示");
+    let card = r#"{"t":"card","p":{"title":"Reply chart"},"c":[{"t":"rows","c":[{"t":"row","p":{"title":"Chart row","value":"42"}}]}]}"#;
+    for source in [card, r#"{"type":"card","props":{}}"#, "not json"] {
+        for developer in [false, true] {
+            for streaming in [false, true] {
+                let mut s = state();
+                s.developer = developer;
+                s.messages[0]["text"] = json!(format!("```genmubot-card\n{source}\n```"));
+                s.messages[0]["streaming"] = json!(streaming);
+                let rt = runtime(s, (1280.0, 860.0));
+                let case = format!("{source} developer={developer} streaming={streaming}");
+                let (drawn, code, noted) = (
+                    rt.shows("Reply chart"),
+                    rt.shows("genmubot-card") || rt.shows(source),
+                    rt.shows(&note),
+                );
+                let expected = if source == card {
+                    (true, false, false)
+                } else if streaming {
+                    (false, false, false)
+                } else {
+                    (false, developer, !developer)
+                };
+                assert_eq!((drawn, code, noted), expected, "{case}");
+            }
+        }
+    }
+}
+
+#[test]
 fn a_grids_short_last_row_keeps_step_and_a_legend_value_goes_under_its_name() {
     let rt = widget_runtime(
         json!({"id":"w","name":"格","version":"v1"}),

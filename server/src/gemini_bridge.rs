@@ -1659,6 +1659,7 @@ impl ProviderAdapter for GeminiAdapter {
                         finish_reason: None,
                     },
                     tool_calls: Vec::new(),
+                    truncated: false,
                 });
             }
 
@@ -1705,6 +1706,7 @@ impl ProviderAdapter for GeminiAdapter {
                 })
             });
 
+            let truncated = assembler.finish_reason.as_deref() == Some("MAX_TOKENS");
             Ok(AdapterStep {
                 step_usage,
                 stream_error: None,
@@ -1717,6 +1719,7 @@ impl ProviderAdapter for GeminiAdapter {
                     finish_reason: assembler.finish_reason,
                 },
                 tool_calls,
+                truncated,
             })
         })
     }

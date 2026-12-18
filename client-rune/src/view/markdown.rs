@@ -738,15 +738,20 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
                     built
                 }
             }
-            // A Bot's chart or figures, drawn with the widget parts; JSON that is not a card yet
-            // waits while it streams and shows as code once it is done.
+            // A Bot's chart or figures, drawn with the widget parts. JSON that is not a card shows
+            // nothing while the reply streams; once it is done, a developer sees the code and
+            // anyone else a note.
             Segment::Code(code) if reply && code.language == super::widget::REPLY_CARD => {
                 if let Some(card) = super::widget::reply_card(s, k, code.source()) {
                     card
-                } else if streaming || !s.developer {
+                } else if streaming {
                     el()
-                } else {
+                } else if s.developer {
                     code.markdown(s, k, message_key)
+                } else {
+                    text(tr("卡片没能显示"))
+                        .font(font(k, 13.0, 400.0))
+                        .color(k.c.text_muted)
                 }
             }
             Segment::Code(code) => code.markdown(s, k, message_key),

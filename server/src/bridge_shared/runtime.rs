@@ -1073,8 +1073,8 @@ pub(crate) struct StepOutcome<U> {
     pub(crate) blocks: Vec<ContentBlock>,
     pub(crate) usage: U,
     pub(crate) malformed_tools: BTreeMap<String, String>,
-    /// The reply stopped at the output limit, so its last tool input may be cut.
-    // Known limit: only a cut tool input reports it. A cut text answer is not flagged yet.
+    /// The reply stopped at the output limit: its last tool input may be cut, and a final text
+    /// answer is marked with `stop_reason: "max_tokens"` on the run's result.
     pub(crate) truncated: bool,
 }
 
@@ -2064,6 +2064,8 @@ pub(crate) struct AdapterStep<H> {
     pub(crate) assistant_message: Option<Value>,
     pub(crate) history_step: H,
     pub(crate) tool_calls: Vec<AdapterToolCall>,
+    /// The reply stopped at the output limit ([`StepOutcome::truncated`]).
+    pub(crate) truncated: bool,
 }
 
 pub(crate) struct LoopOpts {
@@ -2297,6 +2299,7 @@ pub(crate) async fn run_agent_turn_loop<A: ProviderAdapter>(
                     .await;
                 return Err(err_text);
             }
+            let cut = step.truncated;
             adapter.record_final_step(step.history_step);
             if opts.persist_session {
                 if let Some(Err(error)) = adapter.save_session_opt(&session_id) {
@@ -2305,15 +2308,18 @@ pub(crate) async fn run_agent_turn_loop<A: ProviderAdapter>(
                 }
             }
             let scrubbed_final = adapter.scrub_final_text(&final_text);
-            sink.emit(&json!({
+            let mut done = json!({
                 "type": "result",
                 "subtype": "success",
                 "is_error": false,
                 "session_id": session_id,
                 "result": scrubbed_final,
                 "usage": total_usage.to_json(api_bridge),
-            }))
-            .await?;
+            });
+            if cut {
+                done["stop_reason"] = json!("max_tokens");
+            }
+            sink.emit(&done).await?;
             return Ok(scrubbed_final);
         }
 

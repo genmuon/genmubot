@@ -777,6 +777,11 @@ fn starter(
                 .a11y_hidden()
                 .opacity(if loading { 0.0 } else { 1.0 })
         }));
+    // In a room the chip only fills the draft (below); say so on hover.
+    // Known limit: hover only, so touch screens never show it; a tap still fills the draft.
+    if s.is_room_selected() {
+        pill = pill.help(tr("点一下放进输入框，补上话题再发"));
+    }
     let title = text(prompt.clone()).font(style).color(k.c.text_base);
     let title = if empty {
         title

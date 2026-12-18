@@ -1270,6 +1270,72 @@ async fn offline_commands_disables_run_command_and_safety_block_returns_error() 
 }
 
 #[tokio::test]
+async fn a_gemini_answer_cut_at_max_tokens_says_so_on_its_result() {
+    for (finish, cut) in [("MAX_TOKENS", true), ("STOP", false)] {
+        let workspace = tempfile::tempdir().unwrap();
+        let sessions = tempfile::tempdir().unwrap();
+        let app = Router::new().route(
+            "/models/{model}",
+            post(move || async move {
+                let c = json!({"candidates":[{"content":{"role":"model","parts":[{"text":"The first half"}]},"finishReason":finish}]});
+                (
+                    [("content-type", "text/event-stream")],
+                    format!("data: {c}\n\n"),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let cli = CliArgs {
+            model: "gemini-2.5-flash".into(),
+            vendor: VendorKind::Google,
+            base_url: format!("http://{addr}"),
+            access: Access::ReadOnly,
+            offline_commands: false,
+            effort: None,
+            resume: None,
+            lease: None,
+            sessions_dir: sessions.path().to_path_buf(),
+            key_file: None,
+        };
+        let mut emitted = Vec::new();
+        run_bridge(
+            cli,
+            "hi".into(),
+            workspace.path().to_path_buf(),
+            "fixture-key".into(),
+            None,
+            &mut |v| {
+                emitted.push(v.clone());
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        server.abort();
+        // The run still succeeds with the words it got; only a cut answer carries the reason.
+        let done = emitted.last().unwrap();
+        assert_eq!(
+            (&done["type"], &done["subtype"], &done["result"]),
+            (
+                &json!("result"),
+                &json!("success"),
+                &json!("The first half")
+            ),
+            "{finish}"
+        );
+        assert_eq!(
+            done.get("stop_reason"),
+            cut.then(|| json!("max_tokens")).as_ref(),
+            "{finish}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn multimodal_attachments_send_inline_data_and_strip_on_session_save() {
     let workspace = tempfile::tempdir().unwrap();
     let sessions = tempfile::tempdir().unwrap();

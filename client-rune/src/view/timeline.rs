@@ -169,7 +169,7 @@ fn system_note(s: &State, message: &Value, k: &Kit) -> El {
         return warning;
     }
     let origin = message["origin"].as_str().unwrap_or("");
-    if origin == "compact" {
+    if origin == "compact" || message["auto_compact"] == true {
         let body_text = message["text"].as_str().unwrap_or("").trim();
         let running = message["running"] == true;
         let label = if running {
@@ -211,6 +211,12 @@ fn system_note(s: &State, message: &Value, k: &Kit) -> El {
                     .truncate()
                     .max_lines(1),
             );
+        // The engine's own compaction shows the same divider, with why on hover.
+        // Known limit: hover only, so touch screens never show why.
+        if message["auto_compact"] == true {
+            let why = tr("对话太长，Bot 自动把前面的内容压缩成了摘要，早先的细节可能记不全");
+            chip = chip.help(why);
+        }
         if can_open {
             chip = chip
                 .role("button")
@@ -1005,7 +1011,11 @@ pub(super) fn message_row_indexed(
             let task_id = task.clone();
             button_off(
                 format!("retry-{task}"),
-                tr("重试"),
+                if m["end_continue"] == true && !room {
+                    tr("继续")
+                } else {
+                    tr("重试")
+                },
                 k,
                 !s.ready || s.busy,
                 move |s| {

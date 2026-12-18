@@ -2678,8 +2678,8 @@ fn upstream_server_errors_and_5xx_explain_service_outage_without_raw_codes() {
     assert!(!note.contains("overloaded_error"), "{note}");
 
     // Claude's catch-all codes name no cause, so its own words decide: a timeout says to check
-    // the network and a spent balance names the spend limit. The bridges' round cap only says
-    // the run did not finish. No code or English line is shown.
+    // the network and a spent balance names the spend limit. The bridges' round cap says the
+    // turn ran out of steps. No code or English line is shown.
     let ended = json!({"message":"CLI did not emit a successful terminal result; inspect persisted events"});
     for (code, said, cause) in [
         (
@@ -2741,15 +2741,27 @@ fn upstream_server_errors_and_5xx_explain_service_outage_without_raw_codes() {
     let note = rows.iter().find(|row| row["failed"] == true).unwrap()["text"]
         .as_str()
         .unwrap();
-    assert_eq!(note, t("执行没有完成", &[]));
+    assert_eq!(
+        note,
+        t(
+            "执行没有完成{0}",
+            &[&format!(
+                "{}{}",
+                t("：", &[]),
+                t("这一轮的步数用完了，可以让 Bot 接着做", &[])
+            )]
+        )
+    );
 }
 
-/// Every wording the CLIs and the HTTP bridges use for a full context, a timeout, a lost
-/// connection, a broken stream or a spent balance becomes a localized cause on CLI and vendor
-/// runs, with or without an HTTP status, and whichever field of the failure carries it.
+/// Every wording the CLIs and the HTTP bridges use for a full context, an output limit, a
+/// timeout, a lost connection, a broken stream or a spent balance becomes a localized cause on
+/// CLI and vendor runs, with or without an HTTP status, and whichever field of the failure
+/// carries it.
 #[test]
 fn every_failure_needle_maps_to_a_localized_cause() {
-    let context = t("上下文接近上限", &[]);
+    let context = t(CONTEXT_FULL, &[]);
+    let too_long = t(web_rules::OUTPUT_LIMIT, &[]);
     let network = t("连不上模型服务，检查网络后重试", &[]);
     let glitch = t("模型服务暂时异常，请稍后重试", &[]);
     let vendor_glitch = t("模型供应商服务暂时异常，请稍后重试或切换其他模型", &[]);
@@ -2758,6 +2770,7 @@ fn every_failure_needle_maps_to_a_localized_cause() {
     let vendor_400 = t("模型供应商无法处理这次请求，请检查所选模型和参数", &[]);
     let known = [
         &context,
+        &too_long,
         &network,
         &glitch,
         &vendor_glitch,
@@ -2781,6 +2794,16 @@ fn every_failure_needle_maps_to_a_localized_cause() {
         "Context window exceeded",
     ];
     let spent = ["Credit balance is too low", "billing_error"];
+    // So does an answer longer than the model writes at once.
+    let cut = [
+        "max_output_tokens",
+        "Claude's response exceeded the 32000 output token maximum. To configure this behavior, set the CLAUDE_CODE_MAX_OUTPUT_TOKENS environment variable.",
+        "Claude's response exceeded the 21333 output token maximum for a request sent without streaming. The CLAUDE_CODE_MAX_OUTPUT_TOKENS environment variable cannot raise this limit.",
+        "Incomplete response returned, reason: max_output_tokens",
+        "stream disconnected before completion: Incomplete response returned, reason: max_output_tokens",
+        "API Error: stream max_output_tokens",
+        "Gemini stopped without a reply (finishReason: MAX_TOKENS)",
+    ];
     // Any other cause yields to an HTTP status: (what was said, on a CLI run, on a vendor run).
     let other = [
         ("Request timed out", &network, &network),
@@ -2837,11 +2860,16 @@ fn every_failure_needle_maps_to_a_localized_cause() {
             ]
         },
     ];
-    let cases = full.iter().chain(&spent).map(|said| (*said, None)).chain(
-        other
-            .iter()
-            .map(|(said, cli, vendor)| (*said, Some((*cli, *vendor)))),
-    );
+    let cases = full
+        .iter()
+        .chain(&spent)
+        .chain(&cut)
+        .map(|said| (*said, None))
+        .chain(
+            other
+                .iter()
+                .map(|(said, cli, vendor)| (*said, Some((*cli, *vendor)))),
+        );
     let mut checked = 0;
     for (said, yields) in cases {
         for vendor in [false, true] {
@@ -2870,6 +2898,7 @@ fn every_failure_needle_maps_to_a_localized_cause() {
                         let reasons = web_rules::ending(&refs).unwrap().reasons;
                         let expected = match (yields, status) {
                             (None, _) if spent.contains(&said) => &spend,
+                            (None, _) if cut.contains(&said) => &too_long,
                             (None, _) => &context,
                             (Some((cli, vendor_cause)), None) => {
                                 if vendor {
@@ -2902,7 +2931,221 @@ fn every_failure_needle_maps_to_a_localized_cause() {
             }
         }
     }
-    assert_eq!(checked, (12 + 2 + 8) * 2 * 4 * 2 * 5);
+    assert_eq!(checked, (12 + 2 + 7 + 8) * 2 * 4 * 2 * 5);
+}
+
+/// A final answer the runner cut at its output limit still completes the turn, and only that
+/// reply says it was cut off: no other stop reason, and no failed run, does. A failed run that
+/// was not capped offers no Continue.
+#[test]
+fn a_cut_answer_says_so_without_failing_the_turn() {
+    let cut = t("回答写到长度上限被截断了，可以让 Bot 接着写", &[]);
+    for stop in [None, Some("end_turn"), Some("max_tokens")] {
+        for completed in [true, false] {
+            let mut result = json!({"type":"result","subtype":"success","is_error":false,"result":"The first half"});
+            if let Some(stop) = stop {
+                result["stop_reason"] = json!(stop);
+            }
+            let end = if completed {
+                event(5, "t", "completed", json!({}))
+            } else {
+                event(
+                    5,
+                    "t",
+                    "failed",
+                    json!({"message":"CLI did not emit a successful terminal result; inspect persisted events"}),
+                )
+            };
+            let rows = bubbles(
+                &[
+                    prompt(1, "t", "Write it all"),
+                    event(2, "t", "running", json!({"provider":"api"})),
+                    assistant(3, "t", "The first half"),
+                    output(4, "t", result),
+                    end,
+                ],
+                &[],
+            );
+            let case = format!("{stop:?} completed={completed}");
+            let reply = rows
+                .iter()
+                .find(|row| row["id"] == "reply:t:0")
+                .unwrap_or_else(|| panic!("{case}: {rows:?}"));
+            assert_eq!(reply["text"], "The first half", "{case}");
+            if stop == Some("max_tokens") && completed {
+                assert_eq!(reply["end_note"], json!(cut), "{case}");
+                assert_eq!(reply["failed"], false, "{case}");
+                assert_eq!(reply["retryable"], false, "{case}");
+            } else if completed {
+                assert!(reply["end_note"].is_null(), "{case}: {reply:?}");
+                assert_ne!(reply["failed"], true, "{case}");
+            } else {
+                assert_ne!(reply["end_note"], json!(cut), "{case}");
+                assert_eq!(reply["failed"], true, "{case}");
+                // Only a run stopped at the round cap offers Continue.
+                assert_ne!(reply["end_continue"], true, "{case}");
+            }
+        }
+    }
+}
+
+/// A run the built-in runner stopped at its round cap says the turn ran out of steps and marks
+/// its reply to carry on, on the owner's latest or older turn and on a room member's.
+#[test]
+fn a_capped_run_says_it_ran_out_of_steps_and_offers_continue() {
+    let note = t(
+        "执行没有完成{0}",
+        &[&format!(
+            "{}{}",
+            t("：", &[]),
+            t("这一轮的步数用完了，可以让 Bot 接着做", &[])
+        )],
+    );
+    for latest in [true, false] {
+        for room in [false, true] {
+            // In a room the turn is a member's, apart from the owner's message.
+            let turn = |mut entry: Value, task: &str, status: &str| {
+                if room {
+                    entry["origin"] = json!("room");
+                    entry["task"] = json!({"id":task,"bot_id":"m","status":status});
+                }
+                entry
+            };
+            let mut entries = vec![
+                if room {
+                    prompt(1, "said", "Go on together")
+                } else {
+                    prompt(1, "t", "Tidy up the settings")
+                },
+                turn(
+                    event(2, "t", "running", json!({"provider":"api"})),
+                    "t",
+                    "failed",
+                ),
+                turn(
+                    output(
+                        3,
+                        "t",
+                        json!({"type":"result","subtype":"error_max_turns","is_error":true,"result":"Reached maximum tool loop limit (40 iterations)"}),
+                    ),
+                    "t",
+                    "failed",
+                ),
+                turn(
+                    event(
+                        4,
+                        "t",
+                        "failed",
+                        json!({"message":"CLI did not emit a successful terminal result; inspect persisted events"}),
+                    ),
+                    "t",
+                    "failed",
+                ),
+            ];
+            if !latest {
+                // A later turn of the same member, or the owner's next message.
+                if !room {
+                    entries.push(prompt(5, "u", "Next"));
+                }
+                entries.push(turn(assistant(6, "u", "Done"), "u", "completed"));
+                entries.push(turn(
+                    event(7, "u", "completed", json!({})),
+                    "u",
+                    "completed",
+                ));
+            }
+            let rows = bubbles(&entries, &[]);
+            let case = format!("latest={latest} room={room}");
+            let reply = rows
+                .iter()
+                .find(|row| row["task_id"] == "t" && row["end_note"].is_string())
+                .unwrap_or_else(|| panic!("{case}: {rows:?}"));
+            assert_eq!(reply["end_note"], json!(note), "{case}");
+            assert_eq!(reply["failed"], true, "{case}");
+            assert_eq!(reply["end_continue"], true, "{case}");
+            assert_eq!(reply["retryable"], latest, "{case}");
+        }
+    }
+}
+
+/// Claude Code's `compact_boundary` and Codex's finished `context_compaction` each put one
+/// divider in their turn: under the reply when its prompt shows, before it when the turn is
+/// quiet, and always before the next prompt. Nothing else an engine says does, and the divider
+/// is never a compaction turn of its own.
+#[test]
+fn an_engines_own_compaction_marks_the_chat_once() {
+    let markers = [
+        (
+            json!({"type":"system","subtype":"compact_boundary","compact_metadata":{"trigger":"auto"}}),
+            true,
+        ),
+        (
+            json!({"type":"item.completed","item":{"type":"context_compaction","id":"c"}}),
+            true,
+        ),
+        (
+            json!({"type":"item.started","item":{"type":"context_compaction","id":"c"}}),
+            false,
+        ),
+        (json!({"type":"system","subtype":"init"}), false),
+        (
+            json!({"type":"item.completed","item":{"type":"agent_message","id":"a","text":"Still on it"}}),
+            false,
+        ),
+    ];
+    let mut checked = 0;
+    for (marker, marks) in &markers {
+        for end in ["running", "completed", "failed"] {
+            for quiet in [false, true] {
+                let of_turn = |mut entry: Value| {
+                    entry["origin"] = json!(if quiet { "quiet" } else { "user" });
+                    entry
+                };
+                let mut entries = vec![
+                    of_turn(prompt(1, "t", "Look into it")),
+                    of_turn(event(2, "t", "running", json!({"provider":"claude"}))),
+                    of_turn(output(3, "t", marker.clone())),
+                    of_turn(assistant(4, "t", "Here is what I found")),
+                ];
+                match end {
+                    "completed" => entries.push(of_turn(event(5, "t", "completed", json!({})))),
+                    "failed" => entries.push(of_turn(event(
+                        5,
+                        "t",
+                        "failed",
+                        json!({"message":"CLI did not emit a successful terminal result; inspect persisted events"}),
+                    ))),
+                    _ => {}
+                }
+                entries.push(prompt(6, "next", "And then?"));
+                let rows = bubbles(&entries, if end == "running" { &["t"] } else { &[] });
+                let case = format!("{marker} {end} quiet={quiet}");
+                let at = |found: &dyn Fn(&Value) -> bool| rows.iter().position(found);
+                let dividers = rows
+                    .iter()
+                    .filter(|row| row["auto_compact"] == true)
+                    .count();
+                assert_eq!(dividers, usize::from(*marks), "{case}: {rows:?}");
+                assert!(rows.iter().all(|row| row["origin"] != "compact"), "{case}");
+                if let Some(divider) = at(&|row| row["auto_compact"] == true) {
+                    assert_eq!(rows[divider]["role"], "system", "{case}");
+                    assert_eq!(rows[divider]["task_id"], "t", "{case}");
+                    let next = at(&|row| row["task_id"] == "next").unwrap();
+                    let reply = at(&|row| row["id"] == "reply:t:0").unwrap();
+                    let asked = at(&|row| row["role"] == "user" && row["task_id"] == "t");
+                    assert_eq!(asked.is_some(), !quiet, "{case}");
+                    assert!(divider < next, "{case}: {rows:?}");
+                    if let Some(asked) = asked {
+                        assert!(asked < reply && reply < divider, "{case}: {rows:?}");
+                    } else {
+                        assert!(divider < reply, "{case}: {rows:?}");
+                    }
+                }
+                checked += 1;
+            }
+        }
+    }
+    assert_eq!(checked, 30);
 }
 
 #[test]

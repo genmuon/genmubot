@@ -2167,6 +2167,7 @@ impl ProviderAdapter for ApiAdapter<'_> {
                 assistant_message,
                 history_step: outcome.blocks,
                 tool_calls,
+                truncated: outcome.truncated,
             })
         })
     }

@@ -604,6 +604,12 @@ fn empty_chat_renders_starters_and_hint_for_bots_and_rooms_only() {
         rt.frame(0.0);
         rt
     };
+    let help = |rt: &Runtime<State>, key: &str| {
+        rt.elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some(key))
+            .and_then(|element| element.help)
+    };
 
     let mut fresh = unconfigured_main_bot();
     fresh.messages.clear();
@@ -627,6 +633,7 @@ fn empty_chat_renders_starters_and_hint_for_bots_and_rooms_only() {
         assert!(bot_rt.find(&format!("empty-starter-{i}")).is_some());
     }
     assert!(bot_rt.find("chat-empty-hint").is_some());
+    assert_eq!(help(&bot_rt, "empty-starter-0"), None);
     let (x, y) = bot_rt.find("empty-starter-0").unwrap();
     bot_rt.pointer_down(x, y);
     bot_rt.pointer_up(x, y);
@@ -651,6 +658,11 @@ fn empty_chat_renders_starters_and_hint_for_bots_and_rooms_only() {
     });
     for i in 0..3 {
         assert!(room_rt.find(&format!("empty-starter-{i}")).is_some());
+        // Hovering one says so before it is pressed.
+        assert_eq!(
+            help(&room_rt, &format!("empty-starter-{i}")),
+            Some(tr("点一下放进输入框，补上话题再发"))
+        );
     }
     assert!(room_rt.find("empty-starter-3").is_none());
     assert!(room_rt.find("chat-empty-hint").is_some());

@@ -309,6 +309,26 @@ fn the_chat_gets_an_engines_output_without_what_it_never_shows() {
         ),
         json!({"type":"result","subtype":"success","result":"完成"})
     );
+    // An answer cut at the output limit still says so; an empty stop reason goes.
+    assert_eq!(
+        slim(
+            json!({"type":"result","subtype":"success","result":"完成","stop_reason":"max_tokens","usage":{"x":1}})
+        ),
+        json!({"type":"result","subtype":"success","result":"完成","stop_reason":"max_tokens"})
+    );
+    assert_eq!(
+        slim(json!({"type":"result","subtype":"success","result":"完成","stop_reason":null})),
+        json!({"type":"result","subtype":"success","result":"完成"})
+    );
+    // An engine's own compaction keeps its marker, without what it carried.
+    assert_eq!(
+        slim(
+            json!({"type":"system","subtype":"compact_boundary","compact_metadata":{"trigger":"auto","pre_tokens":180000},"session_id":"s"})
+        ),
+        json!({"type":"system","subtype":"compact_boundary"})
+    );
+    let compacted = json!({"type":"item.completed","item":{"type":"context_compaction","id":"c"}});
+    assert_eq!(slim(compacted.clone()), compacted);
     // Whatever says why a run failed is all still there.
     let failed = json!({"type":"result","subtype":"error_during_execution","is_error":true,"errors":["boom"],"usage":{"x":1}});
     assert_eq!(slim(failed.clone()), failed);

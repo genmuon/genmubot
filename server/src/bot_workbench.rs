@@ -1311,6 +1311,9 @@ fn slim_output(data: Value) -> Value {
             if let Some(r) = all.get("result").and_then(text) {
                 out.insert("result".into(), r);
             }
+            if let Some(r) = all.get("stop_reason").and_then(text) {
+                out.insert("stop_reason".into(), r);
+            }
         }
         k if k.starts_with("item.") => {
             if let Some(i) = all.get("item") {

@@ -2030,15 +2030,22 @@ pub(crate) fn view(s: &State, k: &Kit, path: &str) -> El {
         page = page.child(top).child(crate::theme::hairline(k));
     }
     if let (Some(scope), Some(cap)) = (&mem_scope, mem_cap)
-        && !scope.persona
-        && cap.near_limit
+        && (if scope.persona {
+            // The guide gives engines the persona trimmed and cut at 8 KB (`memory::file_note`).
+            words_now.trim().len() > MEMORY_PROMPT_LIMIT
+        } else {
+            cap.near_limit
+        })
     {
-        let warning_text = if cap.over_prompt_limit {
+        let warning_text = if scope.persona {
+            tr("人格超过 8 KB，有的引擎只读得到前 8 KB，重要的写在前面。")
+        } else if cap.over_prompt_limit {
             tr("记忆已超过 8 KB，新对话将只加载前 8 KB，建议让 AI 整理去重。")
         } else {
             tr("记忆接近 8 KB 新对话可见上限，建议让 AI 整理去重。")
         };
-        let can_compact = writable && compaction_bot(s, scope).is_some();
+        // A persona is not memory: compaction_bot would pick the persona's own Bot.
+        let can_compact = writable && !scope.persona && compaction_bot(s, scope).is_some();
         let mut banner = row()
             .key("memory-capacity-warning")
             .w_full()

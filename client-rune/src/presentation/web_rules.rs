@@ -460,10 +460,28 @@ pub fn visible(
             }
             (user
                 || matches!(kind(entry), "bot_file" | "runner_notice" | "file_changes")
+                || compaction(entry)
                 || (text.is_some() && !asked.contains(task)))
             .then_some(index)
         })
         .collect()
+}
+
+/// The engine compacted its own context: Claude Code's `compact_boundary` or a finished Codex
+/// `context_compaction` item, the markers `turn_engine::compacted_since_last_turn` reads.
+/// Known limit: the built-in HTTP runners compact without a marker, and Cursor, Antigravity,
+/// OpenCode and `codex exec` report none. A `/compact` the owner sent reads as automatic, since
+/// the chat drops `compact_metadata`, and a room's divider does not name the member. A marker on
+/// a page not loaded yet shows when it loads, and one past the save budget is never saved.
+/// Stdout redaction (`runner/stream.rs`) loses a marker when a secret the run redacts is part
+/// of its `compact_boundary` value (1-16 characters), or of the Codex item's `type` key (1-4)
+/// or `context_compaction` value (1-18), none of which it keeps fixed.
+pub(super) fn compaction(entry: &Value) -> bool {
+    output(entry).is_some_and(|value| {
+        value["type"] == "system" && value["subtype"] == "compact_boundary"
+            || value["type"] == "item.completed"
+                && envelope(&value["item"]).is_some_and(|item| item["type"] == "context_compaction")
+    })
 }
 
 fn failed(entry: &Value) -> bool {
@@ -494,7 +512,8 @@ fn failed(entry: &Value) -> bool {
 pub(crate) const LIMIT_UNKNOWN: &str = "模型的额度用完了或请求太频繁，过一会儿再试";
 pub(crate) const SPEND_LIMIT: &str = "当前 API 项目的额度或消费已达上限，请检查用量和账单";
 const RATE_LIMIT: &str = "请求太频繁，请稍后重试";
-pub(crate) const CONTEXT_FULL: &str = "上下文接近上限";
+pub(crate) const CONTEXT_FULL: &str = "上下文已满";
+pub(crate) const OUTPUT_LIMIT: &str = "回答太长，超出了模型一次能写的长度，可以让 Bot 分几次写";
 
 /// `vendor`: the run went through a model vendor (an API key, often a relay), not the CLI's sign-in.
 fn plain_cause(text: &str, vendor: bool, http_status: Option<u16>) -> String {
@@ -508,7 +527,9 @@ fn plain_cause(text: &str, vendor: bool, http_status: Option<u16>) -> String {
     // `is_context_length_error` words, plus Claude Code's and Codex's own notices.
     // Known limit: the stderr fallback in `ending` reads its lines through here too, so on a run
     // that failed with no stated reason, a warning that merely mentions these words names a full
-    // context. The spend, limit and network words below share this.
+    // context. The spend, limit, network and output-limit words below share this; a warning that
+    // only names `CLAUDE_CODE_MAX_OUTPUT_TOKENS` reads as the output limit. Cursor, OpenCode and
+    // Antigravity output-limit wordings are unknown.
     let said = text.to_lowercase();
     if [
         "context length",
@@ -527,6 +548,18 @@ fn plain_cause(text: &str, vendor: bool, http_status: Option<u16>) -> String {
     .any(|words| said.contains(words))
     {
         return t(CONTEXT_FULL, &[]);
+    }
+    // An answer longer than the model writes at once: Claude Code's and Codex's notices, the
+    // Responses runner's stream error and Gemini's empty `MAX_TOKENS` stop, whatever the status.
+    if [
+        "max_output_tokens",
+        "output token maximum",
+        "finishreason: max_tokens",
+    ]
+    .iter()
+    .any(|words| said.contains(words))
+    {
+        return t(OUTPUT_LIMIT, &[]);
     }
     // A spent balance also outranks any status: Anthropic sends it as a 400.
     if ["billing_error", "credit balance"]
@@ -685,9 +718,9 @@ fn failure_reason(entry: &Value, vendor: bool, foreign: &mut Vec<String>) -> (St
             None,
         );
     }
-    // The bridges' round cap: their English line adds nothing to "the run did not finish".
+    // The bridges' round cap: the turn ran out of steps, and the Bot can carry on.
     if value["type"] == "result" && value["subtype"] == "error_max_turns" {
-        return (String::new(), None);
+        return (t("这一轮的步数用完了，可以让 Bot 接着做", &[]), None);
     }
     let frame = (value["type"] == "stream_event")
         .then(|| envelope(&value["event"]))
@@ -794,6 +827,10 @@ pub struct Ending {
     pub interrupted: bool,
     /// Someone stopped the run after it had started.
     pub stopped: bool,
+    /// The run succeeded, but its final answer stopped at the output limit.
+    pub cut: bool,
+    /// The built-in runner's round cap ended the run.
+    pub capped: bool,
 }
 
 pub fn ending(records: &[&Value]) -> Option<Ending> {
@@ -836,10 +873,24 @@ pub fn ending(records: &[&Value]) -> Option<Ending> {
                 "" | "queued" | "delegation_stopped" | "stopped"
             )
         });
+    // The runner marked the final answer as cut at its output limit; the run still succeeded.
+    // Known limit: only the built-in API and Gemini runners mark it (Claude Code and Codex fail
+    // instead, see `OUTPUT_LIMIT`). Stdout redaction (`runner/stream.rs`) loses the mark when a
+    // secret the run redacts is part of the `stop_reason` key (1-11 characters) or its
+    // `max_tokens` value (1-10), neither of which it keeps fixed.
+    let cut = !ended_failed
+        && after
+            .iter()
+            .filter_map(|entry| output(entry))
+            .any(|value| value["type"] == "result" && value["stop_reason"] == "max_tokens");
     let failures = after
         .iter()
         .filter(|entry| ended_failed && failed(entry))
         .collect::<Vec<_>>();
+    let capped = failures.iter().any(|entry| {
+        output(entry)
+            .is_some_and(|value| value["type"] == "result" && value["subtype"] == "error_max_turns")
+    });
     let mut reasons = Vec::new();
     let mut detail = Vec::new();
     let mut http_status = None;
@@ -862,8 +913,9 @@ pub fn ending(records: &[&Value]) -> Option<Ending> {
             .filter(|&code| vendor || matches!(code, 401 | 403));
     }
     // The runner also emits its generic limit marker for failover, and Claude's full-context
-    // notice reads to it like a spent plan. Prefer the API detail or the full context.
-    if [SPEND_LIMIT, RATE_LIMIT, CONTEXT_FULL]
+    // notice reads to it like a spent plan. Prefer the API detail, the full context or the
+    // output limit.
+    if [SPEND_LIMIT, RATE_LIMIT, CONTEXT_FULL, OUTPUT_LIMIT]
         .iter()
         .any(|cause| reasons.contains(&t(cause, &[])))
     {
@@ -895,12 +947,14 @@ pub fn ending(records: &[&Value]) -> Option<Ending> {
     if let Some(status) = http_status {
         reasons.push(format!("HTTP {status}"));
     }
-    (!reasons.is_empty() || fallback.is_some() || interrupted || stopped).then_some(Ending {
+    (!reasons.is_empty() || fallback.is_some() || interrupted || stopped || cut).then_some(Ending {
         fallback,
         reasons,
         detail,
         interrupted,
         stopped,
+        cut,
+        capped,
     })
 }
 

@@ -1128,6 +1128,118 @@ fn continue_on_a_stopped_turn_retries_it() {
 }
 
 #[test]
+fn continue_on_a_capped_turn_resumes_it_and_a_room_keeps_retry() {
+    use crate::composition::{DraftBook, Scope};
+    use serde_json::json;
+
+    for room in [false, true] {
+        let sent = DraftBook::default()
+            .capture(Scope::new(1, "main", None), "Tidy up the settings", &[])
+            .unwrap();
+        let mut bots = vec![json!({"id": "main", "name": "Main", "main": true})];
+        if room {
+            bots = vec![
+                json!({"id": "room", "name": "Room", "members": ["main"]}),
+                json!({"id": "main", "name": "Main"}),
+            ];
+        }
+        let mut s = State {
+            ready: true,
+            bots_loaded: true,
+            backend_session: Some(1),
+            bots,
+            selected: Some(if room { "room" } else { "main" }.into()),
+            messages: vec![
+                json!({"id": 1, "entry": 1, "role": "user", "task_id": "t", "task_status": "failed", "text": "Tidy up the settings"}),
+                json!({"id": "reply:t:0", "role": "assistant", "task_id": "t", "text": "", "end_note": "The run didn't finish: this turn ran out of steps", "failed": true, "retryable": true, "end_continue": true}),
+            ],
+            ..State::default()
+        };
+        s.retry_sources.insert("t".into(), sent);
+        let mut rt = Runtime::new(s, notes, (640.0, 400.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        let (label, not) = if room {
+            ("重试", "继续")
+        } else {
+            ("继续", "重试")
+        };
+        let shows = |words: &str| {
+            let words = crate::theme::tr(words);
+            rt.elements()
+                .iter()
+                .any(|element| element.text.as_deref() == Some(words.as_str()))
+        };
+        assert!(shows(label) && !shows(not), "room={room}");
+        let (x, y) = rt.find("retry-t").expect("a capped turn can be sent again");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert!(
+            rt.state.actions.iter().any(|a| {
+                let inner = match a {
+                    Action::Scoped { action, .. } => action.as_ref(),
+                    other => other,
+                };
+                if room {
+                    matches!(inner, Action::RetryRoomTurn(task) if task == "t")
+                } else {
+                    matches!(inner, Action::RetrySnapshot(sent) if sent.retry_of.as_deref() == Some("t"))
+                }
+            }),
+            "room={room}"
+        );
+    }
+}
+
+#[test]
+fn an_automatic_compaction_shows_the_divider_with_why_on_hover() {
+    use serde_json::json;
+
+    let chip = |message: Value| {
+        let s = State {
+            ready: true,
+            bots: vec![json!({"id": "main", "name": "Main"})],
+            selected: Some("main".into()),
+            messages: vec![message],
+            ..State::default()
+        };
+        let mut rt = Runtime::new(s, notes, (640.0, 400.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        rt.elements()
+            .into_iter()
+            .find(|element| {
+                element
+                    .key
+                    .as_deref()
+                    .is_some_and(|key| key.starts_with("compact-note-"))
+            })
+            .expect("the divider's chip")
+    };
+    let auto =
+        chip(json!({"id": 7, "role": "system", "task_id": "t", "text": "", "auto_compact": true}));
+    assert_eq!(
+        auto.label.as_deref(),
+        Some(crate::theme::tr("已压缩上下文").as_str())
+    );
+    assert_eq!(
+        auto.help.as_deref(),
+        Some(
+            crate::theme::tr("对话太长，Bot 自动把前面的内容压缩成了摘要，早先的细节可能记不全")
+                .as_str()
+        )
+    );
+    assert_ne!(auto.role, "button");
+    // A compaction the owner asked for shows no such note.
+    let manual =
+        chip(json!({"id": 8, "role": "system", "task_id": "c", "origin": "compact", "text": ""}));
+    assert_eq!(
+        manual.label.as_deref(),
+        Some(crate::theme::tr("已压缩上下文").as_str())
+    );
+    assert!(manual.help.is_none());
+}
+
+#[test]
 fn unread_divider_renders_before_first_new_message_and_respects_lifecycle() {
     use serde_json::json;
 
