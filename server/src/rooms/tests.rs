@@ -614,8 +614,8 @@ async fn a_member_starting_over_after_a_failed_reply_keeps_its_receipts() {
         .unwrap();
     let later = starts(&c);
     assert!(!earlier(&a, &c, &later, &fresh).unwrap().contains("sent-id"));
-    // However the last run ended, only a cut one is marked unconfirmed, though it left neither a
-    // plan nor a receipt.
+    // However the last run ended, a failed or cut one is marked unconfirmed in the handoff's
+    // words, though it left neither a plan nor a receipt.
     let next = starts(&c);
     for end in ["completed", "failed", "stopped", "interrupted"] {
         c.execute(
@@ -624,8 +624,119 @@ async fn a_member_starting_over_after_a_failed_reply_keeps_its_receipts() {
         )
         .unwrap();
         let heard = earlier(&a, &c, &next, &fresh).unwrap();
-        let marked = heard.contains(bot_workbench::INTERRUPTED_MARKER.trim_end());
-        assert_eq!(marked, end == "interrupted", "{end}\n{heard}");
+        for marked in ["failed", "interrupted"] {
+            let mark = bot_workbench::unconfirmed(marked).trim_end();
+            assert_eq!(
+                heard.contains(mark),
+                end == marked,
+                "{end} {marked}\n{heard}"
+            );
+        }
+    }
+}
+/// Exhaustive over how a run ends in what it said (a reply; an error result; Claude's failure
+/// notice alone in a stopped run, with its error result, and with both before a backup engine's
+/// reply; and the Gemini runner's last reply, repeated as the error result at its iteration cap)
+/// and over who hears it: another member's brief and the member's own history. An error reads as
+/// one, once.
+#[tokio::test]
+async fn room_lines_label_an_error_as_one() {
+    let notice = json!({"type":"assistant","error":"rate_limit","message":{"content":[{"type":"text","text":"error-text"}]}});
+    let error = json!({"type":"result","is_error":true,"result":"error-text"});
+    let reply = [
+        json!({"type":"item.completed","item":{"type":"agent_message","text":"reply-text"}}),
+        json!({"type":"result","is_error":false,"result":"reply-text"}),
+    ];
+    let capped = |text: &str| {
+        vec![
+            json!({"type":"assistant","message":{"content":[{"type":"text","text":text},{"type":"tool_use","id":"t1","name":"read","input":{}}]}}),
+            json!({"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok","is_error":false}]}}),
+            json!({"type":"result","subtype":"error_max_turns","is_error":true,"result":text}),
+        ]
+    };
+    // A reply as long as a line is cut on its own with and without the label, so its capped
+    // repeat still merges.
+    let long = "r".repeat(LINE_CHARS);
+    let cut = |line: String| line.chars().take(LINE_CHARS).collect::<String>();
+    let (long_failed, long_said) = (cut(format!("b（出错）：{long}")), cut(format!("b：{long}")));
+    let shapes = [
+        (reply.to_vec(), "completed", vec!["b：reply-text"]),
+        (vec![error.clone()], "failed", vec!["b（出错）：error-text"]),
+        (
+            vec![notice.clone()],
+            "stopped",
+            vec!["b（出错）：error-text"],
+        ),
+        (
+            vec![notice.clone(), error.clone()],
+            "failed",
+            vec!["b（出错）：error-text"],
+        ),
+        // A failed notice repeated by a result that did not fail keeps its label.
+        (
+            vec![
+                notice.clone(),
+                json!({"type":"result","is_error":false,"result":"error-text"}),
+            ],
+            "completed",
+            vec!["b（出错）：error-text"],
+        ),
+        (
+            [vec![notice, error], reply.to_vec()].concat(),
+            "completed",
+            vec!["b（出错）：error-text", "b：reply-text"],
+        ),
+        (
+            capped("reply-text"),
+            "failed",
+            vec!["b（出错）：reply-text"],
+        ),
+        (capped(&long), "failed", vec![long_failed.as_str()]),
+    ];
+    for (events, status, said) in shapes {
+        for own in [false, true] {
+            let case = format!("{events:?} {status} own={own}");
+            let (a, _dir, room) = room_fixture().await;
+            let c = a.db();
+            let starts = |member: &str| {
+                let turn = task_for(
+                    &c,
+                    &bot_workbench::room_turn(&a, &c, member, &room, 0).unwrap(),
+                );
+                let told = brief(&a, &c, &turn).unwrap().unwrap();
+                (turn, told)
+            };
+            let (run, _) = starts("b");
+            for data in &events {
+                event(&c, &run, "output", data.clone()).unwrap();
+            }
+            c.execute(
+                "UPDATE tasks SET status=?2 WHERE id=?1",
+                params![run, status],
+            )
+            .unwrap();
+            let heard = if own {
+                let (next, _) = starts("b");
+                earlier(&a, &c, &next, &bot_workbench::RunPlan::default()).unwrap()
+            } else {
+                starts("a").1
+            };
+            // Each of these lines appears once if the shape lists it, and otherwise never.
+            for line in [
+                "b：reply-text",
+                "b（出错）：reply-text",
+                "b：error-text",
+                "b（出错）：error-text",
+                long_said.as_str(),
+                long_failed.as_str(),
+            ] {
+                assert_eq!(
+                    heard.matches(line).count(),
+                    usize::from(said.contains(&line)),
+                    "{case} {line}\n{heard}"
+                );
+            }
+        }
     }
 }
 #[tokio::test]

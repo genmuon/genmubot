@@ -48,9 +48,12 @@ fn lines(
         ))
     })?;
     let (mut said, mut last) = (Vec::<String>::new(), after);
+    // The last line said, without its error label.
+    let mut said_plain: Option<String> = None;
     for row in rows {
         let (id, kind, content, event, data, speaker, name, payload, task) = row?;
         last = id;
+        // The line as told, and without its error label.
         let line = if !hears(id, &speaker) {
             None
         } else if kind == "user_message" {
@@ -88,23 +91,45 @@ fn lines(
                     .chars()
                     .take(LINE_CHARS)
                     .collect::<String>();
-                format!("{text}{files}{widgets}")
+                let line = format!("{text}{files}{widgets}");
+                (line.clone(), line)
             })
         } else if event.as_deref() == Some("output") {
             data.and_then(|d| serde_json::from_str::<Value>(&d).ok())
-                .and_then(|v| bot_config::display_text(&v))
-                .map(|text| {
-                    format!("{name}：{text}")
-                        .chars()
-                        .take(LINE_CHARS)
-                        .collect::<String>()
+                .and_then(|v| {
+                    let text = bot_config::display_text(&v)?;
+                    let labelled = |label: &str| {
+                        format!("{name}{label}：{text}")
+                            .chars()
+                            .take(LINE_CHARS)
+                            .collect::<String>()
+                    };
+                    // A failure notice or the error a run ended with is not something it said; a
+                    // handoff labels a failed reply the same way.
+                    let failed = if bot_workbench::output_failed(&v) {
+                        "（出错）"
+                    } else {
+                        ""
+                    };
+                    Some((labelled(failed), labelled("")))
                 })
         } else {
             None
         };
-        // Some CLIs say the last message twice: as itself, and as the run's result.
-        if let Some(line) = line.filter(|line| said.last() != Some(line)) {
+        // Some engines say the last message twice: as itself, and as the run's result. Claude's
+        // failure notice and its error result both failed; the built-in Gemini runner's last
+        // reply at its iteration cap did not, but the error result repeating it did. The line
+        // stays once, labelled if either failed, as a handoff labels a failed run's reply.
+        let Some((line, plain)) = line else {
+            continue;
+        };
+        if said_plain.as_ref() != Some(&plain) {
             said.push(line);
+            said_plain = Some(plain);
+        } else if line != plain {
+            if let Some(previous) = said.last_mut() {
+                *previous = line;
+            }
         }
     }
     Ok((said, last))
@@ -216,7 +241,7 @@ fn history(a: &App, c: &Connection, task: &str) -> rusqlite::Result<Option<Strin
     let hears = |id, who: &str| id <= seen || (who == member && id <= last);
     let (mut said, _) = lines(a, c, &room, 0, hears, &home, false)?;
     // The session would have kept what a run cut short left, as its handoff does: the mark that
-    // an interrupted one's result is unconfirmed, and the plan and receipts.
+    // a failed or interrupted one's result is unconfirmed, and the plan and receipts.
     let latest: Option<(String, String)> = c
         .query_row(
             "SELECT t.id,t.status FROM room_runs r
@@ -229,10 +254,7 @@ fn history(a: &App, c: &Connection, task: &str) -> rusqlite::Result<Option<Strin
         )
         .optional()?;
     if let Some((run, status)) = latest {
-        let mut state = String::new();
-        if status == "interrupted" {
-            state.push_str(bot_workbench::INTERRUPTED_MARKER);
-        }
+        let mut state = bot_workbench::unconfirmed(&status).to_owned();
         if matches!(status.as_str(), "interrupted" | "failed" | "stopped") {
             state += &bot_workbench::recovery(c, std::slice::from_ref(&run))?;
         }

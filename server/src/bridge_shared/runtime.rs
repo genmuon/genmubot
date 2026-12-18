@@ -1169,11 +1169,11 @@ pub(crate) fn save_turn_session(
 }
 
 /// Folds all but the newest `keep` turns into one leading summary turn, so the saved prefix
-/// changes once per fold instead of on every turn. Memory notes are sent once per session, so
-/// the newest of each kind stays whole in the summary. Kept thinking was signed against the
-/// old prefix, so it is dropped from every step that has other content.
-/// Known limit: only memory notes stay whole; other once-per-session notes shrink to the
-/// summary's 1 KB snippets, as in the in-loop fold.
+/// changes once per fold instead of on every turn. Each note a session is told once (the guide
+/// with its role and persona, `MEMORY.md`, every `tell_once` block, the currency and language
+/// lines) stays whole in the summary, the newest of each kind (`memory::compact_notes`). Kept
+/// thinking was signed against the old prefix, so it is dropped from every step that has other
+/// content.
 fn fold_saved_turns(turns: &mut Vec<Turn>, keep: usize) {
     let mut split = turns.len() - keep;
     if is_steps_continue_turn(&turns[split]) {
