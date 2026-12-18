@@ -1251,6 +1251,12 @@ pub(crate) fn dialogue_with_models_and_tasks(
             rows.push((position, 0, row));
             continue;
         }
+        if web_rules::compaction(entry) {
+            let mut row = base_row(entry, "system", "", &secrets);
+            row["auto_compact"] = json!(true);
+            rows.push((position, 0, row));
+            continue;
+        }
         if entry["event"]["kind"] == "runner_notice" {
             let notice = &entry["event"]["data"];
             let text = match notice["reason"].as_str() {
@@ -1704,6 +1710,9 @@ pub(crate) fn dialogue_with_models_and_tasks(
         if ending.stopped {
             lines.push(t("已停止", &[]));
         }
+        if ending.cut {
+            lines.push(t("回答写到长度上限被截断了，可以让 Bot 接着写", &[]));
+        }
         if !ending.reasons.is_empty() {
             let reasons = ending
                 .reasons
@@ -1744,6 +1753,9 @@ pub(crate) fn dialogue_with_models_and_tasks(
                 })
         };
         let mut note = json!({"id":format!("ending:{task}"), "task_id":task, "role":"assistant", "text":lines.join("\n"), "failed":failed, "notice":true, "retryable":retryable});
+        if ending.capped {
+            note["continue"] = json!(true);
+        }
         if !ending.detail.is_empty() {
             let detail = ending
                 .detail

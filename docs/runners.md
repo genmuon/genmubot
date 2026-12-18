@@ -165,6 +165,8 @@ On an explicit retry, the connector ledger also checks earlier attempts by the s
 
 The direct runners ask for a revised approach after three identical observations of a single round or a two-round cycle. They stop on the fifth with `error_no_progress`. A changed result breaks the repetition. Successful mutations and explicit waits are excluded. The external CLIs control their own tool loops.
 
+A built-in runner also ends a turn after 40 rounds of tool calls with `error_max_turns`; the chat says the turn ran out of steps, and the owner's latest such turn offers Continue, which sends the message again in the same session. A final answer that stopped at the model's output limit (Messages `max_tokens` or `model_context_window_exceeded`, Chat Completions `length`, Gemini `MAX_TOKENS`) still succeeds, with `stop_reason: "max_tokens"` on its result, and the chat says it was cut off. A Responses run ended by `max_output_tokens`, and Claude Code or Codex giving up at their output limit, fail, and the note names the output limit. Claude Code's and the Codex app-server's own compaction shows a Context compacted divider in that turn (`web_rules::compaction`); the built-in HTTP runners' compaction shows none.
+
 ## Checking task outcomes
 
 If a CLI cannot authenticate during a turn, open the provider settings from that turn to check the computer that ran it. A local account or model list can still appear after a rejected request. Genmubot keeps that login unconfirmed until a new authorization completes or the CLI successfully runs a turn. It leaves other computers and API vendors unchanged.

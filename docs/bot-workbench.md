@@ -12,7 +12,7 @@ Creating a bot asks only for a name, an avatar and, optionally, a folder. A new 
 
 Each new bot gets a folder named after it (`Bot 2` and so on when the name is taken) in `Bot/` of the space folder (`~/Genmubot` unless Storage moved it, docs/space.md), mode 0700; a member workbench keeps them in `bot-workspaces/` beside its database. Renamed while idle, the folder takes the new name. It is a new Git repository on `main` with hooks and templates off. It is seeded with:
 
-- `AGENTS.md`: the persona, who the bot is and how it talks and works. `CLAUDE.md` imports it, so all engines read the same file.
+- `AGENTS.md`: the persona, who the bot is and how it talks and works. `CLAUDE.md` imports it, so all engines read the same file. Past 8 KB its page warns that engines given the persona in the guide see only the first 8 KB ([runners](runners.md)).
   It ends with a Personality block, Plain talk for a new bot (below).
 - `MEMORY.md`: facts, the owner's preferences, decisions and progress. The bot keeps this itself.
 - `skills/`: methods the owner teaches it, and ones it worked out over several tries and will need again, one file each. It corrects a skill when a step proves wrong.

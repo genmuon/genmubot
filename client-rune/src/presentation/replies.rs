@@ -241,6 +241,7 @@ impl Reply<'_> {
                 }
                 message["failed"] = ending["failed"].take();
                 message["retryable"] = ending["retryable"].take();
+                message["end_continue"] = ending["continue"].take();
             }
             rows.push((position, phase + 1, message));
         }

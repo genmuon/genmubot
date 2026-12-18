@@ -466,6 +466,57 @@ fn memory_page_shows_capacity_warning_compaction_and_inline_history_drawer() {
 }
 
 #[test]
+fn a_persona_past_8_kb_warns_that_some_engines_read_only_the_start() {
+    use rune::{Env, Runtime};
+
+    const PATH: &str = "bots/b1/persona";
+    let warning = tr("人格超过 8 KB，有的引擎只读得到前 8 KB，重要的写在前面。");
+    // The guide trims the persona before it cuts it at 8 KB, so a trailing newline is not cut.
+    for (persona, warns) in [
+        ("a".repeat(MEMORY_PROMPT_LIMIT - 1), false),
+        ("a".repeat(MEMORY_PROMPT_LIMIT), false),
+        ("a".repeat(MEMORY_PROMPT_LIMIT) + "\n", false),
+        ("a".repeat(MEMORY_PROMPT_LIMIT + 1), true),
+        ("a".repeat(MEMORY_MAX_BYTES * 3 / 4), true),
+    ] {
+        let mut s = State {
+            ready: true,
+            backend_session: Some(1),
+            bots_loaded: true,
+            bots: vec![json!({"id": "b1", "name": "小助", "main": true})],
+            ..State::default()
+        };
+        scene(&mut s, PATH, &persona, &[]);
+        s.space.live = Some(PATH.into());
+        let mut rt = Runtime::new(
+            s,
+            |s, _| view(s, &crate::theme::kit(false), PATH),
+            (720.0, 640.0),
+            Env::new(false, 1.0),
+        );
+        rt.set_system_reduced_motion(true);
+        rt.frame(0.0);
+        let case = persona.len();
+        let shows = |words: &str| {
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some(words))
+        };
+        assert_eq!(
+            rt.find("memory-capacity-warning").is_some(),
+            warns,
+            "{case}"
+        );
+        assert_eq!(shows(&warning), warns, "{case}");
+        // Memory compaction is for memory, not for a persona.
+        assert!(rt.find("memory-compact-banner").is_none(), "{case}");
+        assert!(rt.find("memory-compact").is_none(), "{case}");
+        let kb = format!("{:.1}", persona.len() as f64 / 1024.0);
+        assert!(shows(&t("{0} KB / 64 KB", &[&kb])), "{case}");
+    }
+}
+
+#[test]
 fn compact_waits_for_the_saved_live_page_without_overwriting_a_new_edit() {
     use super::super::{Op, Reply, receive};
     use rune::{Env, Runtime};

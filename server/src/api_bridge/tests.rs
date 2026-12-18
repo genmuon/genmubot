@@ -2190,6 +2190,81 @@ async fn a_tool_input_cut_by_max_tokens_reports_the_output_limit() {
     }
 }
 
+#[tokio::test]
+async fn a_text_answer_cut_by_the_output_limit_says_so_on_its_result() {
+    for (protocol, stop, cut) in [
+        (Protocol::Anthropic, "max_tokens", true),
+        (Protocol::Anthropic, "model_context_window_exceeded", true),
+        (Protocol::Anthropic, "end_turn", false),
+        (Protocol::OpenAi, "length", true),
+        (Protocol::OpenAi, "stop", false),
+    ] {
+        let app = Router::new().fallback(post(move || async move {
+            // A text-only reply that ends for `stop`.
+            let sse = match protocol {
+                Protocol::Anthropic => [
+                    "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"The first half\"}}\n\n",
+                    &format!("data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"{stop}\"}}}}\n\n"),
+                    "data: {\"type\":\"message_stop\"}\n\n"].concat(),
+                _ => format!("data: {{\"choices\":[{{\"delta\":{{\"content\":\"The first half\"}},\"finish_reason\":\"{stop}\"}}]}}\n\ndata: [DONE]\n\n"),
+            };
+            ([("content-type", "text/event-stream")], sse)
+        }));
+        let (base_url, server) = spawn_mock_server(app).await;
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config {
+            protocol,
+            fallback_protocols: Vec::new(),
+            base_url,
+            model: "fixture".into(),
+            access: Access::ReadOnly,
+            offline_commands: true,
+            no_builtin_tools: false,
+            effort: None,
+            resume: None,
+            lease: None,
+            sessions_dir: None,
+            key_file: None,
+            blocked_loopback_ports: Vec::new(),
+        };
+        let mut out = Vec::new();
+        execute_run(
+            &config,
+            dir.path(),
+            "write a long answer",
+            "fixture",
+            None,
+            crate::http_client::no_proxy_no_redirect(),
+            &mut out,
+        )
+        .await
+        .unwrap();
+        server.abort();
+        let records: Vec<Value> = std::str::from_utf8(&out)
+            .unwrap()
+            .lines()
+            .map(|s| serde_json::from_str(s).unwrap())
+            .collect();
+        // The run still succeeds with the words it got; only a cut answer carries the reason.
+        let done = records.last().unwrap();
+        assert_eq!(
+            (&done["type"], &done["subtype"], &done["result"]),
+            (
+                &json!("result"),
+                &json!("success"),
+                &json!("The first half")
+            ),
+            "{stop}"
+        );
+        assert_eq!(
+            done.get("stop_reason"),
+            cut.then(|| json!("max_tokens")).as_ref(),
+            "{stop}"
+        );
+    }
+}
+
 proptest! {
     #[test]
     fn a_cut_tool_input_names_the_output_limit_only_when_the_reply_hit_it(
