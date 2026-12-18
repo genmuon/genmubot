@@ -647,11 +647,18 @@ async fn room_lines_label_an_error_as_one() {
         json!({"type":"item.completed","item":{"type":"agent_message","text":"reply-text"}}),
         json!({"type":"result","is_error":false,"result":"reply-text"}),
     ];
-    let capped = vec![
-        json!({"type":"assistant","message":{"content":[{"type":"text","text":"reply-text"},{"type":"tool_use","id":"t1","name":"read","input":{}}]}}),
-        json!({"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok","is_error":false}]}}),
-        json!({"type":"result","subtype":"error_max_turns","is_error":true,"result":"reply-text"}),
-    ];
+    let capped = |text: &str| {
+        vec![
+            json!({"type":"assistant","message":{"content":[{"type":"text","text":text},{"type":"tool_use","id":"t1","name":"read","input":{}}]}}),
+            json!({"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok","is_error":false}]}}),
+            json!({"type":"result","subtype":"error_max_turns","is_error":true,"result":text}),
+        ]
+    };
+    // A reply as long as a line is cut on its own with and without the label, so its capped
+    // repeat still merges.
+    let long = "r".repeat(LINE_CHARS);
+    let cut = |line: String| line.chars().take(LINE_CHARS).collect::<String>();
+    let (long_failed, long_said) = (cut(format!("b（出错）：{long}")), cut(format!("b：{long}")));
     let shapes = [
         (reply.to_vec(), "completed", vec!["b：reply-text"]),
         (vec![error.clone()], "failed", vec!["b（出错）：error-text"]),
@@ -665,12 +672,26 @@ async fn room_lines_label_an_error_as_one() {
             "failed",
             vec!["b（出错）：error-text"],
         ),
+        // A failed notice repeated by a result that did not fail keeps its label.
+        (
+            vec![
+                notice.clone(),
+                json!({"type":"result","is_error":false,"result":"error-text"}),
+            ],
+            "completed",
+            vec!["b（出错）：error-text"],
+        ),
         (
             [vec![notice, error], reply.to_vec()].concat(),
             "completed",
             vec!["b（出错）：error-text", "b：reply-text"],
         ),
-        (capped, "failed", vec!["b（出错）：reply-text"]),
+        (
+            capped("reply-text"),
+            "failed",
+            vec!["b（出错）：reply-text"],
+        ),
+        (capped(&long), "failed", vec![long_failed.as_str()]),
     ];
     for (events, status, said) in shapes {
         for own in [false, true] {
@@ -706,6 +727,8 @@ async fn room_lines_label_an_error_as_one() {
                 "b（出错）：reply-text",
                 "b：error-text",
                 "b（出错）：error-text",
+                long_said.as_str(),
+                long_failed.as_str(),
             ] {
                 assert_eq!(
                     heard.matches(line).count(),
