@@ -4155,6 +4155,90 @@ async fn a_tab_keeps_what_it_started_until_that_is_done() {
 }
 
 #[tokio::test]
+async fn closing_a_tab_forgets_only_the_clones_in_a_home_of_its_own() {
+    // Hooks that give every tab a home of its own, `<home>/<tab>-home`.
+    struct TabHomes;
+    impl crate::hooks::ExecutionHooks for TabHomes {
+        fn tab_home_name(&self, tab: &str) -> String {
+            format!("{tab}-home")
+        }
+    }
+    impl crate::hooks::ServerHooks for TabHomes {
+        fn lifecycle(&self) -> &dyn crate::hooks::LifecycleHooks {
+            &crate::hooks::NoopServerHooks
+        }
+        fn enrichment(&self) -> &dyn crate::hooks::EnrichmentHooks {
+            &crate::hooks::NoopServerHooks
+        }
+        fn policy(&self) -> &dyn crate::hooks::PolicyHooks {
+            &crate::hooks::NoopServerHooks
+        }
+        fn execution(&self) -> &dyn crate::hooks::ExecutionHooks {
+            self
+        }
+        fn vault(&self) -> &dyn crate::hooks::VaultHooks {
+            &crate::hooks::NoopServerHooks
+        }
+        fn fork_fresh(&self) -> Arc<dyn crate::hooks::ServerHooks> {
+            Arc::new(TabHomes)
+        }
+    }
+    // A personal Bot's tabs have no home of their own (the OSS hooks); a team tab has one.
+    for own_home in [false, true] {
+        let (mut a, project) = fixture();
+        if own_home {
+            a.hooks = Arc::new(TabHomes);
+        }
+        let home = tempfile::tempdir().unwrap();
+        let mut profile = (*a.profile).clone();
+        profile.home = home.path().to_path_buf();
+        a.profile = Arc::new(profile);
+        // A clone in the tab's own home, one in the `work` folder right under the home, which a
+        // tab without a home of its own resolves to, and one in the Bot's project folder.
+        let clones = [
+            home.path().join("tab-1-home").join("work").join("repo"),
+            home.path().join("work").join("repo"),
+            project.path().join("repo"),
+        ];
+        {
+            let mut c = a.db();
+            for path in &clones {
+                std::fs::create_dir_all(path).unwrap();
+                c.execute(
+                    "INSERT INTO github_clones(bot_id,path,repo,base) VALUES('b',?1,'o/r','main')",
+                    [path.to_str().unwrap()],
+                )
+                .unwrap();
+            }
+            let task = saved_task(&a, &mut c, "one", "in a tab", "completed");
+            super::threads::place(&c, "b", "tab-1", &task).unwrap();
+        }
+        let closed = close_thread(
+            State(a.clone()),
+            Path(("b".into(), "tab-1".into())),
+            HeaderMap::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(closed.0["closed"], "tab-1");
+        let kept: Vec<String> = a
+            .db()
+            .prepare("SELECT path FROM github_clones WHERE bot_id='b' ORDER BY rowid")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        // Only the clones in the closed tab's own home go with it.
+        let expected: Vec<String> = clones[usize::from(own_home)..]
+            .iter()
+            .map(|path| path.to_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(kept, expected, "tab with a home of its own: {own_home}");
+    }
+}
+
+#[tokio::test]
 async fn message_model_is_saved_on_the_turn_and_does_not_change_the_bot() {
     let (a, _dir) = fixture();
     let mut message = request("mention-model");
