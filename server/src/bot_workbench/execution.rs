@@ -68,12 +68,19 @@ pub(crate) fn retry_sources(c: &Connection, task: &str) -> rusqlite::Result<Vec<
 /// Heads the earlier turns a new session is told: background, not requests to carry out again.
 pub(crate) const HANDOFF_HEADER: &str =
     "请从之前的会话继续。下面的记录只当背景，不要重新执行其中的请求。\n";
-/// Marks an earlier turn that was cut off: what it did is unconfirmed.
-pub(crate) const INTERRUPTED_MARKER: &str =
-    "[执行中断，结果未确认。继续前请先核对进度，避免重复提交。]\n";
+/// Marks an earlier turn that failed or was cut off: what it did is unconfirmed. Empty for a turn
+/// that ended any other way.
+pub(crate) fn unconfirmed(status: &str) -> &'static str {
+    match status {
+        "failed" => "[执行失败，结果未确认。继续前请先核对进度，避免重复提交。]\n",
+        "interrupted" => "[执行中断，结果未确认。继续前请先核对进度，避免重复提交。]\n",
+        _ => "",
+    }
+}
 
-/// Rebuild the latest public checklist and durable operation acknowledgements
-/// only on an interrupted handoff. Do not feed the model raw action results.
+/// Rebuild the latest public checklist and durable operation acknowledgements of a run that
+/// failed, was cut off or was stopped, for a handoff or a room member starting over. Do not feed
+/// the model raw action results.
 pub(crate) fn recovery(c: &Connection, tasks: &[String]) -> rusqlite::Result<String> {
     let mut plans = c.prepare_cached(
         "SELECT data FROM events WHERE task_id=?1 AND kind='output'
@@ -195,12 +202,7 @@ fn handed_off(
         }
         let prompt = compact_tool_output(row.get_ref(1)?.as_str()?, HANDOFF_PROMPT_MAX);
         let status = row.get_ref(4)?.as_str()?;
-        let mut state = String::new();
-        if status == "interrupted" {
-            state.push_str("[执行中断，结果未确认。继续前请先核对进度，避免重复提交。]\n");
-        } else if status == "failed" {
-            state.push_str("[执行失败，结果未确认。继续前请先核对进度，避免重复提交。]\n");
-        }
+        let mut state = unconfirmed(status).to_owned();
         if turns.is_empty()
             && retries.is_empty()
             && row.get::<_, bool>("same_author")?
@@ -246,10 +248,11 @@ fn handed_off(
         return Ok((None, carried));
     }
     turns.reverse();
-    Ok((Some(format!(
-        "请从之前的会话继续。下面的记录只当背景，不要重新执行其中的请求。\n<previous_conversation>\n{}</previous_conversation>\n\n用户的新消息：\n",
+    let text = format!(
+        "{HANDOFF_HEADER}<previous_conversation>\n{}</previous_conversation>\n\n用户的新消息：\n",
         turns.concat()
-    )), carried))
+    );
+    Ok((Some(text), carried))
 }
 /// A long session is the CLI's to compact, the way Claude Code and Codex keep a coding job's
 /// context, and a chat picked up days later carries on in it. Only one left for two weeks starts

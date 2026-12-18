@@ -18,9 +18,7 @@ pub use execution::personal_chat;
 pub use execution::plan_start;
 pub use execution::plan_without_cli_session;
 pub use execution::{clip, drain, handoff, last_reply, resume_waiting};
-pub(crate) use execution::{
-    ready_bot, recovery, retry_sources, HANDOFF_HEADER, INTERRUPTED_MARKER,
-};
+pub(crate) use execution::{ready_bot, recovery, retry_sources, unconfirmed, HANDOFF_HEADER};
 pub use messages::{
     cancel_queued, edit_queued, enqueue, enqueue_approval_result, enqueue_greeting, enqueue_in,
     freeze_queued_prompt, go_first, insert_from, insert_from_as, insert_from_room, receipt, remark,
@@ -1178,7 +1176,7 @@ fn plan_steps(list: &Value) -> Value {
         .collect()
 }
 
-fn output_failed(data: &Value) -> bool {
+pub(crate) fn output_failed(data: &Value) -> bool {
     ["is_error", "error", "errors"].iter().any(|key| {
         data.get(*key).is_some_and(|v| {
             !v.is_null() && v != false && v.as_array().is_none_or(|a| !a.is_empty())

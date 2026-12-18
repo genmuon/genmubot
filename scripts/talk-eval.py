@@ -8,10 +8,10 @@ Run after changing how bots are told to talk (memory.rs guide, bot_config.rs see
     python3 scripts/talk-eval.py --dry-run --language ja    # print the prompts, ask no model
 
 Each run is a fresh copy of a seeded workspace, read-only tools, and the note a fresh session
-gets (memory::note: the guide, MEMORY.md, the currency and the app language) prepended to the
-user's message the way the server does. A scenario's "language" is its app language, else
---language. Checks come from tests/talk/scenarios.json: regexes, a length cap, and a yes/no
-question put to `claude -p` as judge. Uses your own CLI logins.
+gets (memory::note: the guide with the persona from AGENTS.md, MEMORY.md, the currency and the
+app language) prepended to the user's message the way the server does. A scenario's "language"
+is its app language, else --language. Checks come from tests/talk/scenarios.json: regexes, a
+length cap, and a yes/no question put to `claude -p` as judge. Uses your own CLI logins.
 """
 from __future__ import annotations
 
@@ -46,7 +46,8 @@ def ask(engine: str, workdir: Path, prompt: str, model: str | None) -> str:
     if engine == "claude":
         # A read-only bot's flags (server/src/runner/command.rs) as a local run gets them: inside
         # Seatbelt or Bubblewrap its setting sources are cleared (configure_claude_setting_sources
-        # in server/src/runner.rs), so no CLAUDE.md loads. Text out instead of a stream, no MCP.
+        # in server/src/runner.rs), so no CLAUDE.md loads; the persona comes in the note instead.
+        # Text out instead of a stream, no MCP.
         cmd = ["claude", "-p", "--output-format", "text", "--setting-sources", "",
                "--strict-mcp-config", "--tools", "Read,Glob,Grep", "--permission-mode", "dontAsk",
                "--no-session-persistence"]

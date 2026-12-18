@@ -614,8 +614,8 @@ async fn a_member_starting_over_after_a_failed_reply_keeps_its_receipts() {
         .unwrap();
     let later = starts(&c);
     assert!(!earlier(&a, &c, &later, &fresh).unwrap().contains("sent-id"));
-    // However the last run ended, only a cut one is marked unconfirmed, though it left neither a
-    // plan nor a receipt.
+    // However the last run ended, a failed or cut one is marked unconfirmed in the handoff's
+    // words, though it left neither a plan nor a receipt.
     let next = starts(&c);
     for end in ["completed", "failed", "stopped", "interrupted"] {
         c.execute(
@@ -624,8 +624,80 @@ async fn a_member_starting_over_after_a_failed_reply_keeps_its_receipts() {
         )
         .unwrap();
         let heard = earlier(&a, &c, &next, &fresh).unwrap();
-        let marked = heard.contains(bot_workbench::INTERRUPTED_MARKER.trim_end());
-        assert_eq!(marked, end == "interrupted", "{end}\n{heard}");
+        for marked in ["failed", "interrupted"] {
+            let mark = bot_workbench::unconfirmed(marked).trim_end();
+            assert_eq!(
+                heard.contains(mark),
+                end == marked,
+                "{end} {marked}\n{heard}"
+            );
+        }
+    }
+}
+/// Exhaustive over how a run ends in what it said (a reply, an error result, Claude's failure
+/// notice with its error result, and that notice before a backup engine's reply) and over who
+/// hears it: another member's brief and the member's own history. An error reads as one, once.
+#[tokio::test]
+async fn room_lines_label_an_error_as_one() {
+    let notice = json!({"type":"assistant","error":"rate_limit","message":{"content":[{"type":"text","text":"error-text"}]}});
+    let error = json!({"type":"result","is_error":true,"result":"error-text"});
+    let reply = [
+        json!({"type":"item.completed","item":{"type":"agent_message","text":"reply-text"}}),
+        json!({"type":"result","is_error":false,"result":"reply-text"}),
+    ];
+    let shapes = [
+        (reply.to_vec(), "completed", false, true),
+        (vec![error.clone()], "failed", true, false),
+        (vec![notice.clone(), error.clone()], "failed", true, false),
+        (
+            [vec![notice, error], reply.to_vec()].concat(),
+            "completed",
+            true,
+            true,
+        ),
+    ];
+    for (events, status, errs, replies) in shapes {
+        for own in [false, true] {
+            let case = format!("{events:?} {status} own={own}");
+            let (a, _dir, room) = room_fixture().await;
+            let c = a.db();
+            let starts = |member: &str| {
+                let turn = task_for(
+                    &c,
+                    &bot_workbench::room_turn(&a, &c, member, &room, 0).unwrap(),
+                );
+                let told = brief(&a, &c, &turn).unwrap().unwrap();
+                (turn, told)
+            };
+            let (run, _) = starts("b");
+            for data in &events {
+                event(&c, &run, "output", data.clone()).unwrap();
+            }
+            c.execute(
+                "UPDATE tasks SET status=?2 WHERE id=?1",
+                params![run, status],
+            )
+            .unwrap();
+            let heard = if own {
+                let (next, _) = starts("b");
+                earlier(&a, &c, &next, &bot_workbench::RunPlan::default()).unwrap()
+            } else {
+                starts("a").1
+            };
+            let count = |line: &str| heard.matches(line).count();
+            assert_eq!(
+                count("b（出错）：error-text"),
+                usize::from(errs),
+                "{case}\n{heard}"
+            );
+            assert_eq!(
+                count("b：reply-text"),
+                usize::from(replies),
+                "{case}\n{heard}"
+            );
+            assert_eq!(count("b：error-text"), 0, "{case}\n{heard}");
+            assert_eq!(count("b（出错）：reply-text"), 0, "{case}\n{heard}");
+        }
     }
 }
 #[tokio::test]

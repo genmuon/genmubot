@@ -2653,10 +2653,10 @@ fn handoff_labels_every_status_origin_and_follow_up() {
                     if settled {
                         assert_eq!(text, None, "{case}");
                     } else {
-                        let text = text.unwrap();
-                        let expected =
-                            format!("<previous_conversation>\n{turn}</previous_conversation>");
-                        assert!(text.contains(&expected), "{case}: {text}");
+                        let expected = format!(
+                            "请从之前的会话继续。下面的记录只当背景，不要重新执行其中的请求。\n<previous_conversation>\n{turn}</previous_conversation>\n\n用户的新消息：\n"
+                        );
+                        assert_eq!(text.as_deref(), Some(expected.as_str()), "{case}");
                     }
                     // Each case stands alone.
                     c.execute(

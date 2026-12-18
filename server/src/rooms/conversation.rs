@@ -92,13 +92,17 @@ fn lines(
             })
         } else if event.as_deref() == Some("output") {
             data.and_then(|d| serde_json::from_str::<Value>(&d).ok())
-                .and_then(|v| bot_config::display_text(&v))
-                .map(|text| {
-                    format!("{name}：{text}")
-                        .chars()
-                        .take(LINE_CHARS)
-                        .collect::<String>()
+                .and_then(|v| {
+                    // A failure notice or the error a run ended with is not something it said; a
+                    // handoff labels a failed reply the same way.
+                    let failed = if bot_workbench::output_failed(&v) {
+                        "（出错）"
+                    } else {
+                        ""
+                    };
+                    bot_config::display_text(&v).map(|text| format!("{name}{failed}：{text}"))
                 })
+                .map(|line| line.chars().take(LINE_CHARS).collect::<String>())
         } else {
             None
         };
@@ -216,7 +220,7 @@ fn history(a: &App, c: &Connection, task: &str) -> rusqlite::Result<Option<Strin
     let hears = |id, who: &str| id <= seen || (who == member && id <= last);
     let (mut said, _) = lines(a, c, &room, 0, hears, &home, false)?;
     // The session would have kept what a run cut short left, as its handoff does: the mark that
-    // an interrupted one's result is unconfirmed, and the plan and receipts.
+    // a failed or interrupted one's result is unconfirmed, and the plan and receipts.
     let latest: Option<(String, String)> = c
         .query_row(
             "SELECT t.id,t.status FROM room_runs r
@@ -229,10 +233,7 @@ fn history(a: &App, c: &Connection, task: &str) -> rusqlite::Result<Option<Strin
         )
         .optional()?;
     if let Some((run, status)) = latest {
-        let mut state = String::new();
-        if status == "interrupted" {
-            state.push_str(bot_workbench::INTERRUPTED_MARKER);
-        }
+        let mut state = bot_workbench::unconfirmed(&status).to_owned();
         if matches!(status.as_str(), "interrupted" | "failed" | "stopped") {
             state += &bot_workbench::recovery(c, std::slice::from_ref(&run))?;
         }

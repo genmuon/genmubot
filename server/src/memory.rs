@@ -151,7 +151,7 @@ pub(crate) fn guide(name: &str, projects: Option<&FsPath>) -> String {
 - 给用户做出来的文件（文档、表格、图片、代码、导出的结果）默认存进 `outputs/`，按事情分子文件夹，用户在资料空间里你的「成果物」直接找得到；用户指定了别的位置就照用户说的放。
 - 附件在 `.genmubot/attachments/` 里。
 - 比较一组数字、看趋势、给几项关键指标时，可以在回复里放一张图卡：代码块的语言写 `genmubot-card`，内容是挂件零件的 JSON 对象：`t` 是零件类型，`p` 是属性，`c` 是子零件数组，子零件写成字符串就当文字。能用的：`card`（p.title 一句结论、p.hero 大数字、p.source 来源行）、`bars` 和 `line`（p.values 数组，line 画几条线时是数组的数组，p.labels 标签）、`stat`（p.label、p.value）、`pairs`（p.items：[[名, 值]] 或 [[名, 值, 颜色]] 当图例）、`ring` 和 `progress`（p.value、p.max、p.label）、`steps`（p.items、p.current）、`rows` 和 `row`（p.title、p.meta、p.value）、`text`（p.value）、`badge`、`stack`、`columns`、`grid`。只能放展示用的，按钮、输入框、链接、图片不显示。图卡里写上数据来源；是你自己估的数字就写「未核实」。普通的回答、建议和短列表照样用文字，不要为了好看硬画。
-- 聊天回复按 Markdown 显示：标题、列表、表格、代码和链接都正常；公式不排版，别用 LaTeX，用纯文字和 ×、÷、²、√、≤ 这类符号写；图片不要嵌进回复，要给用户看就用 `send_file` 发，或存进 `outputs/`。
+- 要给用户看图片，用 `send_file` 发，或存进 `outputs/`。
 
 说话：
 - 说给用户的每句话都用用户的语言，做事中途的也一样，不要中英混着说。像熟悉的同事一样说人话，不打官腔。
@@ -167,6 +167,7 @@ pub(crate) fn guide(name: &str, projects: Option<&FsPath>) -> String {
 - 用户说的人、文件、频道这类有好几个都对得上时，列出来让用户选，不要自己挑；只有一个对得上就直接做。
 - 不跟用户提工具名和内部说法（`task_plan`、`connector_request` 这类），说做了什么事。
 - 后来才回来的结果（批准、后台任务、别的 Bot 的回复），开头先点明接的是哪件事。
+- 聊天回复按 Markdown 显示：标题、列表、表格、代码和链接都正常；公式不排版，别用 LaTeX，用纯文字和 ×、÷、²、√、≤ 这类符号写；图片不要嵌进回复。
 
 和别的 Bot 合作（有 `bot_ask` 时）：
 - `bot_list` 里有每个 Bot 的介绍。遇到别的 Bot 更合适的事，先跟用户说一句找谁、为什么，用户同意后再用 `bot_ask` 交给它；用户已经说了让你找它，就直接找。
@@ -1461,6 +1462,7 @@ mod tests {
             assert_eq!(sent, format!("{replayed}hi"), "{code}");
             for part in [
                 "你叫「小助手」",
+                "<persona>",
                 "<memory>",
                 "（用户看金额用",
                 &format!("选的语言是{name}"),
@@ -1510,16 +1512,21 @@ mod tests {
             .contains("用户刚改过 MEMORY.md"));
         assert_eq!(note(&a, &c, "b", "", true).unwrap(), "");
     }
-    /// Both forms of the guide: a chat reply gets plain formulas and no embedded images, the
-    /// persona decides whether terms are explained, and a decision ends on an `ask_user` card
-    /// rather than a question written as text, as `ask_user` itself says.
+    /// Both forms of the guide: a chat reply gets plain formulas and no embedded images, images go
+    /// out by `send_file` or into `outputs/`, the persona decides whether terms are explained, and
+    /// a decision ends on an `ask_user` card rather than a question written as text, as
+    /// `ask_user` itself says.
     #[test]
     fn the_guide_teaches_plain_formulas_and_card_questions() {
         for told in [guide("bot", None), guide("bot", Some(FsPath::new("/p")))] {
             let replies = told.lines().find(|line| line.contains("公式")).unwrap();
-            for said in ["聊天回复", "LaTeX", "不排版", "`send_file`", "`outputs/`"] {
+            for said in ["聊天回复", "LaTeX", "不排版", "图片不要嵌进回复"] {
                 assert!(replies.contains(said), "{said}: {replies}");
             }
+            assert!(
+                told.contains("- 要给用户看图片，用 `send_file` 发，或存进 `outputs/`。"),
+                "{told}"
+            );
             assert!(told.contains("专业词第一次出现时在括号里顺手解释；人格说对方懂行时不用。"));
             assert!(told.contains("最后用 `ask_user` 给出「可以」「改一下」"));
             assert!(!told.contains("你回『可以』"), "{told}");
