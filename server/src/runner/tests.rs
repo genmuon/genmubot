@@ -2035,6 +2035,37 @@ fn a_spent_plan_is_told_apart_from_other_failures() {
         "claude",
         json!({"type":"result","subtype":"success","result":"the usage limit is 5"})
     ));
+    // A full context window is not a spent plan: print mode says the prompt is too long, the
+    // interactive screen that the context limit is reached.
+    assert!(!spent(
+        "claude",
+        json!({"type":"assistant","error":"invalid_request","message":{"content":[{"type":"text","text":"Prompt is too long"}]}})
+    ));
+    assert!(!spent(
+        "claude",
+        json!({"type":"result","subtype":"success","is_error":true,"result":"Context limit reached · /compact or /clear to continue"})
+    ));
+}
+proptest::proptest! {
+    #[test]
+    fn a_full_context_neither_makes_nor_hides_a_spent_plan(
+        notice in proptest::sample::select(vec![
+            "Context limit reached · /compact or /clear to continue",
+            "Context limit reached · send another message or /compact",
+        ]),
+        said in "(rate_limit|usage limit|quota|prompt is too long|[a-z ]{0,12}){0,3}",
+        error in proptest::sample::select(vec!["invalid_request", "unknown"]),
+    ) {
+        let spent = |text: &str| {
+            let mut s = StreamSummary::default();
+            s.observe(
+                "claude",
+                &json!({"type":"assistant","error":error,"detail":said,"message":{"content":[{"type":"text","text":text}]}}),
+            );
+            s.limited
+        };
+        proptest::prop_assert_eq!(spent(notice), spent(""));
+    }
 }
 
 #[tokio::test]
