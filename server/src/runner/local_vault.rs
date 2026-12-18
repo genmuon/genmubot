@@ -108,8 +108,10 @@ pub(super) fn os_fallback_boundary() -> Option<Boundary> {
     }
 }
 
-fn native_check_cache() -> &'static Mutex<HashMap<NativeCheckKey, Instant>> {
-    static CACHE: OnceLock<Mutex<HashMap<NativeCheckKey, Instant>>> = OnceLock::new();
+/// Each binary's last answer, a pass or too old, and when it was given.
+type NativeChecked = (Instant, Result<(), NativeCheckError>);
+fn native_check_cache() -> &'static Mutex<HashMap<NativeCheckKey, NativeChecked>> {
+    static CACHE: OnceLock<Mutex<HashMap<NativeCheckKey, NativeChecked>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -144,7 +146,9 @@ fn native_binary_key(resolved: &Path, minimum: [u64; 3]) -> Option<NativeCheckKe
     Some((canonical, meta.modified().ok()?, meta.len(), minimum))
 }
 
-async fn check_native_executable(
+/// Whether the CLI at `executable` is `minimum` or newer. A pass and a version too old are kept
+/// for a few minutes, until the binary changes or the cache is cleared; a failed check is not.
+pub(super) async fn check_native_executable(
     executable: &Path,
     minimum: [u64; 3],
     cli_path: Option<&OsStr>,
@@ -158,9 +162,9 @@ async fn check_native_executable(
     let cache_key = native_binary_key(&resolved, minimum);
     if let Some(key) = &cache_key {
         let mut cache = native_check_cache().lock().unwrap();
-        if let Some(&checked_at) = cache.get(key) {
+        if let Some((checked_at, outcome)) = cache.get(key) {
             if checked_at.elapsed() < NATIVE_CHECK_TTL {
-                return Ok(());
+                return outcome.clone();
             }
             cache.remove(key);
         }
@@ -185,19 +189,24 @@ async fn check_native_executable(
         return Err(NativeCheckError::Other);
     }
     let version = String::from_utf8_lossy(&output.stdout);
-    if crate::cli_setup::cli_version(&version).is_none_or(|v| v.as_slice() < &minimum) {
-        return Err(NativeCheckError::TooOld);
-    }
+    let outcome = if crate::cli_setup::cli_version(&version).is_none_or(|v| v.as_slice() < &minimum)
+    {
+        Err(NativeCheckError::TooOld)
+    } else {
+        Ok(())
+    };
     if let Some(key) = cache_key {
         let mut cache = native_check_cache().lock().unwrap();
         let now = Instant::now();
-        cache.retain(|_, checked_at| now.saturating_duration_since(*checked_at) < NATIVE_CHECK_TTL);
+        cache.retain(|_, (checked_at, _)| {
+            now.saturating_duration_since(*checked_at) < NATIVE_CHECK_TTL
+        });
         if cache.len() >= 64 {
             cache.clear();
         }
-        cache.insert(key, now);
+        cache.insert(key, (now, outcome.clone()));
     }
-    Ok(())
+    outcome
 }
 
 fn native_requirement(binary: &str) -> ([u64; 3], &'static str) {
@@ -974,45 +983,80 @@ mod tests {
                 .unwrap_or(0)
         };
 
-        // Failure is never cached: calling twice spawns twice.
-        write_script("codex-cli 0.100.0", "old");
-        assert_eq!(
-            check_native_executable(&bin, [0, 173, 0], None).await,
-            Err(NativeCheckError::TooOld)
-        );
-        assert_eq!(
-            check_native_executable(&bin, [0, 173, 0], None).await,
-            Err(NativeCheckError::TooOld)
-        );
-        assert_eq!(runs(), 2);
-
         // Passing version is cached: second call does not spawn.
         write_script("codex-cli 0.174.0", "good-v1");
         assert!(check_native_executable(&bin, [0, 173, 0], None)
             .await
             .is_ok());
-        assert_eq!(runs(), 3);
+        assert_eq!(runs(), 1);
         assert!(check_native_executable(&bin, [0, 173, 0], None)
             .await
             .is_ok());
-        assert_eq!(runs(), 3);
+        assert_eq!(runs(), 1);
 
         // Modifying binary len/mtime invalidates cache automatically.
         write_script("codex-cli 0.175.0", "good-v2-different-length");
         assert!(check_native_executable(&bin, [0, 173, 0], None)
             .await
             .is_ok());
-        assert_eq!(runs(), 4);
+        assert_eq!(runs(), 2);
         assert!(check_native_executable(&bin, [0, 173, 0], None)
             .await
             .is_ok());
-        assert_eq!(runs(), 4);
+        assert_eq!(runs(), 2);
 
         // Explicit cache clear forces re-probe.
         clear_native_check_cache();
         assert!(check_native_executable(&bin, [0, 173, 0], None)
             .await
             .is_ok());
+        assert_eq!(runs(), 3);
+    }
+
+    /// Each forked run checks the CLI's version: one too old is asked once per binary, not once
+    /// per turn. A check that failed is asked again.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_too_old_cli_is_checked_once_per_binary() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("fake-claude");
+        let count = dir.path().join("count");
+        let write_script = |said: &str, exit: u8| {
+            let script = format!(
+                "#!/bin/sh\necho x >> \"{}\"\necho \"{said}\"\nexit {exit}\n",
+                count.display()
+            );
+            std::fs::write(&bin, script).unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        };
+        let runs = || {
+            std::fs::read_to_string(&count)
+                .map(|s| s.lines().count())
+                .unwrap_or(0)
+        };
+        let check = || check_native_executable(&bin, [2, 1, 351], None);
+
+        write_script("2.1.200 (Claude Code)", 0);
+        for _ in 0..3 {
+            assert_eq!(check().await, Err(NativeCheckError::TooOld));
+        }
+        assert_eq!(runs(), 1);
+        // Another minimum is asked of its own.
+        assert!(check_native_executable(&bin, [2, 1, 0], None).await.is_ok());
+        assert_eq!(runs(), 2);
+
+        // Updated, it is asked again.
+        write_script("2.1.351 (Claude Code) updated", 0);
+        assert!(check().await.is_ok());
+        assert!(check().await.is_ok());
+        assert_eq!(runs(), 3);
+
+        // A check that failed is not kept.
+        write_script("2.1.351 (Claude Code) but failing", 1);
+        assert_eq!(check().await, Err(NativeCheckError::Other));
+        assert_eq!(check().await, Err(NativeCheckError::Other));
         assert_eq!(runs(), 5);
     }
 

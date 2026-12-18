@@ -1233,6 +1233,61 @@ pub fn next_backup<B>(
     (eligible && !stopped).then(|| reserve.next()).flatten()
 }
 
+/// The most lines a forked run's start is held back for: past this they all go on and the run is
+/// no longer retried.
+pub(crate) const HOLD_LINES: usize = 256;
+/// A forked run's lines, held back until the model has answered (`runner::answered`). A fork the
+/// CLI or the API refuses before then leaves none of them and the turn goes on as a handoff.
+pub(crate) struct Held(Option<Vec<(String, Value)>>);
+impl Held {
+    pub(crate) fn new(fork: bool) -> Self {
+        Self(fork.then(Vec::new))
+    }
+    /// What goes on now: nothing while held, else everything held so far with `line`.
+    pub(crate) fn pass(&mut self, line: (String, Value)) -> Vec<(String, Value)> {
+        let Some(held) = &mut self.0 else {
+            return vec![line];
+        };
+        let answered = line.0 == "output" && runner::answered(&line.1);
+        held.push(line);
+        if answered || held.len() > HOLD_LINES {
+            return self.0.take().unwrap_or_default();
+        }
+        Vec::new()
+    }
+    /// Whether a run that ended with `result` before the model answered goes again as a handoff:
+    /// not when stopped, refused for its key, or spent, which a backup takes over.
+    pub(crate) fn retry(&self, result: &Result<(), String>, stopped: bool) -> bool {
+        self.0.is_some()
+            && !stopped
+            && result.as_ref().is_err_and(|err| {
+                err != runner::STOPPED
+                    && err != runner::KEY_REFUSED
+                    && failover_reason(err).is_none()
+            })
+    }
+    /// The lines still held, when the run is not retried.
+    pub(crate) fn rest(&mut self) -> Vec<(String, Value)> {
+        self.0.take().unwrap_or_default()
+    }
+}
+/// Passes a run's lines on to be saved, noting what a backup would be told of them. False once
+/// the writer is gone.
+async fn pass_on(
+    lines: Vec<(String, Value)>,
+    seen: &mut Vec<Value>,
+    tx: &tokio::sync::mpsc::Sender<(String, Value)>,
+) -> bool {
+    for (kind, data) in lines {
+        seen.extend(handed_over(&kind, &data));
+        if tx.send((kind, data)).await.is_err() {
+            seen.push(json!({"truncated":true}));
+            return false;
+        }
+    }
+    true
+}
+
 /// What the chat is told of a takeover, like `running` says for the first engine. Names both the
 /// vendor left (`from_vendor`) and the vendor taken over by (`to_vendor`), plus the failover reason.
 pub(crate) fn fallback_event(
@@ -2304,10 +2359,13 @@ impl ClaimedTurn {
                 );
             }
         }
-        // CLI and HTTP checkpoints are separate even with identical provider and vendor IDs.
+        // CLI and HTTP checkpoints are separate even with identical provider and vendor IDs. A
+        // cut session goes nowhere its cut cannot go with it.
         if fresh.is_none()
             && self.plan.resume_id.is_some()
-            && (takeover || !dispatch.can_resume(launch, self.plan.api_session))
+            && (takeover
+                || !dispatch.can_resume(launch, self.plan.api_session)
+                || self.plan.fork.is_some() && !cut_runs_here(&dispatch, node))
         {
             *fresh = Some(
                 bot_workbench::plan_without_cli_session(&a.db(), bot, id)
@@ -2316,6 +2374,12 @@ impl ClaimedTurn {
         }
         Ok(dispatch)
     }
+}
+
+/// Whether a fork of a Claude Code session can run where `dispatch` sends it: only this
+/// computer's own CLI, outside a sandbox, is handed the cut (`runner::run_local`).
+pub(crate) fn cut_runs_here(dispatch: &node::Dispatch<'_>, node: &node::Node) -> bool {
+    matches!(dispatch, node::Dispatch::Local(runner::Route::Cli)) && node.sandbox().is_none()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2372,8 +2436,16 @@ async fn run_turn_engine_loop(
         // No speculative prompt, including for an attempt denied at preflight. A takeover
         // always starts fresh and reuses this turn's feedback even if the first CLI resumed.
         let plan = fresh.as_ref().unwrap_or(&prepared.plan);
+        // A fork may hold less than the session it came from: tell it the notes again.
         let input = input.get_or_insert_with(|| {
-            TurnInput::capture(a, &a.db(), bot, id, disk.take(), plan.resume_id.is_some())
+            TurnInput::capture(
+                a,
+                &a.db(),
+                bot,
+                id,
+                disk.take(),
+                plan.resume_id.is_some() && plan.fork.is_none(),
+            )
         });
         if plan.resume_id.is_none() && input.resume_disk.is_some() {
             input.read_notes(a, &a.db(), bot, id, false);
@@ -2419,6 +2491,10 @@ async fn run_turn_engine_loop(
             );
         }
         engine_ran = true;
+        let fork = plan
+            .fork
+            .as_ref()
+            .map(|(at, new)| (at.as_str(), new.as_str()));
         let run = |sink| {
             dispatch.run(
                 id,
@@ -2426,13 +2502,15 @@ async fn run_turn_engine_loop(
                 now,
                 remote_tools,
                 plan.api_session,
+                fork,
                 prepared.language,
                 execute,
                 stop_rx.clone(),
                 sink,
             )
         };
-        result = if reserve.len() == 0 {
+        let mut held = Held::new(fork.is_some());
+        result = if reserve.len() == 0 && fork.is_none() {
             run(tx.clone()).await
         } else {
             if took.is_some() {
@@ -2442,16 +2520,26 @@ async fn run_turn_engine_loop(
             // before recording a switch, even when the provider has already returned.
             let (tap, mut stream) = tokio::sync::mpsc::channel::<(String, Value)>(128);
             let forward = async {
-                while let Some((kind, data)) = stream.recv().await {
-                    seen.extend(handed_over(&kind, &data));
-                    if tx.send((kind, data)).await.is_err() {
-                        seen.push(json!({"truncated":true}));
+                while let Some(line) = stream.recv().await {
+                    if !pass_on(held.pass(line), &mut seen, tx).await {
                         break;
                     }
                 }
             };
             tokio::join!(run(tap), forward).0
         };
+        if held.retry(&result, *stop_rx.borrow()) {
+            // Refused before the model answered: the same turn goes on as a handoff.
+            match bot_workbench::plan_without_cli_session(&a.db(), bot, id) {
+                Ok(plan) => fresh = Some(plan),
+                Err(error) => {
+                    result = Err(format!("Cannot prepare a handoff: {error}"));
+                    break;
+                }
+            }
+            continue;
+        }
+        pass_on(held.rest(), &mut seen, tx).await;
         // What the engine found of the owner's key shows in settings.
         // Company keys are the entry's to check; local key-optional vendors never mark KEY_REJECTED.
         if let Some(active) = active_vendor

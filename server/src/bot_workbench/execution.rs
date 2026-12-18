@@ -1,10 +1,15 @@
-//! Choose native continuation or a handoff when the next queued run starts.
+//! Choose native continuation, a cut of the session, or a handoff when the next queued run starts.
 //!
-//! No turn the owner deleted reaches a run: not in the session it resumes, not among the turns it
-//! carries, and not inside a summary or an interruption note made from it before it was deleted.
-//! Group conversations, files a Bot wrote and text the owner quoted are outside this.
+//! No turn the owner deleted reaches a run: not in the session it resumes, not in the part of a
+//! session it forks, not among the turns it carries, and not inside a summary or an interruption
+//! note made from it before it was deleted. Group conversations, files a Bot wrote and text the
+//! owner quoted are outside this. A cut plan's session ID never leaves without its cut point.
 //! Known limit: a turn deleted after a run was planned (when it left the queue), or after a
 //! message that interrupted it was sent, still reaches that one run.
+//! Known limit: only the newest turns can be cut away; deleting an older one, or a newest kept
+//! turn that failed, was interrupted or stopped, still hands off.
+//! Known limit: Claude Code versions newer than the one tested are trusted to keep the public
+//! `resumeSessionAt` and `forkSession` contract (`runner::CLAUDE_CUT_MIN`).
 use super::*;
 use crate::bridge_extras::compact_tool_output;
 use std::collections::HashSet;
@@ -271,14 +276,15 @@ pub(crate) fn recovery(c: &Connection, tasks: &[String]) -> rusqlite::Result<Str
 /// not as requests. Deleted turns are left out, and so are summaries made before a turn they cover
 /// was deleted; a message that interrupted a deleted turn goes in as shown.
 pub fn handoff(c: &Connection, bot: &str, task: &str) -> rusqlite::Result<Option<String>> {
-    Ok(handed_off(c, bot, task)?.0)
+    Ok(handed_off(c, bot, task, None)?.0)
 }
 /// The handoff and the turns it carries, so deleting one of them later drops the session that
-/// was started with it.
+/// was started with it. A fork carries `only` the turns it cut away.
 fn handed_off(
     c: &Connection,
     bot: &str,
     task: &str,
+    only: Option<&HashSet<String>>,
 ) -> rusqlite::Result<(Option<String>, Vec<String>)> {
     // The prompt the Bot was sent, else the message (a follow-up has none of its own). A routine
     // run or check is the message as shown: it was sent with no files or quotes, only a note on
@@ -335,6 +341,9 @@ fn handed_off(
             continue;
         }
         let id: String = row.get(0)?;
+        if only.is_some_and(|only| !only.contains(&id)) {
+            continue;
+        }
         // A summary made before a turn it covers was deleted is left out, and the turns before it
         // go in instead.
         if row.get::<_, bool>("derived")? && derived_gone(c, &id)? {
@@ -468,7 +477,10 @@ struct Turn {
     deleted: bool,
     derived: bool,
     carries: bool,
-    cut: bool,
+    /// The turn a follow-up joined.
+    parent: Option<String>,
+    /// The fork its session was cut from (`$.cut`) as written; one that does not parse hands off.
+    cut: Option<String>,
     claimed: Option<i64>,
 }
 impl Turn {
@@ -484,6 +496,7 @@ impl Turn {
             deleted: row.get("deleted")?,
             derived: row.get("derived")?,
             carries: row.get("carries")?,
+            parent: row.get("parent")?,
             cut: row.get("cut")?,
             claimed: row.get("claimed")?,
         })
@@ -496,6 +509,106 @@ impl Turn {
         Ok(self.carries && lost(c, &self.id)?)
     }
 }
+/// A turn a backup engine answered after its first attempt ran on this engine and vendor, in this
+/// folder and workspace generation: that attempt is in the session, the answer is not.
+fn took_over(
+    c: &Connection,
+    task: &str,
+    bot: &Value,
+    vendor: Option<&str>,
+) -> rusqlite::Result<bool> {
+    let (_, project, generation) = task_context::get(c, task)?;
+    if bot["project"] != project
+        || generation != task_context::generation(c, bot["id"].as_str().unwrap())?
+    {
+        return Ok(false);
+    }
+    Ok(c.prepare_cached(
+        "SELECT json_extract(data,'$.provider') IS ?2 AND json_extract(data,'$.vendor') IS ?3
+                AND EXISTS(SELECT 1 FROM events WHERE task_id=?1 AND kind='fallback')
+         FROM events INDEXED BY events_task_cursor WHERE task_id=?1 AND kind='running'
+         ORDER BY id LIMIT 1",
+    )?
+    .query_row(params![task, bot["provider"].as_str(), vendor], |r| {
+        r.get(0)
+    })
+    .optional()?
+    .unwrap_or(false))
+}
+/// The Bot's last reply in `head`'s run, which a fork of `session` keeps up to: only a reply that
+/// ended the run cleanly in that session, was saved whole and leaves no tool call open.
+fn cut_point(c: &Connection, head: &str, session: &str) -> rusqlite::Result<Option<String>> {
+    // What the run's own engine said: after a takeover, from the last one on. Over its output
+    // budget (`runner::stream`), later lines were not saved.
+    let Some(since) = c
+        .prepare_cached(
+            "SELECT s.id FROM tasks t,(SELECT COALESCE(MAX(id),0) AS id FROM events
+                 WHERE task_id=?1 AND kind='fallback') s
+             WHERE t.id=?1 AND t.status='completed' AND NOT EXISTS(SELECT 1 FROM events
+                 INDEXED BY events_task_cursor WHERE task_id=?1 AND id>s.id AND kind='warning')",
+        )?
+        .query_row([head], |r| r.get::<_, i64>(0))
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let ended = c
+        .prepare_cached(
+            "SELECT json_extract(data,'$.subtype') IS 'success'
+                    AND json_extract(data,'$.is_error') IS NOT 1
+                    AND json_extract(data,'$.session_id') IS ?3
+             FROM events INDEXED BY events_task_cursor WHERE task_id=?1 AND id>?2
+               AND kind='output' AND json_extract(data,'$.type')='result'
+             ORDER BY id DESC LIMIT 1",
+        )?
+        .query_row(params![head, since, session], |r| r.get::<_, bool>(0))
+        .optional()?;
+    if ended != Some(true) {
+        return Ok(None);
+    }
+    let Some((line, reply)) = c
+        .prepare_cached(
+            "SELECT id,data FROM events INDEXED BY events_task_cursor WHERE task_id=?1 AND id>?2
+               AND kind='output' AND json_extract(data,'$.type')='assistant'
+             ORDER BY id DESC LIMIT 1",
+        )?
+        .query_row(params![head, since], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let reply: Value = serde_json::from_str(&reply).unwrap_or_default();
+    // A sub-agent's line, an error the CLI wrote, or a tool call whose result would be cut away.
+    let tool_call = reply["message"]["content"]
+        .as_array()
+        .is_some_and(|blocks| {
+            blocks
+                .iter()
+                .any(|b| b["type"].as_str().is_some_and(|t| t.ends_with("tool_use")))
+        });
+    let Some(at) = reply["uuid"]
+        .as_str()
+        .filter(|at| uuid::Uuid::parse_str(at).is_ok_and(|u| u.hyphenated().to_string() == *at))
+    else {
+        return Ok(None);
+    };
+    if !reply["parent_tool_use_id"].is_null()
+        || reply["session_id"] != session
+        || !reply["error"].is_null()
+        || tool_call
+        || c.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM events INDEXED BY events_task_cursor
+                 WHERE task_id=?1 AND id>?2 AND kind='output'
+                   AND (json_extract(data,'$.type')='user' OR json_extract(data,'$.truncated') IS 1))",
+        )?
+        .query_row(params![head, line], |r| r.get::<_, bool>(0))?
+    {
+        return Ok(None);
+    }
+    Ok(Some(at.to_owned()))
+}
 fn plan(
     c: &Connection,
     bot: &Value,
@@ -504,6 +617,11 @@ fn plan(
     execution: Option<(&str, Option<&str>)>,
 ) -> rusqlite::Result<RunPlan> {
     let bot_id = bot["id"].as_str().unwrap();
+    // Only a personal Bot's own chat on Claude Code can cut its session; a group's turn hears the
+    // room instead of the turns a cut leaves out.
+    let cut_ok = execution.is_none()
+        && bot["provider"] == "claude"
+        && crate::rooms::room_of(c, task).is_none();
     // A new tab or a new workflow starts its own session.
     // A withdrawn turn still has its unclaimed prompt. A deleted turn that ran is in its session.
     let mut q = c.prepare_cached(&format!(
@@ -512,7 +630,10 @@ fn plan(
                 t.status='interrupted' AND json_extract(m.payload,'$.retried') IS NOT 1 AS interrupted,
                 m.continuation_reason IS 'follow_up' AS follow_up, {} AS deleted, {} AS derived,
                 json_type(m.payload,'$.handed_off') IS NOT NULL AS carries,
-                json_type(m.payload,'$.cut') IS NOT NULL AS cut, {} AS claimed
+                CAST(json_extract(m.payload,'$.follow_up') AS TEXT) AS parent,
+                CASE WHEN json_type(m.payload,'$.cut') IS NOT NULL
+                     THEN COALESCE(CAST(json_extract(m.payload,'$.cut') AS TEXT),'null') END AS cut,
+                {} AS claimed
          FROM tasks t
          LEFT JOIN bot_messages m ON m.task_id=t.id
          LEFT JOIN events e ON e.task_id=t.id AND e.kind='running'
@@ -529,30 +650,63 @@ fn plan(
     ))?;
     let mut turns = q.query_map(params![bot_id, task], Turn::read)?;
     let resumed = 'resume: {
-        // The newest turn holding a session. A deleted turn above it, or one whose handoff carried
-        // a turn deleted since, starts over.
+        // The newest turn holding a session. Above it, a deleted turn, or one whose handoff
+        // carried a turn deleted since, starts over; on Claude Code the session is cut before
+        // deleted turns instead, and before turns a backup answered.
         let mut head = None;
+        // The turns above it, which a cut leaves out; follow-ups go with the turn they joined.
+        let mut passed = Vec::new();
+        let mut late = Vec::new();
+        let mut must_cut = false;
         // Limit the search for an ID, never the deletion check for a session we found.
         let mut search_left = 200;
         while search_left > 0 {
             let Some(turn) = turns.next().transpose()? else {
                 break;
             };
-            if turn.gone(c)? || turn.lost(c)? {
+            let gone = turn.gone(c)?;
+            if !cut_ok && (gone || turn.lost(c)?) {
                 break 'resume None;
             }
             // A follow-up lives in its parent's native history. Respect deletion
             // above, but do not look for a separate session or count it as a run.
             if turn.follow_up {
+                if cut_ok {
+                    late.push(turn);
+                }
                 continue;
             }
             search_left -= 1;
+            if gone {
+                must_cut = true;
+                passed.push(turn);
+                continue;
+            }
             let id = turn.id.as_str();
-            if turn.compacted
-                || turn.ephemeral
-                || (turn.interrupted && crate::last_batch_saved(c, id)? != Some(true))
-                || !task_context::compatible(c, id, bot)?
-            {
+            if turn.compacted || turn.ephemeral {
+                break 'resume None;
+            }
+            // Always verify the previous turn's effective vendor (from its latest running/fallback
+            // event) matches the current turn's vendor, for both personal and company bots. This
+            // prevents Turn N+1 from passing Vendor B's native session ID to Vendor A (or a
+            // personal CLI) after a same-engine failover hop.
+            let off = !task_context::compatible(c, id, bot)?
+                || c.query_row(
+                    "SELECT json_extract(data,'$.vendor') FROM events
+                     WHERE task_id=?1 AND kind IN ('running','fallback') ORDER BY id DESC LIMIT 1",
+                    [id],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .optional()?
+                .flatten()
+                .as_deref()
+                    != vendor;
+            if off && cut_ok && took_over(c, id, bot, vendor)? {
+                must_cut = true;
+                passed.push(turn);
+                continue;
+            }
+            if off || (turn.interrupted && crate::last_batch_saved(c, id)? != Some(true)) {
                 break 'resume None;
             }
             if let Some((node, owner)) = execution {
@@ -576,22 +730,6 @@ fn plan(
                     break 'resume None;
                 }
             }
-            // Always verify the previous turn's effective vendor (from its latest running/fallback
-            // event) matches the current turn's vendor, for both personal and company bots. This
-            // prevents Turn N+1 from passing Vendor B's native session ID to Vendor A (or a personal
-            // CLI) after a same-engine failover hop.
-            let previous_vendor: Option<String> = c
-                .query_row(
-                    "SELECT json_extract(data,'$.vendor') FROM events
-                     WHERE task_id=?1 AND kind IN ('running','fallback') ORDER BY id DESC LIMIT 1",
-                    [id],
-                    |r| r.get(0),
-                )
-                .optional()?
-                .flatten();
-            if previous_vendor.as_deref() != vendor {
-                break 'resume None;
-            }
             if let Some((session, api)) = native_session(c, id)? {
                 if worn(c, id, task)? {
                     break 'resume None;
@@ -603,34 +741,95 @@ fn plan(
                 // Never resume an earlier checkpoint across a missing turn.
                 break 'resume None;
             }
+            passed.push(turn);
         }
         let Some((head, session, api)) = head else {
             break 'resume None;
         };
-        if !c.query_row("SELECT EXISTS(SELECT 1 FROM forgotten_turns)", [], |r| {
-            r.get::<_, bool>(0)
-        })? {
-            break 'resume Some((session, api));
+        // One that joined a kept turn is checked with it below.
+        for turn in late {
+            if passed.iter().any(|p| turn.parent.as_ref() == Some(&p.id)) {
+                passed.push(turn);
+            }
+        }
+        // Cut after the head's last reply, where every turn left out ran after it and every turn
+        // kept ran before it: a turn run out of order could be on the wrong side of the cut.
+        let fork = if must_cut {
+            let Some(claim) = head.claimed.filter(|_| !api) else {
+                break 'resume None;
+            };
+            let Some(at) = cut_point(c, &head.id, &session)? else {
+                break 'resume None;
+            };
+            let left_out = json!(passed.iter().map(|p| &p.id).collect::<Vec<_>>()).to_string();
+            if passed
+                .iter()
+                .any(|p| p.claimed.is_some_and(|ran| ran < claim))
+                || c.prepare_cached(&format!(
+                    "SELECT EXISTS(SELECT 1 FROM tasks t WHERE t.bot_id=?1 AND t.id<>?2
+                         AND t.id NOT IN (SELECT value FROM json_each(?3)) AND {}={} AND {}>?4)",
+                    super::threads::of("t.id"),
+                    super::threads::of("?2"),
+                    claimed("t.id"),
+                ))?
+                .query_row(params![bot_id, task, left_out, claim], |r| {
+                    r.get::<_, bool>(0)
+                })?
+            {
+                break 'resume None;
+            }
+            Some(at)
+        } else {
+            None
+        };
+        if fork.is_none()
+            && !c.query_row("SELECT EXISTS(SELECT 1 FROM forgotten_turns)", [], |r| {
+                r.get::<_, bool>(0)
+            })?
+        {
+            break 'resume Some((session, api, None, passed));
         }
         // The session holds every turn that ran since the turn that started it, found by its
         // session ID. A turn that never got it (stopped in the queue, failed before its engine
-        // started, answered by a backup) or holds another one never ends the search.
+        // started, answered by a backup) or holds another one never ends the search. A fork holds
+        // its source session up to its cut, without the turns it left out.
+        let mut skip: HashSet<String> = HashSet::new();
+        if fork.is_some() {
+            skip.extend(passed.iter().map(|p| p.id.clone()));
+        }
+        let mut target = session.clone();
         let mut since = 0;
         for turn in std::iter::once(Ok(head)).chain(turns.by_ref()) {
             let turn = turn?;
-            if turn.follow_up
-                || turn.native && !turn.cut
-                || native_session(c, &turn.id)?.is_none_or(|(id, _)| id != session)
+            if skip.contains(&turn.id)
+                || turn.follow_up
+                || turn.native && turn.cut.is_none()
+                || native_session(c, &turn.id)?.is_none_or(|(id, _)| id != target)
             {
                 continue;
             }
-            // Known limit: a session forked from an earlier one (`cut`, written by a later
-            // version) is not followed back to it, so it starts over.
-            if turn.cut || turn.lost(c)? {
+            if turn.lost(c)? {
                 break 'resume None;
             }
-            since = turn.claimed.unwrap_or(0);
-            break;
+            let Some(cut) = &turn.cut else {
+                since = turn.claimed.unwrap_or(0);
+                break;
+            };
+            // Only the fork it asked for: a CLI that ignored the cut resumed another session.
+            let cut: Value = serde_json::from_str(cut).unwrap_or_default();
+            let left_out = cut["left_out"].as_array().and_then(|ids| {
+                ids.iter()
+                    .map(|id| id.as_str().map(str::to_owned))
+                    .collect::<Option<Vec<_>>>()
+            });
+            let (Some(from), Some(left_out)) = (cut["from"].as_str(), left_out) else {
+                break 'resume None;
+            };
+            if cut["id"] != target.as_str() {
+                break 'resume None;
+            }
+            target = from.to_owned();
+            skip.extend(left_out);
         }
         // In the order turns ran, not the order they were sent: a held turn or a report can run
         // in a session started after it was sent. With no start found, every turn counts.
@@ -639,7 +838,10 @@ fn plan(
              LEFT JOIN bot_messages m ON m.task_id=t.id
              WHERE t.id IN (SELECT task_id FROM forgotten_turns WHERE bot_id=?1
                  UNION ALL SELECT task_id FROM bot_messages WHERE bot_id=?1 AND origin IN ('compact','handoff'))
-             AND t.id<>?2 AND NOT {} AND {}={} AND {}>=?3",
+             AND t.id<>?2 AND NOT {} AND {}={} AND {}>=?3
+             AND t.id NOT IN (SELECT value FROM json_each(?4))
+             AND NOT (m.continuation_reason IS 'follow_up'
+                 AND json_extract(m.payload,'$.follow_up') IN (SELECT value FROM json_each(?4)))",
             deleted("t.id"),
             derived("t", "m"),
             withdrawn("t", "m"),
@@ -647,7 +849,8 @@ fn plan(
             super::threads::of("?2"),
             ran("t", "m"),
         ))?;
-        let mut rows = ran_since.query(params![bot_id, task, since])?;
+        let skipped = json!(skip.iter().collect::<Vec<_>>()).to_string();
+        let mut rows = ran_since.query(params![bot_id, task, since, skipped])?;
         while let Some(row) = rows.next()? {
             if row.get::<_, bool>("deleted")?
                 || row.get::<_, bool>("derived")? && derived_gone(c, row.get_ref(0)?.as_str()?)?
@@ -655,18 +858,34 @@ fn plan(
                 break 'resume None;
             }
         }
-        Some((session, api))
+        Some((session, api, fork, passed))
     };
     drop(turns);
-    let Some((session, api_session)) = resumed else {
+    let Some((session, api_session, fork, passed)) = resumed else {
         return plan_without_cli_session(c, bot_id, task);
     };
+    let Some(at) = fork else {
+        let plan = RunPlan {
+            resume_id: Some(session),
+            api_session,
+            ..Default::default()
+        };
+        record_plan(c, task, &plan, &[], None)?;
+        return Ok(plan);
+    };
+    // Turns a backup answered go in as background, as in a handoff; deleted ones do not.
+    let left_out: Vec<String> = passed.into_iter().map(|p| p.id).collect();
+    let (handoff, carried) =
+        handed_off(c, bot_id, task, Some(&left_out.iter().cloned().collect()))?;
+    let id = uuid::Uuid::new_v4().to_string();
+    let cut = json!({"from": session, "at": at, "id": id, "left_out": left_out});
     let plan = RunPlan {
         resume_id: Some(session),
-        api_session,
-        handoff: None,
+        api_session: false,
+        handoff,
+        fork: Some((at, id)),
     };
-    record_plan(c, task, &plan, &[])?;
+    record_plan(c, task, &plan, &carried, Some(&cut))?;
     Ok(plan)
 }
 
@@ -676,13 +895,12 @@ pub fn plan_without_cli_session(
     bot: &str,
     task: &str,
 ) -> rusqlite::Result<RunPlan> {
-    let (handoff, carried) = handed_off(c, bot, task)?;
+    let (handoff, carried) = handed_off(c, bot, task, None)?;
     let plan = RunPlan {
-        resume_id: None,
-        api_session: false,
         handoff,
+        ..Default::default()
     };
-    record_plan(c, task, &plan, &carried)?;
+    record_plan(c, task, &plan, &carried, None)?;
     Ok(plan)
 }
 
@@ -699,22 +917,28 @@ pub fn ephemeral_cli(c: &Connection, bot: &str, task: &str) -> rusqlite::Result<
     Ok(plan)
 }
 
+/// `cut` goes with a fork's plan only: any later plan of the turn, a takeover or a handoff after
+/// the CLI refused the fork, takes it away.
 fn record_plan(
     c: &Connection,
     task: &str,
     plan: &RunPlan,
     carried: &[String],
+    cut: Option<&Value>,
 ) -> rusqlite::Result<()> {
     let (continuation, reason) = match (&plan.resume_id, &plan.handoff) {
+        (Some(_), _) if plan.fork.is_some() => {
+            ("native", "接着上一次的会话，从删掉或换引擎之前的那一轮接上")
+        }
         (Some(_), _) => ("native", "接着上一次的会话"),
         (None, Some(_)) => ("handoff", "换了新会话，带上了最近的对话"),
         (None, None) => ("fresh", "新会话"),
     };
+    let patch = json!({"handed_off": (!carried.is_empty()).then_some(carried), "cut": cut});
     c.execute(
         "UPDATE bot_messages SET continuation=?2,continuation_reason=?3,
-         payload=CASE WHEN ?4='[]' THEN json_remove(payload,'$.handed_off')
-           ELSE json_set(payload,'$.handed_off',json(?4)) END WHERE task_id=?1",
-        params![task, continuation, reason, json!(carried).to_string()],
+         payload=json_patch(json_remove(payload,'$.cut'),?4) WHERE task_id=?1",
+        params![task, continuation, reason, patch.to_string()],
     )?;
     // How far deletions had got when a compaction was planned (`derived_gone`). The first plan's
     // mark stands: a later handoff in the same turn carries no more than it could.

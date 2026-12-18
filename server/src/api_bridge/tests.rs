@@ -438,7 +438,7 @@ async fn argument_errors_identify_the_field_and_excess_without_aborting_the_run(
     assert!(!ctx.execute("read_file", &json!({"path":"file"})).await.1);
 }
 
-async fn spawn_mock_server(app: Router) -> (String, tokio::task::JoinHandle<()>) {
+pub(crate) async fn spawn_mock_server(app: Router) -> (String, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let handle = tokio::spawn(async move {

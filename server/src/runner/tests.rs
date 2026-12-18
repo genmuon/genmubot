@@ -3838,6 +3838,7 @@ print(json.dumps(dict(type="result",subtype="success",result="done")))
         lease.config().clone(),
         child.stdin.take().unwrap(),
         "first".into(),
+        false,
     );
     let (tx, mut events) = mpsc::channel(24);
     let (_hold, mut stop) = watch::channel(false);
@@ -4224,4 +4225,246 @@ fn claude_readonly_clears_setting_sources_when_os_sandboxed() {
     configure_claude_setting_sources(&mut args, None, true).unwrap();
     assert!(!args.iter().any(|arg| arg == "--setting-sources"));
     assert!(!args.iter().any(|arg| arg == "--strict-mcp-config"));
+}
+
+/// Claude Code as installed here, against a synthetic Messages API on this computer, with a home,
+/// settings and key of its own and no other network: the fork cut after an earlier reply holds
+/// that reply and not the one after it, runs under the session ID it was given, and resumes
+/// plainly once the session it came from is gone. A cut it cannot make ends the run before any
+/// request. This is what `CLAUDE_CUT_MIN` stands on; run it by hand with `--ignored`.
+#[cfg(target_os = "macos")]
+#[ignore = "runs the installed Claude Code against a synthetic API on this computer"]
+#[tokio::test]
+async fn official_claude_code_forks_before_the_deleted_reply() {
+    use axum::http::{HeaderMap, Uri};
+    use std::sync::{Arc, Mutex};
+    const KEY: &str = "sk-ant-synthetic-test-key";
+    // Only this computer is reachable, and no keychain holds a sign-in.
+    const WALL: &str = "(version 1)(allow default)(deny network-outbound)\
+        (allow network-outbound (remote ip \"localhost:*\"))\
+        (deny mach-lookup (global-name \"com.apple.SecurityServer\"))";
+    /// Each request: whether it came with the throwaway key and no other credential, and the
+    /// conversation it sent.
+    type Asked = Arc<Mutex<Vec<(bool, String)>>>;
+    fn reply(path: &str, body: &Value) -> axum::response::Response {
+        use axum::response::IntoResponse;
+        if path != "/v1/messages" {
+            return axum::Json(json!({"input_tokens":10})).into_response();
+        }
+        let text = format!(
+            "reply to {}",
+            body["messages"]
+                .as_array()
+                .and_then(|m| m.last())
+                .map(|m| m["content"].to_string())
+                .unwrap_or_default()
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == ' ')
+                .collect::<String>()
+        );
+        if body["stream"] != true {
+            return axum::Json(json!({"id":"msg_1","type":"message","role":"assistant",
+                "model":body["model"],"content":[{"type":"text","text":text}],
+                "stop_reason":"end_turn","stop_sequence":null,
+                "usage":{"input_tokens":10,"output_tokens":5}}))
+            .into_response();
+        }
+        let events = [
+            json!({"type":"message_start","message":{"id":"msg_1","type":"message",
+                "role":"assistant","model":body["model"],"content":[],"stop_reason":null,
+                "stop_sequence":null,"usage":{"input_tokens":10,"output_tokens":1}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":text}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},
+                "usage":{"output_tokens":5}}),
+            json!({"type":"message_stop"}),
+        ];
+        let sse: String = events
+            .iter()
+            .map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap()))
+            .collect();
+        ([("content-type", "text/event-stream")], sse).into_response()
+    }
+    /// Whether the run succeeded, the lines it printed and what it said on stderr.
+    async fn cli(
+        claude: &Path,
+        project: &Path,
+        env: &[(&str, String)],
+        args: &[String],
+    ) -> (bool, Vec<Value>, String) {
+        let output = tokio::process::Command::new("/usr/bin/sandbox-exec")
+            .args(["-p", WALL])
+            .arg(claude)
+            .args(args)
+            .current_dir(project)
+            .env_clear()
+            .envs(env.iter().map(|(k, v)| (k, v)))
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output();
+        let output = tokio::time::timeout(Duration::from_secs(180), output)
+            .await
+            .expect("Claude Code ran too long")
+            .unwrap();
+        let printed = String::from_utf8_lossy(&output.stdout);
+        let lines = printed
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap_or_else(|_| json!(line)))
+            .collect();
+        let said = String::from_utf8_lossy(&output.stderr).into_owned();
+        (output.status.success(), lines, said)
+    }
+    /// The session the run's `init` or `result` line names.
+    fn session_of(lines: &[Value], kind: &str) -> String {
+        let line = lines
+            .iter()
+            .rev()
+            .find(|line| line["type"] == kind || line["subtype"] == kind)
+            .unwrap_or_else(|| panic!("no {kind} line in {lines:?}"));
+        line["session_id"].as_str().unwrap().to_owned()
+    }
+    fn session_file(config: &Path, id: &str) -> PathBuf {
+        std::fs::read_dir(config.join("projects"))
+            .unwrap()
+            .map(|dir| dir.unwrap().path().join(format!("{id}.jsonl")))
+            .find(|file| file.is_file())
+            .unwrap_or_else(|| panic!("no session file for {id}"))
+    }
+
+    let asked: Asked = Arc::default();
+    let api = axum::Router::new().fallback({
+        let asked = asked.clone();
+        move |uri: Uri, headers: HeaderMap, body: axum::body::Bytes| {
+            let asked = asked.clone();
+            async move {
+                let body: Value = serde_json::from_slice(&body).unwrap_or_default();
+                let keyed = headers.get("x-api-key").is_some_and(|key| key == KEY)
+                    && !headers.contains_key("authorization");
+                asked
+                    .lock()
+                    .unwrap()
+                    .push((keyed, body["messages"].to_string()));
+                reply(uri.path(), &body)
+            }
+        }
+    });
+    let (base, server) = crate::api_bridge::tests::spawn_mock_server(api).await;
+    let claude = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|dir| dir.join("claude"))
+        .find(|file| file.is_file())
+        .expect("Claude Code is not installed");
+    let dir = tempfile::tempdir().unwrap();
+    let folder = |name: &str| {
+        let path = dir.path().join(name);
+        std::fs::create_dir_all(&path).unwrap();
+        path.canonicalize().unwrap()
+    };
+    let (project, config) = (folder("project"), folder("claude"));
+    let shown = |path: PathBuf| path.to_str().unwrap().to_owned();
+    let env = [
+        (
+            "PATH",
+            format!("{}:/usr/bin:/bin", claude.parent().unwrap().display()),
+        ),
+        ("HOME", shown(folder("home"))),
+        ("CLAUDE_CONFIG_DIR", shown(config.clone())),
+        ("ANTHROPIC_CONFIG_DIR", shown(folder("anthropic"))),
+        ("TMPDIR", shown(folder("tmp"))),
+        ("ANTHROPIC_API_KEY", KEY.into()),
+        ("ANTHROPIC_BASE_URL", base),
+        ("CLAUDE_CODE_MAX_RETRIES", "0".into()),
+        ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1".into()),
+        ("DISABLE_AUTOUPDATER", "1".into()),
+        ("DISABLE_TELEMETRY", "1".into()),
+        ("DISABLE_ERROR_REPORTING", "1".into()),
+    ];
+    let run = |args: Vec<String>| {
+        let (claude, project, env) = (&claude, &project, &env);
+        async move { cli(claude, project, env, &args).await }
+    };
+    let turn = |resume: Option<&str>, prompt: &str| {
+        adapter("claude", prompt, resume, Access::ReadOnly)
+            .unwrap()
+            .1
+    };
+    let sent_since = |n: usize| asked.lock().unwrap()[n..].to_vec();
+    let asked_so_far = || asked.lock().unwrap().len();
+
+    let (ok, printed, said) = run(vec!["--version".into()]).await;
+    assert!(ok, "{said}");
+    let version = crate::cli_setup::cli_version(printed[0].as_str().unwrap_or_default())
+        .expect("Claude Code's version");
+    assert!(
+        version.as_slice() >= CLAUDE_CUT_MIN.as_slice(),
+        "Claude Code {version:?} is older than {CLAUDE_CUT_MIN:?}"
+    );
+
+    // P starts session S; D goes on in it.
+    let (ok, lines, said) = run(turn(None, "first question P-MARKER")).await;
+    assert!(ok, "{said}");
+    let s = session_of(&lines, "init");
+    let at = lines
+        .iter()
+        .rev()
+        .find(|line| line["type"] == "assistant" && line["parent_tool_use_id"].is_null())
+        .and_then(|line| line["uuid"].as_str())
+        .expect("P's reply")
+        .to_owned();
+    let (ok, _, said) = run(turn(Some(&s), "second question D-MARKER")).await;
+    assert!(ok, "{said}");
+
+    // Cut after P's reply, as the next run after D is deleted.
+    let id = uuid::Uuid::new_v4().to_string();
+    let mut args = turn(Some(&s), "third question N-MARKER");
+    command::fork_at(&mut args, &s, &at, &id).unwrap();
+    let before = asked_so_far();
+    let (ok, lines, said) = run(args).await;
+    assert!(ok, "{said}");
+    let sent = sent_since(before);
+    assert!(!sent.is_empty());
+    for (_, held) in &sent {
+        assert!(
+            held.contains("P-MARKER") && held.contains("N-MARKER") && !held.contains("D-MARKER"),
+            "{held}"
+        );
+    }
+    assert_ne!(id, s);
+    assert_eq!(session_of(&lines, "init"), id);
+    assert_eq!(session_of(&lines, "result"), id);
+    assert!(lines.iter().any(answered));
+    let fork = std::fs::read_to_string(session_file(&config, &id)).unwrap();
+    assert!(fork.contains("P-MARKER"));
+    assert!(!fork.lines().any(|line| line.contains("D-MARKER")));
+
+    // The fork goes on plainly, without the session it came from.
+    let source = session_file(&config, &s);
+    let away = source.with_extension("away");
+    std::fs::rename(&source, &away).unwrap();
+    let before = asked_so_far();
+    let (ok, lines, said) = run(turn(Some(&id), "fourth question Q-MARKER")).await;
+    std::fs::rename(&away, &source).unwrap();
+    assert!(ok, "{said}");
+    assert_eq!(session_of(&lines, "result"), id);
+    let sent = sent_since(before);
+    assert!(!sent.is_empty());
+    for (_, held) in &sent {
+        assert!(
+            held.contains("P-MARKER") && !held.contains("D-MARKER"),
+            "{held}"
+        );
+    }
+
+    // A reply the session does not have, or a session that is not there, asks nothing.
+    let unknown = || uuid::Uuid::new_v4().to_string();
+    for (resume, at) in [(s.clone(), unknown()), (unknown(), at.clone())] {
+        let mut args = turn(Some(&resume), "fifth question");
+        command::fork_at(&mut args, &resume, &at, &unknown()).unwrap();
+        let before = asked_so_far();
+        let (ok, _, said) = run(args).await;
+        assert!(!ok, "{said}");
+        assert_eq!(asked_so_far(), before, "{said}");
+    }
+    assert!(asked.lock().unwrap().iter().all(|(keyed, _)| *keyed));
+    server.abort();
 }

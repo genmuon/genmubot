@@ -36,7 +36,7 @@ pub(crate) const TEAM_WORKLOAD_ATTACH_ENV: [&str; 3] = [
     crate::hooks::TEAM_TENANTS_ENV,
     crate::hooks::TEAM_RUN_ENV,
 ];
-pub use stream::{final_reply, LINES, LINES_RESET, REMOTE_BATCH};
+pub use stream::{answered, final_reply, LINES, LINES_RESET, REMOTE_BATCH};
 
 #[derive(
     Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, serde::Serialize, serde::Deserialize,
@@ -472,6 +472,11 @@ pub const UPSTREAM_ERROR: &str = "上游服务暂时不可用，请稍后重试�
 /// A run on a vendor's key that the vendor turned away. The chat already words it this way.
 pub const KEY_REFUSED: &str = "模型供应商拒绝了这次请求，到设置的模型供应商页检查 API Key 和模型";
 pub const STOPPED: &str = "Stopped by user";
+/// A fork of a Claude Code session that cannot run here; the turn goes on as a handoff.
+pub(crate) const FORK_REFUSED: &str = "Claude Code cannot fork this session here";
+/// The first Claude Code tested to fork a session before a reply (`--resume-session-at` with
+/// `--fork-session` and `--session-id`, `official_claude_code_forks_before_the_deleted_reply`).
+const CLAUDE_CUT_MIN: [u64; 3] = [2, 1, 351];
 pub const RUN_LIMIT: Duration = Duration::from_secs(12 * 3600);
 /// How long a CLI may stay after the model finished its turn. Claude Code does not exit while a
 /// shell it started with `run_in_background` is still going, so a run that left one would hold
@@ -1163,25 +1168,29 @@ pub async fn run(
     tx: mpsc::Sender<(String, Value)>,
 ) -> Result<(), String> {
     let route = launch.route()?;
-    run_local(launch, route, None, stop, tx).await
+    run_local(launch, route, None, None, stop, tx).await
 }
 
 /// Run on the same launch host that selected this route. Remote orders resolve
-/// the transport there before checking whether a checkpoint can be used.
+/// the transport there before checking whether a checkpoint can be used. `fork` is where a
+/// resumed Claude Code session is cut and the new session's ID (`bot_workbench::RunPlan`).
 pub async fn run_local(
     launch: Launch<'_>,
     route: Route,
     warm: Option<WarmTurn<'_>>,
+    fork: Option<(&str, &str)>,
     stop: watch::Receiver<bool>,
     tx: mpsc::Sender<(String, Value)>,
 ) -> Result<(), String> {
     #[cfg(unix)]
-    if let Some(warm) = warm.filter(|_| route == Route::Cli && warm_codex_eligible(&launch)) {
+    if let Some(warm) =
+        warm.filter(|_| fork.is_none() && route == Route::Cli && warm_codex_eligible(&launch))
+    {
         return run_warm_codex_unix(launch, warm, stop, tx).await;
     }
     #[cfg(not(unix))]
     let _ = warm;
-    run_cold(launch, route, stop, tx).await
+    run_cold(launch, route, fork, stop, tx).await
 }
 
 fn check_scope(launch: &Launch<'_>, read_only_mode: bool) -> Result<(), &'static str> {
@@ -1501,10 +1510,10 @@ async fn run_warm_codex_unix(
         .or_else(crate::service::resolved_path);
     let Some(executable_path) = crate::readiness::executable_on_path("codex", cli_path.as_deref())
     else {
-        return run_cold(launch, Route::Cli, stop, tx).await;
+        return run_cold(launch, Route::Cli, None, stop, tx).await;
     };
     let Some(executable_id) = warm_pool::executable_identity(&executable_path) else {
-        return run_cold(launch, Route::Cli, stop, tx).await;
+        return run_cold(launch, Route::Cli, None, stop, tx).await;
     };
     let configure_env = |command: &mut Command| -> Result<(), &'static str> {
         configure_environment(command, scoped_desktop)?;
@@ -1720,6 +1729,7 @@ async fn run_warm_codex_unix(
 async fn run_cold(
     mut launch: Launch<'_>,
     route: Route,
+    fork: Option<(&str, &str)>,
     mut stop: watch::Receiver<bool>,
     tx: mpsc::Sender<(String, Value)>,
 ) -> Result<(), String> {
@@ -1733,6 +1743,18 @@ async fn run_cold(
         Some(ScopedDesktopProfile::Machine { profile, .. }) => Some(profile),
         _ => None,
     };
+    // Without its cut the session would still hold the turns it leaves out, so a fork runs only
+    // on this computer's own Claude Code, in a session of the owner's.
+    if fork.is_some()
+        && !(provider == "claude"
+            && route == Route::Cli
+            && launch.resume_id.is_some()
+            && machine_profile.is_none()
+            && launch.run.is_none()
+            && !launch.review)
+    {
+        return Err(FORK_REFUSED.into());
+    }
     check_scope(&launch, read_only_mode)?;
     let managed_mcp = managed_mcp(launch.app, launch.team_desktop);
     let team_policy = checked_policy(&launch, team_opencode)?;
@@ -1839,6 +1861,17 @@ async fn run_cold(
     };
     let keyed = !launch.vault_keys.is_empty();
     let cli_path = launch.app.hooks.execution().cli_path(launch.app);
+    if let Some((at, id)) = fork {
+        let resume = resume.ok_or(FORK_REFUSED)?;
+        local_vault::check_native_executable(
+            Path::new(binary),
+            CLAUDE_CUT_MIN,
+            cli_path.as_deref(),
+        )
+        .await
+        .map_err(|_| FORK_REFUSED)?;
+        command::fork_at(&mut args, resume, at, id)?;
+    }
     let vault_boundary = if use_api_bridge {
         local_vault::api_bridge_boundary(vault_root.is_some(), launch.access)?
     } else {
@@ -2493,6 +2526,7 @@ async fn run_cold(
             proxy,
             child.stdin.take().ok_or("Missing Claude input pipe")?,
             piped.ok_or("Missing Claude input")?,
+            fork.is_some(),
         ))
     } else {
         feed_prompt(&mut child, piped);

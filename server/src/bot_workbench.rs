@@ -1051,6 +1051,9 @@ pub struct RunPlan {
     pub resume_id: Option<String>,
     pub(crate) api_session: bool,
     pub handoff: Option<String>,
+    /// A personal Claude Code Bot's fork of `resume_id`: the reply it is cut after and the new
+    /// session's ID (`execution::plan`).
+    pub fork: Option<(String, String)>,
 }
 
 pub mod run_results;

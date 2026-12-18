@@ -911,6 +911,17 @@ impl Allowance {
         fits
     }
 }
+/// Whether the model has started answering: its first frame, a reply that is not an error the CLI
+/// wrote, or a result that is no failure. Before that, a fork the CLI or the API refuses has said
+/// nothing worth keeping.
+pub fn answered(line: &Value) -> bool {
+    match line["type"].as_str() {
+        Some("stream_event") => true,
+        Some("assistant") => line["error"].is_null(),
+        Some("result") => line["is_error"] != true,
+        _ => false,
+    }
+}
 /// Claude acknowledges stdin messages by replaying their UUID. Keep these
 /// envelopes out of history; the workbench owns the original user messages.
 pub(super) struct ClaudeInput {
@@ -918,18 +929,23 @@ pub(super) struct ClaudeInput {
     initial: Option<String>,
     updates: crate::tool_proxy::TurnInput,
     ready: bool,
+    /// A forked run takes messages sent during it only once the model [`answered`], so a fork
+    /// refused before then never takes one.
+    wait_for_answer: bool,
 }
 impl ClaudeInput {
     pub(super) fn new(
         proxy: crate::tool_proxy::ProxyConfig,
         stdin: tokio::process::ChildStdin,
         initial: String,
+        wait_for_answer: bool,
     ) -> Self {
         Self {
             stdin: Some(stdin),
             initial: Some(initial),
             updates: crate::tool_proxy::TurnInput::new(Some(proxy)),
             ready: false,
+            wait_for_answer,
         }
     }
     async fn send(&mut self, id: &str, text: String) -> Result<(), String> {
@@ -1037,11 +1053,12 @@ impl Sink {
                     return;
                 }
                 if value["type"] == "system" && value["subtype"] == "init" {
-                    claude.ready = true;
+                    claude.ready |= !claude.wait_for_answer;
                     value["step_follow_up"] =
                         (claude.stdin.is_some() && claude.updates.enabled()).into();
                     line = value.to_string().into_bytes();
                 }
+                claude.ready |= answered(value);
                 if value["type"] == "result" {
                     // Claude can finish the original answer just as input arrives.
                     // EOF drains accepted input. Do not end before its reply.
@@ -1623,6 +1640,7 @@ async fn closed_stdin_declines_follow_up_and_drains_final_result() {
         lease.config().clone(),
         child.stdin.take().unwrap(),
         "first".into(),
+        false,
     );
     let (mut out_writer, out_reader) = tokio::io::duplex(4096);
     let (tx, mut events) = mpsc::channel(16);
@@ -1685,6 +1703,89 @@ async fn closed_stdin_declines_follow_up_and_drains_final_result() {
         }
     }
     assert_eq!(results, vec![json!("final answer")]);
+}
+
+/// A message sent while a forked run starts joins it only once the model answers: not at the
+/// CLI's start, a status line or an error reply the CLI wrote. Another run takes it at its start.
+#[cfg(test)]
+#[tokio::test]
+async fn a_forked_run_takes_follow_ups_only_after_the_model_answers() {
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let short = std::time::Duration::from_millis(300);
+    let long = std::time::Duration::from_secs(5);
+    for fork in [true, false] {
+        let (lease, mut calls) = crate::tool_proxy::tests::live_input().await;
+        // Says when it has the prompt, then echoes the next message it is sent.
+        let mut child = tokio::process::Command::new("python3")
+            .args([
+                "-u",
+                "-c",
+                "import sys; sys.stdin.readline(); print('started'); print(sys.stdin.readline().strip())",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut child_stdout = BufReader::new(child.stdout.take().unwrap());
+        let input = ClaudeInput::new(
+            lease.config().clone(),
+            child.stdin.take().unwrap(),
+            "first".into(),
+            fork,
+        );
+        let (mut out_writer, out_reader) = tokio::io::duplex(4096);
+        let (tx, mut events) = mpsc::channel(64);
+        let pump = tokio::spawn(pump_noting(
+            out_reader,
+            "output",
+            tx,
+            "claude".into(),
+            vec![],
+            None,
+            None,
+            Some(input),
+        ));
+        let mut said = String::new();
+        child_stdout.read_line(&mut said).await.unwrap();
+        assert_eq!(said.trim(), "started");
+        for line in [
+            json!({"type":"system","subtype":"init","session_id":"s"}),
+            json!({"type":"system","subtype":"status","status":"compacting"}),
+            json!({"type":"assistant","error":"invalid_request",
+                   "message":{"role":"assistant","content":[{"type":"text","text":"Prompt is too long"}]}}),
+            json!({"type":"stream_event","event":{"type":"message_start"}}),
+        ] {
+            let answer = line["type"] == "stream_event";
+            out_writer
+                .write_all(format!("{line}\n").as_bytes())
+                .await
+                .unwrap();
+            if fork && !answer {
+                assert!(
+                    tokio::time::timeout(short, calls.recv()).await.is_err(),
+                    "{line}"
+                );
+                continue;
+            }
+            if fork || line["subtype"] == "init" {
+                let call = tokio::time::timeout(long, calls.recv()).await.unwrap();
+                assert_eq!(call.unwrap(), json!({"wait":true}), "fork={fork}");
+            }
+        }
+        said.clear();
+        tokio::time::timeout(long, child_stdout.read_line(&mut said))
+            .await
+            .unwrap()
+            .unwrap();
+        let sent: Value = serde_json::from_str(&said).unwrap();
+        assert_eq!(sent["message"]["content"], "second", "fork={fork}");
+        drop(out_writer);
+        let _ = tokio::time::timeout(long, pump).await.unwrap().unwrap();
+        while events.recv().await.is_some() {}
+    }
 }
 
 #[cfg(test)]
