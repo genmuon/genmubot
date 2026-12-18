@@ -472,8 +472,10 @@ pub fn visible(
 /// Known limit: the built-in HTTP runners compact without a marker, and Cursor, Antigravity,
 /// OpenCode and `codex exec` report none. A `/compact` the owner sent reads as automatic, since
 /// the chat drops `compact_metadata`, and a room's divider does not name the member. A marker on
-/// a page not loaded yet shows when it loads, one past the save budget is never saved, and a
-/// 3-12 character vault secret inside `compact_boundary` masks it.
+/// a page not loaded yet shows when it loads, and one past the save budget is never saved.
+/// Stdout redaction (`runner/stream.rs`) loses a marker when a secret the run redacts is part
+/// of its `compact_boundary` value (1-16 characters), or of the Codex item's `type` key (1-4)
+/// or `context_compaction` value (1-18), none of which it keeps fixed.
 pub(super) fn compaction(entry: &Value) -> bool {
     output(entry).is_some_and(|value| {
         value["type"] == "system" && value["subtype"] == "compact_boundary"
@@ -873,8 +875,9 @@ pub fn ending(records: &[&Value]) -> Option<Ending> {
         });
     // The runner marked the final answer as cut at its output limit; the run still succeeded.
     // Known limit: only the built-in API and Gemini runners mark it (Claude Code and Codex fail
-    // instead, see `OUTPUT_LIMIT`), and stdout redaction masks `max_tokens` when a 3-12
-    // character vault secret is part of it (`runner/stream.rs`).
+    // instead, see `OUTPUT_LIMIT`). Stdout redaction (`runner/stream.rs`) loses the mark when a
+    // secret the run redacts is part of the `stop_reason` key (1-11 characters) or its
+    // `max_tokens` value (1-10), neither of which it keeps fixed.
     let cut = !ended_failed
         && after
             .iter()

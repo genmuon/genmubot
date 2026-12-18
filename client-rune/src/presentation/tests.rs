@@ -2935,7 +2935,8 @@ fn every_failure_needle_maps_to_a_localized_cause() {
 }
 
 /// A final answer the runner cut at its output limit still completes the turn, and only that
-/// reply says it was cut off: no other stop reason, and no failed run, does.
+/// reply says it was cut off: no other stop reason, and no failed run, does. A failed run that
+/// was not capped offers no Continue.
 #[test]
 fn a_cut_answer_says_so_without_failing_the_turn() {
     let cut = t("回答写到长度上限被截断了，可以让 Bot 接着写", &[]);
@@ -2975,9 +2976,14 @@ fn a_cut_answer_says_so_without_failing_the_turn() {
                 assert_eq!(reply["end_note"], json!(cut), "{case}");
                 assert_eq!(reply["failed"], false, "{case}");
                 assert_eq!(reply["retryable"], false, "{case}");
+            } else if completed {
+                assert!(reply["end_note"].is_null(), "{case}: {reply:?}");
+                assert_ne!(reply["failed"], true, "{case}");
             } else {
                 assert_ne!(reply["end_note"], json!(cut), "{case}");
-                assert_eq!(reply["failed"] == true, !completed, "{case}");
+                assert_eq!(reply["failed"], true, "{case}");
+                // Only a run stopped at the round cap offers Continue.
+                assert_ne!(reply["end_continue"], true, "{case}");
             }
         }
     }
