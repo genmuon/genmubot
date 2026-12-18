@@ -193,7 +193,9 @@ mod tests {
         restored: bool,
     }
 
+    #[derive(Default)]
     struct InterruptedTransfer {
+        legacy: bool,
         state: Mutex<State>,
         size: u64,
         digest: String,
@@ -212,6 +214,14 @@ mod tests {
         ) -> Result<Raw, Failure> {
             let mut s = self.state.lock().unwrap();
             assert!(!path.contains("test password"));
+            if self.legacy {
+                assert!(method == "POST" || method == "DELETE");
+                return Ok(Raw {
+                    status: 405,
+                    headers: vec![],
+                    body: vec![],
+                });
+            }
             let response = |body| {
                 Ok(Raw {
                     status: 200,
@@ -286,6 +296,32 @@ mod tests {
     }
 
     #[test]
+    fn encrypted_transfers_prompt_to_update_legacy_servers_without_falling_back_to_plaintext() {
+        let backend = Arc::new(InterruptedTransfer {
+            legacy: true,
+            ..Default::default()
+        });
+        let mut api = Api::new(0, Arc::new(crate::Server::with_transport(backend)), Some(0));
+        api.csrf = "test".into();
+        let message = crate::i18n::t_server("服务器版本较旧，请先升级服务器后再连接");
+        let mut out = Vec::new();
+        assert_eq!(
+            api.download_backup(
+                "/backups/fixture/archive",
+                "test password".into(),
+                false,
+                &mut out,
+                || true
+            ),
+            Err(message.clone())
+        );
+        assert!(out.is_empty());
+        let file = tempfile::NamedTempFile::new().unwrap();
+        file.as_file().set_len(1).unwrap();
+        assert_eq!(api.restore_backup(file.path(), None), Err(message));
+    }
+
+    #[test]
     fn backup_resumes_at_the_missing_chunk_past_all_single_message_limits() {
         // A sparse file avoids keeping a half-gigabyte fixture in memory.
         let file = tempfile::NamedTempFile::new().unwrap();
@@ -298,9 +334,9 @@ mod tests {
         }
         hash.update(&block[..37]);
         let backend = Arc::new(InterruptedTransfer {
-            state: Mutex::default(),
             size,
             digest: format!("{:x}", hash.finalize()),
+            ..Default::default()
         });
         let mut api = Api::new(
             0,

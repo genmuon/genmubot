@@ -1589,7 +1589,12 @@ async fn http_export_and_import_round_trip_restores_live_wal_db_workspaces_and_k
 
     // No plaintext download, even for old clients. A password is required.
     let route = format!("/api/backups/{backup_id}/archive");
-    assert_ne!(transfer_call(&a, "GET", &route, "").await.0, StatusCode::OK);
+    let (status, body) = transfer_call(&a, "GET", &route, "").await;
+    assert_eq!(status, StatusCode::UPGRADE_REQUIRED);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap()["error"],
+        "请更新 Genmubot 后再导出加密备份"
+    );
     let weak = serde_json::json!({"id":uuid::Uuid::new_v4(),"passphrase":"short"});
     assert_eq!(
         transfer_call(&a, "POST", &route, weak.to_string()).await.0,
@@ -1762,6 +1767,42 @@ async fn http_export_and_import_round_trip_restores_live_wal_db_workspaces_and_k
         StatusCode::OK
     );
     assert_eq!(restore_archive(&a, &legacy, None).await, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn default_restore_preserves_destination_signins_but_an_explicit_empty_map_clears_them() {
+    let home = tempfile::tempdir().unwrap();
+    let a = live_test_app(home.path(), None);
+    crate::bot_config::ensure_main(&a).await.unwrap();
+    let store = &a.connectors.store;
+    store
+        .update("slack", |e| e.account = Some("source".into()))
+        .unwrap();
+    let (status, body) =
+        transfer_call(&a, "POST", "/api/backups", r#"{"include_space":false}"#).await;
+    assert_eq!(status, 200);
+    let backup: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let name = backup["backup"]["id"].as_str().unwrap();
+    let archive = export_archive(&a, name, false).await;
+    store.remove(&["slack"]).unwrap();
+    store
+        .update("github", |e| e.account = Some("destination".into()))
+        .unwrap();
+    let current = || crate::credentials::Store::open(a.data_dir().join(CREDENTIALS)).unwrap();
+    assert_eq!(restore_archive(&a, &archive, Some(PASSWORD)).await, 200);
+    for signins in [store, &current()] {
+        assert!(signins.get("slack").is_none());
+        assert_eq!(
+            signins.get("github").and_then(|e| e.account).as_deref(),
+            Some("destination")
+        );
+    }
+
+    fs::write(app_dir(&a).join(name).join(CREDENTIALS), b"{}").unwrap();
+    let archive = export_archive(&a, name, true).await;
+    assert_eq!(restore_archive(&a, &archive, Some(PASSWORD)).await, 200);
+    assert!(store.get("github").is_none());
+    assert!(current().get("github").is_none());
 }
 
 #[tokio::test]
@@ -2081,6 +2122,7 @@ fn import_failure_restores_live_database_files_and_account() {
         let incoming = Connection::open(staged.path().join(FILES[0])).unwrap();
         if fail_credentials {
             crate::init_db(&incoming).unwrap();
+            fs::write(staged.path().join(CREDENTIALS), b"{}").unwrap();
         } else {
             incoming.execute("CREATE TABLE bots(id)", []).unwrap();
             incoming
