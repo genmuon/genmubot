@@ -96,6 +96,7 @@ Always on:
 - Cursor: `-p --output-format stream-json --stream-partial-output --trust --approve-mcps`. A run gets its own temporary MCP plugin via `--plugin-dir`.
 - Antigravity: `--output-format stream-json --prompt=<prompt>`, resumed with `--conversation <id>`. `agy models` lists each model once per effort (`gemini-4-neon-high`); they show as one model with its efforts and run as `--model gemini-4-neon --effort high`. The MCP bridge uses the existing workspace plugin only in the Bot’s registered Genmubot workspace. Tasks in that workspace and its subdirectories wait for the active run to finish.
 - OpenCode: `run --format json --auto`, with permissions and Genmubot's MCP server in `OPENCODE_CONFIG_CONTENT`. Restricted local runs also inherit the vault boundary below.
+  Its JSON output reports a text part only once the part is finished, so OpenCode Bots show each part at once instead of typing it. Live text would need OpenCode's server event stream.
 
 The Codex app server accepts `turn/steer` for the expected turn ID. Both native API bridges accept follow-ups after saved tool results, before another model call. An internal request on the existing task lease carries this input separately from the tools visible to the model. A declined addition returns to the regular queue. A lost confirmation leaves the workbench message on hold until delivery is resolved.
 
@@ -192,7 +193,7 @@ Run `python3 scripts/eval-runtime.py --records tasks.jsonl --output results.json
 
 ## Ending a run
 
-A task succeeds only with exit code zero, a successful terminal event and persisted output. Output batches are transactional; a failed batch stops the provider and fails the task. The final state and its event commit together. If even that state cannot be saved, work pauses and the API reports a storage error until storage is repaired and Genmubot restarted. Malformed or interrupted streams fail. A run stops at 30 minutes. Saved output is capped at 64 KiB a line, 10,000 events and 4 MiB a stream.
+A task succeeds only with exit code zero, a successful terminal event and persisted output. Output batches are transactional; a failed batch stops the provider and fails the task. The final state and its event commit together. If even that state cannot be saved, work pauses and the API reports a storage error until storage is repaired and Genmubot restarted. Malformed or interrupted streams fail. A run stops at 30 minutes. Saved output is capped at 64 KiB a line, 10,000 events and 4 MiB a stream. Thinking, signature and tool-input deltas are not saved, and stream frames keep only `type` and `event`.
 
 The daily token setting is checked before a new task starts, using recorded input/output and cache-creation tokens since local midnight; cached reads are excluded. It does not interrupt a running task or guarantee a hard ceiling. Antigravity counts the tokens its stream reports (agy 1.5.25 and newer), like the others. The historical usage chart separately covers local Codex and Claude records.
 
