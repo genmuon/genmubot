@@ -2062,8 +2062,8 @@ mod inline_approval_tests {
         wait_workers(&a).await;
     }
 
-    /// A run of `b` in `tab` ("" for the main conversation) that waits on a question card.
-    fn asking(a: &App, c: &mut Connection, request: &str, tab: &str) -> String {
+    /// A run of `b` with `request` in `tab` ("" for the main conversation).
+    fn run_in(a: &App, c: &mut Connection, request: &str, tab: &str) -> String {
         let message = bot_workbench::enqueue(a, c, "b", request, "run", "run", "quiet").unwrap();
         let task: String = c
             .query_row(
@@ -2073,6 +2073,12 @@ mod inline_approval_tests {
             )
             .unwrap();
         bot_workbench::threads::place(c, "b", tab, &task).unwrap();
+        task
+    }
+
+    /// A run of `b` in `tab` that waits on a question card.
+    fn asking(a: &App, c: &mut Connection, request: &str, tab: &str) -> String {
+        let task = run_in(a, c, request, tab);
         let q = approvals::ask(
             a,
             c,
@@ -2084,8 +2090,9 @@ mod inline_approval_tests {
         q["id"].as_str().unwrap().to_owned()
     }
 
-    /// A check whose own tab is `tab`, and the question waiting there, asked by the run with
-    /// `request` or else by the routine's own run. Returns the routine and the question.
+    /// A check whose own tab is `tab`, with the routine's run in it, and the question waiting
+    /// there, asked by the run with `request` or else by the routine's run. Returns the routine
+    /// and the question.
     fn check_asks(
         a: &App,
         c: &mut Connection,
@@ -2095,7 +2102,13 @@ mod inline_approval_tests {
         let made = crate::routines::create(c, "b", "Check", "* * * * *", "look", true).unwrap();
         let routine = made["id"].as_str().unwrap().to_owned();
         let run = format!("routine:{routine}:1");
-        let question = asking(a, c, request.unwrap_or(&run), tab);
+        let question = match request {
+            Some(request) => {
+                run_in(a, c, &run, tab);
+                asking(a, c, request, tab)
+            }
+            None => asking(a, c, &run, tab),
+        };
         c.execute(
             "INSERT INTO routine_threads(routine_id,thread_id) VALUES(?1,?2)",
             params![routine, tab],
@@ -2106,13 +2119,15 @@ mod inline_approval_tests {
 
     #[tokio::test]
     async fn a_channel_reply_answers_the_newest_question_not_an_approval() {
-        // A check's question asked alone, after or before one in the main conversation, or
-        // left open by a routine deleted after it asked.
+        // A check's question asked alone, after or before one in the main conversation, left
+        // open by a routine deleted after it asked, or followed up after the reply by a run in
+        // the check's tab whose routine is then deleted.
         for case in [
             "alone",
             "main asked first",
             "main asked last",
             "routine deleted",
+            "follow-up, routine deleted",
         ] {
             let d = tempfile::tempdir().unwrap();
             let a = fixture(d.path().to_str().unwrap(), "slack", Some("D1"), Some("1.0"));
@@ -2124,7 +2139,7 @@ mod inline_approval_tests {
                 app: "xapp-1".into(),
             });
 
-            let (approval_id, check, main) = {
+            let (approval_id, routine, check, main) = {
                 let mut c = a.db.lock().unwrap();
                 // A run started from Slack waits on a permission card in the main conversation.
                 bot_workbench::enqueue(&a, &mut c, "b", "slack:1.1", "task", "task", "user")
@@ -2168,7 +2183,7 @@ mod inline_approval_tests {
                     [top],
                 )
                 .unwrap();
-                (approval_id, check, first.or(last))
+                (approval_id, routine, check, first.or(last))
             };
             let status = |id: &str| -> String {
                 a.db.lock()
@@ -2211,16 +2226,51 @@ mod inline_approval_tests {
                 assert_eq!(status(main), expected, "{case}");
             }
 
+            // The run the reply started asks again in the check's tab, then the routine goes.
+            let follow_up = (case == "follow-up, routine deleted").then(|| {
+                let c = a.db.lock().unwrap();
+                let task: String = c
+                    .query_row(
+                        "SELECT task_id FROM bot_messages WHERE request_id='slack:1.2'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                let q = approvals::ask(
+                    &a,
+                    &c,
+                    "b",
+                    &task,
+                    json!([{"question":"要删吗？","options":["同意","取消"],"multiple":false}]),
+                )
+                .unwrap();
+                crate::routines::remove(&c, "b", &routine).unwrap();
+                q["id"].as_str().unwrap().to_owned()
+            });
+
             // The next message goes to the question still open, or else to the main conversation.
-            assert!(hear(&a, "b", "l", &client, said("D1", "1.3", "谢谢")).await);
+            // A bare "yes" to the follow-up answers it and approves nothing.
+            let next = if follow_up.is_some() {
+                "同意"
+            } else {
+                "谢谢"
+            };
+            assert!(hear(&a, "b", "l", &client, said("D1", "1.3", next)).await);
             assert_eq!(
                 tab_of("slack:1.3"),
-                if main_last { "a-check" } else { "" },
+                if main_last || follow_up.is_some() {
+                    "a-check"
+                } else {
+                    ""
+                },
                 "{case}"
             );
             assert_eq!(status(&check), "answered", "{case}");
             if let Some(main) = &main {
                 assert_eq!(status(main), "answered", "{case}");
+            }
+            if let Some(follow_up) = &follow_up {
+                assert_eq!(status(follow_up), "answered", "{case}");
             }
             assert_eq!(status(&approval_id), "pending", "{case}");
             wait_workers(&a).await;
@@ -2325,8 +2375,7 @@ mod inline_approval_tests {
                             other_asks(&mut c);
                         }
 
-                        let counts = waiting == "question"
-                            && (tab == "open" || tab == "deleted" && asker == "run");
+                        let counts = waiting == "question" && tab != "closed";
                         let expected = if counts && !other.ends_with("last") {
                             "a-tab"
                         } else if other.starts_with("check") {

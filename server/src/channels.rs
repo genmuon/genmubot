@@ -1540,9 +1540,10 @@ struct PendingActionItem {
 }
 
 /// Where a channel message goes: the tab of the Bot's newest open question, in the main
-/// conversation or in a check's own tab (`routines::scheduler`), else `main`. A question asked by
-/// a run of a routine deleted since still counts. So a reply answers the question sent last, as
-/// when checks asked in the main conversation and each question replaced the one before, and the
+/// conversation or in an open tab a routine has run in (a check's own, `routines::scheduler`),
+/// else `main`. Every question in such a tab counts, a follow-up asked after a channel reply too,
+/// also once the routine is deleted. So a reply answers the question sent last, as when checks
+/// asked in the main conversation and each question replaced the one before, and the
 /// open-question guard in `hear_incoming` keeps a bare "yes" meant for it from approving a card.
 /// A Team Bot's messages always go to `main`.
 fn inbound_tab(a: &App, c: &Connection, bot: &str, main: String) -> String {
@@ -1553,12 +1554,12 @@ fn inbound_tab(a: &App, c: &Connection, bot: &str, main: String) -> String {
         .query_row(
             &format!(
                 "SELECT q.tab FROM (
-                     SELECT {} AS tab,a.task_id,a.created_at,a.rowid AS n FROM connector_actions a
+                     SELECT {} AS tab,a.created_at,a.rowid AS n FROM connector_actions a
                      WHERE a.bot_id=?1 AND a.connector=?2 AND a.status='pending'
                        AND NOT EXISTS(SELECT 1 FROM delegations d WHERE d.task_id=a.task_id AND d.from_bot IS NOT NULL)
                  ) q
-                 WHERE q.tab=?3 OR ((q.tab IN (SELECT thread_id FROM routine_threads)
-                         OR EXISTS(SELECT 1 FROM bot_messages m WHERE m.task_id=q.task_id AND m.request_id LIKE 'routine:%'))
+                 WHERE q.tab=?3 OR (EXISTS(SELECT 1 FROM thread_tasks tt JOIN bot_messages m ON m.task_id=tt.task_id
+                                           WHERE tt.thread_id=q.tab AND m.request_id LIKE 'routine:%')
                      AND NOT EXISTS(SELECT 1 FROM closed_bot_threads th WHERE th.thread_id=q.tab))
                  ORDER BY q.created_at DESC,q.n DESC LIMIT 1",
                 bot_workbench::thread_sql("a.task_id"),
