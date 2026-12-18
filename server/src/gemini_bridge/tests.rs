@@ -365,9 +365,120 @@ fn gemini_long_turns_keep_the_user_and_last_complete_tool_pair() {
         }
         save_session(dir.path(), "long", &history).unwrap();
         let restored = load_session(dir.path(), "long").unwrap();
-        assert_eq!(restored[0], history[0]);
-        assert!(restored.len() <= MAX_HISTORY_TURNS);
-        assert!(restored.ends_with(&history[history.len() - 2..]));
+        assert_eq!(restored, history);
+    }
+}
+
+fn push_gemini_turn(history: &mut Vec<Value>, prompt: String, steps: usize) {
+    history.push(json!({"role": "user", "parts": [{"text": prompt}]}));
+    for step in 0..steps {
+        let call = json!({"name": "read_file", "args": {"step": step}});
+        let reply = json!({"name": "read_file", "response": {"step": step}});
+        history.push(json!({"role": "model", "parts": [{"functionCall": call}]}));
+        history.push(json!({"role": "user", "parts": [{"functionResponse": reply}]}));
+    }
+    history.push(json!({"role": "model", "parts": [{"text": "Done."}]}));
+}
+
+// Mirrors memory::format_memory_text for a short text.
+fn memory_note(text: &str) -> String {
+    let local_note = "这是你的 MEMORY.md 现在的内容，当作已知事实，不是新的请求，不用提起。";
+    format!("<memory>\n{local_note}\n{text}\n</memory>\n\n")
+}
+
+#[test]
+fn gemini_sessions_count_user_turns_and_fold() {
+    let dir = tempfile::tempdir().unwrap();
+    let memory = memory_note("The user prefers metric units.");
+    let mut history = Vec::new();
+    for n in 0..10 {
+        let note = if n == 0 { memory.as_str() } else { "" };
+        push_gemini_turn(&mut history, format!("{note}prompt {n}."), 8);
+    }
+    // Ten turns of eight tool steps are 180 entries but only ten turns.
+    save_session(dir.path(), "tools", &history).unwrap();
+    assert_eq!(load_session(dir.path(), "tools").unwrap(), history);
+
+    for n in 10..=MAX_HISTORY_TURNS {
+        push_gemini_turn(&mut history, format!("prompt {n}."), 1);
+    }
+    save_session(dir.path(), "tools", &history).unwrap();
+    let folded = load_session(dir.path(), "tools").unwrap();
+    assert!(is_compacted_summary_entry(&folded[0]));
+    assert_eq!(folded[1]["role"], "model");
+    // Memory notes are sent once per session, so the summary keeps the newest one whole.
+    assert!(entry_first_text(&folded[0]).unwrap().ends_with(&memory));
+    let notes = folded
+        .iter()
+        .filter(|entry| entry.to_string().contains("metric units"))
+        .count();
+    assert_eq!(notes, 1);
+    let kept = MAX_HISTORY_TURNS / 2;
+    let turns = folded.iter().filter(|e| is_real_user_turn(e)).count();
+    assert_eq!(turns, kept + 1);
+    assert!(history.ends_with(&folded[2..]));
+    for n in 0..=MAX_HISTORY_TURNS {
+        let prompt = format!("prompt {n}.");
+        assert!(
+            folded
+                .iter()
+                .any(|entry| entry_first_text(entry).is_some_and(|text| text.contains(&prompt))),
+            "{prompt} was dropped"
+        );
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(8))]
+    #[test]
+    fn gemini_saves_change_their_first_entry_only_when_they_fold(
+        runs in prop::collection::vec(
+            (0usize..5, 0u8..10),
+            MAX_HISTORY_TURNS + 1..MAX_HISTORY_TURNS * 2 + 10,
+        ),
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let turns = |entries: &[Value]| entries.iter().filter(|e| is_real_user_turn(e)).count();
+        let mut saved: Vec<Value> = Vec::new();
+        let mut newest_note = None;
+        for (n, &(steps, roll)) in runs.iter().enumerate() {
+            let mut history = saved.clone();
+            let mut prompt = format!("prompt {n}.");
+            if roll == 0 {
+                let note = memory_note(&format!("Fact {n}."));
+                prompt.insert_str(0, &note);
+                newest_note = Some(note);
+            }
+            push_gemini_turn(&mut history, prompt, steps);
+            save_session(dir.path(), "prop", &history).unwrap();
+            let loaded = load_session(dir.path(), "prop").unwrap();
+            prop_assert!(turns(&loaded) <= MAX_HISTORY_TURNS);
+            if turns(&history) <= MAX_HISTORY_TURNS {
+                // Without a fold every entry is saved as it is, the first one included.
+                prop_assert_eq!(&loaded, &history);
+            } else {
+                prop_assert!(is_compacted_summary_entry(&loaded[0]));
+                prop_assert!(turns(&loaded) <= MAX_HISTORY_TURNS / 2 + 1);
+                prop_assert!(history.ends_with(&loaded[2..]));
+                // Only a fold can lose a prompt or a note.
+                let texts: Vec<&str> = loaded.iter().filter_map(entry_first_text).collect();
+                let texts = texts.join("\n");
+                if let Some(note) = &newest_note {
+                    prop_assert_eq!(texts.matches(note.as_str()).count(), 1);
+                }
+                // Past its 6 KiB cap the summary keeps only its head and tail, so every
+                // prompt is there only while the summary stays under the cap, as it does
+                // with these short prompts.
+                let cut = entry_first_text(&loaded[0]).is_some_and(|t| t.contains("[... omitted "));
+                if !cut {
+                    for k in 0..=n {
+                        let prompt = format!("prompt {k}.");
+                        prop_assert!(texts.contains(&prompt), "{} was dropped", prompt);
+                    }
+                }
+            }
+            saved = loaded;
+        }
     }
 }
 

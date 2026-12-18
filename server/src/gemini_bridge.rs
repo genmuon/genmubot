@@ -1280,20 +1280,12 @@ fn build_user_content(workspace_root: &Path, prompt: &str) -> Value {
 
 fn save_session(dir: &Path, session_id: &str, contents: &[Value]) -> Result<(), String> {
     use std::borrow::Cow;
-    let tail = &contents[contents.len().saturating_sub(MAX_HISTORY_TURNS)..];
-    let mut history = if let Some(start) = tail.iter().position(is_real_user_turn) {
-        Cow::Borrowed(&tail[start..])
-    } else {
-        // A single long turn can exceed the whole window. Preserve its prompt
-        // and latest tool pairs with the same compactor used for requests.
-        let start = contents
-            .iter()
-            .rposition(is_real_user_turn)
-            .ok_or(crate::bridge_extras::NO_HISTORY)?;
-        let mut active = contents[start..].to_vec();
-        compact_gemini_contents_emergency(&mut active);
-        Cow::Owned(active)
-    };
+    let mut history = Cow::Borrowed(contents);
+    // Count user turns, not entries: every tool step adds two entries.
+    let turns = contents.iter().filter(|e| is_real_user_turn(e)).count();
+    if turns > MAX_HISTORY_TURNS {
+        bridge_shared::fold_saved_gemini_contents(history.to_mut(), MAX_HISTORY_TURNS / 2);
+    }
     if history.iter().any(|turn| {
         turn["parts"].as_array().is_some_and(|parts| {
             parts
