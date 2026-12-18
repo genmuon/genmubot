@@ -1722,3 +1722,182 @@ fn restoring_usage_requires_every_wal_connection_to_close() {
     drop(reader);
     assert!(usage.try_pause_for_restore().is_some());
 }
+
+/// Claude Opus on a subscription, and GLM listed only under LiteLLM's `zai/` name with a fast tier
+/// at twice the price.
+fn seed_run_prices(usage: &Usage) {
+    seed_prices(
+        usage,
+        &json!({
+            "claude-opus-5-5": {
+                "input_cost_per_token": 5e-6,
+                "output_cost_per_token": 2.5e-5,
+                "cache_read_input_token_cost": 5e-7,
+                "cache_creation_input_token_cost": 6.25e-6
+            },
+            "zai/glm-5.1": {
+                "input_cost_per_token": 1e-6,
+                "output_cost_per_token": 4e-6,
+                "provider_specific_entry": {"fast": 2}
+            }
+        }),
+    );
+}
+
+#[test]
+fn run_spend_counts_every_token_and_only_paid_dollars() {
+    let (_dir, usage) = fixture();
+    seed_run_prices(&usage);
+    let mut spend = usage.run_spend("codex");
+    let mut check =
+        |kind: &str, used: Value, launch: Value, (tokens, usd, unpriced): (u64, f64, u64)| {
+            let run = spend(kind, &used, &launch).unwrap();
+            assert_eq!(
+                (run.tokens, run.api_unpriced),
+                (tokens, unpriced),
+                "{launch}"
+            );
+            assert!(
+                (run.api_usd - usd).abs() < 1e-12,
+                "{launch}: {}",
+                run.api_usd
+            );
+        };
+    let call = json!({"input_tokens": 1000, "output_tokens": 100});
+    let bridged = json!({"input_tokens": 1000, "output_tokens": 100, "api_bridge": true});
+    let glm = json!({"provider": "claude", "vendor": "zhipu", "model": "glm-5.1", "speed": "fast"});
+    // A subscription's run adds its tokens only, though its model has a price.
+    check(
+        "result",
+        json!({"input_tokens": 100, "cache_read_input_tokens": 1000,
+            "cache_creation_input_tokens": 50, "output_tokens": 10}),
+        json!({"provider": "claude", "model": "claude-opus-5-5"}),
+        (1160, 0.0, 0),
+    );
+    // Claude Code on Z.ai's key is paid at its `zai/` price, at standard speed as a CLI; the
+    // bridge keeps its launch speed.
+    check("result", call, glm.clone(), (1100, 0.0014, 0));
+    check("result", bridged.clone(), glm, (1100, 0.0028, 0));
+    // A local vendor costs nothing; a paid model with no price is unpriced, never free.
+    check(
+        "result",
+        bridged.clone(),
+        json!({"provider": "claude", "vendor": "ollama", "model": "qwen3"}),
+        (1100, 0.0, 0),
+    );
+    check(
+        "result",
+        bridged,
+        json!({"provider": "codex", "vendor": "deepseek", "model": "deepseek-unknown"}),
+        (1100, 0.0, 1100),
+    );
+    // A launch naming no engine stands for the Bot's, whose Codex counts cached input apart.
+    check(
+        "turn.completed",
+        json!({"input_tokens": 500, "cached_input_tokens": 400, "output_tokens": 50}),
+        json!({}),
+        (550, 0.0, 0),
+    );
+    assert!(spend("result", &json!({}), &json!({})).is_none());
+}
+
+/// Exhaustive: a run is paid by the call exactly when the bridge ran it or an engine that runs on
+/// a vendor's key ran it on one, and a team member's report and the conversation total agree on
+/// its tokens, its dollars and its unpriced tokens.
+#[test]
+fn vendor_key_runs_are_paid_wherever_they_ran() {
+    let (_dir, usage) = fixture();
+    seed_run_prices(&usage);
+    let prices = usage.open().map(|c| load_prices(&c)).unwrap();
+    let c = Connection::open_in_memory().unwrap();
+    crate::init_db(&c).unwrap();
+    c.execute_batch(
+        "INSERT INTO bots(id,name,provider,project) VALUES('b1','Bot1','codex','/b1');
+         INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('t1','b1','p','completed','k1');",
+    )
+    .unwrap();
+    let mut spend = usage.run_spend("codex");
+    let mut cases = 0;
+    for engine in [
+        "claude",
+        "codex",
+        "opencode",
+        "gemini",
+        "antigravity",
+        "cursor",
+    ] {
+        for bridge in [false, true] {
+            for vendor in [None, Some(""), Some("zhipu"), Some("ollama")] {
+                for speed in ["", "fast"] {
+                    for model in [Some("glm-5.1"), None] {
+                        let mut launch = json!({"provider": engine, "speed": speed});
+                        if let Some(vendor) = vendor {
+                            launch["vendor"] = json!(vendor);
+                        }
+                        if let Some(model) = model {
+                            launch["model"] = json!(model);
+                        }
+                        let mut used = json!({"input_tokens": 1000, "output_tokens": 100});
+                        if bridge {
+                            used["api_bridge"] = json!(true);
+                        }
+                        let kind = if engine == "codex" {
+                            "turn.completed"
+                        } else {
+                            "result"
+                        };
+                        c.execute("DELETE FROM events", []).unwrap();
+                        crate::store_event(&c, "t1", "running", launch.clone()).unwrap();
+                        crate::store_event(
+                            &c,
+                            "t1",
+                            "output",
+                            json!({"type": kind, "usage": used}),
+                        )
+                        .unwrap();
+                        let report = workbench_runs(&c, 30, 0, RunFilter::All, &prices).unwrap();
+                        let run = spend(kind, &used, &launch).unwrap();
+
+                        let keyed = matches!(vendor, Some("zhipu" | "ollama"))
+                            && !matches!(engine, "antigravity" | "cursor");
+                        let paid = bridge || keyed;
+                        let (usd, unpriced) = if !paid {
+                            (0.0, 0)
+                        } else if engine == "antigravity" {
+                            (0.0, 1100)
+                        } else if vendor == Some("ollama") {
+                            (0.0, 0)
+                        } else if vendor == Some("zhipu") && model.is_some() {
+                            (
+                                if bridge && speed == "fast" {
+                                    0.0028
+                                } else {
+                                    0.0014
+                                },
+                                0,
+                            )
+                        } else {
+                            (0.0, 1100)
+                        };
+                        let case = format!("{launch} {used}");
+                        assert_eq!(report["totals"]["tokens"], 1100, "{case}");
+                        assert_eq!(report["api"]["runs"], i64::from(paid), "{case}");
+                        assert_eq!((run.tokens, run.api_unpriced), (1100, unpriced), "{case}");
+                        assert!((run.api_usd - usd).abs() < 1e-12, "{case}: {}", run.api_usd);
+                        let report_usd = report["api"]["cost"].as_f64().unwrap_or(0.0);
+                        assert!((run.api_usd - report_usd).abs() < 1e-12, "{case}");
+                        let report_unpriced: u64 = report["vendors"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|vendor| vendor["unpriced"].as_u64().unwrap())
+                            .sum();
+                        assert_eq!(run.api_unpriced, report_unpriced, "{case}");
+                        cases += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(cases, 192);
+}

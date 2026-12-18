@@ -1252,3 +1252,115 @@ async fn dev_overview_and_thread_context_fallback_execute_batched_queries() {
         "dev_context fallback should stay bounded, got {ctx_stmts_100}"
     );
 }
+
+#[tokio::test]
+async fn dev_context_totals_every_run_of_the_conversation() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = test_app(dir.path());
+    let result = |usage: Value| json!({"type": "result", "subtype": "success", "usage": usage});
+    let run =
+        |input: u64, output: u64| result(json!({"input_tokens": input, "output_tokens": output}));
+    {
+        let c = a.db();
+        // A Claude run with cache reads and writes, and an assistant event whose usage the result
+        // already sums: 1160.
+        context_turn(
+            &c,
+            "t1",
+            "c1",
+            &[
+                (
+                    "running",
+                    json!({"provider": "claude", "model": "claude-opus-5-5"}),
+                ),
+                (
+                    "output",
+                    json!({"type": "assistant", "message": {"usage": {"input_tokens": 5_000}}}),
+                ),
+                (
+                    "output",
+                    result(
+                        json!({"input_tokens": 100, "cache_read_input_tokens": 1_000,
+                        "cache_creation_input_tokens": 50, "output_tokens": 10}),
+                    ),
+                ),
+            ],
+        );
+        // A follow-up's own result adds to the turn's: 110. A result without usage adds nothing.
+        context_turn(
+            &c,
+            "t1",
+            "c2",
+            &[
+                ("output", run(40, 4)),
+                ("output", run(60, 6)),
+                ("output", json!({"type": "result", "usage": null})),
+            ],
+        );
+        // Codex took over from Claude Code on a vendor's key, so its turn is a subscription's: 550.
+        context_turn(
+            &c,
+            "t1",
+            "c3",
+            &[
+                (
+                    "running",
+                    json!({"provider": "claude", "vendor": "zhipu", "model": "glm-5.1"}),
+                ),
+                ("fallback", json!({"provider": "codex"})),
+                (
+                    "output",
+                    json!({"type": "turn.completed", "usage": {"input_tokens": 500,
+                        "cached_input_tokens": 400, "output_tokens": 50}}),
+                ),
+            ],
+        );
+        // A compaction (220) and a deleted turn (330) spent their tokens too.
+        context_turn(&c, "t1", "c4", &[("output", run(200, 20))]);
+        c.execute(
+            "INSERT INTO bot_messages(id, bot_id, request_id, task_id, payload, continuation, continuation_reason, origin)
+             VALUES('m-c4', 'b1', 'r-c4', 'c4', '{}', 'resumed', '', 'compact')",
+            [],
+        )
+        .unwrap();
+        context_turn(&c, "t1", "c5", &[("output", run(300, 30))]);
+        c.execute(
+            "INSERT INTO forgotten_turns(task_id, bot_id) VALUES('c5', 'b1')",
+            [],
+        )
+        .unwrap();
+        // The bridge on DeepSeek's key, with no price known: 110, all of it unpriced.
+        context_turn(
+            &c,
+            "t1",
+            "c6",
+            &[
+                (
+                    "running",
+                    json!({"provider": "claude", "vendor": "deepseek", "model": "deepseek-chat"}),
+                ),
+                (
+                    "output",
+                    result(json!({"input_tokens": 100, "output_tokens": 10, "api_bridge": true})),
+                ),
+            ],
+        );
+        // A background run the conversation started, in a hidden tab of its own: 440.
+        context_turn(&c, "bg:bg1", "bg1", &[("output", run(400, 40))]);
+        c.execute(
+            "INSERT INTO background_runs(task_id, parent_task, title) VALUES('bg1', 'c1', 'job')",
+            [],
+        )
+        .unwrap();
+        // Another conversation's run.
+        context_turn(&c, "t2", "d1", &[("output", run(999, 0))]);
+    }
+    assert_eq!(
+        thread_context(&a, "t1").await["spend"],
+        json!({"tokens": 2_920, "api_usd": 0.0, "api_unpriced": 110})
+    );
+    assert_eq!(
+        thread_context(&a, "t2").await["spend"],
+        json!({"tokens": 999, "api_usd": 0.0, "api_unpriced": 0})
+    );
+}

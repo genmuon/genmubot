@@ -89,7 +89,7 @@ pub(in crate::view) struct ContextBreakdownCategory {
     pub(in crate::view) items: Vec<ContextBreakdownItem>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(in crate::view) struct DevContextMeter {
     pub(in crate::view) used_tokens: u64,
     pub(in crate::view) max_tokens: Option<u64>,
@@ -100,6 +100,11 @@ pub(in crate::view) struct DevContextMeter {
     pub(in crate::view) last_compacted_at: Option<String>,
     pub(in crate::view) free_tokens: Option<u64>,
     pub(in crate::view) breakdown: Vec<ContextBreakdownCategory>,
+    /// Every token the conversation's runs reported, what those paid by the call cost, and the
+    /// paid tokens no price is known for.
+    pub(in crate::view) spend_tokens: u64,
+    pub(in crate::view) api_usd: f64,
+    pub(in crate::view) api_unpriced: u64,
 }
 
 impl DevContextMeter {
@@ -169,6 +174,12 @@ impl DevContextMeter {
                 .map(str::to_owned),
             free_tokens,
             breakdown,
+            spend_tokens: value["spend"]["tokens"].as_u64().unwrap_or(0),
+            api_usd: value["spend"]["api_usd"]
+                .as_f64()
+                .filter(|usd| usd.is_finite() && *usd > 0.0)
+                .unwrap_or(0.0),
+            api_unpriced: value["spend"]["api_unpriced"].as_u64().unwrap_or(0),
         })
     }
 

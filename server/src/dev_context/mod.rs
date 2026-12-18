@@ -401,6 +401,7 @@ struct ThreadContextCore {
     continuation: bool,
     last_compacted_at: Option<String>,
     breakdown_inputs: Option<ContextBreakdownInputs>,
+    spend: crate::usage::Spend,
 }
 
 fn batch_last_replies(
@@ -934,6 +935,44 @@ fn compute_thread_context(
         None
     };
 
+    // Everything the conversation spent, read and priced as a usage report reads runs. Compactions
+    // and deleted or resent turns count: their tokens were spent. So do the background runs it
+    // started, which run in hidden tabs of their own (`fleet::background`).
+    // Known limit: Claude's result leaves out its subagents' tokens, and a background run started
+    // from another background run is followed one level only.
+    let spend = {
+        let owner = crate::bot_workbench::thread_sql(
+            "COALESCE((SELECT b.parent_task FROM background_runs b WHERE b.task_id = t.id), t.id)",
+        );
+        let mut price = a.usage.run_spend(&bot_provider);
+        let mut spend = crate::usage::Spend::default();
+        let mut runs = c.prepare_cached(&format!(
+            "SELECT json_extract(r.data, '$.type'), json_extract(r.data, '$.usage'), (
+                 SELECT start.data FROM events start
+                 WHERE start.task_id = r.task_id AND start.id < r.id
+                   AND start.kind IN ('running', 'fallback')
+                 ORDER BY start.id DESC LIMIT 1)
+             FROM tasks t CROSS JOIN events r INDEXED BY events_task_cursor ON r.task_id = t.id
+             WHERE t.bot_id = ?1 AND {owner} = ?2 AND r.kind = 'output'
+               AND json_extract(r.data, '$.type') IN ('result', 'turn.completed')
+               AND json_type(r.data, '$.usage') = 'object'"
+        ))?;
+        let mut rows = runs.query(params![bot, thread])?;
+        while let Some(r) = rows.next()? {
+            let usage: Value = serde_json::from_str(&r.get::<_, String>(1)?).unwrap_or_default();
+            let launch: Value = r
+                .get::<_, Option<String>>(2)?
+                .and_then(|data| serde_json::from_str(&data).ok())
+                .unwrap_or_default();
+            if let Some(run) = price(&r.get::<_, String>(0)?, &usage, &launch) {
+                spend.tokens = spend.tokens.saturating_add(run.tokens);
+                spend.api_usd += run.api_usd;
+                spend.api_unpriced = spend.api_unpriced.saturating_add(run.api_unpriced);
+            }
+        }
+        spend
+    };
+
     Ok(ThreadContextCore {
         used_tokens,
         max_tokens,
@@ -943,6 +982,7 @@ fn compute_thread_context(
         continuation: has_session,
         last_compacted_at,
         breakdown_inputs,
+        spend,
     })
 }
 
@@ -1005,6 +1045,11 @@ fn finalize_thread_context(core: ThreadContextCore) -> Value {
         "turns": core.turns,
         "model": core.model,
         "continuation": core.continuation,
+        "spend": {
+            "tokens": core.spend.tokens,
+            "api_usd": core.spend.api_usd,
+            "api_unpriced": core.spend.api_unpriced,
+        },
     });
     if let Some(at) = core.last_compacted_at {
         out["last_compacted_at"] = json!(at);
