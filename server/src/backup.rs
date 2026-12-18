@@ -28,7 +28,8 @@ const MAX_SIZE_CACHE: usize = 256;
 pub const ROUTE: &str = "/api/backups";
 pub const ARCHIVE_LIMIT: usize = 512 * 1024 * 1024;
 const MAX_ARCHIVE_ENTRIES: usize = 65_536;
-const MAX_DECOMPRESSED_STREAM: u64 = (ARCHIVE_LIMIT as u64) + 64 * 1024 * 1024;
+pub(crate) mod transfer;
+pub use transfer::Transfers;
 pub(crate) const WORK_ELSEWHERE: &str = "computer-folders";
 
 static BACKUP_LOCK: LazyLock<(Mutex<HashSet<PathBuf>>, Condvar)> = LazyLock::new(Default::default);
@@ -167,7 +168,7 @@ fn backup_name(stamp: &str, label: &str) -> String {
     }
 }
 
-fn unique_manual_name(into: &Path, stamp: &str, label: &str) -> String {
+fn unique_backup_name(into: &Path, stamp: &str, label: &str) -> String {
     let base = backup_name(stamp, label);
     if fs::symlink_metadata(into.join(&base)).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
         return base;
@@ -205,7 +206,7 @@ fn take_locked(
     label: &str,
     scope: Scope,
 ) -> Result<PathBuf, Box<dyn Error>> {
-    if !label.is_empty() && !is_manual_label(label) {
+    if !label.is_empty() && !is_manual_label(label) && !matches!(scope, Scope::BeforeMove) {
         let recent = backups(into, true).into_iter().rev().find(|p| {
             p.to_string_lossy().ends_with(&format!("-{label}"))
                 && age(p).is_some_and(|age| age < SAME_UPGRADE)
@@ -222,8 +223,8 @@ fn take_locked(
         }
     }
     let stamp = local_stamp()?;
-    let name = if is_manual_label(label) {
-        unique_manual_name(into, &stamp, label)
+    let name = if is_manual_label(label) || matches!(scope, Scope::BeforeMove) {
+        unique_backup_name(into, &stamp, label)
     } else {
         backup_name(&stamp, label)
     };
@@ -701,19 +702,21 @@ fn install_backup_files(
             }
         }
     }
-    let stamp = || -> rusqlite::Result<String> {
-        Connection::open_in_memory()?.query_row(
-            "SELECT strftime('%Y%m%d-%H%M%S','now','localtime')",
-            [],
-            |r| r.get(0),
-        )
+    let dated = |path: &Path| -> Result<PathBuf, Box<dyn Error>> {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let base = format!("{name}-{}", local_stamp()?);
+        let candidate = path.with_file_name(&base);
+        match fs::symlink_metadata(&candidate) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(candidate),
+            Err(e) => Err(e.into()),
+            Ok(_) => Ok(path.with_file_name(format!("{base}-{}", uuid::Uuid::new_v4()))),
+        }
     };
     if has_space {
         // A space already on this computer is set aside under a dated name, never mixed in.
         if has_local_space {
             if fs::read_dir(space)?.next().transpose()?.is_some() {
-                let name = space.file_name().unwrap_or_default().to_string_lossy();
-                let aside = space.with_file_name(format!("{name}-{}", stamp()?));
+                let aside = dated(space)?;
                 fs::rename(space, &aside)?;
                 kept.aside_space = Some(aside);
             } else {
@@ -730,7 +733,7 @@ fn install_backup_files(
     if has_space || from.join(SPACE_KEEP).exists() {
         let keep = data.join(SPACE_KEEP);
         if keep.exists() {
-            let aside = data.join(format!("{SPACE_KEEP}-{}", stamp()?));
+            let aside = dated(&keep)?;
             fs::rename(&keep, &aside)?;
             kept.aside_space_keep = Some(aside);
         }
@@ -780,16 +783,23 @@ fn install_backup_files(
 
 /// The sign-ins in the copy at `from`, without this computer's own.
 pub fn credentials(from: &Path) -> Result<Vec<(String, serde_json::Value)>, Box<dyn Error>> {
+    Ok(archived_credentials(from)?
+        .unwrap_or_default()
+        .into_iter()
+        .collect())
+}
+
+fn archived_credentials(
+    from: &Path,
+) -> Result<Option<serde_json::Map<String, serde_json::Value>>, Box<dyn Error>> {
     let bytes = match fs::read(from.join(CREDENTIALS)) {
         Ok(bytes) => bytes,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err.into()),
     };
-    let entries: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&bytes)?;
-    Ok(entries
-        .into_iter()
-        .filter(|(id, _)| !MACHINE.contains(&id.as_str()))
-        .collect())
+    let mut entries: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&bytes)?;
+    entries.retain(|id, _| !MACHINE.contains(&id.as_str()));
+    Ok(Some(entries))
 }
 
 /// Bots keep their folder's full path. One under another computer's data folder, or where it
@@ -1536,6 +1546,9 @@ pub async fn delete_route(
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> crate::ApiResult {
     ensure_backup_allowed(&a)?;
+    if let Some(error) = a.export_only_error() {
+        return Err(error);
+    }
     if !is_managed_backup_name(&id) {
         return Err(crate::ApiError(
             axum::http::StatusCode::BAD_REQUEST,
@@ -1662,11 +1675,19 @@ fn write_tar_entry_header(
     mtime: u64,
     typeflag: u8,
 ) -> io::Result<()> {
-    if let Some((prefix, name)) = split_ustar_path(rel_path) {
-        let header = build_ustar_header(prefix, name, mode, size, mtime, typeflag)?;
-        return out.write_all(&header);
+    // The ustar size field has eleven octal digits. Use the reader's PAX
+    // size override for an individual file of 8 GiB or more.
+    let large = size >= 1 << 33;
+    if !large {
+        if let Some((prefix, name)) = split_ustar_path(rel_path) {
+            let header = build_ustar_header(prefix, name, mode, size, mtime, typeflag)?;
+            return out.write_all(&header);
+        }
     }
-    let pax_payload = format_pax_record("path", rel_path);
+    let mut pax_payload = format_pax_record("path", rel_path);
+    if large {
+        pax_payload.extend(format_pax_record("size", &size.to_string()));
+    }
     let pax_header = build_ustar_header(
         "",
         "PaxHeaders/entry",
@@ -1684,7 +1705,14 @@ fn write_tar_entry_header(
     } else {
         &rel_path[..fallback_end]
     };
-    let header = build_ustar_header("", fallback, mode, size, mtime, typeflag)?;
+    let header = build_ustar_header(
+        "",
+        fallback,
+        mode,
+        if large { 0 } else { size },
+        mtime,
+        typeflag,
+    )?;
     out.write_all(&header)
 }
 
@@ -1724,11 +1752,59 @@ fn entry_mode(meta: &fs::Metadata, is_dir: bool) -> u32 {
 }
 
 pub fn write_tar_gz_dir(source_dir: &Path, writer: impl io::Write) -> io::Result<()> {
+    write_tar_gz(source_dir, writer, true)
+}
+
+/// The local market also stores its client credentials inside the main database.
+/// Keep the original snapshot intact. Only snapshots that need redaction require
+/// a private working copy next to the backup, outside the directory being packed.
+fn portable_database(path: &Path) -> io::Result<fs::File> {
+    let source = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(io::Error::other)?;
+    if !crate::schema::table_exists(&source, "market_state").map_err(io::Error::other)?
+        || !source
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM market_state WHERE key IN ('token','key'))",
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(io::Error::other)?
+    {
+        return fs::File::open(path);
+    }
+    let dir = path
+        .parent()
+        .and_then(Path::parent)
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    let copy = tempfile::NamedTempFile::new_in(dir)?;
+    source
+        .execute("VACUUM INTO ?1", [copy.path().to_string_lossy()])
+        .map_err(io::Error::other)?;
+    {
+        let db = Connection::open(copy.path()).map_err(io::Error::other)?;
+        db.execute_batch(
+            "PRAGMA trusted_schema=OFF;
+            PRAGMA journal_mode=DELETE;
+            PRAGMA secure_delete=ON;
+            DELETE FROM market_state WHERE key IN ('token','key');",
+        )
+        .map_err(io::Error::other)?;
+    }
+    Ok(copy.into_file())
+}
+
+fn write_tar_gz(
+    source_dir: &Path,
+    writer: impl io::Write,
+    include_secrets: bool,
+) -> io::Result<()> {
     use std::io::Write;
+    let vault = crate::vault::personal_path(source_dir);
     let mut encoder = flate2::write::GzEncoder::new(writer, flate2::Compression::fast());
-    let mut stack: Vec<(PathBuf, String, usize)> =
-        vec![(source_dir.to_path_buf(), String::new(), 0)];
-    while let Some((dir, rel_prefix, depth)) = stack.pop() {
+    let mut remaining_entries = MAX_ARCHIVE_ENTRIES;
+    let mut remaining_size = transfer::MAX_SIZE;
+    let mut stack = vec![(source_dir.to_path_buf(), String::new())];
+    while let Some((dir, rel_prefix)) = stack.pop() {
         let mut entries: Vec<(String, PathBuf)> = Vec::new();
         for entry in fs::read_dir(&dir)? {
             let entry = entry?;
@@ -1745,6 +1821,16 @@ pub fn write_tar_gz_dir(source_dir: &Path, writer: impl io::Write) -> io::Result
         entries.sort_by(|a, b| a.0.cmp(&b.0));
         let mut subdirs = Vec::new();
         for (name, path) in entries {
+            if !include_secrets
+                && rel_prefix.is_empty()
+                && (name == CREDENTIALS
+                    || name == "market.key"
+                    || name == "market.sqlite3"
+                    || path == vault.with_extension("key")
+                    || path == vault.with_extension("bin"))
+            {
+                continue;
+            }
             let meta = match fs::symlink_metadata(&path) {
                 Ok(meta) => meta,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
@@ -1760,13 +1846,15 @@ pub fn write_tar_gz_dir(source_dir: &Path, writer: impl io::Write) -> io::Result
             };
             let ft = meta.file_type();
             let mtime = entry_mtime_secs(&meta);
+            if !ft.is_dir() && !ft.is_file() {
+                continue;
+            }
+            remaining_entries = remaining_entries
+                .checked_sub(1)
+                .ok_or(io::ErrorKind::FileTooLarge)?;
+            sanitize_archive_rel_path(&rel, ft.is_dir())
+                .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
             if ft.is_dir() {
-                if depth >= MAX_DIR_DEPTH {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "backup directory nesting exceeds maximum depth",
-                    ));
-                }
                 let dir_header_path = format!("{rel}/");
                 write_tar_entry_header(
                     &mut encoder,
@@ -1776,11 +1864,18 @@ pub fn write_tar_gz_dir(source_dir: &Path, writer: impl io::Write) -> io::Result
                     mtime,
                     b'5',
                 )?;
-                subdirs.push((path, rel, depth + 1));
-            } else if ft.is_file() {
-                let mut file = fs::File::open(&path)?;
+                subdirs.push((path, rel));
+            } else {
+                let mut file = if !include_secrets && rel == FILES[0] {
+                    portable_database(&path)?
+                } else {
+                    fs::File::open(&path)?
+                };
                 let file_meta = file.metadata()?;
                 let len = file_meta.len();
+                remaining_size = remaining_size
+                    .checked_sub(len)
+                    .ok_or(io::ErrorKind::FileTooLarge)?;
                 write_tar_entry_header(
                     &mut encoder,
                     &rel,
@@ -1809,8 +1904,12 @@ pub fn write_tar_gz_dir(source_dir: &Path, writer: impl io::Write) -> io::Result
     Ok(())
 }
 
-fn pack_backup_in(into: &Path, id: &str) -> Result<(fs::File, u64), crate::ApiError> {
-    use std::io::Seek;
+fn pack_backup_in(
+    into: &Path,
+    id: &str,
+    passphrase: age::secrecy::SecretString,
+    include_secrets: bool,
+) -> Result<transfer::Archive, crate::ApiError> {
     if !matches!(backup_kind(id), Some("manual" | "daily")) {
         return Err(crate::ApiError(
             axum::http::StatusCode::BAD_REQUEST,
@@ -1840,96 +1939,7 @@ fn pack_backup_in(into: &Path, id: &str) -> Result<(fs::File, u64), crate::ApiEr
             "无效的备份名称".into(),
         ));
     }
-    let temp = tempfile::tempfile().map_err(|_| {
-        crate::ApiError(
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            "导出备份失败".into(),
-        )
-    })?;
-    let mut buffered = io::BufWriter::with_capacity(64 * 1024, temp);
-    write_tar_gz_dir(&target, &mut buffered).map_err(|e| {
-        eprintln!("backup archive export failed: {e}");
-        crate::ApiError(
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            "导出备份失败".into(),
-        )
-    })?;
-    let mut out = buffered.into_inner().map_err(|_| {
-        crate::ApiError(
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            "导出备份失败".into(),
-        )
-    })?;
-    let len = out
-        .metadata()
-        .map_err(|_| {
-            crate::ApiError(
-                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                "导出备份失败".into(),
-            )
-        })?
-        .len();
-    out.seek(io::SeekFrom::Start(0)).map_err(|_| {
-        crate::ApiError(
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            "导出备份失败".into(),
-        )
-    })?;
-    Ok((out, len))
-}
-
-pub async fn archive_route(
-    axum::extract::State(a): axum::extract::State<crate::App>,
-    axum::extract::Path(id): axum::extract::Path<String>,
-) -> Result<axum::response::Response, crate::ApiError> {
-    use axum::http::{header, HeaderValue};
-    use axum::response::IntoResponse;
-    use tokio::io::AsyncReadExt;
-
-    ensure_backup_allowed(&a)?;
-    if !is_managed_backup_name(&id) {
-        return Err(crate::ApiError(
-            axum::http::StatusCode::BAD_REQUEST,
-            "无效的备份名称".into(),
-        ));
-    }
-    let into = app_dir(&a);
-    let target_id = id.clone();
-    let (file, len) = tokio::task::spawn_blocking(move || pack_backup_in(&into, &target_id))
-        .await
-        .map_err(|_| {
-            crate::ApiError(
-                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                "导出备份失败".into(),
-            )
-        })??;
-    let async_file = tokio::fs::File::from_std(file);
-    let stream = futures_util::stream::unfold(async_file, |mut file| async move {
-        let mut buf = vec![0u8; 64 * 1024];
-        match file.read(&mut buf).await {
-            Ok(0) => None,
-            Ok(n) => {
-                buf.truncate(n);
-                Some((Ok::<_, io::Error>(axum::body::Bytes::from(buf)), file))
-            }
-            Err(err) => Some((Err(err), file)),
-        }
-    });
-    let disposition = format!("attachment; filename=\"genmubot-backup-{id}.tar.gz\"");
-    let mut response = axum::body::Body::from_stream(stream).into_response();
-    let headers = response.headers_mut();
-    headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/gzip"),
-    );
-    if let Ok(val) = HeaderValue::from_str(&disposition) {
-        headers.insert(header::CONTENT_DISPOSITION, val);
-    }
-    if let Ok(val) = HeaderValue::from_str(&len.to_string()) {
-        headers.insert(header::CONTENT_LENGTH, val);
-    }
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    Ok(response)
+    transfer::encrypt(&target, passphrase, include_secrets)
 }
 
 struct StreamCapReader<R> {
@@ -1945,7 +1955,7 @@ impl<R: io::Read> io::Read for StreamCapReader<R> {
         if self.seen > self.limit {
             return Err(io::Error::new(
                 io::ErrorKind::FileTooLarge,
-                "decompressed tar stream exceeds 512 MiB limit",
+                "decompressed tar stream exceeds the archive limit",
             ));
         }
         Ok(n)
@@ -2137,7 +2147,7 @@ fn map_extract_io_err(err: io::Error) -> crate::ApiError {
     if err.kind() == io::ErrorKind::FileTooLarge {
         crate::ApiError(
             axum::http::StatusCode::PAYLOAD_TOO_LARGE,
-            "备份归档解压后超过 512 MB 上限".into(),
+            "备份文件太大或磁盘空间不足。".into(),
         )
     } else {
         crate::bad("无效的备份归档文件")
@@ -2145,11 +2155,15 @@ fn map_extract_io_err(err: io::Error) -> crate::ApiError {
 }
 
 pub fn extract_tar_gz(reader: impl io::Read, dest: &Path) -> Result<(), crate::ApiError> {
+    extract_limited(reader, dest, ARCHIVE_LIMIT as u64)
+}
+
+fn extract_limited(reader: impl io::Read, dest: &Path, limit: u64) -> Result<(), crate::ApiError> {
     let gz = flate2::read::GzDecoder::new(reader);
     let mut tar = StreamCapReader {
         inner: gz,
         seen: 0,
-        limit: MAX_DECOMPRESSED_STREAM,
+        limit: limit.saturating_add(64 * 1024 * 1024),
     };
     let mut total_payload = 0u64;
     let mut entries = 0usize;
@@ -2244,11 +2258,11 @@ pub fn extract_tar_gz(reader: impl io::Read, dest: &Path) -> Result<(), crate::A
         };
         total_payload = total_payload
             .checked_add(size)
-            .filter(|&sum| sum <= ARCHIVE_LIMIT as u64)
+            .filter(|&sum| sum <= limit)
             .ok_or_else(|| {
                 crate::ApiError(
                     axum::http::StatusCode::PAYLOAD_TOO_LARGE,
-                    "备份归档解压后超过 512 MB 上限".into(),
+                    "备份文件太大或磁盘空间不足。".into(),
                 )
             })?;
 
@@ -2339,11 +2353,24 @@ fn verify_sqlite_file(path: &Path, check_main_schema: bool) -> Result<(), crate:
 
 type ImportedSignins = Vec<(String, crate::credentials::Entry)>;
 
-fn validate_staged_backup(staged_root: &Path) -> Result<ImportedSignins, crate::ApiError> {
+fn validate_staged_backup(staged_root: &Path) -> Result<Option<ImportedSignins>, crate::ApiError> {
     verify_sqlite_file(&staged_root.join(FILES[0]), true)?;
     // Upgrade snapshots contain only databases. Importing one would erase all Bot folders.
     if !staged_root.join(WORKSPACES).is_dir() {
         return Err(crate::bad("无效的备份归档文件"));
+    }
+    // These small metadata files are parsed in memory. They do not inherit
+    // the large streaming budget of a Bot's workspace or the main database.
+    let vault = crate::vault::personal_path(staged_root);
+    for (file, max) in [
+        (staged_root.join(CREDENTIALS), 16 * 1024 * 1024),
+        (staged_root.join(WORKSPACES_AT), 64 * 1024),
+        (vault.with_extension("bin"), 64 * 1024 * 1024),
+        (vault.with_extension("key"), 64 * 1024),
+    ] {
+        if fs::symlink_metadata(file).is_ok_and(|m| m.len() > max) {
+            return Err(crate::bad("无效的备份归档文件"));
+        }
     }
     for dir in [SPACE, SPACE_KEEP, WORKSPACES, WORK_ELSEWHERE] {
         space_directory(&staged_root.join(dir)).map_err(|_| crate::bad("无效的备份归档文件"))?;
@@ -2368,21 +2395,24 @@ fn validate_staged_backup(staged_root: &Path) -> Result<ImportedSignins, crate::
     }
     incoming_personal_vault(staged_root)
         .map_err(|_| crate::bad("备份中的个人保险箱文件不完整或损坏"))?;
-    let raw_creds =
-        credentials(staged_root).map_err(|_| crate::bad("备份中的连接器凭据格式无效"))?;
+    let Some(raw_creds) =
+        archived_credentials(staged_root).map_err(|_| crate::bad("备份中的连接器凭据格式无效"))?
+    else {
+        return Ok(None);
+    };
     let mut signins = Vec::with_capacity(raw_creds.len());
     for (id, val) in raw_creds {
         let entry: crate::credentials::Entry =
             serde_json::from_value(val).map_err(|_| crate::bad("备份中的连接器凭据格式无效"))?;
         signins.push((id, entry));
     }
-    Ok(signins)
+    Ok(Some(signins))
 }
 
 fn import_staged_into_live_app(
     a: &crate::App,
     staged_root: &Path,
-    signins: ImportedSignins,
+    signins: Option<ImportedSignins>,
     into: &Path,
 ) -> Result<(), crate::ApiError> {
     use std::sync::atomic::Ordering;
@@ -2551,11 +2581,13 @@ fn import_staged_into_live_app(
         if let Some((code, _)) = crate::settings::language(&conn) {
             let _ = crate::memory::localize(&conn, code);
         }
-        a.connectors.store.update_entries("1password", |entries| {
-            entries.retain(|id, _| MACHINE.contains(&id.as_str()));
-            entries.extend(signins);
-            Ok(true)
-        })?;
+        if let Some(signins) = signins {
+            a.connectors.store.update_entries("1password", |entries| {
+                entries.retain(|id, _| MACHINE.contains(&id.as_str()));
+                entries.extend(signins);
+                Ok(true)
+            })?;
+        }
         Ok(conn)
     })();
 
@@ -2631,6 +2663,17 @@ pub async fn import_route(
         )
     })?;
 
+    restore_upload(a, uploaded, None, ARCHIVE_LIMIT as u64).await
+}
+
+async fn restore_upload(
+    a: crate::App,
+    uploaded: fs::File,
+    passphrase: Option<age::secrecy::SecretString>,
+    limit: u64,
+) -> crate::ApiResult {
+    ensure_backup_allowed(&a)?;
+    a.require_admission()?;
     let into = app_dir(&a);
     let app_for_restore = a.clone();
     let staged_and_validated =
@@ -2653,7 +2696,10 @@ pub async fn import_route(
                     )
                 })?;
             let buffered = io::BufReader::with_capacity(64 * 1024, uploaded);
-            extract_tar_gz(buffered, staging.path())?;
+            let available = crate::storage::free(staging.path())
+                .unwrap_or(limit.saturating_add(MIN_FREE_HEADROOM));
+            let limit = limit.min(available.saturating_sub(MIN_FREE_HEADROOM));
+            transfer::unpack(buffered, staging.path(), passphrase, limit)?;
             let root = resolve_staged_backup_root(staging.path())?;
             let signins = validate_staged_backup(&root)?;
             Ok((staging, root, signins, into))

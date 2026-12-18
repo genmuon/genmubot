@@ -452,8 +452,10 @@ pub fn step_back(s: &mut State) -> bool {
         return true;
     }
     let before = s.edits.len();
-    let had_confirm =
-        s.backup_delete_confirm.take().is_some() || s.backup_import_confirm.take().is_some();
+    let had_confirm = s.backup_delete_confirm.take().is_some()
+        || s.backup_import_confirm.is_some()
+        || s.backup_export_confirm.is_some();
+    storage::clear_transfer(s);
     let had_budget_edit = std::mem::take(&mut s.usage.budget_editing);
     if had_budget_edit {
         s.usage.budget_error = None;
@@ -466,6 +468,7 @@ pub fn step_back(s: &mut State) -> bool {
 }
 
 pub fn close(s: &mut State) {
+    storage::clear_transfer(s);
     match s.panel.as_deref() {
         Some("emoji-picker") => return super::emoji_picker::close(s),
         Some("room") => return super::room::close(s),
@@ -806,6 +809,9 @@ pub fn open_personal_vault(s: &mut State) {
 }
 
 pub fn open(s: &mut State, panel: &str, path: Option<&str>) {
+    if panel != storage::PAGE {
+        storage::clear_transfer(s);
+    }
     if panel == vault::PERSONAL_PAGE && super::stage::shows(s, super::stage::COMPANY) {
         super::stage::close(s);
     }

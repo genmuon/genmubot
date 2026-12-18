@@ -1508,6 +1508,7 @@ dependencies = [
  "genmubot-collab",
  "reqwest",
  "serde_json",
+ "sha2",
  "sys-locale",
  "tempfile",
  "tower",

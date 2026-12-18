@@ -6,7 +6,7 @@ use crate::theme::{FocusHalo as _, font, tnum, tr};
 use chrono::Local;
 use genmubot_client_core::i18n::{t, t_server};
 use rune::{Color, El, TextEdit, col, row, text};
-use rune_kit::{ButtonVariant, ControlSize, Kit};
+use rune_kit::{ButtonVariant, ControlSize, Kit, TextInput};
 use serde_json::Value;
 
 pub const PAGE: &str = "storage";
@@ -14,6 +14,16 @@ pub const PATH: &str = "/space/folder";
 pub(crate) const BACKUPS: &str = "/backups";
 /// The folder picked to move to, asked about before anything moves.
 pub(super) const PICKED: &str = "storage-picked";
+const PASSWORD: &str = "backup-passphrase";
+const REPEAT: &str = "backup-repeat";
+
+pub(crate) fn clear_transfer(s: &mut State) {
+    s.backup_import_confirm = None;
+    s.backup_export_confirm = None;
+    s.backup_include_secrets = false;
+    s.edits.remove(PASSWORD);
+    s.edits.remove(REPEAT);
+}
 
 pub fn personal_desktop(s: &State) -> bool {
     cfg!(any(target_os = "macos", target_os = "linux", windows)) && s.team().is_none()
@@ -23,6 +33,7 @@ pub(crate) fn pick_import_backup(s: &mut State, tx: &mut rune::Tx) {
     if s.backup_busy || s.busy || s.file_picker.is_some() {
         return;
     }
+    clear_transfer(s);
     #[cfg(any(target_os = "ios", target_os = "android"))]
     {
         let _ = tx;
@@ -41,7 +52,7 @@ pub(crate) fn pick_import_backup(s: &mut State, tx: &mut rune::Tx) {
             let future = crate::view::file_dialog(s, tx, |picker| {
                 picker
                     .set_title(&title)
-                    .add_filter(&filter_label, &["gz", "tgz"])
+                    .add_filter(&filter_label, &["age", "gz", "tgz"])
                     .pick_file()
             });
             crate::view::composer_attachments::native_picker(
@@ -386,7 +397,136 @@ pub(super) fn backup_section_in<H: usage::Host>(h: &H, k: &Kit) -> El {
         .child(usage::bubble(content, k))
 }
 
+fn password_field<H: usage::Host>(
+    s: &State,
+    k: &Kit,
+    key: &'static str,
+    label: &'static str,
+) -> El {
+    let edit = s.edit(key).secure();
+    let input = TextInput::new(&edit)
+        .label(tr(label))
+        .placeholder(tr(label))
+        .secure()
+        .width(None)
+        .height(34.0)
+        .on_edit(move |h: &mut H| {
+            let edit = h.edit_mut(key);
+            edit.set_secure(true);
+            edit
+        })
+        .plain()
+        .build(k);
+    crate::theme::well(k, input, edit.focused).key(key)
+}
+
+fn export_confirm_card<H: usage::Host>(s: &State, k: &Kit, id: &str) -> El {
+    let valid = genmubot_client_core::backup::valid_passphrase(&s.edit(PASSWORD).text);
+    let mismatch = s.edit(PASSWORD).text != s.edit(REPEAT).text;
+    let show_mismatch = mismatch && !s.edit(REPEAT).text.is_empty();
+    let include = s.backup_include_secrets;
+    let target = id.to_owned();
+    col()
+        .key("backup-export-dialog")
+        .role("dialog")
+        .w_full()
+        .gap(8.0)
+        .padding(12.0)
+        .radius(crate::theme::radius::MD)
+        .fill(crate::theme::tint(k))
+        .border(1.0, k.c.border_muted)
+        .child(
+            text(tr("加密导出"))
+                .font(font(k, 13.0, 600.0))
+                .color(k.c.text_base),
+        )
+        .child(
+            text(tr("请设置至少 12 个字符的密码。忘记密码将无法恢复此备份。"))
+                .font(font(k, 12.0, 400.0))
+                .color(k.c.text_muted)
+                .wrap_anywhere(),
+        )
+        .child(password_field::<H>(s, k, PASSWORD, "备份密码"))
+        .child(password_field::<H>(s, k, REPEAT, "再次输入备份密码"))
+        .children(show_mismatch.then(|| {
+            text(tr("两次输入的密码不一致。"))
+                .font(font(k, 12.0, 400.0))
+                .color(crate::theme::danger(k))
+                .wrap_anywhere()
+        }))
+        .child(
+            row()
+                .key("backup-include-secrets")
+                .role("checkbox")
+                .checked(include)
+                .focusable(true)
+                .label(tr("包含个人保险箱、连接器登录凭据和市场密钥"))
+                .focus_halo(k, crate::theme::radius::MD)
+                .min_h(32.0)
+                .gap(8.0)
+                .center_y()
+                .on_press(|h: &mut H| {
+                    h.on_main(|s| s.backup_include_secrets = !s.backup_include_secrets)
+                })
+                .child(crate::view::checkbox::mark(k, include))
+                .child(
+                    text(tr("包含个人保险箱、连接器登录凭据和市场密钥"))
+                        .font(font(k, 12.0, 400.0))
+                        .color(k.c.text_base)
+                        .wrap_anywhere()
+                        .grow(1.)
+                        .min_w(0.),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .justify_end()
+                .center_y()
+                .flex_wrap()
+                .child(
+                    crate::theme::Button::new(tr("取消"))
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .build(k)
+                        .key("backup-export-cancel")
+                        .on_press(|h: &mut H| h.on_main(clear_transfer)),
+                )
+                .child(
+                    crate::theme::Button::new(tr("加密导出"))
+                        .control_size(ControlSize::Small)
+                        .disabled(!valid || mismatch || s.busy || s.backup_busy)
+                        .build(k)
+                        .key("backup-export-confirm")
+                        .on_press(move |h: &mut H| {
+                            let id = target.clone();
+                            h.on_main(move |s| {
+                                let passphrase = &s.edit(PASSWORD).text;
+                                if s.busy
+                                    || s.backup_busy
+                                    || s.backup_export_confirm.as_ref() != Some(&id)
+                                    || !genmubot_client_core::backup::valid_passphrase(passphrase)
+                                    || *passphrase != s.edit(REPEAT).text
+                                {
+                                    return;
+                                }
+                                let passphrase = std::mem::take(&mut s.edit_mut(PASSWORD).text);
+                                let include_secrets = s.backup_include_secrets;
+                                clear_transfer(s);
+                                s.dispatch(Action::ExportBackup {
+                                    id,
+                                    passphrase,
+                                    include_secrets,
+                                });
+                            })
+                        }),
+                ),
+        )
+}
+
 fn import_confirm_card<H: usage::Host>(s: &State, k: &Kit, import_path: &str) -> El {
+    let encrypted = import_path.to_ascii_lowercase().ends_with(".age");
     let file_label = std::path::Path::new(import_path)
         .file_name()
         .and_then(|n| n.to_str())
@@ -399,26 +539,27 @@ fn import_confirm_card<H: usage::Host>(s: &State, k: &Kit, import_path: &str) ->
         .disabled(s.backup_busy)
         .build(k)
         .key("backup-import-cancel")
-        .on_press(|h: &mut H| {
-            h.on_main(|s| {
-                s.backup_import_confirm = None;
-            })
-        })
+        .on_press(|h: &mut H| h.on_main(clear_transfer))
         .press_scale(0.96);
     let confirm_btn = crate::theme::Button::new(tr("确认导入"))
         .variant(ButtonVariant::Danger)
         .control_size(ControlSize::Small)
-        .disabled(s.backup_busy || s.busy)
+        .disabled(s.backup_busy || s.busy || (encrypted && s.edit(PASSWORD).text.is_empty()))
         .build(k)
         .key("backup-import-confirm")
         .on_press(move |h: &mut H| {
             let path = path_owned.clone();
             h.on_main(move |s| {
-                if !s.backup_busy && !s.busy {
+                if !s.backup_busy && !s.busy && s.backup_import_confirm.as_ref() == Some(&path) {
+                    let passphrase =
+                        encrypted.then(|| std::mem::take(&mut s.edit_mut(PASSWORD).text));
+                    if passphrase.as_ref().is_some_and(String::is_empty) {
+                        return;
+                    }
                     s.backup_busy = true;
                     s.backup_error = None;
-                    s.backup_import_confirm = None;
-                    s.dispatch(Action::ImportBackup { path });
+                    clear_transfer(s);
+                    s.dispatch(Action::ImportBackup { path, passphrase });
                 }
             })
         })
@@ -446,6 +587,16 @@ fn import_confirm_card<H: usage::Host>(s: &State, k: &Kit, import_path: &str) ->
                 .color(k.c.text_muted)
                 .wrap_anywhere(),
         )
+        .child(if encrypted {
+            password_field::<H>(s, k, PASSWORD, "备份密码")
+        } else {
+            text(tr(
+                "旧版备份未加密，可能包含登录凭据。请只导入来源可信的文件。",
+            ))
+            .font(font(k, 12.0, 400.0))
+            .color(k.c.text_muted)
+            .wrap_anywhere()
+        })
         .child(
             row()
                 .w_full()
@@ -543,7 +694,9 @@ fn backup_row<H: usage::Host>(s: &State, k: &Kit, index: usize, item: &Value) ->
                         h.on_main(move |s| {
                             if !s.backup_busy && !s.busy {
                                 s.backup_error = None;
-                                s.dispatch(Action::ExportBackup { id: target });
+                                clear_transfer(s);
+                                s.backup_delete_confirm = None;
+                                s.backup_export_confirm = Some(target);
                             }
                         })
                     })
@@ -560,6 +713,7 @@ fn backup_row<H: usage::Host>(s: &State, k: &Kit, index: usize, item: &Value) ->
                 .on_press(move |h: &mut H| {
                     let target = target.clone();
                     h.on_main(move |s| {
+                        clear_transfer(s);
                         s.backup_delete_confirm = Some(target);
                     })
                 })
@@ -589,6 +743,10 @@ fn backup_row<H: usage::Host>(s: &State, k: &Kit, index: usize, item: &Value) ->
                 .flex_wrap()
                 .child(meta)
                 .child(trailing),
+        )
+        .children(
+            (s.backup_export_confirm.as_deref() == Some(id))
+                .then(|| export_confirm_card::<H>(s, k, id)),
         )
 }
 
@@ -964,6 +1122,76 @@ mod tests {
     }
 
     #[test]
+    fn backup_passwords_confirm_separately_and_do_not_cross_workbenches() {
+        for width in [360.0, 900.0] {
+            let mut state = State {
+                fixture: true,
+                ready: true,
+                ..State::default()
+            };
+            const NAME: &str = "20261208-120000-manual";
+            state.panel_cache.insert(
+                BACKUPS.into(),
+                json!({"backups":[{"id":NAME,"kind":"manual"}]}),
+            );
+            let mut rt = Runtime::new(
+                state,
+                |s, _| backup_section(s, &crate::theme::kit(false)),
+                (width, 820.),
+                Env::new(false, 1.0),
+            );
+            tap(&mut rt, &format!("backup-export-{NAME}"));
+            tap(&mut rt, "backup-include-secrets");
+            assert!(rt.state.backup_include_secrets);
+            rt.update(|s, _| {
+                s.edits.insert(
+                    PASSWORD.into(),
+                    TextEdit::new("sample test phrase").secure(),
+                );
+                s.edits
+                    .insert(REPEAT.into(), TextEdit::new("does not match").secure());
+            });
+            rt.frame(0.);
+            assert!(!rt.elements().iter().any(|e| {
+                e.text
+                    .as_deref()
+                    .is_some_and(|t| t.contains("sample test phrase"))
+            }));
+            tap(&mut rt, "backup-export-confirm");
+            assert!(rt.state.actions.is_empty());
+            tap(&mut rt, "backup-export-cancel");
+            assert!(!rt.state.backup_include_secrets);
+            assert!(!rt.state.edits.contains_key(PASSWORD));
+            rt.update(|s, _| {
+                s.backup_import_confirm = Some("saved.tar.gz.age".into());
+            });
+            tap(&mut rt, "backup-import-confirm");
+            assert!(rt.state.actions.is_empty());
+            rt.update(|s, _| {
+                s.edits.insert(
+                    PASSWORD.into(),
+                    TextEdit::new("sample test phrase").secure(),
+                );
+            });
+            tap(&mut rt, "backup-import-confirm");
+            assert!(
+                matches!(rt.state.actions.last(),Some(Action::ImportBackup{passphrase:Some(p),..}) if p=="sample test phrase")
+            );
+            assert!(!rt.state.edits.contains_key(PASSWORD));
+            rt.update(|s, _| {
+                s.backup_import_confirm = Some("saved.tar.gz.age".into());
+                s.edits.insert(
+                    PASSWORD.into(),
+                    TextEdit::new("sample test phrase").secure(),
+                );
+                crate::controller::reset_for_workbench_switch(s);
+            });
+            assert!(rt.state.backup_import_confirm.is_none());
+            assert!(!rt.state.edits.contains_key(PASSWORD));
+        }
+    }
+
+    #[test]
     fn backup_export_and_import_confirmation_dispatch_expected_actions() {
         let mut state = State {
             fixture: true,
@@ -995,9 +1223,22 @@ mod tests {
         assert!(texts.contains(&tr("工作台数据备份")), "{texts:?}");
 
         tap(&mut rt, "backup-export-20261208-120000-manual");
+        assert!(rt.state.actions.is_empty());
+        assert!(rt.find("backup-export-dialog").is_some());
+        assert!(!rt.state.backup_include_secrets);
+        rt.update(|s, _| {
+            s.edits
+                .insert(PASSWORD.into(), TextEdit::new("a test phrase").secure());
+            s.edits
+                .insert(REPEAT.into(), TextEdit::new("a test phrase").secure());
+        });
+        rt.frame(0.0);
+        tap(&mut rt, "backup-export-confirm");
+        assert!(!rt.state.edits.contains_key(PASSWORD));
+        assert!(!rt.state.edits.contains_key(REPEAT));
         assert!(matches!(
             rt.state.actions.last(),
-            Some(Action::ExportBackup { id }) if id == "20261208-120000-manual"
+            Some(Action::ExportBackup { id, passphrase, include_secrets:false }) if id == "20261208-120000-manual" && passphrase=="a test phrase"
         ));
 
         tap(&mut rt, "backup-import");
@@ -1033,7 +1274,7 @@ mod tests {
         assert!(rt.state.backup_import_confirm.is_none());
         assert!(matches!(
             rt.state.actions.last(),
-            Some(Action::ImportBackup { path }) if path == "/tmp/genmubot-backup-manual.tar.gz"
+            Some(Action::ImportBackup { path, passphrase:None }) if path == "/tmp/genmubot-backup-manual.tar.gz"
         ));
     }
 }

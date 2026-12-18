@@ -23,6 +23,7 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 tempfile = "3"
+age = { version = "0.13", default-features = false }
 flate2 = "1"
 axum = { version = "0.8", default-features = false, features = ["form", "http1", "json", "original-uri", "query", "tokio", "ws"] }
 tokio = { version = "1", features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }

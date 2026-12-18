@@ -563,7 +563,12 @@ impl Api {
 
     /// A raw file body: a slow link can take far longer than a JSON call.
     pub fn upload(&self, path: &str, bytes: Vec<u8>) -> Reply {
-        self.send(
+        self.upload_coded(path, bytes)
+            .map_err(|refusal| refusal.said)
+    }
+
+    pub(crate) fn upload_coded(&self, path: &str, bytes: Vec<u8>) -> Coded {
+        self.send_coded(
             "POST",
             path,
             Some(("application/octet-stream", bytes)),
@@ -622,11 +627,7 @@ impl Api {
         }
         if let Some(maximum) = maximum {
             if response.body.len() > maximum {
-                return Err(if maximum >= 512 * 1024 * 1024 {
-                    t("备份文件超过 512 MB 上限。", &[])
-                } else {
-                    t("文件太大，单个不能超过 25 MB。", &[])
-                });
+                return Err(t("下载的文件超过大小限制。", &[]));
             }
         }
         Ok(response.body)

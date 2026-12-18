@@ -1016,7 +1016,7 @@ fn manual_backups_avoid_overwrite_and_try_lock_reports_busy() {
     let stamp = "20261208-120000";
     let first = into
         .path()
-        .join(unique_manual_name(into.path(), stamp, MANUAL_LABEL));
+        .join(unique_backup_name(into.path(), stamp, MANUAL_LABEL));
     assert_eq!(
         first.file_name().unwrap().to_string_lossy(),
         "20261208-120000-manual"
@@ -1024,7 +1024,7 @@ fn manual_backups_avoid_overwrite_and_try_lock_reports_busy() {
     fs::create_dir(&first).unwrap();
     let second = into
         .path()
-        .join(unique_manual_name(into.path(), stamp, MANUAL_LABEL));
+        .join(unique_backup_name(into.path(), stamp, MANUAL_LABEL));
     assert_eq!(
         second.file_name().unwrap().to_string_lossy(),
         "20261208-120000-2-manual"
@@ -1032,7 +1032,7 @@ fn manual_backups_avoid_overwrite_and_try_lock_reports_busy() {
     fs::create_dir(&second).unwrap();
     let third = into
         .path()
-        .join(unique_manual_name(into.path(), stamp, MANUAL_LABEL));
+        .join(unique_backup_name(into.path(), stamp, MANUAL_LABEL));
     assert_eq!(
         third.file_name().unwrap().to_string_lossy(),
         "20261208-120000-3-manual"
@@ -1244,6 +1244,30 @@ fn tar_gz_round_trips_nested_utf8_long_pax_paths_and_skips_symlinks() {
 }
 
 #[test]
+fn large_backup_files_use_the_same_pax_size_record_as_the_reader() {
+    // Check the first unrepresentable ustar length without writing 8 GiB.
+    let size = 1u64 << 33;
+    for name in [
+        "database.sqlite".to_owned(),
+        "目录/".to_owned() + &"x".repeat(150),
+    ] {
+        let mut header = vec![];
+        write_tar_entry_header(&mut header, &name, 0o600, size, 1, b'0').unwrap();
+        assert_eq!(header[156], b'x');
+        let n = parse_tar_octal(&header[124..136]).unwrap() as usize;
+        let (path, length) = parse_pax_headers(&header[512..512 + n], false).unwrap();
+        assert_eq!(length, Some(size));
+        let fallback = <&[u8; 512]>::try_from(&header[header.len() - 512..]).unwrap();
+        assert!(verify_tar_checksum(fallback));
+        assert_eq!(
+            path.or_else(|| ustar_path(fallback)).as_deref(),
+            Some(name.as_str())
+        );
+        assert_eq!(parse_tar_octal(&fallback[124..136]), Some(0));
+    }
+}
+
+#[test]
 fn extract_tar_gz_rejects_traversal_absolute_links_devices_and_oversized_entries() {
     // 1. Path traversal via regular header, nested `..`, absolute paths, backslashes, drive letters.
     for bad_path in [
@@ -1340,6 +1364,150 @@ fn extract_tar_gz_rejects_traversal_absolute_links_devices_and_oversized_entries
     }
 }
 
+const PASSWORD: &str = "portable test passphrase";
+
+async fn transfer_call(
+    a: &crate::App,
+    method: &str,
+    path: &str,
+    body: impl Into<axum::body::Body>,
+) -> (axum::http::StatusCode, axum::body::Bytes) {
+    use tower::ServiceExt;
+    let request = axum::http::Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", a.origins()[0].strip_prefix("http://").unwrap())
+        .header("x-csrf-token", &a.csrf)
+        .header(
+            "content-type",
+            if path.contains("/chunks/") {
+                "application/octet-stream"
+            } else {
+                "application/json"
+            },
+        )
+        .body(body.into())
+        .unwrap();
+    let response = crate::router(a.clone()).oneshot(request).await.unwrap();
+    (
+        response.status(),
+        axum::body::to_bytes(response.into_body(), transfer::CHUNK + 4096)
+            .await
+            .unwrap(),
+    )
+}
+
+async fn wait_for_transfer(
+    a: &crate::App,
+    path: &str,
+) -> (axum::http::StatusCode, serde_json::Value) {
+    tokio::time::timeout(Duration::from_secs(90), async {
+        loop {
+            let (status, bytes) = transfer_call(a, "GET", path, "").await;
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            if !matches!(body["state"].as_str(), Some("packing" | "restoring")) {
+                return (status, body);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("transfer deadline")
+}
+
+async fn export_archive(a: &crate::App, name: &str, include_secrets: bool) -> Vec<u8> {
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+    let id = uuid::Uuid::new_v4();
+    let request =
+        json!({"id":id,"passphrase":PASSWORD,"include_secrets":include_secrets}).to_string();
+    let path = format!("/api/backups/transfers/{id}");
+    let (status, _) =
+        transfer_call(a, "POST", &format!("/api/backups/{name}/archive"), request).await;
+    assert_eq!(status, 200);
+    let (status, info) = wait_for_transfer(a, &path).await;
+    assert_eq!(status, 200, "{info}");
+    assert_eq!(info["state"], "download");
+    let mut bytes = Vec::new();
+    while bytes.len() < info["size"].as_u64().unwrap() as usize {
+        let chunk_path = format!("{path}/chunks/{}", bytes.len());
+        let (status, chunk) = transfer_call(a, "GET", &chunk_path, "").await;
+        assert_eq!(status, 200);
+        assert!(!chunk.is_empty());
+        assert_eq!(transfer_call(a, "GET", &chunk_path, "").await.1, chunk);
+        bytes.extend_from_slice(&chunk);
+    }
+    assert_eq!(format!("{:x}", Sha256::digest(&bytes)), info["sha256"]);
+    assert_eq!(transfer_call(a, "DELETE", &path, "").await.0, 200);
+    assert_ne!(transfer_call(a, "GET", &path, "").await.0, 200);
+    assert!(bytes.starts_with(b"age-encryption.org/"));
+    bytes
+}
+
+async fn restore_archive(
+    a: &crate::App,
+    bytes: &[u8],
+    passphrase: Option<&str>,
+) -> axum::http::StatusCode {
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+    let id = uuid::Uuid::new_v4();
+    let path = format!("/api/backups/transfers/{id}");
+    let request = json!({"id":id,"size":bytes.len()}).to_string();
+    assert_eq!(
+        transfer_call(a, "POST", "/api/backups/transfers", request.clone())
+            .await
+            .0,
+        200
+    );
+    assert_ne!(
+        transfer_call(a, "POST", &format!("{path}/chunks/1"), "skip")
+            .await
+            .0,
+        200
+    );
+    for (i, part) in bytes.chunks(transfer::CHUNK).enumerate() {
+        let chunk_path = format!("{path}/chunks/{}", i * transfer::CHUNK);
+        for _ in 0..2 {
+            assert_eq!(
+                transfer_call(a, "POST", &chunk_path, part.to_vec()).await.0,
+                200
+            );
+        }
+        let mut changed = part.to_vec();
+        changed[0] ^= 1;
+        assert_eq!(transfer_call(a, "POST", &chunk_path, changed).await.0, 409);
+        let (_, resumed) =
+            transfer_call(a, "POST", "/api/backups/transfers", request.clone()).await;
+        let resumed: serde_json::Value = serde_json::from_slice(&resumed).unwrap();
+        assert_eq!(resumed["offset"], i * transfer::CHUNK + part.len());
+    }
+    let restore = format!("{path}/restore");
+    assert_eq!(
+        transfer_call(a, "POST", &restore, json!({"sha256":"wrong"}).to_string())
+            .await
+            .0,
+        409
+    );
+    let commit =
+        json!({"passphrase":passphrase,"sha256":format!("{:x}",Sha256::digest(bytes))}).to_string();
+    assert_eq!(
+        transfer_call(a, "POST", &restore, commit.clone()).await.0,
+        200
+    );
+    let (status, info) = wait_for_transfer(a, &path).await;
+    if status == 200 {
+        assert_eq!(info["restored"], true);
+        let (_, reply) = transfer_call(a, "POST", &restore, commit).await;
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&reply).unwrap()["restored"],
+            true
+        );
+    }
+    assert_eq!(transfer_call(a, "DELETE", &path, "").await.0, 200);
+    status
+}
+
 #[tokio::test]
 async fn http_export_and_import_round_trip_restores_live_wal_db_workspaces_and_keeps_safety_copy() {
     use axum::body::Body;
@@ -1419,47 +1587,35 @@ async fn http_export_and_import_round_trip_restores_live_wal_db_workspaces_and_k
     .unwrap();
     let backup_id = create_json["backup"]["id"].as_str().unwrap().to_owned();
 
-    // 2. Reject invalid backup IDs on GET /api/backups/{id}/archive.
-    let bad_export = router
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("GET")
-                .uri("/api/backups/not-a-managed-backup/archive")
-                .header("host", origin.strip_prefix("http://").unwrap())
-                .body(Body::empty())
-                .unwrap(),
+    // No plaintext download, even for old clients. A password is required.
+    let route = format!("/api/backups/{backup_id}/archive");
+    let (status, body) = transfer_call(&a, "GET", &route, "").await;
+    assert_eq!(status, StatusCode::UPGRADE_REQUIRED);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap()["error"],
+        "请更新 Genmubot 后再导出加密备份"
+    );
+    let weak = serde_json::json!({"id":uuid::Uuid::new_v4(),"passphrase":"short"});
+    assert_eq!(
+        transfer_call(&a, "POST", &route, weak.to_string()).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    let valid = serde_json::json!({"id":uuid::Uuid::new_v4(),"passphrase":PASSWORD});
+    assert_eq!(
+        transfer_call(
+            &a,
+            "POST",
+            "/api/backups/not-a-managed-backup/archive",
+            valid.to_string()
         )
         .await
-        .unwrap();
-    assert_eq!(bad_export.status(), StatusCode::BAD_REQUEST);
+        .0,
+        StatusCode::BAD_REQUEST
+    );
 
-    // 3. Export the backup archive via GET /api/backups/{id}/archive.
-    let export_resp = router
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("GET")
-                .uri(format!("/api/backups/{backup_id}/archive"))
-                .header("host", origin.strip_prefix("http://").unwrap())
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(export_resp.status(), StatusCode::OK);
-    assert_eq!(
-        export_resp.headers().get("content-type").unwrap(),
-        "application/gzip"
-    );
-    assert_eq!(
-        export_resp.headers().get("content-disposition").unwrap(),
-        &format!("attachment; filename=\"genmubot-backup-{backup_id}.tar.gz\"")
-    );
-    let archive_bytes = axum::body::to_bytes(export_resp.into_body(), 32 * 1024 * 1024)
-        .await
-        .unwrap();
-    assert!(!archive_bytes.is_empty());
+    let mut legacy = Vec::new();
+    write_tar_gz_dir(&app_dir(&a).join(&backup_id), &mut legacy).unwrap();
+    let archive_bytes = export_archive(&a, &backup_id, true).await;
 
     // 4. Mutate live workbench state significantly (rename/delete Alpha, add Beta, alter files & creds).
     {
@@ -1498,7 +1654,7 @@ async fn http_export_and_import_round_trip_restores_live_wal_db_workspaces_and_k
                 .uri("/api/backups/import")
                 .header("host", origin.strip_prefix("http://").unwrap())
                 .header("x-csrf-token", &csrf)
-                .body(Body::from(archive_bytes.clone()))
+                .body(Body::from(legacy.clone()))
                 .unwrap(),
         )
         .await
@@ -1510,30 +1666,28 @@ async fn http_export_and_import_round_trip_restores_live_wal_db_workspaces_and_k
             .unwrap();
     }
 
-    // 6. Import the archive into the live running workbench via POST /api/backups/import.
+    // Password failure or a modified final frame must not touch live state.
     let boot_rev_before = a.sync.boot_revision();
     let bots_rev_before = a.sync.bots_revision();
-    let import_resp = router
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/api/backups/import")
-                .header("host", origin.strip_prefix("http://").unwrap())
-                .header("x-csrf-token", &csrf)
-                .body(Body::from(archive_bytes))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(import_resp.status(), StatusCode::OK);
-    let import_json: serde_json::Value = serde_json::from_slice(
-        &axum::body::to_bytes(import_resp.into_body(), 64 * 1024)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(import_json, serde_json::json!({"restored": true}));
+    assert_eq!(
+        restore_archive(&a, &archive_bytes, Some("the wrong passphrase")).await,
+        StatusCode::BAD_REQUEST
+    );
+    let mut damaged = archive_bytes.clone();
+    *damaged.last_mut().unwrap() ^= 1;
+    assert_eq!(
+        restore_archive(&a, &damaged, Some(PASSWORD)).await,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(a.sync.boot_revision(), boot_rev_before);
+    assert_eq!(
+        fs::read_to_string(alpha_ws.join("MEMORY.md")).unwrap(),
+        "alpha-memory-MUTATED"
+    );
+    assert_eq!(
+        restore_archive(&a, &archive_bytes, Some(PASSWORD)).await,
+        StatusCode::OK
+    );
     assert!(a.sync.boot_revision() > boot_rev_before);
     assert!(a.sync.bots_revision() > bots_rev_before);
 
@@ -1605,6 +1759,128 @@ async fn http_export_and_import_round_trip_restores_live_wal_db_workspaces_and_k
         backup_folders.iter().any(|n| n.ends_with("-before-move")),
         "expected before-move safety snapshot in {backup_folders:?}"
     );
+    // Both the old import route and the chunked reader accept existing archives.
+    assert_eq!(
+        transfer_call(&a, "POST", "/api/backups/import", legacy.clone())
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(restore_archive(&a, &legacy, None).await, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn default_restore_preserves_destination_signins_but_an_explicit_empty_map_clears_them() {
+    let home = tempfile::tempdir().unwrap();
+    let a = live_test_app(home.path(), None);
+    crate::bot_config::ensure_main(&a).await.unwrap();
+    let store = &a.connectors.store;
+    store
+        .update("slack", |e| e.account = Some("source".into()))
+        .unwrap();
+    let (status, body) =
+        transfer_call(&a, "POST", "/api/backups", r#"{"include_space":false}"#).await;
+    assert_eq!(status, 200);
+    let backup: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let name = backup["backup"]["id"].as_str().unwrap();
+    let archive = export_archive(&a, name, false).await;
+    store.remove(&["slack"]).unwrap();
+    store
+        .update("github", |e| e.account = Some("destination".into()))
+        .unwrap();
+    let current = || crate::credentials::Store::open(a.data_dir().join(CREDENTIALS)).unwrap();
+    assert_eq!(restore_archive(&a, &archive, Some(PASSWORD)).await, 200);
+    for signins in [store, &current()] {
+        assert!(signins.get("slack").is_none());
+        assert_eq!(
+            signins.get("github").and_then(|e| e.account).as_deref(),
+            Some("destination")
+        );
+    }
+
+    fs::write(app_dir(&a).join(name).join(CREDENTIALS), b"{}").unwrap();
+    let archive = export_archive(&a, name, true).await;
+    assert_eq!(restore_archive(&a, &archive, Some(PASSWORD)).await, 200);
+    assert!(store.get("github").is_none());
+    assert!(current().get("github").is_none());
+}
+
+#[tokio::test]
+async fn protected_backup_omits_signins_by_default_and_resumes_over_chunk_boundaries() {
+    let home = tempfile::tempdir().unwrap();
+    let a = live_test_app(home.path(), None);
+    crate::bot_config::ensure_main(&a).await.unwrap();
+    let name = "20261208-120000-manual";
+    let dir = app_dir(&a).join(name);
+    fs::create_dir_all(dir.join(WORKSPACES)).unwrap();
+    let database = dir.join(FILES[0]);
+    Connection::open(&database).unwrap().execute_batch(
+        "CREATE TABLE market_state(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+         INSERT INTO market_state VALUES ('token','private-market-session'), ('key','private-market-signing-data'), ('setting','keep');"
+    ).unwrap();
+    let source = fs::read(&database).unwrap();
+    for path in [
+        CREDENTIALS,
+        "market.key",
+        "market.sqlite3",
+        "vault-items.bin",
+        "vault-items.key",
+    ] {
+        fs::write(dir.join(path), "sensitive material").unwrap();
+    }
+    let mut seed = 23u64;
+    let mut data = Vec::new();
+    while data.len() <= transfer::CHUNK + 4096 {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        data.extend_from_slice(&seed.to_le_bytes());
+    }
+    fs::write(dir.join(WORKSPACES).join("payload"), &data).unwrap();
+    let bytes = export_archive(&a, name, false).await;
+    assert!(bytes.len() > transfer::CHUNK);
+    let target = tempfile::tempdir().unwrap();
+    transfer::unpack(
+        bytes.as_slice(),
+        target.path(),
+        Some(age::secrecy::SecretString::from(PASSWORD.to_owned())),
+        2 * transfer::CHUNK as u64,
+    )
+    .unwrap();
+    for path in [
+        CREDENTIALS,
+        "market.key",
+        "market.sqlite3",
+        "vault-items.bin",
+        "vault-items.key",
+    ] {
+        assert!(!target.path().join(path).exists());
+    }
+    assert_eq!(fs::read(&database).unwrap(), source);
+    let exported = target.path().join(FILES[0]);
+    let marker = b"private-market-";
+    assert!(source.windows(marker.len()).any(|s| s == marker));
+    assert!(!fs::read(&exported)
+        .unwrap()
+        .windows(marker.len())
+        .any(|s| s == marker));
+    let copy = Connection::open(&exported).unwrap();
+    let value: String = copy
+        .query_row(
+            "SELECT value FROM market_state WHERE key='setting'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(value, "keep");
+    drop(copy);
+    assert_eq!(
+        fs::read(target.path().join(WORKSPACES).join("payload")).unwrap(),
+        data
+    );
+    // The incomplete fixture intentionally lacks the Bot schema. It must
+    // survive transport and authentication but fail validation before restore.
+    assert_eq!(restore_archive(&a, &bytes, Some(PASSWORD)).await, 400);
 }
 
 struct ExportOnlyTestHooks;
@@ -1733,7 +2009,7 @@ async fn export_only_hook_blocks_turns_routines_and_import_while_keeping_bootstr
         .unwrap();
     assert_eq!(import_resp.status(), StatusCode::PAYMENT_REQUIRED);
 
-    // /api/bootstrap, POST /api/backups, GET /api/backups, and GET /api/backups/{id}/archive remain 100% open!
+    // /api/bootstrap, POST /api/backups, GET /api/backups, and encrypted exports remain available.
     let boot_resp = router
         .clone()
         .oneshot(
@@ -1784,18 +2060,20 @@ async fn export_only_hook_blocks_turns_routines_and_import_while_keeping_bootstr
         .unwrap();
     assert_eq!(list_resp.status(), StatusCode::OK);
 
-    let archive_resp = router
-        .oneshot(
-            Request::builder()
-                .method("GET")
-                .uri(format!("/api/backups/{backup_id}/archive"))
-                .header("host", &host)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(archive_resp.status(), StatusCode::OK);
+    assert!(!export_archive(&a, backup_id, false).await.is_empty());
+    assert_eq!(
+        transfer_call(&a, "DELETE", &format!("/api/backups/{backup_id}"), "")
+            .await
+            .0,
+        StatusCode::PAYMENT_REQUIRED
+    );
+    let request = serde_json::json!({"id":uuid::Uuid::new_v4(),"size":1024});
+    assert_eq!(
+        transfer_call(&a, "POST", "/api/backups/transfers", request.to_string())
+            .await
+            .0,
+        StatusCode::PAYMENT_REQUIRED
+    );
 }
 
 #[test]
@@ -1844,6 +2122,7 @@ fn import_failure_restores_live_database_files_and_account() {
         let incoming = Connection::open(staged.path().join(FILES[0])).unwrap();
         if fail_credentials {
             crate::init_db(&incoming).unwrap();
+            fs::write(staged.path().join(CREDENTIALS), b"{}").unwrap();
         } else {
             incoming.execute("CREATE TABLE bots(id)", []).unwrap();
             incoming
@@ -1873,10 +2152,10 @@ fn import_waits_for_the_last_wal_reader_before_replacing_files() {
     let into = app_dir(&a);
     let reader = a.read_db();
     assert!(matches!(reader, crate::db_pool::ReadGuard::Pooled { .. }));
-    let err = import_staged_into_live_app(&a, staged.path(), vec![], &into).unwrap_err();
+    let err = import_staged_into_live_app(&a, staged.path(), None, &into).unwrap_err();
     assert_eq!(err.0, axum::http::StatusCode::SERVICE_UNAVAILABLE);
     drop(reader);
-    import_staged_into_live_app(&a, staged.path(), vec![], &into).unwrap();
+    import_staged_into_live_app(&a, staged.path(), None, &into).unwrap();
 }
 
 #[test]
@@ -1982,7 +2261,7 @@ async fn import_keeps_unsaved_edits_after_a_failed_flush() {
     let db = Connection::open(staged.path().join(FILES[0])).unwrap();
     crate::init_db(&db).unwrap();
     drop(db);
-    assert!(import_staged_into_live_app(&a, staged.path(), vec![], &app_dir(&a)).is_err());
+    assert!(import_staged_into_live_app(&a, staged.path(), None, &app_dir(&a)).is_err());
     assert_eq!(hub.get(key).unwrap().text().as_deref(), Some("long"));
     assert_eq!(fs::read_to_string(file).unwrap(), "a");
     assert!(matches!(
@@ -2006,7 +2285,13 @@ fn upgrade_snapshots_are_not_portable_workbench_backups() {
     .unwrap();
     let id = snapshot.file_name().unwrap().to_str().unwrap();
     assert!(validate_staged_backup(&snapshot).is_err());
-    assert!(pack_backup_in(&into, id).is_err());
+    assert!(pack_backup_in(
+        &into,
+        id,
+        age::secrecy::SecretString::from(String::from("test passphrase")),
+        false
+    )
+    .is_err());
     let portable = take(
         &a.data_dir(),
         &a.workspace_root,
@@ -2028,7 +2313,7 @@ fn online_restore_keeps_the_desktop_owner_and_refuses_another_account() {
     crate::init_db(&incoming).unwrap();
     crate::settings::set(&incoming, "desktop_local_account", "other").unwrap();
     drop(incoming);
-    let err = import_staged_into_live_app(&a, staged.path(), vec![], &app_dir(&a)).unwrap_err();
+    let err = import_staged_into_live_app(&a, staged.path(), None, &app_dir(&a)).unwrap_err();
     assert_eq!(err.0, axum::http::StatusCode::FORBIDDEN);
     let incoming = Connection::open(staged.path().join(FILES[0])).unwrap();
     incoming
@@ -2038,7 +2323,7 @@ fn online_restore_keeps_the_desktop_owner_and_refuses_another_account() {
         )
         .unwrap();
     drop(incoming);
-    import_staged_into_live_app(&a, staged.path(), vec![], &app_dir(&a)).unwrap();
+    import_staged_into_live_app(&a, staged.path(), None, &app_dir(&a)).unwrap();
     let owner: String = a
         .db()
         .query_row(

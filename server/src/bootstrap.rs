@@ -97,6 +97,7 @@ pub fn app_with_bundle(c: Connection, bundle: ServerBundle) -> App {
             Default::default(),
         )),
         storage_scans: Default::default(),
+        backup_transfers: Default::default(),
         computers: Arc::new(computer::Hub::new(std::path::PathBuf::new())),
         virtual_browser: Arc::new(virtual_browser::VirtualSurfaceManager::with_data_dir(
             std::path::PathBuf::new(),
