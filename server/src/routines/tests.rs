@@ -2181,3 +2181,337 @@ fn a_team_bots_check_stays_where_team_runs_go() {
         0
     );
 }
+
+#[tokio::test]
+async fn consecutive_silent_quiet_checks_are_forgotten_and_never_snowball_sessions() {
+    let a = fixture();
+    let id = check(&a, "Status check");
+
+    // Tick 1: silent check completes and is recorded in forgotten_turns.
+    let t1 = fired(&a, &id, 100);
+    let tab = tab_of(&a, &t1);
+    assert!(tab.starts_with("a-"));
+    ran(&a, &t1, "silent-session-1");
+    {
+        let c = a.db.lock().unwrap();
+        event(
+            &c,
+            &t1,
+            "output",
+            json!({"type":"item.completed","item":{"type":"agent_message","text":SILENT}}),
+        )
+        .unwrap();
+        assert!(settle(&c, &t1, "codex"));
+    }
+    assert_eq!(
+        count(
+            &a,
+            "SELECT count(*) FROM forgotten_turns WHERE task_id=?1",
+            [&t1]
+        ),
+        1
+    );
+
+    // Tick 2: starts completely clean without resuming silent-session-1 or carrying a handoff.
+    let t2 = fired(&a, &id, 200);
+    let plan2 = plan_of(&a, &t2);
+    assert!(plan2.resume_id.is_none());
+    assert!(plan2.handoff.is_none());
+
+    // Tick 2 produces a real alert: not forgotten, so Tick 3 resumes alert-session-2.
+    ran(&a, &t2, "alert-session-2");
+    {
+        let c = a.db.lock().unwrap();
+        event(
+            &c,
+            &t2,
+            "output",
+            json!({"type":"item.completed","item":{"type":"agent_message","text":"Disk usage reached 96%"}}),
+        )
+        .unwrap();
+        assert!(!settle(&c, &t2, "codex"));
+    }
+    let t3 = fired(&a, &id, 300);
+    assert_eq!(
+        plan_of(&a, &t3).resume_id.as_deref(),
+        Some("alert-session-2")
+    );
+
+    // Tick 3 is silent again: Tick 4 drops the silent native session and hands off only the alert.
+    {
+        let c = a.db.lock().unwrap();
+        c.execute(
+            "UPDATE bot_messages SET continuation='native' WHERE task_id=?1",
+            [&t3],
+        )
+        .unwrap();
+    }
+    ran(&a, &t3, "alert-session-2");
+    {
+        let c = a.db.lock().unwrap();
+        event(
+            &c,
+            &t3,
+            "output",
+            json!({"type":"item.completed","item":{"type":"agent_message","text":SILENT}}),
+        )
+        .unwrap();
+        assert!(settle(&c, &t3, "codex"));
+    }
+    let t4 = fired(&a, &id, 400);
+    let plan4 = plan_of(&a, &t4);
+    assert!(plan4.resume_id.is_none());
+    let handoff4 = plan4.handoff.expect("visible alert preserved in handoff");
+    assert!(handoff4.contains("Disk usage reached 96%"));
+    assert!(!handoff4.contains(&format!("助手：{SILENT}")));
+    assert_eq!(
+        handoff4.matches("用户：").count(),
+        1,
+        "only the single non-silent alert turn may appear in handoff: {handoff4}"
+    );
+
+    // Silent room turns still leave chat entries without entering forgotten_turns.
+    {
+        let c = a.db.lock().unwrap();
+        c.execute(
+            "INSERT INTO bots(id,name,provider,project) VALUES('r','Room',?1,'')",
+            [rooms::PROVIDER],
+        )
+        .unwrap();
+        let msg = bot_workbench::room_turn(&a, &c, "b", "r", 0).unwrap();
+        let room_task: String = c
+            .query_row(
+                "SELECT task_id FROM bot_messages WHERE id=?1",
+                [msg],
+                |row| row.get(0),
+            )
+            .unwrap();
+        c.execute(
+            "UPDATE tasks SET status='completed' WHERE id=?1",
+            [&room_task],
+        )
+        .unwrap();
+        event(
+            &c,
+            &room_task,
+            "output",
+            json!({"type":"item.completed","item":{"type":"agent_message","text":SILENT}}),
+        )
+        .unwrap();
+        assert!(settle(&c, &room_task, "codex"));
+        let room_forgotten: i64 = c
+            .query_row(
+                "SELECT count(*) FROM forgotten_turns WHERE task_id=?1",
+                [&room_task],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(room_forgotten, 0);
+    }
+
+    // Run history still reports silent runs accurately.
+    let Json(history) = runs(State(a), HeaderMap::new(), Path(id)).await.unwrap();
+    let statuses: Vec<&str> = history["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["status"].as_str().unwrap())
+        .collect();
+    assert!(statuses.contains(&"silent"));
+    assert!(statuses.contains(&"completed"));
+}
+
+#[tokio::test]
+async fn url_preflight_extracts_public_https_urls_and_rejects_ssrf_or_side_effects() {
+    use super::scheduler::{fetch_preflight_fingerprint, preflight_urls};
+
+    assert_eq!(
+        preflight_urls("Check (https://status.example.com/api/v1) and https://en.wikipedia.org/wiki/Rust_(programming_language)."),
+        Some(vec![
+            "https://status.example.com/api/v1".to_owned(),
+            "https://en.wikipedia.org/wiki/Rust_(programming_language)".to_owned(),
+        ])
+    );
+
+    for rejected in [
+        "Check without any URL",
+        "Check http://status.example.com/plain",
+        "Check https://127.0.0.1:8443/health",
+        "Check https://10.0.0.8/metrics",
+        "Check https://172.16.4.1/internal",
+        "Check https://192.168.1.10/admin",
+        "Check https://169.254.169.254/latest/meta-data/",
+        "Check https://100.64.1.2/cgnat",
+        "Check https://[::1]/loopback",
+        "Check https://[fe80::1]/link-local",
+        "Check https://localhost/health",
+        "Check https://api.localhost/health",
+        "Check https://printer.local/status",
+        "Check https://service.internal/status",
+        "Check https://user:secret@status.example.com/feed",
+        "Check https://a.example.com/1 https://b.example.com/2 https://c.example.com/3 https://d.example.com/4",
+        "Check https://status.example.com and also check inbox mail",
+        "Check https://status.example.com and write to mine/notes.md",
+        "Check https://status.example.com and run git status",
+        "看看 https://status.example.com 和收件箱的新邮件",
+    ] {
+        assert_eq!(preflight_urls(rejected), None, "should reject: {rejected}");
+    }
+
+    for blocked_url in [
+        "https://127.0.0.1/status",
+        "https://169.254.169.254/latest/meta-data",
+        "https://[::1]/status",
+        "https://localhost/status",
+        "http://93.184.216.34/status",
+    ] {
+        assert_eq!(
+            fetch_preflight_fingerprint(&[blocked_url.to_owned()]).await,
+            None,
+            "should block fetch: {blocked_url}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn url_preflight_gate_skips_unchanged_silent_ticks_and_runs_on_first_diff_alert_error_or_heartbeat(
+) {
+    use super::scheduler::tick_with_preflight_using;
+
+    let a = fixture();
+    let base = 1_800_000_000i64;
+    let id = {
+        let c = a.db.lock().unwrap();
+        // Hold an exclusive non-routine task on bot 'b' so unit-test drain does not auto-fail
+        // queued routine tasks with "Engines never start in unit tests" before our assertions.
+        c.execute(
+            "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key)
+             VALUES('hold-worker','b','hold','running','hold-worker')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO bot_messages(id,bot_id,request_id,task_id,payload,continuation,continuation_reason,origin)
+             VALUES('hold-msg','b','hold-req','hold-worker','{}','fresh','','delegate')",
+            [],
+        )
+        .unwrap();
+        let made = create_shared(
+            &c,
+            "b",
+            "Monitor status page",
+            "*/15 * * * *",
+            base,
+            "Check https://status.example.com/summary and alert on incidents",
+            true,
+        )
+        .unwrap();
+        made["id"].as_str().unwrap().to_owned()
+    };
+
+    let task_ids = || -> Vec<String> {
+        let c = a.db.lock().unwrap();
+        let mut q = c
+            .prepare(
+                "SELECT task_id FROM bot_messages
+                 WHERE bot_id='b' AND request_id LIKE 'routine:%' ORDER BY rowid",
+            )
+            .unwrap();
+        q.query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    };
+    let finish_with_reply = |task: &str, reply: &str| {
+        let c = a.db.lock().unwrap();
+        event(
+            &c,
+            task,
+            "output",
+            json!({"type":"item.completed","item":{"type":"agent_message","text":reply}}),
+        )
+        .unwrap();
+        finish_task(&a, &c, task, Ok(())).unwrap();
+        settle(&c, task, "codex")
+    };
+
+    // 1. First run MUST execute the LLM even when pre-flight succeeds.
+    tick_with_preflight_using(&a, base, |_| async { Some("fp-v1".into()) })
+        .await
+        .unwrap();
+    let list = task_ids();
+    assert_eq!(list.len(), 1);
+    assert!(finish_with_reply(&list[0], SILENT));
+
+    // 2. Second due slot with identical fingerprint advances schedule with 0 new LLM tasks.
+    let slot2 = get(&a.db.lock().unwrap(), &id).unwrap()["next_run_at"]
+        .as_i64()
+        .unwrap();
+    tick_with_preflight_using(&a, slot2, |_| async { Some("fp-v1".into()) })
+        .await
+        .unwrap();
+    assert_eq!(task_ids().len(), 1, "unchanged page must skip LLM turn");
+    let after_skip = get(&a.db.lock().unwrap(), &id).unwrap();
+    assert_eq!(after_skip["last_run_at"], slot2);
+    assert!(after_skip["next_run_at"].as_i64().unwrap() > slot2);
+
+    // 3. Fingerprint changes -> LLM runs immediately; non-silent alert clears silent baseline.
+    let slot3 = after_skip["next_run_at"].as_i64().unwrap();
+    tick_with_preflight_using(&a, slot3, |_| async { Some("fp-v2".into()) })
+        .await
+        .unwrap();
+    let list = task_ids();
+    assert_eq!(list.len(), 2);
+    assert!(!finish_with_reply(&list[1], "API outage detected!"));
+
+    // 4. Next slot with same fp-v2 still runs LLM because previous run was not silent.
+    let slot4 = get(&a.db.lock().unwrap(), &id).unwrap()["next_run_at"]
+        .as_i64()
+        .unwrap();
+    tick_with_preflight_using(&a, slot4, |_| async { Some("fp-v2".into()) })
+        .await
+        .unwrap();
+    let list = task_ids();
+    assert_eq!(list.len(), 3);
+    assert!(finish_with_reply(&list[2], SILENT));
+
+    // 5. Subsequent unchanged fp-v2 within 12 hours skips LLM again.
+    let slot5 = get(&a.db.lock().unwrap(), &id).unwrap()["next_run_at"]
+        .as_i64()
+        .unwrap();
+    tick_with_preflight_using(&a, slot5, |_| async { Some("fp-v2".into()) })
+        .await
+        .unwrap();
+    assert_eq!(task_ids().len(), 3);
+
+    // 6. After 12 hours, heartbeat safety net forces an LLM run even when fingerprint matches.
+    let slot6 = slot4 + 12 * 3600 + 60;
+    tick_with_preflight_using(&a, slot6, |_| async { Some("fp-v2".into()) })
+        .await
+        .unwrap();
+    let list = task_ids();
+    assert_eq!(list.len(), 4);
+    assert!(finish_with_reply(&list[3], SILENT));
+
+    // 7. HTTP pre-flight failure (None) falls back to running the LLM; task failure clears cache.
+    let slot7 = get(&a.db.lock().unwrap(), &id).unwrap()["next_run_at"]
+        .as_i64()
+        .unwrap();
+    tick_with_preflight_using(&a, slot7, |_| async { None })
+        .await
+        .unwrap();
+    let list = task_ids();
+    assert_eq!(list.len(), 5);
+    let t5 = list[4].clone();
+    {
+        let c = a.db.lock().unwrap();
+        finish_task(&a, &c, &t5, Err("transient failure".into())).unwrap();
+    }
+    let slot8 = get(&a.db.lock().unwrap(), &id).unwrap()["next_run_at"]
+        .as_i64()
+        .unwrap();
+    tick_with_preflight_using(&a, slot8, |_| async { Some("fp-v2".into()) })
+        .await
+        .unwrap();
+    assert_eq!(task_ids().len(), 6, "post-error slot must run LLM");
+}

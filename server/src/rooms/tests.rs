@@ -1544,3 +1544,185 @@ async fn room_summarize_targets_chosen_member_with_max_hops_and_validates_inputs
     }
     wait_workers(&a).await;
 }
+
+#[tokio::test]
+async fn auto_mode_routes_domain_specific_messages_to_matching_specialists_and_falls_back_on_open_prompts(
+) {
+    let c = Connection::open_in_memory().unwrap();
+    init_db(&c).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let specs = [
+        (
+            "fe",
+            "前端工匠",
+            "负责 React 组件、CSS 布局、前端页面样式与交互。",
+        ),
+        (
+            "be",
+            "BackendArch",
+            "Responsible for Rust services, SQLite queries, API latency, and migrations.",
+        ),
+        (
+            "sec",
+            "安全卫士",
+            "负责安全审计、SSRF 与注入漏洞排查、OAuth 鉴权权限。",
+        ),
+        (
+            "legal",
+            "法务顾问",
+            "负责 NDA 保密协议、合同条款审查、隐私合规与开源许可证。",
+        ),
+        (
+            "docs",
+            "TechWriter",
+            "Writes README documentation, changelogs, release notes, and translations.",
+        ),
+    ];
+    for (idx, (id, name, soul)) in specs.into_iter().enumerate() {
+        let ws = dir.path().join(id);
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("AGENTS.md"), format!("# Role\n{soul}\n")).unwrap();
+        c.execute(
+            "INSERT INTO bots(id,name,provider,project) VALUES(?1,?2,'codex',?3)",
+            params![id, name, ws.to_str().unwrap()],
+        )
+        .unwrap();
+        if idx % 2 == 0 {
+            c.execute(
+                "INSERT INTO managed_bot_workspaces(bot_id,project) VALUES(?1,?2)",
+                params![id, ws.to_str().unwrap()],
+            )
+            .unwrap();
+        }
+        c.execute("INSERT INTO bot_metadata(bot_id) VALUES(?1)", [id])
+            .unwrap();
+    }
+    let a = app(c);
+    let room = create(
+        State(a.clone()),
+        Json(NewRoom {
+            name: "Flagship Team".into(),
+            members: specs.iter().map(|(id, _, _)| (*id).to_owned()).collect(),
+            mode: Some(MODE_AUTO.into()),
+        }),
+    )
+    .await
+    .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let all_five = (
+        vec![
+            "fe".to_owned(),
+            "be".to_owned(),
+            "sec".to_owned(),
+            "legal".to_owned(),
+            "docs".to_owned(),
+        ],
+        true,
+    );
+
+    // 1. Single specialist match via AGENTS.md role keywords (Chinese and English).
+    assert_eq!(
+        route(&a, &room, "帮我审查一下这份 NDA 合同的隐私合规条款", None),
+        (vec!["legal".to_owned()], true)
+    );
+    assert_eq!(
+        route(
+            &a,
+            &room,
+            "Please optimize this slow SQLite query migration",
+            None
+        ),
+        (vec!["be".to_owned()], true)
+    );
+    assert_eq!(
+        route(&a, &room, "这个 React 页面的 CSS 布局在窄屏下错位了", None),
+        (vec!["fe".to_owned()], true)
+    );
+    assert_eq!(
+        route(
+            &a,
+            &room,
+            "Draft the README and changelog release notes",
+            None
+        ),
+        (vec!["docs".to_owned()], true)
+    );
+
+    // 2. Un-@'d plain name call routes directly to the named specialist.
+    assert_eq!(
+        route(&a, &room, "安全卫士 帮我看一眼这段逻辑", None),
+        (vec!["sec".to_owned()], true)
+    );
+
+    // 3. Dual specialist query wakes only the 2 relevant bots instead of all 5.
+    let (dual, dual_round) = route(
+        &a,
+        &room,
+        "Check the React CSS layout and the SQLite database query latency",
+        None,
+    );
+    assert!(dual_round);
+    assert_eq!(dual.len(), 2, "expected 2 specialists, got {dual:?}");
+    assert!(dual.contains(&"fe".to_owned()) && dual.contains(&"be".to_owned()));
+
+    // 4. Open-ended broadcast prompts and generic greetings still wake everyone.
+    for open_prompt in [
+        "大家怎么看下个季度的方向？",
+        "各位对这次改版有什么建议",
+        "What do you think everyone?",
+        "你好",
+    ] {
+        assert_eq!(
+            route(&a, &room, open_prompt, None),
+            all_five,
+            "open prompt should wake all members: {open_prompt}"
+        );
+    }
+
+    // 5. End-to-end heard() dispatches only the matched specialist with an empty waiting queue.
+    let msg_task = {
+        let mut c = a.db.lock().unwrap();
+        let m = bot_workbench::enqueue(
+            &a,
+            &mut c,
+            &room,
+            "auto-smart-1",
+            "排查一下 SSRF 鉴权漏洞",
+            "排查一下 SSRF 鉴权漏洞",
+            "user",
+        )
+        .unwrap();
+        let tid = task_for(&c, &m);
+        c.execute("UPDATE tasks SET status='running' WHERE id=?1", [&tid])
+            .unwrap();
+        tid
+    };
+    a.shutting_down.store(true, Ordering::SeqCst);
+    heard(
+        a.clone(),
+        room.clone(),
+        msg_task.clone(),
+        "排查一下 SSRF 鉴权漏洞".into(),
+        None,
+    );
+    for _ in 0..100 {
+        if task(&a.db(), &msg_task).unwrap()["status"] == "completed" {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    a.shutting_down.store(false, Ordering::SeqCst);
+    let (woken_bot, waiting_queue): (String, String) = a
+        .db()
+        .query_row(
+            "SELECT t.bot_id, r.queue FROM room_runs r JOIN tasks t ON t.id=r.task_id
+             WHERE r.room_id=?1 ORDER BY t.rowid DESC LIMIT 1",
+            [&room],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(woken_bot, "sec");
+    assert!(waiting_queue.is_empty());
+}

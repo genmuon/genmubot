@@ -1533,7 +1533,9 @@ pub(crate) fn dialogue_with_models_and_tasks(
         } else {
             web_rules::plan(&entries, task)
         };
-        if steps.is_empty() && activity.is_null() {
+        let thinking_text =
+            web_rules::turn_thinking(&entries, task).map(|raw| redact_text(&raw, &secrets));
+        if steps.is_empty() && activity.is_null() && thinking_text.is_none() {
             continue;
         }
         let mut run = web_rules::run_steps(&entries, task);
@@ -1557,6 +1559,9 @@ pub(crate) fn dialogue_with_models_and_tasks(
         }
         if !run.is_empty() {
             row["run_steps"] = json!(run);
+        }
+        if let Some(thinking) = thinking_text {
+            row["thinking"] = json!(thinking);
         }
         for key in ["created_at", "timestamp"] {
             if let Some(value) = first.get(key) {

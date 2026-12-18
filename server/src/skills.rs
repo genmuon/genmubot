@@ -10,6 +10,9 @@ use std::io::Write as _;
 /// A skill's text is a page of instructions; no bigger than the space opens and saves for it.
 const MAX_BYTES: usize = crate::memory::BOT_LIMIT;
 const SHARED_PROMPT_LIMIT: usize = 16 * 1024;
+const SHARED_VERBATIM_LIMIT: usize = 3_072;
+const SKILL_SUMMARY_MAX_CHARS: usize = 140;
+pub(crate) const LOCAL_SKILLS_INDEX_LIMIT: usize = 2 * 1024;
 const MAX_SHARED_SKILLS: usize = 200;
 
 pub fn init(c: &Connection) -> rusqlite::Result<()> {
@@ -208,28 +211,118 @@ pub fn enabled_shared_skills(c: &Connection) -> rusqlite::Result<Vec<(String, St
     Ok(rows)
 }
 
+fn one_line_skill_summary(meta: &SkillMetadata) -> String {
+    let raw = meta
+        .fm_description
+        .as_deref()
+        .or(meta.first_prose.as_deref())
+        .or(meta.fm_title.as_deref())
+        .or(meta.heading.as_deref())
+        .unwrap_or_default();
+    let single_line = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    clip_chars(&single_line, SKILL_SUMMARY_MAX_CHARS)
+}
+
 fn format_shared_prompt(rows: Vec<(String, String)>, excluded: &HashSet<String>) -> String {
+    let active: Vec<(String, String)> = rows
+        .into_iter()
+        .filter(|(name, _)| !excluded.contains(&name.to_ascii_lowercase()))
+        .collect();
+    if active.is_empty() {
+        return String::new();
+    }
+
+    let verbatim_bytes: usize = active
+        .iter()
+        .enumerate()
+        .map(|(idx, (name, content))| {
+            usize::from(idx > 0) + 4 + name.len() + content.trim().len() + 1
+        })
+        .sum();
+
     let mut out = String::new();
-    for (name, content) in rows {
-        if excluded.contains(&name.to_ascii_lowercase()) {
-            continue;
+    if verbatim_bytes <= SHARED_VERBATIM_LIMIT {
+        for (name, content) in active {
+            let block = format!("## {name}\n{}\n", content.trim());
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(&block);
         }
-        let block = format!("## {name}\n{}\n", content.trim());
-        if !out.is_empty() && out.len() + 1 + block.len() > SHARED_PROMPT_LIMIT {
+        return out.trim_end().to_owned();
+    }
+
+    for (name, content) in active {
+        let meta = parse_markdown_metadata(&content);
+        let summary_line = one_line_skill_summary(&meta);
+        let line = if summary_line.is_empty() {
+            format!("- **{name}**")
+        } else {
+            format!("- **{name}**: {summary_line}")
+        };
+        let sep = usize::from(!out.is_empty());
+        if out.len() + sep + line.len() > SHARED_PROMPT_LIMIT {
             break;
         }
         if !out.is_empty() {
             out.push('\n');
         }
-        if out.len() + block.len() > SHARED_PROMPT_LIMIT {
-            let remaining = SHARED_PROMPT_LIMIT.saturating_sub(out.len());
-            let cut = block.floor_char_boundary(remaining);
-            out.push_str(&block[..cut]);
+        out.push_str(&line);
+    }
+    out
+}
+
+pub(crate) fn scan_local_skills_index(root: &std::path::Path) -> String {
+    let scanned = read_workspace_skills(root, MAX_SHARED_SKILLS, MAX_BYTES as u64);
+    if scanned.is_empty() {
+        return String::new();
+    }
+    let mut lines = Vec::new();
+    for skill in scanned {
+        if !crate::bot_package::allowed(&format!("skills/{}", skill.file)) {
+            continue;
+        }
+        let summary_line = one_line_skill_summary(&skill.meta);
+        let line = if summary_line.is_empty() {
+            format!("- **{}** (`skills/{}`)", skill.stem, skill.file)
+        } else {
+            format!(
+                "- **{}** (`skills/{}`): {summary_line}",
+                skill.stem, skill.file
+            )
+        };
+        lines.push(line);
+    }
+    lines.join("\n")
+}
+
+pub(crate) fn filter_local_skills_index(raw_index: &str, excluded: &HashSet<String>) -> String {
+    if raw_index.trim().is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    for line in raw_index.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let stem = trimmed
+            .strip_prefix("- **")
+            .and_then(|rest| rest.split_once("**"))
+            .map(|(name, _)| name);
+        if stem.is_some_and(|s| excluded.contains(&s.to_ascii_lowercase())) {
+            continue;
+        }
+        let sep = usize::from(!out.is_empty());
+        if out.len() + sep + trimmed.len() > LOCAL_SKILLS_INDEX_LIMIT {
             break;
         }
-        out.push_str(&block);
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(trimmed);
     }
-    out.trim_end().to_owned()
+    out
 }
 
 #[cfg(test)]
@@ -1672,6 +1765,63 @@ mod tests {
         )
         .await;
         assert!(updated.is_ok());
+    }
+
+    #[test]
+    fn shared_skills_switches_to_compact_index_past_3kib_and_scans_local_skills_index() {
+        let (a, dir) = crate::tests::with_bot();
+        let c = a.db.lock().unwrap();
+
+        // Small shared skills (<= 3,072 bytes) render verbatim.
+        c.execute(
+            "INSERT INTO shared_skills(name,content,enabled) VALUES('alpha','# Alpha\nRun exact step 1.',1)",
+            [],
+        )
+        .unwrap();
+        let small = shared_prompt_text_for_bot(&c, "b").unwrap();
+        assert!(small.contains("## alpha\n# Alpha\nRun exact step 1."));
+
+        // Large set (> 3,072 bytes, 26 skills A..Z) renders a compact index keeping Z instead of dropping N..Z!
+        for ch in b'b'..=b'z' {
+            let name = format!("skill-{}", ch as char);
+            let body = format!(
+                "# Heading {}\nSummary line for {} workflow.\n\n{}",
+                ch as char,
+                ch as char,
+                "Detailed step body ".repeat(60)
+            );
+            c.execute(
+                "INSERT INTO shared_skills(name,content,enabled) VALUES(?1,?2,1)",
+                params![name, body],
+            )
+            .unwrap();
+        }
+        let compact = shared_prompt_text_for_bot(&c, "b").unwrap();
+        assert!(compact.contains("- **alpha**: Run exact step 1."));
+        assert!(compact.contains("- **skill-z**: Summary line for z workflow."));
+        assert!(!compact.contains("Detailed step body"));
+
+        // Local workspace skills/*.md discovery and disabled filtering.
+        let skills_dir = dir.path().join("skills");
+        std::fs::create_dir_all(&skills_dir).unwrap();
+        std::fs::write(
+            skills_dir.join("deploy-app.md"),
+            "# Deploy App\nBuild release binary and verify healthcheck.",
+        )
+        .unwrap();
+        std::fs::write(
+            skills_dir.join("obsolete.md"),
+            "# Obsolete\nOld workflow disabled by owner.",
+        )
+        .unwrap();
+        let raw_idx = scan_local_skills_index(dir.path());
+        let mut excluded = HashSet::new();
+        excluded.insert("obsolete".into());
+        let filtered = filter_local_skills_index(&raw_idx, &excluded);
+        assert!(
+            filtered.contains("- **deploy-app** (`skills/deploy-app.md`): Build release binary")
+        );
+        assert!(!filtered.contains("obsolete"));
     }
 
     mod skill_name_properties {

@@ -21,6 +21,154 @@ fn friendly_connector(raw: &str) -> Option<&str> {
     (!token.is_empty() && !token.starts_with('/')).then_some(token)
 }
 
+const MULTI_WORD_CLIS: &[&str] = &[
+    "cargo",
+    "git",
+    "npm",
+    "pnpm",
+    "yarn",
+    "bun",
+    "npx",
+    "python",
+    "python3",
+    "uv",
+    "pip",
+    "pip3",
+    "go",
+    "docker",
+    "kubectl",
+    "make",
+    "just",
+    "gh",
+    "brew",
+    "rustup",
+    "pytest",
+    "node",
+    "deno",
+    "ruby",
+    "bundle",
+    "gradle",
+    "mvn",
+    "dotnet",
+    "swift",
+    "xcodebuild",
+];
+
+fn is_ascii_cli_token(token: &str) -> bool {
+    let mut bytes = token.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    first.is_ascii_alphanumeric()
+        && token.len() <= 28
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'+'))
+}
+
+fn strip_outer_quotes(text: &str) -> &str {
+    let trimmed = text.trim();
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    {
+        &trimmed[1..trimmed.len() - 1]
+    } else {
+        trimmed
+    }
+}
+
+fn friendly_command(raw: &str) -> Option<String> {
+    let first_line = raw.lines().map(str::trim).find(|l| !l.is_empty())?;
+    for segment in first_line.split("&&").flat_map(|s| s.split(';')) {
+        let seg = segment.split('|').next().unwrap_or(segment).trim();
+        if seg.is_empty() {
+            continue;
+        }
+        let mut tokens = seg.split_whitespace().peekable();
+        while let Some(&tok) = tokens.peek() {
+            let is_env = tok.contains('=')
+                && !tok.starts_with('-')
+                && tok.split_once('=').is_some_and(|(k, _)| {
+                    !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                });
+            if is_env || matches!(tok, "sudo" | "env" | "nohup" | "time") {
+                tokens.next();
+            } else {
+                break;
+            }
+        }
+        let Some(raw_prog) = tokens.next() else {
+            continue;
+        };
+        let prog = raw_prog.rsplit(['/', '\\']).next().unwrap_or(raw_prog);
+        if matches!(prog, "cd" | "export" | "set" | "unset" | "true" | "echo") {
+            continue;
+        }
+        if matches!(prog, "sh" | "bash" | "zsh") {
+            let rest: Vec<&str> = tokens.clone().collect();
+            if let Some(pos) = rest.iter().position(|t| matches!(*t, "-c" | "-lc")) {
+                let inner = rest[pos + 1..].join(" ");
+                let unquoted = strip_outer_quotes(&inner);
+                if unquoted != raw {
+                    return friendly_command(unquoted);
+                }
+            }
+        }
+        if !is_ascii_cli_token(prog) {
+            return None;
+        }
+        let lower = prog.to_ascii_lowercase();
+        if MULTI_WORD_CLIS.contains(&lower.as_str())
+            && let Some(sub) = tokens.find(|t| !t.starts_with('-'))
+        {
+            let sub_base = sub.rsplit(['/', '\\']).next().unwrap_or(sub);
+            if is_ascii_cli_token(sub_base) && sub_base.len() <= 22 {
+                return Some(format!("{prog} {sub_base}"));
+            }
+        }
+        return Some(prog.to_owned());
+    }
+    None
+}
+
+fn friendly_search(raw: &str) -> Option<String> {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    let mut chars = collapsed.chars();
+    let head: String = chars.by_ref().take(36).collect();
+    Some(if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    })
+}
+
+fn friendly_error_reason(raw: &str) -> Option<String> {
+    let line = raw.lines().map(str::trim).find(|line| {
+        !line.is_empty()
+            && !line.starts_with("Traceback (most recent call last)")
+            && !line.starts_with("at ")
+            && !line.chars().all(|c| matches!(c, '-' | '=' | '^' | '~'))
+    })?;
+    let collapsed = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cleaned = collapsed
+        .strip_prefix("Error: ")
+        .or_else(|| collapsed.strip_prefix("error: "))
+        .unwrap_or(&collapsed)
+        .trim();
+    if cleaned.is_empty() {
+        return None;
+    }
+    let mut chars = cleaned.chars();
+    let head: String = chars.by_ref().take(72).collect();
+    Some(if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    })
+}
+
 #[derive(Clone, Copy)]
 enum StepView {
     Plain,
@@ -49,8 +197,14 @@ fn said_for(step: &Value, view: StepView) -> String {
                 Some(name) => t("更新 {0}", &[name]),
                 None => tr("更新文件"),
             },
-            "command" => tr("运行脚本或命令"),
-            "search" => tr("检索内容"),
+            "command" => match friendly_command(raw) {
+                Some(cmd) => format!("{} · {cmd}", tr("运行脚本或命令")),
+                None => tr("运行脚本或命令"),
+            },
+            "search" => match friendly_search(raw) {
+                Some(query) => t("搜索 {0}", &[&query]),
+                None => tr("检索内容"),
+            },
             "web" => match step["tool"].as_str() {
                 Some("browser_screenshot") => t("查看网页画面 {0}", &what),
                 Some("browser_read") => t("读取网页内容 {0}", &what),
@@ -123,7 +277,10 @@ fn why_for(step: &Value, developer: bool) -> Option<String> {
     } else if developer {
         error.to_owned()
     } else {
-        tr("这一步执行未成功")
+        match friendly_error_reason(error) {
+            Some(reason) => format!("{}：{reason}", tr("这一步执行未成功")),
+            None => tr("这一步执行未成功"),
+        }
     })
 }
 
@@ -882,4 +1039,55 @@ fn collapsed_summary_only_quiets_confirmed_retries_after_completion() {
     ] {
         assert_eq!(unresolved_failures(&[failed.clone(), other], true), 1);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn normal_mode_surfaces_specific_command_search_and_single_line_error_targets() {
+    use rune::{Env, Runtime};
+    use serde_json::json;
+
+    let state = State {
+        developer: false,
+        ready: true,
+        selected: Some("bot-1".into()),
+        messages: vec![json!({
+            "run_steps": [
+                {"id": "s1", "kind": "read", "text": "client-rune/src/view/conversation.rs", "status": "done"},
+                {"id": "s2", "kind": "command", "text": "cd /tmp && RUST_LOG=info cargo nextest run --workspace", "status": "done"},
+                {"id": "s3", "kind": "search", "text": "delta_only", "status": "done"},
+                {"id": "s4", "kind": "command", "text": "python3 scripts/deploy.py --prod", "status": "failed",
+                 "error": "Error: permission denied on /etc/hosts\n  at frame 1\n  at frame 2"}
+            ]
+        })],
+        ..State::default()
+    };
+    let mut rt = Runtime::new(
+        state,
+        |s, _| {
+            let steps = s.messages[0]["run_steps"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            list_in(s, &crate::theme::kit(false), "task-plain", steps, false)
+        },
+        (620.0, 420.0),
+        Env::new(false, 1.0),
+    );
+    rt.frame(0.0);
+    let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+    assert!(texts.iter().any(|t| t.contains("查看 conversation.rs")));
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.contains("运行脚本或命令 · cargo nextest"))
+    );
+    assert!(!texts.iter().any(|t| t.contains("--workspace")));
+    assert!(texts.iter().any(|t| t.contains("搜索 delta_only")));
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.contains("这一步执行未成功：permission denied on /etc/hosts"))
+    );
+    assert!(!texts.iter().any(|t| t.contains("at frame 1")));
 }

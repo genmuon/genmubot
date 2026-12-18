@@ -454,7 +454,8 @@ pub(super) fn chat(
                 }),
         );
     }
-    if s.chat_loading && s.messages.is_empty() {
+    let optimistic_send = s.optimistic_send_message();
+    if s.chat_loading && s.messages.is_empty() && optimistic_send.is_none() {
         scroll = scroll.child(
             col().grow(1.0).min_h(240.0).center().child(
                 super::parts::spinner(k, 20.0)
@@ -463,7 +464,7 @@ pub(super) fn chat(
                     .label(tr("正在读取")),
             ),
         );
-    } else if s.messages.is_empty() {
+    } else if s.messages.is_empty() && optimistic_send.is_none() {
         let is_cat = bot.is_some_and(|b| b["special"] == "cat");
         let is_room = bot.is_some_and(|b| b["members"].is_array());
         let mut empty = col()
@@ -533,6 +534,10 @@ pub(super) fn chat(
         let timeline_index = std::rc::Rc::new(std::cell::OnceCell::<
             std::sync::Arc<super::timeline::TimelineIndex>,
         >::new());
+        let has_optimistic = optimistic_send.is_some();
+        let has_thinking = !s.thinking.is_empty() || (has_optimistic && !s.is_room_selected());
+        let base_len = s.messages.len();
+        let total_rows = base_len + usize::from(has_optimistic) + usize::from(has_thinking);
         scroll = scroll.child(
             super::virtual_column()
                 .key("messages")
@@ -570,35 +575,48 @@ pub(super) fn chat(
                 // The virtual list must end the scroll viewport. Give live Bot status
                 // its own trailing row so new messages push it down as they grow.
                 .virtual_rows(
-                    s.messages.len() + usize::from(!s.thinking.is_empty()),
+                    total_rows,
                     110.0 * (s.font_size / 14.0).clamp(0.85, 1.5),
-                    |s: &State, i| {
-                        if i == s.messages.len() {
-                            std::borrow::Cow::Borrowed("thinking")
-                        } else {
+                    move |s: &State, i| {
+                        if i < base_len {
                             s.message_key_at(i)
+                        } else if has_optimistic && i == base_len {
+                            std::borrow::Cow::Borrowed("message-pending-send")
+                        } else {
+                            std::borrow::Cow::Borrowed("thinking")
                         }
                     },
                     move |s: &State, i| {
-                        if i == s.messages.len() {
-                            return thinking_rows(s, &row_kit).w_full();
+                        if i < base_len {
+                            let index = timeline_index
+                                .get_or_init(|| super::timeline::TimelineIndex::cached(s));
+                            return super::timeline::message_row_indexed(
+                                s,
+                                i,
+                                &row_kit,
+                                settings_width,
+                                Some(index.as_ref()),
+                            );
                         }
-                        let index = timeline_index
-                            .get_or_init(|| super::timeline::TimelineIndex::cached(s));
-                        super::timeline::message_row_indexed(
-                            s,
-                            i,
-                            &row_kit,
-                            settings_width,
-                            Some(index.as_ref()),
-                        )
+                        if has_optimistic && i == base_len {
+                            if let Some(ref pending_msg) = optimistic_send {
+                                return super::timeline::optimistic_user_row(
+                                    s,
+                                    pending_msg,
+                                    &row_kit,
+                                );
+                            }
+                            return el();
+                        }
+                        thinking_rows(s, &row_kit).w_full()
                     },
                 )
                 .virtual_rows_version((
                     s.selected.as_deref(),
                     s.thread.as_deref(),
                     s.message_keys_revision,
-                    s.thinking.is_empty(),
+                    has_optimistic,
+                    has_thinking,
                     s.font_size.to_bits(),
                     s.ui_size.to_bits(),
                 )),
@@ -956,6 +974,30 @@ fn working_line(who: &Value, task: &str, raw_step: &str) -> String {
     }
 }
 
+pub(crate) fn latest_thinking_preview(raw: &str) -> Option<String> {
+    let line = raw
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    let stripped = line
+        .trim_start_matches(['#', '*', '-', '>'])
+        .trim_end_matches('*')
+        .trim();
+    let candidate = if stripped.is_empty() { line } else { stripped };
+    let collapsed = candidate.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    let mut chars = collapsed.chars();
+    let head: String = chars.by_ref().take(72).collect();
+    Some(if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    })
+}
+
 /// The dots and what a run is doing, for the head of its Bot's bubble; the cat dozes ("z z z")
 /// instead of dots.
 pub(super) fn working(s: &State, k: &Kit, task: &str) -> Option<El> {
@@ -975,6 +1017,30 @@ pub(super) fn working(s: &State, k: &Kit, task: &str) -> Option<El> {
         })
         .flatten();
     let in_reply = writing(s, task);
+    let active_msg = s.messages.iter().rev().find(|m| {
+        m["task_id"].as_str() == Some(task)
+            && matches!(m["role"].as_str(), Some("assistant" | "plan"))
+    });
+    let reply_text_empty = active_msg
+        .and_then(|m| m["text"].as_str())
+        .is_none_or(|t| t.trim().is_empty());
+    let live_thinking = (!queued && (reply_text_empty || raw_step.is_empty()))
+        .then(|| {
+            active_msg
+                .and_then(|m| m["thinking"].as_str())
+                .and_then(latest_thinking_preview)
+        })
+        .flatten()
+        .map(|preview| {
+            text(preview)
+                .key(format!("working-thinking-preview-{task}"))
+                .font(font(k, 12.0, 400.0))
+                .color(k.c.text_muted)
+                .max_lines(1)
+                .min_w(0.0)
+                .shrink()
+                .truncate()
+        });
     let elapsed = (!queued && !in_reply)
         .then(|| thinking_elapsed(s, task))
         .flatten()
@@ -997,6 +1063,7 @@ pub(super) fn working(s: &State, k: &Kit, task: &str) -> Option<El> {
         .min_w(0.0)
         .child(super::parts::thinking_dots(k, cat, reduced))
         .child(super::parts::shimmer(k, &step, reduced).shrink())
+        .children(live_thinking)
         .children(elapsed)
         .children(open_browser);
     // Nothing is stopped for being quiet (a long job can be); the owner is told, Stop at hand.
@@ -1067,6 +1134,57 @@ fn writing(s: &State, task: &str) -> bool {
 
 fn thinking_rows(s: &State, k: &Kit) -> El {
     let mut rows = col().key("thinking").gap(16.0).min_w(0.0);
+    if s.thinking.is_empty()
+        && !s.is_room_selected()
+        && s.optimistic_send_message().is_some()
+        && let Some(who) = s
+            .bots
+            .iter()
+            .find(|b| b["id"].as_str() == s.selected.as_deref())
+    {
+        let face = s.avatars_bot.then(|| {
+            crate::art::thinking_avatar(
+                s,
+                who,
+                "pending-send",
+                crate::theme::line(k, super::timeline::HEAD_FACE),
+                k.dark,
+            )
+            .key("thinking-avatar")
+        });
+        let reduced = s.motion.reduced_motion();
+        let cat = who["avatar_shape"] == "shape_13";
+        let step = super::progress::line(Some(who), "pending-send", "");
+        let mut status = Some(
+            row()
+                .key("message-working")
+                .role("status")
+                .label(step.clone())
+                .gap(9.0)
+                .center_y()
+                .min_w(0.0)
+                .child(super::parts::thinking_dots(k, cat, reduced))
+                .child(super::parts::shimmer(k, &step, reduced).shrink()),
+        );
+        let narrow = super::island_dock::narrow(s);
+        let head = super::timeline::reply_head(
+            s,
+            (Some(who), who["name"].as_str().unwrap_or("Bot")),
+            face,
+            false,
+            if narrow { None } else { status.take() },
+            None,
+            k,
+        );
+        return rows.child(
+            col()
+                .key("thinking-pending-send")
+                .gap(8.0)
+                .min_w(0.0)
+                .child(head)
+                .children(status),
+        );
+    }
     for (task, ..) in &s.thinking {
         if writing(s, task) {
             continue;
@@ -1313,6 +1431,9 @@ pub(super) fn task_summary_indexed(
         })
         .flatten();
     let changes = raw_changes.and_then(|row| super::changes::shown(s, row));
+    let thinking = m.str_nonempty("thinking");
+    let thinking_flag = format!("thinking-open-{task}");
+    let thinking_open = thinking.is_some() && s.edits.contains_key(&thinking_flag);
     let key = if running {
         format!("plan-{task}")
     } else {
@@ -1342,9 +1463,51 @@ pub(super) fn task_summary_indexed(
         let completed = !live && !waiting && m["failed"] != true && m["end_note"].is_null();
         fields.push(super::run_steps::count(steps, completed));
     }
-    if fields.is_empty() && changes.is_none() && hidden_file_count.is_none() {
+    if fields.is_empty() && changes.is_none() && hidden_file_count.is_none() && thinking.is_none() {
         return None;
     }
+    let thinking_pill = thinking.map(|_| {
+        let label = tr("思考过程");
+        let toggle = thinking_flag.clone();
+        row()
+            .key(format!("thinking-toggle-{task}"))
+            .role("button")
+            .label(label.clone())
+            .expanded(thinking_open)
+            .focusable(true)
+            .min_h(24.0)
+            .px(6.0)
+            .gap(4.0)
+            .center_y()
+            .radius(crate::theme::radius::SM)
+            .hover(crate::theme::hover_fill(k))
+            .focus_halo(k, crate::theme::radius::SM)
+            .child(text(label).font(font(k, 12.0, 400.0)).color(k.c.text_muted))
+            .child(super::disclosure_chevron(k, thinking_open))
+            .on_press(move |s: &mut State| {
+                s.toggle_edit_flag(&toggle);
+            })
+    });
+    let thinking_card = thinking.filter(|_| thinking_open).map(|raw_thinking| {
+        row()
+            .key(format!("thinking-card-{task}"))
+            .w_full()
+            .min_w(0.0)
+            .items_stretch()
+            .gap(9.0)
+            .child(el().w(1.5).fill(k.c.border_base).a11y_hidden())
+            .child(
+                text(raw_thinking.to_owned())
+                    .key(format!("thinking-body-{task}"))
+                    .font(font(k, 13.0, 400.0).lh(line(k, 13.0 * 1.6)))
+                    .color(k.c.text_muted)
+                    .min_w(0.0)
+                    .grow(1.0)
+                    .wrap_anywhere()
+                    .selectable(true)
+                    .py(4.0),
+            )
+    });
     let title = fields.join(" · ");
     let mut header = row()
         .key(key.clone())
@@ -1406,26 +1569,44 @@ pub(super) fn task_summary_indexed(
     let summary_browser = (!open && steps.iter().any(|step| step["kind"] == "web"))
         .then(|| super::run_steps::open_virtual_browser_link(s, k, format!("{key}-open-browser")))
         .flatten();
-    let dev_changes_nudge = hidden_file_count.map(|count| {
-        let side_task = task.to_owned();
-        let label = t(
-            "修改了 {0} 个文件 · 开启开发者模式查看改动",
-            &[&count.to_string()],
-        );
-        link_capsule(
-            k,
-            &format!("dev-nudge-changes-{task}"),
-            &label,
-            k.c.text_muted,
-            Some(&icons::TERMINAL),
-        )
-        .on_press(move |s: &mut State| {
-            s.developer = true;
-            if !super::island_dock::narrow(s) && !side_task.is_empty() {
-                super::chat_side::open_changes_turn(s, &side_task);
-            }
-        })
+    let normal_changes_flag = format!("normal-changes-open-{task}");
+    let normal_changes_open =
+        hidden_file_count.is_some() && s.edits.contains_key(&normal_changes_flag);
+    let normal_changes_pill = hidden_file_count.map(|count| {
+        let label = t("修改了 {0} 个文件", &[&count.to_string()]);
+        let raw_files = raw_changes
+            .and_then(|row| row["files"].as_array())
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let added: i64 = raw_files.iter().filter_map(|f| f["added"].as_i64()).sum();
+        let removed: i64 = raw_files.iter().filter_map(|f| f["removed"].as_i64()).sum();
+        let toggle = normal_changes_flag.clone();
+        let mut pill = row()
+            .key(format!("normal-changes-{task}"))
+            .role("button")
+            .label(label.clone())
+            .expanded(normal_changes_open)
+            .focusable(true)
+            .min_h(24.0)
+            .min_w(0.0)
+            .px(6.0)
+            .gap(6.0)
+            .center_y()
+            .radius(crate::theme::radius::XS)
+            .hover(crate::theme::hover_fill(k))
+            .focus_halo(k, crate::theme::radius::XS)
+            .child(text(label).font(font(k, 12.0, 400.0)).color(k.c.text_muted));
+        if added > 0 || removed > 0 {
+            pill = pill.child(super::diff::counts(k, added, removed));
+        }
+        pill.child(super::disclosure_chevron(k, normal_changes_open))
+            .on_press(move |s: &mut State| {
+                s.toggle_edit_flag(&toggle);
+            })
     });
+    let normal_changes_files = (normal_changes_open)
+        .then(|| raw_changes.map(|row| super::changes::normal_files_list(s, row, k).pl(12.0)))
+        .flatten();
     Some(
         col()
             .key(format!("{key}-summary"))
@@ -1439,12 +1620,15 @@ pub(super) fn task_summary_indexed(
                     .center_y()
                     .min_w(0.0)
                     .children((!title.is_empty()).then_some(header))
+                    .children(thinking_pill)
                     .children(changed)
-                    .children(dev_changes_nudge)
+                    .children(normal_changes_pill)
                     .children(summary_browser),
             )
+            .children(thinking_card)
             .children(cards)
-            .children(files),
+            .children(files)
+            .children(normal_changes_files),
     )
 }
 

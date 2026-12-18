@@ -57,10 +57,11 @@ fn escape_script_json(raw: &str) -> String {
     out
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Options {
     pub dark: bool,
     pub font_size: f32,
+    pub line: Option<(u32, u32)>,
 }
 
 impl Default for Options {
@@ -68,6 +69,7 @@ impl Default for Options {
         Self {
             dark: false,
             font_size: 14.0,
+            line: None,
         }
     }
 }
@@ -88,45 +90,50 @@ pub fn page(name: &str, bytes: &[u8], options: Options) -> Result<SandboxedPage,
     );
     // Escape only the small metadata JSON; standard base64 (`A-Za-z0-9+/=`) contains none of
     // `&`, `<`, `>`, `"`, `\`, U+2028, or U+2029 and streams straight into the final HTML buffer.
-    let meta = escape_script_json(
-        &json!({
-            "name": name,
-            "kind": kind,
-            "labels": {
-                "failed": t("打不开这个文件", &[]),
-                "empty": t("空表格", &[]),
-                "rows": t("只显示前 {0} 行", &["{0}"]),
-                "sheet": t("工作表", &[]),
-                "copy": t("复制", &[]),
-                "copied": t("已复制", &[]),
-                "copyFailed": t("复制失败", &[]),
-                "fitWidth": t("适应宽度", &[]),
-                "prevPage": t("上一页", &[]),
-                "nextPage": t("下一页", &[]),
-                "prevMatch": t("上一个", &[]),
-                "nextMatch": t("下一个", &[]),
-                "findPlaceholder": t("查找…", &[]),
-                "closeSearch": t("关闭搜索", &[]),
-                "toc": t("目录", &[]),
-                "filterRows": t("筛选行…", &[]),
-                "wrap": t("换行", &[]),
-                "lineNumbers": t("行号", &[]),
-                "prettyJson": t("格式化", &[]),
-                "rawJson": t("原始", &[]),
-                "noMatches": t("无匹配", &[]),
-                "sheetDimensions": t("{0} 行 × {1} 列", &["{0}", "{1}"]),
-                "lineCount": t("{0} 行", &["{0}"]),
-                "charCount": t("{0} 字", &["{0}"]),
-                "pageIndicator": t("第 {0} / {1} 页", &["{0}", "{1}"]),
-                "rendering": t("正在渲染…", &[]),
-                "zoomIn": t("放大视图", &[]),
-                "zoomOut": t("缩小视图", &[]),
-                "fontIncrease": t("增大字号", &[]),
-                "fontDecrease": t("减小字号", &[]),
-            }
-        })
-        .to_string(),
-    );
+    let target_line = options
+        .line
+        .filter(|&(start, _)| start >= 1)
+        .map(|(start, end)| (start, end.max(start)));
+    let mut meta_value = json!({
+        "name": name,
+        "kind": kind,
+        "labels": {
+            "failed": t("打不开这个文件", &[]),
+            "empty": t("空表格", &[]),
+            "rows": t("只显示前 {0} 行", &["{0}"]),
+            "sheet": t("工作表", &[]),
+            "copy": t("复制", &[]),
+            "copied": t("已复制", &[]),
+            "copyFailed": t("复制失败", &[]),
+            "fitWidth": t("适应宽度", &[]),
+            "prevPage": t("上一页", &[]),
+            "nextPage": t("下一页", &[]),
+            "prevMatch": t("上一个", &[]),
+            "nextMatch": t("下一个", &[]),
+            "findPlaceholder": t("查找…", &[]),
+            "closeSearch": t("关闭搜索", &[]),
+            "toc": t("目录", &[]),
+            "filterRows": t("筛选行…", &[]),
+            "wrap": t("换行", &[]),
+            "lineNumbers": t("行号", &[]),
+            "prettyJson": t("格式化", &[]),
+            "rawJson": t("原始", &[]),
+            "noMatches": t("无匹配", &[]),
+            "sheetDimensions": t("{0} 行 × {1} 列", &["{0}", "{1}"]),
+            "lineCount": t("{0} 行", &["{0}"]),
+            "charCount": t("{0} 字", &["{0}"]),
+            "pageIndicator": t("第 {0} / {1} 页", &["{0}", "{1}"]),
+            "rendering": t("正在渲染…", &[]),
+            "zoomIn": t("放大视图", &[]),
+            "zoomOut": t("缩小视图", &[]),
+            "fontIncrease": t("增大字号", &[]),
+            "fontDecrease": t("减小字号", &[]),
+        }
+    });
+    if let Some((start, end)) = target_line {
+        meta_value["targetLine"] = json!([start, end]);
+    }
+    let meta = escape_script_json(&meta_value.to_string());
     let meta_prefix = meta
         .strip_suffix('}')
         .ok_or_else(|| "无法安全创建文件预览。".to_string())?;
@@ -156,9 +163,14 @@ pub fn page(name: &str, bytes: &[u8], options: Options) -> Result<SandboxedPage,
             + script_reserve,
     );
     // The title and payload are text, never markup. The only executable source is bundled.
+    let target_line_css = if target_line.is_some() {
+        ".ui-code-line.is-target-line,.ui-sheet-table tr.is-target-line,.ui-markdown .is-target-line{background:var(--ui-find-bg);box-shadow:inset 3px 0 0 var(--ui-accent-ink);border-radius:2px}"
+    } else {
+        ""
+    };
     let _ = write!(
         html,
-        "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta http-equiv=\"Content-Security-Policy\" content=\"{policy}\"><meta name=\"referrer\" content=\"no-referrer\"><style>:root{{{palette}--ui-radius-xs:4px;--ui-radius-sm:6px;--ui-radius-md:8px;--ui-radius-lg:12px;--ui-font-mono:ui-monospace,monospace;--gm-font-size-card-title:16px;--gm-font-size-control:13px;--gm-font-size-caption:12px;--ui-raise:0 1px 3px #0000000c;}}*{{box-sizing:border-box}}body{{margin:0;padding:20px 31px 32px;color:var(--ui-ink);background:transparent;font:{font_size}px/1.6 system-ui,'Noto Sans SC',sans-serif;overflow-wrap:anywhere}}button{{font:inherit;color:inherit;cursor:pointer;border:0;border-radius:6px;background:var(--gm-well-fill);padding:4px 8px}}.ui-tabs{{display:flex;gap:4px;overflow-x:auto;margin-bottom:8px}}.ui-tabs [aria-selected=true]{{box-shadow:inset 0 0 0 1px var(--ui-accent-ink)}}.ui-note{{color:var(--ui-ink-3);font-size:12px}}.ui-error{{color:var(--ui-error)}}video,audio{{max-width:100%}}{css}</style></head><body><main id=\"document\" aria-live=\"polite\" data-state=\"loading\"></main><script id=\"payload\" type=\"application/json\">{meta_prefix},\"data\":\""
+        "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta http-equiv=\"Content-Security-Policy\" content=\"{policy}\"><meta name=\"referrer\" content=\"no-referrer\"><style>:root{{{palette}--ui-radius-xs:4px;--ui-radius-sm:6px;--ui-radius-md:8px;--ui-radius-lg:12px;--ui-font-mono:ui-monospace,monospace;--gm-font-size-card-title:16px;--gm-font-size-control:13px;--gm-font-size-caption:12px;--ui-raise:0 1px 3px #0000000c;}}*{{box-sizing:border-box}}body{{margin:0;padding:20px 31px 32px;color:var(--ui-ink);background:transparent;font:{font_size}px/1.6 system-ui,'Noto Sans SC',sans-serif;overflow-wrap:anywhere}}button{{font:inherit;color:inherit;cursor:pointer;border:0;border-radius:6px;background:var(--gm-well-fill);padding:4px 8px}}.ui-tabs{{display:flex;gap:4px;overflow-x:auto;margin-bottom:8px}}.ui-tabs [aria-selected=true]{{box-shadow:inset 0 0 0 1px var(--ui-accent-ink)}}.ui-note{{color:var(--ui-ink-3);font-size:12px}}.ui-error{{color:var(--ui-error)}}video,audio{{max-width:100%}}{css}{target_line_css}</style></head><body><main id=\"document\" aria-live=\"polite\" data-state=\"loading\"></main><script id=\"payload\" type=\"application/json\">{meta_prefix},\"data\":\""
     );
     STANDARD.encode_string(bytes, &mut html);
     html.push_str("\"}</script>");
@@ -175,6 +187,10 @@ pub fn page(name: &str, bytes: &[u8], options: Options) -> Result<SandboxedPage,
         let _ = write!(html, "<script nonce=\"{nonce}\">{script}</script>");
     }
     let _ = write!(html, "<script nonce=\"{nonce}\">{enhanced_script}</script>");
+    if target_line.is_some() {
+        let jump_script = r#"(()=>{let P=document.getElementById("payload"),R=document.getElementById("document");if(!P||!R)return;let H;try{H=JSON.parse(P.textContent||"{}")}catch{return}let T=H.targetLine;if(!Array.isArray(T)||T.length<2)return;let s=Math.max(1,Number(T[0])|0),e=Math.max(s,Number(T[1])|0),done=!1;function go(){if(done||R.dataset.state!=="ready")return;done=!0;let lines=R.querySelectorAll(".ui-code pre code > .ui-code-line");if(lines.length){let lo=Math.min(s,lines.length),hi=Math.min(e,lines.length),first=null;for(let i=lo;i<=hi;i++){let el=lines[i-1];if(el){el.classList.add("is-target-line");el.dataset.targetLine=String(i);if(!first)first=el}}if(first)requestAnimationFrame(()=>first.scrollIntoView({behavior:"auto",block:"center"}));return}let rows=R.querySelectorAll(".ui-sheet-table tbody > tr, table.ui-table tbody > tr");if(rows.length){let lo=Math.min(s,rows.length),hi=Math.min(e,rows.length),first=null;for(let i=lo;i<=hi;i++){let el=rows[i-1];if(el){el.classList.add("is-target-line");if(!first)first=el}}if(first)requestAnimationFrame(()=>first.scrollIntoView({behavior:"auto",block:"center"}));return}let md=R.querySelector(".ui-markdown");if(md&&typeof H.data==="string"&&H.data){try{let raw=new TextDecoder().decode(Uint8Array.from(atob(H.data),c=>c.charCodeAt(0))).split(/\r?\n/);let needle=(raw[Math.min(s,raw.length)-1]||"").replace(/^\s*(?:#{1,6}\s+|[-*+]\s+|\d+\.\s+|>\s+|`{3,}.*)/,"").trim();if(needle){for(let el of md.querySelectorAll("h1,h2,h3,h4,h5,h6,p,li,pre,blockquote,tr")){if((el.textContent||"").includes(needle)){el.classList.add("is-target-line");requestAnimationFrame(()=>el.scrollIntoView({behavior:"auto",block:"center"}));return}}}if(raw.length>1){let ratio=(Math.min(s,raw.length)-1)/(raw.length-1);requestAnimationFrame(()=>window.scrollTo(0,Math.max(0,(document.documentElement.scrollHeight-window.innerHeight)*ratio)))}}catch{}}}if(R.dataset.state==="ready")setTimeout(go,0);else{let mo=new MutationObserver(()=>{if(R.dataset.state==="ready"){mo.disconnect();setTimeout(go,0)}else if(R.dataset.state==="failed")mo.disconnect()});mo.observe(R,{attributes:!0,attributeFilter:["data-state"]})}})();"#;
+        let _ = write!(html, "<script nonce=\"{nonce}\">{jump_script}</script>");
+    }
     html.push_str("</body></html>");
     Ok(SandboxedPage {
         headers: vec![
@@ -1664,5 +1680,28 @@ mod tests {
             .as_bytes(),
         );
         pdf
+    }
+
+    #[test]
+    fn page_with_target_line_embeds_payload_range_and_csp_safe_jump_script() {
+        let built = page(
+            "src/main.rs",
+            b"fn first() {}\nfn second() {}\nfn third() {}\n",
+            Options {
+                dark: true,
+                font_size: 14.0,
+                line: Some((2, 3)),
+            },
+        )
+        .unwrap();
+        let (_, nonce) = extract_csp_nonce(&built);
+        let html = String::from_utf8(built.body.clone()).unwrap();
+        assert!(crate::content_host::Document::from_local(built).is_ok());
+        let payload = extract_payload_json(&html);
+        assert_eq!(payload["targetLine"], json!([2, 3]));
+        assert!(html.contains(".ui-code-line.is-target-line"));
+        assert!(html.contains(&format!(
+            "<script nonce=\"{nonce}\">(()=>{{let P=document.getElementById(\"payload\")"
+        )));
     }
 }

@@ -315,8 +315,8 @@ struct Chat {
 }
 
 /// The task, block index and delta type of a streamed content delta without an error or a memory
-/// receipt. The chat reads only the text of a text delta, so adjacent deltas with one key render
-/// as one delta carrying their joined text.
+/// receipt. Adjacent text or thinking deltas with one key render as one delta carrying their
+/// joined text.
 fn delta_key(entry: &Value) -> Option<(&str, i64, &str)> {
     let data = &entry["event"]["data"];
     let frame = &data["event"];
@@ -333,11 +333,126 @@ fn delta_key(entry: &Value) -> Option<(&str, i64, &str)> {
         && frame["type"] == "content_block_delta"
         && clean(data)
         && clean(frame)
-        && (kind != "text_delta" || delta["text"].is_string()))
+        && (kind != "text_delta" || delta["text"].is_string())
+        && (kind != "thinking_delta"
+            || delta["thinking"].is_null()
+            || delta["thinking"].is_string()))
     .then_some((entry["task_id"].as_str()?, frame["index"].as_i64()?, kind))
 }
 
 impl Chat {
+    fn can_poll_delta_only(&self, bot: &str, thread: Option<&str>, room: bool) -> bool {
+        !room
+            && self.cursor > 0
+            && !self.body.is_null()
+            && self
+                .replying_task(bot, thread, room)
+                .is_some_and(|task| task["status"] == "running")
+    }
+
+    fn live_path(&self, bot: &str, thread: Option<&str>, room: bool) -> Option<String> {
+        let mut path = self.path(bot, thread, false)?;
+        if self.can_poll_delta_only(bot, thread, room) {
+            path.push_str("&delta_only=true");
+        }
+        Some(path)
+    }
+
+    fn hydrate_sent(
+        &mut self,
+        conversation: &crate::composition::Conversation,
+        room: bool,
+        origin: &SendOrigin,
+        snapshot: &crate::composition::SendSnapshot,
+        receipt: &SendReceipt,
+    ) -> bool {
+        if matches!(origin, SendOrigin::Widget | SendOrigin::QueuedComposer) {
+            return false;
+        }
+        let mut changed = false;
+        let has_user_entry = self.entries.iter().any(|entry| {
+            entry["task_id"].as_str() == Some(receipt.task_id.as_str())
+                && entry["kind"] == "user_message"
+        });
+        if !has_user_entry {
+            let content = crate::composition::trim_js(&snapshot.original_text);
+            let created_at = receipt
+                .message
+                .as_ref()
+                .and_then(|m| m["created_at"].as_str())
+                .map(str::to_owned)
+                .unwrap_or_else(|| chrono::Utc::now().to_rfc3339());
+            let mut entry = json!({
+                "provisional": true,
+                "id": Value::Null,
+                "task_id": receipt.task_id,
+                "kind": "user_message",
+                "content": content,
+                "created_at": created_at,
+                "origin": receipt
+                    .message
+                    .as_ref()
+                    .and_then(|m| m["origin"].as_str())
+                    .unwrap_or("user"),
+                "event": Value::Null,
+            });
+            if let Some(msg) = &receipt.message {
+                for field in ["continuation", "continuation_reason", "attachments"] {
+                    if !msg[field].is_null() {
+                        entry[field] = msg[field].clone();
+                    }
+                }
+            }
+            if let Some(display) = &snapshot.display_content {
+                entry["display_content"] = json!(display);
+            }
+            if snapshot.mode.as_deref() == Some("plan") {
+                entry["mode"] = json!("plan");
+            }
+            if let Some(reply) = &snapshot.references.reply {
+                entry["reply"] = reply.value();
+            }
+            if let Some(mentions) = &snapshot.references.mentions {
+                entry["mentions"] = mentions.value();
+            }
+            if let SendOrigin::FollowUpComposer(parent) = origin {
+                entry["follow_up_to"] = json!(parent);
+            }
+            self.entries.push(entry);
+            changed = true;
+        }
+        let mut task_obj = receipt.task.clone().or_else(|| {
+            (!room).then(|| {
+                json!({
+                    "id": receipt.task_id,
+                    "bot_id": conversation.bot,
+                    "status": "running",
+                })
+            })
+        });
+        if let Some(mut task) = task_obj.take()
+            && let Some(id) = task["id"].as_str().map(str::to_owned)
+        {
+            if room {
+                task["room"] = json!(conversation.bot);
+            }
+            let thread = if conversation.thread == crate::composition::SHARED_CHAT_THREAD {
+                ""
+            } else {
+                conversation.thread.as_str()
+            };
+            task["thread"] = json!(thread);
+            if !self.tasks.contains_key(&id) {
+                self.task_order.push(id.clone());
+            }
+            if self.tasks.get(&id) != Some(&task) {
+                self.tasks.insert(id, task);
+                changed = true;
+            }
+        }
+        changed
+    }
+
     fn path(&self, bot: &str, thread: Option<&str>, before: bool) -> Option<String> {
         let tab = thread
             .map(|value| format!("&thread={}", encode(value)))
@@ -364,7 +479,9 @@ impl Chat {
     }
 
     fn same_tab(&self, result: &Value) -> bool {
-        !self.body.is_object() || result["team_read"]["tab"] == self.body["team_read"]["tab"]
+        result["delta_only"] == true
+            || !self.body.is_object()
+            || result["team_read"]["tab"] == self.body["team_read"]["tab"]
     }
 
     fn accept(&mut self, result: Value, before: bool) -> Result<bool, String> {
@@ -379,6 +496,26 @@ impl Chat {
     /// Every live surface is included: task status/output, approval/question snapshots,
     /// reactions, tabs, Bot settings, catch-up state and forgotten-turn tombstones.
     fn unchanged(&self, result: &Value, before: bool) -> bool {
+        if result["delta_only"] == true {
+            return !before
+                && self.body.is_object()
+                && result["has_more"] != true
+                && result.list("entries").is_empty()
+                && result.list("forgotten").is_empty()
+                && result["next_cursor"].as_i64().unwrap_or(self.cursor) == self.cursor
+                && result["has_more"] == self.body["has_more"]
+                && result
+                    .get("memory_receipts")
+                    .and_then(Value::as_object)
+                    .is_none_or(|incoming| {
+                        incoming
+                            .iter()
+                            .all(|(k, v)| self.body["memory_receipts"].get(k) == Some(v))
+                    })
+                && result.list("tasks").iter().all(|task| {
+                    task["id"].as_str().and_then(|id| self.tasks.get(id)) == Some(task)
+                });
+        }
         !before
             && self.body.is_object()
             && result["has_more"] != true
@@ -419,11 +556,28 @@ impl Chat {
         let Value::Object(mut metadata) = result else {
             return Err("后台读取没有完成。".into());
         };
+        let is_delta_only = metadata.remove("delta_only") == Some(Value::Bool(true));
         let mut incoming = match metadata.remove("entries") {
             Some(Value::Array(entries)) => entries,
             _ => Vec::new(),
         };
         let had_incoming = !incoming.is_empty();
+        if !before && (self.cursor == 0 || had_incoming) {
+            let full_page = self.cursor == 0;
+            let confirmed_user_tasks: HashSet<&str> = incoming
+                .iter()
+                .filter(|e| e["kind"] == "user_message")
+                .filter_map(|e| e["task_id"].as_str())
+                .collect();
+            if full_page || !confirmed_user_tasks.is_empty() {
+                self.entries.retain(|entry| {
+                    entry["provisional"] != true
+                        || (!full_page
+                            && !confirmed_user_tasks
+                                .contains(entry["task_id"].as_str().unwrap_or("")))
+                });
+            }
+        }
         if had_incoming {
             // Normal pages have increasing, disjoint IDs. Only a replay needs to
             // walk the retained history. Keep the fallback for overlapping pages.
@@ -480,12 +634,28 @@ impl Chat {
                 if let Some(last) = self.entries.last_mut()
                     && delta_key(last).is_some_and(|key| delta_key(&entry) == Some(key))
                 {
-                    let text = "/event/data/event/delta/text";
-                    if let (Some(Value::String(kept)), Some(more)) = (
-                        last.pointer_mut(text),
-                        entry.pointer(text).and_then(Value::as_str),
-                    ) {
-                        kept.push_str(more);
+                    for field in [
+                        "/event/data/event/delta/text",
+                        "/event/data/event/delta/thinking",
+                    ] {
+                        if let Some(more) = entry.pointer(field).and_then(Value::as_str) {
+                            match last.pointer_mut(field) {
+                                Some(Value::String(kept)) => kept.push_str(more),
+                                Some(slot) if slot.is_null() => {
+                                    *slot = Value::String(more.to_owned());
+                                }
+                                None => {
+                                    let name = field.rsplit('/').next().unwrap();
+                                    if let Some(obj) = last
+                                        .pointer_mut("/event/data/event/delta")
+                                        .and_then(Value::as_object_mut)
+                                    {
+                                        obj.insert(name.to_owned(), Value::String(more.to_owned()));
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
                     }
                     if let Some(at) = entry.get_mut("created_at") {
                         last["created_at"] = at.take();
@@ -535,6 +705,23 @@ impl Chat {
             // Live cards and the forward cursor stay put while scrolling back.
             if let Some(receipts) = metadata.remove("memory_receipts") {
                 self.body["memory_receipts"] = receipts;
+            }
+        } else if is_delta_only {
+            if let Some(next_cursor) = metadata.remove("next_cursor") {
+                self.body["next_cursor"] = next_cursor;
+            }
+            if let Some(has_more) = metadata.remove("has_more") {
+                self.body["has_more"] = has_more;
+            }
+            if let Some(Value::Object(receipts)) = metadata.remove("memory_receipts") {
+                if !self.body["memory_receipts"].is_object() {
+                    self.body["memory_receipts"] = Value::Object(serde_json::Map::new());
+                }
+                if let Some(target) = self.body["memory_receipts"].as_object_mut() {
+                    for (key, value) in receipts {
+                        target.insert(key, value);
+                    }
+                }
             }
         } else {
             self.body = Value::Object(metadata);
@@ -705,17 +892,32 @@ impl ChatPoll {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct SendReceipt {
+    task_id: String,
+    message: Option<Value>,
+    task: Option<Value>,
+}
+
+impl PartialEq<&str> for SendReceipt {
+    fn eq(&self, other: &&str) -> bool {
+        self.task_id == *other
+    }
+}
+
 struct SendPoll {
     scope: Scope,
+    origin: SendOrigin,
+    snapshot: Option<crate::composition::SendSnapshot>,
     operation: u64,
     sent: Option<Event>,
     unsent: Option<Event>,
-    reply: mpsc::Receiver<Result<String, String>>,
+    reply: mpsc::Receiver<Result<SendReceipt, String>>,
 }
 
 /// One POST only. A read of the same author's receipt can resolve a lost
 /// response, but an empty success body must never clear the user's draft.
-fn send_message(api: &Api, request: HttpAction) -> Result<String, String> {
+fn send_message(api: &Api, request: HttpAction) -> Result<SendReceipt, String> {
     ensure_current(api, &request)?;
     let body = request.body.ok_or("消息格式无效")?;
     let key = body
@@ -747,7 +949,11 @@ fn send_message(api: &Api, request: HttpAction) -> Result<String, String> {
                     &chat.bot,
                 )
             {
-                return Ok(id.to_owned());
+                return Ok(SendReceipt {
+                    task_id: id.to_owned(),
+                    message: value.get("message").filter(|v| v.is_object()).cloned(),
+                    task: value.get("task").filter(|v| v.is_object()).cloned(),
+                });
             }
             genmubot_client_core::i18n::t("未收到有效回执，请先检查对话再重试。", &[])
         }
@@ -769,15 +975,22 @@ fn send_message(api: &Api, request: HttpAction) -> Result<String, String> {
             .as_str()
             .filter(|id| !id.trim().is_empty())
     {
-        return Ok(id.to_owned());
+        return Ok(SendReceipt {
+            task_id: id.to_owned(),
+            message: None,
+            task: None,
+        });
     }
     Err(error)
 }
 
 impl SendPoll {
+    #[allow(clippy::too_many_arguments)]
     fn start(
         pool: &WorkerPool,
         api: &Api,
+        origin: SendOrigin,
+        snapshot: Option<crate::composition::SendSnapshot>,
         operation: u64,
         request: HttpAction,
         sent: Option<Event>,
@@ -793,6 +1006,8 @@ impl SendPoll {
         });
         Self {
             scope,
+            origin,
+            snapshot,
             operation,
             sent,
             unsent,
@@ -800,7 +1015,7 @@ impl SendPoll {
         }
     }
 
-    fn reply(&self) -> Option<Result<String, String>> {
+    fn reply(&self) -> Option<Result<SendReceipt, String>> {
         match self.reply.try_recv() {
             Ok(reply) => Some(reply),
             Err(mpsc::TryRecvError::Empty) => None,
@@ -833,13 +1048,13 @@ fn finish_send(
     operation: u64,
     sent: Option<Event>,
     unsent: Option<Event>,
-    reply: Result<String, String>,
+    reply: Result<SendReceipt, String>,
 ) {
     match (&reply, sent, unsent) {
-        (Ok(task_id), Some(Event::WidgetSent { scope, key, .. }), _) => emit(Event::WidgetSent {
+        (Ok(receipt), Some(Event::WidgetSent { scope, key, .. }), _) => emit(Event::WidgetSent {
             scope,
             key,
-            task_id: Some(task_id.clone()),
+            task_id: Some(receipt.task_id.clone()),
         }),
         (Ok(_), Some(event), _) => emit(event),
         (Err(error), Some(Event::WidgetSent { scope, key, .. }), _) => emit(Event::WidgetFailed {
@@ -1871,11 +2086,35 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
         };
         let send = self.sending.take().unwrap();
         if mutation_api(&self.api, send.scope.session).is_ok() {
+            let active_conversation = self.selected.as_deref()
+                == Some(send.scope.conversation.bot.as_str())
+                && self.thread.as_deref().unwrap_or_default() == send.scope.conversation.thread;
+            if active_conversation
+                && let (Ok(receipt), Some(snapshot)) = (&reply, send.snapshot.as_ref())
+                && self.chat.hydrate_sent(
+                    &send.scope.conversation,
+                    self.selected_is_room,
+                    &send.origin,
+                    snapshot,
+                    receipt,
+                )
+            {
+                let bot = send.scope.conversation.bot.clone();
+                self.emit(Event::ChatPrepared {
+                    view: self.chat_view,
+                    bot: bot.clone(),
+                    thread: self.thread.clone(),
+                    prepared: Box::new(self.chat.prepare(
+                        &bot,
+                        self.thread.as_deref(),
+                        self.selected_is_room,
+                    )),
+                });
+            }
             finish_send(&self.emit, send.operation, send.sent, send.unsent, reply);
             self.invalidate_lists();
-            if self.selected.as_deref() == Some(send.scope.conversation.bot.as_str())
-                && self.thread.as_deref().unwrap_or_default() == send.scope.conversation.thread
-            {
+            if active_conversation {
+                ChatPoll::discard_live(&mut self.chat_poll);
                 self.next_chat = Instant::now();
             }
         } else {
@@ -2484,7 +2723,8 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
             text: unsent_text.clone(),
             references: unsent_refs.clone(),
         };
-        let mut sent_event = Some(match origin {
+        let hydration_snapshot = snapshot.clone();
+        let mut sent_event = Some(match &origin {
             SendOrigin::Composer
             | SendOrigin::QueuedComposer
             | SendOrigin::FollowUpComposer(_)
@@ -2515,6 +2755,8 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
             Ok(SendPoll::start(
                 &self.poll_pool,
                 client,
+                origin,
+                Some(hydration_snapshot),
                 operation,
                 request,
                 sent_event.take(),
@@ -2562,6 +2804,8 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
             Ok(SendPoll::start(
                 &self.poll_pool,
                 client,
+                SendOrigin::Composer,
+                None,
                 operation,
                 request,
                 None,
@@ -3531,8 +3775,11 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
                             Ok(ConditionalGet::Modified { value: page, etag }) => {
                                 match self.chat.accept(page, false) {
                                     Ok(changed) => {
-                                        let next_path =
-                                            self.chat.path(&bot, self.thread.as_deref(), false);
+                                        let next_path = self.chat.live_path(
+                                            &bot,
+                                            self.thread.as_deref(),
+                                            self.selected_is_room,
+                                        );
                                         if next_path.as_deref() == Some(path.as_str()) {
                                             self.chat.live_etag = etag.map(|tag| (path, tag));
                                         } else {
@@ -3608,7 +3855,9 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
         if self.chat_poll.is_none()
             && Instant::now() >= self.next_chat
             && let Some(client) = self.api.as_ref()
-            && let Some(path) = self.chat.path(&bot, self.thread.as_deref(), false)
+            && let Some(path) =
+                self.chat
+                    .live_path(&bot, self.thread.as_deref(), self.selected_is_room)
         {
             let etag = (self.chat_failures == 0)
                 .then(|| {
@@ -6068,6 +6317,151 @@ mod etag_tests {
                 "/api/bots/alpha/chat?after=5".into(),
                 Some(r#"W/"after-5""#.into())
             )
+        );
+    }
+
+    #[test]
+    fn post_hydration_and_delta_only_polling_preserve_metadata_and_merge_receipts() {
+        let mut chat = Chat::default();
+        chat.merge(
+            json!({
+                "entries": [
+                    {"id": 5, "kind": "user_message", "task_id": "t-old", "content": "Hello"}
+                ],
+                "tasks": [
+                    {"id": "t-old", "bot_id": "alpha", "status": "completed"}
+                ],
+                "next_cursor": 5,
+                "has_more": false,
+                "bot": {"id": "alpha", "name": "Alpha"},
+                "threads": [{"id": "notes", "title": "Notes"}],
+                "actions": [{"id": "act-1", "status": "resolved"}],
+                "reactions": [{"entry_id": 5, "emoji": "👍"}],
+                "queued": [],
+                "background": {"active": 0},
+                "follow_up": null,
+                "supplement_task": null,
+                "memory_receipts": {"t-old": {"memory_updated": true}}
+            }),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            chat.live_path("alpha", None, false).as_deref(),
+            Some("/bots/alpha/chat?after=5")
+        );
+
+        // Direct POST /messages hydration inserts provisional user entry + running task immediately.
+        let scope = crate::composition::Scope::new(1, "alpha", None);
+        let snapshot = crate::composition::SendSnapshot::capture(
+            scope.clone(),
+            "Stream fast",
+            &[],
+            Default::default(),
+            Default::default(),
+        )
+        .unwrap();
+        let receipt = SendReceipt {
+            task_id: "t-fast".into(),
+            message: Some(json!({
+                "id": 6,
+                "kind": "user_message",
+                "task_id": "t-fast",
+                "content": "Stream fast"
+            })),
+            task: Some(json!({
+                "id": "t-fast",
+                "bot_id": "alpha",
+                "status": "running"
+            })),
+        };
+        assert!(chat.hydrate_sent(
+            &scope.conversation,
+            false,
+            &SendOrigin::Composer,
+            &snapshot,
+            &receipt,
+        ));
+        let prepared = chat.prepare("alpha", None, false);
+        assert!(prepared.running);
+        assert!(
+            prepared
+                .messages
+                .iter()
+                .any(|m| m["role"] == "user" && m["text"] == "Stream fast")
+        );
+        // Active running task switches live polling path to delta_only=true.
+        assert_eq!(
+            chat.live_path("alpha", None, false).as_deref(),
+            Some("/bots/alpha/chat?after=5&delta_only=true")
+        );
+
+        // Ingest delta_only=true incremental response: preserves body metadata & merges memory_receipts.
+        chat.merge(
+            json!({
+                "delta_only": true,
+                "entries": [
+                    {"id": 6, "kind": "user_message", "task_id": "t-fast", "content": "Stream fast"},
+                    {"id": 7, "kind": "task_event", "task_id": "t-fast",
+                     "event": {"kind": "output", "data": {"type": "stream_event",
+                         "event": {"type": "content_block_delta", "index": 0,
+                             "delta": {"type": "thinking_delta", "thinking": "Checking cache"}}}}},
+                    {"id": 8, "kind": "task_event", "task_id": "t-fast",
+                     "event": {"kind": "output", "data": {"type": "stream_event",
+                         "event": {"type": "content_block_delta", "index": 0,
+                             "delta": {"type": "thinking_delta", "thinking": " hit"}}}}}
+                ],
+                "tasks": [
+                    {"id": "t-fast", "bot_id": "alpha", "status": "running"}
+                ],
+                "next_cursor": 8,
+                "has_more": false,
+                "memory_receipts": {"t-fast": {"memory_updated": true}}
+            }),
+            false,
+        )
+        .unwrap();
+        assert_eq!(chat.cursor, 8);
+        assert_eq!(chat.body["bot"]["name"], "Alpha");
+        assert_eq!(chat.body["threads"][0]["id"], "notes");
+        assert_eq!(chat.body["actions"][0]["id"], "act-1");
+        assert_eq!(chat.body["reactions"][0]["emoji"], "👍");
+        assert_eq!(
+            chat.body["memory_receipts"]["t-old"]["memory_updated"],
+            true
+        );
+        assert_eq!(
+            chat.body["memory_receipts"]["t-fast"]["memory_updated"],
+            true
+        );
+        // Provisional entry was replaced cleanly without duplicating user_message #6.
+        let user_fast_count = chat
+            .entries
+            .iter()
+            .filter(|e| e["kind"] == "user_message" && e["task_id"] == "t-fast")
+            .count();
+        assert_eq!(user_fast_count, 1);
+
+        // Once the server omits delta_only on completion, full metadata replacement resumes.
+        chat.merge(
+            json!({
+                "entries": [],
+                "tasks": [
+                    {"id": "t-fast", "bot_id": "alpha", "status": "completed"}
+                ],
+                "next_cursor": 8,
+                "has_more": false,
+                "bot": {"id": "alpha", "name": "Alpha"},
+                "threads": [],
+                "actions": [],
+                "reactions": []
+            }),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            chat.live_path("alpha", None, false).as_deref(),
+            Some("/bots/alpha/chat?after=8")
         );
     }
 }

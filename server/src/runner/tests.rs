@@ -937,6 +937,112 @@ async fn owner_hosts_strip_scheme_and_port_and_add_addresses() {
     }
     assert!(!hosts.iter().any(|host| host == "["));
 }
+
+#[tokio::test]
+async fn owner_hosts_cache_reuses_hits_for_300s_and_empty_failures_for_30s() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    assert_eq!(warm_pool::MAX_ENTRIES, 8);
+    assert_eq!(warm_pool::IDLE_TTL, Duration::from_secs(900));
+
+    let cache = std::sync::Mutex::new(std::collections::HashMap::new());
+    let calls = AtomicUsize::new(0);
+    let t0 = std::time::Instant::now();
+
+    // IP literals short-circuit without touching the resolver.
+    let ip_res = resolve_owner_host_with(
+        &cache,
+        || t0,
+        "127.0.0.1",
+        |_| async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            vec!["unexpected".into()]
+        },
+    )
+    .await;
+    assert_eq!(ip_res, vec!["127.0.0.1"]);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    // Hit entry cached for 300s: turn 2 within TTL skips DNS lookup completely.
+    let hit1 = resolve_owner_host_with(
+        &cache,
+        || t0,
+        "Api.Example.test",
+        |_| async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            vec!["203.0.113.10".into(), "203.0.113.10".into()]
+        },
+    )
+    .await;
+    assert_eq!(hit1, vec!["203.0.113.10"]);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let hit2 = resolve_owner_host_with(
+        &cache,
+        || t0 + Duration::from_secs(299),
+        "api.example.test",
+        |_| async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            vec!["203.0.113.99".into()]
+        },
+    )
+    .await;
+    assert_eq!(hit2, vec!["203.0.113.10"]);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // After 300s TTL expires, resolver runs again.
+    let hit3 = resolve_owner_host_with(
+        &cache,
+        || t0 + Duration::from_secs(301),
+        "api.example.test",
+        |_| async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            vec!["203.0.113.99".into()]
+        },
+    )
+    .await;
+    assert_eq!(hit3, vec!["203.0.113.99"]);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    // Empty failure cached for 30s, then retried after 30s.
+    let miss1 = resolve_owner_host_with(
+        &cache,
+        || t0,
+        "offline.invalid",
+        |_| async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Vec::new()
+        },
+    )
+    .await;
+    assert!(miss1.is_empty());
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+    let miss2 = resolve_owner_host_with(
+        &cache,
+        || t0 + Duration::from_secs(29),
+        "offline.invalid",
+        |_| async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            vec!["198.51.100.1".into()]
+        },
+    )
+    .await;
+    assert!(miss2.is_empty());
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+    let recovered = resolve_owner_host_with(
+        &cache,
+        || t0 + Duration::from_secs(31),
+        "offline.invalid",
+        |_| async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            vec!["198.51.100.1".into()]
+        },
+    )
+    .await;
+    assert_eq!(recovered, vec!["198.51.100.1"]);
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+}
 #[test]
 fn a_chosen_model_stays_in_single_arguments_and_keeps_the_walls() {
     let a = crate::solo_app();

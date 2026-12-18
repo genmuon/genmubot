@@ -5,6 +5,8 @@ use std::sync::Arc;
 
 use super::*;
 
+mod highlight;
+
 type StateAction<S> = Rc<dyn Fn(&mut S)>;
 
 pub(crate) use crate::content_host::CodePreviewKind;
@@ -109,22 +111,51 @@ impl CodeBlock {
     }
 
     /// `message_key` names the reply the block is in, so a fold or copy holds as it streams.
-    pub(super) fn markdown(&self, s: &State, k: &Kit, message_key: Option<&str>) -> El {
+    pub(super) fn markdown(
+        &self,
+        s: &State,
+        k: &Kit,
+        message_key: Option<&str>,
+        streaming: bool,
+    ) -> El {
         let block = Self {
             scope: message_key.map(str::to_owned),
             ..self.clone()
         };
         let held = self.source.clone();
+        let fold_id = block.fold_key();
+        let open_key = format!("{fold_id}:open");
+        let closed_key = format!("{fold_id}:closed");
         let collapsible = self.lines > COLLAPSE_THRESHOLD;
-        let default_collapsed = collapsible && !s.developer;
-        let collapsed = default_collapsed != s.collapsed_code.contains(&block.fold_key());
+        let collapsed = if !collapsible {
+            false
+        } else if s.collapsed_code.contains(&closed_key) {
+            true
+        } else if s.collapsed_code.contains(&open_key) {
+            false
+        } else if s.collapsed_code.contains(&fold_id) {
+            s.developer
+        } else {
+            !streaming && !s.developer
+        };
         let copied = s.copied(&block.copy_key());
+        let next_collapsed = !collapsed;
+        let on_fold: StateAction<State> = Rc::new(move |s: &mut State| {
+            let settled_default = !s.developer;
+            if !streaming && next_collapsed == settled_default {
+                s.collapsed_code.remove(&open_key);
+                s.collapsed_code.remove(&closed_key);
+                s.collapsed_code.remove(&fold_id);
+            } else {
+                s.set_collapsed_code_override(&fold_id, next_collapsed);
+            }
+        });
         block
             .copied(copied)
             .wrap(s.code_wrap)
             .collapsible(collapsible, collapsed)
             .sunken()
-            .build(k)
+            .build_with_fold(k, on_fold)
             .on_secondary_press(move |s: &mut State, at, tx| {
                 let target = match super::context_menu::selection(tx) {
                     Some(text) => super::context_menu::Target::Text(text),
@@ -167,8 +198,17 @@ impl CodeBlock {
         }
         self
     }
+    #[cfg(test)]
     pub(crate) fn build(self, k: &Kit) -> El {
         let fold_id = self.fold_key();
+        self.build_with_fold(
+            k,
+            Rc::new(move |s: &mut State| {
+                s.toggle_collapsed_code(fold_id.clone());
+            }),
+        )
+    }
+    fn build_with_fold(self, k: &Kit, on_fold: StateAction<State>) -> El {
         let copy_id = self.copy_key();
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         let preview_action = preview_kind(&self.language).map(|kind| {
@@ -197,9 +237,7 @@ impl CodeBlock {
             Some(Rc::new(|s: &mut State| {
                 s.code_wrap = !s.code_wrap;
             })),
-            Some(Rc::new(move |s: &mut State| {
-                s.toggle_collapsed_code(fold_id.clone());
-            })),
+            Some(on_fold),
             preview_action,
         )
     }
@@ -275,6 +313,13 @@ impl CodeBlock {
             .on_press(move |s: &mut S| open(s))
         });
 
+        let displayed = if is_collapsed {
+            collapsed_preview(&self.source)
+        } else {
+            self.source.to_string()
+        };
+        let spans = highlight::highlight_spans(&self.language, &displayed, k);
+
         let bar = row()
             .min_h(24.0)
             .py(2.0)
@@ -336,25 +381,26 @@ impl CodeBlock {
                     .on_press(move |s: &mut S, tx: &mut rune::Tx| on_copy(s, &copied, tx)),
             );
 
-        let displayed = if is_collapsed {
-            collapsed_preview(&self.source)
-        } else {
-            self.source.to_string()
-        };
         let body = if self.wrap {
-            let code = text(displayed)
+            let mut code = text(displayed)
                 .font(mono)
                 .color(k.c.text_base)
                 .min_w(0.0)
                 .grow(1.0)
                 .wrap_anywhere()
                 .selectable(true);
+            if !spans.is_empty() {
+                code = code.spans(spans);
+            }
             row().w_full().min_w(0.0).px(10.0).py(8.0).child(code)
         } else {
-            let code = text(displayed)
+            let mut code = text(displayed)
                 .font(mono)
                 .color(k.c.text_base)
                 .selectable(true);
+            if !spans.is_empty() {
+                code = code.spans(spans);
+            }
             row().min_w(0.0).scroll_x().px(10.0).py(8.0).child(code)
         };
 
@@ -614,19 +660,12 @@ mod tests {
                     assert_ne!(folded, rt.find("code-fold-1").is_some());
                     folded
                 };
-                assert_eq!(folded(&rt), !developer);
+                // Streaming blocks stay expanded by default in both normal and developer modes.
+                assert!(!folded(&rt));
                 if toggled {
-                    click(
-                        &mut rt,
-                        if developer {
-                            "code-fold-1"
-                        } else {
-                            "code-expand-1"
-                        },
-                    );
+                    click(&mut rt, "code-fold-1");
                 }
-                let chosen = !developer ^ toggled;
-                assert_eq!(folded(&rt), chosen);
+                assert_eq!(folded(&rt), toggled);
                 click(&mut rt, "code-copy-1");
                 let choices = rt.state.collapsed_code.clone();
                 assert_eq!(choices.len(), usize::from(toggled));
@@ -639,14 +678,15 @@ mod tests {
                     let at = format!(
                         "developer {developer}, toggled {toggled}, {lines} lines, done {done}"
                     );
-                    assert_eq!(folded(&rt), chosen, "{at}");
+                    let expected_folded = if toggled { true } else { done && !developer };
+                    assert_eq!(folded(&rt), expected_folded, "{at}");
                     let newest = format!("line_{lines} ");
                     let shown = rt
                         .elements()
                         .iter()
                         .filter_map(|e| e.text.as_deref())
                         .any(|t| t.contains(&newest));
-                    assert_eq!(shown, !chosen, "{at}");
+                    assert_eq!(shown, !expected_folded, "{at}");
                     assert_eq!(rt.state.collapsed_code, choices, "{at}");
                     let copy = rt
                         .elements()
@@ -795,5 +835,76 @@ mod tests {
         {
             assert!(rt.find("code-preview-m0").is_none());
         }
+    }
+
+    #[test]
+    fn lexical_syntax_highlighter_colors_supported_languages_and_falls_back_cleanly() {
+        let dark = crate::theme::kit(true);
+        let light = crate::theme::kit(false);
+
+        let samples = [
+            (
+                "rust",
+                "// comment with UTF-8 😀\npub fn parse<'a>(s: &'a str) -> Option<u32> {\n    let ch = 'x';\n    let raw = r#\"hello\"#;\n    Some(42)\n}",
+            ),
+            (
+                "tsx",
+                "// tsx sample\nexport async function run(n: number): Promise<string> {\n  return `val-${n}`;\n}",
+            ),
+            (
+                "json",
+                "{\n  \"delta_only\": true,\n  \"cursor\": 42,\n  \"msg\": \"ok\"\n}",
+            ),
+            (
+                "python",
+                "# note\n@cache\ndef compute(x: int) -> str:\n    return f\"item-{x}\"\n",
+            ),
+            (
+                "sql",
+                "-- query\nSELECT id, name FROM users WHERE active = TRUE LIMIT 10;",
+            ),
+            (
+                "html",
+                "<!-- banner -->\n<div class=\"card\" data-id=\"7\">Hi</div>",
+            ),
+            ("toml", "[package]\nname = \"demo\"\nversion = \"1.0.0\"\n"),
+            ("yaml", "services:\n  - name: api\n    port: 8080\n"),
+            (
+                "zsh",
+                "# run\nexport PORT=8080\nif [ -n \"$PORT\" ]; then echo 1; fi",
+            ),
+            (
+                "css",
+                "@media (min-width: 600px) { .card { color: #ff8800; } }",
+            ),
+            ("go", "package main\nfunc main() { var count int = 7 }"),
+            ("swift", "struct Item { let id: Int = 1 }"),
+            ("cpp", "/* block */ int main() { return 0; }"),
+        ];
+
+        for (lang, src) in samples {
+            let dark_spans = highlight::highlight_spans(lang, src, &dark);
+            let light_spans = highlight::highlight_spans(lang, src, &light);
+            assert!(!dark_spans.is_empty(), "expected spans for {lang}");
+            assert_eq!(dark_spans.len(), light_spans.len(), "parity for {lang}");
+            for span in dark_spans.iter().chain(light_spans.iter()) {
+                let start = span.start as usize;
+                let end = span.end as usize;
+                assert!(start < end, "{lang}: empty span");
+                assert!(end <= src.len(), "{lang}: out of bounds");
+                assert!(src.is_char_boundary(start), "{lang}: start boundary");
+                assert!(src.is_char_boundary(end), "{lang}: end boundary");
+            }
+        }
+
+        // JSON keys and JSON string values use distinct theme colors.
+        let json_src = "{\"key\": \"value\"}";
+        let json_spans = highlight::highlight_spans("json", json_src, &dark);
+        assert_eq!(json_spans.len(), 2);
+        assert_ne!(json_spans[0].color, json_spans[1].color);
+
+        // Unknown or empty languages fall back cleanly with zero spans.
+        assert!(highlight::highlight_spans("plaintext", "hello world 123", &dark).is_empty());
+        assert!(highlight::highlight_spans("", "fn main() {}", &dark).is_empty());
     }
 }

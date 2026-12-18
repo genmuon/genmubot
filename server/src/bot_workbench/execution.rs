@@ -13,6 +13,10 @@ const HANDOFF_PART_MIN: usize = 1024;
 /// A sent prompt can hold a 32,000-byte selection before the message and its file list after it.
 /// A longer prompt keeps its head and tail, so one turn cannot push every older one out.
 const HANDOFF_PROMPT_MAX: usize = 16 * 1024;
+/// Compact per-turn tool activity line budget inside `<previous_conversation>`.
+const HANDOFF_TOOL_SUMMARY_MAX: usize = 480;
+/// Maximum character length for a single file path, query, or command argument in a tool summary.
+const HANDOFF_TOOL_ARG_CHARS: usize = 80;
 
 /// A turn its owner deleted, which the Bot is to forget. One sent again after it failed only left
 /// the chat (`messages::retried`): the Bot goes on in the session that holds it.
@@ -123,6 +127,400 @@ pub(crate) fn recovery(c: &Connection, tasks: &[String]) -> rusqlite::Result<Str
     Ok(format!("上轮进度（仅作记录，计划不代表执行成功）。继续时先核对回执，更新未完成的步骤，不要重复提交或重试结果不明的写入。\n{}\n", clip(&snapshot.to_string(), 6144)))
 }
 
+fn unwrap_shell_command(command: &str) -> &str {
+    let command = command.trim();
+    for prefix in ["/bin/zsh -lc ", "/bin/bash -lc ", "zsh -lc ", "bash -lc "] {
+        if let Some(rest) = command.strip_prefix(prefix) {
+            if let Some(inner) = rest
+                .strip_prefix('\'')
+                .and_then(|s| s.strip_suffix('\''))
+                .or_else(|| rest.strip_prefix('"').and_then(|s| s.strip_suffix('"')))
+            {
+                return inner.trim();
+            }
+        }
+    }
+    command
+}
+
+fn has_sensitive_command_token(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    for needle in [
+        "authorization:",
+        "bearer ",
+        "api_key=",
+        "apikey=",
+        "secret=",
+        "password=",
+        "passwd=",
+        "token=",
+        "--token",
+        "--api-key",
+        "--password",
+        "--secret",
+        "ghp_",
+        "ghs_",
+        "github_pat_",
+        "sk-",
+        "akia",
+    ] {
+        if lower.contains(needle) {
+            return true;
+        }
+    }
+    // Scrub URLs carrying userinfo credentials (`scheme://user:pass@host`).
+    if let Some((_, rest)) = lower.split_once("://") {
+        let authority = rest.split(['/', '?', '#', ' ']).next().unwrap_or("");
+        if authority.contains('@') {
+            return true;
+        }
+    }
+    false
+}
+
+fn sanitize_handoff_tool_name(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || super::plan_tool(trimmed) {
+        return None;
+    }
+    let stripped = if let Some(rest) = trimmed.strip_prefix("mcp__genmubot__") {
+        rest.to_owned()
+    } else if let Some(rest) = trimmed.strip_prefix("mcp__") {
+        match rest.split_once("__") {
+            Some((server, tool)) if !server.is_empty() && !tool.is_empty() => {
+                format!("{server}.{tool}")
+            }
+            _ => rest.to_owned(),
+        }
+    } else {
+        trimmed.to_owned()
+    };
+    if stripped.is_empty()
+        || stripped.len() > 40
+        || stripped == "todo_list"
+        || stripped == crate::approvals::permission::TOOL
+        || !stripped
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
+    {
+        return None;
+    }
+    Some(stripped)
+}
+
+fn sanitize_handoff_arg(raw: &str, max_chars: usize, keep_tail: bool) -> Option<String> {
+    if raw.contains("[REDACTED") || crate::chat_secrets::contains(raw.as_bytes()) {
+        return None;
+    }
+    let scrubbed = crate::upgrade::without_secrets(raw);
+    let scrubbed = crate::bridge_extras::redact_bearer_and_oauth_tokens(&scrubbed);
+    if scrubbed.contains("[REDACTED") || crate::chat_secrets::contains(scrubbed.as_bytes()) {
+        return None;
+    }
+    let first_line = scrubbed
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    let collapsed: String = first_line
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    let safe = collapsed.replace("</previous_conversation>", "");
+    let safe = safe.trim();
+    if safe.is_empty() {
+        return None;
+    }
+    let count = safe.chars().count();
+    Some(if count <= max_chars {
+        safe.to_owned()
+    } else if keep_tail {
+        let keep = max_chars.saturating_sub(1);
+        format!("…{}", safe.chars().skip(count - keep).collect::<String>())
+    } else {
+        let keep = max_chars.saturating_sub(1);
+        format!("{}…", safe.chars().take(keep).collect::<String>())
+    })
+}
+
+fn parse_tool_input(raw: &Value) -> Value {
+    match raw {
+        Value::String(s) => serde_json::from_str(s).unwrap_or(Value::Null),
+        other => other.clone(),
+    }
+}
+
+fn push_unique_call(calls: &mut Vec<String>, seen: &mut HashSet<String>, entry: String) {
+    if seen.insert(entry.clone()) {
+        calls.push(entry);
+    }
+}
+
+fn collect_tool_call_entries(
+    raw_name: &str,
+    input: &Value,
+    calls: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+) {
+    let Some(name) = sanitize_handoff_tool_name(raw_name) else {
+        return;
+    };
+    let text = |key: &str| input[key].as_str().filter(|s| !s.trim().is_empty());
+
+    if let Some(paths) = input["paths"].as_array() {
+        let mut added = false;
+        for path in paths.iter().take(4).filter_map(Value::as_str) {
+            if let Some(arg) = sanitize_handoff_arg(path, HANDOFF_TOOL_ARG_CHARS, true) {
+                push_unique_call(calls, seen, format!("{name}({arg})"));
+                added = true;
+            }
+        }
+        if added {
+            return;
+        }
+    }
+
+    if let Some(connector) = text("connector") {
+        let target = text("path")
+            .map(|p| p.split('?').next().unwrap_or(p))
+            .or_else(|| text("tool"));
+        let combined = [Some(connector), text("method"), target]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let item = match sanitize_handoff_arg(&combined, HANDOFF_TOOL_ARG_CHARS, false) {
+            Some(arg) => format!("{name}({arg})"),
+            None => name,
+        };
+        push_unique_call(calls, seen, item);
+        return;
+    }
+
+    for key in [
+        "file_path",
+        "filePath",
+        "notebook_path",
+        "path",
+        "AbsolutePath",
+        "TargetFile",
+    ] {
+        if let Some(raw_path) = text(key) {
+            let item = match sanitize_handoff_arg(raw_path, HANDOFF_TOOL_ARG_CHARS, true) {
+                Some(arg) => format!("{name}({arg})"),
+                None => name,
+            };
+            push_unique_call(calls, seen, item);
+            return;
+        }
+    }
+
+    let raw_cmd = match &input["command"] {
+        Value::Array(words) => Some(
+            words
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(" "),
+        ),
+        other => other
+            .as_str()
+            .or_else(|| text("CommandLine"))
+            .or_else(|| text("cmd"))
+            .map(str::to_owned),
+    };
+    if let Some(cmd) = raw_cmd.filter(|c| !c.trim().is_empty()) {
+        let unwrapped = unwrap_shell_command(&cmd);
+        let item = if has_sensitive_command_token(unwrapped) {
+            let exe = unwrapped.split_whitespace().next().unwrap_or("");
+            match sanitize_handoff_arg(exe, 32, false) {
+                Some(arg) if !has_sensitive_command_token(&arg) => format!("{name}({arg})"),
+                _ => name,
+            }
+        } else {
+            match sanitize_handoff_arg(unwrapped, HANDOFF_TOOL_ARG_CHARS, false) {
+                Some(arg) => format!("{name}({arg})"),
+                None => name,
+            }
+        };
+        push_unique_call(calls, seen, item);
+        return;
+    }
+
+    for key in ["pattern", "query", "repo", "url", "bot", "topic", "target"] {
+        if let Some(val) = text(key) {
+            let val = if key == "url" {
+                if has_sensitive_command_token(val) {
+                    continue;
+                }
+                val.split('?').next().unwrap_or(val)
+            } else {
+                val
+            };
+            if let Some(arg) = sanitize_handoff_arg(val, HANDOFF_TOOL_ARG_CHARS, false) {
+                push_unique_call(calls, seen, format!("{name}({arg})"));
+                return;
+            }
+        }
+    }
+
+    push_unique_call(calls, seen, name);
+}
+
+/// Extracts a compact 1-2 line tool activity summary (<= 480 bytes) from a historical turn's
+/// persisted `output` events so a cross-engine handoff retains inspected/edited files, searches,
+/// commands, and error counts without leaking raw outputs or secrets.
+fn turn_tool_summary(c: &Connection, task: &str) -> rusqlite::Result<String> {
+    let mut stmt = c.prepare_cached(
+        "SELECT data FROM events
+         WHERE task_id=?1 AND kind='output'
+           AND json_extract(data,'$.type') IN ('assistant','user','item.started','item.completed')
+         ORDER BY id ASC LIMIT 400",
+    )?;
+    let mut rows = stmt.query([task])?;
+    let mut calls: Vec<String> = Vec::new();
+    let mut seen_calls: HashSet<String> = HashSet::new();
+    let mut seen_items: HashSet<String> = HashSet::new();
+    let mut error_count: usize = 0;
+
+    while let Some(row) = rows.next()? {
+        let Ok(v) = serde_json::from_str::<Value>(row.get_ref(0)?.as_str()?) else {
+            continue;
+        };
+        match v["type"].as_str() {
+            Some("assistant") => {
+                if let Some(blocks) = v["message"]["content"].as_array() {
+                    for b in blocks {
+                        if matches!(b["type"].as_str(), Some("tool_use" | "server_tool_use")) {
+                            let name = b["name"].as_str().unwrap_or("");
+                            let input = parse_tool_input(&b["input"]);
+                            collect_tool_call_entries(name, &input, &mut calls, &mut seen_calls);
+                        }
+                    }
+                }
+            }
+            Some("user") => {
+                if let Some(blocks) = v["message"]["content"].as_array() {
+                    for b in blocks {
+                        if b["type"] == "tool_result" && b["is_error"] == true {
+                            error_count += 1;
+                        }
+                    }
+                }
+            }
+            Some(kind @ ("item.started" | "item.completed")) => {
+                let item = &v["item"];
+                let is_completed = kind == "item.completed";
+                let first_time_item = item["id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .is_none_or(|id| seen_items.insert(id.to_owned()));
+                match item["type"].as_str() {
+                    Some("command_execution") => {
+                        if first_time_item {
+                            collect_tool_call_entries(
+                                "run_command",
+                                &json!({ "command": item["command"] }),
+                                &mut calls,
+                                &mut seen_calls,
+                            );
+                        }
+                        if is_completed
+                            && (matches!(item["status"].as_str(), Some("failed" | "declined"))
+                                || item["exit_code"].as_i64().is_some_and(|code| code != 0))
+                        {
+                            error_count += 1;
+                        }
+                    }
+                    Some("file_change") => {
+                        if first_time_item {
+                            if let Some(changes) = item["changes"].as_array() {
+                                for ch in changes.iter().take(6) {
+                                    let tool = match ch["kind"].as_str() {
+                                        Some("delete") => "delete_file",
+                                        Some("add") => "write_file",
+                                        _ => "edit_file",
+                                    };
+                                    collect_tool_call_entries(
+                                        tool,
+                                        &json!({ "path": ch["path"] }),
+                                        &mut calls,
+                                        &mut seen_calls,
+                                    );
+                                }
+                            }
+                        }
+                        if is_completed && item["status"] == "failed" {
+                            error_count += 1;
+                        }
+                    }
+                    Some("mcp_tool_call") => {
+                        if first_time_item {
+                            let name = item["tool"].as_str().unwrap_or("");
+                            let args = parse_tool_input(&item["arguments"]);
+                            collect_tool_call_entries(name, &args, &mut calls, &mut seen_calls);
+                        }
+                        if is_completed && (item["status"] == "failed" || !item["error"].is_null())
+                        {
+                            error_count += 1;
+                        }
+                    }
+                    Some("web_search") if first_time_item => {
+                        collect_tool_call_entries(
+                            "web_search",
+                            &json!({ "query": item["query"] }),
+                            &mut calls,
+                            &mut seen_calls,
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if calls.is_empty() {
+        return Ok(String::new());
+    }
+
+    let err_line = match error_count {
+        0 => String::new(),
+        1 => "\nTool status: 1 tool call errored".to_owned(),
+        n => format!("\nTool status: {n} tool calls errored"),
+    };
+    let line_budget = HANDOFF_TOOL_SUMMARY_MAX.saturating_sub(err_line.len());
+    let mut out = String::from("Tools: ");
+    for (idx, call) in calls.iter().enumerate() {
+        let sep = if idx == 0 { "" } else { ", " };
+        let remaining_after = calls.len() - (idx + 1);
+        let more_reserve = if remaining_after > 0 {
+            format!(", +{remaining_after} more").len()
+        } else {
+            0
+        };
+        if out.len() + sep.len() + call.len() + more_reserve > line_budget {
+            let omitted = calls.len() - idx;
+            if idx > 0 && out.len() + format!(", +{omitted} more").len() <= line_budget {
+                out.push_str(&format!(", +{omitted} more"));
+            } else if idx == 0 {
+                let avail = line_budget.saturating_sub(out.len());
+                out.push_str(&clip(call, avail.saturating_sub(3)));
+            }
+            break;
+        }
+        out.push_str(sep);
+        out.push_str(call);
+    }
+    out.push_str(&err_line);
+    if out.len() > HANDOFF_TOOL_SUMMARY_MAX {
+        out.truncate(out.floor_char_boundary(HANDOFF_TOOL_SUMMARY_MAX));
+    }
+    Ok(out)
+}
+
 /// Each turn as the Bot was sent it, with its files, quotes and author. Newest turns win and stay
 /// whole; only the oldest one that fits is cut. The engine taking over gets them as background,
 /// not as requests. Deleted turns are left out.
@@ -215,13 +613,23 @@ fn handed_off(
         // Known limit: the label names the turn above, which is another one when a message
         // queued during that turn sorts between them or the budget leaves that turn out.
         let follow_up = row.get::<_, bool>("follow_up")?;
+        let tools_line = if follow_up {
+            String::new()
+        } else {
+            let summary = turn_tool_summary(c, &id)?;
+            if summary.is_empty() {
+                String::new()
+            } else {
+                format!("{summary}\n")
+            }
+        };
         let render = |prompt: &str, reply: &str| {
             if follow_up {
                 format!("{state}用户（上一轮进行中的补充，已并入上面那一轮）：{prompt}\n\n")
             } else if status == "failed" {
-                format!("{state}用户：{prompt}\n助手（出错）：{reply}\n\n")
+                format!("{state}用户：{prompt}\n{tools_line}助手（出错）：{reply}\n\n")
             } else {
-                format!("{state}用户：{prompt}\n助手：{reply}\n\n")
+                format!("{state}用户：{prompt}\n{tools_line}助手：{reply}\n\n")
             }
         };
         let turn = render(&prompt, &reply);

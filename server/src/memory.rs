@@ -157,7 +157,7 @@ pub(crate) fn guide(name: &str, projects: Option<&FsPath>) -> String {
 - 说给用户的每句话都用用户的语言，做事中途的也一样，不要中英混着说。像熟悉的同事一样说人话，不打官腔。
 - 先给答案或结论，再说依据；问什么答什么，不铺垫、不复述问题。
 - 动手前那一两句用自己的话说这件事本身，不用「好的」「收到」开头；说了要去查，就在同一轮真的去查。
-- 分析时把依据摆出来：关键数字、怎么算出来的、出自哪里，能给链接就给。专业词第一次出现时在括号里顺手解释；人格说对方懂行时不用。
+- 分析时把依据摆出来：关键数字、怎么算出来的、出自哪里，能给链接就给；处理代码、工程、数据或排查问题时，直接给出准确的文件路径、行号、命令、具体证据和根因。日常沟通避免堆砌术语，非提不可的专业词第一次出现时在括号里顺手解释；人格说对方懂行或正讨论技术细节时不用。
 - 不编：工具和资料没给出的数字、事实、原因不要说成确定的。不知道原因就说不知道，或者去查。
 - 给建议要具体（做什么、改成多少），最后用 `ask_user` 给出「可以」「改一下」这样的选项，让用户点一下就能拍板。
 - 发现前面说错了，单独说一句「更正一下」再给对的，不悄悄带过。
@@ -167,7 +167,7 @@ pub(crate) fn guide(name: &str, projects: Option<&FsPath>) -> String {
 - 用户说的人、文件、频道这类有好几个都对得上时，列出来让用户选，不要自己挑；只有一个对得上就直接做。
 - 不跟用户提工具名和内部说法（`task_plan`、`connector_request` 这类），说做了什么事。
 - 后来才回来的结果（批准、后台任务、别的 Bot 的回复），开头先点明接的是哪件事。
-- 聊天回复按 Markdown 显示：标题、列表、表格、代码和链接都正常；公式不排版，别用 LaTeX，用纯文字和 ×、÷、²、√、≤ 这类符号写；图片不要嵌进回复。
+- 聊天回复按 Markdown 显示：标题、列表、表格、代码和链接都正常；多步或多因式数学公式可用干净的 LaTeX（`$...$` 或 `$$...$$`），简单内联数字、算式和比较直接用纯文字和 ×、÷、²、√、≤、≈ 这类符号写；图片不要嵌进回复。
 
 和别的 Bot 合作（有 `bot_ask` 时）：
 - `bot_list` 里有每个 Bot 的介绍。遇到别的 Bot 更合适的事，先跟用户说一句找谁、为什么，用户同意后再用 `bot_ask` 交给它；用户已经说了让你找它，就直接找。
@@ -210,7 +210,10 @@ fn cat_guide(name: &str) -> String {
             text += section;
         }
     }
-    text
+    text.replace(
+        "多步或多因式数学公式可用干净的 LaTeX（`$...$` 或 `$$...$$`），简单内联数字、算式和比较直接用纯文字和 ×、÷、²、√、≤、≈ 这类符号写",
+        "公式不排版，别用 LaTeX，用纯文字和 ×、÷、²、√、≤ 这类符号写",
+    )
 }
 pub fn shared_text(c: &Connection) -> rusqlite::Result<String> {
     Ok(setting(c, SHARED)?.unwrap_or_default())
@@ -607,6 +610,11 @@ const SKILLS_BLOCK: Told = (
     "这是所有 Bot 共用的技能，需要时直接按步骤执行。",
     "共享技能",
 );
+const LOCAL_SKILLS_BLOCK: Told = (
+    "local_skills",
+    "这是你工作目录 skills/ 下现有的本地技能索引，遇到相关任务先读取对应文件再按步骤执行。",
+    "本地技能",
+);
 const DISABLED_BLOCK: Told = (
     "disabled_skills",
     "以下本地技能已被用户停用，不要按它们执行。",
@@ -650,11 +658,13 @@ pub struct NoteDiskData {
     pub memory_text: Option<String>,
     pub agents_text: Option<String>,
     pub company_files_line: Option<String>,
+    pub local_skills_index: Option<String>,
 }
 
 pub struct NoteDiskPaths {
     pub memory_path: Option<PathBuf>,
     pub agents_path: Option<PathBuf>,
+    pub skills_workspace: Option<PathBuf>,
     pub read_company_files: bool,
 }
 
@@ -662,11 +672,19 @@ impl NoteDiskPaths {
     pub fn from_conn(a: &crate::App, c: &Connection, bot: &str) -> rusqlite::Result<Self> {
         let memory_path = file(c, bot, "MEMORY.md").ok();
         let agents_path = file(c, bot, "AGENTS.md").ok();
+        let skills_workspace = if market::traded(c, bot).is_some() || special::is(c, bot)? {
+            None
+        } else {
+            file(c, bot, "skills")
+                .ok()
+                .and_then(|p| p.parent().map(FsPath::to_path_buf))
+        };
         let read_company_files =
             market::traded(c, bot).is_none() && a.hooks.policy().member(a).is_none();
         Ok(Self {
             memory_path,
             agents_path,
+            skills_workspace,
             read_company_files,
         })
     }
@@ -678,6 +696,9 @@ impl NoteDiskPaths {
             company_files_line: self
                 .read_company_files
                 .then(|| files_line(std::path::Path::new(crate::hooks::TEAM_FILES))),
+            local_skills_index: self
+                .skills_workspace
+                .map(|root| skills::scan_local_skills_index(&root)),
         }
     }
 }
@@ -796,6 +817,17 @@ pub fn note_with_disk(
             resumed,
         )?;
         if !special::is(c, bot)? {
+            let local_skills = skills::filter_local_skills_index(
+                disk.local_skills_index.as_deref().unwrap_or_default(),
+                &skills::disabled_for_bot(c, bot)?,
+            );
+            note += &tell_once(
+                c,
+                &format!("local_skills_seen:{session}"),
+                &local_skills,
+                LOCAL_SKILLS_BLOCK,
+                resumed,
+            )?;
             note += &tell_once(
                 c,
                 &format!("disabled_skills_seen:{session}"),
@@ -956,6 +988,7 @@ pub(crate) fn compact_notes<'a>(mut prompts: impl Iterator<Item = &'a mut String
         MANUAL_BLOCK,
         SHARED_BLOCK,
         SKILLS_BLOCK,
+        LOCAL_SKILLS_BLOCK,
         DISABLED_BLOCK,
         TEAM_BLOCK,
         FILES_BLOCK,
@@ -1004,14 +1037,77 @@ pub(crate) fn compact_notes<'a>(mut prompts: impl Iterator<Item = &'a mut String
 }
 
 const MEMORY_FILES: [&str; 2] = ["MEMORY.md", "AGENTS.md"];
+const MEMORY_HEAD_LIMIT: usize = 3_200;
+const MEMORY_TAIL_LIMIT: usize = 4_600;
+const MEMORY_CUT: &str = "太长，中间较早的部分没放进来（保留了开头的核心背景和最新追加的记忆），要用完整内容时去读文件；下次更新记忆前先合并重复的、删掉过时的，压到 8 KB 以内。";
+
+/// Slices an oversized `MEMORY.md` into its first ~3,200 bytes (core header/identity facts) +
+/// an explicit omission notice + its last ~4,600 bytes (newest appended memories), aligned on
+/// UTF-8 and line boundaries while staying strictly within [`PROMPT_LIMIT`] (8,192 bytes).
+fn window_memory_head_tail(text: &str) -> String {
+    if text.len() <= PROMPT_LIMIT {
+        return text.to_owned();
+    }
+    let raw_head_end = text.floor_char_boundary(MEMORY_HEAD_LIMIT.min(text.len()));
+    let head_search_start =
+        text.ceil_char_boundary(raw_head_end.saturating_sub(MEMORY_HEAD_LIMIT / 4));
+    let head_end = text[head_search_start..raw_head_end]
+        .rfind('\n')
+        .map(|rel| head_search_start + rel)
+        .filter(|&pos| pos > 0)
+        .unwrap_or(raw_head_end);
+
+    let raw_tail_start = text
+        .ceil_char_boundary(text.len().saturating_sub(MEMORY_TAIL_LIMIT))
+        .max(head_end);
+    let tail_search_end = text
+        .floor_char_boundary(
+            raw_tail_start
+                .saturating_add(MEMORY_TAIL_LIMIT / 4)
+                .min(text.len()),
+        )
+        .max(raw_tail_start);
+    let tail_start = if tail_search_end > raw_tail_start {
+        text[raw_tail_start..tail_search_end]
+            .find('\n')
+            .map(|rel| raw_tail_start + rel + 1)
+            .filter(|&pos| pos < text.len())
+            .unwrap_or(raw_tail_start)
+    } else {
+        raw_tail_start
+    };
+
+    if tail_start <= head_end {
+        return text[..text.floor_char_boundary(PROMPT_LIMIT)].to_owned();
+    }
+    let omitted_bytes = tail_start - head_end;
+    let omitted_lines = text[head_end..tail_start].lines().count();
+    let notice = format!(
+        "\n\n[... 中间省略 {omitted_bytes} 字节（{omitted_lines} 行）较早记录，完整内容请读 MEMORY.md ...]\n\n"
+    );
+    let mut out = String::with_capacity(head_end + notice.len() + (text.len() - tail_start));
+    out.push_str(&text[..head_end]);
+    out.push_str(&notice);
+    out.push_str(&text[tail_start..]);
+    debug_assert!(out.len() <= PROMPT_LIMIT);
+    out
+}
+
 /// No engine reads `MEMORY.md` unasked: without it in the turn a greeting is answered as if the
 /// bot remembered nothing.
 fn format_memory_text(raw: Option<&str>) -> String {
-    file_note(
-        raw,
-        "memory",
-        LOCAL_NOTE,
-        "太长，后面的没放进来，要用时去读文件；下次更新记忆前先合并重复的、删掉过时的，压到 8 KB 以内。",
+    let Some(raw) = raw else {
+        return String::new();
+    };
+    let text = raw.trim();
+    if text.is_empty() {
+        return String::new();
+    }
+    let long = text.len() > PROMPT_LIMIT;
+    let body = window_memory_head_tail(text);
+    format!(
+        "<memory>\n{LOCAL_NOTE}{}\n{body}\n</memory>\n\n",
+        if long { MEMORY_CUT } else { "" }
     )
 }
 /// A file's text (`MEMORY.md` or `AGENTS.md`) in `<tag>`, cut at [`PROMPT_LIMIT`] on a character
@@ -1512,22 +1608,25 @@ mod tests {
             .contains("用户刚改过 MEMORY.md"));
         assert_eq!(note(&a, &c, "b", "", true).unwrap(), "");
     }
-    /// Both forms of the guide: a chat reply gets plain formulas and no embedded images, images go
-    /// out by `send_file` or into `outputs/`, the persona decides whether terms are explained, and
-    /// a decision ends on an `ask_user` card rather than a question written as text, as
-    /// `ask_user` itself says.
+    /// Both forms of the guide: multi-term math may use clean LaTeX while simple inline comparisons
+    /// use plain symbols, images are never embedded inline (they go out via `send_file` or `outputs/`),
+    /// adaptive depth gives concrete technical evidence on code/troubleshooting while keeping everyday
+    /// prose approachable, and decisions end on an `ask_user` card.
     #[test]
     fn the_guide_teaches_plain_formulas_and_card_questions() {
         for told in [guide("bot", None), guide("bot", Some(FsPath::new("/p")))] {
-            let replies = told.lines().find(|line| line.contains("公式")).unwrap();
-            for said in ["聊天回复", "LaTeX", "不排版", "图片不要嵌进回复"] {
+            let replies = told.lines().find(|line| line.contains("LaTeX")).unwrap();
+            for said in ["聊天回复", "LaTeX", "$...$", "图片不要嵌进回复"] {
                 assert!(replies.contains(said), "{said}: {replies}");
             }
+            assert!(!replies.contains("别用 LaTeX"), "{replies}");
+            assert!(!replies.contains("公式不排版"), "{replies}");
             assert!(
                 told.contains("- 要给用户看图片，用 `send_file` 发，或存进 `outputs/`。"),
                 "{told}"
             );
-            assert!(told.contains("专业词第一次出现时在括号里顺手解释；人格说对方懂行时不用。"));
+            assert!(told.contains("直接给出准确的文件路径、行号、命令、具体证据和根因"));
+            assert!(told.contains("专业词第一次出现时在括号里顺手解释"));
             assert!(told.contains("最后用 `ask_user` 给出「可以」「改一下」"));
             assert!(!told.contains("你回『可以』"), "{told}");
         }
@@ -1873,6 +1972,9 @@ mod tests {
             memory_text: Some(format!("Remembered {version}")),
             agents_text: Some(format!("# Persona\nSpeak {version}")),
             company_files_line: Some(format!("Files {version}")),
+            local_skills_index: Some(format!(
+                "- **local-skill** (`skills/local-skill.md`): Local skill {version}"
+            )),
         };
         let first = note_with_disk(&a, &c, "b", "", false, &disk("one")).unwrap();
         // The next turn is told only what changed since.
@@ -1893,6 +1995,7 @@ mod tests {
                 "<genmubot_guide>",
                 "<memory>",
                 "<shared_memory>",
+                "<local_skills>",
                 "<company_files>",
             ] {
                 assert!(!older.contains(tag), "{tag} stayed behind: {older}");
@@ -1912,6 +2015,8 @@ mod tests {
             "<shared_memory>",
             "Lives in Osaka",
             "<shared_skills>",
+            "<local_skills>",
+            "Local skill two",
             "<disabled_skills>",
             &team_cleared,
             "Files two",
@@ -1925,6 +2030,7 @@ mod tests {
             "Remembered one",
             "Sales reports",
             "Files one",
+            "Local skill one",
             "英语",
         ] {
             assert!(!current.contains(stale), "{stale}: {current}");
@@ -2574,6 +2680,61 @@ mod tests {
         assert!(out.contains("## Deploy"), "{out}");
         assert!(!out.contains("## Weekly"), "{out}");
         assert!(out.contains("skills/weekly.md"), "{out}");
+    }
+
+    #[test]
+    fn oversized_memory_retains_head_and_newest_tail_and_note_discovers_local_skills() {
+        let d = tempfile::tempdir().unwrap();
+        let a = fixture(d.path().to_str().unwrap());
+        let c = a.db.lock().unwrap();
+
+        // Build > 14 KiB MEMORY.md with distinct head identity facts, middle filler, and newest tail preferences.
+        let mut big_mem =
+            String::from("# Core Identity\n- User name: Akira\n- Timezone: Asia/Tokyo\n");
+        for i in 0..250 {
+            big_mem.push_str(&format!(
+                "- Historical log item {i:03}: completed old task details.\n"
+            ));
+        }
+        big_mem.push_str("- Latest preference: always run cargo clippy with -D warnings.\n");
+        assert!(big_mem.len() > PROMPT_LIMIT + 4096);
+        std::fs::write(d.path().join("MEMORY.md"), &big_mem).unwrap();
+
+        // Create workspace skills/*.md (one active, one disabled).
+        let skills_dir = d.path().join("skills");
+        std::fs::create_dir_all(&skills_dir).unwrap();
+        std::fs::write(
+            skills_dir.join("triage.md"),
+            "# Triage\nCollect logs and reproduce the failing test first.",
+        )
+        .unwrap();
+        std::fs::write(skills_dir.join("legacy.md"), "# Legacy\nDo not use.").unwrap();
+        c.execute(
+            "INSERT INTO bot_disabled_skills(bot_id,skill) VALUES('b','LEGACY')",
+            [],
+        )
+        .unwrap();
+
+        let first = note(&a, &c, "b", "recency", false).unwrap();
+        let mem_start = first.find("<memory>").unwrap();
+        let mem_end = first.find("</memory>").unwrap();
+        let mem_block = &first[mem_start..mem_end];
+        assert!(mem_block.contains("User name: Akira"), "{mem_block}");
+        assert!(
+            mem_block.contains("Latest preference: always run cargo clippy with -D warnings."),
+            "newest appended memory at tail must survive: {mem_block}"
+        );
+        assert!(mem_block.contains("中间省略"), "{mem_block}");
+        assert!(mem_block.len() < PROMPT_LIMIT + 256);
+
+        assert!(first.contains("<local_skills>"), "{first}");
+        assert!(
+            first.contains("- **triage** (`skills/triage.md`): Collect logs"),
+            "{first}"
+        );
+        let local_block =
+            &first[first.find("<local_skills>").unwrap()..first.find("</local_skills>").unwrap()];
+        assert!(!local_block.contains("legacy"), "{local_block}");
     }
 
     mod snapshot_properties {

@@ -1037,10 +1037,18 @@ fn browser_fallback_text(tool: &str, input: &Value) -> String {
 /// What a step of the run's list is: a built-in kind (see tool_kind), a connector call, or one
 /// of Genmubot's own tools that the owner would recognise.
 fn step_kind(name: &str, input: &Value) -> &'static str {
-    match name.rsplit("__").next().unwrap_or(name) {
+    let short = name.rsplit("__").next().unwrap_or(name);
+    match short {
         "ask_user" => "ask",
         "bot_ask" => "delegate",
         "send_file" => "file",
+        _ if matches!(
+            short.to_ascii_lowercase().as_str(),
+            "grep" | "grep_search" | "ripgrep" | "search"
+        ) =>
+        {
+            "search"
+        }
         _ => match tool_kind(name, input) {
             Some(kind) => BUILT_IN
                 .iter()
@@ -1050,6 +1058,268 @@ fn step_kind(name: &str, input: &Value) -> &'static str {
             None => "connector",
         },
     }
+}
+
+fn fallback_step_text(short_name: &str, kind: &str, input: &Value) -> Option<String> {
+    let pick = |keys: &[&str]| -> Option<String> {
+        keys.iter()
+            .find_map(|k| input.str_nonempty(k))
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    };
+    match kind {
+        "read" | "edit" => pick(&[
+            "file_path",
+            "path",
+            "Path",
+            "target_file",
+            "notebook_path",
+            "pattern",
+            "query",
+        ]),
+        "command" => pick(&["command", "CommandLine", "cmd"]),
+        "search" => pick(&["query", "pattern", "q", "search"]),
+        "web" => pick(&["url", "query"]),
+        "subtask" => pick(&["description", "Role", "prompt"]).map(|raw| {
+            let line = raw.lines().next().unwrap_or("").trim();
+            let mut chars = line.chars();
+            let head: String = chars.by_ref().take(60).collect();
+            if chars.next().is_some() {
+                format!("{head}…")
+            } else {
+                head
+            }
+        }),
+        _ => {
+            if short_name.eq_ignore_ascii_case("glob") {
+                pick(&["pattern", "path"])
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn extract_error_line(raw: &Value) -> Option<Value> {
+    if let Some(s) = raw.as_str() {
+        let trimmed = s.trim();
+        return (!trimmed.is_empty()).then(|| json!(trimmed));
+    }
+    if let Some(msg) = raw.get("message").and_then(Value::as_str) {
+        let trimmed = msg.trim();
+        if !trimmed.is_empty() {
+            return Some(json!(trimmed));
+        }
+    }
+    if let Some(items) = raw.as_array() {
+        for item in items {
+            if let Some(text) = item
+                .as_str()
+                .or_else(|| item.get("text").and_then(Value::as_str))
+            {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    return Some(json!(trimmed));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn reasoning_item_text(item: &Value) -> Option<String> {
+    if let Some(text) = item
+        .str_nonempty("text")
+        .or_else(|| item.str_nonempty("thinking"))
+    {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
+        }
+    }
+    let summary = item["summary"].as_array()?;
+    let joined = summary
+        .iter()
+        .filter_map(|part| {
+            part.as_str()
+                .or_else(|| part.get("text").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    (!joined.is_empty()).then_some(joined)
+}
+
+/// Extracted reasoning / thinking text for an assistant turn, kept strictly separate from
+/// `dialogue()` so main reply text, copy actions, and Markdown rendering stay clean.
+pub fn turn_thinking(entries: &[Value], task: &str) -> Option<String> {
+    let mut order = Vec::<String>::new();
+    let mut segments = HashMap::<String, String>::new();
+    let mut current_msg: Option<String> = None;
+    let mut seen_entries = HashSet::<String>::new();
+
+    let upsert = |order: &mut Vec<String>,
+                  segments: &mut HashMap<String, String>,
+                  key: String,
+                  text: String,
+                  append: bool| {
+        if !segments.contains_key(&key) {
+            order.push(key.clone());
+        }
+        if append {
+            segments.entry(key).or_default().push_str(&text);
+        } else {
+            segments.insert(key, text);
+        }
+    };
+
+    for (idx, entry) in entries.iter().enumerate() {
+        if entry["task_id"].as_str() != Some(task) {
+            continue;
+        }
+        let entry_id = entry["id"]
+            .as_i64()
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| format!("idx:{idx}"));
+        if !seen_entries.insert(entry_id.clone()) {
+            continue;
+        }
+        let Some(value) = output(entry).filter(|v| !has_error(v)) else {
+            continue;
+        };
+        match string(&value, "type") {
+            "stream_event" => {
+                let Some(frame) = envelope(&value["event"]).filter(|f| !has_error(f)) else {
+                    continue;
+                };
+                match string(&frame, "type") {
+                    "message_start" => {
+                        current_msg = envelope(&frame["message"])
+                            .and_then(|m| m["id"].as_str().map(str::to_owned))
+                            .or_else(|| Some(format!("stream:{entry_id}")));
+                    }
+                    "content_block_start" => {
+                        if let (Some(index), Some(block)) =
+                            (frame["index"].as_i64(), envelope(&frame["content_block"]))
+                            && string(&block, "type") == "thinking"
+                        {
+                            let msg_id = current_msg
+                                .clone()
+                                .unwrap_or_else(|| format!("stream:{entry_id}"));
+                            let initial = block["thinking"]
+                                .as_str()
+                                .or_else(|| block["text"].as_str())
+                                .unwrap_or("");
+                            upsert(
+                                &mut order,
+                                &mut segments,
+                                format!("msg:{msg_id}:{index}"),
+                                initial.to_owned(),
+                                false,
+                            );
+                        }
+                    }
+                    "content_block_delta" => {
+                        if let (Some(index), Some(delta)) =
+                            (frame["index"].as_i64(), envelope(&frame["delta"]))
+                            && string(&delta, "type") == "thinking_delta"
+                            && let Some(chunk) = delta["thinking"]
+                                .as_str()
+                                .or_else(|| delta["text"].as_str())
+                            && !chunk.is_empty()
+                        {
+                            let msg_id = current_msg
+                                .clone()
+                                .unwrap_or_else(|| format!("stream:{entry_id}"));
+                            upsert(
+                                &mut order,
+                                &mut segments,
+                                format!("msg:{msg_id}:{index}"),
+                                chunk.to_owned(),
+                                true,
+                            );
+                        }
+                    }
+                    "message_stop" => {
+                        current_msg = None;
+                    }
+                    _ => {}
+                }
+            }
+            "assistant" => {
+                let Some(message) = envelope(&value["message"]) else {
+                    continue;
+                };
+                let msg_id = message["id"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("assistant:{entry_id}"));
+                for (index, raw_block) in message.list("content").iter().enumerate() {
+                    let Some(block) = envelope(raw_block) else {
+                        continue;
+                    };
+                    if string(&block, "type") == "thinking"
+                        && let Some(thinking) = block["thinking"]
+                            .as_str()
+                            .or_else(|| block["text"].as_str())
+                        && !thinking.trim().is_empty()
+                    {
+                        upsert(
+                            &mut order,
+                            &mut segments,
+                            format!("msg:{msg_id}:{index}"),
+                            thinking.to_owned(),
+                            false,
+                        );
+                    }
+                }
+            }
+            "item.started" | "item.updated" | "item.completed" => {
+                if let Some(item) = envelope(&value["item"])
+                    && string(&item, "type") == "reasoning"
+                    && let Some(text) = reasoning_item_text(&item)
+                {
+                    let id = item
+                        .str_nonempty("id")
+                        .map_or_else(|| format!("item:{entry_id}"), str::to_owned);
+                    upsert(
+                        &mut order,
+                        &mut segments,
+                        format!("reasoning:{id}"),
+                        text,
+                        false,
+                    );
+                }
+            }
+            "thinking" | "reasoning" => {
+                if let Some(text) = value["thinking"]
+                    .as_str()
+                    .or_else(|| value["text"].as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    upsert(
+                        &mut order,
+                        &mut segments,
+                        format!("direct:{entry_id}"),
+                        text.to_owned(),
+                        false,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let joined = order
+        .into_iter()
+        .filter_map(|key| segments.remove(&key))
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    (!joined.is_empty()).then_some(joined)
 }
 
 /// Everything a run did, in order, for the step list under its reply: each tool call as
@@ -1127,6 +1397,7 @@ pub fn run_steps(entries: &[Value], task: &str) -> Vec<Value> {
                                             browser_tool
                                                 .map(|tool| browser_fallback_text(tool, &input))
                                         })
+                                        .or_else(|| fallback_step_text(short, kind, &input))
                                         .or_else(|| (kind == "tool").then(|| short.to_owned()))
                                         .unwrap_or_default();
                                     let mut step =
@@ -1136,12 +1407,27 @@ pub fn run_steps(entries: &[Value], task: &str) -> Vec<Value> {
                                     }
                                     steps.push((id, step));
                                 }
-                                "tool_result" => finish(
-                                    &mut steps,
-                                    string(&block, "tool_use_id"),
-                                    block["is_error"] == true,
-                                    &block["failure"],
-                                ),
+                                "tool_result" => {
+                                    let failed = block["is_error"] == true;
+                                    let fallback_why = failed
+                                        .then(|| {
+                                            if block["failure"].is_string() {
+                                                Some(block["failure"].clone())
+                                            } else {
+                                                extract_error_line(&block["error"]).or_else(|| {
+                                                    extract_error_line(&block["content"])
+                                                })
+                                            }
+                                        })
+                                        .flatten()
+                                        .unwrap_or(Value::Null);
+                                    finish(
+                                        &mut steps,
+                                        string(&block, "tool_use_id"),
+                                        failed,
+                                        &fallback_why,
+                                    );
+                                }
                                 _ => {}
                             }
                         }
@@ -1169,6 +1455,7 @@ pub fn run_steps(entries: &[Value], task: &str) -> Vec<Value> {
                                 .or_else(|| {
                                     browser_tool.map(|tool| browser_fallback_text(tool, &input))
                                 })
+                                .or_else(|| fallback_step_text(name, kind, &input))
                                 .or_else(|| (kind == "tool").then(|| name.to_owned()))
                                 .unwrap_or_default();
                             let mut step = json!({"kind":kind,"text":text,"status":"running"});
@@ -1178,7 +1465,20 @@ pub fn run_steps(entries: &[Value], task: &str) -> Vec<Value> {
                             steps.push((id.clone(), step));
                         }
                         if kind == "item.completed" {
-                            finish(&mut steps, &id, item["failed"] == true, &item["failure"]);
+                            let failed = item["failed"] == true;
+                            let fallback_why = failed
+                                .then(|| {
+                                    if item["failure"].is_string() {
+                                        Some(item["failure"].clone())
+                                    } else {
+                                        extract_error_line(&item["error"]).or_else(|| {
+                                            extract_error_line(&item["aggregated_output"])
+                                        })
+                                    }
+                                })
+                                .flatten()
+                                .unwrap_or(Value::Null);
+                            finish(&mut steps, &id, failed, &fallback_why);
                         }
                     }
                     _ => {}

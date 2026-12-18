@@ -2040,3 +2040,49 @@ fn developer_hover_reports_unavailable_from_graphql_responses() {
         }
     }
 }
+
+#[test]
+fn live_thinking_preview_and_expandable_thought_toggle_keep_reply_text_clean() {
+    let mut s = state();
+    s.developer = false;
+    s.task_clock_ms = 12_000;
+    s.thinking = vec![("task-think".into(), "alpha".into(), String::new())];
+    s.messages = vec![json!({
+        "id": "reply-think",
+        "role": "assistant",
+        "task_id": "task-think",
+        "streaming": true,
+        "text": "",
+        "thinking": "First inspect auth middleware\nSecond verify token expiry window",
+        "activity": {"started_ms": 2_000}
+    })];
+    let mut rt = runtime(s, (1180.0, 800.0));
+    assert!(rt.has("working-thinking-preview-task-think"));
+    assert!(rt.shows("Second verify token expiry window"));
+
+    // Once reply text arrives and completes, main text stays clean while Thought pill toggles full reasoning.
+    rt.upd(|s| {
+        s.thinking.clear();
+        s.messages = vec![json!({
+            "id": "reply-think",
+            "role": "assistant",
+            "task_id": "task-think",
+            "streaming": false,
+            "text": "Token validation is fixed.",
+            "thinking": "First inspect auth middleware\nSecond verify token expiry window",
+            "activity": {"elapsed_secs": 10, "finished": true}
+        })];
+    });
+    assert!(rt.shows("Token validation is fixed."));
+    assert!(rt.has("thinking-toggle-task-think"));
+    assert!(rt.no("thinking-card-task-think"));
+    assert!(!rt.shows("First inspect auth middleware"));
+
+    rt.tap_key("thinking-toggle-task-think");
+    assert!(rt.has("thinking-card-task-think"));
+    assert!(rt.shows("First inspect auth middleware"));
+    assert!(rt.shows("Second verify token expiry window"));
+
+    rt.tap_key("thinking-toggle-task-think");
+    assert!(rt.no("thinking-card-task-think"));
+}

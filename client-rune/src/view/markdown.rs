@@ -747,14 +747,14 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
                 } else if streaming {
                     el()
                 } else if s.developer {
-                    code.markdown(s, k, message_key)
+                    code.markdown(s, k, message_key, streaming)
                 } else {
                     text(tr("卡片没能显示"))
                         .font(font(k, 13.0, 400.0))
                         .color(k.c.text_muted)
                 }
             }
-            Segment::Code(code) => code.markdown(s, k, message_key),
+            Segment::Code(code) => code.markdown(s, k, message_key, streaming),
         });
     }
     body

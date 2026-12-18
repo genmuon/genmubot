@@ -26,7 +26,7 @@ pub(super) fn input_parts(parts: &mut [Value]) {
     }
 }
 
-pub(super) fn push_step(input: &mut Vec<Value>, step: &Step, replay: &Reasoning) {
+pub(super) fn push_step(input: &mut Vec<Value>, step: &Step, replay: Option<&Reasoning>) {
     for block in &step.assistant {
         match block {
             ContentBlock::Text { text } => input.push(json!({"role":"assistant","content":text})),
@@ -36,7 +36,7 @@ pub(super) fn push_step(input: &mut Vec<Value>, step: &Step, replay: &Reasoning)
                 name,
                 input: args,
             } => {
-                if let Some(items) = replay.get(id) {
+                if let Some(items) = replay.and_then(|r| r.get(id)) {
                     input.extend_from_slice(items);
                 }
                 input.push(json!({"type":"function_call","call_id":id,"name":name,"arguments":args.to_string()}));

@@ -909,6 +909,20 @@ pub(super) fn side_list(s: &State, m: &Value, k: &Kit) -> El {
     list_with(s, m, k, "side-changes")
 }
 
+/// Inline changed-files list and unified diffs opened from the normal-mode summary pill.
+pub(super) fn normal_files_list(s: &State, m: &Value, k: &Kit) -> El {
+    let task = m["task_id"].as_str().unwrap_or_default();
+    let files_only = serde_json::json!({
+        "task_id": m["task_id"],
+        "task_status": m["task_status"],
+        "view_only": m["view_only"],
+        "reverted": m["reverted"],
+        "reverted_files": m["reverted_files"],
+        "files": m["files"],
+    });
+    list_with(s, &files_only, k, "normal-changes").key(format!("normal-changes-card-{task}"))
+}
+
 fn rollback_preview_card(
     s: &State,
     k: &Kit,
