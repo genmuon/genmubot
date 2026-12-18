@@ -62,6 +62,9 @@ pub(crate) struct CodeBlock {
     source: Arc<str>,
     hash: u64,
     lines: usize,
+    /// The reply the block is in. Its fold and copy keys then name the reply and the block's
+    /// place in it, not its text, which grows while the reply streams.
+    scope: Option<String>,
     copied: bool,
     sunken: bool,
     wrap: bool,
@@ -79,6 +82,7 @@ impl CodeBlock {
             hash: crate::fnv1a_64(source.as_bytes()),
             lines: source.lines().count(),
             source,
+            scope: None,
             copied: false,
             sunken: false,
             wrap: false,
@@ -91,20 +95,32 @@ impl CodeBlock {
     }
 
     pub(super) fn copy_key(&self) -> String {
-        format!("code:{:016x}:{}", self.hash, self.source.len())
+        match &self.scope {
+            Some(scope) => format!("code:{scope}:{}", self.id),
+            None => format!("code:{:016x}:{}", self.hash, self.source.len()),
+        }
     }
 
     fn fold_key(&self) -> String {
-        format!("fold:{:016x}", self.hash)
+        match &self.scope {
+            Some(scope) => format!("fold:{scope}:{}", self.id),
+            None => format!("fold:{:016x}", self.hash),
+        }
     }
 
-    pub(super) fn markdown(&self, s: &State, k: &Kit) -> El {
+    /// `message_key` names the reply the block is in, so a fold or copy holds as it streams.
+    pub(super) fn markdown(&self, s: &State, k: &Kit, message_key: Option<&str>) -> El {
+        let block = Self {
+            scope: message_key.map(str::to_owned),
+            ..self.clone()
+        };
         let held = self.source.clone();
         let collapsible = self.lines > COLLAPSE_THRESHOLD;
         let default_collapsed = collapsible && !s.developer;
-        let collapsed = default_collapsed != s.collapsed_code.contains(&self.fold_key());
-        self.clone()
-            .copied(s.copied(&self.copy_key()))
+        let collapsed = default_collapsed != s.collapsed_code.contains(&block.fold_key());
+        let copied = s.copied(&block.copy_key());
+        block
+            .copied(copied)
             .wrap(s.code_wrap)
             .collapsible(collapsible, collapsed)
             .sunken()
@@ -555,6 +571,92 @@ mod tests {
                 .filter_map(|e| e.text.as_deref())
                 .any(|t| t.contains("line_25"))
         );
+    }
+
+    #[test]
+    fn a_streaming_code_block_keeps_its_fold_and_copy_state_as_it_grows() {
+        use serde_json::json;
+        // The fence stays open while the reply streams and closes when it is done. 30 lines
+        // are over COLLAPSE_THRESHOLD at any width and with any font.
+        let reply_at = |lines: usize, done: bool| {
+            let close = if done { "\n```" } else { "" };
+            json!({
+                "text": format!("Example:\n\n```rust\n{}{close}", sample_lines(lines)),
+                "streaming": !done,
+            })
+        };
+        for developer in [false, true] {
+            for toggled in [false, true] {
+                let mut rt = Runtime::new(
+                    State {
+                        developer,
+                        messages: vec![reply_at(30, false)],
+                        ..State::default()
+                    },
+                    |s, _| {
+                        let m = &s.messages[0];
+                        crate::view::markdown::reply(
+                            s,
+                            m["text"].as_str().unwrap_or_default(),
+                            m["streaming"] == true,
+                            &crate::theme::kit(false),
+                            None,
+                            false,
+                            Some("message-42"),
+                        )
+                    },
+                    (560.0, 1200.0),
+                    Env::new(false, 1.0),
+                );
+                rt.frame(0.0);
+                let folded = |rt: &Runtime<State>| {
+                    let folded = rt.find("code-expand-1").is_some();
+                    assert_ne!(folded, rt.find("code-fold-1").is_some());
+                    folded
+                };
+                assert_eq!(folded(&rt), !developer);
+                if toggled {
+                    click(
+                        &mut rt,
+                        if developer {
+                            "code-fold-1"
+                        } else {
+                            "code-expand-1"
+                        },
+                    );
+                }
+                let chosen = !developer ^ toggled;
+                assert_eq!(folded(&rt), chosen);
+                click(&mut rt, "code-copy-1");
+                let choices = rt.state.collapsed_code.clone();
+                assert_eq!(choices.len(), usize::from(toggled));
+
+                for (lines, done) in [(31, false), (36, false), (36, true)] {
+                    rt.update(|s, _| s.messages = vec![reply_at(lines, done)]);
+                    rt.frame(0.0);
+                    rt.settle_all();
+                    rt.frame(0.0);
+                    let at = format!(
+                        "developer {developer}, toggled {toggled}, {lines} lines, done {done}"
+                    );
+                    assert_eq!(folded(&rt), chosen, "{at}");
+                    let newest = format!("line_{lines} ");
+                    let shown = rt
+                        .elements()
+                        .iter()
+                        .filter_map(|e| e.text.as_deref())
+                        .any(|t| t.contains(&newest));
+                    assert_eq!(shown, !chosen, "{at}");
+                    assert_eq!(rt.state.collapsed_code, choices, "{at}");
+                    let copy = rt
+                        .elements()
+                        .into_iter()
+                        .find(|e| e.key.as_deref() == Some("code-copy-1"))
+                        .and_then(|e| e.label);
+                    assert_eq!(copy, Some(tr("已复制")), "{at}");
+                }
+            }
+        }
     }
 
     #[test]
