@@ -3365,6 +3365,7 @@ async fn a_summary_made_before_a_deletion_is_never_used_after_it() {
     for case in [
         "compacted",
         "sent again while the compaction waited",
+        "sent again while the compaction waited, nothing else deleted",
         "forked",
         "forked, the source closed",
     ] {
@@ -3383,7 +3384,7 @@ async fn a_summary_made_before_a_deletion_is_never_used_after_it() {
         let (forked, again) = if compacted {
             let compaction = compact_tab(&a, "src").await;
             // Sent again first, it waits behind the compaction, which goes on in the session.
-            let early = case == "sent again while the compaction waited";
+            let early = case.starts_with("sent again while the compaction waited");
             let again = if early {
                 Some(send_again(&a, "src", &failed, "O_SECRET").await)
             } else {
@@ -3404,10 +3405,15 @@ async fn a_summary_made_before_a_deletion_is_never_used_after_it() {
             None => send_again(&a, "src", &failed, "O_SECRET").await,
         };
         run_turn(&a, &again, Some("s3"), "reply again");
-        // A deletion in between: a reader caught up to the failed turn still gets it.
+        // A deletion in between: a reader caught up to the failed turn still gets it. Without
+        // one, the turn's deletion still comes after the compaction planned once it was sent
+        // again.
+        let between = !case.ends_with("nothing else deleted");
         let other = queued_turn(&a, "src", "other");
         run_turn(&a, &other, Some("s4"), "reply other");
-        forget_turn(&a, &other).await;
+        if between {
+            forget_turn(&a, &other).await;
+        }
         if case == "forked, the source closed" {
             let _ = close_thread(
                 State(a.clone()),
@@ -3419,7 +3425,12 @@ async fn a_summary_made_before_a_deletion_is_never_used_after_it() {
         } else {
             forget_turn(&a, &again).await;
             let read = forgotten(&a.db(), "b", Some(&failed)).unwrap();
-            assert_eq!(read, [json!(other), json!(again)], "{case}");
+            let want = if between {
+                vec![json!(other), json!(again)]
+            } else {
+                vec![json!(again)]
+            };
+            assert_eq!(read, want, "{case}");
         }
         let next = queued_turn(&a, forked.as_deref().unwrap_or("src"), "next");
         let run = plan(&a, &next);

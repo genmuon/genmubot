@@ -70,6 +70,8 @@ fn withdrawn(t: &str, m: &str) -> String {
 /// (`forgotten_turns` rowids only grow) when the summary was made; a turn sent again is deleted
 /// as of its `$.forgotten_at`. A summary inside it counts against the same mark: one already gone
 /// then was left out of it.
+/// Known limit: the candidates read the payload of each of the Bot's turns (only the `bot_id`
+/// prefix of its index applies). Fine at a Bot's size; index `$.forgotten_at` if plans slow down.
 pub(super) fn derived_gone(c: &Connection, summary: &str) -> rusqlite::Result<bool> {
     let Some((bot, mark)) = c
         .prepare_cached(
@@ -845,6 +847,8 @@ fn plan(
         // In the order turns ran, not the order they were sent: a held turn or a report can run
         // in a session started after it was sent. With no start found, every turn counts. A
         // message's note goes in with it, whether or not the turn it names ran in the session.
+        // Known limit: as in `derived_gone`, the candidates read every payload of the Bot once
+        // anything is deleted; index `$.halted` if plans slow down.
         let mut ran_since = c.prepare_cached(&format!(
             "SELECT t.id,{} AS deleted,{} AS derived,{} AS note_gone
              FROM tasks t LEFT JOIN bot_messages m ON m.task_id=t.id

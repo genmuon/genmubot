@@ -598,8 +598,8 @@ fn enqueue_message(
 /// Retry of a turn that failed, was cut off or was stopped: it leaves the chat for the message
 /// sent in its place, in the same transaction. Unlike a deleted turn it is not forgotten: the mark
 /// keeps its session going (`execution::plan`), so the Bot knows how far it had got, until that
-/// message is deleted, withdrawn while it waits or its tab closed (`super::unretry`). A turn that was answered is deleted by
-/// the app instead (Regenerate), and one already deleted stays deleted.
+/// message is deleted, withdrawn while it waits or its tab closed (`super::unretry`). A turn that
+/// was answered is deleted by the app instead (Regenerate), and one already deleted stays deleted.
 pub(super) fn retried(c: &Connection, bot: &str, thread: &str, old: &str) -> rusqlite::Result<()> {
     let marked = c.execute(
         &format!(
