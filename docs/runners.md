@@ -173,6 +173,8 @@ If a CLI cannot authenticate during a turn, open the provider settings from that
 
 Expand a tool in developer mode to see its duration and the associated model request, when available. The existing `GET /api/bots/{id}/turns/{task}/steps` response includes `plan`, `steps` and `model_calls`. A step's `model_call_id` refers to one request, even when it launched multiple tools. Sum estimates over requests once. Retries count additional transport attempts within that request. The usage report remains authoritative for recorded totals. Older events and external CLIs may lack timing, pricing or usage.
 
+The Context page totals the conversation, outside developer mode too, as the usage report counts saved runs. Total tokens is every token they reported: input, cache reads and writes, and output. Paid via API is what runs paid by the call cost, from the same price list and at the same speed a team member's report uses. A run is paid by the call when the built-in bridge ran it, or Claude Code, Codex, OpenCode or Gemini ran it on a vendor's key; a subscription's runs add tokens only. Paid tokens with no known price show as unpriced, never as free. Compactions, deleted and resent turns, and the background runs the conversation started all count. A fork starts its own total, and the turn count still restarts at each compaction. Claude reports its subagents' tokens apart from the turn, so such a turn counts less here than in the usage report, which reads them from transcripts.
+
 Run the real engine and workspace tools against repeatable local model responses and a simulated delivery service. No model account is required.
 
 ```sh

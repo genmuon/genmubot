@@ -225,6 +225,23 @@ fn dev_context_meter_formats_tokens_thresholds_and_dispatches_handoff() {
 
     assert!(DevContextMeter::parse(&json!({"used_tokens": 0, "turns": 0})).is_none());
 
+    // The conversation's total; a negative or missing amount is none, and an older server sends
+    // no total at all.
+    let spend = |spend: Value| {
+        let meter = DevContextMeter::parse(&json!({"turns": 1, "spend": spend})).unwrap();
+        (meter.spend_tokens, meter.api_usd, meter.api_unpriced)
+    };
+    assert_eq!(
+        spend(json!({"tokens": 1234, "api_usd": 0.5, "api_unpriced": 99})),
+        (1234, 0.5, 99)
+    );
+    assert_eq!(spend(json!({"tokens": 1234, "api_usd": -1.0})).1, 0.0);
+    assert_eq!(spend(json!({"tokens": 1234, "api_usd": null})).1, 0.0);
+    assert_eq!(
+        (normal.spend_tokens, normal.api_usd, normal.api_unpriced),
+        (0, 0.0, 0)
+    );
+
     // The ring opens its menu, whose item dispatches Action::HandoffThread.
     let mut s = State {
         developer: true,

@@ -584,6 +584,15 @@ impl Tally {
     }
 }
 
+/// What saved runs spent: every token, what runs paid by the call cost, and the paid tokens no
+/// price is known for.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Spend {
+    pub(crate) tokens: u64,
+    pub(crate) api_usd: f64,
+    pub(crate) api_unpriced: u64,
+}
+
 struct UsageConnection<'a> {
     db: Connection,
     _lease: RwLockReadGuard<'a, ()>,
@@ -919,6 +928,48 @@ impl Usage {
                 );
             }
             Some(tally.json(false))
+        }
+    }
+
+    /// Every token of a conversation's saved runs, and what those paid by the call cost, read and
+    /// priced as a usage report reads them (`run_row`, `row_cost`). A subscription's price would be
+    /// notional. Paid tokens no price is known for are kept apart, never counted as free.
+    /// `bot_provider` stands in for a launch naming no engine.
+    pub(crate) fn run_spend<'a>(
+        &'a self,
+        bot_provider: &'a str,
+    ) -> impl FnMut(&str, &Value, &Value) -> Option<Spend> + 'a {
+        let mut prices = None;
+        move |kind, usage, launch| {
+            let provider = launch["provider"]
+                .as_str()
+                .filter(|p| !p.is_empty())
+                .unwrap_or(bot_provider);
+            let row = run_row(String::new(), kind, usage, launch, provider)?;
+            let tokens = row.4.tokens().max(0) as u64;
+            if row.5.is_none() {
+                return Some(Spend {
+                    tokens,
+                    ..Spend::default()
+                });
+            }
+            let table = prices.get_or_insert_with(|| {
+                self.open_read_only()
+                    .map(|c| load_prices(&c))
+                    .unwrap_or_default()
+            });
+            Some(match row_cost(table, &row) {
+                Some(cost) => Spend {
+                    tokens,
+                    api_usd: cost.total(),
+                    api_unpriced: 0,
+                },
+                None => Spend {
+                    tokens,
+                    api_usd: 0.0,
+                    api_unpriced: tokens,
+                },
+            })
         }
     }
 
@@ -1264,12 +1315,9 @@ fn aggregate(
     let mut daily: BTreeMap<(String, String), Tally> = BTreeMap::new();
     let mut models: BTreeMap<(String, String, Option<String>), Tally> = BTreeMap::new();
     for row in rows {
-        let (day, provider, model, speed, mut tally, paid) = row?;
-        tally.cost = if provider == "antigravity" {
-            None
-        } else {
-            cost_for_vendor(prices, &tally, &model, &speed, paid.as_deref())
-        };
+        let mut row = row?;
+        row.4.cost = row_cost(prices, &row);
+        let (day, provider, model, _, tally, paid) = row;
         if tally.cost.is_none() {
             unpriced_tokens = unpriced_tokens.saturating_add(tally.tokens().max(0));
         }
@@ -1438,17 +1486,11 @@ fn workbench_run_rows(
         let model = launch["model"].as_str();
         let speed = launch["speed"].as_str().unwrap_or("");
         let vendor = launch["vendor"].as_str().filter(|v| !v.is_empty());
-        let Some((input, cached, write, output)) = parse_run_tokens(&kind, provider, &usage) else {
+        let Some(row) = run_row(r.get(0)?, &kind, &usage, &launch, provider) else {
             continue;
         };
-        let tally = Tally {
-            requests: 1,
-            input,
-            cached,
-            write,
-            output,
-            cost: None,
-        };
+        let tally = row.4;
+        let (input, cached, write, output) = (tally.input, tally.cached, tally.write, tally.output);
         if let (Some(prices), Some(bot_id)) = (per_bot_prices, r.get::<_, Option<String>>(4)?) {
             let bot_name: String = r.get(5)?;
             let run_cost = model
@@ -1473,34 +1515,62 @@ fn workbench_run_rows(
                     .saturating_add(tally.tokens().max(0) as u64);
             }
         }
-        let api_bridge = usage["api_bridge"] == true;
         if launch_provider.is_none()
             || !runner::known(provider)
-            || !filter.includes(provider, api_bridge)
+            || !filter.includes(provider, usage["api_bridge"] == true)
         {
             continue;
         }
-        let paid = if api_bridge {
-            Some(vendor.unwrap_or("").to_owned())
-        } else if provider == "gemini" {
-            vendor.map(str::to_owned)
-        } else {
-            None
-        };
-        runs.push((
-            r.get(0)?,
-            provider.to_owned(),
-            model.unwrap_or("—").to_owned(),
-            if api_bridge {
-                speed.to_owned()
-            } else {
-                String::new()
-            },
-            tally,
-            paid,
-        ));
+        runs.push(row);
     }
     Ok((runs, bot_rows(by_bot)))
+}
+
+/// A saved run as a usage report reads it: its day, engine, model, the speed it is priced at,
+/// its tokens and, when it was paid by the call, whose key paid (empty when nothing says which).
+/// A CLI records its real speed only in its transcript, so only a bridge run is priced at its
+/// launch speed. `None` when the run reported no tokens.
+fn run_row(
+    day: String,
+    kind: &str,
+    usage: &Value,
+    launch: &Value,
+    provider: &str,
+) -> Option<UsageRow> {
+    let (input, cached, write, output) = parse_run_tokens(kind, provider, usage)?;
+    let bridge = usage["api_bridge"] == true;
+    let vendor = launch["vendor"].as_str().filter(|v| !v.is_empty());
+    // These engines run on a vendor's key whenever the launch names one (`runner::route`).
+    // Cursor and Antigravity keep their own sign-in; a local vendor always runs on the bridge.
+    let keyed = vendor.is_some() && matches!(provider, "claude" | "codex" | "opencode" | "gemini");
+    let speed = if bridge {
+        launch["speed"].as_str().unwrap_or("")
+    } else {
+        ""
+    };
+    Some((
+        day,
+        provider.to_owned(),
+        launch["model"].as_str().unwrap_or("—").to_owned(),
+        speed.to_owned(),
+        Tally {
+            requests: 1,
+            input,
+            cached,
+            write,
+            output,
+            cost: None,
+        },
+        (bridge || keyed).then(|| vendor.unwrap_or("").to_owned()),
+    ))
+}
+
+/// What a report prices a row at. Antigravity's models are never priced.
+fn row_cost(prices: &HashMap<String, Price>, row: &UsageRow) -> Option<Costs> {
+    let (_, provider, model, speed, tally, paid) = row;
+    (provider != "antigravity")
+        .then(|| cost_for_vendor(prices, tally, model, speed, paid.as_deref()))
+        .flatten()
 }
 
 fn parse_run_tokens(kind: &str, provider: &str, usage: &Value) -> Option<(i64, i64, i64, i64)> {

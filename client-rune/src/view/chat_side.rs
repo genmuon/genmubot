@@ -1117,6 +1117,30 @@ fn context_body(s: &State, k: &Kit, meter: &super::conversation::DevContextMeter
                 )),
         );
     }
+    // What runs paid by the call cost, with the usage page's wording: paid tokens no price is
+    // known for are counted apart, never shown as free.
+    let unpriced = format_context_tokens(meter.api_unpriced);
+    let paid = (meter.api_usd > 0.0 || meter.api_unpriced > 0).then(|| {
+        let value = if meter.api_usd > 0.0 {
+            super::money::Currency::new(s).amount(meter.api_usd, 2)
+        } else {
+            genmubot_client_core::i18n::t("{0} Token 未计价", &[&unpriced])
+        };
+        col()
+            .w_full()
+            .min_w(0.0)
+            .gap(2.0)
+            .child(line("chat-side-context-api", tr("API 实际花费"), value))
+            .children((meter.api_usd > 0.0 && meter.api_unpriced > 0).then(|| {
+                text(genmubot_client_core::i18n::t(
+                    "另含 {0} 未计价 Token",
+                    &[&unpriced],
+                ))
+                .key("chat-side-context-api-unpriced")
+                .font(font(k, 12.0, 400.0))
+                .color(k.c.text_weak)
+            }))
+    });
     body.child(divider())
         .child(
             col()
@@ -1133,7 +1157,15 @@ fn context_body(s: &State, k: &Kit, meter: &super::conversation::DevContextMeter
                         .model
                         .clone()
                         .map(|model| line("chat-side-context-model", tr("当前模型"), model)),
-                ),
+                )
+                .children((meter.spend_tokens > 0).then(|| {
+                    line(
+                        "chat-side-context-tokens",
+                        tr("Token 合计"),
+                        format_context_tokens(meter.spend_tokens),
+                    )
+                }))
+                .children(paid),
         )
         .child(divider())
         .child(footer)
@@ -1973,5 +2005,85 @@ mod tests {
         rt.update(|s, _| s.running = true);
         rt.frame(0.0);
         assert!(rt.find("chat-side-context-hint").is_some());
+    }
+
+    #[test]
+    fn context_tab_shows_the_conversation_total_and_paid_spend() {
+        use genmubot_client_core::i18n::t;
+        use rune::{Env, Runtime};
+        let s = State {
+            ready: true,
+            backend_session: Some(1),
+            bots: vec![json!({"id": "b1", "name": "Coder"})],
+            selected: Some("b1".into()),
+            chat_side: true,
+            chat_side_tab: crate::model::ChatSideTab::Context,
+            ..State::default()
+        };
+        let mut rt = Runtime::new(
+            s,
+            |s, _| {
+                let k = crate::theme::kit(false);
+                panel(s, &k, 900.0)
+            },
+            (320.0, 900.0),
+            Env::new(false, 1.0),
+        );
+        let usd = crate::view::money::Currency::new(&rt.state).amount(1.5, 2);
+        // The conversation's context, with this total; `None` is an older server's, with none.
+        let mut show = |spend: Option<Value>| {
+            rt.update(|s, _| {
+                let mut context = json!({"used_tokens": 12_000, "max_tokens": 200_000, "turns": 3});
+                if let Some(spend) = spend {
+                    context["spend"] = spend;
+                }
+                s.panel_cache.insert(
+                    crate::view::dev_context_path("b1", None),
+                    json!({ "context": context }),
+                );
+            });
+            rt.frame(0.0);
+            let texts = |key: &str| -> Vec<String> {
+                rt.elements()
+                    .into_iter()
+                    .filter(|e| {
+                        !e.exiting
+                            && (e.path.contains(&format!("/{key}/")) || e.path.ends_with(key))
+                    })
+                    .filter_map(|e| e.text)
+                    .collect()
+            };
+            (
+                texts("chat-side-context-tokens"),
+                texts("chat-side-context-api"),
+                texts("chat-side-context-api-unpriced"),
+            )
+        };
+        let total = |api_usd: f64, api_unpriced: u64| {
+            Some(json!({"tokens": 1_234_567, "api_usd": api_usd, "api_unpriced": api_unpriced}))
+        };
+
+        let (tokens, api, note) = show(total(0.0, 0));
+        assert!(tokens.contains(&"1.2M".to_owned()), "{tokens:?}");
+        assert!(
+            api.is_empty() && note.is_empty(),
+            "a subscription's tokens alone"
+        );
+
+        let (_, api, note) = show(total(1.5, 0));
+        assert!(api.contains(&usd), "{api:?}");
+        assert!(note.is_empty());
+
+        let (_, api, note) = show(total(1.5, 12_000));
+        assert!(api.contains(&usd), "{api:?}");
+        assert_eq!(note, [t("另含 {0} 未计价 Token", &["12k"])]);
+
+        // Paid tokens with no price are never shown as free.
+        let (_, api, note) = show(total(0.0, 1_100));
+        assert!(api.contains(&t("{0} Token 未计价", &["1.1k"])), "{api:?}");
+        assert!(note.is_empty());
+
+        let (tokens, api, note) = show(None);
+        assert!(tokens.is_empty() && api.is_empty() && note.is_empty());
     }
 }
