@@ -491,9 +491,10 @@ fn failed(entry: &Value) -> bool {
             .is_some_and(|frame| has_error(&frame) || frame["type"] == "error")
 }
 
-const LIMIT_UNKNOWN: &str = "模型的额度用完了或请求太频繁，过一会儿再试";
-const SPEND_LIMIT: &str = "当前 API 项目的额度或消费已达上限，请检查用量和账单";
+pub(crate) const LIMIT_UNKNOWN: &str = "模型的额度用完了或请求太频繁，过一会儿再试";
+pub(crate) const SPEND_LIMIT: &str = "当前 API 项目的额度或消费已达上限，请检查用量和账单";
 const RATE_LIMIT: &str = "请求太频繁，请稍后重试";
+pub(crate) const CONTEXT_FULL: &str = "上下文接近上限";
 
 /// `vendor`: the run went through a model vendor (an API key, often a relay), not the CLI's sign-in.
 fn plain_cause(text: &str, vendor: bool, http_status: Option<u16>) -> String {
@@ -502,6 +503,37 @@ fn plain_cause(text: &str, vendor: bool, http_status: Option<u16>) -> String {
         && text == "A Gemini run requires a configured Google or Vertex AI vendor"
     {
         return t(crate::composition::models::GEMINI_SOURCE_REQUIRED, &[]);
+    }
+    // Compacting fixes a full context whatever status came with it: the server's
+    // `is_context_length_error` words, plus Claude Code's and Codex's own notices.
+    // Known limit: the stderr fallback in `ending` reads its lines through here too, so on a run
+    // that failed with no stated reason, a warning that merely mentions these words names a full
+    // context. The spend, limit and network words below share this.
+    let said = text.to_lowercase();
+    if [
+        "context length",
+        "context_length",
+        "prompt is too long",
+        "too many tokens",
+        "maximum context",
+        "maximum number of tokens",
+        "token count exceeds",
+        "exceeds the context window",
+        "context window exceeded",
+        "context limit reached",
+        "ran out of room in the model",
+    ]
+    .iter()
+    .any(|words| said.contains(words))
+    {
+        return t(CONTEXT_FULL, &[]);
+    }
+    // A spent balance also outranks any status: Anthropic sends it as a 400.
+    if ["billing_error", "credit balance"]
+        .iter()
+        .any(|words| said.contains(words))
+    {
+        return t(SPEND_LIMIT, &[]);
     }
     // Only exact bridge categories refine the status. Never echo an upstream body.
     if vendor {
@@ -584,6 +616,8 @@ fn plain_cause(text: &str, vendor: bool, http_status: Option<u16>) -> String {
             "api error: 503",
             "api error: 504",
             "api error: 529",
+            "incomplete model stream",
+            "stream interrupted",
         ])
     {
         if vendor {
@@ -598,6 +632,10 @@ fn plain_cause(text: &str, vendor: bool, http_status: Option<u16>) -> String {
         "getaddrinfo",
         "fetch failed",
         "network error",
+        "request timed out",
+        "unable to connect",
+        "upstream connection failed",
+        "network request failed",
     ]) {
         "连不上模型服务，检查网络后重试"
     } else if text.starts_with("今天的用量到上限了") && text.contains("公司 → 用量")
@@ -647,6 +685,10 @@ fn failure_reason(entry: &Value, vendor: bool, foreign: &mut Vec<String>) -> (St
             None,
         );
     }
+    // The bridges' round cap: their English line adds nothing to "the run did not finish".
+    if value["type"] == "result" && value["subtype"] == "error_max_turns" {
+        return (String::new(), None);
+    }
     let frame = (value["type"] == "stream_event")
         .then(|| envelope(&value["event"]))
         .flatten()
@@ -676,7 +718,12 @@ fn failure_reason(entry: &Value, vendor: bool, foreign: &mut Vec<String>) -> (St
         });
     let alternatives = [
         errors,
-        error.as_str().unwrap_or("").to_owned(),
+        // Claude's catch-all codes name no cause; the words that come with them do.
+        error
+            .as_str()
+            .filter(|code| !matches!(*code, "unknown" | "invalid_request"))
+            .unwrap_or("")
+            .to_owned(),
         string(&detail, "message").to_owned(),
         string(&value, "message").to_owned(),
         string(&value, "result").to_owned(),
@@ -814,9 +861,11 @@ pub fn ending(records: &[&Value]) -> Option<Ending> {
             .find_map(http_status_from_prefix)
             .filter(|&code| vendor || matches!(code, 401 | 403));
     }
-    // The runner also emits its generic limit marker for failover. Prefer the API detail.
-    if http_status == Some(429)
-        && (reasons.contains(&t(SPEND_LIMIT, &[])) || reasons.contains(&t(RATE_LIMIT, &[])))
+    // The runner also emits its generic limit marker for failover, and Claude's full-context
+    // notice reads to it like a spent plan. Prefer the API detail or the full context.
+    if [SPEND_LIMIT, RATE_LIMIT, CONTEXT_FULL]
+        .iter()
+        .any(|cause| reasons.contains(&t(cause, &[])))
     {
         let generic = t(LIMIT_UNKNOWN, &[]);
         reasons.retain(|reason| reason != &generic);

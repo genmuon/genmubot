@@ -167,6 +167,8 @@ pub(super) fn recovery_button(
                 "这个 bot 是只读权限，不能往工作目录存文件。",
                 "这个 Bot 未获授权使用 {0}，请在权限和连接中检查。",
                 "This bot has not been given that connector",
+                // The Bot's own daily cap is set on the same page.
+                "今天的用量到上限了，明天自动恢复，也可以在 Bot 设置里调高上限",
             ],
         );
     if permission
@@ -226,16 +228,59 @@ pub(super) fn recovery_button(
             },
         ));
     }
-    if mentions(
+    // Compacting in place lets Retry start a fresh session. It runs the model again, so only
+    // the latest failed turn offers it, and only until a compaction after it has finished: the
+    // server then has nothing left to compact.
+    if mentions(message, &[crate::presentation::CONTEXT_FULL])
+        && s.selected.as_deref() == Some(id)
+        && turn.is_some_and(|m| m["retryable"] == true)
+        && s.can_compact_thread(id)
+        && !s
+            .messages
+            .iter()
+            .skip_while(|m| m["task_id"] != task)
+            .any(|m| m["origin"] == "compact" && m["running"] != true)
+    {
+        return Some(super::button_off(
+            format!("compact-error-{task}"),
+            tr("压缩上下文"),
+            k,
+            disabled || s.running || s.handoff_in_flight.is_some() || s.compact_running(),
+            |s| {
+                s.queue_handoff_thread();
+            },
+        ));
+    }
+    // A spent plan or balance: the usage page says when it resets, or another model runs now.
+    let limit = mentions(
         message,
-        &[crate::composition::models::GEMINI_SOURCE_REQUIRED],
-    ) && s.selected.as_deref() == Some(id)
+        &[
+            crate::presentation::LIMIT_UNKNOWN,
+            crate::presentation::SPEND_LIMIT,
+        ],
+    ) && !provider_setup_error(message);
+    // The usage page leaves the conversation and its draft alone, so a room's member offers it too.
+    let usage = limit.then(|| {
+        super::button_off(
+            format!("open-usage-error-{task}"),
+            tr("用量"),
+            k,
+            disabled,
+            |s| s.open_usage(),
+        )
+    });
+    if (limit
+        || mentions(
+            message,
+            &[crate::composition::models::GEMINI_SOURCE_REQUIRED],
+        ))
+        && s.selected.as_deref() == Some(id)
         && !bot["team"].is_object()
         && bot["can_change_provider"] != false
         && super::panels::extras::model_target(s, Some(id)).is_some()
     {
         let id = id.to_owned();
-        return Some(super::button_off(
+        let choose = super::button_off(
             format!("choose-model-error-{task}"),
             tr("选择模型"),
             k,
@@ -245,7 +290,20 @@ pub(super) fn recovery_button(
                     super::panels::extras::open_model_picker(s, &id);
                 }
             },
-        ));
+        );
+        return Some(match usage {
+            Some(usage) => row()
+                .center_y()
+                .flex_wrap()
+                .gap(8.0)
+                .min_w(0.0)
+                .child(choose)
+                .child(usage),
+            None => choose,
+        });
+    }
+    if usage.is_some() {
+        return usage;
     }
     if !manages_providers(s)
         || !super::bot_details::has_side_settings(bot)
@@ -429,6 +487,163 @@ mod tests {
         assert_eq!(rt.state.model_menu.target.as_deref(), Some("helper"));
         assert_eq!(rt.state.composer.text, "unsent draft");
         assert!(rt.state.actions.iter().all(|action| !action.is_mutation()));
+    }
+
+    #[test]
+    fn failed_turns_offer_compact_model_usage_and_access_actions() {
+        use crate::presentation::{
+            CONTEXT_FULL as FULL, LIMIT_UNKNOWN as LIMIT, SPEND_LIMIT as SPEND,
+        };
+        const CAP: &str = "今天的用量到上限了，明天自动恢复，也可以在 Bot 设置里调高上限";
+        const TEAM_CAP: &str =
+            "今天的用量到上限了，明天自动恢复，也可以请管理员在 公司 → 用量 里调高上限";
+        let personal = json!({"id":"helper","provider":"claude"});
+        let team = json!({"id":"helper","provider":"claude","team":{"role":"admin"}});
+        let cat = json!({"id":"helper","provider":"claude","special":"cat"});
+        let room = json!({"id":"helper","members":["mate"]});
+        let (compact, model, usage, access) = (
+            "compact-error-t",
+            "choose-model-error-t",
+            "open-usage-error-t",
+            "open-access-error-t",
+        );
+        let all = [compact, model, usage, access];
+        let render = |bot: &Value, cause: &str| {
+            let state = State {
+                ready: true,
+                selected: Some("helper".into()),
+                bots: vec![bot.clone(), json!({"id":"mate"})],
+                composer: TextEdit::new("draft"),
+                messages: vec![json!({
+                    "role":"assistant","task_id":"t","failed":true,"retryable":true,
+                    "text":tr(cause)
+                })],
+                ..Default::default()
+            };
+            let mut rt = Runtime::new(state, failed_turn, (640.0, 400.0), Env::new(false, 1.0));
+            rt.frame(0.0);
+            rt
+        };
+        for (bot, cause, shown) in [
+            (&personal, FULL, &[compact][..]),
+            (&team, FULL, &[compact]),
+            (&cat, FULL, &[]),
+            (&room, FULL, &[]),
+            (&personal, LIMIT, &[model, usage]),
+            (&personal, SPEND, &[model, usage]),
+            (&team, LIMIT, &[usage]),
+            (&personal, CAP, &[access]),
+            (&team, TEAM_CAP, &[]),
+        ] {
+            let rt = render(bot, cause);
+            // Retry stays beside every fix: the run start checks the cause again.
+            assert!(rt.find("retry-t").is_some(), "{bot} {cause}");
+            for key in all {
+                assert_eq!(
+                    rt.find(key).is_some(),
+                    shown.contains(&key),
+                    "{bot} {cause} {key}"
+                );
+            }
+        }
+        // Only the latest failed turn compacts.
+        let mut rt = render(&personal, FULL);
+        rt.update(|s, _| s.messages[0]["retryable"] = json!(false));
+        rt.frame(0.0);
+        assert!(rt.find(compact).is_none());
+        // A room's member never compacts or reroutes the room it speaks in, but the usage page
+        // opens without leaving the room.
+        let mut rt = render(&personal, FULL);
+        rt.update(|s, _| {
+            s.bots = vec![json!({"id":"room","members":["helper"]}), personal.clone()];
+            s.selected = Some("room".into());
+            s.messages[0]["speaker"] = json!("helper");
+            s.messages[0]["text"] = json!(tr(LIMIT));
+        });
+        rt.frame(0.0);
+        assert!(rt.find("retry-t").is_some());
+        for key in all {
+            assert_eq!(rt.find(key).is_some(), key == usage, "{key}");
+        }
+        let (x, y) = rt.find(usage).unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert_eq!(rt.state.panel.as_deref(), Some("usage"));
+        assert_eq!(rt.state.selected.as_deref(), Some("room"));
+        assert_eq!(rt.state.composer.text, "draft");
+
+        // Compacting keeps the draft and runs once, never while a compaction is under way. A
+        // scene gives the conversation the scope a backend session would.
+        let mut rt = render(&personal, FULL);
+        rt.update(|s, _| s.fixture = true);
+        let (x, y) = rt.find(compact).unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        let handoffs = |rt: &Runtime<State>| {
+            rt.state
+                .actions
+                .iter()
+                .filter(|action| matches!(action, Action::HandoffThread { .. }))
+                .count()
+        };
+        assert_eq!(handoffs(&rt), 1);
+        assert_eq!(rt.state.composer.text, "draft");
+        let off = |rt: &Runtime<State>| {
+            rt.elements()
+                .iter()
+                .find(|e| e.key.as_deref() == Some(compact))
+                .is_some_and(|e| e.disabled)
+        };
+        assert!(off(&rt));
+        // Nor while a fork is under way.
+        rt.update(|s, _| s.handoff_is_fork = true);
+        rt.frame(0.0);
+        assert!(off(&rt));
+        rt.update(|s, _| {
+            s.handoff_in_flight = None;
+            s.handoff_is_fork = false;
+            s.messages
+                .push(json!({"role":"assistant","origin":"compact","running":true}));
+        });
+        rt.frame(0.0);
+        assert!(off(&rt));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert_eq!(handoffs(&rt), 1);
+        // Once it has finished the server has nothing left to compact: only Retry is left.
+        rt.update(|s, _| s.messages[1]["running"] = json!(false));
+        rt.frame(0.0);
+        assert!(rt.find(compact).is_none());
+        assert!(rt.find("retry-t").is_some());
+        // A reply under way disables it as well.
+        let mut rt = render(&personal, FULL);
+        rt.update(|s, _| s.running = true);
+        rt.frame(0.0);
+        assert!(off(&rt));
+
+        // Usage and the Bot's access settings open without touching the run or the draft.
+        let mut rt = render(&personal, LIMIT);
+        let (x, y) = rt.find(usage).unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert_eq!(rt.state.panel.as_deref(), Some("usage"));
+        let mut rt2 = render(&personal, CAP);
+        let (x, y) = rt2.find(access).unwrap();
+        rt2.pointer_down(x, y);
+        rt2.pointer_up(x, y);
+        rt2.frame(0.0);
+        assert_eq!(
+            rt2.state.bot_details.tab,
+            Some(super::super::bot_details::Tab::Access)
+        );
+        for rt in [&rt, &rt2] {
+            assert_eq!(rt.state.composer.text, "draft");
+            assert!(rt.state.actions.iter().all(|action| !action.is_mutation()));
+        }
     }
 
     #[test]
