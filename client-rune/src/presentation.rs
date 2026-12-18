@@ -1699,6 +1699,9 @@ pub(crate) fn dialogue_with_models_and_tasks(
         if ending.interrupted {
             lines.push(t("这次没做完：Genmubot 中途重启了", &[]));
         }
+        if ending.stopped {
+            lines.push(t("已停止", &[]));
+        }
         if !ending.reasons.is_empty() {
             let reasons = ending
                 .reasons
@@ -1726,7 +1729,27 @@ pub(crate) fn dialogue_with_models_and_tasks(
                 }
                 None => true,
             };
-        let mut note = json!({"id":format!("ending:{task}"), "task_id":task, "role":"assistant", "text":lines.join("\n"), "failed":failed, "notice":true, "retryable":failed && (task == last_task || retryable_room)});
+        let retryable = if failed {
+            task == last_task || retryable_room
+        } else {
+            // Only the owner's own message can be sent again, and a room asks again only after
+            // a failure.
+            ending.stopped
+                && task == last_task
+                && task_records.iter().any(|record| {
+                    record["kind"] == "user_message"
+                        && matches!(string(record, "origin"), "" | "user")
+                })
+        };
+        let mut note = json!({"id":format!("ending:{task}"), "task_id":task, "role":"assistant", "text":lines.join("\n"), "failed":failed, "notice":true, "retryable":retryable});
+        if !ending.detail.is_empty() {
+            let detail = ending
+                .detail
+                .iter()
+                .map(|line| redact_text(line, &secrets))
+                .collect::<Vec<_>>();
+            note["detail"] = json!(detail.join("\n"));
+        }
         if let Some(anchor) = anchor {
             for key in ["created_at", "timestamp"] {
                 if let Some(value) = anchor.get(key) {

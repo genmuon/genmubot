@@ -392,6 +392,65 @@ fn failed_non_cat_turn_sends_its_error_to_the_cat_only_on_press() {
 }
 
 #[test]
+fn error_details_hide_behind_the_disclosure_for_ordinary_users() {
+    use serde_json::json;
+
+    let state = |developer: bool| State {
+        ready: true,
+        bots_loaded: true,
+        backend_session: Some(1),
+        developer,
+        bots: vec![
+            json!({"id": "main", "name": "Main", "main": true}),
+            json!({"id": "cat", "name": "Kitty", "special": "cat", "hidden": false}),
+        ],
+        selected: Some("main".into()),
+        messages: vec![json!({
+            "id": "reply:t:0",
+            "role": "assistant",
+            "task_id": "t",
+            "text": "",
+            "end_note": "Run did not finish",
+            "end_detail": "Error: EACCES: permission denied, open '/Users/someone/.claude/settings.json'",
+            "failed": true,
+            "retryable": true
+        })],
+        ..State::default()
+    };
+    let shown = |rt: &Runtime<State>| {
+        rt.elements().iter().any(|element| {
+            element
+                .text
+                .as_deref()
+                .is_some_and(|t| t.contains("EACCES"))
+        })
+    };
+    let mut rt = Runtime::new(state(false), notes, (640.0, 400.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    assert!(!shown(&rt));
+    let (x, y) = rt
+        .find("error-details-t-0")
+        .expect("ordinary users get a disclosure");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.0);
+    assert!(shown(&rt));
+    // The cat hears the details as well as the note.
+    let (x, y) = rt.find("ask-cat-error-t").unwrap();
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.0);
+    assert!(rt.state.actions.iter().any(|a| matches!(
+        a, Action::Send { bot, sent, .. } if bot == "cat" && sent.contains("EACCES")
+    )));
+
+    let mut rt = Runtime::new(state(true), notes, (640.0, 400.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    assert!(shown(&rt), "developers read the details inline");
+    assert!(rt.find("error-details-t-0").is_none());
+}
+
+#[test]
 fn cat_action_pills_only_render_for_cat_assistant_replies_not_other_bots_or_end_notes() {
     use serde_json::json;
 
@@ -1021,6 +1080,51 @@ fn tools_menu_exposes_edit_and_regenerate_for_latest_turn_only() {
     rt.frame(0.0);
     assert!(!rt.state.editing_current_turn());
     assert!(rt.state.panel.is_none());
+}
+
+#[test]
+fn continue_on_a_stopped_turn_retries_it() {
+    use crate::composition::{DraftBook, Scope};
+    use serde_json::json;
+
+    let sent = DraftBook::default()
+        .capture(Scope::new(1, "main", None), "Tidy up the settings", &[])
+        .unwrap();
+    let mut s = State {
+        ready: true,
+        bots_loaded: true,
+        backend_session: Some(1),
+        bots: vec![
+            json!({"id": "main", "name": "Main", "main": true}),
+            json!({"id": "cat", "name": "Kitty", "special": "cat", "hidden": false}),
+        ],
+        selected: Some("main".into()),
+        messages: vec![
+            json!({"id": 1, "entry": 1, "role": "user", "task_id": "t", "task_status": "stopped", "text": "Tidy up the settings"}),
+            json!({"id": "reply:t:0", "role": "assistant", "task_id": "t", "text": "", "end_note": "Stopped", "failed": false, "retryable": true}),
+        ],
+        ..State::default()
+    };
+    s.retry_sources.insert("t".into(), sent);
+    let mut rt = Runtime::new(s, notes, (640.0, 400.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    assert!(rt.find("ask-cat-error-t").is_none());
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|element| element.text.as_deref() == Some(crate::theme::tr("继续").as_str()))
+    );
+    let (x, y) = rt.find("retry-t").expect("a stopped turn offers Continue");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.0);
+    assert!(rt.state.actions.iter().any(|a| {
+        let inner = match a {
+            Action::Scoped { action, .. } => action.as_ref(),
+            other => other,
+        };
+        matches!(inner, Action::RetrySnapshot(sent) if sent.retry_of.as_deref() == Some("t"))
+    }));
 }
 
 #[test]

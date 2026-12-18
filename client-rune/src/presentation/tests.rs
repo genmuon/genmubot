@@ -584,7 +584,7 @@ fn result_only_replaces_unfinished_stream_but_failure_keeps_partial_words() {
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0]["text"], "O");
     assert_eq!(rows[1]["failed"], true);
-    assert!(rows[1]["text"].as_str().unwrap().contains("interrupted"));
+    assert!(rows[1]["detail"].as_str().unwrap().contains("interrupted"));
 }
 
 #[test]
@@ -923,7 +923,116 @@ fn a_step_that_failed_does_not_fail_a_run_that_carries_on() {
     let note = rows.last().unwrap();
     assert_eq!(note["failed"], true);
     assert_eq!(note["retryable"], true);
-    assert!(note["text"].as_str().unwrap().contains("Reconnecting"));
+    assert!(note["detail"].as_str().unwrap().contains("Reconnecting"));
+}
+
+#[test]
+fn foreign_failure_text_moves_to_detail_and_server_lines_stay_reasons() {
+    let unfinished = t("执行没有完成", &[]);
+    let reply = |entries: &[Value]| {
+        bubbles(entries, &[])
+            .into_iter()
+            .find(|row| row["failed"] == true)
+            .unwrap()
+    };
+    // What an engine or CLI wrote in its own words is the turn's detail, not its reason.
+    for said in [
+        "Error: EACCES: permission denied, open '/Users/someone/.claude/settings.json'",
+        r#"API Error: 400 {"type":"error","error":{"type":"invalid_request_error","message":"fixture"}}"#,
+    ] {
+        let reply = reply(&[
+            prompt(1, "t", "Tidy up the settings"),
+            event(
+                2,
+                "t",
+                "running",
+                json!({"provider":"claude","vendor":null}),
+            ),
+            output(
+                3,
+                "t",
+                json!({"type":"result","is_error":true,"result":said}),
+            ),
+            event(
+                4,
+                "t",
+                "failed",
+                json!({"message":"CLI exited unsuccessfully (exit status: 1)"}),
+            ),
+        ]);
+        assert_eq!(reply["end_note"], unfinished, "{said}");
+        assert_eq!(reply["end_detail"], said);
+    }
+    // The server's own lines stay the reason, which is what their recovery buttons read.
+    for said in [
+        "模型供应商拒绝了这次请求，到设置的模型供应商页检查 API Key 和模型",
+        "执行节点不在线。",
+        "上游服务暂时不可用，请稍后重试。",
+        "公司权限已更新或过期，请重新运行",
+    ] {
+        let reply = reply(&[
+            prompt(1, "t", "Tidy up the settings"),
+            event(2, "t", "failed", json!({"message":said})),
+        ]);
+        let reason = genmubot_client_core::i18n::t_server(said);
+        assert_eq!(
+            reply["end_note"],
+            t("执行没有完成{0}", &[&format!("{}{reason}", t("：", &[]))])
+        );
+        assert!(reply["end_detail"].is_null(), "{said}");
+    }
+    // Lines only stderr carried stay out of the chat.
+    let reply = reply(&[
+        prompt(1, "t", "Tidy up the settings"),
+        event(2, "t", "stderr", json!({"text":"thread 'main' panicked"})),
+        event(
+            3,
+            "t",
+            "failed",
+            json!({"message":"CLI exited unsuccessfully (exit status: 101)"}),
+        ),
+    ]);
+    assert_eq!(reply["end_note"], unfinished);
+    assert!(reply["end_detail"].is_null());
+}
+
+proptest::proptest! {
+    /// A failure line nothing here recognizes, and that is not the server's own (no Chinese),
+    /// only adds the turn's detail: the note reads as if the engine had said nothing. A server
+    /// line stays the reason. Consonant-only text can't contain any classifier phrase or status.
+    #[test]
+    fn foreign_failure_lines_change_only_the_detail_and_server_lines_stay_reasons(
+        foreign in "[B-DF-HJ-NP-TV-Zb-df-hj-np-tv-z][B-DF-HJ-NP-TV-Zb-df-hj-np-tv-z .,:;/'_()\n-]{0,80}",
+        server in "[\u{4e00}-\u{9fa5}]{1,16}[。，]?",
+        vendor in proptest::prelude::any::<bool>(),
+        in_result in proptest::prelude::any::<bool>(),
+    ) {
+        let note = |said: &str| {
+            let mut entries = vec![event(
+                1,
+                "t",
+                "running",
+                json!({"provider":"claude","vendor":if vendor { json!("relay") } else { Value::Null }}),
+            )];
+            if in_result {
+                entries.push(output(2, "t", json!({"type":"result","is_error":true,"result":said})));
+                entries.push(event(3, "t", "failed", json!({})));
+            } else {
+                entries.push(event(3, "t", "failed", json!({"message":said})));
+            }
+            dialogue(&entries).into_iter().find(|row| row["failed"] == true).unwrap()
+        };
+        let silent = note("");
+        let first: String = foreign.trim().split('\n').next().unwrap_or("").chars().take(300).collect();
+        let shown = note(&foreign);
+        proptest::prop_assert_eq!(&shown["text"], &silent["text"]);
+        proptest::prop_assert_eq!(&shown["detail"], &json!(redact_text(&first, &[])));
+        let reason = genmubot_client_core::i18n::t_server(&server);
+        let said = t("执行没有完成{0}", &[&format!("{}{reason}", t("：", &[]))]);
+        let shown = note(&server);
+        proptest::prop_assert_eq!(&shown["text"], &json!(said));
+        proptest::prop_assert!(shown["detail"].is_null());
+    }
 }
 
 #[test]
@@ -992,6 +1101,87 @@ fn a_run_cut_off_by_a_restart_says_so_and_can_be_retried() {
             .unwrap()
             .contains("Server restarted")
     );
+}
+
+#[test]
+fn ending_notes_for_every_failed_stopped_interrupted_combination() {
+    let foreign = "Error: EACCES: permission denied, open '/Users/someone/.claude/settings.json'";
+    let server = "执行节点不在线。";
+    for case in 0..128u8 {
+        let [
+            failed,
+            stopped,
+            interrupted,
+            ran,
+            server_line,
+            latest,
+            marked,
+        ] = std::array::from_fn(|bit| case & (1 << bit) != 0);
+        let said = if server_line { server } else { foreign };
+        // What the server writes: every message is queued first, and Stop marks the run it
+        // halts before it looks at its status, so a queued run gets the mark as well.
+        let mut entries = vec![
+            prompt(1, "t", "Tidy up the settings"),
+            event(2, "t", "queued", json!({"message":"Bot message saved"})),
+        ];
+        if ran {
+            entries.push(event(3, "t", "running", json!({"provider":"claude"})));
+        }
+        if interrupted {
+            entries.push(event(
+                4,
+                "t",
+                "interrupted",
+                json!({"message":"Server restarted; send a new message to continue"}),
+            ));
+        }
+        if stopped && marked {
+            entries.push(event(
+                5,
+                "t",
+                "delegation_stopped",
+                json!({"message":"Source and delegated work stopped by the owner"}),
+            ));
+        }
+        if stopped {
+            entries.push(event(
+                6,
+                "t",
+                "stopped",
+                json!({"message":"Stopped by user"}),
+            ));
+        }
+        if failed {
+            entries.push(event(7, "t", "failed", json!({"message":said})));
+        }
+        if !latest {
+            entries.push(prompt(8, "next", "One more look"));
+        }
+        let rows = bubbles(&entries, &[]);
+        let reply = rows
+            .iter()
+            .find(|row| row["task_id"] == "t" && row["role"] == "assistant");
+        let field = |key: &str| reply.map_or(Value::Null, |reply| reply[key].clone());
+        let (note, detail) = if failed && server_line {
+            let reason = genmubot_client_core::i18n::t_server(server);
+            let note = t("执行没有完成{0}", &[&format!("{}{reason}", t("：", &[]))]);
+            (note, Value::Null)
+        } else if failed {
+            (t("执行没有完成", &[]), json!(foreign))
+        } else if interrupted {
+            (t("这次没做完：Genmubot 中途重启了", &[]), Value::Null)
+        } else if stopped && ran {
+            (t("已停止", &[]), Value::Null)
+        } else {
+            // Nothing ended, or a run stopped while still queued: it never started.
+            assert!(reply.is_none(), "{case:07b} {rows:?}");
+            continue;
+        };
+        assert_eq!(field("end_note"), json!(note), "{case:07b}");
+        assert_eq!(field("end_detail"), detail, "{case:07b}");
+        assert_eq!(field("failed"), json!(failed || interrupted), "{case:07b}");
+        assert_eq!(field("retryable"), json!(latest), "{case:07b}");
+    }
 }
 
 #[test]
@@ -2899,7 +3089,8 @@ mod http_error_properties {
                 .expect("failed turn produces a failure note");
             let record_refs = entries.iter().collect::<Vec<_>>();
             let ending = web_rules::ending(&record_refs).expect("failed turn produces ending");
-            let combined = format!("{note}\n{}", ending.reasons.join("\n"));
+            let detail = rows.iter().find(|row| row["failed"] == true).unwrap()["detail"].as_str();
+            let combined = format!("{note}\n{}\n{}", ending.reasons.join("\n"), detail.unwrap_or(""));
 
             prop_assert!(!combined.contains(&private_body), "leaked body: {combined}");
             prop_assert!(!combined.contains("secret.example"), "leaked url: {combined}");
@@ -2959,9 +3150,11 @@ mod http_error_properties {
                 .find(|row| row["failed"] == true)
                 .and_then(|row| row["text"].as_str())
                 .expect("failed turn produces a failure note");
+            let detail = rows.iter().find(|row| row["failed"] == true).unwrap()["detail"].as_str();
 
             prop_assert!(!note.contains(&private_body), "leaked body: {note}");
             prop_assert!(!note.contains("secret.example"), "leaked url: {note}");
+            prop_assert!(detail.is_none(), "a classified status keeps no detail: {detail:?}");
             if vendor {
                 prop_assert!(
                     note.contains(&format!("HTTP {status}")),

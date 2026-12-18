@@ -236,6 +236,9 @@ impl Reply<'_> {
             }
             if let Some((_, mut ending)) = ending {
                 message["end_note"] = ending["text"].take();
+                if let Some(detail) = ending.get_mut("detail") {
+                    message["end_detail"] = detail.take();
+                }
                 message["failed"] = ending["failed"].take();
                 message["retryable"] = ending["retryable"].take();
             }
