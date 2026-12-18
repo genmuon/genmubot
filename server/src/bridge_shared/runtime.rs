@@ -1073,6 +1073,9 @@ pub(crate) struct StepOutcome<U> {
     pub(crate) blocks: Vec<ContentBlock>,
     pub(crate) usage: U,
     pub(crate) malformed_tools: BTreeMap<String, String>,
+    /// The reply stopped at the output limit, so its last tool input may be cut.
+    // Known limit: only a cut tool input reports it. A cut text answer is not flagged yet.
+    pub(crate) truncated: bool,
 }
 
 impl<U> StepOutcome<U> {
@@ -1087,6 +1090,9 @@ impl<U> StepOutcome<U> {
             other => {
                 let reason = match other {
                     Ok(_) => format!("Invalid tool arguments for '{name}': expected a JSON object"),
+                    Err(_) if self.truncated => "Output limit reached before the tool input \
+                        finished; write it in smaller parts."
+                        .to_owned(),
                     Err(err) => format!("Invalid JSON arguments for tool '{name}': {err}"),
                 };
                 self.malformed_tools.insert(id.clone(), reason);
