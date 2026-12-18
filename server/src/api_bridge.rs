@@ -1031,6 +1031,8 @@ impl Default for OpenAiCompat {
 #[derive(Default)]
 struct OpenAiStream {
     emitter: StreamBlockEmitter,
+    /// Each block the chat is shown, at the index the emitter gave it: kind and text.
+    shown: Vec<(&'static str, String)>,
     reasoning: String,
     text: String,
     refusal: String,
@@ -1070,6 +1072,11 @@ impl OpenAiStream {
         } else {
             self.text.push_str(piece);
         }
+        // As in the emitter: a piece of the open kind extends its block, another kind opens one.
+        match self.shown.last_mut() {
+            Some((open, text)) if *open == kind => text.push_str(piece),
+            _ => self.shown.push((kind, piece.to_owned())),
+        }
         let mut events = Vec::with_capacity(3);
         self.emitter.push_delta(kind, piece, false, &mut events);
         for ev in &events {
@@ -1079,8 +1086,8 @@ impl OpenAiStream {
     }
 
     async fn close(&mut self, out: &mut dyn EventSink) -> Result<(), String> {
-        let mut events = Vec::with_capacity(1);
-        self.emitter.push_close(&mut events);
+        let mut events = Vec::with_capacity(2);
+        self.emitter.push_finish(&mut events);
         for ev in &events {
             out.emit(ev).await?;
         }
@@ -1383,8 +1390,9 @@ async fn call_anthropic(
     tools: &[Value],
     compat: &mut AnthropicCompat,
     call: &mut ModelCall,
+    msg_id: &str,
     out: &mut dyn EventSink,
-) -> Result<ApiStepOutcome, CallError> {
+) -> Result<(ApiStepOutcome, Vec<Value>), CallError> {
     let url = anthropic_messages_url(&config.base_url);
 
     let mut response = send_sse(
@@ -1419,6 +1427,9 @@ async fn call_anthropic(
     let mut stop_reason: Option<String> = None;
     let mut done_marker = false;
     let mut saw_any_event = false;
+    // The chat numbers the text and thinking blocks it is shown from 0, in order. This maps
+    // each upstream index to that number, which the final event keeps.
+    let mut shown: BTreeMap<usize, usize> = BTreeMap::new();
 
     loop {
         let (events, done_stream) = decoder
@@ -1457,15 +1468,27 @@ async fn call_anthropic(
                 "content_block_start" => {
                     let index = v["index"].as_u64().unwrap_or(0) as usize;
                     let cb = &v["content_block"];
+                    let next = shown.len();
+                    if next == 0 && matches!(cb["type"].as_str(), Some("text" | "thinking")) {
+                        out.emit(&json!({
+                            "type": "stream_event",
+                            "event": {
+                                "type": "message_start",
+                                "message": {"id": msg_id, "role": "assistant"}
+                            }
+                        }))
+                        .await?;
+                    }
                     match cb["type"].as_str() {
                         Some("text") => {
                             let initial = cb["text"].as_str().unwrap_or_default().to_owned();
                             blocks.insert(index, AnthropicBlockAcc::Text(initial.clone()));
+                            let at = *shown.entry(index).or_insert(next);
                             out.emit(&json!({
                                 "type": "stream_event",
                                 "event": {
                                     "type": "content_block_start",
-                                    "index": index,
+                                    "index": at,
                                     "content_block": {"type": "text", "text": initial}
                                 }
                             }))
@@ -1481,11 +1504,12 @@ async fn call_anthropic(
                                     signature: sig,
                                 },
                             );
+                            let at = *shown.entry(index).or_insert(next);
                             out.emit(&json!({
                                 "type": "stream_event",
                                 "event": {
                                     "type": "content_block_start",
-                                    "index": index,
+                                    "index": at,
                                     "content_block": {"type": "thinking", "thinking": initial}
                                 }
                             }))
@@ -1528,15 +1552,17 @@ async fn call_anthropic(
                                 } else {
                                     blocks.insert(index, AnthropicBlockAcc::Text(piece.to_owned()));
                                 }
-                                out.emit(&json!({
-                                    "type": "stream_event",
-                                    "event": {
-                                        "type": "content_block_delta",
-                                        "index": index,
-                                        "delta": {"type": "text_delta", "text": piece}
-                                    }
-                                }))
-                                .await?;
+                                if let Some(at) = shown.get(&index) {
+                                    out.emit(&json!({
+                                        "type": "stream_event",
+                                        "event": {
+                                            "type": "content_block_delta",
+                                            "index": at,
+                                            "delta": {"type": "text_delta", "text": piece}
+                                        }
+                                    }))
+                                    .await?;
+                                }
                             }
                         }
                         Some("thinking_delta") => {
@@ -1554,15 +1580,17 @@ async fn call_anthropic(
                                         },
                                     );
                                 }
-                                out.emit(&json!({
-                                    "type": "stream_event",
-                                    "event": {
-                                        "type": "content_block_delta",
-                                        "index": index,
-                                        "delta": {"type": "thinking_delta", "thinking": piece}
-                                    }
-                                }))
-                                .await?;
+                                if let Some(at) = shown.get(&index) {
+                                    out.emit(&json!({
+                                        "type": "stream_event",
+                                        "event": {
+                                            "type": "content_block_delta",
+                                            "index": at,
+                                            "delta": {"type": "thinking_delta", "thinking": piece}
+                                        }
+                                    }))
+                                    .await?;
+                                }
                             }
                         }
                         Some("signature_delta") => {
@@ -1588,13 +1616,10 @@ async fn call_anthropic(
                 }
                 "content_block_stop" => {
                     let index = v["index"].as_u64().unwrap_or(0) as usize;
-                    if matches!(
-                        blocks.get(&index),
-                        Some(AnthropicBlockAcc::Text(_) | AnthropicBlockAcc::Thinking { .. })
-                    ) {
+                    if let Some(at) = shown.get(&index) {
                         out.emit(&json!({
                             "type": "stream_event",
-                            "event": {"type": "content_block_stop", "index": index}
+                            "event": {"type": "content_block_stop", "index": at}
                         }))
                         .await?;
                     }
@@ -1634,6 +1659,10 @@ async fn call_anthropic(
             break;
         }
     }
+    if !shown.is_empty() {
+        out.emit(&json!({"type": "stream_event", "event": {"type": "message_stop"}}))
+            .await?;
+    }
 
     if !saw_any_event {
         return Err(CallError::Other(
@@ -1662,7 +1691,11 @@ async fn call_anthropic(
         ),
         ..Default::default()
     };
-    for (_, acc) in blocks {
+    // The event puts each block back at the index the chat showed it under, then the rest.
+    // A shown block that kept nothing, such as an empty one, leaves blank thinking there.
+    let mut content = vec![json!({"type": "thinking", "thinking": ""}); shown.len()];
+    for (index, acc) in blocks {
+        let from = outcome.blocks.len();
         match acc {
             AnthropicBlockAcc::Thinking {
                 thinking,
@@ -1687,8 +1720,14 @@ async fn call_anthropic(
                 initial_input,
             } => outcome.tool(id, name, &json_buf, initial_input),
         }
+        for block in assistant_event_blocks(&outcome.blocks[from..]) {
+            match shown.get(&index) {
+                Some(&at) => content[at] = block,
+                None => content.push(block),
+            }
+        }
     }
-    outcome.checked()
+    outcome.checked().map(|outcome| (outcome, content))
 }
 
 #[derive(Default)]
@@ -1709,8 +1748,9 @@ async fn call_openai(
     tools: &[Value],
     compat: &mut OpenAiCompat,
     call: &mut ModelCall,
+    msg_id: &str,
     out: &mut dyn EventSink,
-) -> Result<ApiStepOutcome, CallError> {
+) -> Result<(ApiStepOutcome, Vec<Value>), CallError> {
     let responses = config.protocol == Protocol::Responses;
     let url = if responses {
         format!("{}/responses", openai_base_url(&config.base_url))
@@ -1790,7 +1830,10 @@ async fn call_openai(
     .await?;
 
     let mut decoder = SseDecoder::default();
-    let mut stream = OpenAiStream::default();
+    let mut stream = OpenAiStream {
+        emitter: StreamBlockEmitter::with_message_id(msg_id.to_owned()),
+        ..Default::default()
+    };
     let mut finish_reason: Option<String> = None;
     let mut saw_any_event = false;
     let mut done_marker = false;
@@ -1879,6 +1922,7 @@ async fn call_openai(
 
     stream.close(out).await?;
     let OpenAiStream {
+        shown,
         reasoning: reasoning_buf,
         text: text_buf,
         refusal: refusal_buf,
@@ -1931,6 +1975,7 @@ async fn call_openai(
     if !text_buf.is_empty() {
         outcome.blocks.push(ContentBlock::Text { text: text_buf });
     }
+    let first_call = outcome.blocks.len();
     for (_, tc) in tool_calls {
         let id = if tc.id.is_empty() {
             format!("call_{}", uuid::Uuid::new_v4().simple())
@@ -1939,7 +1984,16 @@ async fn call_openai(
         };
         outcome.tool(id, tc.name, &tc.arguments, None);
     }
-    outcome.checked()
+    // The event repeats each block the chat was shown at its index there, then the calls.
+    let content = shown
+        .into_iter()
+        .map(|(kind, text)| match kind {
+            "thinking" => json!({"type": "thinking", "thinking": text}),
+            _ => json!({"type": "text", "text": text}),
+        })
+        .chain(assistant_event_blocks(&outcome.blocks[first_call..]))
+        .collect();
+    outcome.checked().map(|outcome| (outcome, content))
 }
 
 struct ApiAdapter<'a> {
@@ -1985,12 +2039,17 @@ impl ProviderAdapter for ApiAdapter<'_> {
         model_call: &'b mut ModelCall,
         sink: &'b mut dyn EventSink,
     ) -> bridge_shared::ModelStepFuture<'b, Self::HistoryStep> {
+        // The chat types this call's reply under this id and merges the assistant event into it.
+        // Known limit: a silent replay of an interrupted stream reuses the id. If the replay's
+        // blocks land at other indexes than the first attempt typed (for example it adds or
+        // drops a reasoning block), the typed text at the other indexes stays in the bubble.
+        let msg_id = format!("api-{}", iteration + 1);
         Box::pin(async move {
             // Only negotiate while every request was an initial HTTP 404. An
             // option retry, interrupted stream or tool call locks the format.
             let mut fallback = self.config.fallback_protocols.iter().copied();
             let mut negotiate = iteration == 0 && model_call.requests == 0;
-            let outcome = loop {
+            let (outcome, content) = loop {
                 let before = model_call.requests;
                 let result = match self.config.protocol {
                     Protocol::Anthropic => {
@@ -2004,6 +2063,7 @@ impl ProviderAdapter for ApiAdapter<'_> {
                             &self.tools,
                             &mut self.anthropic_compat,
                             model_call,
+                            &msg_id,
                             sink,
                         )
                         .await
@@ -2019,6 +2079,7 @@ impl ProviderAdapter for ApiAdapter<'_> {
                             &self.tools,
                             &mut self.openai_compat,
                             model_call,
+                            &msg_id,
                             sink,
                         )
                         .await
@@ -2054,7 +2115,8 @@ impl ProviderAdapter for ApiAdapter<'_> {
                 .collect();
             let assistant_message = (!outcome.blocks.is_empty()).then(|| {
                 json!({
-                    "content": assistant_event_blocks(&outcome.blocks),
+                    "id": msg_id,
+                    "content": content,
                 })
             });
             let mut malformed = outcome.malformed_tools;
