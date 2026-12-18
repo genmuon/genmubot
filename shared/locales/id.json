@@ -4127,6 +4127,7 @@
     "请填写标题。": "Masukkan judul.",
     "请按当前 Bot 的审批设置修改批准方式": "Ubah cara persetujuan di pengaturan persetujuan Bot ini.",
     "请改选另一个主 Bot，不能直接取消": "Pilih Bot Utama lain, jangan dikosongkan",
+    "请更新 Genmubot 后再导出加密备份": "Perbarui Genmubot untuk mengekspor cadangan terenkripsi.",
     "请更新主服务器镜像后再管理 CLI。": "Perbarui image server utama untuk mengelola CLI.",
     "请求 ID 用了保留前缀": "ID permintaan memakai awalan yang dicadangkan",
     "请求太频繁，稍后再试": "Terlalu banyak permintaan. Coba lagi nanti",

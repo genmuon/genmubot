@@ -4127,6 +4127,7 @@
     "请填写标题。": "Informe um título.",
     "请按当前 Bot 的审批设置修改批准方式": "Altere o método de aprovação conforme as configurações atuais do Bot.",
     "请改选另一个主 Bot，不能直接取消": "Escolha outro Bot principal em vez de limpar este",
+    "请更新 Genmubot 后再导出加密备份": "Atualize o Genmubot para exportar um backup criptografado.",
     "请更新主服务器镜像后再管理 CLI。": "Atualize a imagem do servidor principal para gerenciar as CLIs.",
     "请求 ID 用了保留前缀": "O ID da solicitação usa um prefixo reservado",
     "请求太频繁，稍后再试": "Solicitações demais. Tente de novo mais tarde",

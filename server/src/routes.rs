@@ -1032,7 +1032,14 @@ pub fn business_router(a: &App, extra: Router<App>) -> Router<App> {
         )
         .route(
             "/api/backups/{id}/archive",
-            post(backup::transfer::export).layer(DefaultBodyLimit::max(8192)),
+            get(|| async {
+                ApiError(
+                    StatusCode::UPGRADE_REQUIRED,
+                    "请更新 Genmubot 后再导出加密备份".into(),
+                )
+            })
+            .post(backup::transfer::export)
+            .layer(DefaultBodyLimit::max(8192)),
         )
         .route("/api/backups/transfers", post(backup::transfer::upload))
         .route(

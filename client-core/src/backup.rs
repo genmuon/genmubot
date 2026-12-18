@@ -58,6 +58,11 @@ impl<'a> Transfer<'a> {
                     };
                     thread::sleep(Duration::from_millis(ms));
                 }
+                Err(e) if e.status == 405 => {
+                    return Err(crate::i18n::t_server(
+                        "服务器版本较旧，请先升级服务器后再连接",
+                    ));
+                }
                 Err(e) => return Err(e.said),
             }
         }

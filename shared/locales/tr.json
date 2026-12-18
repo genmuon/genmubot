@@ -4127,6 +4127,7 @@
     "请填写标题。": "Bir başlık girin.",
     "请按当前 Bot 的审批设置修改批准方式": "Onay yöntemini bu Bot'un onay ayarlarına göre değiştirin",
     "请改选另一个主 Bot，不能直接取消": "Bunu temizlemek yerine başka bir Ana Bot seçin",
+    "请更新 Genmubot 后再导出加密备份": "Şifrelenmiş bir yedeği dışa aktarmak için Genmubot'u güncelleyin.",
     "请更新主服务器镜像后再管理 CLI。": "CLI’ları yönetmek için ana sunucu imajını güncelleyin.",
     "请求 ID 用了保留前缀": "İstek kimliği ayrılmış bir önek kullanıyor",
     "请求太频繁，稍后再试": "Çok fazla istek. Daha sonra tekrar deneyin",

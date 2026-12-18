@@ -2152,10 +2152,10 @@ fn import_waits_for_the_last_wal_reader_before_replacing_files() {
     let into = app_dir(&a);
     let reader = a.read_db();
     assert!(matches!(reader, crate::db_pool::ReadGuard::Pooled { .. }));
-    let err = import_staged_into_live_app(&a, staged.path(), vec![], &into).unwrap_err();
+    let err = import_staged_into_live_app(&a, staged.path(), None, &into).unwrap_err();
     assert_eq!(err.0, axum::http::StatusCode::SERVICE_UNAVAILABLE);
     drop(reader);
-    import_staged_into_live_app(&a, staged.path(), vec![], &into).unwrap();
+    import_staged_into_live_app(&a, staged.path(), None, &into).unwrap();
 }
 
 #[test]
@@ -2261,7 +2261,7 @@ async fn import_keeps_unsaved_edits_after_a_failed_flush() {
     let db = Connection::open(staged.path().join(FILES[0])).unwrap();
     crate::init_db(&db).unwrap();
     drop(db);
-    assert!(import_staged_into_live_app(&a, staged.path(), vec![], &app_dir(&a)).is_err());
+    assert!(import_staged_into_live_app(&a, staged.path(), None, &app_dir(&a)).is_err());
     assert_eq!(hub.get(key).unwrap().text().as_deref(), Some("long"));
     assert_eq!(fs::read_to_string(file).unwrap(), "a");
     assert!(matches!(
@@ -2313,7 +2313,7 @@ fn online_restore_keeps_the_desktop_owner_and_refuses_another_account() {
     crate::init_db(&incoming).unwrap();
     crate::settings::set(&incoming, "desktop_local_account", "other").unwrap();
     drop(incoming);
-    let err = import_staged_into_live_app(&a, staged.path(), vec![], &app_dir(&a)).unwrap_err();
+    let err = import_staged_into_live_app(&a, staged.path(), None, &app_dir(&a)).unwrap_err();
     assert_eq!(err.0, axum::http::StatusCode::FORBIDDEN);
     let incoming = Connection::open(staged.path().join(FILES[0])).unwrap();
     incoming
@@ -2323,7 +2323,7 @@ fn online_restore_keeps_the_desktop_owner_and_refuses_another_account() {
         )
         .unwrap();
     drop(incoming);
-    import_staged_into_live_app(&a, staged.path(), vec![], &app_dir(&a)).unwrap();
+    import_staged_into_live_app(&a, staged.path(), None, &app_dir(&a)).unwrap();
     let owner: String = a
         .db()
         .query_row(

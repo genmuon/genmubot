@@ -783,16 +783,23 @@ fn install_backup_files(
 
 /// The sign-ins in the copy at `from`, without this computer's own.
 pub fn credentials(from: &Path) -> Result<Vec<(String, serde_json::Value)>, Box<dyn Error>> {
+    Ok(archived_credentials(from)?
+        .unwrap_or_default()
+        .into_iter()
+        .collect())
+}
+
+fn archived_credentials(
+    from: &Path,
+) -> Result<Option<serde_json::Map<String, serde_json::Value>>, Box<dyn Error>> {
     let bytes = match fs::read(from.join(CREDENTIALS)) {
         Ok(bytes) => bytes,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err.into()),
     };
-    let entries: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&bytes)?;
-    Ok(entries
-        .into_iter()
-        .filter(|(id, _)| !MACHINE.contains(&id.as_str()))
-        .collect())
+    let mut entries: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&bytes)?;
+    entries.retain(|id, _| !MACHINE.contains(&id.as_str()));
+    Ok(Some(entries))
 }
 
 /// Bots keep their folder's full path. One under another computer's data folder, or where it
@@ -2346,7 +2353,7 @@ fn verify_sqlite_file(path: &Path, check_main_schema: bool) -> Result<(), crate:
 
 type ImportedSignins = Vec<(String, crate::credentials::Entry)>;
 
-fn validate_staged_backup(staged_root: &Path) -> Result<ImportedSignins, crate::ApiError> {
+fn validate_staged_backup(staged_root: &Path) -> Result<Option<ImportedSignins>, crate::ApiError> {
     verify_sqlite_file(&staged_root.join(FILES[0]), true)?;
     // Upgrade snapshots contain only databases. Importing one would erase all Bot folders.
     if !staged_root.join(WORKSPACES).is_dir() {
@@ -2388,21 +2395,24 @@ fn validate_staged_backup(staged_root: &Path) -> Result<ImportedSignins, crate::
     }
     incoming_personal_vault(staged_root)
         .map_err(|_| crate::bad("备份中的个人保险箱文件不完整或损坏"))?;
-    let raw_creds =
-        credentials(staged_root).map_err(|_| crate::bad("备份中的连接器凭据格式无效"))?;
+    let Some(raw_creds) =
+        archived_credentials(staged_root).map_err(|_| crate::bad("备份中的连接器凭据格式无效"))?
+    else {
+        return Ok(None);
+    };
     let mut signins = Vec::with_capacity(raw_creds.len());
     for (id, val) in raw_creds {
         let entry: crate::credentials::Entry =
             serde_json::from_value(val).map_err(|_| crate::bad("备份中的连接器凭据格式无效"))?;
         signins.push((id, entry));
     }
-    Ok(signins)
+    Ok(Some(signins))
 }
 
 fn import_staged_into_live_app(
     a: &crate::App,
     staged_root: &Path,
-    signins: ImportedSignins,
+    signins: Option<ImportedSignins>,
     into: &Path,
 ) -> Result<(), crate::ApiError> {
     use std::sync::atomic::Ordering;
@@ -2571,11 +2581,13 @@ fn import_staged_into_live_app(
         if let Some((code, _)) = crate::settings::language(&conn) {
             let _ = crate::memory::localize(&conn, code);
         }
-        a.connectors.store.update_entries("1password", |entries| {
-            entries.retain(|id, _| MACHINE.contains(&id.as_str()));
-            entries.extend(signins);
-            Ok(true)
-        })?;
+        if let Some(signins) = signins {
+            a.connectors.store.update_entries("1password", |entries| {
+                entries.retain(|id, _| MACHINE.contains(&id.as_str()));
+                entries.extend(signins);
+                Ok(true)
+            })?;
+        }
         Ok(conn)
     })();
 
