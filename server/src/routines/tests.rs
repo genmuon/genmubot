@@ -2061,9 +2061,11 @@ async fn closing_a_checks_tab_moves_its_next_run_to_a_new_one() {
 #[tokio::test]
 async fn a_checks_tab_follows_the_routine_name_until_renamed_by_hand() {
     let a = fixture();
-    let id = check(&a, "看新闻");
+    // A name can hold control characters (`routine_create` takes them); a tab title cannot.
+    let id = check(&a, "看\t新\n闻");
     let task = fired(&a, &id, 100);
     let tab = tab_of(&a, &task);
+    assert_eq!(title_of(&a, &tab).as_deref(), Some("看新闻"));
     let rename = |name: String| {
         set_enabled(
             State(a.clone()),
@@ -2075,23 +2077,32 @@ async fn a_checks_tab_follows_the_routine_name_until_renamed_by_hand() {
             }),
         )
     };
-    // 100 bytes is the longest name; a tab title stops at 60 characters.
-    let seen = a.sync.chat_revision("b");
-    let _ = rename("x".repeat(100)).await.unwrap();
-    assert_eq!(title_of(&a, &tab), Some("x".repeat(60)));
-    assert!(a.sync.chat_revision("b") > seen);
+    // A tab title stops at 60 characters and drops a space it then ends in; 100 bytes is the
+    // longest name.
+    for (name, title) in [
+        (format!("{} y", "x".repeat(59)), "x".repeat(59)),
+        ("x".repeat(100), "x".repeat(60)),
+    ] {
+        let seen = a.sync.chat_revision("b");
+        let _ = rename(name).await.unwrap();
+        assert_eq!(title_of(&a, &tab), Some(title));
+        assert!(a.sync.chat_revision("b") > seen);
+    }
 
-    a.db.lock()
-        .unwrap()
-        .execute(
-            "UPDATE thread_meta SET title='我的标题' WHERE thread_id=?1",
-            [&tab],
-        )
-        .unwrap();
-    let seen = a.sync.chat_revision("b");
-    let _ = rename("新名字".into()).await.unwrap();
-    assert_eq!(title_of(&a, &tab).as_deref(), Some("我的标题"));
-    assert_eq!(a.sync.chat_revision("b"), seen);
+    // A title the owner cleared or wrote stays.
+    for (title, name) in [(None, "新名字"), (Some("我的标题"), "别的名字")] {
+        a.db.lock()
+            .unwrap()
+            .execute(
+                "UPDATE thread_meta SET title=?2 WHERE thread_id=?1",
+                params![tab, title],
+            )
+            .unwrap();
+        let seen = a.sync.chat_revision("b");
+        let _ = rename(name.into()).await.unwrap();
+        assert_eq!(title_of(&a, &tab).as_deref(), title);
+        assert_eq!(a.sync.chat_revision("b"), seen);
+    }
 
     // Deleting the routine leaves its tab and what it said there.
     remove(&a.db.lock().unwrap(), "b", &id).unwrap();
