@@ -1,7 +1,8 @@
 //! Tabs in one bot's chat: separate conversations with the same bot, its memory and its workspace.
 //! A run belongs to the tab it was asked in; one in no tab is the bot's first conversation (""),
 //! which report routines, Telegram and other bots keep talking to. A personal bot's repeating
-//! check talks in a tab of its own (`routine_threads`, opened by `routines::scheduler`).
+//! check talks in a tab of its own (`routine_threads`, opened by `routines::scheduler`), and a
+//! channel message goes to the tab of the newest open question (`channels::inbound_tab`).
 use super::*;
 
 pub fn init(c: &Connection) -> rusqlite::Result<()> {

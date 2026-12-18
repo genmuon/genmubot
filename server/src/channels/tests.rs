@@ -2084,130 +2084,263 @@ mod inline_approval_tests {
         q["id"].as_str().unwrap().to_owned()
     }
 
+    /// A check whose own tab is `tab`, and the question waiting there, asked by the run with
+    /// `request` or else by the routine's own run. Returns the routine and the question.
+    fn check_asks(
+        a: &App,
+        c: &mut Connection,
+        tab: &str,
+        request: Option<&str>,
+    ) -> (String, String) {
+        let made = crate::routines::create(c, "b", "Check", "* * * * *", "look", true).unwrap();
+        let routine = made["id"].as_str().unwrap().to_owned();
+        let run = format!("routine:{routine}:1");
+        let question = asking(a, c, request.unwrap_or(&run), tab);
+        c.execute(
+            "INSERT INTO routine_threads(routine_id,thread_id) VALUES(?1,?2)",
+            params![routine, tab],
+        )
+        .unwrap();
+        (routine, question)
+    }
+
     #[tokio::test]
-    async fn a_channel_reply_answers_a_checks_question_in_its_tab_not_an_approval() {
-        let d = tempfile::tempdir().unwrap();
-        let a = fixture(d.path().to_str().unwrap(), "slack", Some("D1"), Some("1.0"));
-        let calls = Calls::default();
-        let base = serve(|_| recorded(&calls, |_, _| json!({"ok":true}))).await;
-        let client: Client = Arc::new(Slack {
-            base,
-            bot: "xoxb-1".into(),
-            app: "xapp-1".into(),
-        });
-
-        let (approval_id, question_id) = {
-            let mut c = a.db.lock().unwrap();
-            // A run started from Slack waits on a permission card in the main conversation.
-            bot_workbench::enqueue(&a, &mut c, "b", "slack:1.1", "task", "task", "user").unwrap();
-            let task: String = c
-                .query_row(
-                    "SELECT task_id FROM bot_messages WHERE request_id='slack:1.1'",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap();
-            let req = json!({
-                "connector": "permission",
-                "method": "TOOL",
-                "path": "/Bash",
-                "body": {"input": {"command": "echo hi"}, "rule": ""}
+    async fn a_channel_reply_answers_the_newest_question_not_an_approval() {
+        // A check's question asked alone, after or before one in the main conversation, or
+        // left open by a routine deleted after it asked.
+        for case in [
+            "alone",
+            "main asked first",
+            "main asked last",
+            "routine deleted",
+        ] {
+            let d = tempfile::tempdir().unwrap();
+            let a = fixture(d.path().to_str().unwrap(), "slack", Some("D1"), Some("1.0"));
+            let calls = Calls::default();
+            let base = serve(|_| recorded(&calls, |_, _| json!({"ok":true}))).await;
+            let client: Client = Arc::new(Slack {
+                base,
+                bot: "xoxb-1".into(),
+                app: "xapp-1".into(),
             });
-            let approval_id = "6666ffff-6666-4666-8666-666666666666".to_owned();
-            c.execute(
-                "INSERT INTO connector_actions(id,bot_id,task_id,connector,request,payload_hash,status,expires_at)
-                 VALUES(?1,'b',?2,'permission',?3,'h','pending',?4)",
-                params![approval_id, task, req.to_string(), crate::time_util::now() + 3600],
-            )
-            .unwrap();
-            event(
-                &c,
-                &task,
-                "connector_action",
-                json!({"action_id": approval_id, "connector": "permission", "method": "TOOL", "path": "/Bash"}),
-            )
-            .unwrap();
-            // A check asks in its own tab, and the main conversation asks nothing.
-            let routine =
-                crate::routines::create(&c, "b", "Check", "* * * * *", "look", true).unwrap();
-            let question_id = asking(&a, &mut c, "routine:check:1", "a-check");
-            c.execute(
-                "INSERT INTO routine_threads(routine_id,thread_id) VALUES(?1,'a-check')",
-                [routine["id"].as_str().unwrap()],
-            )
-            .unwrap();
-            let top = latest_event(&c).unwrap();
-            c.execute(
-                "UPDATE channel_links SET event_cursor=?1 WHERE id='l'",
-                [top],
-            )
-            .unwrap();
-            (approval_id, question_id)
-        };
 
-        assert!(hear(&a, "b", "l", &client, said("D1", "1.2", "同意")).await);
-        {
-            let c = a.db.lock().unwrap();
-            let status = |id: &str| -> String {
-                c.query_row(
-                    "SELECT status FROM connector_actions WHERE id=?1",
-                    [id],
-                    |r| r.get(0),
-                )
-                .unwrap()
-            };
-            assert_eq!(
-                status(&approval_id),
-                "pending",
-                "approval must NOT be hijacked"
-            );
-            assert_eq!(status(&question_id), "answered");
-            let reply: String = c
-                .query_row(
-                    "SELECT task_id FROM bot_messages WHERE request_id='slack:1.2'",
-                    [],
-                    |r| r.get(0),
+            let (approval_id, check, main) = {
+                let mut c = a.db.lock().unwrap();
+                // A run started from Slack waits on a permission card in the main conversation.
+                bot_workbench::enqueue(&a, &mut c, "b", "slack:1.1", "task", "task", "user")
+                    .unwrap();
+                let task: String = c
+                    .query_row(
+                        "SELECT task_id FROM bot_messages WHERE request_id='slack:1.1'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                let req = json!({
+                    "connector": "permission",
+                    "method": "TOOL",
+                    "path": "/Bash",
+                    "body": {"input": {"command": "echo hi"}, "rule": ""}
+                });
+                let approval_id = "6666ffff-6666-4666-8666-666666666666".to_owned();
+                c.execute(
+                    "INSERT INTO connector_actions(id,bot_id,task_id,connector,request,payload_hash,status,expires_at)
+                     VALUES(?1,'b',?2,'permission',?3,'h','pending',?4)",
+                    params![approval_id, task, req.to_string(), crate::time_util::now() + 3600],
                 )
                 .unwrap();
-            assert_eq!(bot_workbench::thread_of(&c, &reply).unwrap(), "a-check");
+                event(
+                    &c,
+                    &task,
+                    "connector_action",
+                    json!({"action_id": approval_id, "connector": "permission", "method": "TOOL", "path": "/Bash"}),
+                )
+                .unwrap();
+                let first = (case == "main asked first").then(|| asking(&a, &mut c, "app:1", ""));
+                let (routine, check) = check_asks(&a, &mut c, "a-check", None);
+                let last = (case == "main asked last").then(|| asking(&a, &mut c, "app:2", ""));
+                if case == "routine deleted" {
+                    crate::routines::remove(&c, "b", &routine).unwrap();
+                }
+                let top = latest_event(&c).unwrap();
+                c.execute(
+                    "UPDATE channel_links SET event_cursor=?1 WHERE id='l'",
+                    [top],
+                )
+                .unwrap();
+                (approval_id, check, first.or(last))
+            };
+            let status = |id: &str| -> String {
+                a.db.lock()
+                    .unwrap()
+                    .query_row(
+                        "SELECT status FROM connector_actions WHERE id=?1",
+                        [id],
+                        |r| r.get(0),
+                    )
+                    .unwrap()
+            };
+            let tab_of = |request: &str| -> String {
+                let c = a.db.lock().unwrap();
+                let task: String = c
+                    .query_row(
+                        "SELECT task_id FROM bot_messages WHERE request_id=?1",
+                        [request],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                bot_workbench::thread_of(&c, &task).unwrap()
+            };
+            let main_last = case == "main asked last";
+
+            // The reply answers the newest question, in its tab, and approves nothing.
+            assert!(hear(&a, "b", "l", &client, said("D1", "1.2", "同意")).await);
+            assert_eq!(status(&approval_id), "pending", "{case}");
+            assert_eq!(
+                tab_of("slack:1.2"),
+                if main_last { "" } else { "a-check" },
+                "{case}"
+            );
+            assert_eq!(
+                status(&check),
+                if main_last { "pending" } else { "answered" },
+                "{case}"
+            );
+            if let Some(main) = &main {
+                let expected = if main_last { "answered" } else { "pending" };
+                assert_eq!(status(main), expected, "{case}");
+            }
+
+            // The next message goes to the question still open, or else to the main conversation.
+            assert!(hear(&a, "b", "l", &client, said("D1", "1.3", "谢谢")).await);
+            assert_eq!(
+                tab_of("slack:1.3"),
+                if main_last { "a-check" } else { "" },
+                "{case}"
+            );
+            assert_eq!(status(&check), "answered", "{case}");
+            if let Some(main) = &main {
+                assert_eq!(status(main), "answered", "{case}");
+            }
+            assert_eq!(status(&approval_id), "pending", "{case}");
+            wait_workers(&a).await;
         }
-        wait_workers(&a).await;
     }
 
     #[test]
-    fn a_reply_goes_to_a_checks_question_only_while_the_main_conversation_asks_nothing() {
-        // Every combination of: main asks or not, the asking tab is a check's or not, and that
-        // check's tab is open or closed.
-        for main_asks in [false, true] {
-            for (a_check, closed) in [(false, false), (true, false), (true, true)] {
-                let a = fixture("/tmp", "slack", Some("D1"), Some("1.0"));
-                let mut c = a.db.lock().unwrap();
-                asking(&a, &mut c, "routine:check:1", "a-tab");
-                if a_check {
-                    let routine =
-                        crate::routines::create(&c, "b", "Check", "* * * * *", "look", true)
+    fn a_channel_message_goes_to_the_newest_open_question_in_main_or_a_checks_tab() {
+        struct Team;
+        impl crate::hooks::PolicyHooks for Team {
+            fn shared(&self, _: &App) -> bool {
+                true
+            }
+        }
+        impl crate::hooks::ServerHooks for Team {
+            fn policy(&self) -> &dyn crate::hooks::PolicyHooks {
+                self
+            }
+            fn lifecycle(&self) -> &dyn crate::hooks::LifecycleHooks {
+                &crate::hooks::NoopServerHooks
+            }
+            fn enrichment(&self) -> &dyn crate::hooks::EnrichmentHooks {
+                &crate::hooks::NoopServerHooks
+            }
+            fn execution(&self) -> &dyn crate::hooks::ExecutionHooks {
+                &crate::hooks::NoopServerHooks
+            }
+            fn vault(&self) -> &dyn crate::hooks::VaultHooks {
+                &crate::hooks::NoopServerHooks
+            }
+            fn fork_fresh(&self) -> Arc<dyn crate::hooks::ServerHooks> {
+                Arc::new(Team)
+            }
+        }
+
+        // Every combination of: what else asks (nothing, the main conversation or another check,
+        // first or last); what waits in the check's tab (a question, an answered one, one in
+        // work for another Bot, or a permission card); who asked it there (the routine's run or
+        // a message sent to the tab); and the tab open, closed, or left by its deleted routine.
+        // A Team Bot's message goes to the main conversation every time.
+        for other in [
+            "nothing",
+            "main first",
+            "main last",
+            "check first",
+            "check last",
+        ] {
+            for waiting in ["question", "answered", "delegated", "card"] {
+                for asker in ["run", "message"] {
+                    for tab in ["open", "closed", "deleted"] {
+                        let a = fixture("", "slack", Some("D1"), Some("1.0"));
+                        let mut c = a.db.lock().unwrap();
+                        let other_asks = |c: &mut Connection| {
+                            if other.starts_with("main") {
+                                asking(&a, c, "app:1", "");
+                            } else if other.starts_with("check") {
+                                check_asks(&a, c, "a-other", None);
+                            }
+                        };
+                        if other.ends_with("first") {
+                            other_asks(&mut c);
+                        }
+                        let request = (asker == "message").then_some("slack:1.5");
+                        let (routine, question) = check_asks(&a, &mut c, "a-tab", request);
+                        if waiting == "answered" {
+                            c.execute(
+                                "UPDATE connector_actions SET status='answered' WHERE id=?1",
+                                [&question],
+                            )
                             .unwrap();
-                    c.execute(
-                        "INSERT INTO routine_threads(routine_id,thread_id) VALUES(?1,'a-tab')",
-                        [routine["id"].as_str().unwrap()],
-                    )
-                    .unwrap();
+                        }
+                        if waiting == "card" {
+                            c.execute(
+                                "UPDATE connector_actions SET connector='permission' WHERE id=?1",
+                                [&question],
+                            )
+                            .unwrap();
+                        }
+                        if waiting == "delegated" {
+                            c.execute_batch(&format!(
+                                "INSERT INTO bots(id,name,provider,project) VALUES('b2','Bob','codex','');
+                                 INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('job','b2','p','running','job');
+                                 INSERT INTO delegations(task_id,parent_task,from_bot,hops)
+                                 SELECT task_id,'job','b2',1 FROM connector_actions WHERE id='{question}';"
+                            ))
+                            .unwrap();
+                        }
+                        match tab {
+                            "closed" => {
+                                c.execute(
+                                    "INSERT INTO closed_bot_threads(thread_id) VALUES('a-tab')",
+                                    [],
+                                )
+                                .unwrap();
+                            }
+                            "deleted" => {
+                                crate::routines::remove(&c, "b", &routine).unwrap();
+                            }
+                            _ => {}
+                        }
+                        if other.ends_with("last") {
+                            other_asks(&mut c);
+                        }
+
+                        let counts = waiting == "question"
+                            && (tab == "open" || tab == "deleted" && asker == "run");
+                        let expected = if counts && !other.ends_with("last") {
+                            "a-tab"
+                        } else if other.starts_with("check") {
+                            "a-other"
+                        } else {
+                            ""
+                        };
+                        let case = format!("{other}, {waiting}, asked by the {asker}, {tab}");
+                        assert_eq!(inbound_tab(&a, &c, "b", String::new()), expected, "{case}");
+                        let mut team = a.clone();
+                        team.hooks = Arc::new(Team);
+                        assert_eq!(inbound_tab(&team, &c, "b", String::new()), "", "{case}");
+                    }
                 }
-                if closed {
-                    c.execute(
-                        "INSERT INTO closed_bot_threads(thread_id) VALUES('a-tab')",
-                        [],
-                    )
-                    .unwrap();
-                }
-                if main_asks {
-                    asking(&a, &mut c, "slack:1.1", "");
-                }
-                assert_eq!(
-                    check_asking(&c, "b", ""),
-                    (!main_asks && a_check && !closed).then(|| "a-tab".to_owned()),
-                    "main asks: {main_asks}, a check's tab: {a_check}, closed: {closed}"
-                );
             }
         }
     }
