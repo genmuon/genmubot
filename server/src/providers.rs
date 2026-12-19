@@ -1669,57 +1669,284 @@ fn add_choices(row: &mut Value, choices: Option<&Value>) {
         .collect();
     row["models"].as_array_mut().unwrap().extend(additions);
 }
-/// Words that mark a provider's cheap, quick models, in the order tried.
-const CHEAP: [&str; 6] = ["haiku", "luna", "flash", "-mini", "lite", "instant"];
-/// The quickest, cheapest model the bot's engine offers, for reactions too small to spend on.
+/// Fast/light model tiers ordered from most economical to general fast variants.
+const FAST_TIERS: &[&str] = &[
+    "haiku",
+    "flash-lite",
+    "luna",
+    "flash",
+    "gpt-5.4-mini",
+    "gpt-5-mini",
+    "gpt-4.1-mini",
+    "gpt-4o-mini",
+    "o4-mini",
+    "o3-mini",
+    "-mini",
+    "-nano",
+    "-lite",
+    "lite",
+    "-small",
+    "-instant",
+    "instant",
+    "-turbo",
+];
+
+const EXTRA_NON_CHAT: &[&str] = &[
+    "imagen",
+    "veo",
+    "lyria",
+    "aqa",
+    "guard",
+    "vision-preview",
+    "computer-use",
+    "robotics",
+];
+
+fn is_quick_chat_model(id: &str) -> bool {
+    if !bot_config::valid_choice(id) {
+        return false;
+    }
+    let lower = id.to_ascii_lowercase();
+    !NOT_CHAT.iter().any(|bad| lower.contains(bad))
+        && !EXTRA_NON_CHAT.iter().any(|bad| lower.contains(bad))
+}
+
+fn model_family(id: &str) -> Option<&'static str> {
+    let lower = id.to_ascii_lowercase();
+    let base = lower.rsplit_once('/').map_or(lower.as_str(), |(_, b)| b);
+    if lower.starts_with("anthropic/") || base.contains("claude") {
+        Some("claude")
+    } else if lower.starts_with("google/") || base.contains("gemini") {
+        Some("gemini")
+    } else if base.contains("deepseek") {
+        Some("deepseek")
+    } else if base.contains("qwen") {
+        Some("qwen")
+    } else if lower.starts_with("zhipu/")
+        || lower.starts_with("zai/")
+        || lower.starts_with("thudm/")
+        || base.contains("glm")
+    {
+        Some("glm")
+    } else if base.contains("kimi") || base.contains("moonshot") {
+        Some("kimi")
+    } else if base.contains("minimax") || base.starts_with("m3") {
+        Some("minimax")
+    } else if lower.starts_with("x-ai/") || lower.starts_with("xai/") || base.contains("grok") {
+        Some("grok")
+    } else if base.contains("doubao") {
+        Some("doubao")
+    } else if lower.starts_with("openai/")
+        || base.contains("gpt-")
+        || base.starts_with("o1-")
+        || base.starts_with("o3-")
+        || base.starts_with("o4-")
+        || matches!(base, "o1" | "o3" | "o4")
+    {
+        Some("openai")
+    } else {
+        None
+    }
+}
+
+fn pick_fast_model<'a>(candidates: &[&'a str], current: Option<&str>) -> Option<&'a str> {
+    if let Some(cur) = current {
+        let cur_lower = cur.to_ascii_lowercase();
+        if cur_lower.contains("deepseek-reasoner") || cur_lower.contains("deepseek-r1") {
+            if let Some(chat) = candidates.iter().copied().find(|id| {
+                let low = id.to_ascii_lowercase();
+                low == "deepseek-chat" || low.ends_with("/deepseek-chat")
+            }) {
+                return Some(chat);
+            }
+        }
+        if let Some(family) = model_family(cur) {
+            let same_family: Vec<&str> = candidates
+                .iter()
+                .copied()
+                .filter(|id| model_family(id) == Some(family))
+                .collect();
+            if let Some(found) = FAST_TIERS.iter().find_map(|tier| {
+                same_family
+                    .iter()
+                    .copied()
+                    .find(|id| id.to_ascii_lowercase().contains(tier))
+            }) {
+                return Some(found);
+            }
+        }
+    }
+    FAST_TIERS.iter().find_map(|tier| {
+        candidates
+            .iter()
+            .copied()
+            .find(|id| id.to_ascii_lowercase().contains(tier))
+    })
+}
+
+fn model_row_supports_low(models: &[Value], model_id: Option<&str>) -> bool {
+    let Some(target) = model_id else {
+        return false;
+    };
+    models
+        .iter()
+        .find(|m| m["id"].as_str() == Some(target))
+        .and_then(|m| m["efforts"].as_array())
+        .is_some_and(|efforts| efforts.iter().any(|e| e == "low"))
+}
+
+fn cached_cli_models(a: &App, provider: &str) -> Vec<Value> {
+    let heard = a.probes.heard.lock().unwrap();
+    heard
+        .models
+        .get(provider)
+        .map(|(_, models)| models.clone())
+        .or_else(|| heard.found.get(provider).map(|found| found.models.clone()))
+        .unwrap_or_default()
+}
+
+/// The quickest, cheapest model the bot's engine or API vendor offers, for reactions and auxiliary
+/// background tasks too small to spend flagship tokens on.
 pub fn quick_choice(
     a: &App,
     provider: &str,
     bot: bot_config::ModelChoice,
 ) -> bot_config::ModelChoice {
-    if bot.vendor.is_some() {
+    if let Some(ref vendor_id) = bot.vendor {
+        let vendor_row: Option<Value> = {
+            let c = a.read_db();
+            if a.hooks.policy().company_models(a) {
+                company_catalogue(a, &c)
+                    .ok()
+                    .and_then(|cat| cat.vendor(vendor_id).cloned())
+                    .filter(|v| v["engine"].as_str() == Some(provider))
+            } else {
+                let sql = format!("SELECT {VENDOR_COLUMNS} FROM model_vendors WHERE id=?1");
+                c.query_row(&sql, [vendor_id], |r| vendor_options(r, None))
+                    .ok()
+                    .filter(|v| v["engine"].as_str() == Some(provider))
+                    .map(|mut row| {
+                        let saved = choices_for(&c, vendor_id).ok().flatten();
+                        add_choices(&mut row, saved.as_ref());
+                        row
+                    })
+            }
+        };
+        let all_models = vendor_row
+            .as_ref()
+            .and_then(|r| r["models"].as_array())
+            .cloned()
+            .unwrap_or_default();
+        let hidden: BTreeSet<&str> = vendor_row
+            .as_ref()
+            .and_then(|r| r["hidden"].as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        let chat_ids: Vec<&str> = all_models
+            .iter()
+            .filter_map(|m| m["id"].as_str())
+            .filter(|id| {
+                is_quick_chat_model(id)
+                    && (!hidden.contains(id) || Some(*id) == bot.model.as_deref())
+            })
+            .collect();
+        let model = if chat_ids.len() >= 2 {
+            pick_fast_model(&chat_ids, bot.model.as_deref())
+                .map(str::to_owned)
+                .or_else(|| bot.model.clone())
+                .or_else(|| chat_ids.first().map(|id| (*id).to_owned()))
+        } else {
+            // Single-model or unlisted vendor: keep the bot's configured model so requests never 404.
+            bot.model
+                .clone()
+                .or_else(|| chat_ids.first().map(|id| (*id).to_owned()))
+        };
+        let engine_preset = match provider {
+            "codex" => Some("openai"),
+            "claude" => Some("anthropic"),
+            "gemini" => Some(GOOGLE),
+            _ => None,
+        };
+        let vendor_effort_filter_blocks_low = vendor_row
+            .as_ref()
+            .and_then(|r| r["efforts"].as_array())
+            .is_some_and(|e| !e.is_empty() && !e.iter().any(|v| v == "low"));
+        let supports_low = model_row_supports_low(&all_models, model.as_deref())
+            || (!vendor_effort_filter_blocks_low
+                && model.as_deref().is_some_and(|m| {
+                    documented_effort(vendor_id, m)
+                        .or_else(|| engine_preset.and_then(|p| documented_effort(p, m)))
+                        .is_some_and(|(levels, _)| levels.contains(&"low"))
+                }));
         return bot_config::ModelChoice {
-            effort: None,
+            model,
+            effort: supports_low.then(|| "low".to_owned()),
             speed: None,
-            ..bot
+            vendor: Some(vendor_id.clone()),
         };
     }
+
+    #[cfg(windows)]
+    if provider == "opencode" {
+        return bot_config::ModelChoice {
+            model: Some(WINDOWS_OPENCODE_MODEL.to_owned()),
+            effort: None,
+            speed: None,
+            vendor: None,
+        };
+    }
+
     let listed = match provider {
-        "codex" => codex_models(a, &a.profile),
-        // Whatever it listed last; asking again would hold this up.
-        "antigravity" => a
-            .probes
-            .heard
-            .lock()
-            .unwrap()
-            .models
-            .get("antigravity")
-            .map(|(_, models)| models.clone())
-            .unwrap_or_default(),
+        "codex" => {
+            let from_disk = codex_models(a, &a.profile);
+            if from_disk.is_empty() {
+                cached_cli_models(a, "codex")
+            } else {
+                from_disk
+            }
+        }
+        "antigravity" | "gemini" | "cursor" | "opencode" => cached_cli_models(a, provider),
         _ => Vec::new(),
     };
-    let model = (provider == "claude")
-        .then(|| "haiku".to_owned())
-        .or_else(|| {
-            let ids = || listed.iter().filter_map(|m| m["id"].as_str());
-            CHEAP
-                .iter()
-                .find_map(|word| ids().find(|id| id.contains(word)))
-                .map(str::to_owned)
-        })
-        .or(bot.model);
+    let chat_ids: Vec<&str> = listed
+        .iter()
+        .filter_map(|m| m["id"].as_str())
+        .filter(|id| is_quick_chat_model(id))
+        .collect();
+    let model = if provider == "claude" {
+        Some("haiku".to_owned())
+    } else if chat_ids.len() >= 2 || (chat_ids.len() == 1 && bot.model.is_none()) {
+        pick_fast_model(&chat_ids, bot.model.as_deref())
+            .map(str::to_owned)
+            .or_else(|| bot.model.clone())
+            .or_else(|| chat_ids.first().map(|id| (*id).to_owned()))
+    } else if provider == "gemini" && listed.is_empty() {
+        match bot.model.as_deref() {
+            Some(cur) if is_quick_chat_model(cur) && cur.to_ascii_lowercase().contains("flash") => {
+                Some(cur.to_owned())
+            }
+            Some(cur) if cur.to_ascii_lowercase().starts_with("gemini-3") => {
+                Some("gemini-3-flash".to_owned())
+            }
+            _ => Some("gemini-2.5-flash".to_owned()),
+        }
+    } else {
+        bot.model
+    };
     let effort = match provider {
-        "codex" => Some("low".to_owned()),
-        // A grouped Gemini model takes its effort apart (`parse_antigravity`).
-        "antigravity" => listed
-            .iter()
-            .find(|m| m["id"].as_str() == model.as_deref())
-            .filter(|m| {
-                m["efforts"]
-                    .as_array()
-                    .is_some_and(|e| e.contains(&json!("low")))
-            })
-            .map(|_| "low".to_owned()),
+        "codex" => {
+            let blocked = listed
+                .iter()
+                .find(|m| m["id"].as_str() == model.as_deref())
+                .and_then(|m| m["efforts"].as_array())
+                .is_some_and(|e| !e.is_empty() && !e.iter().any(|v| v == "low"));
+            (!blocked).then(|| "low".to_owned())
+        }
+        "antigravity" | "gemini" | "cursor" | "opencode" => {
+            model_row_supports_low(&listed, model.as_deref()).then(|| "low".to_owned())
+        }
         _ => None,
     };
     bot_config::ModelChoice {
@@ -1728,6 +1955,202 @@ pub fn quick_choice(
         speed: None,
         vendor: None,
     }
+}
+
+fn contains_ascii_word(lower: &str, word: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let needle = word.as_bytes();
+    if needle.is_empty() || bytes.len() < needle.len() {
+        return false;
+    }
+    let mut start = 0;
+    while let Some(offset) = lower[start..].find(word) {
+        let pos = start + offset;
+        let end = pos + needle.len();
+        let before_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
+        let after_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+        start = pos + 1;
+    }
+    false
+}
+
+fn contains_ascii_word_prefix(lower: &str, prefix: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let needle = prefix.as_bytes();
+    if needle.is_empty() || bytes.len() < needle.len() {
+        return false;
+    }
+    let mut start = 0;
+    while let Some(offset) = lower[start..].find(prefix) {
+        let pos = start + offset;
+        let before_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
+        if before_ok {
+            return true;
+        }
+        start = pos + 1;
+    }
+    false
+}
+
+fn has_file_line_reference(lower: &str) -> bool {
+    for ext in [
+        ".rs:", ".ts:", ".tsx:", ".js:", ".jsx:", ".py:", ".go:", ".swift:", ".java:", ".cpp:",
+        ".c:", ".h:", ".toml:", ".sql:",
+    ] {
+        if let Some(idx) = lower.find(ext) {
+            let after = &lower[idx + ext.len()..];
+            if after.bytes().next().is_some_and(|b| b.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn count_file_like_tokens(text: &str) -> usize {
+    const EXTS: &[&str] = &[
+        ".rs", ".ts", ".tsx", ".js", ".jsx", ".py", ".go", ".swift", ".java", ".kt", ".c", ".cc",
+        ".cpp", ".h", ".hpp", ".toml", ".yaml", ".yml", ".json", ".sql", ".sh", ".ps1", ".md",
+        ".css", ".html",
+    ];
+    let mut seen = BTreeSet::new();
+    for raw in text.split_whitespace() {
+        let token = raw.trim_matches(|c: char| {
+            matches!(
+                c,
+                '`' | '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | ',' | ';' | ':'
+            )
+        });
+        let token = token.split(':').next().unwrap_or(token);
+        if token.is_empty() || token.starts_with("http://") || token.starts_with("https://") {
+            continue;
+        }
+        let lower = token.to_ascii_lowercase();
+        let has_sep = (token.contains('/') || token.contains('\\'))
+            && token.len() >= 4
+            && !token.ends_with('/')
+            && token
+                .bytes()
+                .all(|b| b.is_ascii_graphic() && !matches!(b, b'?' | b'*' | b'|'));
+        let has_ext = EXTS.iter().any(|ext| {
+            lower.ends_with(ext)
+                && lower.len() > ext.len()
+                && lower.as_bytes()[lower.len() - ext.len() - 1].is_ascii_alphanumeric()
+        });
+        if has_sep || has_ext {
+            seen.insert(lower);
+        }
+    }
+    seen.len()
+}
+
+/// Selects an effective reasoning effort for `prompt` unless the caller explicitly configured a
+/// non-auto effort level.
+pub(crate) fn auto_effort_for_prompt(
+    prompt: &str,
+    configured: Option<&str>,
+    has_attachments: bool,
+) -> Option<String> {
+    if let Some(level) = configured.filter(|l| {
+        let t = l.trim();
+        !t.is_empty() && !t.eq_ignore_ascii_case("auto")
+    }) {
+        return Some(level.to_owned());
+    }
+
+    let trimmed = prompt.trim();
+    let chars = trimmed.chars().count();
+    let lower = trimmed.to_ascii_lowercase();
+    let file_count = count_file_like_tokens(trimmed);
+
+    let has_stack_or_error_trace = lower.contains("stack backtrace:")
+        || lower.contains("traceback (most recent call last)")
+        || lower.contains("panicked at")
+        || lower.contains("exception in thread")
+        || lower.contains("segmentation fault")
+        || lower.contains("error[e")
+        || has_file_line_reference(&lower);
+
+    let has_deep_cjk = [
+        "架构",
+        "重构",
+        "根因",
+        "死锁",
+        "性能",
+        "安全",
+        "审计",
+        "证明",
+        "并发",
+        "竞态",
+        "内存泄漏",
+        "漏洞",
+        "瓶颈",
+        "排查",
+        "报错",
+        "崩溃",
+        "调试",
+        "多文件",
+        "アーキテクチャ",
+        "リファクタ",
+        "原因調査",
+        "デバッグ",
+    ]
+    .iter()
+    .any(|kw| trimmed.contains(kw));
+
+    let has_deep_en = lower.contains("root cause")
+        || [
+            "bug",
+            "bugs",
+            "debug",
+            "debugging",
+            "panic",
+            "panics",
+            "race",
+            "races",
+            "deadlock",
+            "deadlocks",
+            "security",
+            "audit",
+            "prove",
+            "proof",
+            "benchmark",
+            "benchmarks",
+            "concurrency",
+        ]
+        .iter()
+        .any(|w| contains_ascii_word(&lower, w))
+        || [
+            "architect",
+            "refactor",
+            "optimiz",
+            "optimis",
+            "vulnerab",
+            "bottleneck",
+        ]
+        .iter()
+        .any(|p| contains_ascii_word_prefix(&lower, p));
+
+    if chars > 600
+        || trimmed.contains("```")
+        || has_stack_or_error_trace
+        || file_count >= 2
+        || has_deep_cjk
+        || has_deep_en
+    {
+        return Some("high".into());
+    }
+
+    let has_error_marker =
+        lower.contains("error:") || lower.contains("failed:") || lower.contains("errno");
+    if chars <= 60 && !has_attachments && file_count == 0 && !has_error_marker {
+        return Some("low".into());
+    }
+
+    Some("medium".into())
 }
 /// Saved API vendors that have a non-empty API key in `connectors.store` (or are key-optional
 /// local runtimes like Ollama / LM Studio) and at least one listed or manually added model,

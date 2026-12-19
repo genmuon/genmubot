@@ -49,7 +49,7 @@ pub fn setup_definition(a: &App) -> Option<Value> {
     }
     Some(tool(
         SETUP_TOOL,
-        "显示团队保险箱的手动 SSH / SFTP 配置入口。用户要求从工作目录导入现有密钥或发审批卡时，使用 ssh_deployment_import。",
+        "显示团队保险箱 SSH/SFTP 配置入口（导入工作目录密钥请用 ssh_deployment_import）。",
         json!({"type":"object","additionalProperties":false,"properties":{}}),
     ))
 }
@@ -66,18 +66,18 @@ pub fn import_definition(a: &App) -> Option<Value> {
     }
     Some(tool(
         IMPORT_TOOL,
-        "用户要求导入工作目录中的 SSH 私钥或发出「导入并测试连接」审批卡时，提交这个工具。只传文件路径和连接资料。管理员批准后，服务会核对主机指纹并验证 SSH 公钥认证，成功后加密保存。缺少资料时请向用户确认。不要读取或发送私钥内容，也不要猜测文件路径或主机指纹。",
+        "提交工作目录 `.genmubot/ssh/` 内 SSH 私钥与连接资料审批卡（勿读取私钥内容或猜测指纹，缺项先向用户确认）。",
         json!({
             "type":"object",
             "additionalProperties":false,
             "required":["target","workspace","host","user","host_fingerprint"],
             "properties":{
-                "target":{"type":"string","description":"给这个 SFTP 连接取的名称。"},
-                "workspace":{"type":"string","description":"本次工作目录中 .genmubot/ssh/ 下的已有专用私钥文件。"},
-                "host":{"type":"string","description":"用户指定的服务器地址。"},
+                "target":{"type":"string","description":"连接名称"},
+                "workspace":{"type":"string","description":".genmubot/ssh/ 下私钥路径"},
+                "host":{"type":"string","description":"服务器地址"},
                 "port":{"type":"integer","minimum":1,"maximum":65535,"default":22},
-                "user":{"type":"string","description":"用户指定的 SSH 登录账号。"},
-                "host_fingerprint":{"type":"string","description":"用户已核验的服务器主机公钥 SHA256 指纹。"}
+                "user":{"type":"string","description":"SSH 账号"},
+                "host_fingerprint":{"type":"string","description":"已核验主机公钥 SHA256 指纹"}
             }
         }),
     ))
@@ -95,7 +95,7 @@ fn definition_for(targets: Vec<String>) -> Option<Value> {
     }
     Some(tool(
         TOOL,
-        "使用管理员已批准的具名连接执行 SFTP 列目录、下载或上传，或在允许远程命令的连接执行一条 SSH 命令。正式目标的上传和远程命令必须由管理员批准，其他目标遵循此 Bot 的批准方式。结果另行返回，不要重复提交。只按成员当前请求操作。target 是已配置名称，不是服务器地址。上传替换时，remote 填同目录临时文件路径，replace 填正式路径。workspace 填当前工作区文件路径。连接凭据由团队服务器保管。",
+        "通过已授权具名连接执行 SFTP 列表/下载/上传或 SSH 命令（target 填连接名；上传替换填同目录临时 remote 与正式 replace；待审批结果勿重复提交）。",
         json!({
             "type": "object", "required": ["operation", "target"], "additionalProperties": false,
             "properties": {

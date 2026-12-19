@@ -1836,9 +1836,9 @@ fn bot_with_memory() -> (App, tempfile::TempDir) {
 const RUNS: [(&str, bool, bool); 8] = [
     ("claude", false, true),
     ("codex", false, true),
-    ("claude", true, false),
-    ("codex", true, false),
-    ("gemini", false, false),
+    ("claude", true, true),
+    ("codex", true, true),
+    ("gemini", false, true),
     ("cursor", false, false),
     ("opencode", false, false),
     ("antigravity", false, false),
@@ -1921,8 +1921,8 @@ fn the_connector_note_rides_once_per_session_and_again_when_it_changes() {
     assert!(!told("t5", true, &[]));
     // A new session is told.
     assert!(told("t6", false, &[]));
-    // Only the Claude Code and Codex CLIs report a compaction. Every other engine is handed it
-    // every turn, so it is never lost to one.
+    // Claude Code, Codex, and the built-in HTTP/Gemini runners persist session notes across turns.
+    // External black-box CLIs are handed the connector directory every turn so it is never lost.
     for (n, (engine, api, reports)) in RUNS.into_iter().enumerate() {
         let id = format!("e{n}");
         assert_eq!(

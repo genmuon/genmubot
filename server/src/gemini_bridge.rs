@@ -58,6 +58,11 @@ const MAX_HISTORY_TURNS: usize = 80;
 const MAX_TOOL_OUTPUT_BYTES: usize = 64 * 1024;
 const MAX_HTTP_ERROR_BODY_BYTES: usize = 64 * 1024;
 const MAX_TOKEN_BODY_BYTES: usize = 64 * 1024;
+const SUBAGENT_MAX_OUTPUT_TOKENS: u64 = 8_192;
+
+fn resolve_compaction_budget_tokens(model_context_window: u64) -> u64 {
+    bridge_shared::resolve_compaction_budget_tokens(model_context_window)
+}
 #[cfg(test)]
 const MAX_READ_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(300);
@@ -867,8 +872,8 @@ fn builtin_tool_declarations_with_options(
 
 fn gemini_declarations(toolset: &BridgeToolset) -> Vec<Value> {
     toolset
-        .tools
-        .iter()
+        .active_tools()
+        .into_iter()
         .map(|t| {
             if t.mcp_name.is_none() {
                 return json!({
@@ -939,6 +944,9 @@ fn format_gemini_builtin_output(out: BuiltinOutput, secrets: &[String]) -> Value
         BuiltinOutput::EditFile { path, replacements } => json!({
             "path": path,
             "replacements": replacements,
+        }),
+        BuiltinOutput::ActivateTools(activated) => json!({
+            "activated": activated,
         }),
         BuiltinOutput::Command(CommandReply::State(info)) => info,
         BuiltinOutput::Command(CommandReply::Finished(output)) => {
@@ -1301,25 +1309,100 @@ fn save_session(dir: &Path, session_id: &str, contents: &[Value]) -> Result<(), 
 }
 
 fn build_request_body(
+    base_system: &str,
     contents: &[Value],
     declarations: &[Value],
     model: &str,
     effort: Option<&str>,
+    max_output_tokens: Option<u64>,
 ) -> Value {
     let mut body = json!({
         "contents": contents,
     });
+    if !base_system.is_empty() {
+        body["systemInstruction"] = json!({
+            "parts": [{"text": base_system}],
+        });
+    }
     if !declarations.is_empty() {
         body["tools"] = json!([{
             "functionDeclarations": declarations,
         }]);
     }
+    let mut gen_cfg = Map::new();
+    if let Some(max_toks) = max_output_tokens {
+        gen_cfg.insert("maxOutputTokens".into(), json!(max_toks));
+    }
     if let Some(thinking) = thinking_config(model, effort) {
-        body["generationConfig"] = json!({
-            "thinkingConfig": thinking,
-        });
+        gen_cfg.insert("thinkingConfig".into(), thinking);
+    }
+    if !gen_cfg.is_empty() {
+        body["generationConfig"] = Value::Object(gen_cfg);
     }
     body
+}
+
+fn resolve_effective_gemini_effort(
+    model: &str,
+    configured: Option<&str>,
+    active_prompt: &str,
+    has_attachments: bool,
+) -> Option<String> {
+    if let Some(level) = configured {
+        return Some(level.to_owned());
+    }
+    let clean = normalize_model_id(model).to_ascii_lowercase();
+    let is_adaptive = (clean.starts_with("gemini-2.5-pro")
+        || clean.starts_with("gemini-2.5-flash")
+        || clean.starts_with("gemini-3")
+        || clean.starts_with("gemini-4"))
+        && !clean.contains("flash-lite");
+    if !is_adaptive {
+        return None;
+    }
+    let inferred = bridge_shared::infer_adaptive_effort(active_prompt, has_attachments);
+    if clean.starts_with("gemini-3-pro") && inferred == "medium" {
+        Some("low".into())
+    } else {
+        Some(inferred.to_owned())
+    }
+}
+
+fn subagent_scout_model_gemini(
+    vendor: VendorKind,
+    base_url: &str,
+    parent_model: &str,
+) -> Option<String> {
+    if vendor != VendorKind::Google {
+        return None;
+    }
+    let host = reqwest::Url::parse(base_url.trim())
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))?;
+    if host != "generativelanguage.googleapis.com" {
+        return None;
+    }
+    let clean = normalize_model_id(parent_model).to_ascii_lowercase();
+    let candidate = if clean.starts_with("gemini-2.5-pro") {
+        Some("gemini-2.5-flash".to_owned())
+    } else if clean.starts_with("gemini-3-pro") || clean.starts_with("gemini-3.1-pro") {
+        Some("gemini-3-flash".to_owned())
+    } else {
+        None
+    };
+    candidate.filter(|c| !c.eq_ignore_ascii_case(&clean))
+}
+
+fn should_fallback_gemini_subagent(err: &str, usage: &UsageTotals) -> bool {
+    if *usage != UsageTotals::default() {
+        return false;
+    }
+    let lower = err.to_ascii_lowercase();
+    lower.contains("404")
+        || lower.contains("400")
+        || lower.contains("not_found")
+        || lower.contains("not found")
+        || lower.contains("model")
 }
 
 fn rejected_thinking(body: &str) -> bool {
@@ -1352,42 +1435,78 @@ async fn run_spawn_subagent(
     client: Arc<reqwest::Client>,
     tasks: Vec<crate::bridge_extras::SubagentTask>,
 ) -> (Result<Value, String>, UsageTotals) {
-    let sub_cli = CliArgs {
+    let scout_model =
+        subagent_scout_model_gemini(parent_cli.vendor, &parent_cli.base_url, &parent_cli.model);
+    let fallback_cli = CliArgs {
         model: parent_cli.model.clone(),
         vendor: parent_cli.vendor,
         base_url: parent_cli.base_url.clone(),
         access: Access::ReadOnly,
         offline_commands: parent_cli.offline_commands,
-        effort: parent_cli.effort.clone(),
+        effort: Some("low".into()),
         resume: None,
         lease: None,
         sessions_dir: parent_cli.sessions_dir.clone(),
         key_file: None,
     };
+    let primary_cli = match &scout_model {
+        Some(fast) => {
+            let mut cli = fallback_cli.clone();
+            cli.model = fast.clone();
+            cli
+        }
+        None => fallback_cli.clone(),
+    };
+    let has_scout = scout_model.is_some();
     let secrets = auth.lock().await.secrets_to_scrub();
     let (report, all_failed, rolled_usage) = bridge_shared::fan_out_subagents(
         tasks,
         |prompt, usage_acc| {
-            let cli_clone = sub_cli.clone();
+            let primary_clone = primary_cli.clone();
+            let fallback_clone = fallback_cli.clone();
             let ws = workspace_root.to_path_buf();
             let auth_clone = auth.clone();
             let client_clone = client.clone();
             async move {
                 let mut noop = NoopEventSink;
-                run_bridge_inner(
-                    cli_clone,
-                    prompt,
-                    ws,
-                    auth_clone,
-                    client_clone,
+                let first = run_bridge_inner(
+                    primary_clone,
+                    prompt.clone(),
+                    ws.clone(),
+                    auth_clone.clone(),
+                    client_clone.clone(),
                     None,
                     &mut noop,
                     1,
                     crate::bridge_extras::SUBAGENT_MAX_ITERATIONS,
                     false,
-                    Some(usage_acc),
+                    Some(usage_acc.clone()),
                 )
-                .await
+                .await;
+                match first {
+                    Err(err) if has_scout => {
+                        let used = *usage_acc.lock().unwrap();
+                        if should_fallback_gemini_subagent(&err, &used) {
+                            let mut noop_retry = NoopEventSink;
+                            return run_bridge_inner(
+                                fallback_clone,
+                                prompt,
+                                ws,
+                                auth_clone,
+                                client_clone,
+                                None,
+                                &mut noop_retry,
+                                1,
+                                crate::bridge_extras::SUBAGENT_MAX_ITERATIONS,
+                                false,
+                                Some(usage_acc),
+                            )
+                            .await;
+                        }
+                        Err(err)
+                    }
+                    other => other,
+                }
             }
         },
         |total: &mut UsageTotals, sub| total.add_from(&sub),
@@ -1414,13 +1533,28 @@ struct GeminiAdapter {
     secrets: Vec<String>,
     client: Arc<reqwest::Client>,
     toolset: BridgeToolset,
+    base_system: String,
     declarations: Vec<Value>,
+    tools_revision: usize,
     declaration_bytes: usize,
+    subagent_depth: u8,
     contents: Vec<Value>,
     effort: Option<String>,
 }
 
 impl GeminiAdapter {
+    fn sync_active_declarations(&mut self) {
+        let rev = self.toolset.active_group_revision();
+        if rev != self.tools_revision {
+            self.tools_revision = rev;
+            self.declarations = gemini_declarations(&self.toolset);
+            self.declaration_bytes = self
+                .base_system
+                .len()
+                .saturating_add(crate::bridge_extras::json_entries_bytes(&self.declarations));
+        }
+    }
+
     fn format_outcome(
         &self,
         call_name: &str,
@@ -1477,9 +1611,11 @@ impl ProviderAdapter for GeminiAdapter {
     type BatchReadOutput = Result<Value, String>;
 
     fn compact_for_budget(&mut self, budget_tokens: u64) {
+        self.sync_active_declarations();
+        let effective_budget = resolve_compaction_budget_tokens(budget_tokens);
         compact_gemini_contents_inner(
             &mut self.contents,
-            budget_tokens,
+            effective_budget,
             self.declaration_bytes,
             false,
         );
@@ -1498,6 +1634,8 @@ impl ProviderAdapter for GeminiAdapter {
     ) -> bridge_shared::ModelStepFuture<'a, Self::HistoryStep> {
         let msg_id = format!("gemini-{}", iteration + 1);
         Box::pin(async move {
+            self.sync_active_declarations();
+            let max_out = (self.subagent_depth > 0).then_some(SUBAGENT_MAX_OUTPUT_TOKENS);
             let assembler = loop {
                 let (endpoint, auth_res) = {
                     let mut guard = self.auth.lock().await;
@@ -1519,10 +1657,12 @@ impl ProviderAdapter for GeminiAdapter {
                 };
 
                 let body = build_request_body(
+                    &self.base_system,
                     &self.contents,
                     &self.declarations,
                     &self.cli.model,
                     self.effort.as_deref(),
+                    max_out,
                 );
                 model_call.requests += 1;
                 let sent = self
@@ -1895,13 +2035,25 @@ impl ProviderAdapter for GeminiAdapter {
     ) -> LocalBoxFuture<'a, Result<bool, String>> {
         let sessions_dir = self.cli.sessions_dir.clone();
         Box::pin(async move {
-            progress::follow_up(
+            let added = progress::follow_up(
                 self.toolset.proxy.as_ref(),
                 &mut self.contents,
                 |text| json!({"role":"user","parts":[{"text":text}]}),
                 |history| save_session(&sessions_dir, session_id, history),
             )
-            .await
+            .await?;
+            if added {
+                if let Some(text) = self
+                    .contents
+                    .last()
+                    .and_then(|e| e.pointer("/parts/0/text"))
+                    .and_then(Value::as_str)
+                {
+                    self.toolset.auto_activate_from_texts(std::iter::once(text));
+                    self.sync_active_declarations();
+                }
+            }
+            Ok(added)
         })
     }
 
@@ -1991,7 +2143,11 @@ fn run_bridge_inner<'a>(
             Vec::new()
         };
 
-        contents.push(build_user_content(&workspace_root, &prompt));
+        let active_entry = build_user_content(&workspace_root, &prompt);
+        let has_attachments = active_entry["parts"]
+            .as_array()
+            .is_some_and(|p| p.len() > 1);
+        contents.push(active_entry);
         let toolset = BridgeToolset::init(
             workspace_root,
             cli.access,
@@ -2004,10 +2160,36 @@ fn run_bridge_inner<'a>(
             Some("gemini-bridge"),
         )
         .await;
+        toolset.auto_activate_from_texts(
+            contents
+                .iter()
+                .filter(|e| is_real_user_turn(e))
+                .filter_map(|e| e.pointer("/parts/0/text").and_then(Value::as_str)),
+        );
         let can_follow_up = toolset.can_follow_up;
+        let base_system = bridge_shared::bridge_system_prompt(
+            cli.access,
+            cli.offline_commands,
+            false,
+            !toolset.mcp_names.is_empty(),
+            toolset.allow_web,
+            subagent_depth,
+        );
+        let tools_revision = toolset.active_group_revision();
         let declarations = gemini_declarations(&toolset);
-        let declaration_bytes = crate::bridge_extras::json_entries_bytes(&declarations);
-        let effort = cli.effort.clone();
+        let declaration_bytes = base_system
+            .len()
+            .saturating_add(crate::bridge_extras::json_entries_bytes(&declarations));
+        let effort = if subagent_depth > 0 {
+            Some("low".into())
+        } else {
+            resolve_effective_gemini_effort(
+                &cli.model,
+                cli.effort.as_deref(),
+                &prompt,
+                has_attachments,
+            )
+        };
         let model = cli.model.clone();
 
         let secrets = auth.lock().await.secrets_to_scrub();
@@ -2017,8 +2199,11 @@ fn run_bridge_inner<'a>(
             secrets,
             client,
             toolset,
+            base_system,
             declarations,
+            tools_revision,
             declaration_bytes,
+            subagent_depth,
             contents,
             effort,
         };

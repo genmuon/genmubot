@@ -9,7 +9,7 @@ pub(super) const CODEX_QUIET: [&str; 4] = [
     "notify=[]",
 ];
 
-pub(super) fn effective_access(access: Access, plan_mode: bool) -> Access {
+pub fn effective_access(access: Access, plan_mode: bool) -> Access {
     if plan_mode {
         Access::ReadOnly
     } else {
@@ -380,27 +380,89 @@ pub(super) fn other_mcp_servers(config: &str) -> Vec<String> {
         })
         .collect()
 }
+const OWNER_HOST_HIT_TTL: Duration = Duration::from_secs(300);
+const OWNER_HOST_MISS_TTL: Duration = Duration::from_secs(30);
+const OWNER_HOST_CACHE_CAP: usize = 256;
+
+type OwnerHostCache =
+    std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, Vec<String>)>>;
+
+static OWNER_HOST_CACHE: std::sync::OnceLock<OwnerHostCache> = std::sync::OnceLock::new();
+
+pub(super) async fn resolve_owner_host_with<C, F, Fut>(
+    cache: &OwnerHostCache,
+    clock: C,
+    host: &str,
+    lookup: F,
+) -> Vec<String>
+where
+    C: Fn() -> std::time::Instant,
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Vec<String>>,
+{
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return vec![ip.to_string()];
+    }
+    let key = host.to_ascii_lowercase();
+    let now = clock();
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((expires_at, ips)) = guard.get(&key) {
+            if now < *expires_at {
+                return ips.clone();
+            }
+        }
+    }
+    let mut resolved = lookup(host.to_owned()).await;
+    resolved.sort();
+    resolved.dedup();
+    let ttl = if resolved.is_empty() {
+        OWNER_HOST_MISS_TTL
+    } else {
+        OWNER_HOST_HIT_TTL
+    };
+    let finished = clock();
+    let expires_at = finished + ttl;
+    {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= OWNER_HOST_CACHE_CAP {
+            guard.retain(|_, (exp, _)| finished < *exp);
+            if guard.len() >= OWNER_HOST_CACHE_CAP {
+                guard.clear();
+            }
+        }
+        guard.insert(key, (expires_at, resolved.clone()));
+    }
+    resolved
+}
+
 /// Every name and address of the owner's API. It treats a request from this machine as the owner.
 pub(super) async fn owner_hosts<'a>(origins: impl IntoIterator<Item = &'a String>) -> Vec<String> {
-    let names: Vec<String> = origins
+    let mut names: Vec<String> = origins
         .into_iter()
         .filter_map(|origin| {
             let url = reqwest::Url::parse(origin).ok()?;
             Some(url.host_str()?.trim_matches(['[', ']']).to_string())
         })
         .collect();
-    // Looked up together: each run starts only after these are known.
+    names.sort();
+    names.dedup();
+    let cache = OWNER_HOST_CACHE.get_or_init(|| std::sync::Mutex::new(Default::default()));
+    // Looked up together with a process-wide TTL cache so turn 2+ pays zero DNS latency.
     let found = futures_util::future::join_all(names.iter().map(|host| async move {
-        // Known limit: skipped when the lookup fails; the names themselves are still denied.
-        match tokio::time::timeout(
-            Duration::from_secs(2),
-            tokio::net::lookup_host((host.as_str(), 443)),
-        )
+        resolve_owner_host_with(cache, std::time::Instant::now, host, |target| async move {
+            // Known limit: skipped when the lookup fails; the names themselves are still denied.
+            match tokio::time::timeout(
+                Duration::from_secs(2),
+                tokio::net::lookup_host((target.as_str(), 443)),
+            )
+            .await
+            {
+                Ok(Ok(found)) => found.map(|a| a.ip().to_string()).collect(),
+                _ => Vec::new(),
+            }
+        })
         .await
-        {
-            Ok(Ok(found)) => found.map(|a| a.ip().to_string()).collect(),
-            _ => Vec::new(),
-        }
     }))
     .await;
     let mut hosts: Vec<String> = names

@@ -305,24 +305,35 @@ fn watched(name: &str, path: &str, prompt: &str, changes: Option<Changes>) -> St
 
 /// A check, or a group member, with nothing to say leaves the chat as it was. Its run stays in the history.
 pub fn settle(c: &Connection, task: &str, provider: &str) -> bool {
-    let quiet = c
+    let origin: Option<String> = c
         .query_row(
-            "SELECT 1 FROM bot_messages m JOIN tasks t ON t.id=m.task_id WHERE m.task_id=?1 AND m.origin IN ('quiet','room') AND t.status='completed'",
+            "SELECT m.origin FROM bot_messages m JOIN tasks t ON t.id=m.task_id WHERE m.task_id=?1 AND m.origin IN ('quiet','room') AND t.status='completed'",
             [task],
-            |_| Ok(()),
+            |r| r.get(0),
         )
-        .is_ok();
-    let silent = quiet
-        && bot_workbench::last_reply(c, task, provider)
-            .ok()
-            .flatten()
-            .is_some_and(|reply| reply.trim() == SILENT);
+        .optional()
+        .ok()
+        .flatten();
+    let Some(origin) = origin else {
+        return false;
+    };
+    let silent = bot_workbench::last_reply(c, task, provider)
+        .ok()
+        .flatten()
+        .is_some_and(|reply| reply.trim() == SILENT);
     if silent {
         let _ = crate::search::delete_task(c, task);
         let _ = c.execute("DELETE FROM bot_chat_entries WHERE task_id=?1", [task]);
+        if origin == "quiet" {
+            let _ = c.execute(
+                "INSERT OR IGNORE INTO forgotten_turns(task_id,bot_id) SELECT id,bot_id FROM tasks WHERE id=?1",
+                [task],
+            );
+        }
     }
     silent
 }
+
 /// Missed slots fire once, not once per slot, and a routine never stacks behind itself.
 pub fn tick(a: &App, at: i64) -> rusqlite::Result<()> {
     let mut touched = Vec::new();

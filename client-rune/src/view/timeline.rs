@@ -801,6 +801,7 @@ pub(super) fn message_row_indexed(
         && m["streaming"] != true
         && m["steps"].is_null()
         && m["run_steps"].is_null()
+        && m["thinking"].is_null()
         && m["end_note"].is_null()
         && m["memory_receipt"].is_null()
         && m.list("attachments").is_empty()
@@ -1423,6 +1424,96 @@ pub(super) fn message_row_indexed(
     }
     // The text paces its own reveal. Reserve the full line immediately so the
     // growing row never clips the bottom half of a new line or a code block.
+    entry.child(line)
+}
+
+pub(super) fn optimistic_user_row(s: &State, m: &Value, k: &Kit) -> El {
+    let body = m["text"].as_str().unwrap_or("");
+    let bot = s
+        .bots
+        .iter()
+        .find(|b| b["id"].as_str() == s.selected.as_deref());
+    let bot_name = bot.and_then(|b| b["name"].as_str()).unwrap_or("Bot");
+    let sent_chips = super::conversation::mentions::sent_chips(s, &m["mentions"], k);
+    let plain = m["reply"].is_null() && m["mode"] != "plan" && sent_chips.is_none();
+    let big = plain && m.list("attachments").is_empty() && emoji_only(body);
+    let bare = big
+        || (body.is_empty()
+            && plain
+            && m["attachments"].as_array().is_some_and(|files| {
+                !files.is_empty() && files.iter().all(|f| shows_picture(s, f))
+            }));
+    let mut content = col().key(MESSAGE_BUBBLE).gap(6.0).min_w(0.0).corners([
+        crate::theme::radius::MD,
+        crate::theme::radius::MD,
+        crate::theme::radius::XS,
+        crate::theme::radius::MD,
+    ]);
+    if !bare {
+        content =
+            crate::theme::raised_on(k, content.px(10.0).py(6.0), crate::theme::raised_fill(k));
+    }
+    let reference = m
+        .get("reply")
+        .filter(|raw| raw.is_object())
+        .and_then(|raw| MessageReply::from_value(raw).ok());
+    if let Some(quote) = reference.as_ref().filter(|quote| quote.card.is_none()) {
+        content = content.child(message_quote(s, quote, bot_name, false, k));
+    }
+    if m["mode"] == "plan" {
+        content = content.child(
+            super::badge::badge(tr("方案模式"), super::badge::Tone::Iris, k)
+                .key("message-plan-mode")
+                .self_start(),
+        );
+    }
+    if let Some(chips) = sent_chips {
+        content = content.child(chips);
+    }
+    if big {
+        content = content.child(large(body, k));
+    } else if !body.is_empty() {
+        content = content.child(super::markdown::said(s, body, k));
+    }
+    if let Some(quote) = reference.as_ref().filter(|quote| quote.card.is_some()) {
+        content = content.child(message_quote(s, quote, bot_name, false, k));
+    }
+    for file in m.list("attachments") {
+        content = content.child(file_card(s, file, k, 320.0));
+    }
+    let bubble = col().min_w(0.0).shrink().gap(4.0).child(content).child(
+        text(tr("发送中…"))
+            .key("pending-send-status")
+            .role("status")
+            .font(font(k, 12.0, 400.0))
+            .color(k.c.text_muted)
+            .self_end(),
+    );
+    let mut line = row()
+        .key(MESSAGE_LINE)
+        .w_full()
+        .gap(8.0)
+        .min_w(0.0)
+        .justify_end()
+        .child(
+            row()
+                .w_frac(0.78)
+                .max_w(560.0)
+                .min_w(0.0)
+                .justify_end()
+                .child(bubble),
+        );
+    if s.avatars_owner {
+        line = line.child(
+            crate::art::owner_avatar(s, k, 32.0)
+                .key("message-owner-avatar")
+                .mt(-6.0),
+        );
+    }
+    let mut entry = col().w_full().min_w(0.0).pb(16.0).gap(8.0);
+    if s.messages.is_empty() {
+        entry = entry.pt(26.0);
+    }
     entry.child(line)
 }
 

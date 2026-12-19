@@ -1901,6 +1901,7 @@ fn count(a: &App, sql: &str, params: impl rusqlite::Params) -> i64 {
 /// Marks a run finished in `session`, the native session it started.
 fn ran(a: &App, task: &str, session: &str) {
     let c = a.db.lock().unwrap();
+    event(&c, task, "running", json!({"provider":"codex"})).unwrap();
     event(
         &c,
         task,
@@ -2180,4 +2181,209 @@ fn a_team_bots_check_stays_where_team_runs_go() {
         ),
         0
     );
+}
+
+#[tokio::test]
+async fn consecutive_silent_quiet_checks_are_forgotten_and_never_snowball_sessions() {
+    let a = fixture();
+    let id = check(&a, "Status check");
+
+    // Tick 1: silent check completes and is recorded in forgotten_turns.
+    let t1 = fired(&a, &id, 100);
+    let tab = tab_of(&a, &t1);
+    assert!(tab.starts_with("a-"));
+    ran(&a, &t1, "silent-session-1");
+    {
+        let c = a.db.lock().unwrap();
+        event(
+            &c,
+            &t1,
+            "output",
+            json!({"type":"item.completed","item":{"type":"agent_message","text":SILENT}}),
+        )
+        .unwrap();
+        assert!(settle(&c, &t1, "codex"));
+    }
+    assert_eq!(
+        count(
+            &a,
+            "SELECT count(*) FROM forgotten_turns WHERE task_id=?1",
+            [&t1]
+        ),
+        1
+    );
+
+    // Tick 2: starts completely clean without resuming silent-session-1 or carrying a handoff.
+    let t2 = fired(&a, &id, 200);
+    let plan2 = plan_of(&a, &t2);
+    assert!(plan2.resume_id.is_none());
+    assert!(plan2.handoff.is_none());
+
+    // Tick 2 produces a real alert: not forgotten, so Tick 3 resumes alert-session-2.
+    ran(&a, &t2, "alert-session-2");
+    {
+        let c = a.db.lock().unwrap();
+        event(
+            &c,
+            &t2,
+            "output",
+            json!({"type":"item.completed","item":{"type":"agent_message","text":"Disk usage reached 96%"}}),
+        )
+        .unwrap();
+        assert!(!settle(&c, &t2, "codex"));
+    }
+    let t3 = fired(&a, &id, 300);
+    assert_eq!(
+        plan_of(&a, &t3).resume_id.as_deref(),
+        Some("alert-session-2")
+    );
+
+    // Tick 3 is silent again: Tick 4 drops the silent native session and hands off only the alert.
+    {
+        let c = a.db.lock().unwrap();
+        c.execute(
+            "UPDATE bot_messages SET continuation='native' WHERE task_id=?1",
+            [&t3],
+        )
+        .unwrap();
+    }
+    ran(&a, &t3, "alert-session-2");
+    {
+        let c = a.db.lock().unwrap();
+        event(
+            &c,
+            &t3,
+            "output",
+            json!({"type":"item.completed","item":{"type":"agent_message","text":SILENT}}),
+        )
+        .unwrap();
+        assert!(settle(&c, &t3, "codex"));
+    }
+    let t4 = fired(&a, &id, 400);
+    let plan4 = plan_of(&a, &t4);
+    assert!(plan4.resume_id.is_none());
+    let handoff4 = plan4.handoff.expect("visible alert preserved in handoff");
+    assert!(handoff4.contains("Disk usage reached 96%"));
+    assert!(!handoff4.contains(&format!("助手：{SILENT}")));
+    assert_eq!(
+        handoff4.matches("用户：").count(),
+        1,
+        "only the single non-silent alert turn may appear in handoff: {handoff4}"
+    );
+
+    // Silent room turns still leave chat entries without entering forgotten_turns.
+    {
+        let c = a.db.lock().unwrap();
+        c.execute(
+            "INSERT INTO bots(id,name,provider,project) VALUES('r','Room',?1,'')",
+            [rooms::PROVIDER],
+        )
+        .unwrap();
+        let msg = bot_workbench::room_turn(&a, &c, "b", "r", 0).unwrap();
+        let room_task: String = c
+            .query_row(
+                "SELECT task_id FROM bot_messages WHERE id=?1",
+                [msg],
+                |row| row.get(0),
+            )
+            .unwrap();
+        c.execute(
+            "UPDATE tasks SET status='completed' WHERE id=?1",
+            [&room_task],
+        )
+        .unwrap();
+        event(
+            &c,
+            &room_task,
+            "output",
+            json!({"type":"item.completed","item":{"type":"agent_message","text":SILENT}}),
+        )
+        .unwrap();
+        assert!(settle(&c, &room_task, "codex"));
+        let room_forgotten: i64 = c
+            .query_row(
+                "SELECT count(*) FROM forgotten_turns WHERE task_id=?1",
+                [&room_task],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(room_forgotten, 0);
+    }
+
+    // Run history still reports silent runs accurately.
+    let Json(history) = runs(State(a), HeaderMap::new(), Path(id)).await.unwrap();
+    let statuses: Vec<&str> = history["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["status"].as_str().unwrap())
+        .collect();
+    assert!(statuses.contains(&"silent"));
+    assert!(statuses.contains(&"completed"));
+}
+
+#[tokio::test]
+async fn quiet_routines_with_urls_keep_every_due_slot_even_after_a_silent_run() {
+    let prompt = "Check https://status.example.com and alert after 09:00 even if unchanged";
+    for offline in [false, true] {
+        let a = fixture();
+        let routine = {
+            let c = a.db();
+            if offline {
+                c.execute(
+                    "INSERT INTO market_bots(bot_id,listing_id,version,files,network) VALUES('b','fixture','1','[]',0)",
+                    [],
+                ).unwrap();
+                assert!(crate::market::traded(&c, "b").is_some_and(|t| !t.network));
+            }
+            // Keep the simulated worker busy so the test controls both replies.
+            c.execute_batch(
+                "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key)
+                 VALUES('hold','b','hold','running','hold');
+                 INSERT INTO bot_messages(id,bot_id,request_id,task_id,payload,continuation,continuation_reason,origin)
+                 VALUES('hold','b','hold','hold','{}','fresh','','delegate');",
+            ).unwrap();
+            create(&c, "b", "Morning check", "*/15 * * * *", prompt, true).unwrap()
+        };
+        let id = routine["id"].as_str().unwrap();
+        assert_eq!(routine["enabled"], !offline);
+        let Json(enabled) = set_enabled(
+            State(a.clone()),
+            HeaderMap::new(),
+            Path(id.to_owned()),
+            Json(Change {
+                enabled: Some(true),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(enabled["enabled"], true);
+        let mut at = enabled["next_run_at"].as_i64().unwrap();
+        for reply in [SILENT, "It is past 09:00"] {
+            tick(&a, at).unwrap();
+            let c = a.db();
+            let (task, asked): (String, String) = c
+                .query_row(
+                    "SELECT t.id,t.prompt FROM tasks t JOIN bot_messages m ON m.task_id=t.id
+                     WHERE m.request_id=?1 AND t.status='queued'",
+                    [format!("routine:{id}:{at}")],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert!(asked.contains(prompt));
+            event(
+                &c,
+                &task,
+                "output",
+                json!({"type":"item.completed","item":{"type":"agent_message","text":reply}}),
+            )
+            .unwrap();
+            finish_task(&a, &c, &task, Ok(())).unwrap();
+            assert_eq!(settle(&c, &task, "codex"), reply == SILENT);
+            let next = get(&c, id).unwrap()["next_run_at"].as_i64().unwrap();
+            assert!(next > at);
+            at = next;
+        }
+    }
 }

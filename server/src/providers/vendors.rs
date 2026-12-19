@@ -43,7 +43,7 @@ pub(super) struct Preset {
 }
 // Model lists from these APIs may carry only an ID. Match documented models,
 // including dated snapshots, without applying a provider-wide scale to unknown IDs.
-fn documented_effort(
+pub(super) fn documented_effort(
     vendor: &str,
     name: &str,
 ) -> Option<(&'static [&'static str], Option<&'static str>)> {

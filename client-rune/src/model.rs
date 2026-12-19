@@ -598,7 +598,7 @@ impl Default for UsageState {
 /// The file a message too long to send as words goes in.
 pub(crate) const LONG_MESSAGE_FILE: &str = "message.txt";
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SendOrigin {
     Composer,
     QueuedComposer,
@@ -1194,6 +1194,20 @@ pub(crate) struct TurnEdit {
     pub(crate) saved_references: crate::composition::References,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct PendingSend {
+    pub(crate) origin: SendOrigin,
+    pub(crate) operation: Option<u64>,
+    pub(crate) key: String,
+    pub(crate) sent: String,
+    pub(crate) attachment_ids: Vec<String>,
+    pub(crate) attachments: Vec<Value>,
+    pub(crate) repositories: Vec<String>,
+    pub(crate) snapshot: crate::composition::SendSnapshot,
+    pub(crate) saved_editing_turn: Option<TurnEdit>,
+    pub(crate) created_at: String,
+}
+
 pub(crate) struct MessageMenu {
     pub scope: crate::composition::Scope,
     pub entry: i64,
@@ -1266,6 +1280,7 @@ pub struct State {
     pub(crate) emoji_picker: Option<crate::view::emoji_picker::Picker>,
     pub mail: crate::mail_operations::MailState,
     pub content: Option<crate::desktop::content::Request>,
+    pub content_line: Option<(u32, u32)>,
     pub content_status: Option<String>,
     pub content_link: Option<String>,
     pub(crate) source_preview: Option<crate::view::source_card::Preview>,
@@ -1451,6 +1466,8 @@ pub struct State {
     /// Editing the latest turn in place: its saved prior draft & references are restored on cancel
     /// (or after the replacement sends), and the original turn is deleted only when sent.
     pub(crate) editing_turn: Option<TurnEdit>,
+    /// In-flight composer send shown optimistically on Frame 0 and rolled back on transport or server failure.
+    pub(crate) pending_send: Option<PendingSend>,
     pub(crate) task_heard: HashMap<String, i64>,
     pub status: String,
     pub error: Option<String>,
@@ -1635,6 +1652,7 @@ impl Default for State {
             emoji_picker: None,
             mail: Default::default(),
             content: None,
+            content_line: None,
             content_status: None,
             content_link: None,
             source_preview: None,
@@ -1771,6 +1789,7 @@ impl Default for State {
             task_heard: Default::default(),
             long_send: HashMap::new(),
             editing_turn: None,
+            pending_send: None,
             status: "正在启动 Genmubot…".into(),
             error: None,
             notice: None,
@@ -1977,6 +1996,13 @@ impl State {
             }
             self.collapsed_code.insert(fold_id);
         }
+    }
+    pub(crate) fn set_collapsed_code_override(&mut self, base_fold_id: &str, collapsed: bool) {
+        let open_key = format!("{base_fold_id}:open");
+        let closed_key = format!("{base_fold_id}:closed");
+        self.collapsed_code.remove(&open_key);
+        self.collapsed_code.remove(&closed_key);
+        self.toggle_collapsed_code(if collapsed { closed_key } else { open_key });
     }
     pub(crate) fn reset_chat_read(&mut self) {
         self.chat_loading = !self.fixture && self.selected.is_some();
@@ -2353,6 +2379,7 @@ impl State {
             || (self.composer.text.trim().is_empty()
                 && attachment_ids.is_empty()
                 && self.selected_repositories().is_empty())
+            || (origin != SendOrigin::Widget && self.pending_send.is_some())
             || self
                 .actions
                 .iter()
@@ -2372,7 +2399,12 @@ impl State {
                 self.composer_edited();
                 return;
             }
-            if self.send_waits_for_computer(&bot) || self.node_model_unavailable(&bot) {
+            if self.send_waits_for_computer(&bot)
+                || self.node_model_unavailable(&bot)
+                || self
+                    .send_model_status(&bot, self.thread.as_deref().unwrap_or_default())
+                    .is_some()
+            {
                 return;
             }
             let Some(session) = self.backend_session.or(self.fixture.then_some(0)) else {
@@ -2417,17 +2449,219 @@ impl State {
                 self.unread_divider_after = None;
                 self.pending_unread_divider = false;
             }
+            let key = self.draft_key();
+            let sent = self.composer.text.clone();
+            if origin != SendOrigin::Widget && self.bridge.is_some() {
+                let pending = PendingSend {
+                    origin: origin.clone(),
+                    operation: None,
+                    key: key.clone(),
+                    sent: sent.clone(),
+                    attachment_ids: attachment_ids.clone(),
+                    attachments: self.selected_attachments().to_vec(),
+                    repositories: self.selected_repositories().to_vec(),
+                    snapshot: snapshot.clone(),
+                    saved_editing_turn: self.editing_turn.clone(),
+                    created_at: chrono::Utc::now().to_rfc3339(),
+                };
+                self.begin_optimistic_send(pending);
+            }
             self.actions.push(Action::Send {
                 origin,
                 session,
                 bot,
                 thread: self.thread.clone(),
-                key: self.draft_key(),
-                sent: self.composer.text.clone(),
+                key,
+                sent,
                 attachment_ids,
                 snapshot,
             });
         }
+    }
+
+    pub(crate) fn begin_optimistic_send(&mut self, pending: PendingSend) {
+        self.composition.sent(&pending.snapshot);
+        if !pending.repositories.is_empty()
+            && let Some(repos) = self.draft_repositories.get_mut(&pending.key)
+        {
+            repos.retain(|repo| !pending.repositories.iter().any(|sent| sent == repo));
+        }
+        if !pending.attachment_ids.is_empty()
+            && let Some(files) = self.draft_attachments.get_mut(&pending.key)
+        {
+            files.retain(|file| {
+                !file["id"]
+                    .as_str()
+                    .is_some_and(|id| pending.attachment_ids.iter().any(|sent| sent == id))
+            });
+        }
+        let mut remaining = String::new();
+        if let Some(edit) = self
+            .editing_turn
+            .as_ref()
+            .is_some_and(|edit| {
+                edit.conversation == pending.snapshot.scope.conversation
+                    && pending.snapshot.replaces.as_deref() == Some(edit.task.as_str())
+            })
+            .then(|| self.editing_turn.take())
+            .flatten()
+        {
+            let _ = self
+                .composition
+                .set_mentions(edit.conversation.clone(), edit.saved_references.mentions);
+            let _ = self
+                .composition
+                .set_reply(edit.conversation, edit.saved_references.reply);
+            if !edit.saved_text.is_empty() {
+                remaining = edit.saved_text;
+            }
+        }
+        if self.draft_key() == pending.key && self.composer.text != remaining {
+            self.composer.amend_text(remaining.clone());
+            self.composer
+                .set_selection(remaining.len(), remaining.len());
+            self.composer.clear_history();
+            self.composer_edited();
+        }
+        self.drafts.insert(pending.key.clone(), remaining);
+        self.pending_send = Some(pending);
+    }
+
+    pub(crate) fn rollback_pending_send(&mut self, turn_already_forgotten: bool) -> bool {
+        let Some(pending) = self.pending_send.take() else {
+            return false;
+        };
+        if !pending.repositories.is_empty() {
+            let repos = self
+                .draft_repositories
+                .entry(pending.key.clone())
+                .or_default();
+            let mut merged = pending.repositories;
+            for existing in repos.drain(..) {
+                if !merged.contains(&existing) {
+                    merged.push(existing);
+                }
+            }
+            *repos = merged;
+        }
+        if !pending.attachments.is_empty() {
+            let files = self
+                .draft_attachments
+                .entry(pending.key.clone())
+                .or_default();
+            let mut merged = pending.attachments;
+            for existing in files.drain(..) {
+                let dup = existing["id"]
+                    .as_str()
+                    .is_some_and(|id| merged.iter().any(|m| m["id"].as_str() == Some(id)));
+                if !dup {
+                    merged.push(existing);
+                }
+            }
+            *files = merged;
+        }
+        let saved_from_edit = pending
+            .saved_editing_turn
+            .as_ref()
+            .map(|e| e.saved_text.clone());
+        if !turn_already_forgotten
+            && let Some(edit) = pending.saved_editing_turn
+            && self.editing_turn.is_none()
+        {
+            self.editing_turn = Some(edit);
+            let at = pending.snapshot.scope.conversation.clone();
+            let _ = self
+                .composition
+                .set_mentions(at.clone(), pending.snapshot.references.mentions);
+            let _ = self
+                .composition
+                .set_reply(at, pending.snapshot.references.reply);
+        } else {
+            let at = pending.snapshot.scope.conversation.clone();
+            let current = self.composition.references(&at);
+            if current.mentions.is_none() && pending.snapshot.references.mentions.is_some() {
+                let _ = self
+                    .composition
+                    .set_mentions(at.clone(), pending.snapshot.references.mentions);
+            }
+            if current.reply.is_none() && pending.snapshot.references.reply.is_some() {
+                let _ = self
+                    .composition
+                    .set_reply(at, pending.snapshot.references.reply);
+            }
+        }
+        let current = self.draft_key() == pending.key;
+        let now = if current {
+            self.composer.text.as_str()
+        } else {
+            self.drafts.get(&pending.key).map_or("", String::as_str)
+        };
+        let restored = if now.trim().is_empty()
+            || saved_from_edit
+                .as_deref()
+                .is_some_and(|saved| !saved.is_empty() && now == saved)
+        {
+            pending.sent
+        } else if pending.sent.trim().is_empty() {
+            now.to_owned()
+        } else {
+            format!("{}\n\n{now}", pending.sent.trim_end())
+        };
+        if current && self.composer.text != restored {
+            let end = restored.len();
+            self.composer.amend_text(restored.clone());
+            self.composer.set_selection(end, end);
+            self.composer.clear_history();
+            self.composer_edited();
+        }
+        self.drafts.insert(pending.key, restored);
+        true
+    }
+
+    pub(crate) fn optimistic_send_message(&self) -> Option<Value> {
+        let pending = self.pending_send.as_ref()?;
+        if pending.key != self.draft_key()
+            || matches!(
+                pending.origin,
+                SendOrigin::Widget | SendOrigin::QueuedComposer
+            )
+        {
+            return None;
+        }
+        let content = pending
+            .snapshot
+            .display_content
+            .as_deref()
+            .unwrap_or_else(|| crate::composition::trim_js(&pending.snapshot.original_text));
+        if self.messages.iter().rev().take(3).any(|m| {
+            m["role"] == "user"
+                && m["text"].as_str() == Some(content)
+                && m["created_at"]
+                    .as_str()
+                    .is_some_and(|at| at >= pending.created_at.as_str())
+        }) {
+            return None;
+        }
+        let mut row = serde_json::json!({
+            "id": "pending-send",
+            "role": "user",
+            "text": content,
+            "created_at": pending.created_at,
+            "optimistic_sending": true,
+        });
+        if pending.snapshot.mode.as_deref() == Some("plan") {
+            row["mode"] = serde_json::json!("plan");
+        }
+        if let Some(reply) = &pending.snapshot.references.reply {
+            row["reply"] = reply.value();
+        }
+        if let Some(mentions) = &pending.snapshot.references.mentions {
+            row["mentions"] = mentions.value();
+        }
+        if !pending.attachments.is_empty() {
+            row["attachments"] = serde_json::json!(pending.attachments);
+        }
+        Some(row)
     }
     /// Words past a message's limit go up as a .txt; once it is there, a line pointing to it is
     /// sent with it (`Event::Uploaded`). The words stay in the composer until then.
@@ -3745,6 +3979,7 @@ impl State {
         };
         if !self.ready
             || self.busy
+            || self.pending_send.is_some()
             || self
                 .actions
                 .iter()

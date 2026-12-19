@@ -7874,3 +7874,308 @@ fn private_preview_respects_first_author_tab_scope_and_closed_tabs() {
     assert_eq!(preview(&["u-bob"], None), "private");
     assert_eq!(preview(&["closed"], None), "");
 }
+
+#[tokio::test]
+async fn handoff_across_provider_and_model_switch_carries_scrubbed_tool_activity_within_budget() {
+    let (a, _dir) = fixture();
+    let mut c = a.db.lock().unwrap();
+
+    // Turn 1 on Codex: edits files, runs a failing cargo test, and runs a command with a secret.
+    let turn1 = saved_task(&a, &mut c, "t1", "Inspect and patch lib", "completed");
+    for ev in [
+        json!({"type":"thread.started","thread_id":"codex-sess-1"}),
+        json!({
+            "type":"item.completed",
+            "item":{
+                "id":"fc-1",
+                "type":"file_change",
+                "status":"completed",
+                "changes":[
+                    {"path":"server/src/lib.rs","kind":"update"},
+                    {"path":"server/src/new_mod.rs","kind":"add"}
+                ]
+            }
+        }),
+        json!({
+            "type":"item.completed",
+            "item":{
+                "id":"cmd-1",
+                "type":"command_execution",
+                "command":"/bin/zsh -lc 'cargo test --lib'",
+                "exit_code":101,
+                "status":"failed"
+            }
+        }),
+        json!({
+            "type":"item.completed",
+            "item":{
+                "id":"cmd-secret",
+                "type":"command_execution",
+                "command":"curl --token ghp_1234567890abcdef1234567890abcdef1234 https://api.example.test/v1",
+                "exit_code":0,
+                "status":"completed"
+            }
+        }),
+        json!({
+            "type":"item.completed",
+            "item":{"id":"msg-1","type":"agent_message","text":"Patched lib.rs; one test failed."}
+        }),
+    ] {
+        event(&c, &turn1, "output", ev).unwrap();
+    }
+
+    // Turn 2 on Claude (after first switch): reads, greps, edits, calls MCP connector, plus bulk reads to test 480B cap.
+    c.execute("UPDATE bots SET provider='claude' WHERE id='b'", [])
+        .unwrap();
+    let turn2 = saved_task(&a, &mut c, "t2", "Finish the turn engine fix", "completed");
+    let mut blocks = vec![
+        json!({"type":"tool_use","id":"tu-1","name":"Read","input":{"file_path":"server/src/turn_engine.rs"}}),
+        json!({"type":"tool_use","id":"tu-2","name":"Grep","input":{"pattern":"start_turn_checkpoints"}}),
+        json!({"type":"tool_use","id":"tu-3","name":"Edit","input":{"file_path":"server/src/checkpoints.rs","old_string":"secret_old_body","new_string":"secret_new_body"}}),
+        json!({"type":"tool_use","id":"tu-4","name":"mcp__genmubot__connector_request","input":{"connector":"github","method":"GET","path":"/repos/genmuon/genmubot/pulls?access_token=topsecret","body":{"private":"never_include"}}}),
+    ];
+    for idx in 0..25 {
+        blocks.push(json!({
+            "type":"tool_use",
+            "id":format!("tu-bulk-{idx}"),
+            "name":"Read",
+            "input":{"file_path":format!("server/src/module_{idx:02}/implementation_detail.rs")}
+        }));
+    }
+    event(
+        &c,
+        &turn2,
+        "output",
+        json!({"type":"assistant","message":{"content":blocks}}),
+    )
+    .unwrap();
+    event(
+        &c,
+        &turn2,
+        "output",
+        json!({"type":"result","subtype":"success","result":"All tests now pass."}),
+    )
+    .unwrap();
+
+    // Turn 3 switches provider/vendor to Gemini -> forces structured handoff.
+    let turn3 = saved_task(&a, &mut c, "t3", "Ship it", "queued");
+    let switched = plan_start(&c, "b", &turn3, Some("gemini"), Some("google"), None).unwrap();
+    assert!(switched.resume_id.is_none());
+    let handoff_text = switched.handoff.expect("expected structured handoff");
+
+    assert!(handoff_text.contains("<previous_conversation>"));
+    assert!(handoff_text.contains("edit_file(server/src/lib.rs)"));
+    assert!(handoff_text.contains("write_file(server/src/new_mod.rs)"));
+    assert!(handoff_text.contains("run_command(cargo test --lib)"));
+    assert!(handoff_text.contains("Tool status: 1 tool call errored"));
+    assert!(handoff_text.contains("Read(server/src/turn_engine.rs)"));
+    assert!(handoff_text.contains("Grep(start_turn_checkpoints)"));
+    assert!(handoff_text.contains("Edit(server/src/checkpoints.rs)"));
+    assert!(
+        handoff_text.contains("connector_request(github GET /repos/genmuon/genmubot/pulls)"),
+        "{handoff_text}"
+    );
+    assert!(
+        handoff_text.contains("more"),
+        "expected +N more cap marker: {handoff_text}"
+    );
+
+    // Every per-turn Tools summary block must stay <= 480 bytes, and secrets/bodies must never leak.
+    for line in handoff_text.lines().filter(|l| l.starts_with("Tools: ")) {
+        assert!(line.len() <= 480, "tool line exceeded 480B: {}", line.len());
+    }
+    for forbidden in [
+        "ghp_1234567890",
+        "topsecret",
+        "never_include",
+        "secret_old_body",
+        "secret_new_body",
+    ] {
+        assert!(
+            !handoff_text.contains(forbidden),
+            "leaked {forbidden} in {handoff_text}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn delta_only_chat_poll_streams_fast_while_running_and_falls_back_on_completion_or_approval()
+{
+    let (a, _dir) = fixture();
+    let task_id = {
+        let c = a.db();
+        let tid = insert_from(&a, &c, "b", "stream-1", "Stream answer", "", "{}", "user").unwrap();
+        c.execute("UPDATE tasks SET status='running' WHERE id=?1", [&tid])
+            .unwrap();
+        event(&c, &tid, "running", json!({"provider": "claude"})).unwrap();
+        tid
+    };
+
+    // Initial full load establishes cursor0.
+    let initial = chat(
+        State(a.clone()),
+        Path("b".into()),
+        Query(ChatQuery::default()),
+    )
+    .await
+    .unwrap();
+    assert!(initial.get("delta_only").is_none());
+    assert!(initial["bot"].is_object());
+    let cursor0 = initial["next_cursor"].as_i64().unwrap();
+    assert!(cursor0 > 0);
+
+    // Emit mid-stream delta events while the task is running.
+    {
+        let c = a.db();
+        event(
+            &c,
+            &task_id,
+            "output",
+            json!({"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello "}}}),
+        )
+        .unwrap();
+        event(
+            &c,
+            &task_id,
+            "output",
+            json!({"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"world"}}}),
+        )
+        .unwrap();
+    }
+
+    // 1. Mid-stream delta_only poll returns compact delta payload without heavy metadata.
+    let delta1 = chat(
+        State(a.clone()),
+        Path("b".into()),
+        Query(ChatQuery {
+            after: cursor0,
+            delta_only: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(delta1["delta_only"], true);
+    assert_eq!(delta1["entries"].as_array().unwrap().len(), 2);
+    assert_eq!(delta1["tasks"].as_array().unwrap().len(), 1);
+    assert_eq!(delta1["tasks"][0]["id"], task_id);
+    assert_eq!(delta1["tasks"][0]["status"], "running");
+    assert_eq!(delta1["older"], false);
+    assert_eq!(delta1["has_more"], false);
+    assert!(delta1["memory_receipts"].is_object());
+    assert!(delta1["forgotten"].is_array());
+    for omitted in [
+        "bot",
+        "threads",
+        "actions",
+        "reactions",
+        "queued",
+        "background",
+    ] {
+        assert!(
+            delta1.get(omitted).is_none(),
+            "delta_only must omit {omitted}"
+        );
+    }
+    let cursor1 = delta1["next_cursor"].as_i64().unwrap();
+    assert!(cursor1 > cursor0);
+
+    // 2. Empty mid-stream delta_only poll (between token chunks) also stays fast.
+    let delta_idle = chat(
+        State(a.clone()),
+        Path("b".into()),
+        Query(ChatQuery {
+            after: cursor1,
+            delta_only: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(delta_idle["delta_only"], true);
+    assert_eq!(delta_idle["entries"], json!([]));
+    assert_eq!(delta_idle["next_cursor"], cursor1);
+
+    // 3. Non-automatic approval event mid-turn triggers automatic full-payload fallback!
+    {
+        let c = a.db();
+        c.execute(
+            "INSERT INTO connector_actions(id,bot_id,task_id,connector,request,payload_hash,status,expires_at)
+             VALUES('act-1','b',?1,'github','{}','h','pending',?2)",
+            params![task_id, crate::time_util::now() + 600],
+        )
+        .unwrap();
+        event(
+            &c,
+            &task_id,
+            "connector_action",
+            json!({"action_id": "act-1", "status": "pending", "waits_for_approval": true}),
+        )
+        .unwrap();
+    }
+    let approval_poll = chat(
+        State(a.clone()),
+        Path("b".into()),
+        Query(ChatQuery {
+            after: cursor1,
+            delta_only: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        approval_poll.get("delta_only").is_none(),
+        "approval card must fall back to full payload"
+    );
+    assert_eq!(approval_poll["bot"]["id"], "b");
+    assert_eq!(approval_poll["actions"].as_array().unwrap().len(), 1);
+    let cursor2 = approval_poll["next_cursor"].as_i64().unwrap();
+
+    // 4. Subsequent streaming delta after approval resumes fast delta_only mode.
+    {
+        let c = a.db();
+        event(
+            &c,
+            &task_id,
+            "output",
+            json!({"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"!"}}}),
+        )
+        .unwrap();
+    }
+    let delta2 = chat(
+        State(a.clone()),
+        Path("b".into()),
+        Query(ChatQuery {
+            after: cursor2,
+            delta_only: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(delta2["delta_only"], true);
+    let cursor3 = delta2["next_cursor"].as_i64().unwrap();
+
+    // 5. Task completion automatically falls back to the full chat payload!
+    crate::finish_task(&a, &a.db(), &task_id, Ok(())).unwrap();
+    let final_poll = chat(
+        State(a.clone()),
+        Path("b".into()),
+        Query(ChatQuery {
+            after: cursor3,
+            delta_only: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        final_poll.get("delta_only").is_none(),
+        "completed turn must fall back to full payload"
+    );
+    assert_eq!(final_poll["bot"]["id"], "b");
+    assert!(final_poll["threads"].is_array());
+    assert_eq!(final_poll["tasks"][0]["id"], task_id);
+    assert_eq!(final_poll["tasks"][0]["status"], "completed");
+}

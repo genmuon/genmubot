@@ -550,9 +550,48 @@ fn indexed_blocks_keep_earlier_words_and_private_tool_thinking_never_appear() {
         ),
         snap(12, "Second"),
     ]);
-    assert_eq!(rows.len(), 1);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["role"], "assistant");
     assert_eq!(rows[0]["text"], "First\nSecond");
-    assert!(!serde_json::to_string(&rows).unwrap().contains("private"));
+    assert!(!rows[0]["text"].as_str().unwrap().contains("private"));
+    assert_eq!(rows[1]["role"], "plan");
+    assert_eq!(rows[1]["thinking"], "private reasoning");
+    assert!(
+        !serde_json::to_string(&rows)
+            .unwrap()
+            .contains("private tool args")
+    );
+
+    // Codex reasoning items also surface under `thinking` without polluting main assistant text.
+    let codex_rows = dialogue(&[
+        output(
+            1,
+            "t-codex",
+            json!({
+                "type": "item.completed",
+                "item": {"id": "r1", "type": "reasoning", "summary": [{"text": "Checking SQL index selectivity"}]}
+            }),
+        ),
+        output(
+            2,
+            "t-codex",
+            json!({
+                "type": "item.completed",
+                "item": {"id": "m1", "type": "agent_message", "text": "Added composite index."}
+            }),
+        ),
+    ]);
+    assert_eq!(codex_rows.len(), 2);
+    let assistant_row = codex_rows
+        .iter()
+        .find(|r| r["role"] == "assistant")
+        .expect("assistant row");
+    let plan_row = codex_rows
+        .iter()
+        .find(|r| r["role"] == "plan")
+        .expect("plan row");
+    assert_eq!(assistant_row["text"], "Added composite index.");
+    assert_eq!(plan_row["thinking"], "Checking SQL index selectivity");
 }
 
 #[test]

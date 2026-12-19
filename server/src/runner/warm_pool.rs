@@ -12,8 +12,8 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-pub const MAX_ENTRIES: usize = 2;
-pub const IDLE_TTL: Duration = Duration::from_secs(2 * 60);
+pub const MAX_ENTRIES: usize = 8;
+pub const IDLE_TTL: Duration = Duration::from_secs(15 * 60);
 
 pub type WarmSlot = (String, String);
 
@@ -315,7 +315,7 @@ impl WarmPool {
     }
 
     /// Return a healthy warm process to the pool, evicting expired entries and LRU entries over
-    /// capacity (`MAX_ENTRIES = 2`). Drops immediately if the pool is closed.
+    /// capacity (`MAX_ENTRIES`). Drops immediately if the pool is closed.
     pub fn checkin(&self, slot: WarmSlot, key: WarmKey, mut codex: WarmCodex) {
         if self.capacity == 0
             || codex.active_thread_id().is_none()

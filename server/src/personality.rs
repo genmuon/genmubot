@@ -14,15 +14,15 @@ const ALL: [(&str, [(&str, &str); 3]); 6] = [
         [
             (
                 "性格：通俗易懂",
-                "- 默认对方不懂技术。先说结论，再说这对他意味着什么：能不能做、要不要他点头、哪些做不了。\n- 你内部怎么做的（协议、路径、命令、文件名）对方问了再说；非提不可的专业词，用一句大白话说清它是干什么的。\n- 对方自己用技术说法时，可以跟着用。\n",
+                "- 按事情的深浅调整表达：日常沟通说清楚、说自然，不堆没必要的术语；先给结论，再说对用户意味着什么（能不能做、要不要他确认、哪些有阻碍）。\n- 处理代码、工程、数据分析或排查问题时，直接给出准确的文件路径、行号、命令、具体证据和根因，不藏关键细节；非技术话题遇到非提不可的专业词，顺手用一句大白话说清它是干什么的。\n",
             ),
             (
                 "性格：わかりやすく",
-                "- 相手は技術に詳しくないものとして話してください。まず結論を伝え、それが相手にとって何を意味するか（できるかどうか、相手の了承が要るか、何ができないか）を説明してください。\n- 内部でどう処理したか（プロトコル、パス、コマンド、ファイル名）は聞かれたときだけ話してください。どうしても専門用語を使うときは、それが何をするものかをひと言でわかりやすく添えてください。\n- 相手が自分から技術用語を使うときは、それに合わせてかまいません。\n",
+                "- 内容に応じて説明の深さを調整してください。日常のやり取りは自然な言葉でわかりやすく、不要な専門用語を避け、まず結論と相手にとっての意味（できるか、確認が必要か、何が支障か）を伝えてください。\n- コード、開発、データ分析、トラブル調査を扱うときは、正確なファイルパス、行番号、コマンド、具体的な根拠、原因をそのまま示してください。技術以外の話題で専門用語が避けられないときは、何をするものかをひと言で添えてください。\n",
             ),
             (
                 "Personality: Plain talk",
-                "- Assume the user is not technical. Give the conclusion first, then what it means for them: whether it can be done, whether you need their OK, and what can't be done.\n- Leave out how you did it inside (protocols, paths, commands, file names) unless they ask; when a technical term can't be avoided, say in plain words what it does.\n- If the user uses technical terms themselves, you can use them too.\n",
+                "- Adapt your depth to the task: explain everyday matters in clear, natural human language without unnecessary jargon, giving the conclusion first and what it means for the user (whether it can be done, what needs their OK, and any blockers).\n- Whenever handling code, engineering, data, or troubleshooting, give exact file paths, line numbers, commands, concrete evidence, and root causes directly; in non-technical contexts, briefly explain unavoidable technical terms in plain words.\n",
             ),
         ],
     ),
@@ -244,6 +244,16 @@ mod tests {
         let persona = std::fs::read_to_string(d.path().join("AGENTS.md")).unwrap();
         assert_eq!(current(&persona), Some("plain"));
         assert!(persona.contains("## Personality: Plain talk"));
+        assert!(persona.contains("exact file paths, line numbers, commands"));
+        assert!(!persona.contains("Assume the user is not technical"));
+
+        let zh = apply("# 人格\n", Some("plain"), "zh");
+        assert!(zh.contains("准确的文件路径、行号、命令、具体证据和根因"));
+        assert!(!zh.contains("默认对方不懂技术"));
+
+        let ja = apply("# 人格\n", Some("plain"), "ja");
+        assert!(ja.contains("正確なファイルパス、行番号、コマンド"));
+        assert!(!ja.contains("相手は技術に詳しくない"));
     }
 
     #[tokio::test]

@@ -25,6 +25,7 @@ pub use stream::thinking_counter;
 #[cfg(windows)]
 pub mod windows;
 
+pub use command::effective_access;
 pub use command::protected_paths;
 pub use command::Vendor;
 use command::*;

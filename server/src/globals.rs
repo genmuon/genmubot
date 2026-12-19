@@ -62,6 +62,7 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ("report.rs", "static TEST_RECEIVER", "Tests only."),
     ("report.rs", "thread_local!", "Tests only."),
     ("runner/command.rs", "static CACHE", "Keyed by CLI binary identity with a short TTL; caches only host CLI plugin capability."),
+    ("runner/command.rs", "static OWNER_HOST_CACHE", "Keyed by DNS hostname with a short TTL and bounded capacity; caches only public DNS IP resolutions."),
     ("runner/local_vault.rs", "static CACHE", "Keyed by CLI binary identity with a short TTL; caches only host CLI version checks."),
     ("service.rs", "home_dir(", "`home` itself, read by `Profile::from_env` and startup."),
     ("service.rs", "static PATH_OVERLAY", "In-process CLI PATH overlay replacing set_var(PATH); host-wide tools only, no user data."),

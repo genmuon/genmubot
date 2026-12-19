@@ -2759,3 +2759,245 @@ fn only_a_configured_or_unambiguous_default_can_be_pinned() {
         .push(json!({"value":"alias","resolvedModel":"claude-example"}));
     assert!(parse_claude(&source)[0].get("resolved_model").is_none());
 }
+
+#[test]
+fn quick_choice_routes_api_vendors_to_fast_same_family_siblings_and_protects_single_model_endpoints(
+) {
+    let (a, _dir) = crate::tests::with_bot();
+    {
+        let c = a.db.lock().unwrap();
+        c.execute_batch(
+            "INSERT INTO model_vendors(id,name,engine,base_url,models) VALUES
+                ('anthropic','Anthropic','claude','https://api.anthropic.com',
+                 '[{\"id\":\"claude-opus-4-6\"},{\"id\":\"claude-sonnet-4-6\"},{\"id\":\"claude-haiku-5-5\"}]'),
+                ('openai','OpenAI','codex','https://api.openai.com/v1',
+                 '[{\"id\":\"text-embedding-3-small\"},{\"id\":\"gpt-4o-audio-preview\"},{\"id\":\"gpt-5.4\"},{\"id\":\"gpt-5.4-mini\"}]'),
+                ('google','Google','gemini','https://generativelanguage.googleapis.com/v1beta',
+                 '[{\"id\":\"gemini-3.1-pro\"},{\"id\":\"gemini-3-flash\"},{\"id\":\"gemini-3.1-flash-lite\"}]'),
+                ('deepseek','DeepSeek','claude','https://api.deepseek.com/anthropic',
+                 '[{\"id\":\"deepseek-reasoner\"},{\"id\":\"deepseek-chat\"}]'),
+                ('openrouter','OpenRouter','claude','https://openrouter.ai/api',
+                 '[{\"id\":\"google/gemini-2.5-flash-lite\"},{\"id\":\"anthropic/claude-opus-4-6\"},{\"id\":\"anthropic/claude-3.5-haiku\"}]'),
+                ('single-custom','Local Fixture','codex','http://127.0.0.1:19999/v1',
+                 '[{\"id\":\"fixture-only-model\"}]'),
+                ('single-openai','Pinned OpenAI','codex','https://api.openai.com/v1',
+                 '[{\"id\":\"gpt-5.4\"}]');",
+        )
+        .unwrap();
+    }
+
+    // Anthropic vendor: Opus -> Haiku, low effort supported on claude-haiku-5-5.
+    let anth = quick_choice(
+        &a,
+        "claude",
+        bot_config::ModelChoice {
+            model: Some("claude-opus-4-6".into()),
+            vendor: Some("anthropic".into()),
+            effort: Some("max".into()),
+            speed: Some("fast".into()),
+        },
+    );
+    assert_eq!(anth.model.as_deref(), Some("claude-haiku-5-5"));
+    assert_eq!(anth.vendor.as_deref(), Some("anthropic"));
+    assert_eq!(anth.effort.as_deref(), Some("low"));
+    assert!(anth.speed.is_none());
+
+    // OpenAI vendor: skips embedding and audio models, selects gpt-5.4-mini with low effort.
+    let oai = quick_choice(
+        &a,
+        "codex",
+        bot_config::ModelChoice {
+            model: Some("gpt-5.4".into()),
+            vendor: Some("openai".into()),
+            effort: Some("high".into()),
+            speed: Some("priority".into()),
+        },
+    );
+    assert_eq!(oai.model.as_deref(), Some("gpt-5.4-mini"));
+    assert_eq!(oai.effort.as_deref(), Some("low"));
+    assert!(oai.speed.is_none());
+
+    // Google vendor: Pro -> Flash-Lite with low effort.
+    let gem = quick_choice(
+        &a,
+        "gemini",
+        bot_config::ModelChoice {
+            model: Some("gemini-3.1-pro".into()),
+            vendor: Some("google".into()),
+            effort: Some("high".into()),
+            speed: None,
+        },
+    );
+    assert_eq!(gem.model.as_deref(), Some("gemini-3.1-flash-lite"));
+    assert_eq!(gem.effort.as_deref(), Some("low"));
+
+    // DeepSeek vendor: deepseek-reasoner -> deepseek-chat.
+    let ds = quick_choice(
+        &a,
+        "claude",
+        bot_config::ModelChoice {
+            model: Some("deepseek-reasoner".into()),
+            vendor: Some("deepseek".into()),
+            effort: None,
+            speed: None,
+        },
+    );
+    assert_eq!(ds.model.as_deref(), Some("deepseek-chat"));
+    assert!(ds.effort.is_none());
+
+    // Multi-family gateway (OpenRouter): prefers same-family Claude Haiku over Gemini Flash-Lite.
+    let or_claude = quick_choice(
+        &a,
+        "claude",
+        bot_config::ModelChoice {
+            model: Some("anthropic/claude-opus-4-6".into()),
+            vendor: Some("openrouter".into()),
+            effort: None,
+            speed: None,
+        },
+    );
+    assert_eq!(
+        or_claude.model.as_deref(),
+        Some("anthropic/claude-3.5-haiku")
+    );
+
+    // Single-model custom fixture: keeps bot.model so requests never 404, effort is None.
+    let single_custom = quick_choice(
+        &a,
+        "codex",
+        bot_config::ModelChoice {
+            model: Some("fixture-only-model".into()),
+            vendor: Some("single-custom".into()),
+            effort: Some("high".into()),
+            speed: Some("priority".into()),
+        },
+    );
+    assert_eq!(single_custom.model.as_deref(), Some("fixture-only-model"));
+    assert!(single_custom.effort.is_none());
+    assert!(single_custom.speed.is_none());
+
+    // Single-model OpenAI vendor: keeps gpt-5.4 and lowers effort to low.
+    let single_oai = quick_choice(
+        &a,
+        "codex",
+        bot_config::ModelChoice {
+            model: Some("gpt-5.4".into()),
+            vendor: Some("single-openai".into()),
+            effort: Some("xhigh".into()),
+            speed: Some("priority".into()),
+        },
+    );
+    assert_eq!(single_oai.model.as_deref(), Some("gpt-5.4"));
+    assert_eq!(single_oai.effort.as_deref(), Some("low"));
+    assert!(single_oai.speed.is_none());
+}
+
+#[test]
+fn quick_choice_supports_gemini_cursor_and_opencode_cli_catalogs() {
+    let a = crate::app(Connection::open_in_memory().unwrap());
+    a.probes.remember_models(
+        "cursor",
+        vec![
+            json!({"id":"claude-4.5-sonnet","efforts":[]}),
+            json!({"id":"gpt-5-mini","efforts":["low","high"]}),
+        ],
+    );
+    a.probes.remember_models(
+        "gemini",
+        vec![
+            json!({"id":"gemini-3.1-pro","efforts":["low","medium","high"]}),
+            json!({"id":"gemini-3.1-flash-lite","efforts":["minimal","low","medium","high"]}),
+        ],
+    );
+    #[cfg(not(windows))]
+    {
+        a.probes.remember_models(
+            "opencode",
+            vec![
+                json!({"id":"opencode/claude-sonnet-4","efforts":[]}),
+                json!({"id":"opencode/deepseek-v4.1-flash-free","efforts":[]}),
+            ],
+        );
+        let oc = quick_choice(&a, "opencode", bot_config::ModelChoice::default());
+        assert_eq!(
+            oc.model.as_deref(),
+            Some("opencode/deepseek-v4.1-flash-free")
+        );
+    }
+
+    let cur = quick_choice(
+        &a,
+        "cursor",
+        bot_config::ModelChoice {
+            model: Some("claude-4.5-sonnet".into()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(cur.model.as_deref(), Some("gpt-5-mini"));
+    assert_eq!(cur.effort.as_deref(), Some("low"));
+
+    let gem = quick_choice(&a, "gemini", bot_config::ModelChoice::default());
+    assert_eq!(gem.model.as_deref(), Some("gemini-3.1-flash-lite"));
+    assert_eq!(gem.effort.as_deref(), Some("low"));
+}
+
+#[test]
+fn auto_effort_for_prompt_preserves_explicit_effort_and_tiers_prompt_complexity() {
+    // Explicit user effort overrides are always preserved unchanged.
+    for explicit in ["none", "minimal", "low", "medium", "high", "xhigh", "max"] {
+        assert_eq!(
+            auto_effort_for_prompt(
+                "Refactor the entire distributed consensus architecture and prove deadlock freedom",
+                Some(explicit),
+                true,
+            )
+            .as_deref(),
+            Some(explicit)
+        );
+    }
+
+    // None, empty, or "auto" trigger prompt classification.
+    for auto_cfg in [None, Some(""), Some("auto"), Some("AUTO")] {
+        // Trivial conversational turns -> low (note: "interface" must not false-match "race").
+        assert_eq!(
+            auto_effort_for_prompt("你好，今天辛苦了！", auto_cfg, false).as_deref(),
+            Some("low")
+        );
+        assert_eq!(
+            auto_effort_for_prompt("Looks good, nice interface!", auto_cfg, false).as_deref(),
+            Some("low")
+        );
+
+        // Attachments or moderate multi-sentence prompts without deep keywords -> medium.
+        assert_eq!(
+            auto_effort_for_prompt("What is in this image?", auto_cfg, true).as_deref(),
+            Some("medium")
+        );
+        assert_eq!(
+            auto_effort_for_prompt(
+                "Please update the welcome banner copy on the dashboard so it greets returning members by their preferred display name and formats the date in local time.",
+                auto_cfg,
+                false,
+            )
+            .as_deref(),
+            Some("medium")
+        );
+
+        // Deep engineering / analysis / code fences / stack traces / multi-file / >600 chars -> high.
+        for complex in [
+            "帮我排查一下这个连接池死锁的根因",
+            "请做一次完整的安全审计和架构评估",
+            "Investigate the data race and panic under load",
+            "Refactor server/src/routines.rs and server/src/mail.rs",
+            "Why did this fail?\n```rust\nfn main() { unreachable!() }\n```",
+            "thread 'main' panicked at server/src/main.rs:42:9:\ncalled `Option::unwrap()` on a `None` value",
+            &"Please summarize these notes carefully. ".repeat(20),
+        ] {
+            assert_eq!(
+                auto_effort_for_prompt(complex, auto_cfg, false).as_deref(),
+                Some("high"),
+                "expected high effort for: {complex}"
+            );
+        }
+    }
+}
