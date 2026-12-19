@@ -1764,11 +1764,14 @@ fn desktop_bookmark_hover_keeps_the_wider_reply_and_composer_in_place() {
         assert!(resting[0] + resting[2] <= reply[0]);
 
         hover(&mut rt, key);
+        rt.frame(0.15);
+        settle_rt(&mut rt);
         let expanded = rect(&rt, key);
         assert!(expanded[2] >= 112.0 * zoom - 1.0, "{expanded:?}");
         assert_eq!(layout(&rt), before, "hover at {width}, {ui_size}%");
         rt.pointer_move(0.0, 0.0);
         rt.frame(0.0);
+        rt.frame(0.15);
         settle_rt(&mut rt);
         assert_eq!(rect(&rt, key), resting);
         assert_eq!(layout(&rt), before, "leave at {width}, {ui_size}%");

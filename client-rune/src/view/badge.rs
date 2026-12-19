@@ -58,6 +58,28 @@ pub fn badge(words: impl Into<String>, tone: Tone, k: &Kit) -> El {
     e
 }
 
+/// Keep alerts clear of the scope icon and the count in the rail's second column.
+pub(super) fn bookmark_dot(dot: El) -> El {
+    dot.size(5.0, 5.0).absolute(16.0, 3.0)
+}
+
+/// The desktop rail's fixed second column fits a plain count up to 99+.
+pub(super) fn bookmark_count(count: u64, rail: bool, k: &Kit) -> El {
+    let (label, size) = if count > 99 {
+        ("99+".to_owned(), 10.0)
+    } else {
+        (count.to_string(), 12.0)
+    };
+    if !rail {
+        return badge(label, Tone::Iris, k);
+    }
+    let style = crate::theme::ui(line(k, 12.0).min(size), 600.0);
+    text(label)
+        .font(crate::theme::tnum(style))
+        .color(k.c.text_accent)
+        .role("status")
+}
+
 /// `dot`: 8pt of plain accent, only saying something is new; `label` is what a reader hears.
 pub fn dot(label: impl Into<String>, k: &Kit) -> El {
     el().size(8.0, 8.0)

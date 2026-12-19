@@ -1980,7 +1980,22 @@ pub(super) fn news_dot(s: &State, k: &Kit) -> Option<El> {
 
 pub(super) fn news_marks(s: &State, k: &Kit, island: bool) -> Option<El> {
     let news = news(s);
-    let working = island && news.working;
+    if !island {
+        return (news.pending > 0 || news.unread).then(|| {
+            el().w_full()
+                .h_full()
+                .center()
+                .children((news.pending > 0).then(|| {
+                    let label = genmubot_client_core::i18n::t(
+                        "{0} 项等你处理",
+                        &[&news.pending.to_string()],
+                    );
+                    super::badge::bookmark_count(news.pending, true, k).label(label)
+                }))
+                .children(unread_dot(news.unread, k).map(super::badge::bookmark_dot))
+        });
+    }
+    let working = news.working;
     (working || news.unread || news.pending > 0).then(|| {
         row()
             .center_y()
