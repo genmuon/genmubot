@@ -2099,6 +2099,8 @@ fn team_reconnect_keeps_live_edits_until_server_or_workbench_changes() {
                 .unwrap()
                 .attempts
                 .insert("alpha".into(), ("live chat".into(), "request id".into()));
+            s.replies =
+                crate::view::widget::Replies::restore(&json!({"edits":[["reply-x",{"n":5}]]}));
         });
     };
 
@@ -2115,8 +2117,11 @@ fn team_reconnect_keeps_live_edits_until_server_or_workbench_changes() {
         rt.state.bridge.as_ref().unwrap().attempts["alpha"].1,
         "request id"
     );
+    // A value changed in a reply's card since the last save is not put back either.
+    assert_eq!(rt.state.replies.saved()["edits"][0][1]["n"], 5);
 
     connect(&mut rt, 3, &own, "nas-b");
+    assert_eq!(rt.state.replies.saved()["edits"], json!([]));
     assert_eq!(rt.state.composer.text, "saved chat");
     assert!(rt.state.edits.is_empty());
     assert!(rt.state.bridge.as_ref().unwrap().attempts.is_empty());

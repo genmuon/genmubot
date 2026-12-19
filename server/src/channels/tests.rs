@@ -1066,6 +1066,50 @@ async fn insist_honors_retry_after_on_429_and_stops_after_four_retries() {
 }
 
 #[test]
+fn pending_reply_with_a_card_goes_out_as_words() {
+    let a = fixture("/tmp", "slack", Some("D1"), None);
+    let mut c = a.db.lock().unwrap();
+    let card = |json: &str| format!("Here it is.\n```genmubot-card\n{json}\n```");
+    for (request, text) in [
+        (
+            "slack:1",
+            card(r#"{"t":"stat","p":{"label":"Rent","value":"900"}}"#),
+        ),
+        // A card with no words at all still goes out, as written.
+        (
+            "slack:2",
+            format!(
+                "```genmubot-card\n{}\n```",
+                r#"{"t":"button","p":{"action":"copy"}}"#
+            ),
+        ),
+    ] {
+        bot_workbench::enqueue(&a, &mut c, "b", request, "q", "q", "user").unwrap();
+        let task: String = c
+            .query_row(
+                "SELECT task_id FROM bot_messages WHERE request_id=?1",
+                [request],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let reply = json!({"type":"item.completed","item":{"type":"agent_message","text":text}});
+        event(&c, &task, "output", reply).unwrap();
+        event(&c, &task, "completed", json!({})).unwrap();
+    }
+    let top = latest_event(&c).unwrap();
+    let texts: Vec<String> = pending(&a, &c, "b", "slack", 0, top, true)
+        .unwrap()
+        .into_iter()
+        .filter_map(|(_, out)| match out {
+            Out::Text(text) => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(texts[0], "Here it is.\nRent: 900");
+    assert!(texts[1].contains("genmubot-card"), "{texts:?}");
+}
+
+#[test]
 fn pending_empty_failed_message_falls_back_to_localized_phrase() {
     let a = fixture("/tmp", "slack", Some("D1"), None);
     let mut c = a.db.lock().unwrap();

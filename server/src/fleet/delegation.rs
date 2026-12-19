@@ -370,7 +370,8 @@ pub(super) fn outcome<'s>(
         ("waiting", "等待用户处理".to_owned(), format!("（{worker} 的派工还未完成，正在等待用户回答或批准。审批卡会显示在{approval_location}中；不要把等待当成成功，也不要替用户批准。）"))
     } else if status == "completed" {
         match reply {
-            Some(reply) => ("completed", reply.clone(), format!("（{worker} 做完了你派的活，下面是它的回复。接着做你的事，该告诉用户的告诉用户。）\n\n{reply}")),
+            // The note the owner reads draws no cards; the asking Bot gets the reply as written.
+            Some(reply) => ("completed", crate::search::readable_reply(reply.clone()), format!("（{worker} 做完了你派的活，下面是它的回复。接着做你的事，该告诉用户的告诉用户。）\n\n{reply}")),
             None => ("failed", "没有交回结果".into(), format!("（{worker} 这一轮结束了，但没有交回结果。不要当作完成；自己接着做，或者告诉用户。）")),
         }
     } else {

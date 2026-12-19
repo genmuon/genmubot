@@ -64,7 +64,9 @@ fn parsed(source: &str, streaming: bool, edits: Option<&Value>) -> Option<Arc<Va
                 }
             },
             |_| {
-                let root = Arc::new(reply::parse(source)?);
+                let mut root = reply::parse(source)?;
+                answers::offer_reset(&mut root);
+                let root = Arc::new(root);
                 let initial = match reply::resolve(&root, None, false) {
                     std::borrow::Cow::Borrowed(_) => root.clone(),
                     std::borrow::Cow::Owned(tree) => Arc::new(tree),
@@ -104,20 +106,20 @@ pub(crate) fn reply_card(
             answers::handle(s, k, id, source, &node, owner)
         }
     });
-    let room = s.widgets.reply_room.get().max(120.);
-    let card = nodes::answer(s, k, (&node, owner), id, id, room, handle).min_w(room.min(400.));
+    // One width whatever the sentence above it: the card does not reflow as the reply
+    // grows, and what is laid out by the card's width (a drawing's labels, a slider's
+    // track) is laid out by the width it really has.
+    let room = s.widgets.reply_room.get().clamp(120., 520.);
+    let card = nodes::answer(s, k, (&node, owner), id, id, room, handle).w(room);
     // A reply that was stopped or cut mid-card keeps what arrived, and says it is not all.
-    if streaming || node["p"]["partial"] != true {
-        return Some(card);
-    }
-    Some(
-        col().gap(6.).child(card).child(
-            text(tr("卡片没有写完，只显示已收到的部分"))
-                .font(font(k, 12., 400.))
-                .color(k.c.text_muted)
-                .wrap_anywhere(),
-        ),
-    )
+    // The same shape while it arrives: a field being typed in keeps its place and focus.
+    let note = (!streaming && node["p"]["partial"] == true).then(|| {
+        text(tr("卡片没有写完，只显示已收到的部分"))
+            .font(font(k, 12., 400.))
+            .color(k.c.text_muted)
+            .wrap_anywhere()
+    });
+    Some(col().gap(6.).child(card).children(note))
 }
 
 /// A source without `every` is read once per opening.

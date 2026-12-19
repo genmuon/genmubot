@@ -1319,3 +1319,16 @@ proptest::proptest! {
         proptest::prop_assert_eq!(valid_choice(&raw), expected, "raw={:?}", raw);
     }
 }
+
+#[test]
+fn a_preview_of_a_reply_reads_its_card_as_words() {
+    let reply = "Extra spend is 150 USD.\n```genmubot-card\n{\"t\":\"card\",\"p\":{\"title\":\"Extra spend\"},\"c\":[{\"t\":\"stat\",\"p\":{\"label\":\"30 days\",\"value\":\"150 USD\"}}]}\n```";
+    assert_eq!(
+        plain_reply(reply),
+        "Extra spend is 150 USD. Extra spend 30 days: 150 USD"
+    );
+    // Still arriving: the words so far, and never half a line of JSON.
+    let cut = &reply[..reply.find("\"c\"").unwrap()];
+    assert_eq!(plain_reply(cut), "Extra spend is 150 USD.");
+    assert_eq!(plain_reply("No card here"), "No card here");
+}

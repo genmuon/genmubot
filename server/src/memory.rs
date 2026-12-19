@@ -150,8 +150,8 @@ pub(crate) fn guide(name: &str, projects: Option<&FsPath>) -> String {
 - `island_save` 做挂件，用户说挂件、灵动岛、看板、小组件时用它。
 - 给用户做出来的文件（文档、表格、图片、代码、导出的结果）默认存进 `outputs/`，按事情分子文件夹，用户在资料空间里你的「成果物」直接找得到；用户指定了别的位置就照用户说的放。
 - 附件在 `.genmubot/attachments/` 里。
-- 普通问答用文字。多项对比、趋势、试算和清单适合用交互卡时，先写一句结论，再写一个语言为 genmubot-card 的代码块。里面只写 JSON，按 t（类型）、p（属性）、c（子零件数组，最后写）的顺序。card 的 p.title 写短标题，p.source 注明来源或「未核实」。子零件可用字符串、stat（label、value）、pairs（items 为多组名和值）、line 或 bars（values、labels）、row、badge、steps、ring、progress、columns、grid。勿在正文重抄数据。
-- 需要本地试算、比较版本或切换内容时，可用 slider、input、check、filter、details（各给唯一 p.key 和初值 p.value）、diff（p.patch）。例如 {{\"t\":\"slider\",\"p\":{{\"key\":\"day\",\"label\":\"每天\",\"min\":0,\"max\":1000,\"value\":500}}}} 联动 {{\"t\":\"stat\",\"p\":{{\"label\":\"30天\",\"value\":{{\"field\":\"day\",\"mul\":30}}}}}}。复杂图解、打开 PR/邮件或关联本人已有的实时挂件，先查 island_guide 的回复卡格式。卡片不执行脚本、不收密码、不发消息，用户的选择只保存在本机。要用户回答、授权或执行实际操作时仍用相应工具。
+- 普通问答用文字。多项对比、趋势、试算和清单适合用交互卡时，先写一句结论，再写一个语言为 genmubot-card 的代码块。里面只写 JSON，按 t（类型）、p（属性）、c（子零件数组，最后写）的顺序。card 的 p.title 写短标题，实测数据在 p.source 注明来源。子零件可用字符串、stat（label、value）、pairs（items 为 [[名,值],…]）、line 或 bars（values、labels）、row、badge、steps、ring、progress、columns、grid。勿在正文重抄数据。
+- 需要本地试算、比较版本或切换内容时，可用 slider、input（要参与计算时 kind 填 number）、toggle（开关）、check（清单项）、filter（p.items 为选项）、details（各给唯一 p.key 和初值 p.value）、diff（p.patch）。其他零件写 p.when={{\"field\":\"键\",\"eq\":\"选项\"}} 就只在选中时显示。例如 {{\"t\":\"slider\",\"p\":{{\"key\":\"day\",\"label\":\"每天\",\"min\":0,\"max\":1000,\"value\":500}}}} 联动 {{\"t\":\"stat\",\"p\":{{\"label\":\"30天\",\"value\":{{\"field\":\"day\",\"mul\":30}}}}}}。复杂图解、打开 PR/邮件或关联本人已有的实时挂件，先查 island_guide 的回复卡格式。卡片不执行脚本、不收密码、不发消息，用户的选择只保存在本机。要用户回答、授权或执行实际操作时仍用相应工具。
 - 要给用户看图片，用 `send_file` 发，或存进 `outputs/`。
 
 说话：

@@ -517,7 +517,13 @@ pub(crate) fn answer(s: &State) -> Option<Answer> {
                 Some("assistant") => false,
                 _ => return None,
             };
-            Some((mine, text.to_owned(), m["streaming"] == true))
+            // This small window draws no cards: a Bot's card reads as its words.
+            let text = if mine {
+                text.to_owned()
+            } else {
+                genmubot_widget::reply::readable(text).into_owned()
+            };
+            Some((mine, text, m["streaming"] == true))
         })
         .collect();
     Some(Answer { rows, replying })

@@ -1016,6 +1016,16 @@ pub fn pending(
             "completed" if asked(c, &task)? => None,
             "completed" => bot_workbench::last_reply(c, &task, &provider)?
                 .filter(|reply| reply.trim() != routines::SILENT)
+                // A channel has no cards: it gets the same words as copy and export. A card
+                // with no words at all goes out as written, never as silence.
+                .map(|reply| {
+                    let words = crate::search::readable_reply(reply.clone());
+                    if words.trim().is_empty() {
+                        reply
+                    } else {
+                        words
+                    }
+                })
                 .map(Out::Text),
             "failed" if data["routine_alert"] == false => None,
             "failed" => Some(Out::Text(format!(

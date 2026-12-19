@@ -157,15 +157,21 @@ fn children(cx: &Cx, node: &Value, path: &str) -> Vec<El> {
         }
         // A Bot lists a reply's actions one after another: they share one row.
         if vertical && cx.reply.is_some() && child["t"] == "button" {
-            let mut group = row().w_full().flex_wrap().gap(GAP).center_y().child(part(
-                cx,
-                child,
-                &child_path(path, i, child),
-            ));
-            while let Some((j, next)) = parts.next_if(|(_, next)| next["t"] == "button") {
-                group = group.child(part(cx, next, &child_path(path, j, next)));
+            let mut run = vec![(i, child)];
+            while let Some(next) = parts.next_if(|(_, next)| next["t"] == "button") {
+                run.push(next);
             }
-            items.push(group);
+            run.retain(|(_, button)| answers::drawn(cx.s, props(button)));
+            if run.is_empty() {
+                continue;
+            }
+            let group = row().w_full().flex_wrap().gap(GAP).center_y();
+            items.push(
+                group.children(
+                    run.into_iter()
+                        .map(|(j, button)| part(cx, button, &child_path(path, j, button))),
+                ),
+            );
             previous_field = false;
             continue;
         }
@@ -232,28 +238,39 @@ fn part(cx: &Cx, node: &Value, path: &str) -> El {
             let open = props(node)["value"] == true;
             let label = str_of(node, "label")
                 .map(str::to_owned)
-                .unwrap_or_else(|| tr("查看详情"));
+                .unwrap_or_else(|| tr("详情"));
             let change = field_event(cx, node, "change");
-            let title = super::super::list_row::pressable(k, false)
-                .min_h(28.0)
-                .center_y()
-                .gap(GAP)
-                .label(label.clone())
-                .expanded(open)
-                .child(
-                    text(label)
-                        .font(font(k, 13.0, 500.0))
-                        .color(k.c.text_base)
-                        .wrap_anywhere()
-                        .min_w(0.0)
-                        .grow(1.0),
-                )
-                .child(crate::view::disclosure_chevron(k, open))
-                .on_press(move |s: &mut State| {
-                    if let Some(f) = &change {
-                        f(s, Value::Bool(!open))
-                    }
-                });
+            // The words start at the card's edge, as a check's do; the tint runs past them.
+            let title = super::super::list_row::states(
+                k,
+                row()
+                    .role("button")
+                    .focusable(true)
+                    .self_stretch()
+                    .px(8.0)
+                    .mx(-8.0)
+                    .radius(crate::theme::radius::MD),
+                false,
+            )
+            .min_h(28.0)
+            .center_y()
+            .gap(GAP)
+            .label(label.clone())
+            .expanded(open)
+            .child(
+                text(label)
+                    .font(font(k, 13.0, 500.0))
+                    .color(k.c.text_base)
+                    .wrap_anywhere()
+                    .min_w(0.0)
+                    .grow(1.0),
+            )
+            .child(crate::view::disclosure_chevron(k, open))
+            .on_press(move |s: &mut State| {
+                if let Some(f) = &change {
+                    f(s, Value::Bool(!open))
+                }
+            });
             col()
                 .w_full()
                 .gap(GAP)
@@ -328,7 +345,9 @@ fn part(cx: &Cx, node: &Value, path: &str) -> El {
             let mut list = stack(col());
             for (i, row) in children(cx, node, path).into_iter().enumerate() {
                 if lined && i > 0 {
-                    list = list.child(el().w_full().px(8.0).child(crate::theme::hairline(k)));
+                    // The rule is as wide as the rows it parts.
+                    let side = if cx.reply.is_some() { 0.0 } else { 8.0 };
+                    list = list.child(el().w_full().px(side).child(crate::theme::hairline(k)));
                 }
                 list = list.child(row);
             }
@@ -758,15 +777,24 @@ fn card(cx: &Cx, node: &Value, path: &str) -> El {
     if !shut {
         body = body.children(children(&inside, node, path));
     }
-    if cx.reply.is_some()
-        && let Some(source) = str_of(node, "source")
-    {
+    let mark = str_of(node, "icon").and_then(glyph);
+    if cx.reply.is_some() && (mark.is_some() || str_of(node, "source").is_some()) {
+        let source = str_of(node, "source").unwrap_or_default();
         body = body.child(
-            text(source.to_owned())
-                .font(font(k, 12.0, 400.0))
-                .color(k.c.text_muted)
-                .wrap_anywhere()
-                .max_lines(2),
+            row()
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .children(mark.map(|glyph| rune::icon(glyph, 14.0).color(k.c.text_muted)))
+                .child(
+                    text(source.to_owned())
+                        .font(font(k, 12.0, 400.0))
+                        .color(k.c.text_muted)
+                        .wrap_anywhere()
+                        .max_lines(2)
+                        .grow(1.0)
+                        .min_w(0.0),
+                ),
         );
     }
     let press = handler(node, "press");
@@ -1052,6 +1080,9 @@ fn check(cx: &Cx, node: &Value, worded: bool) -> El {
     let k = cx.k;
     let on = props(node)["value"] == true;
     let label = str_of(node, "label").unwrap_or_default();
+    // A ticked item of a list is done and struck out. A tick that shows another part is
+    // an option that is on: struck out, it would read as taken away.
+    let done = on && !(cx.reply.is_some() && node["p"]["option"] == true);
     let mut e = row()
         .role("checkbox")
         .label(label.to_owned())
@@ -1063,12 +1094,12 @@ fn check(cx: &Cx, node: &Value, worded: bool) -> El {
     if worded {
         let mut words = text(label.to_owned())
             .font(font(k, 13.0, 400.0))
-            .color(if on { k.c.text_muted } else { k.c.text_base })
+            .color(if done { k.c.text_muted } else { k.c.text_base })
             .wrap_anywhere()
             .grow(1.0)
             .min_w(0.0)
             .a11y_hidden();
-        if on {
+        if done {
             words = words.strike(0, label.len(), None);
         }
         // The tint runs past the words to the card's padding, as a row's does.
@@ -1089,7 +1120,9 @@ fn list_row(cx: &Cx, node: &Value, path: &str) -> El {
     let mut e = if !inert {
         super::super::list_row::pressable(k, false)
     } else {
-        row().w_full().px(8.0).gap(8.0).center_y()
+        // In a reply nothing is pressed, so no tint needs room: the row starts at the edge.
+        let side = if cx.reply.is_some() { 0.0 } else { 8.0 };
+        row().w_full().px(side).gap(8.0).center_y()
     }
     .min_h(36.0)
     .py(4.0);
@@ -1713,7 +1746,12 @@ fn format_slider_value(value: f32, step: f32) -> String {
         }
     } else {
         let sign = if val < 0.0 { "-" } else { "" };
-        let formatted = format!("{:.2}", val.abs());
+        // A step under a hundredth is read to the digit it moves.
+        let formatted = if step < 0.01 {
+            format!("{:.4}", val.abs())
+        } else {
+            format!("{:.2}", val.abs())
+        };
         let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
         if trimmed == "0" || trimmed.is_empty() {
             "0".into()
@@ -1760,30 +1798,37 @@ fn slider(cx: &Cx, node: &Value, key: &str) -> El {
         disabled,
     }
     .build(k, send.clone(), send);
+    // In a reply the number is what the reader is choosing: it shows with or without a
+    // caption, and ends where the track ends.
+    let label = label.or_else(|| cx.reply.map(|_| ""));
     match label {
-        Some(lbl) => col()
-            .w_full()
-            .gap(4.0)
-            .child(
-                row()
-                    .w_full()
-                    .gap(GAP)
-                    .center_y()
-                    .child(
-                        text(lbl.to_owned())
-                            .font(font(k, 12.0, 400.0))
-                            .color(k.c.text_muted)
-                            .max_lines(1)
-                            .grow(1.0)
-                            .min_w(0.0),
-                    )
-                    .child(
-                        text(value_text)
-                            .font(crate::theme::tnum(font(k, 12.0, 500.0)))
-                            .color(k.c.text_base),
-                    ),
-            )
-            .child(control),
+        // Only a reply's card has a width of its own to hold the readout to.
+        Some(lbl) => if cx.reply.is_some() {
+            col().w(width).max_w(width)
+        } else {
+            col().w_full()
+        }
+        .gap(4.0)
+        .child(
+            row()
+                .w_full()
+                .gap(GAP)
+                .center_y()
+                .child(
+                    text(lbl.to_owned())
+                        .font(font(k, 12.0, 400.0))
+                        .color(k.c.text_muted)
+                        .max_lines(1)
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(
+                    text(value_text)
+                        .font(crate::theme::tnum(font(k, 12.0, 500.0)))
+                        .color(k.c.text_base),
+                ),
+        )
+        .child(control),
         None => control,
     }
 }

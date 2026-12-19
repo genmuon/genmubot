@@ -734,14 +734,22 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
                 } else if s.developer {
                     code.markdown(s, k, message_key, streaming)
                 } else {
-                    text(
-                        genmubot_widget::reply::fallback(code.source())
-                            .unwrap_or_else(|| tr("卡片没能显示")),
-                    )
-                    .font(font(k, 13.0, 400.0))
-                    .color(k.c.text_muted)
+                    // The card's own summary or title, and always that it is missing.
+                    let said = genmubot_widget::reply::fallback(code.source());
+                    let line = |words: String| {
+                        text(words)
+                            .font(font(k, 13.0, 400.0))
+                            .color(k.c.text_muted)
+                            .wrap_anywhere()
+                    };
+                    col()
+                        .gap(2.0)
+                        .children(said.map(line))
+                        .child(line(tr("卡片没能显示")))
                 }
             }
+            // A fence whose first line is still arriving is not yet a code block, or a card.
+            Segment::Code(code) if streaming && code.source().is_empty() => el(),
             Segment::Code(code) => code.markdown(s, k, message_key, streaming),
         });
     }

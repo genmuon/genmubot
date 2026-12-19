@@ -948,6 +948,9 @@ pub(super) fn message_row_indexed(
     } else if big {
         content = content.child(large(body, k));
     } else if let Some(parts) = m["parts"].as_array() {
+        // Count only the parts that hold a card. The narration before an answer may not
+        // be loaded after a restart, and must not move the card's saved values and pin.
+        let mut cards = 0;
         for (index, part) in parts.iter().enumerate() {
             // The transient stream ID can be replaced when history arrives. Keep an
             // answer in its slot within this task and phase, even across a reconnect.
@@ -955,7 +958,8 @@ pub(super) fn message_row_indexed(
                 .as_str()
                 .is_some_and(|t| t.contains(super::widget::REPLY_CARD))
             {
-                format!("{}-part-{index}", s.message_key_at(i))
+                cards += 1;
+                format!("{}-card-{cards}", s.message_key_at(i))
             } else {
                 crate::presentation::message_key(part, index)
             };

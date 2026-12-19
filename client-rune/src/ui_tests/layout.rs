@@ -2095,6 +2095,225 @@ fn reply_card_slider_updates_the_drawing_and_form_without_a_request() {
     assert!(!rt.state.widgets.has_live());
 }
 
+/// Where the first element showing exactly `words` is drawn.
+fn words_rect(rt: &Runtime<State>, words: &str) -> [f32; 4] {
+    rt.elements()
+        .iter()
+        .find(|e| e.text.as_deref() == Some(words))
+        .unwrap_or_else(|| panic!("missing {words}"))
+        .rect
+}
+
+#[test]
+fn reply_card_reads_top_down_as_one_form() {
+    let card = r#"{"t":"card","p":{"title":"Plan","source":"Price list"},"c":[
+        {"t":"input","p":{"key":"days","kind":"number","label":"Days","value":"1,200"}},
+        {"t":"slider","p":{"key":"rate","min":0,"max":0.3,"step":0.05,"value":0.1}},
+        {"t":"stat","p":{"label":"Total","value":{"field":"days","mul":42000}}},
+        {"t":"check","p":{"key":"tax","label":"With tax"}},
+        {"t":"text","p":{"value":"Tax included","when":{"field":"tax"}}},
+        {"t":"pairs","p":{"items":[["CPU",16]]}},
+        {"t":"button","p":{"action":"copy"}}
+    ]}"#;
+    for (w, h) in [(390., 900.), (1280., 900.)] {
+        let mut s = state();
+        s.messages[0]["text"] = json!(format!("Short.\n```genmubot-card\n{card}\n```"));
+        let mut rt = runtime(s, (w, h));
+        // A typed 1,200 is a number, and a computed total reads like one.
+        assert!(rt.shows("50,400,000") && rt.shows("16"), "screen {w}");
+        // The label stays above a field that already has a value in it.
+        let field = rect(&rt, &answer_key(&rt, "widget-input-"));
+        let label = words_rect(&rt, "Days");
+        assert!(
+            (label[1] - field[1]).abs() < 0.5 && field[3] >= label[3] + 28.,
+            "{label:?} {field:?}"
+        );
+        // A slider without a caption still says what it is set to.
+        assert!(rt.shows("0.1"));
+        // Title first, source last.
+        let (title, source) = (words_rect(&rt, "Plan"), words_rect(&rt, "Price list"));
+        let card = rect(&rt, &answer_key(&rt, "widget-card-reply-"));
+        assert!(title[1] < field[1] && source[1] > field[1]);
+        assert!(source[1] + source[3] <= card[1] + card[3] + 0.5);
+        // The Bot's button and the app's own way back share one row.
+        let buttons: Vec<[f32; 4]> = rt
+            .elements()
+            .iter()
+            .filter(|e| {
+                e.key
+                    .as_ref()
+                    .is_some_and(|k| k.starts_with("widget-button-"))
+            })
+            .map(|e| e.rect)
+            .collect();
+        assert_eq!(buttons.len(), 2, "screen {w}");
+        assert!((buttons[0][1] - buttons[1][1]).abs() < 0.5, "{buttons:?}");
+        // One width whatever the sentence above it, and never wider than the screen.
+        assert!(card[2] <= 520.5 && card[0] + card[2] <= w + 0.5, "{card:?}");
+        // A tick that shows another part is an option, not a finished task.
+        let check = answer_key(&rt, "widget-check-");
+        rt.tap_key(&check);
+        assert!(rt.shows("Tax included"));
+        let reset = rt
+            .elements()
+            .iter()
+            .filter_map(|e| e.key.as_ref().filter(|k| k.starts_with("widget-button-")))
+            .next_back()
+            .unwrap()
+            .to_string();
+        rt.tap_key(&reset);
+        assert!(!rt.shows("Tax included"));
+    }
+    // One width whatever the sentence above it.
+    let width = |sentence: &str| {
+        let mut s = state();
+        s.messages[0]["text"] = json!(format!("{sentence}\n```genmubot-card\n{card}\n```"));
+        let rt = runtime(s, (1280., 900.));
+        rect(&rt, &answer_key(&rt, "widget-card-reply-"))[2]
+    };
+    let long = "A sentence that runs well past the width of the card under it. ".repeat(4);
+    assert!((width("Short.") - 520.).abs() < 0.5, "{}", width("Short."));
+    assert!((width(&long) - 520.).abs() < 0.5, "{}", width(&long));
+}
+
+#[test]
+fn reply_card_button_for_developers_takes_no_place_in_normal_mode() {
+    let slider = r#"{"t":"slider","p":{"key":"n","min":0,"max":10}}"#;
+    let pull = r#"{"t":"button","p":{"action":"github","repo":"genmuon/genmubot","number":1}}"#;
+    let buttons = |card: String, developer: bool| -> Vec<[f32; 4]> {
+        let mut s = state();
+        s.developer = developer;
+        s.messages[0]["text"] = json!(format!("```genmubot-card\n{card}\n```"));
+        let rt = runtime(s, (900., 700.));
+        rt.elements()
+            .iter()
+            .filter(|e| {
+                e.key
+                    .as_ref()
+                    .is_some_and(|k| k.starts_with("widget-button-"))
+            })
+            .map(|e| e.rect)
+            .collect()
+    };
+    let alone = buttons(format!("[{slider}]"), false);
+    let hidden = buttons(format!("[{slider},{pull}]"), false);
+    assert_eq!(alone.len(), 1);
+    assert_eq!(hidden, alone);
+    assert_eq!(buttons(format!("[{slider},{pull}]"), true).len(), 2);
+}
+
+#[test]
+fn reply_card_keeps_its_values_when_earlier_narration_is_not_loaded() {
+    let card = "```genmubot-card\n[{\"t\":\"check\",\"p\":{\"key\":\"done\",\"label\":\"Verify\"}},{\"t\":\"text\",\"p\":{\"value\":\"Selected\",\"when\":{\"field\":\"done\"}}}]\n```";
+    let mut s = state();
+    s.messages[0] = json!({"id":"reply:task:0","role":"assistant","text":format!("Narration\n\n{card}"),
+        "parts":[{"id":1,"text":"Narration"},{"id":2,"text":card}]});
+    let mut rt = runtime(s, (1280., 860.));
+    let check = answer_key(&rt, "widget-check-");
+    rt.tap_key(&check);
+    assert!(rt.shows("Selected"));
+    // After a restart only the part with the card is loaded: it is still the same card.
+    rt.update(|s, _| {
+        let m = &mut s.messages[0];
+        m["parts"] = json!([{"id":2,"text":card}]);
+        m["text"] = json!(card);
+    });
+    rt.frame(0.016);
+    assert_eq!(answer_key(&rt, "widget-check-"), check);
+    assert!(rt.shows("Selected"));
+}
+
+#[test]
+fn reply_card_pin_keeps_its_place_for_the_device_that_holds_it() {
+    use crate::view::{island_dock, widget::Replies};
+    let mut s = state();
+    let bot = s.selected.clone().unwrap();
+    let pin = |bot: &str| json!({"pins":[{"kind":"reply","id":"reply-a","name":"A","source":"[\"Words\"]","chat_id":bot,"bot_id":bot}]});
+    let placed = |s: &State| {
+        let mut ids = s.island_dock.layout.columns.iter().flatten();
+        ids.any(|id| id == "reply-a")
+    };
+    s.bots_loaded = true;
+    s.replies = Replies::restore(&pin(&bot));
+    island_dock::show(&mut s, "reply-a");
+    assert!(placed(&s) && island_dock::is_shown(&s, "reply-a"));
+    // Pinned on another device: this one has no such card. The place stays, nothing is drawn.
+    s.replies = Replies::default();
+    island_dock::sync(&mut s);
+    assert!(placed(&s) && !island_dock::is_shown(&s, "reply-a"));
+    // Lost with its Bot, the place goes too.
+    s.replies = Replies::restore(&pin("gone"));
+    island_dock::sync(&mut s);
+    assert!(!placed(&s) && s.replies.saved()["pins"] == json!([]));
+    // A place that draws nothing here is not in the way once this device arranges panes.
+    s.island_dock.layout.columns.push(vec!["reply-b".into()]);
+    island_dock::sync(&mut s);
+    s.replies = Replies::restore(&pin(&bot));
+    island_dock::show(&mut s, "reply-a");
+    let mut ids = s.island_dock.layout.columns.iter().flatten();
+    assert!(!ids.any(|id| id == "reply-b") && island_dock::is_shown(&s, "reply-a"));
+}
+
+#[test]
+fn reply_card_pinned_says_in_its_pane_why_a_button_could_not_open() {
+    let card = r#"{"t":"card","p":{"title":"Mail"},"c":[{"t":"button","p":{"action":"mail","mailbox":"m1","address":"a@example.com","folder":"INBOX","id":"42"}}]}"#;
+    let mut s = state();
+    let bot = s.selected.clone().unwrap();
+    s.replies = crate::view::widget::Replies::restore(&json!({"pins":[
+        {"kind":"reply","id":"reply-mail","name":"Mail","source":card,"chat_id":bot,"bot_id":bot}
+    ]}));
+    crate::view::island_dock::show(&mut s, "reply-mail");
+    let mut rt = runtime(s, (1440., 700.));
+    assert!(rt.find("pane-status").is_none());
+    let button = answer_key(&rt, "widget-button-");
+    rt.tap_key(&button);
+    assert!(rt.find("pane-status").is_some() && rt.state.error.is_none());
+}
+
+#[test]
+fn reply_card_cut_short_keeps_its_parts_and_says_so() {
+    let start = "```genmubot-card\n{\"t\":\"card\",\"p\":{\"title\":\"Costs\"},\"c\":[{\"t\":\"stat\",\"p\":{\"label\":\"Rent\",\"value\":\"900\"}},{\"t\":\"stat\",\"p\":{\"label\":\"Fo";
+    let note = crate::view::tr("卡片没有写完，只显示已收到的部分");
+    let mut s = state();
+    s.messages[0]["text"] = json!(start);
+    s.messages[0]["streaming"] = json!(true);
+    let mut rt = runtime(s, (900., 700.));
+    assert!(rt.shows("Rent") && rt.shows("900") && !rt.shows(&note));
+    // Stopped here: what was on screen stays, with a line saying it is not all.
+    rt.update(|s, _| s.messages[0]["streaming"] = json!(false));
+    rt.frame(0.016);
+    assert!(rt.shows("Rent") && rt.shows("900") && rt.shows(&note));
+    // A card that cannot be read at all never fails silently behind its title.
+    rt.update(|s, _| {
+        s.messages[0]["text"] =
+            json!("```genmubot-card\n{\"t\":\"table\",\"p\":{\"title\":\"Budget\"}}\n```")
+    });
+    rt.frame(0.016);
+    assert!(rt.shows("Budget") && rt.shows(&crate::view::tr("卡片没能显示")));
+}
+
+#[test]
+fn reply_card_pinned_taller_than_its_pane_scrolls() {
+    let rows: Vec<Value> = (0..60)
+        .map(|i| json!({"t":"stat","p":{"label":format!("Line {i}"),"value":"1"}}))
+        .collect();
+    let card = json!({"t":"card","p":{"title":"Long"},"c":rows}).to_string();
+    let mut s = state();
+    let bot = s.selected.clone().unwrap();
+    let id = "reply-long";
+    s.replies = crate::view::widget::Replies::restore(&json!({"pins":[
+        {"kind":"reply","id":id,"name":"Long","source":card,"chat_id":bot,"bot_id":bot}
+    ]}));
+    crate::view::island_dock::show(&mut s, id);
+    let rt = runtime(s, (1440., 700.));
+    assert!(rt.shows("Line 0"));
+    // The pane ends inside the window, and what does not fit is reached by scrolling.
+    let pane = rect(&rt, &format!("pane-scroll-{id}"));
+    assert!(pane[3] > 100. && pane[1] + pane[3] <= 700.5, "{pane:?}");
+    let last = words_rect(&rt, "Line 59");
+    assert!(last[1] > pane[1] + pane[3], "{last:?} {pane:?}");
+}
+
 #[test]
 fn reply_card_tracks_fit_the_bubble_with_and_without_an_open_dock() {
     for (w, h) in [
