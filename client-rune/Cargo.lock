@@ -1502,7 +1502,7 @@ dependencies = [
 
 [[package]]
 name = "genmubot-client-core"
-version = "1.0.10"
+version = "1.0.11"
 dependencies = [
  "flate2",
  "genmubot-collab",
@@ -1517,7 +1517,7 @@ dependencies = [
 
 [[package]]
 name = "genmubot-collab"
-version = "1.0.10"
+version = "1.0.11"
 dependencies = [
  "base64 0.23.1",
  "crc32fast",
@@ -1532,7 +1532,7 @@ dependencies = [
 
 [[package]]
 name = "genmubot-rune"
-version = "1.0.10"
+version = "1.0.11"
 dependencies = [
  "base64 0.23.1",
  "block2 0.6.2",
@@ -1586,7 +1586,7 @@ dependencies = [
 
 [[package]]
 name = "genmubot-widget"
-version = "1.0.10"
+version = "1.0.11"
 dependencies = [
  "libc",
  "rquickjs",
