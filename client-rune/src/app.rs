@@ -357,6 +357,34 @@ fn run_with_hooks(hooks: std::sync::Arc<dyn crate::hooks::ClientHooks>) -> Resul
         };
         if let Some(root) = &root_profile {
             state.with_hooks(|h, s| h.session().on_app_init(s, root));
+            if !fixture
+                && state.usage_stats
+                && let Some(dir) = &state.usage_dir
+                && let Some((channel, from_version, to_version, result)) =
+                    usage::note_launch_version(dir, root, version)
+            {
+                usage::track_ui(
+                    &state,
+                    "app.updated",
+                    serde_json::json!({
+                        "channel": channel,
+                        "from_version": from_version,
+                        "to_version": to_version,
+                        "result": result,
+                    }),
+                );
+                if result == "rolled_back" {
+                    usage::track_ui(
+                        &state,
+                        "error.user_blocked",
+                        serde_json::json!({
+                            "category": "update_failed",
+                            "provider_id": "updater",
+                            "recoverable_shown": true,
+                        }),
+                    );
+                }
+            }
         }
         if let Some(profile) = &profile {
             controller::restore_look(&mut state, profile);

@@ -141,6 +141,10 @@ pub struct Onboarding {
     pub language_first: bool,
     /// Only rows touched during setup can override an existing workbench look.
     pub(crate) look_edits: std::collections::BTreeSet<&'static str>,
+    pub(super) telemetry_started_at: Option<Instant>,
+    pub(super) telemetry_seen_steps: u8,
+    pub(super) telemetry_auto_model: bool,
+    pub(super) telemetry_events: Vec<(&'static str, Value)>,
 }
 
 #[derive(Default)]
@@ -533,6 +537,18 @@ impl Onboarding {
         self.busy = false;
         match result {
             Ok(()) => {
+                let mut telemetry_events = std::mem::take(&mut self.telemetry_events);
+                if self.completing_setup {
+                    let duration_sec = self
+                        .telemetry_started_at
+                        .map_or(0, |started| started.elapsed().as_secs());
+                    telemetry_events.push((
+                        "onboarding.completed",
+                        json!({
+                            "total_duration_sec": duration_sec,
+                        }),
+                    ));
+                }
                 let mut progress = self.setup_steps();
                 if self.skipped_models {
                     progress.retain(|step| *step != Phase::Models);
@@ -549,6 +565,7 @@ impl Onboarding {
                 });
                 *self = Self {
                     completed,
+                    telemetry_events,
                     ..Self::default()
                 };
             }
@@ -584,6 +601,9 @@ impl Onboarding {
             relogin_email: self.relogin_email.take(),
             language_first: self.language_first,
             look_edits: std::mem::take(&mut self.look_edits),
+            telemetry_started_at: self.telemetry_started_at,
+            telemetry_seen_steps: self.telemetry_seen_steps,
+            telemetry_events: std::mem::take(&mut self.telemetry_events),
             ..Self::desktop()
         };
         match result {
@@ -1034,12 +1054,49 @@ impl Onboarding {
     }
 
     pub(super) fn skip_models(&mut self) {
-        self.models_done();
         self.skipped_models = true;
+        if self.customize {
+            self.look_step();
+        } else if self.needs_file_consent() {
+            self.bot_step();
+            self.stage = BotStage::Details;
+        } else {
+            self.vendor_open = false;
+            self.clear_vendor_draft();
+            self.finish_new_setup();
+        }
     }
 
     pub(super) fn models_done(&mut self) {
         self.skipped_models = false;
+        let auto_detected = std::mem::take(&mut self.telemetry_auto_model);
+        let (provider_kind, provider_id) = if self.vendor.is_some() {
+            ("api", "api_vendor")
+        } else {
+            match self.provider.as_deref().unwrap_or("opencode") {
+                "opencode"
+                    if !self.providers.iter().any(|item| {
+                        item["id"] == "opencode" && item["account"].is_string()
+                    }) =>
+                {
+                    ("free_opencode", "opencode")
+                }
+                "claude" => ("cli", "claude_code"),
+                "codex" => ("cli", "codex"),
+                "antigravity" => ("cli", "antigravity"),
+                "cursor" => ("cli", "cursor"),
+                "opencode" => ("cli", "opencode"),
+                _ => ("cli", "other"),
+            }
+        };
+        self.telemetry_events.push((
+            "onboarding.model_ready",
+            json!({
+                "provider_kind": provider_kind,
+                "provider_id": provider_id,
+                "auto_detected": auto_detected,
+            }),
+        ));
         if self.customize {
             self.look_step();
         } else if self.needs_file_consent() {
@@ -1387,6 +1444,29 @@ impl Onboarding {
                     self.error = Some(tr("这台服务器没有可用的主 Bot。"));
                     return;
                 };
+                if !self.quiet && (!restoring || self.showed_servers) {
+                    let host_kind = if matches!(kind, Kind::SelectOwnedTeam) {
+                        "team"
+                    } else if let Some(selected_id) = self.host.as_deref()
+                        && let Some(host_entry) =
+                            self.hosts.iter().find(|h| h["id"].as_str() == Some(selected_id))
+                        && host_entry["cloud"] == true
+                    {
+                        if host_entry["trial"] == true {
+                            "cloud_trial"
+                        } else {
+                            "cloud_paid"
+                        }
+                    } else {
+                        "local"
+                    };
+                    self.telemetry_events.push((
+                        "onboarding.host_selected",
+                        json!({
+                            "host_kind": host_kind,
+                        }),
+                    ));
+                }
                 self.main = bot.clone();
                 self.requires_full = value["requires_full"] == true;
                 self.platform = value["platform"].as_str().unwrap_or("").into();
@@ -1459,6 +1539,7 @@ impl Onboarding {
                         .and_then(|item| item["id"].as_str())
                 {
                     self.picked.push(ready.to_owned());
+                    self.telemetry_auto_model = true;
                     self.model_action();
                     return;
                 }
@@ -1603,6 +1684,57 @@ impl Onboarding {
             }
             Kind::SaveBot => self.finish_new_setup(),
         }
+    }
+
+    pub fn take_telemetry(
+        &mut self,
+        developer_mode: bool,
+        theme: &str,
+    ) -> Vec<(&'static str, Value)> {
+        if !self.quiet && self.phase != Phase::Inactive {
+            let step = if self.language_first {
+                Some((0u8, "welcome"))
+            } else {
+                match self.phase {
+                    Phase::Login
+                    | Phase::Browser
+                    | Phase::Verify
+                    | Phase::Consent
+                    | Phase::Team => Some((1, "auth")),
+                    Phase::Servers => Some((2, "host_select")),
+                    Phase::Models => Some((3, "model_setup")),
+                    Phase::Look => Some((4, "appearance")),
+                    Phase::Bot => Some((5, "first_bot")),
+                    Phase::Inactive | Phase::Starting => None,
+                }
+            };
+            if let Some((bit, step_name)) = step {
+                if self.telemetry_started_at.is_none() {
+                    self.telemetry_started_at = Some(Instant::now());
+                }
+                let mask = 1u8 << bit;
+                if self.telemetry_seen_steps & mask == 0 {
+                    self.telemetry_seen_steps |= mask;
+                    self.telemetry_events.push((
+                        "onboarding.step_viewed",
+                        json!({
+                            "step": step_name,
+                            "is_returning_device": !self.language_first,
+                        }),
+                    ));
+                }
+            }
+        }
+        let mut events = std::mem::take(&mut self.telemetry_events);
+        for (name, props) in &mut events {
+            if *name == "onboarding.completed"
+                && let Some(obj) = props.as_object_mut()
+            {
+                obj.insert("developer_mode".into(), json!(developer_mode));
+                obj.insert("theme".into(), json!(theme));
+            }
+        }
+        events
     }
 }
 

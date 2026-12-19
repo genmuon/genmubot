@@ -3132,7 +3132,6 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
         }
         // Every action reaches the backend through here, sends queued straight from the composer,
         // a widget or the selection bar included.
-        crate::usage::action(state, &action);
         match action {
             Action::SetAutostart(enabled) => {
                 match crate::desktop::set_autostart(enabled) {
@@ -3571,6 +3570,14 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                     changed = true;
                 }
             }
+        }
+    }
+    if !state.fixture && state.usage_stats {
+        let events = state
+            .onboarding
+            .take_telemetry(state.developer, &state.glass_mode);
+        for (event, properties) in events {
+            crate::usage::track_ui(state, event, properties);
         }
     }
     if bridge.preferences_loaded {
@@ -4330,6 +4337,7 @@ fn apply_onboarding(state: &mut State, response: crate::onboarding::Response, tx
                     && crate::usage::set_enabled(dir, false).is_ok()
                 {
                     state.usage_stats = false;
+                    state.with_hooks(|h, s| h.session().on_usage_stats_changed(s, false));
                 }
             }
             // A sign-in that just went through names the account at once.

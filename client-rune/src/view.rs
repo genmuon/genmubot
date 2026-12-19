@@ -777,7 +777,6 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             None,
         ));
     }
-    crate::usage::look(s);
     let width = physical[0] / zoom;
     let height = physical[1] / zoom;
     motion::observe(s, width, cx.is_reduced_motion());

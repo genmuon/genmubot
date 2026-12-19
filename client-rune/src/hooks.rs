@@ -78,7 +78,6 @@ pub struct ExtAction {
     pub mutation: bool,
     pub waits_for_computers: bool,
     pub retires_dictation: bool,
-    pub usage_name: Option<&'static str>,
 }
 
 impl ExtAction {
@@ -89,7 +88,6 @@ impl ExtAction {
             mutation: false,
             waits_for_computers: false,
             retires_dictation: false,
-            usage_name: None,
         }
     }
 
@@ -100,7 +98,6 @@ impl ExtAction {
             mutation: true,
             waits_for_computers: false,
             retires_dictation: false,
-            usage_name: None,
         }
     }
 
@@ -113,12 +110,6 @@ impl ExtAction {
     #[allow(dead_code)]
     pub fn with_retires_dictation(mut self) -> Self {
         self.retires_dictation = true;
-        self
-    }
-
-    #[allow(dead_code)]
-    pub fn with_usage_name(mut self, name: &'static str) -> Self {
-        self.usage_name = Some(name);
         self
     }
 
@@ -440,6 +431,10 @@ pub trait SessionHooks: Send + Sync {
     }
 
     fn on_app_init(&self, _state: &mut State, _profile: &Path) {}
+
+    fn on_usage_stats_changed(&self, _state: &mut State, _enabled: bool) {}
+
+    fn track_ui_event(&self, _state: &State, _event: &'static str, _properties: Value) {}
 
     fn team_login(&self) -> Option<&dyn TeamLoginProvider> {
         None
@@ -1011,8 +1006,7 @@ mod tests {
         let action = Action::Ext(
             ExtAction::mutation(42u64)
                 .with_waits_for_computers()
-                .with_retires_dictation()
-                .with_usage_name("test_op"),
+                .with_retires_dictation(),
         );
         let cloned = action.clone();
         match cloned {
@@ -1021,7 +1015,6 @@ mod tests {
                 assert!(payload.mutation);
                 assert!(payload.waits_for_computers);
                 assert!(payload.retires_dictation);
-                assert_eq!(payload.usage_name, Some("test_op"));
                 assert_eq!(format!("{payload:?}"), "ExtAction(..)");
             }
             _ => panic!("expected Action::Ext"),

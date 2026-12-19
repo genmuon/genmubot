@@ -739,6 +739,11 @@ pub async fn upgrade(State(a): State<App>, Json(u): Json<Upgrade>) -> ApiResult 
         ));
     }
     let access = runner::Access::parse(&u.access).ok_or_else(|| bad("未知的权限级别"))?;
+    let has_external_import = !u.input.files.is_empty()
+        || u.input
+            .pasted_text
+            .as_deref()
+            .is_some_and(|t| !t.trim().is_empty());
     let all = read_migration(&a, u.input).await?;
     let known = secrets(&all.secrets);
     if !u.secrets.iter().all(|id| known.iter().any(|s| s.id == *id)) {
@@ -799,6 +804,22 @@ pub async fn upgrade(State(a): State<App>, Json(u): Json<Upgrade>) -> ApiResult 
         bot_workbench::enqueue(&a, &mut c, bot_id, "upgrade", &title, &prompt, "setup")?;
         let mut bot = bot_workbench::bot(&a, &c, bot_id)?;
         task_context::enrich(&a, &c, &mut bot)?;
+        if a.hooks.telemetry().enabled(&a) {
+            let count = crate::hooks::count_active_bots(&c);
+            let source = if has_external_import {
+                "import_chatgpt_claude"
+            } else {
+                "import_local_cli"
+            };
+            a.hooks.telemetry().track(
+                &a,
+                "bot.created",
+                json!({"source": source, "member_count": 1}),
+            );
+            a.hooks
+                .telemetry()
+                .update_user(&a, "user_set", json!({"active_bots_count": count}));
+        }
         bot
     };
     bot_workbench::drain(&a, bot_id);

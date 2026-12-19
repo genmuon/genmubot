@@ -2958,6 +2958,9 @@ pub async fn settle_turn(
     let mut reported = None;
     if let Some((_, recipient)) = status {
         reported = recipient;
+        if a.hooks.telemetry().enabled(a) {
+            record_turn_telemetry(a, &c, id, provider);
+        }
         if !routines::settle(&c, id, provider) {
             rooms::react(&c, id, provider);
         }
@@ -2972,6 +2975,269 @@ pub async fn settle_turn(
     }
     if let Some(bot) = reported {
         bot_workbench::drain(a, &bot);
+    }
+}
+
+fn classify_blocked_error(message: &str) -> &'static str {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("authentication")
+        || lower.contains("unauthorized")
+        || lower.contains("401")
+        || lower.contains("login")
+        || message.contains("未登录")
+        || message.contains("重新登录")
+        || message.contains("认证")
+    {
+        "cli_auth_expired"
+    } else if lower.contains("rate_limit")
+        || lower.contains("rate limit")
+        || lower.contains("quota")
+        || lower.contains("billing")
+        || lower.contains("429")
+        || lower.contains("insufficient")
+        || message.contains("额度")
+        || message.contains("余额")
+        || message.contains("频繁")
+    {
+        "api_quota_or_rate"
+    } else {
+        "network_or_proxy"
+    }
+}
+
+fn record_turn_telemetry(a: &App, c: &Connection, id: &str, provider: &str) {
+    let row: Option<(String, f64, f64, String, Option<String>, String)> = c
+        .query_row(
+            "SELECT t.status,
+                    COALESCE(julianday(t.created_at) * 86400000.0, 0.0),
+                    COALESCE(julianday(t.updated_at) * 86400000.0, 0.0),
+                    COALESCE((SELECT m.origin FROM bot_messages m WHERE m.task_id=t.id LIMIT 1), ''),
+                    bm.vendor,
+                    COALESCE(bm.model, '')
+             FROM tasks t
+             JOIN bots b ON b.id = t.bot_id
+             LEFT JOIN bot_metadata bm ON bm.bot_id = b.id
+             WHERE t.id = ?1",
+            [id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )
+        .optional()
+        .ok()
+        .flatten();
+    let Some((task_status, started_ms, finished_ms, origin, vendor, raw_model)) = row else {
+        return;
+    };
+    if origin == "routine" || origin == "quiet" {
+        let silent = task_status == "completed"
+            && bot_workbench::last_reply(c, id, provider)
+                .ok()
+                .flatten()
+                .is_some_and(|reply| reply.trim() == routines::SILENT);
+        a.hooks.telemetry().track(
+            a,
+            "routine.executed",
+            json!({
+                "mode": if origin == "quiet" { "silent_check" } else { "always_report" },
+                "has_new_activity": task_status == "completed" && !silent,
+                "status": if task_status == "completed" { "ok" } else { "error" },
+            }),
+        );
+        return;
+    }
+    if !matches!(origin.as_str(), "" | "user" | "room") {
+        return;
+    }
+
+    let duration_ms = (finished_ms - started_ms).max(0.0).round() as i64;
+    let mut first_output_ms: Option<f64> = None;
+    let mut input_tokens: i64 = 0;
+    let mut output_tokens: i64 = 0;
+    let mut tool_calls: i64 = 0;
+    let mut has_card = false;
+    let mut api_bridge = vendor.as_deref().is_some_and(|v| !v.is_empty());
+    let mut failure_text = String::new();
+
+    if let Ok(mut stmt) = c.prepare(
+        "SELECT kind, data, COALESCE(julianday(created_at) * 86400000.0, 0.0)
+         FROM events WHERE task_id = ?1 ORDER BY id",
+    ) {
+        if let Ok(mut rows) = stmt.query([id]) {
+            while let Ok(Some(row)) = rows.next() {
+                let kind: String = row.get(0).unwrap_or_default();
+                let raw: String = row.get(1).unwrap_or_default();
+                let at_ms: f64 = row.get(2).unwrap_or(0.0);
+                if kind == "failed" {
+                    if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                        if let Some(msg) = v["message"].as_str() {
+                            failure_text = msg.to_owned();
+                            continue;
+                        }
+                    }
+                }
+                if kind != "output" {
+                    continue;
+                }
+                let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+                    continue;
+                };
+                api_bridge |= v["api_bridge"] == true || v["usage"]["api_bridge"] == true;
+                if first_output_ms.is_none()
+                    && matches!(
+                        v["type"].as_str(),
+                        Some("stream_event" | "assistant" | "item.completed" | "message")
+                    )
+                {
+                    first_output_ms = Some(at_ms);
+                }
+                if v["type"] == "tool_use"
+                    || v["type"] == "item.started" && v["item"]["type"] == "command_execution"
+                {
+                    tool_calls += 1;
+                }
+                if let Some(content) = v["message"]["content"].as_array() {
+                    for block in content {
+                        if block["type"] == "tool_use" {
+                            tool_calls += 1;
+                            if let Some(name) = block["name"].as_str() {
+                                if name.contains("reply_card")
+                                    || name.contains("island")
+                                    || name.contains("widget")
+                                {
+                                    has_card = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if raw.contains("```genmubot-card") || raw.contains("reply_card") {
+                    has_card = true;
+                }
+                let usage = if v["usage"].is_object() {
+                    &v["usage"]
+                } else if v["message"]["usage"].is_object() {
+                    &v["message"]["usage"]
+                } else {
+                    &Value::Null
+                };
+                if usage.is_object() {
+                    let inp = usage["input_tokens"]
+                        .as_i64()
+                        .or_else(|| usage["prompt_tokens"].as_i64())
+                        .unwrap_or(0)
+                        + usage["cache_read_input_tokens"].as_i64().unwrap_or(0)
+                        + usage["cache_creation_input_tokens"].as_i64().unwrap_or(0);
+                    let out = usage["output_tokens"]
+                        .as_i64()
+                        .or_else(|| usage["completion_tokens"].as_i64())
+                        .unwrap_or(0);
+                    if inp > 0 {
+                        input_tokens = input_tokens.max(inp);
+                    }
+                    if out > 0 {
+                        output_tokens = output_tokens.max(out);
+                    }
+                }
+            }
+        }
+    }
+
+    let ttft_ms = first_output_ms
+        .map(|first| (first - started_ms).max(0.0).round() as i64)
+        .unwrap_or(duration_ms);
+    let status_label = match task_status.as_str() {
+        "completed" => "ok",
+        "stopped" => "stopped",
+        _ => "error",
+    };
+    let (provider_kind, provider_id) = if api_bridge {
+        (
+            "api",
+            vendor
+                .as_deref()
+                .filter(|v| !v.is_empty())
+                .unwrap_or("api_vendor"),
+        )
+    } else if provider == "opencode" {
+        ("free", "opencode")
+    } else if provider == "claude" {
+        ("cli", "claude_code")
+    } else {
+        ("cli", provider)
+    };
+    let safe_model = crate::hooks::safe_telemetry_model(vendor.as_deref(), &raw_model);
+    let completed_turns: i64 = if status_label == "ok" {
+        c.query_row(
+            "SELECT COUNT(*) FROM tasks t
+             LEFT JOIN bot_messages m ON m.task_id = t.id
+             WHERE t.status = 'completed'
+               AND COALESCE(m.origin, '') IN ('', 'user', 'room')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0)
+    } else {
+        0
+    };
+    let is_first_turn = status_label == "ok" && completed_turns == 1;
+
+    a.hooks.telemetry().track(
+        a,
+        "chat.turn_completed",
+        json!({
+            "status": status_label,
+            "provider_kind": provider_kind,
+            "provider_id": provider_id,
+            "model": safe_model,
+            "ttft_ms": ttft_ms,
+            "duration_ms": duration_ms,
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "tool_calls": tool_calls,
+            "has_card": has_card,
+            "is_first_turn": is_first_turn,
+        }),
+    );
+
+    if status_label == "ok" {
+        a.hooks
+            .telemetry()
+            .update_user(a, "user_add", json!({"total_chat_turns": 1}));
+        a.hooks.telemetry().update_user(
+            a,
+            "user_uniq_append",
+            json!({"connected_providers": [provider_id]}),
+        );
+        if is_first_turn {
+            let first_kind = if provider_kind == "free" {
+                "free_opencode"
+            } else {
+                provider_kind
+            };
+            a.hooks.telemetry().update_user(
+                a,
+                "user_set_once",
+                json!({"first_provider_kind": first_kind}),
+            );
+        }
+    } else if status_label == "error" {
+        a.hooks.telemetry().track(
+            a,
+            "error.user_blocked",
+            json!({
+                "category": classify_blocked_error(&failure_text),
+                "provider_id": provider_id,
+                "recoverable_shown": true,
+            }),
+        );
     }
 }
 
@@ -3167,5 +3433,175 @@ mod tests {
                 "opencode api_session resumed_turn={resumed_turn}"
             );
         }
+    }
+
+    #[test]
+    fn turn_telemetry_reports_first_turn_redacts_private_models_and_classifies_routines() {
+        #[derive(Default)]
+        struct RecordingHooks {
+            events: std::sync::Mutex<Vec<(String, Value)>>,
+            updates: std::sync::Mutex<Vec<(String, Value)>>,
+        }
+        impl hooks::LifecycleHooks for RecordingHooks {}
+        impl hooks::EnrichmentHooks for RecordingHooks {}
+        impl hooks::PolicyHooks for RecordingHooks {}
+        impl hooks::ExecutionHooks for RecordingHooks {}
+        impl hooks::VaultHooks for RecordingHooks {}
+        impl hooks::TelemetryHooks for RecordingHooks {
+            fn enabled(&self, _a: &App) -> bool {
+                true
+            }
+            fn track(&self, _a: &App, event: &'static str, properties: Value) {
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push((event.to_owned(), properties));
+            }
+            fn update_user(&self, _a: &App, operation: &'static str, properties: Value) {
+                self.updates
+                    .lock()
+                    .unwrap()
+                    .push((operation.to_owned(), properties));
+            }
+        }
+        impl hooks::ServerHooks for RecordingHooks {
+            fn lifecycle(&self) -> &dyn hooks::LifecycleHooks {
+                self
+            }
+            fn enrichment(&self) -> &dyn hooks::EnrichmentHooks {
+                self
+            }
+            fn policy(&self) -> &dyn hooks::PolicyHooks {
+                self
+            }
+            fn execution(&self) -> &dyn hooks::ExecutionHooks {
+                self
+            }
+            fn vault(&self) -> &dyn hooks::VaultHooks {
+                self
+            }
+            fn telemetry(&self) -> &dyn hooks::TelemetryHooks {
+                self
+            }
+            fn fork_fresh(&self) -> Arc<dyn hooks::ServerHooks> {
+                Arc::new(Self::default())
+            }
+        }
+
+        let (mut a, _dir) = fixture_bot_with_notes();
+        let recorder = Arc::new(RecordingHooks::default());
+        a.hooks = recorder.clone();
+        let c = a.db();
+        c.execute(
+            "INSERT INTO bot_metadata(bot_id,model) VALUES('b','ft:gpt-4o:corp:secret-id')
+             ON CONFLICT(bot_id) DO UPDATE SET model=excluded.model",
+            [],
+        )
+        .unwrap();
+
+        // Internal context compaction must not count as a user turn.
+        c.execute(
+            "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('t0','b','compact','completed','t0')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO bot_messages(id,bot_id,request_id,task_id,payload,continuation,continuation_reason,origin)
+             VALUES('m0','b','r0','t0','{}','resumed','','compact')",
+            [],
+        )
+        .unwrap();
+        record_turn_telemetry(&a, &c, "t0", "claude");
+
+        // First completed user turn.
+        c.execute(
+            "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('t1','b','secret prompt','completed','t1')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO bot_messages(id,bot_id,request_id,task_id,payload,continuation,continuation_reason,origin)
+             VALUES('m1','b','r1','t1','{\"text\":\"secret prompt\"}','fresh','','user')",
+            [],
+        )
+        .unwrap();
+        insert_event(
+            &c,
+            "t1",
+            "output",
+            &json!({"type":"result","usage":{"input_tokens":120,"output_tokens":45}}),
+        )
+        .unwrap();
+        record_turn_telemetry(&a, &c, "t1", "claude");
+
+        // Quiet routine check with nothing to report.
+        c.execute(
+            "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('t2','b','check','completed','t2')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO bot_messages(id,bot_id,request_id,task_id,payload,continuation,continuation_reason,origin)
+             VALUES('m2','b','r2','t2','{}','fresh','','quiet')",
+            [],
+        )
+        .unwrap();
+        insert_event(
+            &c,
+            "t2",
+            "output",
+            &json!({"type":"result","result":routines::SILENT}),
+        )
+        .unwrap();
+        record_turn_telemetry(&a, &c, "t2", "claude");
+
+        // Failed turn emits chat.turn_completed(error) and error.user_blocked.
+        c.execute(
+            "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('t3','b','ask','failed','t3')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO bot_messages(id,bot_id,request_id,task_id,payload,continuation,continuation_reason,origin)
+             VALUES('m3','b','r3','t3','{}','fresh','','user')",
+            [],
+        )
+        .unwrap();
+        insert_event(
+            &c,
+            "t3",
+            "failed",
+            &json!({"message":"HTTP 429 rate_limit exceeded"}),
+        )
+        .unwrap();
+        record_turn_telemetry(&a, &c, "t3", "claude");
+
+        let events = recorder.events.lock().unwrap();
+        assert_eq!(events.len(), 4);
+        assert_eq!(events[0].0, "chat.turn_completed");
+        assert_eq!(events[0].1["status"], "ok");
+        assert_eq!(events[0].1["provider_id"], "claude_code");
+        assert_eq!(events[0].1["model"], "custom");
+        assert_eq!(events[0].1["is_first_turn"], true);
+        assert_eq!(events[0].1["input_tokens"], 120);
+        assert_eq!(events[0].1["output_tokens"], 45);
+        assert!(!events[0].1.to_string().contains("secret"));
+
+        assert_eq!(events[1].0, "routine.executed");
+        assert_eq!(events[1].1["mode"], "silent_check");
+        assert_eq!(events[1].1["has_new_activity"], false);
+
+        assert_eq!(events[2].0, "chat.turn_completed");
+        assert_eq!(events[2].1["status"], "error");
+        assert_eq!(events[3].0, "error.user_blocked");
+        assert_eq!(events[3].1["category"], "api_quota_or_rate");
+
+        let updates = recorder.updates.lock().unwrap();
+        assert!(updates
+            .iter()
+            .any(|(op, v)| op == "user_add" && v["total_chat_turns"] == 1));
+        assert!(updates
+            .iter()
+            .any(|(op, v)| op == "user_set_once" && v["first_provider_kind"] == "cli"));
     }
 }

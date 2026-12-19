@@ -694,12 +694,108 @@ pub trait TestHooks: Send + Sync {
     }
 }
 
+pub trait TelemetryHooks: Send + Sync {
+    fn enabled(&self, _a: &App) -> bool {
+        false
+    }
+
+    fn track(&self, _a: &App, _event: &'static str, _properties: Value) {}
+
+    fn update_user(&self, _a: &App, _operation: &'static str, _properties: Value) {}
+}
+
+struct NoopTelemetryHooks;
+impl TelemetryHooks for NoopTelemetryHooks {}
+static NOOP_TELEMETRY_HOOKS: NoopTelemetryHooks = NoopTelemetryHooks;
+
+/// Keeps only public model names from built-in CLIs and presets; custom vendors and
+/// private/fine-tuned IDs are bucketed as `custom` so private names never leave the machine.
+pub fn safe_telemetry_model(vendor: Option<&str>, model: &str) -> String {
+    const PRESETS: &[&str] = &[
+        "anthropic",
+        "openai",
+        "google",
+        "vertex",
+        "openrouter",
+        "deepseek",
+        "kimi",
+        "zai",
+        "qwen",
+        "doubao",
+        "minimax",
+        "siliconflow",
+        "xai",
+    ];
+    const PREFIXES: &[&str] = &[
+        "claude-",
+        "gpt-",
+        "o1",
+        "o3",
+        "o4",
+        "codex",
+        "gemini-",
+        "deepseek-",
+        "kimi-",
+        "moonshot-",
+        "qwen",
+        "glm-",
+        "doubao",
+        "minimax",
+        "grok-",
+        "composer-",
+        "auto",
+        "sonnet",
+        "opus",
+        "haiku",
+    ];
+    let known_vendor = vendor
+        .filter(|v| !v.is_empty())
+        .is_none_or(|v| PRESETS.contains(&v));
+    let lower = model.to_ascii_lowercase();
+    let known_model = !lower.starts_with("ft:") && PREFIXES.iter().any(|p| lower.starts_with(p));
+    if known_vendor && known_model {
+        model
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || "_.=-".contains(*c))
+            .take(64)
+            .collect()
+    } else {
+        "custom".to_owned()
+    }
+}
+
+pub fn count_active_bots(c: &Connection) -> i64 {
+    c.query_row(
+        "SELECT COUNT(*) FROM bots b LEFT JOIN bot_metadata m ON m.bot_id=b.id WHERE m.deleted_at IS NULL AND COALESCE(m.hidden,0)=0",
+        [],
+        |r| r.get(0),
+    )
+    .unwrap_or(0)
+}
+
+pub fn count_saved_widgets(c: &Connection) -> i64 {
+    let islands: i64 = c
+        .query_row("SELECT COUNT(*) FROM islands", [], |r| r.get(0))
+        .unwrap_or(0);
+    let reply_cards: i64 = c
+        .query_row(
+            "SELECT COALESCE(json_array_length(json_extract(value,'$.replyCards')),0) FROM app_settings WHERE key='desktop_workbench_preferences'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    islands.saturating_add(reply_cards)
+}
+
 pub trait ServerHooks: Any + Send + Sync + 'static {
     fn lifecycle(&self) -> &dyn LifecycleHooks;
     fn enrichment(&self) -> &dyn EnrichmentHooks;
     fn policy(&self) -> &dyn PolicyHooks;
     fn execution(&self) -> &dyn ExecutionHooks;
     fn vault(&self) -> &dyn VaultHooks;
+    fn telemetry(&self) -> &dyn TelemetryHooks {
+        &NOOP_TELEMETRY_HOOKS
+    }
     fn test(&self) -> Option<&dyn TestHooks> {
         None
     }

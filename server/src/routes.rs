@@ -160,6 +160,17 @@ pub async fn new_bot(
     let bot = bot_config::create(a.clone(), b).await?;
     if !made.quiet {
         bot_config::greet(&a, &bot, None, &purpose)?;
+        if a.hooks.telemetry().enabled(&a) {
+            let count = hooks::count_active_bots(&a.read_db());
+            a.hooks.telemetry().track(
+                &a,
+                "bot.created",
+                json!({"source": "manual", "member_count": 1}),
+            );
+            a.hooks
+                .telemetry()
+                .update_user(&a, "user_set", json!({"active_bots_count": count}));
+        }
     }
     Ok(bot)
 }
@@ -358,6 +369,20 @@ async fn save_connector(
     }
     let result = a.connectors.verify(&a, &id).await.map(Json).map_err(bad);
     a.sync.bump_boot();
+    if result.is_ok() && a.hooks.telemetry().enabled(&a) {
+        let category = if id == "github" {
+            "github"
+        } else if connectors::added(&id) {
+            "mcp_custom"
+        } else {
+            "oauth_connector"
+        };
+        a.hooks.telemetry().track(
+            &a,
+            "connector.connected",
+            json!({"category": category, "provider": id}),
+        );
+    }
     result
 }
 async fn verify_connector(State(a): State<App>, Path(id): Path<String>) -> ApiResult {
@@ -429,6 +454,13 @@ async fn add_connector(
             .map_err(bad);
         if result.is_ok() {
             a.sync.bump_boot();
+            if a.hooks.telemetry().enabled(&a) {
+                a.hooks.telemetry().track(
+                    &a,
+                    "connector.connected",
+                    json!({"category": "mcp_custom", "provider": "mcp_stdio"}),
+                );
+            }
         }
         return result;
     }
@@ -450,6 +482,13 @@ async fn add_connector(
         .map_err(bad);
     if result.is_ok() {
         a.sync.bump_boot();
+        if a.hooks.telemetry().enabled(&a) {
+            a.hooks.telemetry().track(
+                &a,
+                "connector.connected",
+                json!({"category": "mcp_custom", "provider": "mcp_http"}),
+            );
+        }
     }
     result
 }
@@ -493,6 +532,13 @@ async fn import_connectors(
     let result = a.connectors.import_mcp_json(&a, &raw).await.map_err(bad)?;
     if result["added"].as_array().is_some_and(|a| !a.is_empty()) {
         a.sync.bump_boot();
+        if a.hooks.telemetry().enabled(&a) {
+            a.hooks.telemetry().track(
+                &a,
+                "connector.connected",
+                json!({"category": "mcp_custom", "provider": "mcp_import"}),
+            );
+        }
     }
     Ok(Json(result))
 }
@@ -587,6 +633,13 @@ async fn oauth_callback(
         Ok(Some(scope)) => {
             if let Some(state) = back.state.as_deref() {
                 if let Some(done) = mail::microsoft::finish(&a, code, state, Some(&scope)).await {
+                    if done && a.hooks.telemetry().enabled(&a) {
+                        a.hooks.telemetry().track(
+                            &a,
+                            "connector.connected",
+                            json!({"category": "mail", "provider": "outlook"}),
+                        );
+                    }
                     return if is_forwarded {
                         Json(json!({"connected": done.then_some(mail::CONNECTOR)})).into_response()
                     } else {
@@ -620,6 +673,20 @@ async fn oauth_callback(
                 }
                 _ => None,
             };
+            if let Some(id) = connected {
+                if a.hooks.telemetry().enabled(&a) {
+                    let category = if id == "github" {
+                        "github"
+                    } else {
+                        "oauth_connector"
+                    };
+                    a.hooks.telemetry().track(
+                        &a,
+                        "connector.connected",
+                        json!({"category": category, "provider": id}),
+                    );
+                }
+            }
             // Desktop callbacks never send vendor errors, codes, state or tokens to a page/log.
             return if is_forwarded {
                 Json(json!({"connected":connected})).into_response()
@@ -658,11 +725,22 @@ async fn github_wait(
         #[cfg(not(unix))]
         false
     };
-    a.connectors
+    let reply = a
+        .connectors
         .github_wait(&a, &state, scope, current)
         .await
         .map(Json)
-        .map_err(bad)
+        .map_err(bad);
+    if let Ok(Json(ref value)) = reply {
+        if value["status"] == "connected" && a.hooks.telemetry().enabled(&a) {
+            a.hooks.telemetry().track(
+                &a,
+                "connector.connected",
+                json!({"category": "github", "provider": "github"}),
+            );
+        }
+    }
+    reply
 }
 async fn github_installed(State(a): State<App>, headers: HeaderMap) -> Response {
     let language = settings::browser_language(&headers);

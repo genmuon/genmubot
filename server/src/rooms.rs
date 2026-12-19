@@ -337,6 +337,17 @@ pub async fn create(State(a): State<App>, Json(r): Json<NewRoom>) -> ApiResult {
     tx.commit()?;
     a.sync.bump_bots();
     a.sync.bump_groups();
+    if a.hooks.telemetry().enabled(&a) {
+        let count = crate::hooks::count_active_bots(&c);
+        a.hooks.telemetry().track(
+            &a,
+            "bot.created",
+            json!({"source": "room", "member_count": r.members.len()}),
+        );
+        a.hooks
+            .telemetry()
+            .update_user(&a, "user_set", json!({"active_bots_count": count}));
+    }
     Ok(Json(bot_workbench::bot(&a, &c, &id)?))
 }
 #[derive(Deserialize)]
