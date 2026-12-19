@@ -2286,6 +2286,25 @@ fn mail_exists(c: &Connection, island: &str) -> Result<(), ApiError> {
         .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "找不到这个邮箱挂件".into()))
 }
 async fn connect_mailbox(a: &App, island: &str, fields: BTreeMap<String, String>) -> ApiResult {
+    let provider_hint = fields
+        .get("address")
+        .or_else(|| fields.get("in_host"))
+        .map(|s| {
+            let lower = s.to_ascii_lowercase();
+            if lower.contains("gmail") || lower.contains("googlemail") {
+                "gmail"
+            } else if lower.contains("outlook")
+                || lower.contains("hotmail")
+                || lower.contains("office365")
+            {
+                "outlook"
+            } else if lower.contains("icloud") || lower.contains("me.com") {
+                "icloud"
+            } else {
+                "imap"
+            }
+        })
+        .unwrap_or("imap");
     let address = sign_in(a, &a.connectors, island, fields)
         .await
         .map_err(bad)?;
@@ -2294,6 +2313,13 @@ async fn connect_mailbox(a: &App, island: &str, fields: BTreeMap<String, String>
         "UPDATE islands SET name=?2 WHERE id=?1",
         params![island, address.chars().take(24).collect::<String>()],
     )?;
+    if a.hooks.telemetry().enabled(a) {
+        a.hooks.telemetry().track(
+            a,
+            "connector.connected",
+            json!({"category": "mail", "provider": provider_hint}),
+        );
+    }
     Ok(Json(islands::list(a, &c, None)?))
 }
 pub async fn login_route(

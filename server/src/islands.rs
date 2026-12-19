@@ -763,6 +763,22 @@ pub fn add(
         params![id, bot, name, kind.unwrap_or("new"), kind],
     )?;
     a.sync.bump_islands();
+    if a.hooks.telemetry().enabled(a) {
+        let widget_kind = match kind {
+            Some("mail") => "mail",
+            Some("github" | "team-github") => "github",
+            Some(_) | None => "custom_bot",
+        };
+        let count = crate::hooks::count_saved_widgets(c);
+        a.hooks.telemetry().track(
+            a,
+            "widget.activated",
+            json!({"widget_kind": widget_kind, "surface": "sidebar"}),
+        );
+        a.hooks
+            .telemetry()
+            .update_user(a, "user_set", json!({"desktop_widgets_count": count}));
+    }
     Ok(id)
 }
 /// The owner may remove any island, a bot only its own.
