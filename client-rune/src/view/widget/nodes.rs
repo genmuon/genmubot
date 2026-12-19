@@ -155,6 +155,20 @@ fn children(cx: &Cx, node: &Value, path: &str) -> Vec<El> {
             previous_field = false;
             continue;
         }
+        // A Bot lists a reply's actions one after another: they share one row.
+        if vertical && cx.reply.is_some() && child["t"] == "button" {
+            let mut group = row().w_full().flex_wrap().gap(GAP).center_y().child(part(
+                cx,
+                child,
+                &child_path(path, i, child),
+            ));
+            while let Some((j, next)) = parts.next_if(|(_, next)| next["t"] == "button") {
+                group = group.child(part(cx, next, &child_path(path, j, next)));
+            }
+            items.push(group);
+            previous_field = false;
+            continue;
+        }
         let field = vertical
             && (control(child)
                 || (matches!(child["t"].as_str(), Some("columns" | "spread"))
@@ -629,11 +643,13 @@ fn card(cx: &Cx, node: &Value, path: &str) -> El {
             None,
         ));
     }
-    // Keep short figures on the source line when there is room for both.
+    // Keep short figures on the source line when there is room for both. A reply reads
+    // top down like the sentence above it: what this is, the figure, then where it is from.
     let mut hero = str_of(node, "hero");
-    if ["source", "logo", "icon"]
-        .iter()
-        .any(|key| str_of(node, key).is_some())
+    if cx.reply.is_none()
+        && ["source", "logo", "icon"]
+            .iter()
+            .any(|key| str_of(node, key).is_some())
     {
         let mut source = row().gap(6.0).center_y();
         if let Some(logo) = str_of(node, "logo") {
@@ -741,6 +757,17 @@ fn card(cx: &Cx, node: &Value, path: &str) -> El {
     };
     if !shut {
         body = body.children(children(&inside, node, path));
+    }
+    if cx.reply.is_some()
+        && let Some(source) = str_of(node, "source")
+    {
+        body = body.child(
+            text(source.to_owned())
+                .font(font(k, 12.0, 400.0))
+                .color(k.c.text_muted)
+                .wrap_anywhere()
+                .max_lines(2),
+        );
     }
     let press = handler(node, "press");
     if press.is_some() {
@@ -1451,8 +1478,38 @@ fn input(cx: &Cx, node: &Value, key: &str) -> El {
         .or_else(|| str_of(node, "label"))
         .unwrap_or_default()
         .to_owned();
+    // In a reply the label is written above the field, not repeated inside it, and it is
+    // the field's name for a screen reader.
+    let (hint, inside) = if cx.reply.is_some() {
+        (
+            str_of(node, "label").map_or(hint, str::to_owned),
+            str_of(node, "placeholder").unwrap_or_default().to_owned(),
+        )
+    } else {
+        (hint.clone(), hint)
+    };
     let editing = follows(edit_store, value);
     let local = cx.reply.is_some();
+    // A reply's field starts with a value in it, so a caption inside the box would never
+    // show: the label sits above it, as a slider's does.
+    let caption = str_of(node, "label")
+        .filter(|label| local && !label.trim().is_empty())
+        .map(str::to_owned);
+    let k = cx.k;
+    let captioned = move |field: El| match caption {
+        Some(label) => col()
+            .w_full()
+            .gap(4.0)
+            .child(
+                text(label)
+                    .font(font(k, 12.0, 400.0))
+                    .color(k.c.text_muted)
+                    .wrap_anywhere()
+                    .a11y_hidden(),
+            )
+            .child(field),
+        None => field,
+    };
     let fire_with = |event: &str, store: String| {
         field_event(cx, node, event).map(move |f| {
             move |s: &mut State, _: &mut rune::Tx| {
@@ -1484,7 +1541,7 @@ fn input(cx: &Cx, node: &Value, key: &str) -> El {
         let (line, typing) = (editing.clone(), changed.clone());
         let mut area = rune_kit::TextArea::new(&edit)
             .label(hint.clone())
-            .placeholder(hint)
+            .placeholder(inside)
             .width(None)
             .auto_grow(3, 8)
             .on_edit(editing)
@@ -1504,11 +1561,11 @@ fn input(cx: &Cx, node: &Value, key: &str) -> El {
         if let Some(f) = fire_with("submit", submit_store) {
             area = area.on_submit(f);
         }
-        return area.build(cx.k).w_full();
+        return captioned(area.build(cx.k).w_full());
     }
     let mut field = TextInput::new(&edit)
-        .label(hint.clone())
-        .placeholder(hint)
+        .label(hint)
+        .placeholder(inside)
         .width(None)
         .on_edit(editing);
     if p["kind"] == "password" {
@@ -1520,7 +1577,7 @@ fn input(cx: &Cx, node: &Value, key: &str) -> El {
     if let Some(f) = fire_with("submit", submit_store) {
         field = field.on_submit(f);
     }
-    field.build(cx.k).w_full()
+    captioned(field.build(cx.k).w_full())
 }
 
 fn options(node: &Value) -> Vec<(String, String)> {

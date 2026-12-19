@@ -755,6 +755,7 @@
     "卡号": "Kaartnummer",
     "卡号为必填项": "Card number is required",
     "卡号须为 12–19 位数字": "Voer een kaartnummer van 12–19 cijfers in",
+    "卡片没有写完，只显示已收到的部分": "Deze kaart is onvolledig. Alleen de ontvangen delen worden weergegeven",
     "卡片没能显示": "Deze kaart kon niet worden weergegeven",
     "危险操作": "Gevarenzone",
     "即将公开": "Binnenkort",

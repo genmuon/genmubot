@@ -350,14 +350,15 @@ fn prefix(source: &str) -> Option<Value> {
     serde_json::from_str(&json).ok()
 }
 
-pub fn parse(source: &str, streaming: bool) -> Option<Value> {
+/// A card that is still arriving, was stopped or cut short, or ends in a stray comma keeps
+/// the parts that are complete, and says so in `p.partial`.
+pub fn parse(source: &str) -> Option<Value> {
     if source.len() > MAX_BYTES {
         return None;
     }
-    let node = match serde_json::from_str::<Value>(source) {
-        Ok(v) => v,
-        Err(err) if streaming && err.is_eof() => prefix(source)?,
-        Err(_) => return None,
+    let (node, whole) = match serde_json::from_str::<Value>(source) {
+        Ok(v) => (v, true),
+        Err(_) => (prefix(source)?, false),
     };
     let node = match node {
         Value::Array(parts) => json!({"t":"stack","c":parts}),
@@ -392,6 +393,12 @@ pub fn parse(source: &str, streaming: bool) -> Option<Value> {
         true
     }
     unique(&mut tree, &mut keys, &mut buttons);
+    if let Some(p) = tree["p"].as_object_mut() {
+        p.remove("partial");
+        if !whole {
+            p.insert("partial".into(), Value::Bool(true));
+        }
+    }
     if matches!(
         tree["t"].as_str(),
         Some("stack" | "card" | "grid" | "columns" | "rows" | "spread")
@@ -470,7 +477,7 @@ pub fn readable(text: &str) -> Cow<'_, str> {
 }
 
 fn plain(source: &str) -> String {
-    parse(source, false)
+    parse(source)
         .map(|node| markdown(&resolve(&node, None, true)))
         .filter(|s| !s.trim().is_empty())
         .or_else(|| fallback(source))
@@ -605,6 +612,37 @@ fn calculate(value: &Value, fields: &Map<String, Value>) -> Option<f64> {
     n.is_finite().then_some(n.clamp(-1e12, 1e12))
 }
 
+/// A computed number as a person writes it: thousands grouped, with the decimals the card
+/// asks for, or at most two when it names none (3.2 stays 3.2, 150 stays 150).
+fn amount(n: f64, digits: Option<usize>) -> String {
+    let text = match digits {
+        Some(digits) => format!("{n:.digits$}"),
+        None => format!("{n:.2}")
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_owned(),
+    };
+    let (sign, text) = match text.strip_prefix('-') {
+        // What rounds to zero has no sign.
+        Some(rest) if rest.bytes().any(|b| b.is_ascii_digit() && b != b'0') => ("-", rest),
+        Some(rest) => ("", rest),
+        None => ("", text.as_str()),
+    };
+    let (whole, part) = text.split_once('.').unwrap_or((text, ""));
+    let mut out = String::from(sign);
+    for (i, digit) in whole.bytes().enumerate() {
+        if i > 0 && (whole.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(digit as char);
+    }
+    if !part.is_empty() {
+        out.push('.');
+        out.push_str(part);
+    }
+    out
+}
+
 const GEOMETRY: &[&str] = &["rect", "circle", "arc", "line", "polygon", "label"];
 
 fn valid_drawing(p: &Value) -> bool {
@@ -728,9 +766,11 @@ fn project(node: &mut Value, fields: &Map<String, Value>, history: bool) {
         p["value"] = if numeric {
             json!(n.unwrap_or_default())
         } else {
-            let digits = spec["digits"].as_u64().unwrap_or(0).min(6) as usize;
+            let digits = spec["digits"].as_u64().map(|d| d.min(6) as usize);
             let suffix = spec["suffix"].as_str().unwrap_or_default();
-            Value::String(n.map_or_else(|| "—".into(), |n| format!("{n:.digits$}{suffix}")))
+            Value::String(
+                n.map_or_else(|| "—".into(), |n| format!("{}{suffix}", amount(n, digits))),
+            )
         };
     }
     let hidden = !history && detail && p["value"] != true;
@@ -781,22 +821,67 @@ mod tests {
         let first = value.find(", \"ok").unwrap();
         let second = value.find(", {\"t\":\"text").unwrap();
         for end in first..value.len() {
-            let partial = parse(&value[..end], true).unwrap();
+            let partial = parse(&value[..end]).unwrap();
             assert_eq!(partial["c"][0]["p"]["value"], "3");
             if end >= second {
                 assert_eq!(partial["c"][1]["p"]["value"], "ok");
             }
-            assert!(parse(&value[..end], false).is_none());
+            assert_eq!(partial["p"]["partial"], true);
         }
         assert_eq!(
-            parse(r#"["a",234"#, true).unwrap()["c"]
-                .as_array()
-                .unwrap()
-                .len(),
+            parse(r#"["a",234"#).unwrap()["c"].as_array().unwrap().len(),
             1
         );
-        assert!(parse(r#"["a", broken"#, true).is_none());
-        assert!(parse(&" ".repeat(MAX_BYTES + 1), true).is_none());
+        assert!(parse(r#"[broken"#).is_none());
+        assert!(parse(&" ".repeat(MAX_BYTES + 1)).is_none());
+    }
+
+    #[test]
+    fn a_reply_that_stops_mid_card_keeps_the_parts_that_arrived() {
+        let done = r#"{"t":"stat","p":{"label":"A","value":"1"}}"#;
+        let open = format!(r#"{{"t":"card","p":{{"title":"Plan","partial":true}},"c":[{done}"#);
+        // Stopped or cut by the length limit, and a stray comma before the end.
+        for rest in [r#",{"t":"stat","p":{"label":"B","va"#, ",]}"] {
+            let card = parse(&format!("{open}{rest}")).expect(rest);
+            assert_eq!(card["c"].as_array().unwrap().len(), 1, "{rest}");
+            assert_eq!(card["p"]["partial"], true, "{rest}");
+            let fence = format!("```genmubot-card\n{open}{rest}\n```");
+            assert_eq!(readable(&fence), "**Plan**\nA: 1", "{rest}");
+        }
+        // Only the reader decides that a card is partial.
+        let whole = parse(&format!("{open}]}}")).unwrap();
+        assert!(whole["p"].get("partial").is_none());
+        // Nothing complete yet: no card, and no control from half an object.
+        assert!(parse(r#"{"t":"slider","p":{"key":"n","min":0,"max":9"#).is_none());
+    }
+
+    #[test]
+    fn computed_numbers_read_like_the_ones_a_person_writes() {
+        for (n, digits, shown) in [
+            (45_000_000.0, None, "45,000,000"),
+            (14400.0, Some(1), "14,400.0"),
+            (3.2, None, "3.2"),
+            (0.1 * 3.0, None, "0.3"),
+            (150.0, None, "150"),
+            (1.5, Some(0), "2"),
+            (-1234.5, None, "-1,234.5"),
+            (-0.001, None, "0"),
+            (-0.4, Some(0), "0"),
+            (999.999, None, "1,000"),
+        ] {
+            assert_eq!(amount(n, digits), shown);
+        }
+        let card = json!([
+            {"t":"slider","p":{"key":"rate","min":0.5,"max":6,"step":0.1,"value":3.2}},
+            {"t":"stat","p":{"label":"Loan","value":{"field":"rate","mul":10000,"suffix":" JPY"}}},
+            {"t":"text","p":{"value":{"field":"rate"}}}
+        ]);
+        let card = parse(&card.to_string()).unwrap();
+        let shown = markdown(&resolve(&card, None, false));
+        assert!(
+            shown.contains("Loan: 32,000 JPY") && shown.ends_with("3.2"),
+            "{shown}"
+        );
     }
 
     #[test]
@@ -827,7 +912,7 @@ mod tests {
             {"t":"button","p":{"action":"reset","secondary":false}},
             {"t":"button","p":{"action":"widget","widget":"not-allowed"}}
         ]);
-        let tree = parse(&raw.to_string(), false).unwrap();
+        let tree = parse(&raw.to_string()).unwrap();
         assert_eq!(list(&tree["c"]).len(), 4);
         assert_eq!(
             tree["c"][2]["p"],
@@ -847,7 +932,7 @@ mod tests {
     fn conditional_parts_wait_for_the_correct_control_and_history_never_uses_drafts() {
         let branch =
             json!({"t":"text","p":{"when":{"field":"range","eq":"Week"},"value":"Weekly"}});
-        let prefix = parse(&json!(["Budget", branch]).to_string(), true).unwrap();
+        let prefix = parse(&json!(["Budget", branch]).to_string()).unwrap();
         assert_eq!(markdown(&resolve(&prefix, None, false)), "Budget");
         let full = json!([branch,
             {"t":"filter","p":{"items":["Week","Day"],"key":"range"}},
@@ -855,7 +940,7 @@ mod tests {
             {"t":"slider","p":{"min":0,"max":30,"value":7,"key":"days"}},
             {"t":"stat","p":{"label":"Cost","value":{"field":"price","mul":"days","add":1,"suffix":" EUR"}}}
         ]);
-        let card = parse(&full.to_string(), false).unwrap();
+        let card = parse(&full.to_string()).unwrap();
         let edits = json!({"range":"Day","price":"31","days":2});
         let selected = markdown(&resolve(&card, Some(&edits), false));
         assert!(!selected.contains("Weekly"));
@@ -872,7 +957,7 @@ mod tests {
             "shapes":[{"rect":[0,0,{"field":"used"},20],"fill":"accent"}]});
         assert!(valid_drawing(&p));
         let raw = json!([{"t":"slider","p":{"key":"used","min":-10,"max":100}},{"t":"draw","p":p}]);
-        let tree = parse(&raw.to_string(), false).unwrap();
+        let tree = parse(&raw.to_string()).unwrap();
         assert_eq!(
             resolve(&tree, None, false)["c"][1]["p"]["shapes"][0]["rect"][2],
             0
@@ -907,7 +992,7 @@ mod tests {
             readable(
                 "OK\n```genmubot-card\n{\"p\":{\"title\":\"Not lost\"},\"t\":\"card\",\"c\":[{\""
             ),
-            "OK\nNot lost"
+            "OK\n**Not lost**"
         );
     }
 }

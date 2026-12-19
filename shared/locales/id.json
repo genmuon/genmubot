@@ -755,6 +755,7 @@
     "卡号": "Nomor kartu",
     "卡号为必填项": "Card number is required",
     "卡号须为 12–19 位数字": "Nomor kartu harus terdiri dari 12–19 digit",
+    "卡片没有写完，只显示已收到的部分": "Kartu ini belum lengkap. Hanya bagian yang diterima yang ditampilkan",
     "卡片没能显示": "Kartu ini tidak dapat ditampilkan",
     "危险操作": "Zona berbahaya",
     "即将公开": "Segera hadir",

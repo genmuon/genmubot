@@ -755,6 +755,7 @@
     "卡号": "Card number",
     "卡号为必填项": "Card number is required",
     "卡号须为 12–19 位数字": "Enter a card number with 12–19 digits",
+    "卡片没有写完，只显示已收到的部分": "This card is incomplete. Only the parts that arrived are shown",
     "卡片没能显示": "This card couldn't be shown",
     "危险操作": "Danger zone",
     "即将公开": "Coming soon",

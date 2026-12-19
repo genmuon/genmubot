@@ -755,6 +755,7 @@
     "卡号": "Número do cartão",
     "卡号为必填项": "Card number is required",
     "卡号须为 12–19 位数字": "O número do cartão deve ter de 12 a 19 dígitos",
+    "卡片没有写完，只显示已收到的部分": "Este cartão está incompleto. Só são mostradas as partes recebidas",
     "卡片没能显示": "Não foi possível mostrar este cartão",
     "危险操作": "Zona de perigo",
     "即将公开": "Em breve",

@@ -362,11 +362,14 @@ pub(super) fn button(
         }
         _ => return el(),
     };
-    b.variant(if p["secondary"] == true || p["action"] == "reset" {
-        ButtonVariant::Neutral
-    } else {
-        ButtonVariant::Submit
-    })
+    // Copy and reset are the reader's own tools. Only a way onward is the main action.
+    b.variant(
+        if p["secondary"] == true || matches!(p["action"].as_str(), Some("reset" | "copy")) {
+            ButtonVariant::Neutral
+        } else {
+            ButtonVariant::Submit
+        },
+    )
     .control_size(rune_kit::ControlSize::Small)
     .build(k)
 }

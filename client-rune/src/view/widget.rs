@@ -64,7 +64,7 @@ fn parsed(source: &str, streaming: bool, edits: Option<&Value>) -> Option<Arc<Va
                 }
             },
             |_| {
-                let root = Arc::new(reply::parse(source, streaming)?);
+                let root = Arc::new(reply::parse(source)?);
                 let initial = match reply::resolve(&root, None, false) {
                     std::borrow::Cow::Borrowed(_) => root.clone(),
                     std::borrow::Cow::Owned(tree) => Arc::new(tree),
@@ -105,7 +105,19 @@ pub(crate) fn reply_card(
         }
     });
     let room = s.widgets.reply_room.get().max(120.);
-    Some(nodes::answer(s, k, (&node, owner), id, id, room, handle).min_w(room.min(400.)))
+    let card = nodes::answer(s, k, (&node, owner), id, id, room, handle).min_w(room.min(400.));
+    // A reply that was stopped or cut mid-card keeps what arrived, and says it is not all.
+    if streaming || node["p"]["partial"] != true {
+        return Some(card);
+    }
+    Some(
+        col().gap(6.).child(card).child(
+            text(tr("卡片没有写完，只显示已收到的部分"))
+                .font(font(k, 12., 400.))
+                .color(k.c.text_muted)
+                .wrap_anywhere(),
+        ),
+    )
 }
 
 /// A source without `every` is read once per opening.
