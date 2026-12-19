@@ -6,8 +6,8 @@ mod cron;
 mod scheduler;
 
 pub use cron::next_after;
-use scheduler::{clear_preflight_state, fire, fire_in};
-pub use scheduler::{finish, settle, spawn_scheduler, tick, tick_with_preflight};
+pub use scheduler::{finish, settle, spawn_scheduler, tick};
+use scheduler::{fire, fire_in};
 
 /// A check with nothing to report answers with this. The client knows it too (client-rune/src/presentation.rs).
 pub const SILENT: &str = "[[nothing-to-report]]";
@@ -297,9 +297,6 @@ pub fn remove(c: &Connection, bot: &str, id: &str) -> Result<Value, ApiError> {
         "DELETE FROM routine_watch WHERE routine_id=?1 AND ?2",
         params![id, deleted == 1],
     )?;
-    if deleted == 1 {
-        clear_preflight_state(c, id);
-    }
     Ok(json!({"deleted":deleted == 1}))
 }
 
@@ -668,13 +665,6 @@ pub async fn set_enabled(
             params![id, quiet],
         )?;
     }
-    if change.prompt.is_some()
-        || change.quiet.is_some()
-        || change.enabled.is_some()
-        || !matches!(trigger, TriggerUpdate::None)
-    {
-        clear_preflight_state(&tx, &id);
-    }
     tx.commit()?;
     if retitled {
         a.sync.bump_chat(&bot);
@@ -702,7 +692,6 @@ pub async fn run_now(
         if rooms::is_room(&c, &bot)? {
             return Err(bad("定时任务无效"));
         }
-        clear_preflight_state(&c, &id);
         fire(&a, &mut c, &routine, crate::time_util::now(), 0)?;
         bot
     };
@@ -756,7 +745,6 @@ pub async fn retry_now(
             )?;
         }
         let refreshed = get(&tx, &id)?;
-        clear_preflight_state(&tx, &id);
         scheduler::fire_retry_in(&a, &tx, &refreshed, now, 0)?;
         let updated = get(&tx, &id)?;
         tx.commit()?;

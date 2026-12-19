@@ -2127,15 +2127,14 @@ pub(crate) async fn prepare_turn_launch(
     })
 }
 
-const CHECKPOINT_BASELINE_HEAD_START: std::time::Duration = std::time::Duration::from_millis(15);
-
 #[derive(Default)]
 struct TurnCheckpoints {
     private_work: Option<(std::path::PathBuf, std::path::PathBuf)>,
     checkpoint: Option<(std::path::PathBuf, std::path::PathBuf)>,
     since: i64,
-    baseline: Option<checkpoints::BaselineState<(checkpoints::Snapshot, checkpoints::Watch)>>,
-    private_baseline: Option<checkpoints::BaselineState<checkpoints::Snapshot>>,
+    before: Option<checkpoints::Snapshot>,
+    watching: Option<checkpoints::Watch>,
+    private_before: Option<checkpoints::Snapshot>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2192,42 +2191,31 @@ async fn start_turn_checkpoints(
         let root = std::path::PathBuf::from(&meta.project);
         (checkpoints::store(data, &root), root)
     });
-    let (since, baseline) = match &checkpoint {
+    let (since, before, watching) = match &checkpoint {
         Some((store, root)) => {
             let since = a
                 .read_db()
                 .query_row("SELECT COALESCE(MAX(id),0) FROM events", [], |r| r.get(0))
                 .unwrap_or_default();
             let every = std::time::Duration::from_secs(3);
-            let state = checkpoints::start_watch_after_baseline(
-                id,
-                store.clone(),
-                root.clone(),
-                every,
-                CHECKPOINT_BASELINE_HEAD_START,
-            )
-            .await;
-            (since, Some(state))
+            match checkpoints::watch_after_baseline(id, store.clone(), root.clone(), every).await {
+                Some((before, watching)) => (since, Some(before), Some(watching)),
+                None => (since, None, None),
+            }
         }
-        None => (0, None),
+        None => (0, None, None),
     };
-    let private_baseline = match &private_work {
-        Some((store, root)) => Some(
-            checkpoints::start_team_baseline(
-                store.clone(),
-                root.clone(),
-                CHECKPOINT_BASELINE_HEAD_START,
-            )
-            .await,
-        ),
+    let private_before = match &private_work {
+        Some((store, root)) => checkpoints::team_baseline(store.clone(), root.clone()).await,
         None => None,
     };
     TurnCheckpoints {
         private_work,
         checkpoint,
         since,
-        baseline,
-        private_baseline,
+        before,
+        watching,
+        private_before,
     }
 }
 
@@ -2242,23 +2230,12 @@ async fn finish_turn_checkpoints(
     mut cp: TurnCheckpoints,
     tx: &tokio::sync::mpsc::Sender<(String, Value)>,
 ) {
-    let (mut before, mut watching) = match cp.baseline.take() {
-        Some(state) => match state.resolve().await {
-            Some((before, watching)) => (Some(before), Some(watching)),
-            None => (None, None),
-        },
-        None => (None, None),
-    };
-    if let Some(watching) = &mut watching {
+    if let Some(watching) = &mut cp.watching {
         watching.stop().await;
     }
-    let mut private_before = match cp.private_baseline.take() {
-        Some(state) => state.resolve().await,
-        None => None,
-    };
     let (target, before, view_only) = match cp.private_work {
-        Some(root) => (Some(root), private_before.take(), true),
-        None => (cp.checkpoint, before.take(), false),
+        Some(root) => (Some(root), cp.private_before.take(), true),
+        None => (cp.checkpoint, cp.before.take(), false),
     };
     if let (Some((store, root)), Some(before)) = (target, before) {
         // The same keys the run's output hides, the provider's own included.
@@ -2979,8 +2956,9 @@ mod tests {
             .await;
             assert!(cp.checkpoint.is_none());
             assert!(cp.private_work.is_none());
-            assert!(cp.baseline.is_none());
-            assert!(cp.private_baseline.is_none());
+            assert!(cp.before.is_none());
+            assert!(cp.watching.is_none());
+            assert!(cp.private_before.is_none());
         }
     }
 

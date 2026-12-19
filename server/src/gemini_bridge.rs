@@ -1316,14 +1316,12 @@ fn build_request_body(
     effort: Option<&str>,
     max_output_tokens: Option<u64>,
 ) -> Value {
-    let (effective_system, lifted_contents) =
-        bridge_shared::lift_system_notes_from_gemini_contents(base_system, contents);
     let mut body = json!({
-        "contents": lifted_contents,
+        "contents": contents,
     });
-    if !effective_system.is_empty() {
+    if !base_system.is_empty() {
         body["systemInstruction"] = json!({
-            "parts": [{"text": effective_system}],
+            "parts": [{"text": base_system}],
         });
     }
     if !declarations.is_empty() {

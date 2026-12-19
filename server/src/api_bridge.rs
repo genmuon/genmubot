@@ -1336,10 +1336,8 @@ fn build_anthropic_request_body_with_options(
     compat: AnthropicCompat,
     max_tokens_cap: Option<u64>,
 ) -> (Value, AnthropicRequestMeta) {
-    let (effective_system, lifted_turns) =
-        bridge_shared::lift_system_notes_from_turns(system, turns);
     // Only the retry after a rejected signature copies the history, without earlier thinking.
-    let mut turns = lifted_turns;
+    let mut turns = std::borrow::Cow::Borrowed(turns);
     if !compat.replay_thinking {
         drop_thinking(turns.to_mut());
     }
@@ -1377,15 +1375,15 @@ fn build_anthropic_request_body_with_options(
         }
     }
 
-    let system_val = if compat.cache_control && !effective_system.is_empty() {
+    let system_val = if compat.cache_control && !system.is_empty() {
         had_cache_control = true;
         json!([{
             "type": "text",
-            "text": effective_system,
+            "text": system,
             "cache_control": {"type": "ephemeral"},
         }])
     } else {
-        json!(effective_system)
+        json!(system)
     };
 
     let mut body = json!({
@@ -1967,9 +1965,7 @@ async fn call_openai(
         .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
         .as_deref()
         == Some("api.openai.com");
-    let (effective_system, lifted_turns) =
-        bridge_shared::lift_system_notes_from_turns(system, turns);
-    let cache_key = openai_prompt_cache_key(&config.model, &effective_system);
+    let cache_key = openai_prompt_cache_key(&config.model, system);
 
     let mut response = send_sse(
         api_key,
@@ -1977,8 +1973,8 @@ async fn call_openai(
         call,
         |compat| {
             let (messages, had_pdf) = build_openai_messages(
-                &effective_system,
-                &lifted_turns,
+                system,
+                turns,
                 active_attachments,
                 compat.pdf_documents,
                 responses.then_some(&compat.replay),
@@ -1990,7 +1986,7 @@ async fn call_openai(
             }
             if responses {
                 body["input"] = Value::Array(messages);
-                body["instructions"] = effective_system.as_str().into();
+                body["instructions"] = system.into();
                 body["store"] = false.into();
                 body["include"] = json!(["reasoning.encrypted_content"]);
                 if let Some(effort) = effort {

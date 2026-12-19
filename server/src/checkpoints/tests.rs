@@ -1236,63 +1236,6 @@ async fn sweep_async_refreshes_and_preserves_reused_expired_objects_with_concurr
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn start_watch_after_baseline_resolves_both_head_start_ready_and_async_pending() {
-    let data = tempfile::tempdir().unwrap();
-    let work = tempfile::tempdir().unwrap();
-    let root = work.path().to_path_buf();
-    for i in 0..16 {
-        std::fs::write(root.join(format!("s{i}.txt")), format!("init-{i}\n")).unwrap();
-    }
-    let store = store(data.path(), &root);
-
-    // 1. Small workspace with 15ms head-start finishes synchronously in Ready state.
-    let state = start_watch_after_baseline(
-        "head-start-ready",
-        store.clone(),
-        root.clone(),
-        Duration::from_millis(10),
-        Duration::from_millis(50),
-    )
-    .await;
-    assert!(matches!(state, BaselineState::Ready(Some(_))));
-    let (before_ready, mut watch_ready) = state.resolve().await.expect("ready baseline");
-    std::fs::write(root.join("s0.txt"), "edited-ready\n").unwrap();
-    watch_ready.stop().await;
-    drop(watch_ready);
-    let after_ready = take_without_sweep(&store, &root).unwrap();
-    let diff_ready = changes(&store, &root, &before_ready, &after_ready, &[]).unwrap();
-    assert_eq!(diff_ready["files"][0]["path"], "s0.txt");
-    let (reverted, left) = revert(&store, &root, &diff_ready);
-    assert_eq!(reverted, ["s0.txt"]);
-    assert!(left.is_empty());
-
-    // 2. Zero head-start forces the async Pending path (simulating a >15ms large repo scan),
-    //    and resolving at turn end still yields the baseline + live watcher cleanly.
-    let pending_state = start_watch_after_baseline(
-        "head-start-pending",
-        store.clone(),
-        root.clone(),
-        Duration::from_millis(5),
-        Duration::ZERO,
-    )
-    .await;
-    let (before_pending, mut watch_pending) =
-        pending_state.resolve().await.expect("pending baseline");
-    std::fs::write(root.join("s1.txt"), "edited-pending\n").unwrap();
-    let until = Instant::now() + Duration::from_secs(5);
-    while live("head-start-pending").is_none() {
-        assert!(Instant::now() < until, "pending watch did not detect edit");
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    watch_pending.stop().await;
-    drop(watch_pending);
-    assert!(live("head-start-pending").is_none());
-    let after_pending = take_without_sweep(&store, &root).unwrap();
-    let diff_pending = changes(&store, &root, &before_pending, &after_pending, &[]).unwrap();
-    assert_eq!(diff_pending["files"][0]["path"], "s1.txt");
-}
-
 #[test]
 fn writable_turn_waits_for_a_slow_baseline_before_its_first_edit() {
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -1310,25 +1253,21 @@ fn writable_turn_waits_for_a_slow_baseline_before_its_first_edit() {
         // Keep the scanner queued until the old startup deadline has elapsed.
         let (release, gate) = std::sync::mpsc::channel::<()>();
         let blocker = tokio::task::spawn_blocking(move || gate.recv());
-        let startup = start_watch_after_baseline(
+        let startup = watch_after_baseline(
             "slow-first-edit",
             store.clone(),
             root.clone(),
             Duration::from_secs(3),
-            Duration::from_millis(15),
         );
         tokio::pin!(startup);
         let early = tokio::time::timeout(Duration::from_millis(50), &mut startup).await;
-        if early.is_ok() {
-            std::fs::write(&path, "edited").unwrap();
-        }
         release.send(()).unwrap();
         blocker.await.unwrap().unwrap();
-        let state = match early {
-            Ok(state) => state,
-            Err(_) => startup.await,
-        };
-        let (before, mut watcher) = state.resolve().await.unwrap();
+        assert!(
+            early.is_err(),
+            "writable turn started before the scan could run"
+        );
+        let (before, mut watcher) = startup.await.unwrap();
         std::fs::write(&path, "edited").unwrap();
         watcher.stop().await;
         let after = take_without_sweep(&store, &root).unwrap();

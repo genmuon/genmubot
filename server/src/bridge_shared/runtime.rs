@@ -206,40 +206,11 @@ pub(crate) fn bridge_system_prompt(
     }
 }
 
-pub(crate) fn might_contain_session_notes(text: &str) -> bool {
-    [
-        "<genmubot_",
-        "<memory>\n",
-        "<shared_memory>\n",
-        "<shared_skills>\n",
-        "<local_skills>\n",
-        "<disabled_skills>\n",
-        "<team_context>\n",
-        "<company_files>\n",
-        "（用户看金额用",
-        "（用户在 Genmubot 里选的语言是",
-        "已清空，之前的内容不再算数。）",
-    ]
-    .iter()
-    .any(|marker| text.contains(marker))
-}
-
-pub(crate) fn strip_session_notes_from_prompt(prompt: &str) -> String {
-    if !might_contain_session_notes(prompt) {
-        return prompt.to_owned();
-    }
-    let mut sink = String::new();
-    let mut copy = prompt.to_owned();
-    crate::memory::compact_notes([&mut sink, &mut copy].into_iter());
-    copy
-}
-
 /// Infers thinking effort when `--effort` was omitted (`None`) on adaptive-capable models:
 /// `"low"` for short conversational prompts (`<= 60` chars without code or attachments),
 /// `"high"` for multi-file debug/architecture/code-fence tasks, and `"medium"` otherwise.
 pub(crate) fn infer_adaptive_effort(raw_prompt: &str, has_attachments: bool) -> &'static str {
-    let stripped = strip_session_notes_from_prompt(raw_prompt);
-    match crate::providers::auto_effort_for_prompt(&stripped, None, has_attachments).as_deref() {
+    match crate::providers::auto_effort_for_prompt(raw_prompt, None, has_attachments).as_deref() {
         Some("low") => "low",
         Some("high") => "high",
         _ => "medium",
@@ -988,16 +959,14 @@ impl BridgeToolset {
         self.active_groups.lock().unwrap().len()
     }
 
-    /// Auto-activates any lazy MCP domain packs whose keywords appear in the user's
-    /// notes-stripped conversation text.
+    /// Activates lazy MCP tool groups mentioned in the conversation.
     pub(crate) fn auto_activate_from_texts<'a>(&self, texts: impl IntoIterator<Item = &'a str>) {
         if !self.is_domain_gating_enabled() {
             return;
         }
         let mut combined = String::new();
         for raw in texts {
-            let clean = strip_session_notes_from_prompt(raw);
-            let trimmed = clean.trim();
+            let trimmed = raw.trim();
             if !trimmed.is_empty() {
                 if !combined.is_empty() {
                     combined.push('\n');
@@ -1686,99 +1655,6 @@ fn lift_notes<'a>(prompts: impl Iterator<Item = &'a mut String>) -> String {
         notes.insert(0, '\n');
     }
     notes
-}
-
-/// Non-destructively lifts once-per-session generated notes (`<genmubot_guide>`, `<memory>`,
-/// `<shared_memory>`, `<shared_skills>`, `<local_skills>`, etc.) out of `turns` into the cached
-/// `system` prompt at request-build time while leaving persisted `turns` intact on disk.
-pub(crate) fn lift_system_notes_from_turns<'a>(
-    base_system: &str,
-    turns: &'a [Turn],
-) -> (String, std::borrow::Cow<'a, [Turn]>) {
-    if !turns
-        .iter()
-        .any(|t| !is_steps_continue_turn(t) && might_contain_session_notes(&t.user))
-    {
-        return (base_system.to_owned(), std::borrow::Cow::Borrowed(turns));
-    }
-    let mut stripped = turns.to_vec();
-    let had_non_empty: Vec<bool> = stripped.iter().map(|t| !t.user.trim().is_empty()).collect();
-    let mut notes = String::new();
-    crate::memory::compact_notes(
-        std::iter::once(&mut notes).chain(
-            stripped
-                .iter_mut()
-                .rev()
-                .filter(|t| !is_steps_continue_turn(t))
-                .map(|t| &mut t.user),
-        ),
-    );
-    let trimmed_notes = notes.trim();
-    if trimmed_notes.is_empty() {
-        return (base_system.to_owned(), std::borrow::Cow::Borrowed(turns));
-    }
-    for (turn, was_non_empty) in stripped.iter_mut().zip(had_non_empty) {
-        if was_non_empty && turn.user.trim().is_empty() {
-            turn.user = "(continue)".into();
-        }
-    }
-    let effective_system = if base_system.is_empty() {
-        trimmed_notes.to_owned()
-    } else {
-        format!("{base_system}\n\n{trimmed_notes}")
-    };
-    (effective_system, std::borrow::Cow::Owned(stripped))
-}
-
-/// Non-destructively lifts once-per-session generated notes out of Gemini `contents` into
-/// `systemInstruction` text at request-build time while leaving persisted `contents` intact.
-pub(crate) fn lift_system_notes_from_gemini_contents<'a>(
-    base_system: &str,
-    contents: &'a [Value],
-) -> (String, std::borrow::Cow<'a, [Value]>) {
-    let any_notes = contents.iter().any(|entry| {
-        is_real_gemini_user_turn(entry)
-            && entry
-                .pointer("/parts/0/text")
-                .and_then(Value::as_str)
-                .is_some_and(might_contain_session_notes)
-    });
-    if !any_notes {
-        return (base_system.to_owned(), std::borrow::Cow::Borrowed(contents));
-    }
-    let mut stripped = contents.to_vec();
-    let mut notes = String::new();
-    crate::memory::compact_notes(
-        std::iter::once(&mut notes).chain(
-            stripped
-                .iter_mut()
-                .rev()
-                .filter(|entry| is_real_gemini_user_turn(entry))
-                .filter_map(|entry| match entry.pointer_mut("/parts/0/text")? {
-                    Value::String(text) => Some(text),
-                    _ => None,
-                }),
-        ),
-    );
-    let trimmed_notes = notes.trim();
-    if trimmed_notes.is_empty() {
-        return (base_system.to_owned(), std::borrow::Cow::Borrowed(contents));
-    }
-    for entry in &mut stripped {
-        if is_real_gemini_user_turn(entry) {
-            if let Some(Value::String(text)) = entry.pointer_mut("/parts/0/text") {
-                if text.trim().is_empty() {
-                    *text = "(continue)".into();
-                }
-            }
-        }
-    }
-    let effective_system = if base_system.is_empty() {
-        trimmed_notes.to_owned()
-    } else {
-        format!("{base_system}\n\n{trimmed_notes}")
-    };
-    (effective_system, std::borrow::Cow::Owned(stripped))
 }
 
 fn is_summary_turn(turn: &Turn) -> bool {
