@@ -55,37 +55,69 @@ mod tests {
         else {
             panic!("release-notes.json is an object");
         };
+        let dates = all
+            .get("dates")
+            .and_then(Value::as_object)
+            .expect("release-notes.json has dates object");
+        let summaries = all
+            .get("summaries")
+            .and_then(Value::as_object)
+            .expect("release-notes.json has summaries object");
+        for (version, day) in dates {
+            assert!(version_parts(version).is_some(), "dates {version}");
+            assert!(day.as_str().is_some_and(|day| day.len() == 10), "{version}");
+            assert!(
+                summaries.contains_key(version),
+                "missing release summary for {version}"
+            );
+        }
+        for (version, summary) in summaries {
+            assert!(
+                version == "next" || version_parts(version).is_some(),
+                "summaries {version}"
+            );
+            let map = summary
+                .as_object()
+                .unwrap_or_else(|| panic!("summaries.{version} must be an object"));
+            for (language, _) in genmubot_client_core::i18n::LANGUAGES {
+                let words = map
+                    .get(language)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or_default();
+                assert!(!words.is_empty(), "summaries.{version} {language}");
+                assert!(
+                    words.chars().count() <= 140 && !words.ends_with('.') && !words.ends_with('。'),
+                    "summaries.{version} {language} must be a concise headline without trailing period: {words}"
+                );
+            }
+        }
         // The card lists every skipped version: a line copied into a later one shows twice.
         let mut said = std::collections::HashSet::new();
-        for (version, lines) in all {
-            if version == "dates" {
-                for (version, day) in lines.as_object().unwrap() {
-                    assert!(version_parts(version).is_some(), "dates {version}");
-                    assert!(day.as_str().is_some_and(|day| day.len() == 10), "{version}");
-                }
+        for (version, lines) in &all {
+            if version == "dates" || version == "summaries" {
                 continue;
             }
             assert!(
-                version == "next" || version_parts(&version).is_some(),
+                version == "next" || version_parts(version).is_some(),
                 "{version}"
             );
             for line in lines.as_array().unwrap() {
-                if let Some(kind) = line.get("kind") {
-                    assert!(
-                        matches!(kind.as_str(), Some("feature" | "fix")),
-                        "{version} invalid kind {kind}"
-                    );
-                }
+                let kind = line.get("kind").and_then(Value::as_str);
+                assert!(
+                    matches!(kind, Some("notice" | "feature" | "improvement" | "fix")),
+                    "{version} invalid kind {kind:?}"
+                );
                 assert!(
                     said.insert(line["zh"].to_string()),
                     "{version} repeats {line}"
                 );
                 for (language, _) in genmubot_client_core::i18n::LANGUAGES {
+                    let words = line[language].as_str().map(str::trim).unwrap_or_default();
+                    assert!(!words.is_empty(), "{version} {language}");
                     assert!(
-                        line[language]
-                            .as_str()
-                            .is_some_and(|s| !s.trim().is_empty()),
-                        "{version} {language}"
+                        crate::view::release_lead_end(words).is_some(),
+                        "{version} {language} missing formal 'Short title: detail' lead: {words}"
                     );
                 }
             }

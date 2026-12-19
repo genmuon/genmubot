@@ -25,27 +25,35 @@ class VersionOnly(unittest.TestCase):
         self.git("config", "commit.gpgSign", "false")
         self.git("config", "core.filemode", "true")
         for path in {p for p, _ in bump.places()} | {
-            "client-rune/release-notes.json", "scripts/bump.py", "scripts/version_only.py"
+            "client-rune/release-notes.json",
+            "scripts/bump.py",
+            "scripts/version_only.py",
         }:
             (self.root / path).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(bump.ROOT / path, self.root / path)
             self.git("add", "--", path)
         self.notes = self.root / "client-rune/release-notes.json"
-        data = {"next": [], "dates": {}}
+        data = {"next": [], "dates": {}, "summaries": {}}
         self.notes.write_text(json.dumps(data))
         self.git("add", "--", "client-rune/release-notes.json")
         self.git("commit", "-qm", "base")
         self.base = self.git("rev-parse", "HEAD")
-        data["next"] = [dict.fromkeys("de en es fr id it ja ko nl pl pt ru tr zh zh-Hant".split(), "New item")]
-        data["next"][0]["kind"] = "fix"
-        self.notes.write_text(json.dumps(data))
+        data["summaries"]["next"] = dict.fromkeys(bump.LANGUAGES, "Release focus summary")
+        item = dict.fromkeys(bump.LANGUAGES, "Bug fix: resolved the issue.")
+        for cjk in ("zh", "zh-Hant", "ja"):
+            item[cjk] = "问题修复：修复了该问题。"
+        item["kind"] = "fix"
+        data["next"] = [item]
+        self.notes.write_text(json.dumps(data, ensure_ascii=False))
         subprocess.check_output([sys.executable, "scripts/bump.py", "patch"], cwd=self.root)
         self.git("commit", "-qam", "bump")
         self.bump = self.git("rev-parse", "HEAD")
 
     def check(self, expected, base=None):
         output = subprocess.check_output(
-            [sys.executable, "scripts/version_only.py", base or self.base], cwd=self.root, text=True
+            [sys.executable, "scripts/version_only.py", base or self.base],
+            cwd=self.root,
+            text=True,
         )
         self.assertEqual(output.strip(), "version_only=" + str(expected).lower())
 
@@ -54,8 +62,13 @@ class VersionOnly(unittest.TestCase):
         self.check(False, self.bump)
 
     def test_mixed_changes(self):
-        for filename in ("Cargo.lock", "client-rune/Cargo.toml", "helper/macos/Info.plist",
-                         "server/src/lib.rs", "scripts/bump.py"):
+        for filename in (
+            "Cargo.lock",
+            "client-rune/Cargo.toml",
+            "helper/macos/Info.plist",
+            "server/src/lib.rs",
+            "scripts/bump.py",
+        ):
             with self.subTest(filename=filename):
                 path = self.root / filename
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -71,14 +84,27 @@ class VersionOnly(unittest.TestCase):
 
     def test_notes(self):
         original = self.notes.read_text()
-        for key in ("zh", "kind", "en"):
-            with self.subTest(key=key):
+        for key, bad in (
+            ("zh", ""),
+            ("kind", ""),
+            ("kind", "unknown"),
+            ("en", ""),
+            ("en", "Unprefixed casual sentence without a short title."),
+        ):
+            with self.subTest(key=key, bad=bad):
                 data = json.loads(original)
                 version = next(iter(data["dates"]))
-                data[version][0][key] = ""
+                data[version][0][key] = bad
                 self.notes.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
                 self.git("commit", "-qa", "--amend", "--no-edit")
                 self.check(False)
+        with self.subTest(summary="trailing period rejected"):
+            data = json.loads(original)
+            version = next(iter(data["dates"]))
+            data["summaries"][version]["en"] = "Summary with trailing period."
+            self.notes.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+            self.git("commit", "-qa", "--amend", "--no-edit")
+            self.check(False)
 
 
 if __name__ == "__main__":

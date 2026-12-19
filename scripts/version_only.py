@@ -19,22 +19,43 @@ def valid_notes(before, after, version):
     new = json.loads(after)
     if after != (json.dumps(new, ensure_ascii=False, indent=2) + "\n").encode():
         return False
-    if version in old or version in old["dates"] or new.get("next") != []:
+    old_summaries = dict(old.pop("summaries", {}))
+    new_summaries = dict(new.pop("summaries", {}))
+    if (
+        version in old
+        or version in old["dates"]
+        or version in old_summaries
+        or new.get("next") != []
+        or "next" in new_summaries
+    ):
         return False
     day = new["dates"].pop(version)
     if date.fromisoformat(day).isoformat() != day:
+        return False
+    summary = new_summaries.pop(version, None)
+    pending_summary = old_summaries.pop("next", None)
+    if (
+        not bump.valid_summary(summary)
+        or (pending_summary is not None and pending_summary != summary)
+        or old_summaries != new_summaries
+    ):
         return False
     lines = new.pop(version)
     pending = old.pop("next")
     new.pop("next")
     if old != new or not isinstance(lines, list) or not lines or (pending and pending != lines):
         return False
-    languages = set("de en es fr id it ja ko nl pl pt ru tr zh zh-Hant".split())
-    seen = {line["zh"] for key, items in old.items() if key != "dates" for line in items}
+    languages = set(bump.LANGUAGES)
+    seen = {
+        line["zh"]
+        for key, items in old.items()
+        if key != "dates" and isinstance(items, list)
+        for line in items
+    }
     for line in lines:
-        if set(line) - {"kind"} != languages or line.get("kind") not in ("feature", "fix"):
+        if set(line) - {"kind"} != languages or line.get("kind") not in bump.KINDS:
             return False
-        if any(not isinstance(line[k], str) or not line[k].strip() for k in languages):
+        if any(not bump.has_release_lead(line.get(k)) for k in languages):
             return False
         if line["zh"] in seen:
             return False
@@ -60,10 +81,14 @@ def version_only(base):
     current = tomllib.loads(expected["server/Cargo.toml"].decode())["package"]["version"]
     version = bump.next_version(current)
     for path, pattern in bump.places():
-        expected[path] = re.sub(pattern.encode(), rf"\g<1>{version}\g<3>".encode(), expected[path], count=1)
+        expected[path] = re.sub(
+            pattern.encode(), rf"\g<1>{version}\g<3>".encode(), expected[path], count=1
+        )
     if any(git("show", f"HEAD:{path}") != data for path, data in expected.items()):
         return False
-    return notes not in paths or valid_notes(git("show", f"{base}:{notes}"), git("show", f"HEAD:{notes}"), version)
+    return notes not in paths or valid_notes(
+        git("show", f"{base}:{notes}"), git("show", f"HEAD:{notes}"), version
+    )
 
 
 if __name__ == "__main__":
