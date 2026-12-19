@@ -130,6 +130,8 @@ pub fn workbench(poll: fn(&mut State, f64, &mut Tx) -> bool) -> AppSpec<State> {
             ("board-games", fixtures::board_games),
             ("widget-gallery", fixtures::widget_gallery),
             ("chat-gallery", fixtures::chat_gallery),
+            ("reply-chart", fixtures::reply_chart),
+            ("reply-cards", fixtures::reply_cards),
             ("chat-side", |s| {
                 fixtures::chat_gallery(s);
                 s.chat_side = true;

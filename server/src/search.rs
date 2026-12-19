@@ -403,6 +403,14 @@ pub fn spoken(data: &str) -> Option<String> {
     }
     runner::final_reply("codex", &v)
         .or_else(|| (v["type"] == "assistant").then(|| bot_config::display_text(&v))?)
+        .map(readable_reply)
+}
+
+pub(crate) fn readable_reply(text: String) -> String {
+    match genmubot_widget::reply::readable(&text) {
+        std::borrow::Cow::Borrowed(_) => text,
+        std::borrow::Cow::Owned(plain) => plain,
+    }
 }
 
 /// Find the char index of `q_lower` (already lowercased) in `text` using full Unicode
@@ -603,12 +611,19 @@ fn scan_with_sync(
             )
         } else {
             let encoded = serde_json::to_string(q).expect("A string serializes");
+            // A computed number or a phrase spanning a label and its unit need not
+            // occur literally in the stored JSON. Let the normal snippet check it.
+            let cards = if !fts_ready || q.chars().any(|c| !c.is_alphabetic()) {
+                " OR instr(e.data,'genmubot-card')>0"
+            } else {
+                ""
+            };
             (
                 "bot_chat_entries ce",
                 "ce.id",
                 format!(
                     "((ce.kind='user_message' AND {content} LIKE ?1 ESCAPE '\\')
-                     OR (e.kind='output' AND e.data LIKE ?2 ESCAPE '\\'))"
+                     OR (e.kind='output' AND (e.data LIKE ?2 ESCAPE '\\'{cards})))"
                 ),
                 pattern(q),
                 Some(pattern(&encoded[1..encoded.len() - 1])),
@@ -1199,6 +1214,40 @@ mod tests {
         .unwrap();
         bot_workbench::record(&c, "g", 4).unwrap();
         c
+    }
+
+    #[test]
+    fn reply_card_search_reads_both_event_shapes_and_finds_visible_calculated_text() {
+        let c = fixture();
+        let msg="```genmubot-card\n[{\"t\":\"slider\",\"p\":{\"key\":\"n\",\"value\":12}},{\"t\":\"stat\",\"p\":{\"label\":\"Elapsed\",\"value\":{\"field\":\"n\",\"mul\":5,\"suffix\":\" hours\"}}}]\n```";
+        for (id, event) in [
+            (
+                5,
+                json!({"type":"item.completed","item":{"type":"agent_message","text":msg}}),
+            ),
+            (
+                6,
+                json!({"type":"assistant","message":{"content":[{"type":"text","text":msg}]}}),
+            ),
+        ] {
+            c.execute(
+                "INSERT INTO events(id,task_id,kind,data) VALUES(?1,'t','output',?2)",
+                rusqlite::params![id, event.to_string()],
+            )
+            .unwrap();
+            bot_workbench::record(&c, "t", id).unwrap();
+        }
+        assert!(sync_index_step(&c, 100).unwrap());
+        for fts in [false, true] {
+            let hits = |query| scan_with_sync(&c, query, &Scope::default(), &LISTED, fts).unwrap();
+            assert_eq!(hits("60 hours").len(), 2);
+            assert!(hits("genmubot-card").is_empty());
+            assert!(hits("slider").is_empty());
+        }
+        assert_eq!(
+            entry_spoken_text("user_message", Some(msg.to_owned()), None, None).as_deref(),
+            Some(msg)
+        );
     }
 
     #[test]

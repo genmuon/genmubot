@@ -2170,7 +2170,7 @@ fn saved(state: &State) -> Value {
             && v.chars().count() <= 24_000
             && !crate::composition::protected_chat_text(v)
     });
-    json!({"selected":state.selected,"selectionCleared":state.selection_explicitly_cleared,"threadOf":state.thread_of,"modelHistory":state.model_history,"drafts":drafts,"composerHeight":state.composer_height,"pending":state.pending,"islandOrder":state.island_dock.order,"foldedGroups":state.folded_groups,"dockColumns":state.island_dock.layout.columns,"dockLayouts":state.island_dock.layouts,"desktopWidgets":state.island_dock.windows,"dockPanel":state.island_dock.panel,"dockSecondWidth":state.island_dock.layout.second,"dockHeights":state.island_dock.layout.heights,"projectUpdateRepos":state.repositories.chosen,"projectUpdateCount":state.repositories.pr_count,"theme":if state.dark {"dark"}else{"light"},"language":state.language,"developerMode":if state.developer {"on"}else{"off"},"glassMode":state.glass_mode,"flowPalette":state.flow_palette,"glassColors":state.glass_colors,"glassSolid":state.glass_solid,"glassClay":state.glass_clay,"glassTint":state.glass_tint,"fontSize":state.font_size,"uiSize":state.ui_size,"avatarsOwner":state.avatars_owner,"ownerBar":state.owner_bar,"usageEdgeHidden":state.usage_edge_hidden,"selectionBar":state.selection_bar,"usageNarrow":!state.usage.wide,"avatarsBot":state.avatars_bot,"notify":if state.notify {"on"}else{"off"},"notificationPreview":state.notification_preview,"send":state.send_key,"themeMode":state.theme_mode,"downloadFolder":state.download_folder})
+    json!({"selected":state.selected,"selectionCleared":state.selection_explicitly_cleared,"threadOf":state.thread_of,"modelHistory":state.model_history,"drafts":drafts,"composerHeight":state.composer_height,"pending":state.pending,"islandOrder":state.island_dock.order,"foldedGroups":state.folded_groups,"dockColumns":state.island_dock.layout.columns,"dockLayouts":state.island_dock.layouts,"desktopWidgets":state.island_dock.windows,"replyCards":state.replies.saved(),"dockPanel":state.island_dock.panel,"dockSecondWidth":state.island_dock.layout.second,"dockHeights":state.island_dock.layout.heights,"projectUpdateRepos":state.repositories.chosen,"projectUpdateCount":state.repositories.pr_count,"theme":if state.dark {"dark"}else{"light"},"language":state.language,"developerMode":if state.developer {"on"}else{"off"},"glassMode":state.glass_mode,"flowPalette":state.flow_palette,"glassColors":state.glass_colors,"glassSolid":state.glass_solid,"glassClay":state.glass_clay,"glassTint":state.glass_tint,"fontSize":state.font_size,"uiSize":state.ui_size,"avatarsOwner":state.avatars_owner,"ownerBar":state.owner_bar,"usageEdgeHidden":state.usage_edge_hidden,"selectionBar":state.selection_bar,"usageNarrow":!state.usage.wide,"avatarsBot":state.avatars_bot,"notify":if state.notify {"on"}else{"off"},"notificationPreview":state.notification_preview,"send":state.send_key,"themeMode":state.theme_mode,"downloadFolder":state.download_folder})
 }
 
 /// The look this device last drew, for screens shown before the primary answers (the startup
@@ -2336,6 +2336,7 @@ fn preferences_fingerprint(state: &State) -> (u64, u64) {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     state.selected.hash(&mut h);
     state.selection_explicitly_cleared.hash(&mut h);
+    state.replies.revision.hash(&mut h);
     state.thread.hash(&mut h);
     state.model_history.hash(&mut h);
     let mut composer_h = std::collections::hash_map::DefaultHasher::new();
@@ -6529,6 +6530,7 @@ fn apply_preferences(state: &mut State, session: u32, value: Value) -> bool {
     }
     apply_shared_preferences(state, &shared);
     state.island_dock.restore_layouts(&value["dockLayouts"]);
+    state.replies = crate::view::widget::Replies::restore(&value["replyCards"]);
     state.island_dock.restore_windows(&value["desktopWidgets"]);
     state.drafts = value["drafts"]
         .as_object()
@@ -6663,6 +6665,7 @@ fn reset_business_state(state: &mut State) {
     state.room = Default::default();
     state.repositories = Default::default();
     state.island_dock = Default::default();
+    state.replies = Default::default();
     state.stage = Default::default();
     state.with_runtime(|rt, s| rt.on_reset(s, crate::hooks::ResetKind::Business));
     state.content = None;

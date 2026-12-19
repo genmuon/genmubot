@@ -348,9 +348,17 @@ pub(crate) fn read_only(item: &Value) -> bool {
 /// had stays then, so one deleted meanwhile comes back the same way, and says what its read hit.
 /// A team one is an admin's, signed in under Team connectors.
 pub(super) fn addable(s: &State, kind: &str) -> bool {
+    (app(kind) != "github" || s.developer)
+        && !s.islands.iter().any(|item| item["kind"] == kind)
+        && connector(s, kind)
+            .and_then(|item| item["status"].as_str())
+            .is_some_and(|status| status != "disconnected")
+}
+
+fn connector<'a>(s: &'a State, kind: &str) -> Option<&'a Value> {
     let catalog = if team(kind) {
         if !s.hooks.session().is_team_admin(s) {
-            return false;
+            return None;
         }
         s.panel_cache
             .get(super::panels::connections::TEAM)
@@ -358,18 +366,10 @@ pub(super) fn addable(s: &State, kind: &str) -> bool {
     } else {
         Some(&s.boot["connectors"])
     };
-    (app(kind) != "github" || s.developer)
-        && !s.islands.iter().any(|item| item["kind"] == kind)
-        && catalog
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .any(|item| {
-                item["id"] == app(kind)
-                    && item["status"]
-                        .as_str()
-                        .is_some_and(|status| status != "disconnected")
-            })
+    catalog?
+        .as_array()?
+        .iter()
+        .find(|item| item["id"] == app(kind))
 }
 
 pub(super) fn add(s: &mut State, kind: &str) {
@@ -1086,6 +1086,32 @@ pub(crate) fn open(s: &mut State, id: &str, row: &Value) -> bool {
         }
     }
     false
+}
+
+/// An answer can refer to a connected repository without creating a sidebar widget.
+/// Shared feeds must still go through the member's own list of visible repositories.
+pub(super) fn open_reply_pull(s: &mut State, kind: &'static str, repo: &str, number: u64) -> bool {
+    let item = s
+        .islands
+        .iter()
+        .find(|i| i["kind"] == kind && visible(s, i));
+    let shared = item.is_some_and(read_only);
+    if !shared {
+        if !s.developer || (team(kind) && !s.hooks.session().is_team_admin(s)) {
+            return false;
+        }
+        match connector(s, kind) {
+            Some(c) if c["policy"] == "closed" || c["status"] != "connected" => return false,
+            None if item.is_none() => return false,
+            _ => {}
+        }
+    }
+    pull::open_reference(
+        s,
+        kind,
+        &format!("https://github.com/{repo}/pull/{number}"),
+        shared,
+    )
 }
 
 /// Resolve only within the source connector, using the same access checks as a widget

@@ -18,6 +18,7 @@ const NAVIGATION_KEYS: &[&str] = &[
     "foldedGroups",
     "dockLayouts",
     "desktopWidgets",
+    "replyCards",
     "usageNarrow",
     "selectionBar",
     "drafts",
@@ -60,6 +61,19 @@ impl PreferenceScope {
     fn value(&self) -> Value {
         serde_json::json!({"owner":self.owner,"primary":self.primary})
     }
+}
+
+/// Stable across streaming appends and process restarts. Only this opaque key appears in
+/// desktop layout IDs; the actual values live in the scoped device preferences.
+pub fn reply_card_id(chat: &str, message: &str, ordinal: usize) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update((chat.len() as u64).to_le_bytes());
+    hash.update(chat);
+    hash.update(message);
+    hash.update((ordinal as u64).to_le_bytes());
+    let digest = format!("{:x}", hash.finalize());
+    format!("reply-{}", &digest[..32])
 }
 
 pub fn navigation_preferences(snapshot: &Value) -> Value {
@@ -343,7 +357,7 @@ mod tests {
         profile
             .save_snapshot(
                 &a,
-                &serde_json::json!({"modelHistory":[{"model":"version-a"}],"drafts":{"bot":"private-a"},"selected":"bot","selectionBar":["copy","bot:b"],"desktopWidgets":{"timer":{"frame":null}},"dockLayouts":{"writing":{"columns":[["bots"]]}}}),
+                &serde_json::json!({"modelHistory":[{"model":"version-a"}],"drafts":{"bot":"private-a"},"selected":"bot","selectionBar":["copy","bot:b"],"desktopWidgets":{"timer":{"frame":null}},"dockLayouts":{"writing":{"columns":[["bots"]]}},"replyCards":{"edits":[["reply-1",{"read":true}]],"pins":[{"source":"private reply"}]}}),
             )
             .unwrap();
         let loaded = Preferences::load(Some(home.path())).unwrap();
@@ -364,6 +378,17 @@ mod tests {
             "bots"
         );
         assert!(loaded.navigation(&a)["desktopWidgets"]["timer"].is_object());
+        assert_eq!(
+            loaded.navigation(&a)["replyCards"]["edits"][0][1]["read"],
+            true
+        );
+        assert_eq!(
+            loaded.navigation(&a)["replyCards"]["pins"][0]["source"],
+            "private reply"
+        );
+        assert!(crate::workbench_preferences(&loaded.navigation(&a))
+            .get("replyCards")
+            .is_none());
         assert!(crate::workbench_preferences(&loaded.navigation(&a))
             .get("desktopWidgets")
             .is_none());
@@ -613,7 +638,7 @@ mod tests {
             .is_err());
         profile.save_snapshot(&scope, &navigation).unwrap();
         assert!(profile.navigation(&scope).get("composerHeight").is_none());
-        assert_eq!(NAVIGATION_KEYS.len(), 13);
+        assert_eq!(NAVIGATION_KEYS.len(), 14);
     }
 
     #[test]

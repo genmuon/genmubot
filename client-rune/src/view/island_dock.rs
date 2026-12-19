@@ -12,9 +12,9 @@ mod layout;
 mod prompts;
 mod resize;
 mod windows;
-pub(super) use windows::desktop_keys;
 pub(crate) use windows::poll_windows;
 pub use windows::workbench_point;
+pub(super) use windows::{desktop_keys, show_related};
 
 #[cfg(test)]
 pub(crate) fn fixture_detach(s: &mut State, id: &str, tx: &mut rune::Tx) {
@@ -125,11 +125,14 @@ struct Bookmark<'a> {
     pinned: bool,
 }
 
-fn island<'a>(s: &'a State, id: &str) -> Option<&'a Value> {
+pub(super) fn island<'a>(s: &'a State, id: &str) -> Option<&'a Value> {
     if id.is_empty() || matches!(id, BOT | SPACE) {
         return None;
     }
-    s.islands.iter().find(|item| item["id"] == id)
+    s.islands
+        .iter()
+        .find(|item| item["id"] == id)
+        .or_else(|| s.replies.pin(id))
 }
 
 /// The Bot market is the personal account's; a team workbench has none.
@@ -181,7 +184,12 @@ fn items(s: &State) -> Vec<Bookmark<'_>> {
         .into_iter()
         .filter_map(|id| pane_bookmark(s, id))
         .collect();
-    rows.extend(s.islands.iter().filter_map(|item| bookmark(s, item)));
+    rows.extend(
+        s.islands
+            .iter()
+            .chain(&s.replies.pins)
+            .filter_map(|item| bookmark(s, item)),
+    );
     // One mailbox needs just a short label. Keep account identities when
     // several mailboxes share the shelf, including the one in an open pane.
     let mut mailboxes = rows.iter_mut().filter(|row| row.mail);
@@ -541,6 +549,8 @@ pub(crate) fn covers_content(s: &State) -> bool {
         || super::update::news_visible(s)
 }
 
+pub(super) use gesture::{answer_handle, ends_drag as ends_answer_drag};
+
 pub(super) fn drag_header(s: &State, header: El, id: &str) -> El {
     if detached(s, id) {
         return windows::drag_header(header, id);
@@ -565,6 +575,7 @@ pub(super) fn drop_indicator(s: &State, k: &Kit) -> Option<El> {
 
 fn dockable(item: &Value) -> bool {
     item["kind"] == "mail"
+        || item["kind"] == "reply"
         || super::widget::is_widget(item)
         || super::connector_widget::kind(item).is_some()
 }
@@ -755,22 +766,26 @@ pub(crate) fn show(s: &mut State, id: &str) {
     } else if super::connector_widget::kind(item).is_some() {
         reveal(s, id);
         super::connector_widget::read(s);
-    } else if super::widget::is_widget(item) {
+    } else if item["kind"] == "reply" || super::widget::is_widget(item) {
         reveal(s, id);
+        // A phone shows the conversation instead of the dock. Only an explicit open
+        // leaves the chat here (open_saved never opens a new widget on a phone).
+        if narrow(s) && s.selected.is_some() {
+            s.deselect_bot();
+        }
     }
 }
 
 pub(crate) fn sync(s: &mut State) {
+    if s.bots_loaded && !s.snapshot_preview && s.ready {
+        s.replies.retain_access(&s.bots);
+    }
     windows::sync(s);
-    let islands = &s.islands;
+    let islands = || s.islands.iter().chain(&s.replies.pins);
     s.island_dock.layout.retain(|id| {
-        matches!(id, BOT | SPACE)
-            || islands
-                .iter()
-                .any(|item| item["id"] == id && dockable(item))
+        matches!(id, BOT | SPACE) || islands().any(|item| item["id"] == id && dockable(item))
     });
-    let exists =
-        |id: &str| matches!(id, BOT | SPACE) || islands.iter().any(|item| item["id"] == id);
+    let exists = |id: &str| matches!(id, BOT | SPACE) || islands().any(|item| item["id"] == id);
     s.island_dock.visits.retain(|id, _| exists(id));
     s.island_dock.drag_rects.retain(|id, _| exists(id));
     if matches!(&s.island_dock.popup, Some(Popup::Bookmark { id, menu, .. }) if
@@ -1934,6 +1949,32 @@ fn mutate(s: &mut State, id: &str, expected: Menu, action: Action) {
     let current = matches!(&s.island_dock.popup,
         Some(Popup::Bookmark { id: selected, session, menu, .. })
             if selected == id && *session == s.backend_session && *menu == expected);
+    if current
+        && s.ready
+        && !s.busy
+        && let Some(pin) = s.replies.pins.iter_mut().find(|p| p["id"] == id)
+    {
+        match action {
+            Action::EditIsland {
+                id: target,
+                changes,
+            } if target == id => {
+                for field in ["name", "emoji", "pinned"] {
+                    if let Some(value) = changes.get(field) {
+                        pin[field] = value.clone();
+                    }
+                }
+            }
+            Action::DeleteIsland(target) if target == id => {
+                s.replies.pins.retain(|p| p["id"] != id)
+            }
+            _ => return,
+        }
+        s.replies.revision = s.replies.revision.wrapping_add(1);
+        close_popup(s);
+        sync(s);
+        return;
+    }
     let allowed = island(s, id).is_some_and(|item| {
         !super::connector_widget::read_only(item)
             && (!matches!(action, Action::DeleteIsland(_))

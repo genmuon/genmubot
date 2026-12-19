@@ -1938,3 +1938,235 @@ fn cancelling_a_chat_side_corner_drag_preserves_auto_sizing() {
     rt.tap_key("chat-side-tab-terminal");
     assert_eq!(rect(&rt, "chat-side"), baseline_terminal);
 }
+
+fn answer_key(rt: &Runtime<State>, prefix: &str) -> String {
+    rt.elements()
+        .iter()
+        .find_map(|e| {
+            e.key
+                .as_ref()
+                .filter(|k| k.starts_with(prefix))
+                .map(|s| s.to_string())
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "missing {prefix}: {:?}",
+                rt.elements()
+                    .iter()
+                    .filter_map(|e| e.key.as_deref())
+                    .filter(|k| k.starts_with("widget-") || k.starts_with("answer-"))
+                    .collect::<Vec<_>>()
+            )
+        })
+}
+
+#[test]
+fn reply_card_stream_keeps_controls_local_and_restores_after_restart() {
+    let mut s = state();
+    let start =
+        "```genmubot-card\n[{\"t\":\"check\",\"p\":{\"key\":\"done\",\"label\":\"Verified\"}},";
+    s.messages[0]["text"] = json!(start);
+    s.messages[0]["streaming"] = json!(true);
+    let mut rt = runtime(s, (1280., 860.));
+    assert!(rt.shows("Verified"));
+    let check = answer_key(&rt, "widget-check-");
+    rt.tap_key(&check);
+    let end = r#"{"t":"text","p":{"value":"Ready","when":{"field":"done","eq":true}}},{"t":"filter","p":{"key":"range","items":["Daily","Monthly"]}},{"t":"stat","p":{"label":"Cost","value":{"field":"budget","mul":30,"suffix":" USD"},"when":{"field":"range","eq":"Monthly"}}},{"t":"slider","p":{"key":"budget","max":100,"value":7,"label":"Budget"}},{"t":"button","p":{"action":"reset"}}]"#;
+    let shown = format!("{start}{end}\n```");
+    rt.update(|s, _| {
+        s.messages[0]["text"] = json!(shown);
+        s.messages[0]["streaming"] = json!(false);
+    });
+    rt.frame(0.016);
+    assert_eq!(answer_key(&rt, "widget-check-"), check);
+    assert!(rt.shows("Ready"));
+    assert!(!rt.shows("210 USD"));
+    let filter = answer_key(&rt, "widget-filter-");
+    rt.tap_key(&format!("{filter}-1"));
+    assert!(rt.shows("210 USD"));
+    let prefs = rt.state.replies.saved();
+    let mut s = state();
+    s.messages[0]["text"] = json!(shown);
+    s.replies = crate::view::widget::Replies::restore(&prefs);
+    let mut rt = runtime(s, (390., 840.));
+    assert!(rt.shows("Ready") && rt.shows("210 USD"));
+    rt.update(|s, _| s.thread = Some("another".into()));
+    rt.frame(0.016);
+    assert!(!rt.shows("Ready") && !rt.shows("210 USD"));
+    rt.update(|s, _| s.thread = None);
+    rt.frame(0.016);
+    let reset = answer_key(&rt, "widget-button-");
+    rt.tap_key(&reset);
+    assert!(!rt.shows("Ready") && !rt.shows("210 USD"));
+    assert!(rt.state.actions.is_empty());
+    assert!(!rt.state.widgets.has_live());
+}
+
+#[test]
+fn reply_card_handle_pins_once_and_a_drag_tears_off_only_the_explicit_handle() {
+    let mut s = state();
+    s.messages[0]["text"] = json!(
+        "```genmubot-card\n{\"t\":\"card\",\"p\":{\"title\":\"Review\"},\"c\":[\"Checklist\"]}\n```"
+    );
+    let mut rt = runtime(s, (1440., 900.));
+    let handle = answer_key(&rt, "answer-pin-");
+    let id = handle.strip_prefix("answer-pin-").unwrap();
+    rt.tap_key(&handle);
+    assert_eq!(rt.state.replies.pins.len(), 1);
+    assert!(crate::view::island_dock::is_shown(&rt.state, id));
+    rt.tap_key(&handle);
+    assert_eq!(rt.state.replies.pins.len(), 1);
+    assert!(rt.state.islands.is_empty());
+    assert!(rt.state.actions.is_empty());
+    assert!(!rt.state.widgets.has_live());
+    let saved = rt.state.replies.saved();
+    let mut next = state();
+    next.replies = crate::view::widget::Replies::restore(&saved);
+    next.bots_loaded = true;
+    crate::view::island_dock::sync(&mut next);
+    assert_eq!(next.replies.pins.len(), 1);
+    next.bots.clear();
+    crate::view::island_dock::sync(&mut next);
+    assert!(next.replies.pins.is_empty());
+    let mut s = state();
+    s.messages = rt.state.messages.clone();
+    let mut rt = runtime(s, (1440., 900.));
+    let (x, y) = rt.find(&handle).unwrap();
+    rt.pointer_down(x, y);
+    rt.pointer_move(1450., y);
+    rt.frame(0.016);
+    rt.pointer_up(1450., y);
+    rt.frame(0.016);
+    assert_eq!(rt.state.replies.pins.len(), 1);
+    assert!(crate::view::island_dock::detached(&rt.state, id));
+    assert!(rt.state.replies.preview.is_none());
+}
+
+#[test]
+fn reply_card_open_on_a_phone_reveals_the_pin_and_keeps_the_composer_draft() {
+    let mut s = state();
+    s.messages[0]["text"] = json!(
+        "```genmubot-card\n{\"t\":\"card\",\"p\":{\"title\":\"Review\"},\"c\":[\"Checklist\"]}\n```"
+    );
+    s.composer = TextEdit::new("Unsent");
+    let draft = s.draft_key();
+    let mut rt = runtime(s, (390., 844.));
+    let handle = answer_key(&rt, "answer-pin-");
+    let id = handle.strip_prefix("answer-pin-").unwrap();
+    rt.tap_key(&handle);
+    assert!(rt.state.selected.is_none());
+    assert!(crate::view::island_dock::is_shown(&rt.state, id));
+    assert!(rt.shows("Checklist"));
+    assert_eq!(rt.state.drafts[&draft], "Unsent");
+    assert_eq!(rt.state.replies.pins.len(), 1);
+}
+
+#[test]
+fn reply_card_slider_updates_the_drawing_and_form_without_a_request() {
+    let mut s = state();
+    let card = json!({"t":"card","p":{"title":"Estimate"},"c":[
+        {"t":"slider","p":{"key":"days","label":"Days","min":0,"max":10,"step":1,"value":1}},
+        {"t":"input","p":{"key":"rate","kind":"number","placeholder":"Rate"}},
+        {"t":"stat","p":{"label":"Estimate","value":{"field":"days","mul":"rate","suffix":" USD"}}},
+        {"t":"draw","p":{"label":"Time","width":100,"height":12,"shapes":[{"rect":[0,0,{"field":"days","mul":10},8],"fill":"accent"}]}},
+        {"t":"details","p":{"key":"review","label":"Changes"},"c":[{"t":"diff","p":{"patch":"@@ -1,1 +1,1 @@\n-old\n+updated"}}]}
+    ]});
+    s.messages[0]["text"] = json!(format!("```genmubot-card\n{card}\n```"));
+    let mut rt = runtime(s, (1024., 800.));
+    let input = answer_key(&rt, "widget-input-");
+    rt.tap_key(&input);
+    key_press(&mut rt, Key::Text("20".into()));
+    assert!(rt.shows("20 USD"));
+    let slider = answer_key(&rt, "widget-slider-");
+    let key = format!("{}-control", slider.trim_end_matches("-control"));
+    let [x, y, w, h] = rect(&rt, &key);
+    tap(&mut rt, x + w * 0.5, y + h * 0.5);
+    assert!(rt.shows("100 USD"));
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.label.as_deref() == Some("Time"))
+    );
+    assert!(!rt.shows("updated"));
+    let detail = answer_key(&rt, "widget-details-");
+    rt.tap_key(&detail);
+    assert!(rt.shows("updated"));
+    assert!(rt.state.actions.is_empty());
+    assert!(!rt.state.widgets.has_live());
+}
+
+#[test]
+fn reply_card_tracks_fit_the_bubble_with_and_without_an_open_dock() {
+    for (w, h) in [
+        (320., 700.),
+        (390., 840.),
+        (790., 760.),
+        (1180., 800.),
+        (1600., 900.),
+    ] {
+        let mut s = State::default();
+        fixtures::reply_cards(&mut s);
+        let rt = runtime(s, (w, h));
+        assert!(rt.shows("15,000 USD"), "screen {w}");
+        let [x, _, width, _] = rect(&rt, &answer_key(&rt, "widget-card-reply-"));
+        let slider = answer_key(&rt, "widget-slider-");
+        let [start, _, track, _] = rect(
+            &rt,
+            &format!("{}-control", slider.trim_end_matches("-control")),
+        );
+        assert!(
+            start >= x - 0.5 && start + track <= x + width + 0.5 && x + width <= w + 0.5,
+            "screen {w}, card {x}+{width}, slider {start}+{track}"
+        );
+    }
+}
+
+#[test]
+fn reply_card_controls_follow_the_task_not_transient_stream_ids_or_neighboring_answers() {
+    let mut s = state();
+    let text = "```genmubot-card\n[{\"t\":\"check\",\"p\":{\"key\":\"done\",\"label\":\"Verify\"}},{\"t\":\"text\",\"p\":{\"value\":\"Selected\",\"when\":{\"field\":\"done\",\"eq\":true}}}]\n```";
+    s.messages[0] = json!({"id":"reply:task:0","role":"assistant","text":text,"streaming":true,"parts":[{"id":"live","text":text,"streaming":true}]});
+    let mut rt = runtime(s, (1280., 860.));
+    let check = answer_key(&rt, "widget-check-");
+    rt.tap_key(&check);
+    assert!(rt.shows("Selected"));
+    rt.update(|s, _| {
+        let m = &mut s.messages[0];
+        m["streaming"] = json!(false);
+        m["parts"] = json!([{"id":41,"text":text},{"id":42,"text":text}]);
+        m["text"] = json!(format!("{text}\n\n{text}"));
+    });
+    rt.frame(0.016);
+    let controls = rt
+        .elements()
+        .iter()
+        .filter_map(|e| e.key.as_deref().filter(|k| k.starts_with("widget-check-")))
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    assert_eq!(controls.len(), 2, "{controls:?}");
+    assert_eq!(controls[0], check);
+    assert_ne!(controls[0], controls[1]);
+    assert_eq!(
+        rt.elements()
+            .iter()
+            .filter(|e| e.text.as_deref() == Some("Selected"))
+            .count(),
+        1
+    );
+    rt.tap_key(&controls[1]);
+    assert_eq!(
+        rt.elements()
+            .iter()
+            .filter(|e| e.text.as_deref() == Some("Selected"))
+            .count(),
+        2
+    );
+    rt.update(|s, _| {
+        let mut next = s.messages[0].clone();
+        next["id"] = json!("reply:task:1");
+        s.replace_messages(vec![next]);
+    });
+    rt.frame(0.016);
+    rt.frame(0.4); // Let the outgoing bubble's exit transition finish.
+    assert!(!rt.shows("Selected"));
+}

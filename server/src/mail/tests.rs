@@ -611,9 +611,16 @@ async fn desktop_and_remote_mailboxes_share_read_flags_after_reconnecting() {
             islands::add(&server, &c, "mail", "邮箱", Some("mail")).unwrap()
         };
         let bind_account = |app: &App| {
+            // Change counters live for the process. A mock server can reuse a previous
+            // test's port, so give each mailbox its own identity across both openings.
+            let mut settings = fields(protocol, port, 1);
+            settings.insert(
+                "address".into(),
+                format!("reconnect-{protocol}@example.test"),
+            );
             app.connectors
                 .store
-                .update(&key(&island), |e| e.fields = fields(protocol, port, 1))
+                .update(&key(&island), |e| e.fields = settings)
                 .unwrap();
         };
         bind_account(&server);
@@ -662,9 +669,9 @@ async fn reading_or_marking_a_letter_counts_as_a_change_and_listing_does_not() {
     let sent = Arc::new(Mutex::new(String::new()));
     let (port, out) = (imap_server(heard).await, smtp_server(sent).await);
     let hub = Hub::new(Store::memory());
-    sign_in(&a, &hub, "counted", fields("imap", port, out))
-        .await
-        .unwrap();
+    let mut settings = fields("imap", port, out);
+    settings.insert("address".into(), "counted@example.test".into());
+    sign_in(&a, &hub, "counted", settings).await.unwrap();
     let call = |method: &str, path: &str, body: Option<Value>| Request {
         connector: CONNECTOR.into(),
         method: method.into(),

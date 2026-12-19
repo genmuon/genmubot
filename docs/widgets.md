@@ -113,7 +113,30 @@ Colors are theme color names (`text`, `muted`, `accent`, `surface`, `success`, `
 
 ## Cards in replies
 
-In a Bot's reply, a code block in the language `genmubot-card` is not shown as code but drawn as a card using the same parts (`reply_card` in `client-rune/src/view/widget.rs`). Its content is the JSON of one part or of an array of parts (wrapped in a `stack`); child parts written as strings or numbers are treated as `text`. There is no program behind a reply, so only display parts are drawn: card, text, rows, row, pairs, steps, badge, icon, stat, stack, columns, spread, grid, spacer, bars, line, ring, progress, empty. Buttons, inputs, links, images and `draw` are removed, as are `press`, `open`, `cover`, `logo`, `image`, `selected` and handlers. At most 400 parts and 12 levels of nesting. While the reply is still streaming and the JSON is incomplete, nothing is shown; if it is still not a part once finished, developer mode shows it as code and otherwise the reply says the card couldn't be shown. The Bot's instructions (`server/src/memory.rs`) tell it to use cards when comparing numbers or showing trends, and to name the data source in the card.
+Use plain text for a short answer. When a person can learn more by comparing, adjusting or inspecting something, put a short conclusion above a `genmubot-card` fence. Write one JSON part or a list of parts (a `stack`). Each part uses `t` for its type, `p` for its properties and `c` for its children. A string or number in the list becomes text. Write properties before children so a reader can use the first complete child while the rest arrives. Include a source for measured data. A top-level `fallback` string can summarize a part that older readers cannot draw.
+
+For example, a daily increase of $5 for 30 days adds $150. The reader can change either value without calling the Bot.
+
+```genmubot-card
+{"t":"card","p":{"title":"Extra spend in USD"},"c":[
+  {"t":"slider","p":{"key":"daily","label":"Per day","min":0,"max":50,"step":1,"value":5}},
+  {"t":"input","p":{"key":"days","kind":"number","label":"Days","value":"30"}},
+  {"t":"stat","p":{"label":"Extra spend","value":{"field":"daily","mul":"days","suffix":" USD"}}},
+  {"t":"button","p":{"action":"reset"}}
+]}
+```
+
+The same native renderer draws cards, rows, text, badges, icons, pairs, steps, statistics, progress, rings, charts and layouts. The following data bindings are specific to replies.
+
+- Give each control a unique `key` of up to 64 bytes using letters, digits, hyphens or underscores. Use `check`, `toggle` or `details` with a label and a boolean value. Open details show their children. Use `input` with kind `text`, `number` or `multiline`, a `slider` with a positive step, or a `filter` with up to 12 string items. Set a part's `p.when` to `{"field":"range","eq":"Week"}` to show it only for that choice.
+- A number in a stat, text, badge, row, ring, progress, line or bar value or a drawing coordinate may use the small expression above. `mul` accepts a number or another numeric field name. `add` takes a constant. Display values can specify `digits` (0–6) and a `suffix`. A `draw` needs a descriptive label and theme colors. A `diff` takes a unified diff in `p.patch` (up to 32 KiB and 400 lines).
+- A `button` names an `action`. The app provides its label. `copy` takes the current visible values. `reset` restores initial values. The message's own copy, quote, search and export use readable text with original values, including hidden branches. They never incorporate the reader's local edits.
+- `github` takes `repo` (owner/name) and a numeric PR `number`. It opens the existing PR view, including the checks and preview links available for that repository. For `mail` and `reply`, use the same entry from `GET /accounts` for `mailbox` (the widget ID) and `address` (the signed-in address). Include the message's `folder` and `id`. If the address is missing or the account changes, the card cannot open the message or start a draft. Use a filter for the original and translation. A `reply` button may copy a visible input's `field` into a new draft. The actual letter supplies the recipient and thread. Existing drafts are preserved. Only the mail composer can send it.
+- A completed card can be pinned or dragged out by its pin handle. By default the pin is a local snapshot. For a live dashboard put the ID of an existing widget owned by this Bot in `p.live`. Its handle opens or moves that widget with its existing data, timers, sandbox and approval rules. To keep a snapshot and provide a separate route to live data, use `{"t":"button","p":{"action":"widget","widget":"existing-id"}}`. Never invent IDs. The chat always retains the original snapshot.
+
+The card parser in `widget/src/reply.rs` accepts up to 256 KiB, 400 parts, 12 nested levels, 64 keys and two buttons. Drawings permit 128 shapes and 512 line or polygon points. It never runs scripts, opens arbitrary links, loads images or dispatches widget handlers. An incomplete object cannot trigger an action. Malformed input falls back to a summary or a notice, with source available in developer mode. For live data or more complex interactions, build a normal widget as described below.
+
+Local controls use the device's existing workbench preferences, independently for each conversation, message and card. The most recent 128 edited cards share a 128 KiB save budget. A single text field holds up to 4096 bytes. Up to 64 snapshots can share 384 KiB. Removing a pin leaves the answer in chat.
 
 ## What a program can do
 

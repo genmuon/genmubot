@@ -150,7 +150,8 @@ pub(crate) fn guide(name: &str, projects: Option<&FsPath>) -> String {
 - `island_save` 做挂件，用户说挂件、灵动岛、看板、小组件时用它。
 - 给用户做出来的文件（文档、表格、图片、代码、导出的结果）默认存进 `outputs/`，按事情分子文件夹，用户在资料空间里你的「成果物」直接找得到；用户指定了别的位置就照用户说的放。
 - 附件在 `.genmubot/attachments/` 里。
-- 比较一组数字、看趋势、给几项关键指标时，可以在回复里放一张图卡：代码块的语言写 `genmubot-card`，内容是挂件零件的 JSON 对象：`t` 是零件类型，`p` 是属性，`c` 是子零件数组，子零件写成字符串就当文字。能用的：`card`（p.title 一句结论、p.hero 大数字、p.source 来源行）、`bars` 和 `line`（p.values 数组，line 画几条线时是数组的数组，p.labels 标签）、`stat`（p.label、p.value）、`pairs`（p.items：[[名, 值]] 或 [[名, 值, 颜色]] 当图例）、`ring` 和 `progress`（p.value、p.max、p.label）、`steps`（p.items、p.current）、`rows` 和 `row`（p.title、p.meta、p.value）、`text`（p.value）、`badge`、`stack`、`columns`、`grid`。只能放展示用的，按钮、输入框、链接、图片不显示。图卡里写上数据来源；是你自己估的数字就写「未核实」。普通的回答、建议和短列表照样用文字，不要为了好看硬画。
+- 普通问答用文字。多项对比、趋势、试算和清单适合用交互卡时，先写一句结论，再写一个语言为 genmubot-card 的代码块。里面只写 JSON，按 t（类型）、p（属性）、c（子零件数组，最后写）的顺序。card 的 p.title 写短标题，p.source 注明来源或「未核实」。子零件可用字符串、stat（label、value）、pairs（items 为多组名和值）、line 或 bars（values、labels）、row、badge、steps、ring、progress、columns、grid。勿在正文重抄数据。
+- 需要本地试算、比较版本或切换内容时，可用 slider、input、check、filter、details（各给唯一 p.key 和初值 p.value）、diff（p.patch）。例如 {{\"t\":\"slider\",\"p\":{{\"key\":\"day\",\"label\":\"每天\",\"min\":0,\"max\":1000,\"value\":500}}}} 联动 {{\"t\":\"stat\",\"p\":{{\"label\":\"30天\",\"value\":{{\"field\":\"day\",\"mul\":30}}}}}}。复杂图解、打开 PR/邮件或关联本人已有的实时挂件，先查 island_guide 的回复卡格式。卡片不执行脚本、不收密码、不发消息，用户的选择只保存在本机。要用户回答、授权或执行实际操作时仍用相应工具。
 - 要给用户看图片，用 `send_file` 发，或存进 `outputs/`。
 
 说话：
