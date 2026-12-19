@@ -106,7 +106,8 @@ impl Dispatch<'_> {
         }
     }
 
-    /// Starts the turn there and follows it to its end; its output goes to `sink`.
+    /// Starts the turn there and follows it to its end; its output goes to `sink`. A `fork` of
+    /// the session it resumes runs only on this computer's CLI.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn run(
         self,
@@ -115,6 +116,7 @@ impl Dispatch<'_> {
         launch: runner::Launch<'_>,
         tools: Option<&Value>,
         api_session: bool,
+        fork: Option<(&str, &str)>,
         language: &str,
         execute: &Executor,
         stop: watch::Receiver<bool>,
@@ -147,9 +149,12 @@ impl Dispatch<'_> {
                     tools,
                     execute,
                 });
-                return runner::run_local(launch, route, warm, stop, sink).await;
+                return runner::run_local(launch, route, warm, fork, stop, sink).await;
             }
         };
+        if fork.is_some() {
+            return Err(runner::FORK_REFUSED.into());
+        }
         let folder = launch
             .managed_project
             .ok_or("这个 Bot 用的是主服务器上已有的文件夹，只能在主服务器上运行。")?;

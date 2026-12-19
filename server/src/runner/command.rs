@@ -169,6 +169,38 @@ pub(super) fn adapter_with_plan(
     Ok((binary, args))
 }
 
+/// Makes Claude Code's `--resume resume_id` a new session `id` holding that one up to and
+/// including the message `at`. The flags go right after the pair, ahead of the prompt the CLI
+/// reads from its arguments or its input.
+pub(super) fn fork_at(
+    args: &mut Vec<String>,
+    resume_id: &str,
+    at: &str,
+    id: &str,
+) -> Result<(), String> {
+    let canonical =
+        |s: &str| uuid::Uuid::parse_str(s).is_ok_and(|u| u.hyphenated().to_string() == s);
+    if !canonical(at) || !canonical(id) {
+        return Err("Invalid session cut".into());
+    }
+    let pair = args
+        .windows(2)
+        .position(|pair| pair[0] == "--resume" && pair[1] == resume_id)
+        .ok_or("Missing session to cut")?;
+    args.splice(
+        pair + 2..pair + 2,
+        [
+            "--resume-session-at",
+            at,
+            "--fork-session",
+            "--session-id",
+            id,
+        ]
+        .map(str::to_owned),
+    );
+    Ok(())
+}
+
 /// A prompt longer than this leaves the command line for the CLI's standard input. Linux refuses
 /// any one argument of 128 KiB (`MAX_ARG_STRLEN`, 32 pages) with E2BIG, and `team attach` and
 /// bwrap carry the prompt as one argument too. Nothing is added to it after this check; the 32 KiB
@@ -1762,6 +1794,93 @@ mod command_properties {
     use super::*;
     use proptest::prelude::*;
     use std::ffi::OsStr;
+
+    /// The cut goes right after `--resume S`, on Unix before the separator and the prompt, on
+    /// Windows at the end (the prompt is piped in). It is refused without that pair or with an ID
+    /// that is not a canonical UUID, and leaves the arguments as they were.
+    #[test]
+    fn fork_flags_follow_the_resume_pair() {
+        let s = "5d0e3b52-4c55-4a37-9a4a-1f1b5a4b6c7d";
+        let at = "0f5e6c1a-2b3d-4e8f-9a0b-1c2d3e4f5a6b".to_owned();
+        let id = "7a8b9c0d-1e2f-4a3b-8c4d-5e6f7a8b9c0d".to_owned();
+        let cut = [
+            "--resume-session-at",
+            at.as_str(),
+            "--fork-session",
+            "--session-id",
+            id.as_str(),
+        ];
+        let fork = |args: &[&str], at: &str, id: &str| {
+            let mut args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            let before = args.clone();
+            let result = fork_at(&mut args, s, at, id).map(|()| args.clone());
+            if result.is_err() {
+                assert_eq!(args, before);
+            }
+            result
+        };
+        let with = |head: &[&str], tail: &[&str]| -> Vec<String> {
+            head.iter()
+                .chain(&cut)
+                .chain(tail)
+                .map(|a| a.to_string())
+                .collect()
+        };
+        let (_, unix) = adapter("claude", "--resume", Some(s), Access::ReadOnly).unwrap();
+        let unix: Vec<&str> = unix.iter().map(String::as_str).collect();
+        let pair = unix.iter().position(|a| *a == "--resume").unwrap() + 2;
+        // Unix: a prompt equal to `--resume` follows the separator and is not the pair.
+        let mut layout = unix.clone();
+        if !cfg!(windows) {
+            assert_eq!(&layout[pair..], ["--", "--resume"]);
+        } else {
+            layout.extend(["--", "--resume"]);
+        }
+        assert_eq!(
+            fork(&layout, &at, &id),
+            Ok(with(&layout[..pair], &["--", "--resume"]))
+        );
+        // Windows: nothing follows the pair.
+        assert_eq!(
+            fork(&layout[..pair], &at, &id),
+            Ok(with(&layout[..pair], &[]))
+        );
+        // Another session's pair is not the one to cut.
+        assert_eq!(
+            fork(&["-p", "--resume", "other", "--resume", s], &at, &id),
+            Ok(with(&["-p", "--resume", "other", "--resume", s], &[]))
+        );
+        for missing in [
+            &["-p", "--resume", "other", "--", s][..],
+            &["-p", "--", "--resume"],
+            &["-p", s, "--resume"],
+            &[],
+        ] {
+            assert_eq!(
+                fork(missing, &at, &id),
+                Err("Missing session to cut".into()),
+                "{missing:?}"
+            );
+        }
+        let v4 = uuid::Uuid::parse_str(&at).unwrap();
+        for bad in [
+            at.to_uppercase(),
+            v4.simple().to_string(),
+            v4.braced().to_string(),
+            v4.urn().to_string(),
+            format!("{at} "),
+            "--fork-session".into(),
+            String::new(),
+        ] {
+            for (at, id) in [(bad.as_str(), id.as_str()), (at.as_str(), bad.as_str())] {
+                assert_eq!(
+                    fork(&layout, at, id),
+                    Err("Invalid session cut".into()),
+                    "{bad:?}"
+                );
+            }
+        }
+    }
 
     fn prompt_chunk_strategy() -> impl Strategy<Value = String> {
         prop_oneof![

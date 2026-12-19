@@ -25,7 +25,7 @@ pub use messages::{
     room_turn, room_turn_told, send, send_route, steer_as, supplement_target,
 };
 pub use messages::{enqueue_mail_watch, turn_compact_mode, turn_plan_mode, PLAN_MODE_PROMPT};
-pub(crate) use messages::{follow_up_at_checkpoint, hold_after_stop};
+pub(crate) use messages::{follow_up_at_checkpoint, hold_after_stop, noted};
 pub use receipts::ReadRequest;
 pub use threads::{
     choice as thread_choice, close as close_thread, compact_thread, fork_thread,
@@ -899,12 +899,28 @@ pub async fn forget(
         return Err(conflict("请等这条回复结束后再删除"));
     }
     let tx = c.unchecked_transaction()?;
+    unretry(&tx, &execution::retry_sources(&tx, &task)?)?;
     leave_chat(&tx, &bot, &task)?;
     crate::memory::unshare(&tx, &task)?;
     tx.commit()?;
     a.sync.bump_chat(&bot);
     a.sync.bump_bots();
     Ok(Json(json!({ "task_id": task })))
+}
+/// Turns sent again (`messages::retried`) are deleted once the turn sent in their place is, is
+/// withdrawn while it waits, or their tab is closed. They left the chat before, so their row in
+/// `forgotten_turns` stays where readers have it (`forgotten`); `$.forgotten_at` dates the
+/// deletion now, with the deletion that comes with it, for the summaries made from them before
+/// (`execution::derived_gone`).
+fn unretry(c: &Connection, tasks: &[String]) -> rusqlite::Result<()> {
+    c.execute(
+        "UPDATE bot_messages SET payload=json_set(json_remove(payload,'$.retried'),'$.forgotten_at',
+             (SELECT COALESCE(MAX(rowid),0)+1 FROM forgotten_turns))
+         WHERE task_id IN (SELECT value FROM json_each(?1))
+           AND json_extract(payload,'$.retried') IS NOT NULL",
+        [json!(tasks).to_string()],
+    )?;
+    Ok(())
 }
 /// Out of the chat and its search, for a turn deleted or sent again (`messages::retried`).
 fn leave_chat(c: &Connection, bot: &str, task: &str) -> rusqlite::Result<()> {
@@ -1051,6 +1067,9 @@ pub struct RunPlan {
     pub resume_id: Option<String>,
     pub(crate) api_session: bool,
     pub handoff: Option<String>,
+    /// A personal Claude Code Bot's fork of `resume_id`: the reply it is cut after and the new
+    /// session's ID (`execution::plan`).
+    pub fork: Option<(String, String)>,
 }
 
 pub mod run_results;

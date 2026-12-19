@@ -957,6 +957,7 @@ pub async fn close(
         crate::approvals::cancel_task(&tx, task)?;
         crate::search::delete_task(&tx, task)?;
     }
+    super::unretry(&tx, &tasks)?;
     tx.execute(
         "INSERT OR IGNORE INTO forgotten_turns(task_id,bot_id) SELECT x.task_id,t.bot_id FROM thread_tasks x JOIN tasks t ON t.id=x.task_id WHERE x.thread_id=?1 AND t.bot_id=?2",
         params![thread, bot],
@@ -1039,16 +1040,25 @@ struct SummaryTurn {
     compact: bool,
 }
 
-// Both queries yield newest first. A completed compaction replaces all earlier turns.
-fn summary_turns(mut rows: rusqlite::Rows<'_>) -> rusqlite::Result<Vec<SummaryTurn>> {
+// Both queries yield newest first. A completed compaction replaces all earlier turns. A summary
+// made before a turn it covers was deleted is left out, and the turns before it go in instead.
+fn summary_turns(
+    c: &Connection,
+    mut rows: rusqlite::Rows<'_>,
+) -> rusqlite::Result<Vec<SummaryTurn>> {
     let mut turns = Vec::new();
     while let Some(row) = rows.next()? {
-        let compact = row.get::<_, String>(3)? == "compact";
+        let origin = row.get::<_, String>(3)?;
+        let compact = origin == "compact";
         if compact && row.get::<_, String>(4)? != "completed" {
             continue;
         }
+        let id: String = row.get(0)?;
+        if (compact || origin == "handoff") && super::execution::derived_gone(c, &id)? {
+            continue;
+        }
         turns.push(SummaryTurn {
-            id: row.get(0)?,
+            id,
             prompt: row.get(1)?,
             provider: row.get(2)?,
             compact,
@@ -1166,35 +1176,40 @@ fn seed_output_event(provider: &str, summary: &str) -> Value {
     }
 }
 
+/// The turns sent before `compaction`: one queued during it runs after it, with this summary.
 fn build_handoff_summary(
     c: &Connection,
     bot: &str,
     source_thread: &str,
     bot_provider: &str,
-    exclude_task: Option<&str>,
+    compaction: &str,
 ) -> rusqlite::Result<(String, Option<String>)> {
     let thread_sql = of("t.id");
     let mut stmt = c.prepare(&format!(
         "SELECT t.id, t.prompt, COALESCE(tc.provider, ?3), COALESCE(bm.origin, ''), t.status
          FROM tasks t
+         JOIN tasks k ON k.id = ?5
          LEFT JOIN task_context tc ON tc.task_id = t.id
          LEFT JOIN bot_messages bm ON bm.task_id = t.id
          WHERE t.bot_id = ?1
            AND t.status <> 'usage'
            AND {thread_sql} = ?2
-           AND (?5 IS NULL OR t.id <> ?5)
+           AND (t.created_at < k.created_at OR (t.created_at = k.created_at AND t.rowid < k.rowid))
            AND (bm.task_id IS NULL OR (bm.origin <> 'notice' AND json_extract(bm.payload, '$.hidden') IS NULL))
            AND NOT EXISTS(SELECT 1 FROM forgotten_turns f WHERE f.task_id = t.id)
          ORDER BY t.created_at DESC, t.rowid DESC
          LIMIT ?4"
     ))?;
-    let rows = summary_turns(stmt.query(params![
-        bot,
-        source_thread,
-        bot_provider,
-        HANDOFF_MAX_TURNS as i64,
-        exclude_task
-    ])?)?;
+    let rows = summary_turns(
+        c,
+        stmt.query(params![
+            bot,
+            source_thread,
+            bot_provider,
+            HANDOFF_MAX_TURNS as i64,
+            compaction
+        ])?,
+    )?;
     let latest_prompt = rows
         .iter()
         .find(|turn| !turn.compact && !turn.prompt.trim().is_empty())
@@ -1347,6 +1362,7 @@ fn seed_thread(
     summary: &str,
     author: Option<&(String, String)>,
     forked_from: &str,
+    mark: i64,
 ) -> rusqlite::Result<()> {
     let tx = c.transaction()?;
     tx.execute(
@@ -1365,6 +1381,7 @@ fn seed_thread(
     let mut payload = completed.clone();
     payload["source_thread"] = source.into();
     payload["display_content"] = title.into();
+    payload["mark"] = mark.into();
     tx.execute(
         "INSERT INTO tasks(id, bot_id, prompt, status, idempotency_key)
          VALUES(?1, ?2, ?3, 'completed', ?4)",
@@ -1553,7 +1570,7 @@ pub fn fallback_compact_summary(tx: &Connection, task_id: &str) -> rusqlite::Res
         return Ok(false);
     };
     let thread = thread_of(tx, task_id)?;
-    let (summary, _) = build_handoff_summary(tx, &bot, &thread, &bot_provider, Some(task_id))?;
+    let (summary, _) = build_handoff_summary(tx, &bot, &thread, &bot_provider, task_id)?;
     let mut output_event = seed_output_event(&bot_provider, &summary);
     output_event["compact_fallback"] = true.into();
     crate::event(tx, task_id, "output", output_event)?;
@@ -1706,13 +1723,16 @@ fn build_fork_summary(
          ORDER BY t.created_at DESC, t.rowid DESC
          LIMIT ?5"
     ))?;
-    let rows = summary_turns(stmt.query(params![
-        bot,
-        source_thread,
-        anchor_created_at,
-        anchor_rowid,
-        HANDOFF_MAX_TURNS as i64
-    ])?)?;
+    let rows = summary_turns(
+        c,
+        stmt.query(params![
+            bot,
+            source_thread,
+            anchor_created_at,
+            anchor_rowid,
+            HANDOFF_MAX_TURNS as i64
+        ])?,
+    )?;
     let changed_files = summary_files(c, &rows)?;
     let mut out = String::from("## 对话分叉上下文\n");
     let mut footer = String::new();
@@ -1818,6 +1838,12 @@ pub async fn fork_thread(
             return Err(unknown("找不到这条消息"));
         };
 
+        // How far deletions had got before the summary was made (`execution::derived_gone`).
+        let mark: i64 = c.query_row(
+            "SELECT COALESCE(MAX(rowid),0) FROM forgotten_turns",
+            [],
+            |r| r.get(0),
+        )?;
         let (summary, included_turns) =
             build_fork_summary(&c, &bot, &resolved_source, &anchor_created_at, anchor_rowid)?;
 
@@ -1857,6 +1883,7 @@ pub async fn fork_thread(
             &summary,
             author.as_ref(),
             &up_to_task_id,
+            mark,
         )?;
 
         let main = {

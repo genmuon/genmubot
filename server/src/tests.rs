@@ -1221,6 +1221,326 @@ fn only_a_spent_engine_hands_over_and_the_takeover_names_the_key_it_left() {
     assert!(next_backup(&spent, false, &mut reserve).is_none());
 }
 
+/// A forked run's model has answered once it streams its first frame, writes a reply that is not
+/// an error the CLI made up, or ends in success. Nothing the CLI says before that counts.
+#[test]
+fn the_model_has_answered_only_after_its_first_frame_reply_or_success() {
+    let reply = json!({"role":"assistant","content":[{"type":"text","text":"hi"}]});
+    for line in [
+        json!({"type":"stream_event","event":{"type":"message_start"}}),
+        json!({"type":"assistant","uuid":"u","message":reply}),
+        json!({"type":"result","subtype":"success","result":"hi"}),
+        json!({"type":"result","subtype":"success","is_error":false,"result":"hi"}),
+    ] {
+        assert!(runner::answered(&line), "{line}");
+    }
+    for line in [
+        json!({"type":"system","subtype":"init","session_id":"s"}),
+        json!({"type":"system","subtype":"status","status":"compacting"}),
+        json!({"type":"system","subtype":"compact_boundary"}),
+        json!({"type":"user","isReplay":true,"message":{"role":"user","content":"again"}}),
+        json!({"type":"assistant","error":"invalid_request","message":reply}),
+        json!({"type":"result","subtype":"success","is_error":true,"result":"Prompt is too long"}),
+        json!({"type":"result","subtype":"error_during_execution","is_error":true}),
+        json!({"text":"{\"type\":\"stream_event\"","truncated":true}),
+        json!("No conversation found with session ID: s"),
+        json!({}),
+    ] {
+        assert!(!runner::answered(&line), "{line}");
+    }
+}
+
+/// A fork the CLI or the API refuses before the model answers leaves none of its lines and goes
+/// again as a handoff in the same turn. A stop (the owner's, or for a change of the company's
+/// policy), a refused key or a spent engine is handled as on any run, and so is everything once
+/// the model has answered or the hold is full.
+#[test]
+fn a_refused_cut_is_retried_as_a_handoff_only_before_the_model_answers() {
+    use turn_engine::{Held, HOLD_LINES};
+    let silent = |n: usize| {
+        (
+            "output".to_owned(),
+            json!({"type":"system","subtype":"status","n":n}),
+        )
+    };
+    let answer = (
+        "output".to_owned(),
+        json!({"type":"stream_event","event":{"type":"message_start"}}),
+    );
+    // How a run ends, and whether a fork that ended so goes again.
+    let results: [(Result<(), String>, bool); 11] = [
+        (Ok(()), false),
+        (Err(runner::LIMITED.into()), false),
+        (Err(runner::UPSTREAM_ERROR.into()), false),
+        (Err("API Error: 529 overloaded_error".into()), false),
+        (Err(runner::KEY_REFUSED.into()), false),
+        (Err(runner::STOPPED.into()), false),
+        (Err(crate::hooks::TEAM_POLICY_CHANGED.into()), false),
+        (Err("API Error: 400 prompt is too long".into()), true),
+        (Err("No conversation found with session ID: s".into()), true),
+        (Err("No message found with message.uuid of: x".into()), true),
+        (Err(runner::FORK_REFUSED.into()), true),
+    ];
+    for (result, refused) in &results {
+        for stopped in [false, true] {
+            for (lines, answered) in [(0, false), (3, false), (HOLD_LINES + 1, false), (3, true)] {
+                let case = format!("{result:?} stopped={stopped} lines={lines} {answered}");
+                let mut sent: Vec<_> = (0..lines).map(silent).collect();
+                if answered {
+                    sent.push(answer.clone());
+                }
+                let mut held = Held::new(true);
+                let mut passed = Vec::new();
+                for line in sent.clone() {
+                    passed.extend(held.pass(line));
+                }
+                let early = answered || lines > HOLD_LINES;
+                assert_eq!(passed.len(), if early { sent.len() } else { 0 }, "{case}");
+                let retry = held.retry(result, stopped);
+                assert_eq!(retry, *refused && !stopped && !early, "{case}");
+                if !retry {
+                    passed.extend(held.rest());
+                    assert_eq!(passed, sent, "{case}");
+                }
+            }
+        }
+    }
+    // A run that is no fork passes each line on as it comes and never goes again.
+    let mut plain = Held::new(false);
+    assert_eq!(plain.pass(silent(0)), vec![silent(0)]);
+    assert!(!plain.retry(&Err(runner::FORK_REFUSED.into()), false));
+    assert!(plain.rest().is_empty());
+}
+
+/// Only this computer's own CLI, outside a sandbox, is handed a cut. Anywhere else the fork is
+/// refused before anything starts.
+#[tokio::test]
+async fn a_cut_runs_only_on_this_computers_cli() {
+    use crate::api_bridge::Protocol;
+    use runner::Route;
+    let nodes = [
+        node::Node::Here,
+        node::Node::Sandbox("run".into(), None),
+        node::Node::Desktop("desk".into(), None, None),
+    ];
+    let routes = [
+        Some(Route::Cli),
+        Some(Route::Api(Protocol::Anthropic)),
+        Some(Route::Api(Protocol::OpenAi)),
+        Some(Route::Api(Protocol::Responses)),
+        Some(Route::Gemini),
+        None,
+    ];
+    for route in routes {
+        for node in &nodes {
+            let dispatch = match route {
+                Some(route) => node::Dispatch::Local(route),
+                None => node::Dispatch::Desktop("desk", None, None),
+            };
+            assert_eq!(
+                turn_engine::cut_runs_here(&dispatch, node),
+                route == Some(Route::Cli) && node.sandbox().is_none(),
+                "{route:?} {}",
+                node.sandbox().is_some()
+            );
+        }
+    }
+
+    let a = crate::solo_app();
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project");
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    let choice = bot_config::ModelChoice::default();
+    let session = "5d0e3b52-4c55-4a37-9a4a-1f1b5a4b6c7d";
+    let fork = Some((
+        "0f5e6c1a-2b3d-4e8f-9a0b-1c2d3e4f5a6b",
+        "7a8b9c0d-1e2f-4a3b-8c4d-5e6f7a8b9c0d",
+    ));
+    let launch = |provider, resume_id| runner::Launch {
+        app: &a,
+        bot_id: Some("b"),
+        provider,
+        project: project.to_str().unwrap(),
+        prompt: "ask",
+        connector_directory: None,
+        resume_id,
+        access: runner::Access::Full,
+        choice: &choice,
+        vendor: None,
+        lease: None,
+        permission_prompt: false,
+        redact: Vec::new(),
+        vault_keys: Default::default(),
+        managed_project: Some(&project),
+        review: false,
+        traded: None,
+        keep_awake: false,
+        workspaces: dir.path(),
+        data: &data,
+        origins: &[],
+        profile: &a.profile,
+        run: None,
+        scoped_desktop_profile: None,
+        team_desktop: false,
+        plan_mode: false,
+        compact_mode: false,
+    };
+    // The turn engine plans a fork again as a handoff before it sends it to a desktop or a
+    // sandbox; an ordinary resume goes there as it is.
+    crate::init_db(&a.db()).unwrap();
+    for (i, node) in nodes.iter().enumerate() {
+        for cut in [None, fork] {
+            let turn = turn_engine::ClaimedTurn {
+                plan: bot_workbench::RunPlan {
+                    resume_id: Some(session.into()),
+                    fork: cut.map(|(at, id)| (at.into(), id.into())),
+                    ..Default::default()
+                },
+                asked: String::new(),
+                in_room: false,
+                access: runner::Access::Full,
+                bot_access: runner::Access::Full,
+                connectors: None,
+                computer_use: false,
+                managed: None,
+                choice: bot_config::ModelChoice::default(),
+                blocked: None,
+                company: false,
+                plan_mode: false,
+                compact_mode: false,
+                keep_awake: false,
+                traded: None,
+                backup: Vec::new(),
+                isolated_desktop: false,
+                computer: None,
+                desktop_owner: None,
+                team_author: None,
+                language: "en",
+            };
+            let mut fresh = None;
+            let here = launch("claude", Some(session));
+            assert!(turn
+                .dispatch("t", "b", node, &here, false, &mut fresh)
+                .is_ok());
+            let case = format!("node {i}, fork {}", cut.is_some());
+            assert_eq!(
+                fresh.is_some(),
+                cut.is_some() && !matches!(node, node::Node::Here),
+                "{case}"
+            );
+            if let Some(plan) = fresh {
+                assert!(plan.resume_id.is_none() && plan.fork.is_none(), "{case}");
+            }
+        }
+    }
+
+    let execute: tool_proxy::Executor = Arc::new(|_, _| Box::pin(async { Ok(json!({})) }));
+    let (tx, _said) = tokio::sync::mpsc::channel(8);
+    let (_stop, stop) = watch::channel(false);
+    let refused = Err(runner::FORK_REFUSED.to_owned());
+    let desktop = node::Dispatch::Desktop("desk", None, None);
+    assert_eq!(
+        desktop
+            .run(
+                "t",
+                "b",
+                launch("claude", Some(session)),
+                None,
+                false,
+                fork,
+                "en",
+                &execute,
+                stop.clone(),
+                tx.clone(),
+            )
+            .await,
+        refused
+    );
+    // Neither another engine, a run with no session to cut, Claude Code's HTTP route, a team's
+    // sandbox nor a review. This computer's CLI goes on to start (which no unit test does).
+    for (provider, resume, route, run, review) in [
+        ("codex", Some(session), Route::Cli, None, false),
+        ("claude", None, Route::Cli, None, false),
+        (
+            "claude",
+            Some(session),
+            Route::Api(Protocol::Anthropic),
+            None,
+            false,
+        ),
+        ("claude", Some(session), Route::Cli, Some("run"), false),
+        ("claude", Some(session), Route::Cli, None, true),
+        ("claude", Some(session), Route::Cli, None, false),
+    ] {
+        let here = run.is_none() && !review && resume.is_some() && provider == "claude";
+        let result = runner::run_local(
+            runner::Launch {
+                run,
+                review,
+                ..launch(provider, resume)
+            },
+            route,
+            None,
+            fork,
+            stop.clone(),
+            tx.clone(),
+        )
+        .await;
+        let case = format!("{provider} {route:?} {run:?} {review}");
+        if here && route == Route::Cli {
+            assert_eq!(
+                result,
+                Err("Engines never start in unit tests".into()),
+                "{case}"
+            );
+        } else {
+            assert_eq!(result, refused, "{case}");
+        }
+    }
+    // Nor a team's run on this computer's own sign-in, which never resumes the owner's sessions.
+    assert_eq!(
+        runner::run_local(
+            runner::Launch {
+                scoped_desktop_profile: Some(runner::ScopedDesktopProfile::Machine {
+                    profile: &a.profile,
+                    codex_auth_store: None,
+                }),
+                team_desktop: true,
+                ..launch("claude", Some(session))
+            },
+            Route::Cli,
+            None,
+            fork,
+            stop.clone(),
+            tx.clone(),
+        )
+        .await,
+        refused
+    );
+    // Nor Codex's warm app server.
+    let tools = json!([]);
+    let warm = runner::WarmTurn {
+        bot_id: "b",
+        task: "t",
+        tools: &tools,
+        execute: &execute,
+    };
+    assert_eq!(
+        runner::run_local(
+            launch("codex", Some(session)),
+            Route::Cli,
+            Some(warm),
+            fork,
+            stop.clone(),
+            tx.clone()
+        )
+        .await,
+        refused
+    );
+}
+
 #[test]
 fn failover_error_classifier_covers_transient_and_rejects_permanent_errors() {
     // Rate-limited / quota cases -> "limited"

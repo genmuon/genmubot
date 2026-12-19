@@ -2567,4 +2567,4 @@ fn save_session(dir: Option<&Path>, id: &str, turns: &[Turn]) -> Result<(), Stri
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
