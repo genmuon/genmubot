@@ -11,13 +11,20 @@ pub(super) fn open_file(s: &mut State, bot: String, id: String, name: String) {
 /// A Bot's link to a file in its folder, as Codex and Claude write them: the full path, a
 /// `file://` one, or a path from the folder, maybe with `:12` or `#L12` after it. It opens as the
 /// library's files do, or downloads; anything else is not a file of a Bot's.
+struct ResolvedBotFile {
+    bot: String,
+    path: String,
+    line: Option<(u32, u32)>,
+}
+
 pub(super) fn open_bot_file(s: &mut State, link: &str, from: Option<&str>) -> bool {
-    let Some((bot, path)) = bot_file(s, link, from) else {
+    let Some(ResolvedBotFile { bot, path, line }) = bot_file_with_line(s, link, from) else {
         return false;
     };
     let name = path.rsplit('/').next().unwrap_or(&path).to_owned();
     if crate::attachments::file_kind(&name).is_some() {
         open(s, Request::WorkspaceFile { bot, path, name });
+        s.content_line = line;
     } else {
         s.dispatch(Action::Download(DownloadTarget::Workspace {
             bot,
@@ -43,18 +50,77 @@ fn plain(path: &str) -> String {
     }
 }
 
-fn bot_file(s: &State, link: &str, from: Option<&str>) -> Option<(String, String)> {
-    // `notes.md:12`, `notes.md:12:3` or `notes.md#L12`: the file, whatever line it points at.
-    // Taken off first, or `notes.md` would read as a scheme.
-    let mut bare = link.split('#').next()?;
+fn parse_line_token(raw: &str) -> Option<u32> {
+    let trimmed = raw.trim();
+    let without_prefix = trimmed
+        .strip_prefix('L')
+        .or_else(|| trimmed.strip_prefix('l'))
+        .unwrap_or(trimmed);
+    let digits_end = without_prefix
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(without_prefix.len());
+    if digits_end == 0 {
+        return None;
+    }
+    let rest = &without_prefix[digits_end..];
+    if !rest.is_empty() {
+        let col = rest
+            .strip_prefix('C')
+            .or_else(|| rest.strip_prefix('c'))
+            .or_else(|| rest.strip_prefix(':'))?;
+        if col.is_empty() || !col.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+    }
+    without_prefix[..digits_end]
+        .parse::<u32>()
+        .ok()
+        .filter(|&n| n >= 1)
+}
+
+pub(crate) fn parse_fragment_lines(fragment: &str) -> Option<(u32, u32)> {
+    let fragment = fragment.trim();
+    if fragment.is_empty() {
+        return None;
+    }
+    if let Some((left, right)) = fragment.split_once('-') {
+        let start = parse_line_token(left)?;
+        let end = parse_line_token(right)?;
+        Some((start.min(end), start.max(end)))
+    } else {
+        let line = parse_line_token(fragment)?;
+        Some((line, line))
+    }
+}
+
+fn bot_file_with_line(s: &State, link: &str, from: Option<&str>) -> Option<ResolvedBotFile> {
+    // `notes.md:12`, `notes.md:12:3`, `notes.md#L12`, or `notes.md#L12-L30`: resolve the file
+    // while preserving any cited 1-based line or line range.
+    let (before_hash, fragment) = match link.split_once('#') {
+        Some((head, tail)) => (head, Some(tail)),
+        None => (link, None),
+    };
+    let mut bare = before_hash;
+    let mut stripped_numbers: Vec<u32> = Vec::new();
     for _ in 0..2 {
-        if let Some((file, line)) = bare.rsplit_once(':')
-            && !line.is_empty()
-            && line.bytes().all(|b| b.is_ascii_digit())
+        if let Some((file, num)) = bare.rsplit_once(':')
+            && !num.is_empty()
+            && num.bytes().all(|b| b.is_ascii_digit())
         {
+            if let Ok(parsed_num) = num.parse::<u32>() {
+                stripped_numbers.push(parsed_num);
+            }
             bare = file;
         }
     }
+    // In `path:42`, `stripped_numbers` is `[42]`. In `path:42:10`, `:10` is stripped first and
+    // `:42` second, so the last stripped entry is the target line number.
+    let colon_line = stripped_numbers
+        .last()
+        .copied()
+        .filter(|&n| n >= 1)
+        .map(|n| (n, n));
+    let target_line = fragment.and_then(parse_fragment_lines).or(colon_line);
     let parsed = url::Url::parse(bare);
     let (path, host) = match &parsed {
         // The file is on the backend. An authority is part of a Windows UNC path.
@@ -102,7 +168,11 @@ fn bot_file(s: &State, link: &str, from: Option<&str>) -> Option<(String, String
             path.trim_start_matches("./").to_owned(),
         )
     };
-    crate::composition::workspace_path(&path, false).then_some((bot, path))
+    crate::composition::workspace_path(&path, false).then_some(ResolvedBotFile {
+        bot,
+        path,
+        line: target_line,
+    })
 }
 
 pub fn open(s: &mut State, request: Request) {
@@ -123,6 +193,7 @@ pub fn open(s: &mut State, request: Request) {
     s.source_preview = mail;
     s.image_region = image;
     s.content = Some(request);
+    s.content_line = None;
     s.content_link = None;
     super::popout::show(s, "content");
 }
@@ -130,6 +201,7 @@ pub fn open(s: &mut State, request: Request) {
 pub fn close(s: &mut State) {
     s.panel = super::bot_details::take_library_preview(s).then(|| "bot-settings".into());
     s.content = None;
+    s.content_line = None;
     s.content_status = None;
     s.content_link = None;
     s.image_region = None;
@@ -313,12 +385,29 @@ fn pane(s: &State, k: &Kit, placement: Option<(&str, [f32; 2])>) -> El {
                     )
                     .children(item.and_then(|item| super::connector_widget::team_mark(item, k))),
             ),
-        None => super::reader::bar("content-header").child(super::reader::title(
-            s,
-            k,
-            "content-title",
-            title,
-        )),
+        None => {
+            let line_badge = s.content_line.map(|(start, end)| {
+                let label = if start == end {
+                    format!("L{start}")
+                } else {
+                    format!("L{start}–L{end}")
+                };
+                row()
+                    .key("content-line-badge")
+                    .px(7.0)
+                    .py(2.0)
+                    .radius(crate::theme::radius::PILL)
+                    .fill(crate::theme::accent_wash(k, crate::theme::well_fill(k)))
+                    .child(
+                        text(label)
+                            .font(font(k, 12.0, 600.0).mono())
+                            .color(k.c.text_accent),
+                    )
+            });
+            super::reader::bar("content-header")
+                .child(super::reader::title(s, k, "content-title", title))
+                .children(line_badge)
+        }
     }
     .children(
         inline

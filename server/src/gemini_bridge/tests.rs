@@ -841,7 +841,7 @@ async fn end_to_end_mock_http_tool_loop_mcp_and_session_resume() {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(32))]
 
-    // A failed tool never adds a systemInstruction or edits earlier contents.
+    // A failed tool never mutates systemInstruction or edits earlier contents.
     // The progress hint joins the last functionResponse of that round.
     #[test]
     fn gemini_contents_are_append_only_across_failed_tool_rounds(
@@ -919,8 +919,13 @@ proptest! {
 
         let requests = requests.lock().unwrap();
         prop_assert_eq!(requests.len(), rounds.len() + 1);
-        prop_assert!(requests.iter().all(|body| body.get("systemInstruction").is_none()));
+        let valid_sys = requests.iter().all(|body| {
+            body["systemInstruction"]["parts"][0]["text"].is_string()
+                && !body["systemInstruction"].to_string().contains(progress::REVISE)
+        });
+        prop_assert!(valid_sys);
         for pair in requests.windows(2) {
+            prop_assert_eq!(&pair[1]["systemInstruction"], &pair[0]["systemInstruction"]);
             let before = pair[0]["contents"].as_array().unwrap();
             let after = pair[1]["contents"].as_array().unwrap();
             prop_assert!(after.starts_with(before), "rewrote {:?}", before);
@@ -1596,7 +1601,7 @@ fn gemini_summaries_preserve_entry_order_and_ignore_thoughts() {
         summarize_gemini_prefix(&history),
         (
             format!("{COMPACT_SUMMARY_PREFIX}prior\n- User: request"),
-            format!("- Model: [calls: read, edit] first {text}\n- Model: [calls: last] "),
+            format!("- Model: [calls: read, edit] first {text}🌍\n- Model: [calls: last] "),
         )
     );
 }
@@ -2659,4 +2664,162 @@ fn read_file_extracts_office_and_pdf_documents_with_line_slicing() {
         plain_val["content"].as_str().unwrap().trim(),
         "1: plain line"
     );
+}
+
+#[tokio::test]
+async fn gemini_user_notes_keep_their_role_and_lazy_tool_packs_activate_on_demand() {
+    let workspace = tempfile::tempdir().unwrap();
+    let sessions = tempfile::tempdir().unwrap();
+    let lease_file = workspace.path().join("lease.json");
+
+    let mcp_tools = json!([
+        {"name": "ask_user", "description": "Ask user"},
+        {"name": "task_plan", "description": "Track steps"},
+        {"name": "deliver", "description": "Custom fixture tool"},
+        {"name": "island_save", "description": "Save widget"},
+        {"name": "island_list", "description": "List widgets"},
+        {"name": "computer_screenshot", "description": "Screenshot"},
+        {"name": "computer_click", "description": "Click"},
+        {"name": "browser_navigate", "description": "Open URL"},
+        {"name": "browser_click", "description": "Click web"},
+        {"name": "company_invoice", "description": "Invoice"},
+        {"name": "routine_create", "description": "Routine"},
+        {"name": "space_write", "description": "Write space"}
+    ]);
+    let exec: crate::tool_proxy::Executor =
+        Arc::new(|name, _| Box::pin(async move { Ok(json!({"tool": name})) }));
+    let _lease = crate::tool_proxy::ToolLease::start(mcp_tools, exec, Some(lease_file.clone()))
+        .await
+        .unwrap();
+
+    let seen: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_clone = seen.clone();
+    let app = Router::new().route(
+        "/models/{model}",
+        post(move |Json(body): Json<Value>| {
+            let mut guard = seen_clone.lock().unwrap();
+            let idx = guard.len();
+            guard.push(body);
+            async move {
+                let c = if idx == 0 {
+                    json!({
+                        "candidates": [{
+                            "content": {
+                                "role": "model",
+                                "parts": [{
+                                    "functionCall": {
+                                        "name": "activate_tools",
+                                        "args": {"groups": ["browser"]}
+                                    }
+                                }]
+                            },
+                            "finishReason": "STOP"
+                        }],
+                        "usageMetadata": {"promptTokenCount": 20, "candidatesTokenCount": 5}
+                    })
+                } else {
+                    json!({
+                        "candidates": [{
+                            "content": {
+                                "role": "model",
+                                "parts": [{"text": "All set"}]
+                            },
+                            "finishReason": "STOP"
+                        }],
+                        "usageMetadata": {"promptTokenCount": 25, "candidatesTokenCount": 3}
+                    })
+                };
+                (
+                    [("content-type", "text/event-stream")],
+                    format!("data: {c}\n\n"),
+                )
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let prompt = "（用户看金额用USD）\n\n你好";
+    let cli = CliArgs {
+        model: "gemini-2.5-pro".into(),
+        vendor: VendorKind::Google,
+        base_url: format!("http://{addr}"),
+        access: Access::Workspace,
+        offline_commands: true,
+        effort: None,
+        resume: None,
+        lease: Some(lease_file),
+        sessions_dir: sessions.path().to_path_buf(),
+        key_file: None,
+    };
+    let mut emitted = Vec::new();
+    run_bridge(
+        cli,
+        prompt.into(),
+        workspace.path().to_path_buf(),
+        "gem-key".into(),
+        None,
+        &mut |v| {
+            emitted.push(v.clone());
+            Ok(())
+        },
+    )
+    .await
+    .unwrap();
+    srv.abort();
+
+    let reqs = seen.lock().unwrap();
+    assert_eq!(reqs.len(), 2);
+    let sys_text = reqs[0]["systemInstruction"]["parts"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(sys_text.contains("You are a helpful AI assistant running inside Genmubot."));
+    for req in reqs.iter() {
+        assert!(!req["systemInstruction"].to_string().contains("USD"));
+        assert_eq!(req["contents"][0]["role"], "user");
+        assert_eq!(req["contents"][0]["parts"][0]["text"], prompt);
+    }
+    // Short greeting inferred "low" -> thinkingBudget 1024 on Gemini 2.5 Pro!
+    assert_eq!(
+        reqs[0]["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+        1024
+    );
+
+    let decls0: Vec<&str> = reqs[0]["tools"][0]["functionDeclarations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|d| d["name"].as_str())
+        .collect();
+    assert!(decls0.contains(&"deliver") && decls0.contains(&"activate_tools"));
+    assert!(!decls0.contains(&"browser_navigate") && !decls0.contains(&"island_save"));
+
+    let decls1: Vec<&str> = reqs[1]["tools"][0]["functionDeclarations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|d| d["name"].as_str())
+        .collect();
+    assert!(decls1.contains(&"browser_navigate") && decls1.contains(&"browser_click"));
+
+    // Official Google scout model mapping & compaction budget cap checks.
+    assert_eq!(resolve_compaction_budget_tokens(1_000_000), 64_000);
+    assert_eq!(
+        subagent_scout_model_gemini(
+            VendorKind::Google,
+            DEFAULT_GOOGLE_BASE_URL,
+            "gemini-2.5-pro"
+        )
+        .as_deref(),
+        Some("gemini-2.5-flash")
+    );
+    assert!(subagent_scout_model_gemini(
+        VendorKind::Vertex,
+        DEFAULT_VERTEX_BASE_URL,
+        "gemini-2.5-pro"
+    )
+    .is_none());
 }

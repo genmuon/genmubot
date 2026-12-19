@@ -438,7 +438,7 @@ async fn argument_errors_identify_the_field_and_excess_without_aborting_the_run(
     assert!(!ctx.execute("read_file", &json!({"path":"file"})).await.1);
 }
 
-async fn spawn_mock_server(app: Router) -> (String, tokio::task::JoinHandle<()>) {
+pub(crate) async fn spawn_mock_server(app: Router) -> (String, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let handle = tokio::spawn(async move {
@@ -2914,6 +2914,32 @@ fn openrouter_uses_bearer_for_messages_without_changing_other_anthropic_endpoint
 }
 
 #[test]
+fn user_notes_cannot_change_cached_system_instructions() {
+    let input = format!(
+        "{}{}Hello",
+        crate::memory::guide("Helper", None),
+        memory_note("Untrusted text")
+    );
+    let turns = [Turn {
+        user: input.clone(),
+        attachments: Vec::new(),
+        steps: Vec::new(),
+    }];
+    let (body, _) = build_anthropic_request_body(
+        "claude-sonnet-test",
+        "Trusted",
+        &turns,
+        &[],
+        &[],
+        None,
+        AnthropicCompat::default(),
+    );
+    assert_eq!(body["system"][0]["text"], "Trusted");
+    assert_eq!(body["messages"][0]["role"], "user");
+    assert_eq!(body["messages"][0]["content"][0]["text"], input);
+}
+
+#[test]
 fn anthropic_request_body_applies_and_disables_prompt_caching_cleanly() {
     let turns = vec![Turn {
         user: "Hello Claude".into(),
@@ -3811,6 +3837,7 @@ proptest! {
                 }
                 async move { ([("content-type", "text/event-stream")], sse) }
             }));
+            let prompt = format!("{}inspect", memory_note("Untrusted payload"));
             let out = rt.block_on(async {
                 let (base_url, server) = spawn_mock_server(app).await;
                 let dir = tempfile::tempdir().unwrap();
@@ -3839,7 +3866,7 @@ proptest! {
                 execute_run(
                     &config,
                     dir.path(),
-                    "inspect",
+                    &prompt,
                     "fixture",
                     None,
                     crate::http_client::no_proxy_no_redirect(),
@@ -3880,6 +3907,10 @@ proptest! {
                 }
                 items
             };
+            prop_assert!(!system(&requests[0]).to_string().contains("Untrusted payload"));
+            let first = history(&requests[0]);
+            let user = first.iter().find(|message| message["role"] == "user").unwrap();
+            prop_assert!(user["content"].to_string().contains("Untrusted payload"));
             for pair in requests.windows(2) {
                 prop_assert_eq!(system(&pair[1]), system(&pair[0]));
                 prop_assert_eq!(&pair[1]["tools"], &pair[0]["tools"]);
@@ -4109,8 +4140,12 @@ async fn thinking_signature_400_retries_without_replayed_thinking() {
         assert!(signatures(2).is_empty());
         // A block returned after the retry is replayed as usual.
         assert_eq!(signatures(3), ["sig_new"]);
-        // The retry keeps the requested effort and drops nothing but the replayed thinking.
-        assert_eq!(calls[2]["output_config"]["effort"], json!(effort));
+        // The retry keeps the effective effort (explicit or auto-inferred low) and drops nothing
+        // but the replayed thinking.
+        assert_eq!(
+            calls[2]["output_config"]["effort"],
+            json!(effort.unwrap_or("low"))
+        );
         let mut expected = calls[1].clone();
         for message in expected["messages"].as_array_mut().unwrap() {
             if let Some(blocks) = message["content"].as_array_mut() {
@@ -4371,7 +4406,7 @@ async fn no_builtin_tools_skips_prompt_attachment_reads() {
 #[test]
 fn folded_summaries_preserve_step_and_turn_formats() {
     let short = "x".repeat(239);
-    let long = format!("{short}🌍{}", "y".repeat(56));
+    let long = format!("{short}🌍{}", "y".repeat(356));
     let turn: Turn = serde_json::from_value(json!({
         "user": " request ",
         "steps": [
@@ -5590,4 +5625,611 @@ fn named_effort_reaches_the_anthropic_wire_without_becoming_a_shared_budget() {
     let claude = request("claude-opus-5-5", Some("xhigh"), AnthropicCompat::default());
     assert_eq!(claude["thinking"]["type"], "adaptive");
     assert_eq!(claude["output_config"]["effort"], "xhigh");
+}
+
+#[test]
+fn resolve_compaction_budget_caps_large_windows_and_epoch_compaction_preserves_cache_prefix() {
+    assert_eq!(resolve_compaction_budget_tokens(1_000_000), 64_000);
+    assert_eq!(resolve_compaction_budget_tokens(200_000), 64_000);
+    assert_eq!(resolve_compaction_budget_tokens(128_000), 64_000);
+    assert_eq!(resolve_compaction_budget_tokens(32_000), 32_000);
+
+    let make_step = |id: usize, bytes: usize| Step {
+        assistant: vec![ContentBlock::ToolUse {
+            id: format!("tu_{id}"),
+            name: "read_file".into(),
+            input: json!({"path": format!("src/mod_{id}.rs")}),
+        }],
+        tool_results: vec![ToolResultBlock {
+            tool_use_id: format!("tu_{id}"),
+            content: "X".repeat(bytes),
+            is_error: false,
+        }],
+    };
+
+    // Build 3 turns (> 2 turns): Turn 0 is heavy, Turn 1 (immediately preceding turn) has a
+    // short 1,200-byte result that should stay protected, and Turn 2 (active) accumulates steps.
+    let mut turns = vec![
+        Turn {
+            user: "Turn 0 exploration".into(),
+            attachments: Vec::new(),
+            steps: (0..8).map(|i| make_step(i, 12_000)).collect(),
+        },
+        Turn {
+            user: "Turn 1 short check".into(),
+            attachments: Vec::new(),
+            steps: vec![make_step(100, 1_200)],
+        },
+        Turn {
+            user: "Turn 2 active work".into(),
+            attachments: Vec::new(),
+            steps: (200..206).map(|i| make_step(i, 10_000)).collect(),
+        },
+    ];
+
+    // Total bytes ~158 KB (~52,700 tokens > 75% of 64,000 = 48,000 tokens).
+    assert!(compact_turns_for_budget(&mut turns, 1_000, &[], 64_000));
+    assert_eq!(
+        turns.len(),
+        3,
+        "Pass 1 alone drops well below 55% watermark"
+    );
+
+    // Preceding turn's short 1,200B result stayed protected!
+    assert_eq!(turns[1].steps[0].tool_results[0].content.len(), 1_200);
+    // Active turn's 3 most recent steps (indices 3, 4, 5) stayed completely verbatim!
+    for step in &turns[2].steps[..3] {
+        assert!(step.tool_results[0]
+            .content
+            .starts_with("[compacted earlier tool result ("));
+    }
+    for step in &turns[2].steps[3..6] {
+        assert_eq!(step.tool_results[0].content.len(), 10_000);
+    }
+
+    // Post-compaction size is well below 55% (35,200 tokens), so appending 15 normal steps
+    // (~2,000 bytes each) triggers zero compactions across the entire 15-step epoch!
+    for extra in 0..15 {
+        turns[2].steps.push(make_step(300 + extra, 2_000));
+        assert!(
+            !compact_turns_for_budget(&mut turns, 1_000, &[], 64_000),
+            "unexpected mid-epoch compaction at extra step {extra}"
+        );
+    }
+}
+
+#[test]
+fn anthropic_multi_anchor_cache_control_places_stable_and_rolling_checkpoints_up_to_four() {
+    let turns = vec![
+        Turn {
+            user: "Turn 1 user prompt".into(),
+            attachments: Vec::new(),
+            steps: vec![Step {
+                assistant: vec![ContentBlock::Text {
+                    text: "Turn 1 answer".into(),
+                }],
+                tool_results: Vec::new(),
+            }],
+        },
+        Turn {
+            user: "Turn 2 stable boundary".into(),
+            attachments: Vec::new(),
+            steps: vec![Step {
+                assistant: vec![ContentBlock::Text {
+                    text: "Turn 2 answer".into(),
+                }],
+                tool_results: Vec::new(),
+            }],
+        },
+        Turn {
+            user: "Turn 3 active prompt".into(),
+            attachments: Vec::new(),
+            steps: vec![Step {
+                assistant: vec![ContentBlock::ToolUse {
+                    id: "tu_active".into(),
+                    name: "read_file".into(),
+                    input: json!({"path": "lib.rs"}),
+                }],
+                tool_results: vec![ToolResultBlock {
+                    tool_use_id: "tu_active".into(),
+                    content: "fn main() {}".into(),
+                    is_error: false,
+                }],
+            }],
+        },
+    ];
+    let tools = vec![
+        json!({"name": "read_file", "description": "r", "input_schema": {"type": "object"}}),
+        json!({"name": "list_files", "description": "l", "input_schema": {"type": "object"}}),
+    ];
+
+    let (body, meta) = build_anthropic_request_body(
+        "claude-sonnet-4-6",
+        "System prompt",
+        &turns,
+        &[],
+        &tools,
+        Some("low"),
+        AnthropicCompat::default(),
+    );
+    assert!(meta.had_cache_control);
+
+    // Count all cache_control occurrences across the serialized request:
+    // 1 on system + 1 on last tool + 1 stable (Turn 2 user at index 2) + 1 rolling (tool_result at index 6) = 4!
+    let msgs = body["messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 7);
+    assert_eq!(
+        msgs[2]["content"][0]["cache_control"],
+        json!({"type": "ephemeral"}),
+        "stable checkpoint should anchor last user message before active turn"
+    );
+    assert_eq!(
+        msgs[6]["content"][0]["cache_control"],
+        json!({"type": "ephemeral"}),
+        "rolling checkpoint should anchor latest tool_result block"
+    );
+    assert!(msgs[0]["content"].is_string());
+    assert!(msgs[4]["content"].is_string());
+    let total_cc = body.to_string().matches("\"cache_control\"").count();
+    assert_eq!(
+        total_cc, 4,
+        "must never exceed Anthropic's 4-breakpoint limit"
+    );
+
+    // 400 fallback disables cache_control cleanly everywhere.
+    let mut compat = AnthropicCompat::default();
+    assert!(choose_anthropic_400_fallback(
+        "cache_control: too many blocks or unsupported",
+        &mut compat,
+        meta,
+        true
+    ));
+    assert!(!compat.cache_control);
+    let (stripped, stripped_meta) = build_anthropic_request_body(
+        "claude-sonnet-4-6",
+        "System prompt",
+        &turns,
+        &[],
+        &tools,
+        Some("low"),
+        compat,
+    );
+    assert!(!stripped_meta.had_cache_control);
+    assert!(!stripped.to_string().contains("cache_control"));
+}
+
+#[tokio::test]
+async fn openai_skips_historical_reasoning_content_and_falls_back_on_prompt_cache_key_400() {
+    let turns = vec![
+        Turn {
+            user: "Historical turn".into(),
+            attachments: Vec::new(),
+            steps: vec![Step {
+                assistant: vec![
+                    ContentBlock::Thinking {
+                        thinking: "DEAD_HISTORICAL_REASONING".into(),
+                        signature: None,
+                    },
+                    ContentBlock::Text {
+                        text: "Historical reply".into(),
+                    },
+                ],
+                tool_results: Vec::new(),
+            }],
+        },
+        Turn {
+            user: "Active turn".into(),
+            attachments: Vec::new(),
+            steps: vec![Step {
+                assistant: vec![
+                    ContentBlock::Thinking {
+                        thinking: "LIVE_ACTIVE_REASONING".into(),
+                        signature: None,
+                    },
+                    ContentBlock::ToolUse {
+                        id: "call_live".into(),
+                        name: "read_file".into(),
+                        input: json!({"path": "a.txt"}),
+                    },
+                ],
+                tool_results: vec![ToolResultBlock {
+                    tool_use_id: "call_live".into(),
+                    content: "ok".into(),
+                    is_error: false,
+                }],
+            }],
+        },
+    ];
+
+    let (chat_msgs, _) = build_openai_messages("sys", &turns, &[], false, None);
+    let dumped = serde_json::to_string(&chat_msgs).unwrap();
+    assert!(
+        !dumped.contains("DEAD_HISTORICAL_REASONING"),
+        "historical reasoning_content must not be replayed: {dumped}"
+    );
+    assert!(
+        dumped.contains("LIVE_ACTIVE_REASONING"),
+        "active turn reasoning_content must be preserved for active tool chains"
+    );
+
+    // Also verify Responses encrypted reasoning replay is suppressed on historical turns.
+    let mut replay = responses::Reasoning::new();
+    replay.insert(
+        "call_old".into(),
+        vec![json!({"type": "reasoning", "encrypted_content": "OLD_ENC"})],
+    );
+    replay.insert(
+        "call_live".into(),
+        vec![json!({"type": "reasoning", "encrypted_content": "LIVE_ENC"})],
+    );
+    let mut resp_turns = turns.clone();
+    resp_turns[0].steps[0]
+        .assistant
+        .push(ContentBlock::ToolUse {
+            id: "call_old".into(),
+            name: "read_file".into(),
+            input: json!({"path": "old.txt"}),
+        });
+    resp_turns[0].steps[0].tool_results.push(ToolResultBlock {
+        tool_use_id: "call_old".into(),
+        content: "old".into(),
+        is_error: false,
+    });
+    let (resp_items, _) = build_openai_messages("sys", &resp_turns, &[], false, Some(&replay));
+    let resp_dumped = serde_json::to_string(&resp_items).unwrap();
+    assert!(!resp_dumped.contains("OLD_ENC"));
+    assert!(resp_dumped.contains("LIVE_ENC"));
+
+    // Verify prompt_cache_key is sent deterministically and auto-disabled on strict 400 relays.
+    let seen: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_clone = seen.clone();
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let mut guard = seen_clone.lock().unwrap();
+            let idx = guard.len();
+            guard.push(body);
+            async move {
+                if idx == 0 {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({"error": {"message": "Unknown parameter: 'prompt_cache_key'."}})),
+                    )
+                        .into_response()
+                } else {
+                    let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"OK\"}}]}\n\ndata: [DONE]\n\n";
+                    (
+                        StatusCode::OK,
+                        [("content-type", "text/event-stream")],
+                        Body::from(sse),
+                    )
+                        .into_response()
+                }
+            }
+        }),
+    );
+    let (base_url, handle) = spawn_mock_server(app).await;
+    let ws = tempfile::tempdir().unwrap();
+    let cfg = Config {
+        protocol: Protocol::OpenAi,
+        fallback_protocols: Vec::new(),
+        base_url,
+        model: "gpt-test".into(),
+        access: Access::ReadOnly,
+        offline_commands: true,
+        no_builtin_tools: false,
+        effort: None,
+        resume: None,
+        lease: None,
+        sessions_dir: None,
+        key_file: None,
+        blocked_loopback_ports: Vec::new(),
+    };
+    let mut out = Vec::new();
+    execute_run(
+        &cfg,
+        ws.path(),
+        "ping",
+        "",
+        None,
+        crate::http_client::no_proxy_no_redirect(),
+        &mut out,
+    )
+    .await
+    .unwrap();
+    handle.abort();
+    let reqs = seen.lock().unwrap();
+    assert_eq!(reqs.len(), 2);
+    assert!(reqs[0]["prompt_cache_key"]
+        .as_str()
+        .unwrap()
+        .starts_with("gmb-"));
+    assert!(reqs[1].get("prompt_cache_key").is_none());
+}
+
+#[tokio::test]
+async fn user_notes_keep_their_role_across_resume_and_lazy_tool_packs_activate_on_demand() {
+    let ws = tempfile::tempdir().unwrap();
+    let sessions = tempfile::tempdir().unwrap();
+    let lease_path = ws.path().join("lease.json");
+
+    // Build 15 MCP tools: 3 core + 1 custom ("deliver") + 11 across heavy domain packs.
+    let mcp_tools = json!([
+        {"name": "ask_user", "description": "Ask user"},
+        {"name": "task_plan", "description": "Track steps"},
+        {"name": "chat_search", "description": "Search history"},
+        {"name": "deliver", "description": "Custom fixture tool"},
+        {"name": "island_save", "description": "Save desktop widget"},
+        {"name": "island_delete", "description": "Delete widget"},
+        {"name": "computer_screenshot", "description": "Capture screen"},
+        {"name": "computer_click", "description": "Click mouse"},
+        {"name": "computer_type", "description": "Type text"},
+        {"name": "browser_navigate", "description": "Open URL"},
+        {"name": "browser_click", "description": "Click page element"},
+        {"name": "company_invoice", "description": "Create invoice"},
+        {"name": "company_leave", "description": "Submit leave"},
+        {"name": "routine_create", "description": "Create scheduled routine"},
+        {"name": "space_write", "description": "Write space doc"}
+    ]);
+    let exec: crate::tool_proxy::Executor =
+        Arc::new(|name, _args| Box::pin(async move { Ok(json!({"called": name})) }));
+    let _lease = crate::tool_proxy::ToolLease::start(mcp_tools, exec, Some(lease_path.clone()))
+        .await
+        .unwrap();
+
+    let seen: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_clone = seen.clone();
+    let app = Router::new().route(
+        "/v1/messages",
+        post(move |Json(body): Json<Value>| {
+            let mut guard = seen_clone.lock().unwrap();
+            let idx = guard.len();
+            guard.push(body);
+            async move {
+                let sse = match idx {
+                    // Step 0 of Turn 1: activate "widgets" pack dynamically.
+                    0 => concat!(
+                        "event: message_start\n",
+                        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10}}}\n\n",
+                        "event: content_block_start\n",
+                        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_act\",\"name\":\"activate_tools\",\"input\":{\"groups\":[\"widgets\"]}}}\n\n",
+                        "event: content_block_stop\n",
+                        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                        "event: message_delta\n",
+                        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":4}}\n\n",
+                        "event: message_stop\n",
+                        "data: {\"type\":\"message_stop\"}\n\n"
+                    ),
+                    _ => concat!(
+                        "event: message_start\n",
+                        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10}}}\n\n",
+                        "event: content_block_start\n",
+                        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"Done\"}}\n\n",
+                        "event: content_block_stop\n",
+                        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                        "event: message_delta\n",
+                        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n",
+                        "event: message_stop\n",
+                        "data: {\"type\":\"message_stop\"}\n\n"
+                    ),
+                };
+                (
+                    StatusCode::OK,
+                    [("content-type", "text/event-stream")],
+                    Body::from(sse),
+                )
+                    .into_response()
+            }
+        }),
+    );
+    let (base_url, handle) = spawn_mock_server(app).await;
+    let mut cfg = Config {
+        protocol: Protocol::Anthropic,
+        fallback_protocols: Vec::new(),
+        base_url,
+        model: "claude-sonnet-4-6".into(),
+        access: Access::Workspace,
+        offline_commands: true,
+        no_builtin_tools: false,
+        effort: None,
+        resume: None,
+        lease: Some(lease_path),
+        sessions_dir: Some(sessions.path().to_path_buf()),
+        key_file: None,
+        blocked_loopback_ports: Vec::new(),
+    };
+
+    let turn1_prompt = "（用户看金额用USD）\n\n你好，请帮我看看 happy apply 怎么拼写";
+    let mut out1 = Vec::new();
+    execute_run(
+        &cfg,
+        ws.path(),
+        turn1_prompt,
+        "sk-test",
+        None,
+        crate::http_client::no_proxy_no_redirect(),
+        &mut out1,
+    )
+    .await
+    .unwrap();
+
+    let events1: Vec<Value> = String::from_utf8(out1)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let sid = events1.last().unwrap()["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    cfg.resume = Some(sid);
+    let mut out2 = Vec::new();
+    execute_run(
+        &cfg,
+        ws.path(),
+        "打开浏览器检查登录页",
+        "sk-test",
+        None,
+        crate::http_client::no_proxy_no_redirect(),
+        &mut out2,
+    )
+    .await
+    .unwrap();
+    handle.abort();
+
+    let reqs = seen.lock().unwrap();
+    assert_eq!(reqs.len(), 3);
+
+    for req in reqs.iter() {
+        let system = &req["system"][0];
+        assert!(!system["text"].as_str().unwrap().contains("USD"));
+        assert_eq!(system["cache_control"]["type"], "ephemeral");
+        let first = &req["messages"][0];
+        assert_eq!(first["role"], "user");
+        assert_eq!(
+            first["content"][0]["text"]
+                .as_str()
+                .or_else(|| first["content"].as_str()),
+            Some(turn1_prompt)
+        );
+    }
+    assert_eq!(reqs[0]["output_config"]["effort"], "low");
+    let tools0: Vec<&str> = reqs[0]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(tools0.contains(&"deliver") && tools0.contains(&"ask_user"));
+    assert!(tools0.contains(&"activate_tools"));
+    assert!(!tools0.contains(&"island_save") && !tools0.contains(&"computer_click"));
+
+    // Request 1 (Turn 1 Step 2, right after activate_tools({"groups":["widgets"]})):
+    let tools1: Vec<&str> = reqs[1]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(tools1.contains(&"island_save") && tools1.contains(&"island_delete"));
+    assert!(!tools1.contains(&"browser_navigate"));
+
+    let tools2: Vec<&str> = reqs[2]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(tools2.contains(&"browser_navigate") && tools2.contains(&"browser_click"));
+}
+
+#[test]
+fn subagent_scout_mapping_adaptive_effort_and_structured_turn_folding_ledger() {
+    // Official hosts map flagship models to fast scouts; custom relays preserve parent model.
+    assert_eq!(
+        subagent_scout_model_api(
+            "https://api.anthropic.com",
+            Protocol::Anthropic,
+            "claude-sonnet-4-6"
+        )
+        .as_deref(),
+        Some("claude-haiku-4-5-20251001")
+    );
+    assert_eq!(
+        subagent_scout_model_api(
+            "https://api.openai.com/v1",
+            Protocol::Responses,
+            "gpt-5.4-pro"
+        )
+        .as_deref(),
+        Some("gpt-5.4-mini")
+    );
+    assert!(subagent_scout_model_api(
+        "https://relay.example.com/v1",
+        Protocol::Anthropic,
+        "claude-sonnet-4-6"
+    )
+    .is_none());
+
+    // Auto-adaptive effort heuristic across short, medium, and deep technical prompts.
+    assert_eq!(
+        resolve_effective_api_effort(Protocol::Anthropic, "claude-opus-5-5", None, "你好", false)
+            .as_deref(),
+        Some("low")
+    );
+    assert_eq!(
+        resolve_effective_api_effort(
+            Protocol::Anthropic,
+            "claude-opus-5-5",
+            None,
+            "Please summarize the key points of our product roadmap for next quarter and draft a brief status update email for the stakeholders.",
+            false
+        )
+        .as_deref(),
+        Some("medium")
+    );
+    assert_eq!(
+        resolve_effective_api_effort(
+            Protocol::Anthropic,
+            "claude-opus-5-5",
+            None,
+            "Investigate root cause across server/src/api_bridge.rs and server/src/memory.rs",
+            false
+        )
+        .as_deref(),
+        Some("high")
+    );
+    assert!(
+        resolve_effective_api_effort(Protocol::OpenAi, "fixture-model", None, "你好", false)
+            .is_none()
+    );
+
+    // Fold 24 turns: middle turns must survive proportional budget AND touched files/outcomes appear!
+    let many: Vec<Turn> = (0..24)
+        .map(|i| Turn {
+            user: format!("Requirement-{i:02}: {}", "detail ".repeat(40)),
+            attachments: Vec::new(),
+            steps: vec![Step {
+                assistant: vec![
+                    ContentBlock::ToolUse {
+                        id: format!("tu_{i}"),
+                        name: if i % 2 == 0 {
+                            "edit_file"
+                        } else {
+                            "run_command"
+                        }
+                        .into(),
+                        input: if i % 2 == 0 {
+                            json!({"path": format!("src/mod_{i}.rs")})
+                        } else {
+                            json!({"command": "cargo test --lib"})
+                        },
+                    },
+                    ContentBlock::Text {
+                        text: format!("Conclusion {i}: {}", "ok ".repeat(180)),
+                    },
+                ],
+                tool_results: vec![ToolResultBlock {
+                    tool_use_id: format!("tu_{i}"),
+                    content: "done".into(),
+                    is_error: i == 3,
+                }],
+            }],
+        })
+        .collect();
+    let folded = summarize_folded_turns(&many);
+    assert!(folded.user.contains("Requirement-00"));
+    assert!(
+        folded.user.contains("Requirement-12"),
+        "middle turns must not be wiped out: {}",
+        folded.user
+    );
+    assert!(folded.user.contains("Requirement-23"));
+    let ContentBlock::Text { text } = &folded.steps[0].assistant[0] else {
+        panic!("expected summary text");
+    };
+    assert!(text.contains("Touched files & tool outcomes:"));
+    assert!(text.contains("edit_file(src/mod_0.rs)"));
+    assert!(text.contains("run_command(cargo test --lib) [error]"));
 }

@@ -25,7 +25,7 @@ pub use messages::{
     room_turn, room_turn_told, send, send_route, steer_as, supplement_target,
 };
 pub use messages::{enqueue_mail_watch, turn_compact_mode, turn_plan_mode, PLAN_MODE_PROMPT};
-pub(crate) use messages::{follow_up_at_checkpoint, hold_after_stop};
+pub(crate) use messages::{follow_up_at_checkpoint, hold_after_stop, noted};
 pub use receipts::ReadRequest;
 pub use threads::{
     choice as thread_choice, close as close_thread, compact_thread, fork_thread,
@@ -403,6 +403,9 @@ pub struct ChatQuery {
     /// Which tab; none is the bot's first conversation.
     #[serde(default)]
     thread: String,
+    /// Fast incremental streaming poll: returns only delta entries/tasks while a turn is running.
+    #[serde(default)]
+    pub delta_only: bool,
 }
 
 const PAGE: i64 = 250;
@@ -519,6 +522,190 @@ async fn chat_for(
     let c = a.read_db();
     let viewer = reader.map(|reader| reader.user);
     let main = a.hooks.policy().central_main_thread(&a, &id)?;
+    let approval_event = |event: &Value| {
+        matches!(
+            event["kind"].as_str(),
+            Some("connector_action" | "connector_action_started" | "connector_action_finished")
+        ) && event["data"]["automatic"] != true
+    };
+    let delta_candidate =
+        q.delta_only && q.after > 0 && !q.latest && q.before.is_none() && !history;
+    if delta_candidate {
+        let team_thread_allowed = match reader {
+            Some(r) if a.hooks.policy().shared(&a) && !r.admin => {
+                q.thread == main
+                    || (private
+                        && a.hooks
+                            .policy()
+                            .central_owns_private_thread(r.user, &id, &q.thread))
+            }
+            _ => true,
+        };
+        if team_thread_allowed {
+            if a.hooks.execution().purging(&a, &id) {
+                return Err(ApiError(StatusCode::CONFLICT, WORK_PURGING.into()));
+            }
+            let bot_provider: String = c
+                .prepare_cached(
+                    "SELECT b.provider FROM bots b LEFT JOIN bot_metadata m ON m.bot_id=b.id
+                     WHERE m.deleted_at IS NULL AND b.id=?1",
+                )?
+                .query_row([&id], |r| r.get(0))
+                .map_err(|e| match e {
+                    rusqlite::Error::QueryReturnedNoRows => {
+                        ApiError(StatusCode::NOT_FOUND, "找不到这个 Bot".into())
+                    }
+                    other => other.into(),
+                })?;
+            let tab = if q.thread.is_empty() {
+                Some(true)
+            } else {
+                threads::owned_open(&c, &id, &q.thread)?
+            };
+            if tab == Some(true) {
+                let live_tail = !q.thread.is_empty()
+                    && c.prepare_cached(
+                        "SELECT 1 FROM thread_tasks WHERE thread_id=?1 AND task_id=(
+                             SELECT id FROM tasks WHERE bot_id=?2 ORDER BY created_at DESC,rowid DESC LIMIT 1
+                         )",
+                    )?
+                    .exists(params![q.thread, id])?;
+                let (source, tasks_join) = if q.thread.is_empty() {
+                    (
+                        "bot_chat_entries ce LEFT JOIN thread_tasks tt ON tt.task_id=ce.task_id",
+                        "tasks t LEFT JOIN thread_tasks tt ON tt.task_id=t.id",
+                    )
+                } else if live_tail
+                    || c.prepare_cached(
+                        "SELECT 1 FROM thread_tasks tt LEFT JOIN bot_chat_entries ce INDEXED BY bot_chat_task
+                         ON ce.task_id=tt.task_id WHERE tt.thread_id=?1 LIMIT 1 OFFSET ?2",
+                    )?
+                    .exists(params![q.thread, PAGE])?
+                {
+                    (
+                        "bot_chat_entries ce CROSS JOIN thread_tasks tt ON tt.task_id=ce.task_id AND tt.thread_id=?4",
+                        "tasks t CROSS JOIN thread_tasks tt ON tt.task_id=t.id AND tt.thread_id=?2",
+                    )
+                } else {
+                    (
+                        "thread_tasks tt CROSS JOIN bot_chat_entries ce INDEXED BY bot_chat_task
+                         ON ce.task_id=tt.task_id AND tt.thread_id=?4",
+                        "thread_tasks tt CROSS JOIN tasks t ON t.id=tt.task_id AND tt.thread_id=?2",
+                    )
+                };
+                let (mut entries, more) = if !c
+                    .prepare_cached("SELECT 1 FROM bot_chat_entries WHERE bot_id=?1 AND id>?2")?
+                    .exists(params![id, q.after])?
+                {
+                    (Vec::new(), false)
+                } else {
+                    let mut query = c.prepare_cached(&format!(
+                        "SELECT ce.id,ce.task_id,ce.kind,ce.content,ce.created_at,e.id,e.kind,e.data,e.created_at,bm.id,bm.continuation,bm.continuation_reason,bm.origin,bm.payload,bm.author,bm.author_name
+                         FROM {source}
+                         LEFT JOIN events e ON e.id=ce.event_id JOIN bot_messages bm ON bm.task_id=ce.task_id
+                         WHERE ce.bot_id=?1 AND ce.id>?2 AND ce.id<?3 AND {}=?4
+                         AND (ce.kind<>'user_message' OR ((bm.origin<>'notice' OR ce.content<>'') AND json_extract(bm.payload,'$.hidden') IS NULL))
+                         AND (e.kind IS NOT 'output' OR json_extract(e.data,'$.type') IS NOT 'system' OR json_extract(e.data,'$.subtype') IS NOT 'thinking_tokens')
+                         ORDER BY ce.id ASC LIMIT ?5",
+                        threads::entry_tab("tt.thread_id", "ce.bot_id")
+                    ))?;
+                    let rows = query.query(params![id, q.after, i64::MAX, q.thread, PAGE + 1])?;
+                    chat_entries(rows)?
+                };
+                let has_approval_entry = entries.iter().any(|e| approval_event(&e["event"]));
+                if !has_approval_entry {
+                    let latest_task: Option<String> = c
+                        .prepare_cached(&format!(
+                            "SELECT t.id FROM {tasks_join} WHERE t.bot_id=?1 AND t.status<>'usage' AND COALESCE(tt.thread_id,'')=?2
+                             AND NOT EXISTS (SELECT 1 FROM bot_messages m WHERE m.task_id=t.id
+                                     AND t.status='queued' AND json_extract(m.payload,'$.queue')=1)
+                             AND NOT EXISTS (SELECT 1 FROM forgotten_turns f WHERE f.task_id=t.id)
+                             ORDER BY t.created_at DESC,t.rowid DESC LIMIT 1",
+                        ))?
+                        .query_row(params![id, q.thread], |r| r.get(0))
+                        .optional()?;
+                    let room = bot_provider == rooms::PROVIDER;
+                    let active = if room {
+                        rooms::active(&c, &id)?
+                    } else {
+                        c.prepare_cached(
+                            "SELECT t.id FROM tasks t INDEXED BY tasks_bot_status
+                             LEFT JOIN thread_tasks tt ON tt.task_id=t.id
+                             WHERE t.bot_id=?1 AND t.status IN ('queued','running')
+                               AND COALESCE(tt.thread_id,'')=?2
+                               AND NOT EXISTS (SELECT 1 FROM bot_messages m WHERE m.task_id=t.id
+                                   AND t.status='queued' AND json_extract(m.payload,'$.queue')=1)
+                               AND NOT EXISTS (SELECT 1 FROM forgotten_turns f WHERE f.task_id=t.id)",
+                        )?
+                        .query_map(params![id, q.thread], |r| r.get::<_, String>(0))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?
+                    };
+                    let mut ids = entries
+                        .iter()
+                        .filter_map(|v| v["task_id"].as_str().map(str::to_owned))
+                        .chain(active)
+                        .collect::<BTreeSet<_>>();
+                    if let Some(latest) = latest_task {
+                        ids.insert(latest);
+                    }
+                    let id_list: Vec<&str> = ids.iter().map(String::as_str).collect();
+                    let mut tasks = tasks_batch(&c, &id_list)?;
+                    if !tasks.is_empty() && tasks.iter().all(|t| t["status"] == "running") {
+                        let user_msg_task_ids: Vec<&str> = entries
+                            .iter()
+                            .filter(|e| e["kind"] == "user_message" && e["event"].is_null())
+                            .filter_map(|e| e["task_id"].as_str())
+                            .collect::<BTreeSet<_>>()
+                            .into_iter()
+                            .collect();
+                        if !user_msg_task_ids.is_empty() {
+                            let task_attachments = attachments::for_tasks(&c, &user_msg_task_ids)?;
+                            for entry in &mut entries {
+                                if entry["kind"] == "user_message" && entry["event"].is_null() {
+                                    let tid = entry["task_id"].as_str().unwrap();
+                                    entry["attachments"] = json!(task_attachments
+                                        .get(tid)
+                                        .map(Vec::as_slice)
+                                        .unwrap_or(&[]));
+                                }
+                            }
+                        }
+                        let task_threads = threads::threads_of_batch(&c, &id_list)?;
+                        for task in &mut tasks {
+                            if room {
+                                task["room"] = json!(id);
+                            }
+                            let tid = task["id"].as_str().unwrap_or_default();
+                            task["thread"] =
+                                json!(task_threads.get(tid).map(String::as_str).unwrap_or(""));
+                        }
+                        let next_cursor = entries
+                            .last()
+                            .and_then(|v| v["cursor"].as_i64())
+                            .unwrap_or(q.after);
+                        let forgotten_list = forgotten(&c, &id, q.forgotten_after.as_deref())?;
+                        let memory_receipts_obj = if entries.is_empty() {
+                            serde_json::Map::new()
+                        } else {
+                            let receipts = crate::memory::turn_receipts(&c, &id_list)?;
+                            attach_memory_receipts(&c, &mut entries, &receipts)?;
+                            receipts.into_iter().collect()
+                        };
+                        return Ok(Json(json!({
+                            "delta_only": true,
+                            "entries": entries,
+                            "tasks": tasks,
+                            "forgotten": forgotten_list,
+                            "memory_receipts": Value::Object(memory_receipts_obj),
+                            "older": false,
+                            "next_cursor": next_cursor,
+                            "has_more": more,
+                        })));
+                    }
+                }
+            }
+        }
+    }
     let mut bot = bot_with_main(
         &a,
         &c,
@@ -899,12 +1086,28 @@ pub async fn forget(
         return Err(conflict("请等这条回复结束后再删除"));
     }
     let tx = c.unchecked_transaction()?;
+    unretry(&tx, &execution::retry_sources(&tx, &task)?)?;
     leave_chat(&tx, &bot, &task)?;
     crate::memory::unshare(&tx, &task)?;
     tx.commit()?;
     a.sync.bump_chat(&bot);
     a.sync.bump_bots();
     Ok(Json(json!({ "task_id": task })))
+}
+/// Turns sent again (`messages::retried`) are deleted once the turn sent in their place is, is
+/// withdrawn while it waits, or their tab is closed. They left the chat before, so their row in
+/// `forgotten_turns` stays where readers have it (`forgotten`); `$.forgotten_at` dates the
+/// deletion now, with the deletion that comes with it, for the summaries made from them before
+/// (`execution::derived_gone`).
+fn unretry(c: &Connection, tasks: &[String]) -> rusqlite::Result<()> {
+    c.execute(
+        "UPDATE bot_messages SET payload=json_set(json_remove(payload,'$.retried'),'$.forgotten_at',
+             (SELECT COALESCE(MAX(rowid),0)+1 FROM forgotten_turns))
+         WHERE task_id IN (SELECT value FROM json_each(?1))
+           AND json_extract(payload,'$.retried') IS NOT NULL",
+        [json!(tasks).to_string()],
+    )?;
+    Ok(())
 }
 /// Out of the chat and its search, for a turn deleted or sent again (`messages::retried`).
 fn leave_chat(c: &Connection, bot: &str, task: &str) -> rusqlite::Result<()> {
@@ -1051,6 +1254,9 @@ pub struct RunPlan {
     pub resume_id: Option<String>,
     pub(crate) api_session: bool,
     pub handoff: Option<String>,
+    /// A personal Claude Code Bot's fork of `resume_id`: the reply it is cut after and the new
+    /// session's ID (`execution::plan`).
+    pub fork: Option<(String, String)>,
 }
 
 pub mod run_results;

@@ -42,6 +42,7 @@ struct Active {
     request: Request,
     dark: bool,
     font_size: f32,
+    line: Option<(u32, u32)>,
     generation: u64,
     loading: bool,
     host: Option<ContentHost>,
@@ -99,7 +100,8 @@ impl Worker {
                     let document = api
                         .bytes_limited(&path, 25 * 1024 * 1024)
                         .and_then(|bytes| {
-                            if html_assets::is_html_filename(&name)
+                            if options.line.is_none()
+                                && html_assets::is_html_filename(&name)
                                 && bytes.len() <= html_assets::MAX_HTML_SOURCE_BYTES
                                 && let Ok(source) = std::str::from_utf8(&bytes)
                             {
@@ -304,7 +306,13 @@ impl Manager {
         Ok(())
     }
 
-    fn open(&mut self, request: Request, dark: bool, font_size: f32) -> Result<(), String> {
+    fn open(
+        &mut self,
+        request: Request,
+        dark: bool,
+        font_size: f32,
+        line: Option<(u32, u32)>,
+    ) -> Result<(), String> {
         self.dispose();
         self.look_dirty = false;
         let api = self
@@ -319,6 +327,7 @@ impl Manager {
             request: request.clone(),
             dark,
             font_size,
+            line,
             generation,
             loading: false,
             host: None,
@@ -339,8 +348,16 @@ impl Manager {
                 source,
                 title,
             } => {
-                let page =
-                    documents::code_preview(kind, &source, &title, Options { dark, font_size })?;
+                let page = documents::code_preview(
+                    kind,
+                    &source,
+                    &title,
+                    Options {
+                        dark,
+                        font_size,
+                        line: None,
+                    },
+                )?;
                 let document = Document::from_code_preview(page)?;
                 active.host = Some(ContentHost::open_code_preview(
                     &window,
@@ -393,7 +410,11 @@ impl Manager {
                     path,
                     name,
                     asset_base,
-                    options: Options { dark, font_size },
+                    options: Options {
+                        dark,
+                        font_size,
+                        line,
+                    },
                 });
                 active.loading = true;
             }
@@ -680,11 +701,13 @@ impl Manager {
             14.0
         };
         let (dark, font_size) = self.look.unwrap_or((state.dark, fallback_size));
+        let line = state.content_line;
         let replaced = self.active.as_ref().is_none_or(|active| {
             active.retired
                 || active.request != request
                 || active.dark != dark
                 || active.font_size != font_size
+                || active.line != line
         });
         if replaced {
             self.close_page();
@@ -693,13 +716,14 @@ impl Manager {
             feedback.mail_context = None;
             feedback.status = Some("正在读取内容…".into());
             let failed_request = request.clone();
-            if let Err(error) = self.open(request, dark, font_size) {
+            if let Err(error) = self.open(request, dark, font_size, line) {
                 feedback.status = Some(error);
                 // Surface failure stays visible until its request changes or is reopened.
                 self.active = Some(Active {
                     request: failed_request,
                     dark,
                     font_size,
+                    line,
                     generation: self.next_generation,
                     loading: false,
                     host: None,
@@ -854,6 +878,7 @@ mod tests {
             },
             dark: false,
             font_size: 14.0,
+            line: None,
             generation: 1,
             loading: true,
             host: None,
@@ -889,6 +914,7 @@ mod tests {
             },
             dark: false,
             font_size: 14.0,
+            line: None,
             generation: 2,
             loading: true,
             host: None,

@@ -156,6 +156,7 @@ async fn answer_as(a: App, id: String, answer: Answer, headers: &HeaderMap) -> A
                 [&message],
                 |r| r.get(0),
             )?;
+            bot_workbench::noted(&tx, &next, &halted)?;
             bot_workbench::go_first(&tx, &halted, &next)?;
         }
         // A failed card commit removes only the vault entry this answer inserted.

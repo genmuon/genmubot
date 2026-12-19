@@ -263,6 +263,52 @@ fn gpu_lens_shows_its_backdrop_and_leaves_its_sibling_alone() {
 }
 
 #[test]
+fn bookmark_and_rail_share_one_unbroken_lens() {
+    fn rail(_: &State, _: &mut Cx<State>) -> El {
+        el().size(160.0, 110.0)
+            .fill(rgb(0x101828))
+            .child(slot(
+                el().absolute(12.0, 8.0).size(48.0, 94.0).radius(12.0),
+                BOOKMARK_RAIL,
+                Weight::Pill,
+                0.0,
+            ))
+            .child(
+                el().absolute(42.0, 39.0)
+                    .size(82.0, 32.0)
+                    .radius(12.0)
+                    .mark(BOOKMARK_TAB)
+                    .fill(rgb(0xff0000)),
+            )
+            // A later row is still retracting while the pointer moves back up.
+            .child(
+                el().absolute(42.0, 71.0)
+                    .size(24.0, 32.0)
+                    .radius(12.0)
+                    .mark(BOOKMARK_TAB)
+                    .fill(rgb(0xff0000)),
+            )
+    }
+    let gpu = Gpu::headless();
+    for scale in [1, 2] {
+        let frame = render(&gpu, &mut Liquid::default(), rail, true, scale as f32);
+        let sample = |x, y| pixel(&frame, 160 * scale, x * scale, y * scale)[1];
+        let inside = sample(34, 55);
+        // A second card paints its red fallback or a vertical rim at x=60.
+        for x in 46..105 {
+            assert!(
+                inside.abs_diff(sample(x, 55)) < 16,
+                "seam at {x} on {scale}x"
+            );
+        }
+        assert!(
+            inside > sample(100, 15) + 20,
+            "only the active row should extend"
+        );
+    }
+}
+
+#[test]
 fn glass_without_backdrop_falls_back_to_light_sheet_instead_of_dark_charcoal() {
     const SIZE: (u32, u32) = (240, 160);
     let gpu = Gpu::headless();

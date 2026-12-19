@@ -244,6 +244,27 @@ fn parse_locale_maps(json: &str) -> (HashMap<String, String>, HashMap<String, St
     (lines(&all, "ui").collect(), lines(&all, "server").collect())
 }
 
+fn builtin_overlay_json(language: &str) -> &'static str {
+    match language {
+        "en" => include_str!("i18n/en.json"),
+        "ja" => include_str!("i18n/ja.json"),
+        "zh" => include_str!("i18n/zh.json"),
+        "zh-Hant" => include_str!("i18n/zh-Hant.json"),
+        "ko" => include_str!("i18n/ko.json"),
+        "es" => include_str!("i18n/es.json"),
+        "fr" => include_str!("i18n/fr.json"),
+        "de" => include_str!("i18n/de.json"),
+        "it" => include_str!("i18n/it.json"),
+        "pt" => include_str!("i18n/pt.json"),
+        "ru" => include_str!("i18n/ru.json"),
+        "tr" => include_str!("i18n/tr.json"),
+        "nl" => include_str!("i18n/nl.json"),
+        "pl" => include_str!("i18n/pl.json"),
+        "id" => include_str!("i18n/id.json"),
+        _ => unreachable!("normalized language"),
+    }
+}
+
 /// Opened where it is read: the words it becomes are what stays in memory.
 fn bundled_json(language: &str) -> Cow<'static, str> {
     match language {
@@ -291,7 +312,10 @@ impl Words {
 
     fn load_with_overlays(tag: &str, overlays: &[OverlaySource], pack: Option<&Value>) -> Self {
         let language = language(tag);
-        Self::from_json_with_overlays(language, &bundled_json(language), overlays, pack)
+        let mut all_overlays = Vec::with_capacity(overlays.len() + 1);
+        all_overlays.push(OverlaySource::Static(builtin_overlay_json(language)));
+        all_overlays.extend_from_slice(overlays);
+        Self::from_json_with_overlays(language, &bundled_json(language), &all_overlays, pack)
     }
 
     #[cfg(test)]

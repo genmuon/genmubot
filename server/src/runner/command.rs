@@ -9,7 +9,7 @@ pub(super) const CODEX_QUIET: [&str; 4] = [
     "notify=[]",
 ];
 
-pub(super) fn effective_access(access: Access, plan_mode: bool) -> Access {
+pub fn effective_access(access: Access, plan_mode: bool) -> Access {
     if plan_mode {
         Access::ReadOnly
     } else {
@@ -167,6 +167,38 @@ pub(super) fn adapter_with_plan(
     args.push("--".into());
     args.push(prompt.into());
     Ok((binary, args))
+}
+
+/// Makes Claude Code's `--resume resume_id` a new session `id` holding that one up to and
+/// including the message `at`. The flags go right after the pair, ahead of the prompt the CLI
+/// reads from its arguments or its input.
+pub(super) fn fork_at(
+    args: &mut Vec<String>,
+    resume_id: &str,
+    at: &str,
+    id: &str,
+) -> Result<(), String> {
+    let canonical =
+        |s: &str| uuid::Uuid::parse_str(s).is_ok_and(|u| u.hyphenated().to_string() == s);
+    if !canonical(at) || !canonical(id) {
+        return Err("Invalid session cut".into());
+    }
+    let pair = args
+        .windows(2)
+        .position(|pair| pair[0] == "--resume" && pair[1] == resume_id)
+        .ok_or("Missing session to cut")?;
+    args.splice(
+        pair + 2..pair + 2,
+        [
+            "--resume-session-at",
+            at,
+            "--fork-session",
+            "--session-id",
+            id,
+        ]
+        .map(str::to_owned),
+    );
+    Ok(())
 }
 
 /// A prompt longer than this leaves the command line for the CLI's standard input. Linux refuses
@@ -348,27 +380,89 @@ pub(super) fn other_mcp_servers(config: &str) -> Vec<String> {
         })
         .collect()
 }
+const OWNER_HOST_HIT_TTL: Duration = Duration::from_secs(300);
+const OWNER_HOST_MISS_TTL: Duration = Duration::from_secs(30);
+const OWNER_HOST_CACHE_CAP: usize = 256;
+
+type OwnerHostCache =
+    std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, Vec<String>)>>;
+
+static OWNER_HOST_CACHE: std::sync::OnceLock<OwnerHostCache> = std::sync::OnceLock::new();
+
+pub(super) async fn resolve_owner_host_with<C, F, Fut>(
+    cache: &OwnerHostCache,
+    clock: C,
+    host: &str,
+    lookup: F,
+) -> Vec<String>
+where
+    C: Fn() -> std::time::Instant,
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Vec<String>>,
+{
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return vec![ip.to_string()];
+    }
+    let key = host.to_ascii_lowercase();
+    let now = clock();
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((expires_at, ips)) = guard.get(&key) {
+            if now < *expires_at {
+                return ips.clone();
+            }
+        }
+    }
+    let mut resolved = lookup(host.to_owned()).await;
+    resolved.sort();
+    resolved.dedup();
+    let ttl = if resolved.is_empty() {
+        OWNER_HOST_MISS_TTL
+    } else {
+        OWNER_HOST_HIT_TTL
+    };
+    let finished = clock();
+    let expires_at = finished + ttl;
+    {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= OWNER_HOST_CACHE_CAP {
+            guard.retain(|_, (exp, _)| finished < *exp);
+            if guard.len() >= OWNER_HOST_CACHE_CAP {
+                guard.clear();
+            }
+        }
+        guard.insert(key, (expires_at, resolved.clone()));
+    }
+    resolved
+}
+
 /// Every name and address of the owner's API. It treats a request from this machine as the owner.
 pub(super) async fn owner_hosts<'a>(origins: impl IntoIterator<Item = &'a String>) -> Vec<String> {
-    let names: Vec<String> = origins
+    let mut names: Vec<String> = origins
         .into_iter()
         .filter_map(|origin| {
             let url = reqwest::Url::parse(origin).ok()?;
             Some(url.host_str()?.trim_matches(['[', ']']).to_string())
         })
         .collect();
-    // Looked up together: each run starts only after these are known.
+    names.sort();
+    names.dedup();
+    let cache = OWNER_HOST_CACHE.get_or_init(|| std::sync::Mutex::new(Default::default()));
+    // Looked up together with a process-wide TTL cache so turn 2+ pays zero DNS latency.
     let found = futures_util::future::join_all(names.iter().map(|host| async move {
-        // Known limit: skipped when the lookup fails; the names themselves are still denied.
-        match tokio::time::timeout(
-            Duration::from_secs(2),
-            tokio::net::lookup_host((host.as_str(), 443)),
-        )
+        resolve_owner_host_with(cache, std::time::Instant::now, host, |target| async move {
+            // Known limit: skipped when the lookup fails; the names themselves are still denied.
+            match tokio::time::timeout(
+                Duration::from_secs(2),
+                tokio::net::lookup_host((target.as_str(), 443)),
+            )
+            .await
+            {
+                Ok(Ok(found)) => found.map(|a| a.ip().to_string()).collect(),
+                _ => Vec::new(),
+            }
+        })
         .await
-        {
-            Ok(Ok(found)) => found.map(|a| a.ip().to_string()).collect(),
-            _ => Vec::new(),
-        }
     }))
     .await;
     let mut hosts: Vec<String> = names
@@ -1762,6 +1856,93 @@ mod command_properties {
     use super::*;
     use proptest::prelude::*;
     use std::ffi::OsStr;
+
+    /// The cut goes right after `--resume S`, on Unix before the separator and the prompt, on
+    /// Windows at the end (the prompt is piped in). It is refused without that pair or with an ID
+    /// that is not a canonical UUID, and leaves the arguments as they were.
+    #[test]
+    fn fork_flags_follow_the_resume_pair() {
+        let s = "5d0e3b52-4c55-4a37-9a4a-1f1b5a4b6c7d";
+        let at = "0f5e6c1a-2b3d-4e8f-9a0b-1c2d3e4f5a6b".to_owned();
+        let id = "7a8b9c0d-1e2f-4a3b-8c4d-5e6f7a8b9c0d".to_owned();
+        let cut = [
+            "--resume-session-at",
+            at.as_str(),
+            "--fork-session",
+            "--session-id",
+            id.as_str(),
+        ];
+        let fork = |args: &[&str], at: &str, id: &str| {
+            let mut args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            let before = args.clone();
+            let result = fork_at(&mut args, s, at, id).map(|()| args.clone());
+            if result.is_err() {
+                assert_eq!(args, before);
+            }
+            result
+        };
+        let with = |head: &[&str], tail: &[&str]| -> Vec<String> {
+            head.iter()
+                .chain(&cut)
+                .chain(tail)
+                .map(|a| a.to_string())
+                .collect()
+        };
+        let (_, unix) = adapter("claude", "--resume", Some(s), Access::ReadOnly).unwrap();
+        let unix: Vec<&str> = unix.iter().map(String::as_str).collect();
+        let pair = unix.iter().position(|a| *a == "--resume").unwrap() + 2;
+        // Unix: a prompt equal to `--resume` follows the separator and is not the pair.
+        let mut layout = unix.clone();
+        if !cfg!(windows) {
+            assert_eq!(&layout[pair..], ["--", "--resume"]);
+        } else {
+            layout.extend(["--", "--resume"]);
+        }
+        assert_eq!(
+            fork(&layout, &at, &id),
+            Ok(with(&layout[..pair], &["--", "--resume"]))
+        );
+        // Windows: nothing follows the pair.
+        assert_eq!(
+            fork(&layout[..pair], &at, &id),
+            Ok(with(&layout[..pair], &[]))
+        );
+        // Another session's pair is not the one to cut.
+        assert_eq!(
+            fork(&["-p", "--resume", "other", "--resume", s], &at, &id),
+            Ok(with(&["-p", "--resume", "other", "--resume", s], &[]))
+        );
+        for missing in [
+            &["-p", "--resume", "other", "--", s][..],
+            &["-p", "--", "--resume"],
+            &["-p", s, "--resume"],
+            &[],
+        ] {
+            assert_eq!(
+                fork(missing, &at, &id),
+                Err("Missing session to cut".into()),
+                "{missing:?}"
+            );
+        }
+        let v4 = uuid::Uuid::parse_str(&at).unwrap();
+        for bad in [
+            at.to_uppercase(),
+            v4.simple().to_string(),
+            v4.braced().to_string(),
+            v4.urn().to_string(),
+            format!("{at} "),
+            "--fork-session".into(),
+            String::new(),
+        ] {
+            for (at, id) in [(bad.as_str(), id.as_str()), (at.as_str(), bad.as_str())] {
+                assert_eq!(
+                    fork(&layout, at, id),
+                    Err("Invalid session cut".into()),
+                    "{bad:?}"
+                );
+            }
+        }
+    }
 
     fn prompt_chunk_strategy() -> impl Strategy<Value = String> {
         prop_oneof![

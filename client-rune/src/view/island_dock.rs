@@ -1,7 +1,7 @@
 //! Workbench bookmarks. The shelf owns navigation and metadata edits; HTML stays in ContentHost.
 use super::*;
 use crate::desktop::content::Request;
-use rune::{Phase, TextEdit};
+use rune::{AnimExt, Phase, Spring, TextEdit, Transition};
 use std::{
     cell::Cell,
     collections::{BTreeMap, HashMap},
@@ -29,6 +29,9 @@ pub(crate) use resize::PanelBox;
 pub(super) const RAIL: f32 = 48.0;
 const FLYOUT: f32 = 112.0;
 const STEP: f32 = 32.0;
+const BOUNCE: f32 = 10.0;
+pub(crate) const TAB_OVERLAP: f32 = 18.0;
+pub(crate) const TAB_REACH: f32 = FLYOUT + BOUNCE - RAIL;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Menu {
@@ -1237,15 +1240,129 @@ fn bookmark_mark(_s: &State, k: &Kit, item: &Bookmark<'_>, size: f32) -> El {
     }
 }
 
-/// Only the button grows. The rail and the space beside the conversation stay fixed.
-fn rail_key(s: &State, k: &Kit, key: &str, name: &str, mark: El) -> El {
+/// Keep the hit target independent of the spring, including at the tip of a moving tab.
+fn rail_key(
+    s: &State,
+    k: &Kit,
+    key: &str,
+    name: &str,
+    mark: impl FnOnce(bool) -> El,
+    trailing: impl IntoIterator<Item = El>,
+    counted: bool,
+) -> El {
     let expanded = s.island_dock.flyout.as_deref() == Some(key);
+    let width = if expanded { FLYOUT } else { RAIL };
+    let open = Spring::from_motion(0.29, 0.4);
+    let close = Spring::from_motion(0.21, 0.08);
+    let reduced = s.motion.reduced_motion();
+    // The icon responds on contact. Let the moving edge lead the title
+    // and its scope mark so passing quickly over a row reveals no stray text.
+    let spring = if expanded {
+        open
+    } else if s.island_dock.flyout.is_none() {
+        close
+    } else {
+        Spring::NONE
+    };
+    let contents = if reduced {
+        rune::Anim::INSTANT
+    } else if expanded {
+        open.delay(0.045)
+    } else {
+        spring.into()
+    };
+    // A lifted bookmark already has its own floating surface.
+    let joined = expanded && !s.island_dock.carry.as_ref().is_some_and(|drag| drag.moved);
+    let slide = if reduced {
+        Transition::none()
+    } else {
+        Transition::offset(RAIL - FLYOUT, 0.0)
+            .fade_last(0.01)
+            .springs(rune::SpringPair::new(open, close))
+    };
+    let join = RAIL - TAB_OVERLAP;
+    let face = row()
+        .key("face")
+        .absolute(0.0, 0.0)
+        .size(width, STEP)
+        .animated_changes()
+        .motion(spring)
+        .center_y()
+        .pl(if counted { 4.0 } else { 10.0 })
+        .pr(if expanded { 10.0 } else { 0.0 })
+        .gap(if expanded {
+            7.0
+        } else if counted {
+            1.0
+        } else {
+            2.0
+        })
+        // Only the tongue of the glass travels between rows. Keep it behind
+        // the icons and hand its on-screen position to the compositor.
+        .child(
+            el().key("track")
+                .absolute(join, 0.0)
+                .size(FLYOUT - join + BOUNCE, STEP)
+                .clip_x()
+                .inert()
+                .a11y_hidden()
+                .children(joined.then(|| {
+                    el().key("extension")
+                        .size(FLYOUT - join, STEP)
+                        .radius(crate::theme::radius::LG)
+                        .fill(crate::theme::sheet(s, k))
+                        .mark(crate::liquid::BOOKMARK_TAB)
+                        .matched("island-shelf-tab")
+                        .matched_in_place()
+                        .matched_motion(rune::Curve::tween(
+                            0.17,
+                            rune::Easing::cubic(0.16, 0.8, 0.25, 1.0),
+                        ))
+                        .transition(slide)
+                })),
+        )
+        .child(
+            el().key("glyph")
+                .size(16.0, 16.0)
+                .center()
+                .child(mark(expanded).frame_motion(Spring::from_motion(0.25, 0.48))),
+        )
+        // Keeping this slot mounted gives the title and the scope mark one
+        // moving boundary, even on the first frame of a reversal.
+        .child(
+            row()
+                .key("caption")
+                .frame_motion(contents)
+                .w(0.0)
+                .grow(if expanded { 1.0 } else { 0.0 })
+                .h(STEP)
+                .center_y()
+                .clip_x()
+                .children(expanded.then(|| {
+                    let title = text(name.to_owned())
+                        .key("title")
+                        .font(font(k, 12.0, 500.0))
+                        .color(k.c.text_base)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate();
+                    if reduced {
+                        title.transition(Transition::none())
+                    } else {
+                        title.transition_motion(
+                            rune::Curve::tween(0.11, rune::Easing::EASE_OUT).delay(0.065),
+                            super::parts::fast(),
+                        )
+                    }
+                })),
+        );
     let hover = key.to_owned();
     let focus = key.to_owned();
-    let mut button = row()
+    let button = row()
         .key(key.to_owned())
         .role("button")
         .focusable(true)
+        .help_when_descendant_truncated("face/caption/title", name, None)
         .hover_group()
         .on_hover_change(move |s: &mut State, inside, tx| {
             if inside {
@@ -1253,7 +1370,7 @@ fn rail_key(s: &State, k: &Kit, key: &str, name: &str, mark: El) -> El {
             } else if s.island_dock.flyout.as_ref() == Some(&hover) {
                 s.island_dock.flyout = None;
             }
-            tx.instant();
+            tx.animated();
         })
         .on_focus_change(move |s: &mut State, focused, tx| {
             if focused && tx.focus_visible() {
@@ -1266,33 +1383,11 @@ fn rail_key(s: &State, k: &Kit, key: &str, name: &str, mark: El) -> El {
             }
         })
         .self_start()
-        .size(if expanded { FLYOUT } else { RAIL }, STEP)
-        .center_y()
-        .pl(10.0)
-        .gap(if expanded { 7.0 } else { 4.0 })
+        .size(width, STEP)
+        .frame_motion(rune::Anim::INSTANT)
         .radius(crate::theme::radius::MD)
         .press(k.c.pressed)
-        .children(expanded.then(|| {
-            el().absolute(4.0, 2.0)
-                .size(FLYOUT - 8.0, STEP - 4.0)
-                .radius(crate::theme::radius::SM)
-                .fill(crate::theme::hover_fill(k))
-        }))
-        .child(el().size(16.0, 16.0).center().child(mark));
-    if expanded {
-        button = button
-            .pr(10.0)
-            .fill(crate::theme::sheet(s, k))
-            .shadow(2.0, 8.0, Color::BLACK.alpha(0.12))
-            .child(
-                text(name.to_owned())
-                    .font(font(k, 12.0, 500.0))
-                    .color(k.c.text_base)
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .truncate(),
-            );
-    }
+        .child(face.children(trailing.into_iter().map(|el| el.frame_motion(contents))));
     crate::theme::focus_ring(k, button, crate::theme::radius::MD)
 }
 
@@ -1310,7 +1405,7 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
             },
         )
         .help(tr("恢复挂件"));
-        return crate::theme::surface(restore, s, k, 199).radius(crate::theme::radius::MD);
+        return crate::theme::surface(restore, s, k, 200).radius(crate::theme::radius::MD);
     }
     // Resolve the visible panes once for the entire shelf, not once per bookmark.
     let shown = columns(s);
@@ -1338,7 +1433,6 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
         } else {
             format!("island-bookmark-{id}")
         };
-        let mark = bookmark_mark(s, k, item, if narrow { 16.0 } else { 15.0 });
         let spoken = match item.id {
             BOT => tr("打开 Bot 列表"),
             SPACE => tr("打开资料空间"),
@@ -1352,6 +1446,7 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
                 .key(key_name)
                 .role("button")
                 .focusable(true)
+                .help(item.name.clone())
                 .h(32.0)
                 .px(6.0)
                 .gap(4.0)
@@ -1361,7 +1456,7 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
                 .hover_group()
                 .hover(crate::theme::hover_fill(k))
                 .press(k.c.pressed)
-                .child(mark)
+                .child(bookmark_mark(s, k, item, 16.0))
                 .child(
                     text(item.name.clone())
                         .font(font(k, 12.0, 500.0))
@@ -1390,23 +1485,29 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
             } else {
                 shelf_badge(s, &id, k, false)
             };
-            let mut button = rail_key(s, k, &key_name, &item.name, mark);
-            if compact && item.mail && badge.is_some() {
-                // Reserve 24pt for a tabular 99+ while the name is hidden.
-                button = button.pl(6.0).gap(2.0);
-            }
-            button
-                .children(scope.map(|m| m.color(k.c.text_muted)))
-                .children(badge.map(|b| {
+            // Reserve 24pt for a tabular 99+ while the name is hidden.
+            let counted = compact && item.mail && badge.is_some();
+            let trailing = scope
+                .map(|m| m.color(k.c.text_muted))
+                .into_iter()
+                .chain(badge.map(|b| {
                     if item.mail || item.id == BOT && !compact {
                         b
                     } else {
                         b.size(7.0, 7.0).absolute(22.0, 4.0)
                     }
-                }))
+                }));
+            rail_key(
+                s,
+                k,
+                &key_name,
+                &item.name,
+                |open| bookmark_mark(s, k, item, if open { 19.0 } else { 15.0 }),
+                trailing,
+                counted,
+            )
         }
         .label(spoken)
-        .help(item.name.clone())
         .on_press(move |s: &mut State, tx: &mut rune::Tx| {
             if !gesture::ends_drag(s, &open, tx) {
                 show(s, &open)
@@ -1474,13 +1575,17 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
         k,
         "island-add",
         &tr("新建挂件"),
-        super::icons::hover_glyph(
-            &icons::PLUS,
-            16.0,
-            1.8,
-            [k.c.text_muted, k.c.text_accent],
-            false,
-        ),
+        |open| {
+            super::icons::hover_glyph(
+                &icons::PLUS,
+                if open { 20.0 } else { 16.0 },
+                1.8,
+                [k.c.text_muted, k.c.text_accent],
+                false,
+            )
+        },
+        [],
+        false,
     )
     .label(tr("新建挂件"))
     .on_press(open_new_widget)
@@ -1513,7 +1618,7 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
         .wheel_passes_below();
     let glass = if tucked {
         el().absolute(0.0, 0.0)
-            .size(RAIL + 20.0, h)
+            .size(FLYOUT + BOUNCE + 18.0, h)
             .clip_x()
             .child(glass)
     } else {
@@ -1523,7 +1628,7 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
         // A vertical scroll viewport clips both axes. Only its transparent clip
         // needs room for the flyout; the glass stays at the rail's width.
         let w = if s.island_dock.flyout.is_some() {
-            FLYOUT
+            FLYOUT + BOUNCE
         } else {
             RAIL
         };
@@ -1656,10 +1761,9 @@ fn shelf_badge(s: &State, id: &str, k: &Kit, island_mode: bool) -> Option<El> {
                 } else {
                     unread.to_string()
                 };
-                let compact = !island_mode
-                    && !narrow(s)
-                    && s.island_dock.flyout.as_deref() != Some(&format!("island-bookmark-{id}"));
-                let badge = if compact {
+                // Keep the same number as the rail opens. Growing a second
+                // pill here would push the name out of the moving tab.
+                let badge = if !island_mode && !narrow(s) {
                     text(count)
                         .font(crate::theme::tnum(font(k, 12.0, 600.0)))
                         .color(k.c.text_accent)
@@ -3213,10 +3317,106 @@ mod tests {
     }
 
     #[test]
+    fn desktop_bookmark_springs_out_and_folds_back_without_moving_the_rail() {
+        for reduced in [false, true] {
+            let mut rt = Runtime::new(
+                workbench(),
+                crate::view::view,
+                (1180.0, 800.0),
+                Env::new(false, 1.0),
+            );
+            rt.track_marks = true;
+            rt.set_system_reduced_motion(reduced);
+            rt.frame(0.0);
+            rt.settle_all();
+            rt.frame(0.0);
+            let rail = rt.presented("island-shelf").unwrap().0;
+            let key = "island-bookmark-one";
+            // Measure the piece the glass renderer actually receives, including
+            // its presentation offset, rather than the final hit rectangle.
+            let tab = |rt: &Runtime<State>| {
+                let mut tabs = rt.instances.iter().zip(&rt.marks).filter_map(|(i, &mark)| {
+                    (mark == crate::liquid::BOOKMARK_TAB && i.params[1] == rune::render::KIND_RECT)
+                        .then_some(i.rect)
+                });
+                let first = tabs.next();
+                assert!(tabs.next().is_none(), "two glass tabs (reduced {reduced})");
+                first
+            };
+            let width = |rt: &Runtime<State>| tab(rt).map_or(RAIL, |[x, _, w, _]| x + w - rail[0]);
+            let (x, y) = rt.find(key).unwrap();
+            rt.pointer_move(x, y);
+            rt.frame(0.0);
+            if reduced {
+                assert!(rt.presented("island-bookmark-one/face/caption").unwrap().0[2] > 0.0);
+            }
+            rt.frame(0.05);
+            if reduced {
+                assert_eq!(width(&rt), FLYOUT);
+            } else {
+                assert!(
+                    RAIL < width(&rt) && width(&rt) < FLYOUT,
+                    "width {}",
+                    width(&rt)
+                );
+                let mut peak = width(&rt);
+                for _ in 0..30 {
+                    rt.frame(1.0 / 60.0);
+                    peak = peak.max(width(&rt));
+                    assert_eq!(rt.presented("island-shelf").unwrap().0, rail);
+                }
+                assert!(peak > FLYOUT && peak < FLYOUT + BOUNCE, "{peak}");
+            }
+            rt.settle_all();
+            rt.frame(0.0);
+            assert_eq!(width(&rt), FLYOUT);
+            let start = tab(&rt).unwrap()[1];
+            let (x, y) = rt.find("island-bookmark-two").unwrap();
+            rt.pointer_move(x, y);
+            rt.frame(0.0);
+            rt.frame(1.0 / 30.0);
+            let top = tab(&rt).unwrap()[1];
+            let end = y - STEP / 2.0;
+            if reduced {
+                assert_eq!(top, end);
+            } else {
+                assert!(
+                    top > start && top < end,
+                    "transfer {start} -> {top} -> {end}"
+                );
+            }
+            assert_eq!(width(&rt), FLYOUT);
+            rt.settle_all();
+            rt.frame(0.0);
+            rt.pointer_move(rail[0] + FLYOUT + 30.0, y);
+            rt.frame(0.0);
+            rt.frame(0.05);
+            if !reduced {
+                assert!(
+                    RAIL < width(&rt) && width(&rt) < FLYOUT,
+                    "width {}",
+                    width(&rt)
+                );
+            }
+            rt.settle_all();
+            rt.frame(0.0);
+            assert_eq!(width(&rt), RAIL);
+            assert_eq!(rt.presented("island-shelf").unwrap().0, rail);
+        }
+    }
+
+    #[test]
     fn desktop_bookmark_opens_from_its_flyout_even_on_a_scrolling_shelf() {
-        for count in [0, 36] {
+        let long = "Long calendar title that cannot fit on a bookmark";
+        for (count, title, help_title) in [
+            (0, "日历", None),
+            (36, "日历", None),
+            (0, long, Some(long)),
+            (36, long, Some(long)),
+        ] {
             let mut s = workbench();
             s.fixture = true;
+            s.islands[0]["name"] = json!(title);
             s.islands
                 .extend((0..count).map(|i| json!({"id":format!("extra-{i}"),"name":"Extra"})));
             let mut rt = Runtime::new(s, crate::view::view, (1180.0, 800.0), Env::new(false, 1.0));
@@ -3248,7 +3448,7 @@ mod tests {
                 .into_iter()
                 .find(|e| e.key.as_deref() == Some(key))
                 .and_then(|e| e.help);
-            assert_eq!(help.as_deref(), Some("日历"));
+            assert_eq!(help.as_deref(), help_title, "only clipped titles need help");
             rt.pointer_down(end, y);
             rt.pointer_up(end, y);
             rt.frame(0.0);
@@ -3378,8 +3578,14 @@ mod tests {
         let mut s = workbench();
         s.fixture = true;
         let mut rt = Runtime::new(s, crate::view::view, (1180.0, 800.0), Env::new(false, 1.0));
+        rt.track_marks = true;
         rt.frame(0.0);
         let (x, y) = rt.find("island-bookmark-one").unwrap();
+        rt.pointer_move(x, y);
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        assert!(rt.marks.contains(&crate::liquid::BOOKMARK_TAB));
         let ([_, before, ..], _) = rt.presented("island-bookmark-one").unwrap();
         rt.pointer_down(x, y);
         rt.pointer_move(x, y + 120.0);
@@ -3388,6 +3594,7 @@ mod tests {
         rt.frame(0.0);
         let ([_, after, ..], _) = rt.presented("island-bookmark-one").unwrap();
         assert!(after - before > 100.0, "{before} -> {after}");
+        assert!(!rt.marks.contains(&crate::liquid::BOOKMARK_TAB));
         rt.pointer_up(x, y + 120.0);
     }
 

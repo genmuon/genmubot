@@ -233,6 +233,9 @@ impl Reply<'_> {
                 message["steps"] = plan["steps"].take();
                 message["activity"] = plan["activity"].take();
                 message["run_steps"] = plan["run_steps"].take();
+                if !plan["thinking"].is_null() {
+                    message["thinking"] = plan["thinking"].take();
+                }
             }
             if let Some((_, mut ending)) = ending {
                 message["end_note"] = ending["text"].take();

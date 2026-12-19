@@ -732,7 +732,7 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
                 } else if streaming {
                     el()
                 } else if s.developer {
-                    code.markdown(s, k, message_key)
+                    code.markdown(s, k, message_key, streaming)
                 } else {
                     text(
                         genmubot_widget::reply::fallback(code.source())
@@ -742,7 +742,7 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
                     .color(k.c.text_muted)
                 }
             }
-            Segment::Code(code) => code.markdown(s, k, message_key),
+            Segment::Code(code) => code.markdown(s, k, message_key, streaming),
         });
     }
     body

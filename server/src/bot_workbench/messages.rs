@@ -244,6 +244,15 @@ fn awaits_card(c: &Connection, task: &str) -> rusqlite::Result<bool> {
     )
 }
 
+/// What a turn `t` was doing, for a note on it (`steering_prompt`): the prompt it was sent, `p`,
+/// or its message `m` as shown once a turn its own note names is deleted.
+fn doing(t: &str, p: &str, m: &str) -> String {
+    format!(
+        "CASE WHEN {} THEN {t}.prompt ELSE {p}.prompt END",
+        super::execution::note_gone(m)
+    )
+}
+
 fn running_turn(
     c: &Connection,
     bot: &str,
@@ -253,11 +262,12 @@ fn running_turn(
     let running = c
         .query_row(
             &format!(
-                "SELECT t.id,p.prompt,m.author FROM tasks t JOIN task_execution_prompts p ON p.task_id=t.id
+                "SELECT t.id,{},m.author FROM tasks t JOIN task_execution_prompts p ON p.task_id=t.id
                  JOIN bot_messages m ON m.task_id=t.id WHERE t.bot_id=?1 AND t.status='running'
                  AND m.origin NOT IN ('routine','delegate','pulls','compact')
                  AND NOT EXISTS(SELECT 1 FROM delegations d WHERE d.task_id=t.id AND d.from_bot IS NOT NULL)
                  AND {}=?2",
+                doing("t", "p", "m"),
                 super::threads::of("t.id"),
             ),
             params![bot, thread],
@@ -290,6 +300,19 @@ pub fn supplement_target(
     Ok(approvals::workbench_questions(c, bot, thread, author)?
         .is_empty()
         .then_some(task))
+}
+/// `task` was sent with a note on what `halted` was doing (`steering_prompt`), and so with the turns
+/// that turn's own note named, unless one was deleted by then (`doing`). Deleting any of them
+/// leaves the note out of later runs (`execution::handed_off`).
+pub(crate) fn noted(c: &Connection, task: &str, halted: &str) -> rusqlite::Result<()> {
+    c.execute(
+        "UPDATE bot_messages SET payload=json_set(payload,'$.halted',json((SELECT json_group_array(id)
+             FROM (SELECT ?2 AS id UNION SELECT h.value FROM bot_messages b
+                   JOIN json_each(b.payload,'$.halted') h WHERE b.task_id=?2))))
+         WHERE task_id=?1",
+        params![task, halted],
+    )?;
+    Ok(())
 }
 /// The turn `halted` stopped goes on as `task` at once, ahead of anything that queued behind it.
 pub fn go_first(c: &Connection, halted: &str, task: &str) -> rusqlite::Result<usize> {
@@ -574,7 +597,8 @@ fn enqueue_message(
 }
 /// Retry of a turn that failed, was cut off or was stopped: it leaves the chat for the message
 /// sent in its place, in the same transaction. Unlike a deleted turn it is not forgotten: the mark
-/// keeps its session going (`execution::plan`), so the Bot knows how far it had got. A turn that
+/// keeps its session going (`execution::plan`), so the Bot knows how far it had got, until that
+/// message is deleted, withdrawn while it waits or its tab closed (`super::unretry`). A turn that
 /// was answered is deleted by the app instead (Regenerate), and one already deleted stays deleted.
 pub(super) fn retried(c: &Connection, bot: &str, thread: &str, old: &str) -> rusqlite::Result<()> {
     let marked = c.execute(
@@ -898,6 +922,8 @@ async fn send_as(
                 fields.remove("workbench_guest");
                 fields.remove("handed_off");
                 fields.remove("retried");
+                fields.remove("halted");
+                fields.remove("cut");
                 if let Some(original) = fields.remove("queued_original_content") {
                     fields.insert("content".into(), original);
                 }
@@ -1091,6 +1117,7 @@ async fn send_as(
             retried(&tx, &bot_id, &m.thread, old)?;
         }
         if let Some(halted) = halted {
+            noted(&tx, &task, &halted)?;
             go_first(&tx, &halted, &task)?;
         }
         if let Some(previous) = pull_answer {
@@ -1157,6 +1184,7 @@ fn take_next(
                 WHERE task_id=?1",
         [next, prefix],
     )?;
+    noted(tx, next, active)?;
     go_first(tx, active, next)?;
     Ok(())
 }
@@ -1466,7 +1494,11 @@ pub async fn edit_queued(
             woken = rooms::supplement(&a, &tx, &bot, &task, by)?;
         } else {
             let doing: String = tx.query_row(
-                "SELECT prompt FROM task_execution_prompts WHERE task_id=?1",
+                &format!(
+                    "SELECT {} FROM tasks t JOIN task_execution_prompts p ON p.task_id=t.id
+                     JOIN bot_messages m ON m.task_id=t.id WHERE t.id=?1",
+                    doing("t", "p", "m")
+                ),
                 [target],
                 |row| row.get(0),
             )?;
@@ -1546,6 +1578,7 @@ pub async fn cancel_queued(
         if payload["content"] != cancel.expected {
             return Err(conflict("排队消息已在别处修改，请重新打开。"));
         }
+        super::unretry(&tx, &super::execution::retry_sources(&tx, &task)?)?;
         tx.execute(
             "INSERT INTO forgotten_turns(task_id,bot_id) VALUES(?1,?2)",
             params![task, bot],

@@ -260,7 +260,7 @@ pub fn browser_tool_schemas() -> Vec<Value> {
     vec![
         mcp_tool(
             "browser_navigate",
-            "在隔离的后台虚拟浏览器中打开公开网页，返回最终地址和标题。localhost 指向浏览器所在环境，不能访问执行节点的本地服务。预览优先使用项目已有的部署链接，没有可用链接时说明需要在运行项目的电脑上查看。",
+            "在隔离后台浏览器打开公开网页并返回地址与标题（localhost 无法访问执行节点本地服务）。",
             json!({
                 "type": "object",
                 "required": ["url"],
@@ -268,28 +268,28 @@ pub fn browser_tool_schemas() -> Vec<Value> {
                 "properties": {
                     "url": {
                         "type": "string",
-                        "description": "要打开的 http:// 或 https:// 网址"
+                        "description": "http(s) 网址"
                     }
                 }
             }),
         ),
         mcp_tool(
             "browser_screenshot",
-            "截取后台虚拟浏览器当前页面画面（JPEG）。如果页面未变化则仅返回画面指纹 mark。",
+            "截取后台浏览器当前画面（JPEG）；未变化时仅返回 mark。",
             json!({
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
                     "seen_mark": {
                         "type": "string",
-                        "description": "可选，上次截图返回的 mark，用于去重"
+                        "description": "上次截图 mark（去重用）"
                     }
                 }
             }),
         ),
         mcp_tool(
             "browser_read",
-            "读取后台虚拟浏览器当前页面的标题、正文摘要和可交互元素坐标（0.0~1.0 归一化坐标），便于点击和输入。",
+            "读取当前页面标题、正文摘要及可交互元素归一化坐标（0.0~1.0）。",
             json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -298,7 +298,7 @@ pub fn browser_tool_schemas() -> Vec<Value> {
         ),
         mcp_tool(
             "browser_click",
-            "按归一化坐标（0.0~1.0）点击后台虚拟浏览器页面上的位置。",
+            "按归一化坐标（0.0~1.0）点击后台浏览器页面。",
             json!({
                 "type": "object",
                 "required": ["x", "y"],
@@ -308,41 +308,41 @@ pub fn browser_tool_schemas() -> Vec<Value> {
                         "type": "number",
                         "minimum": 0.0,
                         "maximum": 1.0,
-                        "description": "横向归一化坐标（0.0 为最左，1.0 为最右）"
+                        "description": "横向坐标 0~1"
                     },
                     "y": {
                         "type": "number",
                         "minimum": 0.0,
                         "maximum": 1.0,
-                        "description": "纵向归一化坐标（0.0 为最上，1.0 为最下）"
+                        "description": "纵向坐标 0~1"
                     },
                     "right": {
                         "type": "boolean",
-                        "description": "是否右键点击，默认 false"
+                        "description": "右键（默认 false）"
                     },
                     "count": {
                         "type": "integer",
                         "minimum": 1,
                         "maximum": 3,
-                        "description": "点击次数（1=单击，2=双击），默认 1"
+                        "description": "点击次数（默认 1）"
                     }
                 }
             }),
         ),
         mcp_tool(
             "browser_type",
-            "向后台虚拟浏览器当前焦点输入文字或按下按键（如 Enter、Tab、Escape）。",
+            "向后台浏览器当前焦点输入文字或按键。",
             json!({
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
                     "text": {
                         "type": "string",
-                        "description": "要输入的文本内容"
+                        "description": "输入文本"
                     },
                     "key": {
                         "type": "string",
-                        "description": "可选，要按下的按键（如 Enter、Tab、Backspace、cmd+a）"
+                        "description": "按键（如 Enter、Tab、cmd+a）"
                     }
                 }
             }),

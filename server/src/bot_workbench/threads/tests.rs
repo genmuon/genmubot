@@ -1023,7 +1023,7 @@ async fn compact_thread_enqueues_in_place_resets_session_and_falls_back_cleanly(
         let c = a.db.lock().unwrap();
         c.execute(
             "INSERT INTO tasks(id, bot_id, prompt, status, idempotency_key, created_at)
-             VALUES('t3', 'b', 'Post-compact question three', 'queued', 'k-t3', strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+1 minutes'))",
+             VALUES('t3', 'b', 'Post-compact question three', 'queued', 'k-t3', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
             [],
         )
         .unwrap();

@@ -1805,7 +1805,7 @@ pub fn material(id: u32) -> Option<Material> {
         21 => Material::Frosted(Sheet, 14.0),
         // Widget panes in the dock.
         64..=127 => Material::Frosted(Sheet, 14.0),
-        // One desktop rail at 199. The phone uses 199 for Add and 200 onward for tabs.
+        // Desktop bookmark rail at 199, restore key at 200.
         // Message tools use MESSAGE_TOOLS plus the entry.
         199.. => Material::Frosted(Pill, 11.0),
         _ => return None,
@@ -1936,8 +1936,12 @@ fn glass_face(
     let tint = (s.glass_tint / 100.0).clamp(0.0, 1.0);
     let mut glass = crate::liquid::slot(e.radius(crate::theme::radius::LG), id, weight, tint)
         .effect_data([-1.0, bezel, 0.0, tint]);
-    // Glass.css: the floating keys, bookmarks, and the composer.
-    if matches!(id, 3 | 4 | 19 | 199..MESSAGE_TOOLS) {
+    // The rail's rim and shadow follow the joined outline in the lens itself.
+    if id == crate::liquid::BOOKMARK_RAIL {
+        return glass;
+    }
+    // Glass.css: the floating keys and the composer.
+    if matches!(id, 3 | 4 | 19 | 200..MESSAGE_TOOLS) {
         glass = glass.on_hover_change(move |s: &mut crate::model::State, hovered, tx| {
             s.motion.hover_glass(id, hovered, tx);
         });

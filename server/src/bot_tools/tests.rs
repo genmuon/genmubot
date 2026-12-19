@@ -1816,3 +1816,38 @@ proptest::proptest! {
         proptest::prop_assert_eq!(widgets_for_task(&c, &leaf_task), expected_widgets);
     }
 }
+
+#[test]
+fn slim_mcp_tool_schemas_preserve_required_keywords_and_stay_compact() {
+    let tools = definitions(true, true, true, true);
+    let list = tools.as_array().unwrap();
+    let find_desc = |name: &str| -> &str {
+        list.iter().find(|t| t["name"] == name).unwrap()["description"]
+            .as_str()
+            .unwrap()
+    };
+
+    assert!(find_desc("connector_request").contains("pending_approval"));
+    assert!(find_desc("connector_call").contains("pending_approval"));
+    assert!(find_desc("computer_get_app_state").contains("pending_approval"));
+    assert!(find_desc("computer_run_command").contains("pending_approval"));
+    assert!(find_desc("space_list").contains("[名字](<genmubot-space:mine/路径>)"));
+    assert!(find_desc("island_save").contains("island_guide"));
+
+    let space_write_scope = list
+        .iter()
+        .find(|t| t["name"] == "space_write")
+        .unwrap()
+        .pointer("/inputSchema/properties/scope/description")
+        .and_then(Value::as_str)
+        .unwrap();
+    assert!(space_write_scope.contains("<genmubot-space:company/路径>"));
+    assert!(space_write_scope.contains("pending_approval"));
+
+    let browser = crate::virtual_browser::bridge::browser_tool_schemas();
+    let total_bytes = tools.to_string().len() + json!(browser).to_string().len();
+    assert!(
+        total_bytes < 28 * 1024,
+        "full 53-tool MCP schema bundle should stay compact (< 28 KiB), got {total_bytes} bytes"
+    );
+}

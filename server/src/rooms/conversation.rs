@@ -375,7 +375,7 @@ pub(super) fn turn(
 /// running until then, so the page shows something is happening and Stop can catch it.
 pub fn heard(a: App, room: String, task: String, text: String, reply: Option<i64>) {
     tokio::spawn(async move {
-        let (mut chosen, round) = route(&a, &room, &text, reply);
+        let (mut chosen, round, smart_targeted) = route_with_hint(&a, &room, &text, reply);
         let mut c = a.db.lock().unwrap();
         let room_mode = mode(&c, &room).unwrap_or_else(|_| MODE_AUTO.to_owned());
         let live = c.execute(
@@ -390,7 +390,7 @@ pub fn heard(a: App, room: String, task: String, text: String, reply: Option<i64
         // A new round replaces the waiting turns.
         let _ = c.execute("UPDATE room_runs SET queue='' WHERE room_id=?1", [&room]);
         let woken = if round {
-            if room_mode == MODE_AUTO {
+            if room_mode == MODE_AUTO && !smart_targeted {
                 // Like people: one at a time, a different one first each time, each hearing the rest.
                 chosen.sort_by_cached_key(|_| Uuid::new_v4());
             }
@@ -530,9 +530,756 @@ fn quiet_down(a: &App, c: &Connection, room: &str, member: &str) -> Result<(), A
     }
     Ok(())
 }
-/// A reply calls that bot, `@` calls those named, anything else is for everyone, in turns. No
-/// model decides this: the cheapest one kept picking whoever had spoken last, so the others never did.
+const ROOM_ASCII_STOPWORDS: &[&str] = &[
+    "about",
+    "after",
+    "agent",
+    "also",
+    "always",
+    "answer",
+    "answers",
+    "assistant",
+    "before",
+    "best",
+    "bot",
+    "bots",
+    "can",
+    "clear",
+    "concise",
+    "could",
+    "does",
+    "expert",
+    "focus",
+    "focused",
+    "for",
+    "from",
+    "genmubot",
+    "good",
+    "handle",
+    "handles",
+    "handling",
+    "have",
+    "help",
+    "helping",
+    "helps",
+    "how",
+    "into",
+    "just",
+    "keep",
+    "like",
+    "make",
+    "more",
+    "need",
+    "never",
+    "only",
+    "other",
+    "owner",
+    "please",
+    "replies",
+    "reply",
+    "responsible",
+    "short",
+    "should",
+    "some",
+    "specialist",
+    "take",
+    "task",
+    "tasks",
+    "that",
+    "the",
+    "their",
+    "them",
+    "then",
+    "there",
+    "these",
+    "they",
+    "this",
+    "those",
+    "use",
+    "used",
+    "user",
+    "users",
+    "using",
+    "very",
+    "what",
+    "when",
+    "where",
+    "which",
+    "who",
+    "why",
+    "will",
+    "with",
+    "work",
+    "working",
+    "works",
+    "would",
+    "you",
+    "your",
+];
+
+const ROOM_SHORT_TECH_WORDS: &[&str] = &[
+    "ai", "cd", "ci", "db", "go", "hr", "js", "ml", "pm", "pr", "qa", "ts", "ui", "ux",
+];
+
+const ROOM_CJK_STOP_BIGRAMS: &[&str] = &[
+    "一个",
+    "一些",
+    "一下",
+    "不要",
+    "不能",
+    "专精",
+    "专注",
+    "专家",
+    "下午",
+    "主人",
+    "事情",
+    "今天",
+    "他们",
+    "他是",
+    "以及",
+    "任何",
+    "任务",
+    "先说",
+    "内容",
+    "决定",
+    "清晰",
+    "分析",
+    "可以",
+    "同事",
+    "吗？",
+    "回话",
+    "回答",
+    "回复",
+    "处理",
+    "大家",
+    "如何",
+    "如果",
+    "完成",
+    "帮助",
+    "帮忙",
+    "帮我",
+    "并且",
+    "应该",
+    "建议",
+    "怎么",
+    "您好",
+    "思考",
+    "总结",
+    "我们",
+    "我是",
+    "所有",
+    "或者",
+    "成员",
+    "提供",
+    "支持",
+    "时候",
+    "明天",
+    "是否",
+    "是不是",
+    "早上",
+    "晚上",
+    "没有",
+    "现在",
+    "用户",
+    "看看",
+    "看下",
+    "知道",
+    "简短",
+    "简洁",
+    "结论",
+    "老师",
+    "能不能",
+    "自己",
+    "解决",
+    "认为",
+    "讨论",
+    "请问",
+    "负责",
+    "擅长",
+    "问题",
+    "需要",
+    "顾问",
+    "你好",
+    "你们",
+    "你是",
+    "协助",
+    "助手",
+    "工作",
+    "方面",
+    "有无",
+    "有没有",
+    "相关",
+    "直接",
+    "进行",
+    "谢谢",
+];
+
+const ROOM_DOMAIN_CLUSTERS: &[&[&str]] = &[
+    &[
+        "frontend",
+        "front-end",
+        "react",
+        "vue",
+        "css",
+        "html",
+        "tailwind",
+        "component",
+        "layout",
+        "前端",
+        "界面",
+        "样式",
+        "组件",
+        "排版",
+        "页面",
+        "交互",
+    ],
+    &[
+        "backend",
+        "back-end",
+        "rust",
+        "golang",
+        "python",
+        "java",
+        "api",
+        "endpoint",
+        "server",
+        "database",
+        "sql",
+        "sqlite",
+        "postgres",
+        "redis",
+        "migration",
+        "后端",
+        "接口",
+        "服务端",
+        "数据库",
+        "查询",
+        "缓存",
+        "迁移",
+    ],
+    &[
+        "devops",
+        "infra",
+        "infrastructure",
+        "docker",
+        "kubernetes",
+        "k8s",
+        "deploy",
+        "deployment",
+        "pipeline",
+        "terraform",
+        "nginx",
+        "cloud",
+        "运维",
+        "部署",
+        "容器",
+        "集群",
+        "流水线",
+        "构建",
+        "监控",
+    ],
+    &[
+        "security",
+        "vulnerability",
+        "xss",
+        "csrf",
+        "ssrf",
+        "injection",
+        "oauth",
+        "jwt",
+        "auth",
+        "encryption",
+        "permission",
+        "audit",
+        "安全",
+        "漏洞",
+        "鉴权",
+        "权限",
+        "加密",
+        "注入",
+        "审计",
+    ],
+    &[
+        "testing",
+        "playwright",
+        "cypress",
+        "e2e",
+        "regression",
+        "coverage",
+        "flaky",
+        "测试",
+        "用例",
+        "回归",
+        "验收",
+        "复现",
+        "覆盖率",
+    ],
+    &[
+        "design",
+        "designer",
+        "figma",
+        "typography",
+        "palette",
+        "visual",
+        "animation",
+        "设计",
+        "视觉",
+        "配色",
+        "图标",
+        "原型",
+        "动效",
+        "字体",
+    ],
+    &[
+        "product",
+        "roadmap",
+        "requirement",
+        "prd",
+        "milestone",
+        "onboarding",
+        "funnel",
+        "retention",
+        "产品",
+        "需求",
+        "规划",
+        "排期",
+        "留存",
+        "转化",
+    ],
+    &[
+        "analytics",
+        "metric",
+        "metrics",
+        "etl",
+        "warehouse",
+        "dashboard",
+        "embedding",
+        "数据",
+        "报表",
+        "指标",
+        "统计",
+    ],
+    &[
+        "ios",
+        "android",
+        "swift",
+        "kotlin",
+        "flutter",
+        "mobile",
+        "xcode",
+        "webview",
+        "desktop",
+        "移动端",
+        "手机端",
+        "桌面端",
+        "客户端",
+    ],
+    &[
+        "documentation",
+        "readme",
+        "changelog",
+        "copywriting",
+        "translate",
+        "translation",
+        "release notes",
+        "文档",
+        "文案",
+        "润色",
+        "翻译",
+        "公告",
+    ],
+    &[
+        "legal",
+        "contract",
+        "nda",
+        "license",
+        "agpl",
+        "gpl",
+        "gdpr",
+        "privacy",
+        "compliance",
+        "patent",
+        "法务",
+        "合同",
+        "协议",
+        "合规",
+        "隐私",
+        "条款",
+        "许可证",
+        "知识产权",
+        "专利",
+    ],
+    &[
+        "finance",
+        "accounting",
+        "invoice",
+        "budget",
+        "tax",
+        "billing",
+        "pricing",
+        "revenue",
+        "cost",
+        "财务",
+        "发票",
+        "报销",
+        "预算",
+        "税务",
+        "定价",
+        "账单",
+        "成本",
+    ],
+];
+
+fn room_has_ascii_word(lower: &str, word: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let needle = word.as_bytes();
+    if needle.is_empty() || bytes.len() < needle.len() {
+        return false;
+    }
+    let mut start = 0;
+    while let Some(offset) = lower[start..].find(word) {
+        let pos = start + offset;
+        let end = pos + needle.len();
+        let before_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
+        let after_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+        start = pos + 1;
+    }
+    false
+}
+
+fn is_open_ended_group_prompt(text: &str, lower: &str) -> bool {
+    for cue in [
+        "大家",
+        "各位",
+        "所有人",
+        "你们",
+        "各自",
+        "都说",
+        "都聊",
+        "都谈",
+        "都看",
+        "一起讨论",
+        "头脑风暴",
+        "轮流",
+        "みんな",
+        "皆さん",
+        "全員",
+        "それぞれ",
+    ] {
+        if text.contains(cue) {
+            return true;
+        }
+    }
+    for phrase in [
+        "all of you",
+        "each of you",
+        "you guys",
+        "you all",
+        "any thoughts",
+        "what do you think",
+    ] {
+        if lower.contains(phrase) {
+            return true;
+        }
+    }
+    for word in [
+        "everyone",
+        "everybody",
+        "folks",
+        "anyone",
+        "anybody",
+        "brainstorm",
+    ] {
+        if room_has_ascii_word(lower, word) {
+            return true;
+        }
+    }
+    false
+}
+
+fn extract_ascii_keywords(lower: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for tok in lower.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if tok.is_empty() || tok.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        if (tok.len() >= 3 && !ROOM_ASCII_STOPWORDS.contains(&tok))
+            || (tok.len() == 2 && ROOM_SHORT_TECH_WORDS.contains(&tok))
+        {
+            out.insert(tok.to_owned());
+        }
+    }
+    out
+}
+
+fn is_han_char(c: char) -> bool {
+    ('\u{4e00}'..='\u{9fff}').contains(&c)
+}
+
+fn extract_cjk_bigrams(text: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let mut run = Vec::new();
+    let mut flush = |chars: &mut Vec<char>| {
+        if chars.len() >= 2 {
+            for win in chars.windows(2) {
+                let bg: String = win.iter().collect();
+                if !ROOM_CJK_STOP_BIGRAMS.contains(&bg.as_str()) {
+                    out.insert(bg);
+                }
+            }
+        }
+        chars.clear();
+    };
+    for ch in text.chars() {
+        if is_han_char(ch) {
+            run.push(ch);
+        } else {
+            flush(&mut run);
+        }
+    }
+    flush(&mut run);
+    out
+}
+
+fn matching_domain_clusters(text: &str, lower: &str) -> BTreeSet<usize> {
+    let mut out = BTreeSet::new();
+    for (idx, terms) in ROOM_DOMAIN_CLUSTERS.iter().enumerate() {
+        let hit = terms.iter().any(|term| {
+            if term.is_ascii() && !term.contains(' ') && !term.contains('-') {
+                room_has_ascii_word(lower, term)
+            } else if term.is_ascii() {
+                lower.contains(term)
+            } else {
+                text.contains(term)
+            }
+        });
+        if hit {
+            out.insert(idx);
+        }
+    }
+    out
+}
+
+fn member_role_summary(c: &Connection, bot: &str) -> String {
+    let summarize_soul = |path: &std::path::Path| -> String {
+        let stripped = crate::personality::strip(&memory::read(path));
+        stripped
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(400)
+            .collect()
+    };
+    let mut parts = Vec::new();
+    if let Ok(path) = memory::hidden(c, bot, true) {
+        let summary = summarize_soul(&path);
+        if !summary.is_empty() {
+            parts.push(summary);
+        }
+    } else if !special::is(c, bot).unwrap_or(false) && market::traded(c, bot).is_none() {
+        let project: Option<String> = c
+            .query_row("SELECT project FROM bots WHERE id=?1", [bot], |r| r.get(0))
+            .optional()
+            .ok()
+            .flatten();
+        if let Some(proj) = project.filter(|p| !p.trim().is_empty()) {
+            let summary = summarize_soul(&std::path::PathBuf::from(proj).join("AGENTS.md"));
+            if !summary.is_empty() {
+                parts.push(summary);
+            }
+        }
+    } else if let Ok(info) = market::summary(c, bot) {
+        for field in ["title", "summary", "description"] {
+            if let Some(s) = info[field].as_str().filter(|s| !s.is_empty()) {
+                parts.push(s.to_owned());
+            }
+        }
+    }
+    parts.join(" ")
+}
+
+fn plain_named_members(text: &str, lower: &str, everyone: &[(String, String)]) -> BTreeSet<String> {
+    let mut candidates: Vec<&(String, String)> = everyone
+        .iter()
+        .filter(|(_, name)| name.trim().chars().count() >= 2)
+        .collect();
+    candidates.sort_by_key(|(_, name)| std::cmp::Reverse(name.chars().count()));
+    let mut remaining_lower = lower.to_owned();
+    let mut remaining_raw = text.to_owned();
+    let mut matched = BTreeSet::new();
+    for (id, name) in candidates {
+        let trimmed = name.trim();
+        let name_low = trimmed.to_lowercase();
+        if trimmed.is_ascii() {
+            if room_has_ascii_word(&remaining_lower, &name_low) {
+                matched.insert(id.clone());
+                remaining_lower = remaining_lower.replace(&name_low, " ");
+            }
+        } else if remaining_raw.contains(trimmed) || remaining_lower.contains(&name_low) {
+            matched.insert(id.clone());
+            remaining_raw = remaining_raw.replace(trimmed, " ");
+            remaining_lower = remaining_lower.replace(&name_low, " ");
+        }
+    }
+    matched
+}
+
+fn ascii_words_match(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    if a.len() >= 5 && b.len() >= 5 {
+        let stem = &a[..5];
+        return b.starts_with(stem);
+    }
+    false
+}
+
+/// Deterministic relevance scorer for `MODE_AUTO` rooms with 3+ members when no explicit `@`
+/// mention was used. Selects the top 1..=2 clearly matching specialists and returns `None` on
+/// open-ended prompts, low confidence, or broad ties.
+fn smart_auto_speakers(
+    c: &Connection,
+    everyone: &[(String, String)],
+    text: &str,
+) -> Option<Vec<String>> {
+    let total = everyone.len();
+    if total < 3 {
+        return None;
+    }
+    let msg_lower = text.to_lowercase();
+    if is_open_ended_group_prompt(text, &msg_lower) {
+        return None;
+    }
+
+    struct MemberFeatures {
+        id: String,
+        seat: usize,
+        name_ascii: BTreeSet<String>,
+        name_cjk: BTreeSet<String>,
+        all_ascii: BTreeSet<String>,
+        all_cjk: BTreeSet<String>,
+        clusters: BTreeSet<usize>,
+    }
+
+    let plain_named = plain_named_members(text, &msg_lower, everyone);
+    let msg_ascii = extract_ascii_keywords(&msg_lower);
+    let msg_cjk = extract_cjk_bigrams(text);
+    let msg_clusters = matching_domain_clusters(text, &msg_lower);
+
+    if plain_named.is_empty()
+        && msg_ascii.is_empty()
+        && msg_cjk.is_empty()
+        && msg_clusters.is_empty()
+    {
+        return None;
+    }
+
+    let mut profiles = Vec::with_capacity(total);
+    for (seat, (id, name)) in everyone.iter().enumerate() {
+        let persona = member_role_summary(c, id);
+        let name_lower = name.to_lowercase();
+        let full_raw = if persona.is_empty() {
+            name.clone()
+        } else {
+            format!("{name} {persona}")
+        };
+        let full_lower = full_raw.to_lowercase();
+        profiles.push(MemberFeatures {
+            id: id.clone(),
+            seat,
+            name_ascii: extract_ascii_keywords(&name_lower),
+            name_cjk: extract_cjk_bigrams(name),
+            all_ascii: extract_ascii_keywords(&full_lower),
+            all_cjk: extract_cjk_bigrams(&full_raw),
+            clusters: matching_domain_clusters(&full_raw, &full_lower),
+        });
+    }
+
+    let mut scored: Vec<(usize, String, u32)> = Vec::with_capacity(total);
+    for p in &profiles {
+        let mut score = 0u32;
+        if plain_named.contains(&p.id) {
+            score += 10;
+        }
+        for mw in &msg_ascii {
+            if p.all_ascii.iter().any(|bw| ascii_words_match(mw, bw)) {
+                let df = profiles
+                    .iter()
+                    .filter(|other| other.all_ascii.iter().any(|bw| ascii_words_match(mw, bw)))
+                    .count();
+                if df < total {
+                    score += 4;
+                    if p.name_ascii.iter().any(|bw| ascii_words_match(mw, bw)) {
+                        score += 2;
+                    }
+                }
+            }
+        }
+        for bg in &msg_cjk {
+            if p.all_cjk.contains(bg) {
+                let df = profiles
+                    .iter()
+                    .filter(|other| other.all_cjk.contains(bg))
+                    .count();
+                if df < total {
+                    score += 2;
+                    if p.name_cjk.contains(bg) {
+                        score += 2;
+                    }
+                }
+            }
+        }
+        for cluster in &msg_clusters {
+            if p.clusters.contains(cluster) {
+                let df = profiles
+                    .iter()
+                    .filter(|other| other.clusters.contains(cluster))
+                    .count();
+                if df < total && df <= 2 {
+                    score += 4;
+                }
+            }
+        }
+        scored.push((p.seat, p.id.clone(), score));
+    }
+
+    let max_score = scored.iter().map(|s| s.2).max().unwrap_or(0);
+    if max_score < 4 {
+        return None;
+    }
+    let mut winners: Vec<(usize, String, u32)> = scored
+        .into_iter()
+        .filter(|(_, _, s)| *s >= 4 && *s * 2 >= max_score)
+        .collect();
+    if winners.is_empty() || winners.len() > 2 {
+        return None;
+    }
+    winners.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    Some(winners.into_iter().map(|(_, id, _)| id).collect())
+}
+
+/// A reply calls that bot, `@` calls those named, and in `MODE_AUTO` rooms with 3+ bots an
+/// unmentioned specialist request wakes the top 1..=2 matching members before falling back to the
+/// full room round on open-ended prompts or ties.
+#[cfg(test)]
 pub(super) fn route(a: &App, room: &str, text: &str, reply: Option<i64>) -> (Vec<String>, bool) {
+    let (chosen, round, _) = route_with_hint(a, room, text, reply);
+    (chosen, round)
+}
+
+fn route_with_hint(
+    a: &App,
+    room: &str,
+    text: &str,
+    reply: Option<i64>,
+) -> (Vec<String>, bool, bool) {
     let c = a.db.lock().unwrap();
     let everyone = members(&c, room).unwrap_or_default();
     let room_mode = mode(&c, room).unwrap_or_else(|_| MODE_AUTO.to_owned());
@@ -545,7 +1292,7 @@ pub(super) fn route(a: &App, room: &str, text: &str, reply: Option<i64>) -> (Vec
         .ok()
     });
     if let Some(who) = asked.filter(|id| everyone.iter().any(|(m, _)| m == id)) {
-        return (vec![who], false);
+        return (vec![who], false, false);
     }
     let named = mentioned(text, &everyone);
     let all = ["@所有人", "@everyone", "@全員"]
@@ -560,21 +1307,21 @@ pub(super) fn route(a: &App, room: &str, text: &str, reply: Option<i64>) -> (Vec
     match room_mode.as_str() {
         MODE_MENTIONS_ONLY => {
             if all {
-                (ids(), true)
+                (ids(), true, false)
             } else if !named.is_empty() {
-                (named, true)
+                (named, true, false)
             } else {
                 let picked = everyone
                     .first()
                     .map(|(id, _)| id.clone())
                     .into_iter()
                     .collect();
-                (picked, true)
+                (picked, true, false)
             }
         }
         MODE_ROUND_ROBIN => {
             if all || named.is_empty() {
-                (ids(), true)
+                (ids(), true, false)
             } else {
                 let mut order = named;
                 for (id, _) in &everyone {
@@ -582,14 +1329,18 @@ pub(super) fn route(a: &App, room: &str, text: &str, reply: Option<i64>) -> (Vec
                         order.push(id.clone());
                     }
                 }
-                (order, true)
+                (order, true, false)
             }
         }
         _ => {
-            if named.is_empty() || all {
-                (ids(), true)
+            if all {
+                (ids(), true, false)
+            } else if !named.is_empty() {
+                (named, false, false)
+            } else if let Some(specialists) = smart_auto_speakers(&c, &everyone, text) {
+                (specialists, true, true)
             } else {
-                (named, false)
+                (ids(), true, false)
             }
         }
     }

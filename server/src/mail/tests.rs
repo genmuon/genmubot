@@ -1958,3 +1958,155 @@ proptest::proptest! {
         proptest::prop_assert_eq!(out["html_truncated"].as_bool(), Some(true));
     }
 }
+
+#[tokio::test]
+async fn personal_mail_watch_runs_in_dedicated_tab_and_forgets_silent_checks() {
+    let solo = crate::solo_app();
+    let inbox = Arc::new(Mutex::new(ImapInbox {
+        validity: 9,
+        uids: vec![5],
+    }));
+    let port = imap_server_with(
+        Arc::new(Mutex::new(Vec::new())),
+        "IMAP4rev1 UIDPLUS",
+        None,
+        None,
+        Some(inbox.clone()),
+    )
+    .await;
+    let out = smtp_server(Arc::new(Mutex::new(String::new()))).await;
+    let c = Connection::open_in_memory().unwrap();
+    init_db(&c).unwrap();
+    c.execute_batch(
+        "INSERT INTO bots(id,name,provider,project) VALUES('m','m','codex','/'),('w','w','codex','/');
+         INSERT INTO bot_metadata(bot_id,is_main) VALUES('m',1),('w',0);",
+    )
+    .unwrap();
+    let island = islands::add(&solo, &c, "m", "Mailbox", Some("mail")).unwrap();
+    let a = app(c);
+    let mut box_fields = fields("imap", port, out);
+    box_fields.insert("bot".into(), "w".into());
+    box_fields.insert("watched".into(), "9:1".into());
+    a.connectors
+        .store
+        .update(&key(&island), |e| e.fields = box_fields)
+        .unwrap();
+
+    // Seed an active user conversation session in the bot's main thread ("").
+    let main_user_task = {
+        let mut c = a.db.lock().unwrap();
+        let msg =
+            bot_workbench::enqueue(&a, &mut c, "w", "u-1", "coding work", "coding work", "user")
+                .unwrap();
+        let tid: String = c
+            .query_row("SELECT task_id FROM bot_messages WHERE id=?1", [msg], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        event(
+            &c,
+            &tid,
+            "output",
+            json!({"type":"thread.started","thread_id":"main-user-session"}),
+        )
+        .unwrap();
+        c.execute("UPDATE tasks SET status='completed' WHERE id=?1", [&tid])
+            .unwrap();
+        tid
+    };
+    assert_eq!(
+        bot_workbench::thread_of(&a.db(), &main_user_task).unwrap(),
+        ""
+    );
+
+    // Prevent background workers from racing our manual completion/settle assertions.
+    a.shutting_down.store(true, Ordering::SeqCst);
+    a.shutting_down.store(false, Ordering::SeqCst);
+    watch(&a, &island).await.unwrap();
+    wait_workers(&a).await;
+
+    let watch_task_1: String = a
+        .db()
+        .query_row(
+            "SELECT task_id FROM bot_messages WHERE bot_id='w' AND origin='quiet' ORDER BY rowid DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let watch_tab = bot_workbench::thread_of(&a.db(), &watch_task_1).unwrap();
+    assert!(
+        watch_tab.starts_with("a-"),
+        "expected dedicated automation tab for mail::watch, got {watch_tab:?}"
+    );
+
+    // Silent mail check settles into forgotten_turns without disturbing the main chat session.
+    {
+        let c = a.db.lock().unwrap();
+        event(
+            &c,
+            &watch_task_1,
+            "output",
+            json!({"type":"thread.started","thread_id":"mail-silent-session-1"}),
+        )
+        .unwrap();
+        event(
+            &c,
+            &watch_task_1,
+            "output",
+            json!({"type":"item.completed","item":{"type":"agent_message","text":routines::SILENT}}),
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE tasks SET status='completed' WHERE id=?1",
+            [&watch_task_1],
+        )
+        .unwrap();
+        assert!(routines::settle(&c, &watch_task_1, "codex"));
+    }
+
+    // Main chat user session still resumes natively without interruption!
+    let next_user_task: String = {
+        let mut c = a.db.lock().unwrap();
+        let msg = bot_workbench::enqueue(&a, &mut c, "w", "u-2", "next step", "next step", "user")
+            .unwrap();
+        c.query_row("SELECT task_id FROM bot_messages WHERE id=?1", [msg], |r| {
+            r.get(0)
+        })
+        .unwrap()
+    };
+    let main_plan =
+        bot_workbench::plan_start(&a.db(), "w", &next_user_task, None, None, None).unwrap();
+    assert_eq!(
+        main_plan.resume_id.as_deref(),
+        Some("main-user-session"),
+        "silent mail watch must not break or pollute the user's main session"
+    );
+    a.db()
+        .execute(
+            "UPDATE tasks SET status='completed' WHERE id=?1",
+            [&next_user_task],
+        )
+        .unwrap();
+
+    // Next mail batch reuses the same dedicated tab and starts clean without resuming silent session.
+    inbox.lock().unwrap().uids.push(6);
+    watch(&a, &island).await.unwrap();
+    wait_workers(&a).await;
+    let watch_task_2: String = a
+        .db()
+        .query_row(
+            "SELECT task_id FROM bot_messages WHERE bot_id='w' AND origin='quiet' ORDER BY rowid DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_ne!(watch_task_1, watch_task_2);
+    assert_eq!(
+        bot_workbench::thread_of(&a.db(), &watch_task_2).unwrap(),
+        watch_tab
+    );
+    let mail_plan =
+        bot_workbench::plan_start(&a.db(), "w", &watch_task_2, None, None, None).unwrap();
+    assert!(mail_plan.resume_id.is_none());
+    assert!(mail_plan.handoff.is_none());
+}

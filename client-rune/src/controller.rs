@@ -3083,13 +3083,13 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
         };
         if waits_for_computer {
             let message = "有其他操作正在进行，请稍后重试。";
-            if let Action::Send {
-                origin: SendOrigin::Widget,
-                key,
-                ..
-            } = &action
-            {
-                crate::view::selection_bar::outcome(state, key, Err(message.into()));
+            if let Action::Send { origin, key, .. } = &action {
+                if *origin == SendOrigin::Widget {
+                    crate::view::selection_bar::outcome(state, key, Err(message.into()));
+                } else {
+                    state.rollback_pending_send(false);
+                    state.error = Some(message.into());
+                }
             } else {
                 state.error = Some(message.into());
             }
@@ -3111,17 +3111,16 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
             _ => None,
         };
         if let Some(status) = model_status {
-            if let Action::Send {
-                origin: SendOrigin::Widget,
-                key,
-                ..
-            } = &action
-            {
-                crate::view::selection_bar::outcome(
-                    state,
-                    key,
-                    Err(genmubot_client_core::i18n::t(status.message(), &[])),
-                );
+            if let Action::Send { origin, key, .. } = &action {
+                if *origin == SendOrigin::Widget {
+                    crate::view::selection_bar::outcome(
+                        state,
+                        key,
+                        Err(genmubot_client_core::i18n::t(status.message(), &[])),
+                    );
+                } else {
+                    state.rollback_pending_send(false);
+                }
             }
             changed = true;
             continue;
@@ -3154,6 +3153,9 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                 snapshot,
             } => {
                 if bridge.session != Some(session) {
+                    if origin != SendOrigin::Widget {
+                        state.rollback_pending_send(false);
+                    }
                     let message = if origin == SendOrigin::Widget {
                         "后台已经重启，请检查当前状态后手动重试。"
                     } else {
@@ -3168,6 +3170,9 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                     continue;
                 }
                 if state.busy || !state.ready {
+                    if origin != SendOrigin::Widget {
+                        state.rollback_pending_send(false);
+                    }
                     if matches!(origin, crate::model::SendOrigin::Widget) {
                         let message = if state.ready {
                             "有其他操作正在进行，请稍后重试。"
@@ -3180,6 +3185,9 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                     continue;
                 }
                 if snapshot.original_text.trim().is_empty() && attachment_ids.is_empty() {
+                    if origin != SendOrigin::Widget {
+                        state.rollback_pending_send(false);
+                    }
                     if matches!(origin, crate::model::SendOrigin::Widget) {
                         crate::view::selection_bar::outcome(
                             state,
@@ -3238,6 +3246,13 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                 changed = true;
                 bridge.next_operation += 1;
                 let operation = bridge.next_operation;
+                if let Some(pending) = state
+                    .pending_send
+                    .as_mut()
+                    .filter(|p| p.operation.is_none() && p.key == key)
+                {
+                    pending.operation = Some(operation);
+                }
                 bridge
                     .pending_operations
                     .insert(operation, PendingOperation::Blocking);
@@ -3256,6 +3271,9 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                     })
                 {
                     bridge.pending_operations.remove(&operation);
+                    if origin != SendOrigin::Widget {
+                        state.rollback_pending_send(false);
+                    }
                     state.ready = false;
                     state.busy = false;
                     let message = if origin == SendOrigin::Widget {
@@ -3646,7 +3664,7 @@ fn rollback_unconnected_action(state: &mut State, action: Action, message: &str)
     } else if let Ok(mut job) = AsyncJob::try_from_action(0, inner) {
         job.fail(state, message)
     } else {
-        false
+        state.rollback_pending_send(false)
     }
 }
 
@@ -3671,14 +3689,13 @@ fn fail_stale_or_unconnected_action(
                 handled |=
                     state.with_runtime(|rt, s| rt.on_action_dispatch_error(s, &other, message));
             }
-            if let Action::Send {
-                origin: SendOrigin::Widget,
-                key,
-                ..
-            } = other.as_ref()
-            {
-                crate::view::selection_bar::outcome(state, key, Err(message.to_owned()));
-                handled = true;
+            if let Action::Send { origin, key, .. } = other.as_ref() {
+                if matches!(origin, SendOrigin::Widget) {
+                    crate::view::selection_bar::outcome(state, key, Err(message.to_owned()));
+                    handled = true;
+                } else {
+                    handled |= state.rollback_pending_send(false);
+                }
             }
             handled
         }
@@ -4235,9 +4252,22 @@ fn apply(state: &mut State, event: Event, tx: &mut Tx) -> bool {
         Event::AttachmentRemoved { scope, id, reply } => {
             apply_attachment_removed(state, scope, id, reply)
         }
-        Event::Finished { reply, .. } => {
+        Event::Finished { operation, reply } => {
             if let Err(error) = reply {
+                if state
+                    .pending_send
+                    .as_ref()
+                    .is_some_and(|p| p.operation == Some(operation))
+                {
+                    state.rollback_pending_send(false);
+                }
                 state.error = Some(error);
+            } else if state
+                .pending_send
+                .as_ref()
+                .is_some_and(|p| p.operation == Some(operation))
+            {
+                state.pending_send = None;
             }
             // A decision made in the Bot list or conversation takes its card away, whichever way it went.
             if !state.waiting.is_empty() {
@@ -4460,6 +4490,7 @@ fn apply_sign_out_finished(state: &mut State, success: bool) -> bool {
 fn apply_session_reset(state: &mut State) -> bool {
     // Its upload is gone with the session; the words are still in the composer.
     state.long_send.clear();
+    state.rollback_pending_send(false);
     state.editing_turn = None;
     #[cfg(any(test, target_os = "ios", target_os = "android"))]
     retire_dictation(state);
@@ -5764,6 +5795,13 @@ fn apply_sent(
     attachment_ids: Vec<String>,
     snapshot: crate::composition::SendSnapshot,
 ) -> bool {
+    let cleared_optimistically = state
+        .pending_send
+        .as_ref()
+        .is_some_and(|p| p.key == key && p.sent == sent);
+    if cleared_optimistically {
+        state.pending_send = None;
+    }
     state.composition.sent(&snapshot);
     if let Some(repos) = state.draft_repositories.get_mut(&key) {
         repos.retain(|repo| {
@@ -5780,6 +5818,9 @@ fn apply_sent(
         });
     }
     *state.attachment_revisions.entry(key.clone()).or_default() += 1;
+    if cleared_optimistically {
+        return true;
+    }
     let current = state.draft_key() == key;
     let now = if current {
         state.composer.text.as_str()
@@ -5834,6 +5875,13 @@ fn apply_unsent(
     text: String,
     references: crate::composition::References,
 ) -> bool {
+    if state
+        .pending_send
+        .as_ref()
+        .is_some_and(|p| p.snapshot.scope == scope)
+    {
+        return state.rollback_pending_send(true);
+    }
     // Kept per conversation, without clobbering references already chosen for a new draft.
     let at = scope.conversation.clone();
     let current = state.composition.references(&at);
@@ -6621,8 +6669,10 @@ fn reset_business_state(state: &mut State) {
     state.stage = Default::default();
     state.with_runtime(|rt, s| rt.on_reset(s, crate::hooks::ResetKind::Business));
     state.content = None;
+    state.content_line = None;
     state.content_status = None;
     state.content_link = None;
+    state.pending_send = None;
     state.boot = Value::Null;
     state.bots.clear();
     state.waiting.clear();

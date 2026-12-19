@@ -25,6 +25,17 @@ pub(crate) const MAX_GREP_FILES: usize = 5_000;
 pub(crate) const MAX_GREP_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
 pub(crate) const MAX_GREP_DURATION: Duration = Duration::from_secs(10);
 pub(crate) const COMPACT_TOOL_RESULT_THRESHOLD_BYTES: usize = 600;
+pub(crate) const WORKING_CONTEXT_BUDGET_CAP_TOKENS: u64 = 64_000;
+
+/// Caps the automatic in-loop working-set compaction budget to 64k tokens so 200k-1M context
+/// models maintain a cache-friendly working set while explicit unit-test budgets remain honored.
+pub(crate) fn resolve_compaction_budget_tokens(model_context_window: u64) -> u64 {
+    if model_context_window == 0 {
+        WORKING_CONTEXT_BUDGET_CAP_TOKENS
+    } else {
+        model_context_window.min(WORKING_CONTEXT_BUDGET_CAP_TOKENS)
+    }
+}
 
 pub(crate) const BUILTIN_TOOL_NAMES: [&str; 9] = [
     "read_file",

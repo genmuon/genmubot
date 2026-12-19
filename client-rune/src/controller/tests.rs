@@ -965,7 +965,11 @@ fn changing_a_bots_computer_only_blocks_that_bots_send_and_settings() {
     poll_once(&mut state);
     assert!(!state.computer_move_pending("alpha"));
     assert!(state.error.is_none());
-    assert_eq!(state.composer.text, "Beta draft");
+    assert_eq!(state.composer.text, "");
+    assert_eq!(
+        state.pending_send.as_ref().map(|p| p.sent.as_str()),
+        Some("Beta draft")
+    );
     assert_eq!(state.drafts["alpha"], "Alpha draft");
 }
 #[test]
@@ -5329,4 +5333,109 @@ fn import_backup_rolls_back_when_unconnected_and_waits_for_computer_moves() {
     });
     poll_once(&mut state);
     assert!(state.error.is_some());
+}
+
+#[test]
+fn optimistic_send_clears_composer_immediately_and_restores_all_draft_state_on_failure() {
+    use crate::composition::{Mentions, MessageReply, ModelMention, ReplyFrom};
+
+    let (mut state, receive, events) = connected();
+    let conversation = state.composition_scope().unwrap().conversation;
+    let key = state.draft_key();
+    state.draft_attachments.insert(
+        key.clone(),
+        vec![json!({"id": "att-1", "filename": "spec.pdf"})],
+    );
+    state
+        .draft_repositories
+        .insert(key.clone(), vec!["org/demo".into()]);
+    let mentions = Mentions {
+        model: Some(ModelMention {
+            provider: "claude".into(),
+            vendor: None,
+            model: "claude-sonnet-4-6".into(),
+        }),
+        plugins: Some(vec!["github".into()]),
+        widgets: None,
+    };
+    let reply_quote = MessageReply::quote(
+        42,
+        ReplyFrom::Bot,
+        "Earlier reply to quote",
+        Some("Alpha".into()),
+    )
+    .unwrap();
+    state
+        .composition
+        .set_mentions(conversation.clone(), Some(mentions.clone()))
+        .unwrap();
+    state
+        .composition
+        .set_reply(conversation.clone(), Some(reply_quote.clone()))
+        .unwrap();
+    state.composer = TextEdit::new("Ship optimistic send");
+
+    // Frame 0: queue_send clears composer, attachments, repos, and references immediately.
+    state.queue_send();
+    assert_eq!(state.composer.text, "");
+    assert!(state.selected_attachments().is_empty());
+    assert!(state.selected_repositories().is_empty());
+    assert!(
+        state
+            .composition
+            .references(&conversation)
+            .mentions
+            .is_none()
+    );
+    assert!(state.composition.references(&conversation).reply.is_none());
+    let optimistic = state.optimistic_send_message().expect("optimistic bubble");
+    assert_eq!(optimistic["optimistic_sending"], true);
+    assert!(
+        optimistic["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Ship optimistic send")
+    );
+    assert_eq!(optimistic["attachments"][0]["filename"], "spec.pdf");
+
+    // Dispatch Command::Send, then simulate a failed HTTP response and verify full rollback.
+    poll_once(&mut state);
+    let sent_op = receive
+        .try_iter()
+        .find_map(|cmd| match cmd {
+            Command::Send { operation, .. } => Some(operation),
+            _ => None,
+        })
+        .expect("dispatched Command::Send");
+    assert_eq!(
+        state.pending_send.as_ref().and_then(|p| p.operation),
+        Some(sent_op)
+    );
+
+    events
+        .send(Event::Finished {
+            operation: sent_op,
+            reply: Err("HTTP 502 Bad Gateway".into()),
+        })
+        .unwrap();
+    poll_once(&mut state);
+
+    assert!(state.pending_send.is_none());
+    assert_eq!(state.composer.text, "Ship optimistic send");
+    assert_eq!(state.selected_attachments().len(), 1);
+    assert_eq!(state.selected_attachments()[0]["id"], "att-1");
+    assert_eq!(state.selected_repositories(), ["org/demo"]);
+    assert_eq!(
+        state
+            .composition
+            .references(&conversation)
+            .mentions
+            .as_ref(),
+        Some(&mentions)
+    );
+    assert_eq!(
+        state.composition.references(&conversation).reply.as_ref(),
+        Some(&reply_quote)
+    );
+    assert_eq!(state.error.as_deref(), Some("HTTP 502 Bad Gateway"));
 }

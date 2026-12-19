@@ -865,6 +865,16 @@ pub(crate) fn finish_task_with_fallback(
     }
     Ok(Some((status, reported)))
 }
+const UNTRACKED_CLI_NOTE_REFRESH_TURNS: u64 = 25;
+
+fn untracked_cli_turn_key(bot: &str, thread: &str) -> String {
+    if thread.is_empty() {
+        format!("cli_note_turns:{bot}")
+    } else {
+        format!("cli_note_turns:{bot}#{thread}")
+    }
+}
+
 /// Feedback and the memory change cursor belong to the turn, not to an engine.
 /// Keep the disk snapshot only while a resumed session might need a fresh start.
 pub(crate) struct TurnInput {
@@ -908,27 +918,54 @@ impl TurnInput {
         let Some(disk) = &self.resume_disk else {
             return;
         };
-        let thread = bot_workbench::thread_of(c, task);
-        self.notes = memory::note_with_disk(
-            a,
-            c,
-            bot,
-            thread.as_deref().unwrap_or_default(),
-            resumed,
-            disk,
-        )
-        .unwrap_or_default();
+        let thread = bot_workbench::thread_of(c, task).unwrap_or_default();
+        self.notes = memory::note_with_disk(a, c, bot, &thread, resumed, disk).unwrap_or_default();
         if !resumed {
+            let _ = c.execute(
+                "DELETE FROM app_settings WHERE key=?1",
+                [untracked_cli_turn_key(bot, &thread)],
+            );
             self.resume_disk = None;
         }
     }
 
+    /// Periodically refreshes `<genmubot_guide>`, `<persona>`, and `<memory>` every 25 resumed
+    /// turns on external CLIs that do not report internal context compaction.
+    pub(crate) fn refresh_notes_if_untracked_cli(
+        &mut self,
+        a: &App,
+        c: &Connection,
+        bot: &str,
+        task: &str,
+        engine: &str,
+        api_session: bool,
+    ) {
+        if api_session
+            || !matches!(engine, "cursor" | "antigravity" | "opencode")
+            || self.resume_disk.is_none()
+        {
+            return;
+        }
+        let thread = bot_workbench::thread_of(c, task).unwrap_or_default();
+        let key = untracked_cli_turn_key(bot, &thread);
+        let next = memory::setting(c, &key)
+            .ok()
+            .flatten()
+            .and_then(|raw| raw.parse::<u64>().ok())
+            .unwrap_or(0)
+            .saturating_add(1);
+        if next >= UNTRACKED_CLI_NOTE_REFRESH_TURNS {
+            self.read_notes(a, c, bot, task, false);
+        } else {
+            let _ = settings::set(c, &key, &next.to_string());
+        }
+    }
+
     /// The connector directory to hand this attempt's engine, which puts it in front of the prompt.
-    /// On the Claude Code and Codex CLIs it rides like the notes, once a session and again when it
-    /// changes, because they report a compaction (`compacted_since_last_turn`). The built-in HTTP
-    /// runners and the other CLIs report none, so they are handed it every turn.
-    /// Known limit: direct `codex exec` runs report none either, so after one compacts, the
-    /// directory is back only when it changes.
+    /// On the Claude Code and Codex CLIs, as well as the built-in `api-bridge` and `gemini-bridge`
+    /// runners (which persist full session history and carry notes across folds), it rides once per
+    /// session and again whenever it changes. External CLIs that report no compaction receive it on
+    /// every turn.
     pub(crate) fn connector_directory<'d>(
         &self,
         c: &Connection,
@@ -940,9 +977,6 @@ impl TurnInput {
     ) -> Option<&'d str> {
         use sha2::Digest;
         let text = directory?;
-        if api_session || !matches!(engine, "claude" | "codex") {
-            return Some(text);
-        }
         let thread = bot_workbench::thread_of(c, task).unwrap_or_default();
         let key = if thread.is_empty() {
             format!("connectors_seen:{bot}")
@@ -950,9 +984,11 @@ impl TurnInput {
             format!("connectors_seen:{bot}#{thread}")
         };
         let hash = format!("{:x}", sha2::Sha256::digest(text));
+        let tracks_connectors = api_session || matches!(engine, "claude" | "codex" | "gemini");
         // The disk snapshot stays while the session still holds what it was told: it is resumed,
         // the engine has not compacted it since, and no takeover started over.
-        if self.resume_disk.is_some()
+        if tracks_connectors
+            && self.resume_disk.is_some()
             && memory::setting(c, &key)
                 .ok()
                 .flatten()
@@ -1231,6 +1267,65 @@ pub fn next_backup<B>(
         .err()
         .is_some_and(|err| is_failover_eligible_error(err));
     (eligible && !stopped).then(|| reserve.next()).flatten()
+}
+
+/// The most lines a forked run's start is held back for: past this they all go on and the run is
+/// no longer retried.
+pub(crate) const HOLD_LINES: usize = 256;
+/// A forked run's lines, held back until the model has answered (`runner::answered`). A fork the
+/// CLI or the API refuses before then leaves none of them and the turn goes on as a handoff.
+pub(crate) struct Held(Option<Vec<(String, Value)>>);
+impl Held {
+    pub(crate) fn new(fork: bool) -> Self {
+        Self(fork.then(Vec::new))
+    }
+    /// What goes on now: nothing while held, else everything held so far with `line`.
+    pub(crate) fn pass(&mut self, line: (String, Value)) -> Vec<(String, Value)> {
+        let Some(held) = &mut self.0 else {
+            return vec![line];
+        };
+        let answered = line.0 == "output" && runner::answered(&line.1);
+        held.push(line);
+        if answered || held.len() > HOLD_LINES {
+            return self.0.take().unwrap_or_default();
+        }
+        Vec::new()
+    }
+    /// Whether a run that ended with `result` before the model answered goes again as a handoff:
+    /// not when stopped (by the owner or a change of the company's policy), refused for its key,
+    /// or spent, which a backup takes over.
+    /// Known limit: a refused sign-in reads like any other failure here, so it costs one more
+    /// start as a handoff before the turn fails.
+    pub(crate) fn retry(&self, result: &Result<(), String>, stopped: bool) -> bool {
+        self.0.is_some()
+            && !stopped
+            && result.as_ref().is_err_and(|err| {
+                err != runner::STOPPED
+                    && err != hooks::TEAM_POLICY_CHANGED
+                    && err != runner::KEY_REFUSED
+                    && failover_reason(err).is_none()
+            })
+    }
+    /// The lines still held, when the run is not retried.
+    pub(crate) fn rest(&mut self) -> Vec<(String, Value)> {
+        self.0.take().unwrap_or_default()
+    }
+}
+/// Passes a run's lines on to be saved, noting what a backup would be told of them. False once
+/// the writer is gone.
+async fn pass_on(
+    lines: Vec<(String, Value)>,
+    seen: &mut Vec<Value>,
+    tx: &tokio::sync::mpsc::Sender<(String, Value)>,
+) -> bool {
+    for (kind, data) in lines {
+        seen.extend(handed_over(&kind, &data));
+        if tx.send((kind, data)).await.is_err() {
+            seen.push(json!({"truncated":true}));
+            return false;
+        }
+    }
+    true
 }
 
 /// What the chat is told of a takeover, like `running` says for the first engine. Names both the
@@ -2091,6 +2186,7 @@ pub(crate) async fn prepare_turn_launch(
     })
 }
 
+#[derive(Default)]
 struct TurnCheckpoints {
     private_work: Option<(std::path::PathBuf, std::path::PathBuf)>,
     checkpoint: Option<(std::path::PathBuf, std::path::PathBuf)>,
@@ -2109,9 +2205,15 @@ async fn start_turn_checkpoints(
     data: &std::path::Path,
     meta: &WorkerTaskMeta,
     prepared: &ClaimedTurn,
+    launch_access: runner::Access,
     team_workspace: bool,
     sandbox: Option<&str>,
 ) -> TurnCheckpoints {
+    if runner::effective_access(launch_access, prepared.plan_mode) == runner::Access::ReadOnly
+        || prepared.compact_mode
+    {
+        return TurnCheckpoints::default();
+    }
     // A team member's editable files belong to this private conversation,
     // outside the shared Bot folder the engine starts from.
     #[cfg(unix)]
@@ -2271,7 +2373,7 @@ impl ClaimedTurn {
         )
     }
 
-    fn dispatch<'n>(
+    pub(crate) fn dispatch<'n>(
         &self,
         id: &str,
         bot: &str,
@@ -2304,10 +2406,13 @@ impl ClaimedTurn {
                 );
             }
         }
-        // CLI and HTTP checkpoints are separate even with identical provider and vendor IDs.
+        // CLI and HTTP checkpoints are separate even with identical provider and vendor IDs. A
+        // cut session goes nowhere its cut cannot go with it.
         if fresh.is_none()
             && self.plan.resume_id.is_some()
-            && (takeover || !dispatch.can_resume(launch, self.plan.api_session))
+            && (takeover
+                || !dispatch.can_resume(launch, self.plan.api_session)
+                || self.plan.fork.is_some() && !cut_runs_here(&dispatch, node))
         {
             *fresh = Some(
                 bot_workbench::plan_without_cli_session(&a.db(), bot, id)
@@ -2316,6 +2421,12 @@ impl ClaimedTurn {
         }
         Ok(dispatch)
     }
+}
+
+/// Whether a fork of a Claude Code session can run where `dispatch` sends it: only this
+/// computer's own CLI, outside a sandbox, is handed the cut (`runner::run_local`).
+pub(crate) fn cut_runs_here(dispatch: &node::Dispatch<'_>, node: &node::Node) -> bool {
+    matches!(dispatch, node::Dispatch::Local(runner::Route::Cli)) && node.sandbox().is_none()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2372,11 +2483,21 @@ async fn run_turn_engine_loop(
         // No speculative prompt, including for an attempt denied at preflight. A takeover
         // always starts fresh and reuses this turn's feedback even if the first CLI resumed.
         let plan = fresh.as_ref().unwrap_or(&prepared.plan);
+        // A fork may hold less than the session it came from: tell it the notes again.
         let input = input.get_or_insert_with(|| {
-            TurnInput::capture(a, &a.db(), bot, id, disk.take(), plan.resume_id.is_some())
+            TurnInput::capture(
+                a,
+                &a.db(),
+                bot,
+                id,
+                disk.take(),
+                plan.resume_id.is_some() && plan.fork.is_none(),
+            )
         });
         if plan.resume_id.is_none() && input.resume_disk.is_some() {
             input.read_notes(a, &a.db(), bot, id, false);
+        } else if plan.resume_id.is_some() {
+            input.refresh_notes_if_untracked_cli(a, &a.db(), bot, id, engine, plan.api_session);
         }
         let earlier = rooms::earlier(a, &a.read_db(), id, plan);
         let mut body = input.render(
@@ -2419,6 +2540,10 @@ async fn run_turn_engine_loop(
             );
         }
         engine_ran = true;
+        let fork = plan
+            .fork
+            .as_ref()
+            .map(|(at, new)| (at.as_str(), new.as_str()));
         let run = |sink| {
             dispatch.run(
                 id,
@@ -2426,13 +2551,15 @@ async fn run_turn_engine_loop(
                 now,
                 remote_tools,
                 plan.api_session,
+                fork,
                 prepared.language,
                 execute,
                 stop_rx.clone(),
                 sink,
             )
         };
-        result = if reserve.len() == 0 {
+        let mut held = Held::new(fork.is_some());
+        result = if reserve.len() == 0 && fork.is_none() {
             run(tx.clone()).await
         } else {
             if took.is_some() {
@@ -2442,16 +2569,26 @@ async fn run_turn_engine_loop(
             // before recording a switch, even when the provider has already returned.
             let (tap, mut stream) = tokio::sync::mpsc::channel::<(String, Value)>(128);
             let forward = async {
-                while let Some((kind, data)) = stream.recv().await {
-                    seen.extend(handed_over(&kind, &data));
-                    if tx.send((kind, data)).await.is_err() {
-                        seen.push(json!({"truncated":true}));
+                while let Some(line) = stream.recv().await {
+                    if !pass_on(held.pass(line), &mut seen, tx).await {
                         break;
                     }
                 }
             };
             tokio::join!(run(tap), forward).0
         };
+        if held.retry(&result, *stop_rx.borrow()) {
+            // Refused before the model answered: the same turn goes on as a handoff.
+            match bot_workbench::plan_without_cli_session(&a.db(), bot, id) {
+                Ok(plan) => fresh = Some(plan),
+                Err(error) => {
+                    result = Err(format!("Cannot prepare a handoff: {error}"));
+                    break;
+                }
+            }
+            continue;
+        }
+        pass_on(held.rest(), &mut seen, tx).await;
         // What the engine found of the owner's key shows in settings.
         // Company keys are the entry's to check; local key-optional vendors never mark KEY_REJECTED.
         if let Some(active) = active_vendor
@@ -2686,8 +2823,18 @@ async fn execute_prepared_turn(
         scoped_desktop_profile: None,
         team_desktop: false,
     };
-    let checkpoints =
-        start_turn_checkpoints(a, id, bot, &data, meta, &prepared, team_workspace, sandbox).await;
+    let checkpoints = start_turn_checkpoints(
+        a,
+        id,
+        bot,
+        &data,
+        meta,
+        &prepared,
+        launch.access,
+        team_workspace,
+        sandbox,
+    )
+    .await;
     let _ = memory::capture_turn_baseline_async(a, bot, id).await;
     let (result, took_provider, allow_compact_fallback) = run_turn_engine_loop(
         id,
@@ -2825,5 +2972,200 @@ pub async fn settle_turn(
     }
     if let Some(bot) = reported {
         bot_workbench::drain(a, &bot);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture_bot_with_notes() -> (App, tempfile::TempDir) {
+        let (a, dir) = crate::tests::with_bot();
+        a.db()
+            .execute(
+                "INSERT INTO managed_bot_workspaces(bot_id,project) VALUES('b',?1)",
+                [dir.path().to_str().unwrap()],
+            )
+            .unwrap();
+        std::fs::write(dir.path().join("MEMORY.md"), "Remembered baseline fact.").unwrap();
+        (a, dir)
+    }
+
+    #[tokio::test]
+    async fn start_turn_checkpoints_skips_read_only_plan_mode_and_compact_mode() {
+        let (a, dir) = fixture_bot_with_notes();
+        let meta = WorkerTaskMeta {
+            provider: "codex".into(),
+            project: dir.path().to_str().unwrap().into(),
+            parallel_chat: false,
+            personal_parallel: false,
+            background: false,
+            backup_order: Vec::new(),
+        };
+        let make_claimed =
+            |access: runner::Access, plan_mode: bool, compact_mode: bool| ClaimedTurn {
+                plan: bot_workbench::RunPlan::default(),
+                asked: "check".into(),
+                in_room: false,
+                access,
+                bot_access: access,
+                connectors: None,
+                computer_use: false,
+                managed: Some(dir.path().to_path_buf()),
+                choice: bot_config::ModelChoice::default(),
+                blocked: None,
+                company: false,
+                plan_mode,
+                compact_mode,
+                keep_awake: false,
+                traded: None,
+                backup: Vec::new(),
+                isolated_desktop: false,
+                computer: None,
+                desktop_owner: None,
+                team_author: None,
+                language: "en",
+            };
+
+        for (launch_access, plan_mode, compact_mode) in [
+            (runner::Access::ReadOnly, false, false),
+            (runner::Access::Workspace, true, false),
+            (runner::Access::Full, true, false),
+            (runner::Access::Full, false, true),
+        ] {
+            let claimed = make_claimed(launch_access, plan_mode, compact_mode);
+            let cp = start_turn_checkpoints(
+                &a,
+                "t-skip",
+                "b",
+                &a.data_dir(),
+                &meta,
+                &claimed,
+                launch_access,
+                false,
+                None,
+            )
+            .await;
+            assert!(cp.checkpoint.is_none());
+            assert!(cp.private_work.is_none());
+            assert!(cp.before.is_none());
+            assert!(cp.watching.is_none());
+            assert!(cp.private_before.is_none());
+        }
+    }
+
+    #[test]
+    fn connector_directory_deduplicates_for_api_and_gemini_sessions_and_repeats_for_black_box_clis()
+    {
+        let (a, _dir) = fixture_bot_with_notes();
+        for (engine, api_session, expects_dedup) in [
+            ("claude", false, true),
+            ("codex", false, true),
+            ("claude", true, true),
+            ("codex", true, true),
+            ("opencode", true, true),
+            ("gemini", false, true),
+            ("cursor", false, false),
+            ("antigravity", false, false),
+            ("opencode", false, false),
+        ] {
+            let thread = format!("tab-{engine}-{api_session}");
+            let c = a.db();
+            c.execute(
+                "INSERT INTO bot_threads(id,bot_id) VALUES(?1,'b')",
+                [&thread],
+            )
+            .unwrap();
+            let run_turn = |turn_idx: usize, resumed: bool, dir_text: &str| {
+                let tid = format!("{thread}-t{turn_idx}");
+                c.execute(
+                    "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key)
+                     VALUES(?1,'b','hi','completed',?1)",
+                    [&tid],
+                )
+                .unwrap();
+                c.execute(
+                    "INSERT INTO thread_tasks(task_id,thread_id) VALUES(?1,?2)",
+                    params![tid, thread],
+                )
+                .unwrap();
+                let disk = memory::NoteDiskPaths::from_conn(&a, &c, "b")
+                    .unwrap()
+                    .load();
+                let mut input = TurnInput::capture(&a, &c, "b", &tid, Some(disk), resumed);
+                if resumed {
+                    input.refresh_notes_if_untracked_cli(&a, &c, "b", &tid, engine, api_session);
+                }
+                input
+                    .connector_directory(&c, "b", &tid, engine, api_session, Some(dir_text))
+                    .is_some()
+            };
+
+            // Session start always sends the connector directory.
+            assert!(
+                run_turn(1, false, "connectors: [github]"),
+                "{engine} {api_session}"
+            );
+            // Resumed turn with identical connectors deduplicates when supported.
+            assert_eq!(
+                run_turn(2, true, "connectors: [github]"),
+                !expects_dedup,
+                "{engine} {api_session}"
+            );
+            // Changing connectors always re-injects immediately.
+            assert!(
+                run_turn(3, true, "connectors: [github, gmail]"),
+                "{engine} {api_session}"
+            );
+            assert_eq!(
+                run_turn(4, true, "connectors: [github, gmail]"),
+                !expects_dedup,
+                "{engine} {api_session}"
+            );
+        }
+    }
+
+    #[test]
+    fn untracked_external_clis_refresh_notes_every_25_resumed_turns() {
+        let (a, _dir) = fixture_bot_with_notes();
+        let c = a.db();
+        let run_resumed = |turn_idx: usize, resumed: bool, engine: &str, api_session: bool| {
+            let tid = format!("{engine}-{api_session}-t{turn_idx}");
+            c.execute(
+                "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key)
+                 VALUES(?1,'b','hi','completed',?1)",
+                [&tid],
+            )
+            .unwrap();
+            let disk = memory::NoteDiskPaths::from_conn(&a, &c, "b")
+                .unwrap()
+                .load();
+            let mut input = TurnInput::capture(&a, &c, "b", &tid, Some(disk), resumed);
+            if resumed {
+                input.refresh_notes_if_untracked_cli(&a, &c, "b", &tid, engine, api_session);
+            }
+            let prompt = input.render(&a, engine, "hi", None, false, false);
+            prompt.contains("<genmubot_guide>") && prompt.contains("Remembered baseline fact.")
+        };
+
+        // Turn 0 starts the session with full notes.
+        assert!(run_resumed(0, false, "cursor", false));
+        for resumed_turn in 1..=50 {
+            let refreshed = run_resumed(resumed_turn, true, "cursor", false);
+            assert_eq!(
+                refreshed,
+                resumed_turn % 25 == 0,
+                "cursor resumed_turn={resumed_turn}"
+            );
+        }
+
+        // Built-in API session on opencode does NOT trigger periodic 25-turn black-box CLI refresh.
+        assert!(run_resumed(0, false, "opencode", true));
+        for resumed_turn in 1..=26 {
+            assert!(
+                !run_resumed(resumed_turn, true, "opencode", true),
+                "opencode api_session resumed_turn={resumed_turn}"
+            );
+        }
     }
 }

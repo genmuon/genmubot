@@ -996,8 +996,9 @@ pub fn seed_at(language: &str) -> usize {
         .position(|(code, ..)| *code == language)
         .unwrap_or(2)
 }
-/// The persona and memory a bot starts with in this language. It starts in Plain talk
-/// (`personality`): the owner asked for that over jargon.
+/// The persona and memory a bot starts with in this language. It starts in adaptive Plain talk
+/// (`personality`): clear everyday language without unnecessary jargon, plus direct technical
+/// specifics (paths, line numbers, commands, root causes) on engineering and troubleshooting work.
 pub fn seed(language: &str) -> (String, &'static str) {
     let (_, persona, memory) = SEEDS[seed_at(language)];
     (

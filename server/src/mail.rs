@@ -2765,6 +2765,8 @@ fn save_watch(
                     payload,
                 )
                 .map_err(|e| e.1)?;
+                place_mail_watch_thread(a, &c, island, &binding.bot, request_id, &entry.fields)
+                    .map_err(|e| e.to_string())?;
                 enqueued = true;
             }
             entry
@@ -2778,6 +2780,74 @@ fn save_watch(
         bot_workbench::drain(a, &binding.bot);
     }
     saved.map(|_| ())
+}
+
+fn place_mail_watch_thread(
+    a: &App,
+    c: &Connection,
+    island: &str,
+    bot: &str,
+    request_id: &str,
+    fields: &BTreeMap<String, String>,
+) -> rusqlite::Result<()> {
+    let Some(task_id): Option<String> = c
+        .query_row(
+            "SELECT task_id FROM bot_messages WHERE bot_id=?1 AND request_id=?2",
+            params![bot, request_id],
+            |r| r.get(0),
+        )
+        .optional()?
+    else {
+        return Ok(());
+    };
+    if !crate::bot_workbench::thread_of(c, &task_id)?.is_empty() {
+        return Ok(());
+    }
+    if a.hooks.policy().shared(a) {
+        if let Ok(main) = a.hooks.policy().central_main_thread(a, bot) {
+            if !main.is_empty() {
+                let _ = crate::bot_workbench::threads::place(c, bot, &main, &task_id);
+            }
+        }
+        return Ok(());
+    }
+    let setting_key = format!("mail_watch_thread:{island}:{bot}");
+    let existing: Option<String> = c
+        .query_row(
+            "SELECT value FROM app_settings WHERE key=?1",
+            [&setting_key],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let tab = match existing.filter(|tab| {
+        crate::bot_workbench::threads::owned_open(c, bot, tab).unwrap_or(None) == Some(true)
+    }) {
+        Some(open_tab) => open_tab,
+        None => {
+            let new_tab = format!("a-{}", Uuid::new_v4());
+            let address = fields.get("address").map(String::as_str).unwrap_or(island);
+            let title = crate::bot_workbench::threads::title_from(&format!("收件箱 · {address}"));
+            c.execute(
+                "INSERT INTO bot_threads(id,bot_id) VALUES(?1,?2)",
+                params![new_tab, bot],
+            )?;
+            c.execute(
+                "INSERT INTO thread_meta(thread_id,title) VALUES(?1,?2)",
+                params![new_tab, title],
+            )?;
+            c.execute(
+                "INSERT INTO app_settings(key,value) VALUES(?1,?2)
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                params![setting_key, new_tab],
+            )?;
+            new_tab
+        }
+    };
+    c.execute(
+        "INSERT OR IGNORE INTO thread_tasks(task_id,thread_id) VALUES(?1,?2)",
+        params![task_id, tab],
+    )?;
+    Ok(())
 }
 
 async fn watch(a: &App, island: &str) -> Result<(), String> {

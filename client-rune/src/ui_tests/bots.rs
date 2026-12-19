@@ -936,19 +936,18 @@ fn a_long_code_block_keeps_its_fold_choice_while_its_reply_streams_and_ends() {
         update(&mut rt, &timeline);
         let (anchor, streaming) = part(&rt);
         assert!(streaming);
-        assert_eq!(rt.has("code-expand-1"), !developer);
-        let (toggle, chosen) = if developer {
-            ("code-fold-1", "code-expand-1")
-        } else {
-            ("code-expand-1", "code-fold-1")
-        };
-        rt.tap_key(toggle);
-        assert!(rt.has(chosen));
+        assert!(!rt.has("code-expand-1"));
+        assert!(rt.has("code-fold-1"));
+        rt.tap_key("code-fold-1");
+        assert!(rt.has("code-expand-1"));
 
         timeline.push(delta(5, "let line_31 = 31;\n".into()));
         update(&mut rt, &timeline);
         assert_eq!(part(&rt), (anchor.clone(), true));
-        assert!(rt.has(chosen), "developer {developer}, after a chunk");
+        assert!(
+            rt.has("code-expand-1"),
+            "developer {developer}, after a chunk"
+        );
 
         let text = format!("Example:\n\n```rust\n{}```", lines(31));
         let snapshot = json!({"type":"assistant","message":{"id":"m","content":[{"type":"text","text":text}]}});
@@ -960,7 +959,7 @@ fn a_long_code_block_keeps_its_fold_choice_while_its_reply_streams_and_ends() {
         ]);
         update(&mut rt, &timeline);
         assert_eq!(part(&rt), (anchor, false));
-        assert!(rt.has(chosen), "developer {developer}, finished");
+        assert!(rt.has("code-expand-1"), "developer {developer}, finished");
         assert_eq!(rt.state.collapsed_code.len(), 1);
     }
 }
@@ -1700,4 +1699,127 @@ fn a_handed_workbench_names_whose_it_is_and_leads_back_from_the_bot_list() {
     assert!(rt.no("sidebar-guest-back"));
     rt.upd(|s| s.boot["team"]["guest"] = true.into());
     assert!(rt.has("sidebar-guest-back") && rt.has_text("suzuki的工作台"));
+}
+
+#[test]
+fn normal_mode_file_changes_pill_toggles_changed_files_and_diff_inline() {
+    let mut s = state();
+    s.developer = false;
+    s.messages = vec![
+        json!({
+            "id": 1,
+            "role": "assistant",
+            "text": "Updated library exports.",
+            "task_id": "t-norm",
+            "activity": {"elapsed_secs": 14, "finished": true}
+        }),
+        json!({
+            "id": 2,
+            "role": "changes",
+            "task_id": "t-norm",
+            "files": [
+                {
+                    "path": "src/lib.rs",
+                    "before": "old",
+                    "after": "new",
+                    "added": 3,
+                    "removed": 1,
+                    "diff": "@@ -1,2 +1,4 @@\n keep\n-old_export();\n+pub mod fast_stream;\n"
+                },
+                {
+                    "path": "src/fast.rs",
+                    "before": "",
+                    "after": "pub fn tick() {}",
+                    "added": 1,
+                    "removed": 0,
+                    "diff": "@@ -0,0 +1 @@\n+pub fn tick() {}\n"
+                }
+            ]
+        }),
+    ];
+    let mut rt = runtime(s, (1280.0, 860.0));
+    assert!(!rt.state.developer);
+    assert!(rt.has("normal-changes-t-norm"));
+    assert!(rt.shows("修改了 2 个文件"));
+    assert!(rt.no("normal-changes-card-t-norm"));
+
+    // Clicking the summary pill in normal mode expands the file list without turning on developer mode.
+    rt.tap_key("normal-changes-t-norm");
+    assert!(!rt.state.developer);
+    assert!(rt.has("normal-changes-card-t-norm"));
+    assert!(rt.has("normal-changes-t-norm-src/lib.rs"));
+    assert!(rt.shows("src/lib.rs"));
+    assert!(!rt.shows("+pub mod fast_stream;"));
+
+    // Clicking a file row reveals its inline diff preview directly in normal mode.
+    rt.tap_key("normal-changes-t-norm-src/lib.rs");
+    assert!(rt.shows("+pub mod fast_stream;"));
+
+    // Clicking the summary pill again collapses the changed-files list.
+    rt.tap_key("normal-changes-t-norm");
+    assert!(rt.no("normal-changes-card-t-norm"));
+}
+
+#[test]
+fn workspace_file_citations_preserve_line_and_range_targets() {
+    use crate::desktop::content::Request;
+
+    let check = |link: &str| {
+        let mut s = state();
+        s.bots[0]["project"] = json!("/srv/w/alpha");
+        open_link(&mut s, link);
+        let path = match &s.content {
+            Some(Request::WorkspaceFile { path, .. }) => path.clone(),
+            other => panic!("expected WorkspaceFile for {link}, got {other:?}"),
+        };
+        (path, s.content_line)
+    };
+
+    assert_eq!(
+        check("/srv/w/alpha/src/main.rs:42"),
+        ("src/main.rs".into(), Some((42, 42)))
+    );
+    assert_eq!(
+        check("src/main.rs:42:10"),
+        ("src/main.rs".into(), Some((42, 42)))
+    );
+    assert_eq!(
+        check("src/main.rs#L42"),
+        ("src/main.rs".into(), Some((42, 42)))
+    );
+    assert_eq!(
+        check("file:///srv/w/alpha/src/main.rs#L42-L60"),
+        ("src/main.rs".into(), Some((42, 60)))
+    );
+    assert_eq!(check("src/main.rs"), ("src/main.rs".into(), None));
+
+    // Verify the content reader header renders the line range badge and clears on close.
+    let mut s = state();
+    s.bots[0]["project"] = json!("/srv/w/alpha");
+    open_link(&mut s, "file:///srv/w/alpha/src/main.rs#L42-L60");
+    let mut rt = runtime(s, (1180.0, 800.0));
+    assert!(rt.has("content-line-badge"));
+    assert!(rt.shows("L42–L60"));
+    rt.tap_key("content-close");
+    assert_eq!(rt.state.content_line, None);
+}
+
+#[test]
+fn optimistic_send_renders_outgoing_user_bubble_and_working_row_on_frame_zero() {
+    let (connected_state, _receive, _events) = crate::controller::tests::connected();
+    let mut s = state();
+    s.bridge = connected_state.bridge;
+    s.backend_session = Some(0);
+    s.settled = true;
+    s.messages.clear();
+    s.composer = rune::TextEdit::new("Instant frame zero prompt");
+    s.queue_send();
+    assert_eq!(s.composer.text, "");
+
+    let rt = runtime(s, (1180.0, 800.0));
+    assert!(rt.shows("Instant frame zero prompt"));
+    assert!(rt.has("pending-send-status"));
+    assert!(rt.shows("发送中…"));
+    assert!(rt.has("thinking-pending-send"));
+    assert!(rt.has("message-working"));
 }

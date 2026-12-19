@@ -1,0 +1,8 @@
+{
+  "ui": {
+    "修改了 {0} 个文件": "{0} dosya güncellendi",
+    "发送中…": "Gönderiliyor…",
+    "思考过程": "Düşünme süreci"
+  },
+  "server": {}
+}

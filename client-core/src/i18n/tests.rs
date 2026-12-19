@@ -31,7 +31,10 @@ fn locale_keys_stay_sorted() {
 
 fn dictionary(language: &str, part: &str) -> HashMap<String, String> {
     let all = serde_json::from_str(&bundled_json(language)).unwrap();
-    lines(&all, part).collect()
+    let mut dict: HashMap<String, String> = lines(&all, part).collect();
+    let overlay: Value = serde_json::from_str(builtin_overlay_json(language)).unwrap();
+    dict.extend(lines(&overlay, part));
+    dict
 }
 
 #[test]

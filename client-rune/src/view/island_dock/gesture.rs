@@ -8,7 +8,7 @@ const NEEDS_BESIDE: f32 = 600.0;
 pub(super) struct Carry {
     id: String,
     preview: Option<windows::Preview>,
-    moved: bool,
+    pub(super) moved: bool,
     /// Where a shelf sort would put it: a 2pt accent line between two keys.
     sort: Option<[f32; 4]>,
     start: [f32; 2],

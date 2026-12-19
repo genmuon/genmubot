@@ -1235,3 +1235,47 @@ async fn sweep_async_refreshes_and_preserves_reused_expired_objects_with_concurr
         "write_object_atomic hit must refresh object mtime"
     );
 }
+
+#[test]
+fn writable_turn_waits_for_a_slow_baseline_before_its_first_edit() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let data = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let root = work.path().to_path_buf();
+        let path = root.join("first.txt");
+        std::fs::write(&path, "original").unwrap();
+        let store = store(data.path(), &root);
+        // Keep the scanner queued until the old startup deadline has elapsed.
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let blocker = tokio::task::spawn_blocking(move || gate.recv());
+        let startup = watch_after_baseline(
+            "slow-first-edit",
+            store.clone(),
+            root.clone(),
+            Duration::from_secs(3),
+        );
+        tokio::pin!(startup);
+        let early = tokio::time::timeout(Duration::from_millis(50), &mut startup).await;
+        release.send(()).unwrap();
+        blocker.await.unwrap().unwrap();
+        assert!(
+            early.is_err(),
+            "writable turn started before the scan could run"
+        );
+        let (before, mut watcher) = startup.await.unwrap();
+        std::fs::write(&path, "edited").unwrap();
+        watcher.stop().await;
+        let after = take_without_sweep(&store, &root).unwrap();
+        let diff =
+            changes(&store, &root, &before, &after, &[]).expect("first edit must be recoverable");
+        let (restored, left) = revert(&store, &root, &diff);
+        assert_eq!(restored, ["first.txt"]);
+        assert!(left.is_empty());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "original");
+    });
+}
