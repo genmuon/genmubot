@@ -371,7 +371,7 @@ pub(super) fn outcome<'s>(
     } else if status == "completed" {
         match reply {
             // The note the owner reads draws no cards; the asking Bot gets the reply as written.
-            Some(reply) => ("completed", crate::search::readable_reply(reply.clone()), format!("（{worker} 做完了你派的活，下面是它的回复。接着做你的事，该告诉用户的告诉用户。）\n\n{reply}")),
+            Some(reply) => ("completed", genmubot_widget::reply::sendable(&reply).into_owned(), format!("（{worker} 做完了你派的活，下面是它的回复。接着做你的事，该告诉用户的告诉用户。）\n\n{reply}")),
             None => ("failed", "没有交回结果".into(), format!("（{worker} 这一轮结束了，但没有交回结果。不要当作完成；自己接着做，或者告诉用户。）")),
         }
     } else {

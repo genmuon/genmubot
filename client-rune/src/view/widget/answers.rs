@@ -337,7 +337,7 @@ fn draft_text<'a>(node: &'a Value, key: &str) -> Option<&'a str> {
 pub(super) fn button(
     s: &State,
     k: &Kit,
-    id: &str,
+    (id, pane): (&str, bool),
     root: &Arc<Value>,
     owner: &str,
     p: &Value,
@@ -428,9 +428,7 @@ pub(super) fn button(
                     // notice is not on that screen, so the reason stays with the card.
                     match opened {
                         Ok(()) => {}
-                        Err(why) if fixed && island_dock::is_shown(s, &id) => {
-                            s.replies.failed = Some((id.clone(), why))
-                        }
+                        Err(why) if pane => s.replies.failed = Some((id.clone(), why)),
                         Err(why) => s.error = Some(why),
                     }
                 })
@@ -455,13 +453,13 @@ fn first_words(root: &Value) -> String {
         .lines()
         .filter(|line| !line.starts_with("```") && !line.starts_with("~~~"))
         .map(|line| {
-            let line = line.trim_start_matches(['#', '-', '*', ' ']);
-            let line = line.strip_prefix("[x] ").unwrap_or(line);
-            line.strip_prefix("[ ] ").unwrap_or(line).trim()
+            // Only the marks the readable text itself writes, never a minus sign.
+            let marks = ["- [x] ", "- [ ] ", "- ", "# "];
+            let bare = marks.iter().find_map(|mark| line.strip_prefix(mark));
+            bare.unwrap_or(line).replace("**", "").trim().to_owned()
         })
         .find(|line| !line.is_empty())
         .unwrap_or_default()
-        .to_owned()
 }
 
 /// Live data always belongs to an existing widget owned by this Bot. Keep its original
@@ -483,6 +481,7 @@ pub(super) fn handle(s: &State, k: &Kit, id: &str, source: &str, root: &Value, o
         let name = root["p"]["title"]
             .as_str()
             .or_else(|| root["p"]["label"].as_str())
+            .filter(|name| !name.trim().is_empty())
             .map(str::to_owned)
             .unwrap_or_else(|| first_words(root))
             .chars()
@@ -605,14 +604,14 @@ pub(in crate::view) fn pane(s: &State, k: &Kit, id: &str, room: f32) -> El {
         });
     // A card taller than its pane scrolls, as every other widget does. The view reaches
     // into the pane's own padding: the card keeps the width it was laid out for, and a
-    // focus ring or a row's tint at its edge is not cut.
-    crate::view::parts::scrollbar(
+    // focus ring or a row's tint at its edge is not cut. The reason stays under the view,
+    // in sight wherever the card is scrolled to.
+    let view = crate::view::parts::scrollbar(
         k,
         col()
             .key(format!("pane-scroll-{id}"))
             .grow(1.)
             .min_h(0.)
-            .gap(8.)
             .scroll(ScrollSpec {
                 stick_bottom: false,
             })
@@ -621,9 +620,15 @@ pub(in crate::view) fn pane(s: &State, k: &Kit, id: &str, room: f32) -> El {
             .mt(-crate::theme::RING)
             .pt(crate::theme::RING)
             .mr(-crate::view::parts::SCROLL_ROOM)
-            .child(card)
-            .children(failed),
-    )
+            .child(card),
+    );
+    col()
+        .w_full()
+        .grow(1.)
+        .min_h(0.)
+        .gap(8.)
+        .child(view)
+        .children(failed)
 }
 
 #[cfg(test)]
@@ -852,6 +857,10 @@ mod tests {
             name(json!([{"t":"pairs","p":{"items":[["CPU",16]]}}])),
             "CPU: 16"
         );
+        // The marks of the readable text go; a minus sign is part of the words.
+        let nested = json!([{"t":"card","p":{"title":"Weather"},"c":["Sunny"]}]);
+        assert_eq!(name(nested), "Weather");
+        assert_eq!(name(json!(["-5 degrees tonight"])), "-5 degrees tonight");
     }
 
     #[test]

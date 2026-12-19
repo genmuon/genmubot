@@ -397,11 +397,16 @@ pub fn parse(source: &str) -> Option<Value> {
     }
     // Only the first value is the card: a bracket too many does not lose it.
     // More parts written after it were lost, and the card says it is incomplete.
+    // Loose words that only begin like a value are not a card.
     let mut values = serde_json::Deserializer::from_str(source).into_iter::<Value>();
+    let spare = |c: char| c.is_whitespace() || matches!(c, ']' | '}' | ',' | '`' | '~');
     let (node, whole) = match values.next() {
         Some(Ok(v)) => {
-            let spare = |c: char| c.is_whitespace() || matches!(c, ']' | '}' | ',' | '`' | '~');
-            (v, source[values.byte_offset()..].chars().all(spare))
+            let whole = source[values.byte_offset()..].chars().all(spare);
+            if !whole && !v.is_object() && !v.is_array() {
+                return None;
+            }
+            (v, whole)
         }
         _ => (prefix(source)?, false),
     };
@@ -526,9 +531,30 @@ pub fn fallback(source: &str) -> Option<String> {
 /// Project only Bot-written card fences. Keep ordinary Markdown, literal examples in other
 /// code fences, and especially user messages unchanged. No allocation on plain replies.
 pub fn readable(text: &str) -> Cow<'_, str> {
-    if !text.contains(REPLY_CARD) {
-        return Cow::Borrowed(text);
+    walk(text).0
+}
+
+/// For a place with no card and no notice to stand in for one, such as a connected channel:
+/// the words, or the reply as written when it has none or a card in it could not be read.
+pub fn sendable(text: &str) -> Cow<'_, str> {
+    match walk(text) {
+        (words, false) if !words.trim().is_empty() => words,
+        _ => Cow::Borrowed(text),
     }
+}
+
+/// The readable text, and whether a card in it could be neither read nor summarized.
+fn walk(text: &str) -> (Cow<'_, str>, bool) {
+    if !text.contains(REPLY_CARD) {
+        return (Cow::Borrowed(text), false);
+    }
+    let mut lost = false;
+    let mut words = |source: &str| {
+        plain(source).unwrap_or_else(|| {
+            lost = true;
+            String::new()
+        })
+    };
     let mut out = String::new();
     let mut open = None;
     let mut card = None;
@@ -540,7 +566,7 @@ pub fn readable(text: &str) -> Cow<'_, str> {
             if fence_closes(line, fence) {
                 open = None;
                 if let Some(start) = card.take() {
-                    out.push_str(&plain(&text[start..pos]));
+                    out.push_str(&words(&text[start..pos]));
                     if line.ends_with('\n') {
                         out.push('\n');
                     }
@@ -557,25 +583,27 @@ pub fn readable(text: &str) -> Cow<'_, str> {
         pos = end;
     }
     if let Some(start) = card {
-        out.push_str(&plain(&text[start..]));
+        out.push_str(&words(&text[start..]));
     } else if copied == 0 {
-        return Cow::Borrowed(text);
+        return (Cow::Borrowed(text), false);
     } else {
         out.push_str(&text[copied..]);
     }
-    Cow::Owned(out)
+    (Cow::Owned(out), lost)
 }
 
-fn plain(source: &str) -> String {
-    parse(source)
-        .map(|node| {
-            let mut lines = Vec::new();
-            md(&resolve(&node, None, true), &mut lines, true);
-            lines.join("\n")
-        })
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| fallback(source))
-        .unwrap_or_default()
+/// `None` when the card could be neither read nor summarized.
+fn plain(source: &str) -> Option<String> {
+    let card = parse(source);
+    let read = card.is_some();
+    card.map(|node| {
+        let mut lines = Vec::new();
+        md(&resolve(&node, None, true), &mut lines, true);
+        lines.join("\n")
+    })
+    .filter(|s| !s.trim().is_empty())
+    .or_else(|| fallback(source))
+    .or_else(|| read.then(String::new))
 }
 
 pub fn field_key(key: &Value) -> bool {
@@ -1000,6 +1028,15 @@ mod tests {
         let list = parse(&format!("[{done},\n]")).unwrap();
         assert_eq!(list["c"].as_array().unwrap().len(), 1);
         assert_eq!(list["p"]["partial"], true);
+        // Loose words that only begin like a value are no card at all.
+        assert!(parse(r#""t":"card","c":[]"#).is_none() && parse("2024 revenue").is_none());
+        // A place with no card to draw gets the words, or the reply as it was written
+        // when a card in it could not be read.
+        let fence = |card: &str| format!("Totals:\n```genmubot-card\n{card}\n```");
+        assert_eq!(sendable(&fence(done)), "Totals:\nA: 1");
+        let unread = fence(r#"{"t":"future","p":{"rows":[["Rent","900"]]}}"#);
+        assert_eq!(readable(&unread), "Totals:\n");
+        assert_eq!(sendable(&unread), unread);
         // Parts written after the card, outside any list, were lost: the card says so.
         let loose = parse(&format!("{done},\n{done}")).unwrap();
         assert_eq!(loose["p"]["partial"], true);
@@ -1169,6 +1206,14 @@ mod tests {
             let shown = markdown(&resolve(&card, Some(&json!({"rate":edit})), false));
             assert_eq!(shown, format!("Rate: {rate}\nCost: {cost}"));
         }
+        // A stop that the arithmetic lands just short of zero on is zero, not minus zero.
+        let around =
+            json!({"t":"slider","p":{"key":"rate","label":"Rate","min":-0.9,"max":0.9,"step":0.3}});
+        let around = parse(&around.to_string()).unwrap();
+        assert_eq!(
+            markdown(&resolve(&around, Some(&json!({"rate":0.0})), false)),
+            "Rate: 0"
+        );
         // A value from an older version of the card is not dragged to the nearest end.
         let stale = markdown(&resolve(&card, Some(&json!({"rate":7})), false));
         assert_eq!(stale, "Rate: 0.1\nCost: 100");

@@ -15,6 +15,8 @@ struct Cx<'a> {
     id: &'a str,
     /// Only host-rendered reply data gets local bindings. A script cannot set this.
     reply: Option<(&'a Arc<Value>, &'a str)>,
+    /// A pinned reply drawn in its own pane, away from the chat and its notices.
+    pane: bool,
     handle: Option<&'a El>,
     /// The card this part sits in: pressable rows and stats carry it too.
     card: Option<&'a Value>,
@@ -44,6 +46,7 @@ pub(super) fn tree(s: &State, k: &Kit, id: &str, node: &Value) -> El {
             k,
             id,
             reply: None,
+            pane: false,
             handle: None,
             card: None,
             room: s.widgets.live.get(id).map_or(270.0, |live| live.width),
@@ -68,6 +71,7 @@ pub(super) fn answer(
         k,
         id,
         reply: Some((node, owner)),
+        pane: path != id,
         handle: None,
         card: None,
         room,
@@ -128,6 +132,11 @@ fn child_path(parent: &str, index: usize, child: &Value) -> String {
     }
 }
 
+/// A reply's button that is not drawn takes no place, wherever the Bot put it.
+fn placed(cx: &Cx, part: &Value) -> bool {
+    cx.reply.is_none() || part["t"] != "button" || answers::drawn(cx.s, props(part))
+}
+
 fn children(cx: &Cx, node: &Value, path: &str) -> Vec<El> {
     // A field beside its action counts as one row. Never put rules inside the columns.
     let vertical = matches!(node["t"].as_str(), Some("card" | "stack"));
@@ -139,7 +148,12 @@ fn children(cx: &Cx, node: &Value, path: &str) -> Vec<El> {
     };
     let mut previous_field = false;
     let mut items = Vec::new();
-    let mut parts = node.list("c").iter().enumerate().peekable();
+    let mut parts = node
+        .list("c")
+        .iter()
+        .enumerate()
+        .filter(|(_, part)| placed(cx, part))
+        .peekable();
     while let Some((i, child)) = parts.next() {
         // A trailing link belongs in the action bar. Retain each original key and handler.
         if vertical
@@ -157,21 +171,15 @@ fn children(cx: &Cx, node: &Value, path: &str) -> Vec<El> {
         }
         // A Bot lists a reply's actions one after another: they share one row.
         if vertical && cx.reply.is_some() && child["t"] == "button" {
-            let mut run = vec![(i, child)];
-            while let Some(next) = parts.next_if(|(_, next)| next["t"] == "button") {
-                run.push(next);
+            let mut group = row().w_full().flex_wrap().gap(GAP).center_y().child(part(
+                cx,
+                child,
+                &child_path(path, i, child),
+            ));
+            while let Some((j, next)) = parts.next_if(|(_, next)| next["t"] == "button") {
+                group = group.child(part(cx, next, &child_path(path, j, next)));
             }
-            run.retain(|(_, button)| answers::drawn(cx.s, props(button)));
-            if run.is_empty() {
-                continue;
-            }
-            let group = row().w_full().flex_wrap().gap(GAP).center_y();
-            items.push(
-                group.children(
-                    run.into_iter()
-                        .map(|(j, button)| part(cx, button, &child_path(path, j, button))),
-                ),
-            );
+            items.push(group);
             previous_field = false;
             continue;
         }
@@ -326,6 +334,7 @@ fn part(cx: &Cx, node: &Value, path: &str) -> El {
                             k: &kit,
                             id: &id,
                             reply: None,
+                            pane: false,
                             handle: None,
                             card: card.as_ref(),
                             room,
@@ -386,6 +395,7 @@ fn part(cx: &Cx, node: &Value, path: &str) -> El {
         "columns" => row().w_full().gap(GAP).children(
             node.list("c")
                 .iter()
+                .filter(|part| placed(cx, part))
                 .zip(children(
                     &Cx {
                         room: each_of(cx, node["c"].as_array().map_or(1, Vec::len)),
@@ -1220,7 +1230,8 @@ fn list_row(cx: &Cx, node: &Value, path: &str) -> El {
         );
     }
     // What the row ends in: a switch and a tick lose their words, the row's title names them.
-    for (i, child) in node.list("c").iter().enumerate() {
+    let ends = node.list("c").iter().enumerate();
+    for (i, child) in ends.filter(|(_, part)| placed(cx, part)) {
         let at = child_path(path, i, child);
         e = e.child(match child["t"].as_str() {
             Some("toggle") => toggle(cx, child)
@@ -1423,7 +1434,7 @@ fn button(cx: &Cx, node: &Value) -> El {
     use rune_kit::ButtonVariant as V;
     let p = props(node);
     if let Some((root, owner)) = cx.reply {
-        return answers::button(cx.s, cx.k, cx.id, root, owner, p);
+        return answers::button(cx.s, cx.k, (cx.id, cx.pane), root, owner, p);
     }
     let variant = if p["tone"] == "danger" {
         V::Danger
@@ -2956,6 +2967,7 @@ mod tests {
             k: &crate::theme::kit(false),
             id: "w",
             reply: None,
+            pane: false,
             handle: None,
             card: None,
             room: 270.0,

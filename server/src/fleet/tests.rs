@@ -523,6 +523,41 @@ async fn an_answer_continues_the_delegated_job_without_raising_its_scope() {
 }
 
 #[test]
+fn a_report_reads_a_card_as_words_and_a_secret_inside_it_does_not_cross() {
+    let a = crate::solo_app();
+    let mut c = fixture();
+    ask(&a, &mut c, "a", "t", "bob", "Check the build").unwrap();
+    let job: String = c
+        .query_row("SELECT id FROM tasks WHERE bot_id='b'", [], |r| r.get(0))
+        .unwrap();
+    let reply = |part: &str| {
+        let text = format!("Done.\n```genmubot-card\n{part}\n```");
+        output(
+            &c,
+            &job,
+            json!({"type":"result","subtype":"success","result":text}),
+        );
+    };
+    reply(r#"{"t":"stat","p":{"label":"Tests","value":"42"}}"#);
+    // The note the owner reads has the words; the asking Bot still gets the card.
+    let (_, content, prompt) =
+        delegation::outcome(&c, &job, "completed", "claude", "Bob", "here").unwrap();
+    assert_eq!(content, "Done.\nTests: 42");
+    assert!(prompt.contains("genmubot-card"));
+    // A token in a part the note leaves out is still in the prompt: nothing crosses.
+    c.execute("INSERT INTO team_relays(task_id,workbench,bot,source,job,hops) VALUES(?1,'dept-bots','tb1','private','x',1)", [&job]).unwrap();
+    let token = ["ghp_", "Ab5cdef0123456789abcd777"].concat();
+    reply(&format!(
+        r#"{{"t":"row","p":{{"title":"Repo","open":"https://{token}@example.test/a"}}}}"#
+    ));
+    let (_, content, prompt) =
+        delegation::outcome(&c, &job, "completed", "claude", "Bob", "here").unwrap();
+    assert!(!content.contains(&token) && prompt.contains(&token));
+    let report = relay::finished(&c, &job, "completed").unwrap().unwrap();
+    assert!(!format!("{report:?}").contains(&token));
+}
+
+#[test]
 fn a_job_from_the_other_workbench_reports_there_after_a_local_job_of_its_own() {
     let a = crate::solo_app();
     let mut c = fixture();

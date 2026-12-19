@@ -248,7 +248,13 @@ fn columns(s: &State) -> Vec<Vec<&str>> {
     }
     let mut columns = s.island_dock.layout.shown(
         space,
-        |id| s.island_dock.window(id).is_none() && visible_pane(s, id),
+        // A card still being dragged out by its handle has no pane yet, even at a place
+        // another device left for it.
+        |id| {
+            s.island_dock.window(id).is_none()
+                && visible_pane(s, id)
+                && s.replies.preview.as_ref().is_none_or(|pin| pin["id"] != id)
+        },
         |id| s.island_dock.visits.get(id).copied().unwrap_or_default(),
     );
     if columns.is_empty() && (space.narrow || !s.ready) && !detached(s, BOT) {
@@ -683,7 +689,6 @@ pub(super) fn drop_unknown_replies(s: &mut State) {
 }
 
 fn reveal(s: &mut State, id: &str) {
-    drop_unknown_replies(s);
     let hidden = !is_shown(s, id);
     let dock = &mut s.island_dock;
     let space = dock.space.get();
@@ -696,7 +701,8 @@ fn reveal(s: &mut State, id: &str) {
     let visits = dock.visits.entry(id.to_owned()).or_default();
     *visits = visits.saturating_add(1);
     if !present || (hidden && space.narrow) {
-        dock.layout.show(id, space);
+        drop_unknown_replies(s);
+        s.island_dock.layout.show(id, space);
     }
 }
 
@@ -791,6 +797,12 @@ pub(crate) fn sync(s: &mut State) {
         for id in s.replies.retain_access(&s.bots) {
             s.island_dock.layout.remove(&id);
         }
+    }
+    // What a button said belongs to its pin and goes with it.
+    if let Some((id, _)) = &s.replies.failed
+        && !s.replies.pins.iter().any(|pin| pin["id"] == id.as_str())
+    {
+        s.replies.failed = None;
     }
     windows::sync(s);
     let islands = || s.islands.iter().chain(&s.replies.pins);

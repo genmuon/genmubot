@@ -1075,13 +1075,10 @@ fn pending_reply_with_a_card_goes_out_as_words() {
             "slack:1",
             card(r#"{"t":"stat","p":{"label":"Rent","value":"900"}}"#),
         ),
-        // A card with no words at all still goes out, as written.
+        // A card that cannot be read goes out as written, with or without words beside it.
         (
             "slack:2",
-            format!(
-                "```genmubot-card\n{}\n```",
-                r#"{"t":"button","p":{"action":"copy"}}"#
-            ),
+            card(r#"{"t":"future","p":{"rows":[["Rent","900"]]}}"#),
         ),
     ] {
         bot_workbench::enqueue(&a, &mut c, "b", request, "q", "q", "user").unwrap();
@@ -1106,7 +1103,10 @@ fn pending_reply_with_a_card_goes_out_as_words() {
         })
         .collect();
     assert_eq!(texts[0], "Here it is.\nRent: 900");
-    assert!(texts[1].contains("genmubot-card"), "{texts:?}");
+    assert!(
+        texts[1].contains("Here it is.") && texts[1].contains("Rent"),
+        "{texts:?}"
+    );
 }
 
 #[test]

@@ -2177,6 +2177,33 @@ fn reply_card_reads_top_down_as_one_form() {
 }
 
 #[test]
+fn reply_card_ticked_option_is_not_struck_out_like_a_finished_item() {
+    let card = r#"[{"t":"check","p":{"key":"tax","label":"With tax","value":true}},
+        {"t":"text","p":{"value":"Tax included","when":{"field":"tax"}}},
+        {"t":"check","p":{"key":"sent","label":"Sent","value":true}}]"#;
+    let mut s = state();
+    s.messages[0]["text"] = json!(format!("```genmubot-card\n{card}\n```"));
+    let rt = runtime(s, (900., 700.));
+    let ink = |words: &str| {
+        let [x, y, w, h] = words_rect(&rt, words);
+        rt.instances
+            .iter()
+            .filter(|instance| {
+                let [left, top, width, height] = instance.rect;
+                instance.params[1] == rune::render::KIND_GLYPH
+                    && (x..x + w).contains(&(left + width * 0.5))
+                    && (y..y + h).contains(&(top + height * 0.5))
+            })
+            .max_by(|a, b| a.fill[3].total_cmp(&b.fill[3]))
+            .unwrap_or_else(|| panic!("missing glyph for {words}"))
+            .fill
+    };
+    // The option that is on reads like the text it shows; the finished item is muted.
+    assert_eq!(ink("With tax"), ink("Tax included"));
+    assert_ne!(ink("With tax"), ink("Sent"));
+}
+
+#[test]
 fn reply_card_button_for_developers_takes_no_place_in_normal_mode() {
     let slider = r#"{"t":"slider","p":{"key":"n","min":0,"max":10}}"#;
     let pull = r#"{"t":"button","p":{"action":"github","repo":"genmuon/genmubot","number":1}}"#;
@@ -2200,6 +2227,13 @@ fn reply_card_button_for_developers_takes_no_place_in_normal_mode() {
     assert_eq!(alone.len(), 1);
     assert_eq!(hidden, alone);
     assert_eq!(buttons(format!("[{slider},{pull}]"), true).len(), 2);
+    // Beside another button in a row of its own, it leaves no gap either.
+    let copy = r#"{"t":"button","p":{"action":"copy"}}"#;
+    let row = |parts: String| format!(r#"[{{"t":"columns","c":[{parts}]}}]"#);
+    assert_eq!(
+        buttons(row(format!("{pull},{copy}")), false),
+        buttons(row(copy.into()), false)
+    );
 }
 
 #[test]
