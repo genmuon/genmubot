@@ -5647,13 +5647,13 @@ fn resolve_compaction_budget_caps_large_windows_and_epoch_compaction_preserves_c
     // Preceding turn's short 1,200B result stayed protected!
     assert_eq!(turns[1].steps[0].tool_results[0].content.len(), 1_200);
     // Active turn's 3 most recent steps (indices 3, 4, 5) stayed completely verbatim!
-    for idx in 0..3 {
-        assert!(turns[2].steps[idx].tool_results[0]
+    for step in &turns[2].steps[..3] {
+        assert!(step.tool_results[0]
             .content
             .starts_with("[compacted earlier tool result ("));
     }
-    for idx in 3..6 {
-        assert_eq!(turns[2].steps[idx].tool_results[0].content.len(), 10_000);
+    for step in &turns[2].steps[3..6] {
+        assert_eq!(step.tool_results[0].content.len(), 10_000);
     }
 
     // Post-compaction size is well below 55% (35,200 tokens), so appending 15 normal steps
