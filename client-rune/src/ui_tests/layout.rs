@@ -2237,11 +2237,40 @@ fn reply_card_button_for_developers_takes_no_place_in_normal_mode() {
 }
 
 #[test]
+fn reply_card_restores_the_first_parts_pin_and_edits_without_reusing_ambiguous_slots() {
+    use genmubot_client_core::preferences::reply_card_id;
+    let mut s = state();
+    let source = r#"[{"t":"check","p":{"key":"done","label":"Verify"}},{"t":"text","p":{"value":"Selected","when":{"field":"done"}}}]"#;
+    let first = format!("```genmubot-card\n{source}\n```");
+    let second = first.replace("Selected", "Wrong card");
+    s.messages[0] = json!({"id":"reply:task:0","role":"assistant","text":format!("{first}\n\n{second}"),
+        "parts":[{"id":1,"text":first},{"id":2,"text":second}]});
+    let old = |index| {
+        reply_card_id(
+            &s.draft_key(),
+            &format!("message-reply:task:0-part-{index}"),
+            0,
+        )
+    };
+    let id = old(0);
+    s.replies = crate::view::widget::Replies::restore(&json!({
+        "edits":[[id,{"done":true}],[old(1),{"done":true}]],
+        "pins":[{"kind":"reply","id":id,"chat_id":"alpha","bot_id":"alpha","source":source}]
+    }));
+    let mut rt = runtime(s, (1440., 900.));
+    assert!(rt.shows("Selected"));
+    assert!(!rt.shows("Wrong card"));
+    rt.tap_key(&format!("answer-pin-{id}"));
+    assert_eq!(rt.state.replies.pins.len(), 1);
+    assert!(crate::view::island_dock::is_shown(&rt.state, &id));
+}
+
+#[test]
 fn reply_card_keeps_its_values_when_earlier_narration_is_not_loaded() {
     let card = "```genmubot-card\n[{\"t\":\"check\",\"p\":{\"key\":\"done\",\"label\":\"Verify\"}},{\"t\":\"text\",\"p\":{\"value\":\"Selected\",\"when\":{\"field\":\"done\"}}}]\n```";
     let mut s = state();
-    s.messages[0] = json!({"id":"reply:task:0","role":"assistant","text":format!("Narration\n\n{card}"),
-        "parts":[{"id":1,"text":"Narration"},{"id":2,"text":card}]});
+    s.messages[0] = json!({"id":"reply:task:0","role":"assistant","text":format!("Preparing a genmubot-card.\n\n{card}"),
+        "parts":[{"id":1,"text":"Preparing a genmubot-card."},{"id":2,"text":card}]});
     let mut rt = runtime(s, (1280., 860.));
     let check = answer_key(&rt, "widget-check-");
     rt.tap_key(&check);

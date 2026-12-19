@@ -351,6 +351,13 @@ pub(super) fn render(s: &State, source: &str, streaming: bool, size: f32, k: &Ki
     draw(s, source, streaming, size, k, Prose::Plain)
 }
 
+pub(super) fn has_reply_card(source: &str, streaming: bool) -> bool {
+    source.contains(super::widget::REPLY_CARD)
+        && cached_segments_for(source, streaming).iter().any(|segment| {
+            matches!(segment, Segment::Code(code) if code.language == super::widget::REPLY_CARD)
+        })
+}
+
 /// A Bot's reply: its links to files are to files in its folder, a group's member's own.
 pub(super) fn reply(
     s: &State,
