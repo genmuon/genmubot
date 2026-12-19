@@ -652,7 +652,7 @@ fn news_card_height(
     let title_w = (inner_w - 36.0).max(1.0);
     let title_h = measure(title, crate::theme::title_font(s, k), title_w);
     let subtitle_h = subtitle.map_or(0.0, |sub| {
-        3.0 + measure(sub, font(k, 12.5, 400.0).lh(line(k, 18.5)), title_w)
+        3.0 + measure(sub, font(k, 12.0, 400.0).lh(line(k, 18.5)), title_w)
     });
     let header_h = (title_h + subtitle_h).max(28.0);
     let section_inner_w = (inner_w - 2.0 * NEWS_SECTION_PAD_X).max(1.0);
@@ -722,7 +722,7 @@ pub(super) fn news_layer(s: &State, k: &Kit, view: [f32; 2], reduced: bool) -> V
     if let Some(sub) = subtitle.as_deref() {
         heading = heading.child(
             text(sub)
-                .font(font(k, 12.5, 400.0).lh(line(k, 18.5)))
+                .font(font(k, 12.0, 400.0).lh(line(k, 18.5)))
                 .color(k.c.text_muted)
                 .wrap_anywhere(),
         );

@@ -1705,19 +1705,17 @@ fn about_shows_the_newest_version_and_folds_the_ones_before_it() {
 
         // Wrapped release notes can put the disclosure below the scroll viewport.
         let [x, y, w, h] = rect(&rt, "settings-page-scroll");
-        let (_, button_y) = rt.find(older).unwrap();
-        let below_viewport = button_y >= y + h;
         if expect_scroll {
-            assert!(below_viewport, "short window should require scrolling");
+            let (_, button_y) = rt.find(older).unwrap();
+            assert!(button_y >= y + h, "short window should require scrolling");
         }
-        if below_viewport {
-            let center_y = y + h / 2.0;
-            rt.wheel(x + w / 2.0, center_y, center_y - button_y);
-            rt.frame(0.0);
-        }
-        let (_, button_y) = rt.find(older).unwrap();
+        // The disclosure is the final row. Bring all of it into view even when
+        // different font metrics leave its center just inside the scroll clip.
+        rt.wheel(x + w / 2.0, y + h / 2.0, -4000.0);
+        settle_rt(&mut rt);
+        let [_, top, _, height] = rect(&rt, older);
         assert!(
-            (y..y + h).contains(&button_y),
+            top >= y && top + height <= y + h,
             "disclosure is outside the viewport"
         );
 

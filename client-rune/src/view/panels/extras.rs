@@ -92,7 +92,7 @@ fn history(s: &State, k: &Kit) -> El {
         if let Some(summary) = crate::view::update::release_summary(version, language) {
             block = block.child(
                 text(summary)
-                    .font(crate::theme::font(k, 12.5, 500.0))
+                    .font(crate::theme::font(k, 12.0, 500.0))
                     .color(k.c.text_weak)
                     .wrap_anywhere(),
             );
