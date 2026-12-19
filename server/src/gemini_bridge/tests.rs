@@ -2667,7 +2667,7 @@ fn read_file_extracts_office_and_pdf_documents_with_line_slicing() {
 }
 
 #[tokio::test]
-async fn gemini_lifts_session_notes_into_system_instruction_and_gates_lazy_tool_packs() {
+async fn gemini_user_notes_keep_their_role_and_lazy_tool_packs_activate_on_demand() {
     let workspace = tempfile::tempdir().unwrap();
     let sessions = tempfile::tempdir().unwrap();
     let lease_file = workspace.path().join("lease.json");
@@ -2742,8 +2742,7 @@ async fn gemini_lifts_session_notes_into_system_instruction_and_gates_lazy_tool_
         let _ = axum::serve(listener, app).await;
     });
 
-    let guide = crate::memory::guide("GemBot", None);
-    let prompt = format!("{guide}你好");
+    let prompt = "（用户看金额用USD）\n\n你好";
     let cli = CliArgs {
         model: "gemini-2.5-pro".into(),
         vendor: VendorKind::Google,
@@ -2759,7 +2758,7 @@ async fn gemini_lifts_session_notes_into_system_instruction_and_gates_lazy_tool_
     let mut emitted = Vec::new();
     run_bridge(
         cli,
-        prompt,
+        prompt.into(),
         workspace.path().to_path_buf(),
         "gem-key".into(),
         None,
@@ -2778,8 +2777,11 @@ async fn gemini_lifts_session_notes_into_system_instruction_and_gates_lazy_tool_
         .as_str()
         .unwrap();
     assert!(sys_text.contains("You are a helpful AI assistant running inside Genmubot."));
-    assert!(sys_text.contains("<genmubot_guide>"));
-    assert_eq!(reqs[0]["contents"][0]["parts"][0]["text"], "你好");
+    for req in reqs.iter() {
+        assert!(!req["systemInstruction"].to_string().contains("USD"));
+        assert_eq!(req["contents"][0]["role"], "user");
+        assert_eq!(req["contents"][0]["parts"][0]["text"], prompt);
+    }
     // Short greeting inferred "low" -> thinkingBudget 1024 on Gemini 2.5 Pro!
     assert_eq!(
         reqs[0]["generationConfig"]["thinkingConfig"]["thinkingBudget"],

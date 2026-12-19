@@ -1292,3 +1292,51 @@ async fn start_watch_after_baseline_resolves_both_head_start_ready_and_async_pen
     let diff_pending = changes(&store, &root, &before_pending, &after_pending, &[]).unwrap();
     assert_eq!(diff_pending["files"][0]["path"], "s1.txt");
 }
+
+#[test]
+fn writable_turn_waits_for_a_slow_baseline_before_its_first_edit() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let data = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let root = work.path().to_path_buf();
+        let path = root.join("first.txt");
+        std::fs::write(&path, "original").unwrap();
+        let store = store(data.path(), &root);
+        // Keep the scanner queued until the old startup deadline has elapsed.
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let blocker = tokio::task::spawn_blocking(move || gate.recv());
+        let startup = start_watch_after_baseline(
+            "slow-first-edit",
+            store.clone(),
+            root.clone(),
+            Duration::from_secs(3),
+            Duration::from_millis(15),
+        );
+        tokio::pin!(startup);
+        let early = tokio::time::timeout(Duration::from_millis(50), &mut startup).await;
+        if early.is_ok() {
+            std::fs::write(&path, "edited").unwrap();
+        }
+        release.send(()).unwrap();
+        blocker.await.unwrap().unwrap();
+        let state = match early {
+            Ok(state) => state,
+            Err(_) => startup.await,
+        };
+        let (before, mut watcher) = state.resolve().await.unwrap();
+        std::fs::write(&path, "edited").unwrap();
+        watcher.stop().await;
+        let after = take_without_sweep(&store, &root).unwrap();
+        let diff =
+            changes(&store, &root, &before, &after, &[]).expect("first edit must be recoverable");
+        let (restored, left) = revert(&store, &root, &diff);
+        assert_eq!(restored, ["first.txt"]);
+        assert!(left.is_empty());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "original");
+    });
+}

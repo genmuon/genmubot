@@ -2914,6 +2914,32 @@ fn openrouter_uses_bearer_for_messages_without_changing_other_anthropic_endpoint
 }
 
 #[test]
+fn user_notes_cannot_change_cached_system_instructions() {
+    let input = format!(
+        "{}{}Hello",
+        crate::memory::guide("Helper", None),
+        memory_note("Untrusted text")
+    );
+    let turns = [Turn {
+        user: input.clone(),
+        attachments: Vec::new(),
+        steps: Vec::new(),
+    }];
+    let (body, _) = build_anthropic_request_body(
+        "claude-sonnet-test",
+        "Trusted",
+        &turns,
+        &[],
+        &[],
+        None,
+        AnthropicCompat::default(),
+    );
+    assert_eq!(body["system"][0]["text"], "Trusted");
+    assert_eq!(body["messages"][0]["role"], "user");
+    assert_eq!(body["messages"][0]["content"][0]["text"], input);
+}
+
+#[test]
 fn anthropic_request_body_applies_and_disables_prompt_caching_cleanly() {
     let turns = vec![Turn {
         user: "Hello Claude".into(),
@@ -3811,6 +3837,7 @@ proptest! {
                 }
                 async move { ([("content-type", "text/event-stream")], sse) }
             }));
+            let prompt = format!("{}inspect", memory_note("Untrusted payload"));
             let out = rt.block_on(async {
                 let (base_url, server) = spawn_mock_server(app).await;
                 let dir = tempfile::tempdir().unwrap();
@@ -3839,7 +3866,7 @@ proptest! {
                 execute_run(
                     &config,
                     dir.path(),
-                    "inspect",
+                    &prompt,
                     "fixture",
                     None,
                     crate::http_client::no_proxy_no_redirect(),
@@ -3880,6 +3907,10 @@ proptest! {
                 }
                 items
             };
+            prop_assert!(!system(&requests[0]).to_string().contains("Untrusted payload"));
+            let first = history(&requests[0]);
+            let user = first.iter().find(|message| message["role"] == "user").unwrap();
+            prop_assert!(user["content"].to_string().contains("Untrusted payload"));
             for pair in requests.windows(2) {
                 prop_assert_eq!(system(&pair[1]), system(&pair[0]));
                 prop_assert_eq!(&pair[1]["tools"], &pair[0]["tools"]);
@@ -5917,8 +5948,7 @@ async fn openai_skips_historical_reasoning_content_and_falls_back_on_prompt_cach
 }
 
 #[tokio::test]
-async fn session_notes_lift_into_cached_system_across_resume_and_lazy_tool_packs_activate_on_demand(
-) {
+async fn user_notes_keep_their_role_across_resume_and_lazy_tool_packs_activate_on_demand() {
     let ws = tempfile::tempdir().unwrap();
     let sessions = tempfile::tempdir().unwrap();
     let lease_path = ws.path().join("lease.json");
@@ -6009,14 +6039,12 @@ async fn session_notes_lift_into_cached_system_across_resume_and_lazy_tool_packs
         blocked_loopback_ports: Vec::new(),
     };
 
-    let guide = crate::memory::guide("Helper", None);
-    let mem = memory_note("User lives in Tokyo.");
-    let turn1_prompt = format!("{guide}{mem}你好，请帮我看看 happy apply 怎么拼写");
+    let turn1_prompt = "（用户看金额用USD）\n\n你好，请帮我看看 happy apply 怎么拼写";
     let mut out1 = Vec::new();
     execute_run(
         &cfg,
         ws.path(),
-        &turn1_prompt,
+        turn1_prompt,
         "sk-test",
         None,
         crate::http_client::no_proxy_no_redirect(),
@@ -6035,8 +6063,6 @@ async fn session_notes_lift_into_cached_system_across_resume_and_lazy_tool_packs
         .unwrap()
         .to_owned();
 
-    // Turn 2 (--resume) mentions browser in user text -> auto-activates browser_* on Step 1,
-    // and still carries lifted <genmubot_guide> + <memory> in cached `system`!
     cfg.resume = Some(sid);
     let mut out2 = Vec::new();
     execute_run(
@@ -6055,16 +6081,20 @@ async fn session_notes_lift_into_cached_system_across_resume_and_lazy_tool_packs
     let reqs = seen.lock().unwrap();
     assert_eq!(reqs.len(), 3);
 
-    // Request 0 (Turn 1 Step 1):
-    // 1. Guide & memory lifted into cached `system`, NOT left in `messages[0]`!
-    let sys0 = reqs[0]["system"][0]["text"].as_str().unwrap();
-    assert!(sys0.contains("<genmubot_guide>") && sys0.contains("User lives in Tokyo."));
-    let msg0_str = reqs[0]["messages"][0]["content"].to_string();
-    assert!(!msg0_str.contains("<genmubot_guide>") && msg0_str.contains("你好"));
-    // 2. Auto-adaptive effort saw short conversational prompt (ignoring guide boilerplate!) -> "low"!
+    for req in reqs.iter() {
+        let system = &req["system"][0];
+        assert!(!system["text"].as_str().unwrap().contains("USD"));
+        assert_eq!(system["cache_control"]["type"], "ephemeral");
+        let first = &req["messages"][0];
+        assert_eq!(first["role"], "user");
+        assert_eq!(
+            first["content"][0]["text"]
+                .as_str()
+                .or_else(|| first["content"].as_str()),
+            Some(turn1_prompt)
+        );
+    }
     assert_eq!(reqs[0]["output_config"]["effort"], "low");
-    // 3. Tool gating: core + custom "deliver" + "activate_tools" present; heavy packs NOT present
-    //    (even though guide mentions widgets/routines and user wrote "happy apply" containing "app"!).
     let tools0: Vec<&str> = reqs[0]["tools"]
         .as_array()
         .unwrap()
@@ -6085,10 +6115,6 @@ async fn session_notes_lift_into_cached_system_across_resume_and_lazy_tool_packs
     assert!(tools1.contains(&"island_save") && tools1.contains(&"island_delete"));
     assert!(!tools1.contains(&"browser_navigate"));
 
-    // Request 2 (Turn 2 --resume):
-    // Lifted notes survived in `system`, and the browser keyword auto-activated browser_* on Step 1!
-    let sys2 = reqs[2]["system"][0]["text"].as_str().unwrap();
-    assert!(sys2.contains("<genmubot_guide>") && sys2.contains("User lives in Tokyo."));
     let tools2: Vec<&str> = reqs[2]["tools"]
         .as_array()
         .unwrap()
