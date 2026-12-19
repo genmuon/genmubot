@@ -72,9 +72,11 @@ pub(crate) mod lens;
 pub mod tabs;
 pub(crate) mod timeline;
 mod update;
-pub(crate) use update::{Release, release_history};
 #[cfg(test)]
-pub(crate) use update::{parse_releases, release_lead_end};
+pub(crate) use update::parse_releases;
+#[cfg(all(test, updates))]
+pub(crate) use update::release_lead_end;
+pub(crate) use update::{Release, release_history};
 pub mod widget;
 use conversation::chat;
 pub(crate) use conversation::{CLOSE_THREAD_PANEL, dev_context_path};
