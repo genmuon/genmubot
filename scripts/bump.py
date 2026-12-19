@@ -28,6 +28,8 @@ LOCKS = [
 ]
 PLISTS = ["helper/macos/Info.plist"]
 PLIST_KEYS = ("CFBundleShortVersionString", "CFBundleVersion")
+LANGUAGES = tuple("de en es fr id it ja ko nl pl pt ru tr zh zh-Hant".split())
+KINDS = ("notice", "feature", "improvement", "fix")
 
 
 def version_fields(version):
@@ -70,21 +72,79 @@ def found():
 NOTES = ROOT / "client-rune/release-notes.json"
 
 
+def has_release_lead(words):
+    """Verify the `Short title: detail` template (`：` for CJK, `: ` for alphabetic scripts)."""
+    if not isinstance(words, str):
+        return False
+    if "：" in words:
+        idx = words.find("：")
+        lead, rest = words[:idx].strip(), words[idx + 1 :].strip()
+    elif ": " in words:
+        idx = words.find(": ")
+        lead, rest = words[:idx].strip(), words[idx + 2 :].strip()
+    else:
+        return False
+    return bool(lead) and bool(rest) and len(lead) <= 64 and "。" not in lead and ". " not in lead
+
+
+def valid_summary(summary):
+    if not isinstance(summary, dict) or set(summary) != set(LANGUAGES):
+        return False
+    for lang in LANGUAGES:
+        value = summary.get(lang)
+        if not isinstance(value, str):
+            return False
+        trimmed = value.strip()
+        if not trimmed or len(trimmed) > 140 or trimmed.endswith((".", "。")):
+            return False
+    return True
+
+
 def date_notes(version):
-    """The 更新速报 lines written under "next" become this version's, dated today (shown in
-    设置 › 关于 › 更新历史); "next" starts empty."""
+    """Move staged release notes under "next" (and summaries["next"]) to `version`, dated today."""
     notes = json.loads(NOTES.read_text())
     lines = notes.pop("next", [])
-    # The card lists every version the user skipped, so a line copied from an earlier
-    # version shows twice.
-    said = {line["zh"] for key, old in notes.items() if key != "dates" for line in old}
-    again = [line["zh"] for line in lines if line["zh"] in said]
+    summaries = dict(notes.pop("summaries", {}))
+    next_summary = summaries.pop("next", None)
+    if not lines:
+        if next_summary is not None:
+            raise SystemExit('release-notes.json: summaries["next"] is set while "next" is empty')
+        return
+    if not valid_summary(next_summary):
+        raise SystemExit(
+            'release-notes.json: summaries["next"] must summarize the release in all 15 languages without a trailing period'
+        )
+    said = {
+        line["zh"]
+        for key, old in notes.items()
+        if key != "dates" and isinstance(old, list)
+        for line in old
+    }
+    again = []
+    for index, line in enumerate(lines, 1):
+        if line.get("kind") not in KINDS:
+            raise SystemExit(
+                f"release-notes.json: next[{index}] kind must be one of {', '.join(KINDS)}"
+            )
+        if set(line) - {"kind"} != set(LANGUAGES):
+            raise SystemExit(f"release-notes.json: next[{index}] must cover all 15 languages")
+        for lang in LANGUAGES:
+            if not has_release_lead(line.get(lang)):
+                raise SystemExit(
+                    f"release-notes.json: next[{index}][{lang}] must use the 'Short title: detail' template"
+                )
+        if line["zh"] in said:
+            again.append(line["zh"])
+        said.add(line["zh"])
     if again:
-        raise SystemExit("release-notes.json: already in an earlier version, write only what is new: " + " / ".join(again))
-    if lines:
-        dates = {version: date.today().isoformat(), **notes.pop("dates", {})}
-        notes = {"next": [], "dates": dates, version: lines, **notes}
-        NOTES.write_text(json.dumps(notes, ensure_ascii=False, indent=2) + "\n")
+        raise SystemExit(
+            "release-notes.json: already in an earlier version, write only what is new: "
+            + " / ".join(again)
+        )
+    dates = {version: date.today().isoformat(), **notes.pop("dates", {})}
+    summaries = {version: next_summary, **summaries}
+    notes = {"next": [], "dates": dates, "summaries": summaries, version: lines, **notes}
+    NOTES.write_text(json.dumps(notes, ensure_ascii=False, indent=2) + "\n")
 
 
 def set_all(version):
@@ -96,7 +156,9 @@ def set_all(version):
 def main():
     if sys.argv[1:] not in (["patch"], ["--check"]):
         raise SystemExit("Usage: python3 scripts/bump.py patch|--check")
-    current = re.search(r'^version = "([0-9.]+)"', (ROOT / "server/Cargo.toml").read_text(), re.M).group(1)
+    current = re.search(
+        r'^version = "([0-9.]+)"', (ROOT / "server/Cargo.toml").read_text(), re.M
+    ).group(1)
     try:
         version_fields(current)
     except ValueError as error:
@@ -104,7 +166,9 @@ def main():
     if sys.argv[1:] == ["--check"]:
         wrong = sorted({path for path, _, version in found() if version != current})
         if wrong:
-            raise SystemExit(f"Not at {current}: {', '.join(wrong)}. Run python3 scripts/bump.py patch.")
+            raise SystemExit(
+                f"Not at {current}: {', '.join(wrong)}. Run python3 scripts/bump.py patch."
+            )
         return
     try:
         new = next_version(current)

@@ -88,15 +88,18 @@ fn history(s: &State, k: &Kit) -> El {
                 .font(crate::theme::font(k, 12.0, 400.0))
                 .color(k.c.text_muted),
             );
-        col()
-            .w_full()
-            .px(10.0)
-            .py(8.0)
-            .gap(4.0)
-            .child(head)
-            .children(crate::view::update::release_history_rows(
-                k, lines, language,
-            ))
+        let mut block = col().w_full().px(10.0).py(8.0).gap(4.0).child(head);
+        if let Some(summary) = crate::view::update::release_summary(version, language) {
+            block = block.child(
+                text(summary)
+                    .font(crate::theme::font(k, 12.0, 500.0))
+                    .color(k.c.text_weak)
+                    .wrap_anywhere(),
+            );
+        }
+        block.children(crate::view::update::release_history_rows(
+            k, lines, language,
+        ))
     };
     let section =
         section.child(super::list(k, vec![version_card(latest)]).key("about-history-list"));
