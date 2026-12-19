@@ -5,6 +5,7 @@ use rune::{AnimExt, Phase, Spring, TextEdit, Transition};
 use std::{
     cell::Cell,
     collections::{BTreeMap, HashMap},
+    time::Duration,
 };
 
 mod gesture;
@@ -29,6 +30,7 @@ pub(crate) use resize::PanelBox;
 pub(super) const RAIL: f32 = 48.0;
 const STEP: f32 = 32.0;
 const COLUMN: f32 = RAIL / 2.0;
+const TAB_DWELL: Duration = Duration::from_millis(135);
 const LABEL_PAD: f32 = 10.0;
 const MAX_LABEL: f32 = 160.0;
 const BOUNCE: f32 = 20.0;
@@ -122,9 +124,8 @@ struct Bookmark<'a> {
     name: String,
     emoji: &'a str,
     mail: bool,
-    /// The connector whose own widget this is, drawn with its mark.
-    brand: Option<&'static str>,
-    team: Option<&'a Value>,
+    /// The connector kind includes the scope, e.g. github and team-github.
+    connector: Option<&'static str>,
     pinned: bool,
 }
 
@@ -159,8 +160,7 @@ fn bookmark<'a>(s: &State, item: &'a Value) -> Option<Bookmark<'a>> {
         // turns into a colour emoji.
         emoji: item["emoji"].as_str().unwrap_or(""),
         mail,
-        brand: super::connector_widget::kind(item).map(super::connector_widget::app),
-        team: Some(item),
+        connector: super::connector_widget::kind(item),
         pinned: item["pinned"] == true,
     })
 }
@@ -176,8 +176,7 @@ fn pane_bookmark<'a>(s: &'a State, id: &str) -> Option<Bookmark<'a>> {
         name,
         emoji,
         mail: false,
-        brand: None,
-        team: None,
+        connector: None,
         pinned: false,
     })
 }
@@ -1224,8 +1223,14 @@ fn bookmark_mark(_s: &State, k: &Kit, item: &Bookmark<'_>, size: f32) -> El {
         BOT => rune::icon(&super::panels::icons::BOT, size)
             .color(k.c.text_base)
             .group_color(k.c.text_accent),
-        _ if item.emoji.is_empty() && item.brand.is_some() => {
-            super::panels::connections::brand_mark_sized(item.brand.unwrap_or_default(), size, k)
+        _ if item.emoji.is_empty()
+            && let Some(kind) = item.connector =>
+        {
+            super::panels::connections::brand_mark_sized(
+                super::connector_widget::app(kind),
+                size,
+                k,
+            )
         }
         _ if item.emoji.is_empty() => rune::icon(
             if item.mail {
@@ -1243,6 +1248,99 @@ fn bookmark_mark(_s: &State, k: &Kit, item: &Bookmark<'_>, size: f32) -> El {
     }
 }
 
+/// Only visually identical bookmarks need an extra cue. Include open panes so
+/// opening a sibling or sorting the rail never changes the remaining initials.
+fn bookmark_initials<'a>(items: &[Bookmark<'a>]) -> HashMap<&'a str, String> {
+    let mut groups = Vec::with_capacity(items.len());
+    for item in items.iter().filter(|row| !matches!(row.id, BOT | SPACE)) {
+        let icon = match item.emoji {
+            "" if item.mail => "mail",
+            "" => item
+                .connector
+                .map(super::connector_widget::app)
+                .unwrap_or("widget"),
+            emoji => emoji,
+        };
+        let scope = item.connector.map(super::connector_widget::team);
+        let initial = item
+            .name
+            .chars()
+            .find(|c| c.is_alphabetic())
+            .map(|c| c.to_ascii_uppercase());
+        groups.push(((icon, scope), initial, item.name.as_str(), item.id));
+    }
+    groups.sort_unstable();
+    let mut marks = HashMap::new();
+    for group in groups
+        .chunk_by(|a, b| a.0 == b.0)
+        .filter(|group| group.len() > 1)
+    {
+        let mut number = 0;
+        for peers in group.chunk_by(|a, b| a.1 == b.1) {
+            for &(_, initial, _, id) in peers {
+                let mark = match initial {
+                    Some(c) if peers.len() == 1 => c.to_string(),
+                    _ => {
+                        number += 1;
+                        number.to_string()
+                    }
+                };
+                marks.insert(id, mark);
+            }
+        }
+    }
+    marks
+}
+
+/// Replace a generic grid with its monogram. Keep a real icon or chosen
+/// emoji visible and put the cue in its corner, separate from unread counts.
+fn desktop_mark(
+    s: &State,
+    k: &Kit,
+    item: &Bookmark<'_>,
+    initial: Option<String>,
+) -> (El, Option<El>) {
+    let icon = || bookmark_mark(s, k, item, 15.0).font(crate::theme::ui(15.0, 400.0));
+    let Some(letter) = initial else {
+        return (icon(), None);
+    };
+    let placeholder = item.emoji.is_empty() && !item.mail && item.connector.is_none();
+    let (side, size, weight) = if placeholder {
+        (16.0, 11.0, 600.0)
+    } else {
+        (12.0, 9.5, 650.0)
+    };
+    let size = match letter.chars().count() {
+        1 => size,
+        2 => size - 1.5,
+        digits => side * 1.4 / digits as f32,
+    };
+    let cue = el()
+        .key("initial")
+        .size(side, side)
+        .center()
+        .a11y_hidden()
+        .child(
+            text(letter)
+                .font(crate::theme::ui(size, weight))
+                .color(k.c.text_base)
+                .group_color(k.c.text_accent),
+        );
+    if placeholder {
+        (
+            cue.radius(crate::theme::radius::XS)
+                .fill(k.c.text_base.alpha(0.08)),
+            None,
+        )
+    } else {
+        let corner = cue
+            .absolute(COLUMN - side, STEP - side - 2.0)
+            .radius(crate::theme::radius::PILL)
+            .fill(crate::theme::sheet(s, k));
+        (icon(), Some(corner))
+    }
+}
+
 fn tab_close() -> Spring {
     Spring::from_motion(0.21, 0.08)
 }
@@ -1253,7 +1351,8 @@ fn rail_key(
     k: &Kit,
     key: &str,
     name: &str,
-    mark: impl FnOnce(bool) -> El,
+    mark: El,
+    corner: Option<El>,
     markers: impl IntoIterator<Item = El>,
 ) -> El {
     let expanded = s.island_dock.flyout.as_deref() == Some(key);
@@ -1269,7 +1368,7 @@ fn rail_key(
     let open = Spring::from_motion(0.29, 0.4);
     let close = tab_close();
     let reduced = s.motion.reduced_motion();
-    // The icon responds on contact. Let the glass lead the title on entry.
+    // Hover styling responds immediately, independent of the title's dwell time.
     let spring = if expanded {
         open
     } else if s.island_dock.flyout.is_none() {
@@ -1279,8 +1378,6 @@ fn rail_key(
     };
     let contents = if reduced {
         rune::Anim::INSTANT
-    } else if expanded {
-        open.delay(0.045)
     } else {
         spring.into()
     };
@@ -1327,7 +1424,12 @@ fn rail_key(
                 .size(COLUMN, STEP)
                 .pl(4.0)
                 .center()
-                .child(mark(expanded).frame_motion(Spring::from_motion(0.25, 0.48))),
+                .child(
+                    mark.group_scale(1.25)
+                        .group_focus_within(key)
+                        .group_motion(Spring::from_motion(0.19, 0.38), close),
+                )
+                .children(corner),
         )
         .child(
             el().key("marker")
@@ -1340,15 +1442,15 @@ fn rail_key(
             row()
                 .key("caption")
                 .frame_motion(contents)
-                // Clip from the seam so a shrinking tab takes the last glyph with it.
+                // Keep the reveal inside the rounded tip, even mid-spring.
                 .absolute(RAIL, 0.0)
-                .size(reach, STEP)
+                .size((reach - LABEL_PAD).max(0.0), STEP)
                 .center_y()
                 .clip_x()
                 .children(expanded.then(|| {
                     let title = text(name.to_owned())
                         .key("title")
-                        .mx(LABEL_PAD)
+                        .ml(LABEL_PAD)
                         .font(style)
                         .color(k.c.text_base)
                         .grow(1.0)
@@ -1358,7 +1460,7 @@ fn rail_key(
                         title.transition(Transition::none())
                     } else {
                         title.transition_motion(
-                            rune::Curve::tween(0.11, rune::Easing::EASE_OUT).delay(0.065),
+                            rune::Curve::tween(0.10, rune::Easing::EASE_OUT).delay(0.05),
                             rune::Curve::tween(0.065, rune::Easing::EASE_OUT),
                         )
                     }
@@ -1372,6 +1474,8 @@ fn rail_key(
         .focusable(true)
         .help_when_descendant_truncated("face/caption/title", name, None)
         .hover_group()
+        // Match leave and enter so adjacent tabs can hand off the same glass.
+        .hover_delays(TAB_DWELL, TAB_DWELL)
         .on_hover_change(move |s: &mut State, inside, tx| {
             if inside {
                 s.island_dock.flyout = Some(hover.clone());
@@ -1382,6 +1486,15 @@ fn rail_key(
         })
         .on_focus_change(move |s: &mut State, focused, tx| {
             if focused && tx.focus_visible() {
+                // Tab takes over from a parked pointer. Cancel only the rail's
+                // idle hover, leaving a live press or drag alone.
+                if tx.is_hovered("island-shelf")
+                    && !tx.is_hovered(&focus)
+                    && !tx.pressing()
+                    && s.island_dock.carry.is_none()
+                {
+                    tx.cancel_pointer();
+                }
                 s.island_dock.flyout = Some(focus.clone());
             } else if !focused
                 && s.island_dock.flyout.as_ref() == Some(&focus)
@@ -1418,7 +1531,13 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
     // Resolve the visible panes once for the entire shelf, not once per bookmark.
     let shown = columns(s);
     let tucked = !narrow && !shown.is_empty();
-    let visible = items(s)
+    let items = items(s);
+    let mut initials = if narrow {
+        HashMap::new()
+    } else {
+        bookmark_initials(&items)
+    };
+    let visible = items
         .into_iter()
         // The phone's tab bar already leads to the Bot list.
         .filter(|item| {
@@ -1447,8 +1566,8 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
             _ => genmubot_client_core::i18n::t("打开挂件 {0}", &[&item.name]),
         };
         let team = item
-            .team
-            .and_then(|it| super::connector_widget::team_mark(it, k));
+            .connector
+            .and_then(|kind| super::connector_widget::team_icon(kind, k));
         let mut key = if narrow {
             let button = row()
                 .key(key_name)
@@ -1477,7 +1596,7 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
             crate::theme::focus_ring(k, button, crate::theme::radius::MD)
         } else {
             let scope = team.or_else(|| {
-                item.brand.map(|_| {
+                item.connector.map(|_| {
                     rune::icon(&icons::USER, 13.0)
                         .role("img")
                         .label(tr("个人连接器"))
@@ -1486,21 +1605,19 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
             let badge = shelf_badge(s, &id, k, false).map(|b| {
                 if scope.is_some() {
                     // A connector can have both a scope and a notification.
-                    b.size(7.0, 7.0).absolute(0.0, 2.0)
+                    super::badge::bookmark_dot(b)
                 } else {
                     b
                 }
             });
+            let (mark, corner) = desktop_mark(s, k, item, initials.remove(item.id));
             rail_key(
                 s,
                 k,
                 &key_name,
                 &item.name,
-                |open| {
-                    let size = if open { 19.0 } else { 15.0 };
-                    // Emoji have the same fixed footprint as the other desktop icons.
-                    bookmark_mark(s, k, item, size).font(crate::theme::ui(size, 400.0))
-                },
+                mark,
+                corner,
                 scope
                     .map(|m| m.color(k.c.text_muted))
                     .into_iter()
@@ -1575,15 +1692,14 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
         k,
         "island-add",
         &tr("新建挂件"),
-        |open| {
-            super::icons::hover_glyph(
-                &icons::PLUS,
-                if open { 20.0 } else { 16.0 },
-                1.8,
-                [k.c.text_muted, k.c.text_accent],
-                false,
-            )
-        },
+        super::icons::hover_glyph(
+            &icons::PLUS,
+            16.0,
+            1.8,
+            [k.c.text_muted, k.c.text_accent],
+            false,
+        ),
+        None,
         [],
     )
     .label(tr("新建挂件"))
@@ -3304,6 +3420,115 @@ mod tests {
         assert_eq!(rt.state.island_dock.panel, PanelBox::default());
     }
 
+    fn dwell(rt: &mut Runtime<State>, x: f32, y: f32) {
+        rt.pointer_move(x, y);
+        rt.frame(0.0);
+        rt.frame(TAB_DWELL.as_secs_f64() - 0.001);
+        rt.frame(0.002);
+        rt.frame(0.0);
+    }
+
+    #[test]
+    fn desktop_bookmark_cues_only_disambiguate_matching_icons_and_scopes() {
+        let mut s = workbench();
+        s.developer = true;
+        s.islands = vec![
+            json!({"id":"a","kind":"mail","name":"design@example.com"}),
+            json!({"id":"b","kind":"mail","name":"sales@example.com"}),
+            json!({"id":"mine","kind":"github","name":"GitHub"}),
+            json!({"id":"team","kind":"team-github","name":"GitHub"}),
+            json!({"id":"c","name":"产品进度","version":"v1"}),
+            json!({"id":"d","name":"本周计划","version":"v1"}),
+            json!({"id":"e","name":"Notes","emoji":"🧩"}),
+            json!({"id":"f","name":"Notes","emoji":"🧩"}),
+            json!({"id":"g","name":"Notes","emoji":"📝"}),
+        ];
+        let mut rt = Runtime::new(s, crate::view::view, (1180.0, 800.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        let cue = |rt: &Runtime<State>, id: &str| {
+            let path = format!("island-bookmark-{id}/face/glyph/initial/");
+            rt.elements()
+                .into_iter()
+                .find(|e| e.path.contains(&path))
+                .and_then(|e| e.text)
+        };
+        for (id, letter) in [
+            ("a", "D"),
+            ("b", "S"),
+            ("c", "产"),
+            ("d", "本"),
+            ("e", "1"),
+            ("f", "2"),
+        ] {
+            assert_eq!(cue(&rt, id).as_deref(), Some(letter));
+            let icon = rt
+                .presented(&format!("island-bookmark-{id}/face/glyph/initial"))
+                .unwrap()
+                .0;
+            let [left, top, ..] = rt.presented(&format!("island-bookmark-{id}")).unwrap().0;
+            assert!(icon[0] >= left && icon[0] + icon[2] <= left + COLUMN);
+            assert!(icon[1] >= top && icon[1] + icon[3] <= top + STEP);
+        }
+        for id in ["mine", "team", "g"] {
+            assert!(rt.find(&format!("island-bookmark-{id}")).is_some());
+            assert!(cue(&rt, id).is_none());
+        }
+        rt.state.islands.reverse();
+        show(&mut rt.state, "a");
+        rt.invalidate();
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        assert!(rt.find("island-bookmark-a").is_none());
+        assert_eq!(cue(&rt, "b").as_deref(), Some("S"));
+        assert_eq!(cue(&rt, "e").as_deref(), Some("1"));
+        assert_eq!(cue(&rt, "f").as_deref(), Some("2"));
+        rt.state.islands.retain(|row| row["id"] != "a");
+        rt.invalidate();
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        assert!(cue(&rt, "b").is_none());
+    }
+
+    #[test]
+    fn desktop_bookmark_sweeps_skip_transient_tabs_without_delaying_clicks() {
+        let mut rt = Runtime::new(
+            workbench(),
+            crate::view::view,
+            (1180.0, 800.0),
+            Env::new(false, 1.0),
+        );
+        rt.track_marks = true;
+        rt.frame(0.0);
+        let one = rt.find("island-bookmark-one").unwrap();
+        let two = rt.find("island-bookmark-two").unwrap();
+        for (x, y) in [one, two, one, two] {
+            rt.pointer_move(x, y);
+            rt.frame(0.0);
+            for _ in 0..7 {
+                rt.frame(1.0 / 60.0);
+                assert!(rt.state.island_dock.flyout.is_none());
+                assert!(!rt.marks.contains(&crate::liquid::BOOKMARK_TAB));
+            }
+        }
+        rt.frame(0.08);
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.island_dock.flyout.as_deref(),
+            Some("island-bookmark-two")
+        );
+        rt.pointer_move(one.0, one.1);
+        rt.frame(0.0);
+        rt.pointer_down(one.0, one.1);
+        rt.pointer_up(one.0, one.1);
+        rt.frame(0.0);
+        assert!(is_shown(&rt.state, "one"));
+        rt.pointer_move(900.0, one.1);
+        rt.frame(0.2);
+        assert!(rt.state.island_dock.flyout.is_none());
+    }
+
     #[test]
     fn desktop_bookmark_reserves_both_columns_and_fits_the_shaped_name() {
         let mut s = workbench();
@@ -3346,8 +3571,7 @@ mod tests {
             let before = rt.presented(&glyph).unwrap().0;
             assert_eq!((before[0], before[2]), (rail[0], COLUMN));
             let (x, y) = rt.find(&key).unwrap();
-            rt.pointer_move(x, y);
-            rt.frame(0.0);
+            dwell(&mut rt, x, y);
             rt.settle_all();
             rt.frame(0.0);
             let [left, _, width, _] = rt.presented(&key).unwrap().0;
@@ -3394,8 +3618,7 @@ mod tests {
             };
             let width = |rt: &Runtime<State>| tab(rt).map_or(RAIL, |[x, _, w, _]| x + w - rail[0]);
             let (x, y) = rt.find(key).unwrap();
-            rt.pointer_move(x, y);
-            rt.frame(0.0);
+            dwell(&mut rt, x, y);
             let target = rt.presented(key).unwrap().0[2];
             assert!(target > RAIL && target < RAIL + TAB_REACH - BOUNCE);
             if reduced {
@@ -3423,8 +3646,7 @@ mod tests {
             assert_eq!(width(&rt), target);
             let start = tab(&rt).unwrap()[1];
             let (x, y) = rt.find("island-bookmark-two").unwrap();
-            rt.pointer_move(x, y);
-            rt.frame(0.0);
+            dwell(&mut rt, x, y);
             let next = rt.presented("island-bookmark-two").unwrap().0[2];
             assert!(next > target);
             rt.frame(1.0 / 30.0);
@@ -3443,8 +3665,7 @@ mod tests {
             rt.settle_all();
             rt.frame(0.0);
             assert_eq!(width(&rt), next);
-            rt.pointer_move(rail[0] + next + 30.0, y);
-            rt.frame(0.0);
+            dwell(&mut rt, rail[0] + next + 30.0, y);
             rt.frame(0.05);
             if !reduced {
                 assert!(
@@ -3525,8 +3746,7 @@ mod tests {
             assert_eq!(shelf[2], width);
             let y = top + height * 0.5;
             let move_to = |rt: &mut Runtime<State>, x| {
-                rt.pointer_move(x, y);
-                rt.frame(0.0);
+                dwell(rt, x, y);
                 rt.settle_all();
                 rt.frame(0.0);
             };
@@ -3570,12 +3790,19 @@ mod tests {
         );
         rt.set_full_keyboard_access(true);
         rt.frame(0.0);
+        // A pending pointer reveal must not take the label back from Tab.
+        let (x, y) = rt.find("island-bookmark-two").unwrap();
+        rt.pointer_move(x, y);
+        rt.frame(0.0);
         for _ in 0..2 {
             rt.key(rune::KeyEvent {
                 key: rune::Key::Tab,
                 mods: rune::Mods::default(),
             });
             rt.frame(0.0);
+            let focused = rt.state.island_dock.flyout.clone().unwrap();
+            rt.frame(0.2);
+            assert_eq!(rt.state.island_dock.flyout.as_ref(), Some(&focused));
             rt.settle_all();
             rt.frame(0.0);
             let buttons = rt
@@ -3600,6 +3827,11 @@ mod tests {
                 }
             }
         }
+        dwell(&mut rt, x, y);
+        assert_eq!(
+            rt.state.island_dock.flyout.as_deref(),
+            Some("island-bookmark-two")
+        );
     }
 
     #[test]
@@ -3690,8 +3922,7 @@ mod tests {
         rt.track_marks = true;
         rt.frame(0.0);
         let (x, y) = rt.find("island-bookmark-one").unwrap();
-        rt.pointer_move(x, y);
-        rt.frame(0.0);
+        dwell(&mut rt, x, y);
         rt.settle_all();
         rt.frame(0.0);
         assert!(rt.marks.contains(&crate::liquid::BOOKMARK_TAB));
@@ -4635,21 +4866,52 @@ mod tests {
             count.rect[0] >= rail[0] + COLUMN && count.rect[0] + count.rect[2] <= rail[0] + RAIL
         );
         let (x, y) = rt.find("sidebar-restore").unwrap();
-        rt.pointer_move(x, y);
+        let unread = |rt: &Runtime<State>| {
+            rt.elements()
+                .into_iter()
+                .find(|e| {
+                    e.path.contains("sidebar-restore/face/marker/") && e.label == Some(tr("未读"))
+                })
+                .unwrap()
+                .rect
+        };
+        let dot = unread(&rt);
+        assert_eq!(dot, [rail[0] + 40.0, y - STEP / 2.0 + 3.0, 5.0, 5.0]);
+        assert!(dot[1] + dot[3] <= count.rect[1]);
+        dwell(&mut rt, x, y);
+        rt.settle_all();
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.island_dock.flyout.as_deref(),
+            Some("sidebar-restore")
+        );
+        assert_eq!(pending(&rt).rect, count.rect);
+        assert_eq!(unread(&rt), dot);
+        rt.state.bots[0]["pending_actions"] = json!(0);
+        rt.invalidate();
         rt.frame(0.0);
         rt.settle_all();
         rt.frame(0.0);
-        assert_eq!(pending(&rt).rect, count.rect);
+        assert!(
+            !rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("99+"))
+        );
+        assert_eq!(unread(&rt), dot);
 
         for id in ["mail-1", "gh-1", "cal-1"] {
             let badge = format!("island-badge-{id}");
             let before = rt.presented(&badge).unwrap().0;
             assert!(before[0] >= rail[0] + COLUMN && before[0] + before[2] <= rail[0] + RAIL);
-            let (x, y) = rt.find(&format!("island-bookmark-{id}")).unwrap();
-            rt.pointer_move(x, y);
-            rt.frame(0.0);
+            let key = format!("island-bookmark-{id}");
+            let (x, y) = rt.find(&key).unwrap();
+            if id != "mail-1" {
+                assert_eq!(before, [rail[0] + 40.0, y - STEP / 2.0 + 3.0, 5.0, 5.0]);
+            }
+            dwell(&mut rt, x, y);
             rt.settle_all();
             rt.frame(0.0);
+            assert_eq!(rt.state.island_dock.flyout.as_deref(), Some(key.as_str()));
             assert_eq!(rt.presented(&badge).unwrap().0, before);
         }
 

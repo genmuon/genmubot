@@ -58,6 +58,11 @@ pub fn badge(words: impl Into<String>, tone: Tone, k: &Kit) -> El {
     e
 }
 
+/// Keep alerts clear of the scope icon and the count in the rail's second column.
+pub(super) fn bookmark_dot(dot: El) -> El {
+    dot.size(5.0, 5.0).absolute(16.0, 3.0)
+}
+
 /// The desktop rail's fixed second column fits a plain count up to 99+.
 pub(super) fn bookmark_count(count: u64, rail: bool, k: &Kit) -> El {
     let (label, size) = if count > 99 {

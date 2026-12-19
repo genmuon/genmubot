@@ -975,8 +975,8 @@ fn compact_view(s: &State, k: &Kit, id: &str, mode: Mode) -> El {
                 .truncate(),
         )
         .children(
-            item.team
-                .and_then(|item| super::super::connector_widget::team_mark(item, k)),
+            item.connector
+                .and_then(|kind| super::super::connector_widget::team_icon(kind, k)),
         )
         .children(shelf_badge(s, id, k, true))
         .pr(6.0);
