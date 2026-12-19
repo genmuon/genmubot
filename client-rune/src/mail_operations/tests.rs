@@ -2411,7 +2411,7 @@ fn search_prunes_old_non_empty_search_query_pages() {
 #[test]
 fn reply_card_mail_draft_follows_only_the_requested_letter_and_current_grant() {
     for change in [
-        "ok", "revoked", "closed", "other", "draft", "changed", "stale",
+        "ok", "revoked", "closed", "other", "draft", "changed", "stale", "during", "after",
     ] {
         let mut s = state();
         let mut granted = status();
@@ -2428,6 +2428,9 @@ fn reply_card_mail_draft_follows_only_the_requested_letter_and_current_grant() {
                 "reply_to":"sender@example.invalid","subject":"Subject","text":"Hello","html":false
             }),
         );
+        if change == "during" {
+            granted["address"] = json!("other@example.invalid");
+        }
         t.reply(
             "GET",
             "/mail/mail-1/status",
@@ -2447,13 +2450,17 @@ fn reply_card_mail_draft_follows_only_the_requested_letter_and_current_grant() {
         );
         let result = execute(&t, s.actions.pop_front().unwrap());
         assert!(t.calls.borrow().iter().all(|(verb, _, _)| verb == "GET"));
-        if matches!(change, "revoked" | "changed") {
+        if matches!(change, "revoked" | "changed" | "during") {
             assert!(result.is_err());
             continue;
         }
         match change {
             "closed" => s.card = None,
             "other" => s.read("2".into()),
+            "after" => {
+                let b = s.mailbox_mut().unwrap();
+                b.status.as_mut().unwrap().address = Some("other@example.invalid".into());
+            }
             "stale" => s.mailbox_mut().unwrap().needs_refresh = true,
             "draft" => {
                 s.start_compose();

@@ -605,9 +605,14 @@ mod tests {
         s.backend_session = s.mail.session;
         let b = s.mail.boxes.get_mut("fixture-mail").unwrap();
         b.status.as_mut().unwrap().bots = Some(vec!["fixture-main".into()]);
-        let mut p = json!({"action":"mail","mailbox":"fixture-mail","folder":"Unknown","id":"321"});
+        let mut p = json!({"action":"mail","mailbox":"fixture-mail","address":"hello@example.com","folder":"Unknown","id":"321"});
         assert!(!open_object(&mut s, "fixture-main", &p, ""));
         p["folder"] = json!("Archive");
+        p.as_object_mut().unwrap().remove("address");
+        assert!(!open_object(&mut s, "fixture-main", &p, ""));
+        p["address"] = json!("other@example.invalid");
+        assert!(!open_object(&mut s, "fixture-main", &p, ""));
+        p["address"] = json!("hello@example.com");
         assert!(open_object(&mut s, "fixture-main", &p, ""));
         assert!(matches!(s.mail.actions.back(),
             Some(MailAction::Letter { scope, id, card: Some(card), .. })
@@ -624,7 +629,7 @@ mod tests {
         s.backend_session = s.mail.session;
         let b = s.mail.boxes.get_mut("fixture-mail").unwrap();
         let uid = b.letter.as_ref().unwrap().id.clone();
-        let mut target = json!({"action":"reply","mailbox":"fixture-mail","folder":b.folder,"id":uid,"to":"ignored@example.net"});
+        let mut target = json!({"action":"reply","mailbox":"fixture-mail","address":"hello@example.com","folder":b.folder,"id":uid,"to":"ignored@example.net"});
         assert!(!open_object(&mut s, "fixture-main", &target, "Body"));
         s.mail
             .boxes

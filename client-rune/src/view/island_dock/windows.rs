@@ -2648,7 +2648,7 @@ mod tests {
 
     #[test]
     fn reply_card_connector_popouts_are_owned_by_the_detached_answer() {
-        for action in ["github", "reply"] {
+        for action in ["github", "reply", "switched"] {
             let id = "reply-reference";
             let (mut rt, key) = opened(
                 |s| {
@@ -2666,7 +2666,7 @@ mod tests {
                             reply_to: "test@example.invalid".into(),
                             ..Default::default()
                         });
-                        json!({"action":"reply","mailbox":"fixture-mail","id":"42","folder":"INBOX","field":"note"})
+                        json!({"action":"reply","mailbox":"fixture-mail","address":"hello@example.com","id":"42","folder":"INBOX","field":"note"})
                     };
                     let source = json!([
                         {"t":"input","p":{"key":"note","label":"Notes","value":"Draft"}},
@@ -2676,6 +2676,15 @@ mod tests {
                 },
                 id,
             );
+            if action == "switched" {
+                rt.update(|s, _| {
+                    let b = s.mail.boxes.get_mut("fixture-mail").unwrap();
+                    b.status.as_mut().unwrap().address = Some("other@example.invalid".into());
+                    b.revision = b.revision.wrapping_add(1);
+                    b.letter.as_mut().unwrap().reply_to = "other-sender@example.invalid".into();
+                });
+                rt.frame(0.);
+            }
             rt.with_window(&key, |w| {
                 w.frame(0.);
                 let button = w
@@ -2688,6 +2697,11 @@ mod tests {
             })
             .unwrap();
             rt.frame(0.);
+            if action == "switched" {
+                assert!(rt.state.mail.compose().is_none());
+                assert!(rt.state.popouts.panel().is_none());
+                continue;
+            }
             let reader = rt
                 .state
                 .popouts
