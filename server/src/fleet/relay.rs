@@ -160,7 +160,9 @@ pub fn finished(c: &Connection, task: &str, status: &str) -> rusqlite::Result<Op
         .unwrap_or_default();
     let (outcome, content, prompt) =
         outcome(c, task, status, &provider, &worker, "接收派工的 Bot 对话")?;
-    let (content, prompt) = if crate::chat_secrets::contains(content.as_bytes()) {
+    // The prompt carries the reply as written, with what the readable note leaves out.
+    let secret = |text: &str| crate::chat_secrets::contains(text.as_bytes());
+    let (content, prompt) = if secret(&content) || secret(&prompt) {
         (
             "结果里有密钥，没有交回".to_owned(),
             format!(

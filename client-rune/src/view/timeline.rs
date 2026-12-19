@@ -948,21 +948,25 @@ pub(super) fn message_row_indexed(
     } else if big {
         content = content.child(large(body, k));
     } else if let Some(parts) = m["parts"].as_array() {
+        let mut cards = 0;
         for (index, part) in parts.iter().enumerate() {
-            // The transient stream ID can be replaced when history arrives. Keep an
-            // answer in its slot within this task and phase, even across a reconnect.
-            let part_key = if part["text"]
-                .as_str()
-                .is_some_and(|t| t.contains(super::widget::REPLY_CARD))
-            {
-                format!("{}-part-{index}", s.message_key_at(i))
+            let source = part["text"].as_str().unwrap_or("");
+            let streaming = part["streaming"] == true;
+            let part_key = if super::markdown::has_reply_card(source, streaming) {
+                cards += 1;
+                // Only the old part 0 is unambiguous. Later slots could have counted narration.
+                if cards == 1 {
+                    format!("{}-part-0", s.message_key_at(i))
+                } else {
+                    format!("{}-card-{cards}", s.message_key_at(i))
+                }
             } else {
                 crate::presentation::message_key(part, index)
             };
             let mut words = super::markdown::reply(
                 s,
-                part["text"].as_str().unwrap_or(""),
-                part["streaming"] == true,
+                source,
+                streaming,
                 k,
                 m["speaker"].as_str(),
                 cat_actions,

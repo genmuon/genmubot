@@ -250,7 +250,13 @@ fn columns(s: &State) -> Vec<Vec<&str>> {
     }
     let mut columns = s.island_dock.layout.shown(
         space,
-        |id| s.island_dock.window(id).is_none() && visible_pane(s, id),
+        // A card still being dragged out by its handle has no pane yet, even at a place
+        // another device left for it.
+        |id| {
+            s.island_dock.window(id).is_none()
+                && visible_pane(s, id)
+                && s.replies.preview.as_ref().is_none_or(|pin| pin["id"] != id)
+        },
         |id| s.island_dock.visits.get(id).copied().unwrap_or_default(),
     );
     if columns.is_empty() && (space.narrow || !s.ready) && !detached(s, BOT) {
@@ -675,6 +681,15 @@ pub(crate) fn clip_content(s: &State, id: &str, rect: [f32; 4]) -> [f32; 4] {
 
 /// An explicit selection takes precedence over automatic folding. Keep the desktop
 /// column so the original arrangement comes back on expansion.
+/// Another device's pinned reply keeps its place while this device only looks. Once this
+/// device arranges panes itself, a place that draws nothing here must not count as taken.
+pub(super) fn drop_unknown_replies(s: &mut State) {
+    let pins = &s.replies.pins;
+    s.island_dock
+        .layout
+        .retain(|id| !id.starts_with("reply-") || pins.iter().any(|pin| pin["id"] == id));
+}
+
 fn reveal(s: &mut State, id: &str) {
     let hidden = !is_shown(s, id);
     let dock = &mut s.island_dock;
@@ -688,7 +703,8 @@ fn reveal(s: &mut State, id: &str) {
     let visits = dock.visits.entry(id.to_owned()).or_default();
     *visits = visits.saturating_add(1);
     if !present || (hidden && space.narrow) {
-        dock.layout.show(id, space);
+        drop_unknown_replies(s);
+        s.island_dock.layout.show(id, space);
     }
 }
 
@@ -780,12 +796,25 @@ pub(crate) fn show(s: &mut State, id: &str) {
 
 pub(crate) fn sync(s: &mut State) {
     if s.bots_loaded && !s.snapshot_preview && s.ready {
-        s.replies.retain_access(&s.bots);
+        for id in s.replies.retain_access(&s.bots) {
+            s.island_dock.layout.remove(&id);
+        }
+    }
+    // What a button said belongs to its pin and goes with it.
+    if let Some((id, _)) = &s.replies.failed
+        && !s.replies.pins.iter().any(|pin| pin["id"] == id.as_str())
+    {
+        s.replies.failed = None;
     }
     windows::sync(s);
     let islands = || s.islands.iter().chain(&s.replies.pins);
+    // The layout is shared by the account's devices and a pinned reply is kept by one of
+    // them. Its place stays for that device; here it is simply not drawn.
+    // Known limit: a pin whose device is gone keeps its place, at most 64 a device.
     s.island_dock.layout.retain(|id| {
-        matches!(id, BOT | SPACE) || islands().any(|item| item["id"] == id && dockable(item))
+        matches!(id, BOT | SPACE)
+            || (id.starts_with("reply-") && !islands().any(|item| item["id"] == id))
+            || islands().any(|item| item["id"] == id && dockable(item))
     });
     let exists = |id: &str| matches!(id, BOT | SPACE) || islands().any(|item| item["id"] == id);
     s.island_dock.visits.retain(|id, _| exists(id));
@@ -1015,6 +1044,7 @@ pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
     let blocked = s.busy || !s.ready;
     let pinned = item["pinned"] == true;
     let mail = item["kind"] == "mail";
+    let reply = item["kind"] == "reply";
     let page = item["kind"].is_null();
     // Each row closes the menu first; a row that leads on opens its dialog over the dock.
     let pick = |f: fn(&mut State, &str)| {
@@ -1161,7 +1191,14 @@ pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
     }
     list = list.sep().item(
         "island-delete",
-        tr(if mail { "管理邮箱挂件" } else { "删除" }),
+        tr(if mail {
+            "管理邮箱挂件"
+        } else if reply {
+            // A pinned reply is still in the chat: this takes back the pin, nothing more.
+            "取消固定"
+        } else {
+            "删除"
+        }),
         pick(|s, id| {
             let mail = island(s, id).is_some_and(|item| item["kind"] == "mail");
             if mail {
@@ -2070,7 +2107,8 @@ fn mutate(s: &mut State, id: &str, expected: Menu, action: Action) {
                 }
             }
             Action::DeleteIsland(target) if target == id => {
-                s.replies.pins.retain(|p| p["id"] != id)
+                s.replies.pins.retain(|p| p["id"] != id);
+                s.island_dock.layout.remove(id);
             }
             _ => return,
         }
@@ -2606,15 +2644,24 @@ pub(super) fn dismiss(s: &mut State) {
 fn confirm(s: &State, k: &Kit, width: f32, height: f32, id: &str, menu: Menu, title: &str) -> El {
     let clearing = menu == Menu::Clear;
     let page = island(s, id).is_some_and(|item| item["kind"].is_null());
+    let reply = island(s, id).is_some_and(|item| item["kind"] == "reply");
     let details = tr(if clearing {
         "页面保留，里面存的内容会清掉，无法恢复。"
+    } else if reply {
+        "将从侧栏移除这张卡片，聊天里的原回复不受影响。"
     } else if page {
         "将从侧栏移除该挂件并清除其本地数据，无法恢复。"
     } else {
         "将从侧栏移除该挂件，不会影响已连接的外部数据，之后可重新添加。"
     });
     let id = id.to_owned();
-    let confirm_label = tr(if clearing { "清空" } else { "删除" });
+    let confirm_label = tr(if clearing {
+        "清空"
+    } else if reply {
+        "取消固定"
+    } else {
+        "删除"
+    });
     let confirm_key = if clearing {
         "island-clear-confirm"
     } else {
@@ -2666,6 +2713,8 @@ pub(super) fn popup(s: &State, k: &Kit, width: f32, height: f32) -> Option<El> {
             let blocked = s.busy || !s.ready;
             let confirm_title = if menu == Menu::Clear {
                 genmubot_client_core::i18n::t("清空「{0}」？", &[name])
+            } else if menu == Menu::Delete && item["kind"] == "reply" {
+                genmubot_client_core::i18n::t("取消固定「{0}」？", &[name])
             } else if menu == Menu::Delete {
                 genmubot_client_core::i18n::t("删除「{0}」挂件？", &[name])
             } else {

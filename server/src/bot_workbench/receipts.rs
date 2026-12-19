@@ -105,7 +105,7 @@ fn notice_from_row(c: &Connection, r: &rusqlite::Row) -> rusqlite::Result<Value>
     };
     Ok(json!({
         "cursor":cursor,
-        "preview":bot_config::plain(&text).chars().take(160).collect::<String>(),
+        "preview":bot_config::plain_reply(&text).chars().take(160).collect::<String>(),
         "failed":kind=="failed",
         "routine_alert":data["routine_alert"],
         "tab":tab,

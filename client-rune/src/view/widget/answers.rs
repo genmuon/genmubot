@@ -11,6 +11,9 @@ pub(crate) struct Replies {
     fields: VecDeque<(String, Value)>,
     pub(in crate::view) pins: Vec<Value>,
     pub(in crate::view) preview: Option<std::sync::Arc<Value>>,
+    /// Why the last button pressed in a pinned card could not open: the card and the
+    /// reason. Its pane shows it, since the chat's notice may not be on that screen.
+    pub(in crate::view) failed: Option<(String, String)>,
     pub(crate) revision: u64,
 }
 
@@ -102,12 +105,18 @@ impl Replies {
             .find(|p| p["id"] == id)
     }
 
-    pub(in crate::view) fn retain_access(&mut self, bots: &[Value]) {
-        let count = self.pins.len();
-        self.pins.retain(|pin| can_access(bots, pin));
-        if count != self.pins.len() {
+    /// The IDs of the pins this device just lost access to.
+    pub(in crate::view) fn retain_access(&mut self, bots: &[Value]) -> Vec<String> {
+        let (kept, lost): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pins)
+            .into_iter()
+            .partition(|pin| can_access(bots, pin));
+        self.pins = kept;
+        if !lost.is_empty() {
             self.revision = self.revision.wrapping_add(1);
         }
+        lost.iter()
+            .filter_map(|pin| pin["id"].as_str().map(str::to_owned))
+            .collect()
     }
 }
 
@@ -159,9 +168,12 @@ fn pin_bytes(pin: &Value) -> usize {
 
 // A button can ask the host to open an object, never to perform a connector write. Resolve
 // the original Bot again at click time, including for a detached pane over another chat.
-fn open_object(s: &mut State, owner: &str, p: &Value, body: &str) -> bool {
+// A refusal says what the person can do about it, when there is something.
+fn open_object(s: &mut State, owner: &str, p: &Value, body: &str) -> Result<(), String> {
+    let closed = || tr("暂时打不开，请检查数据来源和访问权限。");
+    let denied = || tr("这个 Bot 还没有获得访问权限。");
     let Some(bot) = s.bots.iter().find(|b| b["id"] == owner && s.ready) else {
-        return false;
+        return Err(closed());
     };
     match p["action"].as_str() {
         Some("github") => {
@@ -169,10 +181,10 @@ fn open_object(s: &mut State, owner: &str, p: &Value, body: &str) -> bool {
                 .as_str()
                 .filter(|r| crate::view::repositories::valid_repo(r))
             else {
-                return false;
+                return Err(closed());
             };
             let Some(number) = p["number"].as_u64().filter(|n| *n > 0) else {
-                return false;
+                return Err(closed());
             };
             if bot["connectors"]
                 .as_array()
@@ -184,7 +196,7 @@ fn open_object(s: &mut State, owner: &str, p: &Value, body: &str) -> bool {
                     })
                 })
             {
-                return false;
+                return Err(denied());
             }
             let kind = if bot["team"].is_object() {
                 "team-github"
@@ -192,6 +204,8 @@ fn open_object(s: &mut State, owner: &str, p: &Value, body: &str) -> bool {
                 "github"
             };
             crate::view::connector_widget::open_reply_pull(s, kind, repo, number)
+                .then_some(())
+                .ok_or_else(closed)
         }
         Some("mail" | "reply") => {
             let (Some(account), Some(address), Some(folder), Some(uid)) = (
@@ -200,37 +214,62 @@ fn open_object(s: &mut State, owner: &str, p: &Value, body: &str) -> bool {
                 p["folder"].as_str(),
                 p["id"].as_str(),
             ) else {
-                return false;
+                return Err(closed());
             };
-            let Some(b) = s.mail.boxes.get(account) else {
-                return false;
-            };
-            let switch = b.folder != folder;
-            let destination = b.folders.iter().find(|f| f.name == folder);
             if s.mail.session.is_none()
                 || s.mail.session != s.backend_session
-                || b.needs_refresh
-                || b.relogin
-                || (switch && destination.is_none())
+                || !island(s, account).is_some_and(|v| v["kind"] == "mail")
+            {
+                return Err(closed());
+            }
+            let relogin = tr("邮箱需要重新登录，或已换成别的账号。");
+            // Only a mailbox on screen is kept fresh. One that is just a bookmark is read
+            // now, as opening its pane would, and the next press finds it ready.
+            let Some(b) = s
+                .mail
+                .boxes
+                .get(account)
+                .filter(|b| b.relogin || (b.status.is_some() && !b.needs_refresh))
+            else {
+                if s.mail.ui_for(account).is_some_and(|ui| ui.error.is_some()) {
+                    return Err(closed());
+                }
+                if !s.mail.busy_for(account) {
+                    let previous = s.mail.current.clone();
+                    s.mail.activate(Some(account.to_owned()));
+                    s.mail.ui.settings_page = false;
+                    s.mail.open(account.to_owned());
+                    s.mail.activate(previous);
+                }
+                return Err(tr("邮箱正在连接，请稍后再点一次。"));
+            };
+            let status = b.status.as_ref();
+            if b.relogin || status.and_then(|s| s.address.as_deref()) != Some(address) {
+                return Err(relogin);
+            }
+            if !status.is_some_and(|status| status.allows_bot(owner)) {
+                return Err(denied());
+            }
+            let switch = b.folder != folder;
+            let destination = b.folders.iter().find(|f| f.name == folder);
+            if (switch && destination.is_none())
                 || crate::mail_operations::encode_id(uid).is_err()
                 || (!b.pop() && uid.parse::<u32>().is_err())
-                || !island(s, account).is_some_and(|v| v["kind"] == "mail")
-                || !b.status.as_ref().is_some_and(|status| {
-                    status.address.as_deref() == Some(address) && status.allows_bot(owner)
-                })
             {
-                return false;
+                return Err(closed());
             }
             // IDs are local to a folder. A Bot may have found a message beyond the
             // current page. Use the normal verified read, even for matching IDs in it.
             let loaded = !switch && b.letter.as_ref().is_some_and(|l| l.id == uid);
             let reply = p["action"] == "reply";
+            if reply && s.mail.drafts.contains_key(account) {
+                return Err(tr("请先处理邮箱里未完成的草稿。"));
+            }
             if reply
                 && (destination.and_then(|f| f.role.as_deref()) == Some("drafts")
-                    || s.mail.drafts.contains_key(account)
                     || crate::composition::protected_chat_text(body))
             {
-                return false;
+                return Err(closed());
             }
             s.mail.activate(Some(account.to_owned()));
             if switch {
@@ -245,12 +284,46 @@ fn open_object(s: &mut State, owner: &str, p: &Value, body: &str) -> bool {
                     }),
                 );
             } else if reply && !s.mail.propose_reply(body) {
-                return false;
+                return Err(closed());
             }
             crate::view::mail::open_card(s);
-            true
+            Ok(())
         }
-        _ => false,
+        _ => Err(closed()),
+    }
+}
+
+/// Pull requests belong to developer mode. Without it only a team's shared read-only feed
+/// can open one, so a button that never works is not drawn and takes no place in its row.
+pub(super) fn drawn(s: &State, p: &Value) -> bool {
+    p["action"] != "github"
+        || s.developer
+        || s.islands
+            .iter()
+            .any(crate::view::connector_widget::read_only)
+}
+
+/// A card whose values can be changed always has a way back to the Bot's own figures,
+/// whether or not the Bot thought of one.
+pub(super) fn offer_reset(root: &mut Value) {
+    fn any(node: &Value, test: &dyn Fn(&Value) -> bool) -> bool {
+        test(node) || node.list("c").iter().any(|c| any(c, test))
+    }
+    let changes = |n: &Value| {
+        matches!(
+            n["t"].as_str(),
+            Some("slider" | "input" | "check" | "toggle" | "filter")
+        )
+    };
+    if root["p"]["partial"] == true
+        || !matches!(root["t"].as_str(), Some("card" | "stack"))
+        || !any(root, &changes)
+        || any(root, &|n| n["t"] == "button" && n["p"]["action"] == "reset")
+    {
+        return;
+    }
+    if let Some(parts) = root["c"].as_array_mut() {
+        parts.push(json!({"t":"button","p":{"action":"reset","secondary":true}}));
     }
 }
 
@@ -264,7 +337,7 @@ fn draft_text<'a>(node: &'a Value, key: &str) -> Option<&'a str> {
 pub(super) fn button(
     s: &State,
     k: &Kit,
-    id: &str,
+    (id, pane): (&str, bool),
     root: &Arc<Value>,
     owner: &str,
     p: &Value,
@@ -296,6 +369,13 @@ pub(super) fn button(
             })
         }
         Some(action @ ("github" | "mail" | "reply" | "widget")) => {
+            if !drawn(s, p) {
+                return el();
+            }
+            let gone = action == "widget"
+                && !p["widget"]
+                    .as_str()
+                    .is_some_and(|target| linked(s, target, owner));
             let label = match action {
                 "github" => tr("查看 PR"),
                 "mail" => tr("查看邮件"),
@@ -313,11 +393,12 @@ pub(super) fn button(
                 .to_owned();
             let props = p.clone();
             Button::new(label)
-                .disabled(!s.ready || owner.is_empty())
+                .disabled(!s.ready || owner.is_empty() || gone)
                 .on_press_tx(move |s, tx| {
                     if s.backend_session != session || !s.ready {
                         return;
                     }
+                    s.replies.failed = None;
                     if fixed {
                         if !s
                             .replies
@@ -338,37 +419,47 @@ pub(super) fn button(
                         props["widget"]
                             .as_str()
                             .filter(|target| linked(s, target, &owner))
-                            .is_some_and(|target| {
-                                island_dock::show_related(s, target, tx);
-                                true
-                            })
+                            .map(|target| island_dock::show_related(s, target, tx))
+                            .ok_or_else(|| tr("暂时打不开，请检查数据来源和访问权限。"))
                     } else {
                         open_object(s, &owner, &props, &body)
                     };
-                    if !opened {
-                        s.error = Some(
-                            if props["action"] == "reply"
-                                && props["mailbox"]
-                                    .as_str()
-                                    .is_some_and(|id| s.mail.drafts.contains_key(id))
-                            {
-                                tr("请先处理邮箱里未完成的草稿。")
-                            } else {
-                                tr("暂时打不开，请检查数据来源和访问权限。")
-                            },
-                        );
+                    // A pinned card may be in its own window or fill a phone: the chat's
+                    // notice is not on that screen, so the reason stays with the card.
+                    match opened {
+                        Ok(()) => {}
+                        Err(why) if pane => s.replies.failed = Some((id.clone(), why)),
+                        Err(why) => s.error = Some(why),
                     }
                 })
         }
         _ => return el(),
     };
-    b.variant(if p["secondary"] == true || p["action"] == "reset" {
-        ButtonVariant::Neutral
-    } else {
-        ButtonVariant::Submit
-    })
+    // Copy and reset are the reader's own tools. Only a way onward is the main action.
+    b.variant(
+        if p["secondary"] == true || matches!(p["action"].as_str(), Some("reset" | "copy")) {
+            ButtonVariant::Neutral
+        } else {
+            ButtonVariant::Submit
+        },
+    )
     .control_size(rune_kit::ControlSize::Small)
     .build(k)
+}
+
+/// An untitled card is named by its first words, so several pins can be told apart.
+fn first_words(root: &Value) -> String {
+    reply::markdown(root)
+        .lines()
+        .filter(|line| !line.starts_with("```") && !line.starts_with("~~~"))
+        .map(|line| {
+            // Only the marks the readable text itself writes, never a minus sign.
+            let marks = ["- [x] ", "- [ ] ", "- ", "# "];
+            let bare = marks.iter().find_map(|mark| line.strip_prefix(mark));
+            bare.unwrap_or(line).replace("**", "").trim().to_owned()
+        })
+        .find(|line| !line.is_empty())
+        .unwrap_or_default()
 }
 
 /// Live data always belongs to an existing widget owned by this Bot. Keep its original
@@ -390,7 +481,9 @@ pub(super) fn handle(s: &State, k: &Kit, id: &str, source: &str, root: &Value, o
         let name = root["p"]["title"]
             .as_str()
             .or_else(|| root["p"]["label"].as_str())
-            .unwrap_or_default()
+            .filter(|name| !name.trim().is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| first_words(root))
             .chars()
             .filter(|c| !c.is_control())
             .take(64)
@@ -488,7 +581,7 @@ pub(in crate::view) fn pane(s: &State, k: &Kit, id: &str, room: f32) -> El {
         .filter(|p| can_access(&s.bots, p))
         .and_then(|p| p["bot_id"].as_str())
         .unwrap_or_default();
-    nodes::answer(
+    let card = nodes::answer(
         s,
         k,
         (&node, owner),
@@ -496,12 +589,55 @@ pub(in crate::view) fn pane(s: &State, k: &Kit, id: &str, room: f32) -> El {
         &format!("pane-{id}"),
         room.max(120.),
         None,
-    )
+    );
+    let failed = s
+        .replies
+        .failed
+        .as_ref()
+        .filter(|(card, _)| card == id)
+        .map(|(_, why)| {
+            text(why.clone())
+                .key("pane-status")
+                .font(font(k, 12., 400.))
+                .color(k.c.text_muted)
+                .wrap_anywhere()
+        });
+    // A card taller than its pane scrolls, as every other widget does. The view reaches
+    // into the pane's own padding: the card keeps the width it was laid out for, and a
+    // focus ring or a row's tint at its edge is not cut. The reason stays under the view,
+    // in sight wherever the card is scrolled to.
+    let view = crate::view::parts::scrollbar(
+        k,
+        col()
+            .key(format!("pane-scroll-{id}"))
+            .grow(1.)
+            .min_h(0.)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .ml(-12.)
+            .pl(12.)
+            .mt(-crate::theme::RING)
+            .pt(crate::theme::RING)
+            .mr(-crate::view::parts::SCROLL_ROOM)
+            .child(card),
+    );
+    col()
+        .w_full()
+        .grow(1.)
+        .min_h(0.)
+        .gap(8.)
+        .child(view)
+        .children(failed)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn opens(s: &mut State, owner: &str, p: &Value, body: &str) -> bool {
+        open_object(s, owner, p, body).is_ok()
+    }
 
     #[test]
     fn reply_card_restore_bounds_local_fields_and_rechecks_access() {
@@ -552,14 +688,14 @@ mod tests {
         s.developer = true;
         s.boot["connectors"] = json!([{"id":"github","status":"connected"}]);
         let target = json!({"action":"github","repo":"app/demo","number":6});
-        assert!(open_object(&mut s, "fixture-main", &target, ""));
+        assert!(opens(&mut s, "fixture-main", &target, ""));
         assert!(s.connector_widgets.pull.take().is_some());
         assert!(!s.islands.iter().any(|v| v["kind"] == "github"));
         s.boot["connectors"][0]["policy"] = json!("closed");
-        assert!(!open_object(&mut s, "fixture-main", &target, ""));
+        assert!(!opens(&mut s, "fixture-main", &target, ""));
         s.boot["connectors"][0]["policy"] = Value::Null;
         s.developer = false;
-        assert!(!open_object(&mut s, "fixture-main", &target, ""));
+        assert!(!opens(&mut s, "fixture-main", &target, ""));
     }
 
     #[test]
@@ -570,13 +706,13 @@ mod tests {
         s.islands.push(json!({"id":"personal","kind":"github"}));
         s.selected = Some("fixture-work".into());
         let target = json!({"action":"github","repo":"team/wiki","number":21});
-        assert!(!open_object(
+        assert!(!opens(
             &mut s,
             "fixture-main",
             &json!({"action":"github","repo":"team/hidden","number":21}),
             ""
         ));
-        assert!(!open_object(
+        assert!(!opens(
             &mut s,
             "fixture-main",
             &json!({"action":"github","repo":"foo/bar/pull/2","number":21}),
@@ -584,16 +720,16 @@ mod tests {
         ));
         assert!(s.connector_widgets.pull.is_none());
         s.bots[0]["connectors"] = json!([]);
-        assert!(!open_object(&mut s, "fixture-main", &target, ""));
+        assert!(!opens(&mut s, "fixture-main", &target, ""));
         s.bots[0]["connectors"] = json!(["github"]);
         s.bots[0]["github_repos"] = json!(["team/other"]);
-        assert!(!open_object(&mut s, "fixture-main", &target, ""));
+        assert!(!opens(&mut s, "fixture-main", &target, ""));
         s.bots[0]["github_repos"] = json!(["Team/Wiki"]);
-        assert!(open_object(&mut s, "fixture-main", &target, ""));
+        assert!(opens(&mut s, "fixture-main", &target, ""));
         assert!(s.connector_widgets.pull.take().is_some());
         s.developer = true;
         s.islands.retain(|i| i["kind"] != "team-github");
-        assert!(!open_object(&mut s, "fixture-main", &target, ""));
+        assert!(!opens(&mut s, "fixture-main", &target, ""));
         assert!(s.connector_widgets.pull.is_none());
     }
 
@@ -606,14 +742,14 @@ mod tests {
         let b = s.mail.boxes.get_mut("fixture-mail").unwrap();
         b.status.as_mut().unwrap().bots = Some(vec!["fixture-main".into()]);
         let mut p = json!({"action":"mail","mailbox":"fixture-mail","address":"hello@example.com","folder":"Unknown","id":"321"});
-        assert!(!open_object(&mut s, "fixture-main", &p, ""));
+        assert!(!opens(&mut s, "fixture-main", &p, ""));
         p["folder"] = json!("Archive");
         p.as_object_mut().unwrap().remove("address");
-        assert!(!open_object(&mut s, "fixture-main", &p, ""));
+        assert!(!opens(&mut s, "fixture-main", &p, ""));
         p["address"] = json!("other@example.invalid");
-        assert!(!open_object(&mut s, "fixture-main", &p, ""));
+        assert!(!opens(&mut s, "fixture-main", &p, ""));
         p["address"] = json!("hello@example.com");
-        assert!(open_object(&mut s, "fixture-main", &p, ""));
+        assert!(opens(&mut s, "fixture-main", &p, ""));
         assert!(matches!(s.mail.actions.back(),
             Some(MailAction::Letter { scope, id, card: Some(card), .. })
                 if scope.folder == "Archive" && id == "321" && card.owner == "fixture-main"
@@ -630,7 +766,7 @@ mod tests {
         let b = s.mail.boxes.get_mut("fixture-mail").unwrap();
         let uid = b.letter.as_ref().unwrap().id.clone();
         let mut target = json!({"action":"reply","mailbox":"fixture-mail","address":"hello@example.com","folder":b.folder,"id":uid,"to":"ignored@example.net"});
-        assert!(!open_object(&mut s, "fixture-main", &target, "Body"));
+        assert!(!opens(&mut s, "fixture-main", &target, "Body"));
         s.mail
             .boxes
             .get_mut("fixture-mail")
@@ -639,19 +775,105 @@ mod tests {
             .as_mut()
             .unwrap()
             .bots = Some(vec!["fixture-main".into()]);
-        assert!(!open_object(&mut s, "fixture-work", &target, "Body"));
+        assert!(!opens(&mut s, "fixture-work", &target, "Body"));
         target["id"] = json!("another");
-        assert!(!open_object(&mut s, "fixture-main", &target, "Body"));
+        assert!(!opens(&mut s, "fixture-main", &target, "Body"));
         target["id"] = json!(uid);
-        assert!(open_object(&mut s, "fixture-main", &target, "Review me"));
-        assert!(!open_object(&mut s, "fixture-main", &target, "Overwrite"));
+        assert!(opens(&mut s, "fixture-main", &target, "Review me"));
+        assert!(!opens(&mut s, "fixture-main", &target, "Overwrite"));
         let d = s.mail.compose().unwrap();
         assert_eq!(d.text.text, "Review me");
         assert_ne!(d.to.text, "ignored@example.net");
         assert_eq!(d.reply_to.as_deref(), Some(uid.as_str()));
         s.backend_session = None;
         target["action"] = json!("mail");
-        assert!(!open_object(&mut s, "fixture-main", &target, ""));
+        assert!(!opens(&mut s, "fixture-main", &target, ""));
+    }
+
+    #[test]
+    fn reply_card_button_says_why_it_cannot_open_and_wakes_a_mailbox_that_is_not_loaded() {
+        let mut s = State::default();
+        crate::fixtures::mail_letter(&mut s);
+        s.backend_session = s.mail.session;
+        let p = json!({"action":"mail","mailbox":"fixture-mail","address":"hello@example.com","folder":"Archive","id":"321"});
+        // Not open to this Bot, and then another account: each says so.
+        let why = open_object(&mut s, "fixture-main", &p, "").unwrap_err();
+        assert_eq!(why, tr("这个 Bot 还没有获得访问权限。"));
+        let b = s.mail.boxes.get_mut("fixture-mail").unwrap();
+        b.status.as_mut().unwrap().bots = Some(vec!["fixture-main".into()]);
+        let mut other = p.clone();
+        other["address"] = json!("other@example.invalid");
+        let why = open_object(&mut s, "fixture-main", &other, "").unwrap_err();
+        assert_eq!(why, tr("邮箱需要重新登录，或已换成别的账号。"));
+        // A mailbox that is only a bookmark is stale after a reconnect. The press reads
+        // it again instead of blaming access, and leaves the mailbox in front alone.
+        s.mail.boxes.get_mut("fixture-mail").unwrap().needs_refresh = true;
+        s.mail.activate(None);
+        let (front, queued) = (s.mail.current.clone(), s.mail.actions.len());
+        let why = open_object(&mut s, "fixture-main", &p, "").unwrap_err();
+        assert_eq!(why, tr("邮箱正在连接，请稍后再点一次。"));
+        assert!(s.mail.actions.len() > queued);
+        assert_eq!(s.mail.current, front);
+        assert!(s.mail.boxes["fixture-mail"].letter.is_some());
+    }
+
+    #[test]
+    fn reply_card_with_values_to_change_gets_one_way_back() {
+        let offered = |mut card: Value| {
+            offer_reset(&mut card);
+            card.list("c")
+                .iter()
+                .filter(|c| c["t"] == "button" && c["p"]["action"] == "reset")
+                .count()
+        };
+        let slider = json!({"t":"slider","p":{"key":"n"}});
+        let reset = json!({"t":"button","p":{"action":"reset"}});
+        assert_eq!(offered(json!({"t":"card","c":[slider]})), 1);
+        assert_eq!(
+            offered(json!({"t":"stack","c":[{"t":"columns","c":[slider]}]})),
+            1
+        );
+        // The Bot's own, nothing to change, only a disclosure, or still arriving.
+        assert_eq!(offered(json!({"t":"card","c":[slider, reset]})), 1);
+        assert_eq!(offered(json!({"t":"card","c":["Words"]})), 0);
+        assert_eq!(
+            offered(json!({"t":"card","c":[{"t":"details","p":{"key":"d"}}]})),
+            0
+        );
+        assert_eq!(
+            offered(json!({"t":"card","p":{"partial":true},"c":[slider]})),
+            0
+        );
+    }
+
+    #[test]
+    fn reply_card_without_a_title_is_named_by_its_first_words() {
+        let name = |card: Value| first_words(&reply::parse(&card.to_string()).unwrap());
+        let ticked = json!([{"t":"check","p":{"key":"a","label":"Verified","value":true}}]);
+        assert_eq!(name(ticked), "Verified");
+        let patch = json!([{"t":"diff","p":{"patch":"+ new"}}, "After"]);
+        assert_eq!(name(patch), "+ new");
+        assert_eq!(
+            name(json!([{"t":"pairs","p":{"items":[["CPU",16]]}}])),
+            "CPU: 16"
+        );
+        // The marks of the readable text go; a minus sign is part of the words.
+        let nested = json!([{"t":"card","p":{"title":"Weather"},"c":["Sunny"]}]);
+        assert_eq!(name(nested), "Weather");
+        assert_eq!(name(json!(["-5 degrees tonight"])), "-5 degrees tonight");
+    }
+
+    #[test]
+    fn reply_card_pin_lost_with_its_bot_reports_its_place() {
+        let mut s = State::default();
+        crate::fixtures::chat(&mut s);
+        let pin = |id: &str, bot: &str| json!({"kind":"reply","id":id,"source":"[\"Test\"]","chat_id":bot,"bot_id":bot});
+        let mut cards = Replies::restore(
+            &json!({"pins":[pin("reply-kept","fixture-main"), pin("reply-lost","gone")]}),
+        );
+        assert_eq!(cards.retain_access(&s.bots), ["reply-lost"]);
+        assert_eq!(cards.pins.len(), 1);
+        assert!(cards.retain_access(&s.bots).is_empty());
     }
 
     #[test]

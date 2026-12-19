@@ -1016,6 +1016,9 @@ pub fn pending(
             "completed" if asked(c, &task)? => None,
             "completed" => bot_workbench::last_reply(c, &task, &provider)?
                 .filter(|reply| reply.trim() != routines::SILENT)
+                // A channel has no cards: it gets the same words as copy and export. A card
+                // that could not be read goes out as written, never as silence.
+                .map(|reply| genmubot_widget::reply::sendable(&reply).into_owned())
                 .map(Out::Text),
             "failed" if data["routine_alert"] == false => None,
             "failed" => Some(Out::Text(format!(

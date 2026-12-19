@@ -355,7 +355,7 @@ fn one_line(text: &str) -> Option<String> {
     if routines::SILENT.starts_with(text) {
         return None;
     }
-    let text = bot_config::plain(text);
+    let text = bot_config::plain_reply(text);
     let line: String = text.trim().chars().take(160).collect();
     (!line.is_empty()).then_some(line)
 }

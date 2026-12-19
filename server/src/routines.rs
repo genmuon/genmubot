@@ -844,7 +844,7 @@ pub async fn runs(State(a): State<App>, headers: HeaderMap, Path(id): Path<Strin
             "error": error,
             "reply":reply
                 .filter(|_| !silent)
-                .map(|text| bot_workbench::clip(&bot_config::plain(&text), REPLY_SHOWN)),
+                .map(|text| bot_workbench::clip(&bot_config::plain_reply(&text), REPLY_SHOWN)),
         }));
     }
     Ok(Json(json!({"runs":runs})))

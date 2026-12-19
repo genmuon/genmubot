@@ -489,7 +489,7 @@ fn parse_last_chat_row(
     match (event_kind, value) {
         (Some("output"), Some(v)) => {
             let text = display_text(&v)
-                .map(|text| plain(&text))
+                .map(|text| plain_reply(&text))
                 .filter(|s| !s.is_empty())?;
             let preview = text
                 .replace(['\r', '\n'], " ")
@@ -920,6 +920,11 @@ pub(crate) fn enrich_batched(
         }
     }
     Ok(bot)
+}
+/// A Bot's reply as one line of words: a card in it reads as its text, never as JSON.
+/// Only for what a Bot wrote. A person's own message keeps a fence it quotes.
+pub fn plain_reply(text: &str) -> String {
+    plain(&genmubot_widget::reply::readable(text))
 }
 /// A reply as one line of words, without its Markdown marks.
 // Known limit: a single `*` stays, it may be multiplication; a real parser if italics show up.

@@ -2717,6 +2717,11 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                 // editor. Keep the live drafts, including the selected composer.
                 let current = saved(state);
                 value["drafts"] = current["drafts"].clone();
+                // A card changed while the connection was down is as live as a draft. Cards
+                // nothing has touched since they were emptied take what was saved.
+                if state.replies.revision != 0 {
+                    value["replyCards"] = current["replyCards"].clone();
+                }
                 if bridge.preferences_loaded {
                     value["desktopWidgets"] = current["desktopWidgets"].clone();
                 }

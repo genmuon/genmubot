@@ -338,6 +338,7 @@ fn bind_source(
             } else if let Some(destination) = carry.over {
                 match destination {
                     Drop::Place { to, side, .. } => {
+                        super::drop_unknown_replies(s);
                         let dock = &mut s.island_dock;
                         dock.layout.place(&id, &to, side, dock.space.get());
                     }
