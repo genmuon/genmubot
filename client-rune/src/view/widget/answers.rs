@@ -194,8 +194,9 @@ fn open_object(s: &mut State, owner: &str, p: &Value, body: &str) -> bool {
             crate::view::connector_widget::open_reply_pull(s, kind, repo, number)
         }
         Some("mail" | "reply") => {
-            let (Some(account), Some(folder), Some(uid)) = (
+            let (Some(account), Some(address), Some(folder), Some(uid)) = (
                 p["mailbox"].as_str(),
+                p["address"].as_str().filter(|a| !a.is_empty()),
                 p["folder"].as_str(),
                 p["id"].as_str(),
             ) else {
@@ -214,10 +215,9 @@ fn open_object(s: &mut State, owner: &str, p: &Value, body: &str) -> bool {
                 || crate::mail_operations::encode_id(uid).is_err()
                 || (!b.pop() && uid.parse::<u32>().is_err())
                 || !island(s, account).is_some_and(|v| v["kind"] == "mail")
-                || !b
-                    .status
-                    .as_ref()
-                    .is_some_and(|status| status.allows_bot(owner))
+                || !b.status.as_ref().is_some_and(|status| {
+                    status.address.as_deref() == Some(address) && status.allows_bot(owner)
+                })
             {
                 return false;
             }

@@ -7,7 +7,7 @@ const ISLAND_GUIDE: &str = r#"新建或修改挂件。挂件显示在应用左�
 对话里的 genmubot-card 回复卡可单独使用。只输出 JSON，不要调用 island_save 来保存普通回答。先写简短的文字结论，正文不重复数据。用 {"t":"card","p":{"title":"标题","source":"来源"},"c":[...]}，子零件也按 t、p、c 的顺序写，字符串直接显示。每个交互控件给唯一 p.key（字母数字、减号或下划线），切换、输入、勾选只在这台设备上生效。
 - 比较用 columns、pairs、line、bars。slider 的 p 含 label/min/max/step/value；input 用 label/value/kind(text、number 或 multiline)；check、toggle、details 用 label 和布尔 value，details 展开才显示 c；filter 用 items 字符串数组和选中的 value。其他零件用 p.when={"field":"范围","eq":"本周"} 随选择显示。diff 的 p.patch 是简短的统一差异文本。
 - stat、row、text、badge、ring、progress 的 p.value 可写 {"field":"输入名","mul":30,"add":0,"digits":0,"suffix":" USD"}，mul 也可填另一个数字字段名。line、bars 的 values 或 draw 的坐标也能这样联动。draw 必须给 p.label 文字说明、width/height 和 shapes，形状同挂件，颜色用主题名，最多 128 个形状和 512 个折线点。
-- button 最多两个，只能用 p.action 指定原生动作，名称由应用提供。copy 复制当前内容，reset 还原初值。github 还需 repo（组织/仓库）和 number（PR 编号）；mail 打开原信，reply 打开拟回复，均需当前授权的 mailbox（邮箱挂件 ID）、folder、id（邮件 ID），reply 可用 field 指向显示中的 input。用 filter 切换原文、译文和草稿。只能用真实标识，不能猜测、发信或更改远端数据。
+- button 最多两个，只能用 p.action 指定原生动作，名称由应用提供。copy 复制当前内容，reset 还原初值。github 还需 repo（组织/仓库）和 number（PR 编号）；mail 打开原信，reply 打开拟回复，均需 mailbox、address（从 /accounts 同一项取 id 和 address）、folder、id（邮件 ID），reply 可用 field 指向显示中的 input。用 filter 切换原文、译文和草稿。只能用真实标识，不能猜测、发信或更改远端数据。
 - 服务器、广告组、账单和版本等用真实数据做快照。确有同一 Bot 的已授权动态挂件时，在 card 的 p.live 写挂件 ID，或使用 button 的 p.action="widget" 加 p.widget 指向它。历史回答不改。只有用户要求持续更新或复杂交互才沿用下面的挂件程序和审批流程。没有授权的数据不编造，不能用回复卡绕过 ask_user 或批准。
 
 挂件是一段 JS 程序，不是网页：调用一次 widget({ needs, sources, view, schedule })。view(ctx) 返回 Genmubot 的零件，各端用原生组件画出来，外观由 Genmubot 统一，零件没有颜色、字号、间距参数；用户要别的风格就如实说挂件只能用 Genmubot 的界面。运行环境是 QuickJS：没有 fetch、DOM、Intl、localStorage，每次调用最多 50 毫秒，代码最大 256 KB。逻辑随便写，模块级变量就是运行中的状态（游戏、计时），关掉面板就没了。
