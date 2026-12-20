@@ -1,5 +1,6 @@
 //! Shortcuts back to bookmarked entries and recent cards in a Bot's conversations.
 use super::*;
+use std::collections::HashSet;
 
 pub fn init(c: &Connection) -> rusqlite::Result<()> {
     c.execute_batch(
@@ -169,6 +170,94 @@ pub async fn list(
     Ok(Json(json!({ "bookmarks": bookmarks })))
 }
 
+#[path = "../../../shared/run_model.rs"]
+mod run_model;
+
+fn reply_text(v: &Value) -> Option<String> {
+    if super::output_failed(v) || v["truncated"] == true {
+        return None;
+    }
+    if v["type"] == "assistant" {
+        let content = &v["message"]["content"];
+        let text = match content.as_str() {
+            Some(text) => text.to_owned(),
+            None => content
+                .as_array()?
+                .iter()
+                .filter(|p| p["type"] == "text")
+                .filter_map(|p| p["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        };
+        return (!text.trim().is_empty()).then_some(text);
+    }
+    if v["type"] == "result" && v["subtype"] != "success" {
+        return None;
+    }
+    crate::runner::final_reply("codex", v)
+}
+
+// Only tasks found through the card index need this check. A later snapshot
+// can replace a card with plain text, so it may be absent from that index.
+fn visible_card_events(c: &Connection, task: &str) -> rusqlite::Result<HashSet<i64>> {
+    let mut runs = c.prepare_cached(
+        "SELECT id,kind,data FROM events WHERE task_id=?1 AND kind IN ('running','fallback') ORDER BY id",
+    )?;
+    let mut markers = Vec::new();
+    let mut rows = runs.query([task])?;
+    while let Some(row) = rows.next()? {
+        if let Ok(data) = serde_json::from_str::<Value>(&row.get::<_, String>(2)?) {
+            markers.push((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, data));
+        }
+    }
+    let mut model = run_model::RunModel::default();
+    let mut boundaries = Vec::new();
+    for (id, kind, data) in &markers {
+        model.observe(kind, data);
+        if model.phase > boundaries.len() {
+            boundaries.push(*id);
+        }
+    }
+    let mut outputs = c.prepare_cached(
+        "SELECT id,data FROM events WHERE task_id=?1 AND kind='output'
+         AND (instr(data,'\"assistant\"')>0 OR instr(data,'\"agent_message\"')>0
+              OR instr(data,'genmubot-card')>0) ORDER BY id DESC",
+    )?;
+    let mut rows = outputs.query([task])?;
+    let mut snapshots = HashSet::new();
+    let mut messages = HashSet::new();
+    let mut results = Vec::new();
+    let mut visible = HashSet::new();
+    while let Some(row) = rows.next()? {
+        let event: i64 = row.get(0)?;
+        let Ok(v) = serde_json::from_str::<Value>(&row.get::<_, String>(1)?) else {
+            continue;
+        };
+        let Some(text) = reply_text(&v) else { continue };
+        let phase = boundaries.partition_point(|id| *id < event);
+        if v["type"] == "result" {
+            results.push((event, phase));
+            continue;
+        }
+        messages.insert(phase);
+        let id = v["message"]["id"]
+            .as_str()
+            .or_else(|| v["item"]["id"].as_str());
+        if id.is_some_and(|id| !snapshots.insert((phase, id.to_owned()))) {
+            continue;
+        }
+        if text.contains("genmubot-card") {
+            visible.insert(event);
+        }
+    }
+    for (event, phase) in results {
+        if !messages.contains(&phase) {
+            visible.insert(event);
+        }
+    }
+    Ok(visible)
+}
+
 /// Walk the sparse card index from the newest event. Other conversations and
 /// ordinary messages must not consume the reader's five available slots.
 pub async fn recent_cards(
@@ -182,7 +271,7 @@ pub async fn recent_cards(
     let c = a.read_db();
     super::bot_with_main(&a, &c, &bot, policy.shared(&a).then_some(main.as_str()))?;
     let mut stmt = c.prepare_cached(&format!(
-        "SELECT ce.id, ce.created_at, {}, e.data, ce.task_id
+        "SELECT ce.id, ce.created_at, {}, e.data, ce.task_id, e.id
          FROM events e INDEXED BY events_reply_cards
          CROSS JOIN bot_chat_entries ce ON ce.event_id=e.id
          JOIN bot_messages bm ON bm.task_id=ce.task_id
@@ -193,14 +282,9 @@ pub async fn recent_cards(
         threads::entry_tab("tt.thread_id", "ce.bot_id")
     ))?;
     let mut rows = stmt.query([&bot])?;
-    // Claude can emit a final result that duplicates its assistant message.
-    let mut has_message = c.prepare_cached(
-        "SELECT EXISTS(SELECT 1 FROM events WHERE task_id=?1 AND kind='output'
-         AND instr(data,'genmubot-card')>0 AND json_valid(data)
-         AND (json_extract(data,'$.type')='assistant' OR json_extract(data,'$.item.type')='agent_message'))",
-    )?;
     let mut cards = Vec::new();
-    let mut snapshots = std::collections::HashSet::new();
+    let mut tasks = HashSet::new();
+    let mut visible = HashSet::new();
     while let Some(row) = rows.next()? {
         let thread = row.get::<_, String>(2)?;
         if threads::validate(&c, &bot, &thread).is_err()
@@ -209,42 +293,17 @@ pub async fn recent_cards(
         {
             continue;
         }
+        let task = row.get::<_, String>(4)?;
+        if tasks.insert(task.clone()) {
+            visible.extend(visible_card_events(&c, &task)?);
+        }
+        if !visible.remove(&row.get::<_, i64>(5)?) {
+            continue;
+        }
         let Ok(v) = serde_json::from_str::<Value>(&row.get::<_, String>(3)?) else {
             continue;
         };
-        if super::output_failed(&v) || v["truncated"] == true {
-            continue;
-        }
-        let task = row.get::<_, String>(4)?;
-        let text = if v["type"] == "assistant" {
-            let content = &v["message"]["content"];
-            content.as_str().map(str::to_owned).or_else(|| {
-                Some(
-                    content
-                        .as_array()?
-                        .iter()
-                        .filter(|p| p["type"] == "text")
-                        .filter_map(|p| p["text"].as_str())
-                        .collect::<Vec<_>>()
-                        .join("\n"),
-                )
-            })
-        } else {
-            if v["type"] == "result"
-                && (v["subtype"] != "success"
-                    || has_message.query_row([&task], |r| r.get::<_, bool>(0))?)
-            {
-                continue;
-            }
-            crate::runner::final_reply("codex", &v)
-        };
-        let Some(text) = text else { continue };
-        let id = v["message"]["id"]
-            .as_str()
-            .or_else(|| v["item"]["id"].as_str());
-        if id.is_some_and(|id| !snapshots.insert((task, id.to_owned()))) {
-            continue;
-        }
+        let Some(text) = reply_text(&v) else { continue };
         let thread = display_thread(&a, &headers, &main, thread);
         let entry_id: i64 = row.get(0)?;
         let created_at = row.get::<_, String>(1)?;
