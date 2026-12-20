@@ -155,6 +155,24 @@ fn valid_value(value: &Value) -> bool {
         })
 }
 
+pub(super) fn reset_icon(s: &State, k: &Kit, id: &str) -> El {
+    let session = s.backend_session;
+    let id = id.to_owned();
+    crate::view::icon_button_off(
+        format!("answer-reset-{id}"),
+        tr("恢复默认"),
+        &icons::RESET,
+        28.,
+        k,
+        s.replies.values(&id).is_none(),
+        move |s| {
+            if s.backend_session == session {
+                reset(s, &id)
+            }
+        },
+    )
+}
+
 pub(super) fn reset(s: &mut State, id: &str) {
     s.replies.fields.retain(|(key, _)| key != id);
     s.edits

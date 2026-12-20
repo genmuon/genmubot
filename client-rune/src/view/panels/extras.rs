@@ -1018,6 +1018,11 @@ pub fn heading(k: &Kit, title: &str, value: Option<String>) -> El {
 
 /// SectionHeading: the words, a hairline to the action, then the action.
 pub fn heading_with(k: &Kit, title: &str, action: Option<El>) -> El {
+    heading_text(k, tr(title), action)
+}
+
+/// User-authored headings never pass through the application dictionary.
+pub(in crate::view) fn heading_text(k: &Kit, title: String, action: Option<El>) -> El {
     let ink = k.c.text_weak;
     let mut line = row()
         .w_full()
@@ -1027,7 +1032,7 @@ pub fn heading_with(k: &Kit, title: &str, action: Option<El>) -> El {
         .center_y()
         .flex_wrap()
         .child(
-            text(tr(title))
+            text(title)
                 .role("heading")
                 .font(crate::theme::font(k, 12.0, 500.0))
                 .color(ink)

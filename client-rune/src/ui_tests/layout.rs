@@ -2304,11 +2304,12 @@ fn reply_card_reads_top_down_as_one_form() {
         let mut rt = runtime(s, (w, h));
         // A typed 1,200 is a number, and a computed total reads like one.
         assert!(rt.shows("50,400,000") && rt.shows("16"), "screen {w}");
-        // The label stays above a field that already has a value in it.
+        // Visible labels share the settings row's center even for a prefilled field.
         let field = rect(&rt, &answer_key(&rt, "widget-input-"));
         let label = words_rect(&rt, "Days");
+        let center = |r: [f32; 4]| r[1] + r[3] * 0.5;
         assert!(
-            (label[1] - field[1]).abs() < 0.5 && field[3] >= label[3] + 28.,
+            (center(label) - center(field)).abs() < 0.5 && field[3] >= 32.,
             "{label:?} {field:?}"
         );
         // A slider without a caption still says what it is set to.
@@ -2318,32 +2319,21 @@ fn reply_card_reads_top_down_as_one_form() {
         let card = rect(&rt, &answer_key(&rt, "widget-card-reply-"));
         assert!(title[1] < field[1] && source[1] > field[1]);
         assert!(source[1] + source[3] <= card[1] + card[3] + 0.5);
-        // The Bot's button and the app's own way back share one row.
-        let buttons: Vec<[f32; 4]> = rt
-            .elements()
-            .iter()
-            .filter(|e| {
-                e.key
-                    .as_ref()
-                    .is_some_and(|k| k.starts_with("widget-button-"))
-            })
-            .map(|e| e.rect)
-            .collect();
-        assert_eq!(buttons.len(), 2, "screen {w}");
-        assert!((buttons[0][1] - buttons[1][1]).abs() < 0.5, "{buttons:?}");
+        // A titled form keeps restore beside pin. The remaining action is copy.
+        let reset = answer_key(&rt, "answer-reset-");
+        let restore = rect(&rt, &reset);
+        let pin = rect(&rt, &answer_key(&rt, "answer-pin-"));
+        assert!((center(title) - center(restore)).abs() < 0.5);
+        assert!((center(pin) - center(restore)).abs() < 0.5);
+        assert!(pin[0] - restore[0] - restore[2] >= 7.5);
+        let copy = rect(&rt, &answer_key(&rt, "widget-button-"));
+        assert!(copy[1] > field[1] && copy[1] < source[1]);
         // One width whatever the sentence above it, and never wider than the screen.
         assert!(card[2] <= 520.5 && card[0] + card[2] <= w + 0.5, "{card:?}");
         // A tick that shows another part is an option, not a finished task.
         let check = answer_key(&rt, "widget-check-");
         rt.tap_key(&check);
         assert!(rt.shows("Tax included"));
-        let reset = rt
-            .elements()
-            .iter()
-            .filter_map(|e| e.key.as_ref().filter(|k| k.starts_with("widget-button-")))
-            .next_back()
-            .unwrap()
-            .to_string();
         rt.tap_key(&reset);
         assert!(!rt.shows("Tax included"));
     }
@@ -2571,18 +2561,48 @@ fn reply_card_tracks_fit_the_bubble_with_and_without_an_open_dock() {
     ] {
         let mut s = State::default();
         fixtures::reply_cards(&mut s);
-        let rt = runtime(s, (w, h));
-        assert!(rt.shows("15,000 USD"), "screen {w}");
+        let mut rt = runtime(s, (w, h));
         let [x, _, width, _] = rect(&rt, &answer_key(&rt, "widget-card-reply-"));
+        let group = rect(&rt, &answer_key(&rt, "reply-fields-"));
+        assert_eq!((group[0], group[2]), (x, width));
+        let week = words_rect(&rt, "3,500 USD");
+        let month = words_rect(&rt, "15,000 USD");
+        assert!((month[1] - week[1] - 33.).abs() < 0.5, "{week:?} {month:?}");
+        for (label, value) in [("7 天", week), ("30 天", month)] {
+            let [left, top, _, height] = words_rect(&rt, label);
+            assert!((left - x - 10.).abs() < 0.5);
+            assert!(
+                (value[0] + value[2] - x - width + 10.).abs() < 0.5,
+                "{w}: {value:?}"
+            );
+            assert!((top + height / 2. - value[1] - value[3] / 2.).abs() < 0.5);
+        }
         let slider = answer_key(&rt, "widget-slider-");
-        let [start, _, track, _] = rect(
-            &rt,
-            &format!("{}-control", slider.trim_end_matches("-control")),
-        );
+        let key = format!("{}-control", slider.trim_end_matches("-control"));
+        let [start, y, track, height] = rect(&rt, &key);
         assert!(
-            start >= x - 0.5 && start + track <= x + width + 0.5 && x + width <= w + 0.5,
+            start >= x + 9.5 && start + track <= x + width - 9.5 && x + width <= w + 0.5,
             "screen {w}, card {x}+{width}, slider {start}+{track}"
         );
+        let label = words_rect(&rt, "每日增额（美元）");
+        // At intermediate widths the choice depends on the device's font metrics.
+        let inline = (label[1] + label[3] / 2. - y - height / 2.).abs() < 0.5;
+        if inline {
+            assert!(w > 390. && track >= 120. && start >= label[0] + label[2] + 7.5);
+        } else {
+            assert!(w < 1180. && y > label[1] && (track - width + 20.).abs() < 0.5);
+        }
+        tap(&mut rt, start + track - 1., y + height / 2.);
+        assert!(
+            rt.shows("7,000 USD") && rt.shows("30,000 USD"),
+            "screen {w}"
+        );
+        let after = rect(&rt, &key);
+        assert_eq!(after[2], track);
+        let moved = rect(&rt, &answer_key(&rt, "reply-fields-"));
+        assert!(((after[1] - moved[1]) - (y - group[1])).abs() < 0.5);
+        rt.tap_key(&answer_key(&rt, "answer-reset-"));
+        assert!(rt.shows("3,500 USD") && rt.shows("15,000 USD"));
     }
 }
 

@@ -20,6 +20,7 @@ mod search;
 pub mod storage;
 pub mod usage;
 use appearance::appearance;
+pub(in crate::view) use extras::heading_text;
 pub(crate) use extras::{
     ModelMenuState, chat_model_node_changed, composer_catalogue_paths, portrait_model,
 };
@@ -151,15 +152,16 @@ pub fn list(k: &Kit, rows: Vec<El>) -> El {
     card
 }
 
+/// The shared row frame, including for fields whose labels are supplied by a reply.
+pub(in crate::view) fn settings_line() -> El {
+    row().w_full().min_h(32.0).px(10.0).center_y()
+}
+
 /// `.settings-row`: a 32pt ListRow, its title on the left and its control at the end.
 pub fn settings_row(label: &str, trailing: El, k: &Kit) -> El {
-    row()
-        .w_full()
-        .min_h(32.0)
-        .px(10.0)
+    settings_line()
         .py(3.0)
         .gap(12.0)
-        .center_y()
         .child(general::label(label, k))
         .child(row().grow(1.0).min_w(0.0).justify_end().child(trailing))
 }
