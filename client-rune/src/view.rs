@@ -95,6 +95,8 @@ const TRAFFIC_LIGHT_BOTTOM: f32 = TRAFFIC_LIGHT_TOP + rune::Chrome::TRAFFIC_LIGH
 const CORNER_HEIGHT: f32 = 32.0;
 /// Its margin from the window's right edge, the side panel's own.
 const CORNER_RIGHT: f32 = 10.0;
+/// Minimum space for chat next to another control.
+const MIN_CHAT_WIDTH: f32 = 420.0;
 
 /// The toolbar's top in the window's top-right corner, in the canvas's points: level with a
 /// Mac's traffic lights, and under Windows' caption keys, where the side panel
@@ -915,13 +917,13 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             }
             corner = Some(tools.pin(None, Some(top), Some(right), None));
         }
-        let side = side_open && width - sidebar_width - side_w - 30.0 >= 420.0;
+        let side = side_open && width - sidebar_width - side_w - 30.0 >= MIN_CHAT_WIDTH;
         // Under the toolbar when it is in the corner; the panel's height is what is left.
         let side_top = side_top(dock_box.top, caption_height, zoom).max(clear);
         let side_room = height - side_top - 10.0;
         let taken = sidebar_width + if side { side_w + 10.0 } else { 0.0 };
         body = body.child(
-            chat(s, &k, narrow, width, height, taken)
+            chat(s, &k, narrow, width, height, width - taken)
                 .pt(chat_top)
                 .grow(1.0)
                 .min_w(0.0)
@@ -981,15 +983,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     }
     if !narrow {
         let rail_right = dock_left + dock_width + island_dock::RAIL;
-        let mut stage = if s.popouts.has_stage() {
-            None
-        } else {
-            stage::card(s, &k, [width, height], zoom, rail_right)
-        };
-        // The bookmark caption can extend over a neighbouring card. A card
-        // dragged on top of the rail keeps its normal stacking order.
-        if stage.is_some() && s.stage.card.get()[0] >= rail_right {
-            window = window.children(stage.take());
+        // Bookmark captions can extend over the adjacent Company or Market card.
+        if !s.popouts.has_stage() {
+            window = window.children(stage::card(s, &k, [width, height], zoom, rail_right));
         }
         let shelf_top = if dock_width == 0.0 {
             (dock_box.top + 12.0).max(chrome_clearance)
@@ -1004,7 +1000,6 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             window = window.children(island_dock::grips(s, &k));
         }
         window = window.children(island_dock::drop_indicator(s, &k));
-        window = window.children(stage);
     }
     window = window.children(widget::overlays(s, &k));
     let drop_target = chat_drop::phone_target(s, &k);

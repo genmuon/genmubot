@@ -3,23 +3,95 @@ use super::*;
 
 #[test]
 fn minimized_sidebar_keeps_the_composer_clear_of_the_bookmark_rail() {
-    let rt = open_rt((1180.0, 800.0), |s| s.island_dock.layout.columns.clear());
-    let elements = rt.elements();
-    let owner = elements
-        .iter()
-        .find(|e| e.key.as_deref() == Some("owner-bar"))
-        .unwrap();
-    let composer = elements
-        .iter()
-        .find(|e| e.key.as_deref() == Some("composer"))
-        .unwrap();
-    assert!(
-        composer.rect[0] >= owner.rect[0] + owner.rect[2] + 10.0,
-        "owner {:?}, composer {:?}",
-        owner.rect,
-        composer.rect
-    );
-    assert!(rt.has("sidebar-restore"));
+    // Emptying the dock should release the space beside the rail.
+    for width in [820., 900., 960., 1180.] {
+        let rt = open_rt((width, 800.), |s| {
+            s.island_dock.layout.columns.clear();
+            s.messages[0]["text"] = json!("A long reply. ".repeat(120));
+        });
+        let [left, _, span, _] = rect(&rt, "island-shelf");
+        let [x, _, w, _] = rect(&rt, "composer");
+        assert!(
+            x >= left + span + 10.,
+            "{width}: composer overlaps the rail"
+        );
+        assert!(
+            w >= (width - 170.).min(super::timeline::REPLY_WIDTH),
+            "{width}: only {w}pt available at x={x}"
+        );
+        assert!((x - rect(&rt, "message-bubble")[0]).abs() < 1.);
+        assert!(rt.has("sidebar-restore"));
+    }
+}
+
+#[test]
+fn hiding_widgets_with_chat_details_open_keeps_the_owner_row_clear() {
+    for width in [930., 1020., 1050., 1160., 1350.] {
+        let rt = open_rt((width, 840.), |s| {
+            super::island_dock::collapse(s);
+            s.chat_side = true;
+        });
+        let [left, top, span, _] = rect(&rt, "owner-bar");
+        let [x, y, w, h] = rect(&rt, "composer");
+        assert!(
+            x >= left + span + 10. || y + h <= top - 4.,
+            "{width}: composer at {x},{y} overlaps the row"
+        );
+        assert!(w >= 420., "{width}: only {w}pt for the composer");
+    }
+}
+
+#[test]
+fn a_moved_market_card_keeps_the_rail_reachable_after_resize() {
+    let mut rt = runtime(state(), (1180., 800.));
+    rt.tap_key("market-entry");
+    let [left, top, _, _] = rect(&rt, "stage");
+    let (x, y) = (left + 8., top + 8.);
+    rt.pointer_down(x, y);
+    rt.pointer_move(x + 12., y + 6.);
+    rt.pointer_move(x + 25., y + 10.);
+    rt.pointer_up(x + 25., y + 10.);
+    rt.frame(0.);
+    let placed = rect(&rt, "stage");
+    assert!((placed[0] - left - 25.).abs() < 1., "{placed:?} vs {left}");
+    for width in [1440., 900., 1050., 1180.] {
+        rt.set_viewport((width, 800.), 1.);
+        rt.frame(0.);
+        rt.settle_all();
+        rt.frame(0.);
+        let [rail, _, span, _] = rect(&rt, "island-shelf");
+        let [x, _, w, _] = rect(&rt, "stage");
+        assert!(
+            x >= rail + span && x + w <= width,
+            "market at {x} over rail {rail} at {width}"
+        );
+    }
+    assert_eq!(rect(&rt, "stage"), placed);
+    rt.tap_key("market-entry");
+    assert!(rt.no("stage"));
+}
+
+#[test]
+fn a_compact_market_leaves_the_hidden_widgets_controls_available() {
+    for (width, height, size) in [(894., 540., 100.), (980., 740., 130.), (1100., 760., 100.)] {
+        let mut rt = open_rt((width, height), |s| {
+            super::island_dock::collapse(s);
+            s.ui_size = size;
+        });
+        rt.tap_key("market-entry");
+        let [x, y, w, h] = rect(&rt, "stage");
+        for key in ["island-restore-all", "owner-bar"] {
+            let [left, top, span, tall] = rect(&rt, key);
+            assert!(
+                x >= left + span || y >= top + tall || x + w <= left || y + h <= top,
+                "{width} at {size}%: {key} at {left},{top} overlaps stage at {x},{y} {w}x{h}"
+            );
+        }
+        rt.tap_key("market-entry");
+        assert!(rt.no("stage"));
+        rt.tap_key("island-restore-all");
+        assert!(rt.has("island-shelf"));
+    }
 }
 
 #[test]

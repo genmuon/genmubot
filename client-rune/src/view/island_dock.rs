@@ -28,6 +28,7 @@ use layout::{MIN_HEIGHT, Space};
 pub(super) use resize::OWNER_WIDTH;
 pub(crate) use resize::PanelBox;
 pub(super) const RAIL: f32 = 48.0;
+pub(super) const OWNER_HEIGHT: f32 = 52.0;
 const STEP: f32 = 32.0;
 const COLUMN: f32 = RAIL / 2.0;
 const TAB_DWELL: Duration = Duration::from_millis(135);
@@ -1635,7 +1636,7 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
     let mut list = if narrow {
         row().gap(4.0)
     } else {
-        col().pt(4.0)
+        col().key("island-bookmarks").pt(4.0)
     };
     for item in &visible {
         let id = item.id.to_owned();
@@ -1768,6 +1769,7 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
     .on_secondary_press(|s, _, _| open_layouts(s));
     let mut footer = Some(
         col()
+            .key("island-shortcuts")
             .self_start()
             .pb(4.0)
             .child(if scroll_all {
@@ -3836,6 +3838,20 @@ mod tests {
             rt.frame(0.);
             assert!(rt.find("island-bookmark-one").is_none_or(|p| p.1 < y));
             assert_eq!(positions(&rt), pinned);
+            // A compact card temporarily hides the dock and adds its Bot bookmark.
+            // Opening and closing it must not reset the bookmark scroll position.
+            let bookmark = "island-bookmark-extra-5";
+            let scrolled = rt.find(bookmark).unwrap().1;
+            for open in [true, false] {
+                let (x, y) = rt.find("market-entry").unwrap();
+                rt.pointer_down(x, y);
+                rt.pointer_up(x, y);
+                rt.frame(0.);
+                rt.settle_all();
+                rt.frame(0.);
+                assert_eq!(rt.find("stage").is_some(), open);
+            }
+            assert_eq!(rt.find(bookmark).unwrap().1, scrolled);
             collapse(&mut rt.state);
             rt.frame(0.);
             rt.settle_all();
@@ -4033,6 +4049,33 @@ mod tests {
             );
             assert!(rt.find("dock-sort-indicator").is_none());
         }
+    }
+
+    #[test]
+    fn a_floating_card_blocks_dock_drops_behind_it() {
+        let mut s = workbench();
+        s.fixture = true;
+        super::super::market::sheet::press(&mut s);
+        let mut rt = Runtime::new(s, crate::view::view, (1440., 840.), Env::new(false, 1.));
+        rt.frame(0.);
+        rt.settle_all();
+        rt.frame(0.);
+        let [left, top, ..] = rt.state.stage.card.get();
+        let before = rt.state.island_dock.layout.columns.clone();
+        let (x, y) = rt.find("island-bookmark-one").unwrap();
+        rt.pointer_down(x, y);
+        rt.frame(0.);
+        // Crossing the exposed pane previews a drop. The card must cancel it.
+        rt.pointer_move(108., top + 80.);
+        rt.frame(0.);
+        assert!(rt.find("dock-drop-indicator").is_some());
+        rt.pointer_move(left + 80., top + 80.);
+        rt.frame(0.);
+        assert!(rt.find("dock-drop-indicator").is_none());
+        rt.pointer_up(left + 80., top + 80.);
+        rt.frame(0.);
+        assert_eq!(rt.state.island_dock.layout.columns, before);
+        assert!(rt.find("island-bookmark-one").is_some());
     }
 
     #[test]

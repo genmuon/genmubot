@@ -2297,7 +2297,7 @@ pub(super) fn owner_keys(s: &State, k: &Kit) -> Vec<El> {
 pub(super) fn owner_bar(s: &State, k: &Kit) -> El {
     let owner = row()
         .key("owner-bar")
-        .h(52.0)
+        .h(island_dock::OWNER_HEIGHT)
         .px(8.0)
         .py(6.0)
         .gap(2.0)

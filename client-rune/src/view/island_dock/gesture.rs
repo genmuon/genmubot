@@ -57,7 +57,8 @@ fn dockable(s: &State, id: &str) -> bool {
 
 fn target(s: &State, from: &str, point: [f32; 2], lanes: &[Vec<Pane<'_>>]) -> Option<Drop> {
     let space = s.island_dock.space.get();
-    if !dockable(s, from) {
+    // The new-column target extends past the rail, under floating cards.
+    if !dockable(s, from) || super::super::stage::covers(s, point) {
         return None;
     }
     let right = lanes
