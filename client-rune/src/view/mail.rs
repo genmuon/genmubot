@@ -2401,7 +2401,7 @@ fn list_tools(s: &View<'_>, k: &Kit, pane_w: f32) -> El {
             });
             line = line.child(more);
         }
-        body = body.child(line);
+        body = body.child(line.key("mail-folder-strip"));
     }
     let search_island = s.mail.current.clone().unwrap_or_default();
     let search_edit_id = search_island.clone();
@@ -2513,7 +2513,7 @@ fn list_tools(s: &View<'_>, k: &Kit, pane_w: f32) -> El {
             target,
         ));
     }
-    body = body.child(search_bar);
+    body = body.child(search_bar.key("mail-search-row"));
     let empty = b.page().is_none_or(|page| {
         if b.filter == Filter::Starred {
             !page.list.iter().any(|item| item.flagged == Some(true))
@@ -2695,7 +2695,7 @@ fn list_tools(s: &View<'_>, k: &Kit, pane_w: f32) -> El {
                     },
                 ))
         };
-        body = body.child(tools);
+        body = body.child(tools.key("mail-toolbar-row"));
     }
     body
 }
