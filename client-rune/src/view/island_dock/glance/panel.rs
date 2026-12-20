@@ -346,9 +346,10 @@ fn stack(s: &State, k: &Kit, kind: &str, max: f32) -> Option<El> {
                         })
                         .flatten(),
                 )
-                .on_press(move |s: &mut State| enter(s, &show, true)),
+                .on_press(move |s: &mut State| expand(s, &show)),
             radius::MD,
         );
+        let open = preview_gestures(open, &id, |s, id| enter(s, id, true));
         let remove = link(s, &id).is_some().then(|| {
             control(
                 format!("glance-unlink-{id}"),

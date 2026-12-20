@@ -369,13 +369,6 @@ pub(super) fn press(s: &mut State, id: &str) {
         s.island_dock.flyout = None;
         return;
     }
-    let g = &s.island_dock.glance;
-    if (!g.pins.is_empty() && !g.pins.iter().any(|p| p == id) || narrow(s) && s.selected.is_some())
-        && !(g.held && g.peek.as_deref() == Some(id))
-    {
-        enter(s, id, true);
-        return;
-    }
     expand(s, id);
 }
 
@@ -434,7 +427,7 @@ pub(in crate::view) fn phone(s: &mut State) {
             .find(|i| i.id != BOT && i.id != SPACE)
             .map(|i| i.id.to_owned())
             .unwrap_or_else(|| SPACE.to_owned());
-        press(s, &id);
+        hold(s, &id);
     }
 }
 

@@ -1714,6 +1714,25 @@ pub(super) fn rail_key(
     crate::theme::focus_ring(k, button, crate::theme::radius::MD)
 }
 
+fn preview_gestures(key: El, id: &str, preview: fn(&mut State, &str)) -> El {
+    let hold = id.to_owned();
+    let space = id.to_owned();
+    key.on_long_press(move |s: &mut State, _, tx| {
+        preview(s, &hold);
+        tx.animated();
+    })
+    .on_key(move |s: &mut State, event, tx| {
+        if matches!(&event.key, rune::Key::Text(t) if t == " ")
+            && event.mods == rune::Mods::default()
+        {
+            preview(s, &space);
+            tx.animated();
+            return true;
+        }
+        false
+    })
+}
+
 /// Space keeps its normal drag behaviour when pinned beside the account shortcuts.
 pub(super) fn bookmark_button(s: &State, k: &Kit, key: El, id: &str) -> El {
     let open = id.to_owned();
@@ -1723,23 +1742,7 @@ pub(super) fn bookmark_button(s: &State, k: &Kit, key: El, id: &str) -> El {
         }
     });
     if id != BOT {
-        let hold = id.to_owned();
-        let space = id.to_owned();
-        key = key
-            .on_long_press(move |s: &mut State, _, tx| {
-                glance::hold(s, &hold);
-                tx.animated();
-            })
-            .on_key(move |s: &mut State, event, tx| {
-                if matches!(&event.key,rune::Key::Text(t) if t==" ")
-                    && event.mods == rune::Mods::default()
-                {
-                    glance::hold(s, &space);
-                    tx.animated();
-                    return true;
-                }
-                false
-            });
+        key = preview_gestures(key, id, glance::hold);
         if id == SPACE {
             key = key.on_secondary_press(|s: &mut State, at, _| open_menu(s, SPACE, Some(at)));
         }

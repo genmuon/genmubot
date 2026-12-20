@@ -97,6 +97,57 @@ fn crossing_the_glyph_reveals_only_the_caption_then_the_sheet_survives_the_trip_
 }
 
 #[test]
+fn a_single_press_opens_the_full_widget_even_during_comparison() {
+    for (w, h) in [(1180., 780.), (390., 844.), (320., 568.)] {
+        for count in 0..=2 {
+            let mut rt = screen(fixtures::shelf, w, h);
+            let bot = rt.state.selected.clone().unwrap();
+            rt.update(|s, _| {
+                if narrow(s) {
+                    phone(s);
+                }
+                if count >= 1 {
+                    pin(s, MAIL);
+                }
+                if count == 2 {
+                    pin(s, "fixture-calendar");
+                    remember(s);
+                }
+            });
+            settle(&mut rt);
+            click(&mut rt, PULLS);
+            settle(&mut rt);
+            assert!(is_shown(&rt.state, GH), "{w}, pins: {count}");
+            assert!(!shown(&rt.state));
+            assert!(rt.find("island-pane-fixture-github").is_some());
+            if count == 2 {
+                assert_eq!(
+                    rt.state.island_dock.glance.saved.combinations[&bot],
+                    [MAIL, "fixture-calendar"]
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_preview_title_opens_the_same_widget_before_and_after_pinning() {
+    for (w, h) in [(1180., 780.), (390., 844.)] {
+        for pinned in [false, true] {
+            let mut rt = screen(fixtures::shelf_glance, w, h);
+            if pinned {
+                click(&mut rt, "glance-pin-fixture-mail");
+                settle(&mut rt);
+            }
+            click(&mut rt, "glance-open-fixture-mail");
+            settle(&mut rt);
+            assert!(is_shown(&rt.state, MAIL));
+            assert!(!shown(&rt.state));
+        }
+    }
+}
+
+#[test]
 fn hold_pin_and_borrow_a_third_slot_without_moving_the_conversation() {
     let mut rt = screen(fixtures::shelf, 1180., 780.);
     let mail = rect(&rt, INBOX);
@@ -105,15 +156,18 @@ fn hold_pin_and_borrow_a_third_slot_without_moving_the_conversation() {
     assert_eq!(current(&rt.state), [MAIL]);
     assert!(!is_shown(&rt.state, MAIL));
     click(&mut rt, "glance-pin-fixture-mail");
-    click(&mut rt, PULLS);
     settle(&mut rt);
+    let (x, y) = rt.find(PULLS).unwrap();
+    travel(&mut rt, x, y);
+    let (x, y) = rt.find(&format!("{PULLS}/face/caption/title")).unwrap();
+    travel(&mut rt, x, y);
+    assert_eq!(current(&rt.state), [MAIL, GH]);
     click(&mut rt, "glance-pin-fixture-github");
     settle(&mut rt);
     assert_eq!(current(&rt.state), [MAIL, GH]);
     assert!(rt.state.island_dock.glance.saved.combinations.is_empty());
     click(&mut rt, "glance-remember");
-    click(&mut rt, "island-bookmark-fixture-calendar");
-    settle(&mut rt);
+    hold(&mut rt, "island-bookmark-fixture-calendar");
     assert_eq!(current(&rt.state), ["fixture-calendar"]);
     click(&mut rt, "glance-close-fixture-calendar");
     settle(&mut rt);
@@ -486,9 +540,17 @@ fn phone_stacks_choose_the_right_filter_and_can_be_split_again() {
     settle(&mut rt);
     assert_eq!(group(&rt.state, MAIL), Some("mail"));
     assert!(rt.find(INBOX).is_some());
-    click(&mut rt, &format!("glance-member-{id}"));
+    let member = format!("glance-member-{id}");
+    hold(&mut rt, &member);
+    assert_eq!(current(&rt.state), [id.as_str()]);
+    assert!(!is_shown(&rt.state, MAIL));
+    click(&mut rt, INBOX);
     settle(&mut rt);
-    assert_eq!(current(&rt.state), [id]);
+    click(&mut rt, &member);
+    settle(&mut rt);
+    assert!(is_shown(&rt.state, MAIL));
+    assert_eq!(rt.state.mail.boxes[MAIL].filter, Filter::Unread);
+    assert!(!shown(&rt.state));
     click(&mut rt, INBOX);
     settle(&mut rt);
     click(&mut rt, "glance-unstack");
