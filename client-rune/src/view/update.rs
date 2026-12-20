@@ -245,53 +245,45 @@ pub(crate) fn parse_releases(notes: &str) -> Vec<Release> {
     releases.into_iter().map(|(_, release)| release).collect()
 }
 
-/// The startup gate replaces both setup and the workbench, rather than covering
-/// controls that could still receive keyboard or accessibility input underneath.
-/// It shows only a bar a random Bot hops along, pulling it; a failure adds its retry.
-pub(super) fn startup(s: &State, k: &Kit, width: f32, height: f32, reduced: bool) -> El {
-    let value = match &s.update_notice {
-        None | Some(UpdateNotice::Checking) => 0.04,
-        Some(UpdateNotice::Downloading(_) | UpdateNotice::Failed(_)) => {
-            0.04 + 0.88 * f32::from(s.update_percent.min(100)) / 100.0
-        }
-        Some(UpdateNotice::Ready(_) | UpdateNotice::Installing(_)) => 1.0,
-    };
+/// Keep the Bots centred between equal spaces. A download or retry fills only
+/// the lower space, so changing status never displaces the animation.
+pub(crate) fn startup(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32)) -> El {
     let bar = (width - 64.0).clamp(0.0, 280.0);
-    let size = 36.0;
-    // Leaning into the pull.
-    let mut bot = super::parts::startup_bots()[0].clone();
-    bot["avatar_angle"] = 24.into();
-    let mut stage = col()
-        .key("startup-update-bar")
-        .w(bar)
-        .gap(2.0)
-        .child(
-            el().w_full().h(size).child(
-                super::parts::hopping_bot(s, k, (0, &bot), size, 8.0, reduced)
-                    .absolute(value * bar - size * 0.3, 0.0),
-            ),
-        )
-        .child(super::parts::progress(
-            k,
-            value,
-            k.c.bg_accent,
-            tr("软件更新"),
-        ));
-    if matches!(s.update_notice, Some(UpdateNotice::Failed(_))) {
-        stage = stage
-            .child(el().h(12.0))
-            .child(content(s, k, bar).expect("failed update"));
+    let mut status = col().w(bar).h(0.0).grow(1.0).min_h(0.0).instant_changes();
+    if s.startup_update {
+        let progress = |value| {
+            super::parts::progress(k, value, k.c.bg_accent, tr("软件更新"))
+                .key("startup-update-bar")
+        };
+        status = status
+            .key("startup-update")
+            .transition(rune::Transition::none())
+            .role("status")
+            .label(tr("软件更新"))
+            .children(match &s.update_notice {
+                None | Some(UpdateNotice::Checking) => None,
+                Some(UpdateNotice::Downloading(_)) => {
+                    Some(progress(f32::from(s.update_percent) / 100.0))
+                }
+                Some(UpdateNotice::Ready(_) | UpdateNotice::Installing(_)) => Some(progress(1.0)),
+                Some(UpdateNotice::Failed(_)) => content(s, k, bar),
+            });
     }
-    col()
-        .key("startup-update")
-        .role("status")
-        .label(tr("软件更新"))
+    let canvas = col()
+        .key("startup-surface")
+        .transition(rune::Transition::none())
         .w_full()
-        .h_full()
-        .fill(k.c.page)
-        .child(crate::theme::aurora(s, k, width, height))
-        .child(crate::theme::page_probe(s).key("page"))
-        .child(col().w_full().h_full().center().padding(16.0).child(stage))
+        .h_full();
+    crate::theme::desktop_canvas(canvas, s, k, [width, height]).child(
+        col()
+            .w_full()
+            .h_full()
+            .items_center()
+            .gap(12.0)
+            .child(el().h(0.0).grow(1.0))
+            .child(super::parts::bot_dots(s, k, reduced))
+            .child(status),
+    )
 }
 
 pub(super) fn notice(s: &State, k: &Kit, width: f32, reduced: bool) -> Option<El> {
@@ -401,7 +393,7 @@ pub(super) fn content(s: &State, k: &Kit, width: f32) -> Option<El> {
     }
     // The startup gate is too narrow to set a retry key beside a long reason; it goes under it.
     let mut content = if s.startup_update {
-        col().items_start().child(words.w_full())
+        col().items_center().child(words.w_full().items_center())
     } else {
         row().center_y().child(words)
     }
@@ -973,7 +965,7 @@ mod tests {
                 let elements = rt.elements();
                 let card = elements
                     .iter()
-                    .find(|e| e.key.as_deref() == Some("startup-update-bar"))
+                    .find(|e| e.key.as_deref() == Some("startup-update"))
                     .unwrap();
                 assert!(card.rect[0] >= 0.0 && card.rect[0] + card.rect[2] <= width + 0.5);
             }
@@ -981,22 +973,92 @@ mod tests {
     }
 
     #[test]
-    fn the_startup_bot_stays_the_same_bot_while_the_download_moves() {
-        let mut rt = startup_window(Some(UpdateNotice::Downloading("0.3.5".into())), 1180.0);
-        let bot = |rt: &Runtime<State>| {
-            rt.elements()
-                .iter()
-                .filter_map(|e| e.key.clone())
-                .find(|key| key.starts_with("character-") && key[10..].parse::<u32>().is_ok())
-        };
-        let first = bot(&rt);
-        assert!(first.is_some());
-        for percent in [10, 20, 30] {
-            rt.update(move |s, _| s.update_percent = percent);
+    fn startup_keeps_the_same_bots_and_canvas_from_check_to_connection() {
+        for (width, reduced) in [(390.0, true), (1180.0, false)] {
+            let mut rt = startup_window(Some(UpdateNotice::Checking), width);
+            rt.set_system_reduced_motion(reduced);
+            rt.set_viewport((width, 500.0), 1.0);
             rt.frame(0.0);
-            // A new key each time would draw a new Bot: it flickers as the bar moves.
-            assert_eq!(bot(&rt), first);
+            rt.settle_all();
+            rt.frame(0.0);
+            let bots = |rt: &Runtime<State>| {
+                rt.elements()
+                    .into_iter()
+                    .filter_map(|e| {
+                        let key = e.key?;
+                        key.strip_prefix("character-")?.parse::<u32>().ok()
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let first = bots(&rt);
+            assert_eq!(first.len(), 3);
+            for (notice, percent, progress) in [
+                (Some(UpdateNotice::Checking), 0, false),
+                (Some(UpdateNotice::Downloading("0.3.5".into())), 10, true),
+                (Some(UpdateNotice::Downloading("0.3.5".into())), 55, true),
+                (
+                    Some(UpdateNotice::Failed("Network error".into())),
+                    55,
+                    false,
+                ),
+                (Some(UpdateNotice::Checking), 55, false),
+                (Some(UpdateNotice::Ready("0.3.5".into())), 100, true),
+                (Some(UpdateNotice::Installing("0.3.5".into())), 100, true),
+                (None, 100, false),
+            ] {
+                rt.update(move |s, _| {
+                    s.startup_update = notice.is_some();
+                    s.update_notice = notice;
+                    s.update_percent = percent;
+                });
+                // Inspect the first frame, before any layout or exit animation can settle.
+                rt.frame(0.0);
+                let elements = rt.elements();
+                let bars = elements.iter().filter(|e| e.role == "progressbar").count();
+                assert_eq!(bars, usize::from(progress), "{:?}", rt.state.update_notice);
+                assert_eq!(bots(&rt), first);
+                assert_eq!(rt.find("startup-bots"), Some((width * 0.5, 250.0)));
+                assert_eq!(rt.find("aurora"), Some((width * 0.5, 250.0)));
+                assert!(rt.find("composer").is_none());
+                assert!(rt.find("desktop-update-notice").is_none());
+            }
+            rt.update(|s, _| {
+                s.onboarding = Default::default();
+                s.panel = None;
+            });
+            rt.frame(0.0);
+            assert!(rt.find("startup-bots").is_none());
+            assert!(rt.find("composer").is_some());
         }
+    }
+
+    #[test]
+    fn startup_opens_a_saved_workspace_directly_but_only_after_the_check() {
+        let mut rt = startup_window(Some(UpdateNotice::Checking), 1180.0);
+        rt.update(|s, _| {
+            s.snapshot_preview = true;
+            s.ready = false;
+            s.panel = None;
+        });
+        rt.frame(0.0);
+        assert!(rt.find("startup-bots").is_some());
+        assert!(rt.find("workbench-canvas").is_none());
+
+        rt.update(|s, _| {
+            s.startup_update = false;
+            s.update_notice = None;
+        });
+        rt.frame(0.0);
+        assert!(rt.find("startup-bots").is_none());
+        let elements = rt.elements();
+        for key in ["workbench-canvas", "aurora", "composer"] {
+            let element = elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+                .unwrap();
+            assert_eq!(element.opacity, 1.0, "{key}");
+        }
+        assert!(rt.state.snapshot_preview);
     }
 
     #[test]
@@ -1025,7 +1087,8 @@ mod tests {
         });
         rt.frame(0.0);
         assert!(rt.find("startup-update").is_none());
-        assert!(rt.find("onboarding-viewport").is_some());
+        assert!(rt.find("startup-bots").is_some());
+        assert!(rt.find("desktop-update-action").is_none());
     }
 
     #[test]
@@ -1503,7 +1566,7 @@ mod tests {
                 dismissed_update: Some(UpdateNotice::Failed("network down".into())),
                 ..State::default()
             },
-            |s, _| startup(s, &crate::theme::kit(false), 900.0, 640.0, false),
+            |s, _| startup(s, &crate::theme::kit(false), false, (900.0, 640.0)),
             (900.0, 640.0),
             Env::new(false, 1.0),
         );

@@ -175,45 +175,28 @@ pub(crate) fn shimmer(k: &Kit, line: &str, reduced: bool) -> El {
     lit
 }
 
-/// Three random-look Bots, picked once a launch so they hold still across frames.
-pub(crate) fn startup_bots() -> &'static [serde_json::Value; 3] {
+/// Keep the same three looks and animation phases during a launch.
+pub(super) fn bot_dots(s: &State, k: &Kit, reduced: bool) -> El {
+    const SIZE: f32 = 40.0;
     static BOTS: std::sync::OnceLock<[serde_json::Value; 3]> = std::sync::OnceLock::new();
-    BOTS.get_or_init(|| std::array::from_fn(|_| super::bot_avatar::random_look()))
-}
-
-/// Startup Bot `i` hopping like a ThinkingDots dot (the same 1.6s keyframes), `lift` pt high.
-pub(crate) fn hopping_bot(
-    s: &State,
-    k: &Kit,
-    (i, bot): (usize, &serde_json::Value),
-    size: f32,
-    lift: f32,
-    reduced: bool,
-) -> El {
-    let bot = crate::art::startup_avatar(s, bot, size, k.dark, i);
-    if reduced {
-        return bot;
-    }
-    el().child(bot).looping(LoopSpec {
-        delay: 0.16 * i as f64,
-        ..LoopSpec::slide(1.6, [0.0, 0.0], [0.0, -lift / size]).easing(Easing::Piecewise(&HOP))
-    })
-}
-
-/// A signed-in launch still connecting: nothing but three Bots hopping like the thinking dots.
-pub(crate) fn bot_dots(s: &State, k: &Kit, reduced: bool) -> El {
+    let bots = BOTS.get_or_init(|| std::array::from_fn(|_| super::bot_avatar::random_look()));
     row()
         .key("startup-bots")
         .role("status")
         .label(crate::theme::tr("正在启动 Genmubot…"))
         .gap(8.0)
         .center_y()
-        .children(
-            startup_bots()
-                .iter()
-                .enumerate()
-                .map(|bot| hopping_bot(s, k, bot, 40.0, 12.0, reduced)),
-        )
+        .children(bots.iter().enumerate().map(|(i, bot)| {
+            let bot = crate::art::startup_avatar(s, bot, SIZE, k.dark, i);
+            if reduced {
+                return bot;
+            }
+            el().child(bot).looping(LoopSpec {
+                delay: 0.16 * i as f64,
+                ..LoopSpec::slide(1.6, [0.0, 0.0], [0.0, -12.0 / SIZE])
+                    .easing(Easing::Piecewise(&HOP))
+            })
+        }))
 }
 
 /// A progress bar: a 6pt well (well fill and shade) with a solid fill topped by a 1px light.

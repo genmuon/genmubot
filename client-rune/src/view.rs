@@ -76,7 +76,7 @@ mod update;
 pub(crate) use update::parse_releases;
 #[cfg(all(test, updates))]
 pub(crate) use update::release_lead_end;
-pub(crate) use update::{Release, release_history};
+pub(crate) use update::{Release, release_history, startup};
 pub mod widget;
 use conversation::chat;
 pub(crate) use conversation::{CLOSE_THREAD_PANEL, dev_context_path};
@@ -664,8 +664,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let caption_height = 0.0;
     // Before any screen returns: the startup Bots count a frame here, or each redraw makes new ones.
     let zoom = crate::theme::zoom(s);
+    let size @ (width, height) = cx.window_size();
     let measured = cx.layout_size("window");
-    let physical = measured.unwrap_or([1180.0, 800.0]);
+    let physical = measured.unwrap_or([width, height]);
     #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "macos", windows)))]
     if let Some(size) = measured.filter(|_| !s.fixture) {
         crate::desktop::window_size::observe(size);
@@ -678,35 +679,10 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let [canvas_left, canvas_top] = [0.0, 0.0];
     crate::art::observe(s, cx.is_reduced_motion(), physical);
     crate::art::sharpness(s, cx.env().scale * zoom);
-    if s.startup_update {
-        let [width, height] = cx.layout_size("window").unwrap_or([1180.0, 800.0]);
-        let window = el()
-            .key("window")
-            .role("window")
-            .label("Genmubot")
-            .w_full()
-            .h_full()
-            .fill(k.c.page)
-            .child(
-                update::startup(s, &k, width, height, cx.is_reduced_motion()).pt(caption_height),
-            );
-        #[cfg(windows)]
-        let window = if caption_height > 0.0 {
-            window.child(windows_chrome::controls(s, &k))
-        } else {
-            window
-        };
-        return window.children(context_menu::text_layer(
-            s,
-            &k,
-            [width, height],
-            1.0,
-            [0.0, 0.0],
-            None,
-        ));
-    }
-    if let Some(message) = &s.fatal {
-        let [width, height] = cx.layout_size("window").unwrap_or([390.0, 844.0]);
+    // The mandatory check owns the window. Never mount setup or a saved workspace behind it.
+    let entry = if s.startup_update {
+        Some(startup(s, &k, cx.is_reduced_motion(), size))
+    } else if let Some(message) = &s.fatal {
         let card_width = (width - 32.0).clamp(0.0, 456.0);
         let card = col()
             .w(card_width)
@@ -740,12 +716,15 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .padding(16.0)
                     .child(crate::theme::surface(card, s, &k, 15)),
             );
-    }
-    let size = cx.window_size();
-    if let Some(mut view) = crate::onboarding::view(s, &k, cx.is_reduced_motion(), size) {
-        let (width, height) = size;
+    } else {
+        crate::onboarding::view(s, &k, cx.is_reduced_motion(), size)
+    };
+    if let Some(mut view) = entry {
+        s.motion.workbench_mount.set(None);
         let notice_width = (width - 24.0).clamp(0.0, 520.0);
-        if let Some(notice) = update::notice(s, &k, notice_width, cx.is_reduced_motion()) {
+        if !s.startup_update
+            && let Some(notice) = update::notice(s, &k, notice_width, cx.is_reduced_motion())
+        {
             view = view.pb(96.0).child(notice.pin(
                 Some((width - notice_width) * 0.5),
                 None,
@@ -756,15 +735,14 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         // Keyed like every other screen, so the window's size is measured here too.
         let window = el()
             .key("window")
+            .role("window")
+            .label("Genmubot")
             .w_full()
             .h_full()
             .child(view.pt(caption_height));
         #[cfg(windows)]
         let window = if caption_height > 0.0 {
-            window
-                .role("window")
-                .label("Genmubot")
-                .child(windows_chrome::controls(s, &k))
+            window.child(windows_chrome::controls(s, &k))
         } else {
             window
         };
@@ -1268,6 +1246,15 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 popout::dismiss_window_menu(s, None);
             }
         });
+    // Like the chat viewport, mount the whole workspace on every layout pass
+    // of its first commit. Later panels and menus keep their own entrances.
+    let commit = rune::commit_generation();
+    let frame = if s.motion.workbench_mount.get().is_none_or(|at| at == commit) {
+        s.motion.workbench_mount.set(Some(commit));
+        frame.instant_entrances()
+    } else {
+        frame
+    };
     #[cfg(windows)]
     if caption_height > 0.0 {
         return frame
