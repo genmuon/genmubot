@@ -1012,6 +1012,27 @@ fn a_single_question_option_answers_immediately_with_the_displayed_hash() {
 }
 
 #[test]
+fn an_open_question_can_be_answered_in_place_without_an_extra_step() {
+    let mut s = state();
+    s.messages = vec![
+        json!({"id":"q-entry","role":"question","text":"","action":{"id":"q","payload_hash":"shown","status":"pending","request":{"body":{"questions":[{"question":"Who is the brief for?"}]}}}}),
+    ];
+    let mut rt = runtime(s, (390.0, 800.0));
+    assert!(rt.no("question-direct-q-0") && rt.has("question-answer-q-0"));
+    let send = rt.presented("answer-submit-q").unwrap().0;
+    rt.tap_key("question-answer-q-0");
+    key_press(&mut rt, Key::Enter);
+    assert!(rt.state.actions.is_empty());
+    rt.paste("The design team");
+    assert_eq!(rt.presented("answer-submit-q").unwrap().0, send);
+    rt.tap_key("answer-submit-q");
+    assert!(
+        matches!(last_act(&rt), Some(Action::Answer{id,payload_hash,answer,secret:None,skip:false,..})
+        if id=="q" && payload_hash=="shown" && answer=="The design team")
+    );
+}
+
+#[test]
 fn multiple_questions_keep_order_and_combine_selections_with_typed_answers() {
     let mut s = state();
     s.messages = vec![
@@ -1028,7 +1049,8 @@ fn multiple_questions_keep_order_and_combine_selections_with_typed_answers() {
     key_press(&mut rt, Key::Enter);
     assert!(rt.state.actions.is_empty() && rt.no("question-choices-q-0"));
     assert!(rt.has("question-back-q"));
-    rt.clicks(&["question-direct-q-1", "question-answer-q-1"]);
+    assert!(rt.no("question-direct-q-1"));
+    rt.tap_key("question-answer-q-1");
     key_press(&mut rt, Key::Enter);
     assert!(
         matches!(last_act(&rt),Some(Action::Answer{answer,secret:None,..}) if answer=="包含哪些？：聊天、附件\n还有什么？：中文输入")

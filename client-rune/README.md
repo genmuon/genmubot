@@ -15,6 +15,7 @@ cargo build --manifest-path client-rune/Cargo.toml --locked
 cargo build --manifest-path client-rune/Cargo.toml --locked --features fixtures
 client-rune/target/debug/GenmubotRune --scene chat --snap chat.png --size 1180x800
 client-rune/target/debug/GenmubotRune --scene long-chat --snap long-chat.png
+client-rune/target/debug/GenmubotRune --scene reply-form --snap reply-form.png --size 390x844
 ```
 
 To compare desktop CPU frame times, run the following on an idle machine.

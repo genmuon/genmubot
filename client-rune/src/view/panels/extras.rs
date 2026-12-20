@@ -1018,22 +1018,34 @@ pub fn heading(k: &Kit, title: &str, value: Option<String>) -> El {
 
 /// SectionHeading: the words, a hairline to the action, then the action.
 pub fn heading_with(k: &Kit, title: &str, action: Option<El>) -> El {
+    heading_line(
+        k,
+        row().flex_wrap(),
+        text(tr(title)).truncate(),
+        action.map(El::shrink),
+    )
+}
+
+/// User-authored headings never pass through the application dictionary.
+pub(in crate::view) fn heading_text(k: &Kit, title: String, action: Option<El>) -> El {
+    heading_line(k, row(), text(title).wrap_anywhere(), action)
+}
+
+fn heading_line(k: &Kit, line: El, words: El, action: Option<El>) -> El {
     let ink = k.c.text_weak;
-    let mut line = row()
+    let mut line = line
         .w_full()
         .min_w(0.0)
         .min_h(24.0)
         .gap(8.0)
         .center_y()
-        .flex_wrap()
         .child(
-            text(tr(title))
+            words
                 .role("heading")
                 .font(crate::theme::font(k, 12.0, 500.0))
                 .color(ink)
                 .min_w(0.0)
-                .shrink()
-                .truncate(),
+                .shrink(),
         )
         .child(
             el().h(1.0)
@@ -1042,7 +1054,7 @@ pub fn heading_with(k: &Kit, title: &str, action: Option<El>) -> El {
                 .fill(crate::theme::separator(k)),
         );
     if let Some(action) = action {
-        line = line.child(action.min_w(0.0).shrink());
+        line = line.child(action.min_w(0.0));
     }
     line
 }

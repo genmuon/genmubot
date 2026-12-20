@@ -155,6 +155,24 @@ fn valid_value(value: &Value) -> bool {
         })
 }
 
+pub(super) fn reset_icon(s: &State, k: &Kit, id: &str) -> El {
+    let session = s.backend_session;
+    let id = id.to_owned();
+    crate::view::icon_button_off(
+        format!("answer-reset-{id}"),
+        tr("恢复默认"),
+        &icons::RESET,
+        28.,
+        k,
+        s.replies.values(&id).is_none(),
+        move |s| {
+            if s.backend_session == session {
+                reset(s, &id)
+            }
+        },
+    )
+}
+
 pub(super) fn reset(s: &mut State, id: &str) {
     s.replies.fields.retain(|(key, _)| key != id);
     s.edits
@@ -303,12 +321,36 @@ pub(super) fn drawn(s: &State, p: &Value) -> bool {
             .any(crate::view::connector_widget::read_only)
 }
 
+fn any(node: &Value, test: &dyn Fn(&Value) -> bool) -> bool {
+    test(node) || node.list("c").iter().any(|c| any(c, test))
+}
+
+fn missing_widget(s: &State, p: &Value, owner: &str) -> bool {
+    p["action"] == "widget"
+        && !p["widget"]
+            .as_str()
+            .is_some_and(|target| linked(s, target, owner))
+}
+
+// The protocol admits two actions. A hidden or unavailable first destination
+// and local tools such as copy must not demote the only way forward.
+fn has_primary(s: &State, root: &Value, owner: &str) -> bool {
+    any(root, &|node| {
+        let p = &node["p"];
+        node["t"] == "button"
+            && p["secondary"] != true
+            && matches!(
+                p["action"].as_str(),
+                Some("github" | "mail" | "reply" | "widget")
+            )
+            && drawn(s, p)
+            && !missing_widget(s, p, owner)
+    })
+}
+
 /// A card whose values can be changed always has a way back to the Bot's own figures,
 /// whether or not the Bot thought of one.
 pub(super) fn offer_reset(root: &mut Value) {
-    fn any(node: &Value, test: &dyn Fn(&Value) -> bool) -> bool {
-        test(node) || node.list("c").iter().any(|c| any(c, test))
-    }
     let changes = |n: &Value| {
         matches!(
             n["t"].as_str(),
@@ -346,6 +388,8 @@ pub(super) fn button(
     use rune_kit::ButtonVariant;
     let id = id.to_owned();
     let session = s.backend_session;
+    let mut width = None;
+    let gone = missing_widget(s, p, owner);
     let b = match p["action"].as_str() {
         Some("reset") => Button::new(tr("恢复默认"))
             .disabled(s.replies.values(&id).is_none())
@@ -355,11 +399,12 @@ pub(super) fn button(
                 }
             }),
         Some("copy") => {
-            let label = if s.copied(&id) {
-                tr("已复制")
-            } else {
-                tr("复制")
-            };
+            let copy = tr("复制");
+            let copied = tr("已复制");
+            // Keep the next button under the pointer while feedback comes and goes.
+            let measure = |word: &str| rune::text::measure(word, &[], font(k, 12., 600.), None).0;
+            width = Some(measure(&copy).max(measure(&copied)).ceil() + 24.);
+            let label = if s.copied(&id) { copied } else { copy };
             let content = root.clone();
             Button::new(label).on_press_tx(move |s, tx| {
                 if s.backend_session == session {
@@ -372,10 +417,6 @@ pub(super) fn button(
             if !drawn(s, p) {
                 return el();
             }
-            let gone = action == "widget"
-                && !p["widget"]
-                    .as_str()
-                    .is_some_and(|target| linked(s, target, owner));
             let label = match action {
                 "github" => tr("查看 PR"),
                 "mail" => tr("查看邮件"),
@@ -436,15 +477,21 @@ pub(super) fn button(
         _ => return el(),
     };
     // Copy and reset are the reader's own tools. Only a way onward is the main action.
-    b.variant(
-        if p["secondary"] == true || matches!(p["action"].as_str(), Some("reset" | "copy")) {
-            ButtonVariant::Neutral
-        } else {
-            ButtonVariant::Submit
-        },
-    )
-    .control_size(rune_kit::ControlSize::Small)
-    .build(k)
+    let button = b
+        .variant(match p["action"].as_str() {
+            Some("reset") => ButtonVariant::Ghost,
+            Some("copy") => ButtonVariant::Neutral,
+            _ if gone || (p["secondary"] == true && has_primary(s, root, owner)) => {
+                ButtonVariant::Neutral
+            }
+            _ => ButtonVariant::Submit,
+        })
+        .control_size(rune_kit::ControlSize::Small)
+        .build_wrapped(k);
+    match width {
+        Some(w) => button.w(w),
+        None => button,
+    }
 }
 
 /// An untitled card is named by its first words, so several pins can be told apart.

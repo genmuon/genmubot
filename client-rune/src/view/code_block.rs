@@ -325,7 +325,7 @@ impl CodeBlock {
             .py(2.0)
             .pl(10.0)
             .pr(2.0)
-            .gap(4.0)
+            .gap(8.0)
             .center_y()
             .flex_wrap()
             .fill(well)
@@ -348,7 +348,7 @@ impl CodeBlock {
                     .label(tr(if done { "已复制" } else { "复制代码" }))
                     .focusable(true)
                     .focus_halo(k, crate::theme::radius::PILL)
-                    .min_h(20.0)
+                    .min_h(24.0)
                     .px(6.0)
                     .py(1.0)
                     .gap(4.0)
@@ -376,7 +376,9 @@ impl CodeBlock {
                     .child(
                         text(tr(if done { "已复制" } else { "复制" }))
                             .font(font(k, 12.0, if clay { 700.0 } else { 600.0 }))
-                            .color(ink),
+                            .color(ink)
+                            .wrap_anywhere()
+                            .shrink(),
                     )
                     .on_press(move |s: &mut S, tx: &mut rune::Tx| on_copy(s, &copied, tx)),
             );
@@ -473,7 +475,7 @@ fn bar_pill(key: String, label: String, active: bool, clay: bool, ink: Color, k:
         .label(&label)
         .focusable(true)
         .focus_halo(k, crate::theme::radius::PILL)
-        .min_h(20.0)
+        .min_h(24.0)
         .px(6.0)
         .py(1.0)
         .center_y()
@@ -484,7 +486,9 @@ fn bar_pill(key: String, label: String, active: bool, clay: bool, ink: Color, k:
         .child(
             text(label)
                 .font(font(k, 12.0, if clay { 700.0 } else { 600.0 }))
-                .color(text_color),
+                .color(text_color)
+                .wrap_anywhere()
+                .shrink(),
         )
 }
 

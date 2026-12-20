@@ -1,6 +1,7 @@
 //! The 29 parts of docs/widgets.md, drawn with the workbench's own components. A part has no
 //! colour, size or spacing of its own; only `draw`'s shapes carry colours.
 use super::super::badge::{Tone, badge};
+use super::super::panels;
 use super::*;
 use rune::{Phase, Shape, SurfaceFit, TextEdit, canvas};
 
@@ -77,14 +78,31 @@ pub(super) fn answer(
         room,
     };
     let root = root_path(path, node);
-    // A pinned pane already supplies the title and padding. Render its content in place.
-    if path != id
-        && !id.is_empty()
-        && node["t"] == "card"
-        && node["p"]["hero"].is_null()
-        && node["p"]["source"].is_null()
+    let content = |cx: &Cx| {
+        if field_row(node) {
+            let mut rows = Vec::new();
+            push_fields(&mut rows, cx, node, &root);
+            let kind = node["t"].as_str().unwrap_or_default();
+            let list = panels::list(k, rows);
+            if matches!(kind, "pairs" | "rows" | "spread") {
+                return list.key(format!("widget-{kind}-{root}"));
+            }
+            list
+        } else {
+            part(cx, node, &root)
+        }
+    };
+    // Only omit a heading the pane can already show in full. Keep a renamed
+    // snapshot's original heading, as well as nested headings and sources.
+    if cx.pane
+        && titled
+        && let Some(pin) = s.replies.pin(id)
+        && let Some(title) = str_of(node, "title")
+        && pin["name"] == title
+        && rune::text::measure(title, &[], font(k, 15., 600.), None).0
+            <= room + 6. - 2. * (super::header_key_size(s) + 2.)
     {
-        return col().w_full().gap(GAP).children(children(&cx, node, &root));
+        return card(&cx, node, &root, None);
     }
     if let Some(handle) = handle {
         if titled {
@@ -95,10 +113,10 @@ pub(super) fn answer(
         return row()
             .w_full()
             .gap(GAP)
-            .child(part(&cx, node, &root).grow(1.).min_w(0.).w(0.))
+            .child(content(&cx).grow(1.).min_w(0.).w(0.))
             .child(handle);
     }
-    part(&cx, node, &root)
+    content(&cx)
 }
 
 #[cfg(test)]
@@ -134,12 +152,124 @@ fn child_path(parent: &str, index: usize, child: &Value) -> String {
 
 /// A reply's button that is not drawn takes no place, wherever the Bot put it.
 fn placed(cx: &Cx, part: &Value) -> bool {
-    cx.reply.is_none() || part["t"] != "button" || answers::drawn(cx.s, props(part))
+    if cx.reply.is_none() {
+        return true;
+    }
+    match part["t"].as_str() {
+        Some("button") => answers::drawn(cx.s, props(part)),
+        Some("stack" | "columns" | "spread" | "grid") => part
+            .list("c")
+            .iter()
+            .any(|item| item["t"] != "spacer" && placed(cx, item)),
+        _ => true,
+    }
+}
+
+/// A titled reply keeps the standard restore action beside its pin. A pinned
+/// pane has its own chrome and keeps the inline button.
+fn title_reset(cx: &Cx, node: &Value) -> bool {
+    cx.reply.is_some()
+        && !cx.pane
+        && node["t"] == "card"
+        && str_of(node, "title").is_some()
+        && node
+            .list("c")
+            .last()
+            .is_some_and(|last| last["t"] == "button" && last["p"]["action"] == "reset")
+}
+
+fn field_row(node: &Value) -> bool {
+    let field = |v: &Value| {
+        matches!(
+            v["t"].as_str(),
+            Some("input" | "filter" | "stat" | "toggle" | "check" | "slider" | "details")
+                | Some("line" | "bars" | "ring" | "progress" | "steps" | "row" | "pairs")
+        )
+    };
+    let cells = node.list("c");
+    match node["t"].as_str() {
+        Some("columns" | "spread" | "grid") => {
+            cells.iter().any(field)
+                && cells.iter().all(|v| {
+                    field(v)
+                        || matches!(
+                            v["t"].as_str(),
+                            Some("button" | "spacer" | "text" | "badge" | "icon")
+                        )
+                })
+        }
+        Some("rows") => {
+            props(node)["lined"] != false
+                && !cells.is_empty()
+                && cells.iter().all(|v| v["t"] == "row")
+        }
+        _ => field(node),
+    }
+}
+
+/// Keep group insets and separators at one level, even inside a disclosure.
+/// Readouts use one row per value. Short editable fields can share a line.
+fn push_fields(rows: &mut Vec<El>, cx: &Cx, node: &Value, path: &str) {
+    let cells = node.list("c");
+    let kind = node["t"].as_str().unwrap_or_default();
+    let inset = Cx {
+        room: (cx.room - 20.).max(0.),
+        ..*cx
+    };
+    if kind == "rows"
+        || (matches!(kind, "columns" | "spread" | "grid")
+            && (kind == "spread"
+                || cells.iter().all(|v| v["t"] == "stat")
+                || cells
+                    .iter()
+                    .any(|v| matches!(v["t"].as_str(), Some("button" | "spacer")))
+                || each_of(&inset, if kind == "grid" { 2 } else { cells.len() })
+                    < reply_cell(&inset, node, 128.)))
+    {
+        let mut buttons = Vec::new();
+        for (i, cell) in cells.iter().enumerate() {
+            let at = child_path(path, i, cell);
+            match cell["t"].as_str() {
+                Some("button") if placed(cx, cell) => buttons.push(part(&inset, cell, &at)),
+                Some("button" | "spacer") => {}
+                _ => push_fields(rows, cx, cell, &at),
+            }
+        }
+        if !buttons.is_empty() {
+            rows.push(
+                panels::settings_line()
+                    .py(4.)
+                    .gap(GAP)
+                    .flex_wrap()
+                    .justify_end()
+                    .children(buttons),
+            );
+        }
+        return;
+    }
+    if kind == "pairs" {
+        for pair in props(node).list("items") {
+            rows.push(
+                panels::settings_line()
+                    .py(4.)
+                    .child(pair_readout(&inset, pair)),
+            );
+        }
+        return;
+    }
+    let mut line = panels::settings_line();
+    match kind {
+        "columns" | "grid" | "input" | "filter" | "stat" | "steps" | "text" => line = line.py(4.),
+        "ring" | "progress" | "bars" | "line" => line = line.py(8.),
+        _ => {}
+    }
+    rows.push(line.child(part(&inset, node, path).grow(1.).min_w(0.)));
 }
 
 fn children(cx: &Cx, node: &Value, path: &str) -> Vec<El> {
     // A field beside its action counts as one row. Never put rules inside the columns.
-    let vertical = matches!(node["t"].as_str(), Some("card" | "stack"));
+    let nested = cx.reply.is_some() && node["t"] == "details";
+    let vertical = nested || matches!(node["t"].as_str(), Some("card" | "stack"));
     let control = |part: &Value| {
         matches!(
             part["t"].as_str(),
@@ -148,13 +278,49 @@ fn children(cx: &Cx, node: &Value, path: &str) -> Vec<El> {
     };
     let mut previous_field = false;
     let mut items = Vec::new();
-    let mut parts = node
-        .list("c")
+    let visible = node.list("c");
+    let has_empty = vertical
+        && cx.reply.is_some()
+        && visible
+            .iter()
+            .any(|v| v["t"] == "empty" && str_of(v, "value").is_some());
+    let button_row = cx.reply.is_some() && reply_actions(node);
+    let mut parts = visible[..visible.len() - usize::from(title_reset(cx, node))]
         .iter()
         .enumerate()
-        .filter(|(_, part)| placed(cx, part))
+        .filter(|(_, part)| {
+            placed(cx, part)
+                && !(has_empty
+                    && matches!(part["t"].as_str(), Some("line" | "bars"))
+                    && props(part).list("values").is_empty())
+        })
+        .filter(|(_, part)| !(button_row && part["t"] == "spacer"))
         .peekable();
     while let Some((i, child)) = parts.next() {
+        if vertical && cx.reply.is_some() && field_row(child) {
+            let mut rows = Vec::new();
+            let group = if nested {
+                Cx {
+                    room: cx.room + 10.,
+                    ..*cx
+                }
+            } else {
+                *cx
+            };
+            push_fields(&mut rows, &group, child, &child_path(path, i, child));
+            while let Some((j, next)) = parts.next_if(|(_, next)| field_row(next)) {
+                push_fields(&mut rows, &group, next, &child_path(path, j, next));
+            }
+            if !rows.is_empty() {
+                let list = if nested {
+                    panels::list_rows(cx.k, col().self_stretch().mr(-10.), rows)
+                } else {
+                    panels::list(cx.k, rows)
+                };
+                items.push(list.key(format!("reply-fields-{path}-{i}")));
+            }
+            continue;
+        }
         // A trailing link belongs in the action bar. Retain each original key and handler.
         if vertical
             && actions(child)
@@ -169,13 +335,19 @@ fn children(cx: &Cx, node: &Value, path: &str) -> Vec<El> {
             previous_field = false;
             continue;
         }
-        // A Bot lists a reply's actions one after another: they share one row.
-        if vertical && cx.reply.is_some() && child["t"] == "button" {
-            let mut group = row().w_full().flex_wrap().gap(GAP).center_y().child(part(
-                cx,
-                child,
-                &child_path(path, i, child),
-            ));
+        // Keep a trailing action (including the automatic reset) on the same track as
+        // the Bot's buttons. The declared paths still identify each control.
+        if vertical && cx.reply.is_some() && (child["t"] == "button" || reply_actions(child)) {
+            let at = child_path(path, i, child);
+            let mut group = row().w_full().flex_wrap().gap(GAP).center_y();
+            group = if child["t"] == "button" {
+                group.child(part(cx, child, &at))
+            } else {
+                let kind = child["t"].as_str().unwrap_or_default();
+                group
+                    .key(format!("widget-{kind}-{at}"))
+                    .children(children(cx, child, &at))
+            };
             while let Some((j, next)) = parts.next_if(|(_, next)| next["t"] == "button") {
                 group = group.child(part(cx, next, &child_path(path, j, next)));
             }
@@ -189,7 +361,7 @@ fn children(cx: &Cx, node: &Value, path: &str) -> Vec<El> {
                     && child["c"]
                         .as_array()
                         .is_some_and(|cells| cells.iter().any(control))));
-        if field && previous_field {
+        if field && previous_field && cx.reply.is_none() {
             // Centre the rule in the existing gap without moving either control.
             items.push(
                 crate::theme::hairline(cx.k)
@@ -241,7 +413,7 @@ fn part(cx: &Cx, node: &Value, path: &str) -> El {
     let k = cx.k;
     let key = format!("widget-{}-{path}", node["t"].as_str().unwrap_or("part"));
     let e = match node["t"].as_str().unwrap_or_default() {
-        "card" => card(cx, node, path),
+        "card" => card(cx, node, path, str_of(node, "title")),
         "details" if cx.reply.is_some() => {
             let open = props(node)["value"] == true;
             let label = str_of(node, "label")
@@ -260,7 +432,7 @@ fn part(cx: &Cx, node: &Value, path: &str) -> El {
                     .radius(crate::theme::radius::MD),
                 false,
             )
-            .min_h(28.0)
+            .min_h(32.0)
             .center_y()
             .gap(GAP)
             .label(label.clone())
@@ -270,7 +442,7 @@ fn part(cx: &Cx, node: &Value, path: &str) -> El {
                     .font(font(k, 13.0, 500.0))
                     .color(k.c.text_base)
                     .wrap_anywhere()
-                    .min_w(0.0)
+                    .shrink()
                     .grow(1.0),
             )
             .child(crate::view::disclosure_chevron(k, open))
@@ -294,7 +466,7 @@ fn part(cx: &Cx, node: &Value, path: &str) -> El {
             );
             crate::view::diff::wrap_card(k, diff, true)
         }
-        "text" => words(k, node),
+        "text" => words(cx, node),
         // Stretched, not `w_full`: with the margins out, a row's tint reaches both card edges.
         "rows" => {
             // Match the built-in lists for ordinary rows, leaving mixed layouts alone.
@@ -363,13 +535,9 @@ fn part(cx: &Cx, node: &Value, path: &str) -> El {
             list
         }
         "row" => list_row(cx, node, path),
-        "pairs" => pairs(k, node),
-        "steps" => steps(k, node),
-        "badge" => row().child(badge(
-            str_of(node, "value").unwrap_or_default(),
-            tone(props(node)["tone"].as_str()),
-            k,
-        )),
+        "pairs" => pairs(cx, node),
+        "steps" => steps(cx, node),
+        "badge" => row().shrink().child(status(cx, node, "value")),
         "icon" => row().child(icon(k, node)),
         "stat" => stat(cx, node),
         "stack" => col().w_full().gap(GAP).children(children(cx, node, path)),
@@ -380,38 +548,51 @@ fn part(cx: &Cx, node: &Value, path: &str) -> El {
         {
             status_group(cx, node, path)
         }
-        "columns" | "spread" if cx.reply.is_some() && actions(node) => row()
+        _ if cx.reply.is_some() && reply_actions(node) => row()
             .flex_wrap()
             .w_full()
             .gap(GAP)
             .center_y()
             .children(children(cx, node, path)),
-        "columns" if cx.reply.is_some() && each_of(cx, node.list("c").len()) < 128.0 => {
+        "columns"
+            if cx.reply.is_some()
+                && !icon_caption(node)
+                && each_of(cx, node.list("c").len()) < reply_cell(cx, node, 128.) =>
+        {
             col().w_full().gap(GAP).children(children(cx, node, path))
         }
         "columns" | "spread" if actions(node) => action_group(cx, node, path, None),
         // A button or an icon keeps its own width; the other parts share what is left. A drawing or a
         // picture sits in a column of its own, so it keeps its shape beside a taller part.
-        "columns" => row().w_full().gap(GAP).children(
-            node.list("c")
-                .iter()
-                .filter(|part| placed(cx, part))
-                .zip(children(
-                    &Cx {
-                        room: each_of(cx, node["c"].as_array().map_or(1, Vec::len)),
-                        ..*cx
-                    },
-                    node,
-                    path,
-                ))
-                .map(|(child, e)| match child["t"].as_str() {
-                    Some("button" | "icon") => e.self_center(),
-                    // A picture of a set width keeps it, the words beside it take the rest.
-                    Some("image") if child["p"]["size"].as_str().is_some_and(|s| s != "full") => e,
-                    Some("draw" | "image") => col().grow(1.0).min_w(0.0).w(0.0).child(e),
-                    _ => e.grow(1.0).min_w(0.0).w(0.0),
-                }),
-        ),
+        kind if kind == "columns"
+            || (kind == "spread" && cx.reply.is_some() && icon_caption(node)) =>
+        {
+            row().w_full().gap(GAP).children(
+                node.list("c")
+                    .iter()
+                    .filter(|part| placed(cx, part))
+                    .zip(children(
+                        &Cx {
+                            room: each_of(cx, node["c"].as_array().map_or(1, Vec::len)),
+                            ..*cx
+                        },
+                        node,
+                        path,
+                    ))
+                    .map(|(child, e)| match child["t"].as_str() {
+                        Some("button") if cx.reply.is_some() => e.self_end(),
+                        Some("button" | "icon") => e.self_center(),
+                        // A picture of a set width keeps it, the words beside it take the rest.
+                        Some("image")
+                            if child["p"]["size"].as_str().is_some_and(|s| s != "full") =>
+                        {
+                            e
+                        }
+                        Some("draw" | "image") => col().grow(1.0).min_w(0.0).w(0.0).child(e),
+                        _ => e.grow(1.0).min_w(0.0).w(0.0),
+                    }),
+            )
+        }
         // Parts that do not fit wrap onto the next line, never past the card's edge.
         "spread" => row()
             .w_full()
@@ -419,9 +600,20 @@ fn part(cx: &Cx, node: &Value, path: &str) -> El {
             .flex_wrap()
             .center_y()
             .justify_between()
-            .children(children(cx, node, path)),
+            .children(children(cx, node, path).into_iter().map(|e| {
+                if cx.reply.is_some() {
+                    e.max_w(cx.room).shrink()
+                } else {
+                    e
+                }
+            })),
         "grid" => {
             let min = props(node)["min"].as_f64().unwrap_or(120.0).max(40.0) as f32;
+            let min = if cx.reply.is_some() {
+                reply_cell(cx, node, min)
+            } else {
+                min
+            };
             let cells = node["c"].as_array().map_or(1, Vec::len).max(1);
             // As many equal columns as fit in the room this grid has, and no more than there
             // are cells: a short last row keeps the width of the rows above it.
@@ -438,17 +630,19 @@ fn part(cx: &Cx, node: &Value, path: &str) -> El {
         }
         "spacer" => el().grow(1.0),
         // The key goes on the button itself; the row only keeps it from stretching.
+        "button" if cx.reply.is_some() => button(cx, node).self_start(),
         "button" => return row().child(button(cx, node).key(key)),
         "input" => input(cx, node, &key),
         "select" => select(cx, node, &key),
+        "toggle" if cx.reply.is_some() => toggle(cx, node).build(k).w_full().min_h(32.0),
         "toggle" => toggle(cx, node).build(k).w_full(),
         "check" => check(cx, node, true),
         "slider" => slider(cx, node, &key),
         "tabs" | "filter" => tabs(cx, node, &key),
         "bars" => bars(cx, node, &key),
         "line" => line(cx, node, &key),
-        "ring" => ring(k, node),
-        "progress" => progress(k, node),
+        "ring" => ring(cx, node),
+        "progress" => progress(cx, node),
         "draw" => draw(cx, node, &key),
         "image" => image(cx, node),
         "link" => {
@@ -463,6 +657,10 @@ fn part(cx: &Cx, node: &Value, path: &str) -> El {
                 .cursor(rune::Cursor::Pointer)
                 .on_press(move |s: &mut State| super::open_url(s, &id, url.clone()))
         }
+        "empty" if cx.reply.is_some() => text(str_of(node, "value").unwrap_or_default().to_owned())
+            .font(font(k, 13., 400.))
+            .color(k.c.text_muted)
+            .wrap_anywhere(),
         "empty" => col().w_full().min_w(0.0).px(8.0).py(20.0).center().child(
             text(str_of(node, "value").unwrap_or_default().to_owned())
                 .w_full()
@@ -502,30 +700,62 @@ fn status_group(cx: &Cx, node: &Value, path: &str) -> El {
         .gaps(3.0, GAP)
         .equal_columns(columns)
         .children(items.iter().enumerate().map(|(i, item)| {
-            let dot = ink(k, str_of(item, "tone")).unwrap_or(k.c.text_muted);
-            row()
-                .min_w(0.0)
-                .min_h(20.0)
-                .gap(6.0)
-                .center_y()
+            status_line(k, label(item), str_of(item, "tone"))
                 .key(format!("widget-badge-{}", child_path(path, i, item)))
-                .role("status")
-                .label(label(item).to_owned())
-                .child(
-                    el().size(6.0, 6.0)
-                        .radius(crate::theme::radius::PILL)
-                        .fill(dot)
-                        .a11y_hidden(),
-                )
-                .child(
-                    text(label(item).to_owned())
-                        .min_w(0.0)
-                        .font(face)
-                        .color(k.c.text_muted)
-                        .wrap_anywhere()
-                        .a11y_hidden(),
-                )
         }))
+}
+
+fn status(cx: &Cx, node: &Value, field: &str) -> El {
+    let label = str_of(node, field).unwrap_or_default();
+    let color = str_of(node, "tone");
+    // A row's tag shares its space with an icon and possibly a trailing amount.
+    let limit = if field == "tag" {
+        (cx.room - 24.).min(104.)
+    } else {
+        cx.room
+    };
+    if cx.reply.is_some()
+        && rune::text::measure(label, &[], font(cx.k, 12., 600.), None).0 + 16. > limit
+    {
+        status_line(cx.k, label, color)
+    } else {
+        badge(label, tone(color), cx.k)
+    }
+}
+
+fn status_line(k: &Kit, label: &str, color: Option<&str>) -> El {
+    row()
+        .shrink()
+        .min_h(20.)
+        .gap(6.)
+        .center_y()
+        .role("status")
+        .label(label.to_owned())
+        .child(
+            el().size(6., 6.)
+                .radius(crate::theme::radius::PILL)
+                .fill(ink(k, color).unwrap_or(k.c.text_muted))
+                .a11y_hidden(),
+        )
+        .child(
+            text(label.to_owned())
+                .shrink()
+                .font(font(k, 12., 500.))
+                .color(k.c.text_muted)
+                .wrap_anywhere()
+                .a11y_hidden(),
+        )
+}
+
+// A reply uses a wrapping button row. A spacer is a layout hint, never an
+// empty line between buttons when the card becomes narrow.
+fn reply_actions(node: &Value) -> bool {
+    let cells = node.list("c");
+    matches!(node["t"].as_str(), Some("columns" | "spread" | "grid"))
+        && cells.iter().any(|v| v["t"] == "button")
+        && cells
+            .iter()
+            .all(|v| matches!(v["t"].as_str(), Some("button" | "spacer")))
 }
 
 // Preserve mixed layouts and explicit gaps between actions.
@@ -644,12 +874,10 @@ fn tone(name: Option<&str>) -> Tone {
     }
 }
 
-fn card(cx: &Cx, node: &Value, path: &str) -> El {
+fn card(cx: &Cx, node: &Value, path: &str, title: Option<&str>) -> El {
     let k = cx.k;
-    // The chat bubble already provides an elevated surface. One quiet divider is
-    // enough to separate a new section from the preceding sentence.
     let mut body = if cx.reply.is_some() {
-        col().child(crate::theme::hairline(k).a11y_hidden())
+        col()
     } else {
         crate::theme::raise_on(k, col(), crate::theme::face_fill(k))
             .padding(12.0)
@@ -722,7 +950,7 @@ fn card(cx: &Cx, node: &Value, path: &str) -> El {
     }
     // A card that folds (`fold` or boolean `folded`) opens and shuts by its title.
     let mut shut = false;
-    if let Some(title) = str_of(node, "title") {
+    if let Some(title) = title {
         let words = text(title.to_owned())
             .font(font(k, 14.0, 600.0))
             .color(k.c.text_base)
@@ -734,12 +962,17 @@ fn card(cx: &Cx, node: &Value, path: &str) -> El {
         });
         let initial_folded = props(node)["folded"] == true;
         body = body.child(match fold_key {
-            None if cx.handle.is_some() => row()
-                .w_full()
-                .center_y()
-                .gap(GAP)
-                .child(words.min_w(0.).grow(1.))
-                .children(cx.handle.cloned()),
+            None if cx.reply.is_some() => {
+                let reset = title_reset(cx, node);
+                let tools = (reset || cx.handle.is_some()).then(|| {
+                    row()
+                        .gap(GAP)
+                        .center_y()
+                        .children(reset.then(|| answers::reset_icon(cx.s, k, cx.id)))
+                        .children(cx.handle.cloned())
+                });
+                panels::heading_text(k, title.to_owned(), tools)
+            }
             None => words,
             Some(fold) => {
                 let (toggled, flip) = crate::view::connector_widget::folding(cx.s, cx.id, fold);
@@ -768,7 +1001,11 @@ fn card(cx: &Cx, node: &Value, path: &str) -> El {
     if let Some(hero) = hero {
         body = body.child(
             text(hero.to_owned())
-                .font(crate::theme::tnum(font(k, 32.0, 600.0)))
+                .font(crate::theme::tnum(font(
+                    k,
+                    if cx.reply.is_some() { 20. } else { 32. },
+                    600.0,
+                )))
                 .color(k.c.text_base)
                 .wrap_anywhere(),
         );
@@ -801,7 +1038,6 @@ fn card(cx: &Cx, node: &Value, path: &str) -> El {
                         .font(font(k, 12.0, 400.0))
                         .color(k.c.text_muted)
                         .wrap_anywhere()
-                        .max_lines(2)
                         .grow(1.0)
                         .min_w(0.0),
                 ),
@@ -951,10 +1187,13 @@ pub(in crate::view) fn carried(s: &State, k: &Kit, width: f32) -> Option<[El; 2]
     ))
 }
 
-fn words(k: &Kit, node: &Value) -> El {
+fn words(cx: &Cx, node: &Value) -> El {
+    let k = cx.k;
     let p = props(node);
     let (size, weight, figures) = match p["size"].as_str() {
         Some("small") => (12.0, 400.0, false),
+        Some("stat") if cx.reply.is_some() => (15.0, 600.0, true),
+        Some("hero") if cx.reply.is_some() => (20.0, 600.0, true),
         Some("stat") => (20.0, 600.0, true),
         Some("hero") => (32.0, 600.0, true),
         _ => (13.0, 400.0, false),
@@ -1113,7 +1352,15 @@ fn check(cx: &Cx, node: &Value, worded: bool) -> El {
             words = words.strike(0, label.len(), None);
         }
         // The tint runs past the words to the card's padding, as a row's does.
-        e = e.self_stretch().min_h(28.0).px(8.0).mx(-8.0).child(words);
+        let height = if cx.reply.is_some() { 32.0 } else { 28.0 };
+        e = e
+            .self_stretch()
+            .min_h(height)
+            .px(8.0)
+            .mx(-8.0)
+            .child(words.shrink());
+    } else if cx.reply.is_some() {
+        e = e.size(32., 32.).center();
     }
     match field_event(cx, node, "change") {
         Some(f) => super::super::list_row::states(k, e.focusable(true), false)
@@ -1127,6 +1374,11 @@ fn list_row(cx: &Cx, node: &Value, path: &str) -> El {
     let press = handler(node, "press");
     let open = str_of(node, "open").map(str::to_owned);
     let inert = press.is_none() && open.is_none();
+    let ends = node
+        .list("c")
+        .iter()
+        .enumerate()
+        .filter(|(_, part)| placed(cx, part));
     let mut e = if !inert {
         super::super::list_row::pressable(k, false)
     } else {
@@ -1134,7 +1386,16 @@ fn list_row(cx: &Cx, node: &Value, path: &str) -> El {
         let side = if cx.reply.is_some() { 0.0 } else { 8.0 };
         row().w_full().px(side).gap(8.0).center_y()
     }
-    .min_h(36.0)
+    .min_h(if cx.reply.is_none() {
+        36.
+    } else if ends.clone().next().is_some()
+        || str_of(node, "meta").is_some()
+        || str_of(node, "tag").is_some()
+    {
+        40.
+    } else {
+        32.
+    })
     .py(4.0);
     // A thumbnail: a cover, a product, a still; round for a face.
     if let Some(image) = str_of(node, "image") {
@@ -1172,39 +1433,60 @@ fn list_row(cx: &Cx, node: &Value, path: &str) -> El {
     // What an app's own widget says under the title instead of a tag: `[words, tone]` each. Such
     // a row is a letter's in the mailbox: a title on one line, and under it a line ending in its meta.
     let notes = props(node)["notes"].as_array().filter(|n| !n.is_empty());
-    let mut lines = col().grow(1.0).min_w(0.0).gap(1.0).child(
-        text(str_of(node, "title").unwrap_or_default().to_owned())
-            .font(font(k, 13.0, 500.0))
-            .color(k.c.text_base)
-            .max_lines(if notes.is_some() { 1 } else { 2 })
-            .wrap_anywhere(),
-    );
+    let title = text(str_of(node, "title").unwrap_or_default().to_owned())
+        .font(font(k, 13.0, 500.0))
+        .color(k.c.text_base)
+        .wrap_anywhere();
+    let mut lines = col()
+        .grow(1.)
+        .shrink()
+        .gap(1.)
+        .child(if cx.reply.is_some() {
+            title
+        } else {
+            title.max_lines(if notes.is_some() { 1 } else { 2 })
+        });
     // A tag is a small badge at the front of the meta line: a PR's state, say.
     let has_tag = str_of(node, "tag").is_some();
-    let tag = str_of(node, "tag").map(|tag| badge(tag, tone(props(node)["tone"].as_str()), k));
-    let mut meta = str_of(node, "meta").map(|meta| {
-        text(meta.to_owned())
+    let tag = has_tag.then(|| status(cx, node, "tag"));
+    let meta = str_of(node, "meta").map(|meta| {
+        let value = text(meta.to_owned())
             .font(font(k, 12.0, 400.0))
-            .color(k.c.text_muted)
-            .max_lines(1)
+            .color(k.c.text_muted);
+        if cx.reply.is_some() {
+            value.wrap_anywhere()
+        } else {
+            value.max_lines(1)
+        }
     });
-    if let Some(notes) = notes {
+    let notes = notes.map(|notes| {
         // The line wraps between two of them instead of cutting one short.
-        let mut said = row().gaps(0.0, 4.0).flex_wrap().grow(1.0).min_w(0.0);
+        let mut said = row().gaps(0.0, 4.0).flex_wrap().min_w(0.0);
         for (i, note) in notes.iter().enumerate() {
             let words = note[0].as_str().unwrap_or_default();
             let more = if i + 1 < notes.len() { " ·" } else { "" };
             said = said.child(
                 text(format!("{words}{more}"))
                     .font(font(k, 12.0, 400.0))
-                    .color(ink(k, note[1].as_str()).unwrap_or(k.c.text_muted)),
+                    .color(ink(k, note[1].as_str()).unwrap_or(k.c.text_muted))
+                    .wrap_anywhere()
+                    .shrink(),
             );
         }
+        said
+    });
+    if cx.reply.is_some() {
+        // Notes and dates are independent lines. The whole group can shrink beside a total.
+        lines = lines
+            .children(tag.map(|t| t.self_start()))
+            .children(notes)
+            .children(meta);
+    } else if let Some(said) = notes {
         let mut sub = row().gap(if has_tag { 6.0 } else { 8.0 }).w_full();
         if has_tag {
             sub = sub.center_y();
         }
-        lines = lines.child(sub.children(tag).child(said).children(meta.take()));
+        lines = lines.child(sub.children(tag).child(said.grow(1.)).children(meta));
     } else if tag.is_some() || meta.is_some() {
         lines = lines.child(
             row()
@@ -1212,36 +1494,63 @@ fn list_row(cx: &Cx, node: &Value, path: &str) -> El {
                 .center_y()
                 .w_full()
                 .children(tag)
-                .children(meta.take().map(|meta| meta.grow(1.0).min_w(0.0))),
+                .children(meta.map(|meta| meta.grow(1.0).min_w(0.0))),
         );
     }
-    e = e.child(lines);
+    let mut end = None;
     if let Some(value) = str_of(node, "value") {
-        let ink = if has_tag {
+        let color = if has_tag {
             k.c.text_base
         } else {
             ink(k, props(node)["tone"].as_str()).unwrap_or(k.c.text_base)
         };
-        e = e.child(
-            text(value.to_owned())
-                .font(crate::theme::tnum(font(k, 13.0, 500.0)))
-                .color(ink)
-                .max_lines(1),
-        );
+        let face = crate::theme::tnum(font(k, 13., 500.));
+        let figure = text(value.to_owned()).font(face).color(color);
+        if cx.reply.is_some() && rune::text::measure(value, &[], face, None).0 + 128. > cx.room {
+            lines = lines.child(figure.wrap_anywhere());
+        } else {
+            end = Some(figure.max_lines(1));
+        }
     }
+    e = e.child(lines).children(end);
     // What the row ends in: a switch and a tick lose their words, the row's title names them.
-    let ends = node.list("c").iter().enumerate();
-    for (i, child) in ends.filter(|(_, part)| placed(cx, part)) {
+    let separate = cx.reply.is_some()
+        && (ends.clone().count() > 1
+            || ends
+                .clone()
+                .any(|(_, part)| part["t"] == "button" && cx.room < 320.));
+    let (mut line, above) = if separate {
+        let tools = if ends.clone().all(|(_, child)| child["t"] == "button") {
+            row().gap(GAP).flex_wrap().center_y().justify_end()
+        } else {
+            col()
+        };
+        (tools.w_full(), Some(e))
+    } else {
+        (e, None)
+    };
+    for (i, child) in ends {
         let at = child_path(path, i, child);
-        e = e.child(match child["t"].as_str() {
-            Some("toggle") => toggle(cx, child)
-                .hide_label()
-                .build(k)
-                .key(format!("widget-toggle-{at}")),
-            Some("check") => check(cx, child, false).key(format!("widget-check-{at}")),
+        line = line.child(match child["t"].as_str() {
+            Some("toggle") if !separate => {
+                let switch = toggle(cx, child)
+                    .hide_label()
+                    .build(k)
+                    .key(format!("widget-toggle-{at}"));
+                if cx.reply.is_some() {
+                    switch.min_h(32.)
+                } else {
+                    switch
+                }
+            }
+            Some("check") if !separate => check(cx, child, false).key(format!("widget-check-{at}")),
             _ => part(cx, child, &at),
         });
     }
+    let e = match above {
+        Some(title) => col().w_full().child(title).child(line).pb(4.),
+        None => line,
+    };
     let e = match (press, open) {
         (Some(h), _) => e.on_press(fire_on(cx, h, Value::Null)),
         (None, Some(url)) => {
@@ -1258,47 +1567,98 @@ fn list_row(cx: &Cx, node: &Value, path: &str) -> El {
     carry_card(cx, e, node, inert)
 }
 
-fn pairs(k: &Kit, node: &Value) -> El {
-    let mut list = col().w_full().gap(4.0);
-    for pair in props(node).list("items").iter() {
+fn pair_readout(cx: &Cx, pair: &Value) -> El {
+    let label = pair[0].as_str().unwrap_or_default();
+    let value = pair[1].as_str().unwrap_or_default().to_owned();
+    if let Some(ink) = color(cx.k, pair[2].as_str()) {
+        let inner = Cx {
+            room: cx.room - 8. - GAP,
+            ..*cx
+        };
+        return row()
+            .w_full()
+            .gap(GAP)
+            .center_y()
+            .child(
+                el().size(8., 8.)
+                    .radius(crate::theme::radius::PILL)
+                    .fill(ink),
+            )
+            .child(readout(&inner, label, value, 0.).grow(1.).min_w(0.).w(0.));
+    }
+    readout(cx, label, value, 0.)
+}
+
+fn pairs(cx: &Cx, node: &Value) -> El {
+    if cx.reply.is_some() {
+        return panels::list_rows(
+            cx.k,
+            col().w_full(),
+            props(node)
+                .list("items")
+                .iter()
+                .map(|pair| pair_readout(cx, pair).min_h(32.))
+                .collect(),
+        );
+    }
+    let k = cx.k;
+    let caption = font(k, 13., 400.);
+    let digits = crate::theme::tnum(font(k, 13., 500.));
+    let mut list = col().w_full().gap(4.);
+    for pair in props(node).list("items") {
+        let name = pair[0].as_str().unwrap_or_default();
+        let value = pair[1].as_str().unwrap_or_default();
+        let mark = color(k, pair[2].as_str());
+        let label = text(name.to_owned())
+            .font(caption)
+            .color(k.c.text_muted)
+            .wrap_anywhere()
+            .shrink();
+        let label = match mark {
+            Some(ink) => row()
+                .gap(GAP)
+                .center_y()
+                .shrink()
+                .child(
+                    el().size(8., 8.)
+                        .radius(crate::theme::radius::PILL)
+                        .fill(ink),
+                )
+                .child(label),
+            None => label,
+        };
+        let figure = text(value.to_owned())
+            .font(digits)
+            .color(k.c.text_base)
+            .wrap_anywhere();
         list = list.child(
-            // Too narrow for both, the value goes under its name instead of over it.
             row()
                 .w_full()
-                .gaps(0.0, GAP)
+                .gaps(0., GAP)
                 .flex_wrap()
                 .center_y()
-                // A legend's dot, in the colour its series is drawn in.
-                .children(color(k, pair[2].as_str()).map(|ink| {
-                    el().size(8.0, 8.0)
-                        .radius(crate::theme::radius::PILL)
-                        .fill(ink)
-                }))
-                .child(
-                    text(pair[0].as_str().unwrap_or_default().to_owned())
-                        .font(font(k, 13.0, 400.0))
-                        .color(k.c.text_muted)
-                        .grow(1.0),
-                )
-                .child(
-                    text(pair[1].as_str().unwrap_or_default().to_owned())
-                        .font(crate::theme::tnum(font(k, 13.0, 500.0)))
-                        .color(k.c.text_base)
-                        .grow(1.0)
-                        .align(rune::Align::End),
-                ),
+                .child(label.grow(1.))
+                .child(figure.shrink().grow(1.).align(rune::Align::End)),
         );
     }
     list
 }
 
-/// Steps: a dot per step on one line, done ones ticked, the current one numbered in the
-/// accent; each name sits under its dot, the current name in ink.
-fn steps(k: &Kit, node: &Value) -> El {
+/// Keep short steps on one rail. Switch to a list before the captions turn into fragments.
+fn steps(cx: &Cx, node: &Value) -> El {
+    let k = cx.k;
     let p = props(node);
     let current = p["current"].as_f64().unwrap_or(0.0) as usize;
-    let items = p["items"].as_array().cloned().unwrap_or_default();
+    let items = p.list("items");
     let last = items.len().saturating_sub(1);
+    let cell = cx.room / items.len().max(1) as f32;
+    let face = font(k, 12., 600.);
+    let vertical = cx.reply.is_some()
+        && (cell < 40.
+            || items.iter().any(|item| {
+                rune::text::measure(item.as_str().unwrap_or_default(), &[], face, None).0
+                    > (cell - GAP) * 2.
+            }));
     let rail = |on: bool, shown: bool| {
         el().grow(1.0)
             .h(2.0)
@@ -1312,11 +1672,25 @@ fn steps(k: &Kit, node: &Value) -> El {
             })
             .a11y_hidden()
     };
-    let mut list = row().w_full().items_start();
+    let diameter = if cx.reply.is_some() && items.len() >= 10 {
+        (rune::text::measure(
+            &items.len().to_string(),
+            &[],
+            crate::theme::tnum(face),
+            None,
+        )
+        .0
+        .ceil()
+            + 6.)
+            .max(18.)
+    } else {
+        18.
+    };
+    let mut list = if vertical { col() } else { row().items_start() }.w_full();
     for (i, name) in items.iter().enumerate() {
         let reached = i <= current;
         let mut dot = row()
-            .size(18.0, 18.0)
+            .size(diameter, diameter)
             .radius(crate::theme::radius::PILL)
             .center()
             .fill(if reached {
@@ -1333,7 +1707,28 @@ fn steps(k: &Kit, node: &Value) -> El {
                     .color(if reached { k.c.knob_on } else { k.c.text_muted }),
             )
         };
-        list = list.child(
+        let label = text(name.as_str().unwrap_or_default().to_owned())
+            .font(font(k, 12.0, if i == current { 600.0 } else { 400.0 }))
+            .color(if i == current {
+                k.c.text_base
+            } else {
+                k.c.text_muted
+            })
+            .wrap_anywhere();
+        list = list.child(if vertical {
+            row()
+                .w_full()
+                .min_h(32.)
+                .center_y()
+                .gap(GAP)
+                .child(dot)
+                .child(label.shrink())
+        } else {
+            let label = if cx.reply.is_some() {
+                label
+            } else {
+                label.max_lines(2)
+            };
             col()
                 .grow(1.0)
                 .w(0.0)
@@ -1348,31 +1743,61 @@ fn steps(k: &Kit, node: &Value) -> El {
                         .child(dot)
                         .child(rail(i < current, i < last)),
                 )
-                .child(
-                    text(name.as_str().unwrap_or_default().to_owned())
-                        .font(font(k, 12.0, if i == current { 600.0 } else { 400.0 }))
-                        .color(if i == current {
-                            k.c.text_base
-                        } else {
-                            k.c.text_muted
-                        })
-                        .w_full()
-                        .align(rune::Align::Center)
-                        .max_lines(2)
-                        .wrap_anywhere(),
-                ),
-        );
+                .child(label.w_full().align(rune::Align::Center))
+        });
     }
     list.role("list")
 }
 
-/// A stat: a label in caption ink, the figure 20/600; selected stands on the accent.
-fn stat(cx: &Cx, node: &Value) -> El {
-    let k = cx.k;
+fn icon_caption(node: &Value) -> bool {
+    let [a, b] = node.list("c") else {
+        return false;
+    };
+    matches!(
+        (a["t"].as_str(), b["t"].as_str()),
+        (Some("icon"), Some("text")) | (Some("text"), Some("icon"))
+    )
+}
+
+// A grid can request tiny cells for icons. Editors need space to type, and a total
+// reads best with its currency on the same line. Use the same font as the final figure.
+fn reply_cell(cx: &Cx, node: &Value, min: f32) -> f32 {
+    let cells = node.list("c");
+    cells
+        .iter()
+        .fold(min, |width, cell| match cell["t"].as_str() {
+            Some("stat") => {
+                let face = crate::theme::tnum(font(cx.k, 13., 400.));
+                width.max(128.).max(
+                    rune::text::measure(&stat_amount(cell, true), &[], face, None)
+                        .0
+                        .ceil(),
+                )
+            }
+            Some("input") => {
+                // Measure the fixed caption, never the draft: typing must not move a field.
+                let label = str_of(cell, "label").unwrap_or_default();
+                let caption = panels::general::label_font(cx.k);
+                width.max(128.).max(
+                    rune::text::measure(label, &[], caption, None)
+                        .0
+                        .ceil()
+                        .min(240.),
+                )
+            }
+            Some("slider" | "filter" | "toggle" | "check" | "details" | "ring" | "progress") => {
+                width.max(128.)
+            }
+            Some("line" | "bars") => width.max(160.),
+            _ => width,
+        })
+}
+
+fn stat_amount(node: &Value, reply: bool) -> String {
     let value = str_of(node, "value").unwrap_or_default();
     // Match the slider's grouping for currency amounts. Keep version strings, percentages,
     // IDs and authored formatting verbatim.
-    let amount = if cx.reply.is_some()
+    if reply
         && let Some((number, unit)) = value.split_once(' ')
         && unit.len() == 3
         && unit.bytes().all(|b| b.is_ascii_uppercase())
@@ -1385,35 +1810,47 @@ fn stat(cx: &Cx, node: &Value) -> El {
         format!("{sign}{} {unit}", super::super::money::grouped(digits))
     } else {
         value.to_owned()
-    };
+    }
+}
+
+/// A reply shows a readout in the settings list. Standalone widgets keep their tile.
+fn stat(cx: &Cx, node: &Value) -> El {
+    let k = cx.k;
+    let amount = stat_amount(node, cx.reply.is_some());
+    let label = str_of(node, "label").unwrap_or_default();
+    if cx.reply.is_some() {
+        let mut line = readout(cx, label, amount, 0.);
+        if props(node)["selected"] == true {
+            line = crate::theme::chosen(k, line);
+        }
+        return line;
+    }
+    let label = text(label.to_owned());
     let selected = props(node)["selected"] == true;
     let fill = if selected {
         crate::theme::accent_wash(k, crate::theme::face_fill(k))
     } else {
         crate::theme::face_fill(k)
     };
-    let mut e = if cx.reply.is_some() {
-        col().py(4.0)
-    } else {
-        crate::theme::raise_on(k, col(), fill)
-            .px(10.0)
-            .py(8.0)
-            .radius(crate::theme::radius::MD)
-    }
-    .min_w(72.0)
-    .gap(2.0)
-    .child(
-        text(str_of(node, "label").unwrap_or_default().to_owned())
-            .font(font(k, 12.0, 400.0))
-            .color(k.c.text_muted)
-            .max_lines(1),
-    )
-    .child(
-        text(amount)
-            .font(crate::theme::tnum(font(k, 20.0, 600.0)))
-            .color(k.c.text_base)
-            .wrap_anywhere(),
-    );
+    let mut e = crate::theme::raise_on(k, col(), fill)
+        .px(10.0)
+        .py(8.0)
+        .radius(crate::theme::radius::MD)
+        .min_w(72.0)
+        .shrink()
+        .gap(2.0)
+        .child(
+            label
+                .font(font(k, 12.0, 400.0))
+                .color(k.c.text_muted)
+                .max_lines(1),
+        )
+        .child(
+            text(amount)
+                .font(crate::theme::tnum(font(k, 20.0, 600.0)))
+                .color(k.c.text_base)
+                .wrap_anywhere(),
+        );
     if selected {
         e = e.border(1.0, k.c.border_focus);
     }
@@ -1489,6 +1926,37 @@ fn follows(
     }
 }
 
+// Match the provider editor's label column. Long captions move above the
+// control when keeping the two side by side would squeeze either of them.
+// Keep adjacent inputs aligned, but let longer labels use spare room before stacking.
+fn caption_width(k: &Kit, label: &str) -> f32 {
+    rune::text::measure(label, &[], panels::general::label_font(k), None)
+        .0
+        .ceil()
+        .max(88.)
+}
+fn captioned(cx: &Cx, title: Option<&str>, field: El, minimum: f32) -> El {
+    let Some(label) = title.filter(|label| !label.trim().is_empty()) else {
+        return field;
+    };
+    let face = panels::general::label_font(cx.k);
+    let words = text(label.to_owned())
+        .font(face)
+        .color(cx.k.c.text_base)
+        .wrap_anywhere()
+        .a11y_hidden();
+    let caption = caption_width(cx.k, label);
+    if cx.room >= caption + GAP + minimum {
+        return row()
+            .w_full()
+            .gap(GAP)
+            .center_y()
+            .child(words.w(caption))
+            .child(row().grow(1.).min_w(0.).justify_end().child(field));
+    }
+    col().w_full().gap(4.).child(words).child(field)
+}
+
 fn input(cx: &Cx, node: &Value, key: &str) -> El {
     let p = props(node);
     let value = match &p["value"] {
@@ -1522,8 +1990,7 @@ fn input(cx: &Cx, node: &Value, key: &str) -> El {
         .or_else(|| str_of(node, "label"))
         .unwrap_or_default()
         .to_owned();
-    // In a reply the label is written above the field, not repeated inside it, and it is
-    // the field's name for a screen reader.
+    // A reply's persistent label doubles as the field's name for a screen reader.
     let (hint, inside) = if cx.reply.is_some() {
         (
             str_of(node, "label").map_or(hint, str::to_owned),
@@ -1534,25 +2001,17 @@ fn input(cx: &Cx, node: &Value, key: &str) -> El {
     };
     let editing = follows(edit_store, value);
     let local = cx.reply.is_some();
-    // A reply's field starts with a value in it, so a caption inside the box would never
-    // show: the label sits above it, as a slider's does.
-    let caption = str_of(node, "label")
-        .filter(|label| local && !label.trim().is_empty())
-        .map(str::to_owned);
-    let k = cx.k;
-    let captioned = move |field: El| match caption {
-        Some(label) => col()
-            .w_full()
-            .gap(4.0)
-            .child(
-                text(label)
-                    .font(font(k, 12.0, 400.0))
-                    .color(k.c.text_muted)
-                    .wrap_anywhere()
-                    .a11y_hidden(),
-            )
-            .child(field),
-        None => field,
+    // Keep a permanent label even when the initial value fills the field.
+    let finish = |field: El| {
+        if local {
+            let mut well = crate::theme::well(cx.k, field.w_full(), edit.focused);
+            if p["kind"] == "multiline" {
+                well = well.px(10.0);
+            }
+            captioned(cx, str_of(node, "label"), well, 128.)
+        } else {
+            field.w_full()
+        }
     };
     let fire_with = |event: &str, store: String| {
         field_event(cx, node, event).map(move |f| {
@@ -1605,7 +2064,10 @@ fn input(cx: &Cx, node: &Value, key: &str) -> El {
         if let Some(f) = fire_with("submit", submit_store) {
             area = area.on_submit(f);
         }
-        return captioned(area.build(cx.k).w_full());
+        if local {
+            area = area.wrap_anywhere().plain();
+        }
+        return finish(area.build(cx.k));
     }
     let mut field = TextInput::new(&edit)
         .label(hint)
@@ -1621,7 +2083,10 @@ fn input(cx: &Cx, node: &Value, key: &str) -> El {
     if let Some(f) = fire_with("submit", submit_store) {
         field = field.on_submit(f);
     }
-    captioned(field.build(cx.k).w_full())
+    if local {
+        field = field.height(32.0).plain();
+    }
+    finish(field.build(cx.k))
 }
 
 fn options(node: &Value) -> Vec<(String, String)> {
@@ -1781,8 +2246,35 @@ fn slider(cx: &Cx, node: &Value, key: &str) -> El {
     let value = p["value"].as_f64().unwrap_or(min as f64) as f32;
     let value_text = format_slider_value(value, step);
     let label = str_of(node, "label").filter(|label| !label.trim().is_empty());
-    // In a card the track stops at the card's padding.
-    let width = cx.room.clamp(80.0, 480.0);
+    // Reserve the same space while dragging through different digit counts.
+    let digits = crate::theme::tnum(font(k, 13., 500.));
+    let inline = cx.reply.is_some() && label.is_some();
+    let figures = if inline {
+        [min, max]
+            .into_iter()
+            .map(|n| {
+                rune::text::measure(&format_slider_value(n, step), &[], digits, None)
+                    .0
+                    .ceil()
+            })
+            .fold(48., f32::max)
+    } else {
+        0.
+    };
+    let caption = if inline {
+        caption_width(k, label.unwrap_or_default())
+    } else {
+        0.
+    };
+    let available = cx.room - caption - 2. * GAP - figures;
+    let inline = inline && available >= 120.;
+    let width = if inline {
+        available
+    } else if cx.reply.is_some() {
+        cx.room
+    } else {
+        cx.room.clamp(80.0, 480.0)
+    };
     let change = field_event(cx, node, "change");
     let disabled = change.is_none();
     let send = move |s: &mut State, v: f32| {
@@ -1809,36 +2301,37 @@ fn slider(cx: &Cx, node: &Value, key: &str) -> El {
         disabled,
     }
     .build(k, send.clone(), send);
-    // In a reply the number is what the reader is choosing: it shows with or without a
-    // caption, and ends where the track ends.
+    if inline {
+        return row()
+            .w_full()
+            .center_y()
+            .gap(GAP)
+            .child(
+                text(label.unwrap_or_default().to_owned())
+                    .font(panels::general::label_font(k))
+                    .color(k.c.text_base)
+                    .w(caption),
+            )
+            .child(control)
+            .child(
+                text(value_text)
+                    .w(figures)
+                    .align(rune::Align::End)
+                    .font(digits)
+                    .color(k.c.text_base),
+            );
+    }
+    // On a narrow screen keep the full track and put the readout above it.
     let label = label.or_else(|| cx.reply.map(|_| ""));
     match label {
         // Only a reply's card has a width of its own to hold the readout to.
         Some(lbl) => if cx.reply.is_some() {
-            col().w(width).max_w(width)
+            col().w(width).max_w(width).py(4.)
         } else {
             col().w_full()
         }
         .gap(4.0)
-        .child(
-            row()
-                .w_full()
-                .gap(GAP)
-                .center_y()
-                .child(
-                    text(lbl.to_owned())
-                        .font(font(k, 12.0, 400.0))
-                        .color(k.c.text_muted)
-                        .max_lines(1)
-                        .grow(1.0)
-                        .min_w(0.0),
-                )
-                .child(
-                    text(value_text)
-                        .font(crate::theme::tnum(font(k, 12.0, 500.0)))
-                        .color(k.c.text_base),
-                ),
-        )
+        .child(readout(cx, lbl, value_text, figures))
         .child(control),
         None => control,
     }
@@ -1849,11 +2342,12 @@ fn tabs(cx: &Cx, node: &Value, key: &str) -> El {
     let current = props(node)["value"].as_str().unwrap_or_default();
     let change = field_event(cx, node, "change");
     let strip_id = format!("{key}-strip");
-    let mut strip = super::super::tabs::choices(
-        cx.k,
-        &strip_id,
-        str_of(node, "label").unwrap_or(&tr("筛选")),
-    );
+    let title = str_of(node, "label").unwrap_or_default();
+    let name = if title.is_empty() {
+        tr("筛选")
+    } else {
+        title.to_owned()
+    };
     let choices = if node["t"] == "filter" {
         props(node)
             .list("items")
@@ -1864,28 +2358,49 @@ fn tabs(cx: &Cx, node: &Value, key: &str) -> El {
     } else {
         options(node)
     };
-    for (i, (value, label)) in choices.into_iter().enumerate() {
-        let selected = value == current;
+    // One row of short choices, or the same wrapping list used by questions. A
+    // second line on a capsule track makes it hard to tell which options go together.
+    let choose = |value: String| {
         let change = change.clone();
-        strip = strip.child(super::super::tabs::choice_on(
-            cx.k,
-            &strip_id,
-            &format!("{key}-{i}"),
-            &label,
-            selected,
-            change.is_none(),
-            move |s: &mut State| {
-                if let Some(f) = &change {
-                    f(s, Value::String(value.clone()));
-                }
-            },
-        ));
-    }
-    if cx.reply.is_some() {
-        strip.flex_wrap().self_start().min_w(0.0)
+        move |s: &mut State| {
+            if let Some(f) = &change {
+                f(s, Value::String(value.clone()));
+            }
+        }
+    };
+    let disabled = change.is_none();
+    let need = super::super::tabs::text_width(cx.k, choices.iter().map(|(_, s)| s.as_str()));
+    let field = if cx.reply.is_some() && need > cx.room {
+        use super::super::choice_group::{Choice, ChoiceGroup};
+        let mut group = ChoiceGroup::new(&strip_id, name).disabled(disabled);
+        for (i, (value, label)) in choices.into_iter().enumerate() {
+            group = group.choice(Choice::new(
+                format!("{key}-{i}"),
+                label,
+                value == current,
+                choose(value),
+            ));
+        }
+        group.build(cx.k)
     } else {
-        row().w_full().child(strip.shrink().min_w(0.0).scroll_x())
-    }
+        let mut strip = super::super::tabs::choices(cx.k, &strip_id, &name);
+        for (i, (value, label)) in choices.into_iter().enumerate() {
+            strip = strip.child(super::super::tabs::choice_on(
+                cx.k,
+                &strip_id,
+                &format!("{key}-{i}"),
+                &label,
+                value == current,
+                disabled,
+                choose(value),
+            ));
+        }
+        if cx.reply.is_none() {
+            return row().w_full().child(strip.shrink().min_w(0.0).scroll_x());
+        }
+        strip.self_start()
+    };
+    captioned(cx, Some(title), field, need)
 }
 
 const MAX_BARS: usize = 64;
@@ -1901,26 +2416,101 @@ fn numbers(node: &Value) -> Vec<f32> {
 }
 
 /// A chart's labels under it: spread end to end, or one under each bar when there is one each.
-fn labels(k: &Kit, node: &Value, each: bool) -> Option<El> {
+// Thin only the tick labels, never the values or hover targets. Anchor each tick
+// under its own point, including both ends even when the last interval is shorter.
+fn labels(cx: &Cx, node: &Value, bars: Option<usize>) -> Option<El> {
+    let k = cx.k;
     let labels = props(node)["labels"].as_array().filter(|l| !l.is_empty())?;
-    let limit = if each { MAX_BARS } else { MAX_LINE_POINTS };
+    let limit = if bars.is_some() {
+        MAX_BARS
+    } else {
+        MAX_LINE_POINTS
+    };
     let shown = &labels[..labels.len().min(limit)];
-    let each = each && shown.len() == numbers(node).len();
-    let mut line = row().w_full().gap(BAR_GAP);
-    if !each {
-        line = line.justify_between();
-    }
-    Some(line.children(shown.iter().map(|v| {
-        let label = text(v.as_str().unwrap_or_default().to_owned())
-            .font(font(k, 12.0, 400.0))
+    let each = bars == Some(shown.len());
+    let face = font(k, 12., 400.);
+    let label = |v: &Value| {
+        text(v.as_str().unwrap_or_default().to_owned())
+            .font(face)
             .color(k.c.text_muted)
-            .max_lines(1);
-        if each {
-            label.grow(1.0).w(0.0).min_w(0.0).align(rune::Align::Center)
+    };
+    if cx.reply.is_none() {
+        let line = row().w_full().gap(BAR_GAP);
+        return Some(if each {
+            line.children(shown.iter().map(|v| {
+                label(v)
+                    .max_lines(1)
+                    .grow(1.)
+                    .w(0.)
+                    .min_w(0.)
+                    .align(rune::Align::Center)
+            }))
         } else {
-            label
-        }
-    })))
+            line.justify_between()
+                .children(shown.iter().map(|v| label(v).max_lines(1)))
+        });
+    }
+    let last = shown.len() - 1;
+    let pitch = if each {
+        (cx.room + bar_gap(cx, shown.len())) / shown.len() as f32
+    } else {
+        cx.room / last.max(1) as f32
+    };
+    let widest = shown
+        .iter()
+        .map(|v| {
+            rune::text::measure(v.as_str().unwrap_or_default(), &[], face, None)
+                .0
+                .ceil()
+        })
+        .fold(1., f32::max);
+    if last != 0 && cx.room <= BAR_GAP {
+        return None;
+    }
+    let width = widest.min(if last == 0 {
+        cx.room
+    } else {
+        (cx.room - BAR_GAP) / 2.
+    });
+    let x_at = |i: usize| {
+        let middle = if each {
+            pitch * (i as f32 + 0.5) - bar_gap(cx, shown.len()) / 2.
+        } else {
+            pitch * i as f32
+        };
+        (middle - width / 2.).clamp(0., cx.room - width)
+    };
+    // Endpoint labels sit inside the plot, so they need up to half a label
+    // more space than interior ticks. Distribute the gaps before rounding.
+    let stride = ((width + BAR_GAP) / pitch).ceil().max(1.) as usize;
+    let mut gaps = (last / stride).max(1);
+    while gaps > 1 && x_at(last / gaps) < x_at(0) + width + BAR_GAP {
+        gaps -= 1;
+    }
+    let mut line = row().w_full().items_start();
+    let mut edge = 0.;
+    for slot in 0..=gaps.min(last) {
+        let i = (slot * last + gaps / 2) / gaps;
+        let name = &shown[i];
+        let x = x_at(i);
+        line = line.child(
+            label(name)
+                .w(width)
+                .ml(x - edge)
+                .align(rune::Align::Center)
+                .wrap_anywhere(),
+        );
+        edge = x + width;
+    }
+    Some(line)
+}
+
+fn bar_gap(cx: &Cx, count: usize) -> f32 {
+    if cx.reply.is_some() {
+        BAR_GAP.min(cx.room / count.max(1) as f32 / 3.)
+    } else {
+        BAR_GAP
+    }
 }
 
 const CHART: f32 = 64.0;
@@ -1934,39 +2524,104 @@ fn chart_height(node: &Value) -> f32 {
 }
 
 fn format_chart_value(value: f32) -> String {
-    let step = if (value - value.round()).abs() < 1e-4 {
-        1.0
-    } else {
-        0.01
-    };
-    format_slider_value(value, step)
+    if value == 0. {
+        return "0".into();
+    }
+    let sign = if value < 0. { "-" } else { "" };
+    format!(
+        "{sign}{}",
+        super::super::money::grouped(&value.abs().to_string())
+    )
 }
 
-fn chart_readout(k: &Kit, key: &str, words: String, left: bool) -> El {
+fn chart_readout(cx: &Cx, node: &Value, key: &str, value: String, i: usize, count: usize) -> El {
+    let k = cx.k;
+    let face = crate::theme::tnum(font(k, 12.0, 500.0));
+    let labels = props(node).list("labels");
+    let words = match labels.get(i).and_then(Value::as_nonempty_str) {
+        Some(name) if labels.len() == count => {
+            // Keep the number in sight even if the axis label takes several lines.
+            if cx.reply.is_some() && rune::text::measure(name, &[], face, None).0 > cx.room * 0.5 {
+                format!("{value} · {name}")
+            } else {
+                format!("{name}: {value}")
+            }
+        }
+        _ => value,
+    };
     let pill = crate::theme::raise_on(k, row(), crate::theme::raised_fill(k))
         .key(format!("{key}-readout"))
+        .shrink()
         .px(6.0)
         .py(2.0)
         .radius(crate::theme::radius::SM)
         .child(
             text(words)
-                .font(crate::theme::tnum(font(k, 12.0, 500.0)))
+                .font(face)
                 .color(k.c.text_base)
-                .max_lines(1),
+                .shrink()
+                .wrap_anywhere()
+                .max_lines(2),
         );
     let mut bar = row().w_full().pin(Some(4.0), Some(4.0), Some(4.0), None);
-    if !left {
+    if i * 2 < count {
         bar = bar.justify_end();
     }
     bar.child(pill)
 }
 
-fn chart_label(values: &[f32]) -> String {
+fn chart_label(cx: &Cx, node: &Value, values: &[f32], count: usize) -> String {
+    // A sampled axis still describes every point to a screen reader.
+    let labels = props(node).list("labels");
+    let labels = if cx.reply.is_some() && labels.len() == count {
+        labels
+    } else {
+        &[]
+    };
     values
         .iter()
-        .map(|v| v.to_string())
+        .enumerate()
+        .map(|(i, v)| match labels.get(i).and_then(Value::as_str) {
+            Some(name) if !name.is_empty() => format!("{name}: {v}"),
+            _ => v.to_string(),
+        })
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// A single observation has a value but no trend. Retain its accessible name
+/// and key, without a blank plot or a full-width bar.
+fn sample(cx: &Cx, node: &Value, key: &str, values: &[f32]) -> El {
+    let Some(first) = values.first() else {
+        return text(tr("暂无记录"))
+            .font(font(cx.k, 13., 400.))
+            .color(cx.k.c.text_muted)
+            .wrap_anywhere();
+    };
+    let name = props(node)
+        .list("labels")
+        .first()
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let figure = if values.len() == 1 {
+        format_chart_value(*first)
+    } else {
+        values
+            .iter()
+            .map(|v| format_chart_value(*v))
+            .collect::<Vec<_>>()
+            .join(" / ")
+    };
+    let description = if name.is_empty() {
+        figure.clone()
+    } else {
+        format!("{name}: {figure}")
+    };
+    let mut item = readout(cx, name, figure, 0.);
+    if node["t"] == "bars" {
+        item = item.key(format!("{key}-bar-0"));
+    }
+    col().w_full().role("img").label(description).child(item)
 }
 
 /// Bars in a band (default 64pt, or `p.height` clamped 48..=220), round-cornered, standing on zero
@@ -1974,9 +2629,15 @@ fn chart_label(values: &[f32]) -> String {
 fn bars(cx: &Cx, node: &Value, key: &str) -> El {
     let k = cx.k;
     let values = numbers(node);
-    let band_height = chart_height(node);
+    if cx.reply.is_some() && values.len() <= 1 {
+        return sample(cx, node, key, &values);
+    }
     let top = values.iter().copied().fold(0.0_f32, f32::max);
     let low = values.iter().copied().fold(0.0_f32, f32::min);
+    let flat = cx.reply.is_some() && top == low;
+    // All zeros are observations. Keep the axis, but collapse the unused range.
+    let band_height = if flat { 40. } else { chart_height(node) };
+    let show_zeros = flat && cx.room >= 16. * values.len() as f32;
     let (scale, top_s, span) = if (top - low).is_finite() {
         (1.0_f32, top, (top - low).max(f32::EPSILON))
     } else {
@@ -1992,22 +2653,26 @@ fn bars(cx: &Cx, node: &Value, key: &str) -> El {
             .get(&hover_key)
             .copied()
             .filter(|i| *i < values.len());
-    let labels_arr = props(node)["labels"].as_array();
     let band = row()
         .w_full()
         .h(band_height)
-        .gap(BAR_GAP)
+        .gap(bar_gap(cx, values.len()))
         .role("img")
-        .label(chart_label(&values))
+        .label(chart_label(cx, node, &values, values.len()))
         .children(values.iter().enumerate().map(|(i, v)| {
             let height = ((v.abs() * scale) / span * band_height).clamp(2.0, band_height);
-            let from = ((top_s - v.max(0.0) * scale) / span * band_height).clamp(0.0, band_height);
+            let from = if flat {
+                band_height
+            } else {
+                ((top_s - v.max(0.0) * scale) / span * band_height).clamp(0.0, band_height)
+            };
             let active = match hovered {
                 Some(h) => h == i,
                 None => i + 1 == values.len(),
             };
             let hk = hover_key.clone();
             el().key(format!("{key}-bar-{i}"))
+                .center_y()
                 .grow(1.0)
                 .w(0.0)
                 .min_w(0.0)
@@ -2019,6 +2684,15 @@ fn bars(cx: &Cx, node: &Value, key: &str) -> El {
                         s.widgets.chart_hover.remove(&hk);
                     }
                 })
+                .children(show_zeros.then(|| {
+                    text("0")
+                        .font(crate::theme::tnum(font(k, 12., 400.)))
+                        .color(k.c.text_muted)
+                        .w_full()
+                        .align(rune::Align::Center)
+                        .self_center()
+                        .a11y_hidden()
+                }))
                 .child(
                     el().absolute(0.0, from.min(band_height - height))
                         .w_full()
@@ -2030,21 +2704,13 @@ fn bars(cx: &Cx, node: &Value, key: &str) -> El {
     let mut wrap = el().w_full().h(band_height).child(band);
     if let Some(i) = hovered {
         let val = format_chart_value(values[i]);
-        let item_label = labels_arr
-            .filter(|l| l.len() == values.len())
-            .and_then(|l| l.get(i))
-            .and_then(Value::as_nonempty_str);
-        let readout = match item_label {
-            Some(l) => format!("{l}: {val}"),
-            None => val,
-        };
-        wrap = wrap.child(chart_readout(k, key, readout, i * 2 >= values.len()));
+        wrap = wrap.child(chart_readout(cx, node, key, val, i, values.len()));
     }
     col()
         .w_full()
         .gap(4.0)
         .child(wrap)
-        .children(labels(k, node, true))
+        .children(labels(cx, node, Some(values.len())))
 }
 
 /// The colours several lines take, in order; prelude.js's LEGEND names the same ones.
@@ -2065,11 +2731,19 @@ fn line(cx: &Cx, node: &Value, key: &str) -> El {
     };
     let series: Vec<Vec<f32>> = match given.as_array() {
         Some(lists) if lists.first().is_some_and(Value::is_array) => {
-            lists.iter().map(list).collect()
+            lists.iter().take(LEGEND.len()).map(list).collect()
         }
         _ => vec![list(given)],
     };
     let max_len = series.iter().map(Vec::len).max().unwrap_or(0);
+    if cx.reply.is_some() && max_len <= 1 {
+        return sample(
+            cx,
+            node,
+            key,
+            &series.into_iter().flatten().collect::<Vec<_>>(),
+        );
+    }
     let hover_key = edit_key(cx, key);
     let hovered =
         cx.s.widgets
@@ -2089,20 +2763,45 @@ fn line(cx: &Cx, node: &Value, key: &str) -> El {
     };
     let end = max_len.max(2) as f32 - 1.0;
     let mut shape = Shape::new().view_box(end, 1.0);
-    for (values, ink) in series.iter().zip(LEGEND).rev() {
+    let mut dots = Vec::new();
+    let ordinate = |v: f32| {
+        if top == low && cx.reply.is_some() {
+            0.5
+        } else {
+            let norm = ((v * scale - low_s) / span).clamp(0., 1.);
+            (1. - norm) * 0.88 + 0.06
+        }
+    };
+    for (i, values) in series.iter().enumerate().rev() {
+        let ink = color(k, Some(LEGEND[i])).unwrap_or(k.c.bg_accent);
         if values.len() < 2 {
+            if cx.reply.is_some()
+                && let Some(&v) = values.first()
+            {
+                // Match the 2pt stroke with a visible isolated point at tick zero.
+                const DOT: f32 = 6.;
+                let y = (ordinate(v) * band_height - DOT / 2.).clamp(0., band_height - DOT);
+                dots.push(
+                    el().key(format!("{key}-sample-{i}"))
+                        .absolute(0., y)
+                        .size(DOT, DOT)
+                        .radius(crate::theme::radius::PILL)
+                        .fill(ink)
+                        .a11y_hidden(),
+                );
+            }
             continue;
         }
-        let ink = color(k, Some(ink)).unwrap_or(k.c.bg_accent);
-        // Each line runs the whole width, however many points it has.
-        let step = end / (values.len() - 1) as f32;
+        // Replies share the index used by hover and the text alternative.
+        let step = if cx.reply.is_some() {
+            1.
+        } else {
+            end / (values.len() - 1) as f32
+        };
         let points: Vec<[f32; 2]> = values
             .iter()
             .enumerate()
-            .map(|(i, v)| {
-                let norm = ((v * scale - low_s) / span).clamp(0.0, 1.0);
-                [i as f32 * step, (1.0 - norm) * 0.88 + 0.06]
-            })
+            .map(|(i, v)| [i as f32 * step, ordinate(*v)])
             .collect();
         if series.len() == 1 {
             let mut wash = points.clone();
@@ -2113,16 +2812,20 @@ fn line(cx: &Cx, node: &Value, key: &str) -> El {
     }
     let said = series
         .iter()
-        .map(|values| chart_label(values))
+        .map(|values| chart_label(cx, node, values, max_len))
         .collect::<Vec<_>>()
         .join("; ");
-    let mut wrap = el().w_full().h(band_height).child(
-        canvas(shape)
-            .w_full()
-            .h(band_height)
-            .role("img")
-            .label(said),
-    );
+    let mut wrap = el()
+        .w_full()
+        .h(band_height)
+        .child(
+            canvas(shape)
+                .w_full()
+                .h(band_height)
+                .role("img")
+                .label(said),
+        )
+        .children(dots);
     if max_len > 0 {
         let slots = max_len.min(64);
         let strips = row()
@@ -2136,8 +2839,10 @@ fn line(cx: &Cx, node: &Value, key: &str) -> El {
                     (slot * (max_len - 1) + (slots - 1) / 2) / (slots - 1)
                 };
                 let hk = hover_key.clone();
+                // The endpoint ticks are on the edges, with half a hit area.
+                let edge = cx.reply.is_some() && (slot == 0 || slot + 1 == slots);
                 el().key(format!("{key}-pt-{slot}"))
-                    .grow(1.0)
+                    .grow(if edge { 0.5 } else { 1. })
                     .w(0.0)
                     .min_w(0.0)
                     .h(band_height)
@@ -2157,24 +2862,14 @@ fn line(cx: &Cx, node: &Value, key: &str) -> El {
             .filter_map(|s| s.get(i).copied().map(format_chart_value))
             .collect();
         if !vals.is_empty() {
-            let joined = vals.join(" / ");
-            let labels_arr = props(node)["labels"].as_array();
-            let item_label = labels_arr
-                .filter(|l| l.len() == max_len)
-                .and_then(|l| l.get(i))
-                .and_then(Value::as_nonempty_str);
-            let readout = match item_label {
-                Some(l) => format!("{l}: {joined}"),
-                None => joined,
-            };
-            wrap = wrap.child(chart_readout(k, key, readout, i * 2 >= max_len));
+            wrap = wrap.child(chart_readout(cx, node, key, vals.join(" / "), i, max_len));
         }
     }
     col()
         .w_full()
         .gap(4.0)
         .child(wrap)
-        .children(labels(k, node, false))
+        .children(labels(cx, node, None))
 }
 
 fn arc(cx: f32, cy: f32, r: f32, from: f32, to: f32) -> Vec<[f32; 2]> {
@@ -2197,13 +2892,19 @@ fn share(p: &Value) -> f32 {
 
 /// A ring (default 56pt, or `p.size` clamped 44..=128): the track in a tint, the share from twelve
 /// o'clock in the accent or its tone, and `p.center` (or `{pct}%`) in the middle.
-fn ring(k: &Kit, node: &Value) -> El {
+fn ring(cx: &Cx, node: &Value) -> El {
+    let k = cx.k;
     let p = props(node);
     let share = share(p);
     let size = p["size"]
         .as_f64()
         .filter(|s| s.is_finite())
         .map_or(56.0, |s| (s as f32).clamp(44.0, 128.0));
+    let size = if cx.reply.is_some() {
+        size.clamp(52., 56.).min(cx.room.max(16.))
+    } else {
+        size
+    };
     let stroke = (size * 6.0 / 56.0).clamp(4.5, 10.0);
     let half = size / 2.0;
     let radius = half - stroke / 2.0 - 1.0;
@@ -2233,58 +2934,104 @@ fn ring(k: &Kit, node: &Value) -> El {
     }
     let pct = format!("{}%", (share * 100.0).round());
     let center = str_of(node, "center").unwrap_or(&pct).to_owned();
-    let center_font_size = if size >= 84.0 { 15.0 } else { 12.0 };
-    let mut e = row().gap(10.0).center_y().child(
-        row()
-            .size(size, size)
-            .center()
-            .child(track)
-            .child(canvas(shape).absolute(0.0, 0.0).size(size, size))
-            .child(
-                text(center.clone())
-                    .font(crate::theme::tnum(font(k, center_font_size, 600.0)))
-                    .color(k.c.text_base)
-                    .max_lines(1),
-            ),
-    );
-    if let Some(label) = p["label"].as_str() {
+    let face = crate::theme::tnum(font(k, if size >= 84.0 { 15.0 } else { 12.0 }, 600.0));
+    let outside = cx.reply.is_some()
+        && rune::text::measure(&center, &[], face, None).0 > size - 2.0 * stroke - 4.0;
+    let value = text(center.clone()).font(face).color(k.c.text_base);
+    let circle = row()
+        .size(size, size)
+        .center()
+        .child(track)
+        .child(canvas(shape).absolute(0.0, 0.0).size(size, size))
+        .children((!outside).then(|| value.clone().max_lines(1)));
+    let caption = str_of(node, "label");
+    let mut e = row().gap(GAP).center_y();
+    if cx.reply.is_some() {
+        let title = caption.map(|label| {
+            text(label.to_owned())
+                .font(panels::general::label_font(k))
+                .color(k.c.text_base)
+                .wrap_anywhere()
+        });
+        let description =
+            caption.map_or_else(|| center.clone(), |title| format!("{title}: {center}"));
+        let words = col()
+            .gap(2.)
+            .children(title)
+            .children(outside.then(|| value.wrap_anywhere()));
+        e = if cx.room < size + 72. && (outside || caption.is_some()) {
+            col().w_full().gap(4.).child(words).child(circle.self_end())
+        } else {
+            e.w_full().child(words.grow(1.).min_w(0.)).child(circle)
+        };
+        return e.role("progressbar").label(description);
+    }
+    e = e.child(circle);
+    if let Some(label) = caption {
         e = e.child(
             text(label.to_owned())
                 .font(font(k, 13.0, 400.0))
                 .color(k.c.text_muted)
                 .wrap_anywhere()
-                .grow(1.0)
-                .min_w(0.0),
+                .grow(1.)
+                .shrink(),
         );
     }
     e.role("progressbar").label(center)
 }
 
+// Sliders and progress use the same baseline. In replies the label may be a full
+// question, so let it take a second line and keep the current value legible.
+fn readout(cx: &Cx, label: &str, figure: String, reserve: f32) -> El {
+    let k = cx.k;
+    let (face, ink, digits) = if cx.reply.is_some() {
+        (
+            panels::general::label_font(k),
+            k.c.text_base,
+            font(k, 13., 400.),
+        )
+    } else {
+        (font(k, 12., 400.), k.c.text_muted, font(k, 12., 500.))
+    };
+    let words = text(label.to_owned()).font(face).color(ink);
+    let digits = crate::theme::tnum(digits);
+    let value = text(figure.clone()).font(digits).color(k.c.text_base);
+    if cx.reply.is_some()
+        && rune::text::measure(&figure, &[], digits, None)
+            .0
+            .max(reserve)
+            + rune::text::measure(label, &[], face, None).0
+            + GAP
+            > cx.room
+    {
+        return col()
+            .w_full()
+            .gap(2.)
+            .children((!label.is_empty()).then(|| words.wrap_anywhere()))
+            .child(value.w_full().wrap_anywhere().align(rune::Align::End));
+    }
+    let words = if cx.reply.is_some() {
+        words.wrap_anywhere()
+    } else {
+        words.max_lines(1)
+    };
+    row()
+        .w_full()
+        .gap(GAP)
+        .center_y()
+        .child(words.grow(1.).shrink())
+        .child(value.min_w(reserve).align(rune::Align::End))
+}
+
 /// Progress: the label and the share over a 6pt track filled in the accent or its tone.
-fn progress(k: &Kit, node: &Value) -> El {
+fn progress(cx: &Cx, node: &Value) -> El {
+    let k = cx.k;
     let p = props(node);
     let share = share(p);
     let figure = format!("{}%", (share * 100.0).round());
     let mut e = col().w_full().gap(6.0);
-    if let Some(label) = str_of(node, "label") {
-        e = e.child(
-            row()
-                .w_full()
-                .gap(GAP)
-                .child(
-                    text(label.to_owned())
-                        .font(font(k, 12.0, 400.0))
-                        .color(k.c.text_muted)
-                        .max_lines(1)
-                        .grow(1.0)
-                        .min_w(0.0),
-                )
-                .child(
-                    text(figure.clone())
-                        .font(crate::theme::tnum(font(k, 12.0, 500.0)))
-                        .color(k.c.text_base),
-                ),
-        );
+    if let Some(label) = str_of(node, "label").or(cx.reply.map(|_| "")) {
+        e = e.child(readout(cx, label, figure.clone(), 0.));
     }
     e.child(
         row()
@@ -2301,7 +3048,15 @@ fn progress(k: &Kit, node: &Value) -> El {
             ),
     )
     .role("progressbar")
-    .label(figure)
+    .label(
+        if cx.reply.is_some()
+            && let Some(label) = str_of(node, "label")
+        {
+            format!("{label}: {figure}")
+        } else {
+            figure
+        },
+    )
 }
 
 /// `color` for words and glyphs: the accent itself is a fill, pale on light paper, so its ink

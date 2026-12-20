@@ -33,6 +33,8 @@ pub type DepartmentUsage = (Vec<(usize, String, u64)>, u64, bool);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApprovalCardLine {
     pub key: String,
+    /// Keep a field's localized name separate from its value for the settings list.
+    pub label: Option<String>,
     pub text: String,
     pub danger: bool,
 }
@@ -41,16 +43,27 @@ impl ApprovalCardLine {
     pub fn new(key: impl Into<String>, text: impl Into<String>) -> Self {
         Self {
             key: key.into(),
+            label: None,
             text: text.into(),
             danger: false,
         }
     }
 
+    pub fn field(
+        key: impl Into<String>,
+        label: impl Into<String>,
+        value: impl Into<String>,
+    ) -> Self {
+        Self {
+            label: Some(label.into()),
+            ..Self::new(key, value)
+        }
+    }
+
     pub fn danger(key: impl Into<String>, text: impl Into<String>) -> Self {
         Self {
-            key: key.into(),
-            text: text.into(),
             danger: true,
+            ..Self::new(key, text)
         }
     }
 }

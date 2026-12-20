@@ -129,8 +129,10 @@ impl ChoiceGroup {
                 .a11y_hidden();
             let label_text = if fit_row {
                 label_text.max_lines(1)
-            } else {
+            } else if capsule {
                 label_text.wrap_anywhere().min_w(0.0)
+            } else {
+                label_text.wrap_anywhere().shrink()
             };
             let mut option = col()
                 .key(&choice.key)
@@ -165,25 +167,16 @@ impl ChoiceGroup {
                     },
                 )
                 .child({
-                    let line = row()
+                    // An empty checkbox makes multiple selection discoverable before the first tap.
+                    row()
                         .gap(6.0)
                         .center_y()
-                        .children(std::iter::once(label_text).chain(choice.tag));
-                    // In a list of checkboxes a tick, not the tint alone, says which are chosen.
-                    // Every row keeps the tick's slot, so a wrapping label does not reflow on toggle.
-                    if self.multiple && !capsule {
-                        let tick = if selected {
-                            rune::icon(&icons::CHECK, 14.0)
-                                .color(k.c.text_accent)
-                                .transition(super::motion::mark_enter())
-                                .a11y_hidden()
-                        } else {
-                            el().size(14.0, 14.0)
-                        };
-                        line.w_full().child(el().grow(1.0)).child(tick)
-                    } else {
-                        line
-                    }
+                        .children(
+                            (self.multiple && !capsule)
+                                .then(|| super::checkbox::mark(k, selected).a11y_hidden()),
+                        )
+                        .child(label_text)
+                        .children(choice.tag)
                 });
             if capsule {
                 option = option.items_center();
@@ -307,18 +300,23 @@ mod tests {
                     .iter()
                     .filter(|e| e.key.as_deref() == Some("selection-group"))
                     .count();
-                (all.len() - faces, ticks, faces)
+                let mark = all
+                    .iter()
+                    .find(|e| e.key.as_deref() == Some("control"))
+                    .map(|e| (e.rect[0], e.rect[2]));
+                (mark, ticks, faces)
             };
             (under("group-a"), under("group-b"))
         };
         let (chosen, other) = count(|_, _| group(true));
         // Same layout either way: the unchosen option keeps the tick's slot.
         assert_eq!(chosen.0, other.0);
+        assert!(chosen.0.is_some());
         assert_eq!((chosen.1, other.1), (1, 0));
         assert_eq!((chosen.2, other.2), (0, 0));
         let (chosen, other) = count(|_, _| group(false));
         // The moving background belongs only to the selected radio.
-        assert_eq!(chosen.0, other.0);
+        assert_eq!((chosen.0, other.0), (None, None));
         assert_eq!((chosen.1, other.1), (0, 0));
         assert_eq!((chosen.2, other.2), (1, 0));
     }
