@@ -910,6 +910,37 @@ mod tests {
         state
     }
     #[test]
+    fn an_in_flight_preview_cannot_reset_the_filter_opened_from_a_bookmark() {
+        let mut state = mailbox();
+        let read = |state: &MailState, folder: &str, filter| {
+            reply(
+                state,
+                Kind::Read,
+                Ok(Outcome::Refreshed {
+                    status: status(state),
+                    folders: vec![],
+                    page: Some(Page::default()),
+                    folder: folder.into(),
+                    filter,
+                }),
+            )
+        };
+        let stale = read(&state, "INBOX", Filter::All);
+        state.open_filter("Archive".into(), Filter::Unread);
+        complete(&mut state, stale);
+        assert_eq!(state.mailbox().unwrap().folder, "Archive");
+        assert!(state.mailbox().unwrap().page().is_none());
+        let requested = state.actions.pop_front().unwrap();
+        let current = read(&state, "Archive", Filter::Unread);
+        assert_eq!(requested.scope(), current.scope.as_ref());
+        complete(&mut state, current);
+        let b = state.mailbox().unwrap();
+        assert_eq!(b.filter, Filter::Unread);
+        assert!(b.page().is_some());
+        assert!(!state.busy_for("mail-1") && !state.busy);
+    }
+
+    #[test]
     fn a_saved_filter_updates_its_own_folder_only_while_the_mailbox_still_matches() {
         let mut state = mailbox();
         let b = state.mailbox_mut().unwrap();

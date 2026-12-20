@@ -127,16 +127,7 @@ impl Destination {
                 pane,
                 folder,
                 filter,
-            } => {
-                open_mail(s, &pane);
-                if let Some(b) = s.mail.mailbox_mut() {
-                    b.query.clear();
-                    b.search = TextEdit::new("");
-                    b.filter = filter;
-                    b.filter_override = true;
-                }
-                s.mail.folder(folder);
-            }
+            } => open_mail_at(s, &pane, Some((folder, filter))),
         }
     }
 }

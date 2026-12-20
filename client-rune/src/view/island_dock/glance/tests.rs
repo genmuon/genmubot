@@ -608,3 +608,46 @@ fn previewing_mail_keeps_the_unrelated_mailbox_and_never_requests_a_message_body
         |a| matches!(a,crate::mail_operations::MailAction::ToChat{scope,..} if scope.island==MAIL)
     ));
 }
+
+#[test]
+fn a_mail_bookmark_refreshes_the_saved_view_once_even_before_the_first_status() {
+    use crate::mail_operations::MailAction;
+    let mut s = bench();
+    s.mail.activate(None);
+    s.mail.boxes.remove(MAIL);
+    Destination::Mail {
+        pane: MAIL.into(),
+        folder: "Archive".into(),
+        filter: Filter::Unread,
+    }
+    .open(&mut s);
+    assert_eq!(s.mail.actions.len(), 1);
+    let selected = s.mail.scope_for(MAIL).unwrap();
+    assert_eq!(selected.folder, "Archive");
+    assert!(matches!(s.mail.actions.front(), Some(MailAction::Refresh {
+        scope, filter: Some(Filter::Unread), q, ..
+    }) if *scope == selected && q.is_empty() && scope.address.is_none()));
+}
+
+#[test]
+fn a_mail_bookmark_replaces_the_queued_preview_of_the_same_mailbox() {
+    use crate::mail_operations::MailAction;
+    let mut s = bench();
+    s.mail.activate(Some(MAIL.into()));
+    s.mail.mailbox_mut().unwrap().query = "previous".into();
+    s.mail.refresh();
+    let stale = s.mail.scope_for(MAIL).unwrap();
+    assert!(s.mail.busy_for(MAIL));
+    Destination::Mail {
+        pane: MAIL.into(),
+        folder: "INBOX".into(),
+        filter: Filter::Read,
+    }
+    .open(&mut s);
+    let selected = s.mail.scope_for(MAIL).unwrap();
+    assert_eq!(s.mail.actions.len(), 1);
+    assert_ne!(selected.revision, stale.revision);
+    assert!(matches!(s.mail.actions.back(), Some(MailAction::Refresh {
+        scope, filter: Some(Filter::Read), q, ..
+    }) if *scope == selected && q.is_empty()));
+}

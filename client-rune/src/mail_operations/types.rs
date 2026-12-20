@@ -1596,7 +1596,25 @@ impl MailState {
             });
         }
     }
-    pub fn folder(&mut self, folder: String) {
+    // Resolve the account and the saved folder in one refresh. A separate
+    // list request would need an address we may not have at startup.
+    pub(crate) fn open_filter(&mut self, folder: String, filter: Filter) {
+        let Some(id) = self.current.clone() else {
+            return;
+        };
+        let b = self.boxes.entry(id.clone()).or_default();
+        b.query.clear();
+        b.search = TextEdit::new("");
+        b.filter = filter;
+        b.filter_override = true;
+        self.select_folder(folder);
+        self.actions.retain(
+            |action| !matches!(action, MailAction::Refresh { scope, .. } if scope.island == id),
+        );
+        self.refresh();
+    }
+
+    fn select_folder(&mut self, folder: String) {
         self.ui.row_rects.clear();
         if let Some(b) = self.mailbox_mut() {
             b.folder = folder;
@@ -1606,6 +1624,9 @@ impl MailState {
             b.revision = b.revision.wrapping_add(1);
         }
         self.ui.confirmation = None;
+    }
+    pub fn folder(&mut self, folder: String) {
+        self.select_folder(folder);
         self.load_list(0);
     }
     pub fn filter(&mut self, filter: Filter) {

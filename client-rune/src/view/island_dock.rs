@@ -737,6 +737,10 @@ fn reveal(s: &mut State, id: &str) {
 }
 
 pub(crate) fn open_mail(s: &mut State, id: &str) {
+    open_mail_at(s, id, None);
+}
+
+fn open_mail_at(s: &mut State, id: &str, saved: Option<(String, crate::mail_operations::Filter)>) {
     if !island(s, id).is_some_and(|item| item["kind"] == "mail") {
         return;
     }
@@ -747,7 +751,9 @@ pub(crate) fn open_mail(s: &mut State, id: &str) {
     }
     s.mail.activate(Some(id.to_owned()));
     s.mail.ui.settings_page = false;
-    if !s.mail.busy_for(id) {
+    if let Some((folder, filter)) = saved {
+        s.mail.open_filter(folder, filter);
+    } else if !s.mail.busy_for(id) {
         s.mail.open(id.to_owned());
     }
     reveal(s, id);
