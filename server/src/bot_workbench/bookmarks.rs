@@ -530,6 +530,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn recent_cards_follow_visible_snapshots_in_each_model_phase() {
+        let (a, _dir) = crate::tests::with_bot();
+        let card = |title: &str| format!("~~~genmubot-card\n{}\n~~~", json!([title]));
+        let (first, second, fallback) = {
+            let c = a.db.lock().unwrap();
+            c.execute("INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('t','b','prompt','completed','t')", []).unwrap();
+            c.execute("INSERT INTO bot_messages(id,bot_id,request_id,task_id,payload,continuation,continuation_reason)
+                       VALUES('t','b','t','t','{}','new','')", []).unwrap();
+            let emit = |kind: &str, data: Value| {
+                c.execute(
+                    "INSERT INTO events(task_id,kind,data) VALUES('t',?1,?2)",
+                    params![kind, data.to_string()],
+                )
+                .unwrap();
+                super::super::append_event(&c, c.last_insert_rowid(), false)
+                    .unwrap()
+                    .unwrap()
+            };
+            let run = |model: &str| emit("running", json!({"provider":"codex","model":model}));
+            let snapshot = |text: &str| {
+                emit(
+                    "output",
+                    json!({"type":"assistant","message":{"id":"shared","content":[{"type":"text","text":text}]}}),
+                )
+            };
+            let result = |title: &str| {
+                emit(
+                    "output",
+                    json!({"type":"result","subtype":"success","result":card(title)}),
+                )
+            };
+            run("a");
+            snapshot(&card("Withdrawn"));
+            run("a");
+            snapshot("Plain text replaces the card");
+            result("Hidden by plain text");
+            run("b");
+            let first = snapshot(&card("First"));
+            run("c");
+            let second = snapshot(&card("Second"));
+            emit("fallback", json!({"from":"codex","to":"claude"}));
+            (first, second, result("Fallback"))
+        };
+        let Json(page) = recent_cards(State(a), Path("b".into()), axum::http::HeaderMap::new())
+            .await
+            .unwrap();
+        let cards = page["cards"].as_array().unwrap();
+        assert_eq!(cards.len(), 3, "{page}");
+        assert_eq!(cards[0]["entry_id"], fallback);
+        assert_eq!(cards[1]["entry_id"], second);
+        assert_eq!(cards[2]["entry_id"], first);
+    }
+
+    #[tokio::test]
     async fn bookmarks_crud_orphan_filter_and_cleanup_on_forget_and_close() {
         let (a, _dir) = crate::tests::with_bot();
         let (user_entry_id, bot_entry_id, orphan_entry_id) = {
