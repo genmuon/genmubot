@@ -62,42 +62,43 @@ fn hold(rt: &mut Runtime<State>, key: &str) {
 fn travel(rt: &mut Runtime<State>, x: f32, y: f32) {
     rt.pointer_move(x, y);
     rt.frame(0.);
-    for _ in 0..15 {
-        rt.frame(1. / 60.);
-    }
+    advance(rt, 15);
     settle(rt);
 }
 
+fn advance(rt: &mut Runtime<State>, frames: usize) {
+    for _ in 0..frames {
+        rt.frame(1. / 60.);
+    }
+}
+
 #[test]
-fn crossing_the_glyph_reveals_only_the_caption_then_the_sheet_survives_the_trip_back() {
+fn a_stationary_pointer_opens_below_the_caption_without_covering_the_bot_list() {
     let mut rt = screen(fixtures::shelf, 1180., 780.);
     let base = rect(&rt, "composer");
     let bots = rect(&rt, "island-pane-bots");
+    let [rail, _, width, _] = rect(&rt, "island-shelf");
     let (x, y) = rt.find(INBOX).unwrap();
-    travel(&mut rt, x, y);
-    assert!(rect(&rt, INBOX)[2] > RAIL);
-    assert!(!shown(&rt.state));
-    let (tx, ty) = rt
-        .find(&format!("{INBOX}/face/caption/title"))
-        .expect("caption");
-    travel(&mut rt, tx, ty);
-    assert_eq!(current(&rt.state), [MAIL]);
-    assert!(rt.find(&format!("{INBOX}/face/caption/title")).is_none());
-    assert!(rt.find(&format!("{INBOX}/face/track/extension")).is_none());
-    // Passing back across the retracted label keeps the preview alive.
-    travel(&mut rt, tx - 4., ty);
-    assert_eq!(current(&rt.state), [MAIL]);
-    let (px, py) = rt.find("glance-row-fixture-mail-0").unwrap();
     rt.pointer_move(x, y);
-    rt.frame(0.01);
-    let [left, _, width, _] = rect(&rt, "glance-card-fixture-mail");
-    let edge = bots[0] + bots[2];
-    assert!((left - bots[0] - 40.0).abs() < 0.5);
-    assert!((left + width - rect(&rt, "island-shelf")[0]).abs() < 0.5);
-    travel(&mut rt, edge - 2.0, py);
-    assert!(shown(&rt.state));
+    rt.frame(0.);
+    let caption = format!("{INBOX}/face/caption/title");
+    advance(&mut rt, 6);
+    assert!(rt.find(&caption).is_none());
+    advance(&mut rt, 12);
+    let (tx, ty) = rt.find(&caption).expect("caption");
+    advance(&mut rt, 47);
+    assert!(!shown(&rt.state), "wait a full second after the title");
+    advance(&mut rt, 10);
+    settle(&mut rt);
+    assert_eq!(current(&rt.state), Some(MAIL));
+    let [left, top, w, h] = rect(&rt, "glance-card-fixture-mail");
+    assert!(left >= bots[0] + bots[2] - 0.5);
+    let (px, py) = rt.find("glance-row-fixture-mail-0").unwrap();
+    assert!(px > rail + width && py > ty);
+    assert!(left + w <= 1180.5 && top + h <= 780.5);
+    travel(&mut rt, tx, ty);
     travel(&mut rt, px, py);
-    assert!(shown(&rt.state));
+    assert_eq!(current(&rt.state), Some(MAIL));
     assert_eq!(bots, rect(&rt, "island-pane-bots"));
     assert_eq!(base, rect(&rt, "composer"));
     travel(&mut rt, 940., 420.);
@@ -108,7 +109,59 @@ fn crossing_the_glyph_reveals_only_the_caption_then_the_sheet_survives_the_trip_
 }
 
 #[test]
-fn a_space_shortcut_keeps_the_path_back_across_the_hidden_name() {
+fn hovering_the_bottom_space_shortcut_keeps_the_title_at_the_pointer() {
+    for scale in [100., 125.] {
+        let mut rt = screen(fixtures::shelf, 1280., 500.);
+        rt.update(|s, _| {
+            s.owner_bar.push(SPACE.into());
+            s.ui_size = scale;
+        });
+        settle(&mut rt);
+        let (x, y) = rt.find("space-entry").unwrap();
+        travel(&mut rt, x, y);
+        advance(&mut rt, 75);
+        settle(&mut rt);
+        let [left, top, _, h] = rect(&rt, "glance-open-space");
+        assert!(
+            left > x && top <= y && top + h >= y,
+            "at {scale}%: {x} {y} vs {left} {top} {h}"
+        );
+        let [_, py, _, ph] = rect(&rt, "widget-glance");
+        assert!(py >= 0. && py + ph <= 500.5);
+        travel(&mut rt, left + 8., y);
+        assert_eq!(current(&rt.state), Some(SPACE));
+        travel(&mut rt, 1070., 300.);
+        advance(&mut rt, 20);
+        assert!(!shown(&rt.state));
+    }
+}
+
+#[test]
+fn crossing_a_caption_does_not_skip_the_wait_or_leave_a_stale_preview() {
+    let mut rt = screen(fixtures::shelf, 1180., 780.);
+    let (x, y) = rt.find(INBOX).unwrap();
+    travel(&mut rt, x, y);
+    let (tx, ty) = rt.find(&format!("{INBOX}/face/caption/title")).unwrap();
+    travel(&mut rt, tx, ty);
+    assert!(!shown(&rt.state));
+    let (x, y) = rt.find(PULLS).unwrap();
+    travel(&mut rt, x, y);
+    advance(&mut rt, 34);
+    assert!(!shown(&rt.state));
+    advance(&mut rt, 32);
+    settle(&mut rt);
+    assert_eq!(current(&rt.state), Some(GH));
+    let row = "glance-row-fixture-github-0";
+    let (px, py) = rt.find(row).unwrap();
+    travel(&mut rt, px, py);
+    click(&mut rt, row);
+    settle(&mut rt);
+    assert!(!shown(&rt.state));
+    assert!(rt.state.connector_widgets.pull.is_some());
+}
+
+#[test]
+fn a_space_shortcut_keeps_the_preview_open_across_the_caption() {
     let mut rt = screen(fixtures::shelf, 1180., 780.);
     rt.update(|s, _| s.owner_bar.push(SPACE.into()));
     settle(&mut rt);
@@ -116,57 +169,48 @@ fn a_space_shortcut_keeps_the_path_back_across_the_hidden_name() {
     travel(&mut rt, x, y);
     let (tx, ty) = rt.find("space-entry/face/caption/title").unwrap();
     travel(&mut rt, tx, ty);
-    travel(&mut rt, tx - 3., ty);
-    assert_eq!(current(&rt.state), [SPACE]);
-    assert!(rt.find("space-entry/linked-tab").is_some());
+    assert!(!shown(&rt.state));
+    advance(&mut rt, 63);
+    settle(&mut rt);
+    assert_eq!(current(&rt.state), Some(SPACE));
+    let (px, py) = rt.find(&format!("glance-row-{SPACE}-0")).unwrap();
+    travel(&mut rt, px, py);
+    assert_eq!(current(&rt.state), Some(SPACE));
     travel(&mut rt, 900., 400.);
     assert!(!shown(&rt.state));
 }
 
 #[test]
-fn a_single_press_opens_the_full_widget_even_during_comparison() {
+fn a_single_press_opens_the_full_widget_even_during_another_preview() {
     for (w, h) in [(1180., 780.), (390., 844.), (320., 568.)] {
-        for count in 0..=2 {
+        for preview in [None, Some(MAIL), Some("fixture-calendar")] {
             let mut rt = screen(fixtures::shelf, w, h);
-            let bot = rt.state.selected.clone().unwrap();
             rt.update(|s, _| {
                 if narrow(s) {
                     phone(s);
                 }
-                if count >= 1 {
-                    pin(s, MAIL);
-                }
-                if count == 2 {
-                    pin(s, "fixture-calendar");
-                    remember(s);
+                if let Some(id) = preview {
+                    enter(s, id, true);
                 }
             });
             settle(&mut rt);
             click(&mut rt, PULLS);
             settle(&mut rt);
-            assert!(is_shown(&rt.state, GH), "{w}, pins: {count}");
+            assert!(is_shown(&rt.state, GH), "{w}, preview: {preview:?}");
             assert!(!shown(&rt.state));
             assert!(rt.find("island-pane-fixture-github").is_some());
-            if count == 2 {
-                assert_eq!(
-                    rt.state.island_dock.glance.saved.combinations[&bot],
-                    [MAIL, "fixture-calendar"]
-                );
-            }
         }
     }
 }
 
 #[test]
-fn a_preview_title_opens_the_same_widget_before_and_after_pinning() {
+fn the_preview_title_and_expand_button_open_the_same_widget() {
     for (w, h) in [(1180., 780.), (390., 844.)] {
-        for pinned in [false, true] {
+        for action in ["open", "expand"] {
             let mut rt = screen(fixtures::shelf_glance, w, h);
-            if pinned {
-                click(&mut rt, "glance-pin-fixture-mail");
-                settle(&mut rt);
-            }
-            click(&mut rt, "glance-open-fixture-mail");
+            assert!(rt.find("glance-pin-fixture-mail").is_none());
+            assert!(rt.find("glance-remember").is_none());
+            click(&mut rt, &format!("glance-{action}-fixture-mail"));
             settle(&mut rt);
             assert!(is_shown(&rt.state, MAIL));
             assert!(!shown(&rt.state));
@@ -175,27 +219,26 @@ fn a_preview_title_opens_the_same_widget_before_and_after_pinning() {
 }
 
 #[test]
-fn minimizing_an_expanded_card_restores_only_its_own_live_deck() {
+fn minimizing_an_expanded_card_restores_only_its_own_preview() {
     for (w, h) in [(1180., 780.), (390., 844.)] {
-        let mut rt = screen(fixtures::shelf_compare, w, h);
+        let mut rt = screen(fixtures::shelf_github, w, h);
         let bot = rt.state.selected.clone();
         rt.state.composer = TextEdit::new("unfinished reply");
         click(&mut rt, "glance-expand-fixture-github");
-        assert!(rt.find("return-slot-fixture-mail").is_none());
         settle(&mut rt);
         assert!(!shown(&rt.state));
         click(&mut rt, PULLS);
         settle(&mut rt);
         click(&mut rt, "island-minimize-fixture-github");
         settle(&mut rt);
-        assert_eq!(current(&rt.state), [MAIL, GH]);
+        assert_eq!(current(&rt.state), Some(GH));
         assert_eq!(bot, rt.state.selected);
         assert_eq!(rt.state.composer.text, "unfinished reply");
         assert!(rt.find("glance-row-fixture-github-0").is_some());
         click(&mut rt, "glance-open-fixture-github");
         settle(&mut rt);
         rt.update(|s, _| {
-            s.island_dock.glance.change_view(Some("other"));
+            s.island_dock.glance.change_view();
             minimize(s, GH);
         });
         assert!(!shown(&rt.state));
@@ -209,62 +252,36 @@ fn minimizing_an_expanded_card_restores_only_its_own_live_deck() {
 }
 
 #[test]
-fn rear_hover_links_to_its_bookmark_without_moving_the_hit_region() {
-    let mut rt = screen(fixtures::shelf_compare, 1180., 780.);
-    let edge = "glance-front-fixture-mail";
-    let hit = rect(&rt, edge);
-    let front = rect(&rt, "glance-surface");
-    let (x, y) = rt.find(edge).unwrap();
-    travel(&mut rt, x, y);
-    assert!(rt.find(&format!("{INBOX}/linked-tab")).is_some());
-    assert_eq!(rect(&rt, edge), hit);
-    assert_eq!(rect(&rt, "glance-surface"), front);
-    assert!(rect(&rt, "glance-back-glass")[0] < hit[0]);
-    travel(&mut rt, 900., 500.);
-    assert!(rt.find(&format!("{INBOX}/linked-tab")).is_none());
-    assert_eq!(current(&rt.state), [MAIL, GH]);
+fn a_hold_replaces_the_only_preview_without_moving_the_conversation() {
+    let mut rt = screen(fixtures::shelf, 1180., 780.);
+    let chat = rect(&rt, "chat-surface");
+    hold(&mut rt, INBOX);
+    assert_eq!(current(&rt.state), Some(MAIL));
+    assert!(!is_shown(&rt.state, MAIL));
+    hold(&mut rt, PULLS);
+    assert_eq!(current(&rt.state), Some(GH));
+    assert!(rt.find("glance-row-fixture-mail-0").is_none());
+    hold(&mut rt, "island-bookmark-fixture-calendar");
+    assert_eq!(current(&rt.state), Some("fixture-calendar"));
+    click(&mut rt, "glance-close-fixture-calendar");
+    settle(&mut rt);
+    assert!(!shown(&rt.state));
+    assert_eq!(chat, rect(&rt, "chat-surface"));
+    hold(&mut rt, INBOX);
+    rt.update(|s, _| s.island_dock.glance.change_view());
+    assert!(current(&rt.state).is_none());
 }
 
 #[test]
-fn hold_pin_and_borrow_a_third_slot_without_moving_the_conversation() {
-    let mut rt = screen(fixtures::shelf, 1180., 780.);
-    let mail = rect(&rt, INBOX);
-    let chat = rect(&rt, "chat-surface");
-    hold(&mut rt, INBOX);
-    assert_eq!(current(&rt.state), [MAIL]);
-    assert!(!is_shown(&rt.state, MAIL));
-    click(&mut rt, "glance-pin-fixture-mail");
-    settle(&mut rt);
-    let (x, y) = rt.find(PULLS).unwrap();
-    travel(&mut rt, x, y);
-    let (x, y) = rt.find(&format!("{PULLS}/face/caption/title")).unwrap();
-    travel(&mut rt, x, y);
-    assert_eq!(current(&rt.state), [MAIL, GH]);
-    click(&mut rt, "glance-pin-fixture-github");
-    settle(&mut rt);
-    assert_eq!(current(&rt.state), [MAIL, GH]);
-    assert!(rt.state.island_dock.glance.saved.combinations.is_empty());
-    click(&mut rt, "glance-remember");
-    hold(&mut rt, "island-bookmark-fixture-calendar");
-    assert_eq!(current(&rt.state), ["fixture-calendar"]);
-    click(&mut rt, "glance-close-fixture-calendar");
-    settle(&mut rt);
-    assert_eq!(current(&rt.state), [MAIL, GH]);
-    assert_eq!(mail, rect(&rt, INBOX));
-    assert_eq!(chat, rect(&rt, "chat-surface"));
-    let bot = rt.state.selected.clone().unwrap();
-    rt.update(|s, _| s.island_dock.glance.change_view(Some("other")));
-    assert!(current(&rt.state).is_empty());
-    rt.update(|s, _| s.island_dock.glance.change_view(Some(&bot)));
-    assert_eq!(current(&rt.state), [MAIL, GH]);
-    rt.update(|s, _| {
-        assert!(escape(s));
-    });
-    assert!(current(&rt.state).is_empty());
-    assert_eq!(
-        rt.state.island_dock.glance.saved.combinations[&bot],
-        [MAIL, GH]
-    );
+fn legacy_pin_preferences_do_not_bring_back_an_old_preview() {
+    let mut s = bench();
+    let bot = s.selected.clone().unwrap();
+    let saved = serde_json::json!({"combinations": { (bot): [MAIL, GH] }});
+    s.island_dock.glance.restore(&saved);
+    s.island_dock.glance.change_view();
+    assert!(!shown(&s));
+    let next = serde_json::to_value(&s.island_dock.glance.saved).unwrap();
+    assert!(next.get("combinations").is_none());
 }
 
 #[test]
@@ -278,7 +295,7 @@ fn space_and_escape_are_non_destructive() {
         mods: Default::default(),
     });
     settle(&mut rt);
-    assert_eq!(current(&rt.state), [MAIL]);
+    assert_eq!(current(&rt.state), Some(MAIL));
     assert!(!is_shown(&rt.state, MAIL));
     rt.key(KeyEvent {
         key: Key::Escape,
@@ -289,65 +306,40 @@ fn space_and_escape_are_non_destructive() {
 }
 
 #[test]
-fn the_horizontal_pair_spans_the_widget_and_only_the_exposed_edge_switches() {
+fn a_single_held_preview_keeps_its_controls_and_right_edge_when_switching() {
     for (w, h) in [(1180., 780.), (320., 568.), (390., 844.)] {
-        let mut rt = screen(fixtures::shelf_compare, w, h);
+        let mut rt = screen(fixtures::shelf_github, w, h);
         rt.update(|s, _| s.island_dock.panel.right = PANEL_GAP + resize::MIN_WIDTH);
         settle(&mut rt);
-        let bot = rt.state.selected.clone().unwrap();
-        click(&mut rt, "glance-remember");
-        settle(&mut rt);
-        for (id, back) in [(GH, MAIL), (MAIL, GH), (GH, MAIL)] {
+        let bot = rt.state.selected.clone();
+        for (id, other) in [(GH, MAIL), (MAIL, GH), (GH, MAIL)] {
             let [x, _, width, _] = rect(&rt, "widget-glance");
-            let [left, y, card, height] = rect(&rt, &format!("glance-card-{id}"));
-            let [bx, by, bw, bh] = rect(&rt, &format!("glance-rear-{back}"));
-            let inset = left - x;
-            let [tx, ty, tw, th] = rect(&rt, &format!("glance-front-{back}"));
-            assert!((inset - if w > 600. { 40. } else { 32. }).abs() < 0.5);
-            assert!((bx - x).abs() < 0.5 && (left + card - x - width).abs() < 0.5);
-            assert!(bx < left && bx + bw > left && by >= y && by + bh <= y + height + 0.5);
-            assert!((tx - bx).abs() < 0.5 && (tw - inset).abs() < 0.5);
-            assert!(ty >= y && th >= 32. && ty + th <= y + height + 0.5);
-            if w > 600. {
-                assert!((left + card - rect(&rt, "island-shelf")[0]).abs() < 0.5);
-            }
-            let [rx, _, rw, _] = rect(&rt, "glance-remember");
-            assert!(rx >= left && rx + rw <= left + card + 0.5);
-            assert!(rt.find(&format!("glance-open-{back}")).is_none());
-            assert!(rt.find(&format!("glance-row-{back}-0")).is_none());
+            let [left, _, card, _] = rect(&rt, &format!("glance-card-{id}"));
+            assert!((left + card - x - width).abs() < 0.5);
+            assert!(left >= 0. && left + card <= w + 0.5);
+            assert!(rt.find("glance-back-glass").is_none());
+            assert!(rt.find(&format!("glance-open-{other}")).is_none());
+            assert!(rt.find(&format!("glance-row-{other}-0")).is_none());
             assert!(rt.find(&format!("glance-row-{id}-0")).is_some());
             for key in ["open", "expand", "close"] {
                 let [cx, _, cw, _] = rect(&rt, &format!("glance-{key}-{id}"));
                 assert!(cw > 0.0 && cx >= left && cx + cw <= left + card + 0.5);
             }
-            rt.pointer_down(left - 4.0, ty + th * 0.5);
-            rt.pointer_up(left - 4.0, ty + th * 0.5);
+            rt.update(|s, _| enter(s, other, true));
             for _ in 0..16 {
                 rt.frame(1.0 / 60.0);
                 let [sx, _, sw, _] = rect(&rt, "glance-surface");
                 assert!((sx + sw - x - width).abs() < 0.5);
             }
             settle(&mut rt);
-            assert_eq!(rt.state.selected.as_ref(), Some(&bot));
-            assert_eq!(
-                rt.state.island_dock.glance.saved.combinations[&bot],
-                [MAIL, GH]
-            );
+            assert_eq!(rt.state.selected, bot);
+            assert_eq!(current(&rt.state), Some(other));
         }
-        rt.update(|s, _| enter(s, "fixture-calendar", true));
-        settle(&mut rt);
-        click(&mut rt, "glance-close-fixture-calendar");
-        settle(&mut rt);
-        assert!(rt.find("glance-row-fixture-mail-0").is_some());
-        click(&mut rt, "glance-close-fixture-mail");
-        settle(&mut rt);
-        assert_eq!(current(&rt.state), [GH]);
-        assert!(rt.find("glance-row-fixture-github-0").is_some());
     }
 }
 
 #[test]
-fn the_preview_overlay_tracks_the_full_widget_edges() {
+fn the_held_preview_overlay_tracks_the_full_widget_edge() {
     for (w, h) in [(1180., 780.), (390., 844.)] {
         let mut rt = screen(fixtures::shelf, w, h);
         if narrow(&rt.state) {
@@ -357,54 +349,41 @@ fn the_preview_overlay_tracks_the_full_widget_edges() {
         click(&mut rt, INBOX);
         settle(&mut rt);
         let [x, _, width, _] = rect(&rt, "island-pane-fixture-mail");
-        rt.update(|s, _| {
-            pin(s, MAIL);
-            pin(s, GH);
-        });
+        rt.update(|s, _| enter(s, GH, true));
         settle(&mut rt);
-        let [left, _, _, _] = rect(&rt, "glance-rear-fixture-mail");
-        let [front, _, card, _] = rect(&rt, "glance-card-fixture-github");
-        assert!(
-            (left - x).abs() < 0.5 && (front + card - x - width).abs() < 0.5,
-            "{w}: pane {x} + {width}, pair {left} to {front} + {card}"
-        );
+        let [left, _, card, _] = rect(&rt, "glance-card-fixture-github");
+        assert!(left >= x - 0.5 && (left + card - x - width).abs() < 0.5);
         if !narrow(&rt.state) {
-            assert!((front + card - rect(&rt, "island-shelf")[0]).abs() < 0.5);
+            assert!((left + card - rect(&rt, "island-shelf")[0]).abs() < 0.5);
         }
     }
 }
 
 #[test]
-fn a_keyboard_switch_keeps_the_promoted_title_focused() {
-    let mut rt = screen(fixtures::shelf_compare, 1180., 780.);
+fn a_keyboard_user_can_expand_from_the_preview_title() {
+    let mut rt = screen(fixtures::shelf_glance, 1180., 780.);
     rt.set_full_keyboard_access(true);
-    rt.update(|_, tx| tx.focus("glance-front-fixture-mail", true));
+    rt.update(|_, tx| tx.focus("glance-open-fixture-mail", true));
     settle(&mut rt);
-    for step in 0..2 {
-        rt.key(KeyEvent {
-            key: Key::Text(" ".into()),
-            mods: Default::default(),
-        });
-        settle(&mut rt);
-        if step == 0 {
-            assert_eq!(current(&rt.state), [GH, MAIL]);
-            assert!(!is_shown(&rt.state, MAIL));
-        }
-    }
+    rt.key(KeyEvent {
+        key: Key::Text(" ".into()),
+        mods: Default::default(),
+    });
+    settle(&mut rt);
     assert!(is_shown(&rt.state, MAIL));
 }
 
 #[test]
 fn a_short_window_keeps_the_front_controls_inside_the_preview_budget() {
-    let rt = screen(fixtures::shelf_compare, 390., 240.);
+    let rt = screen(fixtures::shelf_github, 390., 240.);
     let [_, y, _, h] = rect(&rt, "widget-glance");
     let [_, top, _, height] = rect(&rt, "glance-close-fixture-github");
-    assert!(rt.find("glance-front-fixture-mail").is_some());
+    assert!(rt.find("glance-expand-fixture-github").is_some());
     assert!(
         h <= 64.5 && top >= y && top + height <= y + h,
         "{h}: {y} {top} {height}"
     );
-    assert_eq!(current(&rt.state), [MAIL, GH]);
+    assert_eq!(current(&rt.state), Some(GH));
 }
 
 #[test]
@@ -421,7 +400,6 @@ fn narrow_drafts_and_bookmark_row_leave_all_actions_reachable() {
         for key in [
             "composer-reply",
             "attachment-sample",
-            "glance-rear-fixture-mail",
             "glance-card-fixture-github",
         ] {
             let [x, y, width, height] = rect(&rt, key);
@@ -435,7 +413,7 @@ fn narrow_drafts_and_bookmark_row_leave_all_actions_reachable() {
 
 #[test]
 fn calling_reply_after_picking_sources_keeps_both_sources_and_their_order() {
-    let mut rt = screen(fixtures::shelf_compare, 1180., 780.);
+    let mut rt = screen(fixtures::shelf_github, 1180., 780.);
     for index in 0..2 {
         click(&mut rt, &format!("glance-add-fixture-github-{index}"));
         settle(&mut rt);
@@ -451,7 +429,7 @@ fn calling_reply_after_picking_sources_keeps_both_sources_and_their_order() {
 
 #[test]
 fn rows_add_once_to_the_open_draft_and_can_be_removed_independently() {
-    let mut rt = screen(fixtures::shelf_compare, 1180., 780.);
+    let mut rt = screen(fixtures::shelf_github, 1180., 780.);
     let count = rt.state.messages.len();
     for i in [0, 0, 1] {
         click(&mut rt, &format!("glance-add-fixture-github-{i}"));
@@ -525,10 +503,9 @@ fn a_pane_and_its_preview_share_one_return_origin_even_when_stacked() {
                 filter: Filter::Unread,
             },
         );
-        pin(s, MAIL);
         let other = s.island_dock.glance.saved.links[0].id.clone();
-        pin(s, &other);
         toggle_stack(s, MAIL);
+        enter(s, MAIL, true);
         assert!(return_origin_visible(s, MAIL, true));
         assert!(!return_origin_visible(s, &other, true));
     });
@@ -604,10 +581,10 @@ fn phone_plus_opens_the_shelf_and_a_hold_does_not_open_the_full_pane() {
     settle(&mut rt);
     click(&mut rt, "composer-widget-glance");
     settle(&mut rt);
-    assert_eq!(current(&rt.state), [MAIL]);
+    assert_eq!(current(&rt.state), Some(MAIL));
     assert!(rt.find("island-shelf").is_some());
     hold(&mut rt, PULLS);
-    assert_eq!(current(&rt.state), [GH]);
+    assert_eq!(current(&rt.state), Some(GH));
     assert_eq!(rt.state.selected, bench().selected);
     click(&mut rt, "glance-close-fixture-github");
     settle(&mut rt);
@@ -618,8 +595,13 @@ fn phone_plus_opens_the_shelf_and_a_hold_does_not_open_the_full_pane() {
 #[test]
 fn dragging_a_row_uses_the_same_draft_target_and_never_follows_a_chat_switch() {
     for change in [false, true] {
-        let mut rt = screen(fixtures::shelf_compare, 1180., 780.);
+        let mut rt = screen(fixtures::shelf, 1180., 780.);
+        let (x, y) = rt.find(PULLS).unwrap();
+        travel(&mut rt, x, y);
+        advance(&mut rt, 75);
+        settle(&mut rt);
         let (x, y) = rt.find("glance-row-fixture-github-0").unwrap();
+        travel(&mut rt, x, y);
         let (cx, cy) = rt.find("composer").unwrap();
         rt.pointer_down(x, y);
         rt.pointer_move(x + 12., y);
@@ -629,10 +611,11 @@ fn dragging_a_row_uses_the_same_draft_target_and_never_follows_a_chat_switch() {
             rt.update(|s, _| s.chat_view += 1);
         }
         rt.pointer_move(cx, cy);
-        rt.frame(0.016);
+        advance(&mut rt, 14);
         rt.pointer_up(cx, cy);
         settle(&mut rt);
         assert!(rt.state.chat_carry.is_none());
+        assert!(!shown(&rt.state));
         assert_eq!(rt.state.selected_references().reply.is_some(), !change);
     }
 }
@@ -739,7 +722,7 @@ fn phone_stacks_choose_the_right_filter_and_can_be_split_again() {
     assert!(rt.find(INBOX).is_some());
     let member = format!("glance-member-{id}");
     hold(&mut rt, &member);
-    assert_eq!(current(&rt.state), [id.as_str()]);
+    assert_eq!(current(&rt.state), Some(id.as_str()));
     assert!(!is_shown(&rt.state, MAIL));
     click(&mut rt, INBOX);
     settle(&mut rt);

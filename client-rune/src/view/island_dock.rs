@@ -420,7 +420,6 @@ pub(super) fn panels(s: &State, k: &Kit, narrow: bool, phone_size: [f32; 2]) -> 
     let space = s.island_dock.space.get();
     // A tablet or an unfolded phone wide enough for the dock moves and sizes panes as a computer does.
     let sizes = (!narrow).then(|| positioned(s, &columns));
-    let only_bots = columns.len() == 1 && columns[0] == [BOT];
     let mut dock = row().key("island-dock").gap(PANEL_GAP).h_full().min_h(0.0);
     for (index, column) in columns.into_iter().enumerate() {
         let pane_width = if narrow {
@@ -442,9 +441,6 @@ pub(super) fn panels(s: &State, k: &Kit, narrow: bool, phone_size: [f32; 2]) -> 
             // never pass under the incoming bookmarks.
             lane = lane.frame_motion(rune::Spring::NONE);
         }
-        let preview = only_bots.then(|| glance::beside_list(s, k)).flatten();
-        let embedded = preview.is_some();
-        lane = lane.children(preview);
         for (at, id) in column.into_iter().enumerate() {
             // A separate optical surface for each pane, including while two lanes are visible.
             let glass = 64 + (32 * index + at) as u32;
@@ -472,9 +468,7 @@ pub(super) fn panels(s: &State, k: &Kit, narrow: bool, phone_size: [f32; 2]) -> 
                 }
             };
             let cell = col().key(format!("island-pane-{id}")).min_h(MIN_HEIGHT);
-            let cell = if embedded {
-                cell.grow(1.0).child(pane)
-            } else if let Some(height) = pane_height {
+            let cell = if let Some(height) = pane_height {
                 cell.h(height).child(pane)
             } else {
                 // The outer pane slides. Its text arrives fully painted on the first frame.
@@ -1540,7 +1534,7 @@ fn return_origin(s: &State, id: &str, preview: bool) -> Option<El> {
 }
 
 fn returning(s: &State, id: &str, mark: El, open: bool) -> El {
-    if s.motion.reduced_motion() || glance::parked(s, id) {
+    if s.motion.reduced_motion() {
         return mark;
     }
     if open {
@@ -1629,7 +1623,6 @@ pub(super) fn rail_key(
         .fade_last(0.01)
         .springs(rune::SpringPair::new(open, close))
     };
-    let caption_id = source.map(str::to_owned);
     let join = RAIL - TAB_OVERLAP;
     let face = row()
         .key("face")
@@ -1696,16 +1689,6 @@ pub(super) fn rail_key(
                         .grow(1.0)
                         .min_w(0.0)
                         .truncate();
-                    let title = if let Some(id) = caption_id {
-                        title.on_hover_change(move |s: &mut State, inside, tx| {
-                            if inside && s.panel.is_none() {
-                                glance::enter(s, &id, false);
-                                tx.animated();
-                            }
-                        })
-                    } else {
-                        title
-                    };
                     if reduced {
                         title.transition(Transition::none())
                     } else {
@@ -1762,7 +1745,7 @@ pub(super) fn rail_key(
         .radius(crate::theme::radius::MD)
         .press(k.c.pressed)
         .child(face);
-    let button = if key == "space-entry" && glance::linked(s).as_deref() == Some(SPACE) {
+    let button = if key == "space-entry" && glance::linked(s) == Some(SPACE) {
         button.child(linked_tab(k))
     } else {
         button
@@ -1790,7 +1773,7 @@ fn preview_gestures(key: El, id: &str, preview: fn(&mut State, &str)) -> El {
 }
 
 /// Space keeps its normal drag behaviour when pinned beside the account shortcuts.
-pub(super) fn bookmark_button(s: &State, k: &Kit, key: El, id: &str, name: &str) -> El {
+pub(super) fn bookmark_button(s: &State, k: &Kit, key: El, id: &str) -> El {
     let open = id.to_owned();
     let mut key = key.on_press(move |s: &mut State, tx: &mut rune::Tx| {
         if !gesture::ends_drag(s, &open, tx) {
@@ -1806,22 +1789,32 @@ pub(super) fn bookmark_button(s: &State, k: &Kit, key: El, id: &str, name: &str)
     if narrow(s) {
         return key;
     }
-    // Keep the crossing hover-only so the retracted name can't take a click
-    // from chat. This also follows Space into the owner shortcuts.
-    let crossing = glance::hovering(s, id).then(|| {
-        let (w, _) = rune::text::measure(name, &[], font(k, 12.0, 500.0), None);
-        el().key("glance-crossing")
-            .absolute(RAIL, 0.)
-            .size(w.ceil().min(MAX_LABEL) + 2. * LABEL_PAD, STEP)
-            .a11y_hidden()
-            .wheel_passes_below()
-            .on_hover_change(|s: &mut State, inside, tx| {
-                if !inside {
-                    glance::leave(s, tx);
+    // The wrapper shares the button's hit area as its caption grows. Rune
+    // cancels this dwell on exit, including a sweep across adjacent icons.
+    let slot = |key| {
+        let slot = row().self_start().child(key);
+        if id == BOT || glance::group(s, id).is_some() {
+            return slot;
+        }
+        let id = id.to_owned();
+        slot.hover_delays(TAB_DWELL + Duration::from_secs(1), Duration::ZERO)
+            .on_hover_change(move |s: &mut State, inside, tx| {
+                if inside
+                    && !tx.pressing()
+                    && s.panel.is_none()
+                    && s.island_dock.popup.is_none()
+                    && s.island_dock.carry.is_none()
+                    && s.stage.open.is_none()
+                    && s.island_dock.flyout.as_deref().is_some_and(|key| {
+                        key.strip_prefix("island-bookmark-") == Some(id.as_str())
+                            || (key == "space-entry" && id == SPACE)
+                    })
+                {
+                    glance::enter(s, &id, false);
+                    tx.animated();
                 }
             })
-    });
-    let slot = |key| row().self_start().child(key).children(crossing);
+    };
     if glance::link(s, id).is_some() {
         return slot(key);
     }
@@ -1997,7 +1990,6 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
         .label(spoken);
         if !narrow
             && linked
-                .as_deref()
                 .is_some_and(|front| front == id || members.iter().any(|member| member == front))
         {
             key = key.child(linked_tab(k));
@@ -2033,7 +2025,7 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
         if !scrolling && !narrow {
             key = key.wheel_passes_below();
         }
-        list = list.child(bookmark_button(s, k, key, &id, &item.name));
+        list = list.child(bookmark_button(s, k, key, &id));
     }
     if narrow {
         let add = icon_button(

@@ -332,7 +332,6 @@ fn refresh_islands(s: &mut State, tx: &mut Tx) -> bool {
 /// The main window may never be shown on a login launch. Wait for the live
 /// workbench, not a preview or the previous account's list.
 pub(crate) fn poll_windows(s: &mut State, tx: &mut Tx) -> bool {
-    super::glance::load_restored(s);
     if let Some(at) = s.island_dock.placement_due {
         if let Some(left) = at.checked_duration_since(Instant::now()) {
             tx.wake_after(left);

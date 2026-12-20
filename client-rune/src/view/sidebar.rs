@@ -2280,7 +2280,7 @@ pub(super) fn owner_keys(s: &State, k: &Kit) -> Vec<El> {
             let key =
                 rail_key(s, k, key, &name, rail_glyph(k, icon, selected), None, []).disabled(off);
             if id == super::space::BOOKMARK {
-                super::island_dock::bookmark_button(s, k, key.label(name.clone()), id, &name)
+                super::island_dock::bookmark_button(s, k, key, id)
             } else {
                 key.on_press(press)
             }

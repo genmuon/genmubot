@@ -2036,9 +2036,7 @@ impl State {
     }
     pub(crate) fn begin_chat_view(&mut self) -> u64 {
         self.pending_drop = None;
-        self.island_dock
-            .glance
-            .change_view(self.selected.as_deref());
+        self.island_dock.glance.change_view();
         self.motion.landing.clear();
         self.edits.retain(|key, _| !key.starts_with("checklist-"));
         self.chat_view = self.chat_view.wrapping_add(1);

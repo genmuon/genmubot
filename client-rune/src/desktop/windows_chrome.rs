@@ -5,7 +5,8 @@ use rune_kit::Kit;
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::Gdi::{
-        COMPLEXREGION, CreateRoundRectRgn, DeleteObject, GetWindowRgnBox, HRGN, SetWindowRgn,
+        COMPLEXREGION, CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject,
+        GetWindowRgnBox, HRGN, RGN_AND, SetWindowRgn,
     },
     UI::{
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
@@ -78,9 +79,25 @@ fn clip_widget(hwnd: HWND) -> bool {
         {
             return true;
         }
-        // GDI excludes the bottom and right edges. A diameter of h gives a
-        // circle for icons and a capsule for the wider island.
-        set_region(hwnd, CreateRoundRectRgn(0, 0, w + 1, h + 1, h, h))
+        // Rune paints a smooth, translucent edge. The binary window region
+        // should only discard the empty corners, never cut through that edge.
+        // Allow for both the pixel fringe and GDI's integer rounding.
+        const PAD: i32 = 2;
+        let diameter = h + 2 * PAD;
+        let outline = CreateRoundRectRgn(-PAD, -PAD, w + PAD + 1, h + PAD + 1, diameter, diameter);
+        if outline.is_null() {
+            return false;
+        }
+        let bounds = CreateRectRgn(0, 0, w, h);
+        let clipped = !bounds.is_null() && CombineRgn(bounds, bounds, outline, RGN_AND) != 0;
+        DeleteObject(outline);
+        if !clipped {
+            if !bounds.is_null() {
+                DeleteObject(bounds);
+            }
+            return false;
+        }
+        set_region(hwnd, bounds)
     }
 }
 
@@ -274,7 +291,7 @@ fn system_menu(s: &State) {
 fn compact_regions_keep_the_whole_diameter_and_drop_all_four_corners() {
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::{
-        Graphics::Gdi::{CreateRectRgn, GetWindowRgn, PtInRegion},
+        Graphics::Gdi::{GetWindowRgn, PtInRegion},
         UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, MoveWindow, WS_POPUP},
     };
 
@@ -306,6 +323,28 @@ fn compact_regions_keep_the_whole_diameter_and_drop_all_four_corners() {
                 assert_eq!(GetWindowRgn(hwnd, region), COMPLEXREGION);
                 assert_eq!(PtInRegion(region, h / 10, h / 10), 0);
                 assert_ne!(PtInRegion(region, h / 4, h / 4), 0);
+                // Include even the lightly covered pixels on both rounded ends.
+                let r = f64::from(h) / 2.;
+                for y in 0..h {
+                    for x in 0..w {
+                        let cx = f64::from(x) + 0.5;
+                        let dx = cx - cx.clamp(r, f64::from(w) - r);
+                        let dy = f64::from(y) + 0.5 - r;
+                        if dx.hypot(dy) < r + 0.5 {
+                            assert_ne!(
+                                PtInRegion(region, x, y),
+                                0,
+                                "{dpi} dpi, {w}x{h} at {x},{y}"
+                            );
+                        }
+                    }
+                }
+                let mut bounds = RECT::default();
+                assert_eq!(GetWindowRgnBox(hwnd, &mut bounds), COMPLEXREGION);
+                assert_eq!(
+                    (bounds.left, bounds.top, bounds.right, bounds.bottom),
+                    (0, 0, w, h)
+                );
                 for x in [0, w - 1] {
                     for y in [0, h - 1] {
                         assert_eq!(PtInRegion(region, x, y), 0);

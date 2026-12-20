@@ -222,7 +222,7 @@ pub(in crate::view::island_dock) fn toggle_stack(s: &mut State, id: &str) {
         if stay {
             g.stack = Some(kind.into());
         }
-    } else if stay && g.pins.is_empty() {
+    } else if stay {
         enter(s, id, true);
     }
     s.island_dock.flyout = None;
@@ -251,11 +251,6 @@ pub(super) fn add(s: &mut State, target: Destination) {
 pub(super) fn remove(s: &mut State, id: &str) {
     let g = &mut s.island_dock.glance;
     g.saved.links.retain(|l| l.id != id);
-    g.pins.retain(|p| p != id);
-    g.saved.combinations.retain(|_, v| {
-        v.retain(|p| p != id);
-        !v.is_empty()
-    });
     g.dismiss();
     s.island_dock.flyout = None;
     changed(s);

@@ -1618,15 +1618,15 @@ pub fn shelf(s: &mut State) {
 }
 pub fn shelf_glance(s: &mut State) {
     shelf(s);
-    view::island_dock::glance::fixture(s, false, false);
+    view::island_dock::glance::fixture(s, "fixture-mail", false);
 }
-pub fn shelf_compare(s: &mut State) {
+pub fn shelf_github(s: &mut State) {
     shelf(s);
-    view::island_dock::glance::fixture(s, true, false);
+    view::island_dock::glance::fixture(s, "fixture-github", false);
 }
 pub fn shelf_references(s: &mut State) {
     shelf(s);
-    view::island_dock::glance::fixture(s, true, true);
+    view::island_dock::glance::fixture(s, "fixture-github", true);
     if let Some(scope) = s.mail.scope_for("fixture-mail") {
         s.mail.ui.recent_exports.push_front((
             crate::mail_operations::MailRef {
@@ -4311,7 +4311,10 @@ mod localization_tests {
                 s.islands[0]["name"] =
                     Value::String("International communications and customer support".repeat(3));
                 let mut rt = Runtime::new(s, window, (w, h), Env::new(false, 1.));
-                for (front, back) in [("github", "mail"), ("mail", "github")] {
+                for front in ["github", "mail"] {
+                    rt.update(|s, _| {
+                        view::island_dock::glance::fixture(s, &format!("fixture-{front}"), false)
+                    });
                     rt.frame(0.);
                     rt.settle_all();
                     rt.frame(0.);
@@ -4320,28 +4323,17 @@ mod localization_tests {
                             .unwrap_or_else(|| panic!("{lang} {w}: missing {key}"))
                             .0
                     };
-                    let tab = format!("glance-front-fixture-{back}");
                     let [x, y, width, height] = pos(&format!("glance-card-fixture-{front}"));
-                    let [bx, by, bw, bh] = pos(&format!("glance-rear-fixture-{back}"));
-                    let [tx, ty, tw, th] = pos(&tab);
                     let [left, _, total, _] = pos("widget-glance");
                     let [_, c, _, _] = pos("composer");
                     assert!(
-                        (bx - left).abs() < 0.5
-                            && bx + bw > x
-                            && by >= y
-                            && by + bh <= y + height + 0.5
+                        x > left
                             && (x + width - left - total).abs() < 0.5
-                            && (tx - bx).abs() < 0.5
-                            && (tx + tw - x).abs() < 0.5
-                            && ty >= y
-                            && ty + th <= y + height + 0.5
                             && (w > 600. || y + height <= c + 0.5),
-                        "{lang} {w} at {scale}%: rear {bx},{by} {bw}x{bh}, front {x},{y} {width}x{height}, composer {c}"
+                        "{lang} {w} at {scale}%: preview {x},{y} {width}x{height}, composer {c}"
                     );
                     for key in [
-                        &tab[..],
-                        "glance-remember",
+                        &format!("glance-expand-fixture-{front}"),
                         &format!("glance-open-fixture-{front}"),
                         &format!("glance-close-fixture-{front}"),
                         &format!("glance-add-fixture-{front}-0"),
@@ -4359,9 +4351,6 @@ mod localization_tests {
                             "{lang} {w}: {key} {l} {t} {a} {b}"
                         );
                     }
-                    let (x, y) = rt.find(&tab).unwrap();
-                    rt.pointer_down(x, y);
-                    rt.pointer_up(x, y);
                 }
             }
         }

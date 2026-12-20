@@ -187,7 +187,7 @@ pub fn workbench(poll: fn(&mut State, f64, &mut Tx) -> bool) -> AppSpec<State> {
             ("mail-signin", fixtures::mail_signin),
             ("shelf", fixtures::shelf),
             ("shelf-glance", fixtures::shelf_glance),
-            ("shelf-compare", fixtures::shelf_compare),
+            ("shelf-github", fixtures::shelf_github),
             ("shelf-references", fixtures::shelf_references),
             ("github-widget", fixtures::github_widget),
             ("github-bot-status", fixtures::github_bot_status),

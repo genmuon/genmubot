@@ -205,13 +205,14 @@ impl Paint {
         glass.second = tab.and_then(|arm| {
             let [x, y, w, h] = arm.rect;
             let start = y.max(top);
-            let end = (y + h).min(top + height);
+            // The preview grows past the rail, even from the final row.
+            let end = y + h;
             let tip = x + w;
             let x = x.max(left + width - crate::view::island_dock::TAB_OVERLAP * k);
             let reach = (tip - left - width) / k;
             // The first and last tabs have only a few points to blend into.
             // Ease out the join as the tip disappears into the rail.
-            let margin = (start - top).min(top + height - end) / k;
+            let margin = (start - top).min((top + height - end).abs()) / k;
             glass.union_k = 13.0_f32.min(margin + 2.0).min(reach * 1.25);
             (end > start && reach > 0.0).then(|| {
                 Shape::rounded(
