@@ -16,9 +16,11 @@ fn control(
     icon_button(key, label.clone(), icon, 28.0, k, act).help(label)
 }
 
-fn header(s: &State, k: &Kit, b: &Bookmark<'_>, pinned: bool, first: bool) -> El {
+fn header(s: &State, k: &Kit, b: &Bookmark<'_>, first: bool, behind: bool) -> El {
     let id = b.id;
     let open = id.to_owned();
+    let g = &s.island_dock.glance;
+    let pinned = g.pins.iter().any(|pin| pin == id);
     let mut line = row()
         .w_full()
         .min_w(0.0)
@@ -29,13 +31,17 @@ fn header(s: &State, k: &Kit, b: &Bookmark<'_>, pinned: bool, first: bool) -> El
         .child(theme::focus_ring(
             k,
             row()
-                .key(format!("glance-open-{id}"))
+                .key(if behind {
+                    format!("glance-front-{id}")
+                } else {
+                    format!("glance-open-{id}")
+                })
                 .focusable(true)
                 .role("button")
                 .label(b.name.clone())
                 .center_y()
                 .gap(6.0)
-                .h(32.0)
+                .h(36.0)
                 .grow(1.0)
                 .min_w(0.0)
                 .hover_group()
@@ -44,18 +50,34 @@ fn header(s: &State, k: &Kit, b: &Bookmark<'_>, pinned: bool, first: bool) -> El
                     text(b.name.clone())
                         .min_w(0.0)
                         .truncate()
-                        .font(font(k, 14.0, 600.0))
-                        .color(k.c.text_base)
+                        .font(if behind {
+                            font(k, 13.0, 500.0)
+                        } else {
+                            font(k, 14.0, 600.0)
+                        })
+                        .color(if behind {
+                            k.c.text_muted
+                        } else {
+                            k.c.text_base
+                        })
                         .group_color(k.c.text_accent),
                 )
                 .children(
                     b.connector
                         .and_then(|kind| connector_widget::team_icon(kind, k)),
                 )
-                .on_press(move |s: &mut State| expand(s, &open)),
+                .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                    if behind {
+                        enter(s, &open, true);
+                        if tx.focus_visible() {
+                            tx.focus(format!("glance-open-{open}"), true);
+                        }
+                    } else {
+                        expand(s, &open);
+                    }
+                }),
             radius::MD,
         ));
-    let g = &s.island_dock.glance;
     if first
         && pinned
         && let Some(bot) = s.selected.as_ref()
@@ -78,6 +100,9 @@ fn header(s: &State, k: &Kit, b: &Bookmark<'_>, pinned: bool, first: bool) -> El
         } else {
             remember
         });
+    }
+    if behind {
+        return line;
     }
     if narrow(s) && (id != SPACE || has_folders(s)) {
         let entry = id.to_owned();
@@ -244,12 +269,10 @@ fn card(
     s: &State,
     k: &Kit,
     b: &Bookmark<'_>,
-    index: usize,
+    paired: bool,
     height: f32,
     entries: Vec<rows::Row>,
 ) -> El {
-    let g = &s.island_dock.glance;
-    let pinned = g.pins.iter().any(|id| id == b.id);
     let mut body = col()
         .px(PAD)
         .pb(4.0)
@@ -278,7 +301,7 @@ fn card(
     let content = col()
         .min_h(0.0)
         .clip_rounded(radius::LG)
-        .child(header(s, k, b, pinned, index == 0))
+        .child(header(s, k, b, !paired, false))
         .child(theme::hairline(k))
         .child(body.grow(1.0));
     // In-chat scroll bounds cut off outer shadows. Elsewhere clip only the contents.
@@ -296,13 +319,15 @@ fn card(
         .children(return_origin(s, b.id, true));
     let enter = if s.motion.reduced_motion() {
         Transition::none()
+    } else if paired {
+        crate::view::motion::page_enter(0.0, -radius::LG)
     } else {
         crate::view::motion::page_enter(
             if narrow(s) { 0.0 } else { 12.0 },
             if narrow(s) { 12.0 } else { 0.0 },
         )
     };
-    theme::surface(panel, s, k, 128 + index as u32)
+    theme::surface(panel, s, k, 128 + u32::from(paired))
         .radius(radius::LG)
         .transition(enter)
 }
@@ -432,10 +457,13 @@ fn content(s: &State, k: &Kit, max: f32) -> Option<(El, f32)> {
         .key("widget-glance")
         .w_full()
         // Keep the pointer path from the bookmark inside the hover target.
-        .px(if narrow(s) { PAD } else { PANEL_GAP })
+        .px(if narrow(s) {
+            2.0 * PAD
+        } else {
+            2.0 * PANEL_GAP
+        })
         .min_w(0.0)
         .min_h(0.0)
-        .gap(PAD)
         .hover_delays(Duration::ZERO, TAB_DWELL)
         .on_hover_change(|s: &mut State, inside, tx| {
             if !inside {
@@ -448,26 +476,35 @@ fn content(s: &State, k: &Kit, max: f32) -> Option<(El, f32)> {
         (links::members(s, kind).len() as f32 * 45.0 + 56.0).min(max)
     } else {
         let active = current(s);
-        let count = active.len();
-        if count == 0 {
-            return None;
-        }
-        let gaps = PAD * (count - 1) as f32;
-        let each = (max - gaps) / count as f32;
-        let limit = if narrow(s) && count > 1 {
-            if each < HEAD + LINE * 2.0 { 1 } else { 2 }
-        } else {
-            3
-        };
-        let mut height = gaps;
-        for (i, id) in active.iter().enumerate() {
+        let (front, rest) = active.split_last()?;
+        // In a very short window keep the front controls reachable without unpinning either source.
+        let rear = rest.first().filter(|_| max >= HEAD * 2.0 + LINE);
+        let offset = if let Some(id) = rear {
             let b = links::entry(s, id)?;
-            let entries = rows::list(s, id, limit);
-            let h = (HEAD + (LINE + 1.0) * entries.len().max(1) as f32 + 6.0).min(each);
-            pane = pane.child(card(s, k, &b, i, h, entries));
-            height += h;
-        }
-        height
+            // Distinct keys keep the renderer from shrinking a whole list into a title on swap.
+            let back = col()
+                .key(format!("glance-rear-{id}"))
+                .mx(PAD)
+                .min_w(0.0)
+                .h(HEAD + radius::LG)
+                .mb(-radius::LG)
+                .clip_rounded(radius::LG)
+                .child(header(s, k, &b, true, true))
+                .children(return_origin(s, id, true));
+            pane = pane.child(
+                theme::surface(back, s, k, 128)
+                    .radius(radius::LG)
+                    .transition(Transition::none()),
+            );
+            HEAD
+        } else {
+            0.0
+        };
+        let b = links::entry(s, front)?;
+        let entries = rows::list(s, front, 3);
+        let height = (HEAD + (LINE + 1.0) * entries.len().max(1) as f32 + 6.0).min(max - offset);
+        pane = pane.child(card(s, k, &b, rear.is_some(), height, entries));
+        offset + height
     };
     Some((pane.h(h), h))
 }

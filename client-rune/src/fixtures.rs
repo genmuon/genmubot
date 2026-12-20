@@ -4306,42 +4306,52 @@ mod localization_tests {
                 s.islands[0]["name"] =
                     Value::String("International communications and customer support".repeat(3));
                 let mut rt = Runtime::new(s, window, (w, h), Env::new(false, 1.));
-                rt.frame(0.);
-                rt.settle_all();
-                rt.frame(0.);
-                let pos = |key: &str| {
-                    rt.presented(key)
-                        .unwrap_or_else(|| panic!("{lang} {w}: missing {key}"))
-                        .0
-                };
-                let (x, y) = (0., 0.);
-                for key in [
-                    "glance-close-fixture-mail",
-                    "glance-remember",
-                    "glance-add-fixture-mail-0",
-                    "glance-close-fixture-github",
-                    "glance-add-fixture-github-0",
-                    "composer-reply",
-                    "attachment-sample",
-                ] {
-                    let [l, t, a, b] = pos(key);
+                for (front, back) in [("github", "mail"), ("mail", "github")] {
+                    rt.frame(0.);
+                    rt.settle_all();
+                    rt.frame(0.);
+                    let pos = |key: &str| {
+                        rt.presented(key)
+                            .unwrap_or_else(|| panic!("{lang} {w}: missing {key}"))
+                            .0
+                    };
+                    let tab = format!("glance-front-fixture-{back}");
+                    let [x, y, width, height] = pos(&format!("glance-card-fixture-{front}"));
+                    let [bx, by, bw, bh] = pos(&format!("glance-rear-fixture-{back}"));
+                    let [_, ty, _, th] = pos(&tab);
+                    let [_, c, _, _] = pos("composer");
                     assert!(
-                        l >= x - 0.5
-                            && t >= y - 0.5
-                            && a >= 24.
-                            && b >= 24.
-                            && l + a <= w + 0.5
-                            && t + b <= h + 0.5,
-                        "{lang} {w}: {key} {l} {t} {a} {b}"
+                        bx > x
+                            && bx + bw < x + width
+                            && by < y
+                            && by + bh > y
+                            && ty + th <= y + 0.5
+                            && (w > 600. || y + height <= c + 0.5),
+                        "{lang} {w}: {by} {bh} {y} {height} {c}"
                     );
+                    for key in [
+                        &tab[..],
+                        "glance-remember",
+                        &format!("glance-close-fixture-{front}"),
+                        &format!("glance-add-fixture-{front}-0"),
+                        "composer-reply",
+                        "attachment-sample",
+                    ] {
+                        let [l, t, a, b] = pos(key);
+                        assert!(
+                            l >= -0.5
+                                && t >= -0.5
+                                && a >= 24.
+                                && b >= 24.
+                                && l + a <= w + 0.5
+                                && t + b <= h + 0.5,
+                            "{lang} {w}: {key} {l} {t} {a} {b}"
+                        );
+                    }
+                    let (x, y) = rt.find(&tab).unwrap();
+                    rt.pointer_down(x, y);
+                    rt.pointer_up(x, y);
                 }
-                let [_, m, _, mh] = pos("glance-card-fixture-mail");
-                let [_, g, _, gh] = pos("glance-card-fixture-github");
-                let [_, c, _, _] = pos("composer");
-                assert!(
-                    m + mh <= g + 0.5 && (w > 600. || g + gh <= c + 0.5),
-                    "{lang} {w}: {m} {mh} {g} {gh} {c}"
-                );
             }
         }
     }

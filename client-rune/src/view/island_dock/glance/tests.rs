@@ -87,7 +87,7 @@ fn crossing_the_glyph_reveals_only_the_caption_then_the_sheet_survives_the_trip_
     rt.frame(0.01);
     let [left, _, width, _] = rect(&rt, "glance-card-fixture-mail");
     let edge = bots[0] + bots[2];
-    assert!(left > bots[0] && left + width < edge);
+    assert!(left - bots[0] > 10.0 && edge - left - width > 10.0);
     travel(&mut rt, (left + width + edge) / 2.0, py);
     assert!(shown(&rt.state));
     travel(&mut rt, px, py);
@@ -221,18 +221,73 @@ fn paired_previews_are_inset_without_clipping_their_controls() {
         let mut rt = screen(fixtures::shelf_compare, w, h);
         rt.update(|s, _| s.island_dock.panel.right = PANEL_GAP + resize::MIN_WIDTH);
         settle(&mut rt);
-        let [x, _, width, _] = rect(&rt, "widget-glance");
-        for id in [MAIL, GH] {
-            let [left, _, card, _] = rect(&rt, &format!("glance-card-{id}"));
+        let bot = rt.state.selected.clone().unwrap();
+        click(&mut rt, "glance-remember");
+        settle(&mut rt);
+        for (id, back) in [(GH, MAIL), (MAIL, GH), (GH, MAIL)] {
+            let [x, _, width, _] = rect(&rt, "widget-glance");
+            let [left, y, card, _] = rect(&rt, &format!("glance-card-{id}"));
+            let [bx, by, bw, bh] = rect(&rt, &format!("glance-rear-{back}"));
             let inset = left - x;
-            assert!((6.0..=12.0).contains(&inset), "{w}: {inset}");
+            assert!(inset > 12.0, "{w}: {inset}");
             assert!((width - card - 2.0 * inset).abs() < 1.0);
+            assert!(bx > left && bx + bw < left + card && by < y && by + bh > y);
+            assert!(rt.find(&format!("glance-row-{back}-0")).is_none());
+            assert!(rt.find(&format!("glance-row-{id}-0")).is_some());
             for key in ["open", "expand", "close"] {
                 let [cx, _, cw, _] = rect(&rt, &format!("glance-{key}-{id}"));
                 assert!(cw > 0.0 && cx >= left && cx + cw <= left + card + 0.5);
             }
+            click(&mut rt, &format!("glance-front-{back}"));
+            settle(&mut rt);
+            assert_eq!(rt.state.selected.as_ref(), Some(&bot));
+            assert_eq!(
+                rt.state.island_dock.glance.saved.combinations[&bot],
+                [MAIL, GH]
+            );
+        }
+        rt.update(|s, _| enter(s, "fixture-calendar", true));
+        settle(&mut rt);
+        click(&mut rt, "glance-close-fixture-calendar");
+        settle(&mut rt);
+        assert!(rt.find("glance-row-fixture-mail-0").is_some());
+        click(&mut rt, "glance-close-fixture-mail");
+        settle(&mut rt);
+        assert_eq!(current(&rt.state), [GH]);
+        assert!(rt.find("glance-row-fixture-github-0").is_some());
+    }
+}
+
+#[test]
+fn a_keyboard_switch_keeps_the_promoted_title_focused() {
+    let mut rt = screen(fixtures::shelf_compare, 1180., 780.);
+    rt.set_full_keyboard_access(true);
+    rt.update(|_, tx| tx.focus("glance-front-fixture-mail", true));
+    settle(&mut rt);
+    for step in 0..2 {
+        rt.key(KeyEvent {
+            key: Key::Text(" ".into()),
+            mods: Default::default(),
+        });
+        settle(&mut rt);
+        if step == 0 {
+            assert_eq!(current(&rt.state), [GH, MAIL]);
+            assert!(!is_shown(&rt.state, MAIL));
         }
     }
+    assert!(is_shown(&rt.state, MAIL));
+}
+
+#[test]
+fn a_short_window_keeps_the_front_controls_inside_the_preview_budget() {
+    let rt = screen(fixtures::shelf_compare, 390., 240.);
+    let [_, y, _, h] = rect(&rt, "widget-glance");
+    let [_, top, _, height] = rect(&rt, "glance-close-fixture-github");
+    assert!(
+        h <= 64.5 && top >= y && top + height <= y + h,
+        "{h}: {y} {top} {height}"
+    );
+    assert_eq!(current(&rt.state), [MAIL, GH]);
 }
 
 #[test]
@@ -249,7 +304,7 @@ fn narrow_drafts_and_bookmark_row_leave_all_actions_reachable() {
         for key in [
             "composer-reply",
             "attachment-sample",
-            "glance-card-fixture-mail",
+            "glance-rear-fixture-mail",
             "glance-card-fixture-github",
         ] {
             let [x, y, width, height] = rect(&rt, key);

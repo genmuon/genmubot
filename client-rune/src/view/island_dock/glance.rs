@@ -394,6 +394,10 @@ pub(super) fn enter(s: &mut State, id: &str, held: bool) {
     }
     let g = &mut s.island_dock.glance;
     g.stack = None;
+    // Only reorder the live pair. Looking at a card never rewrites a saved combination.
+    if g.pins.len() == 2 && g.pins[0] == id {
+        g.pins.swap(0, 1);
+    }
     g.peek = (!g.pins.iter().any(|pin| pin == id)).then(|| id.to_owned());
     g.held = held && g.peek.is_some();
     if held {
