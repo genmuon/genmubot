@@ -423,6 +423,8 @@ fn content(s: &State, k: &Kit, max: f32) -> Option<(El, f32)> {
     let mut pane = col()
         .key("widget-glance")
         .w_full()
+        // Keep the pointer path from the bookmark inside the hover target.
+        .px(if narrow(s) { PAD } else { PANEL_GAP })
         .min_w(0.0)
         .min_h(0.0)
         .gap(PAD)

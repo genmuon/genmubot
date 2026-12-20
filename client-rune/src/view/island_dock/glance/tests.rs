@@ -85,6 +85,11 @@ fn crossing_the_glyph_reveals_only_the_caption_then_the_sheet_survives_the_trip_
     let (px, py) = rt.find("glance-row-fixture-mail-0").unwrap();
     rt.pointer_move(x, y);
     rt.frame(0.01);
+    let [left, _, width, _] = rect(&rt, "glance-card-fixture-mail");
+    let edge = bots[0] + bots[2];
+    assert!(left > bots[0] && left + width < edge);
+    travel(&mut rt, (left + width + edge) / 2.0, py);
+    assert!(shown(&rt.state));
     travel(&mut rt, px, py);
     assert!(shown(&rt.state));
     assert_eq!(bots, rect(&rt, "island-pane-bots"));
@@ -208,6 +213,26 @@ fn space_and_escape_are_non_destructive() {
     });
     settle(&mut rt);
     assert!(!shown(&rt.state));
+}
+
+#[test]
+fn paired_previews_are_inset_without_clipping_their_controls() {
+    for (w, h) in [(1180., 780.), (320., 568.), (390., 844.)] {
+        let mut rt = screen(fixtures::shelf_compare, w, h);
+        rt.update(|s, _| s.island_dock.panel.right = PANEL_GAP + resize::MIN_WIDTH);
+        settle(&mut rt);
+        let [x, _, width, _] = rect(&rt, "widget-glance");
+        for id in [MAIL, GH] {
+            let [left, _, card, _] = rect(&rt, &format!("glance-card-{id}"));
+            let inset = left - x;
+            assert!((6.0..=12.0).contains(&inset), "{w}: {inset}");
+            assert!((width - card - 2.0 * inset).abs() < 1.0);
+            for key in ["open", "expand", "close"] {
+                let [cx, _, cw, _] = rect(&rt, &format!("glance-{key}-{id}"));
+                assert!(cw > 0.0 && cx >= left && cx + cw <= left + card + 0.5);
+            }
+        }
+    }
 }
 
 #[test]
