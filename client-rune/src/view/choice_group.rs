@@ -133,7 +133,7 @@ impl ChoiceGroup {
                 label_text.wrap_anywhere().min_w(0.0)
             };
             let mut option = col()
-                .key(choice.key)
+                .key(&choice.key)
                 .role(if self.multiple { "checkbox" } else { "radio" })
                 .label(choice.label)
                 .checked(selected)
@@ -188,7 +188,10 @@ impl ChoiceGroup {
             if capsule {
                 option = option.items_center();
             }
-            if selected && !self.multiple {
+            let can_lift = capsule && !self.multiple && !disabled;
+            if selected && self.multiple {
+                option = crate::theme::chosen(k, option);
+            } else if selected && !(can_lift && super::lens::lifted(&choice.key)) {
                 let radius = if capsule {
                     crate::theme::radius::LG
                 } else {
@@ -199,15 +202,21 @@ impl ChoiceGroup {
                     &self.key,
                     radius,
                 ));
-            } else if selected {
-                option = crate::theme::chosen(k, option);
-            } else if !disabled {
+            } else if !selected && !disabled {
                 option = option
                     .hover(crate::theme::hover_fill(k))
                     .press(k.c.text_base.alpha(0.05));
             }
             option = if disabled {
                 option.opacity(0.45)
+            } else if can_lift {
+                super::tabs::held(
+                    &self.key,
+                    &choice.key,
+                    false,
+                    move |s| (choice.press)(s),
+                    |choose| option.on_press(move |s: &mut State| choose(s)),
+                )
             } else {
                 let press = choice.press;
                 option.on_press(move |s: &mut State| press(s))
@@ -235,7 +244,8 @@ mod tests {
     fn only_stacked_choices_get_a_line_between_options() {
         let mut rt = Runtime::new(
             State::default(),
-            |_, _| {
+            |s, cx| {
+                super::super::lens::begin(s, cx.window_key());
                 let choices = |key: &str| {
                     ChoiceGroup::new(key, key)
                         .choice(Choice::new(format!("{key}-a"), "A", true, |_| {}))
@@ -247,6 +257,9 @@ mod tests {
                     .child(choices("list").build(&kit))
                     .child(choices("columns").columns().build(&kit))
                     .child(choices("inline").fit_row().build(&kit))
+                    .child(choices("multiple").multiple(true).fit_row().build(&kit))
+                    .child(choices("off").disabled(true).columns().build(&kit))
+                    .children(super::super::lens::glass(s, &kit, [0.; 2], 1.))
             },
             (300.0, 320.0),
             Env::new(false, 1.0),
@@ -261,6 +274,22 @@ mod tests {
         let [_, y, _, h] = rt.presented("list-a").unwrap().0;
         let [_, next, _, _] = rt.presented("list-b").unwrap().0;
         assert!(lines[0].rect[1] >= y + h && lines[0].rect[1] < next);
+        for (name, lifts) in [
+            ("list", false),
+            ("multiple", false),
+            ("off", false),
+            ("columns", true),
+            ("inline", true),
+        ] {
+            rt.settle_all();
+            rt.frame(0.);
+            let (x, y) = rt.find(&format!("{name}-a")).unwrap();
+            rt.pointer_down(x, y);
+            rt.frame(0.);
+            assert_eq!(rt.find("tab-lens").is_some(), lifts, "{name}");
+            rt.pointer_up(x, y);
+            rt.frame(0.);
+        }
     }
 
     #[test]

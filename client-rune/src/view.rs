@@ -646,7 +646,7 @@ fn track_window_pointer(s: &mut State, point: rune::PointerEvent, tx: &mut rune:
 }
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
-    lens::begin(s);
+    lens::begin(s, cx.window_key());
     panels::begin_reply_models();
     #[cfg(all(target_os = "macos", not(test)))]
     crate::desktop::follow_theme(&s.theme_mode);
@@ -758,7 +758,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             .key("window")
             .w_full()
             .h_full()
-            .child(view.pt(caption_height));
+            .child(view.pt(caption_height))
+            .children(lens::glass(s, &k, [0., 0.], 1.));
         #[cfg(windows)]
         let window = if caption_height > 0.0 {
             window
@@ -1232,7 +1233,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .child(result),
         );
     }
-    window = window.children(lens::glass(s, [canvas_left, canvas_top], zoom));
+    window = window.children(lens::glass(s, &k, [canvas_left, canvas_top], zoom));
     window = window.children(context_menu::text_layer(
         s,
         &k,

@@ -848,6 +848,53 @@ fn usage_shows_ranges_today_limits_and_chart_from_the_native_owner_bar() {
 }
 
 #[test]
+fn a_held_unit_keeps_its_label_and_never_lands_in_the_adjacent_range() {
+    for reduced in [false, true] {
+        let mut state = State {
+            fixture: true,
+            ready: true,
+            ..State::default()
+        };
+        state.usage.report = json!({"priced": true});
+        state.usage.unit = UsageUnit::Tokens;
+        state.usage.days = 30;
+        let mut rt = Runtime::new(
+            state,
+            |s, cx| {
+                crate::view::lens::begin(s, cx.window_key());
+                let k = crate::theme::kit(false);
+                col()
+                    .w_full()
+                    .h_full()
+                    .children(ranges(s, &k))
+                    .children(crate::view::lens::glass(s, &k, [0.; 2], 1.))
+            },
+            (920., 90.),
+            Env::new(false, 1.),
+        );
+        rt.set_system_reduced_motion(reduced);
+        rt.frame(0.);
+        rt.settle_all();
+        rt.frame(0.);
+        let (x, y) = rt.find("usage-unit-tokens").unwrap();
+        let (end, other_y) = rt.find("usage-range-7").unwrap();
+        assert!((other_y - y).abs() < 2.);
+        rt.pointer_down(x, y);
+        rt.frame(0.);
+        rt.frame(0.05);
+        assert_eq!(rt.presented("tab-lens").unwrap().1, 1.);
+        assert!(rt.find("selection-usage-ranges").is_some());
+        rt.pointer_move(end, y);
+        rt.frame(0.);
+        assert_eq!(rt.state.usage.unit, UsageUnit::Tokens);
+        rt.pointer_up(end, y);
+        rt.frame(0.);
+        assert_eq!(rt.state.usage.days, 30);
+        assert_eq!(rt.state.usage.unit, UsageUnit::Cost);
+    }
+}
+
+#[test]
 fn unit_toggle_switches_cost_and_tokens_consistently_and_discloses_unpriced_tokens() {
     let day = Local::now().date_naive().to_string();
     let mut state = State {

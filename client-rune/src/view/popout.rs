@@ -836,6 +836,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let [w, h] = size;
     let k = crate::theme::with_system(s, cx.system_dark());
     let _ask_cat = super::notice::scope_ask_cat(sidebar::can_ask_cat(s));
+    super::lens::begin(s, key);
     panels::begin_reply_models();
     crate::art::sharpness(s, cx.env().scale * zoom);
     s.popouts.width.set(Some(w));
@@ -879,6 +880,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         canvas = canvas.children(menu);
     }
     canvas = canvas.children(retry_layer(s, &k, key));
+    canvas = canvas.children(super::lens::glass(s, &k, [0., 0.], zoom));
     canvas = canvas.children(context_menu::text_layer(s, &k, size, zoom, [0., 0.], key));
     canvas = canvas.children(super::icon_key::name_layer(s, &k, size, key));
     s.popouts.width.set(None);
@@ -969,6 +971,58 @@ mod tests {
         })
         .unwrap();
         key
+    }
+
+    #[test]
+    fn a_held_settings_tab_lifts_only_in_its_window_and_can_slide_to_another_tab() {
+        for (mode, size) in ["flow", "solid", "clay"]
+            .into_iter()
+            .flat_map(|mode| [80., 100., 130.].map(|size| (mode, size)))
+        {
+            let mut rt = runtime(|s| {
+                fixtures::settings(s);
+                s.panel = Some("appearance".into());
+            });
+            rt.update(|s, _| {
+                s.glass_mode = mode.into();
+                s.ui_size = size;
+            });
+            let key = check(&mut rt, "settings-modal");
+            rt.with_window(&key, |w| {
+                // Keep the detail pane visible even at the largest interface size.
+                w.set_viewport((1180., 800.), 1.);
+                w.frame(0.);
+                w.settle_all();
+                w.frame(0.);
+                let (x, y) = w.find("glass-mode-flow").unwrap();
+                w.pointer_down(x, y);
+                w.frame(0.);
+                w.settle_all();
+                w.frame(0.);
+                let (r, _) = w.presented("tab-lens").expect("lifted tab in settings");
+                assert!((r[0] + r[2] * 0.5 - x).abs() < 2., "{mode} at {size}%");
+                assert!((r[1] + r[3] * 0.5 - y).abs() < 2., "{mode} at {size}%");
+                assert!(r[3] > w.presented("glass-mode-flow").unwrap().0[3]);
+                assert!(w.find("selection-glass-material").is_none());
+            })
+            .unwrap();
+            rt.frame(0.);
+            assert!(rt.presented("tab-lens").is_none());
+            rt.with_window(&key, |w| {
+                let (x, y) = w.find("glass-mode-solid").unwrap();
+                w.pointer_move(x, y);
+                w.frame(0.);
+                assert_eq!(w.state.glass_mode, mode);
+                w.pointer_up(x, y);
+                w.frame(0.);
+                w.settle_all();
+                w.frame(0.);
+                assert_eq!(w.state.glass_mode, "solid");
+                assert!(w.presented("tab-lens").is_none());
+                assert!(w.presented("selection-glass-material").is_some());
+            })
+            .unwrap();
+        }
     }
 
     #[test]

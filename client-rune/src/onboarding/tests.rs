@@ -2774,6 +2774,31 @@ fn setup_swatches_stay_round_and_in_one_row_on_a_phone() {
 }
 
 #[test]
+fn setup_appearance_lifts_the_held_tab_before_entering_the_workbench() {
+    let mut state = State {
+        fixture: true,
+        ..State::default()
+    };
+    state.onboarding.phase = Phase::Look;
+    let mut rt = rune::Runtime::new(
+        state,
+        crate::view::view,
+        (1180., 860.),
+        rune::Env::new(false, 1.),
+    );
+    rt.frame(0.);
+    rt.settle_all();
+    rt.frame(0.);
+    let (x, y) = rt.find("theme-dark").unwrap();
+    rt.pointer_down(x, y);
+    rt.frame(0.);
+    assert!(rt.presented("tab-lens").is_some());
+    rt.pointer_up(x, y);
+    rt.frame(0.);
+    assert_eq!(rt.state.theme_mode, "dark");
+}
+
+#[test]
 fn onboarding_appearance_step_changes_theme_colors_picker_and_glass_before_bot() {
     use rune::{Env, Runtime};
     let state = State {

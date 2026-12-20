@@ -308,6 +308,26 @@ pub(crate) fn page_tabs(s: &State, k: &Kit, iconic: bool) -> Option<El> {
     })
 }
 
+/// Workbench windows share the tab lens. The edge overlay forwards its choices
+/// through its own handle instead of acting on its read-only snapshot.
+fn choice<H: Host>(
+    host: &H,
+    k: &Kit,
+    strip: &str,
+    key: &str,
+    name: &str,
+    selected: bool,
+    choose: impl Fn(&mut State) + Copy + Send + 'static,
+) -> El {
+    if host.is_main() {
+        crate::view::tabs::choice_on(k, strip, key, name, selected, false, choose)
+    } else {
+        crate::view::tabs::choice_in(k, strip, key, name, selected, false, move |h: &mut H| {
+            h.on_main(choose)
+        })
+    }
+}
+
 /// The row under the title: the range and unit filters and the export key. The screen edge's
 /// card, whose header cannot hold [`page_tabs`], also switches pages here; with storage shown the
 /// main window has no row at all.
@@ -315,16 +335,9 @@ pub(crate) fn ranges<H: Host>(h: &H, k: &Kit) -> Option<El> {
     let s = h.usage_state();
     let storage = s.usage.storage && storage_shown(s);
     let page = |key: &str, name: &str, chosen: bool, to: bool| {
-        crate::view::tabs::choice_in(
-            k,
-            "usage-pages",
-            key,
-            &tr(name),
-            chosen,
-            false,
-            move |h: &mut H| h.on_main(move |s| s.show_usage_storage(to)),
-        )
-        .checked(chosen)
+        choice(h, k, "usage-pages", key, &tr(name), chosen, move |s| {
+            s.show_usage_storage(to)
+        })
     };
     let mut line = row()
         .w_full()
@@ -355,46 +368,39 @@ pub(crate) fn ranges<H: Host>(h: &H, k: &Kit) -> Option<El> {
                 .min_w(0.0)
                 .scroll_x()
                 .children(USAGE_RANGES.iter().map(|&(days, label, _)| {
-                    crate::view::tabs::choice_in(
+                    choice(
+                        h,
                         k,
                         "usage-ranges",
                         &format!("usage-range-{days}"),
                         &tr(label),
                         s.usage.days == days,
-                        false,
-                        move |h: &mut H| h.on_main(move |s| s.read_usage_report(days)),
+                        move |s| s.read_usage_report(days),
                     )
-                    .checked(s.usage.days == days)
                 })),
         );
     if s.usage.report["priced"] == true {
         let priced = effective_priced(s.usage.unit, &s.usage.report);
         controls = controls.child(
             crate::view::tabs::choices_in(k, "usage-unit", "计量单位")
-                .child(
-                    crate::view::tabs::choice_in(
-                        k,
-                        "usage-unit",
-                        "usage-unit-cost",
-                        &tr("金额"),
-                        priced,
-                        false,
-                        |h: &mut H| h.on_main(|s| s.usage.unit = UsageUnit::Cost),
-                    )
-                    .checked(priced),
-                )
-                .child(
-                    crate::view::tabs::choice_in(
-                        k,
-                        "usage-unit",
-                        "usage-unit-tokens",
-                        &tr("Token"),
-                        !priced,
-                        false,
-                        |h: &mut H| h.on_main(|s| s.usage.unit = UsageUnit::Tokens),
-                    )
-                    .checked(!priced),
-                ),
+                .child(choice(
+                    h,
+                    k,
+                    "usage-unit",
+                    "usage-unit-cost",
+                    &tr("金额"),
+                    priced,
+                    |s| s.usage.unit = UsageUnit::Cost,
+                ))
+                .child(choice(
+                    h,
+                    k,
+                    "usage-unit",
+                    "usage-unit-tokens",
+                    &tr("Token"),
+                    !priced,
+                    |s| s.usage.unit = UsageUnit::Tokens,
+                )),
         );
     }
     let export_label = if s.usage.export_busy {
@@ -1034,32 +1040,32 @@ fn breakdown<H: Host>(h: &H, priced: bool, currency: &Currency<'_>, k: &Kit) -> 
     let s = h.usage_state();
     let mode = s.usage.breakdown;
     let switch = crate::view::tabs::choices_in(k, "usage-breakdown", "明细")
-        .child(crate::view::tabs::choice_in(
+        .child(choice(
+            h,
             k,
             "usage-breakdown",
             "usage-by-model",
             &tr("按模型"),
             mode == UsageBreakdown::Models,
-            false,
-            |h: &mut H| h.on_main(|s| s.usage.breakdown = UsageBreakdown::Models),
+            |s| s.usage.breakdown = UsageBreakdown::Models,
         ))
-        .child(crate::view::tabs::choice_in(
+        .child(choice(
+            h,
             k,
             "usage-breakdown",
             "usage-by-day",
             &tr("按天"),
             mode == UsageBreakdown::Daily,
-            false,
-            |h: &mut H| h.on_main(|s| s.usage.breakdown = UsageBreakdown::Daily),
+            |s| s.usage.breakdown = UsageBreakdown::Daily,
         ))
-        .child(crate::view::tabs::choice_in(
+        .child(choice(
+            h,
             k,
             "usage-breakdown",
             "usage-by-bot",
             &tr("按 Bot"),
             mode == UsageBreakdown::Bots,
-            false,
-            |h: &mut H| h.on_main(|s| s.usage.breakdown = UsageBreakdown::Bots),
+            |s| s.usage.breakdown = UsageBreakdown::Bots,
         ));
     let show = |value: Option<f64>| match value {
         Some(value) if priced => currency.amount(value, 2),
