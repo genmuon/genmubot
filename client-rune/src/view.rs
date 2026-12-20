@@ -69,6 +69,7 @@ pub(crate) mod steps;
 pub mod vault;
 pub(crate) use sidebar::ENTRIES as OWNER_ENTRIES;
 pub(crate) mod lens;
+pub use lens::nav_choice;
 pub mod tabs;
 pub(crate) mod timeline;
 mod update;
@@ -646,7 +647,7 @@ fn track_window_pointer(s: &mut State, point: rune::PointerEvent, tx: &mut rune:
 }
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
-    lens::begin(s);
+    lens::begin(s, cx.window_key());
     panels::begin_reply_models();
     #[cfg(all(target_os = "macos", not(test)))]
     crate::desktop::follow_theme(&s.theme_mode);
@@ -739,7 +740,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             .label("Genmubot")
             .w_full()
             .h_full()
-            .child(view.pt(caption_height));
+            .child(view.pt(caption_height))
+            .children(lens::glass(s, &k, [0., 0.], 1.));
         #[cfg(windows)]
         let window = if caption_height > 0.0 {
             window.child(windows_chrome::controls(s, &k))
@@ -1210,7 +1212,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .child(result),
         );
     }
-    window = window.children(lens::glass(s, [canvas_left, canvas_top], zoom));
+    window = window.children(lens::glass(s, &k, [canvas_left, canvas_top], zoom));
     window = window.children(context_menu::text_layer(
         s,
         &k,
@@ -1512,11 +1514,11 @@ pub fn nav_row(
                 .color(ink)
                 .truncate(),
         );
-    if current {
-        // Navigation keys are prefixed by surface (settings, market, bot, ...).
-        // A nested permissions list must not pick up the outer page's selection.
-        let id = entry.key_ref().unwrap_or("navigation");
-        let scope = id.split_once('-').map_or(id, |(prefix, _)| prefix);
+    // A nested navigation column has its own highlight and drag targets.
+    let scope = lens::nav_scope(entry.key_ref().unwrap_or("navigation"));
+    if lens::column_lifted(scope) {
+        entry.hover(rune::Color::TRANSPARENT)
+    } else if current {
         let face = motion::selection(
             crate::theme::chosen(k, rune::el()),
             &format!("nav-{scope}"),

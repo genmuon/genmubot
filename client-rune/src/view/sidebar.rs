@@ -2158,7 +2158,7 @@ fn tab(
     } else {
         tab
     };
-    super::lens::hold(tab, key, choose)
+    super::lens::hold(tab, "mobile-nav", key, choose)
 }
 
 pub(super) fn owner_bar(s: &State, k: &Kit) -> El {

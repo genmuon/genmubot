@@ -897,6 +897,92 @@ mod tests {
     }
 
     #[test]
+    fn a_vertical_drag_keeps_the_lens_and_hides_the_selection_across_gaps() {
+        for reduced in [false, true] {
+            let mut rt = chat_runtime(reduced);
+            rt.update(|s, _| s.panel = Some("settings".into()));
+            rt.frame(0.);
+            rt.settle_all();
+            rt.frame(0.);
+            let (x, y) = rt.find("settings-settings").unwrap();
+            let (_, next) = rt.find("settings-appearance").unwrap();
+            let (_, third) = rt.find("settings-providers").unwrap();
+            let first_gap = (y + next) * 0.5;
+            let second_gap = (next + third) * 0.5;
+            rt.pointer_down(x, y);
+            rt.frame(0.);
+            rt.settle_all();
+            rt.frame(0.);
+            for at in [
+                first_gap, next, second_gap, third, second_gap, next, first_gap,
+            ] {
+                rt.pointer_move(x, at);
+                rt.frame(1. / 60.);
+                assert!(rt.find("selection-nav-settings").is_none(), "at {at}");
+                assert!(rt.presented("tab-lens").is_some(), "at {at}");
+                assert_eq!(rt.state.panel.as_deref(), Some("settings"));
+            }
+            // A gap can keep the glass lifted without becoming a drop target.
+            rt.pointer_up(x, first_gap);
+            rt.frame(0.);
+            rt.settle_all();
+            rt.frame(0.);
+            assert_eq!(rt.state.panel.as_deref(), Some("settings"));
+            assert!(rt.presented("tab-lens").is_none());
+            assert!(rt.presented("selection-nav-settings").is_some());
+        }
+    }
+
+    #[test]
+    fn vertical_pages_leave_swipes_to_the_menu_and_select_after_a_touch_hold() {
+        use rune::TouchPhase::{Ended, Moved, Started};
+        for reduced in [false, true] {
+            let mut rt = phone_runtime(reduced);
+            rt.set_viewport((390., 500.), 1.);
+            rt.frame(0.);
+            rt.settle_all();
+            rt.frame(0.);
+            let (x, y) = rt.find("tab-me").unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.);
+            rt.settle_all();
+            rt.frame(0.);
+            let (x, y) = rt.find("settings-mail").unwrap();
+            rt.touch(1, Started, x, y, 0.);
+            rt.frame(0.);
+            rt.touch(1, Moved, x, y - 40., 0.05);
+            rt.frame(0.05);
+            rt.touch(1, Moved, x, y - 80., 0.10);
+            rt.frame(0.05);
+            rt.touch(1, Ended, x, y - 80., 0.21);
+            rt.frame(0.);
+            rt.settle_all();
+            rt.frame(0.);
+            assert!(rt.state.lens.is_none());
+            assert!(rt.find("settings-page-index").is_some());
+            let (x, scrolled) = rt.find("settings-mail").unwrap();
+            assert!(scrolled < y);
+            let (px, py) = rt.find("settings-appearance").unwrap();
+            rt.touch(2, Started, x, scrolled, 1.);
+            rt.frame(0.);
+            assert!(rt.state.lens.is_none());
+            rt.frame(0.55);
+            rt.frame(0.);
+            assert!(rt.presented("tab-lens").is_some());
+            rt.touch(2, Moved, px, py, 1.6);
+            rt.frame(0.);
+            assert!(rt.find("settings-page-index").is_some());
+            rt.touch(2, Ended, px, py, 1.7);
+            rt.frame(0.);
+            rt.settle_all();
+            rt.frame(0.);
+            assert!(rt.state.lens.is_none());
+            assert_eq!(rt.state.panel.as_deref(), Some("appearance"));
+        }
+    }
+
+    #[test]
     fn opening_phone_settings_does_not_crossfade_two_lists_of_text() {
         for reduced in [false, true] {
             let mut rt = phone_runtime(reduced);

@@ -156,12 +156,14 @@ fn rim(dark: bool) -> f32 {
 
 /// The glass a held tab lifts into (`view::lens`): clear, no milk or frost, deep enough to
 /// magnify the tabs under it, and its edge splits light into a thin rainbow.
-fn drop(dark: bool, size: [f32; 2]) -> LensParams {
-    let bevel = 0.5 * size[0].min(size[1]);
+fn drop(dark: bool, size: [f32; 2], column: bool) -> LensParams {
+    // Keep the bend within a page's padding. Scaling a full sidebar row
+    // around its centre would pull the leading glyph into the curved rim.
+    let bevel = size[0].min(size[1]) * if column { 0.2 } else { 0.5 };
     LensParams {
         bevel,
         depth: (bevel * 0.5).min(MAX_DEPTH),
-        magnification: 1.08,
+        magnification: if column { 1.0 } else { 1.08 },
         dispersion: 0.12,
         frost: 0.0,
         shadow: 0.0,
@@ -507,7 +509,7 @@ impl Compositor<State> for Liquid {
             }
             slots.push((at, *slot));
             let id = surface_id(mark_of(slot));
-            if id != crate::view::lens::GLASS {
+            if !matches!(id, crate::view::lens::GLASS | crate::view::lens::NAV_GLASS) {
                 let edge = f.rt.state.motion.glass_edge(id);
                 let opaque_fallback = !can_backdrop || slot.params[0] == 0.0;
                 if id == BOOKMARK_RAIL && !opaque_fallback {
@@ -551,7 +553,8 @@ impl Compositor<State> for Liquid {
                 let mark = mark_of(i);
                 let clear = crate::theme::clear(surface_id(mark));
                 Fx::lens(match surface_id(mark) {
-                    crate::view::lens::GLASS => drop(dark, [w, h]),
+                    crate::view::lens::GLASS => drop(dark, [w, h], false),
+                    crate::view::lens::NAV_GLASS => drop(dark, [w, h], true),
                     BOOKMARK_RAIL => {
                         paint.rail_lens(lens(tint, dark, clear, [w, h]), i, tab.as_ref())
                     }

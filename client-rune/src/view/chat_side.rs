@@ -1263,16 +1263,24 @@ fn tab_keys(
     use crate::model::ChatSideTab;
     let tab = |tab: ChatSideTab, key: &str, name: &str, glyph: &'static rune::Icon| {
         let chosen = active == tab;
-        let button = super::icon_key::round_icon_key(
+        let button = super::tabs::held(
+            "chat-side-tabs",
             key,
-            tr(name),
-            glyph,
-            28.0,
-            k,
-            super::icon_key::Look::default(),
-            move |s: &mut State| open_tab(s, tab),
+            false,
+            move |s| open_tab(s, tab),
+            |choose| {
+                super::icon_key::round_icon_key(
+                    key,
+                    tr(name),
+                    glyph,
+                    28.0,
+                    k,
+                    super::icon_key::Look::default(),
+                    choose,
+                )
+            },
         );
-        let button = if chosen {
+        let button = if chosen && !super::lens::lifted(key) {
             button
                 .fill(rune::Color::TRANSPARENT)
                 .paint_order(-1)
@@ -1891,9 +1899,10 @@ mod tests {
         };
         let mut rt = Runtime::new(
             s,
-            |s, _| {
+            |s, cx| {
+                crate::view::lens::begin(s, cx.window_key());
                 let k = crate::theme::kit(false);
-                panel(s, &k, 800.0)
+                panel(s, &k, 800.0).children(crate::view::lens::glass(s, &k, [0.; 2], 1.))
             },
             (500.0, 800.0),
             Env::new(false, 1.0),
@@ -1920,6 +1929,17 @@ mod tests {
         rt.settle_all();
         rt.frame(0.0);
         assert_eq!(rt.presented(selection).unwrap().0[0], target);
+        // Sliding the same icons back previews the move, committing only on release.
+        let (ox, oy) = rt.find("chat-side-tab-overview").unwrap();
+        rt.pointer_down(cx, cy);
+        rt.frame(0.);
+        assert!(rt.presented("tab-lens").is_some());
+        rt.pointer_move(ox, oy);
+        rt.frame(0.);
+        assert_eq!(rt.state.chat_side_tab, crate::model::ChatSideTab::Changes);
+        rt.pointer_up(ox, oy);
+        rt.frame(0.);
+        assert_eq!(rt.state.chat_side_tab, crate::model::ChatSideTab::Overview);
     }
 
     #[test]

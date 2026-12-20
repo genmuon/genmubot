@@ -816,6 +816,7 @@ fn view(s: &State, cx: &mut rune::Cx<State>) -> El {
     if let Some(entry) = s.island_dock.windows.get(id).filter(|e| e.compact()) {
         return compact_view(s, &k, id, entry.mode);
     }
+    super::super::lens::begin(s, cx.window_key());
     let window = col()
         .key("widget-window")
         .w_full()
@@ -875,6 +876,7 @@ fn view(s: &State, cx: &mut rune::Cx<State>) -> El {
         ));
     }
     canvas = canvas.children(popout::retry_layer(s, &k, cx.window_key()));
+    canvas = canvas.children(super::super::lens::glass(s, &k, [0., 0.], zoom));
     canvas = canvas.children(super::super::context_menu::text_layer(
         s,
         &k,
@@ -1631,6 +1633,46 @@ mod tests {
             assert!(rt.state.island_dock.popup.is_none());
             assert!(rt.state.panel.is_none());
         }
+    }
+
+    #[test]
+    fn a_detached_mail_filter_lifts_locally_and_cancels_on_focus_loss() {
+        let (mut rt, mail) = opened(crate::fixtures::mail_inbox, "fixture-mail");
+        rt.with_window(&mail, |w| {
+            w.window_focus(true);
+            w.frame(0.);
+            w.settle_all();
+            w.frame(0.);
+            let (x, y) = w.find("mail-filter-All").unwrap();
+            w.pointer_down(x, y);
+            w.frame(0.);
+            w.settle_all();
+            w.frame(0.);
+            let wide = w.presented("tab-lens").unwrap().0[2];
+            let (x, y) = w.find("mail-filter-Starred").unwrap();
+            w.pointer_move(x, y);
+            w.frame(0.);
+            // The first dragged frame must already cover the intended drop target.
+            let lens = w.presented("tab-lens").unwrap().0;
+            assert!(lens[2] < wide);
+            assert!((lens[0] + lens[2] * 0.5 - x).abs() < 2.);
+        })
+        .unwrap();
+        rt.frame(0.);
+        assert!(rt.presented("tab-lens").is_none());
+        rt.with_window(&mail, |w| {
+            w.window_focus(false);
+            w.frame(0.);
+            w.settle_all();
+            w.frame(0.);
+            assert!(w.state.lens.is_none());
+            assert!(w.presented("tab-lens").is_none());
+            assert_eq!(
+                w.presented("selection-mail-filters").unwrap().0,
+                w.presented("mail-filter-All").unwrap().0
+            );
+        })
+        .unwrap();
     }
 
     #[test]

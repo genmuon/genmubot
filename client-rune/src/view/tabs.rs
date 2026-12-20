@@ -94,14 +94,15 @@ pub fn choice_on(
     disabled: bool,
     choose: impl Fn(&mut State) + 'static,
 ) -> El {
-    held(key, disabled, choose, |choose| {
+    held(strip, key, disabled, choose, |choose| {
         tab(k, strip, key, name, None, true, selected, disabled, choose)
     })
 }
 
-/// A tab of the main window lifts into glass while held (`lens`). Not on a phone: there a strip
+/// A desktop tab lifts into glass while held (`lens`). Not on a phone: there a strip
 /// stands in pages that scroll, and a finger starting on it is scrolling.
-fn held(
+pub(super) fn held(
+    strip: &str,
     key: &str,
     disabled: bool,
     choose: impl Fn(&mut State) + 'static,
@@ -113,7 +114,7 @@ fn held(
     if disabled || cfg!(any(target_os = "android", target_os = "ios")) {
         tab
     } else {
-        super::lens::hold(tab, key, choose)
+        super::lens::hold(tab, strip, key, choose)
     }
 }
 
@@ -153,7 +154,7 @@ pub fn named(
         .is_some_and(|(at, pointed)| at == strip && pointed == key);
     let open = (selected && !iconic) || hovered;
     let here = (strip.to_owned(), key.to_owned());
-    let tab = held(key, disabled, choose, |choose| {
+    let tab = held(strip, key, disabled, choose, |choose| {
         tab(
             k,
             strip,
@@ -189,7 +190,7 @@ pub(in crate::view) fn compact(
     disabled: bool,
     choose: impl Fn(&mut State) + 'static,
 ) -> El {
-    held(key, disabled, choose, |choose| {
+    held(strip, key, disabled, choose, |choose| {
         tab(
             k,
             strip,
@@ -335,7 +336,7 @@ pub(in crate::view) fn swatch(
     if selected {
         dot = dot.child(rune::icon(k.glyph.check, 14.0).color(k.c.submit_fg));
     }
-    held(key, false, choose, |choose| {
+    held(strip, key, false, choose, |choose| {
         tab_body(
             k,
             strip,
