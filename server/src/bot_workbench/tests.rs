@@ -1504,6 +1504,7 @@ async fn multiple_widget_sources_are_validated_saved_and_reach_the_same_prompt()
         assert_eq!(error.0, StatusCode::BAD_REQUEST);
     }
     body["request_id"] = json!("accepted");
+    let full = body["reply"].clone();
     let sent = send(
         State(a.clone()),
         Path("b".into()),
@@ -1529,9 +1530,11 @@ async fn multiple_widget_sources_are_validated_saved_and_reach_the_same_prompt()
     )
     .await
     .unwrap();
+    let entry = &saved["entries"][0];
+    assert_eq!(entry["widget_reply"], full);
     assert_eq!(
-        saved["entries"][0]["reply"]["sources"][0]["text"],
-        "Deadline B"
+        entry["reply"],
+        json!({"entry":0,"from":"selection","name":"GitHub · Calendar","text":"Change A\n\nDeadline B"})
     );
 }
 

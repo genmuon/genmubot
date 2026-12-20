@@ -3207,13 +3207,7 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                     continue;
                 }
                 let mut body = snapshot.payload();
-                // Older servers reject unknown reply fields. Keep the local snapshot
-                // intact so a failed send still restores its original card.
-                if !crate::capabilities::widget_cards(state)
-                    && let Some(reply) = body.get_mut("reply").and_then(Value::as_object_mut)
-                {
-                    reply.remove("card");
-                }
+                crate::capabilities::adapt_widget_reply(&mut body, &state.boot);
                 let signature = match &origin {
                     SendOrigin::QueuedComposer => {
                         body["queue"] = true.into();
@@ -4980,11 +4974,7 @@ pub(super) fn prepare_chat_from_parts(
                     })
                     .unwrap_or(Value::Null)
             };
-            if let Some(reply) = entry
-                .get("reply")
-                .filter(|value| !value.is_null())
-                .and_then(|value| crate::composition::MessageReply::from_value(value).ok())
-            {
+            if let Ok(Some(reply)) = crate::composition::MessageReply::from_entry(entry) {
                 message["reply"] = reply.value();
             }
             if let Some(mentions) = entry

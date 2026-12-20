@@ -745,6 +745,39 @@ fn widget_drops_adapt_to_the_connected_server_without_losing_the_local_quote() {
 }
 
 #[test]
+fn multiple_widget_sources_survive_sending_and_retry_across_api_3_nodes() {
+    let full = json!({"entry":0, "from":"island", "name":"GitHub", "text":"Change A",
+        "card":{"kind":"github","title":"A","meta":"","target":""},
+        "sources":[{"name":"Calendar","text":"Deadline B",
+            "card":{"kind":"calendar","title":"B","meta":"","target":""}}]});
+    let plain = json!({"entry":0,"from":"selection","name":"GitHub · Calendar","text":"Change A\n\nDeadline B"});
+    for supported in [false, true] {
+        let (mut state, receive, _) = connected();
+        state.boot["node_capabilities"] = json!({"widget_cards":true,"widget_sources":supported});
+        state.composer = TextEdit::new("Compare");
+        let quote = composition::MessageReply::from_value(&full).unwrap();
+        state
+            .composition
+            .set_reply(Conversation::new("alpha", None), Some(quote))
+            .unwrap();
+        state.queue_send();
+        poll(&mut state, 0.0, &mut Tx::default());
+        let Command::Send { body, snapshot, .. } = receive.try_recv().unwrap() else {
+            panic!("expected a send");
+        };
+        let expected = if supported { &full } else { &plain };
+        assert_eq!(&body["reply"], expected);
+        assert_eq!(snapshot.payload()["reply"], full);
+        let mut entry = json!({"id":11,"kind":"user_message","content":"Compare","reply":plain});
+        if supported {
+            entry["widget_reply"] = full.clone();
+        }
+        let retry = composition::SendSnapshot::retry(snapshot.scope.clone(), &entry).unwrap();
+        assert_eq!(&retry.payload()["reply"], expected);
+    }
+}
+
+#[test]
 fn send_receipts_preserve_the_next_selection_and_ime_composition() {
     for (sent, draft, next, at) in [
         ("Done", "Reply", "Reply", 2),

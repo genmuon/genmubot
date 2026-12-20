@@ -103,11 +103,7 @@ impl SendSnapshot {
             .filter(|value| !value.is_null())
             .map(Mentions::from_value)
             .transpose()?;
-        let reply = entry
-            .get("reply")
-            .filter(|value| !value.is_null())
-            .map(MessageReply::from_value)
-            .transpose()?;
+        let reply = MessageReply::from_entry(entry)?;
         let ids = entry["attachments"]
             .as_array()
             .into_iter()

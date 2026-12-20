@@ -2800,7 +2800,14 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
                 forget_replaced_turn(&self.emit, client, &snapshot.scope, task)?;
                 forgot = true;
             }
-            let request = retry_request(&snapshot, &mut self.retries)?;
+            let mut request = retry_request(&snapshot, &mut self.retries)?;
+            if let Some(body) = &mut request.body {
+                let boot = self
+                    .cached_lists
+                    .as_ref()
+                    .map_or(&Value::Null, |lists| &lists.boot);
+                crate::capabilities::adapt_widget_reply(body, boot);
+            }
             Ok(SendPoll::start(
                 &self.poll_pool,
                 client,

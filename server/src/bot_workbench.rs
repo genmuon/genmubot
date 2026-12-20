@@ -453,6 +453,13 @@ fn chat_entries(mut rows: rusqlite::Rows<'_>) -> rusqlite::Result<(Vec<Value>, b
                 .as_str_or_null()?
                 .and_then(|s| serde_json::from_str(s).ok())
                 .unwrap_or_default();
+            // Old peers deserialize reply strictly. Keep the full snapshot beside
+            // that field for new clients, without changing the stored request.
+            if let Some(plain) = widget_card::WidgetSource::selection(&payload["reply"]) {
+                let full = payload["reply"].take();
+                payload["widget_reply"] = full;
+                payload["reply"] = plain;
+            }
         }
         let cursor: i64 = r.get(0)?;
         let kind = r.get_ref(2)?.as_str()?;
@@ -482,6 +489,9 @@ fn chat_entries(mut rows: rusqlite::Rows<'_>) -> rusqlite::Result<(Vec<Value>, b
             entry["event"] = event;
         }
         if kind == "user_message" {
+            if let Some(full) = payload.get("widget_reply") {
+                entry["widget_reply"] = full.clone();
+            }
             if entry["continuation_reason"] == "follow_up" {
                 entry["follow_up_to"] = payload["follow_up"].clone();
             }

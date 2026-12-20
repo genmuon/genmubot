@@ -316,6 +316,14 @@ impl MessageReply {
         reply.validate()?;
         Ok(reply)
     }
+    pub(crate) fn from_entry(entry: &Value) -> Result<Option<Self>, String> {
+        entry
+            .get("widget_reply")
+            .or_else(|| entry.get("reply"))
+            .filter(|value| !value.is_null())
+            .map(Self::from_value)
+            .transpose()
+    }
     pub fn from_value(value: &Value) -> Result<Self, String> {
         let reply: Self =
             serde_json::from_value(value.clone()).map_err(|_| "回复引用信息无效。".to_owned())?;
