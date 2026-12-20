@@ -82,6 +82,11 @@ fn crossing_the_glyph_reveals_only_the_caption_then_the_sheet_survives_the_trip_
         .expect("caption");
     travel(&mut rt, tx, ty);
     assert_eq!(current(&rt.state), [MAIL]);
+    assert!(rt.find(&format!("{INBOX}/face/caption/title")).is_none());
+    assert!(rt.find(&format!("{INBOX}/face/track/extension")).is_none());
+    // Passing back across the retracted label keeps the preview alive.
+    travel(&mut rt, tx - 4., ty);
+    assert_eq!(current(&rt.state), [MAIL]);
     let (px, py) = rt.find("glance-row-fixture-mail-0").unwrap();
     rt.pointer_move(x, y);
     rt.frame(0.01);
@@ -100,6 +105,22 @@ fn crossing_the_glyph_reveals_only_the_caption_then_the_sheet_survives_the_trip_
     assert_eq!(base, rect(&rt, "composer"));
     click(&mut rt, INBOX);
     assert!(is_shown(&rt.state, MAIL));
+}
+
+#[test]
+fn a_space_shortcut_keeps_the_path_back_across_the_hidden_name() {
+    let mut rt = screen(fixtures::shelf, 1180., 780.);
+    rt.update(|s, _| s.owner_bar.push(SPACE.into()));
+    settle(&mut rt);
+    let (x, y) = rt.find("space-entry").unwrap();
+    travel(&mut rt, x, y);
+    let (tx, ty) = rt.find("space-entry/face/caption/title").unwrap();
+    travel(&mut rt, tx, ty);
+    travel(&mut rt, tx - 3., ty);
+    assert_eq!(current(&rt.state), [SPACE]);
+    assert!(rt.find("space-entry/linked-tab").is_some());
+    travel(&mut rt, 900., 400.);
+    assert!(!shown(&rt.state));
 }
 
 #[test]
@@ -151,6 +172,57 @@ fn a_preview_title_opens_the_same_widget_before_and_after_pinning() {
             assert!(!shown(&rt.state));
         }
     }
+}
+
+#[test]
+fn minimizing_an_expanded_card_restores_only_its_own_live_deck() {
+    for (w, h) in [(1180., 780.), (390., 844.)] {
+        let mut rt = screen(fixtures::shelf_compare, w, h);
+        let bot = rt.state.selected.clone();
+        rt.state.composer = TextEdit::new("unfinished reply");
+        click(&mut rt, "glance-expand-fixture-github");
+        assert!(rt.find("return-slot-fixture-mail").is_none());
+        settle(&mut rt);
+        assert!(!shown(&rt.state));
+        click(&mut rt, PULLS);
+        settle(&mut rt);
+        click(&mut rt, "island-minimize-fixture-github");
+        settle(&mut rt);
+        assert_eq!(current(&rt.state), [MAIL, GH]);
+        assert_eq!(bot, rt.state.selected);
+        assert_eq!(rt.state.composer.text, "unfinished reply");
+        assert!(rt.find("glance-row-fixture-github-0").is_some());
+        click(&mut rt, "glance-open-fixture-github");
+        settle(&mut rt);
+        rt.update(|s, _| {
+            s.island_dock.glance.change_view(Some("other"));
+            minimize(s, GH);
+        });
+        assert!(!shown(&rt.state));
+    }
+    let mut rt = screen(fixtures::shelf, 1180., 780.);
+    click(&mut rt, PULLS);
+    settle(&mut rt);
+    click(&mut rt, "island-minimize-fixture-github");
+    settle(&mut rt);
+    assert!(!shown(&rt.state));
+}
+
+#[test]
+fn rear_hover_links_to_its_bookmark_without_moving_the_hit_region() {
+    let mut rt = screen(fixtures::shelf_compare, 1180., 780.);
+    let edge = "glance-front-fixture-mail";
+    let hit = rect(&rt, edge);
+    let front = rect(&rt, "glance-surface");
+    let (x, y) = rt.find(edge).unwrap();
+    travel(&mut rt, x, y);
+    assert!(rt.find(&format!("{INBOX}/linked-tab")).is_some());
+    assert_eq!(rect(&rt, edge), hit);
+    assert_eq!(rect(&rt, "glance-surface"), front);
+    assert!(rect(&rt, "glance-back-glass")[0] < hit[0]);
+    travel(&mut rt, 900., 500.);
+    assert!(rt.find(&format!("{INBOX}/linked-tab")).is_none());
+    assert_eq!(current(&rt.state), [MAIL, GH]);
 }
 
 #[test]

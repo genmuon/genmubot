@@ -33,10 +33,21 @@ pub(crate) struct Glance {
     pins: Vec<String>,
     peek: Option<String>,
     held: bool,
+    rear_hover: Option<String>,
+    // Only the last pane opened from a preview can fold back into that deck.
+    // Keep bookmark ids, never a copy of a mailbox, account or widget payload.
+    expanded: Option<Expanded>,
     stack: Option<String>,
     owner: Option<String>,
     restore_pending: bool,
     pub(in crate::view) dragging: Option<links::DragLink>,
+}
+
+struct Expanded {
+    source: String,
+    pins: Vec<String>,
+    // On narrow windows opening a pane temporarily leaves the conversation.
+    phone_bot: Option<String>,
 }
 
 impl Glance {
@@ -65,6 +76,7 @@ impl Glance {
 
     pub(crate) fn change_view(&mut self, bot: Option<&str>) {
         self.dismiss();
+        self.expanded = None;
         self.dragging = None;
         if self.owner.as_deref() != bot {
             self.owner = bot.map(str::to_owned);
@@ -78,6 +90,7 @@ impl Glance {
 
     fn dismiss(&mut self) {
         self.peek = None;
+        self.rear_hover = None;
         self.stack = None;
         self.held = false;
     }
@@ -287,6 +300,108 @@ pub(super) fn active(s: &State, id: &str) -> bool {
     g.peek.as_deref() == Some(id) || g.pins.iter().any(|p| p == id)
 }
 
+pub(super) fn linked(s: &State) -> Option<String> {
+    let g = &s.island_dock.glance;
+    if g.stack.is_some() {
+        return None;
+    }
+    let mut deck = current(s);
+    if deck.is_empty() {
+        return g
+            .expanded
+            .as_ref()
+            .filter(|v| allowed(s, &v.source) && is_shown(s, links::target(s, &v.source)))
+            .map(|v| v.source.clone());
+    }
+    if deck.len() == 2 && deck.first() == g.rear_hover.as_ref() {
+        deck.pop();
+    }
+    deck.pop()
+}
+
+pub(super) fn hovering(s: &State, id: &str) -> bool {
+    let g = &s.island_dock.glance;
+    !g.held && g.peek.as_deref() == Some(id)
+}
+
+pub(super) const FLOW: rune::Curve =
+    rune::Curve::tween(0.34, rune::Easing::cubic(0.22, 0.74, 0.24, 1.0));
+
+pub(super) fn expanding(s: &State, id: &str) -> bool {
+    s.island_dock
+        .glance
+        .expanded
+        .as_ref()
+        .is_some_and(|v| links::target(s, &v.source) == id)
+}
+
+// A hidden rear card belongs to the open pane. It has not been closed, so
+// its glyph must not fly across the front card on the way back to the rail.
+pub(super) fn parked(s: &State, id: &str) -> bool {
+    s.island_dock
+        .glance
+        .expanded
+        .as_ref()
+        .is_some_and(|v| v.pins.iter().any(|pin| pin == id))
+}
+
+pub(in crate::view) fn toolbar(s: &State, id: &str, tools: El) -> El {
+    if s.motion.reduced_motion() || !expanding(s, id) {
+        return tools;
+    }
+    const APPEAR: &[rune::Beat] = &[
+        rune::Beat::new(0.).opacity(0.).translate(0., -5.),
+        rune::Beat::new(0.10).opacity(0.).translate(0., -5.),
+        rune::Beat::new(0.32).easing(rune::Easing::EASE_OUT),
+    ];
+    tools.sequence(rune::Sequence::new(APPEAR))
+}
+
+pub(in crate::view) fn list_arrival(s: &State, id: &str, list: El) -> El {
+    if s.motion.reduced_motion() || !expanding(s, id) {
+        return list;
+    }
+    // Make room for the controls as they appear. Keep the scroller at its
+    // final width throughout, including on a phone with larger type.
+    const ARRIVE: &[rune::Beat] = &[
+        rune::Beat::new(0.).translate(0., -60.),
+        rune::Beat::new(0.24).easing(rune::Easing::EASE_OUT),
+    ];
+    list.sequence(rune::Sequence::new(ARRIVE))
+}
+
+// A common top-aligned canvas keeps titles and list rows at their normal
+// sizes. Rune interpolates the visible clip independently of that canvas.
+pub(super) fn flight(s: &State, id: &str, face: El, content: El, height: f32, preview: bool) -> El {
+    let pane = links::target(s, id);
+    if s.motion.reduced_motion() || (preview && is_shown(s, pane)) {
+        return face.child(content);
+    }
+    let key = format!("widget-flow-{:?}-{pane}", s.backend_session);
+    let canvas = col()
+        .absolute(0., 0.)
+        .w_full()
+        .h(s.island_dock.space.get().height)
+        .child(col().h(height).w_full().child(content))
+        .matched(format!("{key}-content"))
+        .matched_crop()
+        .matched_motion(FLOW);
+    let canvas = if narrow(s) {
+        canvas.matched_in_place()
+    } else {
+        canvas
+    };
+    face.child(
+        el().w_full()
+            .h_full()
+            .clip_rounded(crate::theme::radius::LG)
+            .child(canvas),
+    )
+    .matched(key)
+    .matched_crop()
+    .matched_motion(FLOW)
+}
+
 pub(super) fn has_folders(s: &State) -> bool {
     s.island_dock
         .glance
@@ -394,6 +509,7 @@ pub(super) fn enter(s: &mut State, id: &str, held: bool) {
     }
     let g = &mut s.island_dock.glance;
     g.stack = None;
+    g.rear_hover = None;
     // Only reorder the live pair. Looking at a card never rewrites a saved combination.
     if g.pins.len() == 2 && g.pins[0] == id {
         g.pins.swap(0, 1);
@@ -411,6 +527,7 @@ pub(super) fn leave(s: &mut State, tx: &rune::Tx) {
     if !g.held
         && g.peek.is_some()
         && !tx.is_hovered("widget-glance")
+        && !tx.is_hovered("glance-crossing")
         && !tx.is_hovered(&key(g.peek.as_ref().unwrap()))
         && !(g.peek.as_deref() == Some(SPACE) && tx.is_hovered("space-entry"))
         && s.chat_carry.is_none()
@@ -440,6 +557,22 @@ pub(super) fn expand(s: &mut State, id: &str) {
         return;
     }
     let target = link(s, id).map(|v| v.target.clone());
+    let pane = links::target(s, id).to_owned();
+    let origin = if is_shown(s, &pane) {
+        s.island_dock
+            .glance
+            .expanded
+            .take()
+            .filter(|v| v.source == id)
+    } else if current(s).last().is_some_and(|front| front == id) {
+        Some(Expanded {
+            source: id.to_owned(),
+            pins: active_pins(s),
+            phone_bot: if narrow(s) { s.selected.clone() } else { None },
+        })
+    } else {
+        None
+    };
     let g = &mut s.island_dock.glance;
     g.dismiss();
     g.pins.clear();
@@ -450,4 +583,32 @@ pub(super) fn expand(s: &mut State, id: &str) {
     } else {
         super::show(s, id);
     }
+    // A phone leaves the conversation as part of opening a pane.
+    s.island_dock.glance.expanded = origin.filter(|_| is_shown(s, &pane));
+}
+
+pub(super) fn fold(s: &mut State, pane: &str) {
+    if !expanding(s, pane) {
+        return;
+    }
+    let Some(Expanded {
+        source: id,
+        mut pins,
+        phone_bot,
+    }) = s.island_dock.glance.expanded.take()
+    else {
+        return;
+    };
+    if !s.ready || shown(s) || !allowed(s, &id) {
+        return;
+    }
+    if let Some(bot) = phone_bot {
+        if s.selected.is_some() || !s.bots.iter().any(|b| b["id"] == bot) {
+            return;
+        }
+        s.select_bot(bot);
+    }
+    pins.retain(|pin| allowed(s, pin));
+    s.island_dock.glance.pins = pins;
+    enter(s, &id, true);
 }

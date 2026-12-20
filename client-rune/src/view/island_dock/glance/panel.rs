@@ -241,7 +241,14 @@ fn line(s: &State, k: &Kit, id: &str, index: usize, entry: rows::Row) -> El {
     line
 }
 
-fn card(s: &State, k: &Kit, b: &Bookmark<'_>, paired: bool, entries: Vec<rows::Row>) -> El {
+fn card(
+    s: &State,
+    k: &Kit,
+    b: &Bookmark<'_>,
+    paired: bool,
+    entries: Vec<rows::Row>,
+    height: f32,
+) -> El {
     let mut body = col()
         .px(PAD)
         .pb(4.0)
@@ -285,27 +292,58 @@ fn card(s: &State, k: &Kit, b: &Bookmark<'_>, paired: bool, entries: Vec<rows::R
         .child(theme::hairline(k))
         .child(body.grow(1.0))
         .transition(enter);
-    let content = col().min_h(0.0).clip_rounded(radius::LG).child(face);
-    // In-chat scroll bounds cut off outer shadows. Elsewhere clip only the contents.
-    let panel = if narrow(s) && s.selected.is_some() {
-        content
-    } else {
-        col().child(content.grow(1.0))
-    };
-    let panel = panel
-        .key("glance-surface")
-        .grow(1.0)
-        .w_full()
+    let content = col()
         .min_h(0.0)
-        .min_w(0.0)
-        .children(return_origin(s, b.id, true));
-    theme::surface(panel, s, k, 128 + u32::from(paired))
+        .grow(1.)
+        .clip_rounded(radius::LG)
+        .child(face);
+    // Tuck the right rim under the rail, mirroring the rail's own left inset.
+    // Only trim the meeting edge. Leave room on the left for the outer shadow.
+    let joined = !narrow(s) && !columns(s).is_empty();
+    let inset = if joined { 3. } else { 0. };
+    let panel = col().mr(-inset).pr(inset).grow(1.).min_h(0.).min_w(0.);
+    let surface = theme::surface(panel, s, k, 128 + u32::from(paired))
         .radius(radius::LG)
+        .transition(Transition::none());
+    // A tall draft or keyboard can shrink the sheet below its preferred height.
+    // Keep the list's own scroll viewport inside the space the chat gave it.
+    let height = if narrow(s) && s.selected.is_some() {
+        rune::memo::layout_size("glance-surface").map_or(height, |size| height.min(size[1]))
+    } else {
+        height
+    };
+    let card = flight(s, b.id, surface, content, height, true);
+    let card = if joined {
+        col()
+            .ml(-40.)
+            .pl(40.)
+            .clip_x()
+            .grow(1.)
+            .min_h(0.)
+            .child(card)
+    } else {
+        card
+    };
+    col()
+        .key("glance-surface")
+        .grow(1.)
+        .w_full()
+        .min_h(0.)
+        .min_w(0.)
         .transition(Transition::none())
+        .child(card)
+        .children(return_origin(s, b.id, true))
 }
 
 fn rear_card(s: &State, k: &Kit, b: &Bookmark<'_>, edge: f32) -> El {
     let id = b.id.to_owned();
+    let hover = id.clone();
+    let lifted = s.island_dock.glance.rear_hover.as_deref() == Some(b.id);
+    let spread = if lifted && !narrow(s) && !s.motion.reduced_motion() {
+        5.0
+    } else {
+        0.0
+    };
     // Only the exposed strip is a button. The name stays available to screen readers.
     let tab = el()
         .key(format!("glance-front-{id}"))
@@ -314,22 +352,44 @@ fn rear_card(s: &State, k: &Kit, b: &Bookmark<'_>, edge: f32) -> El {
         .focusable(true)
         .w(edge)
         .h_full()
-        .hover(theme::hover_fill(k))
         .press(k.c.pressed)
+        .on_hover_change(move |s: &mut State, inside, tx| {
+            if narrow(s) {
+                return;
+            }
+            let rear = &mut s.island_dock.glance.rear_hover;
+            if inside {
+                *rear = Some(hover.clone());
+            } else if rear.as_ref() == Some(&hover) {
+                *rear = None;
+            }
+            tx.animated();
+        })
         .on_press(move |s: &mut State, tx: &mut rune::Tx| {
             enter(s, &id, true);
             if tx.focus_visible() {
                 tx.focus(format!("glance-open-{id}"), true);
             }
         });
-    let back = col()
+    let glass = theme::surface(el(), s, k, 128)
+        .key("glance-back-glass")
+        .pin(Some(-spread), Some(0.), Some(0.), Some(0.))
+        .animated_changes()
+        .frame_motion(Spring::from_motion(0.22, 0.14))
+        .radius(radius::LG)
+        .inert()
+        .a11y_hidden()
+        .children(lifted.then(|| {
+            el().pin(Some(0.), Some(0.), Some(0.), Some(0.))
+                .radius(radius::LG)
+                .fill(k.c.bg_accent.alpha(0.12))
+        }));
+    col()
         .key(format!("glance-rear-{}", b.id))
         .pin(Some(0.0), Some(6.0), Some(edge), Some(6.0))
-        .clip_rounded(radius::LG)
+        .child(glass)
         .child(theme::focus_ring(k, tab, radius::LG))
-        .children(return_origin(s, b.id, true));
-    theme::surface(back, s, k, 128)
-        .radius(radius::LG)
+        .children(return_origin(s, b.id, true))
         .transition(Transition::none())
 }
 
@@ -481,10 +541,26 @@ fn content(s: &State, k: &Kit, max: f32) -> Option<(El, f32)> {
         let b = links::entry(s, front)?;
         let entries = rows::list(s, front, 3);
         let height = (HEAD + (LINE + 1.0) * entries.len().max(1) as f32 + 6.0).min(max);
-        pane = pane.child(card(s, k, &b, !rest.is_empty(), entries));
+        pane = pane.child(card(s, k, &b, !rest.is_empty(), entries, height));
         height
     };
-    Some((pane.h(h), h))
+    let enter = if narrow(s)
+        || g.held
+        || g.stack.is_some()
+        || !g.pins.is_empty()
+        || s.motion.reduced_motion()
+    {
+        Transition::none()
+    } else {
+        Transition::asymmetric(Transition::reveal(rune::Edge::Trailing), Transition::none())
+    };
+    Some((
+        pane.h(h).transition(enter).transition_motion(
+            rune::Curve::tween(0.25, rune::Easing::EASE_OUT),
+            rune::Anim::INSTANT,
+        ),
+        h,
+    ))
 }
 
 /// In the conversation both controls participate in layout. A change to the

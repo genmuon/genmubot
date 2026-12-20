@@ -1999,6 +1999,9 @@ pub(super) fn pane(s: &State, k: &Kit) -> El {
             .map_or_else(|| tr("资料空间"), |(_, name)| name.clone()),
     };
     let mut header = header("space-header");
+    if inside.is_none() && !deep {
+        header = header.children(super::island_dock::heading_mark(s, k, BOOKMARK));
+    }
     // Inside a folder the title is the way back; the trash and a folder's permissions are not
     // folders, and keep the arrow.
     if inside.is_some() {

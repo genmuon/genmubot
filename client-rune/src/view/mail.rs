@@ -520,7 +520,9 @@ pub(super) fn widget(state: &State, k: &Kit, id: &str, [width, height]: [f32; 2]
     view.docked = true;
     let header = super::island_dock::drag_header(state, head(&view, k, id), id);
     let island = id.to_owned();
-    let mut tools = signed_in(&view).then(|| list_tools(&view, k, width).px(12.0).pt(4.0));
+    let mut tools = signed_in(&view).then(|| {
+        super::island_dock::glance::toolbar(state, id, list_tools(&view, k, width).px(12.0).pt(4.0))
+    });
     // Multi-select can grow to several rows. Keep the whole pane scrollable then,
     // and when the user stacks the mailbox in a very short space.
     let pinned = height >= 260.0 && view.mail.mailbox().is_some_and(|b| !b.selecting);
@@ -539,6 +541,11 @@ pub(super) fn widget(state: &State, k: &Kit, id: &str, [width, height]: [f32; 2]
         .children(tools)
         .child(panel_body(&view, k).px(12.0).pt(gap).pb(12.0));
     let body = super::parts::bare_scrollbar(k, body);
+    let body = if fixed.is_some() {
+        super::island_dock::glance::list_arrival(state, id, body)
+    } else {
+        body
+    };
     let target = id.to_owned();
     let scope = view.mail.scope();
     col()
@@ -970,16 +977,18 @@ fn head(s: &View<'_>, k: &Kit, id: &str) -> El {
         .pr(6.0)
         .gap(2.0)
         .center_y();
-    head = head.child(
-        text(name.to_owned())
-            .role("heading")
-            .font(crate::theme::font(k, 15.0, 600.0))
-            .color(k.c.text_base)
-            .help(name.to_owned())
-            .truncate()
-            .grow(1.0)
-            .min_w(0.0),
-    );
+    head = head
+        .children(super::island_dock::heading_mark(s, k, id))
+        .child(
+            text(name.to_owned())
+                .role("heading")
+                .font(crate::theme::font(k, 15.0, 600.0))
+                .color(k.c.text_base)
+                .help(name.to_owned())
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0),
+        );
     if signed_in(s) {
         if !desktop && !compact {
             head = head.child(tool(

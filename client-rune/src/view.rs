@@ -830,24 +830,22 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .pr(if list_only { 0.0 } else { 10.0 })
         .pt(if list_only { 0.0 } else { 10.0 })
         .pb(10.0);
-    if let Some(panels) = island_dock::panels(
-        s,
-        &k,
-        narrow,
+    let widget_top = narrow_shelf_top + 36.0;
+    let phone_size = [
         if list_only {
             width
         } else {
             (width - 20.0).max(0.0)
         },
-    )
-    .filter(|_| !stage_alone)
-    {
+        height - widget_top - island_dock::TAB_FLOOR,
+    ];
+    if let Some(panels) = island_dock::panels(s, &k, narrow, phone_size).filter(|_| !stage_alone) {
         let (top, bottom) = if narrow {
             // Off the Bot list, the widget bookmarks run along the top.
             let top = if on_bots_tab {
                 narrow_title_inset
             } else {
-                narrow_shelf_top + 36.0
+                widget_top
             };
             (top, island_dock::TAB_FLOOR)
         } else {

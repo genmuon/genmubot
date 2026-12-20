@@ -405,7 +405,7 @@ fn widget_pane(s: &State, k: &Kit, id: &str, size: [f32; 2]) -> El {
     }
 }
 
-pub(super) fn panels(s: &State, k: &Kit, narrow: bool, width: f32) -> Option<El> {
+pub(super) fn panels(s: &State, k: &Kit, narrow: bool, phone_size: [f32; 2]) -> Option<El> {
     let columns = columns(s);
     if columns.is_empty() {
         return (narrow && s.selected.is_none() && detached(s, BOT)).then(|| {
@@ -424,7 +424,7 @@ pub(super) fn panels(s: &State, k: &Kit, narrow: bool, width: f32) -> Option<El>
     let mut dock = row().key("island-dock").gap(PANEL_GAP).h_full().min_h(0.0);
     for (index, column) in columns.into_iter().enumerate() {
         let pane_width = if narrow {
-            width
+            phone_size[0]
         } else if index == 0 {
             space.primary
         } else {
@@ -432,6 +432,7 @@ pub(super) fn panels(s: &State, k: &Kit, narrow: bool, width: f32) -> Option<El>
         };
         let mut lane = col()
             .key(format!("island-column-{index}"))
+            .transition(Transition::none())
             .w(pane_width)
             .h_full()
             .min_h(0.0)
@@ -451,12 +452,24 @@ pub(super) fn panels(s: &State, k: &Kit, narrow: bool, width: f32) -> Option<El>
             let pane = if id == BOT {
                 super::sidebar(s, k, narrow, pane_width)
             } else {
-                crate::theme::surface(
-                    widget_pane(s, k, id, [pane_width, pane_height.unwrap_or(space.height)]),
-                    s,
-                    k,
-                    glass,
-                )
+                let content =
+                    widget_pane(s, k, id, [pane_width, pane_height.unwrap_or(space.height)]);
+                if glance::expanding(s, id) {
+                    let face = crate::theme::surface(col(), s, k, glass)
+                        .w_full()
+                        .h_full()
+                        .min_h(0.0);
+                    glance::flight(
+                        s,
+                        id,
+                        face,
+                        content,
+                        pane_height.unwrap_or(phone_size[1]),
+                        false,
+                    )
+                } else {
+                    crate::theme::surface(content, s, k, glass)
+                }
             };
             let cell = col().key(format!("island-pane-{id}")).min_h(MIN_HEIGHT);
             let cell = if embedded {
@@ -468,6 +481,11 @@ pub(super) fn panels(s: &State, k: &Kit, narrow: bool, width: f32) -> Option<El>
                 cell.grow(1.0).child(pane.instant_entrances()).transition(
                     super::motion::page_enter(if id == BOT { -12.0 } else { 12.0 }, 0.0),
                 )
+            };
+            let cell = if glance::expanding(s, id) {
+                cell.transition(Transition::none())
+            } else {
+                cell
             };
             let cell = cell.children(return_origin(s, id, false));
             lane = lane.child(gesture::lift(s, id, cell));
@@ -570,6 +588,7 @@ pub(super) fn minimize(s: &mut State, id: &str) {
     }
     s.island_dock.layout.remove(id);
     s.island_dock.feedback.remove(id);
+    glance::fold(s, id);
 }
 
 pub(crate) fn covers_content(s: &State) -> bool {
@@ -1314,6 +1333,13 @@ fn move_bookmark(s: &mut State, id: &str, offset: isize) {
     s.island_dock.order = order;
 }
 
+pub(super) fn heading_mark(s: &State, k: &Kit, id: &str) -> Option<El> {
+    if detached(s, id) {
+        return None;
+    }
+    pane_bookmark(s, id).map(|item| bookmark_mark(s, k, &item, 16.0).mr(4.0).a11y_hidden())
+}
+
 fn bookmark_mark(_s: &State, k: &Kit, item: &Bookmark<'_>, size: f32) -> El {
     match item.id {
         id if id == SPACE
@@ -1447,6 +1473,31 @@ fn desktop_mark(
     }
 }
 
+// Two inward curves join the active bookmark to the card on its left.
+fn linked_tab(k: &Kit) -> El {
+    let tip = RAIL - 3.0;
+    let path = rune::Path::new()
+        .move_to([0., 0.])
+        .cubic_to([0., 6.], [3., 8.], [9., 8.])
+        .line_to([tip - 10., 8.])
+        .cubic_to([tip - 3., 8.], [tip, 11.], [tip, 18.])
+        .line_to([tip, 22.])
+        .cubic_to([tip, 29.], [tip - 3., 32.], [tip - 10., 32.])
+        .line_to([9., 32.])
+        .cubic_to([3., 32.], [0., 34.], [0., 40.])
+        .close();
+    rune::canvas(rune::Shape::new().fill_path(&path, k.c.bg_accent.alpha(0.17)))
+        .key("linked-tab")
+        .absolute(0., -4.)
+        .size(RAIL, STEP + 8.)
+        .paint_order(-1)
+        .inert()
+        .a11y_hidden()
+        .matched("active-glance-tab")
+        .matched_in_place()
+        .matched_motion(TAB_GLIDE)
+}
+
 fn tab_close() -> Spring {
     Spring::from_motion(0.21, 0.08)
 }
@@ -1489,7 +1540,7 @@ fn return_origin(s: &State, id: &str, preview: bool) -> Option<El> {
 }
 
 fn returning(s: &State, id: &str, mark: El, open: bool) -> El {
-    if s.motion.reduced_motion() {
+    if s.motion.reduced_motion() || glance::parked(s, id) {
         return mark;
     }
     if open {
@@ -1536,7 +1587,10 @@ pub(super) fn rail_key(
         mark
     };
     let active = expanded_tab(s);
-    let expanded = active == Some(key);
+    let source = key
+        .strip_prefix("island-bookmark-")
+        .or((key == "space-entry").then_some(SPACE));
+    let expanded = active == Some(key) && !source.is_some_and(|id| glance::hovering(s, id));
     let style = font(k, 12.0, 500.0);
     // Only shape the active name. The rail always owns the icon and status.
     let reach = if expanded {
@@ -1575,10 +1629,7 @@ pub(super) fn rail_key(
         .fade_last(0.01)
         .springs(rune::SpringPair::new(open, close))
     };
-    let caption_id = key
-        .strip_prefix("island-bookmark-")
-        .or((key == "space-entry").then_some(SPACE))
-        .map(str::to_owned);
+    let caption_id = source.map(str::to_owned);
     let join = RAIL - TAB_OVERLAP;
     let face = row()
         .key("face")
@@ -1711,6 +1762,11 @@ pub(super) fn rail_key(
         .radius(crate::theme::radius::MD)
         .press(k.c.pressed)
         .child(face);
+    let button = if key == "space-entry" && glance::linked(s).as_deref() == Some(SPACE) {
+        button.child(linked_tab(k))
+    } else {
+        button
+    };
     crate::theme::focus_ring(k, button, crate::theme::radius::MD)
 }
 
@@ -1734,7 +1790,7 @@ fn preview_gestures(key: El, id: &str, preview: fn(&mut State, &str)) -> El {
 }
 
 /// Space keeps its normal drag behaviour when pinned beside the account shortcuts.
-pub(super) fn bookmark_button(s: &State, k: &Kit, key: El, id: &str) -> El {
+pub(super) fn bookmark_button(s: &State, k: &Kit, key: El, id: &str, name: &str) -> El {
     let open = id.to_owned();
     let mut key = key.on_press(move |s: &mut State, tx: &mut rune::Tx| {
         if !gesture::ends_drag(s, &open, tx) {
@@ -1747,12 +1803,31 @@ pub(super) fn bookmark_button(s: &State, k: &Kit, key: El, id: &str) -> El {
             key = key.on_secondary_press(|s: &mut State, at, _| open_menu(s, SPACE, Some(at)));
         }
     }
-    if narrow(s) || glance::link(s, id).is_some() {
+    if narrow(s) {
         return key;
+    }
+    // Keep the crossing hover-only so the retracted name can't take a click
+    // from chat. This also follows Space into the owner shortcuts.
+    let crossing = glance::hovering(s, id).then(|| {
+        let (w, _) = rune::text::measure(name, &[], font(k, 12.0, 500.0), None);
+        el().key("glance-crossing")
+            .absolute(RAIL, 0.)
+            .size(w.ceil().min(MAX_LABEL) + 2. * LABEL_PAD, STEP)
+            .a11y_hidden()
+            .wheel_passes_below()
+            .on_hover_change(|s: &mut State, inside, tx| {
+                if !inside {
+                    glance::leave(s, tx);
+                }
+            })
+    });
+    let slot = |key| row().self_start().child(key).children(crossing);
+    if glance::link(s, id).is_some() {
+        return slot(key);
     }
     let tab = gesture::bind(s, key, id, true);
     if !gesture::carried(s, id) {
-        return tab;
+        return slot(tab);
     }
     let tab = tab.fill(crate::theme::sheet(s, k));
     gesture::lift(
@@ -1810,6 +1885,7 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
     } else {
         col().key("island-bookmarks").pt(4.0)
     };
+    let linked = if narrow { None } else { glance::linked(s) };
     for item in &visible {
         let id = item.id.to_owned();
         let key_name = if id == BOT {
@@ -1919,7 +1995,13 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
             )
         }
         .label(spoken);
-        if open {
+        if !narrow
+            && linked
+                .as_deref()
+                .is_some_and(|front| front == id || members.iter().any(|member| member == front))
+        {
+            key = key.child(linked_tab(k));
+        } else if open {
             if narrow {
                 key = key.fill(k.c.bg_accent.alpha(0.12));
             } else {
@@ -1951,8 +2033,7 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
         if !scrolling && !narrow {
             key = key.wheel_passes_below();
         }
-        let key = bookmark_button(s, k, key, &id);
-        list = list.child(key);
+        list = list.child(bookmark_button(s, k, key, &id, &item.name));
     }
     if narrow {
         let add = icon_button(
@@ -1963,7 +2044,7 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
             k,
             open_new_widget,
         );
-        return row()
+        let strip = row()
             .key("island-shelf")
             .role("toolbar")
             .label(tr("挂件"))
@@ -1982,6 +2063,14 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
                     .instant_entrances(),
             )
             .child(add.instant_entrances());
+        return if s.motion.reduced_motion() {
+            strip
+        } else {
+            strip
+                .matched(format!("phone-bookmarks-{:?}", s.backend_session))
+                .matched_crop()
+                .matched_motion(glance::FLOW)
+        };
     }
 
     let add = rail_key(
@@ -2082,6 +2171,7 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
         .role("toolbar")
         .label(tr("挂件"))
         .size(RAIL, h)
+        .frame_motion(glance::FLOW)
         .child(glass)
         .child(list)
         .children(footer)

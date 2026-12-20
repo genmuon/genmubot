@@ -1062,11 +1062,20 @@ pub(super) fn body(
     // Leave at least a row below the controls, even when panes are stacked. GitHub
     // has two rows of controls. In a short pane everything can scroll out of the way.
     let minimum = if app(kind) == "github" { 210.0 } else { 166.0 };
-    let page = col().w_full().gap(8.0).child(tools);
+    let page = col()
+        .w_full()
+        .gap(8.0)
+        .child(super::island_dock::glance::toolbar(s, id, tools));
     if height < minimum {
         scroll(page.child(content))
     } else {
-        page.grow(1.0).min_h(0.0).child(scroll(content))
+        let list = scroll(content);
+        let list = if app(kind) == "github" {
+            super::island_dock::glance::list_arrival(s, id, list)
+        } else {
+            list
+        };
+        page.grow(1.0).min_h(0.0).child(list)
     }
 }
 

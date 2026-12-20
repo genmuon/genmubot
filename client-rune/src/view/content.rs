@@ -356,7 +356,7 @@ fn pane(s: &State, k: &Kit, placement: Option<(&str, [f32; 2])>) -> El {
     let key_size = super::widget::header_key_size(s);
     // A widget's pane keeps the dock's own bar; a file reads as every reading card does.
     let header = match widget {
-        Some(_) => row()
+        Some(id) => row()
             .key("content-header")
             .min_h(36.0)
             .pl(12.0)
@@ -372,6 +372,7 @@ fn pane(s: &State, k: &Kit, placement: Option<(&str, [f32; 2])>) -> El {
                     .min_w(0.0)
                     .gap(4.0)
                     .center_y()
+                    .children(super::island_dock::heading_mark(s, k, id))
                     .child(
                         text(title.clone())
                             .key("widget-heading")
