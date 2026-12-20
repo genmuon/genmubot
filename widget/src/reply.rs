@@ -610,13 +610,15 @@ pub fn card_name(root: &Value) -> String {
         {
             return Some(label.to_owned());
         }
-        // Find the first readable part without ever projecting an input's value.
-        if node["t"] == "input" {
-            return None;
-        }
         let children = list(&node["c"]);
         if !children.is_empty() {
             return children.iter().find_map(first);
+        }
+        // The Markdown fallback also contains field values and raw link targets.
+        // A shortcut without a label can use the next readable part instead.
+        let kind = node["t"].as_str().unwrap_or_default();
+        if FIELDS.contains(&kind) || matches!(kind, "link" | "image") {
+            return None;
         }
         markdown(node)
             .lines()
@@ -1375,6 +1377,10 @@ mod tests {
         assert!(card_titles("Inline `genmubot-card`").next().is_none());
         let field = json!({"t":"input","p":{"key":"note","value":"Private"}});
         assert_eq!(card_name(&field), "");
+        for kind in ["slider", "filter", "link", "image"] {
+            let item = json!({"t":kind, "p":{"key":"rate", "value":45, "src":"https://example.org", "url":"https://example.org"}});
+            assert_eq!(card_name(&item), "");
+        }
         let form = json!({"t":"stack","c":[field,{"t":"text","p":{"value":"**Estimate**"}}, {"t":"slider","p":{"label":"Amount"}}]});
         assert_eq!(card_name(&form), "Estimate");
     }

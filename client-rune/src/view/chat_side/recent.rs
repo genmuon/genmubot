@@ -4,7 +4,7 @@ use super::*;
 use crate::view::{changes, conversation, list_row, stage, timeline};
 use genmubot_widget::reply::RECENT_CARDS;
 
-pub(super) fn sync(s: &mut State) -> bool {
+pub(in crate::view) fn sync(s: &mut State) -> bool {
     let Some(bot) = s
         .selected
         .as_deref()
@@ -26,7 +26,15 @@ pub(super) fn sync(s: &mut State) -> bool {
     true
 }
 
-pub(super) fn section(s: &State, k: &Kit) -> Option<El> {
+pub(in crate::view) fn has_cards(s: &State, bot: &str) -> bool {
+    s.panel_cache
+        .get(&crate::model::recent_cards_path(bot))
+        .and_then(|page| page["cards"].as_array())
+        .is_some_and(|items| !items.is_empty())
+}
+
+/// The compact thread drawer sizes its scroll area from its contents.
+pub(in crate::view) fn section(s: &State, k: &Kit) -> Option<(El, f32)> {
     let bot = s.selected.as_deref()?;
     let page = s.panel_cache.get(&crate::model::recent_cards_path(bot))?;
     let items = page["cards"].as_array()?;
@@ -39,13 +47,14 @@ pub(super) fn section(s: &State, k: &Kit) -> Option<El> {
         .color(k.c.text_weak);
     let (head, open) = fold(s, k, "chat-side-recent", tr("近期交互"), count, true);
     if !open {
-        return Some(head);
+        return Some((head, 24.));
     }
     let show_source = items
         .iter()
         .any(|item| item.str_nonempty("thread") != s.thread.as_deref());
     let choices = show_source.then(|| conversation::conversation_choices(s, bot));
     let mut rows = Vec::with_capacity(items.len());
+    let mut total = 24. + 4. + (items.len() - 1) as f32; // heading, gap and hairlines
     for item in items {
         let entry_id = item["entry_id"].as_i64()?;
         let ordinal = item["ordinal"].as_u64()? as usize;
@@ -88,6 +97,7 @@ pub(super) fn section(s: &State, k: &Kit) -> Option<El> {
             .max_lines(1)
             .truncate();
         let height = if source.is_some() { 40. } else { 32. };
+        total += height;
         let name = if let Some(source) = source {
             col().gap(2.).child(title).child(
                 row()
@@ -130,6 +140,9 @@ pub(super) fn section(s: &State, k: &Kit) -> Option<El> {
                 if !s.ready || s.busy || s.selected.as_deref() != Some(hit.bot_id.as_str()) {
                     return;
                 }
+                if s.panel.as_deref() == Some(conversation::THREAD_MENU) {
+                    crate::view::panels::close(s);
+                }
                 stage::close(s);
                 close_overlay(s);
                 if s.thread == hit.thread
@@ -146,11 +159,12 @@ pub(super) fn section(s: &State, k: &Kit) -> Option<El> {
             });
         rows.push(list_row::boxed(k, button));
     }
-    Some(
+    Some((
         col().gap(4.).child(head).child(
             crate::view::panels::list(k, rows)
                 .role("list")
                 .clip_rounded(crate::theme::radius::MD),
         ),
-    )
+        total,
+    ))
 }

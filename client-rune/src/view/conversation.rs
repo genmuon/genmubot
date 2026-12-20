@@ -182,7 +182,15 @@ fn navigation_header(
     header
         .children(virtual_browser_pill(s, k, bot_id, narrow))
         .on_drawn_layout_tx(|s: &mut State, _, tx| {
-            let changed = sync_dev_context(s) | super::chat_side::sync_bookmarks(s);
+            // A member with only the shared chat has no selector until a card exists.
+            let compact = s.panel.as_deref() == Some(THREAD_MENU)
+                || (s.chat_only()
+                    && s.private_thread.is_none()
+                    && s.threads.is_empty()
+                    && !s.messages.is_empty());
+            let changed = sync_dev_context(s)
+                | super::chat_side::sync_bookmarks(s)
+                | (compact && super::chat_side::recent::sync(s));
             if !changed {
                 tx.live_only();
             }
@@ -205,7 +213,7 @@ fn chat_tools(
     let name = bot.and_then(|b| b["name"].as_str()).unwrap_or("Bot");
     let (title, context, can_switch, pending) = heading(s, bot_id, bot, name);
     let list_only = narrow || (s.chat_only() && !team_developer && !s.chat_side);
-    if !room && (can_switch || !list_only) {
+    if !room && (can_switch || !list_only || super::chat_side::recent::has_cards(s, bot_id)) {
         let open = if list_only {
             s.panel.as_deref() == Some(THREAD_MENU)
         } else {
@@ -217,7 +225,9 @@ fn chat_tools(
         if !open && let Some(badge) = super::sidebar::approval_badge(pending, k) {
             keys.push(badge.key("thread-pending-badge"));
         }
-        let label = tr(if list_only {
+        let label = tr(if list_only && !can_switch {
+            "近期交互"
+        } else if list_only {
             "切换对话"
         } else if open {
             "收起这段对话"
@@ -233,6 +243,7 @@ fn chat_tools(
                 k,
                 move |s| {
                     if list_only {
+                        s.replies.recent_read = None;
                         open_panel(s, THREAD_MENU, None);
                     } else {
                         super::chat_side::toggle(s);

@@ -8,7 +8,7 @@ use super::*;
 use crate::presentation::Step;
 use std::collections::HashSet;
 
-mod recent;
+pub(super) mod recent;
 
 pub(super) const WIDTH: f32 = 280.0;
 const DEV_TAB_WIDTH: f32 = 460.0;
@@ -609,7 +609,7 @@ fn overview(s: &State, k: &Kit, bot: Option<&Value>) -> El {
                 tx.live_only();
             }
         })
-        .children(recent::section(s, k));
+        .children(recent::section(s, k).map(|(section, _)| section));
     if let Some(bookmarks) = bookmarks_section(s, k) {
         body = body.child(bookmarks);
     }
@@ -1458,8 +1458,8 @@ fn grips(s: &State, k: &Kit, room: f32, zoom: f32) -> [El; 3] {
     [grip([-1, 0]), grip([0, 1]), grip([-1, 1])]
 }
 
-/// A narrow window or a member without Bot settings opens just the conversations
-/// at the right edge. The choices and their actions are the desktop selector's menu.
+/// On narrow screens and for members without Bot settings, recent cards
+/// follow the conversation choices in the same scroll area.
 pub(super) const THREAD_HEADER: f32 = 44.0;
 
 pub(super) fn thread_drawer(s: &State, k: &Kit, list: El) -> El {

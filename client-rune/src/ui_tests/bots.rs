@@ -1536,6 +1536,37 @@ fn the_corner_sits_under_windows_caption_keys_and_by_a_mac_s_traffic_lights() {
 }
 
 #[test]
+fn recent_cards_share_the_phone_and_member_drawer_and_dismiss_it_on_jump() {
+    let mut phone = open_rt((390., 844.), fixtures::recent_cards);
+    phone.tap_key("chat-side-toggle");
+    phone.shown(&["thread-main", "chat-side-recent", "chat-side-card-15-1"]);
+    let [_, top, _, h] = rect(&phone, "chat-side");
+    let [_, y, _, row] = rect(&phone, "chat-side-card-3-0");
+    assert!(y + row <= top + h);
+    phone.tap_key("chat-side-recent");
+    assert!(phone.no("chat-side-card-20-0"));
+    phone.tap_key("chat-side-recent");
+    phone.tap_key("chat-side-card-20-0");
+    assert_eq!(phone.panel(), None);
+    assert!(!phone.state.chat_side);
+
+    // A single shared conversation needs neither a selector nor Bot settings.
+    let mut member = open_rt((1120., 780.), |s| {
+        s.bots[0]["team"] = json!({"role":"member","private":false});
+        s.messages[0]["entry"] = json!(9);
+        s.panel_cache.insert(
+            crate::model::recent_cards_path("alpha"),
+            json!({"cards":[{"title":"Review","thread":"","entry_id":9,"ordinal":0}]}),
+        );
+    });
+    member.tap_key("chat-side-toggle");
+    member.shown(&["chat-side-recent", "chat-side-card-9-0"]);
+    member.hidden(&["thread-main", "bot-side-home", "thread-menu-new"]);
+    member.tap_key("chat-side-card-9-0");
+    assert_eq!(member.panel(), None);
+}
+
+#[test]
 fn thread_selection_only_belongs_to_the_current_bots_right_panel() {
     let check = |rt: &Runtime<State>| {
         let elements = rt.elements();

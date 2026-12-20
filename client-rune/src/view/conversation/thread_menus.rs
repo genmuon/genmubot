@@ -264,8 +264,12 @@ pub(in crate::view) fn thread_menu(s: &State, k: &Kit, narrow: bool) -> Option<m
     let bot = s.bots.iter().find(|item| item["id"] == bot_id);
     let choices = conversation_choices(s, bot_id);
     let can_new = can_start_thread(s, bot);
+    let recent = (narrow || !s.chat_side)
+        .then(|| super::chat_side::recent::section(s, k))
+        .flatten();
     if choices.len() < 2 && !can_new {
-        return None;
+        let (cards, height) = recent?;
+        return Some(menu::Menu::new(340.).raw(cards, super::chat_side::WIDTH, height));
     }
     let team = bot.is_some_and(|item| item["team"].is_object());
     let row_height = if narrow { menu::SHEET_ROW } else { menu::ROW };
@@ -566,6 +570,9 @@ pub(in crate::view) fn thread_menu(s: &State, k: &Kit, narrow: bool) -> Option<m
             })
             .icon(&icons::PLUS)
             .disabled(!s.ready || s.busy);
+    }
+    if let Some((cards, height)) = recent {
+        list = list.raw(cards, super::chat_side::WIDTH, height);
     }
     Some(list)
 }
