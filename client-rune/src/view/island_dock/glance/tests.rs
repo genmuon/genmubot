@@ -87,8 +87,9 @@ fn crossing_the_glyph_reveals_only_the_caption_then_the_sheet_survives_the_trip_
     rt.frame(0.01);
     let [left, _, width, _] = rect(&rt, "glance-card-fixture-mail");
     let edge = bots[0] + bots[2];
-    assert!(left - bots[0] > 10.0 && edge - left - width > 10.0);
-    travel(&mut rt, (left + width + edge) / 2.0, py);
+    assert!((left - bots[0] - 40.0).abs() < 0.5);
+    assert!((left + width - rect(&rt, "island-shelf")[0]).abs() < 0.5);
+    travel(&mut rt, edge - 2.0, py);
     assert!(shown(&rt.state));
     travel(&mut rt, px, py);
     assert!(shown(&rt.state));
@@ -216,7 +217,7 @@ fn space_and_escape_are_non_destructive() {
 }
 
 #[test]
-fn paired_previews_are_inset_without_clipping_their_controls() {
+fn the_horizontal_pair_spans_the_widget_and_only_the_exposed_edge_switches() {
     for (w, h) in [(1180., 780.), (320., 568.), (390., 844.)] {
         let mut rt = screen(fixtures::shelf_compare, w, h);
         rt.update(|s, _| s.island_dock.panel.right = PANEL_GAP + resize::MIN_WIDTH);
@@ -226,19 +227,34 @@ fn paired_previews_are_inset_without_clipping_their_controls() {
         settle(&mut rt);
         for (id, back) in [(GH, MAIL), (MAIL, GH), (GH, MAIL)] {
             let [x, _, width, _] = rect(&rt, "widget-glance");
-            let [left, y, card, _] = rect(&rt, &format!("glance-card-{id}"));
+            let [left, y, card, height] = rect(&rt, &format!("glance-card-{id}"));
             let [bx, by, bw, bh] = rect(&rt, &format!("glance-rear-{back}"));
             let inset = left - x;
-            assert!(inset > 12.0, "{w}: {inset}");
-            assert!((width - card - 2.0 * inset).abs() < 1.0);
-            assert!(bx > left && bx + bw < left + card && by < y && by + bh > y);
+            let [tx, ty, tw, th] = rect(&rt, &format!("glance-front-{back}"));
+            assert!((inset - if w > 600. { 40. } else { 32. }).abs() < 0.5);
+            assert!((bx - x).abs() < 0.5 && (left + card - x - width).abs() < 0.5);
+            assert!(bx < left && bx + bw > left && by >= y && by + bh <= y + height + 0.5);
+            assert!((tx - bx).abs() < 0.5 && (tw - inset).abs() < 0.5);
+            assert!(ty >= y && th >= 32. && ty + th <= y + height + 0.5);
+            if w > 600. {
+                assert!((left + card - rect(&rt, "island-shelf")[0]).abs() < 0.5);
+            }
+            let [rx, _, rw, _] = rect(&rt, "glance-remember");
+            assert!(rx >= left && rx + rw <= left + card + 0.5);
+            assert!(rt.find(&format!("glance-open-{back}")).is_none());
             assert!(rt.find(&format!("glance-row-{back}-0")).is_none());
             assert!(rt.find(&format!("glance-row-{id}-0")).is_some());
             for key in ["open", "expand", "close"] {
                 let [cx, _, cw, _] = rect(&rt, &format!("glance-{key}-{id}"));
                 assert!(cw > 0.0 && cx >= left && cx + cw <= left + card + 0.5);
             }
-            click(&mut rt, &format!("glance-front-{back}"));
+            rt.pointer_down(left - 4.0, ty + th * 0.5);
+            rt.pointer_up(left - 4.0, ty + th * 0.5);
+            for _ in 0..16 {
+                rt.frame(1.0 / 60.0);
+                let [sx, _, sw, _] = rect(&rt, "glance-surface");
+                assert!((sx + sw - x - width).abs() < 0.5);
+            }
             settle(&mut rt);
             assert_eq!(rt.state.selected.as_ref(), Some(&bot));
             assert_eq!(
@@ -255,6 +271,34 @@ fn paired_previews_are_inset_without_clipping_their_controls() {
         settle(&mut rt);
         assert_eq!(current(&rt.state), [GH]);
         assert!(rt.find("glance-row-fixture-github-0").is_some());
+    }
+}
+
+#[test]
+fn the_preview_overlay_tracks_the_full_widget_edges() {
+    for (w, h) in [(1180., 780.), (390., 844.)] {
+        let mut rt = screen(fixtures::shelf, w, h);
+        if narrow(&rt.state) {
+            rt.update(|s, _| phone(s));
+            settle(&mut rt);
+        }
+        click(&mut rt, INBOX);
+        settle(&mut rt);
+        let [x, _, width, _] = rect(&rt, "island-pane-fixture-mail");
+        rt.update(|s, _| {
+            pin(s, MAIL);
+            pin(s, GH);
+        });
+        settle(&mut rt);
+        let [left, _, _, _] = rect(&rt, "glance-rear-fixture-mail");
+        let [front, _, card, _] = rect(&rt, "glance-card-fixture-github");
+        assert!(
+            (left - x).abs() < 0.5 && (front + card - x - width).abs() < 0.5,
+            "{w}: pane {x} + {width}, pair {left} to {front} + {card}"
+        );
+        if !narrow(&rt.state) {
+            assert!((front + card - rect(&rt, "island-shelf")[0]).abs() < 0.5);
+        }
     }
 }
 
@@ -283,6 +327,7 @@ fn a_short_window_keeps_the_front_controls_inside_the_preview_budget() {
     let rt = screen(fixtures::shelf_compare, 390., 240.);
     let [_, y, _, h] = rect(&rt, "widget-glance");
     let [_, top, _, height] = rect(&rt, "glance-close-fixture-github");
+    assert!(rt.find("glance-front-fixture-mail").is_some());
     assert!(
         h <= 64.5 && top >= y && top + height <= y + h,
         "{h}: {y} {top} {height}"

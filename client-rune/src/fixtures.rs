@@ -4294,7 +4294,12 @@ mod localization_tests {
     fn glance_controls_and_mixed_sources_fit_all_locales() {
         let _guard = LanguageGuard;
         for &(lang, _) in &genmubot_client_core::i18n::LANGUAGES {
-            for (w, h, scale) in [(320., 568., 100.), (390., 844., 130.), (1180., 780., 100.)] {
+            for (w, h, scale) in [
+                (320., 568., 100.),
+                (320., 568., 130.),
+                (390., 844., 130.),
+                (1180., 780., 100.),
+            ] {
                 let mut s = State {
                     language: lang.into(),
                     fixture: true,
@@ -4318,20 +4323,26 @@ mod localization_tests {
                     let tab = format!("glance-front-fixture-{back}");
                     let [x, y, width, height] = pos(&format!("glance-card-fixture-{front}"));
                     let [bx, by, bw, bh] = pos(&format!("glance-rear-fixture-{back}"));
-                    let [_, ty, _, th] = pos(&tab);
+                    let [tx, ty, tw, th] = pos(&tab);
+                    let [left, _, total, _] = pos("widget-glance");
                     let [_, c, _, _] = pos("composer");
                     assert!(
-                        bx > x
-                            && bx + bw < x + width
-                            && by < y
-                            && by + bh > y
-                            && ty + th <= y + 0.5
+                        (bx - left).abs() < 0.5
+                            && bx + bw > x
+                            && by >= y
+                            && by + bh <= y + height + 0.5
+                            && (x + width - left - total).abs() < 0.5
+                            && (tx - bx).abs() < 0.5
+                            && (tx + tw - x).abs() < 0.5
+                            && ty >= y
+                            && ty + th <= y + height + 0.5
                             && (w > 600. || y + height <= c + 0.5),
-                        "{lang} {w}: {by} {bh} {y} {height} {c}"
+                        "{lang} {w} at {scale}%: rear {bx},{by} {bw}x{bh}, front {x},{y} {width}x{height}, composer {c}"
                     );
                     for key in [
                         &tab[..],
                         "glance-remember",
+                        &format!("glance-open-fixture-{front}"),
                         &format!("glance-close-fixture-{front}"),
                         &format!("glance-add-fixture-{front}-0"),
                         "composer-reply",

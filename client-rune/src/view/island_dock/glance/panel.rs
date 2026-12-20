@@ -16,26 +16,23 @@ fn control(
     icon_button(key, label.clone(), icon, 28.0, k, act).help(label)
 }
 
-fn header(s: &State, k: &Kit, b: &Bookmark<'_>, first: bool, behind: bool) -> El {
+fn header(s: &State, k: &Kit, b: &Bookmark<'_>) -> El {
     let id = b.id;
     let open = id.to_owned();
     let g = &s.island_dock.glance;
-    let pinned = g.pins.iter().any(|pin| pin == id);
+    let pins = active_pins(s);
+    let pinned = pins.iter().any(|pin| pin == id);
     let mut line = row()
         .w_full()
         .min_w(0.0)
         .h(HEAD)
         .center_y()
         .px(PAD)
-        .gap(PAD)
+        .gap(if narrow(s) { 4.0 } else { 6.0 })
         .child(theme::focus_ring(
             k,
             row()
-                .key(if behind {
-                    format!("glance-front-{id}")
-                } else {
-                    format!("glance-open-{id}")
-                })
+                .key(format!("glance-open-{id}"))
                 .focusable(true)
                 .role("button")
                 .label(b.name.clone())
@@ -50,36 +47,18 @@ fn header(s: &State, k: &Kit, b: &Bookmark<'_>, first: bool, behind: bool) -> El
                     text(b.name.clone())
                         .min_w(0.0)
                         .truncate()
-                        .font(if behind {
-                            font(k, 13.0, 500.0)
-                        } else {
-                            font(k, 14.0, 600.0)
-                        })
-                        .color(if behind {
-                            k.c.text_muted
-                        } else {
-                            k.c.text_base
-                        })
+                        .font(font(k, 14.0, 600.0))
+                        .color(k.c.text_base)
                         .group_color(k.c.text_accent),
                 )
                 .children(
                     b.connector
                         .and_then(|kind| connector_widget::team_icon(kind, k)),
                 )
-                .on_press(move |s: &mut State, tx: &mut rune::Tx| {
-                    if behind {
-                        enter(s, &open, true);
-                        if tx.focus_visible() {
-                            tx.focus(format!("glance-open-{open}"), true);
-                        }
-                    } else {
-                        expand(s, &open);
-                    }
-                }),
+                .on_press(move |s: &mut State| expand(s, &open)),
             radius::MD,
         ));
-    if first
-        && pinned
+    if !pins.is_empty()
         && let Some(bot) = s.selected.as_ref()
     {
         let saved = g.saved.combinations.contains_key(bot);
@@ -101,9 +80,6 @@ fn header(s: &State, k: &Kit, b: &Bookmark<'_>, first: bool, behind: bool) -> El
             remember
         });
     }
-    if behind {
-        return line;
-    }
     if narrow(s) && (id != SPACE || has_folders(s)) {
         let entry = id.to_owned();
         line = line.child(control(
@@ -115,7 +91,7 @@ fn header(s: &State, k: &Kit, b: &Bookmark<'_>, first: bool, behind: bool) -> El
         ));
     }
     let action = id.to_owned();
-    if pinned || active_pins(s).len() == 2 {
+    if pinned || pins.len() == 2 {
         line = line.child(control(
             format!("glance-expand-{id}"),
             tr("展开"),
@@ -265,14 +241,7 @@ fn line(s: &State, k: &Kit, id: &str, index: usize, entry: rows::Row) -> El {
     line
 }
 
-fn card(
-    s: &State,
-    k: &Kit,
-    b: &Bookmark<'_>,
-    paired: bool,
-    height: f32,
-    entries: Vec<rows::Row>,
-) -> El {
+fn card(s: &State, k: &Kit, b: &Bookmark<'_>, paired: bool, entries: Vec<rows::Row>) -> El {
     let mut body = col()
         .px(PAD)
         .pb(4.0)
@@ -298,12 +267,25 @@ fn card(
         }
         body = body.child(line(s, k, b.id, i, entry));
     }
-    let content = col()
+    // Move the contents inside a fixed glass surface so the seam with the rail stays closed.
+    let enter = if s.motion.reduced_motion() {
+        Transition::none()
+    } else if paired {
+        crate::view::motion::page_enter(-radius::LG, 0.0)
+    } else if narrow(s) {
+        crate::view::motion::page_enter(0.0, 12.0)
+    } else {
+        crate::view::motion::page_enter(12.0, 0.0)
+    };
+    let face = col()
+        .key(format!("glance-card-{}", b.id))
+        .grow(1.0)
         .min_h(0.0)
-        .clip_rounded(radius::LG)
-        .child(header(s, k, b, !paired, false))
+        .child(header(s, k, b))
         .child(theme::hairline(k))
-        .child(body.grow(1.0));
+        .child(body.grow(1.0))
+        .transition(enter);
+    let content = col().min_h(0.0).clip_rounded(radius::LG).child(face);
     // In-chat scroll bounds cut off outer shadows. Elsewhere clip only the contents.
     let panel = if narrow(s) && s.selected.is_some() {
         content
@@ -311,25 +293,44 @@ fn card(
         col().child(content.grow(1.0))
     };
     let panel = panel
-        .key(format!("glance-card-{}", b.id))
-        .h(height)
+        .key("glance-surface")
+        .grow(1.0)
         .w_full()
         .min_h(0.0)
         .min_w(0.0)
         .children(return_origin(s, b.id, true));
-    let enter = if s.motion.reduced_motion() {
-        Transition::none()
-    } else if paired {
-        crate::view::motion::page_enter(0.0, -radius::LG)
-    } else {
-        crate::view::motion::page_enter(
-            if narrow(s) { 0.0 } else { 12.0 },
-            if narrow(s) { 12.0 } else { 0.0 },
-        )
-    };
     theme::surface(panel, s, k, 128 + u32::from(paired))
         .radius(radius::LG)
-        .transition(enter)
+        .transition(Transition::none())
+}
+
+fn rear_card(s: &State, k: &Kit, b: &Bookmark<'_>, edge: f32) -> El {
+    let id = b.id.to_owned();
+    // Only the exposed strip is a button. The name stays available to screen readers.
+    let tab = el()
+        .key(format!("glance-front-{id}"))
+        .role("button")
+        .label(b.name.clone())
+        .focusable(true)
+        .w(edge)
+        .h_full()
+        .hover(theme::hover_fill(k))
+        .press(k.c.pressed)
+        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+            enter(s, &id, true);
+            if tx.focus_visible() {
+                tx.focus(format!("glance-open-{id}"), true);
+            }
+        });
+    let back = col()
+        .key(format!("glance-rear-{}", b.id))
+        .pin(Some(0.0), Some(6.0), Some(edge), Some(6.0))
+        .clip_rounded(radius::LG)
+        .child(theme::focus_ring(k, tab, radius::LG))
+        .children(return_origin(s, b.id, true));
+    theme::surface(back, s, k, 128)
+        .radius(radius::LG)
+        .transition(Transition::none())
 }
 
 fn stack(s: &State, k: &Kit, kind: &str, max: f32) -> Option<El> {
@@ -453,15 +454,12 @@ fn content(s: &State, k: &Kit, max: f32) -> Option<(El, f32)> {
         return None;
     }
     let g = &s.island_dock.glance;
+    // One or two cards share the same right edge as the full widget.
+    let edge = if narrow(s) { 32.0 } else { 40.0 };
     let mut pane = col()
         .key("widget-glance")
         .w_full()
-        // Keep the pointer path from the bookmark inside the hover target.
-        .px(if narrow(s) {
-            2.0 * PAD
-        } else {
-            2.0 * PANEL_GAP
-        })
+        .pl(edge)
         .min_w(0.0)
         .min_h(0.0)
         .hover_delays(Duration::ZERO, TAB_DWELL)
@@ -477,34 +475,14 @@ fn content(s: &State, k: &Kit, max: f32) -> Option<(El, f32)> {
     } else {
         let active = current(s);
         let (front, rest) = active.split_last()?;
-        // In a very short window keep the front controls reachable without unpinning either source.
-        let rear = rest.first().filter(|_| max >= HEAD * 2.0 + LINE);
-        let offset = if let Some(id) = rear {
-            let b = links::entry(s, id)?;
-            // Distinct keys keep the renderer from shrinking a whole list into a title on swap.
-            let back = col()
-                .key(format!("glance-rear-{id}"))
-                .mx(PAD)
-                .min_w(0.0)
-                .h(HEAD + radius::LG)
-                .mb(-radius::LG)
-                .clip_rounded(radius::LG)
-                .child(header(s, k, &b, true, true))
-                .children(return_origin(s, id, true));
-            pane = pane.child(
-                theme::surface(back, s, k, 128)
-                    .radius(radius::LG)
-                    .transition(Transition::none()),
-            );
-            HEAD
-        } else {
-            0.0
-        };
+        if let Some(id) = rest.first() {
+            pane = pane.child(rear_card(s, k, &links::entry(s, id)?, edge));
+        }
         let b = links::entry(s, front)?;
         let entries = rows::list(s, front, 3);
-        let height = (HEAD + (LINE + 1.0) * entries.len().max(1) as f32 + 6.0).min(max - offset);
-        pane = pane.child(card(s, k, &b, rear.is_some(), height, entries));
-        offset + height
+        let height = (HEAD + (LINE + 1.0) * entries.len().max(1) as f32 + 6.0).min(max);
+        pane = pane.child(card(s, k, &b, !rest.is_empty(), entries));
+        height
     };
     Some((pane.h(h), h))
 }
@@ -587,20 +565,20 @@ pub(in crate::view) fn overlay(s: &State, k: &Kit) -> Vec<El> {
     if lanes.len() == 1 && lanes[0] == [BOT] && reserve_space(s, bottom - top) {
         return layers;
     }
-    let left = if mobile { PANEL_GAP } else { box_.left };
+    // Outside a conversation the phone widget occupies the full window width.
     let w = if mobile {
-        space.width - 2.0 * left
+        space.width
     } else if lanes.len() > 1 {
         space.secondary
     } else {
         space.primary
     };
     let x = if mobile {
-        left
+        0.0
     } else if lanes.is_empty() {
         PANEL_GAP + RAIL
     } else {
-        left + width(s) - w
+        box_.left + width(s) - w
     };
     if let Some((pane, h)) = content(s, k, bottom - top) {
         let anchor = g
