@@ -2217,18 +2217,25 @@ pub(super) fn owner_keys(s: &State, k: &Kit) -> Vec<El> {
     ];
     let upgrade = if rail {
         panels::providers::cli_upgrade(s).map(|(title, ready)| {
-            rail_key(
+            let width = rune::text::measure(&title, &[], font(k, 12., 500.), None).0;
+            let short = (width > island_dock::MAX_LABEL)
+                .then(|| genmubot_client_core::i18n::t("升级 {0}", &["CLI"]));
+            let mut button = rail_key(
                 s,
                 k,
                 "cli-upgrade",
-                &title,
+                short.as_deref().unwrap_or(&title),
                 rail_glyph(k, &icons::DOWNLOAD, false),
                 None,
                 [],
-            )
-            .label(title)
-            .disabled(!ready)
-            .on_press(panels::providers::start_cli_upgrade)
+            );
+            if short.is_some() {
+                button.set_help(title.clone());
+            }
+            button
+                .label(title)
+                .disabled(!ready)
+                .on_press(panels::providers::start_cli_upgrade)
         })
     } else {
         panels::cli_upgrade_button(s, k)
@@ -2279,7 +2286,7 @@ pub(super) fn owner_keys(s: &State, k: &Kit) -> Vec<El> {
                 button = el().self_start().child(button);
             }
             button = button
-                .hover_delays(Duration::from_millis(250), Duration::ZERO)
+                .hover_delays(Duration::from_millis(250), panels::usage::PEEK_LEAVE)
                 .on_hover_change(super::panels::usage_hover)
                 .on_key(|s: &mut State, event, _| {
                     if event.key == rune::Key::Escape && s.usage.peek {

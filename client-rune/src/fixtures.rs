@@ -3953,6 +3953,94 @@ mod localization_tests {
 
     #[test]
     #[ignore = "changes the process language; run localization_tests serially"]
+    fn bookmark_titles_fit_in_every_language_at_the_largest_text_scale() {
+        let _guard = LanguageGuard;
+        for &(lang, _) in &genmubot_client_core::i18n::LANGUAGES {
+            for mobile in [true, false] {
+                let mut s = State {
+                    language: lang.into(),
+                    ..Default::default()
+                };
+                if mobile {
+                    phone_widgets(&mut s);
+                } else {
+                    chat(&mut s);
+                }
+                s.ui_size = 80.0;
+                s.font_size = 18.0;
+                s.islands
+                    .push(json!({"id":"agenda", "kind":"team-calendar", "name":"Google 日历"}));
+                s.owner_bar = ["usage", "screen", "cat", "market", "settings"]
+                    .map(str::to_owned)
+                    .to_vec();
+                let size = if mobile {
+                    (320.0, 680.0)
+                } else {
+                    (761.0, 600.0)
+                };
+                let mut rt = Runtime::new(s, window, size, Env::new(false, 1.0));
+                rt.frame(0.0);
+                rt.settle_all();
+                rt.frame(0.0);
+                let buttons = rt.elements();
+                let mut checked = 0;
+                for el in buttons
+                    .iter()
+                    .filter(|e| e.role == "button" && e.path.contains("/island-shelf/"))
+                {
+                    let Some(key) = el.key.as_deref() else {
+                        continue;
+                    };
+                    if mobile {
+                        if !key.starts_with("island-bookmark-") {
+                            continue;
+                        }
+                    } else {
+                        let (x, y) = rt.find(key).unwrap();
+                        rt.pointer_move(x, y);
+                        rt.frame(0.0);
+                        rt.frame(0.15);
+                        rt.frame(0.0);
+                        rt.settle_all();
+                        rt.frame(0.0);
+                    }
+                    let path = if mobile {
+                        format!("{key}/")
+                    } else {
+                        format!("{key}/face/caption/")
+                    };
+                    let title = rt
+                        .elements()
+                        .into_iter()
+                        .find(|e| e.path.contains(&path) && e.text.is_some() && !e.exiting)
+                        .unwrap_or_else(|| panic!("{lang} {key}"));
+                    assert!(!title.text_cut, "{lang} {key}: {:?}", title.text);
+                    checked += 1;
+                }
+                assert!(checked >= if mobile { 3 } else { 8 }, "{lang}: {checked}");
+
+                if !mobile {
+                    let (x, y) = rt.find("island-bookmark-agenda").unwrap();
+                    rt.window_secondary_down(x, y);
+                    rt.window_secondary_up(x, y);
+                    rt.frame(0.0);
+                    rt.settle_all();
+                    rt.frame(0.0);
+                    assert!(rt.find("menu-list").is_some(), "{lang}");
+                    for item in rt
+                        .elements()
+                        .iter()
+                        .filter(|e| e.path.contains("/menu-list/"))
+                    {
+                        assert!(!item.text_cut, "{lang}: {:?}", item.text);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "changes the process language; run localization_tests serially"]
     fn long_widget_labels_clear_the_rounded_phone_tab_in_every_language() {
         let _guard = LanguageGuard;
         for &(lang, _) in &genmubot_client_core::i18n::LANGUAGES {

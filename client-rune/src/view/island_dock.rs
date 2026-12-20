@@ -33,8 +33,10 @@ const STEP: f32 = 32.0;
 const COLUMN: f32 = RAIL / 2.0;
 const TAB_DWELL: Duration = Duration::from_millis(135);
 const LABEL_PAD: f32 = 10.0;
-const MAX_LABEL: f32 = 160.0;
-const BOUNCE: f32 = 20.0;
+// Leave room for the longest built-in title at 18 pt text and 80% interface size.
+pub(super) const MAX_LABEL: f32 = 216.0;
+// The opening spring overshoots by about 9.5%. Leave room for rapid reversals too.
+const BOUNCE: f32 = MAX_LABEL / 8.0;
 const TAB_GLIDE: rune::Curve = rune::Curve::tween(0.17, rune::Easing::cubic(0.16, 0.8, 0.25, 1.0));
 pub(crate) const TAB_OVERLAP: f32 = 18.0;
 pub(crate) const TAB_REACH: f32 = MAX_LABEL + 2.0 * LABEL_PAD + BOUNCE;
@@ -1064,7 +1066,9 @@ pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
             f(s, &id)
         }
     };
-    let mut list = super::menu::Menu::new(200.0);
+    // Fit the longest localized action at maximum text size. The menu still measures
+    // its rows and only grows to this limit when needed.
+    let mut list = super::menu::Menu::new(368.0);
     if compact && mail {
         list = super::mail::header_menu(s, id);
     } else if compact && let Some(kind) = super::connector_widget::kind(item) {
@@ -1396,6 +1400,15 @@ fn tab_close() -> Spring {
     Spring::from_motion(0.21, 0.08)
 }
 
+// The usage card is anchored to the expanded tab. Keep it still while the pointer
+// is over the card, even after the tab's own hover has ended.
+fn expanded_tab(s: &State) -> Option<&str> {
+    s.island_dock
+        .flyout
+        .as_deref()
+        .or((s.usage.peek && s.panel.is_none()).then_some("usage-entry"))
+}
+
 /// Keep the hit target independent of the spring, including at the tip of a moving tab.
 pub(super) fn rail_key(
     s: &State,
@@ -1406,7 +1419,8 @@ pub(super) fn rail_key(
     corner: Option<El>,
     markers: impl IntoIterator<Item = El>,
 ) -> El {
-    let expanded = s.island_dock.flyout.as_deref() == Some(key);
+    let active = expanded_tab(s);
+    let expanded = active == Some(key);
     let style = font(k, 12.0, 500.0);
     // Only shape the active name. The rail always owns the icon and status.
     let reach = if expanded {
@@ -1422,7 +1436,7 @@ pub(super) fn rail_key(
     // Hover styling responds immediately, independent of the title's dwell time.
     let spring = if expanded {
         open
-    } else if s.island_dock.flyout.is_none() {
+    } else if active.is_none() {
         close
     } else {
         Spring::NONE
@@ -1437,9 +1451,13 @@ pub(super) fn rail_key(
     let slide = if reduced {
         Transition::none()
     } else {
-        Transition::offset(-reach, 0.0)
-            .fade_last(0.01)
-            .springs(rune::SpringPair::new(open, close))
+        // Entry inherits the workbench scale. Exit travels in window coordinates.
+        Transition::asymmetric(
+            Transition::offset(-reach, 0.0),
+            Transition::offset(-reach * crate::theme::zoom(s), 0.0),
+        )
+        .fade_last(0.01)
+        .springs(rune::SpringPair::new(open, close))
     };
     let join = RAIL - TAB_OVERLAP;
     let face = row()
@@ -1654,6 +1672,13 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
             .connector
             .and_then(|kind| super::connector_widget::team_icon(kind, k));
         let mut key = if narrow {
+            // A horizontal scroller uses the unbounded text width for its hit area
+            // even when max_w clips the label. Give both the same shaped width.
+            let style = font(k, 12.0, 500.0);
+            let width = rune::text::measure(&item.name, &[], style, None)
+                .0
+                .ceil()
+                .min(10.0 * style.size);
             let button = row()
                 .key(key_name)
                 .role("button")
@@ -1671,9 +1696,9 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
                 .child(bookmark_mark(s, k, item, 16.0))
                 .child(
                     text(item.name.clone())
-                        .font(font(k, 12.0, 500.0))
-                        .max_lines(1)
-                        .max_w(100.0)
+                        .font(style)
+                        .w(width)
+                        .truncate()
                         .color(k.c.text_base),
                 )
                 .children(team)
@@ -1743,6 +1768,8 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
                     .min_w(0.0)
                     .grow(1.0)
                     .scroll_x()
+                    .scroll_edge_fade(12.0)
+                    .scroll_margin(12.0)
                     .child(list)
                     .instant_entrances(),
             )
@@ -1824,7 +1851,7 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
         // A vertical scroll viewport clips both axes. Size it to the widest
         // visible button so a short tab doesn't take wheel events from chat.
         // Keep the rounded tip inside the clip while a long tab shortens or closes.
-        let (slack, motion): (f32, rune::Anim) = if s.island_dock.flyout.is_some() {
+        let (slack, motion): (f32, rune::Anim) = if expanded_tab(s).is_some() {
             (BOUNCE, TAB_GLIDE.into())
         } else {
             (0.0, tab_close().into())
@@ -2960,6 +2987,34 @@ mod tests {
     }
 
     #[test]
+    fn phone_bookmarks_reserve_only_the_visible_part_of_long_names() {
+        let mut s = State::default();
+        crate::fixtures::phone_widgets(&mut s);
+        let name = "W".repeat(30);
+        s.islands.push(json!({"id":"wide","name":name}));
+        s.islands.push(json!({"id":"next","name":"Next"}));
+        let mut rt = Runtime::new(s, crate::view::view, (390.0, 720.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        let label = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.text.as_deref() == Some(&name))
+            .unwrap();
+        let [x, _, w, _] = rt.presented("island-bookmark-wide").unwrap().0;
+        let end = label.rect[0] + label.rect[2];
+        assert!(label.text_cut);
+        assert!(
+            (x + w - end - 6.0).abs() < 1.0,
+            "button ends at {}, text at {end}",
+            x + w
+        );
+        let next = rt.presented("island-bookmark-next").unwrap().0;
+        assert!(next[0] < rt.presented("island-add").unwrap().0[0]);
+    }
+
+    #[test]
     fn a_crowded_phone_shelf_keeps_add_available_without_focusing_the_keyboard() {
         let mut s = State::default();
         crate::fixtures::phone_widgets(&mut s);
@@ -3526,6 +3581,31 @@ mod tests {
     }
 
     #[test]
+    fn long_upgrade_bookmarks_keep_the_full_engine_list_in_help() {
+        let mut s = workbench();
+        s.boot["cli_updates"] = json!([{"name":"Claude Code"},{"name":"Codex"},{"name":"Antigravity"},{"name":"OpenCode"}]);
+        let full = crate::view::panels::providers::cli_upgrade(&s).unwrap().0;
+        let mut rt = Runtime::new(s, crate::view::view, (1040.0, 700.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        let (x, y) = rt.find("cli-upgrade").unwrap();
+        dwell(&mut rt, x, y);
+        rt.settle_all();
+        rt.frame(0.0);
+        let elements = rt.elements();
+        let button = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("cli-upgrade"))
+            .unwrap();
+        assert_eq!(button.help.as_deref(), Some(full.as_str()));
+        let label = elements
+            .iter()
+            .find(|e| e.path.ends_with("cli-upgrade/face/caption/title"))
+            .unwrap();
+        assert!(!label.text_cut);
+        assert!(label.text.as_deref().unwrap().contains("CLI"));
+    }
+
+    #[test]
     fn desktop_bookmark_cues_only_disambiguate_matching_icons_and_scopes() {
         let mut s = workbench();
         s.developer = true;
@@ -3869,41 +3949,45 @@ mod tests {
 
     #[test]
     fn desktop_bookmark_scroll_view_keeps_the_moving_tip_round() {
-        let mut s = workbench();
-        s.islands[1]["name"] = json!("A long bookmark that reaches the title cap");
-        s.islands
-            .extend((0..36).map(|i| json!({"id":format!("extra-{i}"),"name":"Extra"})));
-        let mut rt = Runtime::new(s, crate::view::view, (1180.0, 800.0), Env::new(false, 1.0));
-        rt.track_marks = true;
-        rt.frame(0.0);
-        let short = rt.find("island-bookmark-one").unwrap();
-        let long = rt.find("island-bookmark-two").unwrap();
-        let outside = (900.0, short.1);
-        for ((x, y), frames) in [
-            (long, 48),
-            (short, 48),
-            (long, 48),
-            (short, 5),
-            (long, 8),
-            (outside, 48),
-        ] {
-            rt.pointer_move(x, y);
-            for _ in 0..frames {
-                rt.frame(1.0 / 120.0);
-                for (i, &mark) in rt.instances.iter().zip(&rt.marks) {
-                    if mark == crate::liquid::BOOKMARK_TAB && i.params[1] == rune::render::KIND_RECT
-                    {
-                        let tip = i.rect[0] + i.rect[2];
-                        assert!(
-                            tip <= i.clip[2] + 0.5,
-                            "tip {tip} clipped at {} on move to {x}, {y}",
-                            i.clip[2]
-                        );
+        for zoom in [80.0, 100.0, 130.0] {
+            let mut s = workbench();
+            s.ui_size = zoom;
+            s.islands[1]["name"] = json!("W".repeat(30));
+            s.islands
+                .extend((0..36).map(|i| json!({"id":format!("extra-{i}"),"name":"Extra"})));
+            let mut rt = Runtime::new(s, crate::view::view, (1180.0, 800.0), Env::new(false, 1.0));
+            rt.track_marks = true;
+            rt.frame(0.0);
+            let short = rt.find("island-bookmark-one").unwrap();
+            let long = rt.find("island-bookmark-two").unwrap();
+            let outside = (900.0, short.1);
+            for ((x, y), frames) in [
+                (long, 48),
+                (short, 48),
+                (long, 48),
+                (short, 5),
+                (long, 8),
+                (outside, 48),
+            ] {
+                rt.pointer_move(x, y);
+                for _ in 0..frames {
+                    rt.frame(1.0 / 120.0);
+                    for (i, &mark) in rt.instances.iter().zip(&rt.marks) {
+                        if mark == crate::liquid::BOOKMARK_TAB
+                            && i.params[1] == rune::render::KIND_RECT
+                        {
+                            let tip = i.rect[0] + i.rect[2];
+                            assert!(
+                                tip <= i.clip[2] + 0.5,
+                                "zoom {zoom}: tip {tip} clipped at {} on move to {x}, {y}",
+                                i.clip[2]
+                            );
+                        }
                     }
                 }
-            }
-            if (x, y) != outside {
-                assert!(rt.marks.contains(&crate::liquid::BOOKMARK_TAB));
+                if (x, y) != outside {
+                    assert!(rt.marks.contains(&crate::liquid::BOOKMARK_TAB));
+                }
             }
         }
     }
