@@ -2487,7 +2487,6 @@
     "登录 GenmuID": "Zaloguj się do GenmuID",
     "登录 {0}": "Zaloguj się do {0}",
     "登录信息": "Dane logowania",
-    "登录后，同一账号的其他设备可访问这台电脑上的 Bot 和文件。退出登录即断开。": "Po zalogowaniu inne urządzenia na tym samym koncie mają dostęp do Botów i plików na tym komputerze. Wylogowanie przerywa połączenie.",
     "登录命令": "Polecenie logowania",
     "登录未完成": "Nie udało się ukończyć logowania.",
     "登录未完成，请重试。": "Logowanie nie zostało ukończone. Spróbuj ponownie.",

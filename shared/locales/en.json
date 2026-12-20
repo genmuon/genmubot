@@ -2487,7 +2487,6 @@
     "登录 GenmuID": "Sign in to GenmuID",
     "登录 {0}": "Sign in to {0}",
     "登录信息": "Login",
-    "登录后，同一账号的其他设备可访问这台电脑上的 Bot 和文件。退出登录即断开。": "While you’re signed in, other devices on this account can access this computer’s Bots and files. Signing out disconnects them.",
     "登录命令": "Sign-in command",
     "登录未完成": "Sign-in could not complete",
     "登录未完成，请重试。": "Sign-in didn't finish. Please try again.",

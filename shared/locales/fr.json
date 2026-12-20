@@ -2487,7 +2487,6 @@
     "登录 GenmuID": "Se connecter à GenmuID",
     "登录 {0}": "Se connecter à {0}",
     "登录信息": "Informations de connexion",
-    "登录后，同一账号的其他设备可访问这台电脑上的 Bot 和文件。退出登录即断开。": "Une fois la session ouverte, les autres appareils du même compte peuvent accéder aux Bots et aux fichiers de cet ordinateur. Fermer la session coupe cet accès.",
     "登录命令": "Commande de connexion",
     "登录未完成": "La connexion n’a pas pu aboutir.",
     "登录未完成，请重试。": "La connexion ne s’est pas terminée. Réessayez.",

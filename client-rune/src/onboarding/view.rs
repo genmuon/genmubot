@@ -1537,13 +1537,7 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32
                             .map(|(id, name)| provider_button(s, k, id, name, busy)),
                     ),
                 )
-                .child(terms(k, o.terms))
-                .child(label(
-                    k,
-                    &tr(
-                        "登录后，同一账号的其他设备可访问这台电脑上的 Bot 和文件。退出登录即断开。",
-                    ),
-                ));
+                .child(terms(k, o.terms));
         }
         Phase::Team => card = team_page(k, card, o),
         Phase::Verify => {
