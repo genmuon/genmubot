@@ -2547,6 +2547,9 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
         | crate::view::bot_pulls::poll(state)
         | crate::art::poll(state, now, tx)
         | state.onboarding.tick(now, tx);
+    if !crate::usage::can_track_ui(state) {
+        state.onboarding.clear_telemetry();
+    }
     if state.fixture {
         // Scenes have no backend: the sample shop answers what the market would read.
         #[cfg(any(test, feature = "fixtures"))]
@@ -3132,7 +3135,6 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
         }
         // Every action reaches the backend through here, sends queued straight from the composer,
         // a widget or the selection bar included.
-        crate::usage::action(state, &action);
         match action {
             Action::SetAutostart(enabled) => {
                 match crate::desktop::set_autostart(enabled) {
@@ -3572,6 +3574,16 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                 }
             }
         }
+    }
+    if crate::usage::can_track_ui(state) {
+        let events = state
+            .onboarding
+            .take_telemetry(state.developer, &state.glass_mode);
+        for (event, properties) in events {
+            crate::usage::track_ui(state, event, properties);
+        }
+    } else {
+        state.onboarding.clear_telemetry();
     }
     if bridge.preferences_loaded {
         changed |= crate::view::island_dock::poll_windows(state, tx);
@@ -4330,6 +4342,7 @@ fn apply_onboarding(state: &mut State, response: crate::onboarding::Response, tx
                     && crate::usage::set_enabled(dir, false).is_ok()
                 {
                     state.usage_stats = false;
+                    state.with_hooks(|h, s| h.session().on_usage_stats_changed(s, false));
                 }
             }
             // A sign-in that just went through names the account at once.

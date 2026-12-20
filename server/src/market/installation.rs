@@ -143,6 +143,17 @@ async fn install(a: &App, arrival: Arrival<'_>) -> ApiResult {
     let c = a.db.lock().unwrap();
     let mut bot = bot_workbench::bot(a, &c, &id)?;
     task_context::enrich(a, &c, &mut bot)?;
+    if a.hooks.telemetry().enabled(a) {
+        let count = crate::hooks::count_active_bots(&c);
+        a.hooks.telemetry().track(
+            a,
+            "bot.created",
+            json!({"source": "market", "member_count": 1}),
+        );
+        a.hooks
+            .telemetry()
+            .update_user(a, "user_set", json!({"active_bots_count": count}));
+    }
     Ok(Json(json!({"bot":bot,"islands":islands})))
 }
 fn engine(provider: Option<String>) -> Result<Option<String>, ApiError> {

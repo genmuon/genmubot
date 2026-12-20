@@ -694,12 +694,143 @@ pub trait TestHooks: Send + Sync {
     }
 }
 
+pub trait TelemetryHooks: Send + Sync {
+    fn enabled(&self, _a: &App) -> bool {
+        false
+    }
+
+    fn track(&self, _a: &App, _event: &'static str, _properties: Value) {}
+
+    fn update_user(&self, _a: &App, _operation: &'static str, _properties: Value) {}
+}
+
+struct NoopTelemetryHooks;
+impl TelemetryHooks for NoopTelemetryHooks {}
+
+/// A preset can still use a manually entered model. Never forward a vendor UUID
+/// or an arbitrary model name, even if the name starts with a public prefix.
+pub(crate) fn telemetry_model_labels(
+    vendor: Option<&str>,
+    model: &str,
+) -> (&'static str, &'static str) {
+    let vendor = match vendor {
+        None | Some("") => "api_vendor",
+        Some(id) => match crate::providers::presets().find(|(preset, _)| *preset == id) {
+            Some((preset, _)) => preset,
+            None => return ("custom", "custom"),
+        },
+    };
+    const PUBLIC_MODELS: &[&str] = &[
+        "auto",
+        "opus",
+        "sonnet",
+        "haiku",
+        "codex",
+        "o1",
+        "o3",
+        "o3-mini",
+        "o4-mini",
+        "claude-opus-5-5",
+        "claude-haiku-5-5",
+        "claude-sonnet-5-5",
+        "claude-sonnet-5",
+        "claude-opus-5",
+        "claude-opus-4-8",
+        "claude-opus-4-7",
+        "claude-opus-4-6",
+        "claude-sonnet-4-6",
+        "gpt-6.3-astra",
+        "gpt-6.2-astra",
+        "gpt-6.2-sol",
+        "gpt-6.1-sol",
+        "gpt-6-astra",
+        "gpt-6-sol",
+        "gpt-6-luna",
+        "gpt-5.6",
+        "gpt-5.6-sol",
+        "gpt-5.5",
+        "gpt-5.4",
+        "gpt-4o",
+        "gemini-4-neon",
+        "gemini-4-hydrogen",
+        "gemini-3.8-flash",
+        "gemini-3.1-pro",
+        "gemini-2.5-pro",
+        "gemini-2.5-flash",
+        "gemini-2.5-flash-lite",
+        "deepseek-chat",
+        "deepseek-reasoner",
+        "deepseek-v4-pro",
+        "deepseek-v4-flash",
+    ];
+    let model = PUBLIC_MODELS
+        .iter()
+        .copied()
+        .find(|id| id.eq_ignore_ascii_case(model))
+        .unwrap_or("custom");
+    (vendor, model)
+}
+
+#[test]
+fn telemetry_model_labels_never_forward_private_names_or_custom_vendor_ids() {
+    for (vendor, model) in [
+        (None, "claude-opus-5-5"),
+        (Some("deepseek"), "deepseek-chat"),
+        (Some("google"), "gemini-2.5-pro"),
+        (Some("vertex"), "gemini-2.5-flash"),
+    ] {
+        assert_eq!(
+            telemetry_model_labels(vendor, model),
+            (vendor.unwrap_or("api_vendor"), model)
+        );
+    }
+    assert_eq!(
+        telemetry_model_labels(Some("my-corp-gateway"), "claude-opus-5-5"),
+        ("custom", "custom")
+    );
+    for private in [
+        "ft:gpt-4o:acme-corp:secret-project",
+        "internal-llama-secret",
+        "gpt-4o-private-internal-project",
+        "claude-3-5-sonnet-private",
+    ] {
+        assert_eq!(telemetry_model_labels(None, private).1, "custom");
+        assert_eq!(telemetry_model_labels(Some("openai"), private).1, "custom");
+    }
+}
+
+pub fn count_active_bots(c: &Connection) -> i64 {
+    c.query_row(
+        "SELECT COUNT(*) FROM bots b LEFT JOIN bot_metadata m ON m.bot_id=b.id WHERE m.deleted_at IS NULL AND COALESCE(m.hidden,0)=0",
+        [],
+        |r| r.get(0),
+    )
+    .unwrap_or(0)
+}
+
+pub fn count_saved_widgets(c: &Connection) -> i64 {
+    let islands: i64 = c
+        .query_row("SELECT COUNT(*) FROM islands", [], |r| r.get(0))
+        .unwrap_or(0);
+    let reply_cards: i64 = c
+        .query_row(
+            "SELECT COALESCE(json_array_length(json_extract(value,'$.replyCards')),0) FROM app_settings WHERE key='desktop_workbench_preferences'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    islands.saturating_add(reply_cards)
+}
+
 pub trait ServerHooks: Any + Send + Sync + 'static {
     fn lifecycle(&self) -> &dyn LifecycleHooks;
     fn enrichment(&self) -> &dyn EnrichmentHooks;
     fn policy(&self) -> &dyn PolicyHooks;
     fn execution(&self) -> &dyn ExecutionHooks;
     fn vault(&self) -> &dyn VaultHooks;
+    fn telemetry(&self) -> &dyn TelemetryHooks {
+        &NoopTelemetryHooks
+    }
     fn test(&self) -> Option<&dyn TestHooks> {
         None
     }
