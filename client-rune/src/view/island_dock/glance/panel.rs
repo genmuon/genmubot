@@ -275,16 +275,24 @@ fn card(
         }
         body = body.child(line(s, k, b.id, i, entry));
     }
-    let panel = col()
+    let content = col()
+        .min_h(0.0)
+        .clip_rounded(radius::LG)
+        .child(header(s, k, b, pinned, index == 0))
+        .child(theme::hairline(k))
+        .child(body.grow(1.0));
+    // In-chat scroll bounds cut off outer shadows. Elsewhere clip only the contents.
+    let panel = if narrow(s) && s.selected.is_some() {
+        content
+    } else {
+        col().child(content.grow(1.0))
+    };
+    let panel = panel
         .key(format!("glance-card-{}", b.id))
         .h(height)
         .w_full()
         .min_h(0.0)
         .min_w(0.0)
-        .clip_rounded(radius::LG)
-        .child(header(s, k, b, pinned, index == 0))
-        .child(theme::hairline(k))
-        .child(body.grow(1.0))
         .children(return_origin(s, b.id, true));
     let enter = if s.motion.reduced_motion() {
         Transition::none()
