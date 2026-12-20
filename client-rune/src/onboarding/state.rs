@@ -139,6 +139,7 @@ pub struct Onboarding {
     pub(super) link: Option<crate::hooks::TeamLink>,
     /// This device's first run: the language is picked before the sign-in card.
     pub language_first: bool,
+    pub(super) first_run: bool,
     /// Only rows touched during setup can override an existing workbench look.
     pub(crate) look_edits: std::collections::BTreeSet<&'static str>,
     pub(super) telemetry_started_at: Option<Instant>,
@@ -600,6 +601,7 @@ impl Onboarding {
             link: self.link.take(),
             relogin_email: self.relogin_email.take(),
             language_first: self.language_first,
+            first_run: self.first_run,
             look_edits: std::mem::take(&mut self.look_edits),
             telemetry_started_at: self.telemetry_started_at,
             telemetry_seen_steps: self.telemetry_seen_steps,
@@ -709,6 +711,7 @@ impl Onboarding {
     }
 
     pub(super) fn language_chosen(&mut self) {
+        self.first_run |= self.language_first;
         self.language_first = false;
         if self.local_only {
             self.phase = Phase::Starting;
@@ -1075,9 +1078,10 @@ impl Onboarding {
         } else {
             match self.provider.as_deref().unwrap_or("opencode") {
                 "opencode"
-                    if !self.providers.iter().any(|item| {
-                        item["id"] == "opencode" && item["account"].is_string()
-                    }) =>
+                    if !self
+                        .providers
+                        .iter()
+                        .any(|item| item["id"] == "opencode" && item["account"].is_string()) =>
                 {
                     ("free_opencode", "opencode")
                 }
@@ -1448,8 +1452,10 @@ impl Onboarding {
                     let host_kind = if matches!(kind, Kind::SelectOwnedTeam) {
                         "team"
                     } else if let Some(selected_id) = self.host.as_deref()
-                        && let Some(host_entry) =
-                            self.hosts.iter().find(|h| h["id"].as_str() == Some(selected_id))
+                        && let Some(host_entry) = self
+                            .hosts
+                            .iter()
+                            .find(|h| h["id"].as_str() == Some(selected_id))
                         && host_entry["cloud"] == true
                     {
                         if host_entry["trial"] == true {
@@ -1686,6 +1692,13 @@ impl Onboarding {
         }
     }
 
+    pub(crate) fn clear_telemetry(&mut self) {
+        self.telemetry_events.clear();
+        self.telemetry_started_at = None;
+        self.telemetry_seen_steps = 0;
+        self.telemetry_auto_model = false;
+    }
+
     pub fn take_telemetry(
         &mut self,
         developer_mode: bool,
@@ -1719,7 +1732,7 @@ impl Onboarding {
                         "onboarding.step_viewed",
                         json!({
                             "step": step_name,
-                            "is_returning_device": !self.language_first,
+                            "is_returning_device": !self.language_first && !self.first_run,
                         }),
                     ));
                 }

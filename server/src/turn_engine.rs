@@ -3158,14 +3158,10 @@ fn record_turn_telemetry(a: &App, c: &Connection, id: &str, provider: &str) {
         "stopped" => "stopped",
         _ => "error",
     };
+    let (api_vendor, safe_model) =
+        crate::hooks::telemetry_model_labels(vendor.as_deref(), &raw_model);
     let (provider_kind, provider_id) = if api_bridge {
-        (
-            "api",
-            vendor
-                .as_deref()
-                .filter(|v| !v.is_empty())
-                .unwrap_or("api_vendor"),
-        )
+        ("api", api_vendor)
     } else if provider == "opencode" {
         ("free", "opencode")
     } else if provider == "claude" {
@@ -3173,7 +3169,6 @@ fn record_turn_telemetry(a: &App, c: &Connection, id: &str, provider: &str) {
     } else {
         ("cli", provider)
     };
-    let safe_model = crate::hooks::safe_telemetry_model(vendor.as_deref(), &raw_model);
     let completed_turns: i64 = if status_label == "ok" {
         c.query_row(
             "SELECT COUNT(*) FROM tasks t

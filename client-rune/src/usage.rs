@@ -1,4 +1,4 @@
-//! Local usage-statistics consent preference, model-name redaction allowlist, and version
+//! Local usage-statistics consent preference and version
 //! upgrade transition tracking. Pure open-source builds default usage statistics to off
 //! (`crashes::default_enabled() == false`) and perform no telemetry uploads.
 use crate::model::State;
@@ -84,15 +84,20 @@ pub fn toggle(s: &mut State) {
     };
     let next = !s.usage_stats;
     if set_enabled(&dir, next).is_ok() {
+        s.onboarding.clear_telemetry();
         s.usage_stats = next;
         s.with_hooks(|h, s| h.session().on_usage_stats_changed(s, next));
     }
 }
 
+pub(crate) fn can_track_ui(s: &State) -> bool {
+    !s.fixture && s.usage_stats && s.team().is_none() && !s.onboarding.on_team_page()
+}
+
 /// Emits a UI lifecycle telemetry event through `SessionHooks` when usage statistics are enabled
 /// on a personal (non-team, non-fixture) workbench.
 pub fn track_ui(s: &State, event: &'static str, properties: Value) {
-    if !s.fixture && s.usage_stats && s.team().is_none() {
+    if can_track_ui(s) {
         s.hooks.session().track_ui_event(s, event, properties);
     }
 }
@@ -150,63 +155,6 @@ pub fn note_launch_version(
     }
 }
 
-fn clean(text: &str) -> String {
-    text.chars()
-        .filter(|c| c.is_ascii_alphanumeric() || "_.=-".contains(*c))
-        .take(64)
-        .collect()
-}
-
-/// Keeps only public model names from built-in CLIs/presets; custom vendors and private/fine-tuned
-/// IDs are bucketed as `custom` so private names never leave the computer.
-pub fn safe_model(vendor: Option<&str>, model: &str) -> String {
-    const PRESETS: &[&str] = &[
-        "anthropic",
-        "openai",
-        "google",
-        "vertex",
-        "openrouter",
-        "deepseek",
-        "kimi",
-        "zai",
-        "qwen",
-        "doubao",
-        "minimax",
-        "siliconflow",
-        "xai",
-    ];
-    const PREFIXES: &[&str] = &[
-        "claude-",
-        "gpt-",
-        "o1",
-        "o3",
-        "o4",
-        "codex",
-        "gemini-",
-        "deepseek-",
-        "kimi-",
-        "moonshot-",
-        "qwen",
-        "glm-",
-        "doubao",
-        "minimax",
-        "grok-",
-        "composer-",
-        "auto",
-        "sonnet",
-        "opus",
-        "haiku",
-    ];
-    let known_vendor = vendor.is_none_or(|v| PRESETS.contains(&v));
-    let lower = model.to_ascii_lowercase();
-    let known_model = !lower.starts_with("ft:") && PREFIXES.iter().any(|p| lower.starts_with(p));
-    if known_vendor && known_model {
-        clean(model)
-    } else {
-        "custom".to_owned()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -237,32 +185,6 @@ mod tests {
             .collect();
         left.sort();
         assert_eq!(left, ["choice"]);
-    }
-
-    #[test]
-    fn custom_and_private_models_are_bucketed_as_custom() {
-        assert_eq!(safe_model(None, "claude-opus-5-5"), "claude-opus-5-5");
-        assert_eq!(
-            safe_model(Some("deepseek"), "deepseek-chat"),
-            "deepseek-chat"
-        );
-        assert_eq!(
-            safe_model(Some("google"), "gemini-2.5-pro"),
-            "gemini-2.5-pro"
-        );
-        assert_eq!(
-            safe_model(Some("vertex"), "gemini-2.5-flash"),
-            "gemini-2.5-flash"
-        );
-        assert_eq!(
-            safe_model(Some("my-corp-gateway"), "claude-opus-5-5"),
-            "custom"
-        );
-        assert_eq!(
-            safe_model(None, "ft:gpt-4o:acme-corp:secret-project"),
-            "custom"
-        );
-        assert_eq!(safe_model(None, "internal-llama-secret"), "custom");
     }
 
     #[test]

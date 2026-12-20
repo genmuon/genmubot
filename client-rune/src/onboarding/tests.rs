@@ -1,6 +1,69 @@
 use super::*;
 
 #[test]
+fn onboarding_telemetry_does_not_replay_setup_after_opt_in() {
+    let home = tempfile::tempdir().unwrap();
+    let mut state = State {
+        usage_dir: Some(crate::usage::dir(home.path())),
+        usage_stats: false,
+        ..State::default()
+    };
+    state.onboarding.models_done();
+    state.onboarding.completing_setup = true;
+    state.onboarding.finished(Ok(()), &mut rune::Tx::default());
+    crate::usage::toggle(&mut state);
+    assert!(state.usage_stats);
+    assert!(state.onboarding.take_telemetry(false, "light").is_empty());
+
+    state.onboarding.completing_setup = true;
+    state.onboarding.finished(Ok(()), &mut rune::Tx::default());
+    let events = state.onboarding.take_telemetry(false, "light");
+    assert_eq!(events[0].0, "onboarding.completed");
+}
+
+#[test]
+fn onboarding_telemetry_drops_pending_events_outside_personal_sessions() {
+    for (usage_stats, fixture, boot) in [
+        (false, false, Value::Null),
+        (true, true, Value::Null),
+        (true, false, json!({"team": {}})),
+    ] {
+        let mut state = State {
+            usage_stats,
+            fixture,
+            boot,
+            ..State::default()
+        };
+        state.onboarding.phase = Phase::Models;
+        state.onboarding.take_telemetry(false, "light");
+        state.onboarding.models_done();
+        state.onboarding.telemetry_auto_model = true;
+        assert!(!state.onboarding.telemetry_events.is_empty());
+        crate::controller::poll(&mut state, 0.0, &mut rune::Tx::default());
+        assert!(state.onboarding.telemetry_events.is_empty());
+        assert!(state.onboarding.telemetry_started_at.is_none());
+        assert_eq!(state.onboarding.telemetry_seen_steps, 0);
+        assert!(!state.onboarding.telemetry_auto_model);
+    }
+}
+
+#[test]
+fn onboarding_telemetry_keeps_the_first_run_flag_after_language_selection() {
+    let mut o = Onboarding {
+        phase: Phase::Login,
+        language_first: true,
+        ..Onboarding::default()
+    };
+    let welcome = o.take_telemetry(false, "light");
+    assert_eq!(welcome[0].1["is_returning_device"], false);
+    o.language_chosen();
+    o.session(Some(3), Ok(json!({"configured":true})), false);
+    let auth = o.take_telemetry(false, "light");
+    assert_eq!(auth[0].1["step"], "auth");
+    assert_eq!(auth[0].1["is_returning_device"], false);
+}
+
+#[test]
 fn signing_in_with_a_primary_set_up_opens_it_without_the_setup_pages() {
     let mut o = Onboarding {
         session: Some(3),

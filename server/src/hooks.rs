@@ -708,59 +708,95 @@ struct NoopTelemetryHooks;
 impl TelemetryHooks for NoopTelemetryHooks {}
 static NOOP_TELEMETRY_HOOKS: NoopTelemetryHooks = NoopTelemetryHooks;
 
-/// Keeps only public model names from built-in CLIs and presets; custom vendors and
-/// private/fine-tuned IDs are bucketed as `custom` so private names never leave the machine.
-pub fn safe_telemetry_model(vendor: Option<&str>, model: &str) -> String {
-    const PRESETS: &[&str] = &[
-        "anthropic",
-        "openai",
-        "google",
-        "vertex",
-        "openrouter",
-        "deepseek",
-        "kimi",
-        "zai",
-        "qwen",
-        "doubao",
-        "minimax",
-        "siliconflow",
-        "xai",
-    ];
-    const PREFIXES: &[&str] = &[
-        "claude-",
-        "gpt-",
+/// A preset can still use a manually entered model. Never forward a vendor UUID
+/// or an arbitrary model name, even if the name starts with a public prefix.
+pub(crate) fn telemetry_model_labels(
+    vendor: Option<&str>,
+    model: &str,
+) -> (&'static str, &'static str) {
+    let vendor = match vendor {
+        None | Some("") => "api_vendor",
+        Some(id) => match crate::providers::presets().find(|(preset, _)| *preset == id) {
+            Some((preset, _)) => preset,
+            None => return ("custom", "custom"),
+        },
+    };
+    const PUBLIC_MODELS: &[&str] = &[
+        "auto",
+        "opus",
+        "sonnet",
+        "haiku",
+        "codex",
         "o1",
         "o3",
-        "o4",
-        "codex",
-        "gemini-",
-        "deepseek-",
-        "kimi-",
-        "moonshot-",
-        "qwen",
-        "glm-",
-        "doubao",
-        "minimax",
-        "grok-",
-        "composer-",
-        "auto",
-        "sonnet",
-        "opus",
-        "haiku",
+        "o3-mini",
+        "o4-mini",
+        "claude-opus-5-5",
+        "claude-haiku-5-5",
+        "claude-sonnet-5-5",
+        "claude-sonnet-5",
+        "claude-opus-5",
+        "claude-opus-4-8",
+        "claude-opus-4-7",
+        "claude-opus-4-6",
+        "claude-sonnet-4-6",
+        "gpt-6.3-astra",
+        "gpt-6.2-astra",
+        "gpt-6.2-sol",
+        "gpt-6.1-sol",
+        "gpt-6-astra",
+        "gpt-6-sol",
+        "gpt-6-luna",
+        "gpt-5.6",
+        "gpt-5.6-sol",
+        "gpt-5.5",
+        "gpt-5.4",
+        "gpt-4o",
+        "gemini-4-neon",
+        "gemini-4-hydrogen",
+        "gemini-3.8-flash",
+        "gemini-3.1-pro",
+        "gemini-2.5-pro",
+        "gemini-2.5-flash",
+        "gemini-2.5-flash-lite",
+        "deepseek-chat",
+        "deepseek-reasoner",
+        "deepseek-v4-pro",
+        "deepseek-v4-flash",
     ];
-    let known_vendor = vendor
-        .filter(|v| !v.is_empty())
-        .is_none_or(|v| PRESETS.contains(&v));
-    let lower = model.to_ascii_lowercase();
-    let known_model = !lower.starts_with("ft:") && PREFIXES.iter().any(|p| lower.starts_with(p));
-    if known_vendor && known_model {
-        model
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || "_.=-".contains(*c))
-            .take(64)
-            .collect()
-    } else {
-        "custom".to_owned()
+    let model = PUBLIC_MODELS
+        .iter()
+        .copied()
+        .find(|id| id.eq_ignore_ascii_case(model))
+        .unwrap_or("custom");
+    (vendor, model)
+}
+
+#[test]
+fn telemetry_model_labels_never_forward_private_names_or_custom_vendor_ids() {
+    for (vendor, model) in [
+        (None, "claude-opus-5-5"),
+        (Some("deepseek"), "deepseek-chat"),
+        (Some("google"), "gemini-2.5-pro"),
+        (Some("vertex"), "gemini-2.5-flash"),
+    ] {
+        assert_eq!(
+            telemetry_model_labels(vendor, model),
+            (vendor.unwrap_or("api_vendor"), model)
+        );
+    }
+    assert_eq!(
+        telemetry_model_labels(Some("my-corp-gateway"), "claude-opus-5-5"),
+        ("custom", "custom")
+    );
+    for private in [
+        "ft:gpt-4o:acme-corp:secret-project",
+        "internal-llama-secret",
+        "gpt-4o-private-internal-project",
+        "claude-3-5-sonnet-private",
+    ] {
+        assert_eq!(telemetry_model_labels(None, private).1, "custom");
+        assert_eq!(telemetry_model_labels(Some("openai"), private).1, "custom");
     }
 }
 
