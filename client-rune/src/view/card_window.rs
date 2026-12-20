@@ -54,9 +54,9 @@ pub(super) fn base(s: &State, panel: &str) -> Option<(&'static str, [f32; 2])> {
     } else if panel == super::stage::CARD {
         // The dashboard's four figures side by side, its chart beside a breakdown; the chat's
         // words still show under it, for a record dragged off it.
-        (super::stage::CARD, [960.0, 640.0])
+        (super::stage::CARD, super::stage::DEFAULT_SIZE)
     } else if panel == super::stage::MARKET_CARD {
-        (super::stage::MARKET_CARD, [960.0, 640.0])
+        (super::stage::MARKET_CARD, super::stage::DEFAULT_SIZE)
     } else {
         return None;
     })

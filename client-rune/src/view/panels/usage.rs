@@ -2219,6 +2219,9 @@ fn storage_backup_link<H: Host>(k: &Kit) -> El {
     )
 }
 
+// Allow the pointer to cross the gap between the shortcut and its card in either direction.
+pub(in crate::view) const PEEK_LEAVE: Duration = Duration::from_millis(120);
+
 pub(super) fn peek(s: &State, k: &Kit) -> Option<El> {
     if !s.usage.peek || s.panel.is_some() {
         return None;
@@ -2229,23 +2232,46 @@ pub(super) fn peek(s: &State, k: &Kit) -> Option<El> {
     if values.is_empty() && empty_msg.is_empty() {
         return None;
     }
-    // A hover card: 260 wide, 14 in, 16 between groups, centred 16pt above its key.
-    let mut contents = col().gap(16.0).padding(14.0).w(260.0);
+    // Keep the other shortcuts visible while the usage card is open.
+    let (side, gap) = if !s.island_dock.collapsed && !super::super::island_dock::narrow(s) {
+        (Side::Right, 8.0)
+    } else {
+        (Side::Top, 16.0)
+    };
+    let mut contents = col()
+        .gap(16.0)
+        .min_h(0.0)
+        .shrink()
+        .scroll(rune::ScrollSpec {
+            stick_bottom: false,
+        });
     if values.is_empty() {
         contents = contents.child(note(empty_msg, k));
     } else {
         contents = contents.children(values.iter().map(|group| limit_group(group, k).w_full()));
     }
+    let card = col()
+        .w(260.0)
+        .min_h(0.0)
+        .padding(14.0)
+        .child(crate::view::parts::scrollbar(k, contents));
     Some(
-        crate::theme::surface(contents, s, k, 9)
+        crate::theme::surface(card, s, k, 9)
             .key("usage-peek")
             .role("tooltip")
-            .anchored("usage-entry", Side::Top, Align::Center, 16.0),
+            .hover_delays(Duration::ZERO, PEEK_LEAVE)
+            .on_hover_change(|s: &mut State, inside, tx| {
+                if !inside && !tx.is_hovered("usage-entry") {
+                    s.usage.peek = false;
+                    tx.animated();
+                }
+            })
+            .anchored_fit("usage-entry", side, Align::Center, gap),
     )
 }
 
 pub(in crate::view) fn hover(s: &mut State, hovered: bool, tx: &mut rune::Tx) {
-    s.usage.peek = hovered;
+    s.usage.peek = hovered || tx.is_hovered("usage-peek");
     if hovered && s.ready && s.panel.is_none() {
         s.dispatch(Action::ReadPanel(USAGE_LIMITS.into()));
         tx.wake_after(Duration::ZERO);

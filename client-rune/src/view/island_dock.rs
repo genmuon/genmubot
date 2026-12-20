@@ -23,17 +23,20 @@ pub(crate) fn fixture_detach(s: &mut State, id: &str, tx: &mut rune::Tx) {
 }
 use super::space::BOOKMARK as SPACE;
 pub(crate) use layout::Layout;
-pub(super) use layout::{BOT, PANEL_FLOOR, PANEL_GAP};
+pub(super) use layout::{BOT, PANEL_FLOOR, PANEL_GAP, TAB_FLOOR};
 use layout::{MIN_HEIGHT, Space};
 pub(super) use resize::OWNER_WIDTH;
 pub(crate) use resize::PanelBox;
 pub(super) const RAIL: f32 = 48.0;
+pub(super) const OWNER_HEIGHT: f32 = 52.0;
 const STEP: f32 = 32.0;
 const COLUMN: f32 = RAIL / 2.0;
 const TAB_DWELL: Duration = Duration::from_millis(135);
 const LABEL_PAD: f32 = 10.0;
-const MAX_LABEL: f32 = 160.0;
-const BOUNCE: f32 = 20.0;
+// Leave room for the longest built-in title at 18 pt text and 80% interface size.
+pub(super) const MAX_LABEL: f32 = 216.0;
+// The opening spring overshoots by about 9.5%. Leave room for rapid reversals too.
+const BOUNCE: f32 = MAX_LABEL / 8.0;
 const TAB_GLIDE: rune::Curve = rune::Curve::tween(0.17, rune::Easing::cubic(0.16, 0.8, 0.25, 1.0));
 pub(crate) const TAB_OVERLAP: f32 = 18.0;
 pub(crate) const TAB_REACH: f32 = MAX_LABEL + 2.0 * LABEL_PAD + BOUNCE;
@@ -67,7 +70,7 @@ pub(crate) struct DockState {
     pub(crate) layouts: BTreeMap<String, Value>,
     /// Fingerprinting preferences runs on every UI tick. Do not rehash each saved layout.
     pub(crate) layouts_revision: u64,
-    collapsed: bool,
+    pub(super) collapsed: bool,
     flyout: Option<String>,
     visits: HashMap<String, u32>,
     pub(crate) windows: BTreeMap<String, windows::WidgetWindow>,
@@ -214,15 +217,6 @@ fn items(s: &State) -> Vec<Bookmark<'_>> {
     rows
 }
 
-/// While a pull leaves the panel exactly as wide as the owner bar.
-pub(super) fn owner_even(s: &State) -> bool {
-    let dock = &s.island_dock;
-    dock.pulling.as_ref().is_some_and(|pull| {
-        let panel = pull.preview.panel.unwrap_or(dock.panel);
-        (panel.width() - resize::OWNER_WIDTH).abs() < 0.5
-    })
-}
-
 pub(super) fn measure(s: &State, width: f32, height: f32, top: f32, narrow: bool) {
     let dock = &s.island_dock;
     let preview = dock.pulling.as_ref().map(|pull| &pull.preview);
@@ -261,6 +255,20 @@ fn columns(s: &State) -> Vec<Vec<&str>> {
     );
     if columns.is_empty() && (space.narrow || !s.ready) && !detached(s, BOT) {
         columns.push(vec![BOT]);
+    }
+    // A compact desktop keeps the bookmarks beside Company or Market,
+    // without changing which panes should return when the card closes.
+    if !space.narrow && s.stage.open.is_some() && !s.popouts.has_stage() {
+        let right = space.panel.right
+            + if columns.len() > 1 {
+                PANEL_GAP + space.secondary
+            } else {
+                0.
+            };
+        let room = space.width - right - RAIL - PANEL_GAP - super::card_window::MARGIN;
+        if room < super::stage::DEFAULT_SIZE[0] {
+            columns.clear();
+        }
     }
     columns
 }
@@ -759,6 +767,9 @@ pub(super) fn show_widgets(s: &mut State) {
 pub(crate) fn show(s: &mut State, id: &str) {
     s.island_dock.flyout = None;
     close_popup(s);
+    if !narrow(s) && s.stage.open.is_some() && !s.popouts.has_stage() && columns(s).is_empty() {
+        super::stage::close(s);
+    }
     if let Some(window) = s
         .island_dock
         .window(id)
@@ -1055,7 +1066,9 @@ pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
             f(s, &id)
         }
     };
-    let mut list = super::menu::Menu::new(200.0);
+    // Fit the longest localized action at maximum text size. The menu still measures
+    // its rows and only grows to this limit when needed.
+    let mut list = super::menu::Menu::new(368.0);
     if compact && mail {
         list = super::mail::header_menu(s, id);
     } else if compact && let Some(kind) = super::connector_widget::kind(item) {
@@ -1217,12 +1230,17 @@ pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
     Some(list)
 }
 
+// A pinned Space lives below Add. It must not take a second slot in the list or its sort order.
+fn pinned_space(s: &State, id: &str) -> bool {
+    id == SPACE && !narrow(s) && super::sidebar::on_bar(s, SPACE)
+}
+
 /// The bookmark `id` would take the place of, moved `offset` keys along its own partition.
 fn sort_to(s: &State, id: &str, offset: isize) -> Option<(String, bool)> {
     let shown = columns(s);
     let visible = items(s)
         .into_iter()
-        .filter(|item| !shown.iter().any(|ids| ids.contains(&item.id)))
+        .filter(|item| !pinned_space(s, item.id) && !shown.iter().any(|ids| ids.contains(&item.id)))
         .collect::<Vec<_>>();
     let from = visible.iter().position(|item| item.id == id)?;
     let to = from.saturating_add_signed(offset).min(visible.len() - 1);
@@ -1382,8 +1400,17 @@ fn tab_close() -> Spring {
     Spring::from_motion(0.21, 0.08)
 }
 
+// The usage card is anchored to the expanded tab. Keep it still while the pointer
+// is over the card, even after the tab's own hover has ended.
+fn expanded_tab(s: &State) -> Option<&str> {
+    s.island_dock
+        .flyout
+        .as_deref()
+        .or((s.usage.peek && s.panel.is_none()).then_some("usage-entry"))
+}
+
 /// Keep the hit target independent of the spring, including at the tip of a moving tab.
-fn rail_key(
+pub(super) fn rail_key(
     s: &State,
     k: &Kit,
     key: &str,
@@ -1392,7 +1419,8 @@ fn rail_key(
     corner: Option<El>,
     markers: impl IntoIterator<Item = El>,
 ) -> El {
-    let expanded = s.island_dock.flyout.as_deref() == Some(key);
+    let active = expanded_tab(s);
+    let expanded = active == Some(key);
     let style = font(k, 12.0, 500.0);
     // Only shape the active name. The rail always owns the icon and status.
     let reach = if expanded {
@@ -1408,7 +1436,7 @@ fn rail_key(
     // Hover styling responds immediately, independent of the title's dwell time.
     let spring = if expanded {
         open
-    } else if s.island_dock.flyout.is_none() {
+    } else if active.is_none() {
         close
     } else {
         Spring::NONE
@@ -1423,9 +1451,13 @@ fn rail_key(
     let slide = if reduced {
         Transition::none()
     } else {
-        Transition::offset(-reach, 0.0)
-            .fade_last(0.01)
-            .springs(rune::SpringPair::new(open, close))
+        // Entry inherits the workbench scale. Exit travels in window coordinates.
+        Transition::asymmetric(
+            Transition::offset(-reach, 0.0),
+            Transition::offset(-reach * crate::theme::zoom(s), 0.0),
+        )
+        .fade_last(0.01)
+        .springs(rune::SpringPair::new(open, close))
     };
     let join = RAIL - TAB_OVERLAP;
     let face = row()
@@ -1549,6 +1581,31 @@ fn rail_key(
     crate::theme::focus_ring(k, button, crate::theme::radius::MD)
 }
 
+/// Space keeps its normal drag behaviour when pinned beside the account shortcuts.
+pub(super) fn bookmark_button(s: &State, k: &Kit, key: El, id: &str) -> El {
+    let open = id.to_owned();
+    let key = key.on_press(move |s: &mut State, tx: &mut rune::Tx| {
+        if !gesture::ends_drag(s, &open, tx) {
+            show(s, &open)
+        }
+    });
+    if narrow(s) {
+        return key;
+    }
+    let tab = gesture::bind(s, key, id, true);
+    if !gesture::carried(s, id) {
+        return tab;
+    }
+    let tab = tab.fill(crate::theme::sheet(s, k));
+    gesture::lift(
+        s,
+        id,
+        tab.scale(1.06)
+            .rotate(-2f32.to_radians())
+            .shadow(10.0, 24.0, Color::BLACK.alpha(0.2)),
+    )
+}
+
 pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
     if !narrow && s.island_dock.collapsed {
         let restore = icon_button(
@@ -1578,20 +1635,29 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
         .into_iter()
         // The phone's tab bar already leads to the Bot list.
         .filter(|item| {
-            !(narrow && item.id == BOT || shown.iter().any(|ids| ids.contains(&item.id)))
+            !(narrow && item.id == BOT
+                || pinned_space(s, item.id)
+                || shown.iter().any(|ids| ids.contains(&item.id)))
         })
         .collect::<Vec<_>>();
-    // One extra row for Add, 4pt at each end and a 1pt divider with 2pt on either side.
-    let natural_height = (visible.len() as f32 + 1.0) * STEP + 8.0 + 5.0;
+    let shortcuts = if narrow {
+        Vec::new()
+    } else {
+        super::sidebar::owner_keys(s, k)
+    };
+    // Keep Add and the account controls reachable while bookmarks scroll.
+    // An unusually short window can still scroll the entire strip.
+    let footer_height = (shortcuts.len() + 1) as f32 * STEP + 5.0 + 4.0;
+    let natural_height = visible.len() as f32 * STEP + 4.0 + footer_height;
     let scrolling = !narrow && natural_height > height;
+    let scroll_all = scrolling && height < footer_height + 4.0 + STEP;
     let mut list = if narrow {
         row().gap(4.0)
     } else {
-        col().py(4.0)
+        col().key("island-bookmarks").pt(4.0)
     };
     for item in &visible {
         let id = item.id.to_owned();
-        let open = id.clone();
         let key_name = if id == BOT {
             "sidebar-restore".into()
         } else {
@@ -1606,6 +1672,13 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
             .connector
             .and_then(|kind| super::connector_widget::team_icon(kind, k));
         let mut key = if narrow {
+            // A horizontal scroller uses the unbounded text width for its hit area
+            // even when max_w clips the label. Give both the same shaped width.
+            let style = font(k, 12.0, 500.0);
+            let width = rune::text::measure(&item.name, &[], style, None)
+                .0
+                .ceil()
+                .min(10.0 * style.size);
             let button = row()
                 .key(key_name)
                 .role("button")
@@ -1623,9 +1696,9 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
                 .child(bookmark_mark(s, k, item, 16.0))
                 .child(
                     text(item.name.clone())
-                        .font(font(k, 12.0, 500.0))
-                        .max_lines(1)
-                        .max_w(100.0)
+                        .font(style)
+                        .w(width)
+                        .truncate()
                         .color(k.c.text_base),
                 )
                 .children(team)
@@ -1661,12 +1734,7 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
                     .chain(badge),
             )
         }
-        .label(spoken)
-        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
-            if !gesture::ends_drag(s, &open, tx) {
-                show(s, &open)
-            }
-        });
+        .label(spoken);
         if !matches!(item.id, BOT | SPACE) {
             let context = id.clone();
             key = key
@@ -1675,25 +1743,7 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
         if !scrolling && !narrow {
             key = key.wheel_passes_below();
         }
-        let key = if narrow {
-            key
-        } else {
-            let tab = gesture::bind(s, key, &id, true);
-            if gesture::carried(s, &id) {
-                let tab = tab.fill(crate::theme::sheet(s, k));
-                gesture::lift(
-                    s,
-                    &id,
-                    tab.scale(1.06).rotate(-2f32.to_radians()).shadow(
-                        10.0,
-                        24.0,
-                        Color::BLACK.alpha(0.2),
-                    ),
-                )
-            } else {
-                tab
-            }
-        };
+        let key = bookmark_button(s, k, key, &id);
         list = list.child(key);
     }
     if narrow {
@@ -1718,6 +1768,8 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
                     .min_w(0.0)
                     .grow(1.0)
                     .scroll_x()
+                    .scroll_edge_fade(12.0)
+                    .scroll_margin(12.0)
                     .child(list)
                     .instant_entrances(),
             )
@@ -1742,20 +1794,39 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
     .label(tr("新建挂件"))
     .on_press(open_new_widget)
     .on_secondary_press(|s, _, _| open_layouts(s));
-    list = list
-        .child(
-            el().size(RAIL - 20.0, 1.0)
-                .ml(10.0)
-                .my(2.0)
-                .fill(k.c.border_base),
-        )
-        .child(if scrolling {
-            add
-        } else {
-            add.wheel_passes_below()
-        });
-
-    let h = natural_height.min(height.max(STEP));
+    let mut footer = Some(
+        col()
+            .key("island-shortcuts")
+            .self_start()
+            .pb(4.0)
+            .child(if scroll_all {
+                add
+            } else {
+                add.wheel_passes_below()
+            })
+            .child(
+                el().size(RAIL - 20.0, 1.0)
+                    .ml(10.0)
+                    .my(2.0)
+                    .fill(k.c.border_base),
+            )
+            .child(
+                col()
+                    .key("owner-bar")
+                    .w(RAIL)
+                    .self_start()
+                    .children(shortcuts),
+            ),
+    );
+    let h = if scroll_all {
+        list = list.children(footer.take());
+        height.max(STEP)
+    } else if scrolling {
+        let rows = ((height - footer_height - 4.0) / STEP).floor();
+        rows * STEP + 4.0 + footer_height
+    } else {
+        natural_height
+    };
     // The glass shader uses a uniform corner radius. Tuck its left corners
     // under the panel, clipping only the background, never the buttons.
     let inset = if tucked {
@@ -1780,7 +1851,7 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
         // A vertical scroll viewport clips both axes. Size it to the widest
         // visible button so a short tab doesn't take wheel events from chat.
         // Keep the rounded tip inside the clip while a long tab shortens or closes.
-        let (slack, motion): (f32, rune::Anim) = if s.island_dock.flyout.is_some() {
+        let (slack, motion): (f32, rune::Anim) = if expanded_tab(s).is_some() {
             (BOUNCE, TAB_GLIDE.into())
         } else {
             (0.0, tab_close().into())
@@ -1791,7 +1862,7 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
         list = list
             .self_start()
             .pr(slack + bar.strip())
-            .h(h)
+            .h(if scroll_all { h } else { h - footer_height })
             .frame_motion(motion)
             .scroll(ScrollSpec {
                 stick_bottom: false,
@@ -1805,6 +1876,7 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
         .size(RAIL, h)
         .child(glass)
         .child(list)
+        .children(footer)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2915,6 +2987,34 @@ mod tests {
     }
 
     #[test]
+    fn phone_bookmarks_reserve_only_the_visible_part_of_long_names() {
+        let mut s = State::default();
+        crate::fixtures::phone_widgets(&mut s);
+        let name = "W".repeat(30);
+        s.islands.push(json!({"id":"wide","name":name}));
+        s.islands.push(json!({"id":"next","name":"Next"}));
+        let mut rt = Runtime::new(s, crate::view::view, (390.0, 720.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        let label = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.text.as_deref() == Some(&name))
+            .unwrap();
+        let [x, _, w, _] = rt.presented("island-bookmark-wide").unwrap().0;
+        let end = label.rect[0] + label.rect[2];
+        assert!(label.text_cut);
+        assert!(
+            (x + w - end - 6.0).abs() < 1.0,
+            "button ends at {}, text at {end}",
+            x + w
+        );
+        let next = rt.presented("island-bookmark-next").unwrap().0;
+        assert!(next[0] < rt.presented("island-add").unwrap().0[0]);
+    }
+
+    #[test]
     fn a_crowded_phone_shelf_keeps_add_available_without_focusing_the_keyboard() {
         let mut s = State::default();
         crate::fixtures::phone_widgets(&mut s);
@@ -3011,6 +3111,8 @@ mod tests {
         measure(&s, 780.0, 700.0, 10.0, false);
         assert_eq!(columns(&s), vec![vec!["one"]]);
         measure(&s, 1180.0, 320.0, 10.0, false);
+        assert_eq!(columns(&s), vec![vec![BOT], vec!["one", "two"]]);
+        measure(&s, 1180.0, 260.0, 10.0, false);
         assert_eq!(columns(&s), vec![vec![BOT], vec!["one"]]);
         show(&mut s, "two");
         assert_eq!(columns(&s), vec![vec![BOT], vec!["two"]]);
@@ -3414,7 +3516,8 @@ mod tests {
         assert_eq!(rt.state.island_dock.panel, PanelBox::default());
         assert_eq!(rect(&mut rt, "island-shelf")[0], 356.0);
         assert_eq!(rect(&mut rt, "chat-surface")[0], 366.0);
-        assert_eq!(rect(&mut rt, "owner-bar")[2], 276.0);
+        let shortcuts = rect(&mut rt, "owner-bar");
+        assert_eq!((shortcuts[0], shortcuts[2]), (356.0, RAIL));
         rt.pointer_up(x + 70.0, y);
         rt.frame(0.0);
         assert_eq!(rt.state.island_dock.panel.right, 356.0);
@@ -3431,13 +3534,13 @@ mod tests {
         rt.pointer_down(x, y);
         rt.pointer_move(x + 25.0, y - 45.0);
         rt.frame(0.0);
-        assert_eq!(geometry(&rt.state).bottom, 117.0);
+        assert_eq!(geometry(&rt.state).bottom, PANEL_GAP + 45.0);
         rt.key(KeyEvent {
             key: Key::Escape,
             mods: Mods::default(),
         });
         rt.frame(0.0);
-        assert_eq!(geometry(&rt.state).bottom, 72.0);
+        assert_eq!(geometry(&rt.state).bottom, PANEL_GAP);
         assert_eq!(rt.state.island_dock.panel.right, 316.0);
         assert!(rt.state.island_dock.pulling.is_none());
     }
@@ -3459,11 +3562,11 @@ mod tests {
             rt.frame(0.0);
         };
         drag(&mut rt, "dock-cell-one-bottom", 0.0, -84.0);
-        assert_eq!(rt.state.island_dock.layout.heights["one"], 270.0);
+        assert_eq!(rt.state.island_dock.layout.heights["one"], 301.0);
         let space = rt.state.island_dock.space.get();
         let lanes = positioned(&rt.state, &columns(&rt.state));
-        assert_eq!(lanes[1][0].height(space), 270.0);
-        assert_eq!(lanes[1][1].height(space), 438.0);
+        assert_eq!(lanes[1][0].height(space), 301.0);
+        assert_eq!(lanes[1][1].height(space), 469.0);
         drag(&mut rt, "dock-cell-one-right", 54.0, 0.0);
         assert_eq!(rt.state.island_dock.layout.second, Some(330.0));
         assert_eq!(rt.state.island_dock.panel, PanelBox::default());
@@ -3475,6 +3578,31 @@ mod tests {
         rt.frame(TAB_DWELL.as_secs_f64() - 0.001);
         rt.frame(0.002);
         rt.frame(0.0);
+    }
+
+    #[test]
+    fn long_upgrade_bookmarks_keep_the_full_engine_list_in_help() {
+        let mut s = workbench();
+        s.boot["cli_updates"] = json!([{"name":"Claude Code"},{"name":"Codex"},{"name":"Antigravity"},{"name":"OpenCode"}]);
+        let full = crate::view::panels::providers::cli_upgrade(&s).unwrap().0;
+        let mut rt = Runtime::new(s, crate::view::view, (1040.0, 700.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        let (x, y) = rt.find("cli-upgrade").unwrap();
+        dwell(&mut rt, x, y);
+        rt.settle_all();
+        rt.frame(0.0);
+        let elements = rt.elements();
+        let button = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("cli-upgrade"))
+            .unwrap();
+        assert_eq!(button.help.as_deref(), Some(full.as_str()));
+        let label = elements
+            .iter()
+            .find(|e| e.path.ends_with("cli-upgrade/face/caption/title"))
+            .unwrap();
+        assert!(!label.text_cut);
+        assert!(label.text.as_deref().unwrap().contains("CLI"));
     }
 
     #[test]
@@ -3731,42 +3859,135 @@ mod tests {
     }
 
     #[test]
-    fn desktop_bookmark_scroll_view_keeps_the_moving_tip_round() {
+    fn pinning_space_moves_the_draggable_bookmark_without_duplicating_it() {
         let mut s = workbench();
-        s.islands[1]["name"] = json!("A long bookmark that reaches the title cap");
-        s.islands
-            .extend((0..36).map(|i| json!({"id":format!("extra-{i}"),"name":"Extra"})));
-        let mut rt = Runtime::new(s, crate::view::view, (1180.0, 800.0), Env::new(false, 1.0));
-        rt.track_marks = true;
-        rt.frame(0.0);
-        let short = rt.find("island-bookmark-one").unwrap();
-        let long = rt.find("island-bookmark-two").unwrap();
-        let outside = (900.0, short.1);
-        for ((x, y), frames) in [
-            (long, 48),
-            (short, 48),
-            (long, 48),
-            (short, 5),
-            (long, 8),
-            (outside, 48),
-        ] {
-            rt.pointer_move(x, y);
-            for _ in 0..frames {
-                rt.frame(1.0 / 120.0);
-                for (i, &mark) in rt.instances.iter().zip(&rt.marks) {
-                    if mark == crate::liquid::BOOKMARK_TAB && i.params[1] == rune::render::KIND_RECT
-                    {
-                        let tip = i.rect[0] + i.rect[2];
-                        assert!(
-                            tip <= i.clip[2] + 0.5,
-                            "tip {tip} clipped at {} on move to {x}, {y}",
-                            i.clip[2]
-                        );
+        s.fixture = true;
+        let mut rt = Runtime::new(s, crate::view::view, (1140., 760.), Env::new(false, 1.));
+        rt.frame(0.);
+        let original = rt.find("island-bookmark-space").unwrap();
+        assert!(rt.find("space-entry").is_none());
+        rt.state.owner_bar.push(SPACE.into());
+        rt.invalidate();
+        rt.frame(0.);
+        assert!(rt.find("island-bookmark-space").is_none());
+        let (x, y) = rt.find("space-entry").unwrap();
+        assert!(y > rt.find("settings-entry").unwrap().1);
+        rt.pointer_down(x, y);
+        rt.pointer_move(x, y - 2. * STEP);
+        rt.frame(0.);
+        assert!(gesture::carried(&rt.state, SPACE));
+        assert!(rt.find("dock-sort-indicator").is_none());
+        rt.pointer_move(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.);
+        assert!(!is_shown(&rt.state, SPACE));
+        rt.state.owner_bar.retain(|key| key != SPACE);
+        rt.invalidate();
+        rt.frame(0.);
+        assert_eq!(rt.find("island-bookmark-space"), Some(original));
+        assert!(rt.find("space-entry").is_none());
+    }
+
+    #[test]
+    fn desktop_shortcuts_stay_pinned_while_bookmarks_scroll_and_survive_hide_all() {
+        for height in [480., 730.] {
+            let mut s = workbench();
+            s.fixture = true;
+            s.islands
+                .extend((0..36).map(|i| json!({"id":format!("extra-{i}"),"name":"Extra"})));
+            let mut rt = Runtime::new(s, crate::view::view, (1060., height), Env::new(false, 1.0));
+            rt.frame(0.);
+            let keys = [
+                "island-add",
+                "settings-entry",
+                "usage-entry",
+                "market-entry",
+            ];
+            let positions = |rt: &Runtime<State>| keys.map(|key| rt.presented(key).unwrap().0);
+            let pinned = positions(&rt);
+            let shelf = rt.presented("island-shelf").unwrap().0;
+            for [x, y, w, h] in pinned {
+                assert_eq!((x, w, h), (shelf[0], RAIL, STEP));
+                assert!(y + h <= shelf[1] + shelf[3] && y + h < height);
+            }
+            assert!(pinned.windows(2).all(|p| p[0][1] + STEP <= p[1][1]));
+            let (x, y) = rt.find("island-bookmark-one").unwrap();
+            rt.wheel(x, y, -185.);
+            rt.frame(0.);
+            rt.settle_all();
+            rt.frame(0.);
+            assert!(rt.find("island-bookmark-one").is_none_or(|p| p.1 < y));
+            assert_eq!(positions(&rt), pinned);
+            // A compact card temporarily hides the dock and adds its Bot bookmark.
+            // Opening and closing it must not reset the bookmark scroll position.
+            let bookmark = "island-bookmark-extra-5";
+            let scrolled = rt.find(bookmark).unwrap().1;
+            for open in [true, false] {
+                let (x, y) = rt.find("market-entry").unwrap();
+                rt.pointer_down(x, y);
+                rt.pointer_up(x, y);
+                rt.frame(0.);
+                rt.settle_all();
+                rt.frame(0.);
+                assert_eq!(rt.find("stage").is_some(), open);
+            }
+            assert_eq!(rt.find(bookmark).unwrap().1, scrolled);
+            collapse(&mut rt.state);
+            rt.frame(0.);
+            rt.settle_all();
+            rt.frame(0.);
+            assert!(rt.find("settings-entry").is_some() && rt.find("island-add").is_none());
+            let (x, y) = rt.find("island-restore-all").unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.);
+            rt.settle_all();
+            rt.frame(0.);
+            assert_eq!(positions(&rt), pinned);
+        }
+    }
+
+    #[test]
+    fn desktop_bookmark_scroll_view_keeps_the_moving_tip_round() {
+        for zoom in [80.0, 100.0, 130.0] {
+            let mut s = workbench();
+            s.ui_size = zoom;
+            s.islands[1]["name"] = json!("W".repeat(30));
+            s.islands
+                .extend((0..36).map(|i| json!({"id":format!("extra-{i}"),"name":"Extra"})));
+            let mut rt = Runtime::new(s, crate::view::view, (1180.0, 800.0), Env::new(false, 1.0));
+            rt.track_marks = true;
+            rt.frame(0.0);
+            let short = rt.find("island-bookmark-one").unwrap();
+            let long = rt.find("island-bookmark-two").unwrap();
+            let outside = (900.0, short.1);
+            for ((x, y), frames) in [
+                (long, 48),
+                (short, 48),
+                (long, 48),
+                (short, 5),
+                (long, 8),
+                (outside, 48),
+            ] {
+                rt.pointer_move(x, y);
+                for _ in 0..frames {
+                    rt.frame(1.0 / 120.0);
+                    for (i, &mark) in rt.instances.iter().zip(&rt.marks) {
+                        if mark == crate::liquid::BOOKMARK_TAB
+                            && i.params[1] == rune::render::KIND_RECT
+                        {
+                            let tip = i.rect[0] + i.rect[2];
+                            assert!(
+                                tip <= i.clip[2] + 0.5,
+                                "zoom {zoom}: tip {tip} clipped at {} on move to {x}, {y}",
+                                i.clip[2]
+                            );
+                        }
                     }
                 }
-            }
-            if (x, y) != outside {
-                assert!(rt.marks.contains(&crate::liquid::BOOKMARK_TAB));
+                if (x, y) != outside {
+                    assert!(rt.marks.contains(&crate::liquid::BOOKMARK_TAB));
+                }
             }
         }
     }
@@ -3912,6 +4133,33 @@ mod tests {
             );
             assert!(rt.find("dock-sort-indicator").is_none());
         }
+    }
+
+    #[test]
+    fn a_floating_card_blocks_dock_drops_behind_it() {
+        let mut s = workbench();
+        s.fixture = true;
+        super::super::market::sheet::press(&mut s);
+        let mut rt = Runtime::new(s, crate::view::view, (1440., 840.), Env::new(false, 1.));
+        rt.frame(0.);
+        rt.settle_all();
+        rt.frame(0.);
+        let [left, top, ..] = rt.state.stage.card.get();
+        let before = rt.state.island_dock.layout.columns.clone();
+        let (x, y) = rt.find("island-bookmark-one").unwrap();
+        rt.pointer_down(x, y);
+        rt.frame(0.);
+        // Crossing the exposed pane previews a drop. The card must cancel it.
+        rt.pointer_move(108., top + 80.);
+        rt.frame(0.);
+        assert!(rt.find("dock-drop-indicator").is_some());
+        rt.pointer_move(left + 80., top + 80.);
+        rt.frame(0.);
+        assert!(rt.find("dock-drop-indicator").is_none());
+        rt.pointer_up(left + 80., top + 80.);
+        rt.frame(0.);
+        assert_eq!(rt.state.island_dock.layout.columns, before);
+        assert!(rt.find("island-bookmark-one").is_some());
     }
 
     #[test]

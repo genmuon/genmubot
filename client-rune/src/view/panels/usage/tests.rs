@@ -583,6 +583,67 @@ fn a_members_usage_from_saved_turns_labels_the_count_as_runs() {
 }
 
 #[test]
+fn usage_bookmark_keeps_a_tall_card_in_reach_while_scrolling() {
+    let mut state = State {
+        fixture: true,
+        ready: true,
+        ui_size: 130.0,
+        font_size: 18.0,
+        ..State::default()
+    };
+    let groups: Vec<_> = (0..6)
+        .map(|i| {
+            json!({
+                "id": format!("cli{i}"), "name": format!("Codex {i}"),
+                "rows": [{"label": "5h", "left": 62}, {"label": "7d", "left": 18}]
+            })
+        })
+        .collect();
+    state
+        .panel_cache
+        .insert(USAGE_LIMITS.into(), json!({"groups": groups}));
+    let mut rt = Runtime::new(
+        state,
+        crate::view::view,
+        (761.0, 520.0),
+        Env::new(false, 1.0),
+    );
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    let (x, y) = rt.find("usage-entry").unwrap();
+    rt.pointer_move(x, y);
+    rt.frame(0.0);
+    rt.frame(0.14);
+    rt.frame(0.12);
+    rt.settle_all();
+    rt.frame(0.0);
+    let card = rt.presented("usage-peek").unwrap().0;
+    let [left, top, width, height] = card;
+    assert!(left >= 0.0 && top >= 0.0 && left + width <= 761.0 && top + height <= 520.0);
+    // The far edge would slide out from under the pointer if the tab closed.
+    let (x, y) = (left + width * 0.9, top + height / 2.0);
+    rt.pointer_move(x, y);
+    rt.frame(0.0);
+    rt.frame(0.25);
+    rt.settle_all();
+    rt.frame(0.0);
+    assert_eq!(rt.presented("usage-peek").unwrap().0, card);
+    rt.wheel_xy(x, y, 0.0, -2500.0);
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    let last = rt.presented("usage-limit-cli5").unwrap().0;
+    assert!(last[1] >= top && last[1] + last[3] <= top + height);
+    rt.pointer_move(760.0, 1.0);
+    rt.frame(0.0);
+    rt.frame(0.25);
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(rt.find("usage-peek").is_none());
+}
+
+#[test]
 fn antigravity_usage_shows_in_the_sidebar_and_keeps_unknown_bot_usage_unknown() {
     let date = Local::now().date_naive();
     let mut state = State {

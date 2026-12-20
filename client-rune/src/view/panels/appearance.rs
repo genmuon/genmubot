@@ -32,7 +32,7 @@ fn setting_row(name: &str, trailing: El, k: &Kit) -> El {
 fn divider(k: &Kit) -> El {
     crate::theme::hairline(k)
 }
-/// Which of the owner's pages are also buttons on the bar; all of them stay in the avatar's menu.
+/// Choose which account menu entries also appear on the desktop rail.
 fn bar_buttons(s: &State, k: &Kit) -> El {
     let mut picks = row().w_full().flex_wrap().gap(6.0).px(10.0).py(8.0);
     for &(id, name, _) in crate::view::OWNER_ENTRIES
@@ -188,7 +188,7 @@ pub(crate) fn colour_controls(
     colours
 }
 
-/// `bar`: the window has the owner bar (a phone has tabs instead).
+/// `bar`: the window has desktop shortcuts (a phone has tabs instead).
 pub(super) fn appearance(s: &State, k: &Kit, compact_width: Option<f32>, bar: bool) -> El {
     let colours = colour_controls(s, k, compact_width, true);
     let section = |title: &str, card: El| {
@@ -203,7 +203,7 @@ pub(super) fn appearance(s: &State, k: &Kit, compact_width: Option<f32>, bar: bo
         .gap(16.0)
         .child(section("颜色", colours))
         .child(section("头像", super::general::avatars(s, k)))
-        .children(bar.then(|| section("底栏按钮", bar_buttons(s, k))))
+        .children(bar.then(|| section("快捷入口", bar_buttons(s, k))))
         .child(section("功能条", super::general::selection_picks(s, k)))
         .child(section(
             "文字和界面",

@@ -1,5 +1,5 @@
-//! Floating Bot panel and the independent owner bar.
-use super::island_dock::BOT;
+//! Floating Bot panel and the account shortcuts on the desktop bookmark rail.
+use super::island_dock::{BOT, rail_key};
 use super::*;
 use crate::model::BotStatus;
 use std::rc::Rc;
@@ -90,74 +90,78 @@ pub(super) fn entry_off(s: &State, id: &str) -> bool {
     id == "cat" && !can_ask_cat(s)
 }
 
-fn on_bar(s: &State, id: &str) -> bool {
+pub(super) fn on_bar(s: &State, id: &str) -> bool {
     has_entry(s, id) && s.owner_bar.iter().any(|on| on == id)
 }
 
-/// A team's own key beside the avatar: Company (Mine for someone who manages nothing). It opens
-/// the company card, and closes it again.
+fn rail_glyph(k: &Kit, icon: &'static rune::Icon, selected: bool) -> El {
+    let ink = if selected {
+        k.c.text_accent
+    } else {
+        k.c.text_base
+    };
+    icons::hover_glyph(icon, 15., 1.8, [ink, k.c.text_accent], selected)
+}
+
+fn toggle_company(s: &mut State) {
+    s.with_hooks(|h, s| {
+        if let Some(company) = h.navigation().company_stage() {
+            company.press_key(s);
+        }
+    });
+}
+
+/// The edition supplies the title and pending count for the signed-in user.
 fn team_key(s: &State, k: &Kit, size: f32) -> Option<El> {
     if !s.hooks.policy().shows_company_stage {
         return None;
     }
     s.team()?;
-    let name = s
-        .hooks
-        .navigation()
-        .company_stage()
-        .map_or("公司", |c| c.title(s));
-    let mut company = stage_key(
-        s,
-        k,
-        "stage-company-key",
-        name,
-        &panels::icons::BUILDINGS,
-        size,
-    );
-    // Requests waiting on them show on the key, as a Bot's approvals show on its avatar.
-    let waiting = s
-        .hooks
-        .navigation()
-        .company_stage()
-        .map_or(0, |c| c.waiting_count(s));
-    if waiting > 0 {
-        company = rune::el()
+    let company = s.hooks.navigation().company_stage()?;
+    let name = tr(company.title(s));
+    let waiting = company.waiting_count(s);
+    let key = "stage-company-key";
+    let icon = &panels::icons::BUILDINGS;
+    let selected = super::stage::shows(s, super::stage::COMPANY);
+    let compact = s.island_dock.collapsed;
+    let badge = (waiting > 0).then(|| {
+        let count = if compact {
+            super::badge::badge(waiting.to_string(), super::badge::Tone::Danger, k).pin(
+                None,
+                Some(-4.0),
+                Some(-4.0),
+                None,
+            )
+        } else {
+            super::badge::bookmark_count(waiting, true, k)
+        };
+        count
+            .key("stage-company-waiting")
+            .label(genmubot_client_core::i18n::t(
+                "有 {0} 条等你批",
+                &[&waiting.to_string()],
+            ))
+    });
+    if !compact {
+        return Some(
+            rail_key(s, k, key, &name, rail_glyph(k, icon, selected), None, badge)
+                .label(name)
+                .disabled(!s.ready)
+                .on_press(toggle_company),
+        );
+    }
+    let mut button =
+        icon_button_off(key, name.clone(), icon, size, k, !s.ready, toggle_company).label(name);
+    if selected {
+        button = crate::theme::chosen(k, button);
+    }
+    if let Some(badge) = badge {
+        button = el()
             .key("stage-company-key-wrap")
-            .child(company)
-            .child(
-                super::badge::badge(waiting.to_string(), super::badge::Tone::Danger, k)
-                    .key("stage-company-waiting")
-                    .label(genmubot_client_core::i18n::t(
-                        "有 {0} 条等你批",
-                        &[&waiting.to_string()],
-                    ))
-                    .pin(None, Some(-4.0), Some(-4.0), None),
-            );
+            .child(button)
+            .child(badge);
     }
-    Some(company)
-}
-
-fn stage_key(
-    s: &State,
-    k: &Kit,
-    key: &str,
-    name: &str,
-    glyph: &'static rune::Icon,
-    size: f32,
-) -> El {
-    let button = icon_button_off(key, tr(name), glyph, size, k, !s.ready, |s| {
-        s.with_hooks(|h, s| {
-            if let Some(company) = h.navigation().company_stage() {
-                company.press_key(s);
-            }
-        });
-    })
-    .label(tr(name));
-    if super::stage::shows(s, super::stage::COMPANY) {
-        crate::theme::chosen(k, button)
-    } else {
-        button
-    }
+    Some(button)
 }
 
 /// The bar button a page opens from, when the owner keeps one there.
@@ -2161,63 +2165,129 @@ fn tab(
     super::lens::hold(tab, "mobile-nav", key, choose)
 }
 
-pub(super) fn owner_bar(s: &State, k: &Kit) -> El {
+/// The same keys and permissions apply when Hide all widgets folds the rail into a row.
+pub(super) fn owner_keys(s: &State, k: &Kit) -> Vec<El> {
+    use std::time::Duration;
+    let rail = !s.island_dock.collapsed;
     s.motion.mark_mounted_anchor("settings-entry");
-    let mut owner = row()
-        .key("owner-bar")
-        .h(52.0)
-        .px(8.0)
-        .py(6.0)
-        .gap(2.0)
-        .center_y()
-        .child(
-            row()
-                .key("settings-entry")
-                .on_hover_change(|s: &mut State, inside, tx| {
-                    crate::art::hover_control(s, "owner:32", inside);
-                    tx.wake_after(std::time::Duration::ZERO);
-                    tx.live_only();
-                })
-                .on_drawn_layout_tx(|s: &mut State, rect, tx| {
-                    s.motion.record_anchor("settings-entry", rect);
-                    tx.live_only();
-                })
-                .role("button")
-                .label(tr("我"))
-                .focusable(true)
-                .focus_halo(k, crate::theme::radius::MD)
-                .size(36.0, 36.0)
-                .center()
-                .radius(crate::theme::radius::MD)
-                .hover(crate::theme::hover_fill(k))
-                .child(crate::art::owner_bar_avatar(s, k, 32.0).radius(crate::theme::radius::MD))
-                .on_press(open_owner_menu),
-        );
-    let upgrade = super::panels::cli_upgrade_button(s, k);
-    let shown: Vec<_> = ENTRIES.iter().filter(|entry| on_bar(s, entry.0)).collect();
-    let fixed = usize::from(s.hooks.policy().shows_company_stage && s.team().is_some());
-    // Seven keys beside the avatar are 16pt wider than the bar; at 28pt they fit, eight at 24pt.
-    let size = match shown.len() + fixed + usize::from(upgrade.is_some()) {
-        ..=6 => 32.0,
-        7 => 28.0,
-        _ => 24.0,
+    // The robot has a padded artboard. Match its visible face to an emoji.
+    let (avatar_size, role) = if rail && s.boot["owner_avatar"] != "🤖" {
+        (21., "owner:21")
+    } else {
+        (32., "owner:32")
     };
-    owner = owner.children(team_key(s, k, size)).child(el().grow(1.0));
-    owner = owner.children(upgrade);
-    for &&(id, name, key) in &shown {
-        let off = id == "cat" && !can_ask_cat(s);
-        let mut button = icon_button_off(key, tr(name), entry_icon(id), size, k, off, move |s| {
-            open_entry(s, id)
+    let avatar = crate::art::owner_bar_avatar(s, k, avatar_size).radius(crate::theme::radius::MD);
+    let hover = move |s: &mut State, inside, tx: &mut rune::Tx| {
+        crate::art::hover_control(s, role, inside);
+        tx.wake_after(Duration::ZERO);
+        tx.live_only();
+    };
+    let me = tr("我");
+    let button = if rail {
+        rail_key(
+            s,
+            k,
+            "settings-entry",
+            &me,
+            avatar.on_hover_change(hover),
+            None,
+            [],
+        )
+    } else {
+        row()
+            .key("settings-entry")
+            .on_hover_change(hover)
+            .role("button")
+            .focusable(true)
+            .focus_halo(k, crate::theme::radius::MD)
+            .size(36.0, 36.0)
+            .center()
+            .radius(crate::theme::radius::MD)
+            .hover(crate::theme::hover_fill(k))
+            .child(avatar)
+    };
+    let mut keys = vec![
+        button
+            .on_drawn_layout_tx(|s: &mut State, rect, tx| {
+                s.motion.record_anchor("settings-entry", rect);
+                tx.live_only();
+            })
+            .label(me)
+            .on_press(open_owner_menu),
+    ];
+    let upgrade = if rail {
+        panels::providers::cli_upgrade(s).map(|(title, ready)| {
+            let width = rune::text::measure(&title, &[], font(k, 12., 500.), None).0;
+            let short = (width > island_dock::MAX_LABEL)
+                .then(|| genmubot_client_core::i18n::t("升级 {0}", &["CLI"]));
+            let mut button = rail_key(
+                s,
+                k,
+                "cli-upgrade",
+                short.as_deref().unwrap_or(&title),
+                rail_glyph(k, &icons::DOWNLOAD, false),
+                None,
+                [],
+            );
+            if short.is_some() {
+                button.set_help(title.clone());
+            }
+            button
+                .label(title)
+                .disabled(!ready)
+                .on_press(panels::providers::start_cli_upgrade)
         })
-        .label(tr(name));
+    } else {
+        panels::cli_upgrade_button(s, k)
+    };
+    let shown = ENTRIES.iter().filter(|entry| on_bar(s, entry.0));
+    let fixed = usize::from(s.hooks.policy().shows_company_stage && s.team().is_some());
+    // Only the horizontal row needs to shrink when it has more than six keys.
+    let size = if rail {
+        32.
+    } else {
+        match shown.clone().count() + fixed + usize::from(upgrade.is_some()) {
+            ..=6 => 32.0,
+            7 => 28.0,
+            _ => 24.0,
+        }
+    };
+    keys.extend(team_key(s, k, size));
+    if !rail {
+        keys.push(el().grow(1.0));
+    }
+    keys.extend(upgrade);
+    for &(id, name, key) in shown {
+        let selected = id == "market" && super::market::sheet::shown(s);
+        let icon = entry_icon(id);
+        let name = tr(name);
+        let off = entry_off(s, id);
+        let press = move |s: &mut State| open_entry(s, id);
+        let mut button = if rail {
+            let key =
+                rail_key(s, k, key, &name, rail_glyph(k, icon, selected), None, []).disabled(off);
+            if id == super::space::BOOKMARK && !super::island_dock::is_shown(s, id) {
+                super::island_dock::bookmark_button(s, k, key, id)
+            } else {
+                key.on_press(press)
+            }
+        } else {
+            let button = icon_button_off(key, name.clone(), icon, size, k, off, press);
+            if selected {
+                crate::theme::chosen(k, button)
+            } else {
+                button
+            }
+        }
+        .label(name);
         if id == "usage" {
-            // The peek waits 250ms for a resting pointer; Escape puts it away.
+            // Keep the 250ms peek independent of the rail's shorter hover delay.
+            if rail {
+                button = el().self_start().child(button);
+            }
             button = button
+                .hover_delays(Duration::from_millis(250), panels::usage::PEEK_LEAVE)
                 .on_hover_change(super::panels::usage_hover)
-                .hover_delays(
-                    std::time::Duration::from_millis(250),
-                    std::time::Duration::ZERO,
-                )
                 .on_key(|s: &mut State, event, _| {
                     if event.key == rune::Key::Escape && s.usage.peek {
                         s.usage.peek = false;
@@ -2226,26 +2296,21 @@ pub(super) fn owner_bar(s: &State, k: &Kit) -> El {
                     false
                 });
         }
-        if id == "market" && super::market::sheet::shown(s) {
-            button = crate::theme::chosen(k, button);
-        }
-        owner = owner.child(button);
+        keys.push(button);
     }
-    let owner = crate::theme::surface(owner, s, k, 2).radius(crate::theme::radius::LG);
-    if !super::island_dock::owner_even(s) {
-        return owner;
-    }
-    owner.border(2.0, k.c.text_accent).child(
-        row()
-            .key("owner-even-tip")
-            .pin(Some(0.0), None, Some(0.0), Some(68.0))
-            .center()
-            .child(super::badge::badge(
-                tr("与设置栏同宽"),
-                super::badge::Tone::Iris,
-                k,
-            )),
-    )
+    keys
+}
+
+pub(super) fn owner_bar(s: &State, k: &Kit) -> El {
+    let owner = row()
+        .key("owner-bar")
+        .h(island_dock::OWNER_HEIGHT)
+        .px(8.0)
+        .py(6.0)
+        .gap(2.0)
+        .center_y()
+        .children(owner_keys(s, k));
+    crate::theme::surface(owner, s, k, 2).radius(crate::theme::radius::LG)
 }
 
 fn visible_cat(s: &State) -> Option<String> {

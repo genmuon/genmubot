@@ -322,21 +322,13 @@ const PILLS_ROOM: f32 = 560.0;
 
 const CHAT_COLUMN: f32 = 850.0;
 
-// Keep the full reply and composer on the same left edge. Centering may already
-// clear the resting rail or the independent owner bar when the sidebar is hidden.
-fn desktop_chat_left(width: f32, sidebar_width: f32) -> f32 {
-    let margin = (width - sidebar_width - 20.0 - CHAT_COLUMN).max(0.0) * 0.5;
-    let reserved = island_dock::RAIL.max(island_dock::OWNER_WIDTH - sidebar_width);
-    20.0 + (reserved - margin).max(0.0)
-}
-
 pub(super) fn chat(
     s: &State,
     k: &Kit,
     narrow: bool,
     width: f32,
     height: f32,
-    sidebar_width: f32,
+    available: f32,
 ) -> El {
     let settings_width = width * crate::theme::zoom(s);
     let Some(bot_id) = s.selected.as_deref() else {
@@ -387,9 +379,34 @@ pub(super) fn chat(
     let bot = s.bots.iter().find(|b| b["id"] == bot_id);
     let name = bot.and_then(|b| b["name"].as_str()).unwrap_or("Bot");
     let header = navigation_header(s, k, bot_id, bot, narrow, settings_width);
+    // A minimized panel leaves just the rail. Only Hide All has a horizontal
+    // shortcut row. If the details pane leaves too little room, stack above it.
+    let content_width = available - 20.0; // 10pt workbench inset or gap on either side.
+    let pad_right = if narrow { 16.0 } else { 20.0 };
+    let gutter = super::timeline::owner_gutter(s);
+    let shortcuts = !narrow && s.island_dock.collapsed;
+    let beside = content_width - 2.0 * pad_right - gutter - island_dock::OWNER_WIDTH;
+    let stack = shortcuts && beside < super::MIN_CHAT_WIDTH;
+    let bottom = if stack {
+        island_dock::OWNER_HEIGHT + island_dock::PANEL_GAP
+    } else {
+        0.0
+    };
+    let pad_left = if narrow {
+        pad_right
+    } else {
+        let reserved = if shortcuts && !stack {
+            island_dock::OWNER_WIDTH
+        } else {
+            island_dock::RAIL
+        };
+        let margin = (content_width - CHAT_COLUMN).max(0.0) * 0.5;
+        pad_right + (reserved - margin).max(0.0)
+    };
     let mut surface = col()
         .key("chat-surface")
         .h_full()
+        .pb(bottom)
         .min_h(0.0)
         .on_drop_files(|s: &mut State, files, _| s.queue_files(files.to_vec()))
         .on_drop_hover(|s: &mut State, over, _| s.files_over = over)
@@ -524,20 +541,10 @@ pub(super) fn chat(
         }
         scroll = scroll.child(empty);
     } else {
-        let pad_left = if narrow {
-            16.0
-        } else {
-            desktop_chat_left(width, sidebar_width)
-        };
-        let pad_right = if narrow { 16.0 } else { 20.0 };
-        // The workbench has a 10pt inset on each side (or a dock gap on the left).
         // Use the same column and bubble insets as the virtual rows.
         s.widgets.reply_room.set(
-            ((width - sidebar_width - 20.0).min(CHAT_COLUMN)
-                - pad_left
-                - pad_right
-                - super::timeline::owner_gutter(s))
-            .min(super::timeline::REPLY_WIDTH)
+            (content_width.min(CHAT_COLUMN) - pad_left - pad_right - gutter)
+                .min(super::timeline::REPLY_WIDTH)
                 - 20.0,
         );
         let row_kit = k.clone();
@@ -632,7 +639,7 @@ pub(super) fn chat(
                 )),
         );
     }
-    let composer = composer(s, k, narrow, width, height, sidebar_width);
+    let composer = composer(s, k, narrow, available, height - bottom, pad_left);
     // Each Bot gets its own scroll viewport; the composer stays mounted across switches.
     let viewport = super::parts::bare_scrollbar(k, scroll);
     let mut page = col()
@@ -717,7 +724,7 @@ pub(super) fn chat(
         && let Some(notice) = super::update::notice(
             s,
             k,
-            (width - sidebar_width - 44.0).clamp(0.0, 520.0),
+            (available - 44.0).clamp(0.0, 520.0),
             s.motion.reduced_motion(),
         )
     {

@@ -5,7 +5,8 @@ use std::collections::{HashMap, HashSet};
 
 pub(crate) const BOT: &str = "bots";
 pub(crate) const PANEL_GAP: f32 = 10.0;
-pub(crate) const PANEL_FLOOR: f32 = 72.0;
+pub(crate) const PANEL_FLOOR: f32 = PANEL_GAP;
+pub(crate) const TAB_FLOOR: f32 = 72.0;
 pub(super) const MIN_HEIGHT: f32 = 120.0;
 
 #[derive(Clone, Copy)]
@@ -37,7 +38,8 @@ impl Space {
         let panel = preferred.fit(width, height, min_top, false);
         let primary = panel.width();
         let room = width - CHAT_WIDTH - panel.right - 3.0 * PANEL_GAP;
-        let available_height = (height - panel.top - PANEL_FLOOR + PANEL_GAP).max(0.0);
+        let bottom = if narrow { TAB_FLOOR } else { PANEL_FLOOR };
+        let available_height = (height - panel.top - bottom + PANEL_GAP).max(0.0);
         let beside = if !narrow && room >= MIN_WIDTH {
             (available_height / (2.0 * MIN_HEIGHT + PANEL_GAP))
                 .floor()

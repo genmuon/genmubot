@@ -1,6 +1,6 @@
 # Connectors
 
-Bots reach the owner's services through these connectors. Open Market › Apps (the owner bar's Market key), press Connect on a service, sign in at the vendor and pick permissions. Pasting a token is the exception, not the way in.
+Bots reach the owner's services through these connectors. Open Market › Apps (from the bookmark rail or the avatar menu), press Connect on a service, sign in at the vendor and pick permissions. Pasting a token is the exception, not the way in.
 
 | ID | Service | How it connects |
 |---|---|---|

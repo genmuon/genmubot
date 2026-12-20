@@ -754,7 +754,7 @@ pub(super) fn composer(
     narrow: bool,
     width: f32,
     height: f32,
-    sidebar_width: f32,
+    pad_left: f32,
 ) -> El {
     if archived(s) {
         return row()
@@ -783,7 +783,7 @@ pub(super) fn composer(
         || !s.selected_attachments().is_empty()
         || !s.selected_repositories().is_empty()
         || s.attachment_busy();
-    let disclose = narrow || width - sidebar_width < 620.0 || room;
+    let disclose = narrow || width < 620.0 || room;
     let composer_panel = disclose
         && (matches!(
             s.panel.as_deref(),
@@ -1413,11 +1413,7 @@ pub(super) fn composer(
         .w_full()
         .max_w(CHAT_COLUMN)
         .self_center()
-        .pl(if narrow {
-            2.0
-        } else {
-            desktop_chat_left(width, sidebar_width)
-        })
+        .pl(if narrow { 2.0 } else { pad_left })
         .pr(if narrow {
             2.0
         } else {
