@@ -678,6 +678,28 @@ mod tests {
     }
 
     #[test]
+    fn picker_faces_keep_the_chosen_angle_for_the_whole_idle_cycle() {
+        use crate::view::bot_avatar::{HIDDEN, SHAPES};
+        let s = State::default();
+        for &(shape, _) in SHAPES.iter().chain(HIDDEN) {
+            let bot = json!({"avatar_shape":shape, "avatar_angle":-20});
+            let _face = crate::art::picker_avatar(&s, &bot, 48.5, false, false);
+        }
+        let scene = s.characters.scene.borrow();
+        assert_eq!(scene.tracks.len(), SHAPES.len() + HIDDEN.len());
+        for (key, track) in &scene.tracks {
+            let activity = track.activity.get();
+            assert!(activity.blink);
+            for tick in 0..64 * 15 {
+                let t = tick as f64 / 15.;
+                let pose =
+                    frames::sample(t, track.seed, activity, None, (None, false), None, false);
+                assert_eq!(pose.turn, 0., "{key} at {t}s");
+            }
+        }
+    }
+
+    #[test]
     fn visible_character_count_records_through_the_actual_motion_trace() {
         let mut rt = runtime();
         let (trace, recorded) = rune_motion::MotionTrace::in_memory(&rune_motion::TraceHeader {

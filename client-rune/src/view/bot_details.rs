@@ -1152,11 +1152,17 @@ pub(super) fn side_delete(s: &State, k: &Kit, bot: &Value) -> Option<El> {
 }
 
 pub(super) fn side_dialog(s: &State) -> Option<(&'static str, [f32; 2])> {
-    side_target(s)?;
+    use super::bot_avatar::{ANGLE_HEIGHT, FULL_HEIGHT, SHEET_W, dialog_height};
+    let bot = side_target(s)?;
     if s.bot_details.confirm.is_some() {
         Some(("bot-confirm", [400., 280.]))
     } else if s.bot_details.avatar_editing {
-        Some(("bot-avatar", [super::bot_avatar::SHEET_W, 550.]))
+        let height = if bot["special"] == "cat" {
+            ANGLE_HEIGHT
+        } else {
+            dialog_height(&s.bot_details.avatar_look, SHEET_W, FULL_HEIGHT)
+        };
+        Some(("bot-avatar", [SHEET_W, height]))
     } else {
         None
     }

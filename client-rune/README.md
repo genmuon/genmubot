@@ -82,11 +82,16 @@ the same sidebar and workbench state. Its conversations live in the right panel,
 name in Overview. A narrow window opens the same list directly from the right panel key.
 The conversation field and other selects share the same 32pt trigger and menu rows.
 
-The page is one plain ground. Its moving light is only ever the owner's own colours from
-Appearance (`theme::flow_light`): with none chosen nothing is drawn, so there is no default
-violet-to-pink wash, and the first-run pages have no coloured wash either. Genmubot UI rules out
-the look every AI app shares, and `src/scale_tests.rs` (`the_generic_ai_look_stays_out`) fails on
-the old aurora stops, the Inter typeface and slanted interface type.
+Flow keeps the reading area clear. The two corners use the colours chosen in Appearance
+(`theme::flow_light`). Their brightness gently varies on the existing paint clock. With
+reduced motion, both lights stay at their resting strength. With no colours chosen the
+page stays plain. Standalone prompts use the theme's paper so that small dialogs do not
+repeat the desktop wallpaper or lights. The avatar picker keeps each preview at the
+chosen angle, leaving idle spins to the conversation.
+
+First-run pages also stay plain. Genmubot UI rules out the generic violet-to-pink wash,
+the Inter typeface and slanted interface type. The regression test in `src/scale_tests.rs`
+(`the_generic_ai_look_stays_out`) enforces this.
 
 Sizes written into a view come from Genmubot UI's scales, and `src/scale_tests.rs` fails on one
 that does not: text is 12, 13, 14, 15, 20 or 32; icons 14, 16, 20 or 24 (13, 15, 16 inside a

@@ -278,7 +278,7 @@ pub fn picker_avatar(s: &State, bot: &Value, size: f32, dark: bool, glad: bool) 
         dark,
         frames::Activity {
             cat: bot["avatar_shape"] == "shape_13",
-            idle: true,
+            // Idle routines include a full spin. Keep previews at the chosen angle.
             blink: true,
             mood: if glad {
                 behavior::Mood::Glad
@@ -287,7 +287,7 @@ pub fn picker_avatar(s: &State, bot: &Value, size: f32, dark: bool, glad: bool) 
             },
             ..Default::default()
         },
-        true,
+        false,
         &format!(
             "picker:{}:{size}",
             bot["avatar_shape"].as_str().unwrap_or("shape_05")

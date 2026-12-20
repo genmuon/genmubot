@@ -582,6 +582,8 @@ fn open(s: &State, stage_slot: bool, page: &str, tx: &mut Tx) -> Host {
         });
     let [mw, mh] = if base.is_some() {
         card_window::floor(page)
+    } else if page == "bot-avatar" {
+        [w.min(360.), super::bot_avatar::MEME_HEIGHT]
     } else {
         [w.min(360.), h.min(240.)]
     };
@@ -839,10 +841,11 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     panels::begin_reply_models();
     crate::art::sharpness(s, cx.env().scale * zoom);
     s.popouts.width.set(Some(w));
+    let standalone_prompt = !is_stage && in_prompt(s);
     let body = if is_stage {
         s.stage.card.set([0., 0., w, h]);
         stage::page(s, &k, false).unwrap_or_else(el)
-    } else if in_prompt(s) {
+    } else if standalone_prompt {
         el().absolute(0., 0.)
     } else {
         super::sheet_body(s, &k, page, w, w, false)
@@ -858,8 +861,16 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .size(w, h)
         .origin(0., 0.)
         .scale(zoom);
-    let mut canvas = crate::theme::desktop_canvas(canvas, s, &k, size)
-        .child(body.w_full().h_full().window_drag());
+    // A prompt is a single sheet. Painting a miniature workspace underneath it
+    // would repeat the wallpaper and the corner lights behind its controls.
+    let canvas = if standalone_prompt && crate::theme::uses_glass(s) {
+        canvas
+            .fill(crate::theme::sheet_base(k.dark))
+            .child(crate::theme::page_probe(s).key("page"))
+    } else {
+        crate::theme::desktop_canvas(canvas, s, &k, size)
+    };
+    let mut canvas = canvas.child(body.w_full().h_full().window_drag());
     let menu = owns_menu(s, key)
         .then(|| super::menu_layer(s, &k, size, zoom, [0., 0.], cx, false))
         .flatten();
@@ -1219,6 +1230,53 @@ mod tests {
         rt.with_window(&widget, |w| w.frame(0.)).unwrap();
         assert_eq!(rt.shared_window_keys(), [widget.as_str()]);
         assert!(super::super::content::pending_link(&rt.state).is_none());
+    }
+
+    #[test]
+    fn the_avatar_prompt_uses_quiet_paper_without_a_second_flow_background() {
+        let mut rt = runtime(|s| {
+            fixtures::chat_side(s, bot_details::Tab::Profile);
+            s.glass_mode = "flow".into();
+            s.glass_colors = vec!["#c63535".into()];
+            let bot = s
+                .bots
+                .iter()
+                .find(|bot| bot["id"].as_str() == s.selected.as_deref())
+                .unwrap()
+                .clone();
+            bot_details::edit_avatar(s, &bot);
+        });
+        assert!(rt.find("aurora-0").is_some());
+        let key = check(&mut rt, "bot-avatar-dialog");
+        for (style, group) in [
+            ("meme", "memes"),
+            ("portrait", "portraits"),
+            ("felt", "robots"),
+        ] {
+            rt.with_window(&key, |w| {
+                let (x, y) = w.find(&format!("bot-avatar-material-{style}")).unwrap();
+                w.pointer_down(x, y);
+                w.pointer_up(x, y);
+                w.frame(0.);
+                assert!(w.find(&format!("bot-avatar-{group}")).is_some());
+                assert!(w.find("aurora").is_none());
+                assert!(w.find("page").is_some());
+                assert!(w.find("bot-avatar-cancel").is_some());
+            })
+            .unwrap();
+            rt.frame(0.);
+            assert_eq!(check(&mut rt, "bot-avatar-dialog"), key);
+            let height = prompt(&rt.state).unwrap().size[1];
+            match style {
+                "meme" => assert_eq!(height, 220.),
+                "portrait" => assert!((262.0..550.0).contains(&height)),
+                _ => assert_eq!(height, 550.),
+            }
+        }
+        native_close(&mut rt, &key);
+        rt.frame(0.);
+        assert!(rt.shared_window_keys().is_empty());
+        assert!(rt.find("aurora-0").is_some());
     }
 
     #[test]
