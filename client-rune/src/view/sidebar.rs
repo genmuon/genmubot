@@ -133,7 +133,7 @@ fn team_key(s: &State, k: &Kit, size: f32) -> Option<El> {
                 None,
             )
         } else {
-            super::badge::bookmark_count(waiting as u64, true, k)
+            super::badge::bookmark_count(waiting, true, k)
         };
         count
             .key("stage-company-waiting")
