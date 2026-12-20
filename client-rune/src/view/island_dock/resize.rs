@@ -20,6 +20,7 @@ pub(crate) struct PanelBox {
     pub left: f32,
     pub right: f32,
     pub top: f32,
+    #[serde(rename = "bottomGap", alias = "bottom")]
     pub bottom: f32,
 }
 
@@ -42,6 +43,13 @@ impl PanelBox {
                 [box_.left, box_.right, box_.top, box_.bottom]
                     .into_iter()
                     .all(f32::is_finite)
+            })
+            .map(|mut panel| {
+                // The old row reserved 72pt. Keep any extra room chosen by the user.
+                if value.get("bottom").is_some() && panel.bottom == 72. {
+                    panel.bottom = PANEL_GAP;
+                }
+                panel
             })
             .unwrap_or_default()
     }
@@ -525,6 +533,24 @@ mod tests {
             super::super::layout::row_heights(&ids, 920.0, |id| saved.get(id).copied()),
             [290.0, 310.0, 300.0]
         );
+    }
+
+    #[test]
+    fn a_saved_panel_reclaims_only_the_former_bar_reservation() {
+        for bottom in [72., 73., 105., 173.] {
+            let saved = json!({"left": 13., "right": 307., "top": 18., "bottom": bottom});
+            let panel = PanelBox::restore(&saved);
+            assert_eq!(panel.bottom, if bottom == 72. { PANEL_GAP } else { bottom });
+            assert_eq!((panel.left, panel.right, panel.top), (13., 307., 18.));
+        }
+        // A deliberate drag to a 72pt gap in the new layout must round-trip too.
+        for bottom in [PANEL_GAP, 40., 72., 105.] {
+            let panel = PanelBox {
+                bottom,
+                ..PanelBox::default()
+            };
+            assert_eq!(PanelBox::restore(&json!(panel)), panel);
+        }
     }
 
     #[test]

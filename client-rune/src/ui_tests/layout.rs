@@ -1237,6 +1237,17 @@ fn dropdowns_follow_the_live_control_without_a_cached_rectangle() {
                 settle_rt(&mut rt);
                 let [x, y, w, h] = rect(&rt, anchor);
                 let [mx, my, mw, mh] = rect(&rt, "workbench-menu");
+                if button == "settings-entry" {
+                    let gap = mx - x - w;
+                    assert!(
+                        (gap - 6. * zoom / 100.).abs() < 1.
+                            && (my - y).abs() < 1.
+                            && mw > 0.
+                            && mh > 0.,
+                        "avatar menu {mx} {my} vs {x} {y} {w} at {zoom}"
+                    );
+                    continue;
+                }
                 let gap = (my - y - h).abs().min((y - my - mh).abs());
                 assert!(
                     mx < x + w && mx + mw > x && gap <= 12. && mw > 0. && mh > 0.,

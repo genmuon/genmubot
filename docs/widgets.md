@@ -1,6 +1,6 @@
 # Widgets
 
-Choose **+** next to the bookmarks to add a widget. On a phone the button stays on the right as you scroll through bookmarks. Add a mailbox, pick a connected app or open its connection settings. GitHub is available in developer mode. Team widgets use the team's own connections.
+Choose **+** next to the bookmarks to add a widget. On desktop, **+** and the account shortcuts stay below the scrolling bookmarks. If the window is too short for both groups, scroll the whole rail. On a phone the button stays on the right as you scroll through bookmarks. Add a mailbox, pick a connected app or open its connection settings. GitHub is available in developer mode. Team widgets use the team's own connections.
 
 On a phone, open the widget and tap **More actions** for refresh, repository selection or AI editing. Touch and hold a bookmark to move it. On a computer, right-click the bookmark. Removing a widget requires confirmation.
 

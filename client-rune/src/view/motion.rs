@@ -1141,10 +1141,8 @@ mod tests {
         );
         rt.frame(0.0);
         let (avatar_x, avatar_y) = rt.find("settings-entry").expect("avatar button mounted");
-        assert!(
-            avatar_x < 120.0 && avatar_y > 700.0,
-            "avatar at ({avatar_x}, {avatar_y})"
-        );
+        assert_eq!(avatar_x, rt.find("island-shelf").unwrap().0);
+        assert!(avatar_y > rt.find("island-add").unwrap().1);
 
         // Simulate hundreds of scrolled-off message/tool anchors recorded during a long chat.
         for i in 0..(MAX_ANCHORS + 128) {
@@ -1158,12 +1156,22 @@ mod tests {
         rt.frame(0.0);
 
         assert_eq!(rt.state.panel.as_deref(), Some("owner-menu"));
+        for _ in 0..30 {
+            rt.frame(1. / 60.);
+        }
         let (menu_x, menu_y) = rt
             .find("owner-menu-settings")
             .expect("owner menu item rendered");
-        // Menu must hang directly above the bottom-left avatar, never centered at (640, 344).
+        // The menu starts immediately beside the avatar and leaves the other keys visible.
+        let [left, top, _, _] = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("workbench-menu"))
+            .unwrap()
+            .rect;
+        assert_eq!((left, top), (avatar_x + 30., avatar_y - 16.));
         assert!(
-            menu_x < 260.0 && menu_y > 380.0,
+            menu_x > left && menu_x < left + 160. && menu_y > avatar_y,
             "owner menu drifted away from avatar to ({menu_x}, {menu_y})"
         );
     }

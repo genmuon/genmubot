@@ -23,7 +23,7 @@ pub(crate) fn fixture_detach(s: &mut State, id: &str, tx: &mut rune::Tx) {
 }
 use super::space::BOOKMARK as SPACE;
 pub(crate) use layout::Layout;
-pub(super) use layout::{BOT, PANEL_FLOOR, PANEL_GAP};
+pub(super) use layout::{BOT, PANEL_FLOOR, PANEL_GAP, TAB_FLOOR};
 use layout::{MIN_HEIGHT, Space};
 pub(super) use resize::OWNER_WIDTH;
 pub(crate) use resize::PanelBox;
@@ -67,7 +67,7 @@ pub(crate) struct DockState {
     pub(crate) layouts: BTreeMap<String, Value>,
     /// Fingerprinting preferences runs on every UI tick. Do not rehash each saved layout.
     pub(crate) layouts_revision: u64,
-    collapsed: bool,
+    pub(super) collapsed: bool,
     flyout: Option<String>,
     visits: HashMap<String, u32>,
     pub(crate) windows: BTreeMap<String, windows::WidgetWindow>,
@@ -214,15 +214,6 @@ fn items(s: &State) -> Vec<Bookmark<'_>> {
     rows
 }
 
-/// While a pull leaves the panel exactly as wide as the owner bar.
-pub(super) fn owner_even(s: &State) -> bool {
-    let dock = &s.island_dock;
-    dock.pulling.as_ref().is_some_and(|pull| {
-        let panel = pull.preview.panel.unwrap_or(dock.panel);
-        (panel.width() - resize::OWNER_WIDTH).abs() < 0.5
-    })
-}
-
 pub(super) fn measure(s: &State, width: f32, height: f32, top: f32, narrow: bool) {
     let dock = &s.island_dock;
     let preview = dock.pulling.as_ref().map(|pull| &pull.preview);
@@ -261,6 +252,20 @@ fn columns(s: &State) -> Vec<Vec<&str>> {
     );
     if columns.is_empty() && (space.narrow || !s.ready) && !detached(s, BOT) {
         columns.push(vec![BOT]);
+    }
+    // A compact desktop keeps the bookmarks beside Company or Market,
+    // without changing which panes should return when the card closes.
+    if !space.narrow && s.stage.open.is_some() && !s.popouts.has_stage() {
+        let right = space.panel.right
+            + if columns.len() > 1 {
+                PANEL_GAP + space.secondary
+            } else {
+                0.
+            };
+        let room = space.width - right - RAIL - PANEL_GAP - super::card_window::MARGIN;
+        if room < super::stage::DEFAULT_SIZE[0] {
+            columns.clear();
+        }
     }
     columns
 }
@@ -759,6 +764,9 @@ pub(super) fn show_widgets(s: &mut State) {
 pub(crate) fn show(s: &mut State, id: &str) {
     s.island_dock.flyout = None;
     close_popup(s);
+    if !narrow(s) && s.stage.open.is_some() && !s.popouts.has_stage() && columns(s).is_empty() {
+        super::stage::close(s);
+    }
     if let Some(window) = s
         .island_dock
         .window(id)
@@ -1217,12 +1225,17 @@ pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
     Some(list)
 }
 
+// A pinned Space lives below Add. It must not take a second slot in the list or its sort order.
+fn pinned_space(s: &State, id: &str) -> bool {
+    id == SPACE && !narrow(s) && super::sidebar::on_bar(s, SPACE)
+}
+
 /// The bookmark `id` would take the place of, moved `offset` keys along its own partition.
 fn sort_to(s: &State, id: &str, offset: isize) -> Option<(String, bool)> {
     let shown = columns(s);
     let visible = items(s)
         .into_iter()
-        .filter(|item| !shown.iter().any(|ids| ids.contains(&item.id)))
+        .filter(|item| !pinned_space(s, item.id) && !shown.iter().any(|ids| ids.contains(&item.id)))
         .collect::<Vec<_>>();
     let from = visible.iter().position(|item| item.id == id)?;
     let to = from.saturating_add_signed(offset).min(visible.len() - 1);
@@ -1383,7 +1396,7 @@ fn tab_close() -> Spring {
 }
 
 /// Keep the hit target independent of the spring, including at the tip of a moving tab.
-fn rail_key(
+pub(super) fn rail_key(
     s: &State,
     k: &Kit,
     key: &str,
@@ -1549,6 +1562,31 @@ fn rail_key(
     crate::theme::focus_ring(k, button, crate::theme::radius::MD)
 }
 
+/// Space keeps its normal drag behaviour when pinned beside the account shortcuts.
+pub(super) fn bookmark_button(s: &State, k: &Kit, key: El, id: &str) -> El {
+    let open = id.to_owned();
+    let key = key.on_press(move |s: &mut State, tx: &mut rune::Tx| {
+        if !gesture::ends_drag(s, &open, tx) {
+            show(s, &open)
+        }
+    });
+    if narrow(s) {
+        return key;
+    }
+    let tab = gesture::bind(s, key, id, true);
+    if !gesture::carried(s, id) {
+        return tab;
+    }
+    let tab = tab.fill(crate::theme::sheet(s, k));
+    gesture::lift(
+        s,
+        id,
+        tab.scale(1.06)
+            .rotate(-2f32.to_radians())
+            .shadow(10.0, 24.0, Color::BLACK.alpha(0.2)),
+    )
+}
+
 pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
     if !narrow && s.island_dock.collapsed {
         let restore = icon_button(
@@ -1578,20 +1616,29 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
         .into_iter()
         // The phone's tab bar already leads to the Bot list.
         .filter(|item| {
-            !(narrow && item.id == BOT || shown.iter().any(|ids| ids.contains(&item.id)))
+            !(narrow && item.id == BOT
+                || pinned_space(s, item.id)
+                || shown.iter().any(|ids| ids.contains(&item.id)))
         })
         .collect::<Vec<_>>();
-    // One extra row for Add, 4pt at each end and a 1pt divider with 2pt on either side.
-    let natural_height = (visible.len() as f32 + 1.0) * STEP + 8.0 + 5.0;
+    let shortcuts = if narrow {
+        Vec::new()
+    } else {
+        super::sidebar::owner_keys(s, k)
+    };
+    // Keep Add and the account controls reachable while bookmarks scroll.
+    // An unusually short window can still scroll the entire strip.
+    let footer_height = (shortcuts.len() + 1) as f32 * STEP + 5.0 + 4.0;
+    let natural_height = visible.len() as f32 * STEP + 4.0 + footer_height;
     let scrolling = !narrow && natural_height > height;
+    let scroll_all = scrolling && height < footer_height + 4.0 + STEP;
     let mut list = if narrow {
         row().gap(4.0)
     } else {
-        col().py(4.0)
+        col().pt(4.0)
     };
     for item in &visible {
         let id = item.id.to_owned();
-        let open = id.clone();
         let key_name = if id == BOT {
             "sidebar-restore".into()
         } else {
@@ -1661,12 +1708,7 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
                     .chain(badge),
             )
         }
-        .label(spoken)
-        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
-            if !gesture::ends_drag(s, &open, tx) {
-                show(s, &open)
-            }
-        });
+        .label(spoken);
         if !matches!(item.id, BOT | SPACE) {
             let context = id.clone();
             key = key
@@ -1675,25 +1717,7 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
         if !scrolling && !narrow {
             key = key.wheel_passes_below();
         }
-        let key = if narrow {
-            key
-        } else {
-            let tab = gesture::bind(s, key, &id, true);
-            if gesture::carried(s, &id) {
-                let tab = tab.fill(crate::theme::sheet(s, k));
-                gesture::lift(
-                    s,
-                    &id,
-                    tab.scale(1.06).rotate(-2f32.to_radians()).shadow(
-                        10.0,
-                        24.0,
-                        Color::BLACK.alpha(0.2),
-                    ),
-                )
-            } else {
-                tab
-            }
-        };
+        let key = bookmark_button(s, k, key, &id);
         list = list.child(key);
     }
     if narrow {
@@ -1742,20 +1766,38 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
     .label(tr("新建挂件"))
     .on_press(open_new_widget)
     .on_secondary_press(|s, _, _| open_layouts(s));
-    list = list
-        .child(
-            el().size(RAIL - 20.0, 1.0)
-                .ml(10.0)
-                .my(2.0)
-                .fill(k.c.border_base),
-        )
-        .child(if scrolling {
-            add
-        } else {
-            add.wheel_passes_below()
-        });
-
-    let h = natural_height.min(height.max(STEP));
+    let mut footer = Some(
+        col()
+            .self_start()
+            .pb(4.0)
+            .child(if scroll_all {
+                add
+            } else {
+                add.wheel_passes_below()
+            })
+            .child(
+                el().size(RAIL - 20.0, 1.0)
+                    .ml(10.0)
+                    .my(2.0)
+                    .fill(k.c.border_base),
+            )
+            .child(
+                col()
+                    .key("owner-bar")
+                    .w(RAIL)
+                    .self_start()
+                    .children(shortcuts),
+            ),
+    );
+    let h = if scroll_all {
+        list = list.children(footer.take());
+        height.max(STEP)
+    } else if scrolling {
+        let rows = ((height - footer_height - 4.0) / STEP).floor();
+        rows * STEP + 4.0 + footer_height
+    } else {
+        natural_height
+    };
     // The glass shader uses a uniform corner radius. Tuck its left corners
     // under the panel, clipping only the background, never the buttons.
     let inset = if tucked {
@@ -1791,7 +1833,7 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
         list = list
             .self_start()
             .pr(slack + bar.strip())
-            .h(h)
+            .h(if scroll_all { h } else { h - footer_height })
             .frame_motion(motion)
             .scroll(ScrollSpec {
                 stick_bottom: false,
@@ -1805,6 +1847,7 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
         .size(RAIL, h)
         .child(glass)
         .child(list)
+        .children(footer)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3011,6 +3054,8 @@ mod tests {
         measure(&s, 780.0, 700.0, 10.0, false);
         assert_eq!(columns(&s), vec![vec!["one"]]);
         measure(&s, 1180.0, 320.0, 10.0, false);
+        assert_eq!(columns(&s), vec![vec![BOT], vec!["one", "two"]]);
+        measure(&s, 1180.0, 260.0, 10.0, false);
         assert_eq!(columns(&s), vec![vec![BOT], vec!["one"]]);
         show(&mut s, "two");
         assert_eq!(columns(&s), vec![vec![BOT], vec!["two"]]);
@@ -3414,7 +3459,8 @@ mod tests {
         assert_eq!(rt.state.island_dock.panel, PanelBox::default());
         assert_eq!(rect(&mut rt, "island-shelf")[0], 356.0);
         assert_eq!(rect(&mut rt, "chat-surface")[0], 366.0);
-        assert_eq!(rect(&mut rt, "owner-bar")[2], 276.0);
+        let shortcuts = rect(&mut rt, "owner-bar");
+        assert_eq!((shortcuts[0], shortcuts[2]), (356.0, RAIL));
         rt.pointer_up(x + 70.0, y);
         rt.frame(0.0);
         assert_eq!(rt.state.island_dock.panel.right, 356.0);
@@ -3431,13 +3477,13 @@ mod tests {
         rt.pointer_down(x, y);
         rt.pointer_move(x + 25.0, y - 45.0);
         rt.frame(0.0);
-        assert_eq!(geometry(&rt.state).bottom, 117.0);
+        assert_eq!(geometry(&rt.state).bottom, PANEL_GAP + 45.0);
         rt.key(KeyEvent {
             key: Key::Escape,
             mods: Mods::default(),
         });
         rt.frame(0.0);
-        assert_eq!(geometry(&rt.state).bottom, 72.0);
+        assert_eq!(geometry(&rt.state).bottom, PANEL_GAP);
         assert_eq!(rt.state.island_dock.panel.right, 316.0);
         assert!(rt.state.island_dock.pulling.is_none());
     }
@@ -3459,11 +3505,11 @@ mod tests {
             rt.frame(0.0);
         };
         drag(&mut rt, "dock-cell-one-bottom", 0.0, -84.0);
-        assert_eq!(rt.state.island_dock.layout.heights["one"], 270.0);
+        assert_eq!(rt.state.island_dock.layout.heights["one"], 301.0);
         let space = rt.state.island_dock.space.get();
         let lanes = positioned(&rt.state, &columns(&rt.state));
-        assert_eq!(lanes[1][0].height(space), 270.0);
-        assert_eq!(lanes[1][1].height(space), 438.0);
+        assert_eq!(lanes[1][0].height(space), 301.0);
+        assert_eq!(lanes[1][1].height(space), 469.0);
         drag(&mut rt, "dock-cell-one-right", 54.0, 0.0);
         assert_eq!(rt.state.island_dock.layout.second, Some(330.0));
         assert_eq!(rt.state.island_dock.panel, PanelBox::default());
@@ -3727,6 +3773,81 @@ mod tests {
             rt.frame(0.0);
             assert_eq!(width(&rt), RAIL);
             assert_eq!(rt.presented("island-shelf").unwrap().0, rail);
+        }
+    }
+
+    #[test]
+    fn pinning_space_moves_the_draggable_bookmark_without_duplicating_it() {
+        let mut s = workbench();
+        s.fixture = true;
+        let mut rt = Runtime::new(s, crate::view::view, (1140., 760.), Env::new(false, 1.));
+        rt.frame(0.);
+        let original = rt.find("island-bookmark-space").unwrap();
+        assert!(rt.find("space-entry").is_none());
+        rt.state.owner_bar.push(SPACE.into());
+        rt.invalidate();
+        rt.frame(0.);
+        assert!(rt.find("island-bookmark-space").is_none());
+        let (x, y) = rt.find("space-entry").unwrap();
+        assert!(y > rt.find("settings-entry").unwrap().1);
+        rt.pointer_down(x, y);
+        rt.pointer_move(x, y - 2. * STEP);
+        rt.frame(0.);
+        assert!(gesture::carried(&rt.state, SPACE));
+        assert!(rt.find("dock-sort-indicator").is_none());
+        rt.pointer_move(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.);
+        assert!(!is_shown(&rt.state, SPACE));
+        rt.state.owner_bar.retain(|key| key != SPACE);
+        rt.invalidate();
+        rt.frame(0.);
+        assert_eq!(rt.find("island-bookmark-space"), Some(original));
+        assert!(rt.find("space-entry").is_none());
+    }
+
+    #[test]
+    fn desktop_shortcuts_stay_pinned_while_bookmarks_scroll_and_survive_hide_all() {
+        for height in [480., 730.] {
+            let mut s = workbench();
+            s.fixture = true;
+            s.islands
+                .extend((0..36).map(|i| json!({"id":format!("extra-{i}"),"name":"Extra"})));
+            let mut rt = Runtime::new(s, crate::view::view, (1060., height), Env::new(false, 1.0));
+            rt.frame(0.);
+            let keys = [
+                "island-add",
+                "settings-entry",
+                "usage-entry",
+                "market-entry",
+            ];
+            let positions = |rt: &Runtime<State>| keys.map(|key| rt.presented(key).unwrap().0);
+            let pinned = positions(&rt);
+            let shelf = rt.presented("island-shelf").unwrap().0;
+            for [x, y, w, h] in pinned {
+                assert_eq!((x, w, h), (shelf[0], RAIL, STEP));
+                assert!(y + h <= shelf[1] + shelf[3] && y + h < height);
+            }
+            assert!(pinned.windows(2).all(|p| p[0][1] + STEP <= p[1][1]));
+            let (x, y) = rt.find("island-bookmark-one").unwrap();
+            rt.wheel(x, y, -185.);
+            rt.frame(0.);
+            rt.settle_all();
+            rt.frame(0.);
+            assert!(rt.find("island-bookmark-one").is_none_or(|p| p.1 < y));
+            assert_eq!(positions(&rt), pinned);
+            collapse(&mut rt.state);
+            rt.frame(0.);
+            rt.settle_all();
+            rt.frame(0.);
+            assert!(rt.find("settings-entry").is_some() && rt.find("island-add").is_none());
+            let (x, y) = rt.find("island-restore-all").unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.);
+            rt.settle_all();
+            rt.frame(0.);
+            assert_eq!(positions(&rt), pinned);
         }
     }
 

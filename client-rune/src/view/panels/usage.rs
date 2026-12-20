@@ -2223,7 +2223,12 @@ pub(super) fn peek(s: &State, k: &Kit) -> Option<El> {
     if values.is_empty() && empty_msg.is_empty() {
         return None;
     }
-    // A hover card: 260 wide, 14 in, 16 between groups, centred 16pt above its key.
+    // Keep the other shortcuts visible while the usage card is open.
+    let (side, gap) = if !s.island_dock.collapsed && !super::super::island_dock::narrow(s) {
+        (Side::Right, 8.0)
+    } else {
+        (Side::Top, 16.0)
+    };
     let mut contents = col().gap(16.0).padding(14.0).w(260.0);
     if values.is_empty() {
         contents = contents.child(note(empty_msg, k));
@@ -2234,7 +2239,7 @@ pub(super) fn peek(s: &State, k: &Kit) -> Option<El> {
         crate::theme::surface(contents, s, k, 9)
             .key("usage-peek")
             .role("tooltip")
-            .anchored("usage-entry", Side::Top, Align::Center, 16.0),
+            .anchored("usage-entry", side, Align::Center, gap),
     )
 }
 

@@ -2,7 +2,7 @@
 use super::*;
 
 #[test]
-fn minimized_sidebar_keeps_the_composer_clear_of_the_independent_owner_bar() {
+fn minimized_sidebar_keeps_the_composer_clear_of_the_bookmark_rail() {
     let rt = open_rt((1180.0, 800.0), |s| s.island_dock.layout.columns.clear());
     let elements = rt.elements();
     let owner = elements
@@ -357,6 +357,11 @@ fn appearance_picks_which_of_the_menus_pages_are_buttons_on_the_bar() {
     let bar = rect(&rt, "owner-bar");
     let last = rect(&rt, "settings-key");
     assert!(last[0] + last[2] <= bar[0] + bar[2], "{last:?} in {bar:?}");
+    assert_eq!(
+        last[1] + last[3],
+        bar[1] + bar[3],
+        "last shortcut fits vertically"
+    );
 
     // A team has no remote screen and its members no Genmu account, on the bar or in the list.
     let mut s = state();

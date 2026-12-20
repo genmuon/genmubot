@@ -14,6 +14,7 @@ pub(crate) const MARKET: &str = "market";
 /// The cards' names among CardWindows.
 pub(crate) const CARD: &str = "company";
 pub(crate) const MARKET_CARD: &str = "market-sheet";
+pub(super) const DEFAULT_SIZE: [f32; 2] = [960., 640.];
 
 #[derive(Debug)]
 pub struct Stage {
@@ -138,7 +139,7 @@ pub(crate) fn page(s: &State, k: &Kit, narrow: bool) -> Option<El> {
 }
 
 /// The card over the workbench of a `window` at `zoom`, with its grips.
-pub(crate) fn card(s: &State, k: &Kit, window: [f32; 2], zoom: f32) -> Option<El> {
+pub(crate) fn card(s: &State, k: &Kit, window: [f32; 2], zoom: f32, rail_right: f32) -> Option<El> {
     if !available(s) {
         return None;
     }
@@ -147,7 +148,12 @@ pub(crate) fn card(s: &State, k: &Kit, window: [f32; 2], zoom: f32) -> Option<El
     } else {
         CARD
     };
-    let rect = super::card_window::frame(s, name, window, zoom)?;
+    let mut rect = super::card_window::frame(s, name, window, zoom)?;
+    // A second click on the rail closes the card. Respect manually positioned cards.
+    if !s.island_dock.collapsed && !s.card_boxes.contains_key(name) {
+        rect[0] = rect[0].max(rail_right + super::island_dock::PANEL_GAP);
+        rect[2] = rect[2].min(window[0] - rect[0] - super::card_window::MARGIN);
+    }
     s.stage.card.set(rect);
     let radius = crate::theme::glass_radius(s);
     let card = page(s, k, false)?
