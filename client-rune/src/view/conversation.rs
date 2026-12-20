@@ -696,6 +696,7 @@ pub(super) fn chat(
                 ),
         );
     }
+    let (bookmarks, previews) = island_dock::glance::in_chat(s, k, height - bottom);
     surface = surface.child(
         col()
             .key("chat-stage")
@@ -703,7 +704,9 @@ pub(super) fn chat(
             .min_h(0.0)
             // Reserve the actual height of wrapped controls, including while reading older replies.
             .child(header)
-            .child(page),
+            .children(bookmarks)
+            .child(page)
+            .children(previews),
     );
     if let Some(trouble) = offline_trouble(s) {
         surface = surface.child(

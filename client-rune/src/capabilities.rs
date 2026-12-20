@@ -15,8 +15,22 @@ fn node_cap(s: &State, key: &str, default: bool) -> bool {
 
 // ---- Node / Edition capabilities ----
 
-pub(crate) fn widget_cards(s: &State) -> bool {
-    node_cap(s, "widget_cards", false)
+/// Adapt only the outbound body. A failed send must restore the original draft.
+pub(crate) fn adapt_widget_reply(body: &mut Value, boot: &Value) {
+    let Some(reply) = body.get_mut("reply") else {
+        return;
+    };
+    let caps = &boot["node_capabilities"];
+    if caps["widget_sources"] != true
+        && let Some(plain) = crate::composition::WidgetSource::selection(reply)
+    {
+        *reply = plain;
+    }
+    if caps["widget_cards"] != true
+        && let Some(fields) = reply.as_object_mut()
+    {
+        fields.remove("card");
+    }
 }
 
 pub(crate) fn node_terminal(s: &State) -> bool {

@@ -961,7 +961,7 @@ fn card(cx: &Cx, node: &Value, path: &str, title: Option<&str>) -> El {
             .then_some(path)
         });
         let initial_folded = props(node)["folded"] == true;
-        body = body.child(match fold_key {
+        let title_row = match fold_key {
             None if cx.reply.is_some() => {
                 let reset = title_reset(cx, node);
                 let tools = (reset || cx.handle.is_some()).then(|| {
@@ -996,6 +996,28 @@ fn card(cx: &Cx, node: &Value, path: &str, title: Option<&str>) -> El {
                     .child(crate::view::disclosure_chevron(k, !folded))
                     .on_press(flip)
             }
+        };
+        let pin = str_of(node, "repository").filter(|repo| {
+            crate::view::island_dock::island(cx.s, cx.id)
+                .and_then(crate::view::connector_widget::kind)
+                .is_some_and(|kind| crate::view::connector_widget::has_project(cx.s, kind, repo))
+        });
+        body = body.child(if let Some(repo) = pin {
+            row()
+                .center_y()
+                .gap(8.0)
+                .child(title_row.grow(1.0).min_w(0.0))
+                .child(crate::view::island_dock::glance::pin_button(
+                    cx.s,
+                    k,
+                    &format!("widget-project-bookmark-{path}"),
+                    crate::view::island_dock::glance::Destination::Repository {
+                        pane: cx.id.into(),
+                        repo: repo.into(),
+                    },
+                ))
+        } else {
+            title_row
         });
     }
     if let Some(hero) = hero {
@@ -1110,6 +1132,10 @@ fn carry(cx: &Cx, body: El, card: &Value, press: Option<u64>) -> El {
         .and_then(crate::view::connector_widget::kind)
         .unwrap_or("widget");
     let source = crate::view::source_card::describe(kind, card, &name);
+    let repo = matches!(kind, "github" | "team-github")
+        .then(|| str_of(card, "repository").map(str::to_owned))
+        .flatten();
+    let session = s.backend_session;
     body.touch_drag_axis(true)
         .on_drag(move |s: &mut State, d, tx| {
             let at = chat_drop::pointer(s, d);
@@ -1141,7 +1167,12 @@ fn carry(cx: &Cx, body: El, card: &Value, press: Option<u64>) -> El {
                         }
                         return;
                     }
-                    let cancelled = d.cancelled() || island_dock::detached(s, &id);
+                    let mut cancelled = d.cancelled()
+                        || session != s.backend_session
+                        || island_dock::detached(s, &id);
+                    if !cancelled && let Some(repo) = &repo {
+                        cancelled = island_dock::glance::drop_repository(s, &id, repo, at);
+                    }
                     chat_drop::finish(s, (!cancelled).then_some(at), tx);
                 }
             }

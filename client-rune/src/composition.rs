@@ -247,11 +247,13 @@ pub enum ReplyFrom {
 }
 #[path = "../../shared/widget_card.rs"]
 mod widget_card;
-pub use widget_card::WidgetCard;
+pub use widget_card::{WidgetCard, WidgetSource};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MessageReply {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<WidgetSource>,
     /// Only display text and the public row target. Never serialize a widget node, its
     /// callbacks, a calendar guest list or the current connection's credentials.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -263,6 +265,33 @@ pub struct MessageReply {
     pub name: Option<String>,
 }
 impl MessageReply {
+    pub fn widget(source: WidgetSource) -> Self {
+        Self {
+            sources: vec![],
+            card: Some(Box::new(source.card)),
+            entry: 0,
+            from: ReplyFrom::Island,
+            text: source.text,
+            name: Some(source.name),
+        }
+    }
+
+    pub fn includes(&self, card: &WidgetCard, text: &str, name: &str) -> bool {
+        let same = |c: &WidgetCard, t: &str, n: &str| {
+            c.kind == card.kind
+                && n == name
+                && (if card.target.is_empty() {
+                    c == card && t == text
+                } else {
+                    c.target == card.target
+                })
+        };
+        self.card
+            .as_ref()
+            .is_some_and(|c| same(c, &self.text, self.name.as_deref().unwrap_or("")))
+            || self.sources.iter().any(|v| same(&v.card, &v.text, &v.name))
+    }
+
     /// A message reply quotes the visible bubble, not a raw event/tool payload.
     pub fn quote(
         entry: i64,
@@ -277,6 +306,7 @@ impl MessageReply {
             return Err(protected_chat_notice());
         }
         let reply = Self {
+            sources: vec![],
             card: None,
             entry,
             from,
@@ -285,6 +315,14 @@ impl MessageReply {
         };
         reply.validate()?;
         Ok(reply)
+    }
+    pub(crate) fn from_entry(entry: &Value) -> Result<Option<Self>, String> {
+        entry
+            .get("widget_reply")
+            .or_else(|| entry.get("reply"))
+            .filter(|value| !value.is_null())
+            .map(Self::from_value)
+            .transpose()
     }
     pub fn from_value(value: &Value) -> Result<Self, String> {
         let reply: Self =
@@ -296,6 +334,19 @@ impl MessageReply {
         serde_json::to_value(self).expect("typed reply")
     }
     fn validate(&self) -> Result<(), String> {
+        if self.sources.len() >= WidgetSource::LIMIT {
+            return Err("一次最多引用 8 项，请先移除一项。".into());
+        }
+        if !WidgetSource::valid_group(&self.text, &self.sources) {
+            return Err("回复引用信息无效。".into());
+        }
+        if self
+            .sources
+            .iter()
+            .any(|item| item.protected(protected_chat_text))
+        {
+            return Err(protected_chat_notice());
+        }
         if let Some(card) = &self.card {
             if self.from != ReplyFrom::Island || self.entry != 0 || !card.valid_for(&self.text) {
                 return Err("回复引用信息无效。".into());
@@ -448,6 +499,63 @@ impl DraftBook {
         draft.refs.reply = reply;
         draft.version.reply = draft.version.reply.wrapping_add(1);
         Ok(())
+    }
+    pub(crate) fn reply(&self, conversation: &Conversation) -> Option<&MessageReply> {
+        self.drafts.get(conversation)?.refs.reply.as_ref()
+    }
+
+    /// Changing the quoted message must not discard independently picked rows.
+    pub(crate) fn reply_with_sources(
+        &mut self,
+        conversation: Conversation,
+        mut next: MessageReply,
+    ) -> Result<(), String> {
+        if let Some(previous) = self.reply(&conversation) {
+            if let Some(card) = previous.card.as_deref() {
+                next.sources.push(WidgetSource {
+                    card: card.clone(),
+                    name: previous.name.clone().unwrap_or_default(),
+                    text: previous.text.clone(),
+                });
+            }
+            next.sources.extend_from_slice(&previous.sources);
+        }
+        self.set_reply(conversation, Some(next))
+    }
+
+    pub fn append_source(
+        &mut self,
+        conversation: Conversation,
+        source: WidgetSource,
+    ) -> Result<(), String> {
+        let Some(mut reply) = self.reply(&conversation).cloned() else {
+            return self.set_reply(conversation, Some(MessageReply::widget(source)));
+        };
+        if reply.includes(&source.card, &source.text, &source.name) {
+            return Ok(());
+        }
+        reply.sources.push(source);
+        self.set_reply(conversation, Some(reply))
+    }
+
+    pub fn remove_source(&mut self, conversation: Conversation, index: usize) {
+        let Some(mut reply) = self.reply(&conversation).cloned() else {
+            return;
+        };
+        if index > reply.sources.len() {
+            return;
+        }
+        let next = if index > 0 {
+            reply.sources.remove(index - 1);
+            Some(reply)
+        } else if reply.sources.is_empty() {
+            None
+        } else {
+            let mut first = MessageReply::widget(reply.sources.remove(0));
+            first.sources = reply.sources;
+            Some(first)
+        };
+        let _ = self.set_reply(conversation, next);
     }
     pub fn close(&mut self, conversation: &Conversation) {
         self.drafts.remove(conversation);

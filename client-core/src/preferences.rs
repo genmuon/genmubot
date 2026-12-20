@@ -17,6 +17,7 @@ const NAVIGATION_KEYS: &[&str] = &[
     "modelHistory",
     "foldedGroups",
     "dockLayouts",
+    "shelfPreferences",
     "desktopWidgets",
     "replyCards",
     "usageNarrow",
@@ -357,11 +358,18 @@ mod tests {
         profile
             .save_snapshot(
                 &a,
-                &serde_json::json!({"modelHistory":[{"model":"version-a"}],"drafts":{"bot":"private-a"},"selected":"bot","selectionBar":["copy","bot:b"],"desktopWidgets":{"timer":{"frame":null}},"dockLayouts":{"writing":{"columns":[["bots"]]}},"replyCards":{"edits":[["reply-1",{"read":true}]],"pins":[{"source":"private reply"}]}}),
+                &serde_json::json!({"modelHistory":[{"model":"version-a"}],"shelfPreferences":{"combinations":{"bot":["inbox","notion"]}},"drafts":{"bot":"private-a"},"selected":"bot","selectionBar":["copy","bot:b"],"desktopWidgets":{"timer":{"frame":null}},"dockLayouts":{"writing":{"columns":[["bots"]]}},"replyCards":{"edits":[["reply-1",{"read":true}]],"pins":[{"source":"private reply"}]}}),
             )
             .unwrap();
         let loaded = Preferences::load(Some(home.path())).unwrap();
         assert_eq!(loaded.navigation(&a)["drafts"]["bot"], "private-a");
+        assert_eq!(
+            loaded.navigation(&a)["shelfPreferences"]["combinations"]["bot"],
+            serde_json::json!(["inbox", "notion"])
+        );
+        for scope in [&b, &other_host] {
+            assert!(loaded.navigation(scope).get("shelfPreferences").is_none());
+        }
         assert_eq!(
             loaded.navigation(&a)["modelHistory"][0]["model"],
             "version-a"
@@ -638,7 +646,7 @@ mod tests {
             .is_err());
         profile.save_snapshot(&scope, &navigation).unwrap();
         assert!(profile.navigation(&scope).get("composerHeight").is_none());
-        assert_eq!(NAVIGATION_KEYS.len(), 14);
+        assert_eq!(NAVIGATION_KEYS.len(), 15);
     }
 
     #[test]

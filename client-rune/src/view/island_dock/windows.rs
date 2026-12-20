@@ -27,6 +27,8 @@ pub(crate) struct WidgetWindow {
     mode: Mode,
     frame: Option<Frame>,
     compact: Option<Frame>,
+    #[serde(skip)]
+    live: Live,
 }
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,6 +42,34 @@ enum Mode {
 
 const FULL_MIN: (f32, f32) = (280., 240.);
 
+/// Only the chosen window mode is saved. Derive the face from this workbench.
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum Live {
+    #[default]
+    Static,
+    Idle,
+    Working,
+    Meeting(i64),
+}
+
+impl Live {
+    fn for_pane(s: &State, id: &str) -> Self {
+        if id == BOT {
+            return if super::super::sidebar::live_work(s) {
+                Self::Working
+            } else {
+                Self::Idle
+            };
+        }
+        match island(s, id).and_then(|p| p["kind"].as_str()) {
+            Some(kind @ ("calendar" | "team-calendar")) => {
+                meeting_minutes(s, kind, chrono::Utc::now()).map_or(Self::Idle, Self::Meeting)
+            }
+            _ => Self::Static,
+        }
+    }
+}
+
 impl Mode {
     fn size(self) -> (f32, f32) {
         match self {
@@ -51,8 +81,20 @@ impl Mode {
 }
 
 impl WidgetWindow {
+    pub(in crate::view) fn is_island(&self) -> bool {
+        self.mode == Mode::Island
+    }
+
     pub(super) fn compact(&self) -> bool {
         self.mode != Mode::Full
+    }
+
+    fn display_mode(&self) -> Mode {
+        if self.mode == Mode::Island && self.live == Live::Idle {
+            Mode::Icon
+        } else {
+            self.mode
+        }
     }
 
     fn placement(&self) -> Option<WindowPlacement> {
@@ -62,7 +104,7 @@ impl WidgetWindow {
         self.compact
             .and_then(Frame::validated)
             .or_else(|| self.frame?.validated())
-            .map(|p| self.anchored(p, self.mode))
+            .map(|p| self.anchored(p, self.display_mode()))
     }
 
     // Keep the top right (the minimize button) on the display where the user left the widget.
@@ -234,9 +276,63 @@ pub(super) fn sync(s: &mut State) {
     }
 }
 
+// Keep the right edge anchored when a live face appears or retires. A clock
+// tick updates the text in place. Manual icons never wake on their own.
+fn refresh_islands(s: &mut State, tx: &mut Tx) -> bool {
+    if s.island_dock.carry.is_some() || s.island_dock.windows.is_empty() {
+        return false;
+    }
+    let now = Instant::now();
+    let due = s.island_dock.calendar_due.is_none_or(|due| now >= due);
+    let mut changes = Vec::new();
+    let mut calendar = false;
+    for (id, w) in &s.island_dock.windows {
+        if w.mode != Mode::Island
+            || w.live == Live::Static
+            || w.handle.is_none()
+            || !foreground(s, id, false)
+            || !allowed(s, id)
+        {
+            continue;
+        }
+        if id != BOT {
+            calendar = true;
+            if !due {
+                continue;
+            }
+        }
+        let next = Live::for_pane(s, id);
+        if next != w.live {
+            changes.push((id.clone(), next));
+        }
+    }
+    if calendar {
+        if due {
+            s.island_dock.calendar_due = Some(now + Duration::from_secs(5));
+        }
+        if let Some(at) = s.island_dock.calendar_due {
+            tx.wake_after(at.saturating_duration_since(now));
+        }
+    } else {
+        s.island_dock.calendar_due = None;
+    }
+    let changed = !changes.is_empty();
+    for (id, live) in changes {
+        if let Some(w) = s.island_dock.windows.get_mut(&id) {
+            let old = w.display_mode();
+            w.live = live;
+            if old != w.display_mode() {
+                spawn(s, &id, tx);
+            }
+        }
+    }
+    changed
+}
+
 /// The main window may never be shown on a login launch. Wait for the live
 /// workbench, not a preview or the previous account's list.
 pub(crate) fn poll_windows(s: &mut State, tx: &mut Tx) -> bool {
+    super::glance::load_restored(s);
     if let Some(at) = s.island_dock.placement_due {
         if let Some(left) = at.checked_duration_since(Instant::now()) {
             tx.wake_after(left);
@@ -251,8 +347,11 @@ pub(crate) fn poll_windows(s: &mut State, tx: &mut Tx) -> bool {
         change_mode(s, &id, Mode::Full, tx);
         return true;
     }
-    if !s.island_dock.restore_pending || !s.ready || !s.bots_loaded || s.snapshot_preview {
+    if !s.ready || !s.bots_loaded || s.snapshot_preview {
         return false;
+    }
+    if !s.island_dock.restore_pending {
+        return refresh_islands(s, tx);
     }
     for id in s.island_dock.windows.keys().cloned().collect::<Vec<_>>() {
         if allowed(s, &id) {
@@ -376,6 +475,7 @@ impl Preview {
             handle: None,
             mode: Mode::Full,
             compact: None,
+            live: Live::Static,
         };
         Self { window, grab }
     }
@@ -424,6 +524,11 @@ fn grabbed_origin(point: (i32, i32), grab: [f32; 2], scale: f32) -> (i32, i32) {
 }
 
 fn spawn(s: &mut State, id: &str, tx: &mut Tx) {
+    let live = Live::for_pane(s, id);
+    let Some(entry) = s.island_dock.windows.get_mut(id) else {
+        return;
+    };
+    entry.live = live;
     let Some(entry) = s.island_dock.windows.get(id) else {
         return;
     };
@@ -474,11 +579,11 @@ fn create(
     // The first layout must match the restored full window. Compact forms have
     // fixed logical sizes, independent of rounding to physical pixels.
     let placement = entry.placement();
-    let size = placement
-        .as_ref()
-        .filter(|_| !entry.compact())
-        .map_or_else(|| entry.mode.size(), WindowPlacement::logical_content_size);
-    let options = window_options(entry.mode, preview);
+    let size = placement.as_ref().filter(|_| !entry.compact()).map_or_else(
+        || entry.display_mode().size(),
+        WindowPlacement::logical_content_size,
+    );
+    let options = window_options(entry.display_mode(), preview);
     let render = if preview { preview_view } else { view };
     let mut spec = popout::shared_window(key, title, size, render)
         .on_placement(placed)
@@ -501,7 +606,7 @@ fn create(
     {
         spec = spec.on_created(crate::desktop::window_size::prepare_widget);
     }
-    if preview || s.island_dock.restore_pending {
+    if preview || s.island_dock.restore_pending || entry.mode == Mode::Island {
         spec = spec.open_inactive();
     }
     if let Some(p) = placement {
@@ -814,7 +919,7 @@ fn view(s: &State, cx: &mut rune::Cx<State>) -> El {
     };
     let k = crate::theme::with_system(s, cx.system_dark());
     if let Some(entry) = s.island_dock.windows.get(id).filter(|e| e.compact()) {
-        return compact_view(s, &k, id, entry.mode);
+        return compact_view(s, &k, id, entry.display_mode());
     }
     super::super::lens::begin(s, cx.window_key());
     let window = col()
@@ -965,9 +1070,13 @@ fn compact_view(s: &State, k: &Kit, id: &str, mode: Mode) -> El {
                 id,
             ));
     }
+    let title = match s.island_dock.windows.get(id).map(|w| w.live) {
+        Some(Live::Meeting(min)) => meeting_time(min),
+        _ => name.to_owned(),
+    };
     let face = face
         .child(
-            text(name.to_owned())
+            text(title)
                 .key("widget-name")
                 .mr(6.0)
                 .font(font(k, 14.0, 600.0))
@@ -2244,6 +2353,72 @@ mod tests {
     }
 
     #[test]
+    fn the_live_bot_island_wakes_for_own_work_only_and_never_reopens_a_manual_icon() {
+        let (mut rt, _) = opened(
+            |s| {
+                s.bots_loaded = true;
+                s.bots = vec![json!({"id":"shared","team":{},"working":true})];
+            },
+            BOT,
+        );
+        rt.update(|s, tx| change_mode(s, BOT, Mode::Island, tx));
+        rt.frame(0.);
+        let shown = |s: &State| s.island_dock.windows[BOT].display_mode();
+        assert_eq!(shown(&rt.state), Mode::Icon);
+        assert_eq!(rt.state.island_dock.windows[BOT].mode, Mode::Island);
+        rt.update(|s, tx| {
+            s.running = true;
+            assert!(poll_windows(s, tx))
+        });
+        rt.frame(0.);
+        assert_eq!(shown(&rt.state), Mode::Island);
+        rt.update(|s, tx| {
+            s.running = false;
+            assert!(poll_windows(s, tx))
+        });
+        rt.frame(0.);
+        assert_eq!(shown(&rt.state), Mode::Icon);
+        assert_eq!(rt.shared_window_keys().len(), 1);
+        rt.update(|s, tx| change_mode(s, BOT, Mode::Icon, tx));
+        rt.frame(0.);
+        rt.update(|s, tx| {
+            s.running = true;
+            assert!(!poll_windows(s, tx))
+        });
+        assert_eq!(shown(&rt.state), Mode::Icon);
+    }
+
+    #[test]
+    fn a_meeting_does_not_persist_or_switch_the_chosen_desktop_mode() {
+        use crate::fixtures::StateExt;
+        let id = "fixture-calendar";
+        let (mut rt, _) = opened(
+            |s| {
+                crate::fixtures::shelf(s);
+                s.bots_loaded = true;
+            },
+            id,
+        );
+        rt.update(|s, tx| change_mode(s, id, Mode::Island, tx));
+        rt.frame(0.);
+        let entry = &rt.state.island_dock.windows[id];
+        assert!(matches!(entry.live, Live::Meeting(8)));
+        assert_eq!(entry.display_mode(), Mode::Island);
+        let value = serde_json::to_value(entry).unwrap();
+        assert_eq!(value["mode"], "island");
+        assert!(value.get("live").is_none());
+        rt.update(|s, tx| {
+            let key = super::super::super::connector_widget::calendar_week_path(s, "calendar", 0);
+            s.put(&key, json!({"events":[]}));
+            s.island_dock.calendar_due = None;
+            assert!(poll_windows(s, tx));
+        });
+        rt.frame(0.);
+        assert_eq!(rt.state.island_dock.windows[id].display_mode(), Mode::Icon);
+        assert_eq!(rt.state.island_dock.windows[id].mode, Mode::Island);
+    }
+
+    #[test]
     fn desktop_bots_follow_live_status_without_duplicating_the_narrow_list() {
         let mut rt = runtime();
         rt.update(|s, tx| {
@@ -2337,6 +2512,7 @@ mod tests {
             }),
             mode: Mode::Icon,
             compact: None,
+            live: Live::Static,
             handle: None,
         };
         let park = WindowPlacement {

@@ -514,6 +514,9 @@ pub fn window_key(s: &mut State, event: &rune::KeyEvent, tx: &mut rune::Tx) -> b
     if update::close_news(s) {
         return true;
     }
+    if s.panel.is_none() && s.stage.open.is_none() && island_dock::glance::escape(s) {
+        return true;
+    }
     // A card over the workbench with nothing over it.
     if s.panel.is_none() && stage::shows(s, stage::MARKET) {
         if !market::sheet::step_back(s) {
@@ -827,24 +830,22 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .pr(if list_only { 0.0 } else { 10.0 })
         .pt(if list_only { 0.0 } else { 10.0 })
         .pb(10.0);
-    if let Some(panels) = island_dock::panels(
-        s,
-        &k,
-        narrow,
+    let widget_top = narrow_shelf_top + 36.0;
+    let phone_size = [
         if list_only {
             width
         } else {
             (width - 20.0).max(0.0)
         },
-    )
-    .filter(|_| !stage_alone)
-    {
+        height - widget_top - island_dock::TAB_FLOOR,
+    ];
+    if let Some(panels) = island_dock::panels(s, &k, narrow, phone_size).filter(|_| !stage_alone) {
         let (top, bottom) = if narrow {
             // Off the Bot list, the widget bookmarks run along the top.
             let top = if on_bots_tab {
                 narrow_title_inset
             } else {
-                narrow_shelf_top + 36.0
+                widget_top
             };
             (top, island_dock::TAB_FLOOR)
         } else {
@@ -973,14 +974,18 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             dock_box.top + 12.0
         };
         window = window.child(
-            island_dock::shelf(s, &k, false, height - shelf_top - dock_box.bottom - 12.0)
-                .absolute(dock_left + dock_width, shelf_top),
+            s.motion.track_anchor(
+                island_dock::shelf(s, &k, false, height - shelf_top - dock_box.bottom - 12.0)
+                    .absolute(dock_left + dock_width, shelf_top),
+                "island-shelf",
+            ),
         );
         if dock_width > 0.0 && physical[0] > 900.0 {
             window = window.children(island_dock::grips(s, &k));
         }
         window = window.children(island_dock::drop_indicator(s, &k));
     }
+    window = window.children(island_dock::glance::overlay(s, &k));
     window = window.children(widget::overlays(s, &k));
     let drop_target = chat_drop::phone_target(s, &k);
     let showing_target = drop_target.is_some();

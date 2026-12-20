@@ -323,10 +323,15 @@ fn apply_owned(state: &mut MailState, scope: Option<&Scope>, kind: Kind, outcome
                 offer_assistant(state, &scope.island, current, false);
             }
         }
-        Outcome::Listed { page, skip } => {
-            if let Some(scope) = scope.filter(|s| matching(state, s)) {
+        Outcome::Listed { key, page, skip } => {
+            // A saved filter can load beside the current folder. Store its
+            // response under the requested filter, never the selected one.
+            if let Some(scope) = scope.filter(|s| {
+                state.matches_account(s)
+                    && state.folder_scope(&s.island, &s.folder).as_ref() == Some(*s)
+                    && key.split('\0').next() == Some(s.folder.as_str())
+            }) {
                 let b = state.boxes.get_mut(&scope.island).unwrap();
-                let key = b.key();
                 let next = if skip > 0 {
                     let mut previous = b.pages.remove(&key).unwrap_or_default();
                     for item in page.list {
@@ -639,6 +644,20 @@ fn apply_owned(state: &mut MailState, scope: Option<&Scope>, kind: Kind, outcome
             warning,
             retry,
         } => {
+            if let Some(id) = files.first().and_then(|file| file["id"].as_str())
+                && let Some(transfer) = state.ui.transfer_retry.as_ref()
+                && transfer.target == target
+            {
+                state.ui.recent_exports.push_front((
+                    transfer.reference.clone(),
+                    transfer.account.clone(),
+                    id.to_owned(),
+                ));
+                state
+                    .ui
+                    .recent_exports
+                    .truncate(crate::attachments::MAX_DRAFT_FILES);
+            }
             state.ui.transfer_needs_retry = retry;
             state.ui.transfer_reconcile_requested = false;
             if !retry {
@@ -889,6 +908,79 @@ mod tests {
         state.in_flight = Some(1);
         state.in_flight_owner = Some("mail-1".into());
         state
+    }
+    #[test]
+    fn an_in_flight_preview_cannot_reset_the_filter_opened_from_a_bookmark() {
+        let mut state = mailbox();
+        let read = |state: &MailState, folder: &str, filter| {
+            reply(
+                state,
+                Kind::Read,
+                Ok(Outcome::Refreshed {
+                    status: status(state),
+                    folders: vec![],
+                    page: Some(Page::default()),
+                    folder: folder.into(),
+                    filter,
+                }),
+            )
+        };
+        let stale = read(&state, "INBOX", Filter::All);
+        state.open_filter("Archive".into(), Filter::Unread);
+        complete(&mut state, stale);
+        assert_eq!(state.mailbox().unwrap().folder, "Archive");
+        assert!(state.mailbox().unwrap().page().is_none());
+        let requested = state.actions.pop_front().unwrap();
+        let current = read(&state, "Archive", Filter::Unread);
+        assert_eq!(requested.scope(), current.scope.as_ref());
+        complete(&mut state, current);
+        let b = state.mailbox().unwrap();
+        assert_eq!(b.filter, Filter::Unread);
+        assert!(b.page().is_some());
+        assert!(!state.busy_for("mail-1") && !state.busy);
+    }
+
+    #[test]
+    fn a_saved_filter_updates_its_own_folder_only_while_the_mailbox_still_matches() {
+        let mut state = mailbox();
+        let b = state.mailbox_mut().unwrap();
+        b.needs_refresh = false;
+        b.folders.push(Folder {
+            name: "Archive".into(),
+            label: "Archive".into(),
+            role: None,
+        });
+        let key = Mailbox::list_key("Archive", Filter::Unread, "");
+        let source = state.folder_scope("mail-1", "Archive").unwrap();
+        assert!(state.folder_scope("mail-1", "Missing").is_none());
+        let update = |s: &mut MailState| {
+            apply(
+                s,
+                Some(&source),
+                Kind::Read,
+                Outcome::Listed {
+                    key: key.clone(),
+                    page: Page::default(),
+                    skip: 0,
+                },
+            )
+        };
+        update(&mut state);
+        assert_eq!(state.mailbox().unwrap().folder, "INBOX");
+        assert!(state.mailbox_mut().unwrap().pages.remove(&key).is_some());
+        state.mailbox_mut().unwrap().revision += 1;
+        update(&mut state);
+        assert!(state.mailbox().unwrap().pages.is_empty());
+        state.mailbox_mut().unwrap().revision -= 1;
+        state
+            .mailbox_mut()
+            .unwrap()
+            .status
+            .as_mut()
+            .unwrap()
+            .address = Some("another@example.invalid".into());
+        update(&mut state);
+        assert!(state.mailbox().unwrap().pages.is_empty());
     }
     fn reply(state: &MailState, kind: Kind, result: Result<Outcome, String>) -> Reply {
         Reply {

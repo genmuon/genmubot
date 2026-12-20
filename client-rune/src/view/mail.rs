@@ -520,7 +520,9 @@ pub(super) fn widget(state: &State, k: &Kit, id: &str, [width, height]: [f32; 2]
     view.docked = true;
     let header = super::island_dock::drag_header(state, head(&view, k, id), id);
     let island = id.to_owned();
-    let mut tools = signed_in(&view).then(|| list_tools(&view, k, width).px(12.0).pt(4.0));
+    let mut tools = signed_in(&view).then(|| {
+        super::island_dock::glance::toolbar(state, id, list_tools(&view, k, width).px(12.0).pt(4.0))
+    });
     // Multi-select can grow to several rows. Keep the whole pane scrollable then,
     // and when the user stacks the mailbox in a very short space.
     let pinned = height >= 260.0 && view.mail.mailbox().is_some_and(|b| !b.selecting);
@@ -539,6 +541,11 @@ pub(super) fn widget(state: &State, k: &Kit, id: &str, [width, height]: [f32; 2]
         .children(tools)
         .child(panel_body(&view, k).px(12.0).pt(gap).pb(12.0));
     let body = super::parts::bare_scrollbar(k, body);
+    let body = if fixed.is_some() {
+        super::island_dock::glance::list_arrival(state, id, body)
+    } else {
+        body
+    };
     let target = id.to_owned();
     let scope = view.mail.scope();
     col()
@@ -970,16 +977,18 @@ fn head(s: &View<'_>, k: &Kit, id: &str) -> El {
         .pr(6.0)
         .gap(2.0)
         .center_y();
-    head = head.child(
-        text(name.to_owned())
-            .role("heading")
-            .font(crate::theme::font(k, 15.0, 600.0))
-            .color(k.c.text_base)
-            .help(name.to_owned())
-            .truncate()
-            .grow(1.0)
-            .min_w(0.0),
-    );
+    head = head
+        .children(super::island_dock::heading_mark(s, k, id))
+        .child(
+            text(name.to_owned())
+                .role("heading")
+                .font(crate::theme::font(k, 15.0, 600.0))
+                .color(k.c.text_base)
+                .help(name.to_owned())
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0),
+        );
     if signed_in(s) {
         if !desktop && !compact {
             head = head.child(tool(
@@ -2401,7 +2410,7 @@ fn list_tools(s: &View<'_>, k: &Kit, pane_w: f32) -> El {
             });
             line = line.child(more);
         }
-        body = body.child(line);
+        body = body.child(line.key("mail-folder-strip"));
     }
     let search_island = s.mail.current.clone().unwrap_or_default();
     let search_edit_id = search_island.clone();
@@ -2500,7 +2509,20 @@ fn list_tools(s: &View<'_>, k: &Kit, pane_w: f32) -> El {
             },
         ));
     }
-    body = body.child(search_bar);
+    if let Some(pane) = s.mail.current.clone().filter(|_| !has_search && s.docked) {
+        let target = super::island_dock::glance::Destination::Mail {
+            pane,
+            folder: b.folder.clone(),
+            filter: b.filter,
+        };
+        search_bar = search_bar.child(super::island_dock::glance::pin_button(
+            s,
+            k,
+            "mail-bookmark-filter",
+            target,
+        ));
+    }
+    body = body.child(search_bar.key("mail-search-row"));
     let empty = b.page().is_none_or(|page| {
         if b.filter == Filter::Starred {
             !page.list.iter().any(|item| item.flagged == Some(true))
@@ -2682,7 +2704,7 @@ fn list_tools(s: &View<'_>, k: &Kit, pane_w: f32) -> El {
                     },
                 ))
         };
-        body = body.child(tools);
+        body = body.child(tools.key("mail-toolbar-row"));
     }
     body
 }

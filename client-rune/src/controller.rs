@@ -2171,7 +2171,7 @@ fn saved(state: &State) -> Value {
             && v.chars().count() <= 24_000
             && !crate::composition::protected_chat_text(v)
     });
-    json!({"selected":state.selected,"selectionCleared":state.selection_explicitly_cleared,"threadOf":state.thread_of,"modelHistory":state.model_history,"drafts":drafts,"composerHeight":state.composer_height,"pending":state.pending,"islandOrder":state.island_dock.order,"foldedGroups":state.folded_groups,"dockColumns":state.island_dock.layout.columns,"dockLayouts":state.island_dock.layouts,"desktopWidgets":state.island_dock.windows,"replyCards":state.replies.saved(),"dockPanel":state.island_dock.panel,"dockSecondWidth":state.island_dock.layout.second,"dockHeights":state.island_dock.layout.heights,"projectUpdateRepos":state.repositories.chosen,"projectUpdateCount":state.repositories.pr_count,"theme":if state.dark {"dark"}else{"light"},"language":state.language,"developerMode":if state.developer {"on"}else{"off"},"glassMode":state.glass_mode,"flowPalette":state.flow_palette,"glassColors":state.glass_colors,"glassSolid":state.glass_solid,"glassClay":state.glass_clay,"glassTint":state.glass_tint,"fontSize":state.font_size,"uiSize":state.ui_size,"avatarsOwner":state.avatars_owner,"ownerBar":state.owner_bar,"usageEdgeHidden":state.usage_edge_hidden,"selectionBar":state.selection_bar,"usageNarrow":!state.usage.wide,"avatarsBot":state.avatars_bot,"notify":if state.notify {"on"}else{"off"},"notificationPreview":state.notification_preview,"send":state.send_key,"themeMode":state.theme_mode,"downloadFolder":state.download_folder})
+    json!({"selected":state.selected,"selectionCleared":state.selection_explicitly_cleared,"threadOf":state.thread_of,"modelHistory":state.model_history,"drafts":drafts,"composerHeight":state.composer_height,"pending":state.pending,"islandOrder":state.island_dock.order,"foldedGroups":state.folded_groups,"dockColumns":state.island_dock.layout.columns,"dockLayouts":state.island_dock.layouts,"shelfPreferences":state.island_dock.glance.saved,"desktopWidgets":state.island_dock.windows,"replyCards":state.replies.saved(),"dockPanel":state.island_dock.panel,"dockSecondWidth":state.island_dock.layout.second,"dockHeights":state.island_dock.layout.heights,"projectUpdateRepos":state.repositories.chosen,"projectUpdateCount":state.repositories.pr_count,"theme":if state.dark {"dark"}else{"light"},"language":state.language,"developerMode":if state.developer {"on"}else{"off"},"glassMode":state.glass_mode,"flowPalette":state.flow_palette,"glassColors":state.glass_colors,"glassSolid":state.glass_solid,"glassClay":state.glass_clay,"glassTint":state.glass_tint,"fontSize":state.font_size,"uiSize":state.ui_size,"avatarsOwner":state.avatars_owner,"ownerBar":state.owner_bar,"usageEdgeHidden":state.usage_edge_hidden,"selectionBar":state.selection_bar,"usageNarrow":!state.usage.wide,"avatarsBot":state.avatars_bot,"notify":if state.notify {"on"}else{"off"},"notificationPreview":state.notification_preview,"send":state.send_key,"themeMode":state.theme_mode,"downloadFolder":state.download_folder})
 }
 
 /// The look this device last drew, for screens shown before the primary answers (the startup
@@ -3207,13 +3207,7 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                     continue;
                 }
                 let mut body = snapshot.payload();
-                // Older servers reject unknown reply fields. Keep the local snapshot
-                // intact so a failed send still restores its original card.
-                if !crate::capabilities::widget_cards(state)
-                    && let Some(reply) = body.get_mut("reply").and_then(Value::as_object_mut)
-                {
-                    reply.remove("card");
-                }
+                crate::capabilities::adapt_widget_reply(&mut body, &state.boot);
                 let signature = match &origin {
                     SendOrigin::QueuedComposer => {
                         body["queue"] = true.into();
@@ -3818,6 +3812,9 @@ fn poll_mail(state: &mut State, tx: &mut Tx) -> bool {
         state.mail.cancel_assistant();
     }
     let mut changed = crate::mail_operations::poll(&mut state.mail, tx);
+    if changed {
+        crate::view::island_dock::glance::mail_changed(state);
+    }
     let (cleared, next) = state.mail.expire_notice();
     if let Some(delay) = next {
         tx.wake_after(delay);
@@ -4977,11 +4974,7 @@ pub(super) fn prepare_chat_from_parts(
                     })
                     .unwrap_or(Value::Null)
             };
-            if let Some(reply) = entry
-                .get("reply")
-                .filter(|value| !value.is_null())
-                .and_then(|value| crate::composition::MessageReply::from_value(value).ok())
-            {
+            if let Ok(Some(reply)) = crate::composition::MessageReply::from_entry(entry) {
                 message["reply"] = reply.value();
             }
             if let Some(mentions) = entry
@@ -6559,6 +6552,7 @@ fn apply_preferences(state: &mut State, session: u32, value: Value) -> bool {
     }
     apply_shared_preferences(state, &shared);
     state.island_dock.restore_layouts(&value["dockLayouts"]);
+    state.island_dock.glance.restore(&value["shelfPreferences"]);
     state.replies = crate::view::widget::Replies::restore(&value["replyCards"]);
     state.island_dock.restore_windows(&value["desktopWidgets"]);
     state.drafts = value["drafts"]

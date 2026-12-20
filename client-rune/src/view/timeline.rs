@@ -2446,8 +2446,28 @@ pub(super) fn message_quote(
     draft: bool,
     k: &Kit,
 ) -> El {
+    let first = single_quote(s, quote, bot_name, draft, k);
+    if quote.sources.is_empty() {
+        return first;
+    }
+    let mut list = if draft { row().flex_wrap() } else { col() };
+    list = list.w_full().min_w(0.0).gap(6.0).child(first);
+    for (i, source) in quote.sources.iter().enumerate() {
+        list = list.child(source_card::widget_card(
+            s,
+            quote,
+            &source.card,
+            draft,
+            i + 1,
+            k,
+        ));
+    }
+    list
+}
+
+fn single_quote(s: &State, quote: &MessageReply, bot_name: &str, draft: bool, k: &Kit) -> El {
     if let Some(card) = &quote.card {
-        return source_card::widget_card(s, quote, card, draft, k);
+        return source_card::widget_card(s, quote, card, draft, 0, k);
     }
     let name = quote.name.clone().unwrap_or_else(|| match quote.from {
         ReplyFrom::Bot => bot_name.to_owned(),
@@ -2493,7 +2513,7 @@ pub(super) fn message_quote(
             &icons::X,
             28.0,
             k,
-            State::clear_reply,
+            |s| s.remove_source(0),
         ));
     }
     line

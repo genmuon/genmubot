@@ -277,7 +277,11 @@ pub fn execute(t: &impl MailTransport, action: MailAction) -> Result<Outcome, St
             account(t, &scope)?;
             let page = parsed(t.get(&list_path(&scope, &q, filter, skip)?)?)?;
             account(t, &scope)?;
-            Outcome::Listed { page, skip }
+            Outcome::Listed {
+                key: Mailbox::list_key(&scope.folder, filter, &q),
+                page,
+                skip,
+            }
         }
         MailAction::Letter {
             scope,

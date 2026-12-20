@@ -1831,6 +1831,8 @@ pub fn material(id: u32) -> Option<Material> {
         21 => Material::Frosted(Sheet, 14.0),
         // Widget panes in the dock.
         64..=127 => Material::Frosted(Sheet, 14.0),
+        // Two side previews and the shortcut being carried to the rail.
+        128..=132 => Material::Frosted(Sheet, 8.0),
         // Desktop bookmark rail at 199, restore key at 200.
         // Message tools use MESSAGE_TOOLS plus the entry.
         199.. => Material::Frosted(Pill, 11.0),
@@ -1911,7 +1913,7 @@ pub fn surface(e: El, s: &crate::model::State, k: &Kit, id: u32) -> El {
     // menu: a hairline and a near shadow keep its edge.
     // Glass keeps its lens in its own border field and clay draws no border of its own, so they
     // need the overlay hairline; solid surfaces already draw a 0.5pt border in `solid_face`.
-    if matches!(id, 9 | 10 | 12 | 16 | 17) || id >= MESSAGE_TOOLS {
+    if matches!(id, 9 | 10 | 12 | 16 | 17 | 128 | 129 | 132) || id >= MESSAGE_TOOLS {
         let round = if id >= MESSAGE_TOOLS {
             radius::PILL
         } else {
@@ -1944,7 +1946,7 @@ pub fn surface(e: El, s: &crate::model::State, k: &Kit, id: u32) -> El {
 /// A surface's corner: a menu's or popover's stays 12 in clay too, so its 8-point rows, 4 in,
 /// run concentric with it.
 pub fn corner(s: &crate::model::State, id: u32) -> f32 {
-    if matches!(id, 10 | 12 | 16 | 17) {
+    if matches!(id, 10 | 12 | 16 | 17 | 128 | 129 | 132) {
         radius::LG
     } else {
         glass_radius(s)

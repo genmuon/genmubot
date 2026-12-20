@@ -1059,7 +1059,8 @@ pub(super) fn composer(
                 })
                 .role("button")
                 .label(tr(
-                    if super::repositories::github(s).is_some()
+                    if crate::view::island_dock::narrow(s)
+                        || super::repositories::github(s).is_some()
                         || crate::composition::vault_entry_available(s)
                     {
                         "消息选项"
@@ -1099,6 +1100,7 @@ pub(super) fn composer(
                 )
                 .on_press(|s: &mut State, tx: &mut rune::Tx| {
                     if !cfg!(any(target_os = "ios", target_os = "android"))
+                        && !crate::view::island_dock::narrow(s)
                         && super::repositories::github(s).is_none()
                         && !crate::composition::vault_entry_available(s)
                     {
@@ -1570,14 +1572,24 @@ pub(super) fn composer(
                     )
             }))
             // What is being answered rides in the box with the answer.
-            .children(references.reply.map(|reply| {
-                super::timeline::message_quote(s, &reply, name, true, k)
-                    .pl(16.0)
-                    .pr(8.0)
-                    .pt(8.0)
-            }))
+            .children(
+                references
+                    .reply
+                    .as_ref()
+                    .filter(|reply| reply.card.is_none())
+                    .map(|reply| {
+                        super::timeline::message_quote(s, reply, name, true, k)
+                            .pl(16.0)
+                            .pr(8.0)
+                            .pt(8.0)
+                    }),
+            )
             .child(mentions::chips(s, k))
-            .child(super::composer_attachments::chips(s, k))
+            .child(super::composer_attachments::chips(
+                s,
+                k,
+                references.reply.as_ref().filter(|r| r.card.is_some()),
+            ))
             .child(controls)
             .children((!compact).then(|| resize_grip(s, k, lowest, highest))),
         s,

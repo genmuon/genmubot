@@ -1962,12 +1962,25 @@ struct News {
     working: bool,
 }
 
+// The workbench may report a shared Bot as busy for somebody else's thread.
+pub(super) fn live_work(s: &State) -> bool {
+    s.running
+        || s.bots.iter().any(|b| {
+            b["team"].is_null()
+                && b["working"] == true
+                && b["deleted"] != true
+                && b["hidden"] != true
+        })
+}
+
 fn news(s: &State) -> News {
-    let mut news = News::default();
+    let mut news = News {
+        working: live_work(s),
+        ..Default::default()
+    };
     for bot in &s.bots {
         news.unread |= bot["unread"] == true;
         news.pending += pending_count(bot);
-        news.working |= busy(bot);
     }
     news
 }
@@ -2266,8 +2279,8 @@ pub(super) fn owner_keys(s: &State, k: &Kit) -> Vec<El> {
         let mut button = if rail {
             let key =
                 rail_key(s, k, key, &name, rail_glyph(k, icon, selected), None, []).disabled(off);
-            if id == super::space::BOOKMARK && !super::island_dock::is_shown(s, id) {
-                super::island_dock::bookmark_button(s, k, key, id)
+            if id == super::space::BOOKMARK {
+                super::island_dock::bookmark_button(s, k, key.label(name.clone()), id, &name)
             } else {
                 key.on_press(press)
             }

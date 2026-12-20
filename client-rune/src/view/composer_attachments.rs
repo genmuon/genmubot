@@ -425,7 +425,7 @@ pub(super) fn has_content(s: &State) -> bool {
         || shows_reading(s)
 }
 
-pub(super) fn chips(s: &State, k: &Kit) -> El {
+pub(super) fn chips(s: &State, k: &Kit, sources: Option<&crate::composition::MessageReply>) -> El {
     let key = s.draft_key();
     let error = s.attachment_errors.get(&key);
     let mut section = col().key("composer-attachments").w_full().min_w(0.0);
@@ -435,6 +435,30 @@ pub(super) fn chips(s: &State, k: &Kit) -> El {
         .min_w(0.0)
         .gap(6.0)
         .flex_wrap();
+    // Let two source cards share a phone row. Give both the same basis so a
+    // long subject cannot compress its neighbour to just a remove button.
+    let count = sources.map_or(0, |q| 1 + q.sources.len())
+        + s.selected_attachments()
+            .iter()
+            .filter(|f| f["mail"].is_object())
+            .count();
+    let room = super::island_dock::window_width(s) - 40.0;
+    let card_width = if super::island_dock::narrow(s) && count > 1 && room >= 276.0 {
+        ((room - 6.) / 2.).floor().min(300.)
+    } else {
+        300.0
+    };
+    if let Some(quote) = sources {
+        if let Some(card) = &quote.card {
+            list =
+                list.child(source_card::widget_card(s, quote, card, true, 0, k).max_w(card_width));
+        }
+        for (i, source) in quote.sources.iter().enumerate() {
+            list = list.child(
+                source_card::widget_card(s, quote, &source.card, true, i + 1, k).max_w(card_width),
+            );
+        }
+    }
     for repo in s.selected_repositories() {
         let name = repo.rsplit('/').next().unwrap_or(repo);
         let gone = repo.clone();
@@ -501,7 +525,7 @@ pub(super) fn chips(s: &State, k: &Kit) -> El {
         );
         if mail.is_some() {
             list = list.child(
-                source_card::mail_card(s, file, k, 300.0, Some(remove))
+                source_card::mail_card(s, file, k, card_width, Some(remove))
                     .key(format!("attachment-{id}")),
             );
             continue;
@@ -540,11 +564,21 @@ pub(super) fn chips(s: &State, k: &Kit) -> El {
                 .key(format!("attachment-upload-{}", upload.key)),
         );
     }
-    if !s.selected_attachments().is_empty()
+    if sources.is_some()
+        || !s.selected_attachments().is_empty()
         || !s.pending_uploads().is_empty()
         || !s.selected_repositories().is_empty()
     {
-        section = section.child(list.px(8.0).pt(8.0));
+        section = section.child(
+            col()
+                .max_h(124.0)
+                .w_full()
+                .min_w(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(list.px(8.0).pt(8.0)),
+        );
     }
     if let Some(error) = error {
         let mut banner = row()

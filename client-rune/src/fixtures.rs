@@ -1450,6 +1450,197 @@ pub fn startup_update_failed(s: &mut State) {
     ));
 }
 
+/// Connected sources on the same workbench, without a service or a live account.
+pub fn shelf(s: &mut State) {
+    use crate::mail_operations::{Page, Summary};
+    mail_inbox(s);
+    s.developer = true;
+    s.island_dock.layout.columns = vec![vec!["bots".into()]];
+    s.islands[0]["name"] = loc(s, "工作邮箱", "Work mail", "仕事用メール").into();
+    for (id, avatar, name, preview) in [
+        (
+            "notes",
+            "🪴",
+            loc(s, "项目笔记", "Project notes", "プロジェクトノート"),
+            loc(
+                s,
+                "整理了本周会议纪要",
+                "Weekly meeting notes",
+                "今週の議事録",
+            ),
+        ),
+        (
+            "design",
+            "🎨",
+            loc(s, "设计助理", "Design", "デザイン"),
+            loc(s, "新版图标已更新", "Updated icons", "アイコンを更新"),
+        ),
+        (
+            "release",
+            "🍊",
+            loc(s, "发布助手", "Releases", "リリース"),
+            loc(s, "等待客户验收", "Waiting for approval", "検収待ち"),
+        ),
+        (
+            "calendar",
+            "🗓️",
+            loc(s, "日程助手", "Schedule", "スケジュール"),
+            loc(s, "明天的会议", "Tomorrow's meetings", "明日の会議"),
+        ),
+    ] {
+        s.bots.push(
+            json!({"id":format!("fixture-bot-{id}"),"name":name,"avatar_emoji":avatar,
+            "provider":"codex","last_preview":preview}),
+        );
+    }
+    s.islands.extend([
+        json!({"id":"fixture-github","name":"GitHub","kind":"github"}),
+        json!({"id":"fixture-calendar","name":loc(s,"日历","Calendar","カレンダー"),"kind":"calendar"}),
+        json!({"id":"fixture-notion","name":"Notion","kind":"notion"})
+    ]);
+    let now = chrono::Local::now();
+    let notes = [
+        (
+            "Mira",
+            loc(
+                s,
+                "新版验收通过",
+                "Sign-off received",
+                "新バージョンの検収完了",
+            ),
+        ),
+        (
+            "Studio",
+            loc(
+                s,
+                "发布说明已更新",
+                "Release notes updated",
+                "リリースノートを更新",
+            ),
+        ),
+        (
+            "Alex",
+            loc(
+                s,
+                "明天的上线窗口",
+                "Tomorrow's release window",
+                "明日の公開予定",
+            ),
+        ),
+    ];
+    let list = notes
+        .iter()
+        .enumerate()
+        .map(|(i, (from, subject))| Summary {
+            id: format!("sample-{i}"),
+            from: Some((*from).to_owned()),
+            subject: Some((*subject).to_owned()),
+            date: Some((now - chrono::Duration::minutes(15 + 20 * i as i64)).to_rfc3339()),
+            seen: Some(i != 0),
+            ..Default::default()
+        })
+        .collect();
+    let b = s.mail.boxes.get_mut("fixture-mail").unwrap();
+    b.pages.insert(b.key(), Page { list, more: false });
+    let repo = "example/studio";
+    s.repositories.chosen = vec![repo.into()];
+    s.put("/project-updates/repositories", json!([{"name":repo}]));
+    let updates = [
+        (
+            128,
+            loc(
+                s,
+                "修复登录状态",
+                "Restore sign-in state",
+                "ログイン状態の修正",
+            ),
+            "待审阅",
+        ),
+        (
+            126,
+            loc(
+                s,
+                "更新发布说明",
+                "Update release notes",
+                "リリースノートの更新",
+            ),
+            "已合并",
+        ),
+        (
+            125,
+            loc(
+                s,
+                "优化对话切换",
+                "Speed up chat switching",
+                "チャット切り替えの改善",
+            ),
+            "已合并",
+        ),
+    ]
+    .into_iter()
+    .map(|(number, subject, label)| {
+        json!({
+            "number":number,"subject":subject,"updated_at":now.to_rfc3339(),
+            "labels":[{"label":genmubot_client_core::i18n::t_server(label)}]
+        })
+    })
+    .collect::<Vec<_>>();
+    s.put(
+        "/project-updates?repos=example%2Fstudio",
+        json!({"projects":[{"repo":repo,"status":"ok","updates":updates}]}),
+    );
+    s.put("/connector-widgets/calendar",json!({"events":[{"id":"review",
+        "title":loc(s,"发布评审","Release review","リリースレビュー"),
+        "start":(now+chrono::Duration::minutes(8)).to_rfc3339(),"end":(now+chrono::Duration::minutes(38)).to_rfc3339()
+    }]}));
+    s.put("/connector-widgets/notion?q=",json!({"pages":[{"title":loc(s,"发布计划","Release plan","公開計画"),"url":"https://www.notion.so/page"}]}));
+    view::space::scene_folder(
+        s,
+        "",
+        vec![
+            json!({"path":"mine","name":loc(s,"我的资料","My files","マイファイル"),"kind":"folder","fixed":true}),
+        ],
+    );
+    s.messages[0]["text"] = loc(
+        s,
+        "明天下午能按时上线吗？",
+        "Can we ship tomorrow afternoon?",
+        "明日の午後に公開できますか？",
+    )
+    .into();
+    s.messages[1]["text"] = loc(
+        s,
+        "客户验收已通过。等登录修复合并，就可以按计划上线。",
+        "The customer signed off. We can ship once the sign-in fix lands.",
+        "検収が完了しました。ログイン修正がマージされれば、予定通り公開できます。",
+    )
+    .into();
+}
+pub fn shelf_glance(s: &mut State) {
+    shelf(s);
+    view::island_dock::glance::fixture(s, false, false);
+}
+pub fn shelf_compare(s: &mut State) {
+    shelf(s);
+    view::island_dock::glance::fixture(s, true, false);
+}
+pub fn shelf_references(s: &mut State) {
+    shelf(s);
+    view::island_dock::glance::fixture(s, true, true);
+    if let Some(scope) = s.mail.scope_for("fixture-mail") {
+        s.mail.ui.recent_exports.push_front((
+            crate::mail_operations::MailRef {
+                island: scope.island,
+                folder: scope.folder,
+                id: "sample-0".into(),
+            },
+            scope.address,
+            "sample".into(),
+        ));
+    }
+    s.draft_attachments.insert(s.draft_key(),vec![json!({"id":"sample","filename":"sign-off.eml","mail":{"subject":loc(s,"新版验收通过","Sign-off received","新バージョンの検収完了"),"from":"Mira"}})]);
+}
+
 /// The GitHub widget docked: seven repositories, two chosen, their week of PRs.
 pub fn github_widget(s: &mut State) {
     use genmubot_client_core::i18n::t_server;
@@ -4094,6 +4285,135 @@ mod localization_tests {
                         assert!(!item.text_cut, "{lang}: {:?}", item.text);
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "changes the process language; run localization_tests serially"]
+    fn glance_controls_and_mixed_sources_fit_all_locales() {
+        let _guard = LanguageGuard;
+        for &(lang, _) in &genmubot_client_core::i18n::LANGUAGES {
+            for (w, h, scale) in [
+                (320., 568., 100.),
+                (320., 568., 130.),
+                (390., 844., 130.),
+                (1180., 780., 100.),
+            ] {
+                let mut s = State {
+                    language: lang.into(),
+                    fixture: true,
+                    ..Default::default()
+                };
+                shelf_references(&mut s);
+                s.ui_size = scale;
+                s.font_size = 18.;
+                s.islands[0]["name"] =
+                    Value::String("International communications and customer support".repeat(3));
+                let mut rt = Runtime::new(s, window, (w, h), Env::new(false, 1.));
+                for (front, back) in [("github", "mail"), ("mail", "github")] {
+                    rt.frame(0.);
+                    rt.settle_all();
+                    rt.frame(0.);
+                    let pos = |key: &str| {
+                        rt.presented(key)
+                            .unwrap_or_else(|| panic!("{lang} {w}: missing {key}"))
+                            .0
+                    };
+                    let tab = format!("glance-front-fixture-{back}");
+                    let [x, y, width, height] = pos(&format!("glance-card-fixture-{front}"));
+                    let [bx, by, bw, bh] = pos(&format!("glance-rear-fixture-{back}"));
+                    let [tx, ty, tw, th] = pos(&tab);
+                    let [left, _, total, _] = pos("widget-glance");
+                    let [_, c, _, _] = pos("composer");
+                    assert!(
+                        (bx - left).abs() < 0.5
+                            && bx + bw > x
+                            && by >= y
+                            && by + bh <= y + height + 0.5
+                            && (x + width - left - total).abs() < 0.5
+                            && (tx - bx).abs() < 0.5
+                            && (tx + tw - x).abs() < 0.5
+                            && ty >= y
+                            && ty + th <= y + height + 0.5
+                            && (w > 600. || y + height <= c + 0.5),
+                        "{lang} {w} at {scale}%: rear {bx},{by} {bw}x{bh}, front {x},{y} {width}x{height}, composer {c}"
+                    );
+                    for key in [
+                        &tab[..],
+                        "glance-remember",
+                        &format!("glance-open-fixture-{front}"),
+                        &format!("glance-close-fixture-{front}"),
+                        &format!("glance-add-fixture-{front}-0"),
+                        "composer-reply",
+                        "attachment-sample",
+                    ] {
+                        let [l, t, a, b] = pos(key);
+                        assert!(
+                            l >= -0.5
+                                && t >= -0.5
+                                && a >= 24.
+                                && b >= 24.
+                                && l + a <= w + 0.5
+                                && t + b <= h + 0.5,
+                            "{lang} {w}: {key} {l} {t} {a} {b}"
+                        );
+                    }
+                    let (x, y) = rt.find(&tab).unwrap();
+                    rt.pointer_down(x, y);
+                    rt.pointer_up(x, y);
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "changes the process language; run localization_tests serially"]
+    fn the_stack_footer_keeps_both_actions_inside_the_narrowest_phone() {
+        let _guard = LanguageGuard;
+        for &(lang, _) in &genmubot_client_core::i18n::LANGUAGES {
+            let mut s = State {
+                language: lang.into(),
+                fixture: true,
+                ..Default::default()
+            };
+            phone_widgets(&mut s);
+            s.ui_size = 130.;
+            s.font_size = 18.;
+            s.islands = vec![
+                json!({"id":"first","kind":"mail","name":"Inbox","pinned":true}),
+                json!({"id":"second","kind":"mail","name":"Other"}),
+            ];
+            s.island_dock.layout.columns = vec![vec!["first".into()]];
+            s.island_dock.glance.restore(&json!({"stacks":["mail"]}));
+            let mut rt = Runtime::new(s, window, (320., 568.), Env::new(false, 1.));
+            rt.frame(0.);
+            rt.settle_all();
+            rt.frame(0.);
+            let (x, y) = rt.find("island-bookmark-first").unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.);
+            rt.settle_all();
+            rt.frame(0.);
+            let rect = |key: &str| {
+                rt.presented(key)
+                    .unwrap_or_else(|| panic!("{lang}: {key}"))
+                    .0
+            };
+            let [l, _, w, _] = rect("glance-chooser");
+            let [a, _, b, _] = rect("glance-unstack");
+            let [x, _, y, _] = rect("glance-dismiss-stack");
+            assert!(
+                a >= l && a + b <= x && x + y <= l + w + 0.5 && y >= 24.,
+                "{lang} {l} {w}: {a} {b} {x} {y}"
+            );
+            for label in rt
+                .elements()
+                .iter()
+                .filter(|e| e.path.contains("/glance-unstack/") && e.text.is_some())
+            {
+                assert!(!label.text_cut, "{lang}: {:?}", label.text);
             }
         }
     }
