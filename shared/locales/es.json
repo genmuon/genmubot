@@ -2475,7 +2475,6 @@
     "登录 GenmuID": "Iniciar sesión en GenmuID",
     "登录 {0}": "Iniciar sesión en {0}",
     "登录信息": "Datos de inicio de sesión",
-    "登录后，同一账号的其他设备可访问这台电脑上的 Bot 和文件。退出登录即断开。": "Al iniciar sesión, otros dispositivos de la misma cuenta podrán acceder a los Bots y archivos de este equipo. Al cerrar sesión, se desconectarán.",
     "登录命令": "Comando de inicio de sesión",
     "登录未完成": "No se ha podido completar el inicio de sesión.",
     "登录未完成，请重试。": "El inicio de sesión no terminó. Inténtalo de nuevo.",

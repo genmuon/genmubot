@@ -2475,7 +2475,6 @@
     "登录 GenmuID": "Entrar no GenmuID",
     "登录 {0}": "Entrar em {0}",
     "登录信息": "Dados de login",
-    "登录后，同一账号的其他设备可访问这台电脑上的 Bot 和文件。退出登录即断开。": "Ao entrar, outros dispositivos da mesma conta poderão acessar os Bots e arquivos deste computador. Ao sair, eles serão desconectados.",
     "登录命令": "Comando de login",
     "登录未完成": "Não foi possível concluir o login.",
     "登录未完成，请重试。": "O login não foi concluído. Tente de novo.",

@@ -1531,13 +1531,18 @@ fn sign_in_asks_for_one_tick_and_keeps_the_saved_error_report_preference() {
                 1
             );
             assert!(rt.find("onboarding-terms-link").is_some());
-            assert!(rt.find("onboarding-privacy-link").is_some());
+            let privacy = elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some("onboarding-privacy-link"))
+                .unwrap();
+            // The consent row ends the fresh sign-in form, even in languages with a trailing verb.
+            let last_text = elements.iter().rfind(|e| e.text.is_some()).unwrap();
+            assert_eq!(
+                last_text.path.rsplit_once('/').unwrap().0,
+                privacy.path.rsplit_once('/').unwrap().0
+            );
             assert!(rt.find("onboarding-crash-reports").is_none());
             assert!(rt.find("onboarding-error-report-notice").is_none());
-            assert!(shown(
-                &rt,
-                &tr("登录后，同一账号的其他设备可访问这台电脑上的 Bot 和文件。退出登录即断开。")
-            ));
             assert!(!rt.state.onboarding.terms);
             press(&mut rt, "onboarding-terms");
             assert!(rt.state.onboarding.terms);

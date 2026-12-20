@@ -2475,7 +2475,6 @@
     "登录 GenmuID": "Bei GenmuID anmelden",
     "登录 {0}": "Bei {0} anmelden",
     "登录信息": "Anmeldedaten",
-    "登录后，同一账号的其他设备可访问这台电脑上的 Bot 和文件。退出登录即断开。": "Solange du angemeldet bist, können andere Geräte mit demselben Konto auf die Bots und Dateien dieses Computers zugreifen. Beim Abmelden endet die Verbindung.",
     "登录命令": "Anmeldebefehl",
     "登录未完成": "Die Anmeldung konnte nicht abgeschlossen werden.",
     "登录未完成，请重试。": "Die Anmeldung wurde nicht abgeschlossen. Bitte versuche es erneut.",
