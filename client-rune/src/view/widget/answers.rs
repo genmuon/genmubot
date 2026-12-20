@@ -436,15 +436,14 @@ pub(super) fn button(
         _ => return el(),
     };
     // Copy and reset are the reader's own tools. Only a way onward is the main action.
-    b.variant(
-        if p["secondary"] == true || matches!(p["action"].as_str(), Some("reset" | "copy")) {
-            ButtonVariant::Neutral
-        } else {
-            ButtonVariant::Submit
-        },
-    )
+    b.variant(match p["action"].as_str() {
+        Some("reset") => ButtonVariant::Ghost,
+        Some("copy") => ButtonVariant::Neutral,
+        _ if p["secondary"] == true => ButtonVariant::Neutral,
+        _ => ButtonVariant::Submit,
+    })
     .control_size(rune_kit::ControlSize::Small)
-    .build(k)
+    .build_wrapped(k)
 }
 
 /// An untitled card is named by its first words, so several pins can be told apart.

@@ -2524,7 +2524,8 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
                     "终端"
                 }))
                 .font(font(k, 14.0, 600.0))
-                .color(k.c.text_base),
+                .color(k.c.text_base)
+                .wrap_anywhere(),
             );
             if let Some(dir) = cwd {
                 header_copy = header_copy.child(
@@ -2532,8 +2533,7 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
                         .key(format!("terminal-cwd-{id}"))
                         .font(font(k, 12.0, 400.0))
                         .color(k.c.text_muted)
-                        .max_lines(1)
-                        .truncate(),
+                        .wrap_anywhere(),
                 );
             }
             body.push(
@@ -2603,14 +2603,7 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
                 .parse::<usize>()
                 .unwrap_or(0)
                 .min(count.saturating_sub(1));
-            if count > 1 {
-                body.push(
-                    text(format!("{}/{count}", step + 1))
-                        .key(format!("question-step-{id}"))
-                        .font(font(k, 12.0, 400.0))
-                        .color(k.c.text_muted),
-                );
-            }
+            let mut show_submit = !instant;
             for (index, q) in questions.iter().enumerate() {
                 if count > 1 && index != step {
                     continue;
@@ -2621,14 +2614,33 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
                 let text_key = format!("answer-{id}-{payload_hash}-{index}");
                 let chosen: Vec<String> =
                     serde_json::from_str(&s.edit(&chosen_key).text).unwrap_or_default();
-                let mut field = col().gap(4.0).child(super::rich_links::prompt(
+                let prompt_view = super::rich_links::prompt(
                     s,
                     k,
                     format!("question-prompt-{id}-{index}"),
                     &format!("question-{id}-{index}"),
                     prompt,
                     14.0,
-                ));
+                );
+                let heading = if count > 1 {
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .center_y()
+                        .child(prompt_view.grow(1.0).shrink())
+                        .child(
+                            text(format!("{}/{count}", step + 1))
+                                .key(format!("question-step-{id}"))
+                                .font(crate::theme::tnum(font(k, 12.0, 400.0)))
+                                .color(k.c.text_muted),
+                        )
+                } else {
+                    prompt_view
+                };
+                let mut field = col()
+                    .min_w(s.widgets.reply_room.get().clamp(0., 320.))
+                    .gap(6.0)
+                    .child(heading);
                 let mut options =
                     ChoiceGroup::new(format!("question-choices-{id}-{index}"), prompt)
                         .multiple(multiple)
@@ -2638,6 +2650,7 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
                     .list("options")
                     .iter()
                     .filter_map(Value::as_str)
+                    .filter(|value| !value.trim().is_empty())
                     .enumerate()
                 {
                     has_options = true;
@@ -2684,62 +2697,66 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
                         },
                     ));
                 }
+                // A question without choices is already a request to type. Keep its
+                // editor and submit key in place, including while the answer is empty.
+                let disclosure = format!("direct-{id}-{payload_hash}-{index}");
+                let typing = !has_options || s.edits.contains_key(&disclosure);
                 if has_options {
                     field = field.child(options.build(k));
-                }
-                let disclosure = format!("direct-{id}-{payload_hash}-{index}");
-                let toggle = disclosure.clone();
-                footer.push(
-                    super::quiet_disclosure(
+                    let direct = super::quiet_disclosure(
                         k,
                         format!("question-direct-{id}-{index}"),
                         tr("直接回答"),
-                        s.edits.contains_key(&disclosure),
+                        typing,
                     )
                     .ml(-6.0)
                     .on_press(move |s: &mut State| {
-                        s.toggle_edit_flag(&toggle);
-                    }),
-                );
-                footer.push(el().grow(1.0));
-                if s.edits.contains_key(&disclosure) {
+                        s.toggle_edit_flag(&disclosure);
+                    });
+                    // Keep the navigation keys together on multi-step forms.
+                    if count > 1 {
+                        field = field.child(direct.self_start());
+                    } else {
+                        footer.extend([direct, el().grow(1.0)]);
+                    }
+                }
+                if typing {
+                    show_submit = true;
                     let bind = text_key.clone();
                     let clear_choices = chosen_key.clone();
                     let submit_id = id.clone();
                     let hash = payload_hash.clone();
                     let submit_questions = questions.clone();
                     let next = step_key.clone();
-                    field = field
-                        .children(has_options.then(|| crate::theme::hairline(k)))
-                        .child(
-                            crate::theme::well(
-                                k,
-                                TextInput::new(&s.edit(&text_key))
-                                    .width(None)
-                                    .label(format!("{prompt}：{}", tr("直接回答")))
-                                    .placeholder(tr("直接回答"))
-                                    .disabled(!s.ready || s.busy)
-                                    .on_edit(move |s: &mut State| s.edit_mut(&bind))
-                                    .on_change(move |s: &mut State, _| {
-                                        if !multiple {
-                                            s.edits.remove(&clear_choices);
-                                        }
-                                    })
-                                    .on_submit(move |s: &mut State, _| {
-                                        // Enter on an earlier question moves on; only the last sends.
-                                        if index + 1 < count {
-                                            *s.edit_mut(&next) =
-                                                rune::TextEdit::new((index + 1).to_string());
-                                        } else {
-                                            submit_answers(s, &submit_id, &hash, &submit_questions)
-                                        }
-                                    })
-                                    .plain()
-                                    .build(k),
-                                s.edit(&text_key).focused,
-                            )
-                            .key(format!("question-answer-{id}-{index}")),
-                        );
+                    field = field.child(
+                        crate::theme::well(
+                            k,
+                            TextInput::new(&s.edit(&text_key))
+                                .width(None)
+                                .label(format!("{prompt}：{}", tr("直接回答")))
+                                .placeholder(tr("直接回答"))
+                                .disabled(!s.ready || s.busy)
+                                .on_edit(move |s: &mut State| s.edit_mut(&bind))
+                                .on_change(move |s: &mut State, _| {
+                                    if !multiple {
+                                        s.edits.remove(&clear_choices);
+                                    }
+                                })
+                                .on_submit(move |s: &mut State, _| {
+                                    // Enter on an earlier question moves on; only the last sends.
+                                    if index + 1 < count {
+                                        *s.edit_mut(&next) =
+                                            rune::TextEdit::new((index + 1).to_string());
+                                    } else {
+                                        submit_answers(s, &submit_id, &hash, &submit_questions)
+                                    }
+                                })
+                                .plain()
+                                .build(k),
+                            s.edit(&text_key).focused,
+                        )
+                        .key(format!("question-answer-{id}-{index}")),
+                    );
                 }
                 body.push(field);
             }
@@ -2783,16 +2800,10 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
                         .on_press(move |s: &mut State| {
                             *s.edit_mut(&next) = rune::TextEdit::new((step + 1).to_string());
                         })
-                        .build(k)
+                        .build_wrapped(k)
                         .key(format!("question-next-{id}")),
                 );
-            } else if !instant
-                || !s
-                    .edit(&format!("answer-{id}-{payload_hash}-0"))
-                    .text
-                    .trim()
-                    .is_empty()
-            {
+            } else if show_submit || ready {
                 let submit_id = id.clone();
                 let hash = payload_hash.clone();
                 footer.push(
@@ -2802,7 +2813,7 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
                         .on_press(move |s: &mut State| {
                             submit_answers(s, &submit_id, &hash, &questions)
                         })
-                        .build(k)
+                        .build_wrapped(k)
                         .key(format!("answer-submit-{id}")),
                 );
             }
@@ -2890,7 +2901,7 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
             .child(
                 row()
                     .w_full()
-                    .gap(6.0)
+                    .gap(8.0)
                     .center_y()
                     .justify_end()
                     .flex_wrap()
@@ -3109,19 +3120,19 @@ fn terminal_card(
     }
 
     let toggle = out_toggle_key.clone();
-    footer.push(
+    body.push(
         super::quiet_disclosure(
             k,
             format!("terminal-output-toggle-{id}"),
             tr("附带输出"),
             output_open,
         )
+        .self_start()
         .ml(-6.0)
         .on_press(move |s: &mut State| {
             s.toggle_edit_flag(&toggle);
         }),
     );
-    footer.push(el().grow(1.0));
 
     let skip_id = id.to_owned();
     let skip_hash = payload_hash.to_owned();
@@ -3139,7 +3150,7 @@ fn terminal_card(
                     bot: None,
                 });
             })
-            .build(k)
+            .build_wrapped(k)
             .key(format!("terminal-skip-{id}")),
     );
 
@@ -3162,7 +3173,7 @@ fn terminal_card(
                         cwd: open_cwd.clone(),
                     });
                 })
-                .build(k)
+                .build_wrapped(k)
                 .key(format!("terminal-open-{id}")),
         );
     }
@@ -3208,7 +3219,7 @@ fn terminal_card(
                     bot: None,
                 });
             })
-            .build(k)
+            .build_wrapped(k)
             .key(format!("terminal-done-{id}")),
     );
 }
@@ -3321,7 +3332,7 @@ fn secret_card(
             .variant(rune_kit::ButtonVariant::Submit)
             .disabled(!can_submit)
             .on_press(submit)
-            .build(k)
+            .build_wrapped(k)
             .key(format!("secret-submit-{id}")),
     );
 }

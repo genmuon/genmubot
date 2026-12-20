@@ -1059,7 +1059,7 @@ pub(super) fn buttons(
                         });
                     }
                 })
-                .build(k)
+                .build_wrapped(k)
                 .key(format!("edit-letter-{id}")),
         );
     } else if can_edit(s, action) {
@@ -1077,7 +1077,7 @@ pub(super) fn buttons(
                     }
                     s.edits.insert(start.clone(), rune::TextEdit::default());
                 })
-                .build(k)
+                .build_wrapped(k)
                 .key(format!("edit-{id}")),
         );
     }
@@ -1134,7 +1134,7 @@ fn edit_buttons(
             .variant(ButtonVariant::Ghost)
             .disabled(disabled)
             .on_press(cancel)
-            .build(k)
+            .build_wrapped(k)
             .key(format!("edit-cancel-{id}")),
         crate::theme::Button::new(tr("保存并批准"))
             .variant(ButtonVariant::Submit)
@@ -1162,7 +1162,7 @@ fn edit_buttons(
                 });
                 close(s);
             })
-            .build(k)
+            .build_wrapped(k)
             .key(format!("edit-approve-{id}")),
     ]
 }
@@ -1183,7 +1183,7 @@ fn decision(
                 s.dispatch(action.clone());
             }
         })
-        .build(k)
+        .build_wrapped(k)
         .key(key)
 }
 

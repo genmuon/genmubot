@@ -574,6 +574,41 @@ pub fn reply_chart(s: &mut State) {
     s.messages[1]["text"] = json!(format!("```genmubot-card\n{card}\n```"));
 }
 
+/// An editable invitation. Its only actions are local edits, copy and reset.
+pub fn reply_form(s: &mut State) {
+    chat(s);
+    let t = |zh, en, ja| loc(s, zh, en, ja);
+    let question = t(
+        "帮我写一份下周三的设计评审邀请。",
+        "Draft an invitation for next Wednesday’s design review.",
+        "来週水曜日のデザインレビューの案内を作って。",
+    );
+    let summary = t(
+        "邀请函已经拟好。你可以修改时间和地点，再复制给同事。",
+        "You can edit the time and location before copying the invitation.",
+        "日時と場所を編集してから、案内をコピーできます。",
+    );
+    let room = t("会议室", "In person", "会議室");
+    let card = json!({"t":"card","p":{"title":t("设计评审邀请","Design review","デザインレビュー")},"c":[
+        {"t":"filter","p":{"key":"venue","label":t("参加方式","Attendance","参加方法"),"items":[
+            room,t("视频会议","Video call","オンライン"),t("线上及线下","Hybrid meeting","ハイブリッド")
+        ]}},
+        {"t":"columns","c":[
+            {"t":"input","p":{"key":"time","label":t("时间","Time","日時"),"value":t("周三 15:00","Wednesday, 3 pm","水曜日 15:00")}},
+            {"t":"input","p":{"key":"place","label":t("地点","Location","場所"),"value":t("三楼会议室","Room 302","3階会議室"),"when":{"field":"venue","eq":room}}}
+        ]},
+        {"t":"input","p":{"key":"body","label":t("正文","Message","本文"),"kind":"multiline","value":t(
+            "请带上新版原型。我们会一起走一遍注册流程，确认上线前还需要修改的地方。",
+            "Please bring the latest prototype. We’ll walk through sign-up and agree on the remaining changes.",
+            "最新の試作品をお持ちください。登録の流れを確認し、公開前の修正点を決めます。"
+        )}},
+        {"t":"check","p":{"key":"notes","label":t("附上上次评审的会议记录","Include the notes from our last review","前回の議事録を添付する")}},
+        {"t":"button","p":{"action":"copy"}}
+    ]});
+    s.messages[0]["text"] = json!(question);
+    s.messages[1]["text"] = json!(format!("{summary}\n\n```genmubot-card\n{card}\n```"));
+}
+
 pub fn reply_cards(s: &mut State) {
     chat(s);
     let t = |zh, en, ja| loc(s, zh, en, ja);
@@ -4599,13 +4634,68 @@ mod localization_tests {
     }
 
     #[test]
+    #[ignore = "changes the process language; run localization_tests serially"]
+    fn reply_actions_keep_their_labels_inside_on_a_narrow_phone() {
+        let _guard = LanguageGuard;
+        let scenes: [fn(&mut State); 4] = [questions, terminal_handoff, reply_form, |s| {
+            chat_gallery_page(s, Some("6"))
+        }];
+        for &(lang, _) in &genmubot_client_core::i18n::LANGUAGES {
+            genmubot_client_core::i18n::set_language(lang);
+            for build in scenes {
+                let mut s = State {
+                    language: lang.into(),
+                    ..State::default()
+                };
+                build(&mut s);
+                s.ui_size = 130.;
+                s.font_size = 18.;
+                let mut rt = Runtime::new(s, window, (320., 1600.), Env::new(false, 1.));
+                rt.frame(0.);
+                rt.settle_all();
+                rt.frame(0.);
+                let elements = rt.elements();
+                let mut checked = 0;
+                for b in elements.iter().filter(|b| {
+                    b.role == "button"
+                        && (b.path.contains("/action-") || b.path.contains("/widget-button-reply-"))
+                }) {
+                    let path = format!("{}/", b.path);
+                    let [x, y, w, h] = b.rect;
+                    for el in elements
+                        .iter()
+                        .filter(|el| el.path.starts_with(&path) && el.text.is_some())
+                    {
+                        checked += 1;
+                        let [l, t, tw, th] = el.rect;
+                        assert!(
+                            !el.text_cut
+                                && l >= x - 0.5
+                                && l + tw <= x + w + 0.5
+                                && t >= y - 0.5
+                                && t + th <= y + h + 0.5,
+                            "{lang} {:?} at {:?} in {} {:?}",
+                            el.text,
+                            el.rect,
+                            b.path,
+                            b.rect
+                        );
+                    }
+                }
+                assert!(checked > 0, "{lang} missing actions");
+            }
+        }
+    }
+
+    #[test]
     #[ignore = "mutates process-wide language; run alone with --ignored --test-threads=1"]
     fn all_languages_keep_keyed_controls_within_window_bounds() {
         type SceneSetup = (&'static str, fn(&mut State));
         let _guard = LanguageGuard;
-        let scenes: [SceneSetup; 9] = [
+        let scenes: [SceneSetup; 10] = [
             ("chat", chat),
             ("reply-cards", reply_cards),
+            ("reply-form", reply_form),
             ("chat-side-access", |s| chat_side(s, Tab::Access)),
             ("github-widget", github_widget),
             ("pull-card", pull_card),

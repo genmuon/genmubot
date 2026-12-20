@@ -725,6 +725,8 @@ impl Toggle {
                     .font(font(k, 13.0, 500.0))
                     .color(k.c.text_base)
                     .grow(1.0)
+                    .shrink()
+                    .wrap_anywhere()
                     .a11y_hidden(),
             );
         }
@@ -803,6 +805,23 @@ impl Button {
         self.press = Some(std::rc::Rc::new(f));
         self
     }
+    /// A localized action can occupy a whole line in a narrow reply. Let its caption
+    /// wrap inside the key only after the row has moved it onto a line of its own.
+    pub fn build_wrapped(self, k: &Kit) -> El {
+        let label = self.label.clone();
+        self.label_with(move |style, color| {
+            rune::text(label)
+                .font(style)
+                .color(color)
+                .shrink()
+                .wrap_anywhere()
+                .align(rune::Align::Center)
+        })
+        .build(k)
+        .shrink()
+        .py(4.0)
+    }
+
     pub fn build(self, k: &Kit) -> El {
         use rune_kit::{ButtonVariant as V, ControlSize as Z};
         let ink = k.c.text_base;

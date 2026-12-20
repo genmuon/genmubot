@@ -18,6 +18,15 @@ pub(in crate::view) const HEIGHT: f32 = 24.0;
 /// The track's edge round its tabs.
 const INSET: f32 = 2.0;
 const GAP: f32 = 2.0;
+const TEXT_PAD: f32 = 12.0;
+
+/// Natural width of a strip of text choices, including the track and key insets.
+pub(super) fn text_width<'a>(k: &Kit, names: impl Iterator<Item = &'a str>) -> f32 {
+    let font = crate::theme::font(k, 12.0, 500.0);
+    names.fold(2.0 * INSET - GAP, |width, name| {
+        width + GAP + 2.0 * TEXT_PAD + rune::text::measure(name, &[], font, None).0.ceil()
+    })
+}
 /// Shared spring for the track, tabs, glyphs and sliding names — matching the mail reader's foot
 /// keys (`mail::foot_row`).
 pub(in crate::view) fn motion() -> rune::Spring {
@@ -392,7 +401,7 @@ fn tab_body<S: 'static>(
             true
         });
     tab = if written {
-        tab.px(12.0)
+        tab.px(TEXT_PAD)
     } else if let Some(width) = width {
         tab.px(0.0).w(width)
     } else {

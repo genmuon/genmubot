@@ -2103,6 +2103,191 @@ fn words_rect(rt: &Runtime<State>, words: &str) -> [f32; 4] {
 }
 
 #[test]
+fn reply_card_choices_reflow_without_losing_the_draft_or_selection() {
+    let mut s = state();
+    let card = json!({"t":"card","p":{"title":"Meeting"},"c":[
+        {"t":"filter","p":{"key":"venue","label":"Location","items":["In person","Video conference","Hybrid meeting"]}},
+        {"t":"text","p":{"value":"Link required","when":{"field":"venue","eq":"Video conference"}}},
+        {"t":"input","p":{"key":"draft","kind":"multiline","label":"Message"}},
+        {"t":"toggle","p":{"key":"attach","label":"IncludeThePreviousDiscussionAndTheRevisedAgenda"}},
+        {"t":"columns","c":[{"t":"button","p":{"action":"copy"}},{"t":"button","p":{"action":"widget","widget":"example"}}]}
+    ]});
+    s.messages[0]["text"] = json!(format!("```genmubot-card\n{card}\n```"));
+    let mut rt = runtime(s, (1280., 960.));
+    let filter = answer_key(&rt, "widget-filter-");
+    let key = format!("{filter}-1");
+    let role = |rt: &Runtime<State>| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(&key))
+            .unwrap()
+            .role
+            .to_string()
+    };
+    assert_eq!(role(&rt), "tab");
+    rt.tap_key(&key);
+    assert!(rt.shows("Link required"));
+    rt.tap_key(&answer_key(&rt, "widget-input-"));
+    key_press(&mut rt, Key::Text("Bring the prototype".into()));
+    for width in [320., 390., 760., 790., 1180., 1920., 320.] {
+        rt.set_viewport((width, 960.), 1.);
+        settle_rt(&mut rt);
+        if width == 320. {
+            assert_eq!(role(&rt), "radio");
+        }
+        assert!(
+            rt.shows("Link required") && rt.shows("Bring the prototype"),
+            "{width}"
+        );
+        let card = rect(&rt, &answer_key(&rt, "widget-card-reply-"));
+        let mut actions = Vec::new();
+        for element in rt.elements() {
+            if !element.path.contains("/widget-card-reply-") {
+                continue;
+            }
+            if element
+                .key
+                .as_deref()
+                .is_some_and(|k| k.starts_with("widget-button-"))
+            {
+                actions.push(element.rect);
+            }
+            if element.text.is_some() || element.key.as_deref() == Some("control") {
+                let [x, _, w, _] = element.rect;
+                assert!(
+                    x >= card[0] - 0.5 && x + w <= card[0] + card[2] + 0.5,
+                    "{width} {:?}: {:?} outside {card:?}",
+                    element.text,
+                    element.rect
+                );
+            }
+        }
+        assert!(actions.len() >= 2);
+        if width >= 1180. {
+            assert!(
+                actions
+                    .windows(2)
+                    .all(|p| (p[0][1] - p[1][1]).abs() < 0.5 && p[1][0] - p[0][0] - p[0][2] >= 7.5)
+            );
+        }
+        rings(&rt);
+    }
+    rt.tap_key(&format!("{filter}-0"));
+    assert!(!rt.shows("Link required") && rt.shows("Bring the prototype"));
+    assert!(rt.state.actions.is_empty());
+}
+
+#[test]
+fn reply_row_keeps_notes_dates_and_totals_separate() {
+    let mut s = state();
+    let row = json!({"t":"row","p":{"title":"Delivery","icon":"check","tag":"Waiting for the dispatch team",
+        "meta":"Confirmation required by next Friday","value":"18,900 USD",
+        "notes":[["Review complete","muted"],["Check again in April","accent"]]}});
+    let card = json!({"t":"card","p":{"title":"This week"},"c":[row]});
+    s.messages[0]["text"] = json!(format!("```genmubot-card\n{card}\n```"));
+    let mut rt = runtime(s, (390., 960.));
+    for width in [390., 320., 1180.] {
+        rt.set_viewport((width, 960.), 1.);
+        settle_rt(&mut rt);
+        let entries: Vec<_> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| e.path.contains("/widget-row-") && e.text.is_some())
+            .collect();
+        assert_eq!(entries.len(), 6);
+        for (i, first) in entries.iter().enumerate() {
+            let [x, y, w, h] = first.rect;
+            assert!(!first.text_cut);
+            for second in &entries[i + 1..] {
+                let [l, t, sw, sh] = second.rect;
+                assert!(
+                    x + w <= l + 0.5 || l + sw <= x + 0.5 || y + h <= t + 0.5 || t + sh <= y + 0.5,
+                    "{width}: {:?} {:?} overlaps {:?} {:?}",
+                    first.text,
+                    first.rect,
+                    second.text,
+                    second.rect
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn reply_card_icon_stays_with_its_text_in_a_narrow_column() {
+    let mut s = state();
+    let parts = json!({"t":"columns","c":[{"t":"icon","p":{"name":"check"}},
+        {"t":"text","p":{"value":"All checks passed"}}]});
+    s.messages[0]["text"] = json!(format!("```genmubot-card\n{parts}\n```"));
+    let rt = runtime(s, (320., 640.));
+    let icon = rect(&rt, &answer_key(&rt, "widget-icon-"));
+    let label = words_rect(&rt, "All checks passed");
+    assert!(
+        label[0] > icon[0] && label[1] < icon[1] + icon[3],
+        "{icon:?} {label:?}"
+    );
+}
+
+#[test]
+fn reply_card_dense_axes_keep_their_endpoints_and_every_bar() {
+    for n in [1, 2, 12, 64] {
+        let labels: Vec<_> = (1..=n).map(|i| format!("Week {i}")).collect();
+        let chart = json!({"values":(1..=n).collect::<Vec<_>>(),"labels":labels});
+        let card = json!({"t":"card","p":{"title":"Report"},"c":[
+            {"t":"bars","p":chart},{"t":"line","p":chart},
+            {"t":"steps","p":{"items":["Start","Confirm the final release date","Publish"],"current":1}}
+        ]});
+        let mut s = state();
+        s.messages[0]["text"] = json!(format!("```genmubot-card\n{card}\n```"));
+        let mut rt = runtime(s, (320., 980.));
+        for width in [320., 390., 760., 1280.] {
+            rt.set_viewport((width, 980.), 1.);
+            settle_rt(&mut rt);
+            let elements = rt.elements();
+            let bars: Vec<_> = elements
+                .iter()
+                .filter(|el| {
+                    el.key
+                        .as_deref()
+                        .is_some_and(|k| k.contains("-bar-") && k.starts_with("widget-bars-"))
+                })
+                .collect();
+            assert_eq!(bars.len(), n);
+            assert!(bars.iter().all(|b| b.rect[2] >= 1.));
+            for prefix in ["widget-bars-", "widget-line-"] {
+                let chart = rect(&rt, &answer_key(&rt, prefix));
+                assert!(elements.iter().any(|e| {
+                    e.path.contains(prefix)
+                        && e.role == "img"
+                        && e.label
+                            .as_deref()
+                            .is_some_and(|s| s.contains(&format!("Week {n}: {n}")))
+                }));
+                let ticks: Vec<_> = elements
+                    .iter()
+                    .filter(|el| {
+                        el.path.contains(prefix)
+                            && el.text.as_deref().is_some_and(|t| t.starts_with("Week "))
+                    })
+                    .collect();
+                assert_eq!(ticks.first().unwrap().text.as_ref(), labels.first());
+                assert_eq!(ticks.last().unwrap().text.as_ref(), labels.last());
+                assert!(ticks.iter().all(|t| t.rect[0] >= chart[0] - 0.5
+                    && t.rect[0] + t.rect[2] <= chart[0] + chart[2] + 0.5));
+                assert!(
+                    ticks
+                        .windows(2)
+                        .all(|p| p[0].rect[0] + p[0].rect[2] + 3.5 <= p[1].rect[0])
+                );
+            }
+            if width == 320. {
+                assert!(words_rect(&rt, "Start")[1] < words_rect(&rt, "Publish")[1]);
+            }
+        }
+    }
+}
+
+#[test]
 fn reply_card_reads_top_down_as_one_form() {
     let card = r#"{"t":"card","p":{"title":"Plan","source":"Price list"},"c":[
         {"t":"input","p":{"key":"days","kind":"number","label":"Days","value":"1,200"}},
