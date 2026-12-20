@@ -706,7 +706,6 @@ pub trait TelemetryHooks: Send + Sync {
 
 struct NoopTelemetryHooks;
 impl TelemetryHooks for NoopTelemetryHooks {}
-static NOOP_TELEMETRY_HOOKS: NoopTelemetryHooks = NoopTelemetryHooks;
 
 /// A preset can still use a manually entered model. Never forward a vendor UUID
 /// or an arbitrary model name, even if the name starts with a public prefix.
@@ -830,7 +829,7 @@ pub trait ServerHooks: Any + Send + Sync + 'static {
     fn execution(&self) -> &dyn ExecutionHooks;
     fn vault(&self) -> &dyn VaultHooks;
     fn telemetry(&self) -> &dyn TelemetryHooks {
-        &NOOP_TELEMETRY_HOOKS
+        &NoopTelemetryHooks
     }
     fn test(&self) -> Option<&dyn TestHooks> {
         None
