@@ -234,6 +234,15 @@ const STEPS: &[Step] = &[
         }
         Ok(())
     },
+    // 16: find recent interactive replies without reading every chat payload.
+    |c| {
+        if column_exists(c, "events", "id")? {
+            c.execute_batch(
+                "CREATE INDEX IF NOT EXISTS events_reply_cards ON events(id) WHERE kind='output' AND instr(data,'genmubot-card')>0;",
+            )?;
+        }
+        Ok(())
+    },
 ];
 pub const CURRENT: i64 = FIRST + STEPS.len() as i64;
 
@@ -736,6 +745,33 @@ mod tests {
             }
             upgrade(&c, |_| panic!("already upgraded")).unwrap();
         }
+    }
+
+    #[test]
+    fn format_16_finds_existing_reply_cards_only_after_backup() {
+        let c = old();
+        c.execute_batch(
+            "PRAGMA user_version=15;
+             CREATE TABLE events(id INTEGER PRIMARY KEY, kind TEXT, data TEXT);
+             INSERT INTO events VALUES (1,'input','genmubot-card'),(2,'output','plain'),(3,'output','~~~genmubot-card');",
+        ).unwrap();
+        let sql = "SELECT id FROM events INDEXED BY events_reply_cards WHERE kind='output' AND instr(data,'genmubot-card')>0";
+        assert!(upgrade(&c, |_| Err("no backup".into())).is_err());
+        assert!(c.prepare(sql).is_err());
+        upgrade(&c, |from| {
+            assert_eq!(from, 15);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(version(&c), CURRENT);
+        let ids = c
+            .prepare(sql)
+            .unwrap()
+            .query_map([], |row| row.get::<_, i64>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(ids, [3]);
     }
 
     #[test]

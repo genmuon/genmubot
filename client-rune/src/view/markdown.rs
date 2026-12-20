@@ -726,16 +726,17 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
             Segment::Code(code)
                 if reply && message_key.is_some() && code.language == super::widget::REPLY_CARD =>
             {
+                let ordinal = card_ordinal;
                 let id = genmubot_client_core::preferences::reply_card_id(
                     &s.draft_key(),
                     message_key.unwrap_or_default(),
-                    card_ordinal,
+                    ordinal,
                 );
                 card_ordinal += 1;
                 if let Some(card) =
                     super::widget::reply_card(s, k, code.source(), streaming, &id, from)
                 {
-                    card
+                    card.key(format!("reply-card-{ordinal}"))
                 } else if streaming {
                     el()
                 } else if s.developer {

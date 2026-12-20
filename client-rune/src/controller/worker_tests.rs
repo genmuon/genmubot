@@ -1136,6 +1136,9 @@ fn routine_plain_reads_are_session_scoped() {
     assert!(plain_read_is_scoped("/bots/bot-1/routines"));
     assert!(plain_read("/bots/bot-1/bookmarks"));
     assert!(plain_read_is_scoped("/bots/bot-1/bookmarks"));
+    assert!(plain_read("/bots/bot-1/recent-cards"));
+    assert!(plain_read_is_scoped("/bots/bot-1/recent-cards"));
+    assert!(!plain_read("/bots/bot-1/other/recent-cards"));
 }
 
 #[test]

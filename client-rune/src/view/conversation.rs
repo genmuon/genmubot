@@ -36,7 +36,8 @@ pub(super) use dev_context::{
 };
 pub(super) use room_bar::{room_mode_menu, room_summarize_menu};
 pub(super) use thread_menus::{
-    archived, close_thread_details, close_thread_panel, more_menu, thread_menu, thread_picker,
+    archived, choice_title, close_thread_details, close_thread_panel, conversation_choices,
+    more_menu, thread_menu, thread_picker,
 };
 
 use composer::*;

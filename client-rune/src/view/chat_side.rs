@@ -8,6 +8,8 @@ use super::*;
 use crate::presentation::Step;
 use std::collections::HashSet;
 
+mod recent;
+
 pub(super) const WIDTH: f32 = 280.0;
 const DEV_TAB_WIDTH: f32 = 460.0;
 const MIN_WIDTH: f32 = 280.0;
@@ -159,6 +161,7 @@ pub(super) fn open_tab(s: &mut State, tab: crate::model::ChatSideTab) {
             super::panels::screen::leave_docked(s);
             super::panels::screen::leave_virtual_browser_docked(s);
             if tab == crate::model::ChatSideTab::Overview {
+                s.replies.recent_read = None;
                 sync_bookmarks(s);
             }
         }
@@ -540,15 +543,7 @@ fn bookmarks_section(s: &State, k: &Kit) -> Option<El> {
 
 /// The pages of the Bot's settings, then what the conversation holds.
 fn overview(s: &State, k: &Kit, bot: Option<&Value>) -> El {
-    let mut body = col()
-        .key("chat-side-body")
-        .gap(4.0)
-        .min_h(0.0)
-        .on_drawn_layout_tx(|s: &mut State, _, tx| {
-            if !sync_bookmarks(s) {
-                tx.live_only();
-            }
-        });
+    let mut body = col().key("chat-side-body").gap(4.0).min_h(0.0);
     // A group's settings are its own card, and whoever only chats with a team Bot has none.
     let settings = bot.filter(|bot| super::bot_details::has_side_settings(bot));
     if settings.is_none()
@@ -608,6 +603,13 @@ fn overview(s: &State, k: &Kit, bot: Option<&Value>) -> El {
             ));
         }
     }
+    body = body
+        .on_drawn_layout_tx(|s: &mut State, _, tx| {
+            if !(sync_bookmarks(s) | recent::sync(s)) {
+                tx.live_only();
+            }
+        })
+        .children(recent::section(s, k));
     if let Some(bookmarks) = bookmarks_section(s, k) {
         body = body.child(bookmarks);
     }
@@ -1770,6 +1772,55 @@ mod tests {
         open_tab(&mut s, ChatSideTab::Terminal);
         assert_eq!(s.chat_side_tab, ChatSideTab::Overview);
         assert!(!super::panels::screen::for_bot(&s));
+    }
+
+    #[test]
+    fn recent_cards_refresh_only_at_the_end_of_a_turn_and_clear_with_the_thread() {
+        let mut s = State {
+            ready: true,
+            backend_session: Some(5),
+            selected: Some("b1".into()),
+            chat_side: true,
+            ..State::default()
+        };
+        let path = crate::model::recent_cards_path("b1");
+        assert!(recent::sync(&mut s));
+        assert!(!recent::sync(&mut s));
+        s.running = true;
+        for revision in 1..=50 {
+            s.message_keys_revision = revision;
+            assert!(!recent::sync(&mut s));
+        }
+        s.running = false;
+        assert!(recent::sync(&mut s));
+        assert!(!recent::sync(&mut s));
+        let k = crate::theme::kit(false);
+        let page =
+            json!({"cards":[{"title":"Checklist","entry_id":1,"ordinal":0,"thread":"review"}]});
+        crate::controller::apply_panel(&mut s, path.clone(), Ok(page.clone()));
+        assert!(recent::section(&s, &k).is_some());
+        s.select_bot("b2".into());
+        assert!(recent::section(&s, &k).is_none());
+        s.select_bot("b1".into());
+        assert!(recent::section(&s, &k).is_none());
+        assert!(!recent::sync(&mut s));
+        s.chat_loading = false;
+        assert!(recent::sync(&mut s));
+        crate::controller::apply_panel(&mut s, path.clone(), Ok(page.clone()));
+        assert!(crate::controller::apply_thread_closed(
+            &mut s,
+            5,
+            crate::composition::Conversation {
+                bot: "b1".into(),
+                thread: "review".into()
+            }
+        ));
+        assert!(recent::section(&s, &k).is_none());
+        assert!(recent::sync(&mut s));
+        crate::controller::apply_panel(&mut s, path.clone(), Ok(page));
+        crate::controller::apply_panel(&mut s, path, Err("unavailable".into()));
+        assert!(recent::section(&s, &k).is_none());
+        assert!(!recent::sync(&mut s));
     }
 
     #[test]

@@ -105,7 +105,7 @@ pub(in crate::view) fn archived(s: &State) -> bool {
 
 /// Keep the saved row next to its target. The heading only formats the active title, and
 /// the menu can read badges and pins without searching the full list again for every row.
-pub(super) fn conversation_choices<'a>(
+pub(in crate::view) fn conversation_choices<'a>(
     s: &'a State,
     bot: &str,
 ) -> Vec<(Option<&'a str>, Option<&'a Value>)> {
@@ -141,7 +141,7 @@ pub(super) fn conversation_choices<'a>(
     choices
 }
 
-pub(super) fn choice_title(
+pub(in crate::view) fn choice_title(
     s: &State,
     index: usize,
     target: Option<&str>,

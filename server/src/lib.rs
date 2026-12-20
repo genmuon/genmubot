@@ -510,6 +510,7 @@ CREATE INDEX IF NOT EXISTS idx_tasks_status_updated ON tasks(status, updated_at)
 CREATE INDEX IF NOT EXISTS idx_tasks_bot_updated ON tasks(bot_id, updated_at);
 CREATE INDEX IF NOT EXISTS events_task_cursor ON events(task_id,id);
 CREATE INDEX IF NOT EXISTS events_kind_created ON events(kind,created_at);
+CREATE INDEX IF NOT EXISTS events_reply_cards ON events(id) WHERE kind='output' AND instr(data,'genmubot-card')>0;
 CREATE INDEX IF NOT EXISTS idx_events_bot_file_id ON events(json_extract(data,'$.file.id')) WHERE kind='bot_file';
 CREATE INDEX IF NOT EXISTS idx_events_bot_file_bot ON events(json_extract(data,'$.file.bot_id')) WHERE kind='bot_file';
 ")?;

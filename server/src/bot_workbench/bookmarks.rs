@@ -1,4 +1,4 @@
-//! Bookmarked chat entries for quick jump-back within a bot's conversations.
+//! Shortcuts back to bookmarked entries and recent cards in a Bot's conversations.
 use super::*;
 
 pub fn init(c: &Connection) -> rusqlite::Result<()> {
@@ -71,7 +71,7 @@ fn effective_main(a: &App, bot: &str, headers: &axum::http::HeaderMap) -> rusqli
     }
 }
 
-fn remap_bookmark_thread(
+fn display_thread(
     a: &App,
     headers: &axum::http::HeaderMap,
     main: &str,
@@ -157,7 +157,7 @@ pub async fn list(
         {
             continue;
         }
-        let thread = remap_bookmark_thread(&a, &headers, &main, thread);
+        let thread = display_thread(&a, &headers, &main, thread);
         bookmarks.push(json!({
             "entry_id": entry_id,
             "thread": thread,
@@ -167,6 +167,98 @@ pub async fn list(
         }));
     }
     Ok(Json(json!({ "bookmarks": bookmarks })))
+}
+
+/// Walk the sparse card index from the newest event. Other conversations and
+/// ordinary messages must not consume the reader's five available slots.
+pub async fn recent_cards(
+    State(a): State<App>,
+    Path(bot): Path<String>,
+    headers: axum::http::HeaderMap,
+) -> ApiResult {
+    use genmubot_widget::reply::{card_titles, RECENT_CARDS};
+    let policy = a.hooks.policy();
+    let main = effective_main(&a, &bot, &headers)?;
+    let c = a.read_db();
+    super::bot_with_main(&a, &c, &bot, policy.shared(&a).then_some(main.as_str()))?;
+    let mut stmt = c.prepare_cached(&format!(
+        "SELECT ce.id, ce.created_at, {}, e.data, ce.task_id
+         FROM events e INDEXED BY events_reply_cards
+         CROSS JOIN bot_chat_entries ce ON ce.event_id=e.id
+         JOIN bot_messages bm ON bm.task_id=ce.task_id
+         LEFT JOIN thread_tasks tt ON tt.task_id=ce.task_id
+         WHERE e.kind='output' AND instr(e.data,'genmubot-card')>0 AND ce.bot_id=?1
+           AND bm.origin NOT IN ('setup','compact','notice')
+         ORDER BY e.id DESC",
+        threads::entry_tab("tt.thread_id", "ce.bot_id")
+    ))?;
+    let mut rows = stmt.query([&bot])?;
+    // Claude can emit a final result that duplicates its assistant message.
+    let mut has_message = c.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM events WHERE task_id=?1 AND kind='output'
+         AND instr(data,'genmubot-card')>0 AND json_valid(data)
+         AND (json_extract(data,'$.type')='assistant' OR json_extract(data,'$.item.type')='agent_message'))",
+    )?;
+    let mut cards = Vec::new();
+    let mut snapshots = std::collections::HashSet::new();
+    while let Some(row) = rows.next()? {
+        let thread = row.get::<_, String>(2)?;
+        if threads::validate(&c, &bot, &thread).is_err()
+            || !policy.central_can_see_thread(&a, &headers, &thread)
+            || !crate::bot_pulls::thread_visible_for_pulls(&a, &headers, &bot, &thread)
+        {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(&row.get::<_, String>(3)?) else {
+            continue;
+        };
+        if super::output_failed(&v) || v["truncated"] == true {
+            continue;
+        }
+        let task = row.get::<_, String>(4)?;
+        let text = if v["type"] == "assistant" {
+            let content = &v["message"]["content"];
+            content.as_str().map(str::to_owned).or_else(|| {
+                Some(
+                    content
+                        .as_array()?
+                        .iter()
+                        .filter(|p| p["type"] == "text")
+                        .filter_map(|p| p["text"].as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                )
+            })
+        } else {
+            if v["type"] == "result"
+                && (v["subtype"] != "success"
+                    || has_message.query_row([&task], |r| r.get::<_, bool>(0))?)
+            {
+                continue;
+            }
+            crate::runner::final_reply("codex", &v)
+        };
+        let Some(text) = text else { continue };
+        let id = v["message"]["id"]
+            .as_str()
+            .or_else(|| v["item"]["id"].as_str());
+        if id.is_some_and(|id| !snapshots.insert((task, id.to_owned()))) {
+            continue;
+        }
+        let thread = display_thread(&a, &headers, &main, thread);
+        let entry_id: i64 = row.get(0)?;
+        let created_at = row.get::<_, String>(1)?;
+        for (ordinal, title) in card_titles(&text).take(RECENT_CARDS - cards.len()) {
+            cards.push(json!({
+                "entry_id":entry_id, "thread":thread, "ordinal":ordinal,
+                "title":crate::upgrade::without_secrets(&title), "created_at":created_at,
+            }));
+        }
+        if cards.len() == RECENT_CARDS {
+            break;
+        }
+    }
+    Ok(Json(json!({ "cards": cards })))
 }
 
 pub async fn add(
@@ -275,7 +367,7 @@ pub async fn add(
         (thread, from, preview, created_at)
     };
     crate::sync_hub::bump_chat_for_thread(&a, &bot, &raw_thread);
-    let shown_thread = remap_bookmark_thread(&a, &headers, &main, raw_thread);
+    let shown_thread = display_thread(&a, &headers, &main, raw_thread);
     Ok(Json(json!({
         "entry_id": body.entry_id,
         "thread": shown_thread,
@@ -335,6 +427,107 @@ pub async fn remove(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn recent_cards_span_open_threads_without_exposing_payloads_or_duplicate_results() {
+        let (a, _dir) = crate::tests::with_bot();
+        let card = |title: &str| {
+            format!(
+                "~~~genmubot-card\n{}\n~~~",
+                json!({"t":"card","p":{"title":title},"c":[{"t":"input","p":{"key":"note","value":"private field value"}}]})
+            )
+        };
+        let (first, other) = {
+            let c = a.db.lock().unwrap();
+            for task in ["alpha", "beta", "closed"] {
+                c.execute("INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES(?1,'b','prompt','completed',?1)", [task]).unwrap();
+                c.execute("INSERT INTO bot_messages(id,bot_id,request_id,task_id,payload,continuation,continuation_reason)
+                           VALUES(?1,'b',?1,?1,'{}','new','')", [task]).unwrap();
+            }
+            threads::place(&c, "b", "project", "beta").unwrap();
+            threads::place(&c, "b", "old", "closed").unwrap();
+            c.execute("INSERT INTO closed_bot_threads VALUES('old')", [])
+                .unwrap();
+            let output = |task: &str, v: Value| {
+                c.execute(
+                    "INSERT INTO events(task_id,kind,data) VALUES(?1,'output',?2)",
+                    params![task, v.to_string()],
+                )
+                .unwrap();
+                super::super::append_event(&c, c.last_insert_rowid(), false)
+                    .unwrap()
+                    .unwrap()
+            };
+            let first = output(
+                "alpha",
+                json!({"type":"item.completed","item":{"type":"agent_message","text":card("Initial")}}),
+            );
+            let pair = format!(
+                "{}\n~~~genmubot-card\ninvalid\n~~~\n{}",
+                card("First"),
+                card("Last")
+            );
+            let snapshot = |text: &str| json!({"type":"assistant","message":{"id":"m","content":[{"type":"text","text":text}]}});
+            output("beta", snapshot(&card("Superseded")));
+            let other = output("beta", snapshot(&pair));
+            output(
+                "beta",
+                json!({"type":"result","subtype":"success","result":pair}),
+            );
+            output("closed", snapshot(&card("Closed")));
+            output(
+                "alpha",
+                json!({"type":"assistant","message":{"content":[{"type":"tool_use","text":card("Tool")}]}}),
+            );
+            output(
+                "alpha",
+                json!({"type":"result","is_error":true,"result":card("Error")}),
+            );
+            (first, other)
+        };
+        let Json(page) = recent_cards(
+            State(a.clone()),
+            Path("b".into()),
+            axum::http::HeaderMap::new(),
+        )
+        .await
+        .unwrap();
+        let cards = page["cards"].as_array().unwrap();
+        assert_eq!(cards.len(), 3, "{page}");
+        assert_eq!(cards[0]["entry_id"], other);
+        assert_eq!(cards[0]["ordinal"], 2);
+        assert_eq!(cards[0]["title"], "Last");
+        assert_eq!(cards[0]["thread"], "project");
+        assert_eq!(cards[1]["ordinal"], 0);
+        assert_eq!(cards[2]["entry_id"], first);
+        assert_eq!(cards[2]["thread"], "");
+        assert!(!page.to_string().contains("private field value"));
+
+        // A single long reply can fill the list. Keep the last five, in reverse
+        // order, and keep their original ordinal for the jump back into chat.
+        {
+            let c = a.db.lock().unwrap();
+            let many = (0..8)
+                .map(|i| card(&format!("Card {i}")))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let result =
+                json!({"type":"item.completed","item":{"type":"agent_message","text":many}});
+            c.execute(
+                "INSERT INTO events(task_id,kind,data) VALUES('beta','output',?1)",
+                [result.to_string()],
+            )
+            .unwrap();
+            super::super::append_event(&c, c.last_insert_rowid(), false).unwrap();
+        }
+        let Json(page) = recent_cards(State(a), Path("b".into()), axum::http::HeaderMap::new())
+            .await
+            .unwrap();
+        let cards = page["cards"].as_array().unwrap();
+        assert_eq!(cards.len(), 5);
+        assert_eq!(cards[0]["title"], "Card 7");
+        assert_eq!(cards[4]["ordinal"], 3);
+    }
 
     #[tokio::test]
     async fn bookmarks_crud_orphan_filter_and_cleanup_on_forget_and_close() {

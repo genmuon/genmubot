@@ -136,6 +136,7 @@ pub fn workbench(poll: fn(&mut State, f64, &mut Tx) -> bool) -> AppSpec<State> {
                 fixtures::chat_gallery(s);
                 s.chat_side = true;
             }),
+            ("recent-cards", fixtures::recent_cards),
             ("chat-side-tabs", |s| {
                 fixtures::chat_gallery(s);
                 s.chat_side = true;
