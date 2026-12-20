@@ -1292,6 +1292,11 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32
     if !o.active() && !holding {
         return None;
     }
+    let quiet = (o.quiet || holding) && o.error.is_none() && s.error.is_none();
+    let language = o.language_first && o.phase == Phase::Login;
+    if quiet && !language && o.completed.is_none() {
+        return Some(crate::view::startup(s, k, reduced, (width, height)));
+    }
     let dark = k.dark;
     let [top, right, bottom, left] = safe_area();
     let window_width = width - left - right;
@@ -2098,9 +2103,8 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32
                 .wrap_anywhere(),
         );
     }
-    let quiet = (o.quiet || holding) && o.error.is_none() && s.error.is_none();
     let mut language_layer = Vec::new();
-    let card = if o.language_first && o.phase == Phase::Login {
+    let card = if language {
         base().child(language_card(
             s,
             k,
@@ -2109,11 +2113,6 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32
         ))
     } else if quiet && let Some(result) = completion(s, k) {
         result
-    } else if quiet {
-        col()
-            .w_full()
-            .center()
-            .child(crate::view::parts::bot_dots(s, k, reduced))
     } else if o.phase == Phase::Bot {
         bot_view(s, k, card, notes)
     } else {
