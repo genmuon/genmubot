@@ -1467,7 +1467,7 @@ fn return_key(s: &State, id: &str) -> String {
 }
 
 fn return_origin(s: &State, id: &str, preview: bool) -> Option<El> {
-    if s.motion.reduced_motion() || preview && !glance::fixed(s, id) {
+    if s.motion.reduced_motion() || !glance::return_origin_visible(s, id, preview) {
         return None;
     }
     Some(

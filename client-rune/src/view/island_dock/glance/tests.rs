@@ -254,6 +254,48 @@ fn the_resting_slot_uses_the_final_column_position_and_reduced_motion_skips_the_
 }
 
 #[test]
+fn a_pane_and_its_preview_share_one_return_origin_even_when_stacked() {
+    let mut rt = screen(fixtures::shelf, 1180., 780.);
+    click(&mut rt, INBOX);
+    settle(&mut rt);
+    rt.update(|s, _| enter(s, MAIL, true));
+    settle(&mut rt);
+    assert!(rt.find("glance-card-fixture-mail").is_some());
+    assert!(return_origin_visible(&rt.state, MAIL, false));
+    assert!(!return_origin_visible(&rt.state, MAIL, true));
+    rt.update(|s, _| {
+        minimize(s, MAIL);
+        let folder = s.mail.boxes[MAIL].folder.clone();
+        links::add(
+            s,
+            Destination::Mail {
+                pane: MAIL.into(),
+                folder,
+                filter: Filter::Unread,
+            },
+        );
+        pin(s, MAIL);
+        let other = s.island_dock.glance.saved.links[0].id.clone();
+        pin(s, &other);
+        toggle_stack(s, MAIL);
+        assert!(return_origin_visible(s, MAIL, true));
+        assert!(!return_origin_visible(s, &other, true));
+    });
+    settle(&mut rt);
+    assert_eq!(
+        rt.elements()
+            .iter()
+            .filter(|el| el
+                .key
+                .as_deref()
+                .is_some_and(|key| key.starts_with("return-from-") && key != "return-from-bots")
+                && !el.exiting)
+            .count(),
+        1
+    );
+}
+
+#[test]
 fn saved_links_keep_only_valid_addresses_and_resolve_against_the_live_workbench() {
     let mut s = bench();
     let folder = s.mail.boxes[MAIL].folder.clone();

@@ -4348,6 +4348,57 @@ mod localization_tests {
 
     #[test]
     #[ignore = "changes the process language; run localization_tests serially"]
+    fn the_stack_footer_keeps_both_actions_inside_the_narrowest_phone() {
+        let _guard = LanguageGuard;
+        for &(lang, _) in &genmubot_client_core::i18n::LANGUAGES {
+            let mut s = State {
+                language: lang.into(),
+                fixture: true,
+                ..Default::default()
+            };
+            phone_widgets(&mut s);
+            s.ui_size = 130.;
+            s.font_size = 18.;
+            s.islands = vec![
+                json!({"id":"first","kind":"mail","name":"Inbox","pinned":true}),
+                json!({"id":"second","kind":"mail","name":"Other"}),
+            ];
+            s.island_dock.layout.columns = vec![vec!["first".into()]];
+            s.island_dock.glance.restore(&json!({"stacks":["mail"]}));
+            let mut rt = Runtime::new(s, window, (320., 568.), Env::new(false, 1.));
+            rt.frame(0.);
+            rt.settle_all();
+            rt.frame(0.);
+            let (x, y) = rt.find("island-bookmark-first").unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.);
+            rt.settle_all();
+            rt.frame(0.);
+            let rect = |key: &str| {
+                rt.presented(key)
+                    .unwrap_or_else(|| panic!("{lang}: {key}"))
+                    .0
+            };
+            let [l, _, w, _] = rect("glance-chooser");
+            let [a, _, b, _] = rect("glance-unstack");
+            let [x, _, y, _] = rect("glance-dismiss-stack");
+            assert!(
+                a >= l && a + b <= x && x + y <= l + w + 0.5 && y >= 24.,
+                "{lang} {l} {w}: {a} {b} {x} {y}"
+            );
+            for label in rt
+                .elements()
+                .iter()
+                .filter(|e| e.path.contains("/glance-unstack/") && e.text.is_some())
+            {
+                assert!(!label.text_cut, "{lang}: {:?}", label.text);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "changes the process language; run localization_tests serially"]
     fn long_widget_labels_clear_the_rounded_phone_tab_in_every_language() {
         let _guard = LanguageGuard;
         for &(lang, _) in &genmubot_client_core::i18n::LANGUAGES {

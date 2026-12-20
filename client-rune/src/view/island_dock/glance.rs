@@ -261,6 +261,27 @@ pub(super) fn fixed(s: &State, id: &str) -> bool {
     (g.held && g.peek.as_deref() == Some(id)) || g.pins.iter().any(|p| p == id)
 }
 
+/// A destination only gets one transition origin. Prefer a full pane over
+/// its own preview, then the first fixed card when both share a stack.
+pub(super) fn return_origin_visible(s: &State, id: &str, preview: bool) -> bool {
+    if preview && !fixed(s, id) {
+        return false;
+    }
+    let Some(kind) = group(s, id) else {
+        return !preview || !columns(s).into_iter().flatten().any(|p| p == id);
+    };
+    let same =
+        |p: &str| links::entry(s, p).is_some_and(|entry| links::family(s, &entry) == Some(kind));
+    if let Some(first) = columns(s).into_iter().flatten().find(|p| same(p)) {
+        return !preview && first == id;
+    }
+    preview
+        && current(s)
+            .iter()
+            .find(|p| fixed(s, p) && same(p))
+            .is_some_and(|p| p == id)
+}
+
 pub(super) fn active(s: &State, id: &str) -> bool {
     let g = &s.island_dock.glance;
     g.peek.as_deref() == Some(id) || g.pins.iter().any(|p| p == id)

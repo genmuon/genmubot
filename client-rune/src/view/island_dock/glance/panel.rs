@@ -369,7 +369,9 @@ fn stack(s: &State, k: &Kit, kind: &str, max: f32) -> Option<El> {
     }
     let split = button("glance-unstack", tr("拆分书签"), k, move |s| {
         toggle_stack(s, &first)
-    });
+    })
+    .min_w(0.)
+    .shrink();
     Some(
         theme::surface(
             col()
