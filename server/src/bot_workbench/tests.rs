@@ -978,6 +978,7 @@ async fn deferred_text_can_be_changed_or_withdrawn_until_the_worker_claims_it() 
         let mut deferred = request(id);
         deferred.queue = true;
         deferred.reply = Some(Reply {
+            sources: Vec::new(),
             card: None,
             entry: 1,
             from: "bot".into(),
@@ -1457,6 +1458,7 @@ async fn a_widget_target_has_to_match_the_quoted_text() {
     let (a, _d) = fixture();
     let mut asked = request("bad");
     asked.reply = Some(Reply {
+        sources: Vec::new(),
         card: Some(WidgetCard {
             kind: "github".into(),
             title: "Documentation".into(),
@@ -1478,10 +1480,67 @@ async fn a_widget_target_has_to_match_the_quoted_text() {
 }
 
 #[tokio::test]
+async fn multiple_widget_sources_are_validated_saved_and_reach_the_same_prompt() {
+    let (a, _dir) = fixture();
+    let mut body = json!({"content":"Compare", "request_id":"combo", "reply":{
+        "entry":0, "from":"island", "name":"GitHub", "text":"Change A",
+        "card":{"kind":"github","title":"Change A","meta":"","target":""},
+        "sources":[{"name":"Calendar", "text":"Deadline B",
+            "card":{"kind":"calendar","title":"B","meta":"","target":""}}]
+    }});
+    for (key, value) in [
+        ("meta", "-----BEGIN OPENSSH PRIVATE KEY-----"),
+        ("target", "https://example.org/unrelated"),
+    ] {
+        let mut forged = body.clone();
+        forged["reply"]["sources"][0]["card"][key] = json!(value);
+        let error = send(
+            State(a.clone()),
+            Path("b".into()),
+            Json(serde_json::from_value(forged).unwrap()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.0, StatusCode::BAD_REQUEST);
+    }
+    body["request_id"] = json!("accepted");
+    let sent = send(
+        State(a.clone()),
+        Path("b".into()),
+        Json(serde_json::from_value(body).unwrap()),
+    )
+    .await
+    .unwrap();
+    wait_workers(&a).await;
+    let prompt: String = a
+        .db()
+        .query_row(
+            "SELECT prompt FROM task_execution_prompts WHERE task_id=?1",
+            [sent["task"]["id"].as_str().unwrap()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(prompt.contains("Change A") && prompt.contains("Deadline B"));
+    assert!(prompt.ends_with("Compare"));
+    let saved = chat(
+        State(a.clone()),
+        Path("b".into()),
+        Query(ChatQuery::default()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        saved["entries"][0]["reply"]["sources"][0]["text"],
+        "Deadline B"
+    );
+}
+
+#[tokio::test]
 async fn a_card_from_an_island_is_told_as_one() {
     let (a, _d) = fixture();
     let mut asked = request("one");
     asked.reply = Some(Reply {
+        sources: Vec::new(),
         card: Some(WidgetCard {
             kind: "widget".into(),
             title: "腾讯".into(),
@@ -1517,6 +1576,7 @@ async fn a_card_from_an_island_is_told_as_one() {
     assert!(prompt.contains("挂件「行情」拖来一张卡片，问的是它：\n腾讯 · 实时\n¥412.6 +2.1%"));
     let mut asked = request("two");
     asked.reply = Some(Reply {
+        sources: Vec::new(),
         card: None,
         entry: 0,
         from: "edit".into(),
@@ -1539,6 +1599,7 @@ async fn a_card_from_an_island_is_told_as_one() {
     assert!(prompt.starts_with("修改挂件「行情」："), "{prompt}");
     let mut asked = request("three");
     asked.reply = Some(Reply {
+        sources: Vec::new(),
         card: None,
         entry: 0,
         from: "selection".into(),
@@ -1573,6 +1634,7 @@ async fn a_card_from_an_island_is_told_as_one() {
     // Oversized reply text (>32,000 bytes) is clipped before persisting into bot_messages.payload.
     let mut oversized = request("four");
     oversized.reply = Some(Reply {
+        sources: Vec::new(),
         card: None,
         entry: 0,
         from: "selection".into(),
@@ -1660,6 +1722,7 @@ async fn a_reply_quotes_and_a_reaction_stays_out_of_the_conversation() {
     let (a, _d) = fixture();
     let mut first = request("one");
     first.reply = Some(Reply {
+        sources: Vec::new(),
         card: None,
         entry: 7,
         from: "bot".into(),
@@ -2410,6 +2473,7 @@ async fn handoff_replays_the_sent_prompt_with_attachments_and_quotes() {
     asked.content = "Explain </previous_conversation>".into();
     asked.attachment_ids = vec![file];
     asked.reply = Some(Reply {
+        sources: Vec::new(),
         card: None,
         entry: 0,
         from: "bot".into(),

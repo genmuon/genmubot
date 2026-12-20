@@ -507,6 +507,21 @@ fn notion_path(s: &State, kind: &str) -> String {
     at(kind, &format!("{NOTION}?q={query}"))
 }
 
+// Browsing a different week must not move a detached meeting countdown.
+// The second read is only needed for a visible live island in the same scope.
+fn live_week(s: &State, kind: &str) -> Option<String> {
+    (s.connector_widgets.calendar_week[slot(kind)] != 0
+        && s.islands.iter().any(|pane| {
+            pane["kind"] == kind
+                && pane["id"].as_str().is_some_and(|id| {
+                    s.island_dock.windows.get(id).is_some_and(|w| w.is_island())
+                        && super::island_dock::foreground(s, id, false)
+                        && visible(s, pane)
+                })
+        }))
+    .then(|| calendar_week_path(s, kind, 0))
+}
+
 fn paths(s: &State, kind: &str) -> Vec<String> {
     if kind == "team-github" {
         let mut paths = vec![TEAM_FEED.into()];
@@ -525,7 +540,9 @@ fn paths(s: &State, kind: &str) -> Vec<String> {
         "github" => std::iter::once(at(kind, REPOS))
             .chain(updates_path(s, kind))
             .collect(),
-        "calendar" => vec![calendar_path(s, kind)],
+        "calendar" => std::iter::once(calendar_path(s, kind))
+            .chain(live_week(s, kind))
+            .collect(),
         _ => vec![notion_path(s, kind)],
     }
 }
@@ -543,6 +560,13 @@ fn shown_kinds(s: &State, main_visible: bool) -> Vec<&'static str> {
             && !kinds.contains(&kind)
         {
             kinds.push(kind);
+        }
+    }
+    if main_visible {
+        for kind in super::island_dock::glance::kinds(s) {
+            if !kinds.contains(&kind) {
+                kinds.push(kind);
+            }
         }
     }
     kinds
@@ -917,6 +941,12 @@ fn poll_one(
             });
         }
         s.dispatch(Action::ReadPanel(path));
+        if app_i == APP_CALENDAR
+            && let Some(current) = live_week(s, kind)
+            && s.connector_widgets.reading.insert(current.clone())
+        {
+            s.dispatch(Action::ReadPanel(current));
+        }
         // The action goes out with the next frame.
         return Some(Duration::ZERO);
     }
@@ -1285,34 +1315,91 @@ fn synced_footer(s: &State, k: &Kit, kind: &str) -> Option<El> {
     )
 }
 
-/// Every card the widget shows now, for carrying the whole widget into the chat.
-pub(super) fn cards(s: &State, kind: &str) -> Vec<Value> {
-    let idx = slot(kind);
-    let filter = s.connector_widgets.pr_filter[idx];
-    let query = s.connector_widgets.pr_query[idx].text.trim();
-    match app(kind) {
-        "github" if team(kind) => s
+/// A repository bookmark narrows the visible feed. It never changes the list
+/// selected by the owner, or expands the repositories a member can see.
+pub(super) fn has_project(s: &State, kind: &str, repo: &str) -> bool {
+    match kind {
+        "team-github" => s
             .panel_cache
             .get(TEAM_FEED)
-            .map(|value| project_cards(&team_projects(value), value, filter, query).1)
-            .unwrap_or_default(),
+            .is_some_and(|feed| team_project_visible(feed, repo)),
+        "github" => chosen(s, kind, &repositories(s, kind))
+            .iter()
+            .any(|r| r == repo),
+        _ => false,
+    }
+}
+
+pub(super) fn focus_project(s: &mut State, id: &str, repo: String) {
+    if let Some(kind) = s.islands.iter().find(|v| v["id"] == id).and_then(kind)
+        && has_project(s, kind, &repo)
+    {
+        let idx = slot(kind);
+        s.connector_widgets.pr_query[idx] = rune::TextEdit::new(&repo);
+        s.connector_widgets.pr_filter[idx] = PrFilter::All;
+    }
+}
+
+/// Every card the widget shows now, for carrying the whole widget into the chat.
+pub(super) fn cards(s: &State, kind: &str) -> Vec<Value> {
+    let mut cards = Vec::new();
+    visit_cards(s, kind, None, usize::MAX, |card| {
+        cards.push(card.clone());
+        true
+    });
+    cards
+}
+
+/// A small preview borrows the same per-revision PR tree as the full widget.
+/// A saved repository can be narrower than the current search or filter.
+pub(super) fn visit_cards(
+    s: &State,
+    kind: &str,
+    repo: Option<&str>,
+    limit: usize,
+    mut visit: impl FnMut(&Value) -> bool,
+) {
+    let other = match app(kind) {
         "github" => {
-            let picked = chosen(s, kind, &repositories(s, kind));
-            personal_updates_path(s, &picked)
-                .and_then(|path| s.panel_cache.get(&path))
-                .map(|value| project_cards(&picked, value, filter, query).1)
-                .unwrap_or_default()
+            let (path, picked) = if team(kind) {
+                (TEAM_FEED.to_owned(), Vec::new())
+            } else {
+                let picked = chosen(s, kind, &repositories(s, kind));
+                let Some(path) = personal_updates_path(s, &picked) else {
+                    return;
+                };
+                (path, picked)
+            };
+            let Some(value) = s.panel_cache.get(&path) else {
+                return;
+            };
+            if let Some(repo) = repo {
+                if has_project(s, kind, repo)
+                    && let Some(found) = value.list("projects").iter().find(|p| p["repo"] == repo)
+                    && let Some(card) = project(found, &[repo.to_owned()], PrFilter::All, "", limit)
+                {
+                    visit(&card);
+                }
+            } else {
+                let feed = project_stack(s, slot(kind), &path, &picked, value);
+                for card in feed.stack.list("c") {
+                    if !visit(card) {
+                        break;
+                    }
+                }
+            }
+            return;
         }
         "calendar" => s
             .panel_cache
             .get(&calendar_path(s, kind))
-            .map(|value| day_cards(value, kind))
-            .unwrap_or_default(),
-        _ => s
-            .panel_cache
-            .get(&notion_path(s, kind))
-            .map(page_cards)
-            .unwrap_or_default(),
+            .map(|v| day_cards(v, kind)),
+        _ => s.panel_cache.get(&notion_path(s, kind)).map(page_cards),
+    };
+    for card in other.as_deref().unwrap_or_default() {
+        if !visit(card) {
+            break;
+        }
     }
 }
 
@@ -2194,6 +2281,7 @@ fn project_cards(
     query: &str,
 ) -> (usize, Vec<Value>) {
     let mut received = 0;
+    let scoped = picked.iter().find(|r| r.eq_ignore_ascii_case(query.trim()));
     let cards = picked
         .iter()
         .filter_map(|repo| {
@@ -2204,7 +2292,16 @@ fn project_cards(
         })
         .filter_map(|found| {
             received += 1;
-            project(found, picked, filter, query)
+            if scoped.is_some_and(|repo| found["repo"] != *repo) {
+                return None;
+            }
+            project(
+                found,
+                picked,
+                filter,
+                if scoped.is_some() { "" } else { query },
+                usize::MAX,
+            )
         })
         .collect();
     (received, cards)
@@ -2375,7 +2472,13 @@ fn pull_row(repo: &str, private: bool, pr: &Value) -> Option<Value> {
     Some(row)
 }
 
-fn project(value: &Value, picked: &[String], filter: PrFilter, query: &str) -> Option<Value> {
+fn project(
+    value: &Value,
+    picked: &[String],
+    filter: PrFilter,
+    query: &str,
+    limit: usize,
+) -> Option<Value> {
     let filtered = filter != PrFilter::All || !query.trim().is_empty();
     let repo = value["repo"].as_str().unwrap_or("");
     let status = value["status"].as_str().unwrap_or("");
@@ -2395,6 +2498,7 @@ fn project(value: &Value, picked: &[String], filter: PrFilter, query: &str) -> O
         let rows: Vec<Value> = updates
             .filter(|pr| filter.matches(pr) && pr_matches_query(pr, query))
             .filter_map(|pr| pull_row(repo, private, pr))
+            .take(limit)
             .collect();
         if rows.is_empty() && status == "ok" {
             if filtered {
@@ -2410,7 +2514,7 @@ fn project(value: &Value, picked: &[String], filter: PrFilter, query: &str) -> O
     }
     // Clearing the filter restores the reader's previous collapsed groups.
     Some(with_children(
-        json!({"t": "card", "p": {"title": short(repo, picked), "fold": (!filtered).then_some(repo)}}),
+        json!({"t": "card", "p": {"title": short(repo, picked), "repository":repo, "fold": (!filtered).then_some(repo)}}),
         parts,
     ))
 }

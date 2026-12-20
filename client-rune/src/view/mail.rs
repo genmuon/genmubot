@@ -2500,6 +2500,19 @@ fn list_tools(s: &View<'_>, k: &Kit, pane_w: f32) -> El {
             },
         ));
     }
+    if let Some(pane) = s.mail.current.clone().filter(|_| !has_search && s.docked) {
+        let target = super::island_dock::glance::Destination::Mail {
+            pane,
+            folder: b.folder.clone(),
+            filter: b.filter,
+        };
+        search_bar = search_bar.child(super::island_dock::glance::pin_button(
+            s,
+            k,
+            "mail-bookmark-filter",
+            target,
+        ));
+    }
     body = body.child(search_bar);
     let empty = b.page().is_none_or(|page| {
         if b.filter == Filter::Starred {

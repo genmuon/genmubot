@@ -759,6 +759,40 @@ fn shared_calendars() -> State {
     s
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[test]
+fn a_live_island_keeps_the_current_week_only_for_its_own_calendar() {
+    let mut s = shared_calendars();
+    s.bots_loaded = true;
+    s.connector_widgets.calendar_week = [2, 2];
+    s.connector_widgets.calendar_id[0] = Some("work".into());
+    assert_eq!(paths(&s, "calendar").len(), 1);
+    s.island_dock
+        .restore_windows(&json!({"first":{"mode":"island"}}));
+    let mut rt = rune::Runtime::new(
+        s,
+        crate::view::view,
+        (1180., 780.),
+        rune::Env::new(false, 1.),
+    );
+    rt.update(|s, tx| {
+        super::island_dock::poll_windows(s, tx);
+    });
+    rt.frame(0.);
+    let s = &rt.state;
+    assert_eq!(
+        paths(s, "calendar"),
+        [
+            calendar_week_path(s, "calendar", 2),
+            calendar_week_path(s, "calendar", 0)
+        ]
+    );
+    assert_eq!(
+        paths(s, "team-calendar"),
+        [calendar_week_path(s, "team-calendar", 2)]
+    );
+}
+
 #[test]
 fn collapsed_connectors_pause_and_shared_feeds_poll_once_per_scope() {
     let mut s = shared_calendars();

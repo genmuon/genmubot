@@ -1289,6 +1289,7 @@ pub(crate) fn terminal_body(s: &State, k: &Kit) -> El {
                 return;
             };
             let reply = crate::composition::MessageReply {
+                sources: vec![],
                 card: None,
                 entry: 0,
                 from: crate::composition::ReplyFrom::Selection,

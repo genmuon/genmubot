@@ -1036,6 +1036,8 @@ pub struct BotMessage {
 #[derive(Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct Reply {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sources: Vec<widget_card::WidgetSource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     card: Option<WidgetCard>,
     entry: i64,

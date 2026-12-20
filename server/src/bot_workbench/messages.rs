@@ -766,6 +766,12 @@ async fn send_as(
     }
     let protected = |text: &str| crate::chat_secrets::contains(text.as_bytes());
     if let Some(reply) = &m.reply {
+        if !super::widget_card::WidgetSource::valid_group(&reply.text, &reply.sources) {
+            return Err(bad("回复引用信息无效。"));
+        }
+        if reply.sources.iter().any(|item| item.protected(protected)) {
+            return Err(bad(crate::chat_secrets::REJECTED));
+        }
         if let Some(card) = &reply.card {
             if reply.from != "island" || reply.entry != 0 || !card.valid_for(&reply.text) {
                 return Err(bad("回复引用信息无效。"));
@@ -840,6 +846,18 @@ async fn send_as(
             };
             let quoted = clip(&reply.text, limit);
             reply.text.truncate(reply.text.floor_char_boundary(32000));
+            // Preserve the request as the suffix for retries and turn edits.
+            if !reply.sources.is_empty() {
+                let mut extra = String::new();
+                for source in &reply.sources {
+                    extra.push_str(&format!(
+                        "（挂件「{}」的引用：\n{}\n）\n\n",
+                        source.name,
+                        clip(&source.text, 2000)
+                    ));
+                }
+                prompt = extra + &prompt;
+            }
             prompt = if reply.from == "edit" {
                 let name = reply.name.as_deref().unwrap_or_default();
                 format!("修改挂件「{name}」：{prompt}")

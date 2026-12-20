@@ -2036,6 +2036,9 @@ impl State {
     }
     pub(crate) fn begin_chat_view(&mut self) -> u64 {
         self.pending_drop = None;
+        self.island_dock
+            .glance
+            .change_view(self.selected.as_deref());
         self.motion.landing.clear();
         self.edits.retain(|key, _| !key.starts_with("checklist-"));
         self.chat_view = self.chat_view.wrapping_add(1);
@@ -3159,6 +3162,7 @@ impl State {
         let clean = quote_text.replace('\0', "");
         let clipped = crate::view::diff::clip_utf8(clean.trim(), max_quote_bytes).to_owned();
         let reply = crate::composition::MessageReply {
+            sources: vec![],
             card: None,
             entry: 0,
             from: crate::composition::ReplyFrom::Selection,
@@ -3507,12 +3511,18 @@ impl State {
         let Some(scope) = self.composition_scope() else {
             return;
         };
-        match crate::composition::MessageReply::quote(entry, from, text, name)
-            .and_then(|reply| self.composition.set_reply(scope.conversation, Some(reply)))
-        {
+        match crate::composition::MessageReply::quote(entry, from, text, name).and_then(|reply| {
+            self.composition
+                .reply_with_sources(scope.conversation, reply)
+        }) {
             // Replying hands the keys to the composer.
             Ok(()) => self.composer.focused = true,
             Err(error) => self.error = Some(error),
+        }
+    }
+    pub fn remove_source(&mut self, index: usize) {
+        if let Some(scope) = self.composition_scope() {
+            self.composition.remove_source(scope.conversation, index);
         }
     }
     pub fn clear_reply(&mut self) {

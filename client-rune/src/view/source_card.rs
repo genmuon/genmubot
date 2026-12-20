@@ -345,9 +345,14 @@ pub(super) fn widget_card(
     quote: &MessageReply,
     card: &WidgetCard,
     draft: bool,
+    index: usize,
     k: &Kit,
 ) -> El {
-    let name = quote.name.as_deref().unwrap_or("");
+    let extra = index.checked_sub(1).and_then(|i| quote.sources.get(i));
+    let name = extra
+        .map(|source| source.name.as_str())
+        .or(quote.name.as_deref())
+        .unwrap_or("");
     let mark = match connector_widget::app(&card.kind) {
         "mail" => rune::icon(&panels::icons::MAIL, 20.0).color(k.c.text_accent),
         "widget" => rune::icon(&icons::LAYOUT_DASHBOARD, 20.0)
@@ -369,7 +374,16 @@ pub(super) fn widget_card(
     } else {
         "message-quote"
     };
-    let saved = quote.clone();
+    let key = if index == 0 {
+        key.to_owned()
+    } else {
+        format!("{key}-{index}")
+    };
+    let saved = MessageReply::widget(crate::composition::WidgetSource {
+        name: name.to_owned(),
+        card: card.clone(),
+        text: extra.map_or(&quote.text, |source| &source.text).clone(),
+    });
     let view = s.chat_view;
     let session = s.backend_session;
     let button = row()
@@ -381,12 +395,20 @@ pub(super) fn widget_card(
         });
     let remove = draft.then(|| {
         icon_button(
-            "composer-cancel-reply",
-            tr("取消回复"),
+            if index == 0 {
+                "composer-cancel-reply".into()
+            } else {
+                format!("composer-cancel-reply-{index}")
+            },
+            format!("{} {}", tr("移除"), card.title),
             &icons::X,
             24.0,
             k,
-            State::clear_reply,
+            move |s| {
+                if s.chat_view == view && s.backend_session == session {
+                    s.remove_source(index);
+                }
+            },
         )
     });
     let shown = compact(
@@ -399,7 +421,7 @@ pub(super) fn widget_card(
         remove,
     );
     if draft {
-        row().key(key).child(shown)
+        row().key(key).min_w(0.0).w_full().max_w(300.0).child(shown)
     } else {
         shown.key(key)
     }

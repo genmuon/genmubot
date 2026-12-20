@@ -261,7 +261,7 @@ impl Paint {
         let id = surface_id(mark_of(slot));
         let (color, alpha) = if opaque_fallback {
             (self.sheet, 1.0)
-        } else if matches!(id, 9 | 10 | 12) {
+        } else if matches!(id, 9 | 10 | 12 | 128 | 129 | 132) {
             // Menu and hover text sits on top of other text. Keep the glass edge but
             // veil the content underneath, as on the detached widget's status strip.
             (self.neutral, crate::theme::overlay_opacity(self.tint))

@@ -1422,6 +1422,17 @@ pub(in crate::view) fn composer_tools(s: &State) -> super::super::menu::Menu {
         })
         .icon(&super::super::icons::FILE)
         .disabled(off);
+    let menu = if super::super::island_dock::narrow(s) {
+        menu.item(
+            "composer-widget-glance",
+            tr("挂件速览"),
+            super::super::island_dock::glance::phone,
+        )
+        .icon(&super::super::icons::LAYOUT_DASHBOARD)
+        .disabled(!s.ready)
+    } else {
+        menu
+    };
     let menu = if super::super::repositories::github(s).is_some() {
         menu.item(
             "attach-repository",

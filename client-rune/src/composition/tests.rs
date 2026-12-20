@@ -513,6 +513,60 @@ fn drafts_are_isolated_and_success_clears_only_unchanged_reference_components() 
     assert!(book.references(&other).reply.is_some());
 }
 #[test]
+fn widget_sources_are_ordered_scoped_removable_and_round_trip_with_files() {
+    let mut book = DraftBook::default();
+    let c = scope().conversation;
+    let source = |id| WidgetSource {
+        card: WidgetCard {
+            title: format!("Review {id}"),
+            meta: "Status".into(),
+            kind: "github".into(),
+            target: format!("https://github.com/example/project/pull/{id}"),
+        },
+        name: "GitHub".into(),
+        text: format!("- [Review {id}](https://github.com/example/project/pull/{id})"),
+    };
+    for id in [1, 2, 2, 3] {
+        book.append_source(c.clone(), source(id)).unwrap();
+    }
+    assert!(
+        book.references(&Conversation::new("alpha", Some("other")))
+            .reply
+            .is_none()
+    );
+    assert!(
+        book.references(&Conversation::new("beta", None))
+            .reply
+            .is_none()
+    );
+    let sent = book
+        .capture(scope(), "Compare", &["mail".into(), "notes".into()])
+        .unwrap();
+    let reply = sent.payload()["reply"].clone();
+    assert_eq!(reply["card"]["title"], "Review 1");
+    assert_eq!(reply["sources"].as_array().unwrap().len(), 2);
+    let entry = json!({"id":33,"kind":"user_message","content":"Compare","reply":reply,"attachments":[{"id":"mail"},{"id":"notes"}]});
+    let retry = SendSnapshot::retry(scope(), &entry).unwrap();
+    assert_eq!(retry.payload()["reply"], reply);
+    assert_eq!(retry.attachment_ids, sent.attachment_ids);
+    let mut forged = reply.clone();
+    forged["sources"][1]["card"]["target"] = json!("https://github.com/example/project/pull/7");
+    assert!(MessageReply::from_value(&forged).is_err());
+    forged = reply;
+    forged["sources"][1]["name"] = json!("-----BEGIN OPENSSH PRIVATE KEY-----");
+    assert!(MessageReply::from_value(&forged).is_err());
+    book.remove_source(c.clone(), 1);
+    book.remove_source(c.clone(), 0);
+    book.sent(&sent);
+    assert_eq!(
+        book.references(&c).reply,
+        Some(MessageReply::widget(source(3)))
+    );
+    book.remove_source(c.clone(), 0);
+    assert!(book.references(&c).reply.is_none());
+}
+
+#[test]
 fn retries_preserve_original_user_content_reply_files_and_widget_recovery_source() {
     let entry = json!({"id":31,"kind":"user_message","task_id":"old-task","content":" 原文 \n","attachments":[{"id":"a","stored_path":"/private/ignored"},{"id":"b"}],"mentions":mentioned().value(),"reply":reply().value(),"secret":"never-copy"});
     let retry = SendSnapshot::retry(Scope::new(4, "alpha", Some("thread")), &entry).unwrap();

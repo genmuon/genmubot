@@ -589,6 +589,14 @@ pub(super) fn parts(s: &State, k: &Kit, id: &str, node: &Value) -> El {
 }
 
 /// A card as the chat quotes it.
+pub(super) fn displayed<'a>(s: &'a State, id: &str) -> Option<&'a Value> {
+    s.widgets
+        .live
+        .get(id)
+        .map(|live| &live.tree)
+        .filter(|tree| !tree.is_null())
+}
+
 pub(super) fn markdown(card: &Value) -> String {
     nodes::markdown(card)
 }
@@ -1455,18 +1463,32 @@ pub(super) fn stage_card(
     {
         card.target.clear();
     }
-    if let Some(scope) = s.composition_scope()
-        && let Err(error) = s.composition.set_reply(
+    let Some(scope) = s.composition_scope() else {
+        return;
+    };
+    let result = if let Some(card) = card {
+        s.composition.append_source(
             scope.conversation,
-            Some(MessageReply {
-                card: card.map(Box::new),
+            crate::composition::WidgetSource {
+                card,
+                name: name.to_owned(),
+                text: text.to_owned(),
+            },
+        )
+    } else {
+        s.composition.reply_with_sources(
+            scope.conversation,
+            MessageReply {
+                sources: vec![],
+                card: None,
                 entry: 0,
                 from: ReplyFrom::Island,
                 text: text.to_owned(),
                 name: Some(name.to_owned()),
-            }),
+            },
         )
-    {
+    };
+    if let Err(error) = result {
         s.error = Some(error);
     }
 }

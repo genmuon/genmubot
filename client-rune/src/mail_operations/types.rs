@@ -777,6 +777,7 @@ pub enum Outcome {
         filter: Filter,
     },
     Listed {
+        key: String,
         page: Page,
         skip: usize,
     },
@@ -905,12 +906,18 @@ impl Mailbox {
         !self.needs_refresh && self.status.as_ref().is_some_and(|s| s.rich_text)
     }
     pub fn key(&self) -> String {
+        self.page_key(self.filter, &self.query)
+    }
+    pub(crate) fn page_key(&self, filter: Filter, query: &str) -> String {
+        Self::list_key(&self.folder, filter, query)
+    }
+    pub(crate) fn list_key(folder: &str, filter: Filter, query: &str) -> String {
         // Starred filters the folder's loaded list client-side so pagination offsets stay exact.
-        let wire = match self.filter {
+        let wire = match filter {
             Filter::Starred => Filter::All,
             other => other,
         };
-        format!("{}\0{wire:?}\0{}", self.folder, self.query)
+        format!("{folder}\0{wire:?}\0{query}")
     }
     pub fn page(&self) -> Option<&Page> {
         self.pages.get(&self.key())
@@ -1059,6 +1066,9 @@ pub struct MailUi {
     /// The switches for who may use the mailbox are unfolded.
     pub grants_open: bool,
     pub transfer_retry: Option<Transfer>,
+    /// Session-only correspondence between the original letter and its .eml
+    /// attachment. Subject lines are neither unique nor stable identifiers.
+    pub recent_exports: VecDeque<(MailRef, Option<String>, String)>,
     pub transfer_needs_retry: bool,
     pub transfer_reconcile_requested: bool,
     pub scratch: TextEdit,
@@ -1319,7 +1329,7 @@ impl MailState {
     pub fn scope(&self) -> Option<Scope> {
         self.scope_for(self.current.as_deref()?)
     }
-    fn scope_for(&self, island: &str) -> Option<Scope> {
+    pub(crate) fn scope_for(&self, island: &str) -> Option<Scope> {
         let b = self.boxes.get(island)?;
         Some(Scope {
             session: self.session?,
@@ -1329,6 +1339,26 @@ impl MailState {
             revision: b.revision,
         })
     }
+    // A saved filter must not navigate the visible mailbox. Only use another
+    // folder from the current account's own directory, with the same revision.
+    pub(crate) fn folder_scope(&self, island: &str, folder: &str) -> Option<Scope> {
+        let mut scope = self.scope_for(island)?;
+        if scope.folder != folder {
+            if !self.matches_account(&scope)
+                || !self
+                    .boxes
+                    .get(island)?
+                    .folders
+                    .iter()
+                    .any(|f| f.name == folder)
+            {
+                return None;
+            }
+            scope.folder = folder.to_owned();
+        }
+        Some(scope)
+    }
+
     pub(crate) fn matches_account(&self, scope: &Scope) -> bool {
         self.session == Some(scope.session)
             && scope.address.is_some()
@@ -1948,7 +1978,12 @@ impl MailState {
             self.ui.error = Some("当前聊天的附件已满。".into());
             return;
         }
-        let Some(scope) = self.scope() else { return };
+        let Some(scope) = self
+            .folder_scope(&reference.island, &reference.folder)
+            .filter(|s| self.current.as_deref() == Some(&s.island))
+        else {
+            return;
+        };
         let transfer = Transfer {
             reference,
             target,

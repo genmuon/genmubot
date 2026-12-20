@@ -514,6 +514,9 @@ pub fn window_key(s: &mut State, event: &rune::KeyEvent, tx: &mut rune::Tx) -> b
     if update::close_news(s) {
         return true;
     }
+    if s.panel.is_none() && s.stage.open.is_none() && island_dock::glance::escape(s) {
+        return true;
+    }
     // A card over the workbench with nothing over it.
     if s.panel.is_none() && stage::shows(s, stage::MARKET) {
         if !market::sheet::step_back(s) {
@@ -973,14 +976,18 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             dock_box.top + 12.0
         };
         window = window.child(
-            island_dock::shelf(s, &k, false, height - shelf_top - dock_box.bottom - 12.0)
-                .absolute(dock_left + dock_width, shelf_top),
+            s.motion.track_anchor(
+                island_dock::shelf(s, &k, false, height - shelf_top - dock_box.bottom - 12.0)
+                    .absolute(dock_left + dock_width, shelf_top),
+                "island-shelf",
+            ),
         );
         if dock_width > 0.0 && physical[0] > 900.0 {
             window = window.children(island_dock::grips(s, &k));
         }
         window = window.children(island_dock::drop_indicator(s, &k));
     }
+    window = window.children(island_dock::glance::overlay(s, &k));
     window = window.children(widget::overlays(s, &k));
     let drop_target = chat_drop::phone_target(s, &k);
     let showing_target = drop_target.is_some();

@@ -218,7 +218,7 @@ pub(super) fn widget(s: &State, k: &Kit, id: &str, size: [f32; 2]) -> El {
 
 fn take_link(s: &mut State, widget: Option<&str>) -> Option<String> {
     match widget {
-        Some(id) if super::island_dock::is_shown(s, id) => {
+        Some(id) if super::island_dock::mail_visible(s, id) => {
             s.island_dock.feedback.get_mut(id)?.link.take()
         }
         Some(_) => None,
@@ -554,7 +554,7 @@ pub(super) fn pending_link(s: &State) -> Option<(Option<&str>, &str)> {
         .feedback
         .iter()
         .filter_map(|(id, feedback)| Some((id.as_str(), feedback.link.as_deref()?)))
-        .filter(|(id, _)| super::island_dock::is_shown(s, id))
+        .filter(|(id, _)| super::island_dock::mail_visible(s, id))
         .min_by_key(|(id, _)| *id)
         .map(|(id, url)| (Some(id), url))
 }
@@ -643,7 +643,7 @@ fn slot(s: &State, k: &Kit, widget: Option<&str>) -> El {
         slot.on_drawn_layout_tx(move |s: &mut State, rect, tx| {
             if let Some(id) = id.as_deref() {
                 // Only a mail letter's HTML still uses the restricted child view.
-                if !s.fixture && super::island_dock::is_shown(s, id) {
+                if !s.fixture && super::island_dock::mail_visible(s, id) {
                     // A card's letter is drawn over the dock, so the dock does not clip it.
                     let card = s.panel.as_deref() == Some(super::mail::CARD);
                     let covered = mail_covered(s);

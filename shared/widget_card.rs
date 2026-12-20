@@ -8,6 +8,47 @@ pub struct WidgetCard {
     pub target: String,
 }
 
+/// Additional snapshots travel with the original reply, in order. Only the
+/// quoted markdown and the same public display fields as a single row cross
+/// the wire. A source cannot contain another reply or any executable data.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WidgetSource {
+    pub card: WidgetCard,
+    pub name: String,
+    pub text: String,
+}
+
+impl WidgetSource {
+    pub const LIMIT: usize = 8;
+
+    pub fn valid_group(first: &str, additional: &[Self]) -> bool {
+        additional.is_empty()
+            || (additional.len() < Self::LIMIT
+                && first.len() + additional.iter().map(|item| item.text.len()).sum::<usize>()
+                    <= 32_000
+                && additional.iter().all(|item| {
+                    item.name.len() <= 1024
+                        && !item.name.contains(char::is_control)
+                        && !item.text.trim().is_empty()
+                        && !item.text.contains('\0')
+                        && item.card.valid_for(&item.text)
+                }))
+    }
+
+    pub fn protected(&self, contains: impl Fn(&str) -> bool) -> bool {
+        [
+            &self.text,
+            &self.name,
+            &self.card.title,
+            &self.card.meta,
+            &self.card.target,
+        ]
+        .into_iter()
+        .any(|part| contains(part))
+    }
+}
+
 impl WidgetCard {
     /// A live jump can only refer to an entire link in a quoted connector row.
     pub fn matches_row(&self, text: &str) -> bool {

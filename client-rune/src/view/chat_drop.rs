@@ -4,6 +4,7 @@ use super::{island_dock as dock, *};
 use crate::mail_operations::{MailRef, Scope};
 use rune::{Curve, Drag, Easing, Transition, Tx};
 
+#[derive(Clone)]
 pub(crate) enum Item {
     Letter(MailRef, Scope),
     File {
@@ -20,15 +21,39 @@ pub(crate) enum Item {
 }
 
 impl Item {
-    fn available(&self, s: &State) -> bool {
+    pub(super) fn included(&self, s: &State) -> bool {
+        match self {
+            Self::Letter(letter, scope) => s.mail.ui_for(&scope.island).is_some_and(|ui| {
+                ui.recent_exports.iter().any(|(source, account, file)| {
+                    source == letter
+                        && account == &scope.address
+                        && s.selected_attachments()
+                            .iter()
+                            .any(|entry| entry["id"] == *file)
+                })
+            }),
+            Self::Card {
+                card, name, quote, ..
+            } => s
+                .composition_scope()
+                .and_then(|scope| s.composition.reply(&scope.conversation))
+                .is_some_and(|q| q.includes(card, quote, name)),
+            Self::File { .. } => false,
+        }
+    }
+
+    pub(super) fn available(&self, s: &State) -> bool {
         match self {
             Self::Letter(letter, source) => {
-                s.mail.scope().as_ref() == Some(source)
+                s.mail.folder_scope(&source.island, &source.folder).as_ref() == Some(source)
                     && letter.island == source.island
                     && letter.folder == source.folder
                     && s.backend_session.or(s.fixture.then_some(0)) == Some(source.session)
-                    && !s.mail.owner_busy()
-                    && !s.mail.transfer_needs_retry
+                    && !s.mail.busy_for(&source.island)
+                    && !s
+                        .mail
+                        .ui_for(&source.island)
+                        .is_some_and(|ui| ui.transfer_needs_retry)
             }
             Self::File { .. } => s.space.session.is_some() && s.space.session == s.backend_session,
             Self::Card {
@@ -47,11 +72,16 @@ impl Item {
     }
 
     pub(crate) fn add(self, s: &mut State) {
-        if !s.ready || !self.available(s) {
+        if !s.ready || !self.available(s) || self.included(s) {
             return;
         }
         match self {
-            Self::Letter(reference, _) => mail::to_chat(s, reference),
+            Self::Letter(reference, _) => {
+                let previous = s.mail.current.clone();
+                s.mail.activate(Some(reference.island.clone()));
+                mail::to_chat(s, reference);
+                s.mail.activate(previous);
+            }
             Self::File { path, name, folder } => space::to_chat(s, &path, &name, folder),
             Self::Card {
                 name, quote, card, ..

@@ -45,6 +45,10 @@ His curves and durations can stay as they are; there is no need to force them on
 5. **Color.** Colors that stay on screen follow the usual rules: the app has a single accent color, the theme color `--ui-accent` (components don't write `--gm-iris` directly), and the website uses only its six flat color blocks. Particles and sparkles that disappear within a second may use the robot's six body colors (`#12897f`, `#f2701d`, `#25338f`, `#d9333f`, `#e0408a`, `#5a35d6`) and `--gm-success` in the app. The website still has no glow and no gradients.
 6. **Related tests pass.** Run only the affected motion/interaction tests; the full Web/e2e suite runs once per release batch. Screenshot e2e tests call `page.emulateMedia({ reducedMotion: "reduce" })` before capturing.
 
+### Native bookmark rail
+
+The glyph can travel from the retiring pane to its shelf slot for 340 ms. The keyed button stays at its actual destination and remains interactive. Match by workbench session and visible bookmark or stack, so scrolling and zoom use the measured destination. Skip the flight and preview entrance under reduced motion. A passing pointer only widens the name after the 135 ms dwell. Entering the name opens the preview.
+
 ## 4. Risk tier
 
 A PR that only adds or changes motion is **low** risk (styling) under the PR template's risk tiers: it merges automatically once the quick checks for the affected modules pass, with no manual code review and no full-repo test run per PR.

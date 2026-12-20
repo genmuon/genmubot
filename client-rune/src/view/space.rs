@@ -1626,7 +1626,7 @@ pub(crate) fn outputs(path: &str) -> bool {
     parts.next() == Some("bots") && parts.nth(1) == Some("outputs")
 }
 
-fn valid_link_path(path: &str) -> Option<String> {
+pub(super) fn valid_link_path(path: &str) -> Option<String> {
     let path = path.trim_matches('/');
     let parts: Vec<&str> = path.split('/').collect();
     if parts.is_empty() || !(matches!(parts[0], "mine" | "company" | "files") || outputs(path)) {
@@ -1844,7 +1844,7 @@ pub(crate) fn show(s: &mut State, path: &str) {
 }
 
 /// A search or recent result: the pane goes where it is and opens it.
-fn go(s: &mut State, item: &Value) {
+pub(super) fn go(s: &mut State, item: &Value) {
     let path = item["path"].as_str().unwrap_or_default();
     s.space.exit_selection();
     s.space.trail = trail_of(s, parent(path));
@@ -2344,7 +2344,19 @@ fn crumbs(s: &State, k: &Kit, name: String) -> El {
             .color(k.c.text_base)
             .ml(4.0)
             .truncate()
-            .min_w(72.0),
+            .min_w(48.0),
+    )
+    .children(
+        valid_link_path(s.space.folder())
+            .filter(|_| depth <= 1)
+            .map(|path| {
+                super::island_dock::glance::pin_button(
+                    s,
+                    k,
+                    "space-bookmark-folder",
+                    super::island_dock::glance::Destination::Folder { path },
+                )
+            }),
     )
 }
 
@@ -2353,16 +2365,18 @@ pub(super) fn crumbs_menu(s: &State) -> super::menu::Menu {
     let above = s.space.trail.len().saturating_sub(2);
     let names = std::iter::once(tr("资料空间"))
         .chain(s.space.trail[..above].iter().map(|(_, name)| name.clone()));
-    names
-        .enumerate()
-        .fold(super::menu::Menu::new(240.0), |menu, (depth, name)| {
-            menu.item(format!("space-crumb-{depth}"), name, move |s| {
-                super::panels::close(s);
-                s.space.exit_selection();
-                s.space.error = None;
-                s.space.trail.truncate(depth);
-            })
+    let mut menu = super::menu::Menu::new(240.0);
+    if let Some(path) = valid_link_path(s.space.folder()) {
+        menu = super::island_dock::glance::folder_menu(s, menu, path);
+    }
+    names.enumerate().fold(menu, |menu, (depth, name)| {
+        menu.item(format!("space-crumb-{depth}"), name, move |s| {
+            super::panels::close(s);
+            s.space.exit_selection();
+            s.space.error = None;
+            s.space.trail.truncate(depth);
         })
+    })
 }
 
 /// What the space has to say above its folder, or above the open file while its card is up.
@@ -3093,6 +3107,9 @@ fn carry(line: El, item: &Value, session: Option<u32>) -> El {
                     if super::chat_drop::finish(s, (!cancelled).then_some(at), tx) || cancelled {
                         return;
                     }
+                    if folder {
+                        super::island_dock::glance::drop_folder(s, &path, at);
+                    }
                     if !folder
                         && can_talk_about(&path)
                         && session == s.space.session
@@ -3148,6 +3165,11 @@ pub(crate) fn for_mention(
     if retry && matches!(s.space.listings.get(folder), Some(Err(_))) {
         s.space.remove_listing(folder);
     }
+    warm_folder(s, folder);
+    mention_items(s, folder)
+}
+
+pub(super) fn warm_folder(s: &mut State, folder: &str) {
     let mut asks = Vec::new();
     if !s.space.listings.contains_key(folder) {
         asks.push(Op::List(folder.to_owned()));
@@ -3160,13 +3182,26 @@ pub(crate) fn for_mention(
             s.dispatch(action);
         }
     }
-    mention_items(s, folder)
 }
 
 /// A folder as a scene has it, with no backend to list it.
 #[cfg(any(test, feature = "fixtures"))]
 pub(crate) fn scene_folder(s: &mut State, path: &str, items: Vec<Value>) {
     s.space.insert_listing(path.into(), Ok((items, false)));
+}
+
+pub(super) fn first_items(s: &State, folder: &str, limit: usize) -> Vec<Value> {
+    let Some(Ok((items, _))) = s.space.listings.get(folder) else {
+        return vec![];
+    };
+    let company = (folder.is_empty() && s.space.company == Some(true)).then(
+        || serde_json::json!({"path":"company","name":tr("公司空间"),"kind":"folder","fixed":true}),
+    );
+    company
+        .into_iter()
+        .chain(items.iter().cloned())
+        .take(limit)
+        .collect()
 }
 
 pub(crate) fn mention_items(s: &State, folder: &str) -> Option<Result<Vec<Value>, String>> {
