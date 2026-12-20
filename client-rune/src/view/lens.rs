@@ -10,6 +10,7 @@ use rune::{Drag, El, Phase, Spring, SpringPair, Transition, el};
 /// and text clear and concentrates the refraction at the rim.
 pub(crate) const GLASS: u32 = 20;
 pub(crate) const NAV_GLASS: u32 = 21;
+const NAV_HEIGHT: f32 = 1.24;
 
 /// The tab under the pointer, held.
 #[derive(Clone, Debug, PartialEq)]
@@ -25,8 +26,10 @@ pub(crate) struct Held {
 enum Track {
     /// The tab's middle plus pointer travel in window points.
     Row(f32),
-    /// Follow visible pages, skipping section headings, actions and gaps.
+    /// Follow visible pages, bridging the small gaps between rows.
     Column,
+    /// Over a heading or outside the column. The press still owns the highlight.
+    OffPage,
 }
 
 type Choose = Rc<dyn Fn(&mut State)>;
@@ -78,7 +81,9 @@ pub(crate) fn begin(s: &State, window: Option<&str>) {
         {
             match held.track {
                 Track::Row(_) => tabs.lifted = tabs.row_of(&held.key, held.rect),
-                Track::Column => tabs.column = Some(nav_scope(&held.key).to_owned()),
+                Track::Column | Track::OffPage => {
+                    tabs.column = Some(nav_scope(&held.key).to_owned())
+                }
             }
         }
         tabs.rects.retain(|k, _| tabs.choices.contains_key(k));
@@ -164,15 +169,33 @@ fn drag_page(s: &mut State, d: &mut Drag, tx: &mut rune::Tx, key: &Rc<str>) {
                 }
                 return;
             }
-            if let Some(active) = &s.lens
-                && active.window == window
-                && active.key == *held
-                && target.is_some_and(|(rect, _)| active.rect == rect)
-            {
+            // Missing a row is not a release. Keep the last glass over a
+            // narrow seam, and hide only the glass over a larger interruption.
+            let active = s
+                .lens
+                .as_mut()
+                .filter(|l| l.window == window && l.key == *held);
+            let Some((rect, _)) = target else {
+                if let Some(lens) = active
+                    && lens.track == Track::Column
+                {
+                    let [left, top, w, h] = lens.rect;
+                    let over_rim = (left..=left + w).contains(&x)
+                        && (y - top - h * 0.5).abs() <= h * NAV_HEIGHT * 0.5;
+                    if !over_rim {
+                        lens.track = Track::OffPage;
+                        tx.animated();
+                        return;
+                    }
+                }
+                tx.live_only();
+                return;
+            };
+            if active.is_some_and(|l| l.track == Track::Column && l.rect == rect) {
                 tx.live_only();
                 return;
             }
-            s.lens = target.map(|(rect, _)| Held {
+            s.lens = Some(Held {
                 window,
                 key: held.to_string(),
                 track: Track::Column,
@@ -324,8 +347,9 @@ pub(crate) fn glass(s: &State, k: &rune_kit::Kit, origin: [f32; 2], zoom: f32) -
                 return None;
             }
             // Leave room for the rim inside the column's 8pt padding.
-            (x + w * 0.5, w + h * 0.25, h * 1.24, 0.94)
+            (x + w * 0.5, w + h * 0.25, h * NAV_HEIGHT, 0.94)
         }
+        Track::OffPage => return None,
     };
     let left = middle - width * 0.5;
     let top = y + h * 0.5 - height * 0.5;
@@ -335,9 +359,10 @@ pub(crate) fn glass(s: &State, k: &rune_kit::Kit, origin: [f32; 2], zoom: f32) -
         .size(width / zoom, height / zoom)
         .radius(crate::theme::radius::PILL);
     let glass = if crate::theme::uses_glass(s) {
-        let id = match held.track {
-            Track::Row(_) => GLASS,
-            Track::Column => NAV_GLASS,
+        let id = if held.track == Track::Column {
+            NAV_GLASS
+        } else {
+            GLASS
         };
         crate::liquid::slot(glass, id, crate::liquid::Weight::Pill, 0.0)
     } else {
@@ -355,9 +380,10 @@ pub(crate) fn glass(s: &State, k: &rune_kit::Kit, origin: [f32; 2], zoom: f32) -
         .fade_last(0.01)
         .springs(SpringPair::with_exit_ratio(spring, 0.6));
     lift.insertion.opacity = 1.0;
-    let travel = match held.track {
-        Track::Column => Spring::from_motion(0.16, 0.08),
-        Track::Row(_) => spring,
+    let travel = if held.track == Track::Column {
+        Spring::from_motion(0.16, 0.08)
+    } else {
+        spring
     };
     Some(glass.inert().motion(travel).transition(lift).a11y_hidden())
 }

@@ -1053,6 +1053,13 @@ mod tests {
                 assert!((r[1] + r[3] * 0.5 - y).abs() < 2.);
                 assert!(r[3] > w.presented("settings-settings").unwrap().0[3]);
                 assert!(w.find("selection-nav-settings").is_none());
+                // Even a pause exactly between pages keeps the same lens.
+                w.pointer_move(x, (y + py) * 0.5);
+                w.frame(0.);
+                w.settle_all();
+                w.frame(0.);
+                assert_eq!(w.presented("tab-lens").unwrap().0, r);
+                assert!(w.presented("selection-nav-settings").is_none());
                 w.pointer_move(px, py);
                 w.frame(0.);
                 w.settle_all();
@@ -1079,11 +1086,17 @@ mod tests {
                 let (off_x, off_y) = w.find("glass-mode-solid").unwrap();
                 w.pointer_down(x, y);
                 w.pointer_move(off_x, off_y);
+                w.frame(0.);
+                w.settle_all();
+                w.frame(0.);
+                assert!(w.presented("tab-lens").is_none());
+                assert!(w.presented("selection-nav-settings").is_none());
                 w.pointer_up(off_x, off_y);
                 w.frame(0.);
                 assert_eq!(w.state.panel.as_deref(), Some("appearance"));
                 assert_eq!(w.state.glass_mode, mode);
                 assert!(w.state.lens.is_none());
+                assert!(w.presented("selection-nav-settings").is_some());
             })
             .unwrap();
         }
