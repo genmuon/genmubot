@@ -702,6 +702,13 @@ impl Toggle {
             // Liquid Glass UI: the knob settles white on either side.
             .fill(Color::WHITE)
             .motion(crate::view::parts::fast());
+        // A solid theme can use white for the active track. Keep the thumb
+        // white and outline it only when its edge would otherwise disappear.
+        let knob = if self.on && contrast(accent, Color::WHITE) < 3. {
+            knob.border(1., accent.mix(Color::BLACK, 0.8))
+        } else {
+            knob
+        };
         let control = track
             .key("control")
             .size(36.0, 22.0)
@@ -2525,6 +2532,42 @@ mod tests {
                 .iter()
                 .any(|i| i.params[1] == rune::render::KIND_EFFECT)
         );
+    }
+
+    #[test]
+    fn reply_card_switch_keeps_a_white_thumb_visible_on_pale_tracks() {
+        fn view(_: &State, _: &mut Cx<State>) -> El {
+            let mut k = kit(true);
+            col().children(
+                [Color::WHITE, c("#98d7ec"), c("#30355d")]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, ink)| {
+                        k.c.bg_accent = ink;
+                        Toggle::new(true)
+                            .hide_label()
+                            .build(&k)
+                            .key(format!("switch-{i}"))
+                    }),
+            )
+        }
+        let mut rt = Runtime::new(State::default(), view, (320., 240.), Env::new(true, 1.));
+        rt.frame(0.);
+        let elements = rt.elements();
+        let thumbs: Vec<_> = elements
+            .iter()
+            .filter(|e| e.key.as_deref() == Some("thumb"))
+            .collect();
+        assert_eq!(thumbs.len(), 3);
+        for (i, thumb) in thumbs.iter().enumerate() {
+            assert_eq!(thumb.fill, Color::WHITE);
+            let track = elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some("control") && thumb.path.starts_with(&e.path))
+                .unwrap();
+            assert!(contrast(thumb.border_color.unwrap_or(thumb.fill), track.fill) >= 3.);
+            assert_eq!(thumb.border_color.is_some(), i < 2);
+        }
     }
 
     #[test]

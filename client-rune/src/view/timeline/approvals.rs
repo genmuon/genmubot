@@ -138,30 +138,43 @@ fn rows(name: &str, value: &Value, depth: usize, out: &mut Vec<(usize, String, S
     }
 }
 
-/// The rows in a well that scrolls past 260.
+fn fact(k: &Kit, depth: usize, name: String, said: String) -> El {
+    panels::settings_line()
+        .py(4.)
+        .pl(10. + depth.min(4) as f32 * 12.)
+        .gaps(2., 8.)
+        .flex_wrap()
+        .child(
+            text(name)
+                .font(panels::general::label_font(k))
+                .color(k.c.text_base)
+                .wrap_anywhere()
+                .shrink(),
+        )
+        .child(
+            copy(said, k)
+                .selectable(true)
+                .grow(1.)
+                .shrink()
+                .align(rune::Align::End),
+        )
+}
+
+/// Reuse the settings rows and keep the whole redacted payload scrollable.
 fn facts(rows: Vec<(usize, String, String)>, k: &Kit) -> El {
-    let well = col()
+    let lines = rows
+        .into_iter()
+        .map(|(depth, name, said)| fact(k, depth, name, said))
+        .collect();
+    let list = panels::list(k, lines)
         .key("approval-payload")
         .w_full()
-        .min_w(0.0)
-        .max_h(260.0)
+        .min_w(0.)
+        .max_h(260.)
         .scroll(ScrollSpec {
             stick_bottom: false,
-        })
-        .px(10.0)
-        .py(8.0)
-        .gap(4.0)
-        .radius(crate::theme::radius::MD)
-        .fill(crate::theme::well_fill(k))
-        .box_shadow(crate::theme::well_shade(k))
-        .children(rows.into_iter().map(|(depth, name, said)| {
-            row()
-                .gap(8.0)
-                .pl(depth as f32 * 12.0)
-                .child(label(name, k).max_w(160.0))
-                .child(copy(said, k).selectable(true).grow(1.0).min_w(0.0))
-        }));
-    crate::view::parts::bare_scrollbar(k, well)
+        });
+    crate::view::parts::bare_scrollbar(k, list)
 }
 
 /// Parse only: no browser, resource loading or active links in an approval.
@@ -352,7 +365,8 @@ pub(super) fn editing(s: &State, id: &str) -> bool {
 
 /// Every value a request carries in its query and body, each with its JSON pointer and its name
 /// in words, where it goes first.
-fn leaves(request: &Value) -> Vec<(String, String, Value)> {
+fn leaves(action: &Value) -> Vec<(String, String, Value)> {
+    let request = &action["request"];
     fn walk(at: String, name: String, value: &Value, out: &mut Vec<(String, String, Value)>) {
         let inner = |key: &str| {
             let key = key.replace('_', " ");
@@ -392,6 +406,10 @@ fn leaves(request: &Value) -> Vec<(String, String, Value)> {
             walk("/body".into(), String::new(), body, &mut out)
         }
         body => out.push(("/body".into(), tr("内容"), body.clone())),
+    }
+    // The decoded letter is the source of truth in both views.
+    if action.get("gmail_preview").is_some() {
+        out.retain(|(at, _, _)| at != "/body/raw");
     }
     out
 }
@@ -433,7 +451,8 @@ fn can_edit(s: &State, action: &Value) -> bool {
         && ["POST", "PUT", "PATCH", "DELETE", "TOOL"].contains(&value(&action["request"], "method"))
         && action["status"] == "pending"
         && action["request"].is_object()
-        && leaves(&action["request"])
+        && approve_ready(s, action)
+        && leaves(action)
             .iter()
             .any(|(at, _, value)| editable(action, at, value))
 }
@@ -441,7 +460,7 @@ fn can_edit(s: &State, action: &Value) -> bool {
 /// What the owner changed, as `{at, value}`. `None` while a number does not read as one.
 fn changes(s: &State, action: &Value, id: &str) -> Option<Vec<Value>> {
     let mut changed = Vec::new();
-    for (at, _, was) in leaves(&action["request"]) {
+    for (at, _, was) in leaves(action) {
         if !editable(action, &at, &was) {
             continue;
         }
@@ -465,12 +484,9 @@ fn changes(s: &State, action: &Value, id: &str) -> Option<Vec<Value>> {
 fn editor(s: &State, action: &Value, k: &Kit) -> El {
     let id = value(action, "id").to_owned();
     let disabled = !s.ready || s.busy;
-    let mut fields = col().w_full().min_w(0.0).gap(6.0).key("approval-editor");
+    let mut fields = Vec::new();
     let shown = place(&action["request"]);
-    if !shown.is_empty() {
-        fields = fields.child(facts(shown, k));
-    }
-    for (at, name, was) in leaves(&action["request"]) {
+    for (at, name, was) in leaves(action) {
         let key = format!("{}{at}", editing_key(&id));
         let field = if !editable(action, &at, &was) {
             let mut said = Vec::new();
@@ -484,37 +500,37 @@ fn editor(s: &State, action: &Value, k: &Kit) -> El {
             } else {
                 said
             };
-            row()
-                .gap(8.0)
-                .child(label(name, k).max_w(160.0))
-                .child(copy(said, k).grow(1.0).min_w(0.0))
-                .key(format!("approval-fixed-{at}"))
+            fact(k, 0, name, said).key(format!("approval-fixed-{at}"))
         } else if was.is_boolean() {
             let yes = s.edit(&key).text == "true";
             let flip = key.clone();
-            row()
-                .gap(8.0)
-                .center_y()
-                .child(label(name, k).max_w(160.0))
-                .child(
-                    crate::theme::Button::new(tr(if yes { "是" } else { "否" }))
-                        .variant(ButtonVariant::Neutral)
-                        .disabled(disabled)
-                        .on_press(move |s: &mut State| {
-                            let yes = s.edit(&flip).text == "true";
-                            *s.edit_mut(&flip) =
-                                rune::TextEdit::new(if yes { "false" } else { "true" });
-                        })
-                        .build(k),
-                )
+            crate::theme::Toggle::new(yes)
+                .label(name)
+                .disabled(disabled)
+                .on_toggle(move |s: &mut State| {
+                    let yes = s.edit(&flip).text == "true";
+                    *s.edit_mut(&flip) = rune::TextEdit::new(if yes { "false" } else { "true" });
+                })
+                .build(k)
+                .w_full()
+                .min_h(32.)
+                .px(10.)
+                .py(4.)
                 .key(format!("approval-field-{at}"))
         } else {
             let (bind, line) = (key.clone(), key.clone());
             col()
                 .w_full()
-                .min_w(0.0)
-                .gap(2.0)
-                .child(label(name.clone(), k))
+                .min_w(0.)
+                .px(10.)
+                .py(4.)
+                .gap(4.)
+                .child(
+                    text(name.clone())
+                        .font(panels::general::label_font(k))
+                        .color(k.c.text_base)
+                        .wrap_anywhere(),
+                )
                 .child(
                     rune_kit::TextArea::new(&s.edit(&key))
                         .label(name)
@@ -535,9 +551,15 @@ fn editor(s: &State, action: &Value, k: &Kit) -> El {
                 )
                 .key(format!("approval-field-{at}"))
         };
-        fields = fields.child(field);
+        fields.push(field);
     }
-    fields
+    col()
+        .w_full()
+        .min_w(0.)
+        .gap(8.)
+        .key("approval-editor")
+        .children((!shown.is_empty()).then(|| facts(shown, k)))
+        .children((!fields.is_empty()).then(|| panels::list(k, fields)))
 }
 
 struct DetailRows<'a> {
@@ -850,13 +872,25 @@ pub(super) fn details(s: &State, action: &Value, k: &Kit) -> Parts {
         );
     }
     if let Some(card) = s.hooks.decorators().approval_card(action) {
+        let mut fields = Vec::new();
         for line in card.lines {
+            if !line.danger
+                && let Some(name) = line.label
+            {
+                fields.push(fact(k, 0, name, line.text).key(line.key));
+                continue;
+            }
+            if !fields.is_empty() {
+                rows.push(panels::list(k, std::mem::take(&mut fields)));
+            }
             if line.danger {
-                rows.body
-                    .push(super::super::notice::danger(k, line.text).key(line.key));
+                rows.push(super::super::notice::danger(k, line.text).key(line.key));
             } else {
                 rows.line(line.key, line.text);
             }
+        }
+        if !fields.is_empty() {
+            rows.push(panels::list(k, fields));
         }
         return rows.company_parts(card.title, &card.detail_key, card.detail);
     }
@@ -899,6 +933,9 @@ pub(super) fn details(s: &State, action: &Value, k: &Kit) -> Parts {
         Some(label(doing(method, path), k).key("approval-target"))
     };
     if editing(s, value(action, "id")) && can_edit(s, action) {
+        if let Some(preview) = action.get("gmail_preview") {
+            rows.push(gmail(preview, k));
+        }
         rows.push(editor(s, action, k));
         return rows.brand_parts(id, title, detail);
     }
@@ -1070,7 +1107,7 @@ pub(super) fn buttons(
                 .variant(ButtonVariant::Neutral)
                 .disabled(disabled)
                 .on_press(move |s: &mut State| {
-                    for (at, _, was) in leaves(&action["request"]) {
+                    for (at, _, was) in leaves(&action) {
                         if editable(&action, &at, &was) {
                             *s.edit_mut(&format!("{start}{at}")) = rune::TextEdit::new(typed(&was));
                         }

@@ -320,7 +320,7 @@ fn an_approval_says_what_it_asks_in_words_and_never_in_code() {
             ],
         ),
     ] {
-        let rt = runtime(action);
+        let mut rt = runtime(action);
         assert!(
             rt.elements().iter().all(|item| !item
                 .key
@@ -328,7 +328,17 @@ fn an_approval_says_what_it_asks_in_words_and_never_in_code() {
                 .unwrap_or_default()
                 .starts_with("code-"))
         );
-        let card = words(&rt, "action-a");
+        let mut card = words(&rt, "action-a");
+        // The last array entry can lie below the scrollable list's viewport.
+        if let Some((x, y)) = rt.find("approval-payload") {
+            let before = rt.find("approve-a");
+            rt.wheel(x, y, -900.);
+            rt.frame(0.);
+            rt.settle_all();
+            rt.frame(0.);
+            assert_eq!(rt.find("approve-a"), before);
+            card.extend(words(&rt, "approval-payload"));
+        }
         for one in said {
             assert!(card.iter().any(|line| line == one), "{one}: {card:?}");
         }
@@ -358,18 +368,22 @@ fn decorator_approval_card_formats_gates_readiness_and_binds_payload_hash() {
                 return None;
             }
             let ready = action["request"]["body"]["complete"] == true;
-            let mut lines = vec![ApprovalCardLine::new("custom-field-title", "记录名称 示例")];
+            let mut lines = vec![
+                ApprovalCardLine::field("custom-field-title", "Record name", "Example"),
+                ApprovalCardLine::new("custom-note", "Pending review after submission"),
+                ApprovalCardLine::field("custom-field-time", "Time", "12:00"),
+            ];
             if !ready {
                 lines.push(ApprovalCardLine::danger(
                     "custom-record-unavailable",
-                    "无法读取内容，请重试。",
+                    "Could not read the record. Try again.",
                 ));
             }
             let hash = action["payload_hash"].as_str().unwrap_or_default();
             Some(ApprovalCard {
-                title: "自定义记录".into(),
+                title: "Custom record".into(),
                 detail_key: "approval-custom-record".into(),
-                detail: "修改 #27".into(),
+                detail: "Edit #27".into(),
                 lines,
                 ready,
                 payload_hash: Some(format!("custom-record:{hash}")),
@@ -408,7 +422,13 @@ fn decorator_approval_card_formats_gates_readiness_and_binds_payload_hash() {
     assert!(approve_ready(&state_with_hooks(), &ready_action));
     let mut rt = runtime_in(state_with_hooks(), ready_action);
     let card = words(&rt, "action-a");
-    for expected in ["自定义记录", "修改 #27", "记录名称 示例"] {
+    assert_eq!(words(&rt, "custom-field-title"), ["Record name", "Example"]);
+    assert_eq!(words(&rt, "custom-field-time"), ["Time", "12:00"]);
+    for expected in [
+        "Custom record",
+        "Edit #27",
+        "Pending review after submission",
+    ] {
         assert!(
             card.iter().any(|line| line == expected),
             "{expected}: {card:?}"
@@ -508,6 +528,18 @@ fn a_gmail_send_keeps_the_actual_account_place_and_query() {
     ] {
         assert!(card.iter().any(|line| line == said), "missing {said}");
     }
+    edit(&mut rt, "a");
+    assert!(rt.find("approval-gmail-message").is_some());
+    assert!(rt.find("approval-field-/body/threadId").is_some());
+    assert!(rt.find("approval-field-/body/raw").is_none());
+    assert!(
+        !rt.elements()
+            .iter()
+            .any(|e| e.text.as_deref() == Some("RnJvbTo"))
+    );
+    tap(&mut rt, "edit-cancel-a");
+    rt.settle_all();
+    rt.frame(0.);
     tap(&mut rt, "approve-a");
     assert!(matches!(rt.state.actions.as_slice(),
             [Action::Approve { id, payload_hash, allow: true, .. }]
@@ -1075,16 +1107,24 @@ fn a_write_changes_in_place_and_runs_as_changed() {
     edit(&mut rt, "p");
     assert!(rt.find("approval-editor").is_some());
     assert!(rt.find("approval-field-/body/title").is_some());
-    assert!(rt.find("approval-field-/body/draft").is_some());
+    let switch = "approval-field-/body/draft";
+    assert_eq!(words(&rt, switch), ["draft"]);
+    let field = rt
+        .elements()
+        .into_iter()
+        .find(|el| el.key.as_deref() == Some(switch))
+        .unwrap();
+    assert!(field.rect[3] >= 32.);
     // Too long to lay out: shown as it is, never a field.
     assert!(rt.find("approval-fixed-/body/x_file").is_some());
     assert!(rt.find("approval-field-/body/x_file").is_none());
     assert!(rt.find("approve-p").is_none());
     rt.update(|s, _| {
         *s.edit_mut("approval-edit-p/body/title") = rune::TextEdit::new("新标题");
-        *s.edit_mut("approval-edit-p/body/draft") = rune::TextEdit::new("true");
     });
     rt.frame(0.0);
+    tap(&mut rt, switch);
+    assert_eq!(rt.state.edit("approval-edit-p/body/draft").text, "true");
     tap(&mut rt, "edit-approve-p");
     let [
         Action::ApproveEdited {
@@ -1202,9 +1242,10 @@ fn a_report_card_lists_what_goes_and_sends_only_on_the_owners_word() {
 fn malformed_gmail_can_be_rejected_but_cannot_authorize_unreadable_mail() {
     let mut rt = runtime(
         json!({"id":"g","connector":"gmail","status":"pending","payload_hash":"h",
-            "gmail_preview":null,"request":{"method":"POST","path":"/users/me/messages/send","body":{}}}),
+            "gmail_preview":null,"request":{"method":"POST","path":"/users/me/messages/send","body":{"threadId":"t1"}}}),
     );
     assert!(rt.find("approval-gmail-unavailable").is_some());
+    assert!(rt.find("edit-g").is_none());
     tap(&mut rt, "approve-g");
     assert!(rt.state.actions.is_empty());
     tap(&mut rt, "reject-g");

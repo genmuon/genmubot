@@ -2215,17 +2215,160 @@ fn reply_row_keeps_notes_dates_and_totals_separate() {
 
 #[test]
 fn reply_card_icon_stays_with_its_text_in_a_narrow_column() {
+    for (kind, caption) in [
+        ("columns", "All checks passed"),
+        (
+            "spread",
+            "All checks passed. You can now view or download the report for the entire period.",
+        ),
+    ] {
+        let mut s = state();
+        let parts = json!({"t":kind,"c":[{"t":"icon","p":{"name":"check"}},
+        {"t":"text","p":{"value":caption}}]});
+        s.messages[0]["text"] = json!(format!("```genmubot-card\n{parts}\n```"));
+        let rt = runtime(s, (320., 640.));
+        let icon = rect(&rt, &answer_key(&rt, "widget-icon-"));
+        let label = words_rect(&rt, caption);
+        assert!(
+            label[0] > icon[0] && label[1] < icon[1] + icon[3],
+            "{icon:?} {label:?}"
+        );
+        let [x, _, w, _] = rect(&rt, &answer_key(&rt, &format!("widget-{kind}-")));
+        assert!(label[0] + label[2] <= x + w + 0.5);
+    }
+}
+
+#[test]
+fn reply_card_long_labels_and_sources_remain_readable() {
+    let title = "Projected monthly spend across all channels";
+    let source =
+        "Based on completed orders in the previous reporting period at the settlement rate.";
+    let label = "Total after tax";
+    let value = "12,345,678,901.00 USD";
+    let card = json!({"t":"card","p":{"title":title,"source":source},"c":[
+        {"t":"slider","p":{"key":"rate","label":"Rate","value":20}},
+        {"t":"stat","p":{"label":label,"value":value}},
+        {"t":"button","p":{"action":"reset"}}
+    ]});
+    for width in [320., 390., 1280.] {
+        let mut s = state();
+        s.messages[0]["text"] = json!(format!("```genmubot-card\n{card}\n```"));
+        let rt = runtime(s, (width, 1000.));
+        let elements = rt.elements();
+        for text in [title, source, label, value] {
+            let e = elements
+                .iter()
+                .find(|e| e.text.as_deref() == Some(text))
+                .unwrap();
+            assert!(!e.text_cut, "{width} {text}");
+        }
+        let name = words_rect(&rt, label);
+        let amount = words_rect(&rt, value);
+        assert!(name[3] <= 24., "{name:?}");
+        if width == 320. {
+            assert!(amount[1] >= name[1] + name[3] - 0.5);
+        } else if width == 1280. {
+            assert!((amount[1] - name[1]).abs() < 0.5);
+        }
+    }
+}
+
+#[test]
+fn reply_card_summary_rows_follow_the_settings_list() {
+    let card = json!({"t":"card","p":{"title":"Overview"},"c":[
+        {"t":"grid","c":[
+            {"t":"stat","p":{"label":"Current","value":"240"}},
+            {"t":"stat","p":{"label":"Target","value":"300"}}]},
+        {"t":"pairs","p":{"items":[["Count",2],["Range","Two weeks"]]}}
+    ]});
+    for width in [320., 1280.] {
+        let mut s = state();
+        s.messages[0]["text"] = json!(format!("```genmubot-card\n{card}\n```"));
+        let rt = runtime(s, (width, 950.));
+        let [x, _, w, _] = rect(&rt, &answer_key(&rt, "widget-card-reply-"));
+        let mut last = 0.;
+        for (label, value) in [
+            ("Current", "240"),
+            ("Target", "300"),
+            ("Count", "2"),
+            ("Range", "Two weeks"),
+        ] {
+            let a = words_rect(&rt, label);
+            let b = words_rect(&rt, value);
+            assert!((a[0] - x - 10.).abs() < 0.5, "{label} {a:?} {x}");
+            assert!(a[1] >= last + 31.5, "{label} {a:?}");
+            assert!((b[0] + b[2] - x - w + 10.).abs() < 0.5, "{value} {b:?}");
+            assert!((a[1] + a[3] * 0.5 - b[1] - b[3] * 0.5).abs() < 0.5);
+            last = a[1];
+        }
+    }
+}
+
+#[test]
+fn reply_card_missing_and_single_samples_do_not_leave_empty_plots() {
+    for values in [vec![], vec![28]] {
+        let mut s = state();
+        let chart = json!({"values":values,"labels":["Wednesday"]});
+        let card = json!({"t":"card","p":{"title":"Report"},"c":[
+            {"t":"line","p":chart},{"t":"bars","p":chart}
+        ]});
+        s.messages[0]["text"] = json!(format!("```genmubot-card\n{card}\n```"));
+        let rt = runtime(s, (320., 980.));
+        for prefix in ["widget-line-", "widget-bars-"] {
+            let chart = rect(&rt, &answer_key(&rt, prefix));
+            assert!(chart[3] <= 40.5, "{chart:?}");
+            if !values.is_empty() {
+                assert!(
+                    rt.elements()
+                        .iter()
+                        .any(|e| e.path.contains(prefix) && e.text.as_deref() == Some("28"))
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn reply_card_zero_bars_are_observations_not_missing_data() {
     let mut s = state();
-    let parts = json!({"t":"columns","c":[{"t":"icon","p":{"name":"check"}},
-        {"t":"text","p":{"value":"All checks passed"}}]});
-    s.messages[0]["text"] = json!(format!("```genmubot-card\n{parts}\n```"));
-    let rt = runtime(s, (320., 640.));
-    let icon = rect(&rt, &answer_key(&rt, "widget-icon-"));
-    let label = words_rect(&rt, "All checks passed");
-    assert!(
-        label[0] > icon[0] && label[1] < icon[1] + icon[3],
-        "{icon:?} {label:?}"
-    );
+    let card = json!({"t":"bars","p":{"values":[0,0,0],"labels":["A","B","C"]}});
+    s.messages[0]["text"] = json!(format!("```genmubot-card\n{card}\n```"));
+    let rt = runtime(s, (320., 800.));
+    let zeros = rt
+        .elements()
+        .into_iter()
+        .filter(|e| e.path.contains("widget-bars-") && e.text.as_deref() == Some("0"))
+        .count();
+    assert_eq!(zeros, 3);
+}
+
+#[test]
+fn reply_card_uneven_lines_keep_single_points_and_exact_hover_values() {
+    let card = json!({"t":"line","p":{
+        "values":[[0.0001,0.0002,0.0003],[-0.0004],[0.0006,0.0005]],
+        "labels":["A","B","C"]
+    }});
+    let mut s = state();
+    s.messages[0]["text"] = json!(format!("```genmubot-card\n{card}\n```"));
+    let mut rt = runtime(s, (320., 800.));
+    let key = answer_key(&rt, "widget-line-");
+    let [x, y, w, _] = rect(&rt, &key);
+    for (frac, values) in [
+        (0.1, "A: 0.0001 / -0.0004 / 0.0006"),
+        (0.7, "B: 0.0002 / 0.0005"),
+        (0.9, "C: 0.0003"),
+    ] {
+        rt.pointer_move(x + frac * w, y + 12.);
+        settle_rt(&mut rt);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some(values)),
+            "{values}"
+        );
+    }
+    let dot = rect(&rt, &format!("{key}-sample-1"));
+    assert!((dot[0] - x).abs() < 0.5 && dot[2] == dot[3] && dot[2] > 0.);
 }
 
 #[test]
@@ -2377,6 +2520,60 @@ fn reply_card_ticked_option_is_not_struck_out_like_a_finished_item() {
 }
 
 #[test]
+fn reply_card_buttons_share_one_row_and_copy_does_not_move_the_primary() {
+    let copy = json!({"t":"button","p":{"action":"copy"}});
+    let pull = json!({"t":"button","p":{"action":"github","repo":"example/app","number":1}});
+    let mail = json!({"t":"button","p":{"action":"mail","mailbox":"example","address":"person@example.com","folder":"Inbox","id":"14"}});
+    for (first, dev) in [(&copy, true), (&pull, false), (&pull, true)] {
+        let card = json!({"t":"card","p":{"title":"Actions"},"c":[
+            {"t":"columns","c":[first,{"t":"spacer"},mail]}
+        ]});
+        let mut s = state();
+        s.developer = dev;
+        s.messages[0]["text"] = json!(format!("```genmubot-card\n{card}\n```"));
+        let mut rt = runtime(s, (320., 820.));
+        let elements = rt.elements();
+        let buttons: Vec<_> = elements
+            .iter()
+            .filter(|e| {
+                e.key
+                    .as_deref()
+                    .is_some_and(|k| k.starts_with("widget-button-"))
+            })
+            .collect();
+        assert_eq!(buttons.len(), if dev { 2 } else { 1 });
+        assert_eq!(buttons.iter().filter(|b| b.fill.a == 1.).count(), 1);
+        if first == &copy {
+            let [a, b, w, _] = buttons[0].rect;
+            let [x, y, ..] = buttons[1].rect;
+            assert!((b - y).abs() < 0.5 && x >= a + w + 7.5);
+            rt.tap_key(buttons[0].key.as_deref().unwrap());
+            settle_rt(&mut rt);
+            assert_eq!(
+                rect(&rt, buttons[1].key.as_deref().unwrap()),
+                buttons[1].rect
+            );
+        }
+    }
+}
+
+#[test]
+fn reply_card_inline_switch_has_a_full_hit_target_and_the_hidden_action_costs_no_space() {
+    let mut s = state();
+    s.developer = false;
+    let card = json!({"t":"rows","c":[
+        {"t":"row","p":{"title":"Publish"},"c":[
+            {"t":"button","p":{"action":"github","repo":"o/r","number":1}}]},
+        {"t":"row","p":{"title":"Notify"},"c":[
+            {"t":"toggle","p":{"key":"notice","label":"Notify"}}]}
+    ]});
+    s.messages[0]["text"] = json!(format!("```genmubot-card\n{card}\n```"));
+    let rt = runtime(s, (320., 800.));
+    assert_eq!(rect(&rt, &answer_key(&rt, "widget-row-"))[3], 32.);
+    assert!(rect(&rt, &answer_key(&rt, "widget-toggle-"))[3] >= 32.);
+}
+
+#[test]
 fn reply_card_button_for_developers_takes_no_place_in_normal_mode() {
     let slider = r#"{"t":"slider","p":{"key":"n","min":0,"max":10}}"#;
     let pull = r#"{"t":"button","p":{"action":"github","repo":"genmuon/genmubot","number":1}}"#;
@@ -2400,6 +2597,14 @@ fn reply_card_button_for_developers_takes_no_place_in_normal_mode() {
     assert_eq!(alone.len(), 1);
     assert_eq!(hidden, alone);
     assert_eq!(buttons(format!("[{slider},{pull}]"), true).len(), 2);
+    // The container of a hidden action must not split the settings list.
+    for container in ["columns", "grid", "spread", "stack"] {
+        let grouped = format!(
+            r#"[{slider},{{"t":"{container}","c":[{pull}]}},{{"t":"text","p":{{"value":"End"}}}}]"#
+        );
+        let base = format!(r#"[{slider},{{"t":"text","p":{{"value":"End"}}}}]"#);
+        assert_eq!(buttons(grouped, false), buttons(base, false), "{container}");
+    }
     // Beside another button in a row of its own, it leaves no gap either.
     let copy = r#"{"t":"button","p":{"action":"copy"}}"#;
     let row = |parts: String| format!(r#"[{{"t":"columns","c":[{parts}]}}]"#);
@@ -2526,6 +2731,38 @@ fn reply_card_cut_short_keeps_its_parts_and_says_so() {
     });
     rt.frame(0.016);
     assert!(rt.shows("Budget") && rt.shows(&crate::view::tr("卡片没能显示")));
+}
+
+#[test]
+fn reply_card_pane_shares_the_heading_but_keeps_its_source_and_subheadings() {
+    let card = json!({"t":"card","p":{"title":"Budget","source":"Signed orders","hero":"120 USD"},
+        "c":[{"t":"card","p":{"title":"Region"},"c":[{"t":"stat","p":{"label":"Tokyo","value":"102"}}]}]});
+    for name in ["Budget", "My projection"] {
+        let mut s = state();
+        let bot = s.selected.clone().unwrap();
+        s.replies = crate::view::widget::Replies::restore(&json!({"pins":[
+            {"kind":"reply","id":"reply-total","name":name,"source":card.to_string(),"chat_id":bot,"bot_id":bot}
+        ]}));
+        crate::view::island_dock::show(&mut s, "reply-total");
+        let rt = runtime(s, (1440., 760.));
+        let all = rt.elements();
+        for word in [
+            name,
+            "Budget",
+            "Region",
+            "Signed orders",
+            "120 USD",
+            "Tokyo",
+        ] {
+            let count = all
+                .iter()
+                .filter(|e| {
+                    e.path.contains("island-pane-reply-total") && e.text.as_deref() == Some(word)
+                })
+                .count();
+            assert_eq!(count, 1, "{name}: {word}");
+        }
+    }
 }
 
 #[test]

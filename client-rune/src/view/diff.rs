@@ -2,6 +2,7 @@
 use super::*;
 use std::cell::RefCell;
 use std::collections::HashSet;
+use std::ops::Range;
 use std::sync::Arc;
 
 /// A diff longer than this shows its start; the whole one is in the file.
@@ -123,46 +124,47 @@ pub(super) fn parse_cached(patch: &str) -> Arc<ParsedDiff> {
     DIFF_CACHE.with(|cache| cache.borrow_mut().get_or_parse(patch))
 }
 
-/// `@@ -a,b +c,d @@`: where the hunk starts on the old side and on the new.
-fn parse_hunk(line: &str) -> Option<(u32, u32)> {
+/// Only the lines covered by a hunk have file positions. A later file header
+/// can start with exactly the same characters as an edit inside the hunk.
+fn parse_hunk(line: &str) -> Option<(Range<u32>, Range<u32>)> {
     let mut sides = line.strip_prefix("@@ -")?.split_whitespace();
-    let start = |side: &str| side.split(',').next()?.parse().ok();
+    let range = |side: &str| {
+        let (first, count) = side.split_once(',').unwrap_or((side, "1"));
+        let first: u32 = first.parse().ok()?;
+        Some(first.max(1)..first.saturating_add(count.parse().ok()?))
+    };
     Some((
-        start(sides.next()?)?,
-        start(sides.next()?.strip_prefix('+')?)?,
+        range(sides.next()?)?,
+        range(sides.next()?.strip_prefix('+')?)?,
     ))
 }
 
 pub(super) fn parse(patch: &str) -> (Vec<DiffLine<'_>>, bool) {
-    let (mut old, mut new) = (0u32, 0u32);
+    // Small reply snippets can contain just the edited lines, without headers.
+    let unified = patch
+        .lines()
+        .take(MAX_LINES)
+        .any(|s| s.starts_with("@@ -") || s.starts_with("diff --git ") || s.starts_with("--- "));
+    let mut old = if unified { 0..0 } else { 1..u32::MAX };
+    let mut new = old.clone();
     let mut out = Vec::new();
     for (idx, raw) in patch.lines().enumerate() {
         if idx >= MAX_LINES {
             return (out, true);
         }
-        let (old_num, new_num, comment_target) = match raw.as_bytes().first() {
+        let (old_num, new_num) = match raw.as_bytes().first() {
             Some(b'@') => {
-                (old, new) = parse_hunk(raw).unwrap_or((old, new));
-                (None, None, None)
+                (old, new) = parse_hunk(raw).unwrap_or_default();
+                (None, None)
             }
-            Some(b'+') => {
-                let n = new;
-                new += 1;
-                (None, Some(n), (n > 0).then_some((n, "RIGHT")))
-            }
-            Some(b'-') => {
-                let o = old;
-                old += 1;
-                (Some(o), None, (o > 0).then_some((o, "LEFT")))
-            }
-            Some(b'\\') => (None, None, None),
-            _ => {
-                let (o, n) = (old, new);
-                old += 1;
-                new += 1;
-                (Some(o), Some(n), (n > 0).then_some((n, "RIGHT")))
-            }
+            Some(b'+') => (None, new.next()),
+            Some(b'-') => (old.next(), None),
+            Some(b'\\') => (None, None),
+            _ => (old.next(), new.next()),
         };
+        let comment_target = new_num
+            .map(|n| (n, "RIGHT"))
+            .or_else(|| old_num.map(|n| (n, "LEFT")));
         out.push(DiffLine {
             raw,
             old_num,
@@ -195,8 +197,8 @@ pub(super) fn excerpt(
     let end = (index + after + 1).min(lines.len());
     lines[start..end]
         .iter()
+        .filter(|l| !skip_meta || l.comment_target.is_some())
         .map(|l| l.raw.as_str())
-        .filter(|raw| !skip_meta || !matches!(raw.as_bytes().first(), Some(b'@' | b'\\')))
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -240,10 +242,10 @@ pub(super) fn render_body(
     };
     for (idx, line) in parsed.lines.iter().enumerate() {
         let (fill, ink) = match line.raw.as_bytes().first() {
+            Some(b'@') => (Some(k.c.text_base.alpha(0.04)), k.c.text_muted),
+            _ if line.old_num.is_none() && line.new_num.is_none() => (None, k.c.text_muted),
             Some(b'+') => (Some(k.c.success.fg.alpha(0.12)), k.c.text_base),
             Some(b'-') => (Some(k.c.danger.fg.alpha(0.12)), k.c.text_base),
-            Some(b'@') => (Some(k.c.text_base.alpha(0.04)), k.c.text_muted),
-            Some(b'\\') => (None, k.c.text_muted),
             _ => (None, k.c.text_base),
         };
         let code = if wrap {
@@ -308,6 +310,33 @@ pub(super) fn plain(k: &Kit, patch: &str) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_headers_never_look_like_edits_or_receive_line_numbers() {
+        let patch = "diff --git a/a b/a\nindex abc..def 100644\n--- a/a\n+++ b/a\n\
+                     @@ -4 +7 @@\n--- old content\n+++ new content\n\
+                     --- /dev/null\n+++ b/b\n@@ -0,0 +1 @@\n+new file\n";
+        let parsed = parse_cached(patch);
+        for i in [0, 1, 2, 3, 4, 7, 8, 9] {
+            let line = &parsed.lines[i];
+            assert_eq!(
+                (line.old_num, line.new_num, line.comment_target),
+                (None, None, None)
+            );
+        }
+        assert_eq!(parsed.lines[5].comment_target, Some((4, "LEFT")));
+        assert_eq!(parsed.lines[6].comment_target, Some((7, "RIGHT")));
+        assert_eq!(parsed.lines[10].comment_target, Some((1, "RIGHT")));
+        assert_eq!(
+            excerpt(&parsed.lines, 6, 1, 3, true),
+            "--- old content\n+++ new content"
+        );
+        assert_eq!(parsed.new_nums, HashSet::from([1, 7]));
+
+        let snippet = parse_cached("-before\n+after");
+        assert_eq!(snippet.lines[0].old_num, Some(1));
+        assert_eq!(snippet.lines[1].new_num, Some(1));
+    }
 
     #[test]
     fn diff_cache_reuses_arc_and_tracks_new_line_numbers() {

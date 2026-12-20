@@ -142,7 +142,10 @@ pub fn card(k: &Kit) -> El {
 
 /// A settings card of `List divided` rows.
 pub fn list(k: &Kit, rows: Vec<El>) -> El {
-    let mut card = crate::theme::card(k);
+    list_rows(k, crate::theme::card(k), rows)
+}
+
+pub(in crate::view) fn list_rows(k: &Kit, mut card: El, rows: Vec<El>) -> El {
     for (index, line) in rows.into_iter().enumerate() {
         if index > 0 {
             card = card.child(crate::theme::hairline(k));
