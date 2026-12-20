@@ -10,7 +10,8 @@ use std::{
 const MAX_ANCHORS: usize = 256;
 
 const HZ: f64 = 15.0;
-const STEPS: [u64; 2] = [540, 810];
+const STEPS: [u64; 2] = [540, 810]; // 36s and 54s at 15 Hz.
+const RESTING_GLOW: f32 = 0.8;
 /// flow.css --ui-flow-time: 9s a loop, on the aurora's 15 Hz steps.
 const BAND_STEPS: u64 = 135;
 /// One band tile; the web's tile is the key's own width, so this is a typical key.
@@ -90,16 +91,14 @@ struct AnchorCache {
 pub struct MotionState {
     /// Keep a completed counter mounted until the last icon has landed.
     pub(crate) landing: HashMap<String, (usize, f64)>,
-    pub offsets: [Live<[f32; 2]>; 2],
+    pub glow: [Live<f32>; 2],
     settings: PageSlide,
     pub(super) workbench_mount: Cell<Option<u64>>,
     chat_mount: Cell<Option<(u64, u64)>>,
     pins: RefCell<PinArrivals>,
-    width: Cell<f32>,
     enabled: Cell<bool>,
     reduced: Cell<bool>,
     epoch: Option<f64>,
-    sampled: Option<(u64, u32)>,
     scheduled: Option<u64>,
     paused_at: Option<f64>,
     glass: RefCell<HashMap<u32, f64>>,
@@ -115,16 +114,14 @@ impl Default for MotionState {
     fn default() -> Self {
         Self {
             landing: HashMap::new(),
-            offsets: [Live::new([0.0, 0.0]), Live::new([0.0, 0.0])],
+            glow: STEPS.map(|_| Live::new(RESTING_GLOW)),
             settings: PageSlide::default(),
             workbench_mount: Cell::default(),
             chat_mount: Cell::default(),
             pins: RefCell::new(PinArrivals::default()),
-            width: Cell::new(0.0),
             enabled: Cell::new(false),
             reduced: Cell::new(false),
             epoch: None,
-            sampled: None,
             scheduled: None,
             paused_at: None,
             glass: RefCell::new(HashMap::new()),
@@ -200,12 +197,8 @@ impl MotionState {
         }
     }
     pub fn observe(&self, width: f32, enabled: bool, reduced: bool) {
-        self.width.set(if width.is_finite() {
-            width.max(0.0)
-        } else {
-            0.0
-        });
-        self.enabled.set(enabled);
+        self.enabled
+            .set(enabled && width.is_finite() && width > 0.0);
         self.reduced.set(reduced);
     }
     pub fn reduced_motion(&self) -> bool {
@@ -236,9 +229,7 @@ impl MotionState {
             (elapsed / 0.26).min(1.0) as f32,
         ]
     }
-    // Flow always mounts the two Live-offset aurora sheets, including over a
-    // custom background. Their 15 Hz publication already requests paint; the
-    // compositor reads this clock without a second wake or a view commit.
+    // Glass edges share Flow's paint clock, even without a chosen glow colour.
     fn step_glass(&mut self, now: f64, visible: bool) {
         if !now.is_finite() {
             return;
@@ -255,12 +246,7 @@ impl MotionState {
         }
     }
     pub fn trigger_key(&self) -> String {
-        format!(
-            "aurora-clock-{}-{}-{}",
-            self.width.get().to_bits(),
-            self.enabled.get(),
-            self.reduced.get()
-        )
+        format!("aurora-clock-{}-{}", self.enabled.get(), self.reduced.get())
     }
 
     /// Whether the 15 Hz Flow aurora is currently scheduling visual wakeups.
@@ -288,15 +274,14 @@ impl MotionState {
             self.business_polls += 1;
         }
     }
-    /// Publishes new offsets at CSS step boundaries. Returns only a newly needed wake.
+    /// Publishes corner brightness and the button band together. Only request new wakes.
     fn step(&mut self, now: f64, visible: bool) -> Option<Duration> {
-        if !self.enabled.get() || self.reduced.get() || self.width.get() <= 0.0 {
+        if !self.enabled.get() || self.reduced.get() {
             self.epoch = None;
-            self.sampled = None;
             self.scheduled = None;
             self.paused_at = None;
-            for offset in &self.offsets {
-                offset.set([0.0, 0.0]);
+            for light in &self.glow {
+                light.set(RESTING_GLOW);
             }
             band().set([0.0, 0.0]);
             return None;
@@ -316,20 +301,18 @@ impl MotionState {
         let epoch = *self.epoch.get_or_insert(now);
         let elapsed = (now - epoch).max(0.0);
         let tick = (elapsed * HZ + 1e-8).floor() as u64;
-        let width = self.width.get();
-        if self.sampled != Some((tick, width.to_bits())) {
-            for (i, steps) in STEPS.iter().enumerate() {
-                let progress = (tick % steps) as f64 / *steps as f64;
-                self.offsets[i].set([((progress - 1.0) * f64::from(width) * 1.6) as f32, 0.0]);
-            }
-            let progress = (tick % BAND_STEPS) as f32 / BAND_STEPS as f32;
-            band().set([(progress - 1.0) * BAND_TILE, 0.0]);
-            self.sampled = Some((tick, width.to_bits()));
-        }
         let next = tick.saturating_add(1);
         if self.scheduled == Some(next) {
             return None;
         }
+        // Stay still on screen. Start at the resting strength so toggling motion
+        // does not flash either corner on the first frame.
+        for (light, steps) in self.glow.iter().zip(STEPS) {
+            let phase = (tick % steps) as f32 / steps as f32 * std::f32::consts::TAU;
+            light.set(RESTING_GLOW + 0.2 * phase.sin());
+        }
+        let progress = (tick % BAND_STEPS) as f32 / BAND_STEPS as f32;
+        band().set([(progress - 1.0) * BAND_TILE, 0.0]);
         self.scheduled = Some(next);
         Some(Duration::from_secs_f64(
             ((next as f64 / HZ) - elapsed).max(0.000_001),
@@ -569,16 +552,16 @@ mod tests {
     }
 
     #[test]
-    fn aurora_resumes_at_its_paused_position() {
+    fn aurora_resumes_at_its_paused_brightness() {
         let mut s = MotionState::default();
         s.observe(1000.0, true, false);
         s.step(0.0, true);
         s.step(3.0, true);
-        let before = s.offsets[0].get();
+        let before = s.glow[0].get();
         s.step(3.0, false);
         s.step(30.0, false);
         s.step(33.0, true);
-        assert_eq!(s.offsets[0].get(), before);
+        assert_eq!(s.glow[0].get(), before);
     }
 
     fn chat_runtime(reduced: bool) -> Runtime<State> {
@@ -1099,17 +1082,82 @@ mod tests {
     }
 
     #[test]
+    fn flow_lights_stay_in_opposite_corners_through_both_cycles() {
+        for (width, height) in [(390., 844.), (1180., 800.), (3440., 1380.)] {
+            let state = State {
+                glass_mode: "flow".into(),
+                glass_colors: vec!["#c63535".into()],
+                ..State::default()
+            };
+            let mut rt = Runtime::new(
+                state,
+                |s, cx| {
+                    let (w, h) = cx.window_size();
+                    s.motion.observe(w, true, false);
+                    crate::theme::aurora(s, &crate::theme::with_system(s, false), w, h)
+                },
+                (width, height),
+                Env::new(false, 1.),
+            );
+            rt.frame(0.);
+            let bounds = |rt: &Runtime<State>| {
+                ["aurora-0", "aurora-1"].map(|key| {
+                    rt.elements()
+                        .into_iter()
+                        .find(|e| e.key.as_deref() == Some(key))
+                        .unwrap()
+                        .rect
+                })
+            };
+            let corners = bounds(&rt);
+            let [[x, y, w, h], [right, bottom, rw, rh]] = corners;
+            assert_eq!([x, y], [0., 0.]);
+            assert!(w < width && h < height && right > 0. && bottom > 0.);
+            assert!((right + rw - width).abs() < 1. && (bottom + rh - height).abs() < 1.);
+            for time in [0., 9., 18., 27., 36., 54., 108.] {
+                rt.state.motion.step(time, true);
+                rt.frame(0.);
+                assert_eq!(bounds(&rt), corners);
+            }
+        }
+    }
+
+    #[test]
+    fn plain_flow_still_wakes_the_glass_compositor_without_drawing_a_glow() {
+        let state = State {
+            glass_mode: "flow".into(),
+            ..State::default()
+        };
+        let mut rt = Runtime::new(
+            state,
+            |s, _| crate::theme::aurora(s, &crate::theme::with_system(s, false), 500., 400.),
+            (500., 400.),
+            Env::new(false, 1.),
+        );
+        rt.state.motion.observe(500., true, false);
+        rt.state.motion.step(0., true);
+        rt.frame(0.);
+        rt.settle_all();
+        rt.frame(0.);
+        assert!(rt.find("aurora-0").is_none());
+        assert!(!rt.live_pending());
+        rt.state.motion.step(1. / HZ, true);
+        assert!(rt.live_pending());
+    }
+
+    #[test]
     fn only_fifteen_samples_are_requested_per_second_at_sixty_hz() {
         let mut s = MotionState::default();
         s.observe(1180.0, true, false);
         let mut wakes = 0;
         let mut changes = 0;
-        let mut previous = s.offsets[0].get();
-        for frame in 0..60 {
+        s.step(0., true);
+        let mut previous = s.glow[0].get();
+        for frame in 1..=60 {
             if s.step(frame as f64 / 60.0, true).is_some() {
                 wakes += 1;
             }
-            let current = s.offsets[0].get();
+            let current = s.glow[0].get();
             if current != previous {
                 changes += 1;
             }
@@ -1119,17 +1167,29 @@ mod tests {
         assert_eq!(changes, 15);
     }
     #[test]
-    fn offsets_match_both_css_periods_and_steps() {
+    fn corner_light_is_bounded_and_smooth_across_every_step_and_loop() {
         let mut s = MotionState::default();
         s.observe(1000.0, true, false);
-        s.step(0.0, true);
-        assert_eq!(s.offsets[0].get(), [-1600.0, 0.0]);
-        s.step(18.0, true);
-        assert!((s.offsets[0].get()[0] + 800.0).abs() < 0.001);
-        s.step(36.0, true);
-        assert!((s.offsets[0].get()[0] + 1600.0).abs() < 0.001);
-        s.step(54.0, true);
-        assert!((s.offsets[1].get()[0] + 1600.0).abs() < 0.001);
+        let mut previous = [RESTING_GLOW; 2];
+        for tick in 0..=1620 {
+            s.step(tick as f64 / HZ, true);
+            for (i, steps) in STEPS.into_iter().enumerate() {
+                let current = s.glow[i].get();
+                assert!((0.6..=1.).contains(&current));
+                assert!((current - previous[i]).abs() < 0.003);
+                if tick % steps == 0 {
+                    assert_eq!(current, RESTING_GLOW);
+                }
+                previous[i] = current;
+            }
+        }
+    }
+
+    #[test]
+    fn primary_button_band_keeps_its_own_period() {
+        let mut s = MotionState::default();
+        s.observe(1000.0, true, false);
+        s.step(0., true);
         // flow.css ui-flow: the primary keys' band crosses one tile in 9s.
         s.step(54.0 + 4.5, true);
         assert!((band().get()[0] + BAND_TILE / 2.0).abs() < BAND_TILE / BAND_STEPS as f32);
@@ -1144,12 +1204,14 @@ mod tests {
         let mut s = MotionState::default();
         s.observe(1000.0, true, false);
         s.step(0.0, true);
-        let before = s.offsets[0].get();
+        s.step(0.5, true);
+        let before = s.glow[0].get();
+        assert_ne!(before, RESTING_GLOW);
         assert!(s.step(1.0, false).is_none());
-        assert_eq!(before, s.offsets[0].get());
+        assert_eq!(before, s.glow[0].get());
         s.observe(1000.0, true, true);
         assert!(s.step(2.0, true).is_none());
-        assert_eq!(s.offsets[0].get(), [0.0, 0.0]);
+        assert_eq!(s.glow[0].get(), RESTING_GLOW);
         s.observe(1000.0, false, false);
         assert!(s.step(3.0, true).is_none());
     }

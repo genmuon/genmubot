@@ -2041,7 +2041,7 @@ fn glass_face(
     glass
 }
 
-/// The colours of the page's moving light: the owner's first, their second (or the first
+/// The colours of the page's corner light: the owner's first, their second (or the first
 /// again) and the two mixed. None until the owner chooses a colour in Appearance.
 pub fn flow_light(s: &crate::model::State) -> Option<[Color; 3]> {
     let colors = &s.glass_colors;
@@ -2084,61 +2084,41 @@ pub fn aurora(s: &crate::model::State, k: &Kit, width: f32, height: f32) -> El {
     if s.glass_mode != "flow" {
         return layers;
     }
-    let dark = k.c.page.luminance() < 0.27;
-    // The light is the owner's own colours. With none chosen the page is its plain ground:
-    // there is no default wash, and never the violet-to-pink one every AI app wears.
-    let light = flow_light(s);
-    let alpha = if dark {
-        [0.24, 0.18, 0.14]
-    } else {
-        [0.40, 0.34, 0.24]
-    };
-    let tw = width * 1.6;
-    let sh = height * 1.6;
-    // These are the exact two tiled light sheets from web/workbench.css.
-    for sheet_index in 0..2 {
-        let mut sheet = el()
-            .key(format!("aurora-{sheet_index}"))
-            .absolute(0.0, -height * 0.3)
-            .size(tw * 2.0, sh);
-        for tile in 0..2 {
-            // The two sheets stay mounted with nothing on them when no colour is chosen: their
-            // 15 Hz steps are also the clock the glass edges read (view/motion.rs).
-            let spots = match (light, sheet_index) {
-                (None, _) => vec![],
-                (Some([a, _, _]), 0) => vec![
-                    (a, alpha[0], [0.68, 0.24], [0.38, 0.31], 0.70),
-                    (a, alpha[0], [0.24, 0.34], [0.21, 0.27], 0.72),
-                ],
-                (Some([_, b, third]), _) => vec![
-                    (b, alpha[1], [0.27, 0.76], [0.33, 0.29], 0.72),
-                    (third, alpha[2], [0.76, 0.74], [0.27, 0.25], 0.70),
-                ],
-            };
-            for (colour, alpha, center, radius, end) in spots {
-                sheet = sheet.child(
-                    el().absolute(tile as f32 * tw, 0.0)
-                        .size(tw, sh)
-                        .radial_gradient(
-                            center,
-                            [tw * radius[0], sh * radius[1]],
-                            [(0.0, colour.alpha(alpha)), (end, Color::TRANSPARENT)],
-                        ),
-                );
-            }
+    // Fixed, feathered corners keep colour out of the reading area at any aspect ratio.
+    // Keep the clock below even on plain paper: glass edges share its paint cadence.
+    if let Some([a, b, _]) = flow_light(s) {
+        let (w, h) = (width * 0.60, height * 0.82);
+        let strength = if k.c.page.luminance() < 0.27 {
+            0.11
+        } else {
+            0.16
+        } * if background.is_some() { 0.6 } else { 1.0 };
+        for (i, colour) in [a, b].into_iter().enumerate() {
+            let corner = i as f32;
+            layers = layers.child(
+                el().key(format!("aurora-{i}"))
+                    .absolute((width - w) * corner, (height - h) * corner)
+                    .size(w, h)
+                    .radial_gradient(
+                        [corner, corner],
+                        [w, h],
+                        [
+                            (0.0, colour.alpha(strength)),
+                            (0.48, colour.alpha(strength * 0.46)),
+                            (0.80, colour.alpha(strength * 0.08)),
+                            (1.0, colour.alpha(0.0)),
+                        ],
+                    )
+                    .live_opacity(&s.motion.glow[i]),
+            );
         }
-        if !s.fixture || s.boot["_rune_fixture_animation"] == true {
-            sheet = sheet.live_offset(&s.motion.offsets[sheet_index]);
-        }
-        if background.is_some() {
-            sheet = sheet.opacity(0.6);
-        }
-        layers = layers.child(sheet);
     }
     layers.child(
         el().key(s.motion.trigger_key())
             .absolute(0.0, 0.0)
             .size(1.0, 1.0)
+            // Glass edges still need a paint subscription when no tint is selected.
+            .live_opacity(&s.motion.glow[0])
             .on_layout_tx(|_: &mut crate::model::State, _, tx| {
                 tx.wake_after(std::time::Duration::ZERO);
                 tx.live_only();
@@ -2195,7 +2175,7 @@ mod tests {
         assert!(flow_light(&s).is_none());
         s.glass_colors = vec!["#2f6797".into()];
         let [a, b, mixed] = flow_light(&s).unwrap();
-        assert_eq!(a, b, "one colour lights both sheets");
+        assert_eq!(a, b, "one colour lights both corners");
         assert_eq!(mixed, a);
         s.glass_colors.push("#edc0ca".into());
         let [a, b, mixed] = flow_light(&s).unwrap();

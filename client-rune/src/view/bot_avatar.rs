@@ -538,6 +538,12 @@ impl Dialog<'_> {
         } else {
             "更改 Bot 头像"
         };
+        let standalone = super::popout::in_prompt(s);
+        let width = if standalone {
+            view[0]
+        } else {
+            SHEET_W.min(view[0] - 40.)
+        };
         let (controls, height) = match choices {
             Choices::AngleOnly(bot) => {
                 let mut preview = bot.clone();
@@ -551,25 +557,36 @@ impl Dialog<'_> {
                                 .w_full()
                                 .py(8.0)
                                 .center()
-                                .child(crate::art::avatar(s, &preview, 56.0, k.dark)),
+                                .child(crate::art::picker_avatar(s, &preview, 56.0, k.dark, false)),
                         )
                         .child(angle_row(k, look, disabled, edit)),
-                    222.0,
+                    ANGLE_HEIGHT,
                 )
             }
             Choices::Full(emoji) => (
                 controls(s, k, look, emoji, disabled, edit, use_robot),
-                dialog_height(look, view[0], 550.0),
+                dialog_height(look, width, FULL_HEIGHT),
             ),
             Choices::Appearance => (
                 picker(s, k, look, "🤖", disabled, edit, use_robot, false),
                 // Room for the error notice under the controls when there is one.
                 dialog_height(
                     look,
-                    view[0],
+                    width,
                     470.0 + if error.is_some() { 46.0 } else { 0.0 },
                 ),
             ),
+        };
+        // Only the layout family changes the window height. Repaints, manual resizes
+        // and switching between hats keep the existing native window and its width.
+        let controls = if standalone && (view[1] - height).abs() > 1. {
+            let zoom = crate::theme::zoom(s);
+            controls.on_mount(move |_: &mut State, tx| {
+                tx.resize_window_instant((width * zoom, height * zoom));
+                tx.live_only();
+            })
+        } else {
+            controls
         };
         let body = col()
             .w_full()
@@ -654,6 +671,7 @@ fn picker(
             .build(k)
             .key("bot-avatar-portrait-follow");
         return col()
+            .key("bot-avatar-portraits")
             .w_full()
             .gap(4.5)
             .child(grid)
@@ -667,7 +685,7 @@ fn picker(
     let faces = SHAPES
         .iter()
         .chain(HIDDEN.iter().filter(|(shape, _)| kept(s, shape)));
-    let rare_control = format!("picker:{}:26", look.shape);
+    let rare_control = format!("picker:{}:{FACE}", look.shape);
     if look.meme() {
         let memes = row()
             .w_full()
@@ -692,6 +710,7 @@ fn picker(
                 .child(crate::art::picker_avatar(s, &preview, FACE, k.dark, false).a11y_hidden())
             }));
         return col()
+            .key("bot-avatar-memes")
             .w_full()
             .gap(4.5)
             .child(memes)
@@ -722,7 +741,7 @@ fn picker(
                 )
                 .child(crate::art::picker_avatar(s, &preview, FACE, k.dark, false).a11y_hidden())
                 .on_hover_change(move |s: &mut State, inside, tx| {
-                    crate::art::hover_control(s, &format!("picker:{shape}:26"), inside);
+                    crate::art::hover_control(s, &format!("picker:{shape}:{FACE}"), inside);
                     tx.wake_after(std::time::Duration::ZERO);
                     tx.live_only();
                 })
@@ -805,7 +824,7 @@ fn picker(
                 move |s| &mut edit(s).face,
             ));
     }
-    body
+    body.key("bot-avatar-robots")
 }
 
 /// A face's cell: seven fill the 376pt row 6pt apart (.bf-picker).
@@ -820,15 +839,18 @@ const SHEET_GUTTERS: f32 = 24.0 + 2.0 * super::parts::SCROLL_ROOM;
 /// 12pt sides and the scrollbar's room (and half a point spare, so float sums never wrap a face).
 pub(crate) const SHEET_W: f32 = 7.0 * FACE + 6.0 * FACE_GAP + SHEET_GUTTERS + 0.5;
 
-fn dialog_height(look: &Look, view_width: f32, full_height: f32) -> f32 {
-    const MEME_HEIGHT: f32 = 220.0;
+pub(super) const MEME_HEIGHT: f32 = 220.0;
+pub(super) const ANGLE_HEIGHT: f32 = 222.0;
+pub(super) const FULL_HEIGHT: f32 = 550.0;
+
+pub(super) fn dialog_height(look: &Look, width: f32, full_height: f32) -> f32 {
     if look.meme() {
         return MEME_HEIGHT;
     }
     if portraits::selection(&look.material).is_none() {
         return full_height;
     }
-    let grid_width = SHEET_W.min(view_width - 40.0) - SHEET_GUTTERS;
+    let grid_width = width - SHEET_GUTTERS;
     let columns = (((grid_width + FACE_GAP) / (FACE + FACE_GAP)) as usize).max(1);
     let extra_rows = portraits::CHOICES.len().div_ceil(columns) - 1;
     // Start with the one-row meme dialog and add wrapped faces and the follow switch row.
