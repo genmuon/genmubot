@@ -1026,6 +1026,70 @@ mod tests {
     }
 
     #[test]
+    fn a_vertical_page_drag_tracks_the_detached_column_and_only_commits_on_release() {
+        for (mode, size) in [("flow", 80.), ("solid", 100.), ("clay", 130.)] {
+            let mut rt = runtime(|s| {
+                fixtures::settings(s);
+                s.panel = Some("settings".into());
+            });
+            rt.update(|s, _| {
+                s.glass_mode = mode.into();
+                s.ui_size = size;
+            });
+            let key = check(&mut rt, "settings-modal");
+            rt.with_window(&key, |w| {
+                w.set_viewport((1180., 800.), 1.);
+                w.frame(0.);
+                w.settle_all();
+                w.frame(0.);
+                let (x, y) = w.find("settings-settings").unwrap();
+                let (px, py) = w.find("settings-appearance").unwrap();
+                w.pointer_down(x, y);
+                w.frame(0.);
+                w.settle_all();
+                w.frame(0.);
+                let (r, _) = w.presented("tab-lens").expect("lifted page");
+                assert!((r[0] + r[2] * 0.5 - x).abs() < 2.);
+                assert!((r[1] + r[3] * 0.5 - y).abs() < 2.);
+                assert!(r[3] > w.presented("settings-settings").unwrap().0[3]);
+                assert!(w.find("selection-nav-settings").is_none());
+                w.pointer_move(px, py);
+                w.frame(0.);
+                w.settle_all();
+                w.frame(0.);
+                let (r, _) = w.presented("tab-lens").expect("next page");
+                assert!((r[1] + r[3] * 0.5 - py).abs() < 2.);
+                assert_eq!(w.state.panel.as_deref(), Some("settings"));
+            })
+            .unwrap();
+            rt.frame(0.);
+            assert!(rt.presented("tab-lens").is_none());
+            rt.with_window(&key, |w| {
+                let (x, y) = w.find("settings-appearance").unwrap();
+                w.pointer_up(x, y);
+                w.frame(0.);
+                w.settle_all();
+                w.frame(0.);
+                assert_eq!(w.state.panel.as_deref(), Some("appearance"));
+                assert!(w.presented("tab-lens").is_none());
+                assert!(w.find("selection-nav-settings").is_some());
+                // Releasing over a different control must not navigate or toggle it.
+                let mode = w.state.glass_mode.clone();
+                let (x, y) = w.find("settings-settings").unwrap();
+                let (off_x, off_y) = w.find("glass-mode-solid").unwrap();
+                w.pointer_down(x, y);
+                w.pointer_move(off_x, off_y);
+                w.pointer_up(off_x, off_y);
+                w.frame(0.);
+                assert_eq!(w.state.panel.as_deref(), Some("appearance"));
+                assert_eq!(w.state.glass_mode, mode);
+                assert!(w.state.lens.is_none());
+            })
+            .unwrap();
+        }
+    }
+
+    #[test]
     fn settings_share_one_host_and_do_not_capture_escape_in_the_chat() {
         let mut rt = runtime(|s| {
             fixtures::settings(s);

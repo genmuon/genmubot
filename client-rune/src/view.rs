@@ -69,6 +69,7 @@ pub(crate) mod steps;
 pub mod vault;
 pub(crate) use sidebar::ENTRIES as OWNER_ENTRIES;
 pub(crate) mod lens;
+pub use lens::nav_choice;
 pub mod tabs;
 pub(crate) mod timeline;
 mod update;
@@ -1526,11 +1527,11 @@ pub fn nav_row(
                 .color(ink)
                 .truncate(),
         );
-    if current {
-        // Navigation keys are prefixed by surface (settings, market, bot, ...).
-        // A nested permissions list must not pick up the outer page's selection.
-        let id = entry.key_ref().unwrap_or("navigation");
-        let scope = id.split_once('-').map_or(id, |(prefix, _)| prefix);
+    // A nested navigation column has its own highlight and drag targets.
+    let scope = lens::nav_scope(entry.key_ref().unwrap_or("navigation"));
+    if lens::column_lifted(scope) {
+        entry.hover(rune::Color::TRANSPARENT)
+    } else if current {
         let face = motion::selection(
             crate::theme::chosen(k, rune::el()),
             &format!("nav-{scope}"),

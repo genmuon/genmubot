@@ -1,24 +1,32 @@
 //! The glass a held tab lifts into, as iOS's tab bar and segmented controls do: pressed, the tab
 //! grows a larger drop of clear glass that magnifies what is under it with a rainbow edge and
-//! follows the pointer along its row; let go over another tab, that one is chosen.
-use std::{cell::RefCell, collections::HashMap, rc::Rc};
+//! follows the pointer along a strip or down a navigation column.
+use std::{cell::RefCell, collections::HashMap, rc::Rc, sync::Arc};
 
 use crate::model::State;
 use rune::{Drag, El, Phase, Spring, SpringPair, Transition, el};
 
-/// The glass's surface id: `liquid` draws it clear, magnifying and splitting colour. One pointer
-/// holds one tab, so one id does.
+/// A tab magnifies from the middle. A wide page row keeps its leading icon
+/// and text clear and concentrates the refraction at the rim.
 pub(crate) const GLASS: u32 = 20;
+pub(crate) const NAV_GLASS: u32 = 21;
 
 /// The tab under the pointer, held.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Held {
     window: String,
     key: String,
-    /// Where the glass's middle follows, in window points: the tab's middle plus the pointer's travel.
-    x: f32,
-    /// The held tab, in window points.
+    track: Track,
+    /// The held tab or the currently hovered page, in window points.
     rect: [f32; 4],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Track {
+    /// The tab's middle plus pointer travel in window points.
+    Row(f32),
+    /// Follow visible pages, skipping section headings, actions and gaps.
+    Column,
 }
 
 type Choose = Rc<dyn Fn(&mut State)>;
@@ -30,6 +38,7 @@ struct Tabs {
     choices: HashMap<String, (String, Choose)>,
     rects: HashMap<String, [f32; 4]>,
     lifted: Vec<(String, [f32; 4])>,
+    column: Option<String>,
 }
 
 thread_local! {
@@ -63,10 +72,14 @@ pub(crate) fn begin(s: &State, window: Option<&str>) {
     });
     drawing(|tabs| {
         tabs.lifted.clear();
+        tabs.column = None;
         if let Some(held) = &s.lens
             && held.window == window
         {
-            tabs.lifted = tabs.row_of(&held.key, held.rect);
+            match held.track {
+                Track::Row(_) => tabs.lifted = tabs.row_of(&held.key, held.rect),
+                Track::Column => tabs.column = Some(nav_scope(&held.key).to_owned()),
+            }
         }
         tabs.rects.retain(|k, _| tabs.choices.contains_key(k));
         tabs.choices.clear();
@@ -81,6 +94,93 @@ pub(super) fn clear_cache() {
 /// The tab is in the row under the glass: the glass stands in for its chosen fill, as iOS's does.
 pub(crate) fn lifted(key: &str) -> bool {
     drawing(|tabs| tabs.lifted.iter().any(|(k, _)| k == key))
+}
+
+pub(super) fn nav_scope(id: &str) -> &str {
+    id.split_once('-').map_or(id, |(prefix, _)| prefix)
+}
+
+pub(super) fn column_lifted(scope: &str) -> bool {
+    drawing(|tabs| tabs.column.as_deref() == Some(scope))
+}
+
+type Page = Arc<dyn Fn(&mut State, &mut rune::Tx) + Send + Sync>;
+
+/// Bind a page in a vertical navigator. Only these rows accept a slide, never
+/// the disclosure controls or account actions that share the same menu.
+pub fn nav_choice(
+    row: El,
+    choose: impl Fn(&mut State, &mut rune::Tx) + Send + Sync + 'static,
+) -> El {
+    let Some(key) = row.key_ref().map(Rc::<str>::from) else {
+        return row.on_press(choose);
+    };
+    let page: Page = Arc::new(choose);
+    let mouse = key.clone();
+    row.data(page.clone())
+        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+            // Mouse releases are handled by the drag, including a return
+            // to the starting page. Keep keyboard, accessibility and taps.
+            if tx.press_activation().is_none() {
+                page(s, tx);
+            }
+        })
+        .on_drag(move |s: &mut State, d: &mut Drag, tx| {
+            if !d.touch() {
+                drag_page(s, d, tx, &mouse);
+            }
+        })
+        // A vertical swipe before the hold threshold scrolls the menu.
+        .touch_drag_axis(true)
+        .on_long_press_drag(move |s: &mut State, d: &mut Drag, tx| drag_page(s, d, tx, &key))
+}
+
+fn drag_page(s: &mut State, d: &mut Drag, tx: &mut rune::Tx, key: &Rc<str>) {
+    // A deferred pick has its own Tx. Keep the originating window here.
+    let window = tx.window_key().unwrap_or("main").to_owned();
+    let up = d.phase == Phase::Up;
+    if up {
+        s.lens.take_if(|l| l.window == window && l.key == **key);
+        if d.cancelled() {
+            return;
+        }
+    }
+    // Pick in the presented frame. A scrolled-out row can have the
+    // same window coordinates as a fixed header or another pane.
+    let held = key.clone();
+    let [x, y] = d.window_point();
+    tx.element_at_with(
+        x,
+        y,
+        rune::Pick::new().interactive(true),
+        move |s: &mut State, hit, tx| {
+            let target = hit
+                .as_ref()
+                .filter(|h| h.key().map(nav_scope) == Some(nav_scope(&held)))
+                .and_then(|h| Some((h.rect(), h.data::<Page>()?)));
+            if up {
+                if let Some((_, pick)) = target {
+                    pick(s, tx);
+                }
+                return;
+            }
+            if let Some(active) = &s.lens
+                && active.window == window
+                && active.key == *held
+                && target.is_some_and(|(rect, _)| active.rect == rect)
+            {
+                tx.live_only();
+                return;
+            }
+            s.lens = target.map(|(rect, _)| Held {
+                window,
+                key: held.to_string(),
+                track: Track::Column,
+                rect,
+            });
+            tx.animated();
+        },
+    );
 }
 
 /// `tab` lifts into the glass while held; `choose` is what pressing it does. A press that stays
@@ -111,7 +211,7 @@ pub(crate) fn hold(tab: El, strip: &str, key: &str, choose: Choose) -> El {
                 s.lens = Some(Held {
                     window: window.to_owned(),
                     key: held.clone(),
-                    x: rect[0] + rect[2] * 0.5,
+                    track: Track::Row(rect[0] + rect[2] * 0.5),
                     rect,
                 });
                 tx.animated();
@@ -122,7 +222,7 @@ pub(crate) fn hold(tab: El, strip: &str, key: &str, choose: Choose) -> El {
                     && lens.key == held
                 {
                     // Use Rune's direct drag updates so the lens never trails the drop target.
-                    lens.x = lens.rect[0] + lens.rect[2] * 0.5 + d.dx;
+                    lens.track = Track::Row(lens.rect[0] + lens.rect[2] * 0.5 + d.dx);
                 }
             }
             Phase::Up => {
@@ -184,15 +284,15 @@ impl Tabs {
 
     /// A named tab can be twice as wide as its neighbouring glyph. Blend their widths
     /// between centres so the glass fits both and stays on the strip at either end.
-    fn footprint(&self, held: &Held) -> Option<(f32, f32)> {
+    fn footprint(&self, held: &Held, pointer: f32) -> Option<(f32, f32)> {
         if self.lifted.is_empty() || !self.choices.contains_key(&held.key) {
             return None;
         }
         let center = |r: [f32; 4]| r[0] + r[2] * 0.5;
-        let i = self.lifted.partition_point(|(_, r)| center(*r) < held.x);
+        let i = self.lifted.partition_point(|(_, r)| center(*r) < pointer);
         let left = self.lifted[i.saturating_sub(1)].1;
         let right = self.lifted[i.min(self.lifted.len() - 1)].1;
-        let x = held.x.clamp(center(left), center(right));
+        let x = pointer.clamp(center(left), center(right));
         let t = (x - center(left)) / (center(right) - center(left)).max(1.);
         Some((x, left[2] + (right[2] - left[2]) * t))
     }
@@ -213,9 +313,20 @@ impl Tabs {
 /// bends the tabs under it.
 pub(crate) fn glass(s: &State, k: &rune_kit::Kit, origin: [f32; 2], zoom: f32) -> Option<El> {
     let held = s.lens.as_ref()?;
-    let (middle, w) = drawing(|tabs| tabs.footprint(held))?;
-    let [_, y, _, h] = held.rect;
-    let (width, height) = (w + h * 0.4, h * 1.3);
+    let [x, y, w, h] = held.rect;
+    let (middle, width, height, scale) = match held.track {
+        Track::Row(pointer) => {
+            let (middle, width) = drawing(|tabs| tabs.footprint(held, pointer))?;
+            (middle, width + h * 0.4, h * 1.3, 1.0 / 1.3)
+        }
+        Track::Column => {
+            if !column_lifted(nav_scope(&held.key)) {
+                return None;
+            }
+            // Leave room for the rim inside the column's 8pt padding.
+            (x + w * 0.5, w + h * 0.25, h * 1.24, 0.94)
+        }
+    };
     let left = middle - width * 0.5;
     let top = y + h * 0.5 - height * 0.5;
     let glass = el()
@@ -224,7 +335,11 @@ pub(crate) fn glass(s: &State, k: &rune_kit::Kit, origin: [f32; 2], zoom: f32) -
         .size(width / zoom, height / zoom)
         .radius(crate::theme::radius::PILL);
     let glass = if crate::theme::uses_glass(s) {
-        crate::liquid::slot(glass, GLASS, crate::liquid::Weight::Pill, 0.0)
+        let id = match held.track {
+            Track::Row(_) => GLASS,
+            Track::Column => NAV_GLASS,
+        };
+        crate::liquid::slot(glass, id, crate::liquid::Weight::Pill, 0.0)
     } else {
         crate::theme::raised_on(
             k,
@@ -235,17 +350,75 @@ pub(crate) fn glass(s: &State, k: &rune_kit::Kit, origin: [f32; 2], zoom: f32) -
     // Rune's scale preset also fades. A fading layer samples the page behind
     // the sheet instead of the labels, so lift at full opacity from the start.
     let spring = Spring::from_motion(0.28, 0.25);
-    let mut lift = Transition::scale(1.0 / 1.3)
+    let mut lift = Transition::scale(scale)
         .allow_small_scale()
         .fade_last(0.01)
         .springs(SpringPair::with_exit_ratio(spring, 0.6));
     lift.insertion.opacity = 1.0;
-    Some(glass.inert().motion(spring).transition(lift).a11y_hidden())
+    let travel = match held.track {
+        Track::Column => Spring::from_motion(0.16, 0.08),
+        Track::Row(_) => spring,
+    };
+    Some(glass.inert().motion(travel).transition(lift).a11y_hidden())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_page_opens_once_by_keyboard_tap_click_hold_or_drag_back() {
+        use rune::{Env, Key, KeyEvent, Runtime, TouchPhase};
+        let mut rt = Runtime::new(
+            State::default(),
+            |_, _| {
+                let row = el()
+                    .key("pages-one")
+                    .label("First page")
+                    .role("button")
+                    .focusable(true)
+                    .size(120., 32.);
+                nav_choice(row, |s, _| s.theme_mode.push('!'))
+            },
+            (160., 90.),
+            Env::new(false, 1.),
+        );
+        rt.set_full_keyboard_access(true);
+        rt.window_focus(true);
+        rt.frame(0.);
+        let count = |rt: &Runtime<State>| rt.state.theme_mode.matches('!').count();
+        for key in [Key::Tab, Key::Text(" ".into())] {
+            rt.key(KeyEvent {
+                key,
+                mods: Default::default(),
+            });
+            rt.frame(0.);
+        }
+        assert_eq!(count(&rt), 1);
+        rt.touch(1, TouchPhase::Started, 20., 16., 0.);
+        rt.touch(1, TouchPhase::Ended, 20., 16., 0.08);
+        rt.frame(0.);
+        assert_eq!(count(&rt), 2);
+        rt.pointer_down(20., 16.);
+        rt.pointer_up(20., 16.);
+        rt.frame(0.);
+        assert_eq!(count(&rt), 3);
+        rt.pointer_down(20., 16.);
+        rt.frame(0.);
+        rt.frame(0.55);
+        assert_eq!(count(&rt), 3);
+        assert!(rt.state.lens.is_some());
+        rt.pointer_up(20., 16.);
+        rt.frame(0.);
+        assert_eq!(count(&rt), 4);
+        rt.pointer_down(20., 16.);
+        rt.pointer_move(20., 60.);
+        rt.pointer_move(20., 16.);
+        rt.pointer_up(20., 16.);
+        rt.frame(0.);
+        assert_eq!(count(&rt), 5);
+        assert!(rt.state.lens.is_none());
+    }
 
     fn tab(key: &str, rect: [f32; 4], chosen: &'static str) {
         let choose: Choose = Rc::new(move |s: &mut State| s.theme_mode = chosen.into());

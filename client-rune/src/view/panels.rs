@@ -1339,7 +1339,7 @@ fn settings_nav(s: &State, current: &str, k: &Kit, mobile: bool) -> El {
             deferred_about = Some((page, name, path, glyph));
             continue;
         }
-        nav = nav.child(
+        nav = nav.child(super::nav_choice(
             super::nav_row(
                 k,
                 format!("settings-{page}"),
@@ -1348,9 +1348,9 @@ fn settings_nav(s: &State, current: &str, k: &Kit, mobile: bool) -> El {
                 current == page && !mobile,
                 if mobile { MOBILE_ROW } else { 32.0 },
             )
-            .role("button")
-            .on_press(move |s: &mut State| open(s, page, path)),
-        );
+            .role("button"),
+            move |s, _| open(s, page, path),
+        ));
     }
     if mobile {
         let mobile_entries: Vec<_> = super::sidebar::ENTRIES
@@ -1408,7 +1408,7 @@ fn settings_nav(s: &State, current: &str, k: &Kit, mobile: bool) -> El {
             nav = nav.child(col().w_full().py(6.0).child(crate::theme::hairline(k)));
         }
         if let Some((page, name, path, glyph)) = deferred_about {
-            nav = nav.child(
+            nav = nav.child(super::nav_choice(
                 super::nav_row(
                     k,
                     format!("settings-{page}"),
@@ -1417,9 +1417,9 @@ fn settings_nav(s: &State, current: &str, k: &Kit, mobile: bool) -> El {
                     false,
                     MOBILE_ROW,
                 )
-                .role("button")
-                .on_press(move |s: &mut State| open(s, page, path)),
-            );
+                .role("button"),
+                move |s, _| open(s, page, path),
+            ));
         }
         if let Some((title, ready)) = providers::cli_upgrade(s) {
             nav = nav.child(

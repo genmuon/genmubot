@@ -192,7 +192,7 @@ fn nav(s: &State, k: &Kit, narrow: bool) -> El {
         heading
     });
     for (id, name, glyph) in pages(s) {
-        nav = nav.child(
+        nav = nav.child(super::super::nav_choice(
             super::super::nav_row(
                 k,
                 format!("market-page-{id}"),
@@ -205,9 +205,9 @@ fn nav(s: &State, k: &Kit, narrow: bool) -> El {
                     32.0
                 },
             )
-            .role("button")
-            .on_press(move |s: &mut State| choose(s, id)),
-        );
+            .role("button"),
+            move |s, _| choose(s, id),
+        ));
     }
     super::super::parts::bare_scrollbar(
         k,

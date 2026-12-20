@@ -516,13 +516,11 @@ pub(super) fn navigation(k: &Kit, bot: &Value, open: Option<Tab>) -> El {
         };
         let title = tr(label(tab));
         let target = id.clone();
-        let entry = super::nav_row(k, key, &title, glyph, open == Some(tab), 32.0)
-            .role("button")
-            .on_press(move |s: &mut State, tx: &mut rune::Tx| {
-                enter(s, &target, tab);
-                tx.instant();
-            });
-        list = list.child(entry.key(key).w_full());
+        let entry = super::nav_row(k, key, &title, glyph, open == Some(tab), 32.0).role("button");
+        list = list.child(super::nav_choice(entry, move |s, tx| {
+            enter(s, &target, tab);
+            tx.instant();
+        }));
     }
     list
 }
@@ -1096,7 +1094,7 @@ fn pages(k: &Kit, bot: &Value) -> El {
     .into_iter()
     .map(|(tab, key, glyph): (Tab, &str, &'static rune::Icon)| {
         let target = id.clone();
-        super::nav_row(k, key, &tr(label(tab)), glyph, false, 36.0)
+        let row = super::nav_row(k, key, &tr(label(tab)), glyph, false, 36.0)
             .px(10.0)
             .role("button")
             .child(el().grow(1.0))
@@ -1106,8 +1104,8 @@ fn pages(k: &Kit, bot: &Value) -> El {
                 1.8,
                 [k.c.text_weak, k.c.text_accent],
                 false,
-            ))
-            .on_press(move |s: &mut State| enter(s, &target, tab))
+            ));
+        super::nav_choice(row, move |s, _| enter(s, &target, tab))
     })
     .collect();
     rows(k, items).key("bot-side-pages")
