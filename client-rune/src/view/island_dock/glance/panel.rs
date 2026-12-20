@@ -304,25 +304,7 @@ fn card(
     let inset = if joined { 3. } else { 0. };
     let panel = col().mr(-inset).pr(inset).grow(1.).min_h(0.).min_w(0.);
     let surface = if drop {
-        // Continue the tab's lens behind the list. It stays outside the rail's
-        // scroll clip so the last visible bookmark can open a full preview.
-        let overlap = if theme::uses_glass(s) {
-            TAB_OVERLAP
-        } else {
-            0.
-        };
-        let glass = el()
-            .key("glance-extension")
-            .pin(Some(-overlap), Some(0.), Some(0.), Some(0.))
-            .radius(radius::LG)
-            .fill(theme::sheet(s, k))
-            .mark(crate::liquid::BOOKMARK_TAB)
-            .matched("island-shelf-tab")
-            .matched_in_place()
-            .matched_motion(FLOW)
-            .transition(Transition::none())
-            .inert();
-        panel.child(glass)
+        panel
     } else {
         theme::surface(panel, s, k, 128).radius(radius::LG)
     }
@@ -590,23 +572,43 @@ pub(in crate::view) fn overlay(s: &State, k: &Kit) -> Vec<El> {
                 && let Some((pane, height)) = content(s, k, room, above)
             {
                 let origin = if above { y + STEP - height } else { y };
-                let pane = pane.absolute(left, origin).w(w).instant_entrances();
-                let pane = if s.motion.reduced_motion() {
-                    pane
+                // Continue the tab's lens behind the list. It stays outside the rail's
+                // scroll clip so the last visible bookmark can open a full preview.
+                let overlap = if theme::uses_glass(s) {
+                    TAB_OVERLAP
                 } else {
-                    pane.transition(Transition::asymmetric(
-                        Transition::none(),
-                        Transition::scale_anchor(
-                            0.85,
-                            rune::Vec2::new(0., if above { 1. } else { 0. }),
-                        )
-                        .combined(Transition::opacity()),
-                    ))
+                    0.
+                };
+                // Keep the closing lens separate from its rows. Another tab
+                // can take over the lens without leaving text over the chat.
+                let exit = if s.motion.reduced_motion() {
+                    Transition::none()
+                } else if overlap > 0. {
+                    let anchor = rune::Vec2::new(0., if above { 1. } else { 0. });
+                    Transition::scale_anchor(0.5, anchor)
+                        .allow_small_scale()
+                        .combined(Transition::offset(-0.5 * w * theme::zoom(s), 0.))
+                } else {
+                    Transition::opacity()
+                };
+                let glass = el()
+                    .key("glance-extension")
+                    .absolute(left - overlap, origin)
+                    .size(w + overlap, height)
+                    .radius(radius::LG)
+                    .fill(theme::sheet(s, k))
+                    .mark(crate::liquid::BOOKMARK_TAB)
+                    .matched("island-shelf-tab")
+                    .matched_in_place()
+                    .matched_motion(FLOW)
+                    .transition(Transition::asymmetric(Transition::none(), exit))
                     .transition_motion(
                         rune::Anim::INSTANT,
-                        rune::Curve::tween(0.14, rune::Easing::EASE_OUT),
+                        rune::Curve::tween(0.18, rune::Easing::EASE_OUT),
                     )
-                };
+                    .inert();
+                layers.push(glass);
+                let pane = pane.absolute(left, origin).w(w).instant_entrances();
                 layers.push(pane);
             }
         }
