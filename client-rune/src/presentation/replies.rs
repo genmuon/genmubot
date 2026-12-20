@@ -4,65 +4,11 @@ use std::collections::{BTreeMap, HashMap};
 
 use serde_json::{Map, Value, json};
 
-#[derive(Clone, Copy, Default)]
-pub(super) struct RunModel<'a> {
-    pub(super) phase: usize,
-    provider: Option<&'a Value>,
-    vendor: Option<&'a Value>,
-    model: Option<&'a Value>,
-    execution_node: Option<&'a Value>,
-}
+#[path = "../../../shared/run_model.rs"]
+mod run_model;
+pub(super) use run_model::RunModel;
 
-impl<'a> RunModel<'a> {
-    pub(super) fn observe(&mut self, entry: &'a Value) {
-        let event = &entry["event"];
-        let fallback = event["kind"] == "fallback";
-        if !fallback && event["kind"] != "running" {
-            return;
-        }
-        let data = &event["data"];
-        let provider = data
-            .get("provider")
-            .filter(|value| value.is_string())
-            .or_else(|| data.get("to").filter(|value| fallback && value.is_string()));
-        let field = |key| {
-            data.get(key)
-                .filter(|value| value.is_string() || value.is_null())
-        };
-        let next = Self {
-            phase: self.phase,
-            provider,
-            vendor: field("vendor"),
-            model: field("model"),
-            // A model handoff stays on the computer selected when this turn started.
-            execution_node: field("execution_node").or(self.execution_node),
-        };
-        let changed = [
-            (self.provider, next.provider),
-            (self.vendor, next.vendor),
-            (self.model, next.model),
-        ]
-        .into_iter()
-        .any(|(before, after)| matches!((before, after), (Some(a), Some(b)) if a != b));
-        // Old fallback records only have 'from' and 'to', even when the start isn't in history.
-        let legacy_change = self.provider.is_none()
-            && fallback
-            && ((data["from"].is_string() && provider.is_some_and(|to| &data["from"] != to))
-                || data["from_vendor"].as_str().unwrap_or("")
-                    != data["to_vendor"].as_str().unwrap_or(""));
-        if changed || legacy_change {
-            *self = Self {
-                phase: self.phase + 1,
-                ..next
-            };
-        } else {
-            self.provider = next.provider.or(self.provider);
-            self.vendor = next.vendor.or(self.vendor);
-            self.model = next.model.or(self.model);
-            self.execution_node = next.execution_node;
-        }
-    }
-
+impl RunModel<'_> {
     pub(super) fn label(self, secrets: &[String]) -> Option<Value> {
         let fields = [
             ("provider", self.provider),

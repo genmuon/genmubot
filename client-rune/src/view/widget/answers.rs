@@ -10,6 +10,7 @@ const EDIT_BYTES: usize = 128 * 1024;
 pub(crate) struct Replies {
     fields: VecDeque<(String, Value)>,
     pub(in crate::view) pins: Vec<Value>,
+    pub(crate) recent_read: Option<(u64, u64, bool)>,
     pub(in crate::view) preview: Option<std::sync::Arc<Value>>,
     /// Why the last button pressed in a pinned card could not open: the card and the
     /// reason. Its pane shows it, since the chat's notice may not be on that screen.
@@ -494,21 +495,6 @@ pub(super) fn button(
     }
 }
 
-/// An untitled card is named by its first words, so several pins can be told apart.
-fn first_words(root: &Value) -> String {
-    reply::markdown(root)
-        .lines()
-        .filter(|line| !line.starts_with("```") && !line.starts_with("~~~"))
-        .map(|line| {
-            // Only the marks the readable text itself writes, never a minus sign.
-            let marks = ["- [x] ", "- [ ] ", "- ", "# "];
-            let bare = marks.iter().find_map(|mark| line.strip_prefix(mark));
-            bare.unwrap_or(line).replace("**", "").trim().to_owned()
-        })
-        .find(|line| !line.is_empty())
-        .unwrap_or_default()
-}
-
 /// Live data always belongs to an existing widget owned by this Bot. Keep its original
 /// approval, connector identity, version checks and timers; a reply cannot supply code.
 fn live_id<'a>(s: &State, root: &'a Value, owner: &str) -> Option<&'a str> {
@@ -525,16 +511,7 @@ pub(super) fn handle(s: &State, k: &Kit, id: &str, source: &str, root: &Value, o
     let target = live.unwrap_or(id);
     let pinned = s.replies.pins.iter().any(|p| p["id"] == id);
     let new = (live.is_none() && !pinned).then(|| {
-        let name = root["p"]["title"]
-            .as_str()
-            .or_else(|| root["p"]["label"].as_str())
-            .filter(|name| !name.trim().is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| first_words(root))
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(64)
-            .collect::<String>();
+        let name = reply::card_name(root);
         std::sync::Arc::new(
             json!({"kind":"reply","id":id,"name":if name.is_empty(){tr("挂件")}else{name},
             "source":source,"bot_id":owner,"chat_id":s.selected}),
@@ -895,7 +872,7 @@ mod tests {
 
     #[test]
     fn reply_card_without_a_title_is_named_by_its_first_words() {
-        let name = |card: Value| first_words(&reply::parse(&card.to_string()).unwrap());
+        let name = |card: Value| reply::card_name(&reply::parse(&card.to_string()).unwrap());
         let ticked = json!([{"t":"check","p":{"key":"a","label":"Verified","value":true}}]);
         assert_eq!(name(ticked), "Verified");
         let patch = json!([{"t":"diff","p":{"patch":"+ new"}}, "After"]);

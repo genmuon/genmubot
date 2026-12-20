@@ -549,47 +549,113 @@ fn walk(text: &str) -> (Cow<'_, str>, bool) {
         return (Cow::Borrowed(text), false);
     }
     let mut lost = false;
-    let mut words = |source: &str| {
-        plain(source).unwrap_or_else(|| {
-            lost = true;
-            String::new()
-        })
-    };
     let mut out = String::new();
+    let mut copied = 0;
+    for (range, source) in card_blocks(text) {
+        out.push_str(&text[copied..range.start]);
+        if let Some(words) = plain(source) {
+            out.push_str(&words);
+        } else {
+            lost = true;
+        }
+        copied = range.end;
+    }
+    if copied == 0 {
+        return (Cow::Borrowed(text), false);
+    }
+    out.push_str(&text[copied..]);
+    (Cow::Owned(out), lost)
+}
+
+/// Keep fence ordinals, even for an unreadable block. A literal example inside a
+/// longer code fence is never a card. The closing line break belongs to the prose.
+fn card_blocks(text: &str) -> Vec<(std::ops::Range<usize>, &str)> {
+    let mut blocks = Vec::new();
     let mut open = None;
     let mut card = None;
     let mut pos = 0;
-    let mut copied = 0;
     for line in text.split_inclusive('\n') {
         let end = pos + line.len();
         if let Some(fence) = open {
             if fence_closes(line, fence) {
                 open = None;
-                if let Some(start) = card.take() {
-                    out.push_str(&words(&text[start..pos]));
-                    if line.ends_with('\n') {
-                        out.push('\n');
-                    }
-                    copied = end;
+                if let Some((start, body)) = card.take() {
+                    blocks.push((
+                        start..end - usize::from(line.ends_with('\n')),
+                        &text[body..pos],
+                    ));
                 }
             }
         } else if let Some(fence) = fence_opens(line) {
             open = Some(fence);
             if spaced(line).0[fence.1..].split_whitespace().next() == Some(REPLY_CARD) {
-                out.push_str(&text[copied..pos]);
-                card = Some(end);
+                card = Some((pos, end));
             }
         }
         pos = end;
     }
-    if let Some(start) = card {
-        out.push_str(&words(&text[start..]));
-    } else if copied == 0 {
-        return (Cow::Borrowed(text), false);
-    } else {
-        out.push_str(&text[copied..]);
+    if let Some((start, body)) = card {
+        blocks.push((start..text.len(), &text[body..]));
     }
-    (Cow::Owned(out), lost)
+    blocks
+}
+
+/// The overview and pinned snapshots identify the same card without using local edits.
+pub fn card_name(root: &Value) -> String {
+    fn first(node: &Value) -> Option<String> {
+        let p = &node["p"];
+        if let Some(label) = ["title", "label", "placeholder", "hero"]
+            .iter()
+            .find_map(|key| p[*key].as_str().map(str::trim).filter(|s| !s.is_empty()))
+        {
+            return Some(label.to_owned());
+        }
+        let children = list(&node["c"]);
+        if !children.is_empty() {
+            return children.iter().find_map(first);
+        }
+        // The Markdown fallback also contains field values and raw link targets.
+        // A shortcut without a label can use the next readable part instead.
+        let kind = node["t"].as_str().unwrap_or_default();
+        if FIELDS.contains(&kind) || matches!(kind, "link" | "image") {
+            return None;
+        }
+        markdown(node)
+            .lines()
+            .filter(|line| !line.starts_with("```") && !line.starts_with("~~~"))
+            .map(|line| {
+                // Strip only marks written by the projection, never a minus sign.
+                ["- [x] ", "- [ ] ", "- ", "# "]
+                    .iter()
+                    .find_map(|mark| line.strip_prefix(mark))
+                    .unwrap_or(line)
+                    .trim()
+            })
+            .find(|line| !line.is_empty())
+            .map(str::to_owned)
+    }
+    let title = first(root).unwrap_or_default();
+    title
+        .replace("**", "")
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(64)
+        .collect()
+}
+
+pub const RECENT_CARDS: usize = 5;
+
+/// Latest first within one Bot message. The ordinal addresses the original
+/// interactive card, even when adjacent forms have the same title.
+pub fn card_titles(text: &str) -> impl Iterator<Item = (usize, String)> + '_ {
+    card_blocks(text)
+        .into_iter()
+        .enumerate()
+        .rev()
+        .filter_map(|(index, (_, source))| {
+            let root = parse(source.strip_suffix('\n').unwrap_or(source))?;
+            Some((index, card_name(&root)))
+        })
 }
 
 /// `None` when the card could be neither read nor summarized.
@@ -1296,6 +1362,27 @@ mod tests {
         p["shapes"] = json!([{"circle":[0,0,10]}]);
         p["label"] = json!("");
         assert!(!valid_drawing(&p));
+    }
+
+    #[test]
+    fn recent_card_titles_ignore_examples_and_keep_original_ordinals() {
+        let text = "~~~~md\n~~~genmubot-card\n[\"Sample\"]\n~~~\n~~~~\n\
+            ~~~genmubot-card\ninvalid\n~~~\n\
+            ```genmubot-card\n[{\"t\":\"input\",\"p\":{\"key\":\"name\",\"label\":\"Name\",\"value\":\"Private\"}}]\n```\n\
+            ~~~genmubot-card\n[\"Title\"]\n~~~";
+        assert_eq!(
+            card_titles(text).collect::<Vec<_>>(),
+            [(2, "Title".into()), (1, "Name".into())]
+        );
+        assert!(card_titles("Inline `genmubot-card`").next().is_none());
+        let field = json!({"t":"input","p":{"key":"note","value":"Private"}});
+        assert_eq!(card_name(&field), "");
+        for kind in ["slider", "filter", "link", "image"] {
+            let item = json!({"t":kind, "p":{"key":"rate", "value":45, "src":"https://example.org", "url":"https://example.org"}});
+            assert_eq!(card_name(&item), "");
+        }
+        let form = json!({"t":"stack","c":[field,{"t":"text","p":{"value":"**Estimate**"}}, {"t":"slider","p":{"label":"Amount"}}]});
+        assert_eq!(card_name(&form), "Estimate");
     }
 
     #[test]

@@ -1472,6 +1472,7 @@ impl MutationJob {
                                         s.panel_cache.remove(crate::view::panels::storage::BACKUPS);
                                     let keep_settings = s.panel_cache.remove("/settings");
                                     s.panel_cache.clear();
+                                    s.replies.recent_read = None;
                                     if let Some(v) = keep_backups {
                                         s.panel_cache.insert(
                                             crate::view::panels::storage::BACKUPS.into(),
@@ -4600,6 +4601,7 @@ fn apply_session_reset(state: &mut State) -> bool {
         state.panel = None;
     }
     state.panel_cache.clear();
+    state.replies.recent_read = None;
     state.providers_computers_checked = None;
     state.connector_widgets.reading.clear();
     state.connector_widgets.discarded.clear();
@@ -5376,6 +5378,16 @@ pub(crate) fn apply_prepared_chat(
     state.supplement_task = prepared.supplement;
     state.follow_up = prepared.follow_up;
     state.background = prepared.background;
+    if !state.fixture
+        && (state.private_thread != prepared.private_thread
+            || state
+                .threads
+                .iter()
+                .map(|t| &t["id"])
+                .ne(prepared.threads.iter().map(|t| &t["id"])))
+    {
+        state.invalidate_chat_shortcuts(&bot);
+    }
     state.threads = prepared.threads;
     state.main_pending_approvals = prepared.main_pending_approvals;
     if state.panel.as_deref() == Some("composer-model")
@@ -5784,12 +5796,14 @@ fn apply_panel_default(
                 state.routines.runs_errors.insert(path.to_owned(), error);
                 return PanelDefaultOutcome::Handled(true);
             }
-            if path == crate::view::panels::providers::TEAM_SYNC_NODES {
-                return PanelDefaultOutcome::Handled(state.panel_cache.remove(path).is_some());
-            }
-            if crate::model::reads_bot_bookmarks(path) {
-                state.panel_cache.remove(path);
-                return PanelDefaultOutcome::Handled(false);
+            if path == crate::view::panels::providers::TEAM_SYNC_NODES
+                || crate::model::reads_chat_shortcuts(path)
+            {
+                let removed = state
+                    .panel_cache
+                    .remove(path)
+                    .is_some_and(|old| !old.is_null());
+                return PanelDefaultOutcome::Handled(removed);
             }
             if crate::model::is_providers_read(path) {
                 let removed = state.panel_cache.remove(path).is_some();
@@ -5942,13 +5956,12 @@ fn apply_unsent(
 }
 
 fn apply_turn_forgot(state: &mut State, scope: crate::composition::Scope, task: String) -> bool {
-    if state.backend_session.or(state.fixture.then_some(0)) == Some(scope.session) {
-        state
-            .panel_cache
-            .remove(&crate::model::bookmarks_path(&scope.conversation.bot));
-    }
-    if state.composition_scope().as_ref() != Some(&scope) {
+    if state.backend_session.or(state.fixture.then_some(0)) != Some(scope.session) {
         return false;
+    }
+    state.invalidate_chat_shortcuts(&scope.conversation.bot);
+    if state.composition_scope().as_ref() != Some(&scope) {
+        return state.chat_side && state.selected.as_deref() == Some(&scope.conversation.bot);
     }
     let removed = state
         .messages
@@ -6514,9 +6527,7 @@ pub(crate) fn apply_thread_closed(
         state.chat_ui_fingerprint = None;
     }
     state.drafts.remove(&key);
-    state
-        .panel_cache
-        .remove(&crate::model::bookmarks_path(&target.bot));
+    state.invalidate_chat_shortcuts(&target.bot);
     if let Some(pending) = state.pending.get_mut(&target.bot) {
         pending.retain(|id| id != &target.thread);
     }
@@ -6747,6 +6758,7 @@ fn reset_business_state(state: &mut State) {
     state.selection = None;
     state.panel = None;
     state.panel_cache.clear();
+    state.replies.recent_read = None;
     state.providers_computer = None;
     state.providers_computers_checked = None;
     state.connector_widgets = Default::default();

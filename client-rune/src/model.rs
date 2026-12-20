@@ -43,9 +43,16 @@ pub(crate) fn bookmarks_path(bot: &str) -> String {
     format!("/bots/{}/bookmarks", crate::composition::encode(bot))
 }
 
-pub(crate) fn reads_bot_bookmarks(path: &str) -> bool {
+pub(crate) fn recent_cards_path(bot: &str) -> String {
+    format!("/bots/{}/recent-cards", crate::composition::encode(bot))
+}
+
+pub(crate) fn reads_chat_shortcuts(path: &str) -> bool {
     path.strip_prefix("/bots/")
-        .and_then(|tail| tail.strip_suffix("/bookmarks"))
+        .and_then(|tail| {
+            tail.strip_suffix("/bookmarks")
+                .or_else(|| tail.strip_suffix("/recent-cards"))
+        })
         .is_some_and(|id| !id.is_empty() && !id.contains('/'))
 }
 
@@ -420,6 +427,7 @@ pub struct SearchLocation {
     pub scope: crate::composition::Scope,
     pub entry_id: i64,
     pub assistant: bool,
+    pub card: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2782,6 +2790,14 @@ impl State {
             None => self.selected.clone().unwrap_or_default(),
         }
     }
+    pub(crate) fn invalidate_chat_shortcuts(&mut self, bot: &str) {
+        self.panel_cache.remove(&bookmarks_path(bot));
+        self.panel_cache.remove(&recent_cards_path(bot));
+        if self.selected.as_deref() == Some(bot) {
+            self.replies.recent_read = None;
+        }
+    }
+
     pub(crate) fn cached_bookmarks(&self, bot: &str) -> Option<&[Value]> {
         let path = bookmarks_path(bot);
         self.panel_cache
@@ -3191,6 +3207,10 @@ impl State {
         self.virtual_browser = None;
         self.changes.preview = None;
         if clear_threads {
+            // A returning Bot must check current conversation access before showing titles.
+            if let Some(bot) = self.selected.as_deref() {
+                self.panel_cache.remove(&recent_cards_path(bot));
+            }
             self.threads.clear();
             self.main_pending_approvals = 0;
             self.private_thread = None;
@@ -3416,6 +3436,10 @@ impl State {
     }
 
     pub(crate) fn follow_search_hit(&mut self, hit: &SearchHit) {
+        self.follow_entry(hit, None);
+    }
+
+    pub(crate) fn follow_entry(&mut self, hit: &SearchHit, card: Option<usize>) {
         let Some(session) = self.backend_session.or(self.fixture.then_some(0)) else {
             return;
         };
@@ -3434,6 +3458,7 @@ impl State {
             ),
             entry_id: hit.entry_id,
             assistant: hit.from == "bot",
+            card,
         });
         self.close_search();
         self.panel = None;

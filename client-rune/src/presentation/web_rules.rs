@@ -147,7 +147,7 @@ pub(super) fn present(entries: &[Value]) -> Presented<'_> {
             continue;
         }
         let model = models.entry(task).or_default();
-        model.observe(entry);
+        model.observe(kind(entry), &entry["event"]["data"]);
         let model = *model;
         let execution = (task, model.phase);
         let value = output(entry);

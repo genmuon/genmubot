@@ -857,6 +857,10 @@ pub fn business_router(a: &App, extra: Router<App>) -> Router<App> {
             axum::routing::patch(bot_workbench::threads::set_meta),
         )
         .route(
+            "/api/bots/{id}/recent-cards",
+            get(bot_workbench::bookmarks::recent_cards),
+        )
+        .route(
             "/api/bots/{id}/bookmarks",
             get(bot_workbench::bookmarks::list).post(bot_workbench::bookmarks::add),
         )

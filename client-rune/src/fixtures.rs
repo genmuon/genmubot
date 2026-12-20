@@ -488,6 +488,30 @@ pub(crate) fn gmail_preview(source: &str) -> Value {
     crate::presentation::dialogue(&[entry])[0]["action"]["gmail_preview"].clone()
 }
 
+pub fn recent_cards(s: &mut State) {
+    reply_cards(s);
+    s.chat_side = true;
+    let t = |zh, en, ja| loc(s, zh, en, ja);
+    let at = |minutes| (chrono::Utc::now() - chrono::Duration::minutes(minutes)).to_rfc3339();
+    let review = t("上线准备", "Launch planning", "公開準備");
+    let campaign = t("推广复盘", "Campaign review", "広告の振り返り");
+    let cards = json!({"cards":[
+        {"entry_id":20,"ordinal":0,"thread":"","created_at":at(3),"title":t("广告预算试算","Ad budget estimate","広告費の試算")},
+        {"entry_id":15,"ordinal":1,"thread":"launch","created_at":at(26),"title":t("上线检查清单","Launch checklist","公開前チェックリスト")},
+        {"entry_id":15,"ordinal":0,"thread":"launch","created_at":at(26),"title":t("发布排期","Release schedule","リリース予定")},
+        {"entry_id":4,"ordinal":0,"thread":"review","created_at":at(165),"title":t("各渠道转化率对比","Conversion rates by channel","チャネル別のコンバージョン率")},
+        {"entry_id":3,"ordinal":0,"thread":"review","created_at":at(1550),"title":t("本月各地区的投放费用与获客成本明细","Monthly advertising and acquisition costs by region","今月の地域別の広告費と顧客獲得単価の内訳")}
+    ]});
+    s.messages[1]["entry"] = json!(20);
+    s.messages[1]["created_at"] = json!(at(3));
+    s.threads = vec![
+        json!({"id":"launch","title":review}),
+        json!({"id":"review","title":campaign}),
+    ];
+    let path = crate::model::recent_cards_path(s.selected.as_deref().unwrap());
+    s.panel_cache.insert(path, cards);
+}
+
 /// A page of the Bot's settings open in the chat's side panel.
 pub fn chat_side(s: &mut State, tab: view::bot_details::Tab) {
     chat_gallery(s);

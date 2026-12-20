@@ -5675,7 +5675,7 @@ fn plain_read_is_scoped(path: &str) -> bool {
         || path == crate::view::panels::routines::PATH
         || crate::view::panels::routines::reads_runs(path)
         || crate::view::panels::routines::reads_bot_routines(path)
-        || crate::model::reads_bot_bookmarks(path)
+        || crate::model::reads_chat_shortcuts(path)
         || path.starts_with("/memory/history?")
 }
 
@@ -5730,7 +5730,7 @@ fn plain_read(path: &str) -> bool {
         || path.starts_with("/memory/history?")
         || crate::view::panels::routines::reads_runs(path)
         || crate::view::panels::routines::reads_bot_routines(path)
-        || crate::model::reads_bot_bookmarks(path)
+        || crate::model::reads_chat_shortcuts(path)
         || usage_read(path)
 }
 

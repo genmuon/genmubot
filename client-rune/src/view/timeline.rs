@@ -361,16 +361,52 @@ fn reply_part(message: &Value, entry: i64) -> Option<(usize, &Value)> {
         .find(|(_, part)| part["id"].as_i64() == Some(entry))
 }
 
-/// The virtual row prefix lets Rune mount a reply before centring the part inside it.
-/// Multipart replies put their actions below the bubble, so there is no hover wrapper.
-pub(crate) fn message_search_target(s: &State, index: usize, entry: i64) -> String {
+/// Keep local field IDs and jump targets aligned when narration is inserted between cards.
+fn reply_parts<'a>(row: &'a str, parts: &'a [Value]) -> impl Iterator<Item = (&'a Value, String)> {
+    let mut cards = 0;
+    parts.iter().enumerate().map(move |(index, part)| {
+        let key = if super::markdown::has_reply_card(
+            part["text"].as_str().unwrap_or_default(),
+            part["streaming"] == true,
+        ) {
+            cards += 1;
+            // Only the old part 0 is unambiguous. Later slots could have counted narration.
+            if cards == 1 {
+                format!("{row}-part-0")
+            } else {
+                format!("{row}-card-{cards}")
+            }
+        } else {
+            crate::presentation::message_key(part, index)
+        };
+        (part, key)
+    })
+}
+
+/// Rune mounts the virtual row before centring the exact part or card inside it.
+pub(crate) fn message_search_target(
+    s: &State,
+    index: usize,
+    entry: i64,
+    card: Option<usize>,
+) -> String {
     let message = &s.messages[index];
     let row = s.message_key_at(index);
-    let Some((index, part)) = reply_part(message, entry) else {
+    let parts = message.list("parts");
+    if card.is_none() && reply_part(message, entry).is_none() {
         return row.into_owned();
-    };
-    let part = crate::presentation::message_key(part, index);
-    format!("{row}/{MESSAGE_LINE}/{MESSAGE_BUBBLE}/{part}")
+    }
+    let mut key = format!("{row}/{MESSAGE_LINE}/{MESSAGE_BUBBLE}");
+    if let Some((_, part)) =
+        reply_parts(&row, parts).find(|(part, _)| part["id"].as_i64() == Some(entry))
+    {
+        key.push('/');
+        key.push_str(&part);
+    }
+    if let Some(ordinal) = card {
+        key.push_str(&format!("/reply-card-{ordinal}"));
+    }
+    key
 }
 
 fn highlight_search_match(node: El, k: &Kit) -> El {
@@ -948,21 +984,10 @@ pub(super) fn message_row_indexed(
     } else if big {
         content = content.child(large(body, k));
     } else if let Some(parts) = m["parts"].as_array() {
-        let mut cards = 0;
-        for (index, part) in parts.iter().enumerate() {
+        let row = s.message_key_at(i);
+        for (index, (part, part_key)) in reply_parts(&row, parts).enumerate() {
             let source = part["text"].as_str().unwrap_or("");
             let streaming = part["streaming"] == true;
-            let part_key = if super::markdown::has_reply_card(source, streaming) {
-                cards += 1;
-                // Only the old part 0 is unambiguous. Later slots could have counted narration.
-                if cards == 1 {
-                    format!("{}-part-0", s.message_key_at(i))
-                } else {
-                    format!("{}-card-{cards}", s.message_key_at(i))
-                }
-            } else {
-                crate::presentation::message_key(part, index)
-            };
             let mut words = super::markdown::reply(
                 s,
                 source,

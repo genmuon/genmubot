@@ -135,7 +135,7 @@ pub(super) fn after_chat(state: &mut State, entries: &[Value], tx: &mut Tx) -> b
             .min_by_key(|(_, id)| id.abs_diff(entry_id))
     });
     if let Some((index, entry)) = row {
-        let key = crate::view::message_search_target(state, index, entry);
+        let key = crate::view::message_search_target(state, index, entry, location.card);
         state.search.location = None;
         state.search.reading_history = false;
         state.search.highlight = Some((entry, Instant::now() + HIGHLIGHT));
@@ -437,6 +437,171 @@ mod tests {
                 "the other short part should be outside the viewport"
             );
         }
+    }
+
+    #[test]
+    fn recent_cards_jump_to_the_exact_fence_in_a_long_reply_and_keep_the_draft() {
+        let mut state = search_ready();
+        state.select_bot("alpha".into());
+        state.chat_side = true;
+        state.composer = TextEdit::new("unfinished");
+        let mut history = (1..25).map(entry).collect::<Vec<_>>();
+        let card = "```genmubot-card\n{\"t\":\"card\",\"p\":{\"title\":\"Checklist\"},\"c\":[{\"t\":\"check\",\"p\":{\"label\":\"Review\",\"key\":\"reviewed\"}}]}\n```";
+        let middle = "Intermediate steps.\n\n".repeat(60);
+        history.push(json!({"id":30,"task_id":"t","kind":"user_message","content":card}));
+        for (id, text) in [
+            (31, card.to_owned()),
+            (32, "More below".into()),
+            (33, format!("{card}\n\n{middle}{card}")),
+        ] {
+            history.push(json!({"id":id,"kind":"task_event","task_id":"t","event":{"kind":"output",
+                "data":{"type":"item.completed","item":{"type":"agent_message","id":format!("a{id}"),"text":text}}}}));
+        }
+        history.extend((55..120).map(entry));
+        let mut rt = Runtime::new(state, crate::view::view, (1380., 940.), Env::new(false, 1.));
+        rt.update_if(|s, tx| {
+            apply(
+                s,
+                Event::ChatPrepared {
+                    view: s.chat_view,
+                    bot: "alpha".into(),
+                    thread: None,
+                    prepared: prepared_fixture(json!({"entries": &history})),
+                },
+                tx,
+            )
+        });
+        rt.update(|s, _| {
+            super::super::apply_panel(
+                s,
+                crate::model::recent_cards_path("alpha"),
+                Ok(json!({"cards":[
+                    {"entry_id":33,"ordinal":1,"thread":"","title":"Checklist"},
+                    {"entry_id":33,"ordinal":0,"thread":"","title":"Checklist"},
+                    {"entry_id":31,"ordinal":0,"thread":"","title":"Checklist"}
+                ]})),
+            );
+        });
+        rt.settle_all();
+        rt.frame(0.);
+        assert!(rt.find("chat-side-card-30-0").is_none());
+        let view = rt.state.chat_view;
+        let tap = |rt: &mut Runtime<State>, key: &str| {
+            let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.settle_all();
+            rt.frame(0.);
+        };
+        tap(&mut rt, "chat-side-recent");
+        assert!(rt.find("chat-side-card-33-1").is_none());
+        tap(&mut rt, "chat-side-recent");
+        assert!(
+            element(&rt, "chat-side-card-33-1").rect[1]
+                < element(&rt, "chat-side-card-33-0").rect[1]
+        );
+        for ordinal in [1, 0] {
+            tap(&mut rt, &format!("chat-side-card-33-{ordinal}"));
+            let path = format!("-card-2/reply-card-{ordinal}");
+            let target = rt
+                .elements()
+                .into_iter()
+                .find(|n| n.path.ends_with(&path))
+                .expect("mounted card");
+            assert!(
+                target.visible[3] >= target.rect[3] - 0.5 && target.rect[3] > 0.,
+                "{path}: {:?} {:?}",
+                target.rect,
+                target.visible
+            );
+            if ordinal == 1 {
+                let [x, y, w, h] = rt
+                    .elements()
+                    .into_iter()
+                    .find(|e| e.text.as_deref() == Some("Review") && e.visible[3] > 0.)
+                    .expect("visible checkbox")
+                    .rect;
+                rt.pointer_down(x + w / 2., y + h / 2.);
+                rt.pointer_up(x + w / 2., y + h / 2.);
+                rt.frame(0.);
+            }
+            assert_eq!(rt.state.replies.saved()["edits"][0][1]["reviewed"], true);
+            assert!(rt.state.chat_side);
+            assert_eq!(rt.state.chat_view, view);
+            assert_eq!(rt.state.composer.text, "unfinished");
+        }
+    }
+
+    #[test]
+    fn recent_cards_preserve_the_thread_and_ordinal_through_history_loading() {
+        let mut state = search_ready();
+        state.select_bot("alpha".into());
+        state.chat_side = true;
+        state.threads = vec![json!({"id":"old-tab","title":"History"})];
+        state.panel_cache.insert(
+            crate::model::recent_cards_path("alpha"),
+            json!({"cards":[
+                {"entry_id":5,"ordinal":1,"thread":"old-tab","title":"Cost"}
+            ]}),
+        );
+        let mut rt = Runtime::new(state, crate::view::view, (1380., 940.), Env::new(false, 1.));
+        rt.frame(0.);
+        rt.settle_all();
+        rt.frame(0.);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("History"))
+        );
+        let (x, y) = rt.find("chat-side-card-5-1").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.);
+        assert_eq!(rt.state.thread.as_deref(), Some("old-tab"));
+        let location = rt.state.search.location.clone().unwrap();
+        assert_eq!((location.entry_id, location.card), (5, Some(1)));
+        let later = (100..165).map(entry).collect::<Vec<_>>();
+        rt.update_if(|s, tx| {
+            apply(
+                s,
+                Event::ChatPrepared {
+                    view: s.chat_view,
+                    bot: "alpha".into(),
+                    thread: Some("old-tab".into()),
+                    prepared: prepared_fixture(json!({"entries":later,"older":true})),
+                },
+                tx,
+            )
+        });
+        rt.frame(0.);
+        assert!(rt.state.search.reading_history);
+        let mut loaded = vec![
+            json!({"id":5,"kind":"task_event","task_id":"card","event":{"kind":"output",
+            "data":{"type":"assistant","message":{"content":[{"type":"text","text":format!("~~~genmubot-card\n[\"A\"]\n~~~\n{}~~~genmubot-card\n[\"Cost\"]\n~~~","Steps.\n\n".repeat(48))}]}}}}),
+        ];
+        loaded.extend(later);
+        rt.update_if(|s, tx| {
+            apply(
+                s,
+                Event::SearchPage {
+                    location,
+                    reply: Ok(Some(prepared_fixture(
+                        json!({"entries":loaded,"older":false}),
+                    ))),
+                },
+                tx,
+            )
+        });
+        for _ in 0..10 {
+            rt.frame(1. / 60.);
+        }
+        assert!(rt.state.search.location.is_none());
+        let node = element(&rt, "reply-card-1");
+        assert!(node.visible[3] > 0. && (node.visible[3] - node.rect[3]).abs() < 0.5);
+        rt.update(|s, _| s.select_bot("beta".into()));
+        rt.settle_all();
+        rt.frame(0.);
+        assert!(rt.find("chat-side-card-5-1").is_none());
     }
 
     fn element(rt: &Runtime<State>, key: &str) -> rune::ElementInfo {
