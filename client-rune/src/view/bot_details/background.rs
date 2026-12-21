@@ -60,14 +60,10 @@ fn targets(s: &State) -> [Option<Key>; 2] {
         .then(|| find(s, s.selected.as_deref()))
         .flatten()
         .and_then(Key::from_bot);
-    let details = super::showing(s)
+    let details = (s.panel.as_deref() == Some("bot-settings"))
         .then(|| find(s, s.bot_details.bot.as_deref()))
         .flatten()
-        .filter(|bot| match super::page_of(s, bot) {
-            Some(super::Tab::Profile) => true,
-            None => s.panel.is_none() && s.bot_details.side_settings,
-            _ => false,
-        })
+        .filter(|bot| super::showing_profile(s, bot))
         .and_then(Key::from_bot);
     [selected, details]
 }
@@ -268,64 +264,6 @@ pub(super) fn profile(s: &State, k: &Kit, bot: &Value) -> El {
     with_notes(s, k, shown, line, false)
 }
 
-pub(super) fn side_row(s: &State, k: &Kit, bot: &Value) -> El {
-    let id = bot["id"].as_str().unwrap_or("").to_owned();
-    let key = Key::from_bot(bot);
-    let shown = key.as_ref().and_then(|key| image(s, key));
-    let disabled = locked(s) || s.file_picker.is_some();
-    let label = choose_label(key.is_some());
-    let mut line = rune::row()
-        .key("bot-background-choose")
-        .w_full()
-        .min_h(36.0)
-        .px(10.0)
-        .gap(8.0)
-        .center_y()
-        .child(
-            rune::text(tr("聊天背景"))
-                .font(crate::theme::font(k, 13.0, 500.0))
-                .color(k.c.text_base)
-                .min_w(0.0)
-                .grow(1.0)
-                .max_lines(1)
-                .truncate(),
-        )
-        .child(match shown {
-            Some(Ok(pixels)) => preview_thumb(pixels, 28.0),
-            _ => rune::text(label.clone())
-                .font(crate::theme::font(k, 13.0, 400.0))
-                .color(k.c.text_muted)
-                .min_w(0.0)
-                .shrink()
-                .max_lines(1)
-                .truncate(),
-        });
-    if key.is_some() {
-        let target = id.clone();
-        line = line.child(super::super::icon_button_off(
-            "bot-background-clear",
-            tr("移除"),
-            &super::super::icons::X,
-            24.0,
-            k,
-            disabled,
-            move |s| clear_bg(s, &target),
-        ));
-    }
-    if !disabled {
-        line = crate::theme::focus_ring(
-            k,
-            line.role("button")
-                .label(label)
-                .focusable(true)
-                .hover(crate::theme::hover_fill(k))
-                .on_press(move |s: &mut State, tx: &mut rune::Tx| pick(s, tx, id.clone())),
-            crate::theme::radius::MD,
-        );
-    }
-    with_notes(s, k, shown, line, true)
-}
-
 fn chosen(s: &mut State, bot: String, session: u32, epoch: u64, file: PathBuf) {
     if s.backend_session.or(s.fixture.then_some(0)) == Some(session)
         && s.bot_details.backgrounds.epoch == epoch
@@ -418,7 +356,7 @@ mod tests {
         );
         let mut rt = rune::Runtime::new(
             s,
-            |s, _| side_row(s, &crate::theme::kit(false), &s.bots[0]),
+            |s, _| profile(s, &crate::theme::kit(false), &s.bots[0]),
             (320.0, 100.0),
             rune::Env::new(false, 1.0),
         );

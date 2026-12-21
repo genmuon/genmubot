@@ -42,10 +42,11 @@ pub(super) const APPROVAL_MENU: &str = "composer-approval";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
     Profile,
-    Memory,
     Access,
-    Routines,
+    Channels,
+    Memory,
     Library,
+    Routines,
 }
 #[derive(Clone)]
 pub enum Confirmation {
@@ -63,7 +64,7 @@ pub enum Confirmation {
 pub struct DetailsState {
     pub bot: Option<String>,
     pub tab: Option<Tab>,
-    pub side_settings: bool,
+    narrow_open: bool,
     pub name: TextEdit,
     pub renaming: bool,
     pub avatar: TextEdit,
@@ -75,8 +76,6 @@ pub struct DetailsState {
     pub errors: HashMap<String, String>,
     pub next_poll: Option<Instant>,
     pub(super) repos_open: bool,
-    access_page: access::Page,
-    access_scroll: rune::Live<f32>,
     grants_collapsed: bool,
     connectors_expanded: bool,
     open_tool_grant: Option<(String, String)>,
@@ -89,7 +88,7 @@ impl Default for DetailsState {
         Self {
             bot: None,
             tab: Some(Tab::Profile),
-            side_settings: false,
+            narrow_open: false,
             name: TextEdit::new(""),
             renaming: false,
             avatar: TextEdit::new(""),
@@ -101,8 +100,6 @@ impl Default for DetailsState {
             errors: HashMap::new(),
             next_poll: None,
             repos_open: false,
-            access_page: access::Page::Home,
-            access_scroll: rune::Live::new(0.0),
             grants_collapsed: false,
             connectors_expanded: false,
             open_tool_grant: None,
@@ -137,51 +134,33 @@ fn load(s: &mut State, bot: &str) -> bool {
     }
     true
 }
-/// The Bot's settings, their pages listed first: in the side panel beside its chat, and a sheet
-/// of their own where the window is a phone's and has no such panel.
+/// Opens the Bot's settings dialog: a two-column settings card on desktop, and a single-column
+/// page sheet on narrow phone viewports.
 pub fn open(s: &mut State, bot: &str, width: f32) {
     if !load(s, bot) {
         return;
     }
-    if width <= 760.0 || super::island_dock::narrow(s) {
-        s.panel = Some("bot-settings".into());
-        if s.bots
-            .iter()
-            .find(|b| b["id"].as_str() == Some(bot))
-            .is_some_and(|b| !b["special"].is_null())
-        {
-            select_tab(s, Tab::Profile);
-        }
-        return;
-    }
-    if s.selected.as_deref() != Some(bot) {
-        s.select_bot(bot.into());
-        // A Bot asleep over the plan's count opens the plans instead.
-        if s.selected.as_deref() != Some(bot) {
-            return;
-        }
-    }
-    s.panel = None;
-    s.bot_details.side_settings = true;
-    super::chat_side::open_tab(s, crate::model::ChatSideTab::Overview);
-}
-pub(super) fn open_side_settings(s: &mut State, bot: &str, tx: &mut Tx) {
-    if s.bot_details.bot.as_deref() == Some(bot) || load(s, bot) {
-        back(s);
-        s.bot_details.side_settings = true;
-        tx.scroll_to_instant(access::scroll_key(s), 0.0, 0.0);
-        tx.instant();
+    let narrow = width <= 760.0 || super::island_dock::narrow(s);
+    s.bot_details.narrow_open = narrow;
+    super::bot_pulls::dismiss(s);
+    super::popout::show(s, "bot-settings");
+    let special = s
+        .bots
+        .iter()
+        .find(|b| b["id"].as_str() == Some(bot))
+        .is_some_and(|b| !b["special"].is_null());
+    if special || !narrow {
+        select_tab(s, Tab::Profile);
+    } else {
+        s.bot_details.tab = None;
     }
 }
 pub(super) fn rename(s: &mut State, bot: &str) {
-    open(s, bot, 1180.0);
-    if s.bot_details.bot.as_deref() == Some(bot) && showing(s) {
-        if side_target(s).is_some() {
-            back(s);
-            s.bot_details.side_settings = true;
-        } else {
-            select_tab(s, Tab::Profile);
-        }
+    let width = super::island_dock::window_width(s);
+    let width = if width > 0.0 { width } else { 1180.0 };
+    open(s, bot, width);
+    if s.bot_details.bot.as_deref() == Some(bot) && s.panel.as_deref() == Some("bot-settings") {
+        select_tab(s, Tab::Profile);
         let name = s.bot_details.name.text.clone();
         start_rename(s, &name);
     }
@@ -250,8 +229,6 @@ fn reset_access_view(s: &mut State) {
     }) {
         s.edits.remove(crate::view::SELECT_OPEN);
     }
-    s.bot_details.access_page = access::Page::Home;
-    s.bot_details.access_scroll = rune::Live::new(0.0);
     s.bot_details.grants_collapsed = false;
     s.bot_details.connectors_expanded = false;
 }
@@ -265,73 +242,60 @@ fn leave(s: &mut State) {
     reset_access_view(s);
     channels::reset(s);
 }
-pub(super) fn page_title(s: &State, tab: Tab) -> String {
-    tr(if tab == Tab::Access {
-        access::effective_page(s).title()
-    } else {
-        label(tab)
-    })
-}
-
-pub(super) fn track_access_scroll(s: &State, scroll: El) -> El {
-    if s.bot_details.tab == Some(Tab::Access) && access::effective_page(s) == access::Page::Home {
-        let saved = s.bot_details.access_scroll.clone();
-        scroll.on_scroll_offset(move |pos| {
-            saved.set(pos.offset[1]);
-        })
-    } else {
-        scroll
-    }
-}
-
 pub(super) fn go_back(s: &mut State, tx: &mut Tx) {
-    if s.bot_details.tab == Some(Tab::Access) && access::effective_page(s) != access::Page::Home {
-        s.edits.remove(crate::view::SELECT_OPEN);
-        s.bot_details.access_page = access::Page::Home;
-        s.bot_details.open_tool_grant = None;
-        s.bot_details.repos_open = false;
-        preview::close(s);
-        channels::reset(s);
-        tx.scroll_to_instant(
-            access::scroll_key(s),
-            0.0,
-            s.bot_details.access_scroll.get(),
-        );
-    } else if s.bot_details.tab.is_some() {
-        back(s);
-        tx.scroll_to_instant(access::scroll_key(s), 0.0, 0.0);
-    } else if s.bot_details.side_settings {
-        s.bot_details.side_settings = false;
-        s.bot_details.renaming = false;
-        s.bot_details.avatar_editing = false;
-        leave(s);
-        tx.scroll_to_instant(access::scroll_key(s), 0.0, 0.0);
-    } else {
-        back(s);
-        tx.scroll_to_instant(access::scroll_key(s), 0.0, 0.0);
-    }
+    back(s);
+    tx.scroll_to_instant("bot-details-body", 0.0, 0.0);
     tx.instant();
 }
 
-pub(super) fn step_back_side(s: &mut State, tx: &mut Tx) -> bool {
-    if let Some(bot) = side_target(s)
-        && (side_tab(s, bot).is_some() || s.bot_details.side_settings)
-    {
-        go_back(s, tx);
-        true
-    } else {
-        false
+pub(super) fn step_back_panel(s: &mut State) -> bool {
+    if s.bot_details.avatar_editing {
+        if !locked(s) {
+            s.bot_details.avatar_editing = false;
+        }
+        return true;
     }
+    if s.bot_details.confirm.is_some() {
+        if !locked(s) {
+            s.bot_details.confirm = None;
+        }
+        return true;
+    }
+    if s.edits.remove(crate::view::SELECT_OPEN).is_some() {
+        return true;
+    }
+    if s.bot_details.renaming {
+        s.bot_details.renaming = false;
+        return true;
+    }
+    let mobile = is_mobile(s, 0.0);
+    if mobile
+        && s.bot_details.tab.is_some()
+        && s.bot_details
+            .bot
+            .as_deref()
+            .and_then(|id| s.bots.iter().find(|b| b["id"].as_str() == Some(id)))
+            .is_some_and(|b| b["special"].is_null())
+    {
+        back(s);
+        return true;
+    }
+    false
 }
 
-/// Back to the list of pages.
+pub(super) fn close_panel(s: &mut State) {
+    s.bot_details.renaming = false;
+    s.bot_details.avatar_editing = false;
+    back(s);
+}
+
+/// Back to the list of pages on narrow viewports.
 pub(super) fn back(s: &mut State) {
     s.bot_details.tab = None;
     leave(s);
 }
 fn reset_page(s: &mut State) {
     back(s);
-    s.bot_details.side_settings = false;
     s.bot_details.renaming = false;
     s.bot_details.avatar_editing = false;
     s.bot_details.next_poll = None;
@@ -352,19 +316,8 @@ pub(super) fn side_closed(s: &mut State) {
     leave_overview(s);
 }
 
-pub(super) fn reopen_side(s: &mut State) {
-    if side_target(s).is_some()
-        && let Some(tab) = s.bot_details.tab
-    {
-        select_tab(s, tab);
-    }
-}
-/// A page chosen from the list, which the side panel shows for whichever Bot the chat is with;
-/// the page already open there folds away again.
 fn enter(s: &mut State, bot: &str, tab: Tab) {
-    if s.bot_details.bot.as_deref() == Some(bot) && s.bot_details.tab == Some(tab) {
-        back(s);
-    } else if s.bot_details.bot.as_deref() == Some(bot) || load(s, bot) {
+    if s.bot_details.bot.as_deref() == Some(bot) || load(s, bot) {
         select_tab(s, tab);
     }
 }
@@ -429,7 +382,7 @@ pub(super) fn read_routines(s: &mut State, bot: &str) {
         s.dispatch(Action::ReadPanel(path));
     }
 }
-pub(super) fn select_tab(s: &mut State, tab: Tab) {
+pub(crate) fn select_tab(s: &mut State, tab: Tab) {
     if s.bot_details.tab != Some(tab) {
         channels::reset(s);
     }
@@ -450,6 +403,9 @@ pub(super) fn select_tab(s: &mut State, tab: Tab) {
         .unwrap_or(Value::Null);
     match tab {
         Tab::Access => {
+            if found["team"]["role"] == "admin" {
+                super::panels::refresh_team_scope(s);
+            }
             if let Some(path) = crate::model::team_connectors_for(&found) {
                 s.bot_details.errors.remove(&path);
                 s.dispatch(Action::ReadPanel(path));
@@ -473,11 +429,14 @@ pub(super) fn select_tab(s: &mut State, tab: Tab) {
                     Resource::Processes(bot.clone()),
                 );
             }
-            if channels::supported(&found) {
-                channels::read(s, &bot);
-            }
             read_access_computers(s, &bot);
             s.bot_details.next_poll = Some(Instant::now() + ACCESS_REFRESH);
+        }
+        Tab::Channels => {
+            if channels::supported(&found) {
+                channels::read(s, &bot);
+                s.bot_details.next_poll = Some(Instant::now() + ACCESS_REFRESH);
+            }
         }
         Tab::Routines => read_routines(s, &bot),
         Tab::Library => library::read(s, &bot),
@@ -487,10 +446,21 @@ pub(super) fn select_tab(s: &mut State, tab: Tab) {
 pub(super) fn label(tab: Tab) -> &'static str {
     match tab {
         Tab::Profile => "资料",
-        Tab::Memory => "人格和记忆",
         Tab::Access => "权限和连接",
-        Tab::Routines => "定时任务",
+        Tab::Channels => "消息通道",
+        Tab::Memory => "人格和记忆",
         Tab::Library => "资料空间",
+        Tab::Routines => "定时任务",
+    }
+}
+fn tab_slug(tab: Tab) -> &'static str {
+    match tab {
+        Tab::Profile => "bot-profile",
+        Tab::Access => "bot-access",
+        Tab::Channels => "bot-channels",
+        Tab::Memory => "bot-memory",
+        Tab::Library => "bot-library",
+        Tab::Routines => "bot-routines",
     }
 }
 fn muted(value: impl rune::el::IntoTextStr, k: &Kit) -> El {
@@ -558,33 +528,44 @@ fn error(s: &State, path: &str, k: &Kit) -> Option<El> {
         .map(|error| super::field::field_error(k, error))
 }
 
-/// The pages, listed: what the settings open on; `open` is the one unfolded under it.
-fn settings_pages() -> [(Tab, &'static str, &'static rune::Icon); 5] {
-    use super::{icons::SPARKLES, panels::icons as glyphs};
+/// The categories shown in the Bot settings navigator.
+fn settings_pages() -> [(Tab, &'static str, &'static rune::Icon); 6] {
+    use super::{
+        icons::{SEND, SPARKLES},
+        panels::icons as glyphs,
+    };
     [
         (Tab::Profile, "bot-tab-profile", &glyphs::BOT),
-        (Tab::Library, "bot-tab-library", &glyphs::FOLDER),
-        (Tab::Memory, "bot-tab-memory", &SPARKLES),
         (Tab::Access, "bot-tab-access", &glyphs::SHIELD_CHECK),
+        (Tab::Channels, "bot-tab-channels", &SEND),
+        (Tab::Memory, "bot-tab-memory", &SPARKLES),
+        (Tab::Library, "bot-tab-library", &glyphs::FOLDER),
         (Tab::Routines, "bot-tab-routines", &glyphs::CALENDAR_CLOCK),
     ]
 }
 
-pub(super) fn navigation(k: &Kit, bot: &Value, open: Option<Tab>) -> El {
+pub(super) fn navigation(k: &Kit, bot: &Value, open: Option<Tab>, mobile: bool) -> El {
     let special = !bot["special"].is_null();
     let id = bot["id"].as_str().unwrap_or("").to_owned();
+    let row_h = if mobile { 40.0 } else { 32.0 };
     let mut list = col().w_full().gap(1.0).role("list");
     for (tab, key, glyph) in settings_pages() {
         if special && tab != Tab::Profile {
             continue;
         }
+        if tab == Tab::Channels && !channels::supported(bot) {
+            continue;
+        }
         let title = tr(label(tab));
         let target = id.clone();
-        let entry = super::nav_row(k, key, &title, glyph, open == Some(tab), 32.0).role("button");
+        let entry = super::nav_row(k, key, &title, glyph, open == Some(tab) && !mobile, row_h)
+            .role("button");
         list = list.child(super::nav_choice(entry, move |s, tx| {
             enter(s, &target, tab);
-            tx.scroll_to_instant(access::scroll_key(s), 0.0, 0.0);
-            tx.instant();
+            tx.scroll_to_instant("bot-details-body", 0.0, 0.0);
+            if mobile {
+                tx.instant();
+            }
         }));
     }
     list
@@ -620,27 +601,83 @@ fn body(s: &State, k: &Kit, bot: &Value, tab: Tab) -> El {
     }
     content.child(match tab {
         Tab::Profile => profile(s, k, bot),
-        Tab::Memory => notes::view(s, k, bot),
         Tab::Access => access::view(s, k, bot),
+        Tab::Channels => {
+            if channels::supported(bot) {
+                channels::section(s, k, bot)
+            } else {
+                muted(tr("不开放"), k)
+            }
+        }
+        Tab::Memory => notes::view(s, k, bot),
         Tab::Routines => routines::view(s, k, bot),
         Tab::Library => library::view(s, k, bot),
     })
 }
 
-fn page_of(s: &State, bot: &Value) -> Option<Tab> {
-    let tab = s.bot_details.tab?;
-    Some(if bot["special"].is_null() {
-        tab
+fn is_mobile(s: &State, width: f32) -> bool {
+    if super::island_dock::narrow(s) {
+        return true;
+    }
+    if s.popouts.width.get().is_some() {
+        return false;
+    }
+    if width > 0.0 {
+        return width <= 760.0;
+    }
+    let window_w = super::island_dock::window_width(s);
+    if window_w > 0.0 {
+        window_w <= 760.0
     } else {
-        Tab::Profile
-    })
+        s.bot_details.narrow_open
+    }
 }
 
-/// What a page asked to be sure of stands over a phone's sheet, the page dimmed. Beside a
-/// chat it is a dialog over the window (`overlays`): the panel is too narrow to hold it.
-fn confirming(s: &State, k: &Kit, bot: &Value, sheet: El) -> El {
-    let Some((dialog, _)) = confirm(s, k, bot, 0.0) else {
+fn effective_tab(s: &State, bot: &Value, mobile: bool) -> Option<Tab> {
+    if !bot["special"].is_null() {
+        return Some(Tab::Profile);
+    }
+    match s.bot_details.tab {
+        Some(Tab::Channels) if !channels::supported(bot) => Some(Tab::Access),
+        Some(tab) => Some(tab),
+        None if mobile => None,
+        None => Some(Tab::Profile),
+    }
+}
+
+pub(super) fn showing_profile(s: &State, bot: &Value) -> bool {
+    effective_tab(s, bot, is_mobile(s, 0.0)) == Some(Tab::Profile)
+}
+
+/// Confirmation layer inside the Bot settings sheet: a bottom card on narrow phones, and a
+/// centered 400pt alert card over the dimmed two-column dialog on desktop.
+fn confirming(s: &State, k: &Kit, bot: &Value, sheet: El, mobile: bool) -> El {
+    let dialog_w = if mobile { 0.0 } else { 400.0 };
+    let Some((dialog, _)) = confirm(s, k, bot, dialog_w) else {
         return sheet;
+    };
+    let dismiss = |s: &mut State| {
+        if !locked(s) {
+            s.bot_details.confirm = None
+        }
+    };
+    let card = crate::theme::card(k)
+        .child(dialog.clip_rounded(crate::theme::radius::MD))
+        // ConfirmDialog is locked while its action is in flight.
+        .modal(true, dismiss);
+    let holder = if mobile {
+        row()
+            .pin(Some(0.0), None, Some(0.0), Some(14.0))
+            .px(14.0)
+            .child(card)
+    } else {
+        row()
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .center()
+            .px(20.0)
+            .child(card.w(400.0).max_w_full())
     };
     sheet
         .child(
@@ -649,65 +686,85 @@ fn confirming(s: &State, k: &Kit, bot: &Value, sheet: El) -> El {
                 .h_full()
                 .fill(rune::Color::BLACK.alpha(0.16)),
         )
-        .child(
-            row()
-                .pin(Some(0.0), None, Some(0.0), Some(14.0))
-                .px(14.0)
-                .child(
-                    crate::theme::card(k)
-                        .child(dialog.clip_rounded(crate::theme::radius::MD))
-                        // ConfirmDialog is locked while its action is in flight.
-                        .modal(true, |s: &mut State| {
-                            if !locked(s) {
-                                s.bot_details.confirm = None
-                            }
-                        }),
-                ),
-        )
+        .child(holder)
 }
 
 pub(super) fn has_side_settings(bot: &Value) -> bool {
     !crate::model::chat_only(bot) && !bot["members"].is_array()
 }
 
-pub(super) fn side_tab(s: &State, bot: &Value) -> Option<Tab> {
-    if side_target(s).is_some() && has_side_settings(bot) {
-        page_of(s, bot)
-    } else {
-        None
-    }
-}
-
-pub(super) fn side_settings_open(s: &State, bot: &Value) -> bool {
-    side_target(s).is_some()
-        && has_side_settings(bot)
-        && s.bot_details.side_settings
-        && side_tab(s, bot).is_none()
-}
-
-/// Whether a settings page renders the same error as the chat toast.
-pub(super) fn shows_page_error(s: &State, chat_bot: Option<&Value>, narrow: bool) -> bool {
-    let page_open = match s.panel.as_deref() {
-        Some("bot-settings") => s
-            .bot_details
+/// Whether the open Bot settings dialog already renders `s.error`, suppressing the duplicate chat toast.
+pub(super) fn shows_page_error(s: &State, narrow: bool) -> bool {
+    s.panel.as_deref() == Some("bot-settings")
+        && s.bot_details
             .bot
             .as_deref()
             .and_then(|id| s.bots.iter().find(|bot| bot["id"].as_str() == Some(id)))
-            .and_then(|bot| page_of(s, bot))
-            .is_some(),
-        None if !narrow => chat_bot.and_then(|bot| side_tab(s, bot)).is_some(),
-        _ => false,
-    };
-    page_open && page_error(s).is_some()
+            .is_some_and(|bot| {
+                !crate::model::chat_only(bot) && effective_tab(s, bot, narrow).is_some()
+            })
+        && page_error(s).is_some()
 }
 
-pub(super) fn side_page(s: &State, k: &Kit, bot: &Value) -> Option<(Tab, El)> {
-    let tab = side_tab(s, bot)?;
-    Some((tab, body(s, k, bot, tab)))
+fn nav_identity(s: &State, k: &Kit, bot: &Value) -> El {
+    use crate::theme::radius;
+    let disabled = locked(s);
+    let changeable = !disabled && (bot["special"] == "cat" || bot["special"].is_null());
+    let name = bot["name"].as_str().unwrap_or("Bot").to_owned();
+    let mut face = el()
+        .key("bot-nav-avatar")
+        .size(32.0, 32.0)
+        .child(crate::art::avatar(s, bot, 32.0, k.dark));
+    if changeable {
+        let target = bot.clone();
+        face = crate::theme::focus_ring(
+            k,
+            face.role("button")
+                .label(tr("更改 Bot 头像"))
+                .help(tr("更改 Bot 头像"))
+                .focusable(true)
+                .on_press(move |s: &mut State| edit_avatar(s, &target)),
+            radius::PILL,
+        );
+    }
+    let mut meta = col().min_w(0.0).grow(1.0).gap(3.0).child(
+        text(name)
+            .font(font(k, 14.0, 600.0))
+            .color(k.c.text_base)
+            .min_w(0.0)
+            .wrap_anywhere()
+            .max_lines(2)
+            .truncate(),
+    );
+    if bot["main"] == true {
+        meta =
+            meta.child(super::badge::badge(tr("主 Bot"), super::badge::Tone::Iris, k).self_start());
+    }
+    row()
+        .w_full()
+        .px(8.0)
+        .pt(2.0)
+        .pb(8.0)
+        .gap(10.0)
+        .center_y()
+        .child(face)
+        .child(meta)
 }
 
-/// A phone's sheet: the pages listed, then one of them under a way back.
 pub fn panel(s: &State, k: &Kit) -> El {
+    let w = super::island_dock::window_width(s);
+    let width = if w > 0.0 {
+        w
+    } else if s.bot_details.narrow_open {
+        390.0
+    } else {
+        820.0
+    };
+    panel_with_width(s, k, width)
+}
+
+/// Two-column Bot settings card on desktop, single-column sheet on narrow viewports.
+pub(super) fn panel_with_width(s: &State, k: &Kit, width: f32) -> El {
     let Some(id) = s.bot_details.bot.as_deref() else {
         return card(k).child(copy(tr("请选择 Bot"), k));
     };
@@ -717,88 +774,155 @@ pub fn panel(s: &State, k: &Kit) -> El {
     if crate::model::chat_only(bot) {
         return card(k).child(copy(tr("仅管理员可修改"), k));
     }
-    let tab = page_of(s, bot);
-    let root = col()
-        .key("bot-details")
-        .w_full()
+    let mobile = is_mobile(s, width);
+    let tab = effective_tab(s, bot, mobile);
+    let close_btn = super::icon_button(
+        "bot-details-close",
+        tr("关闭 Bot 设置"),
+        &super::icons::X,
+        28.0,
+        k,
+        super::panels::close,
+    );
+    if mobile {
+        let root = col()
+            .key("bot-details")
+            .w_full()
+            .h_full()
+            .min_w(0.0)
+            .min_h(0.0);
+        let mut header = row()
+            .key("bot-details-header")
+            .w_full()
+            .min_h(52.0)
+            .pl(if tab.is_some() && bot["special"].is_null() {
+                12.0
+            } else {
+                20.0
+            })
+            .pr(8.0)
+            .pt(10.0)
+            .gap(8.0)
+            .center_y();
+        if tab.is_some() && bot["special"].is_null() {
+            header = header.child(
+                crate::theme::Button::new(tr("返回"))
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(go_back)
+                    .build(k)
+                    .key("bot-details-back"),
+            );
+        }
+        header = header
+            .child(
+                text(match tab {
+                    Some(tab) => tr(label(tab)),
+                    None => bot["name"].as_str().unwrap_or("Bot").to_owned(),
+                })
+                .key("bot-details-page-title")
+                .font(crate::theme::title_font(s, k).lh(crate::theme::line(k, 23.8)))
+                .color(k.c.text_base)
+                .min_w(0.0)
+                .grow(1.0)
+                .max_lines(1)
+                .truncate(),
+            )
+            .child(close_btn);
+        let Some(tab) = tab else {
+            return root.child(header).child(
+                navigation(k, bot, None, true)
+                    .px(12.0)
+                    .pt(9.0)
+                    .instant_changes()
+                    .transition(super::motion::page_enter(-14.0, 0.0))
+                    .enter_in_instant(),
+            );
+        };
+        let content = body(s, k, bot, tab)
+            .gap(18.0)
+            .padding(16.0)
+            .grow(1.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .instant_changes();
+        let page = col()
+            .key("bot-details-page")
+            .transition(super::motion::page_enter(14.0, 0.0))
+            .enter_in_instant()
+            .grow(1.0)
+            .min_h(0.0)
+            .min_w(0.0)
+            .child(header)
+            .child(super::parts::bare_scrollbar(k, content));
+        return confirming(s, k, bot, root.child(page), true);
+    }
+
+    let tab = tab.unwrap_or(Tab::Profile);
+    let nav = col()
+        .key("bot-details-nav")
+        .role("navigation")
+        .label(tr("Bot 设置"))
+        .w(196.0)
         .h_full()
-        .min_w(0.0)
-        .min_h(0.0);
-    let mut header = row()
+        .gap(2.0)
+        .padding(8.0)
+        .pt(10.0)
+        .fill(crate::theme::tint(k))
+        .child(nav_identity(s, k, bot))
+        .child(navigation(k, bot, Some(tab), false));
+    let header = row()
         .key("bot-details-header")
         .w_full()
-        .min_h(52.0)
+        .h(44.0)
         .pl(20.0)
         .pr(8.0)
-        .pt(10.0)
         .gap(8.0)
-        .center_y();
-    if tab.is_some() {
-        header = header.child(
-            crate::theme::Button::new(tr("返回"))
-                .control_size(ControlSize::Small)
-                .on_press_tx(go_back)
-                .build(k)
-                .key("bot-details-back"),
-        );
-    }
-    header = header
+        .center_y()
         .child(
-            text(match tab {
-                Some(tab) => page_title(s, tab),
-                None => bot["name"].as_str().unwrap_or("Bot").to_owned(),
-            })
-            .key("bot-details-page-title")
-            .font(crate::theme::title_font(s, k).lh(crate::theme::line(k, 23.8)))
-            .color(k.c.text_base)
-            .min_w(0.0)
-            .grow(1.0)
-            .max_lines(1)
-            .truncate(),
+            text(tr(label(tab)))
+                .key("bot-details-page-title")
+                .font(crate::theme::title_font(s, k))
+                .color(k.c.text_base)
+                .min_w(0.0)
+                .grow(1.0)
+                .max_lines(1)
+                .truncate(),
         )
-        .child(super::icon_button(
-            "bot-details-close",
-            tr("关闭 Bot 设置"),
-            &super::icons::X,
-            28.0,
-            k,
-            |s: &mut State| {
-                s.panel = None;
-                leave(s);
-            },
-        ));
-    let Some(tab) = tab else {
-        return root.child(header).child(
-            navigation(k, bot, None)
-                .px(12.0)
-                .pt(9.0)
-                .instant_changes()
-                .transition(super::motion::page_enter(-14.0, 0.0))
-                .enter_in_instant(),
-        );
-    };
+        .child(close_btn);
     let content = body(s, k, bot, tab)
-        .gap(18.0)
-        .padding(16.0)
+        .gap(16.0)
+        .px(20.0)
+        .pt(4.0)
+        .pb(20.0)
         .grow(1.0)
         .scroll(ScrollSpec {
             stick_bottom: false,
-        });
-    let content = if tab == Tab::Access {
-        track_access_scroll(s, content)
-    } else {
-        content.instant_changes()
-    };
+        })
+        .instant_changes();
     let page = col()
         .key("bot-details-page")
-        .transition(super::motion::page_enter(14.0, 0.0))
-        .enter_in_instant()
         .grow(1.0)
         .min_h(0.0)
         .min_w(0.0)
         .child(header)
-        .child(super::parts::bare_scrollbar(k, content));
-    confirming(s, k, bot, root.child(page))
+        .child(super::parts::scrollbar(k, content));
+    let page = super::motion::settings_page(
+        s,
+        tab_slug(tab),
+        col().grow(1.0).min_h(0.0).min_w(0.0).child(page),
+        0.0,
+    );
+    let sheet = row()
+        .key("bot-details")
+        .w_full()
+        .h_full()
+        .min_w(0.0)
+        .min_h(0.0)
+        .child(nav)
+        .child(el().w(0.5).h_full().fill(crate::theme::separator(k)))
+        .child(page);
+    confirming(s, k, bot, sheet, false)
 }
 
 fn can_make_main(bot: &Value) -> bool {
@@ -942,7 +1066,7 @@ fn profile(s: &State, k: &Kit, bot: &Value) -> El {
     let mut name = line("名称", k);
     let mut name_validation_error = None;
     if s.bot_details.renaming {
-        let (input, save, cancel, err) = rename_controls(s, k, &id, disabled, false);
+        let (input, save, cancel, err) = rename_controls(s, k, &id, disabled, true);
         name_validation_error = err;
         name = name.child(input.grow(2.0)).child(save).child(cancel);
     } else {
@@ -1024,48 +1148,36 @@ pub(super) fn side_home(s: &State, k: &Kit, bot: &Value) -> El {
         .key("bot-side-home")
         .w_full()
         .gap(10.0)
-        .child(identity_with(s, k, bot, true))
+        .child(side_identity(s, k, bot))
         .children(super::conversation::thread_picker(s, k, bot))
 }
 
-/// Dedicated Bot settings home inside the right sidebar, separating low-frequency configuration
-/// and destructive deletion from the live conversation overview.
-pub(super) fn side_settings_home(s: &State, k: &Kit, bot: &Value) -> El {
-    let id = bot["id"].as_str().unwrap_or("").to_owned();
-    let disabled = locked(s);
-    let special = !bot["special"].is_null();
-    let mut home = col()
-        .key("bot-side-settings-home")
-        .w_full()
-        .gap(14.0)
-        .child(identity_with(s, k, bot, false));
-    if !special {
-        home = home.child(pages(k, bot));
-    }
-    let mut items = vec![background::side_row(s, k, bot)];
-    profile_actions(k, bot, &id, disabled, &mut items);
-    home = home.child(rows(k, items));
-    if !special && bot["market"].is_object() {
-        home = home.child(market_section(s, k, &id, &bot["market"]));
-    }
-    home.children(side_delete(s, k, bot))
-}
-
-/// Keep the editable name and avatar together above the conversation picker or settings list.
-fn identity_with(s: &State, k: &Kit, bot: &Value, show_settings_gear: bool) -> El {
+/// Keep the editable name and avatar together above the conversation picker in the right sidebar.
+fn side_identity(s: &State, k: &Kit, bot: &Value) -> El {
     use crate::theme::radius;
     let id = bot["id"].as_str().unwrap_or("").to_owned();
     let disabled = locked(s);
     let name = bot["name"].as_str().unwrap_or("Bot").to_owned();
+    let dialog_open = s.panel.as_deref() == Some("bot-settings");
+    let side_renaming =
+        !dialog_open && s.bot_details.renaming && s.bot_details.bot.as_deref() == Some(id.as_str());
     let changeable = !disabled && (bot["special"] == "cat" || bot["special"].is_null());
-    let avatar_size = if show_settings_gear { 40.0 } else { 46.0 };
-    let pencil_offset = if show_settings_gear { 18.0 } else { 24.0 };
+    let avatar_key = if dialog_open {
+        "bot-side-avatar-edit"
+    } else {
+        "bot-avatar-edit"
+    };
+    let name_key = if dialog_open {
+        "bot-side-name-edit"
+    } else {
+        "bot-name-edit"
+    };
     let mut face = el()
-        .key("bot-avatar-edit")
-        .size(avatar_size, avatar_size)
-        .child(crate::art::avatar(s, bot, avatar_size, k.dark));
+        .key(avatar_key)
+        .size(40.0, 40.0)
+        .child(crate::art::avatar(s, bot, 40.0, k.dark));
     if changeable {
-        if s.edits.contains_key(AVATAR_HOVER) {
+        if !dialog_open && s.edits.contains_key(AVATAR_HOVER) {
             face = face.child(
                 row()
                     .key("bot-avatar-pencil")
@@ -1075,16 +1187,21 @@ fn identity_with(s: &State, k: &Kit, bot: &Value, show_settings_gear: bool) -> E
                     .radius(radius::PILL)
                     .fill(k.c.bg_accent)
                     .child(rune::icon(&super::panels::icons::PENCIL, 13.0).color(k.c.submit_fg))
-                    .absolute(pencil_offset, pencil_offset)
+                    .absolute(18.0, 18.0)
                     .a11y_hidden(),
             );
         }
         let target = bot.clone();
+        let target_id = id.clone();
         face = face
             .role("button")
             .label(tr("更改 Bot 头像"))
             .focusable(true)
-            .on_press(move |s: &mut State| edit_avatar(s, &target))
+            .on_press(move |s: &mut State| {
+                if s.bot_details.bot.as_deref() == Some(target_id.as_str()) || load(s, &target_id) {
+                    edit_avatar(s, &target);
+                }
+            })
             .on_hover_change(|s: &mut State, inside, tx| {
                 if inside {
                     s.edits.insert(AVATAR_HOVER.into(), TextEdit::default());
@@ -1098,7 +1215,7 @@ fn identity_with(s: &State, k: &Kit, bot: &Value, show_settings_gear: bool) -> E
         face = crate::theme::focus_ring(k, face, radius::PILL);
     }
     let mut card = col().w(0.).min_w(0.).grow(1.).gap(3.0);
-    if s.bot_details.renaming {
+    if side_renaming {
         let (input, save, cancel, name_error) = rename_controls(s, k, &id, disabled, true);
         card = card
             .child(input.w_full())
@@ -1115,7 +1232,7 @@ fn identity_with(s: &State, k: &Kit, bot: &Value, show_settings_gear: bool) -> E
             .px(crate::theme::RING);
     } else {
         let mut title = row()
-            .key("bot-name-edit")
+            .key(name_key)
             .w_full()
             .help(name.clone())
             .min_w(0.)
@@ -1133,12 +1250,19 @@ fn identity_with(s: &State, k: &Kit, bot: &Value, show_settings_gear: bool) -> E
                     .truncate(),
             );
         if !disabled {
+            let target_id = id.clone();
             title = title
                 .role("button")
                 .label(tr("重命名"))
                 .focusable(true)
                 .hover(crate::theme::hover_fill(k))
-                .on_press(move |s: &mut State| start_rename(s, &name));
+                .on_press(move |s: &mut State| {
+                    if s.bot_details.bot.as_deref() == Some(target_id.as_str())
+                        || load(s, &target_id)
+                    {
+                        start_rename(s, &name);
+                    }
+                });
             title = crate::theme::focus_ring(k, title, radius::MD);
         }
         card = card.child(title);
@@ -1151,15 +1275,19 @@ fn identity_with(s: &State, k: &Kit, bot: &Value, show_settings_gear: bool) -> E
                 .ml(8.0),
         );
     }
-    let gear = (show_settings_gear && !s.bot_details.renaming).then(|| {
+    let gear = (!side_renaming).then(|| {
         let gear_bot = id;
-        super::round_icon_button_tx(
+        super::round_icon_button(
             "bot-side-settings",
             tr("Bot 设置"),
             &super::icons::SLIDERS_HORIZONTAL,
             28.0,
             k,
-            move |s, tx| open_side_settings(s, &gear_bot, tx),
+            move |s| {
+                let width = super::island_dock::window_width(s);
+                let width = if width > 0.0 { width } else { 1180.0 };
+                open(s, &gear_bot, width);
+            },
         )
         .help(tr("Bot 设置"))
     });
@@ -1172,72 +1300,6 @@ fn identity_with(s: &State, k: &Kit, bot: &Value, show_settings_gear: bool) -> E
         .child(face)
         .child(card)
         .children(gear)
-}
-
-/// The pages, a row each, every one the same: its mark, its name and an arrow in.
-fn pages(k: &Kit, bot: &Value) -> El {
-    let id = bot["id"].as_str().unwrap_or("");
-    let items = settings_pages()
-        .into_iter()
-        .filter(|(tab, _, _)| *tab != Tab::Profile)
-        .map(|(tab, key, glyph)| {
-            let target = id.to_owned();
-            let row = super::nav_row(k, key, &tr(label(tab)), glyph, false, 36.0)
-                .px(10.0)
-                .role("button")
-                .child(el().grow(1.0))
-                .child(super::icons::hover_glyph(
-                    &super::icons::CHEVRON_RIGHT,
-                    14.0,
-                    1.8,
-                    [k.c.text_weak, k.c.text_accent],
-                    false,
-                ));
-            super::nav_choice(row, move |s, tx| {
-                enter(s, &target, tab);
-                tx.scroll_to_instant(access::scroll_key(s), 0.0, 0.0);
-            })
-        })
-        .collect();
-    rows(k, items).key("bot-side-pages")
-}
-
-pub(super) fn side_delete(s: &State, k: &Kit, bot: &Value) -> Option<El> {
-    use crate::theme::radius;
-    if bot["main"] == true || !bot["special"].is_null() || !has_side_settings(bot) {
-        return None;
-    }
-    let working = bot["can_change_provider"] == false;
-    let able = !locked(s) && !working;
-    let mut press = row()
-        .key("bot-details-delete")
-        .w_full()
-        .h(36.0)
-        .center()
-        .radius(radius::MD)
-        .child(
-            text(tr("删除这个 Bot"))
-                .font(font(k, 13.0, 500.0))
-                .color(if able {
-                    crate::theme::danger(k)
-                } else {
-                    k.c.text_faint
-                }),
-        );
-    if able {
-        press = press
-            .role("button")
-            .label(tr("删除这个 Bot"))
-            .focusable(true)
-            .hover(crate::theme::hover_fill(k))
-            .on_press(start_delete);
-        press = crate::theme::focus_ring(k, press, radius::MD);
-    }
-    let mut foot = col().w_full().gap(2.0).pt(8.0).child(press);
-    if working {
-        foot = foot.child(muted(tr("Bot 正在工作，请停止后再删除。"), k).self_center());
-    }
-    Some(foot)
 }
 
 pub(super) fn side_dialog(s: &State) -> Option<(&'static str, [f32; 2])> {
@@ -1276,9 +1338,8 @@ pub(super) fn overlays(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
             }
         })];
     }
-    if showing(s)
+    if s.panel.as_deref() == Some("bot-settings")
         && s.bot_details.confirm.is_none()
-        && let Some(tab @ (Tab::Access | Tab::Memory)) = s.bot_details.tab
         && !s.bot_details.avatar_editing
         && let Some(bot) = s
             .bot_details
@@ -1286,6 +1347,8 @@ pub(super) fn overlays(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
             .as_deref()
             .and_then(|id| s.bots.iter().find(|bot| bot["id"].as_str() == Some(id)))
         && bot["special"].is_null()
+        && let Some(tab @ (Tab::Access | Tab::Memory)) =
+            effective_tab(s, bot, is_mobile(s, view[0]))
     {
         return if tab == Tab::Access {
             access::layers(s, k, bot)
@@ -1760,7 +1823,7 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
         tx.wake_after(due - now);
         return changed;
     }
-    let cadence = if s.bot_details.tab == Some(Tab::Access) {
+    let cadence = if matches!(s.bot_details.tab, Some(Tab::Access | Tab::Channels)) {
         ACCESS_REFRESH
     } else {
         Duration::from_secs(5)
@@ -1775,22 +1838,29 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
             read_routines(s, &bot);
             routines::poll_runs(s, &bot);
         }
-        Some(Tab::Access) if access::effective_page(s) == access::Page::Home => {
-            read_access_computers(s, &bot);
-        }
         Some(Tab::Access) => {
-            // Only refresh controls visible on the current page.
-            let Some(current) = s.bots.iter().find(|item| item["id"] == bot) else {
-                return changed;
-            };
-            match access::effective_page(s) {
-                access::Page::Processes if current.get("members").is_none() => request(
+            read_access_computers(s, &bot);
+            let is_room = s
+                .bots
+                .iter()
+                .find(|item| item["id"] == bot)
+                .is_some_and(|current| current.get("members").is_some());
+            if !is_room {
+                request(
                     s,
                     BotAction::ReadProcesses { bot: bot.clone() },
                     Resource::Processes(bot),
-                ),
-                access::Page::Channels if channels::supported(current) => channels::read(s, &bot),
-                _ => {}
+                );
+            }
+        }
+        Some(Tab::Channels) => {
+            let supported = s
+                .bots
+                .iter()
+                .find(|item| item["id"] == bot)
+                .is_some_and(channels::supported);
+            if supported {
+                channels::read(s, &bot);
             }
         }
         _ => {}

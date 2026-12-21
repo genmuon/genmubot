@@ -2107,7 +2107,7 @@ fn a_bot_s_space_page_lists_its_folder_there_and_the_documents_the_chat_cites() 
     // Its folder there stands for its working folder, and the cited document is beside the files.
     assert!(rt.find("bot-library-toggle").is_none());
     assert!(rt.find("bot-library-doc-mine/周报.md").is_some());
-    assert!(rt.find("chat-side-doc-mine/周报.md").is_none());
+    assert!(rt.find("chat-side-doc-mine/周报.md").is_some());
     tap(&mut rt, "bot-library-space-bots/b1/outputs");
     assert!(rt.find("space-pane").is_some());
     // A Bot working in a folder of the owner's has none there, and that folder instead.
@@ -2116,6 +2116,7 @@ fn a_bot_s_space_page_lists_its_folder_there_and_the_documents_the_chat_cites() 
             .listings
             .insert("bots/b1".into(), Err("没有".into()));
         s.chat_side = true;
+        s.panel = Some("bot-settings".into());
         s.bot_details.tab = Some(crate::view::bot_details::Tab::Library);
     });
     rt.frame(0.0);

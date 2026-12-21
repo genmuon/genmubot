@@ -1787,11 +1787,16 @@ fn the_chat_side_lists_files_by_name_only_where_there_is_no_space_page() {
     rt.tap_key("chat-side-files");
     assert!(rt.has("chat-side-file-f1"));
     rt.tap_key("bot-side-settings");
-    assert!(rt.has("bot-tab-library") && rt.no("chat-side-file-f1"));
-    rt.tap_key("chat-side-back");
+    assert!(rt.has("bot-tab-library") && rt.has("chat-side-file-f1"));
+    rt.tap_key("bot-details-close");
     rt.upd(|s| s.bots[0]["special"] = json!("cat"));
+    rt.tap_key("bot-side-settings");
     assert!(rt.no("bot-tab-library") && rt.has("chat-side-file-f1"));
-    rt.upd(|s| s.bots[0]["members"] = json!(["beta"]));
+    rt.tap_key("bot-details-close");
+    rt.upd(|s| {
+        s.bots[0]["special"] = Value::Null;
+        s.bots[0]["members"] = json!(["beta"]);
+    });
     assert!(rt.has("chat-side-file-f1") && rt.shows("立绘.png"));
 }
 

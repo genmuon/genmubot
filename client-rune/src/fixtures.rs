@@ -512,7 +512,7 @@ pub fn recent_cards(s: &mut State) {
     s.panel_cache.insert(path, cards);
 }
 
-/// A page of the Bot's settings open in the chat's side panel.
+/// A page of the Bot's settings dialog open over the chat and its conversation sidebar.
 pub fn chat_side(s: &mut State, tab: view::bot_details::Tab) {
     chat_gallery(s);
     let bot = s.selected.clone().unwrap_or_default();
@@ -543,9 +543,14 @@ pub fn chat_side(s: &mut State, tab: view::bot_details::Tab) {
             s.put(format!("/bots/{bot}/{key}"), json!({key:null}));
         }
     }
+    if tab == view::bot_details::Tab::Channels {
+        for key in ["telegram", "slack", "discord", "feishu"] {
+            s.put(format!("/bots/{bot}/{key}"), json!({key:null}));
+        }
+    }
+    s.chat_side = true;
     view::bot_details::open(s, &bot, 1180.0);
-    // Profile is no page of its own beside the chat: the card the panel opens on.
-    s.bot_details.tab = (tab != view::bot_details::Tab::Profile).then_some(tab);
+    view::bot_details::select_tab(s, tab);
     s.bot_details.renaming = std::env::var_os("GENMUBOT_SCENE_RENAMING").is_some();
     // A Bot that is not the Main Bot: the switch off and Delete this Bot at the foot.
     if std::env::var_os("GENMUBOT_SCENE_NOT_MAIN").is_some()
@@ -4815,6 +4820,10 @@ mod localization_tests {
                 Box::new(|s| chat_side(s, Tab::Library)),
             ),
             ("chat-side-access", Box::new(|s| chat_side(s, Tab::Access))),
+            (
+                "chat-side-channels",
+                Box::new(|s| chat_side(s, Tab::Channels)),
+            ),
             (
                 "chat-side-routines",
                 Box::new(|s| chat_side(s, Tab::Routines)),
