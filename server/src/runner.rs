@@ -288,25 +288,22 @@ fn local_route(
     vendor: Option<&Vendor>,
     team_opencode: bool,
 ) -> Result<Route, String> {
-    let team_binary = team_opencode && app.hooks.execution().team_opencode(app).is_some();
-    let route = route(
-        provider,
-        vendor.map(|v| (v.id.as_str(), v.base_url.as_str())),
-        || {
-            if team_opencode {
-                team_binary
-            } else {
-                cli_installed(app, provider)
-            }
-        },
-    );
-    if route == Route::Cli {
-        if team_opencode && !team_binary {
+    let route = if team_opencode {
+        if app.hooks.execution().team_opencode(app).is_none() {
             return Err("请先由管理员在主服务器安装 OpenCode。".into());
         }
-        if app.cli.upgrading(provider) {
-            return Err("CLI 正在升级，请稍后重新发送消息。".into());
-        }
+        Route::Cli
+    } else if let Some(protocol) = vendor.and_then(|v| v.protocols.first()) {
+        Route::Api(*protocol)
+    } else {
+        route(
+            provider,
+            vendor.map(|v| (v.id.as_str(), v.base_url.as_str())),
+            || cli_installed(app, provider),
+        )
+    };
+    if route == Route::Cli && app.cli.upgrading(provider) {
+        return Err("CLI 正在升级，请稍后重新发送消息。".into());
     }
     Ok(route)
 }
@@ -1156,9 +1153,6 @@ impl Launch<'_> {
     }
 
     pub fn route(&self) -> Result<Route, String> {
-        if let Some(protocol) = self.vendor.and_then(|v| v.protocols.first()) {
-            return Ok(Route::Api(*protocol));
-        }
         local_route(self.app, self.provider, self.vendor, self.team_opencode())
     }
 }
@@ -1213,28 +1207,52 @@ fn check_scope(launch: &Launch<'_>, read_only_mode: bool) -> Result<(), &'static
     Ok(())
 }
 
+fn model_allowed(
+    launch: &Launch<'_>,
+    team_opencode: bool,
+    policy: Option<&crate::hooks::Caps>,
+) -> bool {
+    let company = policy.filter(|caps| caps.company_models());
+    let Some(vendor) = launch.vendor else {
+        return !team_opencode && company.is_none();
+    };
+    // The company flag describes the workbench policy. An administrator's
+    // personal workbench also receives the published Console catalogue.
+    if vendor.company != company.is_some() {
+        return false;
+    }
+    if !team_opencode && company.is_none() {
+        return true;
+    }
+    let Some(model) = launch.choice.model.as_deref().filter(|id| !id.is_empty()) else {
+        return false;
+    };
+    if vendor.key.is_empty() {
+        return false;
+    }
+    if team_opencode
+        && (vendor.id != crate::providers::OPENCODE_CONSOLE
+            || launch.choice.vendor.as_deref() != Some(vendor.id.as_str())
+            // A catalogue refresh can advance the version without changing the key.
+            || crate::providers::company_key(launch.app, &vendor.id).as_deref() != Some(vendor.key.as_str()))
+    {
+        return false;
+    }
+    match company {
+        Some(caps) => caps.allows_model(&vendor.id, model),
+        None => {
+            policy.is_some()
+                && crate::providers::published_console_model(&launch.app.read_db(), model)
+        }
+    }
+}
+
 fn checked_policy(
     launch: &Launch<'_>,
     team_opencode: bool,
 ) -> Result<Option<std::sync::Arc<crate::hooks::Caps>>, &'static str> {
     let team_policy = launch.app.hooks.policy().launch_policy(launch.app)?;
-    let company = team_policy.as_ref().filter(|caps| caps.company_models());
-    if (team_opencode
-        && !launch.vendor.is_some_and(|vendor| {
-            vendor.company && vendor.id == crate::providers::OPENCODE_CONSOLE
-        }))
-        || launch
-            .vendor
-            .is_some_and(|vendor| vendor.company != company.is_some())
-        || company.is_some_and(|caps| {
-            !launch
-                .vendor
-                .zip(launch.choice.model.as_deref())
-                .is_some_and(|(vendor, model)| {
-                    !vendor.key.is_empty() && caps.allows_model(&vendor.id, model)
-                })
-        })
-    {
+    if !model_allowed(launch, team_opencode, team_policy.as_deref()) {
         return Err(crate::providers::COMPANY_MODEL_REQUIRED);
     }
     if cfg!(test)
