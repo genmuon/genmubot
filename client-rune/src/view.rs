@@ -991,8 +991,11 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let showing_target = drop_target.is_some();
     window = window.children(drop_target);
     let preview_width = (width - 16.0 / zoom).clamp(0.0, 220.0);
-    window = window.children(widget::carried(s, &k, preview_width).into_iter().flatten());
-    if s.bot_carried.is_none() || !island_dock::detached(s, island_dock::BOT) {
+    let owns_carry = s.carry_window.as_deref().unwrap_or("main") == "main";
+    if owns_carry {
+        window = window.children(widget::carried(s, &k, preview_width).into_iter().flatten());
+    }
+    if owns_carry && (s.bot_carried.is_none() || !island_dock::detached(s, island_dock::BOT)) {
         window = window.children(mail::drag_chip(s, &k, preview_width).into_iter().flatten());
     }
     if !narrow && s.island_dock.collapsed {

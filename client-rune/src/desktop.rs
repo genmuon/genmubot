@@ -501,7 +501,6 @@ fn switch_account(state: &mut State) -> bool {
                 // This computer's setting, not the account's: left out, the bar would read the
                 // default as a flip and delete its saved switch.
                 usage_edge: old.usage_edge,
-                usage_edge_hidden: old.usage_edge_hidden,
                 selection_anywhere: old.selection_anywhere,
                 selection_rules: old.selection_rules,
                 selection_trusted: old.selection_trusted,
@@ -597,10 +596,10 @@ pub fn poll(state: &mut State, tx: &mut Tx) -> bool {
                 state.dispatch(crate::model::Action::ReadPanel(
                     crate::model::USAGE_LIMITS.into(),
                 ));
-                if state.usage_edge && state.moves_bots() {
+                if state.moves_bots() {
                     state.dispatch(crate::model::Action::ReadPanel("/computers".into()));
                 }
-                if state.usage_edge_computer.is_some() {
+                if state.moves_bots() && state.usage_edge_computer.is_some() {
                     state.dispatch(crate::model::Action::ReadPanel(state.edge_limits()));
                 }
             }
@@ -1340,6 +1339,55 @@ pub(crate) fn main_window() -> Option<rune::WindowHandle> {
 
 pub(crate) fn main_placement() -> Option<rune::WindowPlacement> {
     main_window()?.placement()
+}
+
+/// Use the same frontmost-window test as Rune's native drag routing. An
+/// ordinary pointer drag keeps delivering events to its source even when
+/// another window covers just the destination row.
+#[cfg(any(target_os = "macos", windows))]
+pub(crate) fn receives_drop(
+    window: &rune::WindowHandle,
+    _local: [f32; 2],
+    _screen: (i32, i32),
+) -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::{
+            Foundation::POINT,
+            UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, WindowFromPoint},
+        };
+        let (x, y) = _screen;
+        windows_chrome::with_hwnd(window, |hwnd| {
+            // SAFETY: Only compare the live window handles, without dereferencing them.
+            unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) == hwnd }
+        })
+        .unwrap_or(false)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_app_kit::{NSView, NSWindow};
+        let Some(mtm) = objc2::MainThreadMarker::new() else {
+            return false;
+        };
+        window
+            .with_raw_handle(|handle| {
+                let rune::raw_window_handle::RawWindowHandle::AppKit(raw) = handle.as_raw() else {
+                    return false;
+                };
+                // SAFETY: Rune lends its live NSView only for this main-thread callback.
+                let view = unsafe { raw.ns_view.cast::<NSView>().as_ref() };
+                view.window().is_some_and(|window| {
+                    let rect = window.contentRectForFrameRect(window.frame());
+                    let point = objc2_foundation::NSPoint::new(
+                        rect.origin.x + f64::from(_local[0]),
+                        rect.origin.y + rect.size.height - f64::from(_local[1]),
+                    );
+                    NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(point, 0, mtm)
+                        == window.windowNumber()
+                })
+            })
+            .unwrap_or(false)
+    }
 }
 
 fn window_on_screen(window: &rune::WindowHandle) -> bool {

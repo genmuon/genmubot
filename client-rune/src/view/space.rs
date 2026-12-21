@@ -2060,17 +2060,22 @@ pub(super) fn pane(s: &State, k: &Kit) -> El {
             28.0,
         ))
     } else {
-        header.child(icon_button(
-            "space-minimize",
-            tr("最小化"),
-            &icons::MINIMIZE2,
-            28.0,
-            k,
-            |s| {
-                s.space.exit_selection();
-                super::island_dock::minimize(s, BOOKMARK);
-            },
-        ))
+        header
+            .on_secondary_press(|s: &mut State, at, _| {
+                super::island_dock::open_header_menu(s, BOOKMARK);
+                s.menu_at = Some([at.x, at.y]);
+            })
+            .child(icon_button(
+                "space-minimize",
+                tr("最小化"),
+                &icons::MINIMIZE2,
+                28.0,
+                k,
+                |s| {
+                    s.space.exit_selection();
+                    super::island_dock::minimize(s, BOOKMARK);
+                },
+            ))
     };
     let mut body = col()
         .key("space-body")
@@ -3078,14 +3083,13 @@ fn carry(line: El, item: &Value, session: Option<u32>) -> El {
     let size = item["size"].as_u64();
     line.touch_drag_axis(true)
         .on_drag(move |s: &mut State, d: &mut rune::Drag, tx: &mut Tx| {
-            let at = super::chat_drop::pointer(s, d);
+            let loc = super::chat_drop::locate(s, d, tx);
             match d.phase {
                 rune::Phase::Down => {}
                 rune::Phase::Move => {
                     if d.dx.hypot(d.dy) >= 6.0 || s.space.carried.is_some() {
-                        if session == s.space.session && !super::island_dock::detached(s, BOOKMARK)
-                        {
-                            super::chat_drop::track(s, at, d, |_| {
+                        if session == s.space.session {
+                            super::chat_drop::track_cross(s, loc.workbench, d, |_| {
                                 Some(super::chat_drop::Item::File {
                                     path: path.clone(),
                                     name: if folder { shown.clone() } else { name.clone() },
@@ -3093,7 +3097,8 @@ fn carry(line: El, item: &Value, session: Option<u32>) -> El {
                                 })
                             });
                         }
-                        s.space.carried = Some(((at, shown.clone()), icon));
+                        s.carry_window = Some(loc.owner);
+                        s.space.carried = Some(((loc.chip, shown.clone()), icon));
                         tx.instant();
                     } else {
                         tx.live_only();
@@ -3101,15 +3106,18 @@ fn carry(line: El, item: &Value, session: Option<u32>) -> El {
                 }
                 rune::Phase::Up => {
                     let carried = s.space.carried.take().is_some();
+                    s.carry_window = None;
                     if !carried {
                         return;
                     }
-                    let cancelled = d.cancelled()
-                        || super::island_dock::detached(s, BOOKMARK)
-                        || session != s.space.session;
-                    if super::chat_drop::finish(s, (!cancelled).then_some(at), tx) || cancelled {
+                    let cancelled = d.cancelled() || session != s.space.session;
+                    let target = (!cancelled).then_some(loc.workbench).flatten();
+                    if super::chat_drop::finish(s, target, tx) || cancelled {
                         return;
                     }
+                    let Some(at) = loc.workbench else {
+                        return;
+                    };
                     if folder {
                         super::island_dock::glance::drop_folder(s, &path, at);
                     }

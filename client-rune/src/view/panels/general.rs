@@ -292,6 +292,7 @@ pub(super) fn general(s: &State, k: &Kit) -> El {
     // This computer's own switches, where it keeps its data and how to remove it.
     let mut computer: Vec<El> = Vec::new();
     if cfg!(any(target_os = "macos", target_os = "windows")) {
+        let edge_active = s.usage_edge && !crate::view::island_dock::usage_present(s);
         computer.push(setting_row_hint(
             "侧边用量栏",
             "在屏幕边缘显示一条可随时查看额度的浮条",
@@ -299,9 +300,9 @@ pub(super) fn general(s: &State, k: &Kit) -> El {
                 k,
                 "general-usage-edge",
                 "侧边用量栏",
-                s.usage_edge,
+                edge_active,
                 false,
-                |s| s.usage_edge = !s.usage_edge,
+                move |s| crate::view::island_dock::set_usage_edge(s, !edge_active),
             ),
             k,
         ));

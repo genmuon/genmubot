@@ -151,6 +151,7 @@ pub(super) fn entry<'a>(s: &'a State, id: &str) -> Option<Bookmark<'a>> {
         let mut b = pane_bookmark(s, l.target.pane())?;
         b.id = &l.id;
         b.name = l.target.name(s);
+        b.pinned = false;
         return Some(b);
     }
     pane_bookmark(s, id)
@@ -178,7 +179,7 @@ pub(super) fn members<'a>(s: &'a State, family_id: &str) -> Vec<Bookmark<'a>> {
 
 fn all(s: &State) -> Vec<Bookmark<'_>> {
     let mut rows = items(s);
-    rows.retain(|b| !pinned_space(s, b.id));
+    rows.retain(|b| !pinned_space(s, b.id) && !pinned_usage(s, b.id));
     rows.extend(
         s.island_dock
             .glance
@@ -187,6 +188,16 @@ fn all(s: &State) -> Vec<Bookmark<'_>> {
             .iter()
             .filter_map(|l| entry(s, &l.id)),
     );
+    rows.sort_by_key(|item| {
+        (
+            !item.pinned,
+            s.island_dock
+                .order
+                .iter()
+                .position(|id| id == item.id)
+                .unwrap_or(usize::MAX),
+        )
+    });
     rows
 }
 
@@ -198,15 +209,37 @@ pub(in crate::view::island_dock) fn group(s: &State, id: &str) -> Option<&'stati
     (s.island_dock.glance.saved.stacks.contains(kind) && members(s, kind).len() > 1).then_some(kind)
 }
 
+fn stacked_family(s: &State, item: &Bookmark<'_>) -> Option<&'static str> {
+    family(s, item).filter(|kind| s.island_dock.glance.saved.stacks.contains(*kind))
+}
+
 pub(in crate::view::island_dock) fn bookmarks(s: &State) -> Vec<Bookmark<'_>> {
-    let mut seen = BTreeSet::new();
-    let mut visible = all(s);
-    visible.retain(|b| {
-        family(s, b).is_none_or(|kind| {
-            !s.island_dock.glance.saved.stacks.contains(kind) || seen.insert(kind)
-        })
-    });
-    visible
+    sort_groups(s)
+        .into_iter()
+        .filter_map(|mut group| (!group.is_empty()).then(|| group.swap_remove(0)))
+        .collect()
+}
+
+// Only a committed move needs the hidden members behind each visible bookmark.
+// A real widget always leads its stack even when a saved shortcut was ordered ahead of it.
+pub(in crate::view::island_dock) fn sort_groups(s: &State) -> Vec<Vec<Bookmark<'_>>> {
+    let mut slots = HashMap::new();
+    let mut groups: Vec<Vec<Bookmark<'_>>> = Vec::new();
+    for item in all(s) {
+        if let Some(kind) = stacked_family(s, &item) {
+            let slot = *slots.entry(kind).or_insert(groups.len());
+            if let Some(group) = groups.get_mut(slot) {
+                if group[0].id.starts_with("link-") && !item.id.starts_with("link-") {
+                    group.insert(0, item);
+                } else {
+                    group.push(item);
+                }
+                continue;
+            }
+        }
+        groups.push(vec![item]);
+    }
+    groups
 }
 
 pub(in crate::view::island_dock) fn toggle_stack(s: &mut State, id: &str) {
@@ -222,7 +255,7 @@ pub(in crate::view::island_dock) fn toggle_stack(s: &mut State, id: &str) {
         if stay {
             g.stack = Some(kind.into());
         }
-    } else if stay && g.pins.is_empty() {
+    } else if stay {
         enter(s, id, true);
     }
     s.island_dock.flyout = None;
@@ -251,11 +284,6 @@ pub(super) fn add(s: &mut State, target: Destination) {
 pub(super) fn remove(s: &mut State, id: &str) {
     let g = &mut s.island_dock.glance;
     g.saved.links.retain(|l| l.id != id);
-    g.pins.retain(|p| p != id);
-    g.saved.combinations.retain(|_, v| {
-        v.retain(|p| p != id);
-        !v.is_empty()
-    });
     g.dismiss();
     s.island_dock.flyout = None;
     changed(s);
@@ -294,10 +322,11 @@ pub(in crate::view) fn drop_repository(
 pub(in crate::view) struct DragLink {
     target: Destination,
     pub(super) point: [f32; 2],
+    pub(super) workbench: Option<[f32; 2]>,
     session: Option<u32>,
 }
 
-pub(super) fn over_rail(s: &State, p: [f32; 2]) -> bool {
+pub(in crate::view::island_dock) fn over_rail(s: &State, p: [f32; 2]) -> bool {
     if narrow(s) || s.island_dock.collapsed {
         return false;
     }
@@ -383,22 +412,30 @@ pub(in crate::view) fn pin_button(s: &State, k: &Kit, key: &str, target: Destina
         return key;
     }
     key.on_drag(move |s: &mut State, d, tx| {
-        let point = chat_drop::pointer(s, d);
+        let loc = chat_drop::locate(s, d, tx);
         match d.phase {
-            Phase::Move if d.dx.hypot(d.dy) >= 6.0 => {
+            Phase::Move if d.dx.hypot(d.dy) >= 6.0 || s.island_dock.glance.dragging.is_some() => {
+                // Crossing the window boundary must also repaint the old chip owner.
+                if tx.window_key().is_none_or(|key| key == "main")
+                    || (loc.owner != "main" && s.carry_window.as_deref() != Some("main"))
+                {
+                    tx.local_only();
+                }
+                s.carry_window = Some(loc.owner);
                 s.island_dock.glance.dragging = Some(DragLink {
                     target: drag.clone(),
-                    point,
+                    point: loc.chip,
+                    workbench: loc.workbench,
                     session,
                 });
-                tx.local_only();
                 tx.instant();
             }
             Phase::Up => {
+                s.carry_window = None;
                 if let Some(carry) = s.island_dock.glance.dragging.take()
                     && !d.cancelled()
                     && carry.session == s.backend_session
-                    && over_rail(s, point)
+                    && loc.workbench.is_some_and(|at| over_rail(s, at))
                 {
                     add(s, carry.target);
                 }

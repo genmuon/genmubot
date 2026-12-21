@@ -157,7 +157,22 @@ pub(in crate::view) fn section(s: &State, k: &Kit) -> Option<(El, f32)> {
                     s.follow_entry(&hit, Some(ordinal));
                 }
             });
-        rows.push(list_row::boxed(k, button));
+        let pin_action = (s.thread.as_deref() == thread)
+            .then(|| crate::view::widget::answers::recent_pin_key(s, k, entry_id, ordinal))
+            .flatten();
+        let line = list_row::boxed(k, button);
+        rows.push(if let Some(pin) = pin_action {
+            row()
+                .w_full()
+                .min_w(0.)
+                .center_y()
+                .gap(4.)
+                .pr(6.)
+                .child(line.grow(1.).min_w(0.))
+                .child(pin)
+        } else {
+            line
+        });
     }
     Some((
         col().gap(4.).child(head).child(

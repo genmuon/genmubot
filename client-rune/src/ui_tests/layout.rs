@@ -1565,7 +1565,7 @@ fn the_usage_sheet_widens_in_one_column_and_back() {
 }
 
 #[test]
-fn usage_and_storage_are_title_row_tabs_and_move_under_the_title_on_a_phone() {
+fn usage_pages_share_the_title_and_the_filters_stay_on_one_row() {
     let rt = open_rt((1280.0, 820.0), fixtures::usage);
     let header = rect(&rt, "settings-page-header");
     let tabs = rect(&rt, "usage-pages");
@@ -1582,16 +1582,40 @@ fn usage_and_storage_are_title_row_tabs_and_move_under_the_title_on_a_phone() {
     // The filters keep the row under the title.
     assert!(rect(&rt, "usage-ranges")[1] >= header[1] + header[3]);
 
-    let rt = open_rt((390.0, 844.0), fixtures::usage);
-    let header = rect(&rt, "settings-page-header");
-    let tabs = rect(&rt, "usage-pages");
-    // Under 500pt: a row of their own under the title, at its right, over the filters.
-    assert!(tabs[1] >= header[1] + header[3], "{tabs:?} {header:?}");
-    assert!(
-        header[0] + header[2] - (tabs[0] + tabs[2]) <= 20.5,
-        "{tabs:?} {header:?}"
-    );
-    assert!(rect(&rt, "usage-ranges")[1] >= tabs[1] + tabs[3]);
+    for width in [242.0, 320.0, 390.0, 480.0] {
+        let mut rt = open_rt((width, 844.0), fixtures::usage);
+        let header = rect(&rt, "settings-page-header");
+        let tabs = rect(&rt, "usage-pages");
+        assert!(tabs[1] >= header[1] && tabs[1] + tabs[3] <= header[1] + header[3]);
+        assert!(tabs[0] + tabs[2] <= rect(&rt, "panel-close")[0]);
+        let dates = rect(&rt, "usage-ranges");
+        let all = rect(&rt, "usage-range-0");
+        let unit = rect(&rt, "usage-unit");
+        let export = rect(&rt, "usage-export-csv");
+        assert!(dates[1] >= header[1] + header[3]);
+        assert!(all[0] + all[2] <= dates[0] + dates[2] + 0.5);
+        assert!(dates[0] + dates[2] <= unit[0] && unit[0] + unit[2] <= export[0]);
+        assert!(export[0] + export[2] <= width);
+        for key in [unit, export] {
+            assert_eq!((dates[1], dates[3]), (key[1], key[3]));
+        }
+        if width <= 390.0 {
+            assert!(rt.no("usage-unit-cost"));
+            rt.tap_key("usage-unit");
+            assert!(matches!(
+                rt.state.usage.unit,
+                crate::model::UsageUnit::Tokens
+            ));
+            assert_eq!(rect(&rt, "usage-unit"), unit);
+            assert_eq!(rect(&rt, "usage-export-csv"), export);
+            rt.tap_key("usage-unit");
+            assert!(matches!(rt.state.usage.unit, crate::model::UsageUnit::Cost));
+        }
+        rt.tap_key("usage-page-storage");
+        assert!(rt.no("usage-toolbar"));
+        rt.tap_key("usage-page-usage");
+        assert!(rt.has("usage-toolbar"));
+    }
 }
 
 #[test]

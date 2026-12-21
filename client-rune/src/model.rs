@@ -549,10 +549,12 @@ pub enum UsageBreakdown {
 pub struct UsageState {
     pub days: u32,
     pub report: Value,
+    pub report_stale: bool,
     pub error: Option<String>,
     pub pending: bool,
     pub next_scan: Option<Instant>,
     pub next_today: Option<Instant>,
+    pub today_stopped: bool,
     pub unit: UsageUnit,
     pub breakdown: UsageBreakdown,
     pub today_open: bool,
@@ -580,10 +582,12 @@ impl Default for UsageState {
         Self {
             days: 30,
             report: Value::Null,
+            report_stale: false,
             error: None,
             pending: false,
             next_scan: None,
             next_today: None,
+            today_stopped: false,
             unit: UsageUnit::Auto,
             breakdown: UsageBreakdown::Models,
             today_open: false,
@@ -1560,6 +1564,7 @@ pub struct State {
     /// The widget card being dragged toward the chat: where the pointer is, in window points,
     /// and the card's source line, title and hero for the small copy that rides there.
     pub card_carried: Option<([f32; 2], [String; 3])>,
+    pub(crate) carry_window: Option<String>,
     pub(crate) chat_carry: Option<crate::view::chat_drop::Carry>,
     pub(crate) pending_drop: Option<(AttachmentScope, crate::view::chat_drop::Item)>,
     /// The Bot row being dragged toward a group heading: where the pointer is, in window
@@ -1850,6 +1855,7 @@ impl Default for State {
             copied: None,
             files_over: false,
             card_carried: None,
+            carry_window: None,
             chat_carry: None,
             pending_drop: None,
             bot_carried: None,
@@ -2036,9 +2042,7 @@ impl State {
     }
     pub(crate) fn begin_chat_view(&mut self) -> u64 {
         self.pending_drop = None;
-        self.island_dock
-            .glance
-            .change_view(self.selected.as_deref());
+        self.island_dock.glance.change_view();
         self.motion.landing.clear();
         self.edits.retain(|key, _| !key.starts_with("checklist-"));
         self.chat_view = self.chat_view.wrapping_add(1);
@@ -2838,13 +2842,11 @@ impl State {
         until.checked_duration_since(Instant::now())
     }
 
-    /// The workbench is a team sub-account's (bootstrap `team: {company, user, admin}`): the
-    /// one switch that hides the personal account's plans, payments, market and Computer Use.
-    /// The limits the screen edge's bar shows.
+    /// The limits shared by the usage bookmark, widget and screen edge.
     pub(crate) fn edge_limits(&self) -> String {
         match &self.usage_edge_computer {
-            Some(id) => format!("{USAGE_LIMITS}?computer={id}"),
-            None => USAGE_LIMITS.into(),
+            Some(id) if self.moves_bots() => format!("{USAGE_LIMITS}?computer={id}"),
+            _ => USAGE_LIMITS.into(),
         }
     }
 
@@ -2865,8 +2867,6 @@ impl State {
             .collect()
     }
 
-    /// A wheel notch on the collapsed edge bar: the next (`step` 1) or previous online computer,
-    /// round from the primary.
     /// Whether a specific quota ring is visible on the screen-edge usage bar.
     pub(crate) fn edge_ring_visible(&self, provider: &str, ring_key: &str) -> bool {
         !self
@@ -2931,6 +2931,10 @@ impl State {
 
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub(crate) fn turn_edge_computer(&mut self, step: i32) {
+        if !self.moves_bots() {
+            self.usage_edge_computer = None;
+            return;
+        }
         let ids: Vec<Option<String>> = std::iter::once(None)
             .chain(self.online_desktops().into_iter().map(|(id, _)| Some(id)))
             .collect();
@@ -3362,6 +3366,7 @@ impl State {
         // The last report shows at once, its range with it, while a fresh one is read.
         self.usage = UsageState {
             edge: self.usage.edge,
+            wide: self.usage.wide,
             days: self.usage.days,
             unit: self.usage.unit,
             report: std::mem::take(&mut self.usage.report),
@@ -3371,9 +3376,11 @@ impl State {
         self.read_usage_panel();
     }
 
-    /// The usage page shows, in the window or on the screen edge's card.
+    /// Only a visible report needs scan and activity updates. Compact badges use the quota cache.
     pub fn usage_shown(&self) -> bool {
-        self.panel.as_deref() == Some("usage") || self.usage.edge
+        self.panel.as_deref() == Some("usage")
+            || self.usage.edge
+            || crate::view::island_dock::usage_widget_shown(self)
     }
 
     pub(crate) fn read_usage_panel(&mut self) {
@@ -3384,6 +3391,7 @@ impl State {
         self.dispatch(Action::ReadPanel(USAGE_LIMITS.into()));
         self.dispatch(Action::ReadPanel(USAGE_TODAY.into()));
         self.usage.next_today = None;
+        self.usage.today_stopped = false;
     }
 
     pub(crate) fn show_usage_storage(&mut self, storage: bool) {
@@ -3410,6 +3418,7 @@ impl State {
             return;
         }
         self.usage.days = days;
+        self.usage.report_stale = false;
         self.usage.next_scan = None;
         self.usage.active_bar = None;
         if !self.fixture && self.backend_session.is_none() {

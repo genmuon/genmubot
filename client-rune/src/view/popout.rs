@@ -181,6 +181,10 @@ impl Cards {
     pub(crate) fn top(&self) -> Option<&WindowHandle> {
         self.panel().or_else(|| live(&self.stage))
     }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    pub(super) fn open_windows(&self) -> impl Iterator<Item = &WindowHandle> {
+        [self.panel(), live(&self.stage)].into_iter().flatten()
+    }
     pub(super) fn window(&self, key: &str) -> Option<&WindowHandle> {
         self.by_key(Some(key)).map(|h| &h.window)
     }
@@ -529,7 +533,11 @@ pub(crate) fn poll(s: &mut State, _: f64, tx: &mut Tx) -> bool {
         return false;
     }
     observe(s, tx.window_key());
-    let mut changed = false;
+    let mut changed = if !crate::desktop::shown() || s.island_dock.has_pending_window_work() {
+        super::island_dock::poll_windows(s, tx)
+    } else {
+        false
+    };
     let stage = stage_name(s);
     if needs_window(s, &s.popouts.stage, stage) {
         s.popouts.stage = stage.map(|page| open(s, true, page, tx));

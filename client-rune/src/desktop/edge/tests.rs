@@ -155,6 +155,101 @@ fn edge(app: &App<State>, at: f32) -> Edge {
 }
 
 #[test]
+fn the_reset_follows_the_limiting_window_and_never_another_pool() {
+    let mut limits = board();
+    limits["groups"][0]["rows"][0]["reset"] = json!("09:30");
+    limits["groups"][1]["rows"][0]["reset"] = json!("Fri");
+    limits["groups"][1]["rows"][1]["reset"] = json!("Mon");
+    let shown = rings(&limits);
+    assert_eq!(shown[0].reset, "09:30");
+    assert!(shown[1].reset.is_empty());
+    assert_eq!(shown[2].reset, "Fri");
+}
+
+#[test]
+fn edge_hover_follows_the_bookmark_stages_without_mounting_the_report() {
+    let app = App::new(crate::app_spec::workbench(|_, _, _| false));
+    let mut e = edge(&app, 100.0);
+    let visible = visible_rings(&board(), &["claude".into(), "antigravity".into()]);
+    e.set_rings(visible, |_| None);
+    e.computer = Some("Studio".into());
+    let mut rt = rune::Runtime::new(e, view, (LEFT + CARD, 900.0), rune::Env::new(false, 1.0));
+    rt.set_system_reduced_motion(true);
+    rt.frame(0.0);
+    let (x, y) = rt.find("usage-edge").unwrap();
+    let poll = |rt: &mut rune::Runtime<Edge>, dt: Duration| {
+        rt.frame(dt.as_secs_f64());
+        rt.frame(0.0);
+        rt.update(|edge, tx| {
+            tick(edge, 0.0, tx);
+        });
+        rt.frame(0.0);
+    };
+    rt.pointer_move(x, y);
+    rt.frame(0.0);
+    poll(&mut rt, TAB_DWELL / 2);
+    assert_eq!(rt.state.reveal, 0.0);
+    poll(&mut rt, TAB_DWELL / 2 + Duration::from_millis(5));
+    assert_eq!(rt.state.reveal, TITLE);
+    assert!(rt.presented("usage-edge-peek").is_some());
+    assert!(rt.presented("usage-peek-device").is_none());
+    poll(&mut rt, PREVIEW_DWELL);
+    assert_eq!(rt.state.reveal, PREVIEW);
+    assert!(rt.presented("usage-peek-device").is_some());
+    let elements = rt.elements();
+    let names: Vec<_> = elements
+        .iter()
+        .filter_map(|el| el.text.as_deref())
+        .collect();
+    assert!(names.contains(&"Studio") && names.contains(&"Codex"));
+    assert!(!names.contains(&"Claude"));
+    assert!(!rt.state.open && rt.presented("usage-edge-page").is_none());
+    rt.pointer_move(-10.0, -10.0);
+    poll(&mut rt, Duration::ZERO);
+    assert_eq!(rt.state.reveal, 0.0);
+    assert_eq!(rt.state.geo.size.0, WIDTH + LEFT);
+}
+
+#[test]
+fn edge_drag_distinguishes_vertical_moves_from_pulling_a_widget_out() {
+    assert_eq!(drag_axis(-4.0, 3.0, true), None);
+    assert_eq!(drag_axis(-DETACH + 1.0, 7.0, true), None);
+    assert_eq!(drag_axis(-DETACH, 7.0, true), Some(Axis::Detach));
+    assert_eq!(drag_axis(-DETACH, -51.0, true), Some(Axis::Vertical));
+    assert_ne!(drag_axis(-DETACH, 7.0, false), Some(Axis::Detach));
+    let app = App::new(crate::app_spec::workbench(|_, _, _| false));
+    let mut rt = rune::Runtime::new(
+        edge(&app, 100.0),
+        view,
+        (LEFT + WIDTH, 300.0),
+        rune::Env::new(false, 2.0),
+    );
+    rt.set_window_pixels(Some((400, 120)));
+    rt.frame(0.0);
+    let (x, y) = rt.find("usage-edge").unwrap();
+    rt.pointer_down(x, y);
+    rt.pointer_move(x - 1.0, y + 11.0);
+    rt.frame(0.0);
+    assert_eq!(rt.state.axis, Some(Axis::Vertical));
+    assert!(rt.state.position.get().is_none());
+    rt.pointer_move(x - 50.0, y + 12.0);
+    rt.frame(0.0);
+    assert_eq!(rt.state.axis, Some(Axis::Vertical));
+    rt.cancel_pointer();
+    rt.frame(0.0);
+    assert_eq!(rt.state.at, 100.0);
+    assert_eq!(rt.state.position.get(), Some([100.0, height(&[])]));
+    rt.pointer_down(x, y);
+    rt.pointer_move(x - DETACH - 2.0, y + 3.0);
+    rt.frame(0.0);
+    assert_eq!(rt.state.axis, Some(Axis::Detach));
+    rt.pointer_up(x, y);
+    rt.frame(0.0);
+    assert_eq!(rt.state.at, 100.0);
+    assert!(rt.state.pending.is_none() && !rt.state.open);
+}
+
+#[test]
 fn the_folded_bar_drops_the_report_and_reduced_motion_skips_the_zoom() {
     let app = App::new(crate::app_spec::workbench(|_, _, _| false));
     let mut e = edge(&app, 100.0);
@@ -175,6 +270,50 @@ fn the_folded_bar_drops_the_report_and_reduced_motion_skips_the_zoom() {
         assert_eq!(rt.presented("usage-edge-page").is_some(), open);
         assert_eq!(rt.presented("usage-report").is_some(), open);
     }
+}
+
+#[test]
+fn the_edge_tracks_storage_loading_errors_reports_and_return_to_usage() {
+    let app = App::new(crate::app_spec::workbench(|_, _, _| false));
+    let mut main = State::default();
+    crate::fixtures::usage(&mut main);
+    main.usage.edge = true;
+    main.show_usage_storage(true);
+    let e = edge(&app, 100.);
+    let mut rt = rune::Runtime::new(
+        e,
+        |e, _| usage_page(e, &crate::theme::kit(false), 520.),
+        (520., 900.),
+        rune::Env::new(false, 1.),
+    );
+    let sync = |rt: &mut rune::Runtime<Edge>, main: &State| {
+        rt.update(|edge, _| apply_storage(&mut edge.view, storage_page(main)));
+        rt.frame(0.);
+        rt.settle_all();
+        rt.frame(0.);
+    };
+    sync(&mut rt, &main);
+    assert!(rt.find("usage-storage-loading").is_some());
+    assert!(rt.find("usage-toolbar").is_none());
+    main.usage.storage_error = Some("offline".into());
+    sync(&mut rt, &main);
+    assert!(rt.find("usage-storage-error").is_some());
+    main.usage.storage_error = None;
+    main.panel_cache
+        .insert(USAGE_STORAGE.into(), json!({"free":4096, "kinds":[]}));
+    sync(&mut rt, &main);
+    assert!(rt.find("usage-storage-total").is_some());
+    assert!(rt.find("usage-storage-error").is_none());
+    main.show_usage_storage(false);
+    sync(&mut rt, &main);
+    assert!(rt.find("usage-toolbar").is_some());
+    assert!(!rt.state.view.panel_cache.contains_key(USAGE_STORAGE));
+    main.usage.storage = true;
+    main.usage.edge = false;
+    assert!(storage_page(&main).is_none());
+    main.usage.edge = true;
+    main.boot["team"] = json!({"user":"member"});
+    assert!(storage_page(&main).is_none());
 }
 
 #[test]
@@ -1046,6 +1185,8 @@ mod geometry_properties {
                     key: format!("claude#窗口 {idx}"),
                     provider: "claude".into(),
                     display_label: format!("窗口 {idx}"),
+                    title: "Claude".into(),
+                    reset: String::new(),
                     mark: "claude".into(),
                     name: Some(format!("窗口 {idx}")),
                     color: "#D97757".into(),

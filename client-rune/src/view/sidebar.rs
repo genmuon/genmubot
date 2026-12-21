@@ -191,7 +191,10 @@ pub(super) fn open_entry(s: &mut State, id: &str) {
     // What went wrong where the owner was is not the next page's to show.
     s.error = None;
     match id {
-        "usage" => s.open_usage(),
+        "usage" => {
+            panels::close(s);
+            super::island_dock::show(s, super::island_dock::USAGE);
+        }
         "screen" => panels::screen::show(s),
         "cat" => ask_cat(s, None),
         "space" => {
@@ -683,7 +686,11 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
             key_size,
         ))
     } else {
-        head.child(
+        head.on_secondary_press(|s: &mut State, at, _| {
+            island_dock::open_header_menu(s, BOT);
+            s.menu_at = Some([at.x, at.y]);
+        })
+        .child(
             icon_button(
                 "sidebar-minimize",
                 tr("最小化"),
@@ -1973,6 +1980,17 @@ pub(super) fn live_work(s: &State) -> bool {
         })
 }
 
+pub(super) fn live_attention(s: &State) -> bool {
+    live_work(s)
+        || s.waiting.iter().any(|w| w["can_decide"] != false)
+        || s.bots.iter().any(|b| {
+            b["team"].is_null()
+                && b["deleted"] != true
+                && b["hidden"] != true
+                && pending_count(b) > 0
+        })
+}
+
 fn news(s: &State) -> News {
     let mut news = News {
         working: live_work(s),
@@ -2277,10 +2295,16 @@ pub(super) fn owner_keys(s: &State, k: &Kit) -> Vec<El> {
         let off = entry_off(s, id);
         let press = move |s: &mut State| open_entry(s, id);
         let mut button = if rail {
-            let key =
-                rail_key(s, k, key, &name, rail_glyph(k, icon, selected), None, []).disabled(off);
-            if id == super::space::BOOKMARK {
-                super::island_dock::bookmark_button(s, k, key.label(name.clone()), id, &name)
+            let mark = if id == super::island_dock::USAGE {
+                panels::usage::widget_mark(s, k, 20.0)
+            } else {
+                rail_glyph(k, icon, selected)
+            };
+            let key = rail_key(s, k, key, &name, mark, None, [])
+                .label(name.clone())
+                .disabled(off);
+            if matches!(id, super::space::BOOKMARK | super::island_dock::USAGE) {
+                super::island_dock::bookmark_button(s, k, key, id)
             } else {
                 key.on_press(press)
             }
@@ -2293,11 +2317,7 @@ pub(super) fn owner_keys(s: &State, k: &Kit) -> Vec<El> {
             }
         }
         .label(name);
-        if id == "usage" {
-            // Keep the 250ms peek independent of the rail's shorter hover delay.
-            if rail {
-                button = el().self_start().child(button);
-            }
+        if id == "usage" && !rail {
             button = button
                 .hover_delays(Duration::from_millis(250), panels::usage::PEEK_LEAVE)
                 .on_hover_change(super::panels::usage_hover)

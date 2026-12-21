@@ -1138,27 +1138,27 @@ fn carry(cx: &Cx, body: El, card: &Value, press: Option<u64>) -> El {
     let session = s.backend_session;
     body.touch_drag_axis(true)
         .on_drag(move |s: &mut State, d, tx| {
-            let at = chat_drop::pointer(s, d);
+            let loc = chat_drop::locate(s, d, tx);
             match d.phase {
                 Phase::Down => {}
                 Phase::Move => {
                     if d.dx.hypot(d.dy) >= 6.0 || s.card_carried.is_some() {
-                        if !island_dock::detached(s, &id) {
-                            chat_drop::track(s, at, d, |_| {
-                                Some(chat_drop::Item::Card {
-                                    island: id.clone(),
-                                    name: name.clone(),
-                                    quote: quote.clone(),
-                                    card: source.clone(),
-                                })
-                            });
-                        }
-                        s.card_carried = Some((at, face.clone()));
+                        chat_drop::track_cross(s, loc.workbench, d, |_| {
+                            Some(chat_drop::Item::Card {
+                                island: id.clone(),
+                                name: name.clone(),
+                                quote: quote.clone(),
+                                card: source.clone(),
+                            })
+                        });
+                        s.carry_window = Some(loc.owner);
+                        s.card_carried = Some((loc.chip, face.clone()));
                         tx.instant();
                     }
                 }
                 Phase::Up => {
                     let carried = s.card_carried.take().is_some();
+                    s.carry_window = None;
                     if !carried {
                         if !d.cancelled()
                             && let Some(h) = press
@@ -1167,13 +1167,12 @@ fn carry(cx: &Cx, body: El, card: &Value, press: Option<u64>) -> El {
                         }
                         return;
                     }
-                    let mut cancelled = d.cancelled()
-                        || session != s.backend_session
-                        || island_dock::detached(s, &id);
-                    if !cancelled && let Some(repo) = &repo {
+                    let mut cancelled = d.cancelled() || session != s.backend_session;
+                    if !cancelled && let (Some(repo), Some(at)) = (&repo, loc.workbench) {
                         cancelled = island_dock::glance::drop_repository(s, &id, repo, at);
                     }
-                    chat_drop::finish(s, (!cancelled).then_some(at), tx);
+                    let target = (!cancelled).then_some(loc.workbench).flatten();
+                    chat_drop::finish(s, target, tx);
                 }
             }
         })

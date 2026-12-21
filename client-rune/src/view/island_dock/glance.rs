@@ -13,39 +13,108 @@ mod tests;
 pub(in crate::view) use links::{
     Destination, drop_folder, drop_repository, folder_menu, pin_button,
 };
-pub(super) use links::{bookmarks, group, link, toggle_stack};
-pub(super) use panel::beside_list;
-pub(in crate::view) use panel::{in_chat, overlay};
+pub(super) use links::{bookmarks, group, link, over_rail, sort_groups, toggle_stack};
+pub(in crate::view) use panel::{drag_chip, in_chat, overlay};
 use rows::warm;
+
+pub(super) fn warm_edge(s: &mut State, id: &str) {
+    warm(s, id);
+}
+
+pub(super) struct EdgeRow {
+    pub title: String,
+    pub detail: String,
+    pub end: String,
+    action: EdgeAction,
+}
+
+enum EdgeAction {
+    OpenPane,
+    Bot(String),
+    Row(Box<rows::Row>),
+}
+
+impl EdgeRow {
+    pub(super) fn open_pane(title: String) -> Self {
+        Self {
+            title,
+            detail: String::new(),
+            end: String::new(),
+            action: EdgeAction::OpenPane,
+        }
+    }
+
+    pub(super) fn open(&self, s: &mut State, id: &str) {
+        match &self.action {
+            EdgeAction::OpenPane => show(s, id),
+            EdgeAction::Bot(bot_id) => {
+                if s.bots.iter().any(|b| {
+                    b["id"].as_str() == Some(bot_id.as_str())
+                        && b["deleted"] != true
+                        && b["hidden"] != true
+                }) {
+                    s.select_bot(bot_id.clone());
+                    if !s.fixture {
+                        crate::desktop::return_to_window();
+                    }
+                } else {
+                    show(s, BOT);
+                }
+            }
+            EdgeAction::Row(row) => row.visit(s, id),
+        }
+    }
+}
+
+pub(super) fn edge_rows(s: &State, id: &str) -> Vec<EdgeRow> {
+    if id == BOT {
+        return s
+            .bots
+            .iter()
+            .filter(|bot| bot["deleted"] != true && bot["hidden"] != true)
+            .filter_map(|bot| {
+                let bot_id = bot["id"].as_str()?.trim();
+                let name = bot["name"].as_str()?.trim();
+                (!bot_id.is_empty() && !name.is_empty()).then(|| EdgeRow {
+                    title: name.to_owned(),
+                    detail: String::new(),
+                    end: String::new(),
+                    action: EdgeAction::Bot(bot_id.to_owned()),
+                })
+            })
+            .take(3)
+            .collect();
+    }
+    rows::list(s, id, 3)
+        .into_iter()
+        .map(|r| EdgeRow {
+            title: r.title.clone(),
+            detail: r.detail.clone(),
+            end: r.end.clone(),
+            action: EdgeAction::Row(Box::new(r)),
+        })
+        .collect()
+}
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct Saved {
     links: Vec<links::Link>,
     stacks: BTreeSet<String>,
-    /// Opt in per Bot. No message, subject, search, or widget payload.
-    combinations: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Default)]
 pub(crate) struct Glance {
     pub(crate) saved: Saved,
-    pins: Vec<String>,
     peek: Option<String>,
     held: bool,
-    rear_hover: Option<String>,
-    // Only the last pane opened from a preview can fold back into that deck.
-    // Keep bookmark ids, never a copy of a mailbox, account or widget payload.
     expanded: Option<Expanded>,
     stack: Option<String>,
-    owner: Option<String>,
-    restore_pending: bool,
     pub(in crate::view) dragging: Option<links::DragLink>,
 }
 
 struct Expanded {
     source: String,
-    pins: Vec<String>,
     // On narrow windows opening a pane temporarily leaves the conversation.
     phone_bot: Option<String>,
 }
@@ -59,51 +128,22 @@ impl Glance {
             .retain(|v| v.valid() && seen.insert(v.id.clone()));
         saved.links.truncate(64);
         saved.stacks.retain(|name| name.len() < 64);
-        saved.combinations.retain(|id, pins| {
-            !id.is_empty()
-                && id.len() <= 128
-                && (1..=2).contains(&pins.len())
-                && pins
-                    .iter()
-                    .all(|id| !id.is_empty() && id.len() <= 160 && id != BOT)
-                && pins.first() != pins.get(1)
-        });
         *self = Self {
             saved,
             ..Default::default()
         };
     }
 
-    pub(crate) fn change_view(&mut self, bot: Option<&str>) {
+    pub(crate) fn change_view(&mut self) {
         self.dismiss();
         self.expanded = None;
         self.dragging = None;
-        if self.owner.as_deref() != bot {
-            self.owner = bot.map(str::to_owned);
-            self.pins = bot
-                .and_then(|id| self.saved.combinations.get(id))
-                .cloned()
-                .unwrap_or_default();
-            self.restore_pending = !self.pins.is_empty();
-        }
     }
 
     fn dismiss(&mut self) {
         self.peek = None;
-        self.rear_hover = None;
         self.stack = None;
         self.held = false;
-    }
-}
-
-/// Restored previews may need a first read, but must never delay changing chat.
-pub(super) fn load_restored(s: &mut State) {
-    if !s.island_dock.glance.restore_pending || !s.ready || s.snapshot_preview || !s.bots_loaded {
-        return;
-    }
-    s.island_dock.glance.restore_pending = false;
-    for id in active_pins(s) {
-        warm(s, &id);
     }
 }
 
@@ -117,24 +157,24 @@ pub(crate) fn mail_changed(s: &mut State) {
     if !s.ready || s.snapshot_preview || !crate::desktop::shown() || s.mail.actions.len() >= 8 {
         return;
     }
-    for id in current(s) {
-        if let Some(Destination::Mail { pane, .. }) = link(s, &id).map(|l| &l.target)
-            && s.mail
-                .boxes
-                .get(pane)
-                .is_some_and(|b| !b.needs_refresh && !b.relogin && !b.behind && b.page().is_some())
-            && s.mail
-                .ui_for(pane)
-                .is_none_or(|ui| ui.error.is_none() && !ui.settings_page)
-        {
-            warm(s, &id);
-        }
+    if let Some(id) = current(s)
+        && let Some(Destination::Mail { pane, .. }) = link(s, id).map(|l| &l.target)
+        && s.mail
+            .boxes
+            .get(pane)
+            .is_some_and(|b| !b.needs_refresh && !b.relogin && !b.behind && b.page().is_some())
+        && s.mail
+            .ui_for(pane)
+            .is_none_or(|ui| ui.error.is_none() && !ui.settings_page)
+    {
+        let id = id.to_owned();
+        warm(s, &id);
     }
 }
 
 pub(super) fn mail_panes(s: &State) -> Vec<String> {
     current(s)
-        .iter()
+        .into_iter()
         .map(|id| links::target(s, id))
         .filter(|id| island(s, id).is_some_and(|i| i["kind"] == "mail"))
         .map(str::to_owned)
@@ -145,108 +185,31 @@ fn allowed(s: &State, id: &str) -> bool {
     id != BOT && (visible_pane(s, id) || link(s, id).is_some_and(|l| l.target.available(s)))
 }
 
-fn remember(s: &mut State) {
-    let Some(bot) = s.selected.clone() else {
-        return;
-    };
-    let g = &mut s.island_dock.glance;
-    if g.saved.combinations.remove(&bot).is_none() && !g.pins.is_empty() {
-        g.saved.combinations.insert(bot, g.pins.clone());
-    }
-    changed(s);
-}
-
-fn set_pins(s: &mut State, mut pins: Vec<String>) {
-    pins.retain(|id| allowed(s, id));
-    pins.truncate(2);
-    let g = &mut s.island_dock.glance;
-    g.pins = pins;
-    if let Some(bot) = &s.selected
-        && g.saved.combinations.contains_key(bot)
-    {
-        if g.pins.is_empty() {
-            g.saved.combinations.remove(bot);
-        } else {
-            g.saved.combinations.insert(bot.clone(), g.pins.clone());
-        }
-        changed(s);
-    }
-}
-
-fn pin(s: &mut State, id: &str) {
-    if !allowed(s, id) {
-        return;
-    }
-    let mut pins = active_pins(s);
-    if !pins.iter().any(|p| p == id) && pins.len() < 2 {
-        pins.push(id.to_owned());
-    }
-    set_pins(s, pins);
-    s.island_dock.glance.dismiss();
-    s.island_dock.flyout = None;
-}
-
-fn active_pins(s: &State) -> Vec<String> {
-    s.island_dock
-        .glance
-        .pins
-        .iter()
-        .filter(|p| allowed(s, p))
-        .cloned()
-        .collect()
-}
-
-fn close(s: &mut State, id: &str) {
-    let g = &mut s.island_dock.glance;
-    if g.peek.as_deref() == Some(id) || g.stack.is_some() {
-        g.dismiss();
-    } else {
-        let mut pins = active_pins(s);
-        pins.retain(|p| p != id);
-        set_pins(s, pins);
-    }
-    s.island_dock.flyout = None;
-}
-
 pub(in crate::view) fn escape(s: &mut State) -> bool {
     if !shown(s) {
         return false;
     }
-    let g = &mut s.island_dock.glance;
-    if g.peek.is_some() || g.stack.is_some() {
-        g.dismiss();
-    } else {
-        // Hiding a remembered pair does not remove the saved preference.
-        g.pins.clear();
-    }
+    s.island_dock.glance.dismiss();
     s.island_dock.flyout = None;
     true
 }
 
-fn current(s: &State) -> Vec<String> {
-    let mut slots = active_pins(s);
-    if let Some(id) = s.island_dock.glance.peek.as_ref().filter(|p| allowed(s, p))
-        && !slots.contains(id)
-    {
-        if slots.len() == 2 {
-            slots.clear();
-        }
-        slots.push(id.clone());
-    }
-    slots
+fn current(s: &State) -> Option<&str> {
+    s.island_dock
+        .glance
+        .peek
+        .as_deref()
+        .filter(|id| allowed(s, id))
 }
 
 pub(in crate::view) fn shown(s: &State) -> bool {
-    let g = &s.island_dock.glance;
-    g.stack.is_some()
-        || g.peek.as_deref().is_some_and(|id| allowed(s, id))
-        || g.pins.iter().any(|id| allowed(s, id))
+    s.island_dock.glance.stack.is_some() || current(s).is_some()
 }
 
 pub(in crate::view) fn kinds(s: &State) -> Vec<&'static str> {
     let mut kinds = current(s)
         .into_iter()
-        .filter_map(|id| island(s, links::target(s, &id)).and_then(connector_widget::kind))
+        .filter_map(|id| island(s, links::target(s, id)).and_then(connector_widget::kind))
         .collect::<Vec<_>>();
     // Resolve bookmarked repositories after restart against the same live feed.
     // A saved name alone never authorizes a row or a query for a repository.
@@ -271,11 +234,11 @@ pub(super) fn group_ids(s: &State, kind: &str) -> Vec<String> {
 
 pub(super) fn fixed(s: &State, id: &str) -> bool {
     let g = &s.island_dock.glance;
-    (g.held && g.peek.as_deref() == Some(id)) || g.pins.iter().any(|p| p == id)
+    g.held && g.peek.as_deref() == Some(id)
 }
 
 /// A destination only gets one transition origin. Prefer a full pane over
-/// its own preview, then the first fixed card when both share a stack.
+/// its own preview when both share a stack.
 pub(super) fn return_origin_visible(s: &State, id: &str, preview: bool) -> bool {
     if preview && !fixed(s, id) {
         return false;
@@ -289,34 +252,46 @@ pub(super) fn return_origin_visible(s: &State, id: &str, preview: bool) -> bool 
         return !preview && first == id;
     }
     preview
-        && current(s)
-            .iter()
-            .find(|p| fixed(s, p) && same(p))
-            .is_some_and(|p| p == id)
 }
 
 pub(super) fn active(s: &State, id: &str) -> bool {
-    let g = &s.island_dock.glance;
-    g.peek.as_deref() == Some(id) || g.pins.iter().any(|p| p == id)
+    s.island_dock.glance.peek.as_deref() == Some(id)
 }
 
-pub(super) fn linked(s: &State) -> Option<String> {
+pub(super) fn linked(s: &State) -> Option<&str> {
     let g = &s.island_dock.glance;
-    if g.stack.is_some() {
+    if g.stack.is_some() || shown(s) {
         return None;
     }
-    let mut deck = current(s);
-    if deck.is_empty() {
-        return g
-            .expanded
-            .as_ref()
-            .filter(|v| allowed(s, &v.source) && is_shown(s, links::target(s, &v.source)))
-            .map(|v| v.source.clone());
+    g.expanded
+        .as_ref()
+        .filter(|v| allowed(s, &v.source) && is_shown(s, links::target(s, &v.source)))
+        .map(|v| v.source.as_str())
+}
+
+pub(super) fn anchor_key(s: &State) -> Option<String> {
+    let g = &s.island_dock.glance;
+    if let Some(kind) = g.stack.as_deref() {
+        return bookmarks(s)
+            .into_iter()
+            .find(|b| links::family(s, b) == Some(kind))
+            .map(|b| key(b.id));
     }
-    if deck.len() == 2 && deck.first() == g.rear_hover.as_ref() {
-        deck.pop();
+    let id = current(s)?;
+    if pinned_usage(s, id) {
+        return Some("usage-entry".to_owned());
     }
-    deck.pop()
+    if pinned_space(s, id) {
+        return Some("space-entry".to_owned());
+    }
+    if let Some(kind) = group(s, id)
+        && let Some(rep) = bookmarks(s)
+            .into_iter()
+            .find(|b| links::family(s, b) == Some(kind))
+    {
+        return Some(key(rep.id));
+    }
+    Some(key(id))
 }
 
 pub(super) fn hovering(s: &State, id: &str) -> bool {
@@ -333,16 +308,6 @@ pub(super) fn expanding(s: &State, id: &str) -> bool {
         .expanded
         .as_ref()
         .is_some_and(|v| links::target(s, &v.source) == id)
-}
-
-// A hidden rear card belongs to the open pane. It has not been closed, so
-// its glyph must not fly across the front card on the way back to the rail.
-pub(super) fn parked(s: &State, id: &str) -> bool {
-    s.island_dock
-        .glance
-        .expanded
-        .as_ref()
-        .is_some_and(|v| v.pins.iter().any(|pin| pin == id))
 }
 
 pub(in crate::view) fn toolbar(s: &State, id: &str, tools: El) -> El {
@@ -412,14 +377,9 @@ pub(super) fn has_folders(s: &State) -> bool {
 }
 
 #[cfg(any(test, feature = "fixtures"))]
-pub(crate) fn fixture(s: &mut State, pair: bool, references: bool) {
-    s.island_dock.glance.change_view(s.selected.as_deref());
-    if pair {
-        pin(s, "fixture-mail");
-        pin(s, "fixture-github");
-    } else {
-        enter(s, "fixture-mail", true);
-    }
+pub(crate) fn fixture(s: &mut State, id: &str, references: bool) {
+    s.island_dock.glance.change_view();
+    enter(s, id, true);
     if references
         && let Some(item) = rows::list(s, "fixture-github", 1)
             .pop()
@@ -458,6 +418,24 @@ pub(super) fn menu(
             toggle_stack(s, &target);
         });
     }
+    if !pinned_space(s, id) && !pinned_usage(s, id) {
+        if sort_to(s, id, -1).is_some() {
+            let earlier = id.to_owned();
+            list = list.item("island-earlier", tr("向前移动"), move |s| {
+                crate::view::panels::close(s);
+                move_bookmark(s, &earlier, -1);
+                close_popup(s);
+            });
+        }
+        if sort_to(s, id, 1).is_some() {
+            let later = id.to_owned();
+            list = list.item("island-later", tr("向后移动"), move |s| {
+                crate::view::panels::close(s);
+                move_bookmark(s, &later, 1);
+                close_popup(s);
+            });
+        }
+    }
     if link(s, id).is_some() {
         let remove = id.to_owned();
         list = list.item("glance-remove", tr("移除书签"), move |s| {
@@ -476,10 +454,11 @@ pub(super) fn press(s: &mut State, id: &str) {
     }
     if let Some(kind) = group(s, id) {
         let g = &mut s.island_dock.glance;
-        let close = g.stack.as_deref() == Some(kind);
+        let close = g.stack.as_deref() == Some(kind) && g.held;
         g.dismiss();
         if !close {
             g.stack = Some(kind.to_owned());
+            g.held = true;
         }
         s.island_dock.flyout = None;
         return;
@@ -496,10 +475,7 @@ pub(super) fn hold(s: &mut State, id: &str) {
 }
 
 pub(super) fn enter(s: &mut State, id: &str, held: bool) {
-    if (!held
-        && (s.island_dock.glance.held
-            || s.island_dock.glance.stack.is_some()
-            || group(s, id).is_some()))
+    if (!held && s.island_dock.glance.held)
         || !s.ready
         || !allowed(s, id)
         || s.island_dock.carry.as_ref().is_some_and(|c| c.moved)
@@ -507,15 +483,17 @@ pub(super) fn enter(s: &mut State, id: &str, held: bool) {
     {
         return;
     }
+    if !held && let Some(kind) = group(s, id) {
+        let g = &mut s.island_dock.glance;
+        g.peek = None;
+        g.stack = Some(kind.to_owned());
+        g.held = false;
+        return;
+    }
     let g = &mut s.island_dock.glance;
     g.stack = None;
-    g.rear_hover = None;
-    // Only reorder the live pair. Looking at a card never rewrites a saved combination.
-    if g.pins.len() == 2 && g.pins[0] == id {
-        g.pins.swap(0, 1);
-    }
-    g.peek = (!g.pins.iter().any(|pin| pin == id)).then(|| id.to_owned());
-    g.held = held && g.peek.is_some();
+    g.peek = Some(id.to_owned());
+    g.held = held;
     if held {
         s.island_dock.flyout = None;
     }
@@ -525,11 +503,9 @@ pub(super) fn enter(s: &mut State, id: &str, held: bool) {
 pub(super) fn leave(s: &mut State, tx: &rune::Tx) {
     let g = &s.island_dock.glance;
     if !g.held
-        && g.peek.is_some()
+        && shown(s)
         && !tx.is_hovered("widget-glance")
-        && !tx.is_hovered("glance-crossing")
-        && !tx.is_hovered(&key(g.peek.as_ref().unwrap()))
-        && !(g.peek.as_deref() == Some(SPACE) && tx.is_hovered("space-entry"))
+        && !anchor_key(s).is_some_and(|k| tx.is_hovered(&k))
         && s.chat_carry.is_none()
     {
         s.island_dock.glance.dismiss();
@@ -564,10 +540,9 @@ pub(super) fn expand(s: &mut State, id: &str) {
             .expanded
             .take()
             .filter(|v| v.source == id)
-    } else if current(s).last().is_some_and(|front| front == id) {
+    } else if current(s) == Some(id) {
         Some(Expanded {
             source: id.to_owned(),
-            pins: active_pins(s),
             phone_bot: if narrow(s) { s.selected.clone() } else { None },
         })
     } else {
@@ -575,7 +550,6 @@ pub(super) fn expand(s: &mut State, id: &str) {
     };
     let g = &mut s.island_dock.glance;
     g.dismiss();
-    g.pins.clear();
     if let Some(dest) = target {
         dest.open(s)
     } else if id == SPACE {
@@ -593,7 +567,6 @@ pub(super) fn fold(s: &mut State, pane: &str) {
     }
     let Some(Expanded {
         source: id,
-        mut pins,
         phone_bot,
     }) = s.island_dock.glance.expanded.take()
     else {
@@ -608,7 +581,5 @@ pub(super) fn fold(s: &mut State, pane: &str) {
         }
         s.select_bot(bot);
     }
-    pins.retain(|pin| allowed(s, pin));
-    s.island_dock.glance.pins = pins;
     enter(s, &id, true);
 }

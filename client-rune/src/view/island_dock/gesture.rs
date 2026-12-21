@@ -52,7 +52,7 @@ fn stripe([x, y, w, h]: [f32; 4], side: Placement) -> [f32; 4] {
 }
 
 fn dockable(s: &State, id: &str) -> bool {
-    matches!(id, BOT | SPACE) || island(s, id).is_some_and(super::dockable)
+    matches!(id, BOT | SPACE | USAGE) || island(s, id).is_some_and(super::dockable)
 }
 
 fn target(s: &State, from: &str, point: [f32; 2], lanes: &[Vec<Pane<'_>>]) -> Option<Drop> {
@@ -231,11 +231,11 @@ fn bind_source(
             // points at the edge too, without previewing a conflicting dock drop.
             let [x, y] = drag.window_point();
             let space = s.island_dock.space.get();
-            let detach = can_detach
-                && (x < SLOP
-                    || y < SLOP
-                    || x >= space.width * zoom - SLOP
-                    || y >= space.height * zoom - SLOP);
+            let viewport = [space.width * zoom, space.height * zoom];
+            let at_edge = |margin: f32| {
+                x < margin || y < margin || x >= viewport[0] - margin || y >= viewport[1] - margin
+            };
+            let detach = can_detach && at_edge(SLOP);
             // The lifted tab moves under the pointer. Its local coordinates
             // change each frame, but travel from the original press does not.
             let [start_x, width] = drag.data_xy();
@@ -253,38 +253,51 @@ fn bind_source(
                         let [x, y, w, h] = s.island_dock.drag_rects.get(&to)?.map(|v| v / zoom);
                         Some([x, if after { y + h + 2.0 } else { y - 4.0 }, w, 2.0])
                     });
+            let is_link = glance::link(s, &id).is_some();
             // Measure once for both the drop target and the initial grab offset.
-            let lanes = if moved && !on_rail && (!detach || carry.preview.is_none()) {
+            let lanes = if moved && !on_rail && !is_link && (!detach || carry.preview.is_none()) {
                 positioned(s, &columns(s))
             } else {
                 Vec::new()
             };
-            let over = if moved && !on_rail && !detach {
+            let pane = lanes.iter().flatten().find(|p| p.id == id);
+            let preview_point = drag
+                .screen_point()
+                .filter(|_| can_detach && !on_rail && !detached(s, &id));
+            // For a closed bookmark or reply pin, showing a window commits the
+            // same drop on release. An open pane can cross the edge ahead of its pointer.
+            let detach =
+                detach || (pane.is_none() && preview_point.is_some() && at_edge(28.0 * zoom));
+            let over = if moved && !on_rail && !detach && !is_link {
                 target(s, &id, [x / zoom, y / zoom], &lanes)
             } else {
                 None
             };
-            let pane = lanes.iter().flatten().find(|p| p.id == id);
             let only_position = carry.over == over && carry.sort == sort && (!shelf || carry.moved);
             carry.moved |= moved;
             carry.sort = sort;
-            if can_detach
-                && !on_rail
-                && !detached(s, &id)
-                && let Some(point) = drag.screen_point()
-            {
-                let preview = carry.preview.get_or_insert_with(|| {
-                    windows::Preview::begin(s, pane, carry.start, point, tx.scale())
-                });
-                preview.follow(point, tx.scale());
-                // A bookmark needs a full pane immediately. An existing pane can ride
-                // its own surface until its leading edge reaches the window boundary.
-                let viewport = [space.width * zoom, space.height * zoom];
-                if !preview.live()
-                    && drag.phase == Phase::Move
-                    && (shelf || pin.is_some() || detach || preview.reaches_edge([x, y], viewport))
-                {
-                    preview.show(s, &id, tx);
+            if let Some(point) = preview_point {
+                let wants_preview = if pane.is_some() {
+                    detach
+                        || carry
+                            .preview
+                            .as_ref()
+                            .is_some_and(|p| p.reaches_edge([x, y], viewport))
+                        || windows::Preview::begin(s, pane, carry.start, point, tx.scale())
+                            .reaches_edge([x, y], viewport)
+                } else {
+                    detach
+                };
+                if wants_preview {
+                    let preview = carry.preview.get_or_insert_with(|| {
+                        windows::Preview::begin(s, pane, carry.start, point, tx.scale())
+                    });
+                    preview.follow(point, tx.scale());
+                    if !preview.live() && drag.phase == Phase::Move {
+                        preview.show(s, &id, tx);
+                    }
+                } else {
+                    carry.preview = None;
                 }
             } else {
                 carry.preview = None;
@@ -426,4 +439,50 @@ pub(super) fn indicator(s: &State, k: &Kit) -> Option<El> {
     } else {
         indicator.fill(k.c.bg_accent)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn releasing_a_bookmark_in_its_edge_preview_keeps_the_window() {
+        let size = (1440., 860.);
+        for zoom in [80., 100., 130.] {
+            let mut rt = rune::App::new(rune::AppSpec::new(
+                "Dock",
+                size,
+                || State {
+                    ready: true,
+                    fixture: true,
+                    backend_session: Some(4),
+                    islands: vec![json!({"id":"one","name":"Calendar","version":"v1"})],
+                    ..State::default()
+                },
+                crate::view::view,
+            ))
+            .headless_runtime(size, rune::Env::new(false, 2.));
+            rt.state.ui_size = zoom;
+            rt.set_window_pixels(Some((-1200, 40)));
+            rt.frame(0.);
+            rt.settle_all();
+            let (x, y) = rt.find("island-bookmark-one").unwrap();
+            rt.pointer_down(x, y);
+            rt.frame(0.);
+            let edge = size.0 - 28. * zoom / 100.;
+            let y = size.1 * 0.5;
+            rt.pointer_move(edge - 1., y);
+            rt.frame(0.);
+            assert!(rt.shared_window_keys().is_empty());
+            rt.pointer_move(edge + 1., y);
+            rt.frame(0.);
+            assert!(rt.find("dock-drop-indicator").is_none());
+            let key = rt.shared_window_keys()[0].to_owned();
+            rt.pointer_up(edge + 1., y);
+            rt.frame(0.);
+            assert_eq!(rt.state.island_dock.window("one").unwrap().key(), key);
+            assert_eq!(rt.shared_window_keys(), [key.as_str()]);
+        }
+    }
 }

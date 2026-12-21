@@ -2429,6 +2429,29 @@ fn usage_reports_a_closed_command_channel() {
     assert_eq!(state.usage.error.as_deref(), Some("后台连接已结束。"));
 }
 
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[test]
+fn restored_usage_widget_starts_one_read_and_never_loops_on_failure() {
+    let (mut state, _, _) = connected();
+    let mut tx = Tx::default();
+    state.island_dock.layout.columns = vec![vec![crate::view::island_dock::USAGE.into()]];
+    poll_usage(&mut state, &mut tx);
+    assert!(state.usage.pending);
+    assert!(!state.actions.is_empty());
+    state.actions.clear();
+    poll_usage(&mut state, &mut tx);
+    assert!(state.actions.is_empty());
+    assert!(apply(
+        &mut state,
+        panel_ev("/usage?days=30", Err("fixture")),
+        &mut tx
+    ));
+    assert!(!state.usage.pending);
+    assert!(state.usage.error.is_some());
+    poll_usage(&mut state, &mut tx);
+    assert!(state.actions.is_empty());
+}
+
 #[test]
 fn usage_ignores_a_stale_range_and_polls_scanning_and_today_only_while_open() {
     let (mut state, _, _) = connected();
@@ -2519,6 +2542,62 @@ fn usage_ignores_a_stale_range_and_polls_scanning_and_today_only_while_open() {
     assert_eq!(state.usage.days, 7);
     assert_eq!(state.usage.report["totals"]["requests"], 4);
     assert!(has_read(&state, "/usage?days=7"));
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[test]
+fn usage_polling_resumes_today_and_dropped_range_after_uncollapsing_and_clears_offline_computer() {
+    let (mut state, _, _) = connected();
+    let mut tx = Tx::default();
+    state.island_dock.layout.columns = vec![vec![crate::view::island_dock::USAGE.into()]];
+    crate::view::panels::usage::open_widget(&mut state);
+    state.read_usage_report(7);
+    state.actions.clear();
+
+    // Collapse the dock while USAGE_TODAY and the 7-day report are still in flight.
+    state.island_dock.collapsed = true;
+    assert!(!state.usage_shown());
+    apply(
+        &mut state,
+        panel_ev(USAGE_TODAY, Ok(json!({"bots": []}))),
+        &mut tx,
+    );
+    assert!(!apply(
+        &mut state,
+        panel_ev(
+            "/usage?days=7",
+            Ok(json!({"days": 7, "totals": {"requests": 5}})),
+        ),
+        &mut tx,
+    ));
+    assert!(state.actions.is_empty());
+
+    // Restoring the dock immediately resumes both the 7-day report and USAGE_TODAY polling.
+    state.island_dock.collapsed = false;
+    poll_usage(&mut state, &mut tx);
+    assert!(has_read(&state, "/usage?days=7"));
+    assert!(has_read(&state, USAGE_TODAY));
+
+    // Remote computer going offline clears usage_edge_computer, and remote limit errors cache cleanly.
+    state.usage_edge_computer = Some("mac-offline".into());
+    assert!(apply(
+        &mut state,
+        panel_ev(
+            "/usage/limits?computer=mac-offline",
+            Err("Remote computer unreachable"),
+        ),
+        &mut tx,
+    ));
+    assert_eq!(
+        state.panel_cache["/usage/limits?computer=mac-offline"]["error"],
+        "Remote computer unreachable"
+    );
+    assert!(apply(
+        &mut state,
+        panel_ev("/computers", Ok(json!({"computers": [{"id": "main"}]}))),
+        &mut tx,
+    ));
+    assert!(state.usage_edge_computer.is_none());
 }
 
 #[test]

@@ -1,7 +1,8 @@
 //! The usage bar hugs the right screen edge and shows each CLI limit as a ring.
-//! Only Flow on macOS uses system glass. Drag to move it, click to expand the
-//! usage card, click outside to fold it back, or double-click to open Genmubot.
-use crate::model::State;
+//! Only Flow on macOS uses system glass. Hover to reveal limits, drag vertically
+//! to reposition or inward to detach. Click for the report or double-click for the app.
+use crate::model::{State, USAGE_STORAGE};
+use crate::view::island_dock::{PREVIEW_DWELL, TAB_DWELL};
 use rune::{App, AppHandle, Cx, El, Shape, canvas, col, row, text};
 use serde_json::Value;
 use std::path::PathBuf;
@@ -42,6 +43,10 @@ const GROW: Duration = Duration::from_millis(280);
 const SINGLE: Duration = Duration::from_millis(250);
 /// A wheel turn this long over the collapsed bar moves it to the next computer's limits.
 const NOTCH: f32 = 40.0;
+const DETACH: f32 = 28.0;
+/// Width added to the resting strip by each bookmark hover stage.
+const TITLE: f32 = 100.0;
+const PREVIEW: f32 = 198.0;
 /// How long the computer's name shows on the bar after it moved to it.
 const NAMED: Duration = Duration::from_secs(1);
 
@@ -58,25 +63,29 @@ pub(crate) struct Ring {
     pub(crate) key: String,
     pub(crate) provider: String,
     pub(crate) display_label: String,
+    title: String,
     /// The mark inside the ring: the CLI's, or Gemini's for Antigravity's Gemini pool.
-    mark: String,
+    pub(crate) mark: String,
     /// Named under the share: the window ("5 hours", "Weekly"), or a model with its own limit,
     /// such as Claude Fable.
     name: Option<String>,
     pub(crate) color: String,
     pub(crate) left: u8,
-    tip: String,
+    pub(crate) tip: String,
+    pub(crate) reset: String,
 }
 
 pub(crate) struct Edge {
     rings: Vec<Ring>,
     main: AppHandle<State>,
     handle: Option<rune::OverlayHandle<Edge>>,
-    /// Points from Rune's top placement origin, and where in the bar the pointer took hold of it.
+    /// Points from Rune's top placement origin.
     at: f32,
-    grab: f32,
-    /// How far this press has dragged, so letting go after a drag doesn't open the page.
-    moved: f32,
+    /// Top and height of the resting strip, including while the report is open.
+    position: Rc<Cell<Option<[f32; 2]>>>,
+    axis: Option<Axis>,
+    /// Letting go after a drag must not open the page.
+    dragged: bool,
     place: PathBuf,
     /// The overlay's window, for cutting its glass to shape, tagged with a creation generation
     /// so recreated panels are always re-masked even if AppKit reuses a window number.
@@ -111,6 +120,9 @@ pub(crate) struct Edge {
     geo: Geo,
     /// Whether the pointer is over the bar or card, which slides the zoom key out of the edge.
     hover: bool,
+    /// Exposed width of the quota labels and the active interpolation, in points.
+    reveal: f32,
+    slide: Option<(f32, f32, Instant)>,
     /// Watches for mouse presses anywhere on screen without stealing them from other overlays.
     press_watch: PressWatch,
     /// Whose limits the rings are (work computers), None for the primary's; when the wheel last
@@ -141,14 +153,42 @@ struct Shown {
     active_bar: Option<usize>,
     wide: bool,
     export_busy: bool,
+    storage: Option<StoragePage>,
     boot: Value,
     bots: Vec<Value>,
     computer: Option<String>,
 }
 
+/// An open storage page with no report yet is loading, not an empty disk.
+#[derive(Clone, PartialEq)]
+struct StoragePage {
+    report: Option<Value>,
+    error: Option<String>,
+}
+
+fn storage_page(state: &State) -> Option<StoragePage> {
+    (state.usage.edge && state.usage.storage && crate::view::panels::usage::storage_shown(state))
+        .then(|| StoragePage {
+            report: state.panel_cache.get(USAGE_STORAGE).cloned(),
+            error: state.usage.storage_error.clone(),
+        })
+}
+
+fn apply_storage(view: &mut State, page: Option<StoragePage>) {
+    view.usage.storage = page.is_some();
+    view.panel_cache.remove(USAGE_STORAGE);
+    view.usage.storage_error = page.and_then(|page| {
+        if let Some(report) = page.report {
+            view.panel_cache.insert(USAGE_STORAGE.into(), report);
+        }
+        page.error
+    });
+}
+
 pub(crate) struct Bar {
     handle: rune::OverlayHandle<Edge>,
     last: Option<Shown>,
+    position: Rc<Cell<Option<[f32; 2]>>>,
     /// The setting lives on this computer only: a screen's edge is no other device's business,
     /// and a synced key would break older clients that refuse keys they don't know.
     file: PathBuf,
@@ -156,17 +196,25 @@ pub(crate) struct Bar {
 }
 
 /// One window of a limit: what is left of it, and what the ring says of it under the pointer.
-fn window(row: &Value, name: &str) -> Option<(u8, String)> {
+fn window(row: &Value, name: &str) -> Option<(u8, String, String)> {
     let left = row["left"].as_i64()?.clamp(0, 100) as u8;
-    let label = row["label"].as_str().unwrap_or_default();
-    let tip = genmubot_client_core::i18n::t_server(&format!("{name} {label}：剩 {left}%"));
-    Some((left, tip))
+    let label = row["label"].as_str().unwrap_or_default().trim();
+    let tip = if label.is_empty() {
+        format!(
+            "{name} · {}",
+            genmubot_client_core::i18n::t("剩 {0}%", &[&left.to_string()])
+        )
+    } else {
+        genmubot_client_core::i18n::t_server(&format!("{name} {label}：剩 {left}%"))
+    };
+    let reset = row["reset"].as_str().unwrap_or_default().to_owned();
+    Some((left, tip, reset))
 }
 
-fn limiting_window(group: &Value, name: &str) -> Option<(u8, String)> {
+fn limiting_window(group: &Value, name: &str) -> Option<(u8, String, String)> {
     let rows = group["rows"].as_array()?.iter();
     rows.filter_map(|row| window(row, name))
-        .min_by_key(|(left, _)| *left)
+        .min_by_key(|(left, ..)| *left)
 }
 
 /// The API translates each window's label separately. Use it for both the tray and the edge.
@@ -179,7 +227,7 @@ pub(super) fn account_tip(board: &Value, bar: &Value) -> Option<String> {
     });
     group
         .and_then(|group| limiting_window(group, group["name"].as_str().unwrap_or(provider)))
-        .map(|(_, tip)| tip)
+        .map(|(_, tip, _)| tip)
         .or_else(|| bar["tip"].as_str().map(str::to_owned))
 }
 
@@ -199,11 +247,12 @@ pub(crate) fn rings(board: &Value) -> Vec<Ring> {
         let ring = |key: String,
                     display_label: String,
                     name: Option<String>,
-                    (left, tip): (u8, String)| {
+                    (left, tip, reset): (u8, String, String)| {
             Ring {
                 key,
                 provider: provider.to_owned(),
                 display_label,
+                title: title.to_owned(),
                 mark: if pool == Some("Gemini") {
                     "gemini"
                 } else {
@@ -214,6 +263,7 @@ pub(crate) fn rings(board: &Value) -> Vec<Ring> {
                 color: group["color"].as_str().unwrap_or_default().to_owned(),
                 left,
                 tip,
+                reset,
             }
         };
         let found: Vec<Ring> = if model.is_empty() || provider == "antigravity" {
@@ -411,21 +461,21 @@ pub(crate) fn install(
             window,
         )
     };
-    let handle = app.overlay(
-        spec.poll(tick),
-        Edge::new(
-            main,
-            at,
-            place,
-            #[cfg(target_os = "macos")]
-            window,
-        ),
+    let edge = Edge::new(
+        main,
+        at,
+        place,
+        #[cfg(target_os = "macos")]
+        window,
     );
+    let position = edge.position.clone();
+    let handle = app.overlay(spec.poll(tick), edge);
     let own = handle.clone();
     handle.update(move |edge, _| edge.handle = Some(own));
     Bar {
         handle,
         last: None,
+        position,
         file,
         saved: None,
     }
@@ -437,6 +487,9 @@ impl Bar {
     pub(crate) fn sync(&mut self, state: &mut State) {
         remember(&self.file, &mut self.saved, &mut state.usage_edge);
         // Another desktop's limits while it is online; the primary's until they are read.
+        if !state.moves_bots() {
+            state.usage_edge_computer = None;
+        }
         let desktops = state.online_desktops();
         let computer = state.usage_edge_computer.as_ref().and_then(|id| {
             desktops
@@ -465,10 +518,14 @@ impl Bar {
             .or_else(|| state.panel_cache.get(crate::model::USAGE_LIMITS).cloned())
             .unwrap_or(Value::Null);
         let shown = visible_rings(&board, &state.usage_edge_hidden);
-        if shown.is_empty() || !state.usage_edge || !state.ready {
+        let enabled = state.usage_edge
+            && state.ready
+            && !shown.is_empty()
+            && !crate::view::island_dock::usage_present(state);
+        if !enabled {
             state.usage.edge = false;
         }
-        let wanted = (state.usage_edge && state.ready && !shown.is_empty()).then(|| {
+        let wanted = enabled.then(|| {
             let mut wanted = Shown {
                 look: Look::of(state),
                 rings: shown,
@@ -484,6 +541,7 @@ impl Bar {
                 active_bar: state.usage.active_bar,
                 wide: state.usage.wide,
                 export_busy: state.usage.export_busy,
+                storage: storage_page(state),
                 boot: Value::Null,
                 bots: Vec::new(),
                 computer,
@@ -564,6 +622,7 @@ impl Bar {
                     view.usage.active_bar = shown.active_bar;
                     view.usage.wide = shown.wide;
                     view.usage.export_busy = shown.export_busy;
+                    apply_storage(view, shown.storage);
                     view.boot = shown.boot;
                     view.bots = shown.bots;
                     edge.set_rings(shown.rings, bottom_margin);
@@ -581,7 +640,14 @@ impl Bar {
                 // Shown again, it comes back as the bar. Keep native window/HWND tracking intact
                 // while fade_out runs so canceling fade_out via fade_in never loses the live handle.
                 (edge.open, edge.grow, edge.from, edge.pending) = (false, 0.0, None, None);
+                (edge.hover, edge.reveal, edge.slide) = (false, 0.0, None);
+                edge.axis = None;
+                edge.dragged = false;
+                edge.doubled = None;
+                edge.named = None;
+                edge.turned = 0.0;
                 edge.place(bottom_margin);
+                edge.position.set(None);
                 false
             }),
         }
@@ -623,8 +689,9 @@ impl Edge {
             main,
             handle: None,
             at,
-            grab: 0.0,
-            moved: 0.0,
+            position: Rc::default(),
+            axis: None,
+            dragged: false,
             place,
             #[cfg(target_os = "macos")]
             window,
@@ -644,6 +711,8 @@ impl Edge {
             pending: None,
             doubled: None,
             hover: false,
+            reveal: 0.0,
+            slide: None,
             press_watch: PressWatch::default(),
             computer: None,
             named: None,
@@ -658,9 +727,14 @@ impl Edge {
 
     fn set_rings(&mut self, rings: Vec<Ring>, bottom: impl Fn(f32) -> Option<f32>) {
         let rings = fitted(rings, bottom(0.0).map_or(f32::MAX, |most| most - TOP));
-        self.at = fit_with_limit(self.at, bottom(height(&rings)));
+        let clamped = fit_with_limit(self.at, bottom(height(&rings)));
+        let changed = (clamped - self.at).abs() > 0.5;
+        self.at = clamped;
         self.rings = rings;
         self.place(bottom);
+        if changed {
+            self.save_position();
+        }
     }
 
     /// Where the window and the slab are at `grow`: the bar's top stays put and the card's is
@@ -668,11 +742,17 @@ impl Edge {
     fn layout(&self, bottom: impl Fn(f32) -> Option<f32>) -> Geo {
         let bar = height(&self.rings);
         let bar_top = fit_with_limit(self.at, bottom(bar));
+        let rest = WIDTH + self.reveal;
         if self.grow == 0.0 && !self.open {
+            // Resize the native surface once per stage. Only the input mask and
+            // glass move during a slide, and both stay anchored to the bezel.
+            let window = self
+                .slide
+                .map_or(rest, |(from, to, _)| WIDTH + from.max(to));
             return Geo {
                 top: bar_top,
-                size: (LEFT + WIDTH, bar),
-                slab: [LEFT, 0.0, WIDTH, bar],
+                size: (LEFT + window, bar),
+                slab: [LEFT + window - rest, 0.0, rest, bar],
             };
         }
         let card = self.page(&bottom) + 2.0 * (FILLET + INSET);
@@ -680,7 +760,7 @@ impl Edge {
         let top = bar_top.min(card_top);
         let e = ease(self.grow);
         let wide = self.card();
-        let width = lerp(WIDTH, wide, e);
+        let width = lerp(rest, wide, e);
         Geo {
             top,
             size: (LEFT + wide, (bar_top + bar).max(card_top + card) - top),
@@ -719,17 +799,52 @@ impl Edge {
                 handle.place(rune::ScreenEdge::Top, next.top);
             }
         }
+        self.position
+            .set(self.axis.is_none().then(|| [self.at, height(&self.rings)]));
         self.geo = next;
     }
 
+    fn save_position(&self) {
+        let _ = std::fs::write(&self.place, self.at.round().to_string());
+    }
+
     fn show_grip(&self) -> bool {
-        self.hover && !self.open && self.grow == 0.0
+        self.hover && !self.open && self.grow == 0.0 && self.reveal == 0.0
+    }
+
+    fn slide_to(&mut self, width: f32) {
+        if self.slide.map_or(self.reveal, |(_, to, _)| to) != width {
+            self.slide = Some((self.reveal, width, Instant::now()));
+        }
+    }
+
+    fn advance_slide(&mut self) -> bool {
+        let Some((from, to, start)) = self.slide else {
+            return false;
+        };
+        let t = if self.view.motion.reduced_motion() {
+            1.0
+        } else {
+            (start.elapsed().as_secs_f32() / GROW.as_secs_f32()).min(1.0)
+        };
+        if t >= 1.0 {
+            self.reveal = to;
+            self.slide = None;
+        } else {
+            self.reveal = lerp(from, to, ease(t));
+        }
+        true
     }
 
     fn set_open(&mut self, open: bool) {
         self.pending = None;
         if self.open != open {
             self.open = open;
+            if open {
+                self.slide = None;
+            } else {
+                self.slide_to(0.0);
+            }
             self.press_watch.reset();
             self.from = Some((self.grow, Instant::now()));
             if open {
@@ -744,7 +859,7 @@ impl Edge {
     /// A click on the bar: the card opens once no second click follows. A click on the card
     /// does nothing.
     fn press(&mut self) {
-        if self.moved > 0.0 || self.open {
+        if self.dragged || self.open {
             return;
         }
         // The second click of a double-click, before or after the double itself is told.
@@ -781,6 +896,9 @@ impl Edge {
     }
 
     fn double(&mut self) {
+        if self.dragged {
+            return;
+        }
         self.pending = None;
         self.doubled = Some(Instant::now());
         self.main.open();
@@ -814,8 +932,7 @@ impl Edge {
     }
 }
 
-fn arc(r: f32, from: f32, to: f32) -> Vec<[f32; 2]> {
-    let c = RING / 2.0;
+fn arc(c: f32, r: f32, from: f32, to: f32) -> Vec<[f32; 2]> {
     let steps = ((to - from).abs() / std::f32::consts::TAU * 64.0)
         .ceil()
         .max(2.0) as usize;
@@ -827,15 +944,15 @@ fn arc(r: f32, from: f32, to: f32) -> Vec<[f32; 2]> {
         .collect()
 }
 
-/// A ring of what is left from twelve o'clock, drawn on whenever the share changes; the CLI's
-/// mark inside and the share under it.
-fn ring(k: &rune_kit::Kit, ring: &Ring) -> El {
+/// The same quota mark and proportion in the desktop strip and the bookmark.
+pub(crate) fn ring_mark(k: &rune_kit::Kit, ring: &Ring, size: f32) -> El {
     use std::f32::consts::{FRAC_PI_2, TAU};
     let tone = crate::theme::parse(&ring.color).unwrap_or(k.c.bg_accent);
     let share = f32::from(ring.left) / 100.0;
-    let (r, line) = (RING / 2.0 - 3.0, 3.5);
+    let scale = size / RING;
+    let (r, line) = (size / 2.0 - 3.0 * scale, 3.5 * scale);
     let track = Shape::new().stroke_with(
-        arc(r, 0.0, TAU),
+        arc(size / 2.0, r, 0.0, TAU),
         true,
         line,
         rune::LineCap::Round,
@@ -843,8 +960,32 @@ fn ring(k: &rune_kit::Kit, ring: &Ring) -> El {
     );
     let mut fill = Shape::new();
     if share > 0.0 {
-        fill = fill.stroke(arc(r, -FRAC_PI_2, -FRAC_PI_2 + share * TAU), line, tone);
+        fill = fill.stroke(
+            arc(size / 2.0, r, -FRAC_PI_2, -FRAC_PI_2 + share * TAU),
+            line,
+            tone,
+        );
     }
+    row()
+        .size(size, size)
+        .center()
+        .child(canvas(track).size(size, size).absolute(0.0, 0.0))
+        .child(
+            canvas(fill)
+                .size(size, size)
+                .absolute(0.0, 0.0)
+                // A new share mounts a new arc, which traces itself in.
+                .key(format!("{}-{:?}-{}", ring.mark, ring.name, ring.left))
+                .transition(rune::Transition::draw()),
+        )
+        .child(crate::view::panels::providers::provider_mark_at(
+            &ring.mark,
+            k,
+            16.0 * scale,
+        ))
+}
+
+fn ring(k: &rune_kit::Kit, ring: &Ring) -> El {
     // The usage page's colours: red at 10% or less, amber at 25% or less.
     let ink = match ring.left {
         0..=10 => crate::theme::danger(k),
@@ -869,21 +1010,7 @@ fn ring(k: &rune_kit::Kit, ring: &Ring) -> El {
         .items_center()
         .role("progressbar")
         .label(ring.tip.clone())
-        .child(
-            row()
-                .size(RING, RING)
-                .center()
-                .child(canvas(track).size(RING, RING).absolute(0.0, 0.0))
-                .child(
-                    canvas(fill)
-                        .size(RING, RING)
-                        .absolute(0.0, 0.0)
-                        // A new share mounts a new arc, which traces itself in.
-                        .key(format!("{}-{:?}-{}", ring.mark, ring.name, ring.left))
-                        .transition(rune::Transition::draw()),
-                )
-                .child(crate::view::panels::provider_mark(&ring.mark, k)),
-        )
+        .child(ring_mark(k, ring, RING))
         .child(col().items_center().child(share).children(name))
 }
 
@@ -899,7 +1026,7 @@ fn tick(edge: &mut Edge, _: f64, tx: &mut rune::Tx) -> bool {
     } else if let Some(at) = edge.named {
         tx.wake_after(NAMED.saturating_sub(at.elapsed()));
     }
-    let moving = edge.advance();
+    let moving = edge.advance() | edge.advance_slide();
     if moving {
         // The native mask and the view already follow the same eased position.
         tx.instant();
@@ -915,7 +1042,7 @@ fn tick(edge: &mut Edge, _: f64, tx: &mut rune::Tx) -> bool {
         edge.press_watch.reset();
     }
     // Ask for the next display frame, including when the outside press just started a fold.
-    if edge.from.is_some() {
+    if edge.from.is_some() || edge.slide.is_some() {
         tx.wake_after(Duration::ZERO);
     }
     if edge.visible {
@@ -1055,23 +1182,64 @@ fn polygon(geo: Geo) -> Vec<[f32; 2]> {
         .collect()
 }
 
-fn drag(edge: &mut Edge, drag: &mut rune::Drag, _: &mut rune::Tx) {
-    // The pointer on the screen: the drag's own points move with the bar it moves.
-    let Some((y, bottom)) = drag_bounds(height(&edge.rings)) else {
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Axis {
+    Vertical,
+    Detach,
+}
+
+fn drag_axis(dx: f32, dy: f32, can_detach: bool) -> Option<Axis> {
+    if can_detach && dx <= -DETACH && -dx > dy.abs() {
+        Some(Axis::Detach)
+    } else if dy.abs() >= 5.0 && (!can_detach || dy.abs() >= dx.abs()) {
+        Some(Axis::Vertical)
+    } else {
+        None
+    }
+}
+
+fn drag(edge: &mut Edge, drag: &mut rune::Drag, tx: &mut rune::Tx) {
+    // Rune accounts for a moved overlay in dx/dy, keeping the gesture anchored
+    // even when a resize of the native surface is still in flight.
+    if drag.phase == rune::Phase::Down {
+        edge.axis = None;
+        edge.dragged = false;
+        drag.data = edge.at;
+        return;
+    }
+    if drag.cancelled() {
+        edge.at = drag.data;
+        edge.axis = None;
+        edge.dragged = true;
+        edge.pending = None;
+        edge.place(bottom_margin);
+        return;
+    }
+    let (dx, dy) = (drag.dx, drag.dy);
+    let detachable = !edge.open && edge.grow == 0.0 && drag.screen_point().is_some();
+    let Some(axis) = edge.axis.or_else(|| drag_axis(dx, dy, detachable)) else {
         return;
     };
-    match drag.phase {
-        rune::Phase::Down => (edge.grab, edge.moved) = (y - edge.at, 0.0),
-        rune::Phase::Move => {
-            let next = fit_with_limit(y - edge.grab, Some(bottom));
-            edge.moved += (next - edge.at).abs();
-            edge.at = next;
-            edge.place(bottom_margin);
+    edge.pending = None;
+    edge.doubled = None;
+    edge.dragged = true;
+    edge.axis = (drag.phase != rune::Phase::Up).then_some(axis);
+    if axis == Axis::Vertical {
+        edge.at = fit_with_limit(drag.data + dy, bottom_margin(height(&edge.rings)));
+    }
+    edge.place(bottom_margin);
+    if drag.phase == rune::Phase::Up {
+        if axis == Axis::Vertical {
+            edge.save_position();
+        } else if detachable
+            && dx <= -DETACH
+            && let Some(screen) = drag.screen_point()
+        {
+            let scale = tx.scale();
+            edge.main.update(move |s, tx| {
+                crate::view::island_dock::release_usage_edge(s, screen, scale, tx);
+            });
         }
-        rune::Phase::Up if edge.moved > 0.0 => {
-            let _ = std::fs::write(&edge.place, edge.at.round().to_string());
-        }
-        rune::Phase::Up => {}
     }
 }
 
@@ -1091,9 +1259,13 @@ fn usage_page(edge: &Edge, k: &rune_kit::Kit, width: f32) -> El {
             text(crate::theme::tr("用量"))
                 .font(crate::theme::title_font(&edge.view, k))
                 .color(k.c.text_base)
-                .grow(1.0),
+                .grow(1.0)
+                .min_w(0.0)
+                .max_lines(1)
+                .truncate(),
         )
-        .children(usage::scan_status(&edge.view, k))
+        .children(usage::scan_status(&edge.view, k, width < usage::SHEET))
+        .children(usage::page_tabs(edge, k, width))
         .child({
             let (label, glyph) = usage::wide_key(&edge.view);
             crate::view::icon_key::icon_key_in(
@@ -1117,17 +1289,51 @@ fn usage_page(edge: &Edge, k: &rune_kit::Kit, width: f32) -> El {
             |edge: &mut Edge| edge.set_open(false),
             |base| base,
         ));
+    let inner = (width - 40.0).max(1.0);
+    let computer = edge.computer.as_ref().map(|name| {
+        let label = name.clone();
+        crate::theme::Button::new(label.clone())
+            .control_size(rune_kit::ControlSize::Mini)
+            .label_with(move |style, ink| {
+                row()
+                    .center_y()
+                    .min_w(0.0)
+                    .shrink()
+                    .gap(4.0)
+                    .child(
+                        text(label)
+                            .font(style)
+                            .color(ink)
+                            .max_lines(1)
+                            .shrink()
+                            .truncate(),
+                    )
+                    .child(
+                        rune::icon(&crate::view::icons::ARROW_RIGHT, 14.0)
+                            .color(ink)
+                            .a11y_hidden(),
+                    )
+            })
+            .build(k)
+            .key("usage-edge-computer-next")
+            .max_w(inner * 0.60)
+            .help(crate::theme::tr("切换"))
+            .on_press(|edge: &mut Edge| {
+                use crate::view::panels::usage::Host as _;
+                edge.on_main(|s| s.turn_edge_computer(1));
+            })
+    });
     col()
         .w_full()
         .child(header)
-        .children(usage::ranges(edge, k))
+        .children(usage::ranges(edge, k, inner).map(|line| line.px(20.0)))
         .child(
             col()
                 .w_full()
                 .pt(2.0)
                 .px(20.0)
                 .pb(20.0)
-                .child(usage::panel(edge, k, width - 40.0)),
+                .child(usage::panel_with_computer(edge, k, inner, computer)),
         )
         .on_layout(|edge: &mut Edge, [.., height]| {
             if (edge.body - height).abs() > 0.5 {
@@ -1145,7 +1351,7 @@ fn usage_card(edge: &Edge, k: &rune_kit::Kit, w: f32, opacity: f32) -> El {
         genmubot_client_core::i18n::locale(),
     );
     let page = rune::memo("usage-edge-page", version, || usage_page(edge, k, width));
-    let card = crate::view::parts::scrollbar(
+    let card = crate::view::parts::bare_scrollbar(
         k,
         col()
             .key("usage-edge-card")
@@ -1171,11 +1377,104 @@ fn usage_card(edge: &Edge, k: &rune_kit::Kit, w: f32, opacity: f32) -> El {
     if opacity < 0.5 { clip.inert() } else { clip }
 }
 
+/// Grow the labels beside their own rings. This uses only the already filtered
+/// snapshot, so hovering never reads a report or exposes a hidden subscription.
+fn peek(edge: &Edge, k: &rune_kit::Kit, opacity: f32) -> El {
+    let width = edge.reveal;
+    let extra = ease(((width - TITLE) / (PREVIEW - TITLE)).clamp(0.0, 1.0));
+    let mut labels = col()
+        .key("usage-edge-peek")
+        .w(width)
+        .absolute(0.0, FILLET + PAD)
+        .pl(16.0)
+        .pr(4.0)
+        .gap(GAP)
+        .opacity(opacity * ease((width / TITLE).min(1.0)))
+        .a11y_hidden();
+    for (i, ring) in edge.rings.iter().enumerate() {
+        let height = RING + DROP + LINE + if ring.name.is_some() { LINE } else { 0.0 };
+        let mut info = col().w_full().min_w(0.0).gap(6.0);
+        if i == 0 {
+            let header = row()
+                .w_full()
+                .min_w(0.0)
+                .center_y()
+                .gap(6.0)
+                .child(
+                    text(crate::theme::tr("用量"))
+                        .font(crate::theme::font(k, 13.0, 600.0))
+                        .color(k.c.text_base)
+                        .max_lines(1)
+                        .truncate(),
+                )
+                .children((extra > 0.0).then(|| {
+                    let name = edge
+                        .computer
+                        .clone()
+                        .unwrap_or_else(|| crate::theme::tr("主服务器"));
+                    text(name)
+                        .key("usage-peek-device")
+                        .font(crate::theme::font(k, 12.0, 400.0))
+                        .color(k.c.text_muted)
+                        .min_w(0.0)
+                        .max_lines(1)
+                        .truncate()
+                        .opacity(extra)
+                }));
+            info = info.child(header);
+        }
+        let title = if ring.name.is_none() && ring.title != ring.display_label {
+            format!("{} · {}", ring.title, ring.display_label)
+        } else {
+            ring.title.clone()
+        };
+        info = info.child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .center_y()
+                .gap(6.0)
+                .child(
+                    text(title)
+                        .font(crate::theme::font(k, 13.0, 500.0))
+                        .color(k.c.text_base)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .max_lines(1)
+                        .truncate(),
+                )
+                .children((extra > 0.0 && !ring.reset.is_empty()).then(|| {
+                    text(ring.reset.clone())
+                        .font(crate::theme::font(k, 12.0, 400.0))
+                        .color(k.c.text_muted)
+                        .max_w((width - 20.0) * 0.55)
+                        .max_lines(1)
+                        .truncate()
+                        .opacity(extra)
+                })),
+        );
+        if extra > 0.0 {
+            let tone = crate::theme::parse(&ring.color).unwrap_or(k.c.bg_accent);
+            info = info.child(
+                crate::view::parts::progress(
+                    k,
+                    f32::from(ring.left) / 100.0,
+                    tone,
+                    ring.tip.clone(),
+                )
+                .opacity(extra),
+            );
+        }
+        labels = labels.child(row().w_full().h(height).center_y().child(info));
+    }
+    labels
+}
+
 fn view(edge: &Edge, cx: &mut Cx<Edge>) -> El {
     edge.view
         .motion
         .observe(edge.geo.size.0, false, cx.is_reduced_motion());
-    let k = crate::theme::with_system(&edge.view, cx.system_dark());
+    let k = crate::theme::with_system_unscaled(&edge.view, cx.system_dark());
     let Geo {
         size,
         slab: [x, y, w, h],
@@ -1196,7 +1495,7 @@ fn view(edge: &Edge, cx: &mut Cx<Edge>) -> El {
         |bar, shown| bar.child(ring(&k, shown)),
     );
     // The computer the wheel just moved to, over the top of the rings for a moment.
-    let bar = if edge.named.is_some() {
+    let bar = if edge.named.is_some() && edge.reveal <= TITLE {
         let name = edge
             .computer
             .clone()
@@ -1228,7 +1527,13 @@ fn view(edge: &Edge, cx: &mut Cx<Edge>) -> El {
         .absolute(x, y)
         .clip_corners([CORNER, 0.0, 0.0, CORNER])
         .child(bar)
+        .children((edge.reveal > 36.0 && detail < 0.5).then(|| peek(edge, &k, 1.0 - 2.0 * detail)))
         .children((edge.open || edge.grow > 0.0).then(|| usage_card(edge, &k, w, detail)))
+        .opacity(if edge.axis == Some(Axis::Detach) {
+            0.55
+        } else {
+            1.0
+        })
         .hit()
         .role("button")
         .label(crate::theme::tr("用量"))
@@ -1287,16 +1592,37 @@ fn view(edge: &Edge, cx: &mut Cx<Edge>) -> El {
                 1.0
             }),
     );
-    let hovered = rune::el()
-        .size(size.0, size.1)
-        .absolute(0.0, 0.0)
-        .child(slab)
-        .on_hover_change(|edge: &mut Edge, inside, _| edge.hover = inside);
-    root.child(if edge.show_grip() {
-        hovered.child(zoom)
-    } else {
-        hovered
-    })
+    let mut hovered = rune::el().size(size.0, size.1).child(slab).on_hover_change(
+        |edge: &mut Edge, inside, tx| {
+            edge.hover = inside;
+            if !inside && !edge.open {
+                edge.slide_to(0.0);
+                tx.wake_after(Duration::ZERO);
+            }
+        },
+    );
+    if edge.show_grip() {
+        hovered = hovered.child(zoom);
+    }
+    // Rune cancels these waits on exit or press, just as it does for a bookmark.
+    for (delay, width) in [(TAB_DWELL, TITLE), (TAB_DWELL + PREVIEW_DWELL, PREVIEW)] {
+        hovered = rune::el()
+            .size(size.0, size.1)
+            .child(hovered)
+            .hover_delays(delay, Duration::ZERO)
+            .on_hover_change(move |edge: &mut Edge, inside, tx| {
+                if inside
+                    && !tx.pressing()
+                    && !edge.open
+                    && edge.grow == 0.0
+                    && edge.pending.is_none()
+                {
+                    edge.slide_to(width);
+                    tx.wake_after(Duration::ZERO);
+                }
+            });
+    }
+    root.child(hovered.absolute(0.0, 0.0))
 }
 
 fn path(outline: &[Seg], width: f32) -> rune::Path {
@@ -1336,9 +1662,81 @@ fn bottom_margin(height: f32) -> Option<f32> {
     Some(mac::screen_height() - height)
 }
 
-#[cfg(target_os = "macos")]
-fn drag_bounds(height: f32) -> Option<(f32, f32)> {
-    Some((mac::pointer()?[1], mac::screen_height() - height))
+/// Right, top, bottom and desktop units per point for the display hosting the strip.
+/// Rune anchors to the screen on macOS and the work area on Windows.
+fn placement() -> Option<(f32, f32, f32, f32)> {
+    #[cfg(target_os = "macos")]
+    {
+        Some((mac::screen_width(), 0.0, mac::screen_height(), 1.0))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let (work, scale) = windows_work_area()?;
+        Some((
+            work.right as f32,
+            work.top as f32,
+            work.bottom as f32,
+            scale as f32,
+        ))
+    }
+}
+
+/// Exclude intermediate drag positions so parked icons move only on release.
+pub(crate) fn resting() -> Option<[f32; 2]> {
+    super::EDGE.with_borrow(|slot| {
+        let bar = slot.as_ref()?;
+        bar.last.as_ref()?;
+        bar.position.get()
+    })
+}
+
+/// Reserve the resting strip for other widgets, regardless of hover or report size.
+pub(crate) fn occupied() -> Option<[f32; 4]> {
+    let [at, height] = resting()?;
+    let (right, top, _, scale) = placement()?;
+    let width = (WIDTH * scale).round();
+    Some([
+        right - width,
+        top + (at * scale).round(),
+        width,
+        (height * scale).round(),
+    ])
+}
+
+pub(crate) fn near_right((x, y): (f32, f32)) -> bool {
+    placement().is_some_and(|(right, top, bottom, scale)| {
+        let displays = rune::displays();
+        let has_right_display = displays.iter().any(|d| {
+            let [left, dtop, width, height] = d.native_bounds();
+            left >= f64::from(right) - 2.0
+                && (left..left + width).contains(&f64::from(right + 2.0))
+                && (dtop..dtop + height).contains(&f64::from(y))
+        });
+        !has_right_display
+            && (right - DETACH * scale..=right + DETACH * scale).contains(&x)
+            && (top..bottom).contains(&y)
+    })
+}
+
+/// Return a floating widget to the edge, with its top at the desktop drop point.
+pub(crate) fn set_at(y: f32) {
+    let Some((_, top, _, scale)) = placement() else {
+        return;
+    };
+    super::EDGE.with_borrow(|slot| {
+        if let Some(bar) = slot {
+            bar.handle.update(move |edge, _| {
+                edge.at = fit_with_limit(
+                    ((y - top) / scale).max(TOP),
+                    bottom_margin(height(&edge.rings)),
+                );
+                if edge.visible {
+                    edge.place(bottom_margin);
+                }
+                edge.save_position();
+            });
+        }
+    });
 }
 
 /// The main display in points (on Windows its work area): what a new window should fit in.
@@ -1389,30 +1787,6 @@ fn windows_work_area() -> Option<(windows_sys::Win32::Foundation::RECT, f64)> {
 fn bottom_margin(height: f32) -> Option<f32> {
     let (work, scale) = windows_work_area()?;
     Some(windows_bottom_margin(work.top, work.bottom, scale, height))
-}
-
-#[cfg(target_os = "windows")]
-fn drag_bounds(height: f32) -> Option<(f32, f32)> {
-    let (work, scale) = windows_work_area()?;
-    Some((
-        pointer()?[1],
-        windows_bottom_margin(work.top, work.bottom, scale, height),
-    ))
-}
-
-#[cfg(target_os = "windows")]
-fn pointer() -> Option<[f32; 2]> {
-    use windows_sys::Win32::{Foundation::POINT, UI::WindowsAndMessaging::GetCursorPos};
-    let (work, scale) = windows_work_area()?;
-    let mut at = POINT::default();
-    // SAFETY: GetCursorPos writes the pointer's screen position into `at`.
-    let found = unsafe { GetCursorPos(&mut at) };
-    (found != 0).then(|| {
-        [
-            (f64::from(at.x - work.left) / scale) as f32,
-            (f64::from(at.y - work.top) / scale) as f32,
-        ]
-    })
 }
 
 #[cfg(target_os = "windows")]
@@ -1620,12 +1994,6 @@ mod mac {
         h: f64,
     }
 
-    #[repr(C)]
-    struct Point {
-        x: f64,
-        y: f64,
-    }
-
     #[allow(clashing_extern_declarations)]
     #[link(name = "CoreGraphics", kind = "framework")]
     unsafe extern "C" {
@@ -1647,17 +2015,8 @@ mod mac {
         fn CGPathRelease(path: *mut CGPath);
         fn CGMainDisplayID() -> u32;
         fn CGDisplayBounds(display: u32) -> Rect;
-        fn CGEventCreate(source: *const c_void) -> *mut c_void;
         fn CGEventSourceButtonState(state: i32, button: u32) -> bool;
         fn CGEventSourceCounterForEventType(state: i32, kind: u32) -> u32;
-        fn CGEventGetLocation(event: *mut c_void) -> Point;
-    }
-
-    // anywhere/mac.rs declares some of these with its own types for the same C layout.
-    #[allow(clashing_extern_declarations)]
-    #[link(name = "CoreFoundation", kind = "framework")]
-    unsafe extern "C" {
-        fn CFRelease(object: *mut c_void);
     }
 
     /// Rune's overlays drop the wheel: a turn over the edge's window goes to `turn`, in points,
@@ -1706,20 +2065,6 @@ mod mac {
                 }),
                 (0..3).any(|button| CGEventSourceButtonState(COMBINED, button)),
             )
-        }
-    }
-
-    /// The pointer from the main display's top-left, in points.
-    pub fn pointer() -> Option<[f32; 2]> {
-        // SAFETY: a fresh event carries the pointer's location; it is released after reading.
-        unsafe {
-            let event = CGEventCreate(std::ptr::null());
-            if event.is_null() {
-                return None;
-            }
-            let at = CGEventGetLocation(event);
-            CFRelease(event);
-            Some([at.x as f32, at.y as f32])
         }
     }
 

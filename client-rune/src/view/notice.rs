@@ -266,7 +266,10 @@ pub(super) fn recovery_button(
             tr("用量"),
             k,
             disabled,
-            |s| s.open_usage(),
+            |s| {
+                super::panels::close(s);
+                super::island_dock::show(s, super::island_dock::USAGE);
+            },
         )
     });
     if (limit
@@ -569,7 +572,7 @@ mod tests {
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(0.0);
-        assert_eq!(rt.state.panel.as_deref(), Some("usage"));
+        assert!(rt.state.usage_shown());
         assert_eq!(rt.state.selected.as_deref(), Some("room"));
         assert_eq!(rt.state.composer.text, "draft");
 
@@ -630,7 +633,7 @@ mod tests {
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(0.0);
-        assert_eq!(rt.state.panel.as_deref(), Some("usage"));
+        assert!(rt.state.usage_shown());
         let mut rt2 = render(&personal, CAP);
         let (x, y) = rt2.find(access).unwrap();
         rt2.pointer_down(x, y);

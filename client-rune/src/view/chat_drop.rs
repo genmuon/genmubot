@@ -63,10 +63,12 @@ impl Item {
                 ..
             } => {
                 !crate::composition::trim_js(quote).is_empty()
-                    && widget::island(s, island).is_some_and(|item| {
-                        !connector_widget::read_only(item)
-                            && connector_widget::kind(item).unwrap_or("widget") == card.kind
-                    })
+                    && widget::island(s, island)
+                        .or_else(|| s.replies.pin(island))
+                        .is_some_and(|item| {
+                            !connector_widget::read_only(item)
+                                && connector_widget::kind(item).unwrap_or("widget") == card.kind
+                        })
             }
         }
     }
@@ -140,21 +142,63 @@ pub(super) fn pointer(s: &State, drag: &Drag) -> [f32; 2] {
     )
 }
 
+pub(super) struct Located {
+    pub workbench: Option<[f32; 2]>,
+    pub chip: [f32; 2],
+    pub owner: String,
+}
+
+pub(super) fn locate(s: &State, drag: &Drag, tx: &Tx) -> Located {
+    if let Some(wb) = dock::workbench_point(s, drag, tx) {
+        Located {
+            workbench: Some(wb),
+            chip: wb,
+            owner: "main".to_owned(),
+        }
+    } else {
+        Located {
+            workbench: None,
+            chip: pointer(s, drag),
+            owner: tx.window_key().unwrap_or("main").to_owned(),
+        }
+    }
+}
+
+const OUTSIDE_WORKBENCH: [f32; 2] = [-10_000.0, -10_000.0];
+
 pub(super) fn track(
     s: &mut State,
     point: [f32; 2],
     drag: &Drag,
     item: impl FnOnce(&State) -> Option<Item>,
 ) {
+    track_cross(s, Some(point), drag, item);
+}
+
+pub(super) fn track_cross(
+    s: &mut State,
+    workbench: Option<[f32; 2]>,
+    drag: &Drag,
+    item: impl FnOnce(&State) -> Option<Item>,
+) {
+    let next = workbench.unwrap_or(OUTSIDE_WORKBENCH);
     if let Some(carry) = &mut s.chat_carry {
-        carry.point = point;
+        if carry.from == OUTSIDE_WORKBENCH
+            && let Some(p) = workbench
+        {
+            carry.from = p;
+        }
+        carry.point = next;
     } else if let Some(bot) = target(s).and_then(|bot| bot["id"].as_str())
         && let Some(item) = item(s)
     {
         let zoom = crate::theme::zoom(s);
+        let from = workbench.map_or(OUTSIDE_WORKBENCH, |point| {
+            [point[0] - drag.dx / zoom, point[1] - drag.dy / zoom]
+        });
         s.chat_carry = Some(Carry {
-            from: [point[0] - drag.dx / zoom, point[1] - drag.dy / zoom],
-            point,
+            from,
+            point: next,
             session: s.backend_session,
             view: s.chat_view,
             bot: bot.to_owned(),
