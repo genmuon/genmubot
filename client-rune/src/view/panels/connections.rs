@@ -1587,24 +1587,22 @@ pub(crate) fn tabs(s: &State, k: &Kit, iconic: bool) -> Option<El> {
     let team = s.connections.team;
     Some(
         crate::view::tabs::choices(k, strip, "连接器归属")
-            .child(crate::view::tabs::named(
-                s,
+            .child(crate::view::tabs::scope(
                 k,
                 strip,
                 "connection-own",
-                &tr("个人连接器"),
+                ("个人", "个人连接器"),
                 &crate::view::icons::USER,
                 iconic,
                 !team,
                 false,
                 |s| show_team(s, false),
             ))
-            .child(crate::view::tabs::named(
-                s,
+            .child(crate::view::tabs::scope(
                 k,
                 strip,
                 "connection-team",
-                &tr("团队连接器"),
+                ("团队", "团队连接器"),
                 &crate::view::panels::icons::USERS_GROUP,
                 iconic,
                 team,

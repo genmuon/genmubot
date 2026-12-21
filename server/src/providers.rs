@@ -2372,6 +2372,24 @@ fn fit_model(row: &Value, choice: &mut bot_config::ModelChoice) {
         choice.speed = None;
     }
 }
+
+/// The entry projects the published Console models into the administrator's
+/// ordinary choices. A saved choice may have been hidden or removed since then.
+pub(crate) fn published_console_model(c: &Connection, model: &str) -> bool {
+    c.query_row(
+        "SELECT EXISTS(
+           SELECT 1 FROM model_vendors v JOIN provider_choices p ON p.id=v.id
+           WHERE v.id=?1 AND v.engine='opencode'
+             AND NOT EXISTS(SELECT 1 FROM json_each(p.hidden) WHERE value=?2)
+             AND (EXISTS(SELECT 1 FROM json_each(p.added) WHERE value=?2)
+               OR EXISTS(SELECT 1 FROM json_each(v.models) WHERE value->>'id'=?2))
+         )",
+        [OPENCODE_CONSOLE, model],
+        |r| r.get(0),
+    )
+    .unwrap_or(false)
+}
+
 /// A saved selection must still be offered by the CLI/vendor, or explicitly added by the owner.
 /// The same for a Bot's choice: one that runs on another computer is checked there, by that
 /// computer's CLI, when it starts the run.
@@ -2427,6 +2445,19 @@ pub async fn validate_choice(
         return Err(GEMINI_SOURCE_REQUIRED.into());
     }
     require_company_vendor_key(a, choice)?;
+    if provider == "opencode" && a.hooks.policy().in_team(a) {
+        // Creation and thread-only changes can inherit the model. The launch
+        // policy rechecks the concrete model after inheritance.
+        if choice.vendor.as_deref() == Some(OPENCODE_CONSOLE)
+            && choice
+                .model
+                .as_deref()
+                .is_none_or(|id| published_console_model(&a.read_db(), id))
+        {
+            return Ok(());
+        }
+        return Err(TEAM_OPENCODE_COMPANY_ONLY.into());
+    }
     let Some(model) = &choice.model else {
         return Ok(());
     };

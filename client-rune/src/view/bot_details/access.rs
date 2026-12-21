@@ -8,38 +8,6 @@ use std::rc::Rc;
 
 const MAX_VISIBLE_DISABLED_CONNECTORS: usize = 6;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum Page {
-    #[default]
-    Home,
-    Sharing,
-    Approvals,
-    Quota,
-    Connectors,
-    Ssh,
-    Channels,
-    Development,
-    Grants,
-    Processes,
-}
-
-impl Page {
-    pub(super) fn title(self) -> &'static str {
-        match self {
-            Self::Home => "权限和连接",
-            Self::Sharing => "共享给",
-            Self::Approvals => "批准方式",
-            Self::Quota => "运行与配额",
-            Self::Connectors => "应用连接",
-            Self::Ssh => "SSH / SFTP",
-            Self::Channels => "消息通道",
-            Self::Development => "开发环境",
-            Self::Grants => "已授权记录",
-            Self::Processes => "还在后台运行",
-        }
-    }
-}
-
 const APPROVALS: [(&str, &str, &str, &rune::Icon); 3] = [
     (
         "ask",
@@ -226,32 +194,14 @@ fn toggle(
         .build(k)
         .key(key)
 }
-pub(super) fn effective_page(s: &State) -> Page {
-    match s.bot_details.access_page {
-        Page::Ssh if !crate::capabilities::ssh_deployment(s) => Page::Home,
-        Page::Development if !s.developer => Page::Home,
-        page => page,
-    }
-}
-
 /// The open select's menu, mounted over the card.
 pub(super) fn layers(s: &State, k: &Kit, bot: &Value) -> Vec<El> {
     let mut layer = Vec::new();
     if !s.edits.contains_key(crate::view::SELECT_OPEN) {
         return layer;
     }
-    match effective_page(s) {
-        Page::Sharing => {
-            security_selects(s, k, bot, 0.0, Some(&mut layer));
-        }
-        Page::Home | Page::Quota => {
-            runtime_selects(s, k, bot, 0.0, Some(&mut layer));
-        }
-        Page::Approvals => {
-            approval_rows(s, k, bot, 0.0, Some(&mut layer));
-        }
-        _ => {}
-    }
+    runtime_selects(s, k, bot, 0.0, Some(&mut layer));
+    approval_rows(s, k, bot, 0.0, Some(&mut layer));
     layer
 }
 
@@ -402,14 +352,13 @@ fn security_selects(
     let (selected, limit) = file_level(s, bot);
     let offered = limit.map_or(TIERS.len(), |cap| cap + 1);
     let mut rows = Vec::new();
-    if s.bot_details.access_page == Page::Home {
-        if offered == 1 {
-            return vec![
-                line("文件权限", k)
-                    .child(muted(tr("权限上限"), k).min_w(0.0).wrap_anywhere())
-                    .child(muted(tr(LEVELS[selected]), k).color(k.c.warning.fg)),
-            ];
-        }
+    if offered == 1 {
+        rows.push(
+            line("文件权限", k)
+                .child(muted(tr("权限上限"), k).min_w(0.0).wrap_anywhere())
+                .child(muted(tr(LEVELS[selected]), k).color(k.c.warning.fg)),
+        );
+    } else {
         let target = id.clone();
         rows.push(select_row(
             "文件权限",
@@ -447,7 +396,8 @@ fn security_selects(
         if let Some(limit) = limit.filter(|i| *i + 1 < TIERS.len()) {
             rows.push(line("权限上限", k).child(muted(tr(LEVELS[limit]), k)));
         }
-    } else if bot["team"]["role"] == "admin" {
+    }
+    if bot["team"]["role"] == "admin" {
         let scope = bot["team"]["department"].as_str().unwrap_or(panels::NOBODY);
         let mut choices = panels::team_scope_choices(s);
         let current = choices
@@ -483,7 +433,7 @@ fn security_selects(
             ),
         ));
         rows.extend(panels::team_scope_retry(s, k));
-        let target = id.clone();
+        let target = id;
         let private = bot["team"]["private"] == true;
         rows.push(line("允许私密聊天", k).child(toggle(
             k,
@@ -508,59 +458,56 @@ fn runtime_selects(
     let disabled = locked(s);
     let room = bot.get("members").is_some();
     let mut rows = Vec::new();
-    let overview = s.bot_details.access_page == Page::Home;
-    if overview {
-        if may_return(s, bot) {
-            let stop_pending = bot["node_stop_pending"] == true;
-            let caption = if stop_pending {
-                "停止待确认"
-            } else {
-                "远程执行已暂停"
-            };
-            rows.push(
-                line("执行节点", k).child(
-                    muted(tr(caption), k)
-                        .key("bot-computer-paused")
-                        .min_w(0.0)
-                        .wrap_anywhere(),
-                ),
-            );
-            let moving = &bot["folder_move"];
-            let status = folder_move(s, k, bot, disabled || stop_pending);
-            let needs_return =
-                moving["status"] != "copying" && (status.is_none() || !moving["target"].is_null());
-            rows.extend(status);
-            if needs_return {
-                let target = id.clone();
-                rows.push(line("", k).child(panels::small_action(
-                    k,
-                    "bot-computer-return",
-                    "迁回当前工作台",
-                    disabled || stop_pending,
-                    move |s| {
-                        if s.bots.iter().any(|bot| {
-                            bot["id"] == target
-                                && may_return(s, bot)
-                                && bot["node_stop_pending"] != true
-                        }) {
-                            queue(
-                                s,
-                                BotAction::SetComputer {
-                                    bot: target.clone(),
-                                    computer: None,
-                                    copy: true,
-                                },
-                            );
-                        }
-                    },
-                )));
-            }
-        } else if moves(s, bot) {
-            rows.push(node_row(s, k, bot, select_w, layer.as_deref_mut()));
-            rows.extend(folder_move(s, k, bot, disabled));
+    if may_return(s, bot) {
+        let stop_pending = bot["node_stop_pending"] == true;
+        let caption = if stop_pending {
+            "停止待确认"
+        } else {
+            "远程执行已暂停"
+        };
+        rows.push(
+            line("执行节点", k).child(
+                muted(tr(caption), k)
+                    .key("bot-computer-paused")
+                    .min_w(0.0)
+                    .wrap_anywhere(),
+            ),
+        );
+        let moving = &bot["folder_move"];
+        let status = folder_move(s, k, bot, disabled || stop_pending);
+        let needs_return =
+            moving["status"] != "copying" && (status.is_none() || !moving["target"].is_null());
+        rows.extend(status);
+        if needs_return {
+            let target = id.clone();
+            rows.push(line("", k).child(panels::small_action(
+                k,
+                "bot-computer-return",
+                "迁回当前工作台",
+                disabled || stop_pending,
+                move |s| {
+                    if s.bots.iter().any(|bot| {
+                        bot["id"] == target
+                            && may_return(s, bot)
+                            && bot["node_stop_pending"] != true
+                    }) {
+                        queue(
+                            s,
+                            BotAction::SetComputer {
+                                bot: target.clone(),
+                                computer: None,
+                                copy: true,
+                            },
+                        );
+                    }
+                },
+            )));
         }
-        rows.extend(security_selects(s, k, bot, select_w, layer.as_deref_mut()));
+    } else if moves(s, bot) {
+        rows.push(node_row(s, k, bot, select_w, layer.as_deref_mut()));
+        rows.extend(folder_move(s, k, bot, disabled));
     }
+    rows.extend(security_selects(s, k, bot, select_w, layer.as_deref_mut()));
     if !room {
         let catalogue = s.catalogue(Some(&id));
         let on_primary = bot["computer"].is_null();
@@ -570,10 +517,6 @@ fn runtime_selects(
             && !(company_models && on_primary);
         if !bot["team"].is_object() {
             let set = bot["daily_tokens"].as_u64().filter(|&v| v > 0);
-            if overview && allows_backup {
-                rows.push(item(k, Page::Quota, format_daily_cap(set), false));
-                return rows;
-            }
             let caps = daily_cap_options(set);
             let names = caps.iter().map(|cap| format_daily_cap(*cap)).collect();
             let target = id.clone();
@@ -716,10 +659,6 @@ fn runtime_selects(
                 .iter()
                 .position(|pick| pick.as_deref() == current_token.map(String::as_str))
                 .unwrap_or(0);
-            if overview && slots > 1 {
-                rows.push(item(k, Page::Quota, names[current].clone(), false));
-                return rows;
-            }
             let (title, label) = if slot == 0 {
                 ("额度用完时", "额度用完时换成")
             } else {
@@ -760,7 +699,7 @@ fn runtime_selects(
                 ),
             ));
         }
-        if !overview && slots > 0 {
+        if slots > 0 {
             // Describe what happens now: with no backup picked, nothing switches yet.
             let hint = if backups.is_empty() {
                 tr("选好备用引擎后，额度用完或服务临时异常时会自动切换。")
@@ -1398,14 +1337,12 @@ fn grants_card(s: &State, k: &Kit, bot: &Value) -> Option<El> {
     }
     let collapsed = s.bot_details.grants_collapsed;
     let header_controls = row()
-        .w_full()
         .gap(6.0)
         .center_y()
         .child(
             crate::view::badge::badge(total_grants.to_string(), crate::view::badge::Tone::Plain, k)
                 .key("bot-grants-count"),
         )
-        .child(el().grow(1.0))
         .child(
             super::super::text_link(
                 k,
@@ -1421,7 +1358,7 @@ fn grants_card(s: &State, k: &Kit, bot: &Value) -> Option<El> {
         .key("bot-grants-card")
         .w_full()
         .gap(8.0)
-        .child(header_controls);
+        .child(panels::heading_with(k, "已授权记录", Some(header_controls)));
     if collapsed {
         return Some(section);
     }
@@ -1573,156 +1510,34 @@ fn grants_card(s: &State, k: &Kit, bot: &Value) -> Option<El> {
     Some(section)
 }
 
-fn item(k: &Kit, page: Page, summary: String, warning: bool) -> El {
-    let label = tr(page.title());
-    row()
-        .key(format!("bot-open-{page:?}").to_ascii_lowercase())
-        .w_full()
-        .min_w(0.0)
-        .min_h(36.0)
-        .px(10.0)
-        .py(5.0)
-        .gap(6.0)
-        .center_y()
-        .role("button")
-        .label(format!("{label} {summary}"))
-        .focusable(true)
-        .radius(crate::theme::radius::SM)
-        .focus_halo(k, crate::theme::radius::SM)
-        .hover(crate::theme::hover_fill(k))
-        .press(k.c.pressed)
-        .child(
-            text(label)
-                .font(font(k, 13.0, 500.0))
-                .color(k.c.text_base)
-                .wrap_anywhere()
-                .min_w(0.0)
-                .grow(1.0),
-        )
-        .child(
-            text(summary)
-                .font(font(k, 12.0, 400.0))
-                .color(if warning {
-                    k.c.warning.fg
-                } else {
-                    k.c.text_muted
-                })
-                .min_w(0.0)
-                .max_w(144.0)
-                .max_lines(2)
-                .truncate()
-                .shrink(),
-        )
-        .child(icons::hover_glyph(
-            &icons::CHEVRON_RIGHT,
-            14.0,
-            1.8,
-            [k.c.text_weak, k.c.text_accent],
-            false,
-        ))
-        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
-            s.edits.remove(crate::view::SELECT_OPEN);
-            s.bot_details.access_page = page;
-            if page == Page::Sharing {
-                panels::refresh_team_scope(s);
-            }
-            s.bot_details.grants_collapsed = false;
-            s.bot_details.next_poll = None;
-            tx.scroll_to_instant(scroll_key(s), 0.0, 0.0);
-            tx.instant();
-        })
-}
-
-pub(super) fn scroll_key(s: &State) -> &'static str {
-    if s.panel.as_deref() == Some("bot-settings") {
-        "bot-details-body"
-    } else {
-        "chat-side-scroll"
-    }
-}
-
-fn overview(s: &State, k: &Kit, bot: &Value) -> El {
-    use genmubot_client_core::i18n::t;
+pub(super) fn view(s: &State, k: &Kit, bot: &Value) -> El {
     let id = bot["id"].as_str().unwrap_or("").to_owned();
     let room = bot.get("members").is_some();
     let disabled = locked(s);
-    let mut items = runtime_selects(s, k, bot, select_width(k), None);
-    if bot["team"]["role"] == "admin" {
-        let scope = bot["team"]["department"].as_str().unwrap_or(panels::NOBODY);
-        let name = panels::team_scope_label(s, scope).unwrap_or_else(|| {
-            bot["team"]["department_name"]
-                .as_str()
-                .unwrap_or(scope)
-                .to_owned()
-        });
-        items.push(item(k, Page::Sharing, name, false));
+    let select_w = select_width(k);
+    let mut page = col().key("access-home").w_full().min_w(0.0).gap(16.0);
+
+    let runtime = runtime_selects(s, k, bot, select_w, None);
+    if !runtime.is_empty() {
+        page = page.child(rows(k, runtime));
     }
-    if bot["approval_by_operation"].is_object() {
-        let mut modes =
-            approval_operations(s, &bot["approval_by_operation"]).map(|(_, _, mode)| mode);
-        let summary = modes
-            .next()
-            .filter(|first| modes.all(|mode| mode == *first))
-            .map_or("按操作", |mode| APPROVALS[mode].1);
-        items.push(item(k, Page::Approvals, tr(summary), false));
+
+    let approvals = approval_rows(s, k, bot, select_w, None);
+    if !approvals.is_empty() {
+        page = page.child(
+            col()
+                .w_full()
+                .gap(5.0)
+                .child(heading("批准方式", k))
+                .child(rows(k, approvals)),
+        );
     }
-    let mut page = col().w_full().min_w(0.0).gap(12.0).child(rows(k, items));
-    let mut items = Vec::new();
-    let selected = connector_selection(s, bot);
-    let unverified =
-        !selected.loading && selected.enabled.iter().any(|c| c["status"] != "connected");
-    let count = if selected.failed {
-        tr("加载失败")
-    } else if selected.loading {
-        tr("加载中")
-    } else if selected.total_count == 0 {
-        tr("未连接")
-    } else {
-        t(
-            "{0}/{1} 已启用",
-            &[
-                &selected.enabled_count.to_string(),
-                &selected.total_count.to_string(),
-            ],
-        )
-    };
-    let count = if unverified && !selected.failed {
-        format!("{} · {}", count, tr("尚未验证"))
-    } else {
-        count
-    };
-    items.push(item(
-        k,
-        Page::Connectors,
-        count,
-        selected.failed || unverified,
-    ));
-    if crate::capabilities::ssh_deployment(s)
-        && let Some(path) = crate::model::team_deployment_for(bot)
-    {
-        let (caption, warn) = match s.panel_cache.get(&path) {
-            None if s.bot_details.errors.contains_key(&path) => (tr("加载失败"), true),
-            None => (tr("加载中"), false),
-            Some(answer) if answer["ssh_enabled"] == false => (tr("已关闭"), false),
-            Some(answer) => {
-                let count = answer.list("deployments").len();
-                if count == 0 {
-                    (tr("未配置"), true)
-                } else {
-                    (t("{0} 台服务器", &[&count.to_string()]), false)
-                }
-            }
-        };
-        items.push(item(k, Page::Ssh, caption, warn));
-    }
-    if super::channels::supported(bot) {
-        let (caption, warn) = super::channels::summary(s, bot);
-        items.push(item(k, Page::Channels, caption, warn));
-    }
+
+    let mut capabilities = Vec::new();
     if !room {
         let target = id.clone();
         let widgets = bot["widgets_enabled"] != false;
-        items.push(line("挂件", k).child(toggle(
+        capabilities.push(line("挂件", k).child(toggle(
             k,
             "bot-widgets",
             genmubot_client_core::i18n::t("允许使用 {0}", &[&tr("挂件")]),
@@ -1743,7 +1558,7 @@ fn overview(s: &State, k: &Kit, bot: &Value) -> El {
     let show_computer = crate::capabilities::node_computer_use(s);
     if show_computer {
         let target = id.clone();
-        items.push(line("操作电脑", k).child(toggle(
+        capabilities.push(line("操作电脑", k).child(toggle(
             k,
             "bot-computer-use",
             tr("让它操作电脑上的应用"),
@@ -1760,91 +1575,54 @@ fn overview(s: &State, k: &Kit, bot: &Value) -> El {
             },
         )));
     }
-    page = page.child(rows(k, items));
+    if !capabilities.is_empty() {
+        page = page.child(rows(k, capabilities));
+    }
     if show_computer && computer_use {
         page = page.child(computers(s, k, &id));
     }
-    let mut extra = Vec::new();
-    if s.developer
-        && let Some(path) = crate::model::development_readiness_for(bot)
-    {
-        let (status, warn) = if s.bot_details.reading.contains(&path) {
-            ("正在处理", false)
-        } else if s.bot_details.errors.contains_key(&path) {
-            ("加载失败", true)
-        } else if let Some(report) = current_report(s, bot, &path) {
-            if report["status"] == "checked" {
-                ("查看详情", false)
-            } else {
-                ("尚未验证", true)
-            }
-        } else {
-            ("尚未验证", false)
-        };
-        extra.push(item(k, Page::Development, tr(status), warn));
-    }
-    let grants: usize = ["computer_grants", "tool_grants", "thread_grants"]
-        .iter()
-        .filter_map(|key| bot[*key].as_array())
-        .map(Vec::len)
-        .sum();
-    if grants > 0 {
-        extra.push(item(k, Page::Grants, grants.to_string(), false));
-    }
-    if !room {
-        let path = Resource::Processes(id).path();
-        let count = s
-            .panel_cache
-            .get(&path)
-            .and_then(Value::as_array)
-            .map_or(0, Vec::len);
-        if s.bot_details.errors.contains_key(&path) {
-            extra.push(item(k, Page::Processes, tr("加载失败"), true));
-        } else if count > 0 {
-            extra.push(item(k, Page::Processes, count.to_string(), false));
-        }
-    }
-    if !extra.is_empty() {
-        page = page.child(rows(k, extra));
-    }
-    page
-}
 
-pub(super) fn view(s: &State, k: &Kit, bot: &Value) -> El {
-    let page = effective_page(s);
-    let content = match page {
-        Page::Home => overview(s, k, bot),
-        Page::Sharing => rows(k, security_selects(s, k, bot, select_width(k), None)),
-        Page::Quota => rows(k, runtime_selects(s, k, bot, select_width(k), None)),
-        Page::Approvals => rows(k, approval_rows(s, k, bot, select_width(k), None)),
-        Page::Connectors => connectors(s, k, bot, connector_selection(s, bot)),
-        Page::Ssh if crate::capabilities::ssh_deployment(s) => {
-            crate::model::team_deployment_for(bot)
-                .map(|path| ssh_card(s, k, bot, path))
-                .unwrap_or_else(|| muted(tr("未配置"), k))
-        }
-        Page::Channels if super::channels::supported(bot) => super::channels::section(s, k, bot),
-        Page::Development => {
-            development_readiness(s, k, bot).unwrap_or_else(|| muted(tr("尚未验证"), k))
-        }
-        Page::Grants => grants_card(s, k, bot).unwrap_or_else(|| muted(tr("暂无记录"), k)),
-        Page::Processes if bot.get("members").is_none() => {
-            processes(s, k, bot["id"].as_str().unwrap_or(""))
-                .unwrap_or_else(|| muted(tr("暂无记录"), k))
-        }
-        _ => muted(tr("不开放"), k),
-    };
-    col()
-        .key(format!("access-{page:?}"))
-        .transition(crate::view::motion::page_enter(
-            if page == Page::Home { -10.0 } else { 10.0 },
-            0.0,
-        ))
-        .enter_in_instant()
-        .w_full()
-        .min_w(0.0)
-        .child(content)
-        .instant_changes()
+    if !room {
+        page = page.child(connectors(s, k, bot, connector_selection(s, bot)));
+    }
+
+    if crate::capabilities::ssh_deployment(s)
+        && let Some(path) = crate::model::team_deployment_for(bot)
+    {
+        page = page.child(
+            col()
+                .w_full()
+                .gap(5.0)
+                .child(heading("SSH / SFTP", k))
+                .child(ssh_card(s, k, bot, path)),
+        );
+    }
+
+    if let Some(readiness) = development_readiness(s, k, bot) {
+        page = page.child(
+            col()
+                .w_full()
+                .gap(5.0)
+                .child(heading("开发环境", k))
+                .child(readiness),
+        );
+    }
+
+    if let Some(grants) = grants_card(s, k, bot) {
+        page = page.child(grants);
+    }
+
+    if !room && let Some(running) = processes(s, k, &id) {
+        page = page.child(
+            col()
+                .w_full()
+                .gap(5.0)
+                .child(heading("还在后台运行", k))
+                .child(running),
+        );
+    }
+
+    page.instant_changes()
 }
 
 fn computer_grants<'a>(
@@ -2243,7 +2021,7 @@ fn connectors(s: &State, k: &Kit, bot: &Value, selection: ConnectorSelection<'_>
         total_count,
     } = selection;
     let mailbox_path = Resource::Mailboxes(id.clone()).path();
-    let mut header_end = row().w_full().gap(6.0).center_y().flex_wrap().min_w(0.0);
+    let mut header_end = row().gap(8.0).center_y().min_w(0.0);
     let show_count = total_count > 0 && !loading && !failed;
     if show_count {
         header_end = header_end.child(
@@ -2263,23 +2041,26 @@ fn connectors(s: &State, k: &Kit, bot: &Value, selection: ConnectorSelection<'_>
         );
     }
     if !team {
-        header_end = header_end
-            .child(el().grow(1.0))
-            .child(super::super::text_link(
-                k,
-                "bot-open-connections",
-                &tr("添加连接"),
-                |s| {
-                    super::super::panels::close(s);
-                    super::super::market::sheet::open(s, super::super::market::sheet::APPS);
-                },
-            ));
+        header_end = header_end.child(super::super::text_link(
+            k,
+            "bot-open-connections",
+            &tr("添加连接"),
+            |s| {
+                super::super::panels::close(s);
+                super::super::market::sheet::open(s, super::super::market::sheet::APPS);
+            },
+        ));
     }
-    let mut section = col()
-        .key("bot-connectors-card")
-        .w_full()
-        .gap(5.0)
-        .children((show_count || !team).then_some(header_end));
+    let mut section =
+        col()
+            .key("bot-connectors-card")
+            .w_full()
+            .gap(5.0)
+            .child(panels::heading_with(
+                k,
+                "应用连接",
+                (show_count || !team).then_some(header_end),
+            ));
     if bot["project_tools_unavailable"] == true {
         section = section.child(
             muted(

@@ -243,6 +243,17 @@ const STEPS: &[Step] = &[
         }
         Ok(())
     },
+    // 17: retain the owner's pause when the marketplace stops guarding scheduled runs.
+    |c| {
+        if column_exists(c, "market_bots", "paused")? && table_exists(c, "routines")? {
+            c.execute(
+                "UPDATE routines SET enabled=0 WHERE enabled=1
+                 AND bot_id IN (SELECT bot_id FROM market_bots WHERE paused=1)",
+                [],
+            )?;
+        }
+        Ok(())
+    },
 ];
 pub const CURRENT: i64 = FIRST + STEPS.len() as i64;
 
@@ -772,6 +783,64 @@ mod tests {
             .collect::<rusqlite::Result<Vec<_>>>()
             .unwrap();
         assert_eq!(ids, [3]);
+    }
+
+    #[test]
+    fn format_17_keeps_paused_bots_routines_off_until_reenabled() {
+        for market in [true, false] {
+            let c = old();
+            c.execute_batch(
+                "PRAGMA user_version=16;
+                 CREATE TABLE routines(id INTEGER PRIMARY KEY, bot_id TEXT, enabled INTEGER);
+                 INSERT INTO routines VALUES
+                    (1,'paused',1),(2,'paused',0),(3,'resumed',1),(4,'local',1);",
+            )
+            .unwrap();
+            if market {
+                c.execute_batch(
+                    "CREATE TABLE market_bots(bot_id TEXT PRIMARY KEY, paused INTEGER);
+                     INSERT INTO market_bots VALUES ('paused',1),('resumed',0);",
+                )
+                .unwrap();
+            }
+            let flags = || {
+                c.prepare("SELECT enabled FROM routines ORDER BY id")
+                    .unwrap()
+                    .query_map([], |r| r.get::<_, bool>(0))
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap()
+            };
+            let original = [true, false, true, true];
+            upgrade(&c, |from| {
+                assert_eq!(from, 16);
+                assert_eq!(flags(), original);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(flags(), [!market, false, true, true]);
+            assert_eq!(version(&c), CURRENT);
+            assert_eq!(table_exists(&c, "market_bots").unwrap(), market);
+            c.execute("UPDATE routines SET enabled=1 WHERE id=1", [])
+                .unwrap();
+            upgrade(&c, |_| panic!("already upgraded")).unwrap();
+            assert_eq!(flags(), original);
+        }
+    }
+
+    #[test]
+    fn format_17_skips_missing_routines_and_requires_a_backup() {
+        let c = old();
+        c.execute_batch(
+            "PRAGMA user_version=16;
+             CREATE TABLE market_bots(bot_id TEXT PRIMARY KEY, paused INTEGER);",
+        )
+        .unwrap();
+        assert!(upgrade(&c, |_| Err("no backup".into())).is_err());
+        assert_eq!(version(&c), 16);
+        upgrade(&c, |_| Ok(())).unwrap();
+        assert_eq!(version(&c), CURRENT);
+        assert!(!table_exists(&c, "routines").unwrap());
     }
 
     #[test]

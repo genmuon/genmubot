@@ -365,26 +365,29 @@ fn file(
     } else {
         None
     };
+    let sidebar = card.starts_with("side-changes-");
+    let name = text(path)
+        .font(super::code_block::mono(k))
+        .color(if is_reverted {
+            k.c.text_muted
+        } else {
+            k.c.text_base
+        })
+        .grow(1.0)
+        .min_w(0.0);
     let mut head = row()
         .key(key.clone())
         .grow(1.0)
         .min_w(0.0)
         .min_h(24.0)
-        .gap(8.0)
+        .gap(if sidebar { 4.0 } else { 8.0 })
         .center_y()
-        .radius(crate::theme::radius::XS)
-        .child(
-            text(path)
-                .font(super::code_block::mono(k))
-                .color(if is_reverted {
-                    k.c.text_muted
-                } else {
-                    k.c.text_base
-                })
-                .wrap_anywhere()
-                .grow(1.0)
-                .min_w(0.0),
-        );
+        .radius(crate::theme::radius::XS);
+    head = if sidebar {
+        head.help(path.to_owned()).child(name.truncate_head())
+    } else {
+        head.child(name.wrap_anywhere())
+    };
     if is_reverted {
         head = head.child(
             text(tr("已撤回"))

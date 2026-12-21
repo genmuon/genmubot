@@ -24,6 +24,64 @@ fn filtering_hides_unmatched_repositories_without_hiding_errors_or_changing_cove
 }
 
 #[test]
+fn widget_clear_controls_stay_inside_their_own_search_fields() {
+    let mut s = State::default();
+    for edit in s
+        .connector_widgets
+        .pr_query
+        .iter_mut()
+        .chain(&mut s.connector_widgets.query)
+    {
+        *edit = rune::TextEdit::new("example");
+    }
+    let mut rt = rune::Runtime::new(
+        s,
+        |s, _| {
+            let k = crate::theme::kit(false);
+            col()
+                .w_full()
+                .gap(8.)
+                .child(pr_search_box(s, &k, "github"))
+                .child(pr_search_box(s, &k, "team-github"))
+                .children(notion(s, &k, "personal", "notion").0)
+                .children(notion(s, &k, "group", "team-notion").0)
+        },
+        (264., 370.),
+        rune::Env::new(false, 1.),
+    );
+    rt.frame(0.);
+    rt.settle_all();
+    rt.frame(0.);
+    for name in ["github-pr-search", "notion-search"] {
+        for suffix in ["-team", ""] {
+            let key = format!("{name}-clear{suffix}");
+            let [x, _, w, _] = rt.presented(&format!("{name}{suffix}")).unwrap().0;
+            let [cx, _, cw, _] = rt.presented(&key).unwrap().0;
+            assert!(cx >= x && cx + cw <= x + w, "{key} outside search");
+            let (mx, my) = rt.find(&key).unwrap();
+            rt.pointer_move(mx, my);
+            rt.frame(0.);
+            assert_eq!(
+                rt.elements()
+                    .iter()
+                    .find(|e| e.key.as_deref() == Some(&key))
+                    .unwrap()
+                    .fill
+                    .a,
+                0.
+            );
+            rt.pointer_down(mx, my);
+            rt.pointer_up(mx, my);
+            rt.frame(0.);
+            assert!(rt.find(&key).is_none());
+            if !suffix.is_empty() {
+                assert!(rt.find(&format!("{name}-clear")).is_some());
+            }
+        }
+    }
+}
+
+#[test]
 fn search_stays_visible_on_long_feeds_but_can_scroll_away_in_a_short_pane() {
     for height in [160.0, 380.0] {
         let mut s = State::default();

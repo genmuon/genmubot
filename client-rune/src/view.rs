@@ -535,9 +535,7 @@ pub fn window_key(s: &mut State, event: &rune::KeyEvent, tx: &mut rune::Tx) -> b
         }
         return true;
     }
-    s.panel.is_none()
-        && s.stage.open.is_none()
-        && (bot_details::step_back_side(s, tx) || chat_side::escape_overlay(s))
+    s.panel.is_none() && s.stage.open.is_none() && chat_side::escape_overlay(s)
 }
 
 pub fn open_link(s: &mut State, url: &str) {
@@ -2235,6 +2233,8 @@ fn sheet_title(s: &State, panel: &str) -> String {
             "检查开发环境"
         } else if panel == conversation::COMPUTER_GRANTS_PANEL {
             conversation::COMPUTER_GRANTS_TITLE
+        } else if panel == "bot-settings" {
+            "Bot 设置"
         } else {
             "设置"
         })
@@ -2733,7 +2733,7 @@ fn menu_layer(
             reduced,
         ));
         if thread_select {
-            fit_select(surface.w(chat_side::width(s) - 32.0), key, size[1])
+            fit_select(surface.w(chat_side::thread_picker_width(s)), key, size[1])
         } else {
             surface.h(size[1]).anchored_fit(key, preferred, align, 6.0)
         }

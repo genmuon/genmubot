@@ -3045,6 +3045,108 @@ fn explicit_api_endpoints_keep_their_protocol_with_an_installed_cli() {
     }
 }
 
+#[tokio::test]
+async fn console_launch_respects_the_workbench_model_list() {
+    use crate::hooks::{Caps, ModelPolicy, ModelRef, Models};
+    use crate::providers::{company_keys, CompanyVendorCatalogue, OPENCODE_CONSOLE};
+    let (app, _dir) = crate::tests::with_bot();
+    let id = OPENCODE_CONSOLE;
+    let url = "https://opencode.ai/console/api/v1";
+    let catalog = CompanyVendorCatalogue {
+        base_url: Some(url.into()),
+        models: vec![json!({"id":"listed"}), json!({"id":"hidden"})],
+        ..Default::default()
+    };
+    company_keys(
+        &app,
+        &[(id.to_string(), "test-key".into())].into(),
+        &[(
+            id.to_string(),
+            json!({"hidden":["hidden"],"added":["extra"]}),
+        )]
+        .into(),
+        &[(id.to_string(), catalog)].into(),
+    )
+    .await
+    .unwrap();
+    let restricted = Caps {
+        models: Models::Company(ModelPolicy {
+            allowed: [ModelRef {
+                vendor: id.into(),
+                model: "listed".into(),
+            }]
+            .into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    for caps in [Caps::default(), restricted] {
+        let mut vendor = Vendor {
+            protocols: Vec::new(),
+            company: caps.company_models(),
+            id: id.into(),
+            name: "Console".into(),
+            base_url: url.into(),
+            key: "test-key".into(),
+            version: app.probes.vendor_version(id),
+        };
+        for model in ["listed", "extra", "hidden", "unpublished", ""] {
+            let choice = ModelChoice {
+                vendor: Some(id.into()),
+                model: Some(model.into()),
+                ..Default::default()
+            };
+            let launch = account_launch(&app, &choice, "opencode", Some(&vendor), Some("run"));
+            assert_eq!(
+                model_allowed(&launch, true, Some(&caps)),
+                model == "listed" || (model == "extra" && !caps.company_models()),
+                "{model}, company={}",
+                caps.company_models()
+            );
+        }
+        let choice = ModelChoice {
+            vendor: Some(id.into()),
+            model: Some("listed".into()),
+            ..Default::default()
+        };
+        let valid = |vendor: Option<&Vendor>| {
+            model_allowed(
+                &account_launch(&app, &choice, "opencode", vendor, Some("run")),
+                true,
+                Some(&caps),
+            )
+        };
+        assert!(!valid(None));
+        vendor.company = !vendor.company;
+        assert!(!valid(Some(&vendor)));
+        vendor.company = !vendor.company;
+        vendor.id = "other".into();
+        assert!(!valid(Some(&vendor)));
+        vendor.id = id.into();
+        app.probes.bump_vendor_version(id);
+        assert!(valid(Some(&vendor)));
+        vendor.key = "outdated-key".into();
+        assert!(!valid(Some(&vendor)));
+        vendor.key.clear();
+        assert!(!valid(Some(&vendor)));
+    }
+}
+
+#[test]
+fn team_console_requires_its_managed_cli_even_after_selection() {
+    let app = crate::solo_app();
+    let vendor = Vendor {
+        protocols: Vec::new(),
+        company: true,
+        id: crate::providers::OPENCODE_CONSOLE.into(),
+        name: "Console".into(),
+        base_url: "https://opencode.ai/console/api/v1".into(),
+        key: "test-key".into(),
+        version: 0,
+    };
+    assert!(local_route(&app, "opencode", Some(&vendor), true).is_err());
+}
+
 #[test]
 fn upgrading_a_cli_only_blocks_launches_that_will_run_it() {
     let a = crate::solo_app();

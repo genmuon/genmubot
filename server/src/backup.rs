@@ -1742,6 +1742,43 @@ pub fn write_tar_gz_dir(source_dir: &Path, writer: impl io::Write) -> io::Result
     write_tar_gz(source_dir, writer, true)
 }
 
+/// Legacy snapshots may still contain market sign-ins. Redact only a private
+/// copy outside the archive so the source snapshot stays intact.
+fn portable_database(path: &Path) -> io::Result<fs::File> {
+    let source = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(io::Error::other)?;
+    if !crate::schema::table_exists(&source, "market_state").map_err(io::Error::other)?
+        || !source
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM market_state WHERE key IN ('token','key'))",
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(io::Error::other)?
+    {
+        return fs::File::open(path);
+    }
+    let dir = path
+        .parent()
+        .and_then(Path::parent)
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    let copy = tempfile::NamedTempFile::new_in(dir)?;
+    source
+        .execute("VACUUM INTO ?1", [copy.path().to_string_lossy()])
+        .map_err(io::Error::other)?;
+    {
+        let db = Connection::open(copy.path()).map_err(io::Error::other)?;
+        db.execute_batch(
+            "PRAGMA trusted_schema=OFF;
+            PRAGMA journal_mode=DELETE;
+            PRAGMA secure_delete=ON;
+            DELETE FROM market_state WHERE key IN ('token','key');",
+        )
+        .map_err(io::Error::other)?;
+    }
+    Ok(copy.into_file())
+}
+
 fn write_tar_gz(
     source_dir: &Path,
     writer: impl io::Write,
@@ -1773,6 +1810,8 @@ fn write_tar_gz(
             if !include_secrets
                 && rel_prefix.is_empty()
                 && (name == CREDENTIALS
+                    || name == "market.key"
+                    || name == "market.sqlite3"
                     || path == vault.with_extension("key")
                     || path == vault.with_extension("bin"))
             {
@@ -1813,7 +1852,11 @@ fn write_tar_gz(
                 )?;
                 subdirs.push((path, rel));
             } else {
-                let mut file = fs::File::open(&path)?;
+                let mut file = if !include_secrets && rel == FILES[0] {
+                    portable_database(&path)?
+                } else {
+                    fs::File::open(&path)?
+                };
                 let file_meta = file.metadata()?;
                 let len = file_meta.len();
                 remaining_size = remaining_size

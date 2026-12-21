@@ -1801,12 +1801,18 @@ async fn protected_backup_omits_signins_by_default_and_resumes_over_chunk_bounda
     let dir = app_dir(&a).join(name);
     fs::create_dir_all(dir.join(WORKSPACES)).unwrap();
     let database = dir.join(FILES[0]);
-    Connection::open(&database)
-        .unwrap()
-        .execute_batch("CREATE TABLE sample(key TEXT PRIMARY KEY,value TEXT NOT NULL); INSERT INTO sample VALUES ('setting','keep');")
-        .unwrap();
+    Connection::open(&database).unwrap().execute_batch(
+        "CREATE TABLE market_state(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+         INSERT INTO market_state VALUES ('token','private-market-session'), ('key','private-market-signing-data'), ('setting','keep');"
+    ).unwrap();
     let source = fs::read(&database).unwrap();
-    for path in [CREDENTIALS, "vault-items.bin", "vault-items.key"] {
+    for path in [
+        CREDENTIALS,
+        "market.key",
+        "market.sqlite3",
+        "vault-items.bin",
+        "vault-items.key",
+    ] {
         fs::write(dir.join(path), "sensitive material").unwrap();
     }
     let mut seed = 23u64;
@@ -1828,16 +1834,30 @@ async fn protected_backup_omits_signins_by_default_and_resumes_over_chunk_bounda
         2 * transfer::CHUNK as u64,
     )
     .unwrap();
-    for path in [CREDENTIALS, "vault-items.bin", "vault-items.key"] {
-        assert!(!target.path().join(path).exists());
+    for path in [
+        CREDENTIALS,
+        "market.key",
+        "market.sqlite3",
+        "vault-items.bin",
+        "vault-items.key",
+    ] {
+        assert!(!target.path().join(path).exists(), "exported {path}");
     }
     assert_eq!(fs::read(&database).unwrap(), source);
     let exported = target.path().join(FILES[0]);
+    let marker = b"private-market-";
+    assert!(source.windows(marker.len()).any(|s| s == marker));
+    assert!(!fs::read(&exported)
+        .unwrap()
+        .windows(marker.len())
+        .any(|s| s == marker));
     let copy = Connection::open(&exported).unwrap();
     let value: String = copy
-        .query_row("SELECT value FROM sample WHERE key='setting'", [], |r| {
-            r.get(0)
-        })
+        .query_row(
+            "SELECT value FROM market_state WHERE key='setting'",
+            [],
+            |r| r.get(0),
+        )
         .unwrap();
     assert_eq!(value, "keep");
     drop(copy);

@@ -27,6 +27,8 @@ const CORNER: f32 = 10.0;
 pub(super) fn base(s: &State, panel: &str) -> Option<(&'static str, [f32; 2])> {
     Some(if panels::is_settings_page(panel) {
         ("settings", [760.0, 560.0])
+    } else if panel == "bot-settings" {
+        ("bot-settings", [760.0, 560.0])
     } else if panel == mail::CARD {
         (mail::CARD, [720.0, 760.0])
     } else if panel == pull::CARD {
@@ -68,7 +70,10 @@ pub(super) fn floor(panel: &str) -> [f32; 2] {
         return [MIN[0], 180.0];
     }
     if panels::is_settings_page(panel)
-        || matches!(panel, super::stage::CARD | super::stage::MARKET_CARD)
+        || matches!(
+            panel,
+            "bot-settings" | super::stage::CARD | super::stage::MARKET_CARD
+        )
     {
         SETTINGS_MIN
     } else {
@@ -137,8 +142,10 @@ fn keep(
 /// goes to that one. The other cards stay put: dragging in a letter or a page selects its words.
 pub(super) fn drag(card: El, panel: &str, rect: [f32; 4], window: [f32; 2], zoom: f32) -> El {
     if !panels::is_settings_page(panel)
-        && panel != super::stage::CARD
-        && panel != super::stage::MARKET_CARD
+        && !matches!(
+            panel,
+            "bot-settings" | super::stage::CARD | super::stage::MARKET_CARD
+        )
     {
         return card;
     }
@@ -234,6 +241,8 @@ fn grips(s: &State, k: &Kit, panel: &str, rect: [f32; 4], window: [f32; 2], zoom
     let least = floor(panel);
     let name = if panels::is_settings_page(panel) {
         "设置"
+    } else if panel == "bot-settings" {
+        "Bot 设置"
     } else if panel == mail::CARD {
         "邮件"
     } else if panel == space::CARD {
