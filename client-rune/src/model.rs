@@ -549,10 +549,12 @@ pub enum UsageBreakdown {
 pub struct UsageState {
     pub days: u32,
     pub report: Value,
+    pub report_stale: bool,
     pub error: Option<String>,
     pub pending: bool,
     pub next_scan: Option<Instant>,
     pub next_today: Option<Instant>,
+    pub today_stopped: bool,
     pub unit: UsageUnit,
     pub breakdown: UsageBreakdown,
     pub today_open: bool,
@@ -580,10 +582,12 @@ impl Default for UsageState {
         Self {
             days: 30,
             report: Value::Null,
+            report_stale: false,
             error: None,
             pending: false,
             next_scan: None,
             next_today: None,
+            today_stopped: false,
             unit: UsageUnit::Auto,
             breakdown: UsageBreakdown::Models,
             today_open: false,
@@ -3362,6 +3366,7 @@ impl State {
         // The last report shows at once, its range with it, while a fresh one is read.
         self.usage = UsageState {
             edge: self.usage.edge,
+            wide: self.usage.wide,
             days: self.usage.days,
             unit: self.usage.unit,
             report: std::mem::take(&mut self.usage.report),
@@ -3386,6 +3391,7 @@ impl State {
         self.dispatch(Action::ReadPanel(USAGE_LIMITS.into()));
         self.dispatch(Action::ReadPanel(USAGE_TODAY.into()));
         self.usage.next_today = None;
+        self.usage.today_stopped = false;
     }
 
     pub(crate) fn show_usage_storage(&mut self, storage: bool) {
@@ -3412,6 +3418,7 @@ impl State {
             return;
         }
         self.usage.days = days;
+        self.usage.report_stale = false;
         self.usage.next_scan = None;
         self.usage.active_bar = None;
         if !self.fixture && self.backend_session.is_none() {

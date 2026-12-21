@@ -2060,17 +2060,22 @@ pub(super) fn pane(s: &State, k: &Kit) -> El {
             28.0,
         ))
     } else {
-        header.child(icon_button(
-            "space-minimize",
-            tr("最小化"),
-            &icons::MINIMIZE2,
-            28.0,
-            k,
-            |s| {
-                s.space.exit_selection();
-                super::island_dock::minimize(s, BOOKMARK);
-            },
-        ))
+        header
+            .on_secondary_press(|s: &mut State, at, _| {
+                super::island_dock::open_header_menu(s, BOOKMARK);
+                s.menu_at = Some([at.x, at.y]);
+            })
+            .child(icon_button(
+                "space-minimize",
+                tr("最小化"),
+                &icons::MINIMIZE2,
+                28.0,
+                k,
+                |s| {
+                    s.space.exit_selection();
+                    super::island_dock::minimize(s, BOOKMARK);
+                },
+            ))
     };
     let mut body = col()
         .key("space-body")

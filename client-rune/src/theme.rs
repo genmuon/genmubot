@@ -1457,8 +1457,10 @@ impl ThemeFingerprint {
 
 const THEME_CACHE_CAP: usize = 4;
 
+type ThemeCacheKey = (bool, bool, ThemeFingerprint);
+
 thread_local! {
-    static THEME_CACHE: std::cell::RefCell<Vec<((bool, ThemeFingerprint), Kit)>> =
+    static THEME_CACHE: std::cell::RefCell<Vec<(ThemeCacheKey, Kit)>> =
         const { std::cell::RefCell::new(Vec::new()) };
     #[cfg(test)]
     static THEME_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -1480,6 +1482,15 @@ pub(crate) fn theme_build_count() -> usize {
 }
 
 pub fn with_system(s: &crate::model::State, system_dark: bool) -> Kit {
+    with_system_scaled(s, system_dark, true)
+}
+
+/// Native overlays and fixed-size desktop pills render at 1x without a canvas `.scale(zoom)`.
+pub fn with_system_unscaled(s: &crate::model::State, system_dark: bool) -> Kit {
+    with_system_scaled(s, system_dark, false)
+}
+
+fn with_system_scaled(s: &crate::model::State, system_dark: bool, zoomed: bool) -> Kit {
     let dark = match s.theme_mode.as_str() {
         "dark" => true,
         "light" => false,
@@ -1489,7 +1500,9 @@ pub fn with_system(s: &crate::model::State, system_dark: bool) -> Kit {
         let mut entries = cache.borrow_mut();
         if let Some(pos) = entries
             .iter()
-            .position(|((cached_dark, fp), _)| *cached_dark == dark && fp.matches_kit(s))
+            .position(|((cached_dark, cached_zoomed, fp), _)| {
+                *cached_dark == dark && *cached_zoomed == zoomed && fp.matches_kit(s)
+            })
         {
             if pos != 0 {
                 let entry = entries.remove(pos);
@@ -1498,15 +1511,15 @@ pub fn with_system(s: &crate::model::State, system_dark: bool) -> Kit {
             return entries[0].1.clone();
         }
         drop(entries);
-        let built = with_system_uncached(s, dark);
+        let built = with_system_uncached(s, dark, zoomed);
         let mut entries = cache.borrow_mut();
-        entries.insert(0, ((dark, ThemeFingerprint::of(s)), built.clone()));
+        entries.insert(0, ((dark, zoomed, ThemeFingerprint::of(s)), built.clone()));
         entries.truncate(THEME_CACHE_CAP);
         built
     })
 }
 
-fn with_system_uncached(s: &crate::model::State, dark: bool) -> Kit {
+fn with_system_uncached(s: &crate::model::State, dark: bool, zoomed: bool) -> Kit {
     #[cfg(test)]
     THEME_BUILDS.with(|n| n.set(n.get() + 1));
     let mut k;
@@ -1628,7 +1641,11 @@ fn with_system_uncached(s: &crate::model::State, dark: bool) -> Kit {
         k.c.icon_muted = k.c.text_muted;
         k.c.icon_faint = k.c.text_faint;
     }
-    let scale = (s.font_size / 14.0) / zoom(s);
+    let scale = if zoomed {
+        (s.font_size / 14.0) / zoom(s)
+    } else {
+        s.font_size / 14.0
+    };
     k.ty.ui = ui(13.0 * scale, 400.0);
     k.ty.ui_medium = ui(13.0 * scale, 500.0);
     k.ty.ui_compact = ui(13.0 * scale, 400.0).lh(16.0 * scale);

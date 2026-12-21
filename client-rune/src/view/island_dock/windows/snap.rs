@@ -5,11 +5,29 @@ use super::*;
 const REACH: f32 = 24.;
 const GAP: f32 = 6.;
 
-fn display_at(displays: &[rune::Display], (x, y): (f32, f32)) -> Option<&rune::Display> {
-    displays.iter().find(|d| {
-        let [left, top, width, height] = d.native_bounds();
-        (left..left + width).contains(&f64::from(x)) && (top..top + height).contains(&f64::from(y))
-    })
+fn in_bounds([left, top, width, height]: [f64; 4], (x, y): (f32, f32)) -> bool {
+    (left..left + width).contains(&f64::from(x)) && (top..top + height).contains(&f64::from(y))
+}
+
+pub(super) fn display_at(displays: &[rune::Display], point: (f32, f32)) -> Option<&rune::Display> {
+    displays
+        .iter()
+        .find(|d| in_bounds(d.native_bounds(), point))
+}
+
+fn outer_sides(displays: &[rune::Display], d: &rune::Display, (px, py): (f32, f32)) -> [bool; 4] {
+    let bounds @ [left, top, width, height] = d.native_bounds();
+    let exposed = |probe: (f32, f32)| {
+        !displays
+            .iter()
+            .any(|other| other.native_bounds() != bounds && in_bounds(other.native_bounds(), probe))
+    };
+    [
+        exposed((left as f32 - 2., py)),
+        exposed(((left + width) as f32 + 2., py)),
+        exposed((px, top as f32 - 2.)),
+        exposed((px, (top + height) as f32 + 2.)),
+    ]
 }
 
 fn unit(scale: f64) -> f32 {
@@ -33,22 +51,29 @@ fn rect(f: Frame) -> [f32; 4] {
     [x, y, w, h]
 }
 
-fn closest(
+#[cfg(test)]
+fn closest(area: [f32; 4], point: (f32, f32), scale: f64, previous: Option<Side>) -> Option<Side> {
+    closest_outer(area, point, scale, previous, [true; 4])
+}
+
+fn closest_outer(
     [x, y, w, h]: [f32; 4],
     point: (f32, f32),
     scale: f64,
     previous: Option<Side>,
+    outer: [bool; 4],
 ) -> Option<Side> {
     let (px, py) = point;
     [
-        (Side::Left, px - x),
-        (Side::Right, x + w - px),
-        (Side::Top, py - y),
-        (Side::Bottom, y + h - py),
+        (Side::Left, px - x, outer[0]),
+        (Side::Right, x + w - px, outer[1]),
+        (Side::Top, py - y, outer[2]),
+        (Side::Bottom, y + h - py, outer[3]),
     ]
     .into_iter()
+    .filter(|&(_, _, allowed)| allowed)
     .min_by(|a, b| a.1.total_cmp(&b.1))
-    .filter(|&(side, distance)| {
+    .filter(|&(side, distance, _)| {
         // A parked icon's center is slightly farther from the edge than the
         // initial hit zone. Allow sliding it along the edge by its center.
         let reach = if Some(side) == previous {
@@ -58,7 +83,7 @@ fn closest(
         };
         distance <= reach * unit(scale)
     })
-    .map(|(side, _)| side)
+    .map(|(side, _, _)| side)
 }
 
 fn occupied(s: &State, except: &str) -> Vec<[f32; 4]> {
@@ -157,7 +182,8 @@ pub(super) fn park_on(
         return false;
     };
     let area = work(d);
-    let Some(side) = closest(area, point, d.scale, snapped(s, id)) else {
+    let outer = outer_sides(displays, d, point);
+    let Some(side) = closest_outer(area, point, d.scale, snapped(s, id), outer) else {
         return false;
     };
     let Some(frame) = slot(area, d.scale, side, point, &occupied(s, id)) else {
@@ -200,21 +226,66 @@ pub(super) fn release(s: &mut State, id: &str, tx: &mut Tx) {
     }
 }
 
+pub(super) fn revalidate_compact(s: &mut State, id: &str) {
+    let displays = rune::displays();
+    if displays.is_empty() {
+        return;
+    }
+    let Some(f) = s
+        .island_dock
+        .windows
+        .get(id)
+        .and_then(|w| w.compact)
+        .filter(|f| f.validated().is_some())
+    else {
+        return;
+    };
+    let [x, y, w, h] = rect(f);
+    let center = (x + w * 0.5, y + h * 0.5);
+    if display_at(&displays, center).is_some() {
+        return;
+    }
+    let side = s.island_dock.windows.get(id).and_then(|w| w.side);
+    if let Some(side) = side {
+        let host = s
+            .island_dock
+            .windows
+            .get(id)
+            .and_then(|w| w.handle.as_ref())
+            .and_then(rune::WindowHandle::display);
+        let fallback = host
+            .as_ref()
+            .or_else(|| displays.iter().find(|d| d.primary))
+            .or_else(|| displays.first());
+        let next = fallback.and_then(|d| slot(work(d), d.scale, side, center, &occupied(s, id)));
+        if let Some(entry) = s.island_dock.windows.get_mut(id) {
+            if let Some(dest) = next {
+                entry.compact = Some(dest);
+            } else {
+                entry.side = None;
+                entry.compact = None;
+            }
+        }
+    } else if let Some(entry) = s.island_dock.windows.get_mut(id) {
+        entry.compact = None;
+    }
+}
+
 // The strip can arrive after widget restoration or move over an icon.
 // A cheap comparison avoids monitor/position queries on ordinary ticks.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub(super) fn strip_moved(s: &mut State) -> bool {
-    let next = crate::desktop::edge::resting();
-    if s.island_dock.strip_position == next {
+    let next = crate::desktop::edge::occupied();
+    if s.island_dock.strip_rect == next {
         return false;
     }
-    s.island_dock.strip_position = next;
-    if next.is_none() || !s.island_dock.windows.values().any(|w| w.side.is_some()) {
-        return false;
-    }
-    let Some([left, top, width, height]) = crate::desktop::edge::occupied() else {
+    s.island_dock.strip_rect = next;
+    let Some([left, top, width, height]) = next else {
         return false;
     };
+    if !s.island_dock.windows.values().any(|w| w.side.is_some()) {
+        return false;
+    }
     let displays = rune::displays();
     let mut moved = false;
     let mut slots = occupied(s, "");
@@ -376,5 +447,42 @@ mod tests {
             used.push([x, y, w, h]);
         }
         assert!(slot(area, 1., Side::Right, (999., 80.), &[area]).is_none());
+    }
+
+    #[test]
+    fn internal_multi_monitor_seams_do_not_snap_while_exposed_outer_edges_still_do() {
+        // Left display [0, 0, 1920, 1440] abutting a shorter right display [1920, 0, 1920, 1080].
+        let left_area = [0., 0., 1920., 1440.];
+        // At y = 500, the right edge of the left display abuts the right display (outer[1] == false).
+        assert_eq!(
+            closest_outer(
+                left_area,
+                (1918., 500.),
+                1.,
+                None,
+                [true, false, true, true]
+            ),
+            None
+        );
+        // At y = 1300 (below the right display's 1080 bottom), the right edge is an exposed bezel.
+        assert_eq!(
+            closest_outer(left_area, (1918., 1300.), 1., None, [true; 4]),
+            Some(Side::Right)
+        );
+        // Top, bottom, and outer left edges remain active even when the right edge is shared.
+        assert_eq!(
+            closest_outer(left_area, (2., 500.), 1., None, [true, false, true, true]),
+            Some(Side::Left)
+        );
+        assert_eq!(
+            closest_outer(
+                left_area,
+                (960., 1438.),
+                1.,
+                None,
+                [true, false, true, true]
+            ),
+            Some(Side::Bottom)
+        );
     }
 }

@@ -273,7 +273,8 @@ pub(crate) fn scan_status(s: &State, k: &Kit, compact: bool) -> Option<El> {
 }
 
 pub(crate) fn storage_shown(s: &State) -> bool {
-    !s.team().is_some_and(|team| team["user"] != "owner")
+    !s.team()
+        .is_some_and(|team| team["user"] != "owner" || team["guest"] == true)
 }
 
 /// The two pages share the title row on every surface. Members have usage only.
@@ -543,7 +544,11 @@ pub(crate) fn toggle_wide<H: Host>(h: &mut H) {
 }
 
 pub(crate) fn panel<H: Host>(h: &H, k: &Kit, width: f32) -> El {
-    report(h, k, width, limits_board(h.usage_state()), None, None)
+    panel_with_computer(h, k, width, None)
+}
+
+pub(crate) fn panel_with_computer<H: Host>(h: &H, k: &Kit, width: f32, computer: Option<El>) -> El {
+    report(h, k, width, limits_board(h.usage_state()), computer, None)
 }
 
 fn report<H: Host>(
@@ -560,7 +565,12 @@ fn report<H: Host>(
     }
     // Quotas belong to the selected computer. Ranges and units affect the workbench report only.
     let mut body = col().key("usage-report").w_full().gap(20.0);
-    if !groups(board).is_empty() || computer.is_some() {
+    let quota_groups = groups(board);
+    let quota_error = board
+        .and_then(|b| b["error"].as_str())
+        .map(str::trim)
+        .filter(|e| !e.is_empty());
+    if !quota_groups.is_empty() || computer.is_some() {
         body = body.child(
             col()
                 .key("usage-limits")
@@ -568,10 +578,11 @@ fn report<H: Host>(
                 .min_w(0.0)
                 .gap(12.0)
                 .child(super::heading_with(k, "额度", computer))
-                .children(
-                    (!groups(board).is_empty())
-                        .then(|| bubble(limit_list(groups(board), k, width), k)),
-                ),
+                .children(if !quota_groups.is_empty() {
+                    Some(bubble(limit_list(quota_groups, k, width), k))
+                } else {
+                    quota_error.map(|err| bubble(note(err, k), k))
+                }),
         );
     }
     body = body.children(controls);
@@ -2398,8 +2409,21 @@ pub(super) fn peek(s: &State, k: &Kit) -> Option<El> {
     if !s.usage.peek || s.panel.is_some() {
         return None;
     }
-    let board = limits_board(s)?;
-    let values = groups(Some(board));
+    let (board, _) = widget::source(s);
+    let board = board?;
+    let values: Vec<&Value> = groups(Some(board))
+        .iter()
+        .filter(|group| {
+            if s.usage_edge_hidden.is_empty() {
+                return true;
+            }
+            let id = group["id"].as_str().unwrap_or_default();
+            let provider = id.split_once(':').map_or(id, |(p, _)| p);
+            !s.usage_edge_hidden
+                .iter()
+                .any(|entry| entry == provider || entry == id)
+        })
+        .collect();
     let empty_msg = board["empty"].as_str().unwrap_or("").trim();
     if values.is_empty() && empty_msg.is_empty() {
         return None;
@@ -2445,7 +2469,10 @@ pub(super) fn peek(s: &State, k: &Kit) -> Option<El> {
 pub(in crate::view) fn hover(s: &mut State, hovered: bool, tx: &mut rune::Tx) {
     s.usage.peek = hovered || tx.is_hovered("usage-peek");
     if hovered && s.ready && s.panel.is_none() {
-        s.dispatch(Action::ReadPanel(USAGE_LIMITS.into()));
+        if s.moves_bots() && !s.panel_cache.contains_key("/computers") {
+            s.dispatch(Action::ReadPanel("/computers".into()));
+        }
+        s.dispatch(Action::ReadPanel(s.edge_limits()));
         tx.wake_after(Duration::ZERO);
     }
 }

@@ -1045,3 +1045,33 @@ fn pinning_a_recent_card_from_the_member_drawer_dismisses_the_menu() {
     let id = rt.state.replies.pins[0]["id"].as_str().unwrap();
     assert!(is_shown(&rt.state, id));
 }
+
+#[test]
+fn stacking_promotes_real_widget_over_earlier_shortcut_and_moving_preserves_unloaded_ids() {
+    let mut rt = screen(fixtures::shelf, 1180., 780.);
+    rt.update(|s, _| {
+        let folder = s.mail.boxes[MAIL].folder.clone();
+        links::add(
+            s,
+            Destination::Mail {
+                pane: MAIL.into(),
+                folder,
+                filter: Filter::Unread,
+            },
+        );
+        let link_id = s.island_dock.glance.saved.links[0].id.clone();
+        // Order the shortcut ahead of its parent widget and include a temporarily unloaded ID.
+        s.island_dock.order = vec![
+            link_id.clone(),
+            MAIL.into(),
+            GH.into(),
+            "unloaded-widget".into(),
+        ];
+        toggle_stack(s, &link_id);
+        let visible: Vec<String> = bookmarks(s).into_iter().map(|b| b.id.to_owned()).collect();
+        assert!(visible.iter().any(|id| id == MAIL));
+        assert!(!visible.iter().any(|id| id == &link_id));
+        move_bookmark(s, MAIL, 1);
+        assert!(s.island_dock.order.iter().any(|id| id == "unloaded-widget"));
+    });
+}

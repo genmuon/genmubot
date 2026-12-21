@@ -24,6 +24,9 @@ pub(super) fn warm(s: &mut State, id: &str) {
     let target = link(s, id).map(|l| l.target.clone());
     let pane = target.as_ref().map_or(id, Destination::pane);
     if pane == USAGE {
+        if s.moves_bots() && !s.panel_cache.contains_key("/computers") {
+            s.dispatch(crate::model::Action::ReadPanel("/computers".into()));
+        }
         s.dispatch(crate::model::Action::ReadPanel(s.edge_limits()));
         return;
     }

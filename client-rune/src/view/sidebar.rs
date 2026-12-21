@@ -191,7 +191,10 @@ pub(super) fn open_entry(s: &mut State, id: &str) {
     // What went wrong where the owner was is not the next page's to show.
     s.error = None;
     match id {
-        "usage" => s.open_usage(),
+        "usage" => {
+            panels::close(s);
+            super::island_dock::show(s, super::island_dock::USAGE);
+        }
         "screen" => panels::screen::show(s),
         "cat" => ask_cat(s, None),
         "space" => {
@@ -683,7 +686,11 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
             key_size,
         ))
     } else {
-        head.child(
+        head.on_secondary_press(|s: &mut State, at, _| {
+            island_dock::open_header_menu(s, BOT);
+            s.menu_at = Some([at.x, at.y]);
+        })
+        .child(
             icon_button(
                 "sidebar-minimize",
                 tr("最小化"),

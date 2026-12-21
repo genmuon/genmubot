@@ -59,7 +59,7 @@ pub(crate) struct WidgetWindow {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     side: Option<Side>,
     #[serde(skip)]
-    usage_press: Option<Instant>,
+    tear: Option<([f32; 2], (f32, f32))>,
     #[serde(skip)]
     live: Live,
 }
@@ -373,17 +373,6 @@ fn refresh_islands(s: &mut State, tx: &mut Tx) -> bool {
 /// workbench, not a preview or the previous account's list.
 pub(crate) fn poll_windows(s: &mut State, tx: &mut Tx) -> bool {
     let peek_changed = super::edge_peek::poll(s, tx);
-    if let Some(w) = s.island_dock.windows.get_mut(USAGE)
-        && let Some(due) = w.usage_press
-    {
-        if let Some(delay) = due.checked_duration_since(Instant::now()) {
-            tx.wake_after(delay);
-        } else {
-            w.usage_press = None;
-            change_mode(s, USAGE, Mode::Full, tx);
-            return true;
-        }
-    }
     if let Some(at) = s.island_dock.placement_due {
         if let Some(left) = at.checked_duration_since(Instant::now()) {
             tx.wake_after(left);
@@ -487,24 +476,52 @@ fn activate(s: &mut State, id: &str, tx: &mut Tx) {
         if w.scale().is_none() {
             return;
         }
+        let tear = entry.tear.take();
+        let mut rescaled = false;
         if let Some(frame) = &mut entry.frame
             && let Some(display) = w.display()
         {
             let (origin, area) = display.work_area();
-            let bounded = fit(frame.position, frame.size, origin, area);
-            if frame.position != bounded {
-                frame.position = bounded;
-                let (x, y) = desktop_point(bounded, frame.scale as f32);
-                move_window(w, x, y);
+            if (frame.scale - display.scale).abs() > 1e-3 {
+                rescaled = true;
+                let lw = frame.size.0 as f64 / frame.scale;
+                let lh = frame.size.1 as f64 / frame.scale;
+                frame.size = (
+                    (lw * display.scale).ceil() as u32,
+                    (lh * display.scale).ceil() as u32,
+                );
+                if let Some((grab, point)) = tear {
+                    let target = display.scale as f32;
+                    let raw = if cfg!(target_os = "macos") {
+                        (
+                            (point.0 * target).round() as i32,
+                            (point.1 * target).round() as i32,
+                        )
+                    } else {
+                        (point.0.round() as i32, point.1.round() as i32)
+                    };
+                    frame.position = grabbed_origin(raw, grab, target);
+                }
+                frame.scale = display.scale;
+                frame.position = fit(frame.position, frame.size, origin, area);
+            } else {
+                let bounded = fit(frame.position, frame.size, origin, area);
+                if frame.position != bounded {
+                    frame.position = bounded;
+                    let (x, y) = desktop_point(bounded, frame.scale as f32);
+                    move_window(w, x, y);
+                }
             }
         }
-        if w.set_click_through(false).is_ok() {
+        if !rescaled && w.set_click_through(false).is_ok() {
             w.set_always_on_top(false);
             tx.focus_window(w.key());
             return;
         }
+    } else {
+        entry.tear = None;
     }
-    // A direct drop or a platform that cannot restore hit testing needs a regular window.
+    // A direct drop, cross-DPI handoff, or platform without hit-test restoration needs a regular window.
     spawn(s, id, tx);
 }
 
@@ -543,15 +560,17 @@ impl Preview {
             ),
             scale: f64::from(scale),
         };
+        let desktop = desktop_point(point, scale);
         let window = WidgetWindow {
             handle: None,
             frame: Some(frame),
+            tear: Some((grab, desktop)),
             ..Default::default()
         };
         Self {
             window,
             grab,
-            point: desktop_point(point, scale),
+            point: desktop,
         }
     }
 
@@ -579,6 +598,7 @@ impl Preview {
 
     pub(super) fn follow(&mut self, point: (i32, i32), scale: f32) {
         self.point = desktop_point(point, scale);
+        self.window.tear = Some((self.grab, self.point));
         let position = grabbed_origin(point, self.grab, scale);
         if let Some(frame) = &mut self.window.frame
             && frame.position != position
@@ -697,13 +717,15 @@ fn change_mode(s: &mut State, id: &str, mode: Mode, tx: &mut Tx) {
         return;
     }
     super::edge_peek::dismiss(s);
+    if mode != Mode::Full {
+        snap::revalidate_compact(s, id);
+    }
     let Some(entry) = s.island_dock.windows.get_mut(id) else {
         return;
     };
     if entry.mode == mode {
         return;
     }
-    entry.usage_press = None;
     if mode == Mode::Island {
         entry.side = None;
     }
@@ -715,6 +737,9 @@ fn change_mode(s: &mut State, id: &str, mode: Mode, tx: &mut Tx) {
     // Install the new content and native bounds together. Resizing a transparent shared
     // surface in place can leave the old viewport drawn and hit-tested until the next focus.
     entry.mode = mode;
+    if mode == Mode::Full && id == USAGE {
+        crate::view::panels::usage::open_widget(s);
+    }
     spawn(s, id, tx);
     s.island_dock.layouts_revision = s.island_dock.layouts_revision.wrapping_add(1);
 }
@@ -842,7 +867,38 @@ fn dock(s: &mut State, id: &str) {
     remove(s, id);
     if allowed(s, id) {
         s.island_dock.collapsed = false;
-        reveal(s, id);
+        if narrow(s) {
+            if id != USAGE {
+                if s.island_dock.layout.columns.is_empty() {
+                    reveal(s, id);
+                } else {
+                    let highest = s
+                        .island_dock
+                        .visits
+                        .values()
+                        .copied()
+                        .max()
+                        .unwrap_or_default();
+                    s.island_dock
+                        .visits
+                        .insert(id.to_owned(), highest.saturating_add(1));
+                    if let Some(col) = s
+                        .island_dock
+                        .layout
+                        .columns
+                        .iter_mut()
+                        .find(|col| col.iter().any(|open| open == id))
+                    {
+                        col.retain(|open| open != id);
+                        col.push(id.to_owned());
+                    } else if let Some(last) = s.island_dock.layout.columns.last_mut() {
+                        last.push(id.to_owned());
+                    }
+                }
+            }
+        } else {
+            reveal(s, id);
+        }
     }
     if !s.fixture {
         crate::desktop::return_to_window();
@@ -1026,9 +1082,6 @@ fn movable(header: El, id: &str) -> El {
             }
             if drag.data != 2.0 {
                 super::edge_peek::dismiss(s);
-                if let Some(entry) = s.island_dock.windows.get_mut(&id) {
-                    entry.usage_press = None;
-                }
                 s.island_dock.dropped = Some(id.clone());
                 drag.data = 2.0;
             }
@@ -1069,10 +1122,11 @@ fn view(s: &State, cx: &mut rune::Cx<State>) -> El {
     else {
         return el();
     };
-    let k = crate::theme::with_system(s, cx.system_dark());
     if let Some(entry) = s.island_dock.windows.get(id).filter(|e| e.compact()) {
+        let k = crate::theme::with_system_unscaled(s, cx.system_dark());
         return compact_view(s, &k, id, entry.display_mode());
     }
+    let k = crate::theme::with_system(s, cx.system_dark());
     super::super::lens::begin(s, cx.window_key());
     let window = col()
         .key("widget-window")
@@ -1210,32 +1264,13 @@ fn compact_view(s: &State, k: &Kit, id: &str, mode: Mode) -> El {
             if let Some(id) = current(s, tx.window_key()).cloned()
                 && !gesture::ends_drag(s, &id, tx)
             {
-                if id == USAGE
-                    && tx.press_point().is_some()
-                    && let Some(w) = s.island_dock.windows.get_mut(USAGE)
-                {
-                    // As on the usage strip, double-click returns to the main window.
-                    let delay = Duration::from_millis(250);
-                    w.usage_press = Some(Instant::now() + delay);
-                    tx.wake_after(delay);
-                } else {
-                    change_mode(s, &id, Mode::Full, tx);
-                }
+                change_mode(s, &id, Mode::Full, tx);
             }
         })
         .on_secondary_press(|s: &mut State, _, tx: &mut Tx| {
             dock_current(s, tx);
         });
     let face = if id == USAGE {
-        let face = face.on_double_press(|s: &mut State, tx: &mut Tx| {
-            if current(s, tx.window_key()).is_some_and(|id| id == USAGE)
-                && let Some(w) = s.island_dock.windows.get_mut(USAGE)
-            {
-                w.usage_press = None;
-                super::edge_peek::dismiss(s);
-                crate::desktop::return_to_window();
-            }
-        });
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         let face = super::usage_scroll(face);
         face
@@ -1275,9 +1310,26 @@ fn compact_view(s: &State, k: &Kit, id: &str, mode: Mode) -> El {
                 id,
             ));
     }
-    let title = match s.island_dock.windows.get(id).map(|w| w.live) {
-        Some(Live::Meeting(min)) => meeting_time(min),
-        _ => name.to_owned(),
+    let title = if id == USAGE {
+        super::super::panels::usage::widget_rows(s)
+            .into_iter()
+            .next()
+            .map(|(head, detail, end)| {
+                let short = head.split(" · ").next().unwrap_or(&head);
+                if !end.is_empty() {
+                    format!("{short} · {end}")
+                } else if !detail.is_empty() {
+                    format!("{short} · {detail}")
+                } else {
+                    head
+                }
+            })
+            .unwrap_or_else(|| name.to_owned())
+    } else {
+        match s.island_dock.windows.get(id).map(|w| w.live) {
+            Some(Live::Meeting(min)) => meeting_time(min),
+            _ => name.to_owned(),
+        }
     };
     let face = face
         .child(
@@ -3566,5 +3618,90 @@ mod tests {
         rt.frame(0.);
         assert!(!detached(&rt.state, "fixture-mail"));
         assert!(is_shown(&rt.state, "fixture-mail"));
+    }
+
+    #[test]
+    fn narrow_redock_preserves_desktop_columns_and_saved_layouts_reclaim_detached_panes() {
+        let mut rt = runtime();
+        rt.update(|s, tx| {
+            s.islands
+                .push(json!({"id":"two","name":"Two","version":"v1"}));
+            s.island_dock.layout.columns =
+                vec![vec![BOT.into()], vec!["item".into(), "two".into()]];
+            s.island_dock.layout.heights.insert("item".into(), 260.0);
+            s.island_dock.popup = Some(Popup::Layouts);
+            s.island_dock.input = rune::TextEdit::new("Dual");
+            super::super::save_layout(s);
+            super::super::close_popup(s);
+            open(s, "item", tx);
+            open(s, USAGE, tx);
+        });
+        rt.frame(0.0);
+        // Shrink the main window to narrow phone width and redock both detached widgets.
+        rt.set_viewport((420.0, 760.0), 1.0);
+        rt.frame(0.0);
+        rt.update(|s, _| {
+            dock(s, USAGE);
+            dock(s, "item");
+        });
+        assert_eq!(rt.state.island_dock.layout.columns.len(), 2);
+        assert_eq!(
+            rt.state.island_dock.layout.heights.get("item"),
+            Some(&260.0)
+        );
+
+        // Widen back to desktop, detach "two", then apply the saved layout and confirm "two" re-docks.
+        rt.set_viewport((1180.0, 780.0), 1.0);
+        rt.frame(0.0);
+        rt.update(|s, tx| {
+            open(s, "two", tx);
+            assert!(detached(s, "two"));
+            s.island_dock.popup = Some(Popup::Layouts);
+            super::super::apply_layout(s, "Dual");
+        });
+        rt.frame(0.0);
+        assert!(!detached(&rt.state, "two"));
+        assert!(is_shown(&rt.state, "two"));
+    }
+
+    #[test]
+    fn usage_dynamic_island_displays_lowest_quota_and_special_bookmarks_offer_popout() {
+        let (mut rt, key) = opened(
+            |s| {
+                s.panel_cache.insert(
+                    crate::model::USAGE_LIMITS.into(),
+                    json!({"groups":[
+                        {"id":"codex","provider":"codex","name":"Codex","rows":[{"label":"Weekly","left":18}]}
+                    ]}),
+                );
+            },
+            USAGE,
+        );
+        rt.update(|s, tx| change_mode(s, USAGE, Mode::Island, tx));
+        rt.frame(0.0);
+        let island_key = rt.state.island_dock.window(USAGE).unwrap().key().to_owned();
+        assert_ne!(island_key, key);
+        rt.with_window(&island_key, |w| {
+            w.frame(0.0);
+            let expected = format!(
+                "Codex · {}",
+                genmubot_client_core::i18n::t("剩 {0}%", &["18"])
+            );
+            assert!(
+                w.elements()
+                    .iter()
+                    .any(|e| e.text.as_deref() == Some(expected.as_str()))
+            );
+        })
+        .unwrap();
+
+        // Space and Bot rail bookmarks open context menus with "Open in new window".
+        rt.update(|s, _| {
+            super::super::minimize(s, BOT);
+            super::super::open_menu(s, SPACE, None);
+            assert!(super::super::bookmark_menu(s).is_some());
+            super::super::open_menu(s, BOT, None);
+            assert!(super::super::bookmark_menu(s).is_some());
+        });
     }
 }

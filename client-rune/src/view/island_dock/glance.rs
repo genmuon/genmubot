@@ -21,21 +21,78 @@ pub(super) fn warm_edge(s: &mut State, id: &str) {
     warm(s, id);
 }
 
-pub(super) fn edge_rows(s: &State, id: &str) -> Vec<(String, String, String)> {
+pub(super) struct EdgeRow {
+    pub title: String,
+    pub detail: String,
+    pub end: String,
+    action: EdgeAction,
+}
+
+enum EdgeAction {
+    OpenPane,
+    Bot(String),
+    Row(Box<rows::Row>),
+}
+
+impl EdgeRow {
+    pub(super) fn open_pane(title: String) -> Self {
+        Self {
+            title,
+            detail: String::new(),
+            end: String::new(),
+            action: EdgeAction::OpenPane,
+        }
+    }
+
+    pub(super) fn open(&self, s: &mut State, id: &str) {
+        match &self.action {
+            EdgeAction::OpenPane => show(s, id),
+            EdgeAction::Bot(bot_id) => {
+                if s.bots.iter().any(|b| {
+                    b["id"].as_str() == Some(bot_id.as_str())
+                        && b["deleted"] != true
+                        && b["hidden"] != true
+                }) {
+                    s.select_bot(bot_id.clone());
+                    if !s.fixture {
+                        crate::desktop::return_to_window();
+                    }
+                } else {
+                    show(s, BOT);
+                }
+            }
+            EdgeAction::Row(row) => row.visit(s, id),
+        }
+    }
+}
+
+pub(super) fn edge_rows(s: &State, id: &str) -> Vec<EdgeRow> {
     if id == BOT {
         return s
             .bots
             .iter()
-            .filter(|bot| bot["deleted"] != true)
-            .filter_map(|bot| bot["name"].as_str())
-            .filter(|name| !name.is_empty())
+            .filter(|bot| bot["deleted"] != true && bot["hidden"] != true)
+            .filter_map(|bot| {
+                let bot_id = bot["id"].as_str()?.trim();
+                let name = bot["name"].as_str()?.trim();
+                (!bot_id.is_empty() && !name.is_empty()).then(|| EdgeRow {
+                    title: name.to_owned(),
+                    detail: String::new(),
+                    end: String::new(),
+                    action: EdgeAction::Bot(bot_id.to_owned()),
+                })
+            })
             .take(3)
-            .map(|name| (name.to_owned(), String::new(), String::new()))
             .collect();
     }
     rows::list(s, id, 3)
         .into_iter()
-        .map(|r| (r.title, r.detail, r.end))
+        .map(|r| EdgeRow {
+            title: r.title.clone(),
+            detail: r.detail.clone(),
+            end: r.end.clone(),
+            action: EdgeAction::Row(Box::new(r)),
+        })
         .collect()
 }
 
@@ -221,7 +278,7 @@ pub(super) fn anchor_key(s: &State) -> Option<String> {
             .map(|b| key(b.id));
     }
     let id = current(s)?;
-    if id == USAGE {
+    if pinned_usage(s, id) {
         return Some("usage-entry".to_owned());
     }
     if pinned_space(s, id) {
@@ -361,7 +418,7 @@ pub(super) fn menu(
             toggle_stack(s, &target);
         });
     }
-    if !pinned_space(s, id) {
+    if !pinned_space(s, id) && !pinned_usage(s, id) {
         if sort_to(s, id, -1).is_some() {
             let earlier = id.to_owned();
             list = list.item("island-earlier", tr("向前移动"), move |s| {

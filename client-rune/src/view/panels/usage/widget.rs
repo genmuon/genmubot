@@ -25,7 +25,7 @@ pub(crate) fn open_widget(s: &mut State) {
 }
 
 /// Never put the primary's quota beneath a remote computer's name while the request is in flight.
-fn source(s: &State) -> (Option<&Value>, Option<String>) {
+pub(super) fn source(s: &State) -> (Option<&Value>, Option<String>) {
     if s.moves_bots()
         && let Some(id) = &s.usage_edge_computer
         && let Some((_, name)) = s
@@ -62,6 +62,16 @@ pub(in crate::view) fn widget_rows(s: &State) -> Vec<(String, String, String)> {
             .map(|name| (name, tr("正在读取"), String::new()))
             .collect();
     };
+    if let Some(err) = board["error"]
+        .as_str()
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+    {
+        return computer
+            .into_iter()
+            .map(|name| (name, err.to_owned(), String::new()))
+            .collect();
+    }
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     let mut rows: Vec<_> = crate::desktop::edge::visible_rings(board, &s.usage_edge_hidden)
         .into_iter()

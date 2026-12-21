@@ -198,8 +198,15 @@ pub(crate) struct Bar {
 /// One window of a limit: what is left of it, and what the ring says of it under the pointer.
 fn window(row: &Value, name: &str) -> Option<(u8, String, String)> {
     let left = row["left"].as_i64()?.clamp(0, 100) as u8;
-    let label = row["label"].as_str().unwrap_or_default();
-    let tip = genmubot_client_core::i18n::t_server(&format!("{name} {label}：剩 {left}%"));
+    let label = row["label"].as_str().unwrap_or_default().trim();
+    let tip = if label.is_empty() {
+        format!(
+            "{name} · {}",
+            genmubot_client_core::i18n::t("剩 {0}%", &[&left.to_string()])
+        )
+    } else {
+        genmubot_client_core::i18n::t_server(&format!("{name} {label}：剩 {left}%"))
+    };
     let reset = row["reset"].as_str().unwrap_or_default().to_owned();
     Some((left, tip, reset))
 }
@@ -720,9 +727,14 @@ impl Edge {
 
     fn set_rings(&mut self, rings: Vec<Ring>, bottom: impl Fn(f32) -> Option<f32>) {
         let rings = fitted(rings, bottom(0.0).map_or(f32::MAX, |most| most - TOP));
-        self.at = fit_with_limit(self.at, bottom(height(&rings)));
+        let clamped = fit_with_limit(self.at, bottom(height(&rings)));
+        let changed = (clamped - self.at).abs() > 0.5;
+        self.at = clamped;
         self.rings = rings;
         self.place(bottom);
+        if changed {
+            self.save_position();
+        }
     }
 
     /// Where the window and the slab are at `grow`: the bar's top stays put and the card's is
@@ -1277,17 +1289,51 @@ fn usage_page(edge: &Edge, k: &rune_kit::Kit, width: f32) -> El {
             |edge: &mut Edge| edge.set_open(false),
             |base| base,
         ));
+    let inner = (width - 40.0).max(1.0);
+    let computer = edge.computer.as_ref().map(|name| {
+        let label = name.clone();
+        crate::theme::Button::new(label.clone())
+            .control_size(rune_kit::ControlSize::Mini)
+            .label_with(move |style, ink| {
+                row()
+                    .center_y()
+                    .min_w(0.0)
+                    .shrink()
+                    .gap(4.0)
+                    .child(
+                        text(label)
+                            .font(style)
+                            .color(ink)
+                            .max_lines(1)
+                            .shrink()
+                            .truncate(),
+                    )
+                    .child(
+                        rune::icon(&crate::view::icons::ARROW_RIGHT, 14.0)
+                            .color(ink)
+                            .a11y_hidden(),
+                    )
+            })
+            .build(k)
+            .key("usage-edge-computer-next")
+            .max_w(inner * 0.60)
+            .help(crate::theme::tr("切换"))
+            .on_press(|edge: &mut Edge| {
+                use crate::view::panels::usage::Host as _;
+                edge.on_main(|s| s.turn_edge_computer(1));
+            })
+    });
     col()
         .w_full()
         .child(header)
-        .children(usage::ranges(edge, k, width - 40.0).map(|line| line.px(20.0)))
+        .children(usage::ranges(edge, k, inner).map(|line| line.px(20.0)))
         .child(
             col()
                 .w_full()
                 .pt(2.0)
                 .px(20.0)
                 .pb(20.0)
-                .child(usage::panel(edge, k, width - 40.0)),
+                .child(usage::panel_with_computer(edge, k, inner, computer)),
         )
         .on_layout(|edge: &mut Edge, [.., height]| {
             if (edge.body - height).abs() > 0.5 {
@@ -1428,7 +1474,7 @@ fn view(edge: &Edge, cx: &mut Cx<Edge>) -> El {
     edge.view
         .motion
         .observe(edge.geo.size.0, false, cx.is_reduced_motion());
-    let k = crate::theme::with_system(&edge.view, cx.system_dark());
+    let k = crate::theme::with_system_unscaled(&edge.view, cx.system_dark());
     let Geo {
         size,
         slab: [x, y, w, h],
@@ -1659,7 +1705,16 @@ pub(crate) fn occupied() -> Option<[f32; 4]> {
 
 pub(crate) fn near_right((x, y): (f32, f32)) -> bool {
     placement().is_some_and(|(right, top, bottom, scale)| {
-        (right - DETACH * scale..=right).contains(&x) && (top..bottom).contains(&y)
+        let displays = rune::displays();
+        let has_right_display = displays.iter().any(|d| {
+            let [left, dtop, width, height] = d.native_bounds();
+            left >= f64::from(right) - 2.0
+                && (left..left + width).contains(&f64::from(right + 2.0))
+                && (dtop..dtop + height).contains(&f64::from(y))
+        });
+        !has_right_display
+            && (right - DETACH * scale..=right + DETACH * scale).contains(&x)
+            && (top..bottom).contains(&y)
     })
 }
 
@@ -1671,11 +1726,11 @@ pub(crate) fn set_at(y: f32) {
     super::EDGE.with_borrow(|slot| {
         if let Some(bar) = slot {
             bar.handle.update(move |edge, _| {
-                // A detached widget may have switched devices. Until the next
-                // reveal, its old ring count cannot constrain the drop point.
-                edge.at = ((y - top) / scale).max(TOP);
+                edge.at = fit_with_limit(
+                    ((y - top) / scale).max(TOP),
+                    bottom_margin(height(&edge.rings)),
+                );
                 if edge.visible {
-                    edge.at = fit_with_limit(edge.at, bottom_margin(height(&edge.rings)));
                     edge.place(bottom_margin);
                 }
                 edge.save_position();

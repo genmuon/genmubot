@@ -3882,14 +3882,20 @@ fn poll_usage(state: &mut State, tx: &mut Tx) {
     }
     // Restoring the saved dock or making room for a hidden column bypasses the bookmark.
     // A failed read still waits for the user's retry.
-    if state.usage.report.is_null()
+    let report_stale = state.usage.report.is_null()
+        || state.usage.report_stale
+        || state.usage.report["days"].as_u64() != Some(u64::from(state.usage.days));
+    if report_stale
         && !state.usage.pending
         && state.usage.error.is_none()
         && state.backend_session.is_some()
         && !state.snapshot_preview
-        && crate::view::island_dock::usage_widget_shown(state)
     {
-        crate::view::panels::usage::open_widget(state);
+        if crate::view::island_dock::usage_widget_shown(state) {
+            crate::view::panels::usage::open_widget(state);
+        } else if state.usage.report_stale {
+            state.read_usage_report(state.usage.days);
+        }
     }
     let now = Instant::now();
     if let Some(due) = state.usage.next_scan {
@@ -3899,7 +3905,11 @@ fn poll_usage(state: &mut State, tx: &mut Tx) {
             tx.wake_after(due - now);
         }
     }
-    if let Some(due) = state.usage.next_today {
+    if state.usage.today_stopped && state.backend_session.is_some() && !state.snapshot_preview {
+        state.usage.today_stopped = false;
+        state.usage.next_today = None;
+        state.dispatch(Action::ReadPanel(USAGE_TODAY.into()));
+    } else if let Some(due) = state.usage.next_today {
         if due <= now {
             state.usage.next_today = None;
             state.dispatch(Action::ReadPanel(USAGE_TODAY.into()));
@@ -5627,8 +5637,14 @@ pub fn apply_panel(state: &mut State, path: String, value: Result<Value, String>
         state.waiting_retry = None;
         return true;
     }
-    if path == USAGE_TODAY && state.usage_shown() {
-        state.usage.next_today = Some(Instant::now() + Duration::from_secs(5));
+    if path == USAGE_TODAY {
+        if state.usage_shown() {
+            state.usage.today_stopped = false;
+            state.usage.next_today = Some(Instant::now() + Duration::from_secs(5));
+        } else {
+            state.usage.today_stopped = true;
+            state.usage.next_today = None;
+        }
     }
     if let Some(handled) = apply_panel_usage(state, &path, &value) {
         return handled;
@@ -5671,10 +5687,12 @@ fn apply_panel_usage(state: &mut State, path: &str, value: &Result<Value, String
         // Even unread, the request is over, so reopening the page asks again.
         state.usage.pending = false;
         if !state.usage_shown() {
+            state.usage.report_stale = true;
             return Some(false);
         }
         match value {
             Ok(report) if report["days"] == *days && report["totals"].is_object() => {
+                state.usage.report_stale = false;
                 state.usage.next_scan = (report["scanning"] == true)
                     .then(|| Instant::now() + Duration::from_millis(1500));
                 state.usage.report = report.clone();
@@ -5766,6 +5784,16 @@ fn apply_panel_default(
                 state.backup_error = None;
             }
             state.panel_cache.insert(path.to_owned(), value);
+            if path == "/computers"
+                && state.usage_edge_computer.as_ref().is_some_and(|id| {
+                    !state
+                        .online_desktops()
+                        .iter()
+                        .any(|(online, _)| online == id)
+                })
+            {
+                state.usage_edge_computer = None;
+            }
             if github_ci {
                 crate::view::changes::ci_answered(state, path, Instant::now());
             }
@@ -5779,7 +5807,7 @@ fn apply_panel_default(
                 state.backup_error = Some(error);
                 return PanelDefaultOutcome::Handled(true);
             }
-            if path.starts_with("/memory/history?") {
+            if path.starts_with("/memory/history?") || path.starts_with("/usage/limits?computer=") {
                 state
                     .panel_cache
                     .insert(path.to_owned(), json!({"error": error}));
@@ -6766,6 +6794,7 @@ fn reset_business_state(state: &mut State) {
     state.replies.recent_read = None;
     state.providers_computer = None;
     state.providers_computers_checked = None;
+    state.usage_edge_computer = None;
     state.connector_widgets = Default::default();
     state.preview_polls = Default::default();
     state.dev_overview = Default::default();

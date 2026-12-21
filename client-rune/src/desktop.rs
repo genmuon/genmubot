@@ -501,7 +501,6 @@ fn switch_account(state: &mut State) -> bool {
                 // This computer's setting, not the account's: left out, the bar would read the
                 // default as a flip and delete its saved switch.
                 usage_edge: old.usage_edge,
-                usage_edge_hidden: old.usage_edge_hidden,
                 selection_anywhere: old.selection_anywhere,
                 selection_rules: old.selection_rules,
                 selection_trusted: old.selection_trusted,
@@ -597,9 +596,7 @@ pub fn poll(state: &mut State, tx: &mut Tx) -> bool {
                 state.dispatch(crate::model::Action::ReadPanel(
                     crate::model::USAGE_LIMITS.into(),
                 ));
-                if state.moves_bots()
-                    && (state.usage_edge || crate::view::island_dock::usage_widget_shown(state))
-                {
+                if state.moves_bots() {
                     state.dispatch(crate::model::Action::ReadPanel("/computers".into()));
                 }
                 if state.moves_bots() && state.usage_edge_computer.is_some() {

@@ -179,7 +179,7 @@ pub(super) fn members<'a>(s: &'a State, family_id: &str) -> Vec<Bookmark<'a>> {
 
 fn all(s: &State) -> Vec<Bookmark<'_>> {
     let mut rows = items(s);
-    rows.retain(|b| !pinned_space(s, b.id));
+    rows.retain(|b| !pinned_space(s, b.id) && !pinned_usage(s, b.id));
     rows.extend(
         s.island_dock
             .glance
@@ -214,13 +214,14 @@ fn stacked_family(s: &State, item: &Bookmark<'_>) -> Option<&'static str> {
 }
 
 pub(in crate::view::island_dock) fn bookmarks(s: &State) -> Vec<Bookmark<'_>> {
-    let mut seen = BTreeSet::new();
-    let mut visible = all(s);
-    visible.retain(|b| stacked_family(s, b).is_none_or(|kind| seen.insert(kind)));
-    visible
+    sort_groups(s)
+        .into_iter()
+        .filter_map(|mut group| (!group.is_empty()).then(|| group.swap_remove(0)))
+        .collect()
 }
 
 // Only a committed move needs the hidden members behind each visible bookmark.
+// A real widget always leads its stack even when a saved shortcut was ordered ahead of it.
 pub(in crate::view::island_dock) fn sort_groups(s: &State) -> Vec<Vec<Bookmark<'_>>> {
     let mut slots = HashMap::new();
     let mut groups: Vec<Vec<Bookmark<'_>>> = Vec::new();
@@ -228,7 +229,11 @@ pub(in crate::view::island_dock) fn sort_groups(s: &State) -> Vec<Vec<Bookmark<'
         if let Some(kind) = stacked_family(s, &item) {
             let slot = *slots.entry(kind).or_insert(groups.len());
             if let Some(group) = groups.get_mut(slot) {
-                group.push(item);
+                if group[0].id.starts_with("link-") && !item.id.starts_with("link-") {
+                    group.insert(0, item);
+                } else {
+                    group.push(item);
+                }
                 continue;
             }
         }

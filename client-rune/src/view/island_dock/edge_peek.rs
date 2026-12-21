@@ -5,12 +5,18 @@ use super::windows::Side;
 use super::*;
 use crate::theme::{self, radius};
 use rune::{Tx, WindowPlacement};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-const CAP: f32 = 38.;
+const CAP: f32 = 36.;
 const ROW: f32 = 44.;
 const LEAVE: Duration = Duration::from_millis(160);
+
+fn metrics(s: &State) -> (f32, f32, f32) {
+    let f = (s.font_size / 14.).max(1.);
+    ((CAP * f).ceil(), (ROW * f).ceil(), f)
+}
 
 pub(super) struct Peek {
     id: String,
@@ -98,13 +104,14 @@ pub(super) fn bind(face: El, id: &str) -> El {
             let Some(entry) = pane_bookmark(s, &id) else {
                 return;
             };
-            let k = crate::theme::with_system(s, false);
+            let k = crate::theme::with_system_unscaled(s, false);
+            let (cap, _, f) = metrics(s);
             let width = (rune::text::measure(&entry.name, &[], font(&k, 13., 600.), None)
                 .0
                 .ceil()
                 + 54.)
-                .clamp(90., 256.);
-            let Some(f) = frame(s, &id, (width, CAP)) else {
+                .clamp(90., (256. * f).ceil());
+            let Some(f) = frame(s, &id, (width, cap)) else {
                 return;
             };
             static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -162,7 +169,8 @@ pub(super) fn poll_at(s: &mut State, tx: &mut Tx, now: Instant) -> bool {
     if old == n {
         return false;
     }
-    let Some(f) = frame(s, &id, (264., CAP + ROW * n as f32 + 6.)) else {
+    let (cap, row_h, f) = metrics(s);
+    let Some(f) = frame(s, &id, ((264. * f).ceil(), cap + row_h * n as f32 + 6.)) else {
         dismiss(s);
         return true;
     };
@@ -194,37 +202,27 @@ fn view(s: &State, cx: &mut rune::Cx<State>) -> El {
     else {
         return el();
     };
-    let k = crate::theme::with_system(s, cx.system_dark());
+    let k = crate::theme::with_system_unscaled(s, cx.system_dark());
     let id = p.id.clone();
-    card(s, &k, &id, p.rows > 0)
-        .on_hover_change(|s: &mut State, inside, tx| {
-            if let Some(p) = s
-                .island_dock
-                .edge_peek
-                .as_mut()
-                .filter(|p| Some(p.handle.key()) == tx.window_key())
-            {
-                p.card = inside;
-                contact(p, tx);
-            }
-        })
-        .on_press(move |s: &mut State, tx: &mut Tx| {
-            if s.island_dock
-                .edge_peek
-                .as_ref()
-                .is_some_and(|p| p.id == id && Some(p.handle.key()) == tx.window_key())
-            {
-                dismiss(s);
-                show(s, &id);
-                tx.animated();
-            }
-        })
+    card(s, &k, &id, p.rows > 0).on_hover_change(|s: &mut State, inside, tx| {
+        if let Some(p) = s
+            .island_dock
+            .edge_peek
+            .as_mut()
+            .filter(|p| Some(p.handle.key()) == tx.window_key())
+        {
+            p.card = inside;
+            contact(p, tx);
+        }
+    })
 }
 
 fn card(s: &State, k: &Kit, id: &str, expanded: bool) -> El {
     let Some(entry) = pane_bookmark(s, id) else {
         return el();
     };
+    let (cap, row_h, f) = metrics(s);
+    let end_max = (116. * f).ceil();
     let caption = |value: String| {
         text(value)
             .font(font(k, 13., 600.))
@@ -241,59 +239,121 @@ fn card(s: &State, k: &Kit, id: &str, expanded: bool) -> El {
             .truncate()
             .min_w(0.)
     };
+    let pane_id = id.to_owned();
+    let header_label = entry.name.clone();
+    let header = theme::focus_ring(
+        k,
+        row()
+            .key("edge-preview-header")
+            .role("button")
+            .label(header_label)
+            .focusable(true)
+            .h(cap)
+            .w_full()
+            .min_w(0.)
+            .px(12.)
+            .center_y()
+            .gap(8.)
+            .hover(theme::hover_fill(k))
+            .press(k.c.pressed)
+            .child(bookmark_mark(s, k, &entry, 16.))
+            .child(caption(entry.name))
+            .on_press(move |s: &mut State, tx: &mut Tx| {
+                if s.island_dock
+                    .edge_peek
+                    .as_ref()
+                    .is_some_and(|p| p.id == pane_id && Some(p.handle.key()) == tx.window_key())
+                {
+                    dismiss(s);
+                    show(s, &pane_id);
+                    tx.animated();
+                }
+            }),
+        radius::MD,
+    );
     let mut body = col()
         .grow(1.)
         .min_w(0.)
-        .px(12.)
         .clip_rounded(radius::LG)
-        .child(
-            row()
-                .h(CAP)
-                .min_w(0.)
-                .center_y()
-                .gap(8.)
-                .child(bookmark_mark(s, k, &entry, 17.))
-                .child(caption(entry.name)),
-        );
+        .child(header);
     if expanded {
         let mut rows = glance::edge_rows(s, id);
         if rows.is_empty() {
-            rows.push((tr("打开"), String::new(), String::new()))
+            rows.push(glance::EdgeRow::open_pane(tr("打开")));
         }
-        let mut list = col().key("edge-preview-rows").w_full().min_w(0.);
-        for (title, detail, end) in rows {
+        let mut list = col()
+            .key("edge-preview-rows")
+            .w_full()
+            .min_w(0.)
+            .px(8.)
+            .pb(6.);
+        for (index, item) in rows.into_iter().enumerate() {
+            let item = Rc::new(item);
+            let target = item.clone();
+            let pane_id = id.to_owned();
+            let label = if item.detail.is_empty() {
+                item.title.clone()
+            } else {
+                format!("{} · {}", item.title, item.detail)
+            };
             list = list.child(
-                col().h(ROW).child(theme::hairline(k)).child(
-                    row()
-                        .grow(1.)
-                        .min_w(0.)
-                        .center_y()
-                        .gap(6.)
-                        .child(
-                            col()
-                                .min_w(0.)
-                                .grow(1.)
-                                .child(caption(title))
-                                .children((!detail.is_empty()).then(|| sub(detail))),
-                        )
-                        .children((!end.is_empty()).then(|| sub(end).max_w(72.))),
-                ),
+                col()
+                    .h(row_h)
+                    .w_full()
+                    .min_w(0.)
+                    .child(el().px(4.).child(theme::hairline(k)))
+                    .child(theme::focus_ring(
+                        k,
+                        row()
+                            .key(format!("edge-preview-row-{index}"))
+                            .role("button")
+                            .label(label)
+                            .focusable(true)
+                            .grow(1.)
+                            .min_w(0.)
+                            .px(4.)
+                            .radius(radius::MD)
+                            .center_y()
+                            .gap(6.)
+                            .hover(theme::hover_fill(k))
+                            .press(k.c.pressed)
+                            .child(
+                                col()
+                                    .min_w(0.)
+                                    .grow(1.)
+                                    .child(caption(item.title.clone()))
+                                    .children(
+                                        (!item.detail.is_empty()).then(|| sub(item.detail.clone())),
+                                    ),
+                            )
+                            .children((!item.end.is_empty()).then(|| {
+                                text(item.end.clone())
+                                    .font(font(k, 12., 400.))
+                                    .color(k.c.text_muted)
+                                    .max_w(end_max)
+                                    .max_lines(1)
+                                    .truncate()
+                            }))
+                            .on_press(move |s: &mut State, tx: &mut Tx| {
+                                if s.island_dock.edge_peek.as_ref().is_some_and(|p| {
+                                    p.id == pane_id && Some(p.handle.key()) == tx.window_key()
+                                }) {
+                                    dismiss(s);
+                                    target.open(s, &pane_id);
+                                    tx.animated();
+                                }
+                            }),
+                        radius::MD,
+                    )),
             );
         }
 
         body = body.child(list);
     }
-    theme::compact_surface(
-        body.w_full().h_full().hover(theme::hover_fill(k)),
-        s,
-        k,
-        radius::LG,
-    )
-    .key("edge-preview")
-    .w_full()
-    .h_full()
-    .role("button")
-    .label(tr("打开"))
+    theme::compact_surface(body.w_full().h_full(), s, k, radius::LG)
+        .key("edge-preview")
+        .w_full()
+        .h_full()
 }
 
 #[cfg(test)]
@@ -326,5 +386,32 @@ mod tests {
                 });
             }
         }
+    }
+
+    #[test]
+    fn edge_preview_filters_hidden_bots_keeps_unzoomed_type_and_opens_clicked_row() {
+        let mut s = State {
+            fixture: true,
+            ready: true,
+            ui_size: 130.,
+            bots: vec![
+                serde_json::json!({"id": "hidden-cat", "name": "Secret Cat", "hidden": true}),
+                serde_json::json!({"id": "alpha", "name": "Alpha"}),
+                serde_json::json!({"id": "beta", "name": "Beta"}),
+            ],
+            ..State::default()
+        };
+        let rows = glance::edge_rows(&s, BOT);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].title, "Alpha");
+        assert_eq!(rows[1].title, "Beta");
+
+        let unscaled = crate::theme::with_system_unscaled(&s, false);
+        let zoomed = crate::theme::with_system(&s, false);
+        assert!((unscaled.ty.ui.size - 13.).abs() < 0.01);
+        assert!(unscaled.ty.ui.size > zoomed.ty.ui.size);
+
+        rows[1].open(&mut s, BOT);
+        assert_eq!(s.selected.as_deref(), Some("beta"));
     }
 }

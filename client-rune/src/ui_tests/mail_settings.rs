@@ -327,7 +327,6 @@ fn personal_vault_uses_the_selected_bot_scope_for_each_item() {
 #[test]
 fn usage_the_remote_screen_the_cat_and_the_market_open_from_the_avatar_menu() {
     for (entry, panel) in [
-        ("owner-menu-usage", Some("usage")),
         ("owner-menu-screen", Some(super::panels::screen::PAGE)),
         ("owner-menu-cat", None),
     ] {
@@ -339,6 +338,17 @@ fn usage_the_remote_screen_the_cat_and_the_market_open_from_the_avatar_menu() {
         rt.tap_key(entry);
         assert_eq!(rt.panel(), panel, "{entry}");
     }
+    let mut rt = runtime(state(), (1120.0, 780.0));
+    assert!(!super::island_dock::is_shown(
+        &rt.state,
+        super::island_dock::USAGE
+    ));
+    rt.clicks(&["settings-entry", "owner-menu-usage"]);
+    assert_eq!(rt.state.panel, None);
+    assert!(super::island_dock::is_shown(
+        &rt.state,
+        super::island_dock::USAGE
+    ));
     let mut rt = runtime(state(), (1120.0, 780.0));
     assert!(!super::island_dock::is_shown(
         &rt.state,
@@ -394,13 +404,18 @@ fn appearance_picks_which_of_the_menus_pages_are_buttons_on_the_bar() {
         rt.state.owner_bar,
         ["usage", "market", "settings", "cat", "screen", "space"]
     );
-    // Unticked, a page is only in the menu.
+    // Unticked, Usage moves to the bookmark rail and still opens the Usage widget from the menu.
     tick(&mut rt, "usage");
     tick(&mut rt, "market");
     assert!(!on_bar(&rt).contains(&"usage-entry"));
+    assert!(rt.has("island-bookmark-usage"));
     rt.update(|s, _| s.panel = None);
     rt.clicks(&["settings-entry", "owner-menu-usage"]);
-    assert_eq!(rt.panel(), Some("usage"));
+    assert_eq!(rt.panel(), None);
+    assert!(super::island_dock::is_shown(
+        &rt.state,
+        super::island_dock::USAGE
+    ));
 
     // The choice is kept on this device, not with the primary's shared preferences: an older
     // phone refuses a preference it does not know. Unknown pages are dropped, none is the default.

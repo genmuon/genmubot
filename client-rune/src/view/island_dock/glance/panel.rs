@@ -169,7 +169,7 @@ fn line(s: &State, k: &Kit, id: &str, index: usize, entry: rows::Row) -> El {
         )
         .children((!entry.end.is_empty()).then(|| {
             text(entry.end.clone())
-                .max_w(80.0)
+                .max_w(116.0)
                 .font(font(k, 12.0, 400.0))
                 .color(k.c.text_muted)
                 .max_lines(1)
