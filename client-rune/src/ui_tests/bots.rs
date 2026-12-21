@@ -64,7 +64,7 @@ fn the_chat_side_edits_the_current_bots_avatar_and_background() {
 
     rt.tap_key("bot-name-edit");
     rt.update(|s, _| s.bot_details.name.replace_text("未保存的名字"));
-    rt.clicks(&["bot-background-choose", "bot-beta"]);
+    rt.clicks(&["bot-background-choose", "bot-details-close", "bot-beta"]);
     assert!(rt.state.chat_side && rt.state.panel.is_none());
     assert_eq!(rt.state.bot_details.bot.as_deref(), Some("beta"));
     assert_eq!(rt.state.bot_details.name.text, "翻译");
@@ -139,9 +139,9 @@ fn the_chat_side_reads_solid_background_thumbnails_for_its_visible_home() {
     rt.tap_key("bot-tab-routines");
     assert!(background::next_read(&mut rt.state).is_none());
     assert!(background::selected(&rt.state).is_none());
-    rt.tap_key("chat-side-back");
+    rt.tap_key("bot-tab-profile");
     let late_alpha = background::next_read(&mut rt.state).unwrap();
-    rt.tap_key("bot-beta");
+    rt.clicks(&["bot-details-close", "bot-beta"]);
     assert!(rt.no("bot-background-preview") && rt.has("bot-side-settings"));
     rt.tap_key("bot-side-settings");
     assert!(!background::receive(
@@ -153,7 +153,7 @@ fn the_chat_side_reads_solid_background_thumbnails_for_its_visible_home() {
     rt.upd(|s| assert!(background::receive(s, beta, Ok(pixels))));
     assert!(rt.has("bot-background-preview"));
 
-    rt.tap_key("chat-side-toggle");
+    rt.tap_key("bot-details-close");
     assert!(background::next_read(&mut rt.state).is_none());
     assert!(background::selected(&rt.state).is_none());
 }
@@ -210,53 +210,64 @@ fn a_team_bot_checks_development_on_demand_and_hides_a_report_for_the_old_node()
 #[test]
 fn a_bot_s_settings_open_beside_its_chat_and_as_a_sheet_on_a_phone() {
     let mut rt = runtime(state(), (1180.0, 800.0));
-    click_chat_action(&mut rt, "bot-settings");
+    rt.tap_key("chat-side-toggle");
     assert!(rt.state.chat_side && rt.state.panel.is_none());
-    assert!(rt.no("settings-modal") && rt.no("chat-side-close"));
     assert!(
-        rt.has("bot-side-settings-home")
+        rt.has("bot-side-home")
             && rt.has("bot-name-edit")
-            && rt.has("bot-tab-memory")
-            && rt.no("bot-tab-profile")
+            && rt.has("bot-side-settings")
+            && rt.no("bot-details-delete")
+            && rt.no("bot-tab-memory")
     );
-    assert!(rt.find("bot-name-edit").unwrap().1 < rt.find("bot-tab-memory").unwrap().1);
-    // The name pressed is edited where it stands.
+    // Inline rename and avatar dialog remain directly reachable on the conversation overview.
     rt.tap_key("bot-name-edit");
     assert!(rt.state.bot_details.renaming && rt.state.bot_details.name.focused);
     assert!(rt.has("bot-name-input") && rt.no("bot-name-edit"));
     rt.upd(|s| s.bot_details.renaming = false);
-    // The face pressed opens the avatar dialog over the window.
     rt.tap_key("bot-avatar-edit");
     assert!(rt.has("bot-avatar-dialog"));
     rt.tap_key("bot-avatar-cancel");
-    // So does what the red line at the foot asks to be sure of: the panel is too narrow.
-    assert!(rt.find("bot-details-delete").unwrap().1 > rt.find("bot-tab-routines").unwrap().1);
+
+    // Bot settings open in a two-column centered card window while keeping the sidebar intact.
+    click_chat_action(&mut rt, "bot-settings");
+    assert_eq!(rt.panel(), Some("bot-settings"));
+    assert!(
+        rt.has("settings-modal")
+            && rt.has("bot-details-nav")
+            && rt.has("bot-nav-avatar")
+            && rt.has("bot-tab-profile")
+            && rt.has("bot-tab-access")
+            && rt.has("bot-tab-channels")
+            && rt.has("bot-tab-memory")
+            && rt.has("bot-tab-library")
+            && rt.has("bot-tab-routines")
+            && rt.has("bot-details-page")
+    );
+    assert!(rect(&rt, "bot-details-page")[0] > rect(&rt, "bot-details-nav")[0]);
     rt.tap_key("bot-details-delete");
-    assert!(rt.has("stacked-dialog-layer") && rt.has("bot-confirmation"));
+    assert!(rt.has("bot-confirmation"));
     rt.tap_key("bot-confirm-cancel");
     assert!(rt.no("bot-confirmation"));
-    // A page gone into is all the panel holds, its way back in the title bar.
+
+    // Switching categories keeps the left rail visible without multi-level back navigation.
     rt.tap_key("bot-tab-routines");
     assert_eq!(rt.state.bot_details.tab, Some(bot_details::Tab::Routines));
-    assert!(rt.has("chat-side-page") && rt.no("bot-tab-memory") && rt.no("bot-name-edit"));
-    rt.tap_key("chat-side-back");
-    assert!(rt.state.bot_details.tab.is_none() && rt.has("bot-tab-memory"));
-    // One more step back returns to the clean conversation overview without Delete Bot.
-    rt.tap_key("chat-side-back");
+    assert!(rt.has("bot-details-nav") && rt.has("bot-tab-memory") && rt.has("bot-details-page"));
+    rt.tap_key("bot-details-close");
     assert!(
-        rt.has("bot-side-home")
+        rt.panel().is_none()
+            && rt.has("bot-side-home")
             && rt.has("bot-side-settings")
             && rt.no("bot-tab-memory")
             && rt.no("bot-details-delete")
     );
-    // Another Bot's chat starts on its own conversation overview, whatever page the last one was on.
-    rt.clicks(&["bot-side-settings", "bot-tab-routines"]);
+    // Switching Bots keeps the right sidebar on that Bot's clean conversation overview.
     rt.upd(|s| s.select_bot("beta".into()));
     assert!(
         rt.has("bot-side-home")
             && rt.has("bot-side-settings")
             && rt.no("bot-tab-routines")
-            && rt.no("chat-side-page")
+            && rt.no("bot-details-page")
     );
     rt.tap_key("chat-side-toggle");
     assert!(!rt.state.chat_side && rt.no("chat-side"));
@@ -268,8 +279,7 @@ fn a_bot_s_settings_open_beside_its_chat_and_as_a_sheet_on_a_phone() {
     let [left, _, width, _] = rect(&rt, "chat-side");
     assert_eq!(left + width, 790.0);
 
-    // It is as tall as what it holds, and in a window too short for that it ends 10pt above
-    // the window's foot and scrolls.
+    // The conversation sidebar hugs its compact live content, and clamps 10pt above the window's foot when short.
     for size in [(1180.0, 800.0), (800.0, 700.0)] {
         let mut rt = runtime(state(), size);
         rt.tap_key("chat-side-toggle");
@@ -279,16 +289,22 @@ fn a_bot_s_settings_open_beside_its_chat_and_as_a_sheet_on_a_phone() {
     let mut rt = runtime(state(), (1180.0, 240.0));
     rt.tap_key("chat-side-toggle");
     let [_, top, _, tall] = rect(&rt, "chat-side");
-    assert!(top + tall < 230.0);
-    rt.tap_key("bot-side-settings");
-    let [_, top, _, tall] = rect(&rt, "chat-side");
-    assert_eq!(top + tall, 230.0);
+    assert!(top + tall <= 230.0);
 
-    // A phone has no such panel: the settings are a sheet of their own.
+    // A phone opens a single-column category list sheet with a back button on sub-pages.
     let mut rt = runtime(state(), (390.0, 800.0));
     click_chat_action(&mut rt, "bot-settings");
     assert_eq!(rt.panel(), Some("bot-settings"));
-    assert!(!rt.state.chat_side && rt.has("bot-tab-profile"));
+    assert!(
+        !rt.state.chat_side
+            && rt.state.bot_details.tab.is_none()
+            && rt.has("bot-tab-profile")
+            && rt.no("bot-details-nav")
+    );
+    rt.tap_key("bot-tab-profile");
+    assert!(rt.has("bot-details-back"));
+    rt.tap_key("bot-details-back");
+    assert!(rt.state.bot_details.tab.is_none() && rt.has("bot-tab-profile"));
 }
 
 #[test]
@@ -314,8 +330,9 @@ fn a_lost_service_says_so_once_above_the_box_with_its_retry() {
 fn the_bots_details_beside_the_chat_say_its_error_once() {
     let mut s = state();
     s.ready = false;
-    s.chat_side = true;
+    s.panel = Some("bot-settings".into());
     s.bot_details.bot = Some("alpha".into());
+    s.bot_details.tab = Some(bot_details::Tab::Profile);
     s.error = Some("保存失败".into());
     let rt = runtime(s, (1280.0, 860.0));
     rt.shown(&["bot-details-error", "chat-read-error"]);
@@ -324,7 +341,7 @@ fn the_bots_details_beside_the_chat_say_its_error_once() {
 
 #[test]
 fn the_bot_settings_navigation_keeps_the_chat_error_visible() {
-    let mut rt = runtime(state(), (1280.0, 860.0));
+    let mut rt = runtime(state(), (390.0, 860.0));
     click_chat_action(&mut rt, "bot-settings");
     rt.upd(|s| s.error = Some("无法选择附件".into()));
     rt.shown(&["bot-tab-routines", "error-toast"]);
@@ -333,21 +350,22 @@ fn the_bot_settings_navigation_keeps_the_chat_error_visible() {
     rt.tap_key("bot-tab-routines");
     assert!(rt.has("bot-details-error") && rt.no("error-toast"));
 
-    rt.tap_key("chat-side-back");
+    rt.tap_key("bot-details-back");
     assert!(rt.no("bot-details-error") && rt.has("error-toast"));
 }
 
 #[test]
 fn a_bot_settings_page_without_the_notice_keeps_the_chat_error_visible() {
     let mut s = state();
-    s.chat_side = true;
+    s.panel = Some("bot-settings".into());
     s.bot_details.bot = Some("alpha".into());
+    s.bot_details.tab = Some(bot_details::Tab::Profile);
     s.error = Some("保存失败".into());
     s.bot_details
         .errors
         .insert("/bots/beta".into(), "保存失败".into());
     let rt = runtime(s, (1280.0, 860.0));
-    rt.shown(&["chat-side-page", "error-toast"]);
+    rt.shown(&["bot-details-page", "error-toast"]);
     assert!(rt.no("bot-details-error"));
 }
 
@@ -1892,23 +1910,19 @@ fn sidebar_settings_are_reachable_from_every_workbench_tab() {
         let mut rt = open_rt((1140., 740.), fixtures::chat_dev_corner);
         rt.upd(|s| {
             let bot = s.selected.clone().unwrap();
+            s.chat_side = true;
             s.chat_side_tab = tab;
             crate::view::bot_details::rename(s, &bot);
         });
+        assert_eq!(rt.panel(), Some("bot-settings"));
         assert!(rt.has("bot-name-input"), "rename from {tab:?}");
-        assert_eq!(rt.state.chat_side_tab, Overview);
+        assert_eq!(rt.state.chat_side_tab, tab);
+        assert!(rt.has("chat-side-tabs"));
         rt.tap_key("bot-tab-library");
-        rt.shown(&["chat-side-back", "chat-side-title"]);
-        assert!(rt.no("chat-side-tabs"));
-        rt.tap_key("chat-side-back");
-        rt.shown(&["bot-side-settings-home", "chat-side-back"]);
-        assert!(rt.no("chat-side-tabs"));
-        rt.tap_key("chat-side-back");
-        rt.shown(&[
-            "bot-side-home",
-            "bot-side-settings",
-            "chat-side-tab-changes",
-        ]);
+        rt.shown(&["bot-details-nav", "bot-details-page", "chat-side-tabs"]);
+        rt.tap_key("bot-details-close");
+        assert!(rt.panel().is_none());
+        rt.shown(&["chat-side-tabs", "chat-side-tab-changes"]);
     }
 }
 
@@ -1941,7 +1955,7 @@ fn sidebar_shows_fixed_notes_only_on_their_settings_page() {
     for part in ["memory", "persona"] {
         assert!(rt.no(&format!("bot-library-space-bots/{bot}/{part}")));
     }
-    rt.clicks(&["chat-side-back", "bot-tab-memory"]);
+    rt.tap_key("bot-tab-memory");
     rt.shown(&["bot-note-persona-open", "bot-note-memory-open"]);
 }
 
@@ -2008,7 +2022,7 @@ fn sidebar_fallback_after_switching_bots_still_accepts_settings() {
     let name = rect(&rt, "bot-name-edit");
     assert!(name[0] >= side[0] && name[0] + name[2] <= side[0] + side[2] - 8.);
     rt.clicks(&["bot-side-settings", "bot-tab-access"]);
-    rt.shown(&["chat-side-page", "chat-side-back"]);
+    rt.shown(&["bot-details-nav", "bot-details-page"]);
 }
 
 #[test]
@@ -2017,16 +2031,15 @@ fn sidebar_escape_steps_back_from_settings_page_and_dismisses_floating_overlay()
         s.chat_side = true;
     });
     wide.on_key = Some(window_key);
-    wide.clicks(&["bot-side-settings", "bot-tab-memory"]);
-    assert!(wide.has("chat-side-page") && wide.no("bot-side-settings-home"));
+    wide.clicks(&["bot-side-settings", "bot-name-edit"]);
+    assert!(wide.panel() == Some("bot-settings") && wide.state.bot_details.renaming);
     key_press(&mut wide, Key::Escape);
     settle_rt(&mut wide);
-    assert!(
-        wide.state.chat_side && wide.has("bot-side-settings-home") && wide.no("chat-side-page")
-    );
+    assert!(wide.panel() == Some("bot-settings") && !wide.state.bot_details.renaming);
+    wide.tap_key("bot-tab-memory");
     key_press(&mut wide, Key::Escape);
     settle_rt(&mut wide);
-    assert!(wide.state.chat_side && wide.has("bot-side-home") && wide.no("bot-side-settings-home"));
+    assert!(wide.panel().is_none() && wide.state.chat_side && wide.has("bot-side-home"));
 
     let mut floating = runtime(state(), (800.0, 700.0));
     floating.on_key = Some(window_key);

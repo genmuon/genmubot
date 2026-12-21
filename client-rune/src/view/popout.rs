@@ -633,7 +633,11 @@ fn open(s: &State, stage_slot: bool, page: &str, tx: &mut Tx) -> Host {
     let (w, h) = saved
         .map(|frame| frame.logical_content_size())
         .unwrap_or_else(|| {
-            let width = if name == "settings" { w.max(880.) } else { w };
+            let width = if matches!(name, "settings" | "bot-settings") {
+                w.max(880.)
+            } else {
+                w
+            };
             (width * zoom, h * zoom)
         });
     let size = (w.min(xmax), h.min(ymax));
@@ -1374,7 +1378,8 @@ mod tests {
     #[test]
     fn the_avatar_prompt_uses_quiet_paper_without_a_second_flow_background() {
         let mut rt = runtime(|s| {
-            fixtures::chat_side(s, bot_details::Tab::Profile);
+            fixtures::chat_gallery(s);
+            crate::view::chat_side::open(s);
             s.glass_mode = "flow".into();
             s.glass_colors = vec!["#c63535".into()];
             let bot = s

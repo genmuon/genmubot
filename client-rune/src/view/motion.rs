@@ -329,7 +329,7 @@ pub(super) fn observe(s: &State, width: f32, reduced: bool) {
     if !s
         .panel
         .as_deref()
-        .is_some_and(super::panels::is_settings_page)
+        .is_some_and(|panel| panel == "bot-settings" || super::panels::is_settings_page(panel))
     {
         s.motion.settings.observe(None);
     }
@@ -986,34 +986,46 @@ mod tests {
     }
 
     #[test]
-    fn returning_to_the_bot_overview_removes_the_back_button_before_showing_the_title() {
+    fn desktop_bot_settings_switches_pages_with_stationary_rail_and_intact_chat_side_tabs() {
         let mut s = State::default();
         crate::fixtures::chat_gallery(&mut s);
         s.chat_side = true;
         s.developer = true;
         let mut rt = Runtime::new(s, crate::view::view, (1380.0, 850.0), Env::new(false, 1.0));
-        for (key, gone) in [
-            ("bot-side-settings", "chat-side-tabs"),
-            ("bot-tab-access", "bot-side-settings-home"),
-            ("chat-side-back", "chat-side-page"),
-            ("chat-side-back", "chat-side-back"),
-        ] {
-            rt.frame(0.0);
-            rt.settle_all();
-            rt.frame(0.0);
-            let (x, y) = rt.find(key).unwrap();
-            rt.pointer_down(x, y);
-            rt.pointer_up(x, y);
-            rt.frame(0.0);
-            rt.frame(0.04);
-            assert_eq!(rt.presented("chat-side-title").unwrap().1, 1.0);
-            assert!(
-                !rt.elements()
-                    .iter()
-                    .any(|el| el.key.as_deref() == Some(gone)),
-                "{gone} still visible after {key}"
-            );
-        }
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+
+        let (x, y) = rt.find("bot-side-settings").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+
+        assert_eq!(rt.presented("chat-side-title").unwrap().1, 1.0);
+        assert!(rt.find("chat-side-tabs").is_some());
+        let nav = rt.presented("bot-details-nav").unwrap();
+        let previous = rt.presented("settings-page-bot-profile").unwrap().0;
+
+        let (x, y) = rt.find("bot-tab-access").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        rt.frame(0.04);
+
+        let (page, opacity) = rt.presented("settings-page-bot-access").unwrap();
+        assert_eq!(rt.presented("bot-details-nav").unwrap(), nav);
+        assert!(rt.find("settings-page-bot-profile").is_none());
+        assert!(rt.find("chat-side-tabs").is_some());
+        assert_eq!(opacity, 1.0);
+        assert!(page[1] > previous[1]);
+        rt.settle_all();
+        rt.frame(0.0);
+        assert_eq!(
+            rt.presented("settings-page-bot-access").unwrap().0,
+            previous
+        );
     }
 
     #[test]
