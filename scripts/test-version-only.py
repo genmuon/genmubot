@@ -42,7 +42,7 @@ class VersionOnly(unittest.TestCase):
         item = dict.fromkeys(bump.LANGUAGES, "Bug fix: resolved the issue.")
         for cjk in ("zh", "zh-Hant", "ja"):
             item[cjk] = "问题修复：修复了该问题。"
-        item["kind"] = "fix"
+        item["kind"] = "improvement"
         data["next"] = [item]
         self.notes.write_text(json.dumps(data, ensure_ascii=False))
         subprocess.check_output([sys.executable, "scripts/bump.py", "patch"], cwd=self.root)
@@ -88,6 +88,8 @@ class VersionOnly(unittest.TestCase):
             ("zh", ""),
             ("kind", ""),
             ("kind", "unknown"),
+            ("kind", "notice"),
+            ("kind", "fix"),
             ("en", ""),
             ("en", "Unprefixed casual sentence without a short title."),
         ):
