@@ -941,7 +941,10 @@ pub(crate) fn key_input(
     let edit = s.edit(key).secure();
     let bind = key.to_owned();
     let paste = bind.clone();
-    let field = rune::text_input(&edit, font(k, 13.0, 400.0).lh(18.0))
+    // Rune uses a fixed mask for multiline secrets. Give ordinary passwords a
+    // bullet per character and a movable caret, keeping pasted key blocks opaque.
+    let multiline = edit.text.contains(['\r', '\n']);
+    let mut field = rune::text_input(&edit, font(k, 13.0, 400.0).lh(18.0))
         .key("input")
         .w_full()
         .label(label)
@@ -956,14 +959,19 @@ pub(crate) fn key_input(
                 return false;
             }
             let edit = secure_edit(s, &paste);
-            let (start, end) = edit.range();
-            let len = edit.text.len();
-            edit.set_selection(if start == end { len } else { 0 }, len);
+            if multiline {
+                let (start, end) = edit.range();
+                let len = edit.text.len();
+                edit.set_selection(if start == end { len } else { 0 }, len);
+            }
             // Rune's default paste normalizes line endings before it inserts the text.
             edit.insert(text);
             true
         })
         .on_submit(submit);
+    if !multiline {
+        field = field.single_line();
+    }
     theme::well_state(
         k,
         col()
