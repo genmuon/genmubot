@@ -378,11 +378,6 @@ pub(super) fn select_tab(s: &mut State, tab: Tab) {
         .unwrap_or(Value::Null);
     match tab {
         Tab::Access => {
-            if found["team"]["role"] == "admin"
-                && let Some(org_path) = s.hooks.policy().team_org_path
-            {
-                s.dispatch(Action::ReadPanel(org_path.into()));
-            }
             if let Some(path) = crate::model::team_connectors_for(&found) {
                 s.bot_details.errors.remove(&path);
                 s.dispatch(Action::ReadPanel(path));

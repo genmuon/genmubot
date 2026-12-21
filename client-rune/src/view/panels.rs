@@ -75,7 +75,25 @@ pub(super) fn overlays(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
     } else if s.panel.as_deref() == Some("new-bot") {
         let mut layer = Vec::new();
         if team_bot(s) {
-            let _ = team_scope(s, k, Some(&mut layer));
+            if super::select_open(s, SCOPE) && !s.busy {
+                let choices = team_scope_choices(s);
+                let chosen = value(s, SCOPE, "");
+                let current = choices.iter().position(|(id, _)| *id == chosen);
+                let labels: Vec<_> = choices.iter().map(|(_, label)| label.clone()).collect();
+                layer.extend(super::select_menu(
+                    s,
+                    k,
+                    SCOPE,
+                    &tr("共享给"),
+                    &labels,
+                    current,
+                    HALF,
+                    move |s, index, _| {
+                        s.edits
+                            .insert(SCOPE.into(), TextEdit::new(&choices[index].0));
+                    },
+                ));
+            }
         } else {
             let _ = new_bot_group(s, k, Some(&mut layer));
             let _ = new_bot_approval(s, k, Some(&mut layer));
@@ -1574,6 +1592,7 @@ fn new_bot(s: &State, k: &Kit) -> El {
         purpose_field,
     ];
     let team = team_bot(s);
+    let scope = if team { selected_team_scope(s) } else { None };
     if team {
         let private = !s.edits.contains_key(SHUT);
         let start_private = s.edits.contains_key(START_PRIVATE);
@@ -1634,7 +1653,12 @@ fn new_bot(s: &State, k: &Kit) -> El {
                 ),
             ),
         ];
-        rows.push(team_scope(s, k, None));
+        rows.push(team_scope_field(
+            s,
+            k,
+            scope.as_ref().map_or("—", |(_, label)| label.as_str()),
+        ));
+        rows.extend(team_scope_retry(s, k));
         rows.push(list(k, switches));
     }
     let half = |label: &str, select: El| {
@@ -1682,6 +1706,7 @@ fn new_bot(s: &State, k: &Kit) -> El {
         locked
             || !s.ready
             || !s.new_bot_look.valid()
+            || (team && scope.is_none())
             || (!s.local_chats.has_picks() && name.trim().is_empty())
             || (value(s, "new-bot-group-id", "") == NEW_GROUP
                 && value(s, "new-bot-group-name", "").trim().is_empty())
@@ -1693,10 +1718,13 @@ fn new_bot(s: &State, k: &Kit) -> El {
             let emoji = "🤖".to_owned();
             if team_bot(s) {
                 if !name.is_empty() {
+                    let Some((department, _)) = selected_team_scope(s) else {
+                        return;
+                    };
                     let mut body = Value::Object(s.new_bot_look.changes(&Value::Null));
                     body["name"] = name.into();
                     body["avatar_emoji"] = emoji.into();
-                    body["department"] = scope_of(s).map_or(Value::Null, Value::from);
+                    body["department"] = (department != NOBODY).then_some(department).into();
                     if !purpose.is_empty() {
                         body["purpose"] = purpose.into();
                     }
@@ -2050,66 +2078,72 @@ fn team_bot(s: &State) -> bool {
     s.edits.contains_key(TEAM_BOT)
 }
 
-fn scope_of(s: &State) -> Option<String> {
-    Some(value(s, SCOPE, "")).filter(|scope| scope != NOBODY)
+pub fn refresh_team_scope(s: &mut State) {
+    if let Some(path) = s.hooks.policy().team_org_path
+        && s.bot_details.reading.insert(path.into())
+    {
+        s.bot_details.errors.remove(path);
+        s.dispatch(Action::ReadPanel(path.into()));
+    }
+}
+
+pub(super) fn team_scope_retry(s: &State, k: &Kit) -> Option<El> {
+    let path = s.hooks.policy().team_org_path?;
+    s.bot_details
+        .errors
+        .contains_key(path)
+        .then(|| small_action(k, "team-scope-retry", "重试", s.busy, refresh_team_scope))
+}
+
+fn selected_team_scope(s: &State) -> Option<(String, String)> {
+    let chosen = value(s, SCOPE, "");
+    team_scope_label(s, &chosen).map(|label| (chosen, label))
+}
+
+pub(super) fn team_scope_label(s: &State, scope: &str) -> Option<String> {
+    match scope {
+        "" => Some(tr("全公司")),
+        NOBODY => Some(tr("不共享")),
+        _ => team_scope_choices(s)
+            .into_iter()
+            .find(|(id, _)| id == scope)
+            .map(|(_, label)| label.trim_start().to_owned()),
+    }
 }
 
 pub(super) fn team_scope_choices(s: &State) -> Vec<(String, String)> {
-    let mut choices = vec![(String::new(), tr("全公司"))];
-    let departments = s
+    let company = tr("全公司");
+    let nobody = tr("不共享");
+    let mut choices = vec![(String::new(), company.clone())];
+    if let Some(org) = s
         .hooks
         .policy()
         .team_org_path
         .and_then(|path| s.panel_cache.get(path))
-        .and_then(|org| org["departments"].as_array());
-    choices.extend(
-        departments
-            .into_iter()
-            .flatten()
-            .filter_map(|d| Some((d["id"].as_str()?.to_owned(), d["name"].as_str()?.to_owned()))),
-    );
-    choices.push((NOBODY.to_owned(), tr("不共享")));
+    {
+        for (id, mut label) in s.hooks.decorators().department_choices(org) {
+            if id.is_empty() || id == NOBODY || label.trim().is_empty() {
+                continue;
+            }
+            if label.trim() == company || label.trim() == nobody {
+                label = format!("{} / {}", tr("部门"), label.trim());
+            }
+            choices.push((id, label));
+        }
+    }
+    choices.push((NOBODY.to_owned(), nobody));
     choices
 }
 
-fn team_scope(s: &State, k: &Kit, layer: Option<&mut Vec<El>>) -> El {
-    let choices = team_scope_choices(s);
-    let labels: Vec<_> = choices.iter().map(|(_, label)| label.clone()).collect();
-    let chosen = value(s, SCOPE, "");
-    let current = choices
-        .iter()
-        .position(|(id, _)| *id == chosen)
-        .unwrap_or(0);
-    let shown = labels[current].clone();
-    let key = "new-bot-team-scope";
-    let open = super::select_open(s, key);
-    if let Some(layer) = layer {
-        if open && !s.busy {
-            layer.extend(super::select_menu(
-                s,
-                k,
-                key,
-                &tr("共享给"),
-                &labels,
-                Some(current),
-                HALF,
-                move |s, index, _| {
-                    if let Some((id, _)) = choices.get(index) {
-                        s.edits.insert(SCOPE.into(), TextEdit::new(id));
-                    }
-                },
-            ));
-        }
-        return el();
-    }
+fn team_scope_field(s: &State, k: &Kit, shown: &str) -> El {
     let field = super::select_field(
         k,
         "new-bot-team-scope-trigger",
         &tr("共享给"),
-        &shown,
-        open,
+        shown,
+        super::select_open(s, SCOPE),
         s.busy,
-        move |s| super::toggle_select(s, key),
+        |s| super::toggle_select(s, SCOPE),
     );
     col()
         .w_full()
@@ -2532,6 +2566,16 @@ mod tests {
             tap(&mut rt, "option0");
             assert!(!crate::view::select_open(&rt.state, key));
         }
+    }
+
+    #[test]
+    fn unavailable_department_is_never_the_company_scope() {
+        let mut s = State::default();
+        assert_eq!(selected_team_scope(&s).unwrap().0, "");
+        s.edits.insert(SCOPE.into(), TextEdit::new("removed"));
+        assert!(selected_team_scope(&s).is_none());
+        s.edits.insert(SCOPE.into(), TextEdit::new(NOBODY));
+        assert_eq!(selected_team_scope(&s).unwrap().0, NOBODY);
     }
 
     #[test]
