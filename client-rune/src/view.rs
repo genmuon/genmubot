@@ -2483,6 +2483,7 @@ fn menu_layer(
             let (list, label) = nav.extension_menu(s, k, kind, menu)?;
             (list, nav.extension_menu_trigger(s, kind, menu), label)
         }
+        "bot-add" => (sidebar::add_menu(s), Some("new-bot".to_owned()), "新建"),
         sidebar::OWNER_MENU => (
             sidebar::owner_menu(s, k),
             Some("settings-entry".to_owned()),
@@ -2695,6 +2696,7 @@ fn menu_layer(
         surface.absolute(x, y).size(w, h).transition(sheet_motion())
     } else if let Some(key) = named {
         let end = key.starts_with("island-more-")
+            || matches!(key, "new-bot" | space::ADD)
             || ext_menu.is_some_and(|(kind, _)| {
                 kind != crate::hooks::ExtensionMenuKind::TeamSwitcher || cfg!(windows)
             })

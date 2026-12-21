@@ -360,7 +360,7 @@ pub(super) fn menu_pane(s: &State) -> Option<&str> {
         Some(connector_widget::MENU | connector_widget::TEAM_MENU) => {
             connector_widget::menu_widget(s)
         }
-        Some("bot-menu") => Some(island_dock::BOT),
+        Some("bot-menu" | "bot-add") => Some(island_dock::BOT),
         Some(space::ADD | space::CRUMBS | space::MENU) => Some(space::BOOKMARK),
         Some(mail::FOLDERS_MENU) => s.mail.current.as_deref(),
         Some(context_menu::PANEL) => match &s.context_menu {

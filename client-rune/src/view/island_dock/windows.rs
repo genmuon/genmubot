@@ -1102,6 +1102,7 @@ fn view(s: &State, cx: &mut rune::Cx<State>) -> El {
         .key("widget-window")
         .w_full()
         .h_full()
+        .hover_group()
         .clip_rounded(crate::theme::corner(s, 5))
         .fill(k.c.page);
     let (width, height) = cx.window_size();
@@ -1302,6 +1303,7 @@ fn compact_view(s: &State, k: &Kit, id: &str, mode: Mode) -> El {
         }
     };
     let face = face
+        .w_full()
         .child(
             text(title)
                 .key("widget-name")
@@ -1317,11 +1319,17 @@ fn compact_view(s: &State, k: &Kit, id: &str, mode: Mode) -> El {
                 .and_then(|kind| super::super::connector_widget::team_icon(kind, k)),
         )
         .children(shelf_badge(s, id, k, true))
-        .pr(6.0);
-    let line = row()
+        .pr(12.0);
+    let actions = row()
+        .key("widget-island-actions")
+        .pin(None, Some(8.0), Some(8.0), None)
+        .gap(2.0)
         .center_y()
-        .size(mode.size().0, ISLAND)
-        .child(movable(face, id))
+        .pl(6.0)
+        .radius(ISLAND / 2.0)
+        .fill(crate::theme::sheet(s, k))
+        .group_opacity(0.0, 1.0)
+        .group_focus_within("widget-island-pill")
         .child(super::super::icon_key::round_icon_key_tx(
             "widget-compact-dock",
             tr("放回侧边栏"),
@@ -1339,8 +1347,14 @@ fn compact_view(s: &State, k: &Kit, id: &str, mode: Mode) -> El {
             k,
             Default::default(),
             shrink,
-        ))
-        .pr(8.0);
+        ));
+    let line = row()
+        .key("widget-island-pill")
+        .hover_group()
+        .center_y()
+        .size(mode.size().0, ISLAND)
+        .child(movable(face, id))
+        .child(actions);
     island_surface(line, s, k)
 }
 
@@ -2031,9 +2045,10 @@ mod tests {
             let key = rt.state.island_dock.window(id).unwrap().key().to_owned();
             rt.with_window(&key, |w| {
                 w.frame(0.0);
-                assert!(w.find(&format!("island-refresh-{id}")).is_some());
+                assert!(w.find(&format!("island-refresh-{id}")).is_none());
                 assert!(w.find(&format!("island-repositories-{id}")).is_none());
                 press(w, &format!("island-more-{id}"));
+                assert!(w.find(&format!("island-refresh-{id}")).is_some());
                 assert!(w.find("widget-dock").is_some());
                 assert_eq!(w.find("island-delete").is_some(), id == personal);
                 assert!(w.find("widget-island").is_some());
@@ -2097,53 +2112,48 @@ mod tests {
     #[test]
     fn detached_header_actions_match_their_siblings_in_size_and_corner_radius() {
         use crate::{fixtures, view::space};
-        for (setup, id, sibling, minimize) in [
+        for (setup, id, primaries, minimize) in [
             (
                 fixtures::calendar_widget as fn(&mut State),
                 "fixture-calendar",
-                "island-refresh-fixture-calendar",
+                &[][..],
                 "island-minimize-fixture-calendar",
             ),
             (
                 fixtures::notion_widget,
                 "fixture-notion",
-                "island-refresh-fixture-notion",
+                &[][..],
                 "island-minimize-fixture-notion",
             ),
-            (
-                fixtures::shelf,
-                USAGE,
-                "usage-page-storage",
-                "usage-minimize",
-            ),
+            (fixtures::shelf, USAGE, &[][..], "usage-minimize"),
             (
                 fixtures::widgets,
                 "fixture-widget",
-                "island-refresh-fixture-widget",
+                &[][..],
                 "island-minimize-fixture-widget",
             ),
             (
                 fixtures::github_widget,
                 "fixture-github",
-                "island-refresh-fixture-github",
+                &[][..],
                 "island-minimize-fixture-github",
             ),
             (
                 fixtures::mail_inbox,
                 "fixture-mail",
-                "mail-write",
+                &["mail-write"][..],
                 "mail-minimize",
             ),
             (
                 |s| fixtures::space(s, "mine"),
                 space::BOOKMARK,
-                "space-search",
+                &["space-search", space::ADD][..],
                 "space-minimize",
             ),
             (
                 fixtures::bot_list,
                 BOT,
-                "sidebar-search",
+                &["sidebar-search", "new-bot"][..],
                 "sidebar-minimize",
             ),
         ] {
@@ -2152,13 +2162,12 @@ mod tests {
                 w.frame(0.);
                 w.settle_all();
                 w.frame(0.);
-                let shape = |key: &str| {
+                let painted_face = |w: &rune::Runtime<State>, key: &str| {
                     let [x, y, width, height] = w
                         .presented(key)
                         .unwrap_or_else(|| panic!("missing {key}"))
                         .0;
-                    let face = w
-                        .instances
+                    w.instances
                         .iter()
                         .find(|i| {
                             i.params[1] != rune::render::KIND_GLYPH
@@ -2167,35 +2176,58 @@ mod tests {
                                     .zip([x, y, width, height])
                                     .all(|(a, b)| (a - b).abs() < 0.5)
                         })
-                        .unwrap_or_else(|| panic!("missing face for {key}"));
-                    (width, height, face.radii)
+                        .map(|face| (width, height, face.radii))
                 };
-                let expected = shape(sibling);
-                assert_eq!(expected.0, expected.1, "{sibling}");
-                assert_eq!(expected.2, [crate::theme::radius::MD; 4], "{sibling}");
                 let more = format!("island-more-{id}");
-                assert_eq!(expected.0, 28.);
+                let expected = (28., 28., [crate::theme::radius::MD; 4]);
                 assert!(w.find(&format!("island-dock-{id}")).is_none());
-                for button in [more.as_str(), minimize] {
-                    assert_eq!(shape(button), expected, "{id} {button}");
+                assert!(w.find(&format!("island-chrome-{id}")).is_some());
+                // At rest, primary creation/search actions stay painted while window chrome is hidden.
+                for &primary in primaries {
+                    assert_eq!(painted_face(w, primary), Some(expected), "{id} {primary}");
                 }
-                let [mut x, y, ..] = w.presented(sibling).unwrap().0;
-                for key in [more.as_str(), minimize] {
-                    let [left, top, ..] = w.presented(key).unwrap().0;
-                    assert_eq!((left - x, top), (expected.0 + 2., y), "{id}: {key}");
+                for chrome in [more.as_str(), minimize] {
+                    assert_eq!(painted_face(w, chrome), None, "{id} {chrome} at rest");
+                }
+                w.pointer_move(60., 60.);
+                w.frame(0.);
+                w.settle_all();
+                w.frame(0.);
+                let shape = |key: &str| {
+                    painted_face(w, key).unwrap_or_else(|| panic!("missing face for {key}"))
+                };
+                if id == USAGE {
+                    assert!(
+                        w.find("usage-page-usage").is_some()
+                            && w.find("usage-page-storage").is_some()
+                    );
+                }
+                let mut chain: Vec<&str> = primaries.to_vec();
+                chain.push(more.as_str());
+                chain.push(minimize);
+                let [mut x, y, ..] = w.presented(chain[0]).unwrap().0;
+                assert_eq!(shape(chain[0]), expected, "{id} {}", chain[0]);
+                for &button in &chain[1..] {
+                    assert_eq!(shape(button), expected, "{id} {button}");
+                    let [left, top, ..] = w.presented(button).unwrap().0;
+                    assert_eq!((left - x, top), (expected.0 + 2., y), "{id}: {button}");
                     x = left;
                 }
                 for hidden in [
                     "widget-dock",
-                    "new-bot",
                     "mail-assistant",
                     "mail-refresh",
-                    space::ADD,
                     "space-recent",
                     "island-repositories-fixture-github",
+                    "island-refresh-fixture-calendar",
+                    "island-refresh-fixture-notion",
+                    "island-refresh-fixture-widget",
+                    "island-refresh-fixture-github",
                 ] {
                     assert!(w.find(hidden).is_none(), "{id} {hidden}");
                 }
+                assert_eq!(w.find("new-bot").is_some(), id == BOT, "{id}");
+                assert_eq!(w.find(space::ADD).is_some(), id == space::BOOKMARK, "{id}");
                 press(w, &more);
                 for key in ["widget-dock", "widget-island"] {
                     assert_eq!(
@@ -2211,18 +2243,23 @@ mod tests {
                     assert!(w.find(key).is_none(), "{id}: {key}");
                 }
                 match id {
-                    BOT => assert!(w.find("bot-add-new").is_some()),
-                    space::BOOKMARK => assert!(w.find(space::ADD).is_some()),
+                    BOT => assert!(w.find("bot-add-new").is_none()),
+                    space::BOOKMARK => assert!(w.find("space-new-folder").is_none()),
                     "fixture-mail" => {
                         assert!(w.find("mail-assistant").is_some());
                         assert!(w.find("mail-refresh").is_some());
                     }
                     "fixture-github" => {
-                        assert!(w.find("island-repositories-fixture-github").is_some())
+                        assert!(w.find("island-refresh-fixture-github").is_some());
+                        assert!(w.find("island-repositories-fixture-github").is_some());
                     }
-                    "fixture-widget" => assert!(w.find("island-ask").is_some()),
+                    "fixture-widget" => {
+                        assert!(w.find("island-refresh-fixture-widget").is_some());
+                        assert!(w.find("island-ask").is_some());
+                    }
                     "fixture-notion" | "fixture-calendar" => {
-                        assert!(w.find("island-rename").is_some())
+                        assert!(w.find(&format!("island-refresh-{id}")).is_some());
+                        assert!(w.find("island-rename").is_some());
                     }
                     USAGE => assert!(w.find("island-rename").is_none()),
                     _ => unreachable!(),
@@ -2296,11 +2333,13 @@ mod tests {
         for folder in ["", "mine"] {
             let (mut rt, space) = opened(|s| fixtures::space(s, folder), space::BOOKMARK);
             rt.with_window(&space, |w| {
-                press(w, "island-more-space");
+                w.frame(0.);
                 assert_eq!(w.find(space::ADD).is_some(), folder == "mine");
                 assert!(w.find("space-recent").is_none());
+                press(w, "island-more-space");
+                assert!(w.find("widget-dock").is_some() && w.find("widget-island").is_some());
+                press(w, "island-more-space");
                 if folder.is_empty() {
-                    press(w, "island-more-space");
                     press(w, "space-item-recent");
                     assert!(w.state.panel.is_none());
                 } else {
@@ -2774,7 +2813,7 @@ mod tests {
         assert!(rt.find("bot-menu-pin").is_none());
         rt.state.panel = None;
         rt.with_window(&key, |w| {
-            press(w, &format!("island-more-{BOT}"));
+            press(w, "new-bot");
             assert!(w.find("bot-add-new").is_some());
         })
         .unwrap();

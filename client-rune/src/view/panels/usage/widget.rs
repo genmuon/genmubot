@@ -1,7 +1,7 @@
 //! The usage bookmark, its glance and its full pane share the edge's selected computer.
 use super::*;
 use crate::view::{
-    icon_button, icons,
+    icons,
     island_dock::{self, USAGE},
     parts,
 };
@@ -159,36 +159,32 @@ fn computer_key(s: &State, k: &Kit, name: Option<String>, width: f32) -> Option<
 }
 
 pub(in crate::view) fn widget(s: &State, k: &Kit, [width, _]: [f32; 2]) -> El {
-    let storage = storage_shown(s) && s.usage.storage;
+    let tabs = page_tabs(s, k, width);
     let header = island_dock::header("usage-widget-header")
         .children(island_dock::heading_mark(s, k, USAGE))
-        .child(
-            text(tr(if storage { "存储" } else { "用量" }))
+        .child(if let Some(tabs) = tabs {
+            row().grow(1.).min_w(0.).center_y().child(tabs)
+        } else {
+            text(tr("用量"))
                 .role("heading")
                 .font(font(k, 15., 600.))
                 .color(k.c.text_base)
                 .max_lines(1)
                 .grow(1.)
                 .min_w(0.)
-                .truncate(),
-        )
-        .children(scan_status(s, k, true))
-        .children(storage_shown(s).then(|| {
-            let (key, label, icon) = if storage {
-                ("usage-page-usage", "用量", &icons::CHART_COLUMN)
-            } else {
-                ("usage-page-storage", "存储", &icons::PIE_CHART)
-            };
-            icon_button(
-                key,
-                tr(label),
-                icon,
-                island_dock::key_size(s, USAGE),
-                k,
-                move |s| s.show_usage_storage(!storage),
-            )
-        }));
-    let header = island_dock::header_actions(s, k, USAGE, header, "usage-minimize", |_| {});
+                .truncate()
+        })
+        .children(scan_status(s, k, true));
+    let header = island_dock::header_actions(
+        s,
+        k,
+        USAGE,
+        "usage-widget-header",
+        header,
+        None,
+        "usage-minimize",
+        |_| {},
+    );
     let inner = (width - 24.).max(1.);
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     let (board, computer) = {

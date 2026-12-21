@@ -491,7 +491,10 @@ pub(super) fn panels(s: &State, k: &Kit, narrow: bool, phone_size: [f32; 2]) -> 
                     crate::theme::surface(content, s, k, glass)
                 }
             };
-            let cell = col().key(format!("island-pane-{id}")).min_h(MIN_HEIGHT);
+            let cell = col()
+                .key(format!("island-pane-{id}"))
+                .min_h(MIN_HEIGHT)
+                .hover_group();
             let cell = if let Some(height) = pane_height {
                 cell.h(height).child(pane)
             } else {
@@ -1141,61 +1144,85 @@ pub(super) fn more_anchor(id: &str) -> String {
     format!("island-more-{id}")
 }
 
+fn has_header_menu(s: &State, id: &str) -> bool {
+    detached(s, id) || island(s, id).is_some_and(|item| !super::connector_widget::read_only(item))
+}
+
+fn header_menu_open_for(s: &State, id: &str) -> bool {
+    (s.panel.as_deref() == Some(MENU) && menu_widget(s) == Some(id))
+        || (matches!(
+            s.panel.as_deref(),
+            Some(super::connector_widget::MENU | super::connector_widget::TEAM_MENU)
+        ) && super::connector_widget::menu_widget(s) == Some(id))
+        || (id == BOT && s.panel.as_deref() == Some("bot-add"))
+        || (id == SPACE && s.panel.as_deref() == Some(super::space::ADD))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn header_actions(
     s: &State,
     k: &Kit,
     id: &str,
+    header_key: &str,
     mut head: El,
+    extra_chrome: Option<El>,
     minimize_key: impl Into<String>,
     before_minimize: impl Fn(&mut State) + 'static,
 ) -> El {
     let desktop = detached(s, id);
     let size = key_size(s, id);
-    let has_menu = desktop
-        || (!narrow(s) && windows::allowed(s, id))
-        || match id {
-            USAGE => false,
-            SPACE => super::space::has_header_actions(s),
-            BOT => true,
-            _ => island(s, id)
-                .is_some_and(|item| !super::connector_widget::read_only(item) || narrow(s)),
-        };
-    if has_menu {
-        let key = more_anchor(id);
-        s.motion.mark_mounted_anchor(&key);
-        let target = id.to_owned();
-        head = head.child(icon_button(
-            key,
-            tr("更多操作"),
-            &icons::DOTS,
-            size,
-            k,
-            move |s| open_header_menu(s, &target),
-        ));
+    let has_menu = has_header_menu(s, id);
+    let can_context_menu = has_menu || (!narrow(s) && windows::allowed(s, id));
+    if can_context_menu {
         let target = id.to_owned();
         head = head.on_secondary_press(move |s: &mut State, at, _| {
             open_header_menu(s, &target);
             s.menu_at = Some([at.x, at.y]);
         });
     }
-    if desktop || id != BOT || !narrow(s) {
-        let target = id.to_owned();
-        head = head.child(super::icon_key::icon_key_tx(
-            minimize_key,
-            tr("最小化"),
-            &icons::MINIMIZE2,
-            size,
-            k,
-            super::icon_key::Look::default().disabled(!desktop && s.mail.busy_for(id)),
-            move |s, tx| {
-                if desktop {
-                    windows::shrink(s, tx);
-                } else {
-                    before_minimize(s);
-                    minimize(s, &target);
-                }
-            },
-        ));
+    let show_minimize = desktop || id != BOT || !narrow(s);
+    if has_menu || show_minimize || extra_chrome.is_some() {
+        let keep_chrome = narrow(s) || header_menu_open_for(s, id);
+        let mut chrome = row()
+            .key(format!("island-chrome-{id}"))
+            .center_y()
+            .gap(2.)
+            .group_opacity(if keep_chrome { 1.0 } else { 0.0 }, 1.0)
+            .group_focus_within(header_key)
+            .children(extra_chrome);
+        if has_menu {
+            let key = more_anchor(id);
+            s.motion.mark_mounted_anchor(&key);
+            let target = id.to_owned();
+            chrome = chrome.child(icon_button(
+                key,
+                tr("更多操作"),
+                &icons::DOTS,
+                size,
+                k,
+                move |s| open_header_menu(s, &target),
+            ));
+        }
+        if show_minimize {
+            let target = id.to_owned();
+            chrome = chrome.child(super::icon_key::icon_key_tx(
+                minimize_key,
+                tr("最小化"),
+                &icons::MINIMIZE2,
+                size,
+                k,
+                super::icon_key::Look::default().disabled(!desktop && s.mail.busy_for(id)),
+                move |s, tx| {
+                    if desktop {
+                        windows::shrink(s, tx);
+                    } else {
+                        before_minimize(s);
+                        minimize(s, &target);
+                    }
+                },
+            ));
+        }
+        head = head.child(chrome);
     }
     drag_header(s, head, id)
 }
@@ -1255,7 +1282,7 @@ pub(super) fn menu_trigger(s: &State) -> Option<String> {
             id,
             from_header: true,
             ..
-        }) => Some(more_anchor(id)),
+        }) => has_header_menu(s, id).then(|| more_anchor(id)),
         Some(Popup::Bookmark { id, .. }) if pinned_space(s, id) => Some("space-entry".into()),
         Some(Popup::Bookmark { id, .. }) if pinned_usage(s, id) => Some("usage-entry".into()),
         Some(Popup::Bookmark { id, .. }) if id == BOT => Some("sidebar-restore".into()),
@@ -1317,13 +1344,8 @@ pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
                 }),
         )
     };
-    if from_header {
-        match id.as_str() {
-            BOT => return Some(super::sidebar::add_menu(s).group(window)),
-            SPACE => return Some(super::space::header_menu(s).group(window)),
-            USAGE => return Some(window),
-            _ => {}
-        }
+    if from_header && matches!(id.as_str(), BOT | SPACE | USAGE) {
+        return Some(window);
     }
     if id == BOT {
         let mut list = super::menu::Menu::new(256.0);
@@ -1365,14 +1387,14 @@ pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
     // Fit the longest localized action at maximum text size. The menu still measures
     // its rows and only grows to this limit when needed.
     let mut list = super::menu::Menu::new(368.0);
-    if compact && let Some(kind) = super::connector_widget::kind(item) {
+    if from_header && let Some(kind) = super::connector_widget::kind(item) {
         list = list
             .item(format!("island-refresh-{id}"), tr("刷新"), move |s| {
                 super::panels::close(s);
                 super::connector_widget::manual_refresh(s, kind);
             })
             .disabled(!s.ready);
-    } else if compact && let Some(enabled) = super::widget::refresh_enabled(s, id) {
+    } else if from_header && let Some(enabled) = super::widget::refresh_enabled(s, id) {
         list = list
             .item(
                 format!("island-refresh-{id}"),
@@ -5322,6 +5344,7 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.find(&format!("island-delete-{ID}")).is_none());
         assert!(rt.find(&format!("island-repositories-{ID}")).is_none());
+        assert!(rt.find(&format!("island-more-{ID}")).is_none());
         assert!(rt.find(&format!("island-refresh-{ID}")).is_some());
         assert!(rt.find(&format!("island-minimize-{ID}")).is_some());
 

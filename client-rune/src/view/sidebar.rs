@@ -632,6 +632,7 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
         .then(|| s.hooks.navigation().team_switcher_trigger(s, k, true))
         .flatten();
     let key_size = island_dock::key_size(s, BOT);
+    s.motion.mark_mounted_anchor("new-bot");
     let head = island_dock::header("bot-panel-header")
         .child(
             row()
@@ -659,8 +660,29 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
                 },
             )
             .size(key_size, key_size),
+        )
+        .child(
+            icon_button("new-bot", tr("新建"), &icons::PLUS, key_size, k, |s| {
+                if s.panel.as_deref() == Some("bot-add") {
+                    panels::close(s);
+                } else {
+                    s.menu_at = None;
+                    open_panel(s, "bot-add", None);
+                }
+            })
+            .size(key_size, key_size)
+            .label(tr("新建")),
         );
-    let head = island_dock::header_actions(s, k, BOT, head, "sidebar-minimize", |_| {});
+    let head = island_dock::header_actions(
+        s,
+        k,
+        BOT,
+        "bot-panel-header",
+        head,
+        None,
+        "sidebar-minimize",
+        |_| {},
+    );
     let mut bot_panel = col().key("bot-panel").grow(1.0).min_h(0.0).child(head);
     if narrow
         && s.selected.is_none()

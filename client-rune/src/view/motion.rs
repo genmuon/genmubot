@@ -140,7 +140,7 @@ impl MotionState {
         self.anchors.borrow().rects.get(key).copied()
     }
     /// Marks `key` as mounted in the current view commit so bounded eviction never drops live
-    /// chrome triggers (e.g. `settings-entry`, `island-more-bots`, `composer`) while unmounted scroll rows
+    /// chrome triggers (e.g. `settings-entry`, `new-bot`, `composer`) while unmounted scroll rows
     /// churn past `MAX_ANCHORS`.
     pub fn mark_mounted_anchor(&self, key: &str) {
         let commit = rune::commit_generation();
@@ -449,7 +449,7 @@ pub(super) fn anchored_overlay(
         .map(str::to_owned)
         .or_else(|| match panel {
             "bot-menu" => s.bot_menu.bot.as_ref().map(|id| format!("bot-{id}")),
-            "new-bot" => Some(super::island_dock::more_anchor(super::island_dock::BOT)),
+            "new-bot" => Some("new-bot".to_owned()),
             "settings"
             | "appearance"
             | "providers"

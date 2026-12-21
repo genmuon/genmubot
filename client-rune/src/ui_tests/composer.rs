@@ -174,7 +174,7 @@ fn creating_a_room_requires_two_eligible_bots_and_preserves_their_order() {
         json!({"id":"room","name":"已有群","members":["alpha","beta"]}),
     ]);
     let mut rt = runtime(s, (1180.0, 800.0));
-    rt.clicks(&["island-more-bots", "bot-add-room"]);
+    rt.clicks(&["new-bot", "bot-add-room"]);
     rt.hidden(&[
         "room-member-hidden",
         "room-member-special",
@@ -215,7 +215,7 @@ fn the_room_title_edits_members_without_replacing_the_room_name() {
 fn room_dialog_selects_and_saves_speaking_mode_on_create_and_edit() {
     // Creating a room with a chosen speaking mode dispatches SaveRoom with mode & mode_changed.
     let mut rt = runtime(state(), (1180.0, 800.0));
-    rt.clicks(&["island-more-bots", "bot-add-room"]);
+    rt.clicks(&["new-bot", "bot-add-room"]);
     assert!(
         rt.has("room-mode-auto")
             && rt.has("room-mode-mentions_only")

@@ -1000,7 +1000,16 @@ fn head(s: &View<'_>, k: &Kit, id: &str) -> El {
             },
         ));
     }
-    super::island_dock::header_actions(s, k, id, head, "mail-minimize", s.action(|s| s.mail.hide()))
+    super::island_dock::header_actions(
+        s,
+        k,
+        id,
+        "mail-widget-header",
+        head,
+        None,
+        "mail-minimize",
+        s.action(|s| s.mail.hide()),
+    )
 }
 
 fn panel_body(s: &View<'_>, k: &Kit) -> El {

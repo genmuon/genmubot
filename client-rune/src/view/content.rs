@@ -297,8 +297,6 @@ fn pane(s: &State, k: &Kit, placement: Option<(&str, [f32; 2])>) -> El {
     let widget = placement.map(|(id, _)| id);
     let item = widget.and_then(|id| super::island_dock::island(s, id));
     let answer = item.is_some_and(|item| item["kind"] == "reply");
-    let compact = widget
-        .is_some_and(|id| super::island_dock::narrow(s) && !super::island_dock::detached(s, id));
     let title = match widget {
         Some(_) => item
             .and_then(super::connector_widget::name)
@@ -393,27 +391,32 @@ fn pane(s: &State, k: &Kit, placement: Option<(&str, [f32; 2])>) -> El {
                 .child(super::reader::title(s, k, "content-title", title))
                 .children(line_badge)
         }
-    }
-    .children(
-        widget
-            .filter(|_| !compact)
-            .zip(connector)
-            .map(|(id, kind)| super::connector_widget::refresh_key(s, k, id, kind)),
-    )
-    .children(
-        widget
-            .filter(|_| !compact && !answer && connector.is_none())
-            .and_then(|id| super::widget::refresh_key(s, k, id)),
-    );
+    };
     let header = match widget {
-        Some(id) => super::island_dock::header_actions(
-            s,
-            k,
-            id,
-            header,
-            format!("island-minimize-{id}"),
-            |_| {},
-        ),
+        Some(id) => {
+            let read_only_refresh = (item.is_some_and(super::connector_widget::read_only)
+                && !super::island_dock::detached(s, id))
+            .then(|| {
+                connector
+                    .map(|kind| super::connector_widget::refresh_key(s, k, id, kind))
+                    .or_else(|| {
+                        (!answer)
+                            .then(|| super::widget::refresh_key(s, k, id))
+                            .flatten()
+                    })
+            })
+            .flatten();
+            super::island_dock::header_actions(
+                s,
+                k,
+                id,
+                "content-header",
+                header,
+                read_only_refresh,
+                format!("island-minimize-{id}"),
+                |_| {},
+            )
+        }
         None => super::reader::head(
             k,
             header
@@ -674,7 +677,7 @@ mod tests {
                 rt.frame(0.0);
                 let elements = rt.elements();
                 for key in keys {
-                    let tucked = side == 32.0 && !matches!(*key, "more" | "minimize");
+                    let tucked = !matches!(*key, "more" | "minimize");
                     let key = format!("island-{key}-{id}");
                     if tucked {
                         assert!(rt.find(&key).is_none(), "{key} at {size:?}");
@@ -696,6 +699,10 @@ mod tests {
                 rt.frame(0.);
                 rt.settle_all();
                 rt.frame(0.);
+                assert!(
+                    rt.find(&format!("island-refresh-{id}")).is_some(),
+                    "{id} at {size:?}"
+                );
                 assert!(rt.find("island-delete").is_some(), "{id} at {size:?}");
                 let key = if id == "fixture-widget" {
                     "island-ask"

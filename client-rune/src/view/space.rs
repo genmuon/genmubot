@@ -1937,46 +1937,22 @@ fn find(s: &mut State) {
     }
 }
 
-fn open_add(s: &mut State) {
-    s.space.close_menus();
-    s.panel = Some(ADD.into());
-    s.menu_at = None;
+fn toggle_add(s: &mut State) {
+    if s.panel.as_deref() == Some(ADD) {
+        super::panels::close(s);
+    } else {
+        s.space.close_menus();
+        s.panel = Some(ADD.into());
+        s.menu_at = None;
+    }
 }
 
 fn show_recent(s: &State) -> bool {
     let space = &s.space;
-    // Keep the phone's only menu item and its anchor until the open menu closes.
-    let open =
-        super::island_dock::narrow(s) && super::island_dock::menu_widget(s) == Some(BOOKMARK);
     space.inside().is_none()
         && space.trail.is_empty()
-        && (open
-            || space.search.is_some()
+        && (space.search.is_some()
             || !matches!(space.listings.get(""), Some(Ok((items, _))) if !items.is_empty() || space.company == Some(true)))
-}
-
-pub(super) fn has_header_actions(s: &State) -> bool {
-    show_recent(s) || s.space.can_add()
-}
-
-pub(super) fn header_menu(s: &State) -> super::menu::Menu {
-    let mut menu = super::menu::Menu::new(200.);
-    if show_recent(s) {
-        menu = menu.item("space-recent", tr("最近"), |s| {
-            super::panels::close(s);
-            open_recent(s);
-        });
-    }
-    if s.space.can_add() {
-        menu = menu
-            .item(ADD, tr("新建"), |s| {
-                super::panels::close(s);
-                open_add(s);
-            })
-            .trailing(&icons::CHEVRON_RIGHT)
-            .disabled(!s.ready || s.space.busy());
-    }
-    menu
 }
 
 pub(super) fn pane(s: &State, k: &Kit) -> El {
@@ -2008,26 +1984,55 @@ pub(super) fn pane(s: &State, k: &Kit) -> El {
             back,
         ));
     }
+    let key_size = super::island_dock::key_size(s, BOOKMARK);
     header = header
         .child(if inside.is_none() && deep {
             crumbs(s, k, name)
         } else {
             heading(k, "space-title", name, deep)
         })
+        .children(show_recent(s).then(|| {
+            icon_button(
+                "space-recent",
+                tr("最近"),
+                &icons::CLOCK,
+                key_size,
+                k,
+                open_recent,
+            )
+        }))
         .children(inside.is_none().then(|| {
             icon_button(
                 "space-search",
                 tr("搜索"),
                 &icons::SEARCH,
-                super::island_dock::key_size(s, BOOKMARK),
+                key_size,
                 k,
                 toggle_search,
             )
+        }))
+        .children(writable.then(|| {
+            s.motion.mark_mounted_anchor(ADD);
+            icon_button_off(
+                ADD,
+                tr("新建"),
+                &icons::PLUS,
+                key_size,
+                k,
+                !s.ready || space.busy(),
+                toggle_add,
+            )
         }));
-    let header =
-        super::island_dock::header_actions(s, k, BOOKMARK, header, "space-minimize", |s| {
-            s.space.exit_selection()
-        });
+    let header = super::island_dock::header_actions(
+        s,
+        k,
+        BOOKMARK,
+        "space-header",
+        header,
+        None,
+        "space-minimize",
+        |s| s.space.exit_selection(),
+    );
     let mut body = col()
         .key("space-body")
         .w_full()
@@ -3180,7 +3185,7 @@ fn open_menu(s: &mut State, item: &Value, at: Option<rune::PointerPress>) {
 
 pub(super) fn menu_anchor(s: &State, panel: &str) -> Option<String> {
     if panel == ADD {
-        return Some(super::island_dock::more_anchor(BOOKMARK));
+        return Some(ADD.to_owned());
     }
     if panel == CRUMBS {
         return Some(panel.to_owned());
