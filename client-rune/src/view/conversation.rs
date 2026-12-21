@@ -567,17 +567,17 @@ pub(super) fn chat(
         let has_thinking = !s.thinking.is_empty() || (has_optimistic && !s.is_room_selected());
         let base_len = s.messages.len();
         let total_rows = base_len + usize::from(has_optimistic) + usize::from(has_thinking);
+        let mut messages = super::virtual_column();
+        if s.chat_away {
+            // Keep the initial bottom-pinned mount budgeted. While reading history,
+            // refill a short margin in one pass to bound the work per scroll.
+            messages = messages
+                .virtual_overscan(0.05, 0.025)
+                .virtual_fill(rune::VirtualFill::Eager);
+        }
         scroll = scroll.child(
-            super::virtual_column()
+            messages
                 .key("messages")
-                // Refill the bounded overscan in one pass while reading history.
-                // Pacing variable-height replies one row at a time forces repeated
-                // window commits. Keep the initial bottom-pinned mount budgeted.
-                .virtual_fill(if s.chat_away {
-                    rune::VirtualFill::Eager
-                } else {
-                    rune::VirtualFill::Budgeted
-                })
                 // A row anchor survives changes in earlier replies' heights.
                 .on_mount(|s: &mut State, tx| {
                     if let Some((row, at)) = s.chat_positions.remove(&s.draft_key())
