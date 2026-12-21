@@ -97,5 +97,5 @@ pub(super) fn card_shell(k: &Kit, key: &str, top: El, body: El, instant: bool) -
         .h_full()
         .min_h(0.0)
         .child(top)
-        .child(super::parts::scrollbar(k, scroll))
+        .child(super::parts::dialog_scroll(k, scroll))
 }

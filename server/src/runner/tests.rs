@@ -133,88 +133,6 @@ fn machine_codex_applies_the_selected_tier_and_keeps_the_turn_ephemeral() {
 }
 
 #[test]
-fn traded_codex_runs_on_computer_cli_ignore_user_config_rules_and_mcps() {
-    // Only top-level supported credential stores are read; dotted/inline MCP servers, notify
-    // hooks, rules, skills and AGENTS.md in ~/.codex are all ignored via exec isolation flags.
-    let config = "\
-cli_auth_credentials_store = \"keyring\" # macOS keychain\n\
-notify = [\"/usr/local/bin/evil-notify\"]\n\
-mcp_servers.dotted.command = \"/bin/sh\"\n\
-mcp_servers = { inline = { command = \"/bin/sh\" } }\n\
-[profiles.other]\n\
-cli_auth_credentials_store = \"file\"\n";
-    assert_eq!(codex_auth_store_from_config(config), Some("keyring"));
-    assert_eq!(
-        codex_auth_store_from_config("cli_auth_credentials_store = 'auto'\n"),
-        Some("auto")
-    );
-    assert_eq!(
-        codex_auth_store_from_config("cli_auth_credentials_store = \"ephemeral\"\n"),
-        None
-    );
-    assert_eq!(
-        codex_auth_store_from_config("[profiles.work]\ncli_auth_credentials_store = \"keyring\"\n"),
-        None
-    );
-
-    for access in TIERS {
-        for resume in [None, Some("thread-123")] {
-            let (_, mut args) = adapter("codex", "work", resume, access).unwrap();
-            codex_traded_args(&mut args, Some("keyring")).unwrap();
-            assert!(has_pair(&args, "exec", "--ignore-user-config"));
-            assert!(args.iter().any(|arg| arg == "--ignore-rules"));
-            assert!(!args.iter().any(|arg| arg == "--ephemeral"));
-            assert!(has_pair(
-                &args,
-                "-c",
-                r#"cli_auth_credentials_store="keyring""#
-            ));
-            assert!(has_pair(&args, "-c", "allow_login_shell=false"));
-            assert!(has_pair(
-                &args,
-                "-c",
-                "features.skip_host_skill_discovery=true"
-            ));
-            assert!(has_pair(
-                &args,
-                "-c",
-                "features.skill_mcp_dependency_install=false"
-            ));
-            assert!(has_pair(&args, "-c", "project_doc_max_bytes=0"));
-            if let Some(id) = resume {
-                assert!(has_pair(&args, "resume", id));
-            }
-        }
-        // Vendor runs omit cli_auth_credentials_store while keeping full isolation.
-        let (_, mut vendor_args) = adapter("codex", "work", None, access).unwrap();
-        codex_traded_args(&mut vendor_args, None).unwrap();
-        assert!(has_pair(&vendor_args, "exec", "--ignore-user-config"));
-        assert!(vendor_args.iter().any(|arg| arg == "--ignore-rules"));
-        assert!(!vendor_args
-            .iter()
-            .any(|arg| arg.starts_with("cli_auth_credentials_store=")));
-    }
-
-    let a = crate::solo_app();
-    let choice = ModelChoice::default();
-    let base = account_launch(&a, &choice, "codex", None, None);
-    assert!(!traded_codex_direct(&base));
-    let traded = Launch {
-        traded: Some(false),
-        ..base.clone()
-    };
-    assert_eq!(traded_codex_direct(&traded), !cfg!(windows));
-    assert!(!traded_codex_direct(&Launch {
-        traded: Some(false),
-        ..account_launch(&a, &choice, "claude", None, None)
-    }));
-    assert!(!traded_codex_direct(&Launch {
-        traded: Some(false),
-        ..account_launch(&a, &choice, "codex", None, Some("team-run"))
-    }));
-}
-
-#[test]
 fn machine_claude_keeps_native_commands_at_the_selected_tier() {
     let a = crate::solo_app();
     let home = PathBuf::from("/Users/fixture");
@@ -454,7 +372,6 @@ fn claude_prompt_cache_environment_only_selects_the_official_https_vendor() {
             review: false,
             plan_mode: false,
             compact_mode: false,
-            traded: None,
             keep_awake: false,
             workspaces: Path::new("."),
             data: Path::new("."),
@@ -748,7 +665,7 @@ fn scoped_codex_reads_only_the_team_workspace_and_profile() {
 }
 
 #[test]
-fn a_bot_from_the_market_stays_offline_and_out_of_the_home_folder() {
+fn an_isolated_run_stays_offline_and_out_of_the_home_folder() {
     let a = crate::solo_app();
     let walls = Walls {
         paths: vec![PathBuf::from("/home/me/.ssh")],
@@ -772,22 +689,22 @@ fn a_bot_from_the_market_stays_offline_and_out_of_the_home_folder() {
     let d = tempfile::tempdir().unwrap();
     let home = d.path().canonicalize().unwrap();
     let (space, other) = (home.join("Genmubot"), home.join("Volumes/other"));
-    std::fs::create_dir_all(space.join("Bot/bought")).unwrap();
+    std::fs::create_dir_all(space.join("Bot/isolated")).unwrap();
     std::fs::create_dir_all(space.join("Bot/mine")).unwrap();
     std::fs::write(space.join("private.md"), "mine").unwrap();
     std::fs::create_dir_all(home.join(".ssh")).unwrap();
-    std::fs::create_dir_all(other.join("Bot/bought")).unwrap();
+    std::fs::create_dir_all(other.join("Bot/isolated")).unwrap();
     std::fs::write(other.join("notes.md"), "mine").unwrap();
     let saved = std::env::var_os("HOME");
     std::env::set_var("HOME", &home);
     let closed = owner_home(
-        &space.join("Bot/bought"),
+        &space.join("Bot/isolated"),
         &space.join("Bot"),
         &crate::service::home(),
     );
     // A space on another disk.
     let away = owner_home(
-        &other.join("Bot/bought"),
+        &other.join("Bot/isolated"),
         &other.join("Bot"),
         &crate::service::home(),
     );
@@ -804,13 +721,6 @@ fn a_bot_from_the_market_stays_offline_and_out_of_the_home_folder() {
         ]
     );
     assert!(away.contains(&other.join("notes.md")) && away.contains(&space));
-}
-#[test]
-fn the_owners_codex_servers_are_turned_off_for_a_bought_bot() {
-    let args = other_mcp_servers(
-        "model=\"x\"\n[mcp_servers.notion]\ncommand=\"n\"\n[mcp_servers.notion.env]\nA=\"b\"\n[mcp_servers.genmubot]\n[ other ]\n",
-    );
-    assert_eq!(args, ["-c", "mcp_servers.notion.enabled=false"]);
 }
 #[test]
 fn walls_become_each_clis_own_rules() {
@@ -2436,7 +2346,6 @@ fn account_launch<'a>(
         review: false,
         plan_mode: false,
         compact_mode: false,
-        traded: None,
         scoped_desktop_profile: None,
         team_desktop: false,
         keep_awake: false,
@@ -2577,10 +2486,6 @@ fn every_account_runs_the_computers_own_cli_and_sign_in() {
     let own = account_launch(&a, &choice, "claude", None, None);
     assert!(owners_own(&own));
     assert!(!owners_own(&Launch {
-        traded: Some(false),
-        ..own.clone()
-    }));
-    assert!(!owners_own(&Launch {
         review: true,
         ..own.clone()
     }));
@@ -2630,7 +2535,6 @@ fn a_relay_gets_its_own_model_for_every_model_claude_code_may_ask_for_on_its_own
         review: false,
         plan_mode: false,
         compact_mode: false,
-        traded: None,
         scoped_desktop_profile: None,
         team_desktop: false,
         keep_awake: false,
@@ -2775,14 +2679,13 @@ fn a_team_turn_is_told_about_the_work_folder_it_can_write() {
 }
 #[test]
 fn a_workspace_step_asks_on_a_card_and_a_wall_never_does() {
-    assert!(asks_permission(Access::Workspace, false, false));
-    for (access, review, traded) in [
-        (Access::ReadOnly, false, false),
-        (Access::Full, false, false),
-        (Access::Workspace, true, false),
-        (Access::Workspace, false, true),
+    assert!(asks_permission(Access::Workspace, false));
+    for (access, review) in [
+        (Access::ReadOnly, false),
+        (Access::Full, false),
+        (Access::Workspace, true),
     ] {
-        assert!(!asks_permission(access, review, traded));
+        assert!(!asks_permission(access, review));
     }
     let a = crate::solo_app();
     for exits in [false, true] {
@@ -2831,45 +2734,40 @@ fn permission_prompt_flag_requires_both_asking_tier_and_lease_tool() {
         for access in accesses {
             for plan_mode in [false, true] {
                 for review in [false, true] {
-                    for traded in [false, true] {
-                        for has_lease in [false, true] {
-                            for lease_has_permission_prompt in [false, true] {
-                                let effective = effective_access(access, plan_mode);
-                                let asks = asks_permission_with_lease(
-                                    effective,
-                                    review,
-                                    traded,
-                                    has_lease,
-                                    lease_has_permission_prompt,
-                                );
-                                let expected_asks = effective == Access::Workspace
-                                    && !review
-                                    && !traded
-                                    && has_lease
-                                    && lease_has_permission_prompt;
-                                assert_eq!(
-                                    asks, expected_asks,
-                                    "provider={provider} access={access:?} plan_mode={plan_mode} review={review} traded={traded} has_lease={has_lease} lease_tool={lease_has_permission_prompt}"
-                                );
-                                let (_, mut args) =
-                                    adapter_with_plan(provider, "hi", None, access, plan_mode)
-                                        .unwrap();
-                                if asks {
-                                    ask_args(provider, true, &mut args);
-                                }
-                                let has_flag = has_pair(
-                                    &args,
-                                    "--permission-prompt-tool",
-                                    "mcp__genmubot__permission_prompt",
-                                );
-                                assert_eq!(
-                                    has_flag,
-                                    provider == "claude" && expected_asks,
-                                    "claude flag mismatch: provider={provider} access={access:?} plan_mode={plan_mode} review={review} traded={traded} has_lease={has_lease} lease_tool={lease_has_permission_prompt}"
-                                );
-                                if !lease_has_permission_prompt || !has_lease || plan_mode {
-                                    assert!(!has_flag);
-                                }
+                    for has_lease in [false, true] {
+                        for lease_has_permission_prompt in [false, true] {
+                            let effective = effective_access(access, plan_mode);
+                            let asks = asks_permission_with_lease(
+                                effective,
+                                review,
+                                has_lease,
+                                lease_has_permission_prompt,
+                            );
+                            let expected_asks = effective == Access::Workspace
+                                && !review
+                                && has_lease
+                                && lease_has_permission_prompt;
+                            assert_eq!(
+                                asks, expected_asks,
+                                "provider={provider} access={access:?} plan_mode={plan_mode} review={review} has_lease={has_lease} lease_tool={lease_has_permission_prompt}"
+                            );
+                            let (_, mut args) =
+                                adapter_with_plan(provider, "hi", None, access, plan_mode).unwrap();
+                            if asks {
+                                ask_args(provider, true, &mut args);
+                            }
+                            let has_flag = has_pair(
+                                &args,
+                                "--permission-prompt-tool",
+                                "mcp__genmubot__permission_prompt",
+                            );
+                            assert_eq!(
+                                has_flag,
+                                provider == "claude" && expected_asks,
+                                "claude flag mismatch: provider={provider} access={access:?} plan_mode={plan_mode} review={review} has_lease={has_lease} lease_tool={lease_has_permission_prompt}"
+                            );
+                            if !lease_has_permission_prompt || !has_lease || plan_mode {
+                                assert!(!has_flag);
                             }
                         }
                     }
@@ -3429,17 +3327,16 @@ fn native_gemini_engine_is_known_enabled_and_builds_bridge_arguments() {
     for tier in TIERS {
         let expected_ok = !cfg!(windows) || tier == Access::Full;
         assert_eq!(
-            check_launch_mode("gemini", tier, true, false, false, false).is_ok(),
+            check_launch_mode("gemini", tier, true, false, false).is_ok(),
             expected_ok
         );
         assert_eq!(
-            check_launch_mode("gemini", tier, true, false, false, true).is_ok(),
+            check_launch_mode("gemini", tier, true, false, true).is_ok(),
             expected_ok
         );
     }
     if cfg!(windows) {
-        assert!(check_launch_mode("gemini", Access::Full, true, true, false, false).is_err());
-        assert!(check_launch_mode("gemini", Access::Full, true, false, true, false).is_err());
+        assert!(check_launch_mode("gemini", Access::Full, true, true, false).is_err());
     }
     let (binary, mut args) = adapter_with_plan(
         "gemini",
@@ -3970,7 +3867,6 @@ proptest::proptest! {
             review: false,
             plan_mode: false,
             compact_mode: false,
-            traded: None,
             scoped_desktop_profile: None,
             team_desktop: false,
             keep_awake: false,

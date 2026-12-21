@@ -657,56 +657,45 @@ fn memory_receipts_use_the_same_bot_and_access_as_its_settings() {
 }
 
 #[test]
-fn memory_receipt_pills_hide_bot_pills_for_traded_and_special_bots_and_reject_bad_skill_names() {
+fn memory_receipt_pills_hide_bot_pills_for_special_bots_and_reject_bad_skill_names() {
     use serde_json::json;
 
-    for (id, bot) in [
-        (
-            "traded",
-            json!({"id": "traded", "name": "市场助手", "market": {"listing": "x"}}),
-        ),
-        (
-            "cat",
-            json!({"id": "cat", "name": "小猫", "special": "cat"}),
-        ),
-    ] {
-        let s = State {
-            ready: true,
-            bots_loaded: true,
-            bots: vec![bot],
-            selected: Some(id.into()),
-            messages: vec![json!({
-                "id": 70,
-                "role": "assistant",
-                "text": "完成",
-                "memory_receipt": {
-                    "memory_updated": true,
-                    "shared_updated": true,
-                    "skills": ["secret-skill"]
-                }
-            })],
-            ..State::default()
-        };
-        let mut rt = Runtime::new(s, notes, (640.0, 400.0), Env::new(false, 1.0));
-        rt.frame(0.0);
-        assert!(rt.find("receipt-memory-70").is_none());
-        assert!(rt.find("receipt-skill-70-0").is_none());
-        assert!(rt.find("receipt-shared-70").is_some());
-    }
+    let s = State {
+        ready: true,
+        bots_loaded: true,
+        bots: vec![json!({"id": "cat", "name": "小猫", "special": "cat"})],
+        selected: Some("cat".into()),
+        messages: vec![json!({
+            "id": 70,
+            "role": "assistant",
+            "text": "完成",
+            "memory_receipt": {
+                "memory_updated": true,
+                "shared_updated": true,
+                "skills": ["secret-skill"]
+            }
+        })],
+        ..State::default()
+    };
+    let mut rt = Runtime::new(s, notes, (640.0, 400.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    assert!(rt.find("receipt-memory-70").is_none());
+    assert!(rt.find("receipt-skill-70-0").is_none());
+    assert!(rt.find("receipt-shared-70").is_some());
 
-    // Group speaker that is a traded bot must also suppress bot-scoped pills.
+    // Group speaker that is a special bot must also suppress bot-scoped pills.
     let group_state = State {
         ready: true,
         bots_loaded: true,
         bots: vec![
-            json!({"id": "room1", "name": "群聊", "provider": "room", "members": ["traded"]}),
-            json!({"id": "traded", "name": "市场助手", "market": {"listing": "x"}}),
+            json!({"id": "room1", "name": "群聊", "provider": "room", "members": ["cat"]}),
+            json!({"id": "cat", "name": "小猫", "special": "cat"}),
         ],
         selected: Some("room1".into()),
         messages: vec![json!({
             "id": 71,
             "role": "assistant",
-            "speaker": "traded",
+            "speaker": "cat",
             "text": "群内回复",
             "memory_receipt": {
                 "memory_updated": true,

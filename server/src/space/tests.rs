@@ -832,14 +832,8 @@ async fn a_lost_poll_or_unconfirmed_leave_does_not_mark_unread_edits_seen() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn rewrite_runs_only_for_an_owned_isolated_claude_bot() {
-    let (mut a, dir) = fixture();
-    let root = dir.path().canonicalize().unwrap().join("workspaces");
-    let project = root.join("traded");
-    let settings = project.join(".claude/settings.json");
-    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
-    std::fs::write(&settings, "{}").unwrap();
-    a.workspace_root = Arc::new(root);
+async fn rewrite_runs_only_for_an_isolated_claude_bot() {
+    let (a, _dir) = fixture();
     {
         let c = a.db.lock().unwrap();
         c.execute_batch(
@@ -848,20 +842,8 @@ async fn rewrite_runs_only_for_an_owned_isolated_claude_bot() {
              INSERT INTO provider_choices(id,added) VALUES('claude','[\"haiku\"]');",
         )
         .unwrap();
-        c.execute(
-            "INSERT INTO bots(id,name,provider,project) VALUES('traded','Traded','claude',?1)",
-            [project.to_str().unwrap()],
-        )
-        .unwrap();
-        c.execute(
-            "INSERT INTO managed_bot_workspaces(bot_id,project) VALUES('traded',?1)",
-            [project.to_str().unwrap()],
-        )
-        .unwrap();
-        c.execute("INSERT INTO market_bots(bot_id,listing_id,version,files) VALUES('traded','listing','1','[]')", []).unwrap();
     }
     for (id, expected) in [
-        ("traded", "请使用自己的 Claude Code Bot 改写"),
         ("other", "请使用自己的 Claude Code Bot 改写"),
         ("own", "Engines never start in unit tests"),
     ] {
@@ -876,7 +858,6 @@ async fn rewrite_runs_only_for_an_owned_isolated_claude_bot() {
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
         assert_eq!(reply["error"], expected, "{id}");
-        assert_eq!(std::fs::read_to_string(&settings).unwrap(), "{}");
     }
 }
 

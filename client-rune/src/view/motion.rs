@@ -432,9 +432,23 @@ pub(super) fn pinned_avatar(s: &State, id: &str, content: El) -> El {
         .transition(transition)
 }
 
-/// Web useEmerge's centered fade/scale fallback on native, without clipping the glass.
-/// A dialog comes up in 260ms and goes at once (callers drop it straight from
-/// state, so a fade-out would outlive what it shows).
+/// Let text behind the dialog soften first and return to focus last.
+pub(crate) fn backdrop_fade(s: &State) -> Transition {
+    if s.motion.reduced_motion() {
+        Transition::none()
+    } else {
+        Transition::opacity().springs(SpringPair::new(
+            Spring::from_motion(0.14, 0.0),
+            Spring::from_motion(0.22, 0.0),
+        ))
+    }
+}
+
+pub(super) fn dialog_fade(s: &State) -> Transition {
+    overlay_transition(Transition::opacity(), false, s.motion.reduced_motion())
+}
+
+/// The outgoing dialog fades in place. Only its presentation lingers, never its hit targets.
 pub(super) fn overlay_transition(effect: Transition, menu: bool, reduced: bool) -> Transition {
     if reduced {
         Transition::none()
@@ -446,13 +460,11 @@ pub(super) fn overlay_transition(effect: Transition, menu: bool, reduced: bool) 
             0.12 / 0.18,
         ))
     } else {
-        Transition::asymmetric(
-            effect.springs(SpringPair::with_exit_ratio(
-                Spring::from_motion(0.26, 0.0),
-                0.8,
-            )),
-            Transition::none(),
-        )
+        let timing = SpringPair::new(
+            Spring::from_motion(0.26, 0.0),
+            Spring::from_motion(0.15, 0.0),
+        );
+        Transition::asymmetric(effect, Transition::opacity()).springs(timing)
     }
 }
 
@@ -707,6 +719,54 @@ mod tests {
     }
 
     #[test]
+    fn dialog_backdrop_leads_the_sheet_and_releases_after_it() {
+        for reduced in [false, true] {
+            let mut rt = chat_runtime(reduced);
+            for key in ["settings-entry", "owner-menu-settings"] {
+                let (x, y) = rt.find(key).unwrap();
+                rt.pointer_down(x, y);
+                rt.pointer_up(x, y);
+                rt.frame(0.);
+                if key == "settings-entry" {
+                    rt.settle_all();
+                    rt.frame(0.);
+                }
+            }
+            rt.frame(0.04);
+            let shade = rt.presented("modal-shade").unwrap().1;
+            let sheet = rt.presented("settings-modal").unwrap().1;
+            if reduced {
+                assert_eq!((shade, sheet), (1., 1.));
+            } else {
+                assert!(shade > sheet && sheet > 0.);
+            }
+            rt.settle_all();
+            rt.frame(0.);
+            rt.key(rune::KeyEvent {
+                key: rune::Key::Escape,
+                mods: Default::default(),
+            });
+            rt.frame(0.);
+            rt.frame(0.04);
+            let exiting = |key: &str| {
+                rt.elements()
+                    .into_iter()
+                    .find(|e| e.exiting && e.key.as_deref() == Some(key))
+                    .map(|e| e.opacity)
+            };
+            if reduced {
+                assert_eq!(exiting("modal-shade"), None);
+                assert_eq!(exiting("settings-modal"), None);
+            } else {
+                assert!(exiting("modal-shade").unwrap() > exiting("settings-modal").unwrap());
+            }
+            rt.settle_all();
+            rt.frame(0.);
+            assert!(rt.presented("modal-shade").is_none());
+        }
+    }
+
+    #[test]
     fn form_thumbs_move_on_press_but_track_dragging_without_delay() {
         fn form(s: &State, _: &mut rune::Cx<State>) -> El {
             let kit = crate::theme::kit(false);
@@ -847,29 +907,31 @@ mod tests {
     }
 
     #[test]
-    fn market_detail_moves_with_its_content_already_visible() {
+    fn market_sheet_page_moves_with_its_content_already_visible() {
         for reduced in [false, true] {
             let mut rt = chat_runtime(reduced);
-            rt.update(|s, _| crate::view::market::scenes::fixture_page(s, ""));
+            rt.update(|s, _| {
+                crate::view::market::sheet::open(s, crate::view::market::sheet::APPS);
+            });
             rt.frame(0.0);
             rt.settle_all();
             rt.frame(0.0);
             rt.update(|s, tx| {
-                crate::view::market::scenes::fixture_page(s, "detail");
+                crate::view::market::sheet::open(s, crate::view::market::sheet::ASSISTANTS);
                 tx.animated();
             });
             rt.frame(0.0);
             rt.frame(0.04);
-            let (during, opacity) = rt.presented("market-detail").unwrap();
+            let (during, opacity) = rt.presented("market-scroll-assistants").unwrap();
             assert_eq!(opacity, 1.0);
-            assert_eq!(rt.presented("market-detail-overview").unwrap().1, 1.0);
+            assert_eq!(rt.presented("starter-template-daily-brief").unwrap().1, 1.0);
             rt.settle_all();
             rt.frame(0.0);
-            let (end, _) = rt.presented("market-detail").unwrap();
+            let (end, _) = rt.presented("market-scroll-assistants").unwrap();
             if reduced {
                 assert_eq!(during, end);
             } else {
-                assert!(during[0] > end[0]);
+                assert!(during[1] > end[1]);
             }
         }
     }

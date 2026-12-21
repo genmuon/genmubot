@@ -168,7 +168,6 @@ pub(crate) fn memory_restore_answered(
 fn can_compact_bot(b: &Value, shared: bool) -> bool {
     b["provider"] != "room"
         && b["id"].is_string()
-        && b["market"].is_null()
         && b["special"].is_null()
         && (!shared || b["team"].is_null())
 }
@@ -426,7 +425,7 @@ fn memory_history_drawer(
         }
         list = list.child(item);
     }
-    card = card.child(crate::view::parts::scrollbar(
+    card = card.child(crate::view::parts::dialog_scroll(
         k,
         col()
             .key("memory-history-list")
@@ -507,22 +506,19 @@ pub(crate) struct Ask {
 
 /// The Bot that rewrites: the one open in the chat, or else the first that can.
 pub(super) fn rewriter(s: &State) -> Option<(String, String)> {
-    chosen(s, |bot| {
-        bot["provider"] == "claude" && bot["market"].is_null()
-    })
+    chosen(s, |bot| bot["provider"] == "claude")
 }
 
 fn is_personal_reader(bot: &Value) -> bool {
     bot["provider"] != "room"
         && bot["id"].is_string()
-        && bot["market"].is_null()
         && !bot["team"].is_object()
         && bot["special"].is_null()
         && bot["members"].is_null()
 }
 
-/// The Bot to talk about a file with: as [`rewriter`], one that may read the space, which a
-/// Bot bought or rented may not. Excludes shared Team Bots, `special` Bots, and rooms.
+/// The Bot to talk about a file with: as [`rewriter`], one that may read the space.
+/// Excludes shared Team Bots, `special` Bots, and rooms.
 pub(super) fn reader(s: &State) -> Option<(String, String)> {
     chosen(s, is_personal_reader)
 }
@@ -1476,7 +1472,7 @@ fn ask_card(s: &State, k: &Kit, path: &str, ask: &Ask) -> El {
                 .on_press(move |s: &mut State| accept(s, &take))
                 .build(k)
                 .key("page-ask-accept");
-            card.child(crate::view::parts::scrollbar(
+            card.child(crate::view::parts::dialog_scroll(
                 k,
                 col()
                     .key("page-ask-said")
@@ -1634,7 +1630,7 @@ pub(crate) fn changed_note(s: &State, k: &Kit, path: &str) -> Option<El> {
                 .replica
                 .as_ref()
                 .map(Replica::text)?;
-            card = card.child(crate::view::parts::scrollbar(
+            card = card.child(crate::view::parts::dialog_scroll(
                 k,
                 col()
                     .key("space-changed-lines")
@@ -1779,7 +1775,7 @@ fn toc_sidebar(s: &State, k: &Kit, path: &str, entries: &[TocEntry], active: Opt
                 .color(k.c.text_faint)
                 .px(8.0),
         )
-        .child(crate::view::parts::bare_scrollbar(
+        .child(crate::view::parts::bare_dialog_scroll(
             k,
             col()
                 .w_full()
@@ -2101,7 +2097,7 @@ pub(crate) fn view(s: &State, k: &Kit, path: &str) -> El {
         page = page.child(notes::card(s, k, path, &ed.notes));
     }
     let scroll = |content: El| {
-        crate::view::parts::scrollbar(
+        crate::view::parts::dialog_scroll(
             k,
             col()
                 .key("page-scroll")

@@ -784,11 +784,16 @@ pub(crate) fn overlays(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
                 ask(s, Ask::Power("lock"));
             },
         );
-        layer.push(rune_kit::scrim("screen-lock-scrim", |s: &mut State| {
-            s.screen.confirm_lock = false;
-        }));
+        layer.push(crate::theme::shade(
+            rune_kit::scrim("screen-lock-scrim", |s: &mut State| {
+                s.screen.confirm_lock = false;
+            }),
+            s,
+            k,
+        ));
         layer.push(
-            crate::theme::surface(confirm.radius(crate::theme::radius::LG), s, k, 9)
+            crate::theme::surface(confirm, s, k, 7)
+                .transition(crate::view::motion::dialog_fade(s))
                 .key("screen-lock-dialog")
                 .absolute(left, top)
                 .size(w, h)

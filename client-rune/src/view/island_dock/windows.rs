@@ -1401,6 +1401,25 @@ mod tests {
     }
 
     #[test]
+    fn windows_popouts_skip_the_taskbar_without_changing_activation() {
+        for options in [
+            crate::app_spec::auxiliary_window(),
+            popout::frameless(),
+            window_options(Mode::Full, false),
+            window_options(Mode::Full, true),
+            window_options(Mode::Icon, false),
+            window_options(Mode::Island, false),
+        ] {
+            let windows = options
+                .extra
+                .and_then(|extra| extra.windows)
+                .unwrap_or_default();
+            assert!(windows.skip_taskbar);
+            assert!(!windows.tool_window && !windows.no_activate);
+        }
+    }
+
+    #[test]
     fn desktop_modes_have_no_system_caption_or_permanent_topmost_flag() {
         for mode in [Mode::Full, Mode::Icon, Mode::Island] {
             let options = window_options(mode, false);

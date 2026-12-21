@@ -104,7 +104,7 @@ Writing code? Turn on **Developer mode** in *Settings → General* for the GitHu
 
 - **Native Rust & [Rune](https://github.com/anomalyco/rune) Desktop UI (`client-rune/`)** — GPU-accelerated native macOS, Windows, and Linux client built on [Rune](https://github.com/anomalyco/rune) with zero Electron bloat, liquid-glass rendering, spring motion, and a low memory footprint. (On macOS and Windows, the OS WebView is only loaded on demand for rich HTML mail and document previews; on Linux previews open in your external app.)
 - **Multi-Engine Bot Workbench** — Run long-lived bots via Codex, Claude Code, OpenCode, Antigravity, Grok Build, or the built-in direct HTTP API bridge (OpenAI, Anthropic, Google Gemini). Native session resume, mid-run steering, per-bot private workspaces, persistent `MEMORY.md`, `skills/`, routines, and global search.
-- **Bot access and approvals** — Each Bot has its own access level (`Read-only`, `Workspace`, `Full`). On macOS and Linux, Bots you create start with `Full`. You can reduce access at any time. Bots installed from the market start in `Workspace` with no connectors. Find pending questions and approvals under **Needs you** in the Bot sidebar. Open a question to reply in its original chat. Review high-risk actions such as SSH deployments, sending mail, computer use and destructive GitHub writes in the main window. See [docs/security.md](docs/security.md) for the exact trust model and sandbox boundaries.
+- **Bot access and approvals** — Each Bot has its own access level (`Read-only`, `Workspace`, `Full`). On macOS and Linux, Bots you create start with `Full`. You can reduce access at any time. Find pending questions and approvals under **Needs you** in the Bot sidebar. Open a question to reply in its original chat. Review high-risk actions such as SSH deployments, sending mail, computer use and destructive GitHub writes in the main window. See [docs/security.md](docs/security.md) for the exact trust model and sandbox boundaries.
 - **Dynamic Island & Desktop Widgets** — Drag the Bot list or any widget out of the main window onto your desktop, then shrink it to an icon or a Dynamic Island. When a Bot finishes, fails or needs you, the island unfolds so you can pick an option or approve a request without leaving the app you are in.
 - **Zero-Friction AI Migration** — Migrate from ChatGPT, Claude, Gemini, DeepSeek, or local CLI tools right inside *Create new Bot → Migrate from another AI*:
   1. **Paste Memory** (one-click export prompt to summarize your context from any AI)
@@ -119,7 +119,7 @@ Writing code? Turn on **Developer mode** in *Settings → General* for the GitHu
 - **Developer Mode** — Turn it on in *Settings → General* for a coding cockpit: each chat's repo, branch and PR at a glance, Code and Terminal panes, a GitHub widget with every Bot's PRs, and in-app PR cards with Discussion, Files and Checks tabs that you can hand to any Bot.
 - **Usage at a Glance** — A slim bar on your screen's edge shows how much of your subscription limits (Claude Code, Codex and more) is left. The Usage page breaks down tokens and cost by model, by day and by Bot, and separates API spend from subscriptions.
 - **Make It Yours** — Give each Bot its own avatar (27 hats and outfits, colors, and plain, glass, fluffy, meme or portrait styles) and theme the app with flowing glass, solid or soft clay, in light or dark.
-- **Free Bot Market** — Publish bots and install them from *Market → Assistants*, free of charge. A package carries a bot's instructions, skills, routines and widgets, never its owner's credentials or CLI settings, and its signature is checked before install. A source build runs its own local market; set `GENMUBOT_MARKET_URL` to use a shared one.
+- **Starter Templates & Skill Import** — Create ready-to-use Bots in one click from *Market → Assistants*, connect 200+ apps under *Market → Apps*, or import Markdown skills directly from public GitHub links under *Market → Skills*. Every installed template becomes a normal Bot in your workbench that you own and can edit freely.
 
 ## Open-Core Editions
 
@@ -188,7 +188,7 @@ The format, lint and test commands CI runs are listed in [CONTRIBUTING.md](CONTR
 
 **Using Genmubot**
 - [Bots](docs/bot-workbench.md) · [Runners (Codex, Claude Code, …)](docs/runners.md) · [AI Migration & Local CLI History](docs/history.md)
-- [Space: docs, tables & files](docs/space.md) · [Attachments](docs/attachments.md) · [Market](docs/market.md)
+- [Space: docs, tables & files](docs/space.md) · [Attachments](docs/attachments.md)
 - [Connectors](docs/connectors.md) · [Computer Use](docs/computer-use.md) · [Security model](docs/security.md)
 
 **Building on Genmubot**

@@ -556,7 +556,7 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
                     close,
                 )),
         )
-        .child(super::parts::scrollbar(
+        .child(super::parts::dialog_scroll(
             k,
             crate::theme::ring_room(
                 col()

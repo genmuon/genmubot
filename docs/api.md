@@ -102,12 +102,6 @@ Downloads are `application/octet-stream` with a fixed attachment name. `inline=t
 
 Pending actions arrive in `actions` on the chat poll and expire after 24 hours.
 
-## Market
-
-`/api/market/*` is the app's side of the Trade island, described in [market.md](market.md). `status`, `signin`, `listings`, `listings/{id}` (everything shown before paying) and `me` connect and read. `do/{path}` passes anything else the owner does (buy or rent, change a price or plan, review, edit their author profile, gift, report, refund) to the market's `/v1/{path}` with the token. `licenses/{id}/install`, `package/import` install. `bots/{id}/update` previews (GET) and applies (POST), `PATCH bots/{id}` sets `network`, `bots/{id}/resume` runs a bot the market took down. `package/preview`, `package/publish` and `package/export` send one out. The market's own routes are in `market_server.rs`.
-
-`PATCH /api/bots/{id}` needs `confirm_full: true` to give a bot from the market Full access.
-
 ## Connectors
 
 | Method | Path | Notes |

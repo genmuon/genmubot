@@ -47,9 +47,7 @@ pub fn file_dialog<T>(s: &State, tx: &Tx, start: impl Fn(rfd::AsyncFileDialog) -
 
 pub(super) fn frameless() -> WindowOptions {
     // A native Win32 shadow reserves non-client space even for a borderless island.
-    WindowOptions::default()
-        .borderless(true)
-        .transparent(true)
+    crate::app_spec::auxiliary_window()
         .macos(|options| options.accepts_first_mouse(true).shadow(true))
 }
 
@@ -142,6 +140,8 @@ struct Host {
     window: WindowHandle,
     owner: Option<WindowHandle>,
     full: bool,
+    active: bool,
+    over_main: bool,
 }
 
 impl Drop for Host {
@@ -194,6 +194,26 @@ impl Cards {
             .flatten()
             .find(|h| Some(h.window.key()) == key)
     }
+    fn by_key_mut(&mut self, key: Option<&str>) -> Option<&mut Host> {
+        [self.panel.as_mut(), self.stage.as_mut()]
+            .into_iter()
+            .flatten()
+            .find(|h| Some(h.window.key()) == key)
+    }
+
+    /// Independent cards can sit beside the conversation or on a second display.
+    pub(super) fn shades_main(&self) -> bool {
+        [self.panel.as_ref(), self.stage.as_ref()]
+            .into_iter()
+            .flatten()
+            .any(|h| {
+                h.owner.is_none()
+                    && h.over_main
+                    && !h.window.is_closed()
+                    && (h.active || self.child(Some(h.window.key())).is_some())
+            })
+    }
+
     pub(super) fn child(&self, key: Option<&str>) -> Option<&WindowHandle> {
         let host = self.child_host(key)?;
         (!host.window.is_closed()).then_some(&host.window)
@@ -207,8 +227,30 @@ impl Cards {
     }
 }
 
+fn overlaps_main(card: Option<rune::WindowPlacement>, main: Option<rune::WindowPlacement>) -> bool {
+    // Some compositors do not expose positions. Focus still gates the dimmer there.
+    let (Some(card), Some(main)) = (card, main) else {
+        return true;
+    };
+    let (x, y) = card.content_position;
+    let (l, t) = main.content_position;
+    !card.minimized
+        && !main.minimized
+        && x < l.saturating_add_unsigned(main.content_size.0)
+        && l < x.saturating_add_unsigned(card.content_size.0)
+        && y < t.saturating_add_unsigned(main.content_size.1)
+        && t < y.saturating_add_unsigned(card.content_size.1)
+}
+
 /// Keep a child in front of its own parent without pinning it above unrelated apps.
 fn focused(s: &mut State, active: bool, tx: &mut Tx) {
+    if let Some(host) = s.popouts.by_key_mut(tx.window_key()) {
+        host.active = active;
+        if active && host.owner.is_none() {
+            host.over_main =
+                overlaps_main(host.window.placement(), crate::desktop::main_placement());
+        }
+    }
     if !active {
         dismiss_window_menu(s, tx.window_key());
     }
@@ -294,6 +336,14 @@ fn placed(s: &mut State, frame: rune::WindowPlacement, tx: &mut Tx) -> bool {
         && let Cow::Borrowed(name) = host.name
     {
         s.popouts.frames.insert(name, frame);
+    }
+    // Sample native bounds only on focus or movement, never in the paint loop.
+    if let Some(host) = s.popouts.by_key_mut(tx.window_key())
+        && host.active
+        && host.owner.is_none()
+    {
+        let overlap = overlaps_main(Some(frame), crate::desktop::main_placement());
+        return std::mem::replace(&mut host.over_main, overlap) != overlap;
     }
     false
 }
@@ -701,6 +751,8 @@ fn open(s: &State, stage_slot: bool, page: &str, tx: &mut Tx) -> Host {
         window: tx.open_shared_window(spec),
         owner: owner.cloned(),
         full: false,
+        active: false,
+        over_main: false,
     }
 }
 
@@ -895,6 +947,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         body.sequence(super::motion::page_arrival())
     };
     let mut canvas = canvas.child(body);
+    if s.popouts.child(key).is_some() {
+        canvas = canvas.child(panels::modal_shade(s, &k, Some("child-shade"), size));
+    }
     let menu = owns_menu(s, key)
         .then(|| super::menu_layer(s, &k, size, zoom, [0., 0.], cx, false))
         .flatten();
@@ -1172,6 +1227,51 @@ mod tests {
             })
             .unwrap();
         }
+    }
+
+    #[test]
+    fn detached_cards_only_soften_their_own_background() {
+        let mut rt = runtime(|s| {
+            fixtures::settings(s);
+            s.panel = Some("settings".into());
+        });
+        let key = check(&mut rt, "settings-navigation");
+        rt.window_focus(false);
+        rt.with_window(&key, |w| {
+            w.window_focus(true);
+            w.frame(0.);
+        })
+        .unwrap();
+        rt.frame(0.);
+        assert!(rt.find("popout-shade").is_some());
+        rt.window_focus(true);
+        rt.frame(0.);
+        assert!(rt.find("popout-shade").is_none());
+        rt.with_window(&key, escape).unwrap();
+        rt.frame(0.);
+        assert!(rt.shared_window_keys().is_empty());
+        assert!(rt.find("popout-shade").is_none());
+    }
+
+    #[test]
+    fn side_by_side_or_minimized_windows_leave_chat_clear() {
+        let main = rune::WindowPlacement {
+            content_position: (-1200, 0),
+            content_size: (1200, 800),
+            ..Default::default()
+        };
+        let mut card = rune::WindowPlacement {
+            content_position: (0, 200),
+            content_size: (900, 650),
+            ..Default::default()
+        };
+        assert!(!overlaps_main(Some(card), Some(main)));
+        card.content_position = (-400, 800);
+        assert!(!overlaps_main(Some(card), Some(main)));
+        card.content_position = (-400, 400);
+        assert!(overlaps_main(Some(card), Some(main)));
+        card.minimized = true;
+        assert!(!overlaps_main(Some(card), Some(main)));
     }
 
     #[test]

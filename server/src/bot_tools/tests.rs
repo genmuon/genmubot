@@ -874,36 +874,10 @@ fn tool_texts_never_confirm_twice_or_invite_frequent_checks() {
 }
 
 #[tokio::test]
-async fn an_offline_market_bot_cannot_fetch_sources_while_saving() {
-    let (a, run) = fixture(Access::ReadOnly, None);
-    a.db.lock().unwrap().execute(
-        "INSERT INTO market_bots(bot_id,listing_id,version,files,network) VALUES('b','fixture','1','[]',0)",
-        [],
-    ).unwrap();
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let code = format!(
-        "widget({{sources: {{x: {{get: 'https://{}/value'}}}}, view: ({{data, errors}}) => text(errors.x ?? data.x)}})",
-        listener.local_addr().unwrap()
-    );
-    let saved = run("island_save".into(), json!({"name":"离线", "code":code}))
-        .await
-        .unwrap();
-    assert_eq!(saved["source_errors"]["x"], "这个 Bot 不能联网");
-    assert_eq!(saved["preview"], "text · 这个 Bot 不能联网");
-    assert!(saved["id"].is_string());
-    assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
-}
-
-#[tokio::test]
 async fn a_save_draws_every_state_and_presses_every_control_first() {
-    let (a, run) = fixture(Access::ReadOnly, None);
-    // No network in the try-out, so the source fails at once.
-    a.db.lock().unwrap().execute(
-        "INSERT INTO market_bots(bot_id,listing_id,version,files,network) VALUES('b','fixture','1','[]',0)",
-        [],
-    ).unwrap();
-    let source = "sources: { x: { get: 'https://example.invalid/v' } }";
+    let (_a, run) = fixture(Access::ReadOnly, None);
+    // Loopback address is refused immediately in the try-out without external DNS/network.
+    let source = "sources: { x: { get: 'https://127.0.0.1:9/v' } }";
     for (code, want) in [
         (
             format!("widget({{ {source}, view: ({{ data }}) => text(data.x.length) }})"),
@@ -1066,14 +1040,11 @@ async fn island_read_enforces_widget_context_mention_and_bot_isolation() {
         .await
         .is_err());
 
-    // Marking target owner as a market bot blocks cross-bot read even with the mention.
-    a.db.lock()
-        .unwrap()
-        .execute(
-            "INSERT INTO market_bots(bot_id,listing_id,version,files,network) VALUES('other','pkg','1','[]',1)",
-            [],
-        )
-        .unwrap();
+    // Marking target owner as a special bot blocks cross-bot read even with the mention.
+    {
+        let c = a.db.lock().unwrap();
+        crate::settings::set(&c, "cat_bot", "other").unwrap();
+    }
     assert!(run("island_read".into(), json!({"id": mentioned_id}))
         .await
         .is_err());

@@ -532,7 +532,6 @@ async fn cat_turn_tools_are_slim_and_only_allow_cat_tools() {
         &a,
         &cat_id,
         "tc",
-        false,
         runner::Access::Workspace,
         Some(vec![]),
         true,
@@ -614,55 +613,51 @@ async fn turn_tools_permission_prompt_matches_asks_permission_across_all_bot_and
             runner::Access::Workspace,
             runner::Access::Full,
         ] {
-            for traded in [false, true] {
-                for computer_use in [false, true] {
-                    for on_server in [false, true] {
-                        let (tools, execute) = turn_tools(
-                            &a,
-                            bot_id,
-                            task_id,
-                            traded,
-                            access,
-                            Some(vec![]),
-                            computer_use,
-                            on_server,
+            for computer_use in [false, true] {
+                for on_server in [false, true] {
+                    let (tools, execute) = turn_tools(
+                        &a,
+                        bot_id,
+                        task_id,
+                        access,
+                        Some(vec![]),
+                        computer_use,
+                        on_server,
+                    )
+                    .await;
+                    let expected = runner::asks_permission(access, false);
+                    assert_eq!(
+                        approvals::permission::in_tools(&tools),
+                        expected,
+                        "is_cat={is_cat} access={access:?} computer_use={computer_use} on_server={on_server}"
+                    );
+                    let lease = tool_proxy::ToolLease::start(tools.clone(), execute.clone(), None)
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        lease.has_permission_prompt(),
+                        expected,
+                        "lease mismatch for is_cat={is_cat} access={access:?}"
+                    );
+                    if is_cat {
+                        let names: Vec<&str> = tools
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .filter_map(|t| t["name"].as_str())
+                            .collect();
+                        assert!(!names.contains(&"island_save"));
+                        assert!(!names.contains(&"connector_request"));
+                        assert!(!names.contains(&"bot_ask"));
+                    }
+                    if expected {
+                        let reply = execute(
+                            approvals::permission::TOOL.into(),
+                            json!({"tool_name": "Read", "input": {"file_path": protected_target}}),
                         )
-                        .await;
-                        let expected = runner::asks_permission(access, false, traded);
-                        assert_eq!(
-                            approvals::permission::in_tools(&tools),
-                            expected,
-                            "is_cat={is_cat} access={access:?} traded={traded} computer_use={computer_use} on_server={on_server}"
-                        );
-                        let lease =
-                            tool_proxy::ToolLease::start(tools.clone(), execute.clone(), None)
-                                .await
-                                .unwrap();
-                        assert_eq!(
-                            lease.has_permission_prompt(),
-                            expected,
-                            "lease mismatch for is_cat={is_cat} access={access:?} traded={traded}"
-                        );
-                        if is_cat {
-                            let names: Vec<&str> = tools
-                                .as_array()
-                                .unwrap()
-                                .iter()
-                                .filter_map(|t| t["name"].as_str())
-                                .collect();
-                            assert!(!names.contains(&"island_save"));
-                            assert!(!names.contains(&"connector_request"));
-                            assert!(!names.contains(&"bot_ask"));
-                        }
-                        if expected {
-                            let reply = execute(
-                                approvals::permission::TOOL.into(),
-                                json!({"tool_name": "Read", "input": {"file_path": protected_target}}),
-                            )
-                            .await
-                            .expect("permission_prompt must be authorized whenever registered");
-                            assert_eq!(reply["behavior"], "deny");
-                        }
+                        .await
+                        .expect("permission_prompt must be authorized whenever registered");
+                        assert_eq!(reply["behavior"], "deny");
                     }
                 }
             }

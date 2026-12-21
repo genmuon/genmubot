@@ -115,6 +115,14 @@ pub(crate) fn follow_language(language: &str, tx: &mut Tx) {
     }
 }
 
+pub(crate) fn auxiliary_window() -> rune::WindowOptions {
+    // Only the workbench owns a taskbar button. Keep Alt+Tab and keyboard focus.
+    rune::WindowOptions::default()
+        .borderless(true)
+        .transparent(true)
+        .windows(|options| options.skip_taskbar(true))
+}
+
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub(crate) fn desktop_app<S: 'static>(spec: AppSpec<S>) -> rune::App<S> {
     let app = rune::App::new(spec);
@@ -171,16 +179,7 @@ pub fn workbench(poll: fn(&mut State, f64, &mut Tx) -> bool) -> AppSpec<State> {
             ("questions", fixtures::questions),
             ("terminal-handoff", fixtures::terminal_handoff),
             ("plans", fixtures::plans),
-            ("market", |s| fixtures::market(s, "")),
-            ("market-detail", |s| fixtures::market(s, "detail")),
-            ("market-owned", |s| fixtures::market(s, "owned")),
-            ("market-selling", |s| fixtures::market(s, "selling")),
-            ("market-buy", |s| fixtures::market(s, "buy")),
-            ("market-install", |s| fixtures::market(s, "install")),
-            ("market-review", |s| fixtures::market(s, "review")),
-            ("market-publish", |s| fixtures::market(s, "publish")),
-            ("market-listing", |s| fixtures::market(s, "listing")),
-            ("market-profile", |s| fixtures::market(s, "profile")),
+            ("market", fixtures::market),
             ("space", |s| fixtures::space(s, "")),
             ("space-mine", |s| fixtures::space(s, "mine")),
             ("space-deep", |s| fixtures::space(s, "deep")),

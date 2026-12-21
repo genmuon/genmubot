@@ -257,11 +257,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_route_writes_the_persona_a_bought_bot_keeps_its_own() {
+    async fn the_route_writes_the_persona_and_a_special_bot_keeps_its_own() {
         let d = tempfile::tempdir().unwrap();
         let c = Connection::open_in_memory().unwrap();
         init_db(&c).unwrap();
-        for id in ["b", "bought"] {
+        for id in ["b", "cat"] {
             let project = d.path().join(id);
             bot_config::seed_workspace(&project, "zh").unwrap();
             let project = project.to_str().unwrap();
@@ -276,11 +276,7 @@ mod tests {
             )
             .unwrap();
         }
-        c.execute(
-            "INSERT INTO market_bots(bot_id,listing_id,version,files) VALUES('bought','l','1','{}')",
-            [],
-        )
-        .unwrap();
+        settings::set(&c, "cat_bot", "cat").unwrap();
         let a = app(c);
         let pick = |id: &str| {
             Json(Pick {
@@ -299,11 +295,11 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(bot["personality"], Value::Null);
-        let refused = set(State(a.clone()), Path("bought".into()), pick("brief")).await;
+        let refused = set(State(a.clone()), Path("cat".into()), pick("brief")).await;
         assert_eq!(refused.unwrap_err().0, StatusCode::NOT_FOUND);
         let unknown = set(State(a.clone()), Path("b".into()), pick("moody")).await;
         assert_eq!(unknown.unwrap_err().0, StatusCode::BAD_REQUEST);
-        let persona = std::fs::read_to_string(d.path().join("bought/AGENTS.md")).unwrap();
+        let persona = std::fs::read_to_string(d.path().join("cat/AGENTS.md")).unwrap();
         assert_eq!(current(&persona), Some("plain"));
 
         let persona = d.path().join("b/AGENTS.md");

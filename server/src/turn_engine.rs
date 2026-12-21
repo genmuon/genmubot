@@ -127,12 +127,10 @@ pub fn launch(a: App, id: String) -> bool {
     true
 }
 /// The Genmubot tools a turn is given, and what runs them.
-#[allow(clippy::too_many_arguments)]
 pub async fn turn_tools(
     a: &App,
     bot: &str,
     id: &str,
-    traded: bool,
     access: runner::Access,
     connectors: Option<Vec<String>>,
     computer_use: bool,
@@ -140,7 +138,7 @@ pub async fn turn_tools(
 ) -> (Value, tool_proxy::Executor) {
     if cat::is(&a.read_db(), bot).unwrap_or(false) {
         let mut tools = bot_tools::cat_definitions();
-        if runner::asks_permission(access, false, traded) {
+        if runner::asks_permission(access, false) {
             tools
                 .as_array_mut()
                 .unwrap()
@@ -175,16 +173,11 @@ pub async fn turn_tools(
             ),
         );
     }
-    let team = !traded;
-    let company_socket = if team {
-        a.space_ext.available_socket(a).await
-    } else {
-        None
-    };
+    let company_socket = a.space_ext.available_socket(a).await;
     let mut tools = bot_tools::definitions_with_provider(
         a.tool_provider.as_ref(),
         computer_use,
-        team,
+        true,
         company_socket.is_some(),
         bot_tools::widgets_for_task(&a.read_db(), id),
     );
@@ -213,7 +206,7 @@ pub async fn turn_tools(
             .unwrap()
             .retain(|tool| tool["name"] != rooms::INVITATION);
     }
-    if team && a.hooks.policy().shared(a) {
+    if a.hooks.policy().shared(a) {
         bot_tools::describe_team_bot_tools(&mut tools);
         if a.space_ext.available_for_private_turn(a, bot, id).await {
             let write = a
@@ -229,7 +222,7 @@ pub async fn turn_tools(
             tools.extend(bot_tools::deployment::definition(a, bot));
         }
     }
-    if runner::asks_permission(access, false, traded) {
+    if runner::asks_permission(access, false) {
         tools
             .as_array_mut()
             .unwrap()
@@ -238,7 +231,6 @@ pub async fn turn_tools(
     // The browser runs on this host with a per-Bot profile: personal installs only, with the same
     // permission as computer use, and not for runs on another computer.
     if access != runner::Access::ReadOnly
-        && !traded
         && computer_use
         && on_server
         && !a.hooks.policy().in_team(a)
@@ -255,7 +247,7 @@ pub async fn turn_tools(
         id.to_owned(),
         access,
         connectors,
-        team,
+        true,
         company_socket,
     );
     (tools, execute)
@@ -352,7 +344,6 @@ async fn resume_run(
             Ok((
                 provider,
                 project,
-                market::traded(&c, bot).is_some(),
                 runner::Access::parse(&access).unwrap_or(runner::Access::ReadOnly),
                 connectors.and_then(|ids| serde_json::from_str(&ids).ok()),
                 computer_use,
@@ -362,7 +353,7 @@ async fn resume_run(
     };
     let (tx, writer) = spawn_writer(a, id);
     let result = async {
-        let (provider, project, traded, access, connectors, computer_use, vendor) =
+        let (provider, project, access, connectors, computer_use, vendor) =
             context.map_err(|_| "Cannot take back this run".to_owned())?;
         // Under other limits than it started with, it ends: its mounts and sudo were theirs.
         let policy = a.hooks.policy().resumed_policy(a, caps.as_deref()).await?;
@@ -378,8 +369,7 @@ async fn resume_run(
             &dir.join(hooks::TEAM_RUN_IN).join(hooks::TEAM_RUN_LEASE),
         )?
         .token;
-        let (tools, execute) =
-            turn_tools(a, bot, id, traded, access, connectors, computer_use, true).await;
+        let (tools, execute) = turn_tools(a, bot, id, access, connectors, computer_use, true).await;
         let lease = sandbox_lease(a, None, run, Some(token.clone()), tools, execute).await?;
         lease.revoke_on_stop(stop_rx.clone());
         let vendor_key = match vendor {
@@ -1749,7 +1739,6 @@ pub(crate) struct ClaimedTurn {
     pub(crate) plan_mode: bool,
     pub(crate) compact_mode: bool,
     pub(crate) keep_awake: bool,
-    pub(crate) traded: Option<market::Traded>,
     pub(crate) backup: Vec<String>,
     pub(crate) isolated_desktop: bool,
     pub(crate) computer: Option<String>,
@@ -1823,12 +1812,7 @@ pub(crate) fn claim_and_plan_turn(
     };
     // The tools the run is given follow the same cap as the engine.
     access = a.hooks.policy().capped(a, access).min(actor_access);
-    let traded = market::traded(&c, bot);
-    let selected = a
-        .hooks
-        .execution()
-        .chosen(a, &c, bot)
-        .filter(|_| traded.is_none());
+    let selected = a.hooks.execution().chosen(a, &c, bot);
     let shared = a.hooks.policy().shared(a);
     let (desktop_owner, team_author, desktop_error) =
         match team_desktop.filter(|(computer, _, _)| selected.as_ref() == Some(computer)) {
@@ -2088,10 +2072,7 @@ pub(crate) fn claim_and_plan_turn(
             _ => prompt,
         }
     };
-    let backup = if matches!(mention_check, Ok(false))
-        && traded.is_none()
-        && personal_backups(a, computer.is_some())
-    {
+    let backup = if matches!(mention_check, Ok(false)) && personal_backups(a, computer.is_some()) {
         std::mem::take(&mut meta.backup_order)
     } else {
         Vec::new()
@@ -2119,7 +2100,6 @@ pub(crate) fn claim_and_plan_turn(
         plan_mode,
         compact_mode,
         keep_awake: settings::keep_awake(&c),
-        traded,
         backup,
         isolated_desktop,
         computer,
@@ -2144,9 +2124,6 @@ pub(crate) async fn prepare_turn_launch(
     if let Some(error) = claimed.blocked.take() {
         return Err(error);
     }
-    if claimed.traded.is_some_and(|t| t.paused) {
-        return Err("平台下架了这个 Bot。要继续用，到 Bot 详情里点继续运行。".into());
-    }
     if claimed.computer.is_some() {
         // The execution device checks its own platform and CLI, never the coordinator's.
         if !runner::known(provider) {
@@ -2160,7 +2137,6 @@ pub(crate) async fn prepare_turn_launch(
             provider,
             claimed.bot_access,
             claimed.choice.vendor.is_some(),
-            claimed.traded.is_some(),
             false,
             claimed.plan_mode || claimed.compact_mode,
         )?;
@@ -2191,21 +2167,11 @@ pub(crate) async fn prepare_turn_launch(
         };
         (is_cat, disk_paths)
     };
-    let scrub_path = if runner::ENABLED && claimed.traded.is_some() {
-        Some(claimed.managed.clone())
-    } else {
-        None
-    };
     let app_io = a.clone();
     let bot_io = bot.to_owned();
     let disk = tokio::task::spawn_blocking(move || {
         if is_cat {
             let _ = cat::keep(&app_io.db(), &bot_io);
-        }
-        if let Some(path) = scrub_path {
-            let path = path.ok_or("The traded bot's workspace is unavailable")?;
-            market::scrub(&path)
-                .map_err(|e| format!("Could not prepare the traded bot's workspace: {e}"))?;
         }
         Ok::<_, String>(
             disk_paths
@@ -2278,7 +2244,6 @@ async fn start_turn_checkpoints(
     let checkpoint = (private_work.is_none()
         && !meta.parallel_chat
         && !meta.background
-        && prepared.traded.is_none()
         && prepared.computer.is_none()
         && !cfg!(test)
         && !a.hooks.test().is_some_and(|t| t.skip_checkpoints()))
@@ -2739,7 +2704,6 @@ async fn execute_prepared_turn(
         a,
         bot,
         id,
-        prepared.traded.is_some(),
         prepared.access,
         prepared.connectors.clone(),
         prepared.computer_use,
@@ -2757,9 +2721,8 @@ async fn execute_prepared_turn(
             .extend(bot_tools::deployment::definition(a, bot));
     }
     // A run on another desktop (or a local warm Codex turn) needs the turn's tool schema list.
-    let remote_tools = (prepared.computer.is_some()
-        || (prepared.traded.is_none() && !a.hooks.policy().in_team(a)))
-    .then(|| tools.clone());
+    let remote_tools =
+        (prepared.computer.is_some() || !a.hooks.policy().in_team(a)).then(|| tools.clone());
     // In a team the turn runs in its own sandbox, its tools beside it.
     let node = node::Node::of(
         a,
@@ -2807,7 +2770,7 @@ async fn execute_prepared_turn(
         }
     };
     lease.revoke_on_stop(stop_rx.clone());
-    let vault_keys = if prepared.in_room || prepared.traded.is_some() || prepared.compact_mode {
+    let vault_keys = if prepared.in_room || prepared.compact_mode {
         Default::default()
     } else {
         let app_keys = a.clone();
@@ -2860,7 +2823,6 @@ async fn execute_prepared_turn(
         review: false,
         plan_mode: prepared.plan_mode,
         compact_mode: prepared.compact_mode,
-        traded: prepared.traded.map(|t| t.network),
         keep_awake: prepared.keep_awake,
         workspaces: &a.workspace_root,
         data: &data,
@@ -3326,7 +3288,6 @@ mod tests {
                 plan_mode,
                 compact_mode,
                 keep_awake: false,
-                traded: None,
                 backup: Vec::new(),
                 isolated_desktop: false,
                 computer: None,

@@ -390,7 +390,7 @@ pub(super) fn peek(s: &State, k: &Kit) -> Option<El> {
                         stick_bottom: false,
                     })
                     .children(rows);
-                let card = card.child(super::parts::scrollbar(k, list));
+                let card = card.child(super::parts::dialog_scroll(k, list));
                 match value["github"].as_str() {
                     Some("ok") => card,
                     Some("pending") => card.child(note("加载中")),

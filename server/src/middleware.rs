@@ -27,7 +27,7 @@ fn may_arrive_cross_site(req: &Request) -> bool {
             })
 }
 /// Whether this request may reach this machine at all. Its reply if not.
-pub(crate) fn reachable(a: &App, req: &Request) -> Option<Response> {
+fn reachable(a: &App, req: &Request) -> Option<Response> {
     if a.shutting_down.load(Ordering::SeqCst)
         && !a.storage_failed.load(Ordering::SeqCst)
         && req.uri().path() != RETIRE
@@ -74,9 +74,7 @@ pub(crate) fn reachable(a: &App, req: &Request) -> Option<Response> {
         .get::<axum::extract::OriginalUri>()
         .map_or(req.uri().path(), |uri| uri.0.path());
     if a.storage_failed.load(Ordering::SeqCst)
-        && (path.starts_with("/api/")
-            || path.starts_with("/market/v1/")
-            || !matches!(*req.method(), Method::GET | Method::HEAD))
+        && (path.starts_with("/api/") || !matches!(*req.method(), Method::GET | Method::HEAD))
     {
         return Some(
             ApiError(StatusCode::SERVICE_UNAVAILABLE, STORAGE_FAILURE.into()).into_response(),

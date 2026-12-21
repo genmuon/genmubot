@@ -10,7 +10,7 @@ pub const CONNECTOR: &str = genmubot_widget::OWN;
 /// Public paths under /api (`*` is one segment), approval categories, and field descriptions.
 /// Left out: /state (carries the request token),
 /// sign-in and payments, mail and other connected accounts, files' contents, Telegram pairing,
-/// the market, another computer's screen, and anything that changes something when read.
+/// another computer's screen, and anything that changes something when read.
 pub(super) const READS: [(&str, &str, &str); 23] = [
     (
         "/computers",
@@ -471,17 +471,10 @@ pub async fn write(
 
 async fn call(
     a: &App,
-    bot: &str,
+    _bot: &str,
     request: axum::http::request::Builder,
     body: Option<&Value>,
 ) -> Result<Value, ApiError> {
-    // A Bot from the market stays apart from the owner's other Bots and settings.
-    if market::traded(&a.db.lock().unwrap(), bot).is_some() {
-        return Err(ApiError(
-            StatusCode::FORBIDDEN,
-            "从市场获取的 Bot 不能读写 Genmubot 的数据".into(),
-        ));
-    }
     let request = match body {
         Some(body) => request
             .header(axum::http::header::CONTENT_TYPE, "application/json")

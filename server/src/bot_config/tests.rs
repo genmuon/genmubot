@@ -480,7 +480,7 @@ async fn windows_full_requires_confirmation_and_direct_writers_do_not_restore_it
         "full"
     );
 
-    // Import writes ordinary Full. Market installation/update and the cat write Workspace.
+    // Import writes ordinary Full. The cat writes Workspace.
     for (raw, effective) in [("full", "read_only"), ("workspace", "workspace")] {
         a.db.lock()
             .unwrap()

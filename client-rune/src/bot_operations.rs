@@ -49,7 +49,6 @@ pub enum Intent {
     Unconfirmed,
     DeleteBot { bot: String, files: bool },
     FullAccess { bot: String },
-    ResumeMarketBot { bot: String },
     DisconnectChannel { bot: String, channel: Channel },
 }
 
@@ -247,14 +246,6 @@ pub enum BotAction {
     SetDailyTokens {
         bot: String,
         tokens: Option<u64>,
-    },
-    SetMarketNetwork {
-        bot: String,
-        network: bool,
-    },
-    ResumeMarketBot {
-        bot: String,
-        intent: Intent,
     },
     SetBackups {
         bot: String,
@@ -667,12 +658,6 @@ pub fn execute(api: &Api, action: &BotAction) -> Result<BotResult, BotError> {
         } => patch(json!({"approval_operation":{"operation":operation,"mode":mode}})),
         BotAction::SetFollowPulls { enabled, .. } => patch(json!({"follow_pulls":enabled})),
         BotAction::SetGithubRepos { repos, .. } => patch(json!({"github_repos":repos})),
-        BotAction::SetMarketNetwork { network, .. } => {
-            Request::patch(format!("/market{path}"), json!({"network":network}))
-        }
-        BotAction::ResumeMarketBot { .. } => {
-            Request::post(format!("/market{path}/resume"), json!({}))
-        }
         BotAction::ReadComputers { .. } => return read(api, Resource::Computers),
         BotAction::SetComputerControl { .. } | BotAction::RequestComputerPermissions { .. } => {
             let computers = api.get("/computers").map_err(BotError::read)?;
@@ -947,8 +932,6 @@ fn bot_id(action: &BotAction) -> Option<&str> {
         | BotAction::SetConnectors { bot, .. }
         | BotAction::SetWidgets { bot, .. }
         | BotAction::SetDailyTokens { bot, .. }
-        | BotAction::SetMarketNetwork { bot, .. }
-        | BotAction::ResumeMarketBot { bot, .. }
         | BotAction::SetBackups { bot, .. }
         | BotAction::SetComputerUse { bot, .. }
         | BotAction::SetComputer { bot, .. }
@@ -1075,10 +1058,6 @@ fn validate_action(action: &BotAction) -> Result<(), BotError> {
         } if !matches!(intent,Intent::FullAccess{bot:confirmed} if confirmed==bot) => {
             return Err(BotError::validation("请先确认给这个 Bot 完全权限。"));
         }
-        BotAction::ResumeMarketBot { bot, intent } if !matches!(intent, Intent::ResumeMarketBot { bot: confirmed } if confirmed == bot) =>
-        {
-            return Err(BotError::validation("请先确认继续运行这个 Bot。"));
-        }
         BotAction::SetMailbox { island, .. } => checked_id(island)?,
         BotAction::SetComputerControl { computer, .. } => checked_id(computer)?,
         BotAction::RevokeComputerGrant { computer, app, .. } => {
@@ -1136,18 +1115,8 @@ fn validate_bot(action: &BotAction, bot: &Value) -> Result<(), BotError> {
         } if *look != telegram_look(bot) => {
             return Err(BotError::validation("Bot 外观已经变化，请重新读取。"));
         }
-        BotAction::MakeMain { .. } if special || room || !bot["market"].is_null() => {
+        BotAction::MakeMain { .. } if special || room => {
             return Err(BotError::validation("此 Bot 不能设为 Main Bot。"));
-        }
-        BotAction::SetMarketNetwork { .. } | BotAction::ResumeMarketBot { .. }
-            if special || !bot["market"].is_object() =>
-        {
-            return Err(BotError::validation("不是市场的 Bot"));
-        }
-        BotAction::ResumeMarketBot { .. } if bot["market"]["paused"] != true => {
-            return Err(BotError::validation(
-                "这个 Bot 的运行状态已经变化，请先刷新。",
-            ));
         }
         BotAction::SetHidden { hidden: true, .. } if bot["main"] == true => {
             return Err(BotError::validation("Main Bot 会保留在侧边栏。"));

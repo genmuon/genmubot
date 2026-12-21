@@ -538,7 +538,6 @@ pub struct BatchData {
     computer_grants: HashMap<String, Vec<Value>>,
     tool_grants: HashMap<String, Vec<Value>>,
     thread_grants: HashMap<String, Vec<Value>>,
-    market_summaries: HashMap<String, Value>,
     room_members: HashMap<String, Vec<String>>,
     cleaning_up_bots: std::collections::HashSet<String>,
     team_model_prefs: Option<hooks::ModelBatch>,
@@ -621,7 +620,6 @@ impl BatchData {
         let canonical_workspace_root = cached_canonicalize(&a.workspace_root);
         let computer_grants = computer::grants_all(c)?;
         let (tool_grants, thread_grants) = approvals::read_grants(c, None)?;
-        let market_summaries = market::summaries_all(c)?;
         let room_members = rooms::members_all(c)?;
         let cleaning_up_bots = {
             let stop_tasks: Vec<String> = a.stops.lock().unwrap().keys().cloned().collect();
@@ -709,7 +707,6 @@ impl BatchData {
             computer_grants,
             tool_grants,
             thread_grants,
-            market_summaries,
             room_members,
             cleaning_up_bots,
             team_model_prefs,
@@ -808,7 +805,7 @@ pub(crate) fn enrich_batched(
     }
     match batch {
         Some(b) => {
-            if b.cat_bot.as_deref() != Some(id.as_str()) && !b.market_summaries.contains_key(&id) {
+            if b.cat_bot.as_deref() != Some(id.as_str()) {
                 if let Some(project) = b.managed_workspaces.get(&id) {
                     let path = PathBuf::from(project).join("AGENTS.md");
                     bot["personality"] = json!(cached_personality(&path));
@@ -850,10 +847,6 @@ pub(crate) fn enrich_batched(
     };
     bot["tool_grants"] = json!(tools.get(&id).map(Vec::as_slice).unwrap_or_default());
     bot["thread_grants"] = json!(threads.get(&id).map(Vec::as_slice).unwrap_or_default());
-    bot["market"] = match batch {
-        Some(b) => b.market_summaries.get(&id).cloned().unwrap_or(Value::Null),
-        None => market::summary(c, &id)?,
-    };
     bot["queued_count"] = match batch {
         Some(b) => json!(b.activity.get(&id).map_or(0, |a| a.queued)),
         None => json!(c
@@ -2151,14 +2144,12 @@ fn apply_github_repos_field(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn apply_patch_field(
     a: &App,
     tx: &rusqlite::Transaction<'_>,
     id: &str,
     bot: &mut Value,
     fields: &PatchFields,
-    from_market: bool,
     k: &str,
     v: &Value,
 ) -> Result<(), ApiError> {
@@ -2169,9 +2160,6 @@ fn apply_patch_field(
                 .as_str()
                 .filter(|p| runner::known(p))
                 .ok_or_else(|| bad("未知的引擎"))?;
-            if from_market && !runner::walled(provider) {
-                return Err(bad("从市场获取的 Bot 只能用 Codex 或 Claude Code 运行"));
-            }
             if bot[k] != provider {
                 bot[k] = json!(provider);
                 // A model belongs to one CLI; unless this same request picks one,
@@ -2198,9 +2186,6 @@ fn apply_patch_field(
                 && access > a.hooks.policy().capped(a, runner::Access::Workspace)
             {
                 return Err(bad("文件权限超出当前团队 Bot 的可用范围，请查看权限上限"));
-            }
-            if from_market && v == "full" && fields.get("confirm_full") != Some(&json!(true)) {
-                return Err(bad("给从市场获取的 Bot 完全权限需要先确认"));
             }
             if cfg!(windows) && v == "full" && fields.get("confirm_full") != Some(&json!(true)) {
                 return Err(bad("在 Windows 上给完全权限需要明确确认"));
@@ -2265,17 +2250,11 @@ fn apply_patch_field(
             if !bot["special"].is_null() {
                 return Err(bad("特殊 Bot 不能当主 Bot"));
             }
-            if from_market {
-                return Err(bad("从市场获取的 Bot 不能当主 Bot"));
-            }
             tx.execute("UPDATE bot_metadata SET is_main=0 WHERE is_main=1", [])?;
             bot[k] = json!(true);
             bot["hidden"] = json!(false);
         }
         "backups" => {
-            if from_market {
-                return Err(bad("从市场获取的 Bot 只能用 Codex 或 Claude Code 运行"));
-            }
             let order: Option<Vec<&str>> = v
                 .as_array()
                 .and_then(|order| order.iter().map(Value::as_str).collect());
@@ -2379,7 +2358,6 @@ fn apply_model_and_policy_checks<'a>(
     fields: &PatchFields,
     model_changed: bool,
     selecting_node_vendor: bool,
-    from_market: bool,
     provider_before: &Value,
     vendor_before: &Value,
     validated: Option<([Value; 3], Value)>,
@@ -2405,7 +2383,6 @@ fn apply_model_and_policy_checks<'a>(
             bot["provider"].as_str().unwrap_or(""),
             runner::Access::Full,
             !bot["vendor"].is_null(),
-            from_market,
             false,
         )
         .map_err(bad)?;
@@ -2563,9 +2540,8 @@ pub async fn patch(
         return Err(bad("群聊没有引擎，不能当主 Bot"));
     }
     let (provider_before, vendor_before) = (bot["provider"].clone(), bot["vendor"].clone());
-    let from_market = market::traded(&tx, &id).is_some();
     for (k, v) in fields {
-        apply_patch_field(&a, &tx, &id, &mut bot, fields, from_market, k, v)?;
+        apply_patch_field(&a, &tx, &id, &mut bot, fields, k, v)?;
     }
     let transition = apply_model_and_policy_checks(
         &a,
@@ -2575,7 +2551,6 @@ pub async fn patch(
         fields,
         model_changed,
         selecting_node_vendor,
-        from_market,
         &provider_before,
         &vendor_before,
         validated,

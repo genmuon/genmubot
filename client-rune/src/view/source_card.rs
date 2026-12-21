@@ -142,7 +142,7 @@ pub(super) fn panel(s: &State, k: &Kit, p: &Preview) -> El {
                 ));
         }
     };
-    parts::scrollbar(
+    parts::dialog_scroll(
         k,
         col()
             .key("chat-mail-preview")

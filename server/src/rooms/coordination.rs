@@ -378,8 +378,11 @@ fn settle(a: &App, c: &mut Connection, room: &str, task: &str) -> Result<Vec<Str
         if waiting(&tx, task)? {
             return Ok(vec![]);
         }
-        t.summary = bot_workbench::clip(reply.trim(), REPORT_BYTES);
-        if success && !reply.trim_start().starts_with("BLOCKED:") {
+        let denied = rejected(&tx, task)?;
+        if !denied {
+            t.summary = bot_workbench::clip(reply.trim(), REPORT_BYTES);
+        }
+        if success && !denied && !reply.trim_start().starts_with("BLOCKED:") {
             t.status = "completed".into();
         } else {
             t.status = if status == "stopped" {
@@ -423,6 +426,41 @@ fn settle(a: &App, c: &mut Connection, room: &str, task: &str) -> Result<Vec<Str
     a.sync.bump_chat(room);
     Ok(wake)
 }
+fn rejected(c: &Connection, task: &str) -> rusqlite::Result<bool> {
+    c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM connector_actions WHERE task_id=?1 AND status='rejected')",
+        [task],
+        |r| r.get(0),
+    )
+}
+
+// If the worker is still active, its own completion will settle the rejection.
+pub(crate) fn settle_rejection(c: &Connection, task: &str) -> rusqlite::Result<Option<String>> {
+    let Some(room) = c.query_row(
+        "SELECT r.room_id FROM room_runs r JOIN room_coordination p ON p.room_id=r.room_id
+         JOIN tasks t ON t.id=r.task_id WHERE r.task_id=?1 AND t.status NOT IN ('queued','running')",
+        [task],
+        |r| r.get::<_, String>(0),
+    ).optional()? else {
+        return Ok(None);
+    };
+    if waiting(c, task)? {
+        return Ok(None);
+    }
+    let mut p = load(c, &room)?;
+    let Some(step) = p
+        .tasks
+        .iter_mut()
+        .find(|s| s.task_id == task && s.status == "running")
+    else {
+        return Ok(None);
+    };
+    step.status = "failed".into();
+    p.phase = "failed".into();
+    save(c, &room, &p)?;
+    Ok(Some(room))
+}
+
 // A user's approval continues just this assignment, under its original isolated thread.
 // The caller inserts the continuation and updates the plan in one transaction.
 pub(crate) fn approval_result(
@@ -431,6 +469,10 @@ pub(crate) fn approval_result(
     task: &str,
     answer: &str,
 ) -> rusqlite::Result<Option<String>> {
+    if rejected(c, task)? {
+        settle_rejection(c, task)?;
+        return Ok(None);
+    }
     if !load(c, room)?
         .tasks
         .iter()

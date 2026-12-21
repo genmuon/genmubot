@@ -282,6 +282,92 @@ async fn approve_card(a: &App, card: &Value) -> Value {
     .0
 }
 
+async fn reject_card(a: &App, card: &Value) {
+    let result = approvals::reject(
+        State(a.clone()),
+        Path(card["id"].as_str().unwrap().to_owned()),
+        Json(serde_json::from_value(json!({"payload_hash":card["payload_hash"]})).unwrap()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.0["status"], "rejected");
+}
+
+#[tokio::test]
+async fn rejecting_a_worker_card_blocks_handoff_until_retry() {
+    for decisions in ["R", "AR", "RA", "RR"] {
+        for exit_after in 0..=decisions.len() {
+            let (a, _dir, room) = fixture().await;
+            let (proposal, api, docs) = started(&a, &room).await;
+            finish(&a, &docs, "docs-ready");
+            let cards: Vec<_> = ["FixtureEditor", "FixtureExporter"]
+                .into_iter()
+                .take(decisions.len())
+                .map(|app| worker_card(&a, &api, app))
+                .collect();
+            for i in 0..=decisions.len() {
+                if i == exit_after {
+                    finish(&a, &api, "waiting-for-card");
+                }
+                if let Some(card) = cards.get(i) {
+                    assert_eq!(board(&a, &room)["tasks"][0]["status"], "running");
+                    if decisions.as_bytes()[i] == b'R' {
+                        reject_card(&a, card).await;
+                    } else {
+                        assert_eq!(approve_card(&a, card).await["status"], "executed");
+                    }
+                }
+            }
+            let failed = board(&a, &room);
+            assert_eq!(
+                failed["phase"], "failed",
+                "{decisions} exit at {exit_after}"
+            );
+            assert_eq!(failed["tasks"][0]["status"], "failed");
+            assert_eq!(failed["tasks"][1]["status"], "completed");
+            assert_eq!(failed["tasks"][2]["status"], "pending");
+            recover(&a).unwrap();
+            assert_eq!(board(&a, &room), failed);
+            assert!(active(&a.db(), &room).unwrap().is_empty());
+            let _ = control(&a, &room, &proposal, "retry", Some(0))
+                .await
+                .unwrap();
+            let retry = queued(&a, &room, "a");
+            assert_ne!(retry, api);
+            assert_eq!(active(&a.db(), &room).unwrap(), [retry.as_str()]);
+            input(&a, &retry);
+            finish(&a, &retry, "api-ready");
+            let qa = queued(&a, &room, "d");
+            assert_eq!(active(&a.db(), &room).unwrap(), [qa]);
+            assert_eq!(board(&a, &room)["tasks"][1]["task_id"], docs);
+        }
+    }
+}
+
+#[tokio::test]
+async fn recovery_never_dispatches_from_an_unsettled_rejection() {
+    let (a, _dir, room) = fixture().await;
+    let (_, api, docs) = started(&a, &room).await;
+    finish(&a, &docs, "docs-ready");
+    let card = worker_card(&a, &api, "FixtureEditor");
+    finish(&a, &api, "waiting-for-card");
+    // Restore the board from just before a decision, keeping the committed rejection.
+    let before = board(&a, &room);
+    reject_card(&a, &card).await;
+    a.db()
+        .execute(
+            "UPDATE room_coordination SET plan=?2 WHERE room_id=?1",
+            params![room, before.to_string()],
+        )
+        .unwrap();
+    recover(&a).unwrap();
+    let recovered = board(&a, &room);
+    assert_eq!(recovered["phase"], "failed");
+    assert_eq!(recovered["tasks"][0]["status"], "failed");
+    assert_eq!(recovered["tasks"][2]["status"], "pending");
+    assert!(active(&a.db(), &room).unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn stop_cancels_an_outstanding_card_even_after_the_worker_has_exited() {
     let (a, _dir, room) = fixture().await;

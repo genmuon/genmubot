@@ -18,7 +18,7 @@ Complete, self-contained rules, AI opponents, 15-locale status strings, and save
 
 ### Usage
 
-Load `board-games.js` ahead of a widget (as `web/src/site/demo/widgetWorker.ts` does for the interactive demo) or paste the desired game engine directly into a widget script (within the 256 KB widget code budget) and publish it to the free market:
+Load `board-games.js` ahead of a widget (as `web/src/site/demo/widgetWorker.ts` does for the interactive demo) or paste the desired game engine directly into a widget script (within the 256 KB widget code budget):
 
 ```js
 let g = null;

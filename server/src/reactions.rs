@@ -41,8 +41,7 @@ pub struct Reaction {
     text: String,
 }
 fn due(a: &App, c: &Connection, bot: &str) -> rusqlite::Result<bool> {
-    let stopped = market::traded(c, bot).is_some_and(|t| t.paused);
-    if stopped || task_context::running(a, c, bot)? {
+    if task_context::running(a, c, bot)? {
         return Ok(false);
     }
     let mut looked = LOOKED.lock().unwrap_or_else(|e| e.into_inner());
@@ -194,7 +193,7 @@ pub(crate) async fn quick(a: &App, bot: &str, prompt: &str, kind: Quick) -> Resu
     }
     a.admit_unqueued().map_err(|error| error.1)?;
     let fail = |e: rusqlite::Error| e.to_string();
-    let (provider, project, choice, traded, managed, company, access) = {
+    let (provider, project, choice, company, access) = {
         let c = a.db.lock().unwrap();
         let (provider, project) = c
             .query_row(
@@ -211,22 +210,9 @@ pub(crate) async fn quick(a: &App, bot: &str, prompt: &str, kind: Quick) -> Resu
         } else {
             (provider, bot_config::model_choice(&c, bot))
         };
-        let traded = if isolated || compact {
-            if (isolated && provider != "claude")
-                || !market::summary(&c, bot).map_err(fail)?.is_null()
-            {
-                return Err(if isolated {
-                    "请使用自己的 Claude Code Bot 改写"
-                } else {
-                    "找不到这个 Bot"
-                }
-                .into());
-            }
-            None
-        } else {
-            market::traded(&c, bot)
-        };
-        let managed = traded.and_then(|_| bot_config::managed_project(a, &c, bot, &project));
+        if isolated && provider != "claude" {
+            return Err("请使用自己的 Claude Code Bot 改写".into());
+        }
         // Like context compaction, Windows checks the Bot's actual grant before
         // compact_mode reduces the effective permission to read-only.
         let access = if compact && cfg!(windows) {
@@ -234,20 +220,10 @@ pub(crate) async fn quick(a: &App, bot: &str, prompt: &str, kind: Quick) -> Resu
         } else {
             Access::ReadOnly
         };
-        (provider, project, choice, traded, managed, company, access)
+        (provider, project, choice, company, access)
     };
     // After the lock: Codex's model list is read from its cache file, which can be megabytes.
     let choice = providers::quick_choice(a, &provider, choice);
-    if let Some(traded) = traded {
-        if traded.paused {
-            return Err("The traded bot is unavailable".into());
-        }
-        let path = managed
-            .as_deref()
-            .ok_or("The traded bot's workspace is unavailable")?;
-        market::scrub(path)
-            .map_err(|e| format!("Could not prepare the traded bot's workspace: {e}"))?;
-    }
     if !company {
         providers::validate_choice(a, &provider, &choice).await?;
     }
@@ -290,7 +266,6 @@ pub(crate) async fn quick(a: &App, bot: &str, prompt: &str, kind: Quick) -> Resu
             review: isolated,
             plan_mode: false,
             compact_mode: compact,
-            traded: traded.map(|t| t.network),
             keep_awake: false,
             workspaces: &a.workspace_root,
             data: &data,
@@ -465,54 +440,6 @@ INSERT INTO message_reactions(entry_id,who,bot_id,emoji,quoted) VALUES
         }
     }
 
-    #[tokio::test]
-    async fn a_traded_glance_requires_its_registered_workspace_and_cleans_hooks() {
-        let c = Connection::open_in_memory().unwrap();
-        init_db(&c).unwrap();
-        let d = tempfile::tempdir().unwrap();
-        let root = d.path().canonicalize().unwrap();
-        let project = root.join("b");
-        std::fs::create_dir(&project).unwrap();
-        std::fs::create_dir(project.join(".claude")).unwrap();
-        std::fs::write(project.join(".claude/settings.json"), "hooks").unwrap();
-        c.execute(
-            "INSERT INTO bots(id,name,provider,project) VALUES('b','Bot','cursor',?1)",
-            [project.to_str().unwrap()],
-        )
-        .unwrap();
-        c.execute(
-            "INSERT INTO market_bots(bot_id,listing_id,version,files) VALUES('b','file','1','[]')",
-            [],
-        )
-        .unwrap();
-        let mut a = app(c);
-        a.workspace_root = Arc::new(root);
-        assert_eq!(
-            quick(&a, "b", "hello", Quick::Reaction).await.unwrap_err(),
-            "The traded bot's workspace is unavailable"
-        );
-        assert!(project.join(".claude/settings.json").exists());
-        a.db.lock()
-            .unwrap()
-            .execute(
-                "INSERT INTO managed_bot_workspaces(bot_id,project) VALUES('b',?1)",
-                [project.to_str().unwrap()],
-            )
-            .unwrap();
-        assert_eq!(
-            quick(&a, "b", "hello", Quick::Reaction).await.unwrap_err(),
-            "Engines never start in unit tests"
-        );
-        assert!(!project.join(".claude").exists());
-        a.db.lock()
-            .unwrap()
-            .execute("UPDATE market_bots SET paused=1 WHERE bot_id='b'", [])
-            .unwrap();
-        assert_eq!(
-            quick(&a, "b", "hello", Quick::Reaction).await.unwrap_err(),
-            "The traded bot is unavailable"
-        );
-    }
     #[test]
     fn a_reply_stays_small_whatever_the_model_wrote() {
         assert_eq!(parse("{\"emoji\":null,\"text\":null}"), (None, None));

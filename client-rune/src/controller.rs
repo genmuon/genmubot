@@ -399,15 +399,6 @@ impl AsyncJob {
                 let reply = api.and_then(|client| crate::view::space::run(&client, &request.op));
                 UiApply::state(move |s| crate::view::space::receive(s, request, reply))
             })),
-            Action::ReadMarket(read) => Ok(Self::new(read.session, move |api| {
-                let reply = api.and_then(|client| {
-                    if client.session() != Some(read.session) || !client.is_current() {
-                        return Err("后台已经重启，请重新读取市场。".into());
-                    }
-                    client.get_slow(&read.path()?, 30)
-                });
-                UiApply::state(move |s| crate::view::market::receive(s, &read, reply))
-            })),
             Action::ExportUsageCsv { days } => Ok(Self::new(session, move |api| {
                 let reply = api.and_then(|c| c.get(&format!("/usage/export?days={days}")));
                 UiApply::for_session_tx(session, move |s, tx| {
@@ -964,16 +955,6 @@ impl MutationJob {
                     crate::view::panels::connections::fail_scope(s, &fail_scope, msg)
                 })
             }
-            Action::MarketSeller(request) => Self::direct_result(
-                request,
-                |api, req| req.execute(api),
-                crate::view::market::seller_result,
-            ),
-            Action::MarketPurchase(purchase) => Self::direct_result(
-                purchase,
-                |api, req| req.execute(api),
-                crate::view::market::purchase_result,
-            ),
             Action::CloseThread { target, confirmed } => Self::base(
                 MutationSlot::Blocking,
                 WorkerRefresh::LISTS_AND_CHAT,
@@ -2562,14 +2543,9 @@ fn poll_updates(state: &mut State, now: f64, tx: &mut Tx) -> bool {
         state.onboarding.clear_telemetry();
     }
     if state.fixture {
-        // Scenes have no backend: the sample shop answers what the market would read.
-        #[cfg(any(test, feature = "fixtures"))]
-        let served = crate::view::market::scenes::serve(state);
-        #[cfg(not(any(test, feature = "fixtures")))]
-        let served = false;
         // Native fixture interactions never create effects outside their in-memory scene.
         if state.actions.is_empty() {
-            return picker_changed | served;
+            return picker_changed;
         }
         for action in std::mem::take(&mut state.actions) {
             if let Action::Ext(ref ext) = action {
@@ -2987,7 +2963,6 @@ fn poll_updates(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     changed |= poll_mail(state, tx);
     changed |= search::poll(state, now, tx);
     changed |= crate::view::local_chats::poll(state, now, tx);
-    changed |= crate::view::market::poll(state, now, tx);
     changed |= crate::view::space::poll(state, tx);
     changed |= crate::view::space::page::poll(state);
     quick_action::poll(state, tx);
@@ -6797,7 +6772,6 @@ fn reset_business_state(state: &mut State) {
     state.search = Default::default();
     state.local_chats = Default::default();
     state.usage = Default::default();
-    state.market = Default::default();
     state.space = Default::default();
     state.documents.clear();
     state.opening.clear();

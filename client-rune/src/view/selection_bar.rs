@@ -176,9 +176,9 @@ fn past_keys(keys: &mut (bool, Option<String>), words: Option<&str>) -> Option<S
     words.map(str::to_owned)
 }
 
-/// Bots a quote may go to: not a room, not one bought or rented.
+/// Bots a quote may go to: not a room.
 pub(crate) fn askable(bot: &Value) -> bool {
-    bot["provider"] != "room" && bot["id"].is_string() && bot["market"].is_null()
+    bot["provider"] != "room" && bot["id"].is_string()
 }
 
 /// The Bot written to most in the last 30 days (the server's `used`); the first listed on a tie.

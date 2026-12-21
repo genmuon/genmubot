@@ -906,29 +906,25 @@ async fn watch_matches_author_by_id_and_never_swallows_external_or_unnamed_edits
 }
 
 #[tokio::test]
-async fn create_watch_and_watch_route_reject_traded_and_room_bots() {
+async fn create_watch_and_watch_route_reject_special_and_room_bots() {
     let a = fixture();
     {
         let c = a.db.lock().unwrap();
         c.execute(
-            "INSERT INTO bots(id,name,provider,project) VALUES('traded','买来的','codex','/tmp')",
+            "INSERT INTO bots(id,name,provider,project) VALUES('cat','小猫','codex','/tmp')",
             [],
         )
         .unwrap();
-        c.execute(
-            "INSERT INTO market_bots(bot_id,listing_id,version,files) VALUES('traded','l1','1','[]')",
-            [],
-        )
-        .unwrap();
+        crate::settings::set(&c, "cat_bot", "cat").unwrap();
         c.execute(
             "INSERT INTO bots(id,name,provider,project) VALUES('room1','项目群',?1,'')",
             [rooms::PROVIDER],
         )
         .unwrap();
-        assert!(create_watch(&a, &c, "traded", "盯资料", "mine/客户", "处理", false).is_err());
+        assert!(create_watch(&a, &c, "cat", "盯资料", "mine/客户", "处理", false).is_err());
         assert!(create_watch(&a, &c, "room1", "盯资料", "mine/客户", "处理", false).is_err());
     }
-    for bot in ["traded", "room1"] {
+    for bot in ["cat", "room1"] {
         let err = watch_route(
             State(a.clone()),
             Path(bot.into()),
@@ -2325,65 +2321,57 @@ async fn consecutive_silent_quiet_checks_are_forgotten_and_never_snowball_sessio
 #[tokio::test]
 async fn quiet_routines_with_urls_keep_every_due_slot_even_after_a_silent_run() {
     let prompt = "Check https://status.example.com and alert after 09:00 even if unchanged";
-    for offline in [false, true] {
-        let a = fixture();
-        let routine = {
-            let c = a.db();
-            if offline {
-                c.execute(
-                    "INSERT INTO market_bots(bot_id,listing_id,version,files,network) VALUES('b','fixture','1','[]',0)",
-                    [],
-                ).unwrap();
-                assert!(crate::market::traded(&c, "b").is_some_and(|t| !t.network));
-            }
-            // Keep the simulated worker busy so the test controls both replies.
-            c.execute_batch(
-                "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key)
-                 VALUES('hold','b','hold','running','hold');
-                 INSERT INTO bot_messages(id,bot_id,request_id,task_id,payload,continuation,continuation_reason,origin)
-                 VALUES('hold','b','hold','hold','{}','fresh','','delegate');",
-            ).unwrap();
-            create(&c, "b", "Morning check", "*/15 * * * *", prompt, true).unwrap()
-        };
-        let id = routine["id"].as_str().unwrap();
-        assert_eq!(routine["enabled"], !offline);
-        let Json(enabled) = set_enabled(
-            State(a.clone()),
-            HeaderMap::new(),
-            Path(id.to_owned()),
-            Json(Change {
-                enabled: Some(true),
-                ..Default::default()
-            }),
+    let a = fixture();
+    let routine = {
+        let c = a.db();
+        // Keep the simulated worker busy so the test controls both replies.
+        c.execute_batch(
+            "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key)
+             VALUES('hold','b','hold','running','hold');
+             INSERT INTO bot_messages(id,bot_id,request_id,task_id,payload,continuation,continuation_reason,origin)
+             VALUES('hold','b','hold','hold','{}','fresh','','delegate');",
         )
-        .await
         .unwrap();
-        assert_eq!(enabled["enabled"], true);
-        let mut at = enabled["next_run_at"].as_i64().unwrap();
-        for reply in [SILENT, "It is past 09:00"] {
-            tick(&a, at).unwrap();
-            let c = a.db();
-            let (task, asked): (String, String) = c
-                .query_row(
-                    "SELECT t.id,t.prompt FROM tasks t JOIN bot_messages m ON m.task_id=t.id
-                     WHERE m.request_id=?1 AND t.status='queued'",
-                    [format!("routine:{id}:{at}")],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .unwrap();
-            assert!(asked.contains(prompt));
-            event(
-                &c,
-                &task,
-                "output",
-                json!({"type":"item.completed","item":{"type":"agent_message","text":reply}}),
+        create(&c, "b", "Morning check", "*/15 * * * *", prompt, true).unwrap()
+    };
+    let id = routine["id"].as_str().unwrap();
+    assert_eq!(routine["enabled"], true);
+    let Json(enabled) = set_enabled(
+        State(a.clone()),
+        HeaderMap::new(),
+        Path(id.to_owned()),
+        Json(Change {
+            enabled: Some(true),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(enabled["enabled"], true);
+    let mut at = enabled["next_run_at"].as_i64().unwrap();
+    for reply in [SILENT, "It is past 09:00"] {
+        tick(&a, at).unwrap();
+        let c = a.db();
+        let (task, asked): (String, String) = c
+            .query_row(
+                "SELECT t.id,t.prompt FROM tasks t JOIN bot_messages m ON m.task_id=t.id
+                 WHERE m.request_id=?1 AND t.status='queued'",
+                [format!("routine:{id}:{at}")],
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .unwrap();
-            finish_task(&a, &c, &task, Ok(())).unwrap();
-            assert_eq!(settle(&c, &task, "codex"), reply == SILENT);
-            let next = get(&c, id).unwrap()["next_run_at"].as_i64().unwrap();
-            assert!(next > at);
-            at = next;
-        }
+        assert!(asked.contains(prompt));
+        event(
+            &c,
+            &task,
+            "output",
+            json!({"type":"item.completed","item":{"type":"agent_message","text":reply}}),
+        )
+        .unwrap();
+        finish_task(&a, &c, &task, Ok(())).unwrap();
+        assert_eq!(settle(&c, &task, "codex"), reply == SILENT);
+        let next = get(&c, id).unwrap()["next_run_at"].as_i64().unwrap();
+        assert!(next > at);
+        at = next;
     }
 }

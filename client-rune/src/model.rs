@@ -799,7 +799,6 @@ pub enum Action {
     SearchChats(SearchRead),
     ReadLocalChats(crate::view::local_chats::Read),
     UpgradeLocalChats(crate::view::local_chats::Upgrade),
-    ReadMarket(crate::view::market::Read),
     OpenDocument(String),
     Space(crate::view::space::Request),
     ReadRepositories(crate::view::repositories::Read),
@@ -809,8 +808,6 @@ pub enum Action {
     Screen(crate::view::panels::screen::Request),
     Connector(crate::view::panels::connections::Request),
     ConnectorWait(crate::view::panels::connections::Request),
-    MarketPurchase(crate::view::market::Purchase),
-    MarketSeller(crate::view::market::SellerRequest),
     FindOlder(SearchLocation),
     SelectBot(String, Option<String>, u64),
     DeselectBot,
@@ -1182,8 +1179,6 @@ impl Action {
                 | Self::UpdateThreadMeta { .. }
                 | Self::ToggleBookmark { .. }
                 | Self::ExportThreadToSpace { .. }
-                | Self::MarketPurchase(_)
-                | Self::MarketSeller(_)
                 | Self::Connector(_)
                 | Self::EditIsland { .. }
                 | Self::ClearIsland(_)
@@ -1431,7 +1426,6 @@ pub struct State {
     pub(crate) search: SearchState,
     pub(crate) local_chats: crate::view::local_chats::ImportState,
     pub usage: UsageState,
-    pub(crate) market: crate::view::market::MarketState,
     pub space: crate::view::space::SpaceState,
     pub(crate) documents:
         std::collections::HashMap<String, std::sync::Arc<crate::view::space::Link>>,
@@ -1773,7 +1767,6 @@ impl Default for State {
             search: SearchState::default(),
             local_chats: Default::default(),
             usage: UsageState::default(),
-            market: Default::default(),
             space: Default::default(),
             documents: Default::default(),
             opening: Default::default(),

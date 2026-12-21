@@ -299,10 +299,9 @@ pub fn localize(c: &Connection, language: &str) -> rusqlite::Result<()> {
     }
     Ok(())
 }
-/// Who the bot is, or what it remembers. A bought bot's instructions are what its seller sold,
-/// not the buyer's to read, and a special bot keeps both to itself.
+/// Who the bot is, or what it remembers. A special bot keeps both to itself.
 pub fn hidden(c: &Connection, bot: &str, soul: bool) -> Result<PathBuf, ApiError> {
-    if special::is(c, bot)? || soul && market::traded(c, bot).is_some() {
+    if special::is(c, bot)? {
         return Err(ApiError(StatusCode::NOT_FOUND, "这份内容不对你开放".into()));
     }
     file(c, bot, if soul { "AGENTS.md" } else { "MEMORY.md" })
@@ -528,14 +527,10 @@ fn shared_by(task: &str) -> String {
     format!("memory_shared:{task}")
 }
 /// The `memory_share` tool.
-pub fn share(c: &Connection, bot: &str, task: &str, text: &str) -> Result<Value, String> {
+pub fn share(c: &Connection, _bot: &str, task: &str, text: &str) -> Result<Value, String> {
     let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if line.is_empty() {
         return Err("写一句要共享的话".into());
-    }
-    // Whoever bought a bot gave its seller's instructions no say over their other bots.
-    if market::traded(c, bot).is_some() {
-        return Err("从市场获取的 Bot 不能写共享记忆".into());
     }
     let saved = shared_text(c).map_err(|_| "Could not read shared memory")?;
     let joined = if saved.is_empty() {
@@ -673,15 +668,14 @@ impl NoteDiskPaths {
     pub fn from_conn(a: &crate::App, c: &Connection, bot: &str) -> rusqlite::Result<Self> {
         let memory_path = file(c, bot, "MEMORY.md").ok();
         let agents_path = file(c, bot, "AGENTS.md").ok();
-        let skills_workspace = if market::traded(c, bot).is_some() || special::is(c, bot)? {
+        let skills_workspace = if special::is(c, bot)? {
             None
         } else {
             file(c, bot, "skills")
                 .ok()
                 .and_then(|p| p.parent().map(FsPath::to_path_buf))
         };
-        let read_company_files =
-            market::traded(c, bot).is_none() && a.hooks.policy().member(a).is_none();
+        let read_company_files = a.hooks.policy().member(a).is_none();
         Ok(Self {
             memory_path,
             agents_path,
@@ -755,7 +749,7 @@ pub fn note_with_disk(
                 )
                 .optional()?;
             let projects = managed
-                .filter(|_| market::traded(c, bot).is_none() && !a.hooks.policy().shared(a))
+                .filter(|_| !a.hooks.policy().shared(a))
                 .and_then(|project| crate::space::root::projects(FsPath::new(&project).parent()?));
             guide(&name, projects.as_deref())
         };
@@ -802,60 +796,58 @@ pub fn note_with_disk(
     if !resumed {
         note += &format_memory_text(disk.memory_text.as_deref());
     }
-    if market::traded(c, bot).is_none() {
+    note += &tell_once(
+        c,
+        &format!("memory_seen:{session}"),
+        &shared_text(c)?,
+        SHARED_BLOCK,
+        resumed,
+    )?;
+    note += &tell_once(
+        c,
+        &format!("shared_skills_seen:{session}"),
+        &skills::shared_prompt_text_for_bot(c, bot)?,
+        SKILLS_BLOCK,
+        resumed,
+    )?;
+    if !special::is(c, bot)? {
+        let local_skills = skills::filter_local_skills_index(
+            disk.local_skills_index.as_deref().unwrap_or_default(),
+            &skills::disabled_for_bot(c, bot)?,
+        );
         note += &tell_once(
             c,
-            &format!("memory_seen:{session}"),
-            &shared_text(c)?,
-            SHARED_BLOCK,
+            &format!("local_skills_seen:{session}"),
+            &local_skills,
+            LOCAL_SKILLS_BLOCK,
             resumed,
         )?;
         note += &tell_once(
             c,
-            &format!("shared_skills_seen:{session}"),
-            &skills::shared_prompt_text_for_bot(c, bot)?,
-            SKILLS_BLOCK,
+            &format!("disabled_skills_seen:{session}"),
+            &skills::disabled_prompt_text(c, bot)?,
+            DISABLED_BLOCK,
             resumed,
         )?;
-        if !special::is(c, bot)? {
-            let local_skills = skills::filter_local_skills_index(
-                disk.local_skills_index.as_deref().unwrap_or_default(),
-                &skills::disabled_for_bot(c, bot)?,
-            );
-            note += &tell_once(
-                c,
-                &format!("local_skills_seen:{session}"),
-                &local_skills,
-                LOCAL_SKILLS_BLOCK,
-                resumed,
-            )?;
-            note += &tell_once(
-                c,
-                &format!("disabled_skills_seen:{session}"),
-                &skills::disabled_prompt_text(c, bot)?,
-                DISABLED_BLOCK,
-                resumed,
-            )?;
-        }
-        // The company's structure, from the team entry.
+    }
+    // The company's structure, from the team entry.
+    note += &tell_once(
+        c,
+        &format!("team_context_seen:{session}"),
+        &setting(c, crate::hooks::TEAM_CONTEXT)?.unwrap_or_default(),
+        TEAM_BLOCK,
+        resumed,
+    )?;
+    // A NAS's company folders (deploy/nas); a member's come in the company's note above.
+    if a.hooks.policy().member(a).is_none() {
+        let line = disk.company_files_line.as_deref().unwrap_or_default();
         note += &tell_once(
             c,
-            &format!("team_context_seen:{session}"),
-            &setting(c, crate::hooks::TEAM_CONTEXT)?.unwrap_or_default(),
-            TEAM_BLOCK,
+            &format!("company_files_seen:{session}"),
+            line,
+            FILES_BLOCK,
             resumed,
         )?;
-        // A NAS's company folders (deploy/nas); a member's come in the company's note above.
-        if a.hooks.policy().member(a).is_none() {
-            let line = disk.company_files_line.as_deref().unwrap_or_default();
-            note += &tell_once(
-                c,
-                &format!("company_files_seen:{session}"),
-                line,
-                FILES_BLOCK,
-                resumed,
-            )?;
-        }
     }
     // Told once a session, and again when the owner switches.
     let code = settings::currency(c);
@@ -1265,13 +1257,9 @@ pub async fn capture_turn_baseline_async(
             return Ok(());
         }
         let memory_path = file(&c, bot, "MEMORY.md").ok();
-        let skills_root = if market::traded(&c, bot).is_some() {
-            None
-        } else {
-            file(&c, bot, "skills")
-                .ok()
-                .and_then(|p| p.parent().map(FsPath::to_path_buf))
-        };
+        let skills_root = file(&c, bot, "skills")
+            .ok()
+            .and_then(|p| p.parent().map(FsPath::to_path_buf));
         let owner_gen = owner_edit_gen(&c, bot, "MEMORY.md")?;
         let strict = a.hooks.policy().member(a).is_some();
         (memory_path, skills_root, owner_gen, strict)
@@ -1299,15 +1287,11 @@ pub fn capture_turn_baseline(c: &Connection, bot: &str, task_id: &str) -> rusqli
         .ok()
         .map(|p| read(&p))
         .unwrap_or_default();
-    let skills = if market::traded(c, bot).is_some() {
-        BTreeMap::new()
-    } else {
-        file(c, bot, "skills")
-            .ok()
-            .and_then(|p| p.parent().map(FsPath::to_path_buf))
-            .map(|root| scan_skill_hashes_at(&root, false))
-            .unwrap_or_default()
-    };
+    let skills = file(c, bot, "skills")
+        .ok()
+        .and_then(|p| p.parent().map(FsPath::to_path_buf))
+        .map(|root| scan_skill_hashes_at(&root, false))
+        .unwrap_or_default();
     let owner_gen = owner_edit_gen(c, bot, "MEMORY.md")?;
     store_turn_baseline(c, task_id, memory_text, skills, owner_gen)
 }
@@ -1389,7 +1373,7 @@ pub async fn record_turn_receipt_async(
         let memory_path = baseline
             .as_ref()
             .and_then(|_| file(&c, bot, "MEMORY.md").ok());
-        let skills_root = if baseline.is_some() && market::traded(&c, bot).is_none() {
+        let skills_root = if baseline.is_some() {
             file(&c, bot, "skills")
                 .ok()
                 .and_then(|p| p.parent().map(FsPath::to_path_buf))
@@ -1428,7 +1412,7 @@ pub fn record_turn_receipt(
         .as_ref()
         .and_then(|_| file(c, bot, "MEMORY.md").ok())
         .map(|p| hash_text(&read(&p)));
-    let after_skills = if baseline.is_some() && market::traded(c, bot).is_none() {
+    let after_skills = if baseline.is_some() {
         file(c, bot, "skills")
             .ok()
             .and_then(|p| p.parent().map(FsPath::to_path_buf))
@@ -2133,20 +2117,6 @@ mod tests {
         assert_eq!(note(&a, &c, "b", "", true).unwrap(), "");
     }
     #[test]
-    fn a_bought_bot_neither_reads_nor_writes_shared_memory() {
-        let a = fixture("/tmp");
-        let c = a.db.lock().unwrap();
-        share(&c, "own", "t", "私事").unwrap();
-        c.execute_batch(
-            "INSERT INTO market_bots(bot_id,listing_id,version,files) VALUES('b','l','1','[]')",
-        )
-        .unwrap();
-        assert!(!note(&a, &c, "b", "", false)
-            .unwrap()
-            .contains("shared_memory"));
-        assert!(share(&c, "b", "t", "x").is_err());
-    }
-    #[test]
     fn shared_memory_stops_at_its_limit() {
         let a = fixture("/tmp");
         let c = a.db.lock().unwrap();
@@ -2279,7 +2249,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(wrong_scope.0, StatusCode::NOT_FOUND);
 
-        // Invalid scopes & hidden market bot AGENTS.md rejected
+        // Invalid scopes & hidden special bot AGENTS.md rejected
         for bad_scope in ["", "invalid", "bot:b:OTHER.md", "bot::MEMORY.md", "../x"] {
             assert_eq!(
                 history(
@@ -2298,11 +2268,7 @@ mod tests {
         }
         {
             let c = a.db.lock().unwrap();
-            c.execute(
-                "INSERT INTO market_bots(bot_id,listing_id,version,files) VALUES('b','l','1','[]')",
-                [],
-            )
-            .unwrap();
+            settings::set(&c, "cat_bot", "b").unwrap();
         }
         let hidden_err = history(
             State(a.clone()),
@@ -2428,16 +2394,6 @@ mod tests {
 
         // Resumed session without changes does not resend
         assert_eq!(note(&a, &c, "b", "", true).unwrap(), "");
-
-        // Traded market bot never receives shared skills or disabled skills note
-        c.execute(
-            "INSERT INTO market_bots(bot_id,listing_id,version,files) VALUES('b','l','1','[]')",
-            [],
-        )
-        .unwrap();
-        let market_note = note(&a, &c, "b", "t2", false).unwrap();
-        assert!(!market_note.contains("<shared_skills>"));
-        assert!(!market_note.contains("<disabled_skills>"));
     }
 
     #[tokio::test]

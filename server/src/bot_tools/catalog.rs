@@ -96,7 +96,7 @@ fn ask_user_tool() -> Value {
     )
 }
 
-/// `team` is off for a bot from the market, which mustn't reach the owner's other bots.
+/// `team` controls whether workspace collaboration and Space tools are exposed.
 #[cfg(test)]
 pub fn definitions(computer_use: bool, team: bool, company: bool, widgets: bool) -> Value {
     definitions_with_provider(

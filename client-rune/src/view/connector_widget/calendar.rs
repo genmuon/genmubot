@@ -893,7 +893,7 @@ pub(crate) fn card(s: &State, k: &Kit) -> El {
         .h_full()
         .min_h(0.0)
         .child(super::super::reader::head(k, header))
-        .child(super::super::parts::bare_scrollbar(
+        .child(super::super::parts::bare_dialog_scroll(
             k,
             col()
                 .w_full()
