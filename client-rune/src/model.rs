@@ -1534,15 +1534,17 @@ pub struct State {
     pub chat_side: bool,
     /// Active tab in `chat_side` (Overview / Changes / Terminal in Developer Mode).
     pub chat_side_tab: ChatSideTab,
-    /// Custom dragged width for `chat_side` (0.0 uses tab default: 280pt Overview / 480pt Dev tabs).
+    /// Custom dragged width for compact `chat_side` tabs (`Overview` / `Context`; `0.0` uses `280pt`).
     pub chat_side_width: f32,
+    /// Custom dragged width for wide `chat_side` tabs (`Changes` / `Terminal` / `Browser`; `0.0` uses `460pt`).
+    pub chat_side_wide_width: f32,
     /// Custom dragged height for `chat_side` (0.0: as tall as its tab wants, up to the window).
     pub chat_side_height: f32,
     /// The height `chat_side` was last laid out at, where a pull of its bottom edge starts.
     pub chat_side_drawn: f32,
-    /// The drawn `[width, height]` and saved `[chat_side_width, chat_side_height]` preferences
-    /// when a pull of `chat_side`'s edges began, so cancelling restores automatic (`0.0`) sizing.
-    pub chat_side_drag: Option<([f32; 2], [f32; 2])>,
+    /// The drawn `[width, height]` and saved `[chat_side_width, chat_side_wide_width, chat_side_height]`
+    /// preferences when a pull of `chat_side`'s edges began, so cancelling restores automatic (`0.0`) sizing.
+    pub chat_side_drag: Option<([f32; 2], [f32; 3])>,
     /// Active personal virtual browser metadata from `GET /api/bots/{id}/chat`.
     pub virtual_browser: Option<Value>,
     /// Per-conversation Developer Plan Mode toggle (keyed by `draft_key()`).
@@ -1838,6 +1840,7 @@ impl Default for State {
             chat_side: false,
             chat_side_tab: ChatSideTab::Overview,
             chat_side_width: 0.0,
+            chat_side_wide_width: 0.0,
             chat_side_height: 0.0,
             chat_side_drawn: 0.0,
             chat_side_drag: None,

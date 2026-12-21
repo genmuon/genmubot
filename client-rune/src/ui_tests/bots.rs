@@ -48,7 +48,11 @@ fn the_chat_side_edits_the_current_bots_avatar_and_background() {
     assert_eq!(rt.state.bot_details.bot.as_deref(), Some("alpha"));
     rt.tap_key("bot-avatar-edit");
     assert!(rt.has("bot-avatar-dialog"));
-    rt.clicks(&["bot-avatar-cancel", "bot-background-choose"]);
+    rt.clicks(&[
+        "bot-avatar-cancel",
+        "bot-side-settings",
+        "bot-background-choose",
+    ]);
     rt.resolve_file_dialog(Some("/tmp/alpha.png".into()))
         .unwrap();
     rt.frame(0.0);
@@ -70,7 +74,7 @@ fn the_chat_side_edits_the_current_bots_avatar_and_background() {
     rt.frame(0.0);
     assert!(backgrounds(&rt.state).is_empty());
 
-    rt.tap_key("bot-background-choose");
+    rt.clicks(&["bot-side-settings", "bot-background-choose"]);
     rt.resolve_file_dialog(Some("/tmp/beta.png".into()))
         .unwrap();
     rt.frame(0.0);
@@ -124,6 +128,9 @@ fn the_chat_side_reads_solid_background_thumbnails_for_its_visible_home() {
 
     assert!(background::next_read(&mut rt.state).is_none());
     rt.tap_key("chat-side-toggle");
+    // Conversation overview does not decode solid-theme background thumbnails until Bot settings open.
+    assert!(background::next_read(&mut rt.state).is_none());
+    rt.tap_key("bot-side-settings");
     assert!(!background::pending(&rt.state));
     let alpha = background::next_read(&mut rt.state).unwrap();
     rt.upd(|s| assert!(background::receive(s, alpha, Ok(pixels.clone()))));
@@ -135,7 +142,8 @@ fn the_chat_side_reads_solid_background_thumbnails_for_its_visible_home() {
     rt.tap_key("chat-side-back");
     let late_alpha = background::next_read(&mut rt.state).unwrap();
     rt.tap_key("bot-beta");
-    assert!(rt.no("bot-background-preview"));
+    assert!(rt.no("bot-background-preview") && rt.has("bot-side-settings"));
+    rt.tap_key("bot-side-settings");
     assert!(!background::receive(
         &mut rt.state,
         late_alpha,
@@ -145,7 +153,7 @@ fn the_chat_side_reads_solid_background_thumbnails_for_its_visible_home() {
     rt.upd(|s| assert!(background::receive(s, beta, Ok(pixels))));
     assert!(rt.has("bot-background-preview"));
 
-    rt.tap_key("chat-side-close");
+    rt.tap_key("chat-side-toggle");
     assert!(background::next_read(&mut rt.state).is_none());
     assert!(background::selected(&rt.state).is_none());
 }
@@ -204,8 +212,13 @@ fn a_bot_s_settings_open_beside_its_chat_and_as_a_sheet_on_a_phone() {
     let mut rt = runtime(state(), (1180.0, 800.0));
     click_chat_action(&mut rt, "bot-settings");
     assert!(rt.state.chat_side && rt.state.panel.is_none());
-    assert!(rt.no("settings-modal"));
-    assert!(rt.has("bot-name-edit") && rt.has("bot-tab-memory") && rt.no("bot-tab-profile"));
+    assert!(rt.no("settings-modal") && rt.no("chat-side-close"));
+    assert!(
+        rt.has("bot-side-settings-home")
+            && rt.has("bot-name-edit")
+            && rt.has("bot-tab-memory")
+            && rt.no("bot-tab-profile")
+    );
     assert!(rt.find("bot-name-edit").unwrap().1 < rt.find("bot-tab-memory").unwrap().1);
     // The name pressed is edited where it stands.
     rt.tap_key("bot-name-edit");
@@ -228,16 +241,30 @@ fn a_bot_s_settings_open_beside_its_chat_and_as_a_sheet_on_a_phone() {
     assert!(rt.has("chat-side-page") && rt.no("bot-tab-memory") && rt.no("bot-name-edit"));
     rt.tap_key("chat-side-back");
     assert!(rt.state.bot_details.tab.is_none() && rt.has("bot-tab-memory"));
-    // Another Bot's chat starts on its own card, whatever page the last one was on.
-    rt.tap_key("bot-tab-routines");
+    // One more step back returns to the clean conversation overview without Delete Bot.
+    rt.tap_key("chat-side-back");
+    assert!(
+        rt.has("bot-side-home")
+            && rt.has("bot-side-settings")
+            && rt.no("bot-tab-memory")
+            && rt.no("bot-details-delete")
+    );
+    // Another Bot's chat starts on its own conversation overview, whatever page the last one was on.
+    rt.clicks(&["bot-side-settings", "bot-tab-routines"]);
     rt.upd(|s| s.select_bot("beta".into()));
-    assert!(rt.has("bot-tab-routines") && rt.no("chat-side-page"));
-    rt.tap_key("chat-side-close");
+    assert!(
+        rt.has("bot-side-home")
+            && rt.has("bot-side-settings")
+            && rt.no("bot-tab-routines")
+            && rt.no("chat-side-page")
+    );
+    rt.tap_key("chat-side-toggle");
     assert!(!rt.state.chat_side && rt.no("chat-side"));
 
-    // With no room beside the chat it stands over the chat's right edge.
+    // With no room beside the chat it stands over the chat's right edge under the top-right toggle.
     let mut rt = runtime(state(), (800.0, 700.0));
     rt.tap_key("chat-side-toggle");
+    assert!(rt.has("chat-side-toggle") && rt.no("chat-side-close"));
     let [left, _, width, _] = rect(&rt, "chat-side");
     assert_eq!(left + width, 790.0);
 
@@ -251,6 +278,9 @@ fn a_bot_s_settings_open_beside_its_chat_and_as_a_sheet_on_a_phone() {
     }
     let mut rt = runtime(state(), (1180.0, 240.0));
     rt.tap_key("chat-side-toggle");
+    let [_, top, _, tall] = rect(&rt, "chat-side");
+    assert!(top + tall < 230.0);
+    rt.tap_key("bot-side-settings");
     let [_, top, _, tall] = rect(&rt, "chat-side");
     assert_eq!(top + tall, 230.0);
 
@@ -1603,7 +1633,7 @@ fn thread_selection_only_belongs_to_the_current_bots_right_panel() {
     rt.tap_key(conversation::THREAD_MENU);
     assert!(rt.has("thread-main") && rt.no("thread-saved"));
     rt.tap_key("thread-main");
-    rt.tap_key("chat-side-close");
+    rt.tap_key("chat-side-toggle");
     assert!(rt.no(conversation::THREAD_MENU));
 }
 
@@ -1871,7 +1901,14 @@ fn sidebar_settings_are_reachable_from_every_workbench_tab() {
         rt.shown(&["chat-side-back", "chat-side-title"]);
         assert!(rt.no("chat-side-tabs"));
         rt.tap_key("chat-side-back");
-        rt.shown(&["bot-side-home", "chat-side-tab-changes"]);
+        rt.shown(&["bot-side-settings-home", "chat-side-back"]);
+        assert!(rt.no("chat-side-tabs"));
+        rt.tap_key("chat-side-back");
+        rt.shown(&[
+            "bot-side-home",
+            "bot-side-settings",
+            "chat-side-tab-changes",
+        ]);
     }
 }
 
@@ -1911,9 +1948,15 @@ fn sidebar_shows_fixed_notes_only_on_their_settings_page() {
 #[test]
 fn sidebar_room_can_reopen_its_plan_without_bot_management_tools() {
     let mut rt = open_rt((1280., 800.), fixtures::working_room);
-    rt.clicks(&["chat-side-toggle", "chat-side-close", "chat-side-toggle"]);
-    rt.shown(&["chat-side-plan", "chat-side-close"]);
-    rt.hidden(&["bot-name-edit", "bot-tab-access", "chat-side-tabs"]);
+    rt.clicks(&["chat-side-toggle", "chat-side-toggle", "chat-side-toggle"]);
+    rt.shown(&["chat-side-plan"]);
+    rt.hidden(&[
+        "chat-side-close",
+        "bot-side-settings",
+        "bot-name-edit",
+        "bot-tab-access",
+        "chat-side-tabs",
+    ]);
 }
 
 #[test]
@@ -1964,7 +2007,7 @@ fn sidebar_fallback_after_switching_bots_still_accepts_settings() {
     let side = rect(&rt, "chat-side");
     let name = rect(&rt, "bot-name-edit");
     assert!(name[0] >= side[0] && name[0] + name[2] <= side[0] + side[2] - 8.);
-    rt.tap_key("bot-tab-access");
+    rt.clicks(&["bot-side-settings", "bot-tab-access"]);
     rt.shown(&["chat-side-page", "chat-side-back"]);
 }
 
@@ -1974,11 +2017,16 @@ fn sidebar_escape_steps_back_from_settings_page_and_dismisses_floating_overlay()
         s.chat_side = true;
     });
     wide.on_key = Some(window_key);
-    wide.tap_key("bot-tab-memory");
-    assert!(wide.has("chat-side-page") && wide.no("bot-side-home"));
+    wide.clicks(&["bot-side-settings", "bot-tab-memory"]);
+    assert!(wide.has("chat-side-page") && wide.no("bot-side-settings-home"));
     key_press(&mut wide, Key::Escape);
     settle_rt(&mut wide);
-    assert!(wide.state.chat_side && wide.has("bot-side-home") && wide.no("chat-side-page"));
+    assert!(
+        wide.state.chat_side && wide.has("bot-side-settings-home") && wide.no("chat-side-page")
+    );
+    key_press(&mut wide, Key::Escape);
+    settle_rt(&mut wide);
+    assert!(wide.state.chat_side && wide.has("bot-side-home") && wide.no("bot-side-settings-home"));
 
     let mut floating = runtime(state(), (800.0, 700.0));
     floating.on_key = Some(window_key);

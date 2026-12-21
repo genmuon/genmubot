@@ -919,6 +919,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         if side {
             body = body.child(
                 col()
+                    .instant_changes()
                     .h_full()
                     .min_h(0.0)
                     .pt(side_top - 10.0)
@@ -927,6 +928,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         } else if side_open {
             side_over = Some(
                 col()
+                    .instant_changes()
                     .absolute(width - side_w - 10.0, side_top)
                     .h(side_room)
                     .child(chat_side::panel(s, &k, side_room)),

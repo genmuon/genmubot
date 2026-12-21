@@ -240,12 +240,17 @@ fn chat_tools(
             "这段对话"
         });
         keys.push(
-            round_icon_button(
+            super::icon_key::round_icon_key(
                 "chat-side-toggle",
                 label.clone(),
                 &icons::PANEL_RIGHT,
                 key_size,
                 k,
+                if open {
+                    super::icon_key::Look::accent()
+                } else {
+                    super::icon_key::Look::default()
+                },
                 move |s| {
                     if list_only {
                         s.replies.recent_read = None;

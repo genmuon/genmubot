@@ -65,7 +65,7 @@ fn targets(s: &State) -> [Option<Key>; 2] {
         .flatten()
         .filter(|bot| match super::page_of(s, bot) {
             Some(super::Tab::Profile) => true,
-            None => s.panel.is_none(),
+            None => s.panel.is_none() && s.bot_details.side_settings,
             _ => false,
         })
         .and_then(Key::from_bot);

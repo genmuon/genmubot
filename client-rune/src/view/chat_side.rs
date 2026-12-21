@@ -42,17 +42,28 @@ fn width_bounds(s: &State) -> (f32, f32) {
     (MIN_WIDTH.min(max_w), max_w)
 }
 
-pub(super) fn width(s: &State) -> f32 {
+fn is_wide_tab(s: &State) -> bool {
     use crate::model::ChatSideTab;
-    let (min_w, max_w) = width_bounds(s);
-    if s.chat_side_width > 0.0 && crate::capabilities::chat_side_resizable(s) {
-        return s.chat_side_width.clamp(min_w, max_w);
+    match s.chat_side_tab {
+        ChatSideTab::Changes => can_show_changes(s),
+        ChatSideTab::Terminal => can_show_terminal(s),
+        ChatSideTab::Browser => s.virtual_browser_active(),
+        ChatSideTab::Overview | ChatSideTab::Context => false,
     }
-    let base = match s.chat_side_tab {
-        ChatSideTab::Terminal if can_show_terminal(s) => DEV_TAB_WIDTH,
-        ChatSideTab::Browser if s.virtual_browser_active() => DEV_TAB_WIDTH,
-        _ => WIDTH,
+}
+
+pub(super) fn width(s: &State) -> f32 {
+    let (min_w, max_w) = width_bounds(s);
+    let wide = is_wide_tab(s);
+    let custom = if wide {
+        s.chat_side_wide_width
+    } else {
+        s.chat_side_width
     };
+    if custom > 0.0 && crate::capabilities::chat_side_resizable(s) {
+        return custom.clamp(min_w, max_w);
+    }
+    let base = if wide { DEV_TAB_WIDTH } else { WIDTH };
     base.clamp(min_w, max_w)
 }
 
@@ -81,6 +92,10 @@ pub(crate) fn terminal_bot_id(s: &State) -> Option<String> {
 pub(super) fn close(s: &mut State) {
     if s.chat_side {
         super::bot_details::side_closed(s);
+        if s.panel.as_deref() != Some("bot-settings") {
+            s.bot_details.side_settings = false;
+            s.bot_details.tab = None;
+        }
         s.chat_side = false;
         s.chat_side_drag = None;
         s.chat_side_drawn = 0.0;
@@ -666,7 +681,7 @@ fn overview(s: &State, k: &Kit, bot: Option<&Value>) -> El {
     }
     if let Some(bot) = settings {
         has_sections = true;
-        // A page gone into is all the panel holds, until its way back in the title bar.
+        // A settings subpage or the Bot settings home takes the whole panel until Back.
         if let Some((tab, page)) = super::bot_details::side_page(s, k, bot) {
             let page = page
                 .key("chat-side-page")
@@ -681,9 +696,19 @@ fn overview(s: &State, k: &Kit, bot: Option<&Value>) -> El {
             };
             return body.child(page);
         }
+        if super::bot_details::side_settings_open(s, bot) {
+            return body.child(
+                super::bot_details::side_settings_home(s, k, bot)
+                    .pt(4.0)
+                    .pb(8.0)
+                    .instant_changes()
+                    .transition(super::motion::page_enter(12.0, 0.0))
+                    .enter_in_instant(),
+            );
+        }
         body = body.instant_changes().child(
             super::bot_details::side_home(s, k, bot)
-                .pb(10.0)
+                .pb(6.0)
                 .transition(super::motion::page_enter(-12.0, 0.0))
                 .enter_in_instant(),
         );
@@ -741,12 +766,13 @@ fn overview(s: &State, k: &Kit, bot: Option<&Value>) -> El {
         has_sections = true;
         body = body.child(bookmarks);
     }
-    let space = settings.is_some_and(|bot| bot["special"].is_null());
-    if !space {
-        let (files, documents) = (files(s), documents(s));
-        if !files.is_empty() || !documents.is_empty() {
-            has_sections = true;
-            body = body.child(super::panels::heading_with(k, "文件", None).px(6.0));
+    let (files, documents) = (files(s), documents(s));
+    let total_files = files.len() + documents.len();
+    if total_files > 0 {
+        has_sections = true;
+        let (head, open) = section_heading(s, k, "chat-side-files", "文件", total_files);
+        body = body.child(head);
+        if open {
             for item in files {
                 body = body.child(attachment(s, k, item, "chat-side-file"));
             }
@@ -758,7 +784,7 @@ fn overview(s: &State, k: &Kit, bot: Option<&Value>) -> El {
     if !has_sections {
         body = body.child(super::empty_note(k, "暂无记录").key("chat-side-empty"));
     }
-    body.children(settings.and_then(|bot| super::bot_details::side_delete(s, k, bot)))
+    body
 }
 
 /// A section's heading that folds it away, and whether it is open.
@@ -785,8 +811,9 @@ fn fold(s: &State, k: &Kit, key: &str, title: String, extra: El, default_open: b
     .radius(crate::theme::radius::XS)
     .hover(crate::theme::hover_fill(k))
     .focus_halo(k, crate::theme::radius::XS)
-    .on_press(move |s: &mut State| {
+    .on_press(move |s: &mut State, tx: &mut rune::Tx| {
         s.toggle_edit_flag(&folded);
+        tx.instant();
     });
     (head, open)
 }
@@ -1389,6 +1416,7 @@ fn tab_keys(
             button
         };
         button
+            .instant_changes()
             .role("tab")
             .checked(chosen)
             .focus_selected(chosen)
@@ -1396,6 +1424,7 @@ fn tab_keys(
     };
     row()
         .key("chat-side-tabs")
+        .instant_changes()
         .role("tablist")
         .label(tr("工作台"))
         .focus_group()
@@ -1453,7 +1482,12 @@ pub(super) fn height(s: &State, room: f32) -> Option<f32> {
 fn pull(s: &mut State, from: [f32; 2], [x, y]: [i8; 2], [dx, dy]: [f32; 2], room: f32) {
     if x != 0 && dx.abs() > 1.0 {
         let (min_w, max_w) = width_bounds(s);
-        s.chat_side_width = (from[0] - dx).clamp(min_w, max_w);
+        let next = (from[0] - dx).clamp(min_w, max_w);
+        if is_wide_tab(s) {
+            s.chat_side_wide_width = next;
+        } else {
+            s.chat_side_width = next;
+        }
     }
     if y != 0 && dy.abs() > 1.0 {
         s.chat_side_height = (from[1] + dy).clamp(MIN_HEIGHT.min(room), room);
@@ -1485,7 +1519,14 @@ fn grips(s: &State, k: &Kit, room: f32, zoom: f32) -> [El; 3] {
             .on_drag(move |s: &mut State, drag, tx| {
                 let from = match drag.phase {
                     rune::Phase::Down => {
-                        s.chat_side_drag = Some((start, [s.chat_side_width, s.chat_side_height]));
+                        s.chat_side_drag = Some((
+                            start,
+                            [
+                                s.chat_side_width,
+                                s.chat_side_wide_width,
+                                s.chat_side_height,
+                            ],
+                        ));
                         tx.live_only();
                         return;
                     }
@@ -1494,13 +1535,26 @@ fn grips(s: &State, k: &Kit, room: f32, zoom: f32) -> [El; 3] {
                 };
                 let Some((from, saved)) = from else { return };
                 // A click or a purely horizontal pull must leave automatic height alone.
-                let before = [s.chat_side_width, s.chat_side_height];
-                [s.chat_side_width, s.chat_side_height] = saved;
+                let before = [
+                    s.chat_side_width,
+                    s.chat_side_wide_width,
+                    s.chat_side_height,
+                ];
+                [
+                    s.chat_side_width,
+                    s.chat_side_wide_width,
+                    s.chat_side_height,
+                ] = saved;
                 if !drag.cancelled() {
                     pull(s, from, [x, y], [drag.dx / zoom, drag.dy / zoom], room);
                 }
                 if drag.phase == rune::Phase::Move
-                    && before == [s.chat_side_width, s.chat_side_height]
+                    && before
+                        == [
+                            s.chat_side_width,
+                            s.chat_side_wide_width,
+                            s.chat_side_height,
+                        ]
                 {
                     tx.live_only();
                 } else {
@@ -1510,7 +1564,11 @@ fn grips(s: &State, k: &Kit, room: f32, zoom: f32) -> [El; 3] {
             .on_double_press(move |s: &mut State| {
                 s.chat_side_drag = None;
                 if x != 0 {
-                    s.chat_side_width = 0.0;
+                    if is_wide_tab(s) {
+                        s.chat_side_wide_width = 0.0;
+                    } else {
+                        s.chat_side_width = 0.0;
+                    }
                 }
                 if y != 0 {
                     s.chat_side_height = 0.0;
@@ -1625,6 +1683,10 @@ pub(super) fn panel(s: &State, k: &Kit, room: f32) -> El {
     let page = (active_tab == ChatSideTab::Overview)
         .then(|| settings.and_then(|bot| super::bot_details::side_tab(s, bot)))
         .flatten();
+    let settings_home = active_tab == ChatSideTab::Overview
+        && page.is_none()
+        && settings.is_some_and(|bot| super::bot_details::side_settings_open(s, bot));
+    let in_settings = page.is_some() || settings_home;
     let title = match active_tab {
         ChatSideTab::Context => tr("上下文"),
         ChatSideTab::Changes => tr("代码"),
@@ -1632,6 +1694,7 @@ pub(super) fn panel(s: &State, k: &Kit, room: f32) -> El {
         ChatSideTab::Browser => tr("浏览器"),
         ChatSideTab::Overview => match page {
             Some(tab) => super::bot_details::page_title(s, tab),
+            None if settings_home => tr("Bot 设置"),
             // When tabs are visible, label the Overview tab; otherwise the name stands under its face.
             None if settings.is_some() => {
                 if show_tabs {
@@ -1645,7 +1708,7 @@ pub(super) fn panel(s: &State, k: &Kit, room: f32) -> El {
                 .map_or_else(|| tr("这段对话"), str::to_owned),
         },
     };
-    let back = page.map(|_| {
+    let back = in_settings.then(|| {
         round_icon_button_tx(
             "chat-side-back",
             tr("返回"),
@@ -1671,15 +1734,17 @@ pub(super) fn panel(s: &State, k: &Kit, room: f32) -> El {
             .min_w(0.0)
             .grow(1.0)
     };
-    // The back button and the overview title share the same space.
+    // The back button and the overview title share the same space; the highlighted top-right
+    // toggle directly above the panel owns collapsing it on desktop.
     let header = row()
         .instant_changes()
+        .min_h(28.0)
         .gap(8.0)
         .center_y()
         .pl(if back.is_some() { 0.0 } else { 6.0 })
         .children(back)
         .child(title_el)
-        .children((show_tabs && page.is_none()).then(|| {
+        .children((show_tabs && !in_settings).then(|| {
             tab_keys(
                 k,
                 active_tab,
@@ -1688,20 +1753,13 @@ pub(super) fn panel(s: &State, k: &Kit, room: f32) -> El {
                 can_terminal,
                 can_browser,
             )
-        }))
-        .child(round_icon_button(
-            "chat-side-close",
-            tr("收起这段对话"),
-            &icons::X,
-            28.0,
-            k,
-            toggle,
-        ));
+        }));
     let side_w = width(s);
     let room = room.max(0.);
     let zoom = crate::theme::zoom(s);
     let mut inner = col()
         .key("chat-side")
+        .instant_changes()
         .role("complementary")
         .label(tr("这段对话"))
         .w(side_w)
@@ -1851,20 +1909,33 @@ mod tests {
         assert_eq!(width(&s), 500.0);
         assert!(!crate::capabilities::chat_side_dev_tabs(&s));
 
-        // Developer mode uses default per-tab widths when custom width is 0.
+        // Developer mode uses two-tier default widths when custom widths are 0:
+        // compact (280pt) for Overview/Context and wide (460pt) for Changes/Terminal/Browser.
         s.developer = true;
         s.chat_side_width = 0.0;
+        s.chat_side_wide_width = 0.0;
         s.chat_side_tab = ChatSideTab::Overview;
-        assert_eq!(width(&s), 280.0);
-        s.chat_side_tab = ChatSideTab::Changes;
         assert_eq!(width(&s), 280.0);
         s.chat_side_tab = ChatSideTab::Context;
         assert_eq!(width(&s), 280.0);
+        s.chat_side_tab = ChatSideTab::Changes;
+        assert_eq!(width(&s), 460.0);
         s.chat_side_tab = ChatSideTab::Terminal;
         assert_eq!(width(&s), 460.0);
 
-        // Custom width clamps to [280, 640].
+        // Compact and wide custom widths memorize independently and clamp to [280, 640].
+        s.chat_side_width = 320.0;
+        s.chat_side_wide_width = 540.0;
+        s.chat_side_tab = ChatSideTab::Overview;
+        assert_eq!(width(&s), 320.0);
+        s.chat_side_tab = ChatSideTab::Changes;
+        assert_eq!(width(&s), 540.0);
+        s.chat_side_wide_width = 900.0;
+        assert_eq!(width(&s), 640.0);
+        s.chat_side_wide_width = 100.0;
+        assert_eq!(width(&s), 280.0);
         s.chat_side_width = 900.0;
+        s.chat_side_tab = ChatSideTab::Overview;
         assert_eq!(width(&s), 640.0);
         s.chat_side_width = 100.0;
         assert_eq!(width(&s), 280.0);
@@ -2063,7 +2134,11 @@ mod tests {
             |s, cx| {
                 crate::view::lens::begin(s, cx.window_key());
                 let k = crate::theme::kit(false);
-                panel(s, &k, 800.0).children(crate::view::lens::glass(s, &k, [0.; 2], 1.))
+                row()
+                    .w_full()
+                    .justify_end()
+                    .child(panel(s, &k, 800.0))
+                    .children(crate::view::lens::glass(s, &k, [0.; 2], 1.))
             },
             (500.0, 800.0),
             Env::new(false, 1.0),

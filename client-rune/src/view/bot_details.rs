@@ -63,6 +63,7 @@ pub enum Confirmation {
 pub struct DetailsState {
     pub bot: Option<String>,
     pub tab: Option<Tab>,
+    pub side_settings: bool,
     pub name: TextEdit,
     pub renaming: bool,
     pub avatar: TextEdit,
@@ -88,6 +89,7 @@ impl Default for DetailsState {
         Self {
             bot: None,
             tab: Some(Tab::Profile),
+            side_settings: false,
             name: TextEdit::new(""),
             renaming: false,
             avatar: TextEdit::new(""),
@@ -160,13 +162,23 @@ pub fn open(s: &mut State, bot: &str, width: f32) {
         }
     }
     s.panel = None;
+    s.bot_details.side_settings = true;
     super::chat_side::open_tab(s, crate::model::ChatSideTab::Overview);
+}
+pub(super) fn open_side_settings(s: &mut State, bot: &str, tx: &mut Tx) {
+    if s.bot_details.bot.as_deref() == Some(bot) || load(s, bot) {
+        back(s);
+        s.bot_details.side_settings = true;
+        tx.scroll_to_instant(access::scroll_key(s), 0.0, 0.0);
+        tx.instant();
+    }
 }
 pub(super) fn rename(s: &mut State, bot: &str) {
     open(s, bot, 1180.0);
     if s.bot_details.bot.as_deref() == Some(bot) && showing(s) {
         if side_target(s).is_some() {
             back(s);
+            s.bot_details.side_settings = true;
         } else {
             select_tab(s, Tab::Profile);
         }
@@ -285,6 +297,15 @@ pub(super) fn go_back(s: &mut State, tx: &mut Tx) {
             0.0,
             s.bot_details.access_scroll.get(),
         );
+    } else if s.bot_details.tab.is_some() {
+        back(s);
+        tx.scroll_to_instant(access::scroll_key(s), 0.0, 0.0);
+    } else if s.bot_details.side_settings {
+        s.bot_details.side_settings = false;
+        s.bot_details.renaming = false;
+        s.bot_details.avatar_editing = false;
+        leave(s);
+        tx.scroll_to_instant(access::scroll_key(s), 0.0, 0.0);
     } else {
         back(s);
         tx.scroll_to_instant(access::scroll_key(s), 0.0, 0.0);
@@ -294,7 +315,7 @@ pub(super) fn go_back(s: &mut State, tx: &mut Tx) {
 
 pub(super) fn step_back_side(s: &mut State, tx: &mut Tx) -> bool {
     if let Some(bot) = side_target(s)
-        && side_tab(s, bot).is_some()
+        && (side_tab(s, bot).is_some() || s.bot_details.side_settings)
     {
         go_back(s, tx);
         true
@@ -310,6 +331,7 @@ pub(super) fn back(s: &mut State) {
 }
 fn reset_page(s: &mut State) {
     back(s);
+    s.bot_details.side_settings = false;
     s.bot_details.renaming = false;
     s.bot_details.avatar_editing = false;
     s.bot_details.next_poll = None;
@@ -661,6 +683,13 @@ pub(super) fn side_tab(s: &State, bot: &Value) -> Option<Tab> {
     }
 }
 
+pub(super) fn side_settings_open(s: &State, bot: &Value) -> bool {
+    side_target(s).is_some()
+        && has_side_settings(bot)
+        && s.bot_details.side_settings
+        && side_tab(s, bot).is_none()
+}
+
 /// Whether a settings page renders the same error as the chat toast.
 pub(super) fn shows_page_error(s: &State, chat_bot: Option<&Value>, narrow: bool) -> bool {
     let page_open = match s.panel.as_deref() {
@@ -993,19 +1022,28 @@ fn start_rename(s: &mut State, name: &str) {
 
 const AVATAR_HOVER: &str = "bot-side-avatar-hover";
 
-/// The side panel over a Bot's settings, as a contact card has it: its face and name, each
-/// changed by pressing it; the pages, each a row to go into; then how its chat looks and where
-/// it sits.
+/// Conversation overview header for a Bot with settings: face, inline rename, settings gear, and
+/// the conversation selector right underneath, leaving the rest of Overview to live conversation items.
 pub(super) fn side_home(s: &State, k: &Kit, bot: &Value) -> El {
+    col()
+        .key("bot-side-home")
+        .w_full()
+        .gap(10.0)
+        .child(identity_with(s, k, bot, true))
+        .children(super::conversation::thread_picker(s, k, bot))
+}
+
+/// Dedicated Bot settings home inside the right sidebar, separating low-frequency configuration
+/// and destructive deletion from the live conversation overview.
+pub(super) fn side_settings_home(s: &State, k: &Kit, bot: &Value) -> El {
     let id = bot["id"].as_str().unwrap_or("").to_owned();
     let disabled = locked(s);
     let special = !bot["special"].is_null();
     let mut home = col()
-        .key("bot-side-home")
+        .key("bot-side-settings-home")
         .w_full()
         .gap(14.0)
-        .child(identity(s, k, bot))
-        .children(super::conversation::thread_picker(s, k, bot));
+        .child(identity_with(s, k, bot, false));
     if !special {
         home = home.child(pages(k, bot));
     }
@@ -1015,19 +1053,22 @@ pub(super) fn side_home(s: &State, k: &Kit, bot: &Value) -> El {
     if !special && bot["market"].is_object() {
         home = home.child(market_section(s, k, &id, &bot["market"]));
     }
-    home
+    home.children(side_delete(s, k, bot))
 }
 
-/// Keep the editable name and avatar together above the conversation picker.
-fn identity(s: &State, k: &Kit, bot: &Value) -> El {
+/// Keep the editable name and avatar together above the conversation picker or settings list.
+fn identity_with(s: &State, k: &Kit, bot: &Value, show_settings_gear: bool) -> El {
     use crate::theme::radius;
+    let id = bot["id"].as_str().unwrap_or("").to_owned();
     let disabled = locked(s);
     let name = bot["name"].as_str().unwrap_or("Bot").to_owned();
     let changeable = !disabled && (bot["special"] == "cat" || bot["special"].is_null());
+    let avatar_size = if show_settings_gear { 40.0 } else { 46.0 };
+    let pencil_offset = if show_settings_gear { 18.0 } else { 24.0 };
     let mut face = el()
         .key("bot-avatar-edit")
-        .size(46.0, 46.0)
-        .child(crate::art::avatar(s, bot, 46.0, k.dark));
+        .size(avatar_size, avatar_size)
+        .child(crate::art::avatar(s, bot, avatar_size, k.dark));
     if changeable {
         if s.edits.contains_key(AVATAR_HOVER) {
             face = face.child(
@@ -1039,7 +1080,7 @@ fn identity(s: &State, k: &Kit, bot: &Value) -> El {
                     .radius(radius::PILL)
                     .fill(k.c.bg_accent)
                     .child(rune::icon(&super::panels::icons::PENCIL, 13.0).color(k.c.submit_fg))
-                    .absolute(24.0, 24.0)
+                    .absolute(pencil_offset, pencil_offset)
                     .a11y_hidden(),
             );
         }
@@ -1063,8 +1104,7 @@ fn identity(s: &State, k: &Kit, bot: &Value) -> El {
     }
     let mut card = col().w(0.).min_w(0.).grow(1.).gap(3.0);
     if s.bot_details.renaming {
-        let (input, save, cancel, name_error) =
-            rename_controls(s, k, bot["id"].as_str().unwrap_or(""), disabled, true);
+        let (input, save, cancel, name_error) = rename_controls(s, k, &id, disabled, true);
         card = card
             .child(input.w_full())
             .children(name_error.map(|err| super::field::field_error(k, tr(err))))
@@ -1116,6 +1156,18 @@ fn identity(s: &State, k: &Kit, bot: &Value) -> El {
                 .ml(8.0),
         );
     }
+    let gear = (show_settings_gear && !s.bot_details.renaming).then(|| {
+        let gear_bot = id;
+        super::round_icon_button_tx(
+            "bot-side-settings",
+            tr("Bot 设置"),
+            &super::icons::SLIDERS_HORIZONTAL,
+            28.0,
+            k,
+            move |s, tx| open_side_settings(s, &gear_bot, tx),
+        )
+        .help(tr("Bot 设置"))
+    });
     row()
         .w_full()
         .px(4.)
@@ -1124,6 +1176,7 @@ fn identity(s: &State, k: &Kit, bot: &Value) -> El {
         .gap(4.)
         .child(face)
         .child(card)
+        .children(gear)
 }
 
 /// The pages, a row each, every one the same: its mark, its name and an arrow in.
