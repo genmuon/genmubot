@@ -4539,6 +4539,18 @@ fn room_mode_saved_and_partial_room_saved_preserve_existing_fields() {
 }
 
 #[test]
+fn switching_workbenches_clears_the_commander_room_filter() {
+    let mut state = State {
+        collaboration_list: true,
+        collaboration_filter: Some(rune::TextEdit::new("private project")),
+        ..Default::default()
+    };
+    reset_business_state(&mut state);
+    assert!(!state.collaborating());
+    assert!(state.collaboration_filter.is_none());
+}
+
+#[test]
 fn session_reset_clears_room_header_menus_and_busy_rejects_room_actions_with_error() {
     let (mut state, _commands, _events) = connected();
     for menu in [
@@ -4563,6 +4575,20 @@ fn session_reset_clears_room_header_menus_and_busy_rejects_room_actions_with_err
     state.dispatch(Action::SetRoomMode {
         id: "room-1".into(),
         mode: "round_robin".into(),
+    });
+    poll_once(&mut state);
+    assert_eq!(
+        state.error.as_deref(),
+        Some("有其他操作正在进行，请稍后重试。")
+    );
+    assert!(commands.try_recv().is_err());
+
+    state.error = None;
+    state.dispatch(Action::Coordinate {
+        room: "room-1".into(),
+        plan_id: "p1".into(),
+        action: "start".into(),
+        index: None,
     });
     poll_once(&mut state);
     assert_eq!(

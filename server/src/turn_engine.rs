@@ -157,6 +157,24 @@ pub async fn turn_tools(
         );
         return (tools, execute);
     }
+    let room = rooms::room_of(&a.read_db(), id);
+    let coordinated =
+        room.is_some() && rooms::is_coordinated_turn(&a.read_db(), id).unwrap_or(true);
+    if coordinated && bot_workbench::turn_plan_mode(&a.read_db(), id) {
+        // Planning and final synthesis require no tools or workspace access.
+        return (
+            json!([]),
+            bot_tools::executor(
+                a.clone(),
+                bot.to_owned(),
+                id.to_owned(),
+                runner::Access::ReadOnly,
+                Some(vec![]),
+                false,
+                None,
+            ),
+        );
+    }
     let team = !traded;
     let company_socket = if team {
         a.space_ext.available_socket(a).await
@@ -182,7 +200,14 @@ pub async fn turn_tools(
             }
         }
     }
-    if a.hooks.policy().shared(a) || rooms::room_of(&a.read_db(), id).is_none() {
+    if coordinated {
+        tools.as_array_mut().unwrap().retain(|tool| {
+            !matches!(
+                tool["name"].as_str(),
+                Some("bot_list" | "bot_ask" | "ask_user" | rooms::INVITATION)
+            )
+        });
+    } else if a.hooks.policy().shared(a) || room.is_none() {
         tools
             .as_array_mut()
             .unwrap()
@@ -1764,7 +1789,18 @@ pub(crate) fn claim_and_plan_turn(
         return None;
     }
     // A removed room member can be stopped by brief while its turn is still queued.
-    let room = rooms::brief(a, &c, id).ok().flatten();
+    let room = match rooms::brief(a, &c, id) {
+        Ok(room) => room,
+        Err(_) => {
+            // Never run the generic prompt if its room context is unavailable.
+            let saved = finish_task(a, &c, id, Err("Could not prepare room context".into()));
+            drop(c);
+            if let Err(error) = saved {
+                pause_for_storage_failure(a, &error);
+            }
+            return None;
+        }
+    };
     if bot_workbench::ready_bot(&c, id).ok().flatten().as_deref() != Some(bot) {
         return None;
     }
@@ -2981,7 +3017,7 @@ pub async fn settle_turn(
     }
     let next = rooms::pass(a, &mut c, id);
     drop(c);
-    if let Some(member) = next {
+    for member in next {
         bot_workbench::drain(a, &member);
     }
     if let Some(bot) = reported {

@@ -5,6 +5,7 @@ use rune_kit::{ButtonVariant, TextInput};
 const FEWEST: usize = 2;
 const MOST: usize = 6;
 
+pub(super) use crate::model::COMMANDER;
 pub(super) const DEFAULT_MODE: &str = "auto";
 
 pub(super) const MODES: [(&str, &str, &str); 3] = [
@@ -21,6 +22,7 @@ pub(super) fn normalize_mode(raw: Option<&str>) -> &'static str {
     match raw {
         Some("mentions_only") => "mentions_only",
         Some("round_robin") => "round_robin",
+        Some(COMMANDER) => COMMANDER,
         _ => DEFAULT_MODE,
     }
 }
@@ -56,6 +58,7 @@ pub(crate) struct RoomDraft {
     members: Vec<String>,
     mode: String,
     adding: bool,
+    choosing_lead: bool,
 }
 
 impl RoomDraft {
@@ -75,21 +78,34 @@ impl Default for RoomDraft {
             members: Vec::new(),
             mode: DEFAULT_MODE.to_owned(),
             adding: false,
+            choosing_lead: false,
         }
     }
 }
 
-fn choosable(bot: &Value) -> bool {
-    bot["id"].is_string()
-        && !bot["members"].is_array()
-        && bot["hidden"] != true
-        && bot["special"].is_null()
+fn eligible(bot: &Value, mode: &str, existing: bool) -> bool {
+    // The coordinator can schedule only local workbench members. A shared
+    // company Bot lives on a different workbench even when listed here.
+    (mode != COMMANDER || !bot["team"].is_object())
+        && (existing
+            || (bot["id"].is_string()
+                && !bot["members"].is_array()
+                && bot["hidden"] != true
+                && bot["special"].is_null()))
 }
 
 pub(super) fn can_create(s: &State) -> bool {
+    enough_members(s, DEFAULT_MODE)
+}
+
+pub(super) fn can_collaborate(s: &State) -> bool {
+    enough_members(s, COMMANDER)
+}
+
+fn enough_members(s: &State, mode: &str) -> bool {
     s.bots
         .iter()
-        .filter(|bot| choosable(bot))
+        .filter(|bot| eligible(bot, mode, false))
         .take(FEWEST)
         .count()
         == FEWEST
@@ -122,12 +138,43 @@ pub(super) fn open(s: &mut State, id: Option<&str>) {
     open_panel(s, "room", None);
 }
 
+pub(super) fn create_collaboration(s: &mut State) {
+    open(s, None);
+    s.room.mode = COMMANDER.into();
+}
+
+pub(super) fn commander<'a>(s: &'a State, room: &Value) -> Option<&'a Value> {
+    if room["room_mode"] != COMMANDER {
+        return None;
+    }
+    let id = room["coordination"]["commander"]
+        .as_str()
+        .or_else(|| room["members"].get(0)?.as_str())?;
+    s.bots
+        .iter()
+        .find(|b| b["id"] == id && !b["members"].is_array())
+}
+
 pub(super) fn title(s: &State) -> &'static str {
-    if s.room.id.is_some() {
+    if s.room.choosing_lead {
+        "指定指挥官"
+    } else if s.room.id.is_some() {
         "成员和名称"
+    } else if s.room.mode == COMMANDER {
+        "新建群聊"
     } else {
         "拉群"
     }
+}
+
+fn members_frozen(s: &State) -> bool {
+    s.room.mode == COMMANDER
+        && s.room.id.as_ref().is_some_and(|id| {
+            !s.bots.iter().any(|b| {
+                b["id"] == *id
+                    && matches!(b["coordination"]["phase"].as_str(), Some("idle" | "done"))
+            })
+        })
 }
 
 fn request(s: &State) -> Option<Action> {
@@ -139,11 +186,12 @@ fn request(s: &State) -> Option<Action> {
     if !s.ready
         || s.busy
         || !(FEWEST..=MOST).contains(&room.members.len())
+        || (reseat && members_frozen(s))
         || (room.id.is_some() && (name.is_empty() || !(rename || reseat || mode_changed)))
         || name.chars().count() > 30
         || room.members.iter().any(|id| {
             !s.bots.iter().any(|bot| {
-                bot["id"] == *id && (choosable(bot) || room.original_members.contains(id))
+                bot["id"] == *id && eligible(bot, &room.mode, room.original_members.contains(id))
             })
         })
     {
@@ -164,7 +212,11 @@ fn save(s: &mut State) {
     if s.panel.as_deref() == Some("room")
         && let Some(action) = request(s)
     {
-        s.dispatch(action);
+        if s.room.mode == COMMANDER && s.room.id.is_none() && !s.room.choosing_lead {
+            s.room.choosing_lead = true;
+        } else {
+            s.dispatch(action);
+        }
     }
 }
 
@@ -179,6 +231,9 @@ pub(super) fn close(s: &mut State) {
 pub(super) fn panel(s: &State, k: &Kit) -> El {
     let room = &s.room;
     let editing = room.id.is_some();
+    let commanding = room.mode == COMMANDER;
+    let choosing = room.choosing_lead;
+    let frozen = members_frozen(s);
     let full = room.members.len() >= MOST;
     let can_remove = room.members.len() > FEWEST;
     let mut list = Vec::new();
@@ -190,12 +245,49 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
             continue;
         };
         let selected = room.members.iter().any(|member| member == id);
-        if !selected && !choosable(bot) {
+        if !selected && (choosing || frozen || !eligible(bot, &room.mode, false)) {
             continue;
         }
         let name = bot["name"].as_str().unwrap_or("Bot");
         let member = id.to_owned();
-        let control = if editing && selected {
+        let leader = commanding && room.members.first() == Some(&member);
+        if choosing {
+            list.push(
+                super::list_row::pressable(k, leader)
+                    .key(format!("room-lead-{id}"))
+                    .role("radio")
+                    .checked(leader)
+                    .label(name)
+                    .min_h(44.)
+                    .child(crate::art::avatar(s, bot, 30., k.dark))
+                    .child(
+                        text(name)
+                            .font(font(k, 14., 500.))
+                            .color(k.c.text_base)
+                            .grow(1.)
+                            .min_w(0.)
+                            .truncate(),
+                    )
+                    .children(leader.then(|| rune::icon(&icons::CHECK, 16.).color(k.c.text_accent)))
+                    .disabled(s.busy)
+                    .on_press(move |s: &mut State| {
+                        if !s.busy
+                            && let Some(at) = s.room.members.iter().position(|id| id == &member)
+                        {
+                            let id = s.room.members.remove(at);
+                            s.room.members.insert(0, id);
+                        }
+                    }),
+            );
+            continue;
+        }
+        let control = if editing && leader {
+            text(tr("指挥官"))
+                .font(font(k, 12., 500.))
+                .color(k.c.text_accent)
+        } else if frozen {
+            el()
+        } else if editing && selected {
             icon_button_off(
                 format!("room-remove-{id}"),
                 genmubot_client_core::i18n::t("把 {0} 移出群", &[name]),
@@ -254,7 +346,7 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
             list.push(entry);
         }
     }
-    if editing && available && !full {
+    if editing && available && !full && !frozen {
         list.push(
             button_off("room-add", tr("添加成员"), k, s.busy, |s| {
                 s.room.adding = !s.room.adding
@@ -266,87 +358,91 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
         }
     }
     let missing_name = editing && room.name.text.trim().is_empty();
-    let mut fields = col()
-        .gap(4.0)
-        .child(
-            text(tr(if editing {
-                "群名称"
-            } else {
-                "群名称（选填）"
-            }))
-            .font(font(k, 13.0, 500.0))
-            .color(k.c.text_base),
-        )
-        .child(
-            crate::theme::well_state(
-                k,
-                TextInput::new(&room.name)
-                    .label(tr("群名称"))
-                    .width(None)
-                    .disabled(s.busy)
-                    .invalid(missing_name)
-                    .on_edit(|s: &mut State| &mut s.room.name)
-                    .on_change(|s: &mut State, _| {
-                        let edit = &mut s.room.name;
-                        if let Some((end, _)) = edit.text.char_indices().nth(30) {
-                            edit.replace_text(edit.text[..end].to_owned());
-                        }
-                    })
-                    .on_submit(|s: &mut State, _| save(s))
-                    .plain()
-                    .build(k),
-                crate::theme::Field::new(room.name.focused)
-                    .invalid(missing_name)
-                    .disabled(s.busy),
-            )
-            .key("room-name"),
-        )
-        .children(missing_name.then(|| {
-            text(tr("请填写群名称"))
-                .key("room-name-hint")
-                .font(font(k, 12.0, 400.0))
-                .color(crate::theme::danger(k))
-                .wrap_anywhere()
-        }))
-        .child(crate::theme::hairline(k))
-        .child(
-            text(tr("发言模式"))
+    let mut fields = col().gap(4.0);
+    if !choosing {
+        fields = fields
+            .child(
+                text(tr(if editing {
+                    "群名称"
+                } else {
+                    "群名称（选填）"
+                }))
                 .font(font(k, 13.0, 500.0))
                 .color(k.c.text_base),
-        )
-        .child({
-            const STRIP: &str = "room-mode";
-            let pane_w = super::island_dock::window_width(s).min(420.0);
-            let iconic = pane_w < 240.0 + (s.font_size - 14.0).max(0.0) * 10.0;
-            super::tabs::choices(k, STRIP, "发言模式")
-                .self_start()
-                .children(MODES.iter().map(|&(value, label, _)| {
-                    let selected = room.mode == value;
-                    super::tabs::named(
-                        s,
-                        k,
-                        STRIP,
-                        &format!("room-mode-{value}"),
-                        &tr(label),
-                        mode_icon(value),
-                        iconic,
-                        selected,
-                        s.busy,
-                        move |s| {
-                            s.room.mode = value.to_owned();
-                        },
-                    )
-                }))
-        })
-        .child(
-            text(tr(mode_subtitle(&room.mode)))
-                .key("room-mode-hint")
-                .font(font(k, 12.0, 400.0))
-                .color(k.c.text_muted)
-                .wrap_anywhere(),
-        )
-        .child(crate::theme::hairline(k))
-        .child(
+            )
+            .child(
+                crate::theme::well_state(
+                    k,
+                    TextInput::new(&room.name)
+                        .label(tr("群名称"))
+                        .width(None)
+                        .disabled(s.busy)
+                        .invalid(missing_name)
+                        .on_edit(|s: &mut State| &mut s.room.name)
+                        .on_change(|s: &mut State, _| {
+                            let edit = &mut s.room.name;
+                            if let Some((end, _)) = edit.text.char_indices().nth(30) {
+                                edit.replace_text(edit.text[..end].to_owned());
+                            }
+                        })
+                        .on_submit(|s: &mut State, _| save(s))
+                        .plain()
+                        .build(k),
+                    crate::theme::Field::new(room.name.focused)
+                        .invalid(missing_name)
+                        .disabled(s.busy),
+                )
+                .key("room-name"),
+            )
+            .children(missing_name.then(|| {
+                text(tr("请填写群名称"))
+                    .key("room-name-hint")
+                    .font(font(k, 12.0, 400.0))
+                    .color(crate::theme::danger(k))
+                    .wrap_anywhere()
+            }))
+            .child(crate::theme::hairline(k));
+        if !commanding {
+            fields = fields
+                .child(
+                    text(tr("发言模式"))
+                        .font(font(k, 13.0, 500.0))
+                        .color(k.c.text_base),
+                )
+                .child({
+                    const STRIP: &str = "room-mode";
+                    let pane_w = super::island_dock::window_width(s).min(420.0);
+                    let iconic = pane_w < 240.0 + (s.font_size - 14.0).max(0.0) * 10.0;
+                    super::tabs::choices(k, STRIP, "发言模式")
+                        .self_start()
+                        .children(MODES.iter().map(|&(value, label, _)| {
+                            let selected = room.mode == value;
+                            super::tabs::named(
+                                s,
+                                k,
+                                STRIP,
+                                &format!("room-mode-{value}"),
+                                &tr(label),
+                                mode_icon(value),
+                                iconic,
+                                selected,
+                                s.busy,
+                                move |s| {
+                                    s.room.mode = value.to_owned();
+                                },
+                            )
+                        }))
+                })
+                .child(
+                    text(tr(mode_subtitle(&room.mode)))
+                        .key("room-mode-hint")
+                        .font(font(k, 12.0, 400.0))
+                        .color(k.c.text_muted)
+                        .wrap_anywhere(),
+                )
+                .child(crate::theme::hairline(k));
+        }
+        fields = fields.child(
             row()
                 .w_full()
                 .center_y()
@@ -384,8 +480,16 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
                     .min_w(0.0)
                     .wrap_anywhere(),
                 ),
-        )
-        .child(group.child(super::divided(k, list).gap(0.5)));
+        );
+    } else if !room.name.text.trim().is_empty() {
+        fields = fields.child(
+            text(room.name.text.trim())
+                .font(font(k, 14., 500.))
+                .color(k.c.text_base)
+                .wrap_anywhere(),
+        );
+    }
+    fields = fields.child(group.child(super::divided(k, list).gap(0.5)));
     if let Some(room_id) = room.id.clone()
         && s.bots
             .iter()
@@ -468,14 +572,34 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
             row()
                 .gap(8.0)
                 .justify_end()
-                .child(ghost_off("room-cancel", tr("取消"), k, s.busy, close))
+                .child(ghost_off(
+                    "room-cancel",
+                    tr(if choosing { "上一步" } else { "取消" }),
+                    k,
+                    s.busy,
+                    |s| {
+                        if s.room.choosing_lead {
+                            s.room.choosing_lead = false;
+                        } else {
+                            close(s)
+                        }
+                    },
+                ))
                 .child(
-                    crate::theme::Button::new(tr(if editing { "保存" } else { "创建" }))
-                        .variant(ButtonVariant::Submit)
-                        .disabled(request(s).is_none())
-                        .on_press(save)
-                        .build(k)
-                        .key("room-save"),
+                    crate::theme::Button::new(tr(if editing {
+                        "保存"
+                    } else if choosing {
+                        "创建群聊"
+                    } else if commanding {
+                        "下一步"
+                    } else {
+                        "创建"
+                    }))
+                    .variant(ButtonVariant::Submit)
+                    .disabled(request(s).is_none())
+                    .on_press(save)
+                    .build(k)
+                    .key("room-save"),
                 ),
         )
 }

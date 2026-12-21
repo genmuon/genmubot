@@ -391,6 +391,7 @@ fn cached_personality(path: &FsPath) -> Option<&'static str> {
 pub(crate) const BOT_SELECT: &str = "SELECT b.id,b.name,b.provider,b.project,b.created_at,
     repo.repos AS github_repos, follow.bot_id IS NOT NULL AS follow_pulls,
     approval.mode AS approval_mode, bg.version AS background_version, room.mode AS room_mode,
+    CASE WHEN room.mode='commander' THEN (SELECT plan FROM room_coordination WHERE room_id=b.id) END AS coordination,
     m.*,
     (SELECT count(*) FROM bot_messages m WHERE m.bot_id=b.id AND m.origin='user'
      AND m.created_at>=strftime('%Y-%m-%dT%H:%M:%fZ','now','-30 days')) AS used
@@ -439,6 +440,9 @@ pub(crate) fn bot_row(a: &App, r: &rusqlite::Row) -> rusqlite::Result<Value> {
     });
     if bot["provider"] == rooms::PROVIDER {
         bot["room_mode"] = rooms::saved_mode(text("room_mode")?).into();
+        if let Some(plan) = text("coordination")? {
+            bot["coordination"] = serde_json::from_str(&plan).unwrap_or_default();
+        }
     }
     let modes = approvals::team_modes_from_saved(&text("approval_mode")?.unwrap_or_default());
     if !a.hooks.policy().shared(a) {
@@ -924,7 +928,10 @@ pub(crate) fn enrich_batched(
 /// A Bot's reply as one line of words: a card in it reads as its text, never as JSON.
 /// Only for what a Bot wrote. A person's own message keeps a fence it quotes.
 pub fn plain_reply(text: &str) -> String {
-    plain(&genmubot_widget::reply::readable(text))
+    let preview = text
+        .split_once("```genmubot-plan")
+        .map_or(text, |(intro, _)| intro);
+    plain(&genmubot_widget::reply::readable(preview))
 }
 /// A reply as one line of words, without its Markdown marks.
 // Known limit: a single `*` stays, it may be multiplication; a real parser if italics show up.

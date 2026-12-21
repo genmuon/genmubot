@@ -173,11 +173,11 @@ fn navigation_header(
         .items_center()
         .gap(6.0)
         .pb(8.0);
-    if narrow {
+    if narrow || bot.is_some_and(|b| b["room_mode"] == super::room::COMMANDER) {
         // Keep a readable title beside Back. A wider phone or narrow desktop
         // can still fit the room's speaking mode instead of its icon.
         let spare = (settings_width / crate::theme::zoom(s) - 200.0).max(0.0);
-        header = header.children(chat_tools(s, k, bot_id, bot, true, settings_width, spare));
+        header = header.children(chat_tools(s, k, bot_id, bot, narrow, settings_width, spare));
     }
     header
         .children(virtual_browser_pill(s, k, bot_id, narrow))
@@ -213,7 +213,10 @@ fn chat_tools(
     let name = bot.and_then(|b| b["name"].as_str()).unwrap_or("Bot");
     let (title, context, can_switch, pending) = heading(s, bot_id, bot, name);
     let list_only = narrow || (!room && s.chat_only() && !team_developer && !s.chat_side);
-    let show_side = if room {
+    let collaborating = bot.is_some_and(|b| b["room_mode"] == super::room::COMMANDER);
+    let show_side = if collaborating {
+        false
+    } else if room {
         !narrow
     } else {
         can_switch || !list_only || super::chat_side::recent::has_cards(s, bot_id)
@@ -265,6 +268,18 @@ fn chat_tools(
             .help(format!("{label} · {context} · {title}")),
         );
     }
+    if collaborating
+        && !narrow
+        && let Some(room) = bot
+    {
+        keys.extend(room.list("members").iter().filter_map(|id| {
+            let member = s.bots.iter().find(|b| b["id"] == *id)?;
+            Some(
+                crate::art::avatar(s, member, 24., k.dark)
+                    .help(member["name"].as_str().unwrap_or("Bot").to_owned()),
+            )
+        }));
+    }
     if more_menu_flags(s, bot, narrow).any() {
         s.motion.mark_mounted_anchor(MORE_MENU);
         keys.push(
@@ -293,10 +308,14 @@ fn chat_tools(
         )
     };
     let tools = toolbar(pills, keys, k);
-    if !narrow {
+    if !narrow && !collaborating {
         return tools;
     }
-    let caption = if title == name {
+    let caption = if collaborating && !narrow {
+        format!("{}  ›  {name}", tr("协作"))
+    } else if collaborating {
+        name.to_owned()
+    } else if title == name {
         title.clone()
     } else {
         format!("{name} · {title}")
@@ -307,14 +326,24 @@ fn chat_tools(
         .min_h(36.0)
         .gap(4.0)
         .center_y()
-        .child(round_icon_button(
-            "back-bots",
-            tr("返回 Bot 列表"),
-            &icons::ARROW_LEFT,
-            36.0,
-            k,
-            State::deselect_bot,
-        ))
+        .px(if narrow { 0. } else { 20. })
+        .children(narrow.then(|| {
+            round_icon_button(
+                "back-bots",
+                tr(if collaborating {
+                    "返回群聊列表"
+                } else {
+                    "返回 Bot 列表"
+                }),
+                &icons::ARROW_LEFT,
+                36.0,
+                k,
+                move |s| {
+                    s.deselect_bot();
+                    s.collaboration_list = collaborating;
+                },
+            )
+        }))
         .child(
             text(caption)
                 .key("chat-heading")
@@ -354,6 +383,19 @@ pub(super) fn chat(
 ) -> El {
     let settings_width = width * crate::theme::zoom(s);
     let Some(bot_id) = s.selected.as_deref() else {
+        if s.collaboration_list {
+            return col()
+                .key("collab-welcome")
+                .h_full()
+                .center()
+                .child(button_off(
+                    "collab-create",
+                    tr("新建群聊"),
+                    k,
+                    !super::room::can_collaborate(s) || !s.ready || s.busy,
+                    super::room::create_collaboration,
+                ));
+        }
         let mut welcome = col()
             .w_full()
             .max_w(280.0)
@@ -400,13 +442,14 @@ pub(super) fn chat(
     };
     let bot = s.bots.iter().find(|b| b["id"] == bot_id);
     let name = bot.and_then(|b| b["name"].as_str()).unwrap_or("Bot");
+    let collaborating = bot.is_some_and(|b| b["room_mode"] == super::room::COMMANDER);
     let header = navigation_header(s, k, bot_id, bot, narrow, settings_width);
     // A minimized panel leaves just the rail. Only Hide All has a horizontal
     // shortcut row. If the details pane leaves too little room, stack above it.
     let content_width = available - 20.0; // 10pt workbench inset or gap on either side.
     let pad_right = if narrow { 16.0 } else { 20.0 };
     let gutter = super::timeline::owner_gutter(s);
-    let shortcuts = !narrow && s.island_dock.collapsed;
+    let shortcuts = !collaborating && !narrow && s.island_dock.collapsed;
     let beside = content_width - 2.0 * pad_right - gutter - island_dock::OWNER_WIDTH;
     let stack = shortcuts && beside < super::MIN_CHAT_WIDTH;
     let bottom = if stack {
@@ -414,7 +457,7 @@ pub(super) fn chat(
     } else {
         0.0
     };
-    let pad_left = if narrow {
+    let pad_left = if narrow || collaborating {
         pad_right
     } else {
         let reserved = if shortcuts && !stack {
@@ -493,8 +536,9 @@ pub(super) fn chat(
                 }),
         );
     }
+    let proposal = collaborating && super::coordination::proposed(s);
     let optimistic_send = s.optimistic_send_message();
-    if s.chat_loading && s.messages.is_empty() && optimistic_send.is_none() {
+    if !proposal && s.chat_loading && s.messages.is_empty() && optimistic_send.is_none() {
         scroll = scroll.child(
             col().grow(1.0).min_h(240.0).center().child(
                 super::parts::spinner(k, 20.0)
@@ -503,7 +547,7 @@ pub(super) fn chat(
                     .label(tr("正在读取")),
             ),
         );
-    } else if s.messages.is_empty() && optimistic_send.is_none() {
+    } else if !proposal && s.messages.is_empty() && optimistic_send.is_none() {
         let is_cat = bot.is_some_and(|b| b["special"] == "cat");
         let is_room = bot.is_some_and(|b| b["members"].is_array());
         let mut empty = col()
@@ -514,11 +558,21 @@ pub(super) fn chat(
             .center()
             .gap(12.0)
             .child(
-                bot.map(|b| crate::art::avatar(s, b, 56.0, k.dark))
-                    .unwrap_or_else(el),
+                bot.map(|b| {
+                    crate::art::avatar(s, super::room::commander(s, b).unwrap_or(b), 56.0, k.dark)
+                })
+                .unwrap_or_else(el),
             )
-            .child(text(name).font(font(k, 20.0, 600.0)).color(k.c.text_base));
-        if s.ready && !is_cat && !archived(s) {
+            .child(
+                text(if collaborating {
+                    tr("这次要一起做什么？")
+                } else {
+                    name.to_owned()
+                })
+                .font(font(k, 20.0, 600.0))
+                .color(k.c.text_base),
+            );
+        if !collaborating && s.ready && !is_cat && !archived(s) {
             const ROOM_STARTERS: [&str; 3] = [
                 "大家先各自说说看法",
                 "分工梳理这件事的方案",
@@ -576,7 +630,11 @@ pub(super) fn chat(
         let has_optimistic = optimistic_send.is_some();
         let has_thinking = !s.thinking.is_empty() || (has_optimistic && !s.is_room_selected());
         let base_len = s.messages.len();
-        let total_rows = base_len + usize::from(has_optimistic) + usize::from(has_thinking);
+        let total_rows = base_len
+            + usize::from(has_optimistic)
+            + usize::from(has_thinking)
+            + usize::from(proposal);
+        let proposal_width = content_width.min(CHAT_COLUMN) - pad_left - pad_right;
         let mut messages = super::virtual_column();
         if s.chat_away {
             // Keep the initial bottom-pinned mount budgeted. While reading history,
@@ -630,6 +688,8 @@ pub(super) fn chat(
                             s.message_key_at(i)
                         } else if has_optimistic && i == base_len {
                             std::borrow::Cow::Borrowed("message-pending-send")
+                        } else if proposal && i + 1 == total_rows {
+                            std::borrow::Cow::Borrowed("coordination-proposal")
                         } else {
                             std::borrow::Cow::Borrowed("thinking")
                         }
@@ -656,6 +716,9 @@ pub(super) fn chat(
                             }
                             return el();
                         }
+                        if proposal && i + 1 == total_rows {
+                            return super::coordination::proposal(s, &row_kit, proposal_width);
+                        }
                         thinking_rows(s, &row_kit).w_full()
                     },
                 )
@@ -667,6 +730,7 @@ pub(super) fn chat(
                     has_thinking,
                     s.font_size.to_bits(),
                     s.ui_size.to_bits(),
+                    proposal.then(|| bot.and_then(|b| b["coordination"]["plan_id"].as_str())),
                 )),
         );
     }
@@ -696,8 +760,20 @@ pub(super) fn chat(
         .grow(1.0)
         .min_h(0.0)
         .transition(rune::Transition::none())
-        .child(history);
-    if s.chat_away {
+        .child(if collaborating {
+            super::coordination::content(
+                s,
+                k,
+                history,
+                content_width,
+                height - bottom,
+                pad_left,
+                pad_right,
+            )
+        } else {
+            history
+        });
+    if s.chat_away && (!collaborating || super::coordination::viewing_history(s)) {
         // Reading further up: one key back down to the newest message.
         let unread = s.last_read_entries.get(&s.draft_key()).is_some_and(|seen| {
             s.messages
@@ -733,7 +809,11 @@ pub(super) fn chat(
                 ),
         );
     }
-    let (bookmarks, previews) = island_dock::glance::in_chat(s, k, height - bottom);
+    let (bookmarks, previews) = if collaborating {
+        (None, None)
+    } else {
+        island_dock::glance::in_chat(s, k, height - bottom)
+    };
     surface = surface.child(
         col()
             .key("chat-stage")

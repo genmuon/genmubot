@@ -1,3 +1,4 @@
+mod commander;
 use super::conversation::{handoffs, mentioned, route, turn, wake};
 use super::*;
 fn pair(id: &str, name: &str) -> (String, String) {

@@ -222,6 +222,9 @@ pub fn ask(
     to: &str,
     job: &str,
 ) -> Result<(String, String), String> {
+    if crate::rooms::is_coordinated_turn(c, task).map_err(|e| e.to_string())? {
+        return Err("Only the confirmed plan can dispatch work in this room.".into());
+    }
     let job = job.trim();
     if job.is_empty() {
         return Err("Say what the other bot should do".into());

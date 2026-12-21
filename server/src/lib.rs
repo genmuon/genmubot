@@ -411,6 +411,14 @@ impl Drop for WorkerRegistration {
         // A member's turn that ends may end its room's round: what was queued there goes next.
         let room = rooms::room_of(&self.app.db(), &self.id);
         if let Some(room) = room {
+            // A panic or a turn rejected before launch skips normal room handoff.
+            let next = {
+                let mut c = self.app.db();
+                rooms::coordination::interrupted(&self.app, &mut c, &room, &self.id)
+            };
+            for member in next {
+                bot_workbench::drain(&self.app, &member);
+            }
             bot_workbench::drain(&self.app, &room);
         }
     }

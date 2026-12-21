@@ -200,6 +200,13 @@ fn room_members_everyone_and_widgets_do_not_enable_models_plugins_or_files() {
     let picked = pick(&c.scope, &called, &rows[0], "@", None).unwrap();
     assert_eq!(picked.draft, "@甲 ");
     assert_eq!(picked.effect, PickEffect::Text);
+    let mut c = c;
+    c.bot["room_mode"] = json!("commander");
+    let rows = choices(&called, &c.context(None, true), None, None);
+    assert_eq!(
+        rows.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+        ["widget:widget"]
+    );
 }
 #[test]
 fn selected_items_and_ten_item_limit_are_not_offered_again() {

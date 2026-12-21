@@ -1316,6 +1316,18 @@ pub(super) fn tell_bot(
             &a.hooks.policy().central_main_thread(a, bot)?,
         );
     if still_here && !archived && !fleet::stopped(tx, task)? {
+        let combined;
+        let content = match room.as_ref() {
+            Some((room, _)) if rooms::mode(tx, room)? == rooms::MODE_COMMANDER => {
+                let Some(result) = rooms::coordination::approval_result(tx, room, task, content)?
+                else {
+                    return Ok(());
+                };
+                combined = result;
+                &combined
+            }
+            _ => content,
+        };
         let request_id = match channel_kind.filter(|_| room.is_none()) {
             Some(kind) => channel_approval_request_id(kind, id),
             None => format!("{REQUEST_PREFIX}{id}"),

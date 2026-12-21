@@ -280,7 +280,7 @@ pub(super) fn documents(s: &State) -> Vec<String> {
 }
 
 /// What waits on the owner, newest first: the question the Bot asked, or what it asked to do.
-fn waiting_entries(s: &State) -> Vec<(usize, String)> {
+pub(super) fn waiting_entries(s: &State) -> Vec<(usize, String)> {
     let mut seen = HashSet::new();
     s.messages
         .iter()
@@ -430,7 +430,7 @@ pub(super) fn jump_to_waiting(s: &mut State, tx: &mut rune::Tx, bot: &str, entry
     }
 }
 
-fn ask(s: &State, k: &Kit, i: usize, index: usize, what: String) -> El {
+pub(super) fn ask(s: &State, k: &Kit, i: usize, index: usize, what: String) -> El {
     let fallback_key = s.message_key_at(index).into_owned();
     let action_id = s.messages[index]["action"]
         .str_nonempty("id")
@@ -461,6 +461,9 @@ fn ask(s: &State, k: &Kit, i: usize, index: usize, what: String) -> El {
             .on_press(move |s: &mut State, tx: &mut rune::Tx| {
                 super::stage::close(s);
                 close_overlay(s);
+                if s.collaborating() {
+                    super::coordination::open_records(s);
+                }
                 let resolved = (!action_id.is_empty())
                     .then(|| {
                         s.messages

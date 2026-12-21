@@ -1,0 +1,545 @@
+//! Drive real room routing, scheduling, event storage and delivery against in-memory runs.
+use super::*;
+
+async fn fixture() -> (App, tempfile::TempDir, String) {
+    let (a, dir, _) = room_fixture().await;
+    // Occupy the Bot's exclusive lane so drain cannot launch a real provider. The
+    // test supplies final provider events to the queued turns, in a known order.
+    a.db().execute_batch(
+        "INSERT INTO bots(id,name,provider,project) SELECT 'd','d',provider,project FROM bots WHERE id='a';
+         INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key)
+         SELECT 'hold-'||id,id,'','running','hold-'||id FROM bots WHERE provider='codex';"
+    ).unwrap();
+    let room = create_room(&a, "commander").await;
+    (a, dir, room)
+}
+
+async fn create_room(a: &App, mode: &str) -> String {
+    let bot = create(
+        State(a.clone()),
+        Json(NewRoom {
+            name: mode.into(),
+            members: ["b", "a", "c", "d"].map(String::from).to_vec(),
+            mode: Some(mode.into()),
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(bot["room_mode"], mode);
+    bot["id"].as_str().unwrap().to_owned()
+}
+
+fn board(a: &App, room: &str) -> Value {
+    bot_workbench::bot(a, &a.db(), room).unwrap()["coordination"].take()
+}
+
+async fn action(a: &App, room: &str, plan: &Value, command: &str) -> ApiResult {
+    control(a, room, plan, command, None).await
+}
+
+async fn control(
+    a: &App,
+    room: &str,
+    plan: &Value,
+    command: &str,
+    index: Option<usize>,
+) -> ApiResult {
+    let data = json!({"action":command, "plan_id":plan["plan_id"], "index":index});
+    coordinate(
+        State(a.clone()),
+        Path(room.to_owned()),
+        Json(serde_json::from_value(data).unwrap()),
+    )
+    .await
+}
+
+fn queued(a: &App, room: &str, who: &str) -> String {
+    a.db()
+        .query_row(
+            "SELECT r.task_id FROM room_runs r JOIN tasks t ON t.id=r.task_id
+         WHERE r.room_id=?1 AND t.bot_id=?2 AND t.status='queued'",
+            params![room, who],
+            |r| r.get(0),
+        )
+        .unwrap_or_else(|err| panic!("expected a queued turn for {who}: {err}"))
+}
+
+async fn request(a: &App, room: &str, content: &str) -> String {
+    let sent = bot_workbench::send(
+        State(a.clone()),
+        Path(room.to_owned()),
+        to_room(json!({"content":content,"request_id":Uuid::new_v4().to_string()})),
+    )
+    .await
+    .unwrap()
+    .0;
+    let id = sent["task"]["id"].as_str().unwrap();
+    for _ in 0..100 {
+        if task(&a.db(), id).unwrap()["status"] == "completed" {
+            let turn = queued(a, room, "b");
+            assert_eq!(active(&a.db(), room).unwrap(), [turn.as_str()]);
+            return turn;
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("room did not finish routing");
+}
+
+fn input(a: &App, turn: &str) -> String {
+    let c = a.db();
+    let brief = brief(a, &c, turn).unwrap().unwrap();
+    let (bot, note): (String, String) = c.query_row(
+        "SELECT t.bot_id,p.prompt FROM tasks t JOIN task_execution_prompts p ON p.task_id=t.id WHERE t.id=?1",
+        [turn], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    let plan = bot_workbench::plan_start(&c, &bot, turn, None, None, None).unwrap();
+    let previous = earlier(a, &c, turn, &plan).unwrap_or_default();
+    assert_eq!(
+        c.execute(
+            "UPDATE tasks SET status='running' WHERE id=?1 AND status='queued'",
+            [turn]
+        )
+        .unwrap(),
+        1
+    );
+    let mode = if bot_workbench::turn_plan_mode(&c, turn) {
+        bot_workbench::PLAN_MODE_PROMPT
+    } else {
+        ""
+    };
+    format!("{previous}{mode}{brief}\n\n{note}")
+}
+
+fn finish(a: &App, turn: &str, text: &str) {
+    let mut c = a.db();
+    let result = if text.is_empty() {
+        Err("worker failed".into())
+    } else {
+        event(
+            &c,
+            turn,
+            "output",
+            json!({"type":"item.completed","item":{"type":"agent_message","text":text}}),
+        )
+        .unwrap();
+        Ok(())
+    };
+    crate::finish_task(a, &c, turn, result).unwrap().unwrap();
+    let _ = pass(a, &mut c, turn);
+}
+
+fn plan() -> Value {
+    json!({"title":"CSV export","tasks":[
+        {"bot_id":"a","title":"Export API","instruction":"Implement UTF-8 output","depends_on":[]},
+        {"bot_id":"c","title":"Help page","instruction":"Update help index","depends_on":[]},
+        {"bot_id":"d","title":"Test export","instruction":"Verify empty rows","depends_on":[0]}
+    ]})
+}
+
+fn propose(a: &App, turn: &str, proposal: &Value) {
+    finish(
+        a,
+        turn,
+        &format!("I suggest this plan.\n```genmubot-plan\n{proposal}\n```"),
+    )
+}
+
+#[tokio::test]
+async fn only_the_commander_can_speak_and_only_the_user_can_start_and_approve() {
+    let (a, _dir, room) = fixture().await;
+    assert_eq!(board(&a, &room)["commander"], "b");
+    let content = format!(
+        "@everyone @c export CSV. {}",
+        "unrelated background. ".repeat(250)
+    );
+    let lead = request(&a, &room, &content).await;
+    let planning = input(&a, &lead);
+    assert!(planning.contains("genmubot-plan") && planning.contains("unrelated background"));
+    propose(&a, &lead, &plan());
+    let proposal = board(&a, &room);
+    assert_eq!(proposal["phase"], "proposed");
+    assert_eq!(proposal["tasks"][2]["depends_on"], json!([0]));
+    assert!(active(&a.db(), &room).unwrap().is_empty());
+    assert!(action(&a, &room, &proposal, "approve").await.is_err());
+    let other = create_room(&a, "commander").await;
+    assert!(action(&a, &other, &proposal, "start").await.is_err());
+    let running = action(&a, &room, &proposal, "start").await.unwrap().0;
+    assert_eq!(running["phase"], "running");
+    assert!(action(&a, &room, &proposal, "start").await.is_err());
+    assert_eq!(active(&a.db(), &room).unwrap().len(), 2);
+    let api = queued(&a, &room, "a");
+    let docs = queued(&a, &room, "c");
+    let api_prompt = input(&a, &api);
+    let docs_prompt = input(&a, &docs);
+    assert!(
+        api_prompt.contains("Implement UTF-8 output") && !api_prompt.contains("Update help index")
+    );
+    assert!(
+        docs_prompt.contains("Update help index")
+            && !docs_prompt.contains("Implement UTF-8 output")
+    );
+    finish(&a, &docs, "docs-ready @a @b");
+    assert_eq!(active(&a.db(), &room).unwrap(), [api.as_str()]);
+    finish(&a, &api, "api-ready");
+    let qa = queued(&a, &room, "d");
+    let qa_prompt = input(&a, &qa);
+    assert!(qa_prompt.contains("Verify empty rows") && qa_prompt.contains("api-ready"));
+    assert!(!qa_prompt.contains("docs-ready"));
+    for brief in [&api_prompt, &docs_prompt, &qa_prompt] {
+        assert!(!brief.contains("unrelated background"));
+    }
+    finish(&a, &qa, "qa-ready");
+    let delivery = queued(&a, &room, "b");
+    let report = input(&a, &delivery);
+    assert!(report.contains("qa-ready") && report.contains("docs-ready"));
+    assert!(!report.contains("unrelated background"));
+    finish(&a, &delivery, "The export is ready.");
+    assert_eq!(board(&a, &room)["phase"], "review");
+    // Reopening the chat index must not make internal work public.
+    bot_workbench::init(&a.db()).unwrap();
+    let shown = page(&a, &room).await["entries"].to_string();
+    assert!(shown.contains("The export is ready."));
+    let unread:bool = a.db().query_row("SELECT EXISTS(SELECT 1 FROM personal_unread_entries e JOIN bot_chat_entries ce ON e.entry_id=ce.id WHERE e.bot_id=?1 AND e.tab='' AND ce.task_id=?2)",params![room,delivery],|r|r.get(0)).unwrap();
+    assert!(unread);
+    for report in ["api-ready", "docs-ready", "qa-ready"] {
+        assert!(!shown.contains(report));
+    }
+    let done = action(&a, &room, &proposal, "approve").await.unwrap().0;
+    assert_eq!(done["phase"], "done");
+    assert!(active(&a.db(), &room).unwrap().is_empty());
+
+    // Compare the same request, participants and three worker results. Count
+    // actual room context bytes, not estimated tokens or provider billing.
+    let classic = create_room(&a, MODE_ROUND_ROBIN).await;
+    let first = request(&a, &classic, &content).await;
+    let mut before = input(&a, &first).len();
+    finish(
+        &a,
+        &first,
+        "Please implement, document and test CSV export.",
+    );
+    for (member, reply) in [
+        ("a", "api-ready"),
+        ("c", "docs-ready @a @b"),
+        ("d", "qa-ready"),
+    ] {
+        let turn = queued(&a, &classic, member);
+        before += input(&a, &turn).len();
+        finish(&a, &turn, reply);
+    }
+    let after =
+        planning.len() + api_prompt.len() + docs_prompt.len() + qa_prompt.len() + report.len();
+    let replies = |id: &str| -> i64 {
+        a.db()
+            .query_row(
+                "SELECT count(*) FROM bot_chat_entries ce JOIN events e ON e.id=ce.event_id
+             WHERE ce.bot_id=?1 AND e.kind='output'",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    println!(
+        "Room input bytes {before} -> {after}, visible outputs {} -> {}",
+        replies(&classic),
+        replies(&room)
+    );
+    assert!(after < before);
+    assert_eq!((replies(&classic), replies(&room)), (4, 2));
+}
+
+async fn started(a: &App, room: &str) -> (Value, String, String) {
+    let lead = request(a, room, "export").await;
+    input(a, &lead);
+    propose(a, &lead, &plan());
+    let proposal = action(a, room, &board(a, room), "start").await.unwrap().0;
+    let api = queued(a, room, "a");
+    let docs = queued(a, room, "c");
+    input(a, &api);
+    input(a, &docs);
+    (proposal, api, docs)
+}
+
+// A task-only grant for a fictitious application performs no device operation.
+fn worker_card(a: &App, task: &str, name: &str) -> Value {
+    let request = serde_json::from_value(json!({
+        "connector":"computer","method":"POST","path":format!("/{name}"),
+        "body":{"computer":"fixture","app":name,"name":name,"task_only":true}
+    }))
+    .unwrap();
+    approvals::create(a, &a.db(), "a", task, &request).unwrap()
+}
+
+async fn approve_card(a: &App, card: &Value) -> Value {
+    approvals::approve(
+        State(a.clone()),
+        Path(card["id"].as_str().unwrap().to_owned()),
+        Json(serde_json::from_value(json!({"payload_hash":card["payload_hash"]})).unwrap()),
+    )
+    .await
+    .unwrap()
+    .0
+}
+
+#[tokio::test]
+async fn stop_cancels_an_outstanding_card_even_after_the_worker_has_exited() {
+    let (a, _dir, room) = fixture().await;
+    let (_, api, docs) = started(&a, &room).await;
+    let card = worker_card(&a, &api, "FixtureEditor");
+    finish(&a, &api, "waiting-for-card");
+    hush(&a, &a.db(), &docs).unwrap();
+    assert_eq!(approve_card(&a, &card).await["status"], "cancelled");
+    assert_eq!(board(&a, &room)["tasks"][0]["status"], "cancelled");
+    assert!(active(&a.db(), &room).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn worker_approvals_resume_one_assignment_without_publishing_its_turns() {
+    let (a, _dir, room) = fixture().await;
+    let (_, api, docs) = started(&a, &room).await;
+    finish(&a, &docs, "docs-ready");
+    let editor = worker_card(&a, &api, "FixtureEditor");
+    let exporter = worker_card(&a, &api, "FixtureExporter");
+    finish(&a, &api, "waiting-for-card");
+    assert!(active(&a.db(), &room).unwrap().is_empty());
+    assert_eq!(board(&a, &room)["tasks"][2]["status"], "pending");
+    assert_eq!(approve_card(&a, &editor).await["status"], "executed");
+    assert!(active(&a.db(), &room).unwrap().is_empty());
+    assert_eq!(approve_card(&a, &exporter).await["status"], "executed");
+    let resumed = queued(&a, &room, "a");
+    assert_eq!(board(&a, &room)["tasks"][0]["task_id"], resumed);
+    assert_eq!(approve_card(&a, &exporter).await["status"], "executed");
+    assert_eq!(active(&a.db(), &room).unwrap(), [resumed.as_str()]);
+    let prompt = input(&a, &resumed);
+    for expected in ["Implement UTF-8 output", "FixtureEditor", "FixtureExporter"] {
+        assert!(prompt.contains(expected), "missing {expected}");
+    }
+    finish(&a, &resumed, "resumed-api-ready");
+    let qa = queued(&a, &room, "d");
+    assert!(input(&a, &qa).contains("resumed-api-ready"));
+    finish(&a, &qa, "qa-ready");
+    let delivery = queued(&a, &room, "b");
+    assert!(input(&a, &delivery).contains("resumed-api-ready"));
+    finish(&a, &delivery, "CSV completed");
+    assert_eq!(board(&a, &room)["phase"], "review");
+    let entries = page(&a, &room).await["entries"].to_string();
+    assert!(entries.contains("CSV completed"));
+    assert!(!entries.contains("waiting-for-card") && !entries.contains("resumed-api-ready"));
+}
+
+#[tokio::test]
+async fn pause_and_retry_never_repeat_successful_siblings_or_release_dependencies_early() {
+    let (a, _dir, room) = fixture().await;
+    let (proposal, api, docs) = started(&a, &room).await;
+    finish(&a, &docs, "docs-ready");
+    finish(&a, &api, "");
+    assert_eq!(board(&a, &room)["phase"], "failed");
+    assert!(retry(State(a.clone()), Path((room.clone(), api.clone())))
+        .await
+        .is_err());
+    assert!(active(&a.db(), &room).unwrap().is_empty());
+    assert!(action(&a, &room, &proposal, "retry").await.is_err());
+    assert!(control(&a, &room, &proposal, "retry", Some(1))
+        .await
+        .is_err());
+    let _ = control(&a, &room, &proposal, "retry", Some(0))
+        .await
+        .unwrap();
+    let again = queued(&a, &room, "a");
+    assert_ne!(api, again);
+    assert_eq!(active(&a.db(), &room).unwrap(), [again.as_str()]);
+    input(&a, &again);
+    let _ = action(&a, &room, &proposal, "pause").await.unwrap();
+    finish(&a, &again, "api-ready");
+    assert_eq!(board(&a, &room)["phase"], "paused");
+    assert!(active(&a.db(), &room).unwrap().is_empty());
+    let _ = action(&a, &room, &proposal, "resume").await.unwrap();
+    let qa = queued(&a, &room, "d");
+    assert_eq!(active(&a.db(), &room).unwrap(), [qa]);
+    assert_eq!(board(&a, &room)["tasks"][1]["task_id"], docs);
+}
+
+#[tokio::test]
+async fn restart_allows_each_interrupted_assignment_to_be_retried_once() {
+    let (a, _dir, room) = fixture().await;
+    let (proposal, _, _) = started(&a, &room).await;
+    crate::interrupt_unfinished(&a.db(), "Restart", false).unwrap();
+    // Restore only the fixture's provider blockers before resuming scheduling.
+    a.db()
+        .execute(
+            "UPDATE tasks SET status='running' WHERE id LIKE 'hold-%'",
+            [],
+        )
+        .unwrap();
+    recover(&a).unwrap();
+    let recovered = board(&a, &room);
+    assert_eq!(recovered["phase"], "failed");
+    for i in [0usize, 1] {
+        assert_eq!(recovered["tasks"][i]["status"], "failed");
+    }
+    for (index, member) in [(1, "c"), (0, "a")] {
+        let _ = control(&a, &room, &proposal, "retry", Some(index))
+            .await
+            .unwrap();
+        let task = queued(&a, &room, member);
+        assert_eq!(active(&a.db(), &room).unwrap(), [task.as_str()]);
+        input(&a, &task);
+        finish(&a, &task, "recovered");
+        assert!(control(&a, &room, &proposal, "retry", Some(index))
+            .await
+            .is_err());
+    }
+    let qa = queued(&a, &room, "d");
+    recover(&a).unwrap();
+    assert_eq!(active(&a.db(), &room).unwrap(), [qa]);
+}
+
+#[tokio::test]
+async fn invalid_dependencies_and_non_members_cannot_be_approved() {
+    let (a, _dir, room) = fixture().await;
+    for bad in [
+        json!([2]),
+        json!([1]),
+        json!([-1]),
+        json!([999]),
+        json!("0"),
+    ] {
+        let mut invalid = plan();
+        invalid["tasks"][1]["depends_on"] = bad;
+        let lead = request(&a, &room, "plan").await;
+        input(&a, &lead);
+        propose(&a, &lead, &invalid);
+        assert_ne!(board(&a, &room)["phase"], "proposed", "{invalid}");
+        assert!(active(&a.db(), &room).unwrap().is_empty());
+    }
+    let mut outsider = plan();
+    outsider["tasks"][2]["bot_id"] = json!("outsider");
+    let lead = request(&a, &room, "plan").await;
+    input(&a, &lead);
+    propose(&a, &lead, &outsider);
+    assert_ne!(board(&a, &room)["phase"], "proposed");
+    assert!(active(&a.db(), &room).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn revisions_invalidate_old_approval_and_cannot_be_bypassed_through_room_controls() {
+    let (a, _dir, room) = fixture().await;
+    let lead = request(&a, &room, "export CSV").await;
+    input(&a, &lead);
+    propose(&a, &lead, &plan());
+    let first = board(&a, &room);
+    assert!(set_mode(
+        State(a.clone()),
+        Path(room.clone()),
+        Json(RoomModeRequest {
+            mode: MODE_AUTO.into()
+        })
+    )
+    .await
+    .is_err());
+    assert!(set_members(
+        State(a.clone()),
+        Path(room.clone()),
+        Json(Seats {
+            members: vec!["a".into(), "c".into()]
+        })
+    )
+    .await
+    .is_err());
+    assert!(summarize(
+        State(a.clone()),
+        Path(room.clone()),
+        Json(SummarizeRequest {
+            target: Some("chat".into()),
+            bot_id: Some("a".into())
+        })
+    )
+    .await
+    .is_err());
+    let revision = request(&a, &room, "@d include diagrams").await;
+    assert!(action(&a, &room, &first, "start").await.is_err());
+    input(&a, &revision);
+    let mut revised = plan();
+    revised["tasks"][1]["instruction"] = json!("Include diagrams");
+    propose(&a, &revision, &revised);
+    let second = board(&a, &room);
+    assert_eq!(second["phase"], "proposed");
+    assert_ne!(first["plan_id"], second["plan_id"]);
+    assert!(action(&a, &room, &first, "start").await.is_err());
+    assert!(active(&a.db(), &room).unwrap().is_empty());
+    let _ = action(&a, &room, &second, "start").await.unwrap();
+    assert!(input(&a, &queued(&a, &room, "c")).contains("Include diagrams"));
+}
+
+#[tokio::test]
+#[ignore = "manual perf measurement"]
+async fn compare_worker_briefs() {
+    for history in [0, 100] {
+        let (a, _dir, room) = fixture().await;
+        let classic = create_room(&a, MODE_ROUND_ROBIN).await;
+        let content = "Implement UTF-8 output";
+        let mut turns = Vec::new();
+        for id in [&classic, &room] {
+            {
+                let mut c = a.db();
+                for n in 0..history {
+                    let line = format!(
+                        "Earlier message {n} {}",
+                        "unrelated background. ".repeat(12)
+                    );
+                    let message = bot_workbench::enqueue(
+                        &a,
+                        &mut c,
+                        id,
+                        &format!("old-{n}"),
+                        &line,
+                        &line,
+                        "user",
+                    )
+                    .unwrap();
+                    c.execute(
+                        "UPDATE tasks SET status='completed' WHERE id=?1",
+                        [task_for(&c, &message)],
+                    )
+                    .unwrap();
+                }
+            }
+            let lead = request(&a, id, content).await;
+            input(&a, &lead);
+            if id == classic.as_str() {
+                finish(&a, &lead, "Please implement, document and test CSV export.");
+            } else {
+                propose(&a, &lead, &plan());
+                let _ = action(&a, id, &board(&a, id), "start").await.unwrap();
+            }
+            turns.push(queued(&a, id, "a"));
+        }
+        // Keep each turn queued. The same reader sees identical input for each
+        // sample. Measure construction only, excluding dispatch and provider I/O.
+        let c = a.db();
+        let read = |i: usize| brief(&a, &c, &turns[i]).unwrap().unwrap();
+        let baseline = read(0);
+        let scoped = read(1);
+        assert_eq!(baseline.contains("Earlier message"), history > 0);
+        assert!(!scoped.contains("Earlier message"));
+        assert!(baseline.contains(content) && scoped.contains(content));
+        let mut samples = [Vec::new(), Vec::new()];
+        for i in 0..110 {
+            for j in [i % 2, 1 - i % 2] {
+                let start = std::time::Instant::now();
+                let _ = std::hint::black_box(read(j));
+                if i >= 10 {
+                    samples[j].push(start.elapsed());
+                }
+            }
+        }
+        for sample in &mut samples {
+            sample.sort_unstable();
+        }
+        println!(
+            "history={history} samples=100 worker room brief (round-robin -> commander), bytes {} -> {}, median {:?} -> {:?}, p95 {:?} -> {:?}",
+            baseline.len(), scoped.len(), samples[0][49], samples[1][49], samples[0][94], samples[1][94]
+        );
+    }
+}

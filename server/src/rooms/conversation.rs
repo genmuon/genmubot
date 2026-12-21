@@ -176,6 +176,23 @@ pub fn brief(a: &App, c: &Connection, task: &str) -> rusqlite::Result<Option<Str
         }
         return Ok(None);
     }
+    let room_mode = mode(c, &room)?;
+    if room_mode == MODE_COMMANDER {
+        return coordination::brief(c, &room, &member, task, &current, || {
+            let seen = heard_until(c, &room, &member)?;
+            let home: String =
+                c.query_row("SELECT project FROM bots WHERE id=?1", [&member], |r| {
+                    r.get(0)
+                })?;
+            let (said, last) = lines(a, c, &room, seen, |_, who| who == room, &home, true)?;
+            c.execute(
+                "UPDATE room_runs SET seen=?2 WHERE task_id=?1",
+                params![task, last],
+            )?;
+            Ok(newest(said).join("\n\n"))
+        })
+        .map(Some);
+    }
     let seen = heard_until(c, &room, &member)?;
     let home: String = c.query_row("SELECT project FROM bots WHERE id=?1", [&member], |r| {
         r.get(0)
@@ -191,7 +208,6 @@ pub fn brief(a: &App, c: &Connection, task: &str) -> rusqlite::Result<Option<Str
         .map(|(_, name)| name)
         .collect::<Vec<_>>()
         .join("、");
-    let room_mode = mode(c, &room)?;
     let mode_note = match room_mode.as_str() {
         MODE_MENTIONS_ONLY => {
             "\n当前群聊为「仅 @ 发言」模式：只有被用户点名的成员才会发言，回复中不要依赖 @ 其他成员触发接力。"
@@ -216,6 +232,9 @@ pub fn earlier(
     task: &str,
     plan: &bot_workbench::RunPlan,
 ) -> Option<String> {
+    if coordination::isolated(c, task) {
+        return None;
+    }
     match plan.resume_id.is_none().then(|| history(a, c, task)) {
         Some(Ok(Some(heard))) => Some(heard),
         _ => plan.handoff.clone(),
@@ -285,6 +304,9 @@ pub fn react(c: &Connection, task: &str, provider: &str) -> bool {
     let Ok(Some((room, seen, member))) = found else {
         return false;
     };
+    if mode(c, &room).as_deref() == Ok(MODE_COMMANDER) {
+        return false;
+    }
     let Some(emoji) = bot_workbench::last_reply(c, task, provider)
         .ok()
         .flatten()
@@ -1283,6 +1305,12 @@ fn route_with_hint(
     let c = a.db.lock().unwrap();
     let everyone = members(&c, room).unwrap_or_default();
     let room_mode = mode(&c, room).unwrap_or_else(|_| MODE_AUTO.to_owned());
+    if room_mode == MODE_COMMANDER {
+        let lead = coordination::lead(&c, room)
+            .ok()
+            .filter(|id| everyone.iter().any(|(member, _)| member == id));
+        return (lead.into_iter().collect(), false, false);
+    }
     let asked = reply.and_then(|entry| {
         c.query_row(
             "SELECT t.bot_id FROM bot_chat_entries ce JOIN tasks t ON t.id=ce.task_id WHERE ce.id=?1 AND ce.bot_id=?2 AND ce.kind='task_event'",
@@ -1409,9 +1437,14 @@ fn called(c: &Connection, task: &str, room: &str, speaker: &str) -> Vec<String> 
 /// The room goes on after a member finished: who speaks next, for the caller to start. In the
 /// same hold of the database as the finish. Between one turn and the next the round would look
 /// over, and a message queued behind it ([`release`]) would cut in.
-pub fn pass(a: &App, c: &mut Connection, task: &str) -> Option<String> {
-    let (room, order, hops) = handoffs(c, task)?;
-    turn(a, c, &room, &order, hops, false)
+pub fn pass(a: &App, c: &mut Connection, task: &str) -> Vec<String> {
+    if let Some(next) = coordination::finished(a, c, task) {
+        return next;
+    }
+    handoffs(c, task)
+        .and_then(|(room, order, hops)| turn(a, c, &room, &order, hops, false))
+        .into_iter()
+        .collect()
 }
 /// `POST /api/bots/{room}/turns/{task}/retry`: Retry on a member's failed reply wakes that member
 /// again. It hears everything said since it last spoke, the round's latest included.
@@ -1435,6 +1468,9 @@ pub async fn retry(State(a): State<App>, Path((room, task)): Path<(String, Strin
             )
             .optional()?;
         let (member, hops) = failed.ok_or_else(|| unknown("找不到这条没说完的回复"))?;
+        if mode(&c, &room)? == MODE_COMMANDER && coordination::lead(&c, &room)? != member {
+            return Err(conflict("请在协作看板重试"));
+        }
         let spoke_since: bool = c.query_row(
             "SELECT EXISTS(SELECT 1 FROM room_runs r JOIN tasks t ON t.id=r.task_id
              WHERE r.room_id=?1 AND t.bot_id=?2 AND t.rowid>(SELECT rowid FROM tasks WHERE id=?3))",

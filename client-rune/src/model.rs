@@ -14,6 +14,7 @@ use std::{
 pub(crate) const MAX_PANEL_CACHE: usize = 64;
 pub(crate) const MAX_PANEL_CACHE_BYTES: usize = 16 * 1024 * 1024;
 const MIN_PANEL_CACHE_ENTRIES: usize = 4;
+pub(crate) const COMMANDER: &str = "commander";
 
 pub(crate) trait JsonExt {
     fn as_nonempty_str(&self) -> Option<&str>;
@@ -969,6 +970,12 @@ pub enum Action {
         mode: String,
         mode_changed: bool,
     },
+    Coordinate {
+        room: String,
+        plan_id: String,
+        action: String,
+        index: Option<usize>,
+    },
     SetRoomMode {
         id: String,
         mode: String,
@@ -1164,6 +1171,7 @@ impl Action {
                 | Self::ClaimCat { .. }
                 | Self::UpgradeLocalChats(_)
                 | Self::SaveRoom { .. }
+                | Self::Coordinate { .. }
                 | Self::SetRoomMode { .. }
                 | Self::SummarizeRoom { .. }
                 | Self::SaveBot { .. }
@@ -1281,6 +1289,9 @@ pub struct State {
     /// The card a right-click menu stands over, back in front once the menu goes.
     pub(crate) menu_over: Option<String>,
     pub(crate) room: crate::view::room::RoomDraft,
+    pub(crate) collaboration_ui: crate::view::coordination::Ui,
+    pub(crate) collaboration_list: bool,
+    pub(crate) collaboration_filter: Option<TextEdit>,
     pub(crate) model_history: Vec<crate::composition::models::RecentModel>,
     pub(crate) model_menu: crate::view::panels::ModelMenuState,
     pub(crate) model_changes: HashMap<ModelTarget, ModelChangeStatus>,
@@ -1657,6 +1668,9 @@ impl Default for State {
             text_menu: None,
             menu_over: None,
             room: Default::default(),
+            collaboration_ui: Default::default(),
+            collaboration_list: false,
+            collaboration_filter: None,
             model_history: Vec::new(),
             model_menu: Default::default(),
             model_changes: HashMap::new(),
@@ -2099,7 +2113,12 @@ impl State {
             ))
         }
     }
-    pub(crate) fn replace_messages(&mut self, messages: Vec<Value>) {
+    pub(crate) fn replace_messages(&mut self, mut messages: Vec<Value>) {
+        if self.collaborating() {
+            for message in &mut messages {
+                crate::presentation::hide_coordination_plan(message);
+            }
+        }
         // Only the controller can supply a fingerprint for the complete replacement.
         self.chat_ui_fingerprint = None;
         // A password belongs only to its currently pending question, never to a
@@ -2277,7 +2296,15 @@ impl State {
             .bots
             .iter()
             .find(|found| found["id"] == bot)
-            .and_then(|found| found["members"].as_array());
+            .map(|found| {
+                let members = found.list("members");
+                // Worker device changes must not block a message addressed solely to the lead.
+                if found["room_mode"] == COMMANDER {
+                    &members[..members.len().min(1)]
+                } else {
+                    members
+                }
+            });
         std::iter::once(bot).chain(members.into_iter().flatten().filter_map(Value::as_str))
     }
 
@@ -2492,6 +2519,9 @@ impl State {
                     created_at: chrono::Utc::now().to_rfc3339(),
                 };
                 self.begin_optimistic_send(pending);
+            }
+            if origin != SendOrigin::Widget && self.collaborating() {
+                crate::view::coordination::open_records(self);
             }
             self.actions.push(Action::Send {
                 origin,
@@ -2711,6 +2741,16 @@ impl State {
     pub(crate) fn long_send_active(&self) -> bool {
         self.long_send.contains_key(&self.draft_key())
     }
+    pub(crate) fn collaborating(&self) -> bool {
+        self.selected
+            .as_deref()
+            .map_or(self.collaboration_list, |id| {
+                self.bots
+                    .iter()
+                    .any(|bot| bot["id"] == id && bot["room_mode"] == COMMANDER)
+            })
+    }
+
     pub(crate) fn is_room_selected(&self) -> bool {
         self.bots
             .iter()
@@ -3256,7 +3296,14 @@ impl State {
             .is_some_and(|vb| vb["active"] == true)
     }
 
+    pub(crate) fn reset_collaboration(&mut self) {
+        self.collaboration_ui = Default::default();
+        self.collaboration_list = false;
+        self.collaboration_filter = None;
+    }
+
     fn reset_active_chat(&mut self, clear_threads: bool) {
+        self.reset_collaboration();
         self.composer_drag_scroll.reset();
         self.clear_messages();
         self.reactions.clear();
@@ -3516,6 +3563,9 @@ impl State {
             .map(str::to_owned);
         // Read the latest page even for the currently open tab, then walk toward the hit.
         self.select_thread(thread);
+        if self.collaborating() {
+            crate::view::coordination::open_records(self);
+        }
         self.error = None;
         self.search.location = Some(SearchLocation {
             scope: crate::composition::Scope::new(

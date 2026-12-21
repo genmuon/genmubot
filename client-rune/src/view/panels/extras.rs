@@ -799,6 +799,9 @@ pub(crate) fn composer_catalogue_paths(s: &State) -> Vec<String> {
     let Some(bot) = open_bot(s) else {
         return Vec::new();
     };
+    if bot["room_mode"] == crate::view::room::COMMANDER {
+        return Vec::new();
+    }
     if !bot["members"].is_array() {
         return vec![s.providers_path(bot["id"].as_str())];
     }

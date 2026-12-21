@@ -1134,6 +1134,11 @@ impl MutationJob {
             action @ Action::SaveRoom { .. } => Self::mutate_apply(action, move |room| {
                 UiApply::state(move |s| apply_room_saved(s, session, room))
             }),
+            action @ Action::Coordinate { .. } => {
+                // The ordinary bot snapshot carries the latest plan. Do not race a newer
+                // task update by copying a possibly stale action response over it.
+                Self::mutate_apply(action, |_| UiApply::noop()).surfaces_error()
+            }
             Action::SetRoomMode { id, mode } => {
                 let (fallback_mode, room_id) = (mode.clone(), id.clone());
                 Self::mutate_apply(Action::SetRoomMode { id, mode }, move |reply| {
@@ -3085,6 +3090,7 @@ fn poll_updates(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                 .is_some_and(|bot| state.computer_move_pending(bot)),
             Action::SaveBot { id, .. }
             | Action::SaveRoom { id: Some(id), .. }
+            | Action::Coordinate { room: id, .. }
             | Action::SetRoomMode { id, .. }
             | Action::SummarizeRoom { id, .. } => state.computer_move_pending(id),
             Action::AccountSignOut | Action::MoveSpace(_) | Action::ImportBackup { .. } => {
@@ -6758,6 +6764,7 @@ fn reset_business_state(state: &mut State) {
     state.chat_model_reads.clear();
     state.company_conversation_model = Value::Null;
     state.room = Default::default();
+    state.reset_collaboration();
     state.repositories = Default::default();
     state.island_dock = Default::default();
     state.replies = Default::default();
