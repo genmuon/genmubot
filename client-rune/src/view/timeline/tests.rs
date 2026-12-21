@@ -558,6 +558,51 @@ fn memory_receipt_pills_render_and_open_space_targets() {
 }
 
 #[test]
+fn memory_receipts_use_the_same_bot_and_access_as_its_settings() {
+    use serde_json::json;
+
+    for (room, speaker, role, visible) in [
+        (false, "other", "admin", true),
+        (false, "help", "member", false),
+        (true, "help", "admin", true),
+        (true, "help", "member", false),
+        (true, "other", "admin", false),
+        (true, "missing", "admin", false),
+    ] {
+        let s = State {
+            ready: true,
+            bots_loaded: true,
+            bots: vec![
+                json!({"id": "room", "members": ["help", "missing"]}),
+                json!({"id": "help", "team": {"role": role}}),
+                json!({"id": "other"}),
+            ],
+            selected: Some(if room { "room" } else { "help" }.into()),
+            messages: vec![json!({
+                "id": 17, "role": "assistant", "speaker": speaker, "text": "Done",
+                "memory_receipt": {"memory_updated": true, "skills": ["email"]}
+            })],
+            ..State::default()
+        };
+        let mut rt = Runtime::new(s, notes, (640.0, 400.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        for (key, path) in [
+            ("receipt-memory-17", "bots/help/memory"),
+            ("receipt-skill-17-0", "bots/help/skills/email.md"),
+        ] {
+            let button = rt.find(key);
+            assert_eq!(button.is_some(), visible, "{room} {speaker} {role} {key}");
+            if let Some((x, y)) = button {
+                rt.pointer_down(x, y);
+                rt.pointer_up(x, y);
+                rt.frame(0.0);
+                assert_eq!(rt.state.space_shown().as_deref(), Some(path));
+            }
+        }
+    }
+}
+
+#[test]
 fn memory_receipt_pills_hide_bot_pills_for_traded_and_special_bots_and_reject_bad_skill_names() {
     use serde_json::json;
 

@@ -1148,7 +1148,7 @@ pub(super) fn message_row_indexed(
     }
     if role == "assistant"
         && m["notice"] != true
-        && let Some(pills) = memory_receipt_pills(s, m, i, bot, k)
+        && let Some(pills) = memory_receipt_pills(m, i, speaker.or(bot), k)
     {
         content = content.child(pills);
     }
@@ -1588,14 +1588,10 @@ pub(super) fn optimistic_user_row(s: &State, m: &Value, k: &Kit) -> El {
     entry.child(line)
 }
 
-fn memory_receipt_pills(
-    s: &State,
-    m: &Value,
-    index: usize,
-    bot: Option<&Value>,
-    k: &Kit,
-) -> Option<El> {
+fn memory_receipt_pills(m: &Value, index: usize, bot: Option<&Value>, k: &Kit) -> Option<El> {
     let receipt = m.get("memory_receipt").filter(|v| v.is_object())?;
+    // Use the same resolved speaker as the message header. A room is never a file owner.
+    let bot = bot.filter(|bot| super::bot_details::has_side_settings(bot))?;
     let memory_updated = receipt["memory_updated"] == true;
     let shared_updated = receipt["shared_updated"] == true;
     let skills: Vec<&str> = receipt
@@ -1609,26 +1605,10 @@ fn memory_receipt_pills(
     if !memory_updated && !shared_updated && skills.is_empty() {
         return None;
     }
-    let bot_id = m["speaker"]
-        .as_str()
-        .or_else(|| {
-            bot.filter(|b| b["members"].is_null())
-                .and_then(|b| b["id"].as_str())
-        })
-        .or_else(|| {
-            s.selected
-                .as_deref()
-                .filter(|_| bot.is_none_or(|b| b["members"].is_null()))
-        });
-    let resolved_bot = bot_id.and_then(|id| {
-        s.bots
-            .iter()
-            .find(|b| b["id"].as_str() == Some(id))
-            .or_else(|| bot.filter(|b| b["id"].as_str() == Some(id)))
-    });
-    let bot_accessible = bot_id.filter(|id| {
+    let bot_accessible = bot["id"].as_str().filter(|id| {
         crate::presentation::valid_receipt_skill(id)
-            && resolved_bot.is_none_or(|b| b["market"].is_null() && b["special"].is_null())
+            && bot["market"].is_null()
+            && bot["special"].is_null()
     });
     let msg_id = m["id"]
         .as_str()
