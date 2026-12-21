@@ -73,6 +73,26 @@ pub(super) fn page_enter(dx: f32, dy: f32) -> Transition {
     ))
 }
 
+// Native windows have no preceding commit to transition from. A one-shot
+// sequence also survives instant layout updates in the chat sidebar.
+const fn slide(x: f32, y: f32) -> [rune::Beat; 2] {
+    [
+        rune::Beat::new(0.).translate(x, y),
+        rune::Beat::new(0.24).easing(Easing::cubic(0.2, 0.76, 0.22, 1.)),
+    ]
+}
+
+pub(super) fn page_arrival() -> rune::Sequence {
+    const UP: &[rune::Beat] = &slide(0., 14.);
+    rune::Sequence::new(UP)
+}
+
+pub(super) fn side_arrival(back: bool) -> rune::Sequence {
+    const FORWARD: &[rune::Beat] = &slide(12., 0.);
+    const BACK: &[rune::Beat] = &slide(-12., 0.);
+    rune::Sequence::new(if back { BACK } else { FORWARD })
+}
+
 #[derive(Default)]
 struct PinArrivals {
     known: Option<HashSet<String>>,
@@ -339,7 +359,7 @@ pub(super) fn settings_page(s: &State, page: &str, content: El, dx: f32) -> El {
     let track = &s.motion.settings;
     track.observe(Some(page));
     let enter = if track.switched.get() && !s.motion.reduced_motion() {
-        page_enter(dx, if dx == 0.0 { 8.0 } else { 0.0 })
+        page_enter(dx, if dx == 0.0 { 14.0 } else { 0.0 })
     } else {
         Transition::none()
     };
@@ -588,6 +608,7 @@ mod tests {
         for reduced in [false, true] {
             let mut rt = chat_runtime(reduced);
             let before = rt.presented("chat-page-alpha").unwrap();
+            let scroll = rt.presented("chat-scroll").unwrap();
             let composer = rt.presented("composer-zone").unwrap();
 
             let (x, y) = rt.find("bot-beta").unwrap();
@@ -598,6 +619,11 @@ mod tests {
             assert_eq!(rt.presented("chat-page-beta").unwrap(), before);
             assert_eq!(rt.presented("composer-zone").unwrap(), composer);
             assert!(rt.find("chat-page-alpha").is_none());
+            rt.frame(0.04);
+            let (during, ink) = rt.presented("chat-scroll").unwrap();
+            assert_eq!(ink, 1.);
+            assert_eq!(during[1] > scroll.0[1], !reduced, "{during:?} {scroll:?}");
+            assert_eq!(rt.presented("composer-zone").unwrap(), composer);
 
             let (x, y) = rt.find("composer-input/scroll/input").unwrap();
             rt.pointer_down(x, y);
@@ -606,6 +632,14 @@ mod tests {
             rt.ime(Ime::Commit("中".into()));
             rt.frame(0.0);
             assert_eq!(rt.state.composer.text, "中");
+            rt.settle_all();
+            rt.frame(0.);
+            assert_eq!(rt.presented("chat-scroll").unwrap(), scroll);
+            rt.update(|s, _| {
+                s.replace_messages(vec![json!({"role":"assistant","content":"Ready"})]);
+            });
+            rt.frame(0.);
+            assert_eq!(rt.presented("chat-scroll").unwrap(), scroll);
         }
     }
 
@@ -982,6 +1016,45 @@ mod tests {
             let end = rt.presented("settings-page-index").unwrap().0;
             assert_eq!(during[2..], end[2..]);
             assert_eq!(during[1] > end[1], !reduced);
+        }
+    }
+
+    #[test]
+    fn bot_settings_travel_without_moving_the_sidebar_title() {
+        for reduced in [false, true] {
+            let mut s = State::default();
+            crate::fixtures::chat_gallery(&mut s);
+            s.chat_side = true;
+            s.developer = true;
+            let mut rt = Runtime::new(s, crate::view::view, (1380., 850.), Env::new(false, 1.));
+            rt.set_system_reduced_motion(reduced);
+            rt.frame(0.);
+            for (key, page) in [
+                ("bot-side-settings", "bot-side-settings-home"),
+                ("bot-tab-access", "chat-side-page"),
+                ("chat-side-back", "bot-side-settings-home"),
+                ("chat-side-back", "bot-side-settings"),
+            ] {
+                rt.settle_all();
+                rt.frame(0.);
+                let (x, y) = rt.find(key).unwrap();
+                rt.pointer_down(x, y);
+                rt.pointer_up(x, y);
+                rt.frame(0.);
+                rt.frame(0.04);
+                let during = rt.presented(page).unwrap();
+                let header = rt.presented("chat-side-title").unwrap();
+                rt.settle_all();
+                rt.frame(0.);
+                let end = rt.presented(page).unwrap();
+                assert_eq!(rt.presented("chat-side-title").unwrap(), header);
+                assert_eq!(during.1, 1.);
+                assert_eq!(
+                    during.0[0] != end.0[0],
+                    !reduced,
+                    "{key}: {during:?} {end:?}"
+                );
+            }
         }
     }
 

@@ -672,13 +672,31 @@ pub(super) fn chat(
     }
     let composer = composer(s, k, narrow, available, height - bottom, pad_left);
     // Each Bot gets its own scroll viewport; the composer stays mounted across switches.
+    let key = s.draft_key();
     let viewport = super::parts::bare_scrollbar(k, scroll);
+    // A saved reading position or search result must land at its exact
+    // coordinates, including on the frame before the anchor is consumed.
+    let enter = if s.chat_positions.contains_key(&key)
+        || s.search.location.is_some()
+        || s.search.highlight.is_some()
+        || s.motion.reduced_motion()
+    {
+        rune::Transition::none()
+    } else {
+        super::motion::page_enter(0., 14.)
+    };
+    let history = col()
+        .grow(1.0)
+        .min_h(0.0)
+        .transition(enter)
+        .enter_in_instant()
+        .child(super::motion::chat_viewport(s, viewport));
     let mut page = col()
-        .key(format!("chat-page-{}", s.draft_key()))
+        .key(format!("chat-page-{key}"))
         .grow(1.0)
         .min_h(0.0)
         .transition(rune::Transition::none())
-        .child(super::motion::chat_viewport(s, viewport));
+        .child(history);
     if s.chat_away {
         // Reading further up: one key back down to the newest message.
         let unread = s.last_read_entries.get(&s.draft_key()).is_some_and(|seen| {

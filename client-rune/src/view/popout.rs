@@ -878,7 +878,19 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     } else {
         crate::theme::desktop_canvas(canvas, s, &k, size)
     };
-    let mut canvas = canvas.child(body.w_full().h_full().window_drag());
+    // Move only client-painted content. Native readers must stay aligned
+    // with their host, and a standalone prompt has its own entrance.
+    let body = body.w_full().h_full().window_drag();
+    let body = if standalone_prompt
+        || matches!(
+            page,
+            "content" | mail::CARD | space::CARD | panels::screen::PAGE
+        ) {
+        body
+    } else {
+        body.sequence(super::motion::page_arrival())
+    };
+    let mut canvas = canvas.child(body);
     let menu = owns_menu(s, key)
         .then(|| super::menu_layer(s, &k, size, zoom, [0., 0.], cx, false))
         .flatten();
@@ -1115,6 +1127,44 @@ mod tests {
                 assert_eq!(w.state.glass_mode, mode);
                 assert!(w.state.lens.is_none());
                 assert!(w.presented("selection-nav-settings").is_some());
+            })
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn desktop_cards_arrive_once_and_settings_switches_only_the_content() {
+        for reduced in [false, true] {
+            let mut rt = runtime(|s| {
+                fixtures::settings(s);
+                s.panel = Some("settings".into());
+            });
+            let key = rt.state.popouts.top().unwrap().key().to_owned();
+            rt.with_window(&key, |w| {
+                w.set_system_reduced_motion(reduced);
+                w.frame(0.);
+                w.frame(0.04);
+                let (opening, opacity) = w.presented("settings-modal").unwrap();
+                w.frame(0.20);
+                let (sheet, _) = w.presented("settings-modal").unwrap();
+                let nav = w.presented("settings-navigation").unwrap();
+                let page = w.presented("settings-page-settings").unwrap().0;
+                let (x, y) = w.find("settings-appearance").unwrap();
+                w.pointer_down(x, y);
+                w.pointer_up(x, y);
+                w.frame(0.);
+                w.frame(0.04);
+                let (switching, ink) = w.presented("settings-page-appearance").unwrap();
+                assert_eq!(ink, 1.);
+                assert_eq!(w.presented("settings-navigation").unwrap(), nav);
+                assert!(w.find("settings-page-settings").is_none());
+                assert_eq!(switching[1] > page[1], !reduced, "{switching:?} {page:?}");
+                assert_eq!(opacity, 1.);
+                assert_eq!(opening[1] > sheet[1], !reduced, "{opening:?} {sheet:?}");
+                w.settle_all();
+                w.frame(0.);
+                assert_eq!(w.presented("settings-modal").unwrap().0, sheet);
+                assert_eq!(w.presented("settings-page-appearance").unwrap().0, page);
             })
             .unwrap();
         }
