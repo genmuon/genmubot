@@ -505,53 +505,6 @@ fn a_reminder_waits_a_minute_and_one_run_cannot_flood() {
 }
 
 #[tokio::test]
-async fn disabling_bot_network_blocks_an_existing_schedule_and_the_source_route() {
-    let a = fixture();
-    a.db.lock().unwrap().execute(
-        "INSERT INTO market_bots(bot_id,listing_id,version,files,network) VALUES('a','fixture','1','[]',1)",
-        [],
-    ).unwrap();
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let code = format!(
-        "widget({{needs: ['schedule'], sources: {{x: {{get: 'https://{}/value'}}}}, schedule: {{every: 300, run: ({{data, errors}}) => keep({{error: errors.x, value: data.x ?? null}})}}, view: () => empty('x')}})",
-        listener.local_addr().unwrap()
-    );
-    let made = save(&a, &a.db.lock().unwrap(), "a", None, "提醒", &code).unwrap();
-    let id = made["id"].as_str().unwrap().to_owned();
-    let (status, _) = call(
-        &a,
-        "POST",
-        &format!("/api/islands/{id}/approve"),
-        json!({"version":made["version"]}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    let scheduled = stored(&a.db.lock().unwrap(), &id).unwrap();
-    assert!(scheduled.may_run());
-    // The scheduler already selected this version when the owner turned network off.
-    a.db.lock()
-        .unwrap()
-        .execute("UPDATE market_bots SET network=0 WHERE bot_id='a'", [])
-        .unwrap();
-    run_schedule(&a, &id, scheduled).await.unwrap();
-    assert_eq!(
-        read(&a, &a.db.lock().unwrap(), "a", &id).unwrap()["data"],
-        json!({"error":"这个 Bot 不能联网", "value":null})
-    );
-    let (status, body) = call(
-        &a,
-        "POST",
-        &format!("/api/islands/{id}/sources/x"),
-        json!({"version":made["version"]}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(body["error"], "这个 Bot 不能联网");
-    assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
-}
-
-#[tokio::test]
 async fn a_source_request_cannot_read_a_same_name_private_source_from_a_new_version() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let a = fixture();
@@ -635,49 +588,16 @@ async fn a_source_request_cannot_read_a_same_name_private_source_from_a_new_vers
 }
 
 #[tokio::test]
-async fn native_image_routes_obey_current_bot_network_before_connecting() {
+async fn native_image_transport_fetches_and_encodes_bytes() {
     let a = fixture();
-    a.db.lock().unwrap().execute(
-        "INSERT INTO market_bots(bot_id,listing_id,version,files,network) VALUES('a','fixture','1','[]',0)",
-        [],
-    ).unwrap();
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let url = format!("https://{}/pixel", listener.local_addr().unwrap());
-    let code = format!("widget({{view: () => image({})}})", json!(url));
-    let made = save(&a, &a.db.lock().unwrap(), "a", None, "图片", &code).unwrap();
-    let route = format!("/api/islands/{}/image", made["id"].as_str().unwrap());
-    let body = json!({"url":url, "version":made["version"]});
-    let (status, reply) = call(&a, "POST", &route, body.clone()).await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(reply["error"], "这个 Bot 不能联网");
-    assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
-
     // The online image transport really fetches bytes. Its HTTP fixture avoids TLS,
     // credentials and external DNS; the public route still accepts only HTTPS.
-    a.db.lock()
-        .unwrap()
-        .execute("UPDATE market_bots SET network=1 WHERE bot_id='a'", [])
-        .unwrap();
     let (online, seen) = http_source(
         "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\npixel".into(),
     )
     .await;
-    assert_eq!(
-        image_bytes(&a, "a", &online).await.unwrap(),
-        json!("cGl4ZWw=")
-    );
+    assert_eq!(image_bytes(&a, &online).await.unwrap(), json!("cGl4ZWw="));
     assert!(seen.await.unwrap().starts_with("GET /value HTTP/1.1"));
-
-    // An already-open widget does not keep the permission its first image had.
-    a.db.lock()
-        .unwrap()
-        .execute("UPDATE market_bots SET network=0 WHERE bot_id='a'", [])
-        .unwrap();
-    let (status, reply) = call(&a, "POST", &route, body).await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(reply["error"], "这个 Bot 不能联网");
-    assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
 }
 
 #[tokio::test]
@@ -860,7 +780,6 @@ async fn a_widget_reads_genmubots_own_data_only_from_the_list_and_only_once_allo
         "/bots/a/slack",
         "/bots/a/files/download",
         "/mail/x/messages",
-        "/market/me",
         "/bots//chat",
         "/bots/a/chat/more",
         "/",
@@ -940,20 +859,6 @@ async fn a_widget_reads_genmubots_own_data_only_from_the_list_and_only_once_allo
     assert_eq!(
         bot_workbench::all(&a, &a.db.lock().unwrap()).unwrap().len(),
         2
-    );
-
-    // A Bot bought from the market stays apart from the owner's other Bots.
-    a.db.lock().unwrap().execute(
-        "INSERT INTO market_bots(bot_id,listing_id,version,files,network) VALUES('a','fixture','1','[]',1)",
-        [],
-    ).unwrap();
-    let (status, body) = call(&a, "POST", &source, version).await;
-    assert_eq!(
-        (status, body["error"].as_str()),
-        (
-            StatusCode::FORBIDDEN,
-            Some("从市场获取的 Bot 不能读写 Genmubot 的数据")
-        )
     );
 }
 
@@ -1153,7 +1058,6 @@ async fn a_widget_changes_in_genmubot_only_what_the_list_names() {
         ("DELETE", "/routines/x"),
         ("POST", "/connectors/github/credentials"),
         ("POST", "/computers/x/control"),
-        ("POST", "/market/signin"),
         ("POST", "/islands/x/approve"),
         ("DELETE", "/desktop/preferences"),
         ("GET", "/bots"),
@@ -1174,22 +1078,6 @@ async fn a_widget_changes_in_genmubot_only_what_the_list_names() {
         bot_workbench::all(&a, &a.db.lock().unwrap()).unwrap().len(),
         2
     );
-
-    // A read-only department changes the look and nothing else.
-
-    // A Bot bought from the market stays apart from the owner's settings.
-    a.db.lock().unwrap().execute(
-        "INSERT INTO market_bots(bot_id,listing_id,version,files,network) VALUES('a','fixture','1','[]',1)",
-        [],
-    ).unwrap();
-    let refused = ask(
-        "PATCH",
-        "/desktop/preferences",
-        Some(json!({"themeMode": "dark"})),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(refused.1, "从市场获取的 Bot 不能读写 Genmubot 的数据");
 }
 
 #[tokio::test]
@@ -1532,7 +1420,7 @@ async fn patch_data_merges_replaces_enforces_limit_and_preserves_version_and_gra
 }
 
 #[tokio::test]
-async fn cross_bot_read_enforces_mention_scoping_and_market_or_special_isolation() {
+async fn cross_bot_read_enforces_mention_scoping_and_special_isolation() {
     let a = fixture();
     let made = save(&a, &a.db.lock().unwrap(), "a", None, "共享读取", COUNTER).unwrap();
     let id = made["id"].as_str().unwrap().to_owned();
@@ -1576,38 +1464,6 @@ async fn cross_bot_read_enforces_mention_scoping_and_market_or_special_isolation
                 .0,
             StatusCode::NOT_FOUND
         );
-
-        // Target owner is a market bot: caller B must NOT read it even with a mention.
-        c.execute(
-            "INSERT INTO market_bots(bot_id,listing_id,version,files,network) VALUES('a','fixture','1','[]',1)",
-            [],
-        )
-        .unwrap();
-        assert_eq!(
-            read_for_task(&a, &c, "b", "t-mentioned", &id)
-                .unwrap_err()
-                .0,
-            StatusCode::NOT_FOUND
-        );
-        // Owner A can still read its own widget.
-        assert_eq!(read(&a, &c, "a", &id).unwrap()["owned_by_self"], true);
-        c.execute("DELETE FROM market_bots WHERE bot_id='a'", [])
-            .unwrap();
-
-        // Caller B is a market bot: must NOT read bot A's widget even with a mention.
-        c.execute(
-            "INSERT INTO market_bots(bot_id,listing_id,version,files,network) VALUES('b','fixture','1','[]',1)",
-            [],
-        )
-        .unwrap();
-        assert_eq!(
-            read_for_task(&a, &c, "b", "t-mentioned", &id)
-                .unwrap_err()
-                .0,
-            StatusCode::NOT_FOUND
-        );
-        c.execute("DELETE FROM market_bots WHERE bot_id='b'", [])
-            .unwrap();
 
         // Caller B is a special bot (cat): must NOT read personal bot A's widget.
         c.execute(

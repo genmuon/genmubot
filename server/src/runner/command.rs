@@ -325,7 +325,7 @@ pub fn protected_paths(
     paths.dedup();
     Ok(paths)
 }
-/// A bot from the market has no business in its owner's home or space, only in its own folder
+/// An isolated run has no business in its owner's home or space, only in its own folder
 /// inside them: everything beside each folder on the way down to it is closed.
 pub(super) fn owner_home(project: &Path, workspaces: &Path, home: &Path) -> Vec<PathBuf> {
     fn walk(dir: &Path, project: &Path, out: &mut Vec<PathBuf>) {
@@ -358,27 +358,6 @@ pub(super) fn owner_home(project: &Path, workspaces: &Path, home: &Path) -> Vec<
     out.sort();
     out.dedup();
     out
-}
-/// Codex starts the owner's own MCP servers, outside any sandbox, unless each is turned off.
-pub(super) fn other_mcp_servers(config: &str) -> Vec<String> {
-    let mut names: Vec<String> = config
-        .lines()
-        .filter_map(|line| line.trim().strip_prefix("[mcp_servers."))
-        .filter_map(|rest| rest.split([']', '.']).next())
-        .filter(|name| !name.is_empty() && *name != "genmubot")
-        .map(str::to_owned)
-        .collect();
-    names.sort();
-    names.dedup();
-    names
-        .into_iter()
-        .flat_map(|name| {
-            [
-                "-c".to_string(),
-                format!("mcp_servers.{name}.enabled=false"),
-            ]
-        })
-        .collect()
 }
 const OWNER_HOST_HIT_TTL: Duration = Duration::from_secs(300);
 const OWNER_HOST_MISS_TTL: Duration = Duration::from_secs(30);
@@ -588,31 +567,6 @@ fn scoped_codex_rules(project: &Path, project_access: &str, extra_access: &str) 
     .collect()
 }
 
-pub(super) fn codex_auth_store_from_config(config: &str) -> Option<&'static str> {
-    for raw in config.lines() {
-        let line = raw.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with('[') {
-            break;
-        }
-        let Some((key, value)) = line.split_once('=') else {
-            continue;
-        };
-        if key.trim() == "cli_auth_credentials_store" {
-            let value = value.trim().trim_matches(|c| c == '"' || c == '\'');
-            return match value {
-                "file" => Some("file"),
-                "keyring" => Some("keyring"),
-                "auto" => Some("auto"),
-                _ => None,
-            };
-        }
-    }
-    None
-}
-
 fn codex_isolate_args(
     args: &mut Vec<String>,
     auth_store: Option<&str>,
@@ -654,15 +608,6 @@ fn codex_isolate_args(
         );
     }
     Ok(())
-}
-
-/// A traded Bot on this computer's CLI ignores the owner's ~/.codex config, rules, skills,
-/// AGENTS.md, notify hooks and MCP servers while keeping the owner's auth store.
-pub(super) fn codex_traded_args(
-    args: &mut Vec<String>,
-    auth_store: Option<&str>,
-) -> Result<(), String> {
-    codex_isolate_args(args, auth_store, false)
 }
 
 pub(super) fn codex_machine_args(

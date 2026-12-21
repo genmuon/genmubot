@@ -709,7 +709,7 @@ fn memory_restore_after_navigating_away_does_not_reopen_zombie_doc_and_reset_cle
 }
 
 #[test]
-fn compaction_bot_strictly_targets_scoped_bot_and_excludes_traded_special_and_team_bots() {
+fn compaction_bot_strictly_targets_scoped_bot_and_excludes_room_special_and_team_bots() {
     let bot_scope = memory_scope("bots/b2/memory").unwrap();
     let shared_scope = memory_scope("shared").unwrap();
 
@@ -721,10 +721,9 @@ fn compaction_bot_strictly_targets_scoped_bot_and_excludes_traded_special_and_te
     };
     assert_eq!(compaction_bot(&s, &bot_scope), None);
 
-    // Room, traded (`market`), and special (`special`) target bots are excluded.
+    // Room and special (`special`) target bots are excluded.
     for excluded in [
         json!({"id": "b2", "name": "群聊", "provider": "room"}),
-        json!({"id": "b2", "name": "市场助手", "market": {"listing": "x"}}),
         json!({"id": "b2", "name": "小猫", "special": "cat"}),
     ] {
         let s = State {
@@ -738,11 +737,10 @@ fn compaction_bot_strictly_targets_scoped_bot_and_excludes_traded_special_and_te
         assert_eq!(compaction_bot(&s, &bot_scope), None);
     }
 
-    // Shared memory compaction excludes traded, special, and team bots.
+    // Shared memory compaction excludes special, room, and team bots.
     let only_excluded_for_shared = State {
         bots: vec![
             json!({"id": "cat", "name": "小猫", "special": "cat", "main": true}),
-            json!({"id": "bought", "name": "市场助手", "market": {"listing": "x"}}),
             json!({"id": "team1", "name": "团队助手", "team": "t1"}),
             json!({"id": "room1", "name": "群", "provider": "room"}),
         ],

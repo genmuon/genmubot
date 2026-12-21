@@ -213,9 +213,6 @@ fn validate_once(at: &str, now: i64) -> Result<i64, ApiError> {
 }
 
 fn check_watch_target(a: &App, c: &Connection, bot: &str, path: &str) -> Result<String, ApiError> {
-    if market::traded(c, bot).is_some() {
-        return Err(bad("从市场获取的 Bot 不能盯资料空间"));
-    }
     if rooms::is_room(c, bot)? {
         return Err(bad("群聊不能盯资料空间"));
     }
@@ -279,14 +276,12 @@ fn create_shared(
         return Err("A group chat doesn't do schedules".into());
     }
     let id = Uuid::new_v4().to_string();
-    // A bot from the market doesn't get to run by itself until its owner says so.
-    let enabled = market::traded(c, bot).is_none();
     c.execute(
-        "INSERT INTO routines(id,bot_id,name,schedule,prompt,enabled,next_run_at,quiet) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
-        params![id, bot, name.trim(), schedule.trim(), prompt, enabled, next, quiet],
+        "INSERT INTO routines(id,bot_id,name,schedule,prompt,enabled,next_run_at,quiet) VALUES(?1,?2,?3,?4,?5,1,?6,?7)",
+        params![id, bot, name.trim(), schedule.trim(), prompt, next, quiet],
     )
     .map_err(|_| "Could not save the routine")?;
-    Ok(json!({"id":id,"next_run_at":next,"enabled":enabled}))
+    Ok(json!({"id":id,"next_run_at":next,"enabled":true}))
 }
 pub fn remove(c: &Connection, bot: &str, id: &str) -> Result<Value, ApiError> {
     let deleted = c.execute(

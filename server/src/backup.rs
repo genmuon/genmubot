@@ -43,16 +43,14 @@ const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 /// A restart loop on a failing upgrade asks again every few seconds; a failed upgrade rolls
 /// back, so a copy from within the hour does if nothing was written since it was started.
 const SAME_UPGRADE: Duration = Duration::from_secs(60 * 60);
-/// The market key is not copied: it never changes, and it stays in the data folder.
-const FILES: [&str; 2] = ["genmubot.sqlite3", "market/market.sqlite3"];
+const FILES: [&str; 1] = ["genmubot.sqlite3"];
 const PARTIAL: &str = ".partial-";
 
 /// Usage records: a moved primary keeps them, a daily copy can do without.
 const USAGE: &str = "usage.sqlite3";
 const WORKSPACES: &str = "bot-workspaces";
 const CREDENTIALS: &str = "credentials.json";
-const MARKET_KEY: &str = "market/market.key";
-const MOVE_FILES: &[&str] = &[FILES[0], FILES[1], USAGE, MARKET_KEY];
+const MOVE_FILES: &[&str] = &[FILES[0], USAGE];
 const LIVE_FILES: &[&str] = &[FILES[0], USAGE];
 const SPACE: &str = "space";
 const MANUAL_LABEL: &str = "manual";
@@ -78,12 +76,12 @@ pub const MACHINE: [&str; 12] = [
     "admin-device",
 ];
 
-/// What a copy holds besides the two databases.
+/// What a copy holds besides the main database.
 #[derive(Clone, Copy)]
 pub enum Scope<'a> {
     /// Before an upgrade: what an older release would be restored from.
     Databases,
-    /// Once a day: also the Bots' folders, the connector sign-ins and the market key, so another
+    /// Once a day: also the Bots' folders and the connector sign-ins, so another
     /// computer can take over if this one is gone.
     Daily,
     /// Before replacing local data: keep the usage records too. Restore sets the space aside.
@@ -274,9 +272,6 @@ fn take_locked(
                 partial.join(WORKSPACES_AT),
                 crate::space::root::shown(&at).as_bytes(),
             )?;
-        }
-        if data.join(MARKET_KEY).exists() {
-            fs::copy(data.join(MARKET_KEY), partial.join("market.key"))?;
         }
         if let Ok(bytes) = fs::read(data.join(CREDENTIALS)) {
             let mut entries: serde_json::Map<String, serde_json::Value> =
@@ -561,9 +556,6 @@ fn remove_restored_files(
             }
         }
     }
-    if files.contains(&MARKET_KEY) {
-        let _ = fs::remove_dir(data.join("market"));
-    }
     remove_elsewhere(data)?;
     match fs::remove_dir_all(workspaces) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
@@ -695,11 +687,6 @@ fn install_backup_files(
         if source.exists() {
             fs::create_dir_all(target.parent().unwrap_or(data))?;
             fs::copy(source, &target)?;
-            #[cfg(unix)]
-            if *file == MARKET_KEY {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&target, fs::Permissions::from_mode(0o600))?;
-            }
         }
     }
     let dated = |path: &Path| -> Result<PathBuf, Box<dyn Error>> {
@@ -1308,7 +1295,7 @@ fn estimate_manual_backup_bytes(
     deadline: Instant,
 ) -> u64 {
     let mut total = 0u64;
-    for rel in FILES.iter().chain(&[USAGE, CREDENTIALS, MARKET_KEY]) {
+    for rel in FILES.iter().chain(&[USAGE, CREDENTIALS]) {
         if let Ok(meta) = fs::symlink_metadata(data.join(rel)) {
             if !workspace_fs::is_link(&meta) && meta.file_type().is_file() {
                 total = total.saturating_add(meta.len());
@@ -1755,44 +1742,6 @@ pub fn write_tar_gz_dir(source_dir: &Path, writer: impl io::Write) -> io::Result
     write_tar_gz(source_dir, writer, true)
 }
 
-/// The local market also stores its client credentials inside the main database.
-/// Keep the original snapshot intact. Only snapshots that need redaction require
-/// a private working copy next to the backup, outside the directory being packed.
-fn portable_database(path: &Path) -> io::Result<fs::File> {
-    let source = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(io::Error::other)?;
-    if !crate::schema::table_exists(&source, "market_state").map_err(io::Error::other)?
-        || !source
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM market_state WHERE key IN ('token','key'))",
-                [],
-                |row| row.get::<_, bool>(0),
-            )
-            .map_err(io::Error::other)?
-    {
-        return fs::File::open(path);
-    }
-    let dir = path
-        .parent()
-        .and_then(Path::parent)
-        .ok_or(io::ErrorKind::InvalidInput)?;
-    let copy = tempfile::NamedTempFile::new_in(dir)?;
-    source
-        .execute("VACUUM INTO ?1", [copy.path().to_string_lossy()])
-        .map_err(io::Error::other)?;
-    {
-        let db = Connection::open(copy.path()).map_err(io::Error::other)?;
-        db.execute_batch(
-            "PRAGMA trusted_schema=OFF;
-            PRAGMA journal_mode=DELETE;
-            PRAGMA secure_delete=ON;
-            DELETE FROM market_state WHERE key IN ('token','key');",
-        )
-        .map_err(io::Error::other)?;
-    }
-    Ok(copy.into_file())
-}
-
 fn write_tar_gz(
     source_dir: &Path,
     writer: impl io::Write,
@@ -1824,8 +1773,6 @@ fn write_tar_gz(
             if !include_secrets
                 && rel_prefix.is_empty()
                 && (name == CREDENTIALS
-                    || name == "market.key"
-                    || name == "market.sqlite3"
                     || path == vault.with_extension("key")
                     || path == vault.with_extension("bin"))
             {
@@ -1866,11 +1813,7 @@ fn write_tar_gz(
                 )?;
                 subdirs.push((path, rel));
             } else {
-                let mut file = if !include_secrets && rel == FILES[0] {
-                    portable_database(&path)?
-                } else {
-                    fs::File::open(&path)?
-                };
+                let mut file = fs::File::open(&path)?;
                 let file_meta = file.metadata()?;
                 let len = file_meta.len();
                 remaining_size = remaining_size
@@ -2375,23 +2318,19 @@ fn validate_staged_backup(staged_root: &Path) -> Result<Option<ImportedSignins>,
     for dir in [SPACE, SPACE_KEEP, WORKSPACES, WORK_ELSEWHERE] {
         space_directory(&staged_root.join(dir)).map_err(|_| crate::bad("无效的备份归档文件"))?;
     }
-    for file in ["market.key", WORKSPACES_AT] {
-        match fs::symlink_metadata(staged_root.join(file)) {
-            Ok(meta) if meta.is_file() && !workspace_fs::is_link(&meta) => {}
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            _ => return Err(crate::bad("无效的备份归档文件")),
-        }
+    match fs::symlink_metadata(staged_root.join(WORKSPACES_AT)) {
+        Ok(meta) if meta.is_file() && !workspace_fs::is_link(&meta) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        _ => return Err(crate::bad("无效的备份归档文件")),
     }
-    for extra in ["market.sqlite3", USAGE] {
-        let candidate = staged_root.join(extra);
-        if fs::symlink_metadata(&candidate).is_ok() {
-            let meta = fs::symlink_metadata(&candidate)
-                .map_err(|_| crate::bad("备份中的数据库文件损坏或无效"))?;
-            if workspace_fs::is_link(&meta) || !meta.file_type().is_file() {
-                return Err(crate::bad("备份中的数据库文件损坏或无效"));
-            }
-            verify_sqlite_file(&candidate, false)?;
+    let usage_candidate = staged_root.join(USAGE);
+    if fs::symlink_metadata(&usage_candidate).is_ok() {
+        let meta = fs::symlink_metadata(&usage_candidate)
+            .map_err(|_| crate::bad("备份中的数据库文件损坏或无效"))?;
+        if workspace_fs::is_link(&meta) || !meta.file_type().is_file() {
+            return Err(crate::bad("备份中的数据库文件损坏或无效"));
         }
+        verify_sqlite_file(&usage_candidate, false)?;
     }
     incoming_personal_vault(staged_root)
         .map_err(|_| crate::bad("备份中的个人保险箱文件不完整或损坏"))?;
@@ -2488,10 +2427,6 @@ fn import_staged_into_live_app(
             ));
         }
     }
-    let market_state = db_guard
-        .prepare("SELECT key,value FROM market_state WHERE key IN ('token','key')")?
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
     let main_db_path = data.join(FILES[0]);
     let is_in_memory = db_guard
         .path()
@@ -2568,15 +2503,6 @@ fn import_staged_into_live_app(
         if let Some(owner) = owner {
             crate::settings::set(&conn, "desktop_local_account", &owner)
                 .map_err(|e| e.to_string())?;
-        }
-        conn.execute("DELETE FROM market_state WHERE key IN ('token','key')", [])
-            .map_err(|e| e.to_string())?;
-        for (key, value) in market_state {
-            conn.execute(
-                "INSERT INTO market_state(key,value) VALUES(?1,?2)",
-                [key, value],
-            )
-            .map_err(|e| e.to_string())?;
         }
         if let Some((code, _)) = crate::settings::language(&conn) {
             let _ = crate::memory::localize(&conn, code);

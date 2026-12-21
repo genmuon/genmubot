@@ -377,12 +377,6 @@ pub async fn set_mode(
     Ok(Json(json!({"id": id, "room_mode": mode})))
 }
 fn can_summarize(a: &App, c: &Connection, bot_id: &str, target: &str) -> Result<(), ApiError> {
-    if matches!(target, "shared_memory" | "space") && market::traded(c, bot_id).is_some() {
-        return Err(ApiError(
-            StatusCode::FORBIDDEN,
-            "从市场获取的 Bot 不能读写 Genmubot 的数据".into(),
-        ));
-    }
     if target == "space" {
         let access = bot_config::run_settings(c, bot_id)
             .map(|(acc, _)| acc)

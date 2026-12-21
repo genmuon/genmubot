@@ -2333,88 +2333,11 @@ pub fn usage_storage(s: &mut State) {
     );
 }
 
-/// The market island's sample gallery: status, account, listings and one listing's detail.
-pub const MARKET: &str = r#"{"status": {"connected": true, "shared": false}, "me": {"account": {"name": "Blues", "avatar": "", "links": {}}, "licenses": [{"id": "lic-1", "listing": "writer", "name": "文案助手", "seller": "Mika", "blocked": false, "bot": null, "update": false, "manifest": {"emoji": "✍️"}}], "listings": [{"id": "sell-1", "name": "日报整理", "source": "fixture-work", "summary": "每天把聊天整理成日报", "status": "live", "review": null, "reason": null, "holders": 3}]}, "listings": {"listings": [{"id": "writer", "name": "文案助手", "summary": "写广告、邮件和社交帖子，语气可以调。", "seller": "Mika", "holders": 42, "good": 18, "bad": 2, "manifest": {"emoji": "✍️"}}, {"id": "travel", "name": "旅行规划师", "summary": "按预算和天数排行程，订票前提醒你比价。", "seller": "Ken", "holders": 7, "good": 5, "bad": 0, "manifest": {"emoji": "🧳"}}, {"id": "coder", "name": "代码审阅", "summary": "看 PR，挑出明显的 bug 和不一致的写法。", "seller": "Aya", "holders": 0, "good": 0, "bad": 0, "manifest": {"emoji": "🧑‍💻"}}]}, "detail": {"id": "travel", "name": "旅行规划师", "summary": "按预算和天数排行程，订票前提醒你比价。", "seller": "Ken", "holders": 7, "good": 5, "bad": 0, "manifest": {"emoji": "🧳", "requests": {"network": true, "computer": false, "connectors": [], "provider": "claude"}, "files": ["行程模板.md"], "routines": ["每周提醒"], "islands": []}, "author": {"name": "Ken", "avatar": "", "links": {"x": "https://x.com/ken"}, "listings": 2, "holders": 9, "good": 6, "bad": 0}, "stats": {"versions": 3, "listed_at": 1788000000, "updated_at": 1789000000}, "reviews": [{"good": true, "text": "排得很合理，省了很多时间。", "name": "Rin", "at": 1789500000}]}}"#;
-
-pub fn market_sample(language: &str) -> Value {
-    match loc_lang(language, "zh", "en", "ja") {
-        "zh" => serde_json::from_str(MARKET).unwrap_or_default(),
-        "ja" => json!({
-            "status": {"connected": true, "shared": false},
-            "me": {
-                "account": {"name": "Blues", "avatar": "", "links": {}},
-                "licenses": [{"id": "lic-1", "listing": "writer", "name": "コピーライター", "seller": "Mika", "blocked": false, "bot": null, "update": false, "manifest": {"emoji": "✍️"}}],
-                "listings": [{"id": "sell-1", "name": "日報まとめ", "source": "fixture-work", "summary": "毎日のチャットを日報に整理", "status": "live", "review": null, "reason": null, "holders": 3}],
-            },
-            "listings": {
-                "listings": [
-                    {"id": "writer", "name": "コピーライター", "summary": "広告・メール・SNS 投稿を作成、トーン調整にも対応。", "seller": "Mika", "holders": 42, "good": 18, "bad": 2, "manifest": {"emoji": "✍️"}},
-                    {"id": "travel", "name": "旅行プランナー", "summary": "予算と日数に合わせて行程を組み、予約前に価格比較をお知らせします。", "seller": "Ken", "holders": 7, "good": 5, "bad": 0, "manifest": {"emoji": "🧳"}},
-                    {"id": "coder", "name": "コードレビュー", "summary": "PR を確認し、明白なバグやスタイルの不整合を指摘します。", "seller": "Aya", "holders": 0, "good": 0, "bad": 0, "manifest": {"emoji": "🧑‍💻"}},
-                ]
-            },
-            "detail": {
-                "id": "travel",
-                "name": "旅行プランナー",
-                "summary": "予算と日数に合わせて行程を組み、予約前に価格比較をお知らせします。",
-                "seller": "Ken",
-                "holders": 7,
-                "good": 5,
-                "bad": 0,
-                "manifest": {
-                    "emoji": "🧳",
-                    "requests": {"network": true, "computer": false, "connectors": [], "provider": "claude"},
-                    "files": ["旅程テンプレート.md"],
-                    "routines": ["毎週リマインダー"],
-                    "islands": []
-                },
-                "author": {"name": "Ken", "avatar": "", "links": {"x": "https://x.com/ken"}, "listings": 2, "holders": 9, "good": 6, "bad": 0},
-                "stats": {"versions": 3, "listed_at": 1788000000, "updated_at": 1789000000},
-                "reviews": [{"good": true, "text": "無理のない行程で、準備時間を大きく節約できました。", "name": "Rin", "at": 1789500000}]
-            }
-        }),
-        _ => json!({
-            "status": {"connected": true, "shared": false},
-            "me": {
-                "account": {"name": "Blues", "avatar": "", "links": {}},
-                "licenses": [{"id": "lic-1", "listing": "writer", "name": "Copywriter", "seller": "Mika", "blocked": false, "bot": null, "update": false, "manifest": {"emoji": "✍️"}}],
-                "listings": [{"id": "sell-1", "name": "Daily Digest", "source": "fixture-work", "summary": "Summarizes daily chats into a clean report", "status": "live", "review": null, "reason": null, "holders": 3}],
-            },
-            "listings": {
-                "listings": [
-                    {"id": "writer", "name": "Copywriter", "summary": "Drafts ads, emails, and social posts with adjustable tone.", "seller": "Mika", "holders": 42, "good": 18, "bad": 2, "manifest": {"emoji": "✍️"}},
-                    {"id": "travel", "name": "Trip Planner", "summary": "Builds day-by-day itineraries on budget and reminds you to compare fares before booking.", "seller": "Ken", "holders": 7, "good": 5, "bad": 0, "manifest": {"emoji": "🧳"}},
-                    {"id": "coder", "name": "Code Reviewer", "summary": "Reviews PRs for clear bugs and style inconsistencies.", "seller": "Aya", "holders": 0, "good": 0, "bad": 0, "manifest": {"emoji": "🧑‍💻"}},
-                ]
-            },
-            "detail": {
-                "id": "travel",
-                "name": "Trip Planner",
-                "summary": "Builds day-by-day itineraries on budget and reminds you to compare fares before booking.",
-                "seller": "Ken",
-                "holders": 7,
-                "good": 5,
-                "bad": 0,
-                "manifest": {
-                    "emoji": "🧳",
-                    "requests": {"network": true, "computer": false, "connectors": [], "provider": "claude"},
-                    "files": ["itinerary-template.md"],
-                    "routines": ["Weekly reminder"],
-                    "islands": []
-                },
-                "author": {"name": "Ken", "avatar": "", "links": {"x": "https://x.com/ken"}, "listings": 2, "holders": 9, "good": 6, "bad": 0},
-                "stats": {"versions": 3, "listed_at": 1788000000, "updated_at": 1789000000},
-                "reviews": [{"good": true, "text": "Well-paced itinerary that saved me hours of planning.", "name": "Rin", "at": 1789500000}]
-            }
-        }),
-    }
-}
-
-/// The market sheet on one of its pages: "" is the catalog, then detail, owned, selling and the
-/// forms (buy, install, review, publish, listing, profile).
-pub fn market(s: &mut State, page: &str) {
+/// The market sheet opened on its official starter Bot templates page.
+pub fn market(s: &mut State) {
     chat(s);
-    view::market::scenes::fixture_page(s, page);
+    view::market::sheet::open(s, view::market::sheet::ASSISTANTS);
+    s.actions.clear();
 }
 
 pub fn skills(s: &mut State, at: &str) {
@@ -4863,16 +4786,7 @@ mod localization_tests {
             ("usage-empty", Box::new(usage_empty)),
             ("usage", Box::new(usage)),
             ("usage-storage", Box::new(usage_storage)),
-            ("market", Box::new(|s| market(s, ""))),
-            ("market-detail", Box::new(|s| market(s, "detail"))),
-            ("market-owned", Box::new(|s| market(s, "owned"))),
-            ("market-selling", Box::new(|s| market(s, "selling"))),
-            ("market-buy", Box::new(|s| market(s, "buy"))),
-            ("market-install", Box::new(|s| market(s, "install"))),
-            ("market-review", Box::new(|s| market(s, "review"))),
-            ("market-publish", Box::new(|s| market(s, "publish"))),
-            ("market-listing", Box::new(|s| market(s, "listing"))),
-            ("market-profile", Box::new(|s| market(s, "profile"))),
+            ("market", Box::new(market)),
             ("skills", Box::new(|s| skills(s, ""))),
             ("skills-github", Box::new(|s| skills(s, "github"))),
             ("space", Box::new(|s| space(s, ""))),
@@ -4978,7 +4892,7 @@ mod localization_tests {
             ("mail-inbox", mail_inbox),
             ("notion-widget", notion_widget),
             ("widgets", widgets),
-            ("market", |s| market(s, "")),
+            ("market", market),
             ("space-mine", |s| space(s, "mine")),
             ("space-table", space_table),
             ("personal-vault", personal_vault),

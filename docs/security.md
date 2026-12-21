@@ -1,6 +1,6 @@
 # Security
 
-One trusted owner, on their own machine. Their other desktops and phones reach it through Genmubot's relay under the same GenmuID. The personal edition is not a multi-user system; the team edition, where members sign in with sub-accounts on a company machine, has its own boundaries. Neither has had a penetration test. The one thing that comes from other people is a bot from the market, which has its own walls: see [market.md](market.md).
+One trusted owner, on their own machine. Their other desktops and phones reach it through Genmubot's relay under the same GenmuID. The personal edition is not a multi-user system; the team edition, where members sign in with sub-accounts on a company machine, has its own boundaries. Neither has had a penetration test.
 
 ## Boundaries
 

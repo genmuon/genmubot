@@ -1286,14 +1286,11 @@ fn page_text(rt: &Runtime<State>) -> (String, String) {
 }
 
 #[test]
-fn only_an_owned_claude_bot_can_offer_a_rewrite() {
+fn only_a_claude_bot_can_offer_a_rewrite() {
     let mut rt = writing("选区");
     rt.update(|s, _| {
-        s.bots = vec![
-            json!({"id":"traded", "provider":"claude", "market":{"listing":"x"}}),
-            json!({"id":"other", "provider":"opencode"}),
-        ];
-        s.selected = Some("traded".into());
+        s.bots = vec![json!({"id":"other", "provider":"opencode"})];
+        s.selected = Some("other".into());
         assert_eq!(page::rewriter(s), None);
         s.bots
             .push(json!({"id":"own", "name":"自己的", "provider":"claude"}));
@@ -1716,12 +1713,12 @@ fn a_read_baseline_reply_requires_the_open_notice_and_its_original_document() {
 #[test]
 fn chatting_about_a_file_names_it_in_the_bots_chat() {
     let mut rt = writing("一\n");
-    // The open chat's Bot was bought: it may not read the space, the next one may.
+    // The open chat's Bot is a shared Team Bot: it may not read personal space, the next one may.
     rt.update(|s, _| {
         close_card(s);
         s.bots.insert(
             0,
-            json!({"id": "b0", "name": "买来的", "provider": "claude", "market": {}}),
+            json!({"id": "b0", "name": "团队助手", "provider": "claude", "team": {"role": "member"}}),
         );
         s.selected = Some("b0".into());
     });
@@ -2295,7 +2292,6 @@ fn talk_about_excludes_team_special_and_room_bots_and_prefers_outputs_owner() {
             json!({"id": "team1", "name": "团队助手", "provider": "claude", "team": {"role": "member"}}),
             json!({"id": "spec1", "name": "引导助手", "provider": "claude", "special": "guide"}),
             json!({"id": "room1", "name": "讨论群", "provider": "claude", "members": ["b1"]}),
-            json!({"id": "mkt1", "name": "市场助手", "provider": "claude", "market": {"id": "m1"}}),
         ],
         selected: Some("team1".into()),
         ..State::default()

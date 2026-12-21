@@ -460,7 +460,7 @@ fn export_confirm_card<H: usage::Host>(s: &State, k: &Kit, id: &str) -> El {
                 .role("checkbox")
                 .checked(include)
                 .focusable(true)
-                .label(tr("包含个人保险箱、连接器登录凭据和市场密钥"))
+                .label(tr("包含个人保险箱和连接器登录凭据"))
                 .focus_halo(k, crate::theme::radius::MD)
                 .min_h(32.0)
                 .gap(8.0)
@@ -470,7 +470,7 @@ fn export_confirm_card<H: usage::Host>(s: &State, k: &Kit, id: &str) -> El {
                 })
                 .child(crate::view::checkbox::mark(k, include))
                 .child(
-                    text(tr("包含个人保险箱、连接器登录凭据和市场密钥"))
+                    text(tr("包含个人保险箱和连接器登录凭据"))
                         .font(font(k, 12.0, 400.0))
                         .color(k.c.text_base)
                         .wrap_anywhere()

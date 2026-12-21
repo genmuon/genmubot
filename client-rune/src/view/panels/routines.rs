@@ -373,16 +373,8 @@ pub(crate) fn eligible_bots(s: &State) -> Vec<&Value> {
                 && !bot["members"].is_array()
                 && bot["special"].is_null()
                 && !crate::model::chat_only(bot)
-                && bot["market"]["paused"] != true
         })
         .collect()
-}
-
-fn is_market_bot(s: &State, bot_id: &str) -> bool {
-    s.bots
-        .iter()
-        .find(|bot| bot["id"].as_str() == Some(bot_id))
-        .is_some_and(|bot| bot["market"].is_object())
 }
 
 fn build_body_for(s: &State, form: &RoutineForm) -> Result<Value, String> {
@@ -392,9 +384,6 @@ fn build_body_for(s: &State, form: &RoutineForm) -> Result<Value, String> {
             .any(|bot| bot["id"].as_str() == Some(form.bot_id.as_str()))
     {
         return Err(tr("请选择一个 Bot"));
-    }
-    if form.mode == ScheduleMode::Watch && is_market_bot(s, &form.bot_id) {
-        return Err(t_server("从市场获取的 Bot 不能盯资料空间"));
     }
     form.build_body()
 }
@@ -856,14 +845,10 @@ fn bot_picker(
                 min_width,
                 move |s, index, _| {
                     let picked_id = choices.get(index).map(|(id, _)| id.clone());
-                    let picked_market = picked_id.as_deref().is_some_and(|id| is_market_bot(s, id));
                     if let Some(form) = s.routines.form.as_mut()
                         && let Some(id) = picked_id
                     {
                         form.bot_id = id;
-                        if picked_market && form.mode == ScheduleMode::Watch {
-                            form.mode = ScheduleMode::Daily;
-                        }
                     }
                 },
             ));
@@ -984,7 +969,6 @@ fn builder_view(s: &State, k: &Kit, form: &RoutineForm) -> El {
         |f| &mut f.name,
     );
 
-    let market_bot = is_market_bot(s, &form.bot_id);
     let mut mode_strip = tabs::choices(k, "routines-mode-tabs", "执行计划");
     for (id, label, mode) in [
         ("daily", "每天", ScheduleMode::Daily),
@@ -995,9 +979,7 @@ fn builder_view(s: &State, k: &Kit, form: &RoutineForm) -> El {
         ("watch", "资料变更", ScheduleMode::Watch),
         ("custom", "自定义", ScheduleMode::Custom),
     ] {
-        if !(market_bot && mode == ScheduleMode::Watch) {
-            mode_strip = mode_strip.child(mode_tab(k, id, label, mode, form.mode, locked));
-        }
+        mode_strip = mode_strip.child(mode_tab(k, id, label, mode, form.mode, locked));
     }
     let mode_strip = row()
         .w_full()
@@ -1087,11 +1069,7 @@ fn builder_view(s: &State, k: &Kit, form: &RoutineForm) -> El {
         ),
     };
 
-    let preview_result = if form.mode == ScheduleMode::Watch && market_bot {
-        Err(t_server("从市场获取的 Bot 不能盯资料空间"))
-    } else {
-        form.preview()
-    };
+    let preview_result = form.preview();
     let preview_error = preview_result.as_ref().err().cloned();
     let (glyph, g_col, msg, wgt, t_col) = match preview_result {
         Ok(s) => (
@@ -1768,20 +1746,19 @@ mod tests {
     }
 
     #[test]
-    fn market_bot_and_bot_picker_guards() {
+    fn bot_picker_disambiguates_duplicate_names_and_guards_stale_selection() {
         let mut s = sample_state();
         s.bots = vec![
             json!({"id": "dup-1", "name": "助手"}),
             json!({"id": "dup-2", "name": "助手"}),
-            json!({"id": "mkt-ok", "name": "市场助手", "market": {"paused": false}}),
-            json!({"id": "mkt-pau", "name": "暂停助手", "market": {"paused": true}}),
+            json!({"id": "cat", "name": "小猫", "special": "cat"}),
         ];
 
         let ids: Vec<&str> = eligible_bots(&s)
             .into_iter()
             .filter_map(|b| b["id"].as_str())
             .collect();
-        assert_eq!(ids, vec!["dup-1", "dup-2", "mkt-ok"]);
+        assert_eq!(ids, vec!["dup-1", "dup-2"]);
 
         // Duplicate display names are disambiguated so every bot is selectable.
         let choices = bot_picker_choices(&s);
@@ -1789,26 +1766,13 @@ mod tests {
         assert_eq!(choices[1].0, "dup-2");
         assert_ne!(choices[0].1, choices[1].1);
 
-        // Market bot cannot submit Watch and hides the Watch mode tab.
-        let mut form = RoutineForm::new("mkt-ok".into(), false);
-        form.name = TextEdit::new("盯文件");
+        // Stale form.bot_id shows placeholder prompt and blocks submit.
+        let mut form = RoutineForm::new("stale-bot".into(), false);
+        form.name = TextEdit::new("每日检查");
         form.prompt = TextEdit::new("检查");
-        form.mode = ScheduleMode::Watch;
-        form.watch_path = TextEdit::new("mine/notes");
-        assert!(build_body_for(&s, &form).is_err());
-
+        form.mode = ScheduleMode::Daily;
         s.routines.form = Some(form);
         let mut rt = Runtime::new(s, render, (760.0, 1200.0), Env::new(false, 1.0));
-        rt.frame(0.0);
-        assert!(rt.find("routines-mode-watch").is_none());
-
-        // Stale form.bot_id shows placeholder prompt and blocks submit.
-        rt.update(|s, _| {
-            if let Some(form) = s.routines.form.as_mut() {
-                form.bot_id = "stale-bot".into();
-                form.mode = ScheduleMode::Daily;
-            }
-        });
         rt.frame(0.0);
         assert!(build_body_for(&rt.state, rt.state.routines.form.as_ref().unwrap()).is_err());
         let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
@@ -1845,7 +1809,7 @@ mod tests {
         let mut s = sample_state();
         s.bots = vec![
             json!({"id": "bot-a", "name": "小助"}),
-            json!({"id": "mkt-ok", "name": "市场助手", "market": {"paused": false}}),
+            json!({"id": "bot-b", "name": "助手二"}),
         ];
         let mut form = RoutineForm::new("bot-a".into(), false);
         form.mode = ScheduleMode::Watch;
@@ -1861,12 +1825,12 @@ mod tests {
         assert!(rt.find("routines-form-bot-content").is_some());
         assert!(rt.find("routines-form-bot-scrim").is_some());
 
-        // Picking a market bot closes the menu and downgrades Watch -> Daily.
+        // Picking another bot closes the menu and updates bot_id while preserving mode.
         tap(&mut rt, "option1");
         assert!(!crate::view::select_open(&rt.state, BOT_PICKER_KEY));
         let form = rt.state.routines.form.as_ref().expect("form stays open");
-        assert_eq!(form.bot_id, "mkt-ok");
-        assert_eq!(form.mode, ScheduleMode::Daily);
+        assert_eq!(form.bot_id, "bot-b");
+        assert_eq!(form.mode, ScheduleMode::Watch);
 
         // step_back closes the open picker first without discarding the form.
         tap(&mut rt, "routines-form-bot-trigger");

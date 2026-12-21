@@ -1979,9 +1979,7 @@ pub(crate) async fn prepare_gemini(a: &App, bot: &str, task: &str) -> rusqlite::
     }
     {
         let c = a.db();
-        if a.hooks.execution().chosen(a, &c, bot).is_some()
-            || crate::market::traded(&c, bot).is_some()
-        {
+        if a.hooks.execution().chosen(a, &c, bot).is_some() {
             return Ok(());
         }
         let thread = crate::bot_workbench::thread_of(&c, task).unwrap_or_default();

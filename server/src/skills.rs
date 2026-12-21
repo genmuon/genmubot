@@ -131,7 +131,7 @@ fn check_bot_visible(c: &Connection, bot: &str) -> Result<(), ApiError> {
     if !exists {
         return Err(ApiError(StatusCode::NOT_FOUND, "找不到这个 Bot".into()));
     }
-    if crate::special::is(c, bot)? || crate::market::traded(c, bot).is_some() {
+    if crate::special::is(c, bot)? {
         return Err(ApiError(StatusCode::FORBIDDEN, "这份内容不对你开放".into()));
     }
     Ok(())
@@ -1551,14 +1551,10 @@ mod tests {
             assert_eq!(err.0, StatusCode::BAD_REQUEST);
         }
 
-        // Traded market bot cannot toggle or promote skills
+        // Special bot (cat) cannot toggle or promote skills
         {
             let c = a.db.lock().unwrap();
-            c.execute(
-                "INSERT INTO market_bots(bot_id,listing_id,version,files) VALUES('b','l','1','[]')",
-                [],
-            )
-            .unwrap();
+            crate::settings::set(&c, "cat_bot", "b").unwrap();
         }
         assert_eq!(
             share_bot_skill(
@@ -1624,9 +1620,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn list_skills_excludes_traded_and_soft_deleted_bots() {
+    async fn list_skills_excludes_special_and_soft_deleted_bots() {
         let (a, dir) = crate::tests::with_bot();
-        let traded_dir = tempfile::tempdir().unwrap();
+        let special_dir = tempfile::tempdir().unwrap();
         let deleted_dir = tempfile::tempdir().unwrap();
         {
             let c = a.db.lock().unwrap();
@@ -1636,20 +1632,16 @@ mod tests {
             )
             .unwrap();
             c.execute(
-                "INSERT INTO bots(id,name,provider,project) VALUES('traded','Traded','codex',?1),('deleted','Deleted','codex',?2)",
-                [traded_dir.path().to_str().unwrap(), deleted_dir.path().to_str().unwrap()],
+                "INSERT INTO bots(id,name,provider,project) VALUES('cat','Cat','codex',?1),('deleted','Deleted','codex',?2)",
+                [special_dir.path().to_str().unwrap(), deleted_dir.path().to_str().unwrap()],
             )
             .unwrap();
             c.execute(
-                "INSERT INTO managed_bot_workspaces(bot_id,project) VALUES('traded',?1),('deleted',?2)",
-                [traded_dir.path().to_str().unwrap(), deleted_dir.path().to_str().unwrap()],
+                "INSERT INTO managed_bot_workspaces(bot_id,project) VALUES('cat',?1),('deleted',?2)",
+                [special_dir.path().to_str().unwrap(), deleted_dir.path().to_str().unwrap()],
             )
             .unwrap();
-            c.execute(
-                "INSERT INTO market_bots(bot_id,listing_id,version,files) VALUES('traded','l1','1','[]')",
-                [],
-            )
-            .unwrap();
+            crate::settings::set(&c, "cat_bot", "cat").unwrap();
             c.execute(
                 "INSERT INTO bot_metadata(bot_id,deleted_at) VALUES('deleted','2026-01-01T00:00:00Z')",
                 [],
@@ -1658,7 +1650,7 @@ mod tests {
         }
         for (root, title) in [
             (dir.path(), "# Visible\nKeep"),
-            (traded_dir.path(), "# Secret Seller\nDo not leak"),
+            (special_dir.path(), "# Secret Cat\nDo not leak"),
             (deleted_dir.path(), "# Deleted\nGone"),
         ] {
             let skills_dir = root.join("skills");

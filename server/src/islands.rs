@@ -364,8 +364,6 @@ fn read_inner(
     if !owned_by_self {
         let cross_bot_allowed = allow_cross_bot
             && !a.hooks.policy().shared(a)
-            && market::traded(c, bot).is_none()
-            && market::traded(c, &owner_bot_id).is_none()
             && !special::is(c, bot)?
             && !special::is(c, &owner_bot_id)?;
         if !cross_bot_allowed {
@@ -1013,14 +1011,7 @@ async fn fetch(
 ) -> Result<Value, ApiError> {
     a.hooks.policy().require_policy(a)?;
     let refused = |reason: String| ApiError(StatusCode::FORBIDDEN, reason);
-    // Read the current setting on every path, including save previews and schedules.
-    {
-        let c = a.read_db();
-        require_widget_use(&c, bot)?;
-        if source["connector"].is_null() && market::traded(&c, bot).is_some_and(|t| !t.network) {
-            return Err(refused("这个 Bot 不能联网".into()));
-        }
-    }
+    require_widget_use(&a.read_db(), bot)?;
     if let Some(connector) = source["connector"].as_str() {
         let path = source["get"].as_str().unwrap_or("/");
         if connector == own::CONNECTOR {
@@ -1393,8 +1384,7 @@ pub struct Image {
     url: String,
     version: String,
 }
-/// Native images use the same current Bot network setting as sources. The client must
-/// never fetch these addresses directly: a market Bot can have network disabled at any time.
+/// Native images are fetched through the server so widget image policies and caps apply uniformly.
 pub async fn image(
     State(a): State<App>,
     Path(id): Path<String>,
@@ -1414,15 +1404,12 @@ pub async fn image(
         require_widget_use(&c, &s.bot)?;
         s
     };
-    let fetched = image_bytes(&a, &s.bot, &given.url).await?;
+    let fetched = image_bytes(&a, &given.url).await?;
     require_widget_use(&a.read_db(), &s.bot)?;
     Ok(Json(fetched))
 }
 
-async fn image_bytes(a: &App, bot: &str, url: &str) -> Result<Value, ApiError> {
-    if market::traded(&a.read_db(), bot).is_some_and(|t| !t.network) {
-        return Err(ApiError(StatusCode::FORBIDDEN, "这个 Bot 不能联网".into()));
-    }
+async fn image_bytes(a: &App, url: &str) -> Result<Value, ApiError> {
     let allow_plain_http = cfg!(test) || a.hooks.test().is_some_and(|t| t.allow_loopback_http());
     let response = client(false, allow_plain_http)
         .get(url)

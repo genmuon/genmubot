@@ -73,7 +73,6 @@ pub(crate) struct CliSpec {
     pub name: &'static str,
     pub binary: &'static str,
     pub runs_on_windows: bool,
-    pub walled: bool,
     pub machine_provider: bool,
     pub takes_code: bool,
     pub installer: &'static str,
@@ -96,7 +95,6 @@ pub(crate) const CLI_SPECS: [CliSpec; 5] = [
         name: "Codex",
         binary: "codex",
         runs_on_windows: true,
-        walled: true,
         machine_provider: true,
         takes_code: false,
         installer: "curl -fsSL https://chatgpt.com/codex/install.sh | sh",
@@ -117,7 +115,6 @@ pub(crate) const CLI_SPECS: [CliSpec; 5] = [
         name: "Claude Code",
         binary: "claude",
         runs_on_windows: true,
-        walled: true,
         machine_provider: true,
         takes_code: true,
         installer: "curl -fsSL https://claude.ai/install.sh | bash",
@@ -141,7 +138,6 @@ pub(crate) const CLI_SPECS: [CliSpec; 5] = [
         name: "Grok Build",
         binary: "agent",
         runs_on_windows: true,
-        walled: false,
         machine_provider: false,
         takes_code: false,
         installer: "curl -fsS https://cursor.com/install | bash",
@@ -159,7 +155,6 @@ pub(crate) const CLI_SPECS: [CliSpec; 5] = [
         name: "Antigravity",
         binary: "agy",
         runs_on_windows: true,
-        walled: false,
         machine_provider: true,
         takes_code: true,
         installer: "curl -fsSL https://antigravity.google/cli/install.sh | bash",
@@ -177,7 +172,6 @@ pub(crate) const CLI_SPECS: [CliSpec; 5] = [
         name: "OpenCode",
         binary: "opencode",
         runs_on_windows: true,
-        walled: false,
         machine_provider: false,
         takes_code: false,
         installer: "curl -fsSL https://opencode.ai/install | bash",
@@ -319,17 +313,15 @@ pub fn check_launch(
     provider: &str,
     access: Access,
     vendor: bool,
-    traded: bool,
     review: bool,
 ) -> Result<(), &'static str> {
-    check_launch_mode(provider, access, vendor, traded, review, false)
+    check_launch_mode(provider, access, vendor, review, false)
 }
 
 pub fn check_launch_mode(
     provider: &str,
     access: Access,
     vendor: bool,
-    traded: bool,
     review: bool,
     plan_mode: bool,
 ) -> Result<(), &'static str> {
@@ -340,7 +332,6 @@ pub fn check_launch_mode(
         && (access != Access::Full
             || (plan_mode && provider == "antigravity")
             || (vendor && !matches!(provider, "codex" | "claude" | "gemini"))
-            || traded
             || review)
     {
         return Err(
@@ -355,10 +346,6 @@ pub(crate) fn known_cli(provider: &str) -> bool {
 }
 pub fn known(provider: &str) -> bool {
     provider == "gemini" || known_cli(provider)
-}
-/// Only Codex and Claude wall off the owner's data; the rest have just their own sandbox.
-pub fn walled(provider: &str) -> bool {
-    cli_spec(provider).is_some_and(|s| s.walled)
 }
 /// CLIs supported by an owner-authored turn on a Mac that doubles as a personal primary.
 /// Shared team workspaces have their own narrower policy.
@@ -488,9 +475,9 @@ pub const EXECUTION: &str = "execution";
 
 /// Whether a step this tier would refuse asks on a card instead (`approvals::permission`): only
 /// Workspace, whose limits a person may lift one step at a time. Read-only stays read-only; a
-/// review or a market Bot keeps its walls without asking.
-pub fn asks_permission(access: Access, review: bool, traded: bool) -> bool {
-    access == Access::Workspace && !review && !traded
+/// review keeps its walls without asking.
+pub fn asks_permission(access: Access, review: bool) -> bool {
+    access == Access::Workspace && !review
 }
 
 /// Only enable a permission prompt hook when the tier asks on a card AND the turn's tool lease
@@ -500,11 +487,10 @@ pub fn asks_permission(access: Access, review: bool, traded: bool) -> bool {
 pub fn asks_permission_with_lease(
     access: Access,
     review: bool,
-    traded: bool,
     has_lease: bool,
     lease_has_permission_prompt: bool,
 ) -> bool {
-    asks_permission(access, review, traded) && has_lease && lease_has_permission_prompt
+    asks_permission(access, review) && has_lease && lease_has_permission_prompt
 }
 
 /// The CLI's command network policy. Model requests and Genmubot tools are separate.
@@ -552,14 +538,12 @@ pub struct Launch<'a> {
     pub managed_project: Option<&'a Path>,
     /// A PR review has an empty workspace and no built-in or external tools.
     pub review: bool,
-    /// From the market: whether its owner lets it online. `None` for the owner's own bots.
-    pub traded: Option<bool>,
     pub keep_awake: bool,
     pub workspaces: &'a Path,
     /// The data folder, which no Bot sees (`protected_paths`).
     pub data: &'a Path,
     pub origins: &'a [String],
-    /// Whose home a market Bot is walled out of, and whose Codex settings it leaves out.
+    /// Whose home an isolated run is walled out of.
     pub profile: &'a crate::service::Profile,
     /// In a team: the sandboxed run it goes in, whose `in/` holds its lease.
     pub run: Option<&'a str>,
@@ -582,9 +566,8 @@ fn own_program(launch: &Launch<'_>) -> Result<PathBuf, &'static str> {
         None => std::env::current_exe().map_err(|_| "Cannot locate this program"),
     }
 }
-/// The owner's own Bot run by this computer's CLI as it is (`computer_cli`): not one from the
-/// market, a review, a team's, or one on an API vendor's key, which has a settings folder of
-/// its own.
+/// The owner's own Bot run by this computer's CLI as it is (`computer_cli`): not a review,
+/// a team's, or one on an API vendor's key, which has a settings folder of its own.
 fn owners_own(launch: &Launch<'_>) -> bool {
     launch.vendor.is_none() && allows_os_fallback(launch)
 }
@@ -615,22 +598,10 @@ fn computer_cli(command: &mut Command, launch: &Launch<'_>) {
     }
 }
 
-/// A traded Codex Bot on this computer's CLI runs `codex exec` directly so `--ignore-user-config`
-/// and `--ignore-rules` keep the owner's ~/.codex config, rules, skills, AGENTS.md and MCP servers
-/// out of the run.
-fn traded_codex_direct(launch: &Launch<'_>) -> bool {
-    !cfg!(windows)
-        && launch.provider == "codex"
-        && launch.traded.is_some()
-        && launch.run.is_none()
-        && launch.scoped_desktop_profile.is_none()
-}
-
-/// Only the owner's own personal non-traded, non-team, non-review, non-machine bots may fall
+/// Only the owner's own personal non-team, non-review, non-machine bots may fall
 /// back to the hardened outer OS sandbox when an older local CLI cannot enforce native vault walls.
 fn allows_os_fallback(launch: &Launch<'_>) -> bool {
-    launch.traded.is_none()
-        && launch.scoped_desktop_profile.is_none()
+    launch.scoped_desktop_profile.is_none()
         && launch.run.is_none()
         && !launch.review
         && !launch.team_desktop
@@ -1072,7 +1043,6 @@ pub fn warm_codex_eligible(launch: &Launch<'_>) -> bool {
         && launch.provider == "codex"
         && launch.run.is_none()
         && !launch.app.hooks.policy().in_team(launch.app)
-        && launch.traded.is_none()
         && !matches!(
             launch.scoped_desktop_profile,
             Some(ScopedDesktopProfile::Machine { .. })
@@ -1263,7 +1233,6 @@ fn cap_access(
         launch.provider,
         capped_access,
         launch.vendor.is_some(),
-        launch.traded.is_some(),
         launch.review,
         read_only_mode,
     )?;
@@ -1278,11 +1247,10 @@ fn checked_vault_root(data: &Path, project: &Path) -> Result<PathBuf, &'static s
     Ok(vault_root)
 }
 
-// Made the first time a Bot of the owner's own runs; never for one from the market, nor in the
-// team Bots' workbench, whose Bots belong to different scopes.
+// Made the first time a Bot of the owner's own runs; never in the team Bots' workbench,
+// whose Bots belong to different scopes.
 fn shared_project(launch: &Launch<'_>) -> Option<PathBuf> {
-    if launch.traded.is_some()
-        || launch.review
+    if launch.review
         || launch.scoped_desktop_profile.is_some()
         || launch.app.hooks.policy().shared(launch.app)
     {
@@ -1477,7 +1445,6 @@ async fn run_warm_codex_unix(
     let asks = asks_permission_with_lease(
         launch.access,
         false,
-        launch.traded.is_some(),
         true,
         crate::approvals::permission::in_tools(warm.tools),
     );
@@ -1544,7 +1511,6 @@ async fn run_warm_codex_unix(
         approval_policy,
         managed_mcp,
         team_desktop: launch.team_desktop,
-        traded: launch.traded,
         scoped_api_profile: match scoped_desktop {
             Some(ScopedDesktopProfile::Api(profile)) => Some(
                 profile
@@ -1916,7 +1882,6 @@ async fn run_cold(
     let asks = asks_permission_with_lease(
         launch.access,
         launch.review,
-        launch.traded.is_some(),
         launch.lease.is_some(),
         launch.permission_prompt,
     );
@@ -1931,8 +1896,7 @@ async fn run_cold(
     } else {
         None
     };
-    let traded_codex = !use_api_bridge && traded_codex_direct(&launch);
-    let direct_codex = machine_profile.is_some() || traded_codex;
+    let direct_codex = machine_profile.is_some();
     if provider == "codex" && !use_api_bridge {
         codex_cli_args(&mut args, managed_mcp, direct_codex);
     }
@@ -2012,42 +1976,6 @@ async fn run_cold(
             use_api_bridge,
         )
         .await?;
-    if let Some(network) = launch.traded {
-        walls.paths.extend(owner_homes(&project, &launch));
-        walls.offline = !network;
-        if traded_codex {
-            let auth_store = if launch.vendor.is_some() {
-                None
-            } else {
-                let config =
-                    crate::providers::codex_config(launch.app, launch.profile).unwrap_or_default();
-                match codex_auth_store_from_config(&config) {
-                    Some(store) => Some(store),
-                    None => crate::providers::computer_codex_auth_store(launch.app)
-                        .await
-                        .or(Some("file")),
-                }
-            };
-            codex_traded_args(&mut args, auth_store)?;
-        } else if provider == "codex" && !managed_mcp && !use_api_bridge {
-            let config = crate::providers::codex_config(launch.app, launch.profile);
-            args.splice(0..0, other_mcp_servers(&config.unwrap_or_default()));
-            args.splice(
-                0..0,
-                [
-                    "-c",
-                    "allow_login_shell=false",
-                    "-c",
-                    "features.skip_host_skill_discovery=true",
-                    "-c",
-                    "features.skill_mcp_dependency_install=false",
-                    "-c",
-                    "project_doc_max_bytes=0",
-                ]
-                .map(str::to_owned),
-            );
-        }
-    }
     if launch.review {
         walls.paths.extend(owner_homes(&project, &launch));
         walls.offline = true;
@@ -2819,41 +2747,20 @@ mod plan_tests {
     fn check_launch_mode_preserves_security_checks_and_rejects_windows_plan_mode_bypass() {
         if cfg!(windows) {
             // Windows requires pre-clamp Access::Full even in plan_mode.
-            assert!(check_launch_mode("claude", Access::Full, false, false, false, true).is_ok());
-            assert!(
-                check_launch_mode("claude", Access::ReadOnly, false, false, false, false).is_err()
-            );
-            assert!(
-                check_launch_mode("claude", Access::ReadOnly, false, false, false, true).is_err()
-            );
-            assert!(
-                check_launch_mode("claude", Access::Workspace, false, false, false, true).is_err()
-            );
-            assert!(check_launch_mode("claude", Access::Full, false, true, false, true).is_err());
-            assert!(check_launch_mode("claude", Access::Full, false, false, true, true).is_err());
-            assert!(
-                check_launch_mode("antigravity", Access::Full, false, false, false, true).is_err()
-            );
+            assert!(check_launch_mode("claude", Access::Full, false, false, true).is_ok());
+            assert!(check_launch_mode("claude", Access::ReadOnly, false, false, false).is_err());
+            assert!(check_launch_mode("claude", Access::ReadOnly, false, false, true).is_err());
+            assert!(check_launch_mode("claude", Access::Workspace, false, false, true).is_err());
+            assert!(check_launch_mode("claude", Access::Full, false, true, true).is_err());
+            assert!(check_launch_mode("antigravity", Access::Full, false, false, true).is_err());
         } else {
-            assert!(
-                check_launch_mode("claude", Access::ReadOnly, false, false, false, true).is_ok()
-            );
-            assert!(
-                check_launch_mode("codex", Access::ReadOnly, false, false, false, true).is_ok()
-            );
-            assert!(
-                check_launch_mode("opencode", Access::ReadOnly, false, false, false, true).is_ok()
-            );
+            assert!(check_launch_mode("claude", Access::ReadOnly, false, false, true).is_ok());
+            assert!(check_launch_mode("codex", Access::ReadOnly, false, false, true).is_ok());
+            assert!(check_launch_mode("opencode", Access::ReadOnly, false, false, true).is_ok());
             if enabled("antigravity") {
-                assert!(check_launch_mode(
-                    "antigravity",
-                    Access::ReadOnly,
-                    false,
-                    false,
-                    false,
-                    true
-                )
-                .is_ok());
+                assert!(
+                    check_launch_mode("antigravity", Access::ReadOnly, false, false, true).is_ok()
+                );
             }
         }
     }
@@ -2902,7 +2809,6 @@ mod plan_tests {
             vault_keys: Default::default(),
             managed_project: None,
             review: false,
-            traded: None,
             keep_awake: false,
             workspaces: Path::new("/tmp"),
             data: Path::new("/tmp"),
@@ -2924,10 +2830,6 @@ mod plan_tests {
             ..base.clone()
         }));
         assert!(!warm_codex_eligible(&Launch {
-            traded: Some(true),
-            ..base.clone()
-        }));
-        assert!(!warm_codex_eligible(&Launch {
             scoped_desktop_profile: Some(ScopedDesktopProfile::Machine {
                 profile: &a.profile,
                 codex_auth_store: Some("file"),
@@ -2944,7 +2846,7 @@ mod plan_tests {
     }
 
     #[test]
-    fn os_fallback_is_limited_to_personal_owner_non_traded_non_machine_bots() {
+    fn os_fallback_is_limited_to_personal_owner_non_machine_bots() {
         let a = crate::solo_app();
         let choice = ModelChoice::default();
         let origins = Vec::new();
@@ -2965,7 +2867,6 @@ mod plan_tests {
             vault_keys: Default::default(),
             managed_project: None,
             review: false,
-            traded: None,
             keep_awake: false,
             workspaces: Path::new("/tmp"),
             data: Path::new("/tmp"),
@@ -2978,14 +2879,6 @@ mod plan_tests {
             compact_mode: false,
         };
         assert!(allows_os_fallback(&base));
-        assert!(!allows_os_fallback(&Launch {
-            traded: Some(false),
-            ..base.clone()
-        }));
-        assert!(!allows_os_fallback(&Launch {
-            traded: Some(true),
-            ..base.clone()
-        }));
         assert!(!allows_os_fallback(&Launch {
             scoped_desktop_profile: Some(ScopedDesktopProfile::Machine {
                 profile: &a.profile,

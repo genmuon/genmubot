@@ -786,7 +786,6 @@ pub(super) fn moves(s: &State, bot: &Value) -> bool {
         && bot["special"].is_null()
         && bot["provider"] != "room"
         && bot.get("members").is_none()
-        && bot["market"].is_null()
 }
 
 fn may_return(s: &State, bot: &Value) -> bool {

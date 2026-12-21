@@ -104,7 +104,7 @@ Genmubot 把你已有的 AI 订阅或 API Key（**Claude Code**、**Codex**、**
 
 - **Rust + [Rune](https://github.com/anomalyco/rune) 原生桌面端（`client-rune/`）** — 基于 [Rune](https://github.com/anomalyco/rune) 的 GPU 加速 macOS / Windows / Linux 原生界面，零 Electron 内存膨胀，具备液态毛玻璃渲染与物理弹簧动效。（仅在 macOS / Windows 预览富文本邮件或文档时按需拉起系统 WebView；Linux 端预览由系统默认应用打开。）
 - **多引擎 Bot 工作台** — 支持 Codex、Claude Code、OpenCode、Antigravity、Grok Build 以及内置直连 HTTP API Bridge（OpenAI / Anthropic / Google Gemini）。支持原生会话恢复、运行中随时接管纠偏、独立私有工作区、`MEMORY.md`、`skills/`、定时任务（按时间或监听文件变化运行）与全局搜索。
-- **Bot 权限与审批** — 每个 Bot 可独立设置为`只读`、`工作区`或`完全权限`。在 macOS 和 Linux 上，自己新建的 Bot 默认拥有完全权限，可以随时调低。从市场安装的 Bot 默认只能访问工作区，且未启用连接器。在 Bot 侧栏的「需要你」里查看待回答的问题和待审批的操作。点问题回到原对话回复。SSH 部署、发邮件、操控电脑和高风险 GitHub 写入等操作在主窗口核对详情。完整信任边界见 [docs/security.md](docs/security.md)。
+- **Bot 权限与审批** — 每个 Bot 可独立设置为`只读`、`工作区`或`完全权限`。在 macOS 和 Linux 上，自己新建的 Bot 默认拥有完全权限，可以随时调低。在 Bot 侧栏的「需要你」里查看待回答的问题和待审批的操作。点问题回到原对话回复。SSH 部署、发邮件、操控电脑和高风险 GitHub 写入等操作在主窗口核对详情。完整信任边界见 [docs/security.md](docs/security.md)。
 - **灵动岛与桌面挂件** — Bot 列表和任意挂件都能拖出主窗口放到桌面，还能缩成圆形图标或灵动岛。Bot 做完、出错或需要你时，灵动岛会展开，不用切换应用就能选选项、批准请求。
 - **零门槛「从其他 AI 迁移」** — 在「创建新 Bot → 从其他 AI 迁移」内提供三层迁移：
   1. **粘贴记忆**：内置一键复制导出提示词，轻松从 ChatGPT / Claude / Gemini / DeepSeek 迁入长期背景与偏好；
@@ -119,7 +119,7 @@ Genmubot 把你已有的 AI 订阅或 API Key（**Claude Code**、**Codex**、**
 - **开发者模式** — 在「设置 → 通用」打开，变成写代码的驾驶舱：每个对话的仓库、分支和 PR 一眼可见，代码和终端停靠栏，能看到所有 Bot PR 的 GitHub 挂件，以及带讨论、改动文件、检查标签页的应用内 PR 卡片，可以交给任意 Bot 处理。
 - **用量一目了然** — 屏幕边上的侧边用量栏显示 Claude Code、Codex 等订阅额度还剩多少。用量页按模型、按天、按 Bot 拆分 Token 和花费，并把 API 实际花费和订阅折算分开。
 - **个性外观** — 每个 Bot 都能换头像（27 款帽子和装扮、多种颜色，以及简约、玻璃、毛绒、梗图、肖像等风格）；整个应用可选流光玻璃、纯色或柔和黏土主题，支持浅色和深色。
-- **免费助手市场** — 在「市场 › 助手」里免费发布和安装 Bot。助手包只带 Bot 的指令、技能、定时任务和挂件，不带主人的凭据和 CLI 设置，安装前校验签名。从源码编译的版本用的是本机自带的市场，设置 `GENMUBOT_MARKET_URL` 可以改用共享的市场。
+- **精选助手模板与技能导入** — 在「市场 › 助手」一键安装常用场景模板创建自己的 Bot，在「市场 › 连接应用」接入外部服务，或在「市场 › 技能」粘贴公开 GitHub 链接导入 Markdown 技能。安装后的模板就是普通自建 Bot，可在资料空间自由修改人格、记忆与权限。
 
 ## 开源与商业版本（Open-Core）
 
@@ -186,7 +186,7 @@ CI 跑的格式、lint 和测试命令列在 [CONTRIBUTING.md](CONTRIBUTING.md#l
 
 **使用 Genmubot**
 - [Bot](docs/bot-workbench.md) · [运行引擎（Codex、Claude Code 等）](docs/runners.md) · [从其他 AI 迁移与本机 CLI 记录](docs/history.md)
-- [资料空间（文档、表格与文件）](docs/space.md) · [附件](docs/attachments.md) · [市场](docs/market.md)
+- [资料空间（文档、表格与文件）](docs/space.md) · [附件](docs/attachments.md)
 - [连接器](docs/connectors.md) · [电脑操控](docs/computer-use.md) · [安全模型](docs/security.md)
 
 **在 Genmubot 上开发**

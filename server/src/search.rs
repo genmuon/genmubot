@@ -492,9 +492,9 @@ struct Scope<'a> {
 }
 
 /// The `chat_search` tool: what the owner said before with any of their Bots, in any tab or
-/// session, so a new chat finds what another Bot did. A Bot from the market and a special Bot
-/// read only their own, and no other Bot reads a special Bot's. The run that asks is left out, or
-/// its own question would be the first hit.
+/// session, so a new chat finds what another Bot did. A special Bot reads only its own, and no
+/// other Bot reads a special Bot's. The run that asks is left out, or its own question would be
+/// the first hit.
 pub fn recall(
     a: &crate::App,
     c: &Connection,
@@ -509,9 +509,7 @@ pub fn recall(
     let failed = |_| "Could not search chats".to_string();
     // The team Bots' workbench holds Bots shared with different scopes and members' private chats.
     let shared = a.hooks.policy().shared(a);
-    let alone = shared
-        || crate::market::traded(c, bot).is_some()
-        || crate::special::is(c, bot).map_err(failed)?;
+    let alone = shared || crate::special::is(c, bot).map_err(failed)?;
     let thread = shared
         .then(|| crate::bot_workbench::thread_of(c, task).map_err(failed))
         .transpose()?;
@@ -904,11 +902,7 @@ fn collect_memory_targets(
         }
         let memory_path = crate::memory::hidden(c, &id, false).ok();
         let persona_path = crate::memory::hidden(c, &id, true).ok();
-        let skills_dir = if crate::market::traded(c, &id).is_none() {
-            crate::memory::file(c, &id, "skills").ok()
-        } else {
-            None
-        };
+        let skills_dir = crate::memory::file(c, &id, "skills").ok();
         bots.push(MemoryBot {
             id,
             name,
@@ -1509,36 +1503,6 @@ mod tests {
         assert_eq!(indexed_all, 5);
         let fts_hits = scan_with_sync(&c, "批次消息", &Scope::default(), &LISTED, true).unwrap();
         assert_eq!(fts_hits.len(), 5);
-    }
-
-    #[test]
-    fn traded_bot_packaged_skills_are_not_searched() {
-        let c = Connection::open_in_memory().unwrap();
-        init_db(&c).unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let ws = dir.path().join("traded_ws");
-        std::fs::create_dir_all(ws.join("skills")).unwrap();
-        std::fs::write(ws.join("MEMORY.md"), "User notes about CobaltToken").unwrap();
-        std::fs::write(ws.join("AGENTS.md"), "Secret persona CobaltToken").unwrap();
-        std::fs::write(
-            ws.join("skills/secret-skill.md"),
-            "Packaged skill CobaltToken",
-        )
-        .unwrap();
-
-        c.execute_batch(&format!(
-            "INSERT INTO bots(id,name,provider,project) VALUES('traded','Traded','codex','{}');
-             INSERT INTO managed_bot_workspaces(bot_id,project) VALUES('traded','{}');
-             INSERT INTO market_bots(bot_id,listing_id,version,files) VALUES('traded','l1','1','[]');",
-            ws.display(),
-            ws.display(),
-        ))
-        .unwrap();
-
-        let (shared, bots) = collect_memory_targets(&c, None).unwrap();
-        let hits = search_memory_files("CobaltToken", shared, bots);
-        let paths: Vec<&str> = hits.iter().map(|h| h["path"].as_str().unwrap()).collect();
-        assert_eq!(paths, ["bots/traded/memory"]);
     }
 
     #[test]

@@ -798,7 +798,6 @@ pub async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             },
             false,
             false,
-            false,
         )?;
         let mut stdin = windows::await_launch().await?;
         ask.prompt.clear();

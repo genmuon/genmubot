@@ -1185,32 +1185,6 @@ pub fn business_router(a: &App, extra: Router<App>) -> Router<App> {
             "/api/bots/{id}/tool-grants",
             axum::routing::delete(approvals::revoke),
         )
-        .route("/api/market/status", get(market::status))
-        .route("/api/market/signin", post(market::sign_in))
-        .route("/api/market/do/{*path}", post(market::act))
-        .route("/api/market/listings", get(market::listings))
-        .route("/api/market/listings/{id}", get(market::listing))
-        .route("/api/market/me", get(market::me))
-        .route(
-            "/api/market/licenses/{id}/install",
-            post(market::install_license),
-        )
-        .route(
-            "/api/market/bots/{id}/update",
-            get(market::update_preview).post(market::update),
-        )
-        .route(
-            "/api/market/bots/{id}",
-            axum::routing::patch(market::set_network),
-        )
-        .route("/api/market/bots/{id}/resume", post(market::resume))
-        .route("/api/market/package/preview", post(market::preview))
-        .route("/api/market/package/publish", post(market::publish))
-        .route("/api/market/package/export", post(market::export))
-        .route(
-            "/api/market/package/import",
-            post(market::import).layer(DefaultBodyLimit::max(bot_package::PACKAGE_LIMIT + 4096)),
-        )
         .layer(axum_middleware::from_fn_with_state(
             a.clone(),
             conditional_etag,

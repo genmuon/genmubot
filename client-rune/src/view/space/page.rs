@@ -168,7 +168,6 @@ pub(crate) fn memory_restore_answered(
 fn can_compact_bot(b: &Value, shared: bool) -> bool {
     b["provider"] != "room"
         && b["id"].is_string()
-        && b["market"].is_null()
         && b["special"].is_null()
         && (!shared || b["team"].is_null())
 }
@@ -507,22 +506,19 @@ pub(crate) struct Ask {
 
 /// The Bot that rewrites: the one open in the chat, or else the first that can.
 pub(super) fn rewriter(s: &State) -> Option<(String, String)> {
-    chosen(s, |bot| {
-        bot["provider"] == "claude" && bot["market"].is_null()
-    })
+    chosen(s, |bot| bot["provider"] == "claude")
 }
 
 fn is_personal_reader(bot: &Value) -> bool {
     bot["provider"] != "room"
         && bot["id"].is_string()
-        && bot["market"].is_null()
         && !bot["team"].is_object()
         && bot["special"].is_null()
         && bot["members"].is_null()
 }
 
-/// The Bot to talk about a file with: as [`rewriter`], one that may read the space, which a
-/// Bot bought or rented may not. Excludes shared Team Bots, `special` Bots, and rooms.
+/// The Bot to talk about a file with: as [`rewriter`], one that may read the space.
+/// Excludes shared Team Bots, `special` Bots, and rooms.
 pub(super) fn reader(s: &State) -> Option<(String, String)> {
     chosen(s, is_personal_reader)
 }

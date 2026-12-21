@@ -43,7 +43,7 @@ impl Compact {
             [bot],
             |row| row.get(0),
         )?;
-        if !available || special::is(c, bot)? || !market::summary(c, bot)?.is_null() {
+        if !available || special::is(c, bot)? {
             return Err(bad("找不到这个 Bot"));
         }
         if a.hooks.execution().returning(a, c, bot)? {

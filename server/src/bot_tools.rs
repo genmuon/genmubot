@@ -897,7 +897,7 @@ impl Scope {
                     |r| r.get(0),
                 )
                 .map_err(|_| "找不到这个 Bot 的成果物目录。".to_owned())?;
-            if special::is(&c, owner).unwrap_or(false) || market::traded(&c, owner).is_some() {
+            if special::is(&c, owner).unwrap_or(false) {
                 return Err("不能跨 Bot 访问或修改这个受保护 Bot 的成果物。".into());
             }
             let mem_path = memory::hidden(&c, owner, false).ok();
@@ -1792,9 +1792,7 @@ impl Scope {
             .personal_workbench(&self.app, &self.bot, &self.task)?;
         let bots = {
             let c = workbench.db();
-            let mut bots = fleet::others(&c, "").map_err(|_| "读不到个人 Bot。")?;
-            bots.retain(|bot| market::traded(&c, bot["id"].as_str().unwrap_or_default()).is_none());
-            bots
+            fleet::others(&c, "").map_err(|_| "读不到个人 Bot。")?
         };
         if tool == "bot_list" {
             return Ok(json!({"bots":bots}));

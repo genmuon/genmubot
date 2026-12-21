@@ -16,13 +16,7 @@ use super::*;
 
 fn data() -> tempfile::TempDir {
     let data = tempfile::tempdir().unwrap();
-    fs::create_dir(data.path().join("market")).unwrap();
-    for (file, value) in [
-        ("genmubot.sqlite3", "chat"),
-        ("market/market.sqlite3", "order"),
-    ] {
-        write_value(data.path().join(file), value);
-    }
+    write_value(data.path().join("genmubot.sqlite3"), "chat");
     data
 }
 
@@ -71,11 +65,9 @@ fn copies_both_databases_and_keeps_seven_of_each_kind() {
         Scope::Databases,
     )
     .unwrap();
-    for (file, value) in [("genmubot.sqlite3", "chat"), ("market.sqlite3", "order")] {
-        let copy = Connection::open(before.join(file)).unwrap();
-        let got: String = copy.query_row("SELECT v FROM t", [], |r| r.get(0)).unwrap();
-        assert_eq!(got, value);
-    }
+    let copy = Connection::open(before.join("genmubot.sqlite3")).unwrap();
+    let got: String = copy.query_row("SELECT v FROM t", [], |r| r.get(0)).unwrap();
+    assert_eq!(got, "chat");
     // A restart loop on the same failing upgrade does not copy again.
     assert_eq!(
         take(
@@ -226,7 +218,6 @@ fn a_handed_over_copy_takes_the_old_computers_place() {
         std::os::unix::fs::PermissionsExt::from_mode(0o700),
     )
     .unwrap();
-    fs::write(data.path().join("market/market.key"), "key").unwrap();
     fs::write(
         data.path().join(CREDENTIALS),
         r#"{"genmu":{"fields":{"token":"this-computer"}},"github":{"fields":{"token":"moves"}}}"#,
@@ -288,7 +279,6 @@ fn a_handed_over_copy_takes_the_old_computers_place() {
     assert!(daily.join("bot-workspaces/main/MEMORY.md").exists());
     #[cfg(unix)]
     assert_eq!(mode(&daily.join("bot-workspaces/main")), 0o700);
-    assert!(daily.join("market.key").exists());
     assert!(!daily.join(SPACE).exists());
     assert!(!daily.join(USAGE).exists());
 
@@ -315,7 +305,6 @@ fn a_handed_over_copy_takes_the_old_computers_place() {
             fs::Permissions::from_mode(0o755),
         )
         .unwrap();
-        fs::set_permissions(copy.join("market.key"), fs::Permissions::from_mode(0o644)).unwrap();
     }
     let returned = restore_into(
         &copy,
@@ -346,18 +335,16 @@ fn a_handed_over_copy_takes_the_old_computers_place() {
     assert!(!own.exists());
     assert_eq!(read_value(here.join(USAGE)), "incoming usage");
     assert!(!here.join("bot-workspaces/stale").exists());
-    // The copy's folders and market key are made private on restore.
+    // The copy's folders are made private on restore.
     #[cfg(unix)]
     {
         assert_eq!(mode(&here.join("bot-workspaces")), 0o700);
         assert_eq!(mode(&here.join("bot-workspaces/main")), 0o700);
-        assert_eq!(mode(&here.join(MARKET_KEY)), 0o600);
     }
     assert_eq!(
         fs::read_to_string(here.join("bot-workspaces/main/MEMORY.md")).unwrap(),
         "remember"
     );
-    assert_eq!(fs::read_to_string(here.join(MARKET_KEY)).unwrap(), "key");
     assert_eq!(fs::read_to_string(mine.join("plan.md")).unwrap(), "plan");
     assert_eq!(
         fs::read_to_string(here.join("space-keep/history/v")).unwrap(),
@@ -1814,18 +1801,12 @@ async fn protected_backup_omits_signins_by_default_and_resumes_over_chunk_bounda
     let dir = app_dir(&a).join(name);
     fs::create_dir_all(dir.join(WORKSPACES)).unwrap();
     let database = dir.join(FILES[0]);
-    Connection::open(&database).unwrap().execute_batch(
-        "CREATE TABLE market_state(key TEXT PRIMARY KEY,value TEXT NOT NULL);
-         INSERT INTO market_state VALUES ('token','private-market-session'), ('key','private-market-signing-data'), ('setting','keep');"
-    ).unwrap();
+    Connection::open(&database)
+        .unwrap()
+        .execute_batch("CREATE TABLE sample(key TEXT PRIMARY KEY,value TEXT NOT NULL); INSERT INTO sample VALUES ('setting','keep');")
+        .unwrap();
     let source = fs::read(&database).unwrap();
-    for path in [
-        CREDENTIALS,
-        "market.key",
-        "market.sqlite3",
-        "vault-items.bin",
-        "vault-items.key",
-    ] {
+    for path in [CREDENTIALS, "vault-items.bin", "vault-items.key"] {
         fs::write(dir.join(path), "sensitive material").unwrap();
     }
     let mut seed = 23u64;
@@ -1847,30 +1828,16 @@ async fn protected_backup_omits_signins_by_default_and_resumes_over_chunk_bounda
         2 * transfer::CHUNK as u64,
     )
     .unwrap();
-    for path in [
-        CREDENTIALS,
-        "market.key",
-        "market.sqlite3",
-        "vault-items.bin",
-        "vault-items.key",
-    ] {
+    for path in [CREDENTIALS, "vault-items.bin", "vault-items.key"] {
         assert!(!target.path().join(path).exists());
     }
     assert_eq!(fs::read(&database).unwrap(), source);
     let exported = target.path().join(FILES[0]);
-    let marker = b"private-market-";
-    assert!(source.windows(marker.len()).any(|s| s == marker));
-    assert!(!fs::read(&exported)
-        .unwrap()
-        .windows(marker.len())
-        .any(|s| s == marker));
     let copy = Connection::open(&exported).unwrap();
     let value: String = copy
-        .query_row(
-            "SELECT value FROM market_state WHERE key='setting'",
-            [],
-            |r| r.get(0),
-        )
+        .query_row("SELECT value FROM sample WHERE key='setting'", [], |r| {
+            r.get(0)
+        })
         .unwrap();
     assert_eq!(value, "keep");
     drop(copy);
@@ -2162,7 +2129,7 @@ fn import_waits_for_the_last_wal_reader_before_replacing_files() {
 fn import_refuses_malformed_optional_entries() {
     for name in [
         CREDENTIALS,
-        "market.key",
+        WORKSPACES_AT,
         WORKSPACES,
         SPACE_KEEP,
         WORK_ELSEWHERE,
@@ -2174,63 +2141,12 @@ fn import_refuses_malformed_optional_entries() {
         if name != WORKSPACES {
             fs::create_dir(staged.path().join(WORKSPACES)).unwrap();
         }
-        if matches!(name, CREDENTIALS | "market.key") {
+        if matches!(name, CREDENTIALS | WORKSPACES_AT) {
             fs::create_dir(staged.path().join(name)).unwrap();
         } else {
             fs::write(staged.path().join(name), "not a folder").unwrap();
         }
         assert!(validate_staged_backup(staged.path()).is_err(), "{name}");
-    }
-}
-
-#[test]
-fn live_import_never_replaces_the_running_market_or_its_signing_key() {
-    for fail_import in [false, true] {
-        let home = tempfile::tempdir().unwrap();
-        let staged = tempfile::tempdir().unwrap();
-        let a = live_test_app(home.path(), None);
-        let market = a.data_dir().join(FILES[1]);
-        fs::create_dir_all(market.parent().unwrap()).unwrap();
-        write_value(market.clone(), "local");
-        let writer = Connection::open(&market).unwrap();
-        let key = a.data_dir().join(MARKET_KEY);
-        fs::write(&key, b"local").unwrap();
-        let incoming = Connection::open(staged.path().join(FILES[0])).unwrap();
-        if fail_import {
-            incoming.execute("CREATE TABLE bots(id)", []).unwrap();
-            incoming
-                .pragma_update(None, "user_version", crate::schema::CURRENT)
-                .unwrap();
-        } else {
-            crate::init_db(&incoming).unwrap();
-        }
-        drop(incoming);
-        fs::create_dir(staged.path().join(WORKSPACES)).unwrap();
-        a.db()
-            .execute(
-                "INSERT INTO market_state(key,value) VALUES ('token','local')",
-                [],
-            )
-            .unwrap();
-        write_value(staged.path().join("market.sqlite3"), "incoming");
-        fs::write(staged.path().join("market.key"), b"incoming").unwrap();
-        let signins = validate_staged_backup(staged.path()).unwrap();
-        let result = import_staged_into_live_app(&a, staged.path(), signins, &app_dir(&a));
-        assert_eq!(result.is_err(), fail_import);
-        assert_eq!(fs::read(&key).unwrap(), b"local");
-        assert_eq!(
-            a.db()
-                .query_row(
-                    "SELECT value FROM market_state WHERE key='token'",
-                    [],
-                    |r| r.get::<_, String>(0)
-                )
-                .unwrap(),
-            "local"
-        );
-        assert_eq!(read_value(market.clone()), "local");
-        writer.execute("UPDATE t SET v='still live'", []).unwrap();
-        assert_eq!(read_value(market), "still live");
     }
 }
 

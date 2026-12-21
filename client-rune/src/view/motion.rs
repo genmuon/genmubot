@@ -847,29 +847,31 @@ mod tests {
     }
 
     #[test]
-    fn market_detail_moves_with_its_content_already_visible() {
+    fn market_sheet_page_moves_with_its_content_already_visible() {
         for reduced in [false, true] {
             let mut rt = chat_runtime(reduced);
-            rt.update(|s, _| crate::view::market::scenes::fixture_page(s, ""));
+            rt.update(|s, _| {
+                crate::view::market::sheet::open(s, crate::view::market::sheet::APPS);
+            });
             rt.frame(0.0);
             rt.settle_all();
             rt.frame(0.0);
             rt.update(|s, tx| {
-                crate::view::market::scenes::fixture_page(s, "detail");
+                crate::view::market::sheet::open(s, crate::view::market::sheet::ASSISTANTS);
                 tx.animated();
             });
             rt.frame(0.0);
             rt.frame(0.04);
-            let (during, opacity) = rt.presented("market-detail").unwrap();
+            let (during, opacity) = rt.presented("market-scroll-assistants").unwrap();
             assert_eq!(opacity, 1.0);
-            assert_eq!(rt.presented("market-detail-overview").unwrap().1, 1.0);
+            assert_eq!(rt.presented("starter-template-daily-brief").unwrap().1, 1.0);
             rt.settle_all();
             rt.frame(0.0);
-            let (end, _) = rt.presented("market-detail").unwrap();
+            let (end, _) = rt.presented("market-scroll-assistants").unwrap();
             if reduced {
                 assert_eq!(during, end);
             } else {
-                assert!(during[0] > end[0]);
+                assert!(during[1] > end[1]);
             }
         }
     }

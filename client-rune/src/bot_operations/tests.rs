@@ -158,7 +158,7 @@ fn untrusted_ids_and_invalid_choices_are_rejected_before_any_api_call() {
 }
 
 #[test]
-fn current_main_busy_market_and_special_guards_follow_react() {
+fn current_main_busy_and_special_guards_follow_react() {
     let main = json!({"id":"bot","main":true,"can_change_provider":true});
     let confirmed = BotAction::DeleteBot {
         bot: "bot".into(),
@@ -200,13 +200,6 @@ fn current_main_busy_market_and_special_guards_follow_react() {
         validate_bot(
             &BotAction::MakeMain { bot: "bot".into() },
             &json!({"members":[]})
-        )
-        .is_err()
-    );
-    assert!(
-        validate_bot(
-            &BotAction::MakeMain { bot: "bot".into() },
-            &json!({"market":{}})
         )
         .is_err()
     );
@@ -356,7 +349,7 @@ mod transport {
         }
     }
     fn bot() -> Value {
-        json!({"bot":{"id":"bot","name":"Fixture","provider":"codex","main":false,"special":null,"market":null,"can_change_provider":true}})
+        json!({"bot":{"id":"bot","name":"Fixture","provider":"codex","main":false,"special":null,"can_change_provider":true}})
     }
     fn detail() -> Step {
         Step::read("/bots/bot", bot())
