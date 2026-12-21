@@ -75,9 +75,10 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=../shared/packed.rs");
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    // The standalone installer also uses the packed Allo font on macOS.
+    packed::pack_cached("assets/fonts/Allo.ttf");
     if target_os != "macos" {
         for font in [
-            "assets/fonts/Allo.ttf",
             "assets/fonts/GenmuSerifSC.ttf",
             "assets/fonts/GenmuSerifJP.ttf",
             "assets/fonts/NotoSansSC.ttf",
