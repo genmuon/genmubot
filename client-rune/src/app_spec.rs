@@ -2,19 +2,33 @@
 use crate::{fixtures, view::bot_details::Tab};
 use crate::{model::State, view};
 use rune::{AppSpec, Tx};
+#[cfg(not(target_os = "macos"))]
 use std::sync::OnceLock;
 
+// Let macOS page in the original font tables on demand instead of retaining
+// both compressed bytes and a heap copy in every desktop process.
+#[cfg(target_os = "macos")]
+pub(crate) fn fonts() -> &'static [&'static [u8]] {
+    &[include_bytes!("../assets/fonts/Allo.ttf")]
+}
+
+#[cfg(target_os = "macos")]
+fn title_font_bytes(language: &str) -> &'static [u8] {
+    if matches!(language, "ja" | "zh-Hant") {
+        include_bytes!("../assets/fonts/GenmuSerifJP.ttf")
+    } else {
+        include_bytes!("../assets/fonts/GenmuSerifSC.ttf")
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
 /// Fonts common to all languages, inflated once for every window.
 pub(crate) fn fonts() -> &'static [&'static [u8]] {
     static FONTS: OnceLock<&'static [&'static [u8]]> = OnceLock::new();
     FONTS.get_or_init(|| {
         let packed: &[&[u8]] = &[
             include_bytes!(concat!(env!("OUT_DIR"), "/Allo.ttf")),
-            // A Mac draws Chinese and Japanese with its own PingFang and Hiragino Sans, which have every
-            // character these two do. An iPhone keeps them: Rune finds no PingFang there.
-            #[cfg(not(target_os = "macos"))]
             include_bytes!(concat!(env!("OUT_DIR"), "/NotoSansSC.ttf")),
-            #[cfg(not(target_os = "macos"))]
             include_bytes!(concat!(env!("OUT_DIR"), "/NotoSansJP.ttf")),
             // Android 13 and later draw emoji from a COLRv1 font Rune can't paint; the app brings Noto
             // Color Emoji's bitmap build instead.
@@ -34,6 +48,7 @@ pub(crate) fn fonts() -> &'static [&'static [u8]] {
 
 // The saved language is known only after AppSpec construction. Inflate the other
 // title face only if a later language switch needs it (see theme::titled).
+#[cfg(not(target_os = "macos"))]
 fn title_font_bytes(language: &str) -> &'static [u8] {
     static SC: OnceLock<Box<[u8]>> = OnceLock::new();
     static JP: OnceLock<Box<[u8]>> = OnceLock::new();

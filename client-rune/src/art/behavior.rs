@@ -164,29 +164,31 @@ impl Track {
         );
         self.glad_opacity.set(p.glad);
         self.float.set([0.0, p.float * unit]);
-        for (ear, offset) in self.ears.iter().zip(&self.ear_offsets) {
-            publish_rect(ear, offset, rect(p.scale[0], p.scale[1] * p.ear_scale));
-        }
-        for (index, (offset, opacity)) in self.zzz.iter().enumerate() {
-            let t = (now - index as f64 * 1.13).rem_euclid(3.4) / 3.4;
-            // bf-cat-zzz: the z's float in their own layer, outside the tilted head.
-            let t = rune::Easing::cubic(0.0, 0.0, 0.58, 1.0).eval(t as f32);
-            offset.set([9.0 * t * unit, -15.0 * t * unit]);
-            opacity.set(if p.zzz {
-                if t < 0.15 {
-                    t / 0.15 * 0.9
-                } else {
-                    0.9 * (1.0 - t) / 0.85
-                }
-            } else {
-                0.0
-            });
-        }
         self.turn
             .set((p.turn + if cat { 0.0 } else { p.gaze[0] * 0.8 }).to_radians());
         self.sway.set(p.sway.to_radians());
-        for (live, value) in self.ear_turn.iter().zip(p.ears) {
-            live.set(value.to_radians());
+        if cat {
+            for (ear, offset) in self.ears.iter().zip(&self.ear_offsets) {
+                publish_rect(ear, offset, rect(p.scale[0], p.scale[1] * p.ear_scale));
+            }
+            for (index, (offset, opacity)) in self.zzz.iter().enumerate() {
+                let t = (now - index as f64 * 1.13).rem_euclid(3.4) / 3.4;
+                // bf-cat-zzz: the z's float in their own layer, outside the tilted head.
+                let t = rune::Easing::cubic(0.0, 0.0, 0.58, 1.0).eval(t as f32);
+                offset.set([9.0 * t * unit, -15.0 * t * unit]);
+                opacity.set(if p.zzz {
+                    if t < 0.15 {
+                        t / 0.15 * 0.9
+                    } else {
+                        0.9 * (1.0 - t) / 0.85
+                    }
+                } else {
+                    0.0
+                });
+            }
+            for (live, value) in self.ear_turn.iter().zip(p.ears) {
+                live.set(value.to_radians());
+            }
         }
         self.sleeping.replace(p.zzz) != p.zzz
     }
@@ -285,15 +287,31 @@ impl Characters {
         follow: bool,
     ) -> Rc<Track> {
         let mut scene = self.scene.borrow_mut();
-        let count = scene.counts.entry(identity.into()).or_default();
-        *count += 1;
-        let key = format!("{identity}:{}", *count);
         let now = scene.clock;
         let generation = scene.generation;
-        let existed = scene.tracks.contains_key(&key);
-        let track = if let Some(track) = scene.tracks.get(&key) {
-            track.clone()
-        } else {
+        let mut key = format!("{identity}:1");
+        // Most faces (including historical messages) occur only once in a view.
+        // Allocate an occurrence counter only when two live trees need the same face.
+        if scene
+            .tracks
+            .get(&key)
+            .is_some_and(|t| t.seen.get() == generation)
+        {
+            let count = scene.counts.entry(identity.into()).or_insert(1);
+            *count += 1;
+            key = format!("{identity}:{}", *count);
+        }
+        let previous = scene.tracks.get(&key).cloned();
+        let existed = previous.is_some();
+        let track = previous.unwrap_or_else(|| {
+            // Virtual rows remount without begin_view. The mounted element owns a
+            // strong reference, including in detached windows. Reap expired rows
+            // in batches rather than visiting the whole registry on every scroll.
+            if scene.serial.is_multiple_of(32) {
+                scene
+                    .tracks
+                    .retain(|_, t| Rc::strong_count(t) > 1 || t.seen.get() != generation);
+            }
             scene.serial += 1;
             let track = Rc::new(Track::new(
                 format!("character-{}", scene.serial),
@@ -305,7 +323,7 @@ impl Characters {
             ));
             scene.tracks.insert(key, track.clone());
             track
-        };
+        });
         track.seen.set(generation);
         let old = track.activity.replace(activity);
         if track.busy.replace(activity.busy) && !activity.busy {
@@ -675,6 +693,26 @@ mod tests {
             .unwrap()
             .1
             .clone()
+    }
+
+    #[test]
+    fn virtual_rows_release_faces_without_rebuilding_the_workbench() {
+        let characters = Characters::default();
+        characters.begin_view();
+        let face = |id: &str| characters.track(id, "bot", 20.0, Activity::default(), false);
+        let pinned = face("pinned");
+        let second = face("pinned");
+        assert_ne!(pinned.key, second.key);
+        for i in 0..512 {
+            drop(face(&format!("message:{i}")));
+        }
+        let scene = characters.scene.borrow();
+        assert!(scene.tracks.len() <= 34);
+        assert_eq!(scene.counts.len(), 1);
+        drop(scene);
+        characters.begin_view();
+        assert!(Rc::ptr_eq(&pinned, &face("pinned")));
+        assert!(Rc::ptr_eq(&second, &face("pinned")));
     }
 
     #[test]

@@ -570,9 +570,10 @@ pub(super) fn chat(
         let mut messages = super::virtual_column();
         if s.chat_away {
             // Keep the initial bottom-pinned mount budgeted. While reading history,
-            // refill a short margin in one pass to bound the work per scroll.
+            // leave room for the refill trigger before the visible edge. Rune
+            // reserves 5% of the viewport between the two thresholds.
             messages = messages
-                .virtual_overscan(0.05, 0.025)
+                .virtual_overscan(0.14, 0.08)
                 .virtual_fill(rune::VirtualFill::Eager);
         }
         scroll = scroll.child(

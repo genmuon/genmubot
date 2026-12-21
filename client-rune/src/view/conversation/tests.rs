@@ -45,6 +45,14 @@ fn scrolling_long_history_reuses_the_window_and_keeps_the_viewport_filled() {
     let (last, _) = rt.state.chat_anchor.as_ref().unwrap();
     assert_ne!(last, &first);
     assert!(rt.find(last).is_some());
+    let last = last.clone();
+    for _ in 0..24 {
+        rt.wheel(x, y, -step);
+        rt.frame(1.0 / 120.0);
+        let anchor = &rt.state.chat_anchor.as_ref().unwrap().0;
+        assert!(rt.find(anchor).is_some());
+    }
+    assert_ne!(rt.state.chat_anchor.as_ref().unwrap().0, last);
 }
 
 #[test]
