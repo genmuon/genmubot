@@ -971,12 +971,12 @@ fn tools_menu_exposes_edit_and_regenerate_for_latest_turn_only() {
             ..State::default()
         };
         s.retry_sources.insert("t2".into(), text_only.clone());
-        s
+        Box::new(s)
     };
 
-    let render_menu = |s: State| -> Box<Runtime<State>> {
+    let render_menu = |s: Box<State>| -> Box<Runtime<State>> {
         let mut rt = Box::new(Runtime::new(
-            s,
+            *s,
             |s, _| {
                 let k = crate::theme::kit(false);
                 tools_menu(s, &k).map(|m| m.build(&k)).unwrap_or_else(col)

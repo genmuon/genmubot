@@ -1690,14 +1690,19 @@ mod tests {
                 .find(|el| el.text.as_deref() == Some(words))
                 .expect(words)
                 .rect;
+            let spatial = rt.spatial_nodes();
             rt.instances
                 .iter()
+                .filter(|inst| inst.kind() == Some(rune::render::Kind::Glyph))
                 .filter(|inst| {
+                    // Scroll contents use local coordinates, while element bounds are in the window.
+                    let [dx, dy] = spatial
+                        .get(usize::from(inst.spatial_id()))
+                        .map_or([0.0; 2], |node| node.offset);
                     let [x, y, w, h] = inst.rect;
-                    let cx = x + w * 0.5;
-                    let cy = y + h * 0.5;
-                    inst.params[1] == rune::render::KIND_GLYPH
-                        && (rect[0]..=rect[0] + rect[2]).contains(&cx)
+                    let cx = x + dx + w * 0.5;
+                    let cy = y + dy + h * 0.5;
+                    (rect[0]..=rect[0] + rect[2]).contains(&cx)
                         && (rect[1]..=rect[1] + rect[3]).contains(&cy)
                 })
                 .map(|inst| {
@@ -1705,7 +1710,8 @@ mod tests {
                     let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
                     a * (1.0 - luma)
                 })
-                .fold(0.0f32, f32::max)
+                .reduce(f32::max)
+                .unwrap_or_else(|| panic!("missing glyphs for {words} at {rect:?}"))
         };
         let enabled_shared = glyph_ink_strength(&rt, "启用态共享描述");
         let disabled_shared = glyph_ink_strength(&rt, "停用态共享描述");

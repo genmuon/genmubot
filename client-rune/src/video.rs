@@ -924,7 +924,7 @@ mod tests {
                 queue.submit([encoder.finish()]);
                 let bytes = target.read(device);
                 assert_eq!(bytes.len(), 8 * 8 * 4);
-                for (i, pixel) in bytes.chunks_exact(4).enumerate() {
+                for (i, pixel) in bytes.as_chunks::<4>().0.iter().enumerate() {
                     if (1..7).contains(&(i % 8)) && (1..7).contains(&(i / 8)) {
                         for (actual, want) in pixel.iter().zip(expected) {
                             assert!(
@@ -934,7 +934,7 @@ mod tests {
                         }
                         assert_eq!(pixel[3], 255);
                     } else {
-                        assert_eq!(pixel, [0; 4]);
+                        assert_eq!(*pixel, [0; 4]);
                     }
                 }
             }

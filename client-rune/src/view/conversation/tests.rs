@@ -604,41 +604,45 @@ mod conversation_properties {
     }
 }
 
-#[test]
-fn empty_chat_renders_starters_and_hint_for_bots_and_rooms_only() {
+fn render_empty_chat(s: State) -> rune::Runtime<State> {
     use rune::{Env, Runtime};
 
-    let render = |s: State| {
-        let mut rt = Runtime::new(
-            s,
-            |s, _| {
-                let k = crate::theme::kit(false);
-                chat(s, &k, false, 960.0, 720.0, 260.0).w_full().h_full()
-            },
-            (960.0, 720.0),
-            Env::new(false, 1.0),
-        );
-        rt.frame(0.0);
-        rt
-    };
-    let help = |rt: &Runtime<State>, key: &str| {
-        rt.elements()
-            .into_iter()
-            .find(|element| element.key.as_deref() == Some(key))
-            .and_then(|element| element.help)
-    };
+    let mut rt = Runtime::new(
+        s,
+        |s, _| {
+            let k = crate::theme::kit(false);
+            chat(s, &k, false, 960.0, 720.0, 260.0).w_full().h_full()
+        },
+        (960.0, 720.0),
+        Env::new(false, 1.0),
+    );
+    rt.frame(0.0);
+    rt
+}
 
+fn starter_help(rt: &rune::Runtime<State>, key: &str) -> Option<String> {
+    rt.elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some(key))
+        .and_then(|element| element.help)
+}
+
+#[test]
+fn unconfigured_bot_starter_opens_providers() {
     let mut fresh = unconfigured_main_bot();
     fresh.messages.clear();
-    let mut rt = render(fresh);
+    let mut rt = render_empty_chat(fresh);
     let (x, y) = rt.find("starter-open-providers").unwrap();
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
     rt.frame(0.0);
     assert_eq!(rt.state.edits["providers-open"].text, "codex");
+}
 
+#[test]
+fn empty_bot_chat_starters_send_immediately_and_show_the_desktop_shortcut() {
     // A starter is a complete, independent request.
-    let mut bot_rt = render(State {
+    let mut bot_rt = render_empty_chat(State {
         ready: true,
         backend_session: Some(1),
         bots: vec![json!({"id": "b1", "name": "小助手"})],
@@ -650,7 +654,7 @@ fn empty_chat_renders_starters_and_hint_for_bots_and_rooms_only() {
         assert!(bot_rt.find(&format!("empty-starter-{i}")).is_some());
     }
     assert!(bot_rt.find("chat-empty-hint").is_some());
-    assert_eq!(help(&bot_rt, "empty-starter-0"), None);
+    assert_eq!(starter_help(&bot_rt, "empty-starter-0"), None);
     let (x, y) = bot_rt.find("empty-starter-0").unwrap();
     bot_rt.pointer_down(x, y);
     bot_rt.pointer_up(x, y);
@@ -664,9 +668,25 @@ fn empty_chat_renders_starters_and_hint_for_bots_and_rooms_only() {
             .any(|a| matches!(a, Action::Send { sent, .. } if sent == &tr("梳理今天的待办和日程")))
     );
 
+    // Desktop hint uses Cmd+K on macOS and Ctrl+K elsewhere.
+    let hint_text = bot_rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("chat-empty-hint"))
+        .and_then(|e| e.text)
+        .unwrap();
+    if cfg!(target_os = "macos") {
+        assert!(hint_text.contains("Cmd+K"), "{hint_text}");
+    } else {
+        assert!(hint_text.contains("Ctrl+K"), "{hint_text}");
+    }
+}
+
+#[test]
+fn empty_room_starters_wait_in_the_draft() {
     // Room shows 3 room-specific starter chips. They name no topic, and a room message
     // without an @mention wakes every member, so a chip waits in the draft instead.
-    let mut room_rt = render(State {
+    let mut room_rt = render_empty_chat(State {
         ready: true,
         backend_session: Some(1),
         bots: vec![json!({"id": "r1", "name": "项目群", "members": ["b1", "b2"]})],
@@ -677,7 +697,7 @@ fn empty_chat_renders_starters_and_hint_for_bots_and_rooms_only() {
         assert!(room_rt.find(&format!("empty-starter-{i}")).is_some());
         // Hovering one says so before it is pressed.
         assert_eq!(
-            help(&room_rt, &format!("empty-starter-{i}")),
+            starter_help(&room_rt, &format!("empty-starter-{i}")),
             Some(tr("点一下放进输入框，补上话题再发"))
         );
     }
@@ -693,9 +713,12 @@ fn empty_chat_renders_starters_and_hint_for_bots_and_rooms_only() {
     assert_eq!(draft.text, chip);
     assert_eq!((draft.anchor, draft.focus), (chip.len(), chip.len()));
     assert!(draft.focused);
+}
 
+#[test]
+fn cat_hides_generic_empty_chat_starters() {
     // Cat hides generic empty-chat starters.
-    let cat_rt = render(State {
+    let cat_rt = render_empty_chat(State {
         ready: true,
         bots: vec![json!({"id": "cat", "name": "小猫", "special": "cat"})],
         selected: Some("cat".into()),
@@ -703,9 +726,12 @@ fn empty_chat_renders_starters_and_hint_for_bots_and_rooms_only() {
     });
     assert!(cat_rt.find("chat-empty-starters").is_none());
     assert!(cat_rt.find("chat-empty-hint").is_none());
+}
 
+#[test]
+fn archived_chat_hides_starters_and_shortcuts() {
     // Archived read-only tab hides starters and shortcut hint.
-    let archived_rt = render(State {
+    let archived_rt = render_empty_chat(State {
         ready: true,
         bots: vec![json!({"id": "b1", "name": "小助手"})],
         selected: Some("b1".into()),
@@ -715,6 +741,11 @@ fn empty_chat_renders_starters_and_hint_for_bots_and_rooms_only() {
     });
     assert!(archived_rt.find("chat-empty-starters").is_none());
     assert!(archived_rt.find("chat-empty-hint").is_none());
+}
+
+#[test]
+fn narrow_chat_shows_starters_without_keyboard_shortcuts() {
+    use rune::{Env, Runtime};
 
     // Narrow/mobile layout keeps starter chips but hides keyboard shortcut hint.
     let mut narrow_rt = Runtime::new(
@@ -734,19 +765,6 @@ fn empty_chat_renders_starters_and_hint_for_bots_and_rooms_only() {
     narrow_rt.frame(0.0);
     assert!(narrow_rt.find("chat-empty-starters").is_some());
     assert!(narrow_rt.find("chat-empty-hint").is_none());
-
-    // Desktop hint uses Cmd+K on macOS and Ctrl+K elsewhere.
-    let hint_text = bot_rt
-        .elements()
-        .into_iter()
-        .find(|e| e.key.as_deref() == Some("chat-empty-hint"))
-        .and_then(|e| e.text)
-        .unwrap();
-    if cfg!(target_os = "macos") {
-        assert!(hint_text.contains("Cmd+K"), "{hint_text}");
-    } else {
-        assert!(hint_text.contains("Ctrl+K"), "{hint_text}");
-    }
 }
 
 fn sends(s: &State) -> bool {

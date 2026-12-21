@@ -880,6 +880,13 @@ fn switching_away_mid_conversion_keeps_the_unconfirmed_japanese_text() {
 
 #[test]
 fn in_a_team_bot_others_messages_carry_their_names_and_only_admins_reach_its_settings() {
+    // Keep each phase's runtimes in a separate stack frame in debug builds.
+    let s = check_team_chat_authors_and_stop_controls();
+    let s = check_team_member_menus(s);
+    check_team_admin_menus(s);
+}
+
+fn check_team_chat_authors_and_stop_controls() -> State {
     let rt = open_rt((1180.0, 860.0), fixtures::team_shared_chat);
     let texts: Vec<String> = all_texts(&rt);
     assert_eq!(
@@ -902,7 +909,10 @@ fn in_a_team_bot_others_messages_carry_their_names_and_only_admins_reach_its_set
     s.thinking = vec![("t1".into(), "fixture-main".into(), String::new())];
     let rt = runtime(s, (1180.0, 860.0));
     assert!(rt.has("stop"));
-    let mut s = rt.state;
+    rt.state
+}
+
+fn check_team_member_menus(mut s: State) -> State {
     s.bots[0]["team"]["role"] = json!("member");
     s.running = false;
     s.thinking.clear();
@@ -926,7 +936,10 @@ fn in_a_team_bot_others_messages_carry_their_names_and_only_admins_reach_its_set
     super::bot_menu::open(&mut s, "fixture-main");
     assert!(s.bot_details.bot.is_none());
     assert_ne!(s.panel.as_deref(), Some("bot-menu"));
-    // An admin manages it.
+    s
+}
+
+fn check_team_admin_menus(mut s: State) {
     s.bots[0]["team"]["role"] = json!("admin");
     assert!(!s.chat_only());
     super::bot_menu::open(&mut s, "fixture-main");

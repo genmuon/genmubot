@@ -9,7 +9,7 @@ publish = false
 [dependencies]
 genmubot-client-core = { path = "../client-core" }
 genmubot-rune = { path = "../client-rune" }
-rune = { git = "https://github.com/genmuon/rune", rev = "f92ca888b0acbded6253fa36a20decc91d948228", features = ["native-file-dialog"] }
+rune = { git = "https://github.com/genmuon/rune", rev = "89375d0b0166334f34139241952fcda961fff026", features = ["native-file-dialog"] }
 serde_json = "1"
 
 [workspace]
