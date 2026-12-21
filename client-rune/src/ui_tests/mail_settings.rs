@@ -2193,3 +2193,70 @@ fn an_isolated_mac_keeps_a_draft_when_the_bots_native_cli_model_cannot_run() {
     });
     assert!(!rt.state.node_model_unavailable("alpha"));
 }
+
+#[test]
+fn vault_mail_uses_one_responsive_editor_for_both_servers() {
+    for width in [390.0, 1280.0] {
+        let mut rt = open_rt((width, 844.), fixtures::personal_vault);
+        rt.tap_key("company-vault-add");
+        assert!(rt.has("vault-new-imap"));
+        rt.tap_key("vault-new-imap");
+        assert_eq!(rt.edit("vault-private-in_port"), "993");
+        assert_eq!(rt.edit("vault-private-out_port"), "465");
+        for (host, port) in [("in_host", "in_port"), ("out_host", "out_port")] {
+            let [x, y, w, _] = rect(&rt, &format!("vault-private-{host}"));
+            let [px, py, pw, _] = rect(&rt, &format!("vault-private-{port}"));
+            assert!(x >= 0. && x + w <= px && px + pw <= width && (y - py).abs() < 1.);
+        }
+        assert!(rt.state.edits["vault-private-password"].is_secure());
+        rt.tap_key("company-vault-cancel");
+        assert!(
+            rt.state
+                .edits
+                .keys()
+                .all(|key| !key.starts_with("vault-private-"))
+        );
+    }
+}
+
+#[test]
+fn vault_template_edits_send_only_changed_fields_and_discard_revealed_values() {
+    use crate::view::vault;
+    let mut rt = open_rt((1120., 900.), fixtures::personal_vault);
+    let id = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    rt.upd(|s| {
+        vault::answered(
+            s,
+            vault::PERSONAL_PATH,
+            Ok(json!({"items":[
+                {"kind":"key","template":"imap","id":id,"title":"MAIL"}
+            ]})),
+        );
+    });
+    rt.clicks(&["vault-categories", "vault-category-imap"]);
+    rt.tap_key(&format!("company-vault-edit-{id}"));
+    assert_eq!(rt.edit("vault-private-out_port"), "");
+    rt.tap_key("vault-view");
+    let Some(Action::ReadVaultItem { path, ticket }) = last_act(&rt) else {
+        panic!("detail request")
+    };
+    let (path, ticket) = (path.clone(), ticket.clone());
+    rt.upd(|s| {
+        assert!(vault::detail_answered(s,&path,&ticket, Ok(json!({"item":{
+            "id":id,"kind":"key","template":"imap","fields":{"password":"fixture-only","out_port":"587"}
+        }}))));
+        assert!(s.edits["vault-read-password"].is_secure());
+        assert!(!s.panel_cache[vault::PERSONAL_PATH].to_string().contains("fixture-only"));
+    });
+    assert!(rt.has("vault-copy-password") && rt.has("vault-copy-out_port"));
+    rt.tap_key("vault-view");
+    assert!(!rt.state.edits.contains_key("vault-read-password"));
+    rt.clicks(&[
+        "vault-remove-user",
+        "vault-remove-user",
+        "vault-remove-out_host",
+    ]);
+    set_ed(&mut rt, "vault-private-in_host", "mail.example.invalid");
+    rt.tap_key("company-vault-save");
+    rt.team_put(&path, json!({"kind":"key","title":"MAIL","template":"imap","fields":{"in_host":"mail.example.invalid","out_host":""}}));
+}
