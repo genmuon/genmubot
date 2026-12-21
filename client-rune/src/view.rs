@@ -536,13 +536,9 @@ pub fn window_key(s: &mut State, event: &rune::KeyEvent, tx: &mut rune::Tx) -> b
         }
         return true;
     }
-    if s.panel.is_none()
+    s.panel.is_none()
         && s.stage.open.is_none()
         && (bot_details::step_back_side(s, tx) || chat_side::escape_overlay(s))
-    {
-        return true;
-    }
-    false
 }
 
 pub fn open_link(s: &mut State, url: &str) {
