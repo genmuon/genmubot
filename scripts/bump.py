@@ -29,7 +29,7 @@ LOCKS = [
 PLISTS = ["helper/macos/Info.plist"]
 PLIST_KEYS = ("CFBundleShortVersionString", "CFBundleVersion")
 LANGUAGES = tuple("de en es fr id it ja ko nl pl pt ru tr zh zh-Hant".split())
-KINDS = ("notice", "feature", "improvement", "fix")
+KINDS = ("feature", "improvement")
 
 
 def version_fields(version):

@@ -105,7 +105,7 @@ mod tests {
             for line in lines.as_array().unwrap() {
                 let kind = line.get("kind").and_then(Value::as_str);
                 assert!(
-                    matches!(kind, Some("notice" | "feature" | "improvement" | "fix")),
+                    matches!(kind, Some("feature" | "improvement")),
                     "{version} invalid kind {kind:?}"
                 );
                 assert!(

@@ -348,7 +348,7 @@
       "tr": "Masaüstü yer imleri: Hesap menüsünü açmak için yer imleri çubuğundaki avatarınıza tıklayın. Benzer yer imlerini tek simge altında da gruplayabilirsiniz."
     },
     {
-      "kind": "fix",
+      "kind": "improvement",
       "zh": "启动画面：检查更新和连接工作台时保持同一画面，减少反复切换。",
       "en": "Startup: The same screen stays in view while Genmubot checks for updates and connects to your workbench.",
       "ja": "起動画面：アップデートの確認からワークベンチへの接続まで同じ画面を表示し、画面の切り替えを減らしました。",
@@ -364,45 +364,9 @@
       "pt": "Inicialização: A tela permanece a mesma enquanto o Genmubot procura atualizações e se conecta à bancada de trabalho.",
       "ru": "Запуск: Пока Genmubot проверяет наличие обновлений и подключается к рабочей панели, на экране остаётся одно и то же окно.",
       "tr": "Başlangıç: Genmubot güncellemeleri denetlerken ve çalışma tezgâhına bağlanırken aynı ekran açık kalır."
-    },
-    {
-      "kind": "notice",
-      "zh": "个人版使用统计：开启后，统计数据会包含回复耗时等信息。可在「通用」的「高级设置」里关闭「发送使用统计」。",
-      "en": "Personal Edition: Usage statistics now include response times when enabled. To opt out, open General, then Advanced settings, and turn off “Send usage statistics”.",
-      "ja": "個人版の利用統計：送信を有効にすると、返信にかかった時間なども統計に含まれます。「一般」の「詳細設定」で「利用状況の統計を送信」をオフにできます。",
-      "zh-Hant": "個人版使用統計：開啟後，統計資料會包含回覆所需時間等資訊。你可以在「一般」的「進階設定」中關閉「傳送使用統計」。",
-      "de": "Einzelversion: Bei aktivierter Statistik werden jetzt auch Antwortzeiten erfasst. Unter „Allgemein“ findest du „Erweiterte Einstellungen“. Dort kannst du „Nutzungsstatistiken senden“ ausschalten.",
-      "es": "Estadísticas de uso personal: Si activas el envío de estadísticas, ahora se incluyen datos como los tiempos de respuesta. Para desactivar «Enviar estadísticas de uso», abre «Configuración avanzada» en «General».",
-      "fr": "Version individuelle : Si vous partagez vos statistiques, elles incluent désormais les temps de réponse. Dans « Général », ouvrez « Paramètres avancés » pour désactiver « Envoyer les statistiques d’utilisation ».",
-      "id": "Statistik penggunaan pribadi: Jika pengiriman statistik aktif, data kini mencakup waktu respons. Untuk menonaktifkan “Kirim statistik penggunaan”, buka “Pengaturan lanjutan” di bagian “Umum”.",
-      "it": "Statistiche di utilizzo personale: Se l’invio è attivo, le statistiche ora includono anche i tempi di risposta. Puoi disattivare «Invia statistiche di utilizzo» in «Generali», nella sezione «Impostazioni avanzate».",
-      "ko": "개인용 사용 통계: 통계를 보내도록 설정하면 답변에 걸린 시간 등의 정보가 포함됩니다. ‘일반’의 ‘고급 설정’에서 ‘사용 통계 보내기’를 끌 수 있습니다.",
-      "nl": "Persoonlijke versie: Als je statistieken deelt, bevatten ze nu ook responstijden. Je kunt ‘Gebruiksstatistieken verzenden’ uitschakelen in ‘Geavanceerde instellingen’ onder ‘Algemeen’.",
-      "pl": "Statystyki w wersji osobistej: Jeśli wysyłasz statystyki, obejmują one teraz także czas odpowiedzi. W sekcji „Ogólne” otwórz „Ustawienia zaawansowane”, aby wyłączyć opcję „Wysyłaj statystyki użytkowania”.",
-      "pt": "Estatísticas de uso pessoal: Com o envio ativado, as estatísticas passam a incluir dados como o tempo de resposta. Para desativar “Enviar estatísticas de uso”, abra “Configurações avançadas” em “Geral”.",
-      "ru": "Статистика в личной версии: Если вы отправляете статистику, теперь она включает и время ответа. Чтобы отключить «Отправлять статистику использования», откройте «Расширенные настройки» в разделе «Общие».",
-      "tr": "Kişisel sürümde kullanım istatistikleri: İstatistik gönderimi açıksa artık yanıt süreleri de gönderilir. “Genel” altındaki “Gelişmiş ayarlar” bölümünde “Kullanım istatistiklerini gönder” seçeneğini kapatabilirsiniz."
     }
   ],
   "1.0.12": [
-    {
-      "kind": "notice",
-      "zh": "旧回复中的卡片：如果卡片前还有一段文字或另一张卡片，升级后可能无法自动恢复之前填写的内容。已固定的副本仍会保留。",
-      "en": "Cards in older replies: If a card followed a paragraph or another card, your entries may not reappear automatically after the update. Pinned copies are preserved.",
-      "ja": "以前の返信にあるカード：カードの前に文章や別のカードがある場合、アップデート後に入力内容が自動で復元されないことがあります。固定したコピーは残ります。",
-      "zh-Hant": "舊回覆中的卡片：如果卡片前還有一段文字或另一張卡片，升級後可能無法自動還原先前填寫的內容。已釘選的副本仍會保留。",
-      "ko": "이전 답변의 카드: 카드 앞에 문단이나 다른 카드가 있으면 업데이트 후 입력한 내용이 자동으로 복원되지 않을 수 있습니다. 고정한 사본은 그대로 남습니다.",
-      "de": "Karten in älteren Antworten: Steht vor einer Karte ein Absatz oder eine andere Karte, werden Ihre Eingaben nach dem Update möglicherweise nicht automatisch wiederhergestellt. Angeheftete Kopien bleiben erhalten.",
-      "fr": "Cartes des anciennes réponses : si un paragraphe ou une autre carte précède une carte, les valeurs saisies peuvent ne pas réapparaître automatiquement après la mise à jour. Les copies épinglées sont conservées.",
-      "es": "Tarjetas de respuestas anteriores: si la tarjeta aparece después de un párrafo o de otra tarjeta, es posible que los datos introducidos no se restauren automáticamente tras la actualización. Se conservan las copias fijadas.",
-      "it": "Schede nelle risposte precedenti: se la scheda è preceduta da un paragrafo o da un’altra scheda, i dati inseriti potrebbero non essere ripristinati automaticamente dopo l’aggiornamento. Le copie fissate vengono conservate.",
-      "pt": "Cartões em respostas anteriores: se o cartão vier depois de um parágrafo ou de outro cartão, os dados preenchidos talvez não sejam restaurados automaticamente após a atualização. As cópias fixadas são mantidas.",
-      "nl": "Kaarten in eerdere antwoorden: als er een alinea of een andere kaart aan voorafgaat, komen de ingevulde gegevens na de update mogelijk niet automatisch terug. Vastgemaakte kopieën blijven behouden.",
-      "pl": "Karty w starszych odpowiedziach: jeśli kartę poprzedza akapit lub inna karta, po aktualizacji wpisane dane mogą nie zostać automatycznie przywrócone. Przypięte kopie pozostaną dostępne.",
-      "ru": "Карточки в старых ответах: если перед карточкой был абзац текста или другая карточка, после обновления введённые данные могут не восстановиться автоматически. Закреплённые копии сохранятся.",
-      "tr": "Eski yanıtlardaki kartlar: Karttan önce bir paragraf veya başka bir kart varsa girdiğiniz bilgiler güncellemeden sonra otomatik olarak geri yüklenmeyebilir. Sabitlediğiniz kopyalar korunur.",
-      "id": "Kartu di balasan lama: Jika ada paragraf atau kartu lain sebelumnya, isian kartu mungkin tidak pulih secara otomatis setelah pembaruan. Salinan yang disematkan tetap tersimpan."
-    },
     {
       "kind": "feature",
       "zh": "更新说明：每个版本先列出重点摘要，再按类别展示各项改动。点击「查看完整更新日志」可浏览历次更新。",
@@ -476,7 +440,7 @@
       "id": "Pratinjau kartu: Bilah samping, notifikasi, dan saluran terhubung seperti Telegram menampilkan isi kartu sebagai teks dengan nilai asli dari balasan."
     },
     {
-      "kind": "fix",
+      "kind": "improvement",
       "zh": "卡片计算：修复了拖动滑块时计算结果意外取整的问题。例如，选择 3.2 时，对应数值不再显示为 3。",
       "en": "Card calculations: Fixed a rounding error in values linked to sliders. For example, selecting 3.2 could display 3 on the card.",
       "ja": "カードの計算結果：スライダーで 3.2 を選んでもカードに 3 と表示されるなど、連動する数値が意図せず整数に丸められる問題を修正しました。",
@@ -604,7 +568,7 @@
       "id": "Pratinjau markah widget desktop: arahkan kursor ke markah widget desktop untuk menampilkan judulnya; saat pengaturan sistem “Kurangi Gerakan” aktif, markah langsung terbuka tanpa animasi."
     },
     {
-      "kind": "fix",
+      "kind": "improvement",
       "zh": "已删消息上下文清理：修复了删除消息后，该消息仍可能被带入后续任务的问题。",
       "en": "Deleted message context cleanup: Fixed an issue where deleted messages could still be carried into subsequent tasks.",
       "ja": "削除済みメッセージの除外：メッセージを削除した後も、その内容が後続のタスクに引き継がれる場合がある問題を修正しました。",
@@ -622,7 +586,7 @@
       "id": "Pembersihan konteks pesan terhapus: memperbaiki masalah ketika pesan yang telah dihapus masih dapat terbawa ke tugas berikutnya."
     },
     {
-      "kind": "fix",
+      "kind": "improvement",
       "zh": "本地会话续写（开发者模式）：修复了调用本机 Claude Code 时，编辑或重新生成上一条消息后无法延续原对话的问题。",
       "en": "Local session continuation (Developer mode): Fixed an issue with local Claude Code where editing or regenerating the last message prevented continuing the original conversation.",
       "ja": "ローカル会話の継続（開発者モード）：ローカルの Claude Code 利用時、直前のメッセージを編集または再生成すると元の会話を続けられなくなる問題を修正しました。",
@@ -640,7 +604,7 @@
       "id": "Kelanjutan sesi lokal (Mode pengembang): memperbaiki masalah saat memanggil Claude Code lokal yang membuat percakapan awal tidak dapat dilanjutkan setelah menyunting atau membuat ulang pesan terakhir."
     },
     {
-      "kind": "fix",
+      "kind": "improvement",
       "zh": "克隆仓库持久访问（开发者模式）：修复了关闭个人 Bot 对话标签页后，此前从 GitHub 克隆的仓库无法继续访问的问题。",
       "en": "Persistent cloned repository access (Developer mode): Fixed an issue where closing a Personal Bot chat tab prevented continued access to repositories previously cloned from GitHub.",
       "ja": "クローン先の保持（開発者モード）：個人 Bot の会話タブを閉じた後、以前 GitHub からクローンしたリポジトリに引き続きアクセスできなくなる問題を修正しました。",
@@ -659,24 +623,6 @@
     }
   ],
   "1.0.10": [
-    {
-      "kind": "notice",
-      "zh": "备份密码保管提醒：导出工作台备份现需设置至少 12 位加密密码（默认不包含保险箱与连接器登录凭据）。密码仅由你本人持有、遗失后无法恢复，请单独妥善保管；旧版 .tar.gz 备份仍可正常导入。",
-      "en": "Backup password reminder: Exporting a Workbench backup now requires an encryption password of at least 12 characters (Vault and connector credentials are excluded by default). Only you hold this password and it cannot be recovered if lost, so store it separately; legacy .tar.gz backups can still be imported.",
-      "ja": "バックアップ用パスワード保管のお願い：ワークベンチのバックアップ書き出しには 12 文字以上の暗号化パスワードが必要になりました（既定では保管庫とコネクターの認証情報は含まれません）。パスワードはご本人のみが保有し紛失時は復元できないため、別途大切に保管してください。旧形式の .tar.gz も引き続き読み込めます。",
-      "zh-Hant": "備份密碼保管提醒：匯出工作台備份現需設定至少 12 位加密密碼（預設不包含保險箱與連接器登入憑證）。密碼僅由你本人持有、遺失後無法復原，請單獨妥善保管；舊版 .tar.gz 備份仍可正常匯入。",
-      "ko": "백업 비밀번호 보관 안내: 워크벤치 백업을 내보낼 때 최소 12자 이상의 암호화 비밀번호를 설정해야 합니다(보관함 및 커넥터 로그인 자격 증명은 기본 제외). 비밀번호는 본인만 보유하며 분실 시 복구할 수 없으므로 별도로 안전하게 보관하세요. 기존 .tar.gz 백업도 정상적으로 가져올 수 있습니다.",
-      "de": "Hinweis zum Sicherungspasswort: Für den Export einer Werkbank-Sicherung ist jetzt ein Verschlüsselungspasswort mit mindestens 12 Zeichen erforderlich (Tresor und Konnektor-Zugangsdaten sind standardmäßig ausgenommen). Das Passwort ist nur dir bekannt und kann bei Verlust nicht wiederhergestellt werden – bewahre es separat auf; ältere .tar.gz-Sicherungen lassen sich weiterhin importieren.",
-      "fr": "Rappel sur le mot de passe de sauvegarde : l’export d’une sauvegarde de l’Atelier exige désormais un mot de passe de chiffrement d’au moins 12 caractères (le Coffre et les identifiants des connecteurs sont exclus par défaut). Vous seul détenez ce mot de passe et il est irrécupérable en cas de perte : conservez-le séparément. Les anciennes sauvegardes .tar.gz restent importables.",
-      "es": "Recordatorio sobre la contraseña de respaldo: exportar una copia del Banco de trabajo requiere ahora una contraseña de cifrado de al menos 12 caracteres (la Bóveda y las credenciales de los conectores se excluyen por defecto). Solo tú posees esta contraseña y no puede recuperarse si se pierde, así que guárdala por separado; las copias antiguas .tar.gz aún pueden importarse.",
-      "it": "Promemoria sulla password di backup: l’esportazione di un backup del Banco di lavoro richiede ora una password di crittografia di almeno 12 caratteri (Cassaforte e credenziali dei connettori sono escluse per impostazione predefinita). La password è solo in tuo possesso e non può essere recuperata in caso di smarrimento: conservala separatamente. I precedenti backup .tar.gz restano importabili.",
-      "pt": "Lembrete sobre a senha de backup: exportar um backup da Bancada de trabalho agora exige uma senha de criptografia com pelo menos 12 caracteres (o Cofre e as credenciais dos conectores ficam excluídos por padrão). Somente você possui essa senha e ela não pode ser recuperada em caso de perda — guarde-a separadamente; backups antigos em .tar.gz continuam podendo ser importados.",
-      "nl": "Herinnering voor back-upwachtwoord: het exporteren van een Werkbank-back-up vereist nu een versleutelingswachtwoord van minimaal 12 tekens (Kluis en inloggegevens van connectoren zijn standaard uitgesloten). Alleen jij beschikt over dit wachtwoord en bij verlies is herstel onmogelijk; bewaar het dus apart. Oudere .tar.gz-back-ups kunnen nog steeds worden geïmporteerd.",
-      "pl": "Przypomnienie o haśle do kopii zapasowej: eksport kopii zapasowej Pulpitu roboczego wymaga teraz hasła szyfrowania o długości co najmniej 12 znaków (Sejf i dane logowania konektorów są domyślnie pomijane). Hasło znasz wyłącznie Ty i po utracie nie można go odzyskać, dlatego przechowuj je osobno; starsze kopie .tar.gz nadal można importować.",
-      "ru": "Напоминание о хранении пароля резервной копии: для экспорта резервной копии рабочей панели теперь требуется пароль шифрования длиной не менее 12 символов (Хранилище и учётные данные коннекторов по умолчанию не включаются). Пароль хранится только у вас и не подлежит восстановлению при утере — сохраните его отдельно; старые копии .tar.gz по-прежнему можно импортировать.",
-      "tr": "Yedekleme parolası hatırlatması: Çalışma tezgâhı yedeğini dışa aktarırken artık en az 12 karakterli bir şifreleme parolası belirlemeniz gerekir (Kasa ve bağlayıcı giriş bilgileri varsayılan olarak dahil edilmez). Parola yalnızca sizdedir ve kaybolursa kurtarılamaz; lütfen ayrı bir yerde güvenle saklayın. Eski .tar.gz yedekleri içe aktarılmaya devam edebilir.",
-      "id": "Pengingat penyimpanan kata sandi cadangan: mengekspor cadangan Meja kerja kini memerlukan kata sandi enkripsi minimal 12 karakter (Brankas dan kredensial masuk konektor dikecualikan secara bawaan). Kata sandi hanya dipegang oleh Anda dan tidak dapat dipulihkan jika hilang, jadi simpanlah secara terpisah; cadangan .tar.gz versi lama tetap dapat diimpor."
-    },
     {
       "kind": "feature",
       "zh": "对话用量与费用统计：打开对话的「上下文」面板，即可查看当前会话累计消耗的 Token 数量与预估 API 费用（未配置单价的用量将单独列出）。",
@@ -732,7 +678,7 @@
       "id": "Topik saran obrolan grup dapat disunting: saat memilih topik yang disarankan di obrolan grup, isinya dimasukkan lebih dulu ke kotak pesan agar mudah disesuaikan sebelum dikirim."
     },
     {
-      "kind": "fix",
+      "kind": "improvement",
       "zh": "切换 Bot 流式显示：修复了在不同 Bot 之间切换时，正在生成的回复无法实时刷新的问题。",
       "en": "Live streaming across Bot switches: Fixed an issue where in-progress replies stopped updating live when switching between Bots.",
       "ja": "Bot切替時のストリーミング表示：異なる Bot 間で切り替えた際、生成中の返信がリアルタイムに更新されなくなる問題を修正しました。",
@@ -750,7 +696,7 @@
       "id": "Tampilan streaming saat berganti Bot: memperbaiki masalah ketika balasan yang sedang dibuat tidak diperbarui secara langsung saat berpindah antar-Bot."
     },
     {
-      "kind": "fix",
+      "kind": "improvement",
       "zh": "代码块折叠状态保持：修复了长回复持续生成过程中，手动收起的代码块被重新展开的问题。",
       "en": "Preserved code block collapse state: Fixed an issue where manually collapsed code blocks expanded again as a long reply continued streaming.",
       "ja": "コードブロックの折りたたみ維持：長い返信の生成が続いている間、手動で折りたたんだコードブロックが再び展開されてしまう問題を修正しました。",
@@ -768,7 +714,7 @@
       "id": "Status lipatan blok kode tetap terjaga: memperbaiki masalah ketika blok kode yang diciutkan secara manual terbuka kembali saat balasan panjang terus dibuat."
     },
     {
-      "kind": "fix",
+      "kind": "improvement",
       "zh": "长对话笔记保留：修复了长对话自动压缩后，Bot 无法读取此前会话笔记的问题。",
       "en": "Retained notes in compacted chats: Fixed an issue where a Bot could no longer read earlier session notes after automatic compaction of a long conversation.",
       "ja": "長文会話でのメモ保持：長い会話が自動圧縮された後、Bot がそれまでのセッションメモを読み取れなくなる問題を修正しました。",
@@ -787,24 +733,6 @@
     }
   ],
   "1.0.9": [
-    {
-      "kind": "notice",
-      "zh": "备份文件安全提醒：导入工作台备份将替换当前工作台的 Bot、对话与设置；备份文件可能包含敏感数据，请妥善存放。",
-      "en": "Backup file security notice: Importing a Workbench backup replaces the current Workbench’s Bots, conversations, and settings; store backup files securely as they may contain sensitive data.",
-      "ja": "バックアップ管理に関するご注意：ワークベンチのバックアップを読み込むと、現在の Bot、会話、設定が置き換わります。機密データが含まれる場合があるため安全に保管してください。",
-      "zh-Hant": "備份檔案安全提醒：匯入工作台備份將取代目前工作台的 Bot、對話與設定；備份檔案可能包含敏感資料，請妥善存放。",
-      "ko": "백업 파일 보안 안내: 워크벤치 백업을 가져오면 현재 워크벤치의 Bot, 대화 및 설정이 교체됩니다. 백업 파일에 민감한 데이터가 포함될 수 있으므로 안전하게 보관하세요.",
-      "de": "Sicherheitshinweis zu Sicherungsdateien: Das Importieren einer Werkbank-Sicherung ersetzt die Bots, Unterhaltungen und Einstellungen der aktuellen Werkbank; bewahre Sicherungsdateien geschützt auf, da sie sensible Daten enthalten können.",
-      "fr": "Consigne de sécurité sur les sauvegardes : l’importation d’une sauvegarde de l’Atelier remplace les Bots, les conversations et les réglages de l’Atelier actuel ; conservez ces fichiers en lieu sûr car ils peuvent contenir des données sensibles.",
-      "es": "Aviso de seguridad sobre copias de respaldo: importar una copia del Banco de trabajo reemplazará los Bots, las conversaciones y los ajustes actuales; guarda los archivos en un lugar seguro, ya que pueden contener datos sensibles.",
-      "it": "Avviso di sicurezza sui file di backup: l’importazione di un backup del Banco di lavoro sostituisce i Bot, le conversazioni e le impostazioni correnti; conserva i file in modo sicuro poiché possono contenere dati sensibili.",
-      "pt": "Aviso de segurança sobre arquivos de backup: importar um backup da Bancada de trabalho substitui os Bots, as conversas e as configurações atuais; armazene esses arquivos com segurança, pois podem conter dados sensíveis.",
-      "nl": "Beveiligingsadvies voor back-upbestanden: het importeren van een Werkbank-back-up vervangt de Bots, gesprekken en instellingen van de huidige Werkbank; bewaar back-upbestanden veilig omdat ze gevoelige gegevens kunnen bevatten.",
-      "pl": "Uwaga dotycząca bezpieczeństwa kopii zapasowych: zaimportowanie kopii zapasowej Pulpitu roboczego zastąpi bieżące Boty, rozmowy i ustawienia; przechowuj pliki kopii w bezpiecznym miejscu, ponieważ mogą zawierać wrażliwe dane.",
-      "ru": "Предупреждение о безопасности резервных копий: импорт резервной копии рабочей панели заменяет текущих Bot, диалоги и настройки; храните файлы копий в надёжном месте, так как они могут содержать конфиденциальные данные.",
-      "tr": "Yedek dosyası güvenlik uyarısı: Çalışma tezgâhı yedeğini içe aktarmak mevcut Çalışma tezgâhındaki Botları, sohbetleri ve ayarları değiştirir; hassas veriler içerebileceğinden yedek dosyalarını güvenli bir yerde saklayın.",
-      "id": "Peringatan keamanan berkas cadangan: mengimpor cadangan Meja kerja akan menggantikan Bot, percakapan, dan pengaturan pada Meja kerja saat ini; simpan berkas cadangan dengan aman karena dapat memuat data sensitif."
-    },
     {
       "kind": "feature",
       "zh": "工作台备份导入与导出：现已支持将当前工作台的 Bot、对话与设置打包导出，或从备份文件恢复。",
@@ -878,7 +806,7 @@
       "id": "Peralihan halaman instan: konten baru langsung ditampilkan saat berpindah halaman, dan animasi transisi sepenuhnya mematuhi pengaturan sistem “Kurangi Gerakan”."
     },
     {
-      "kind": "fix",
+      "kind": "improvement",
       "zh": "回看历史记录防跳动：修复了发送消息后向上翻阅历史记录时，延迟到达的发送确认打断阅读位置或草稿的问题。",
       "en": "Stable scroll position while reviewing history: Fixed an issue where a delayed send acknowledgment could disrupt your reading position or draft after scrolling up.",
       "ja": "履歴閲覧時のスクロール位置維持：メッセージ送信後に上へスクロールして履歴を確認している際、遅れて届いた送信確認によって閲覧位置や下書きが乱れる問題を修正しました。",
@@ -1062,7 +990,7 @@
       "id": "Adaptasi preferensi model lintas perangkat: saat dipindahkan ke komputer baru, Bot pribadi otomatis mengikuti preferensi CLI perangkat tujuan; jika model awal tidak tersedia, Bot akan memprioritaskan model tersedia yang pernah digunakannya di perangkat tersebut."
     },
     {
-      "kind": "fix",
+      "kind": "improvement",
       "zh": "CLI 登录状态精准复核：修复了 CLI 身份验证失败后未在执行设备上重新校验，导致界面仍误显示为已登录的问题。",
       "en": "Accurate CLI sign-in verification: Fixed an issue where CLI authentication failures did not trigger re-verification on the execution device, leaving the UI inaccurately showing a signed-in state.",
       "ja": "CLIログイン状態の正確な再検証：CLI の認証失敗後に実行端末側で再検証が行われず、画面上で誤ってログイン済みと表示され続ける問題を修正しました。",
@@ -1172,7 +1100,7 @@
       "id": "Kueri konkuren dan penginstal lebih ramping: meningkatkan pemrosesan konkuren server, kueri basis data, virtualisasi tabel besar, serta efisiensi daya render saat diam, sekaligus memperkecil ukuran berkas penginstal."
     },
     {
-      "kind": "fix",
+      "kind": "improvement",
       "zh": "沙箱隔离与云端容量加固：强化系统沙箱、挂件隔离、符号链接与计费退款安全校验，并完善个人云工作台容量预留机制。",
       "en": "Hardened sandbox isolation and cloud capacity: Strengthened OS sandbox enforcement, widget isolation, symlink and billing refund security checks, and refined personal cloud Workbench capacity reservation.",
       "ja": "サンドボックスとクラウド容量の強化：システムのサンドボックス、ウィジェット分離、シンボリックリンクおよび課金・返金の安全検証を強化し、個人クラウドワークベンチの容量予約仕組みを改善しました。",
@@ -1264,7 +1192,7 @@
       "id": "Pindah Meja kerja berdasarkan nama lintas perangkat: perangkat yang sudah masuk dapat bebas berpindah berdasarkan nama antara komputer pribadi dan Meja kerja cloud, dengan pilihan tiap perangkat yang saling independen."
     },
     {
-      "kind": "fix",
+      "kind": "improvement",
       "zh": "中断恢复与云端连接加固：优化中断任务的恢复与执行轨迹记录，并加固云端登录、待处理订单恢复及中继切换稳定性。",
       "en": "Interruption recovery and cloud connection hardening: Improved task recovery and execution trace logging after interruptions, and reinforced stability across cloud sign-in, pending order recovery, and relay switching.",
       "ja": "中断復旧とクラウド接続の安定化：中断されたタスクの復旧と実行履歴の記録を改善し、クラウドログイン、保留中注文の復元、リレー切り替えの安定性を強化しました。",
@@ -1282,7 +1210,7 @@
       "id": "Pemulihan interupsi dan penguatan koneksi cloud: mengoptimalkan pemulihan tugas yang terputus beserta pencatatan jejak eksekusi, serta memperkuat stabilitas masuk cloud, pemulihan pesanan tertunda, dan perpindahan relai."
     },
     {
-      "kind": "fix",
+      "kind": "improvement",
       "zh": "空对话输入框高度重置：修复了保存自定义输入框高度后，新开空对话仍默认占用多行高度的问题。",
       "en": "Composer height reset in empty chats: Fixed an issue where opening a new empty conversation defaulted to a multi-line input box after saving a custom composer height.",
       "ja": "新規会話の入力欄高さを適正化：カスタムの入力欄高さを保存した後、新しく空の会話を開いた際にも複数行の高さが占有されてしまう問題を修正しました。",
@@ -1374,7 +1302,7 @@
       "id": "Peralihan Bot dan daftar repositori lebih cepat: meningkatkan kelancaran respons saat berpindah antar-Bot serta mempercepat pemuatan dan penyegaran daftar repositori pada widget GitHub."
     },
     {
-      "kind": "fix",
+      "kind": "improvement",
       "zh": "断网重试防重复发送：修复了网络中断后点击重试可能导致同一条消息重复发送的问题。",
       "en": "Duplicate-send prevention on reconnect retry: Fixed an issue where clicking Retry after a network interruption could send the same message twice.",
       "ja": "通信切断後の再試行による重複送信防止：ネットワーク切断後に再試行をクリックすると同じメッセージが重複して送信される場合がある問題を修正しました。",
@@ -1466,7 +1394,7 @@
       "id": "Pencarian bab panduan dan deteksi mesin oleh asisten Kitty: asisten Kitty kini dapat menemukan bab panduan terkait secara akurat serta mengenali mesin yang digunakan saat menyelidiki tugas yang gagal."
     },
     {
-      "kind": "fix",
+      "kind": "improvement",
       "zh": "第三方登录邮件验证码校验：修复了使用 Google 或 Apple 账号登录时，输入邮件验证码后仍无法完成登录的问题。",
       "en": "Third-party sign-in email code verification: Fixed an issue where entering the email verification code failed to complete sign-in when authenticating with a Google or Apple account.",
       "ja": "外部ログイン時のメールコード検証：Google または Apple アカウントでのログイン時、メール確認コードを入力してもログインを完了できない問題を修正しました。",
@@ -1486,7 +1414,7 @@
   ],
   "1.0.2": [
     {
-      "kind": "fix",
+      "kind": "improvement",
       "zh": "桌面更新安装与启动恢复：修复了下载更新后应用退出却未执行安装，且后续每次启动均立即退出的问题。",
       "en": "Desktop update installation and launch recovery: Fixed an issue where the app exited after downloading an update without installing it and then quit immediately on every subsequent launch.",
       "ja": "デスクトップ更新適用と起動復旧：アップデートのダウンロード後にインストールを実行せずアプリが終了し、その後の起動時にも即座に終了してしまう問題を修正しました。",
@@ -1506,7 +1434,7 @@
   ],
   "1.0.1": [
     {
-      "kind": "fix",
+      "kind": "improvement",
       "zh": "通行证与订阅结账可靠性：修复了通行证扣款被拒后无法重新结账、取消续费后未显示到期日、账单误将通行证显示为「付款」以及缺少对应币种定价时无法结账的问题。",
       "en": "Pass and subscription checkout reliability: Fixed issues preventing retry after a declined pass charge, hiding expiration dates on canceled subscriptions, mislabeling passes as “Payment” on invoices, and blocking checkout when pricing in a selected currency was unavailable.",
       "ja": "パスと定期購読決済の信頼性向上：パスの決済拒否後に再決済できない問題、自動更新解除後に有効期限が表示されない問題、明細でパスが「お支払い」と誤表示される問題、および選択通貨の価格未設定時に決済できない問題を修正しました。",
@@ -1524,7 +1452,7 @@
       "id": "Keandalan pembayaran pass dan langganan: memperbaiki masalah tidak dapat membayar ulang setelah pembayaran pass ditolak, tanggal kedaluwarsa tidak tampil setelah perpanjangan dibatalkan, pass keliru tertulis sebagai “Pembayaran” pada tagihan, serta gagal bayar saat harga mata uang terkait belum tersedia."
     },
     {
-      "kind": "fix",
+      "kind": "improvement",
       "zh": "顶栏团队切换菜单定位（团队版）：修复了顶栏团队切换菜单错误弹出在窗口正中央的问题，现紧贴按钮下方展开。",
       "en": "Top-bar team switcher positioning (Teams): Fixed an issue where the top-bar team switcher menu opened in the center of the window instead of directly beneath its button.",
       "ja": "チーム切替メニュー位置（チーム版）：上部バーのチーム切替メニューがウィンドウ中央に誤って表示される問題を修正し、ボタンのすぐ下に開くようにしました。",
@@ -1542,7 +1470,7 @@
       "id": "Posisi menu pengalih tim di bilah atas (Paket tim): memperbaiki masalah ketika menu pengalih tim pada bilah atas muncul di tengah jendela; kini menu terbuka tepat di bawah tombolnya."
     },
     {
-      "kind": "fix",
+      "kind": "improvement",
       "zh": "切换工作台后文件下载恢复：修复了打开或切换工作台后，附件、工作区与资料空间的下载按钮持续提示「后台尚未连接」的问题。",
       "en": "File downloads after Workbench switches: Fixed an issue where download buttons across attachments, Workspace, and Space continued showing “Backend not connected” after opening or switching a Workbench.",
       "ja": "ワークベンチ切替後のダウンロード復旧：ワークベンチを開いたり切り替えたりした後、添付ファイル、ワークスペース、スペースのダウンロードボタンに「バックエンド未接続」と表示され続ける問題を修正しました。",
@@ -1634,7 +1562,7 @@
       "id": "Kerangka daftar isi Markdown dan kartu Memori per bagian: menyempurnakan tata tulis dokumen Markdown disertai daftar isi layar lebar, serta memecah halaman Memori per bab menjadi kartu yang dapat disunting secara terpisah."
     },
     {
-      "kind": "fix",
+      "kind": "improvement",
       "zh": "窗口稳定性与跨工作台隔离：修复了 Windows 11 双重标题栏、无响应实例接管、切换后输入框高度回缩、悬停闪烁及引导偏好重置等问题，并强化跨 Bot 与跨团队隔离。",
       "en": "Window stability and cross-Workbench isolation: Fixed duplicate title bars on Windows 11, unresponsive instance takeover, composer height shrinking on switch, hover flicker, and onboarding preference resets, while strengthening cross-Bot and cross-team isolation.",
       "ja": "ウィンドウ安定性とワークベンチ分離：Windows 11 の二重タイトルバー、無応答インスタンスの引き継ぎ、切替後の入力欄縮小、ホバー時のちらつき、初回設定のリセットを修正し、Bot 間およびチーム間の分離を強化しました。",

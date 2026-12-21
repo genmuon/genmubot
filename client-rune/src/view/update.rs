@@ -13,7 +13,6 @@ pub(crate) enum ReleaseKind {
     Notice,
     Feature,
     Improvement,
-    Fix,
 }
 
 struct ActiveReleaseNotes {
@@ -73,8 +72,7 @@ fn classify_release_kind(item: &serde_json::Value, fallback_words: &str) -> Rele
     match item["kind"].as_str() {
         Some("notice") => return ReleaseKind::Notice,
         Some("feature") => return ReleaseKind::Feature,
-        Some("improvement") => return ReleaseKind::Improvement,
-        Some("fix") => return ReleaseKind::Fix,
+        Some("improvement" | "fix") => return ReleaseKind::Improvement,
         _ => {}
     }
     let probe = item["zh"]
@@ -95,7 +93,7 @@ fn classify_release_kind(item: &serde_json::Value, fallback_words: &str) -> Rele
         "Fixes ",
     ];
     if FIX_PREFIXES.iter().any(|prefix| probe.starts_with(prefix)) {
-        ReleaseKind::Fix
+        ReleaseKind::Improvement
     } else {
         ReleaseKind::Feature
     }
@@ -197,10 +195,8 @@ fn release_line_text(item: &serde_json::Value, language: &str) -> String {
 
 #[derive(Default)]
 struct ReleaseSections {
-    notices: Vec<String>,
     features: Vec<String>,
     improvements: Vec<String>,
-    fixes: Vec<String>,
 }
 
 fn partition_release_entries(lines: &[serde_json::Value], language: &str) -> ReleaseSections {
@@ -211,10 +207,9 @@ fn partition_release_entries(lines: &[serde_json::Value], language: &str) -> Rel
             continue;
         }
         match kind {
-            ReleaseKind::Notice => out.notices.push(words),
+            ReleaseKind::Notice => continue,
             ReleaseKind::Feature => out.features.push(words),
             ReleaseKind::Improvement => out.improvements.push(words),
-            ReleaseKind::Fix => out.fixes.push(words),
         }
     }
     out
@@ -479,12 +474,7 @@ pub(super) fn release_history_rows(
     language: &str,
 ) -> Vec<El> {
     let grouped = partition_release_entries(lines, language);
-    let groups = [
-        ("升级提示", grouped.notices),
-        ("新增功能", grouped.features),
-        ("体验优化", grouped.improvements),
-        ("问题修复", grouped.fixes),
-    ];
+    let groups = [("新功能", grouped.features), ("优化", grouped.improvements)];
     let mut rows = Vec::new();
     for (label, items) in groups {
         if items.is_empty() {
@@ -729,23 +719,13 @@ pub(super) fn news_layer(s: &State, k: &Kit, view: [f32; 2], reduced: bool) -> V
     );
     let header = row().w_full().gap(8.0).child(heading).child(close);
 
-    let mut sections = Vec::with_capacity(4);
-    if !grouped.notices.is_empty() {
-        sections.push(news_section(
-            k,
-            "release-notes-section-notices",
-            &super::icons::TRIANGLE_ALERT,
-            tr("升级提示"),
-            crate::theme::status(k.dark, crate::theme::Kind::Warning).fill,
-            &grouped.notices,
-        ));
-    }
+    let mut sections = Vec::with_capacity(2);
     if !grouped.features.is_empty() {
         sections.push(news_section(
             k,
             "release-notes-section-features",
             &super::icons::SPARKLES,
-            tr("新增功能"),
+            tr("新功能"),
             k.c.text_accent,
             &grouped.features,
         ));
@@ -755,19 +735,9 @@ pub(super) fn news_layer(s: &State, k: &Kit, view: [f32; 2], reduced: bool) -> V
             k,
             "release-notes-section-improvements",
             &super::icons::ZAP,
-            tr("体验优化"),
+            tr("优化"),
             crate::theme::status(k.dark, crate::theme::Kind::Info).fill,
             &grouped.improvements,
-        ));
-    }
-    if !grouped.fixes.is_empty() {
-        sections.push(news_section(
-            k,
-            "release-notes-section-fixes",
-            &super::panels::icons::SHIELD_CHECK,
-            tr("问题修复"),
-            crate::theme::status(k.dark, crate::theme::Kind::Success).fill,
-            &grouped.fixes,
         ));
     }
 
@@ -848,12 +818,7 @@ pub(super) fn news_layer(s: &State, k: &Kit, view: [f32; 2], reduced: bool) -> V
         k,
         &title,
         subtitle.as_deref(),
-        &[
-            &grouped.notices,
-            &grouped.features,
-            &grouped.improvements,
-            &grouped.fixes,
-        ],
+        &[&grouped.features, &grouped.improvements],
         w,
         view[1],
     );
@@ -1367,16 +1332,11 @@ mod tests {
         for width in [390.0, 1180.0] {
             let mut state = State::default();
             crate::fixtures::release_notes(&mut state);
-            // The latest release may carry any subset of the four standard sections.
             let lines = &state.release_notes.as_ref().expect("a released version").1;
             let grouped = partition_release_entries(lines, genmubot_client_core::i18n::current());
-            let (notices, features, improvements, fixes) = (
-                !grouped.notices.is_empty(),
-                !grouped.features.is_empty(),
-                !grouped.improvements.is_empty(),
-                !grouped.fixes.is_empty(),
-            );
-            assert!(notices || features || improvements || fixes);
+            let features = !grouped.features.is_empty();
+            let improvements = !grouped.improvements.is_empty();
+            assert!(features || improvements);
             let rt = render(state, width);
             let elements = rt.elements();
             let card = elements
@@ -1396,7 +1356,7 @@ mod tests {
             assert!(rt.find("release-notes-close").is_some());
             assert!(rt.find("release-notes-ack").is_some());
             assert!(rt.find("release-notes-history").is_some());
-            assert_eq!(rt.find("release-notes-section-notices").is_some(), notices);
+            assert!(rt.find("release-notes-section-notices").is_none());
             assert_eq!(
                 rt.find("release-notes-section-features").is_some(),
                 features
@@ -1405,23 +1365,36 @@ mod tests {
                 rt.find("release-notes-section-improvements").is_some(),
                 improvements
             );
-            assert_eq!(rt.find("release-notes-section-fixes").is_some(), fixes);
+            assert!(rt.find("release-notes-section-fixes").is_none());
         }
     }
 
     #[test]
-    fn release_notes_popup_orders_notices_features_improvements_and_fixes() {
+    fn release_notes_show_features_then_improvements_and_keep_legacy_fixes() {
         let mut state = window(None, 1180.0).state;
         state.release_notes = Some((
             "0.7.24".into(),
             vec![
                 json!({"kind": "fix", "zh": "按钮显示：修复底栏按钮偶发消失", "en": "Bottom bar: fixed button disappearing"}),
                 json!({"kind": "improvement", "zh": "滚动流畅度：优化长对话列表滑动响应", "en": "Scrolling: smoother long chat navigation"}),
-                json!({"kind": "feature", "zh": "分块卡片：新增四分区正式更新说明弹窗", "en": "Sectioned card: added four-part release notes modal"}),
+                json!({"kind": "feature", "zh": "分块卡片：更新内容按类别展示", "en": "Release notes: group changes by category"}),
                 json!({"kind": "notice", "zh": "备份提醒：请单独保管加密备份密码", "en": "Backup notice: store your encryption password separately"}),
                 json!({"zh": "修复未标注分类的旧版条目", "en": "Fixed legacy untagged bug item"}),
             ],
         ));
+        let grouped = partition_release_entries(&state.release_notes.as_ref().unwrap().1, "en");
+        assert_eq!(
+            grouped.features,
+            ["Release notes: group changes by category"]
+        );
+        assert_eq!(
+            grouped.improvements,
+            [
+                "Bottom bar: fixed button disappearing",
+                "Scrolling: smoother long chat navigation",
+                "Fixed legacy untagged bug item",
+            ]
+        );
         let rt = render(state, 1180.0);
         let elements = rt.elements();
         let rect_of = |key: &str| {
@@ -1431,15 +1404,12 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing section {key}"))
                 .rect
         };
-        let notices = rect_of("release-notes-section-notices");
+        assert!(rt.find("release-notes-section-notices").is_none());
         let features = rect_of("release-notes-section-features");
         let improvements = rect_of("release-notes-section-improvements");
-        let fixes = rect_of("release-notes-section-fixes");
-        assert!(notices[1] + notices[3] <= features[1] + 0.5);
+        assert!(rt.find("release-notes-section-fixes").is_none());
         assert!(features[1] + features[3] <= improvements[1] + 0.5);
-        assert!(improvements[1] + improvements[3] <= fixes[1] + 0.5);
 
-        // A release with only features omits the other three blocks cleanly.
         let mut features_only = window(None, 1180.0).state;
         features_only.release_notes = Some((
             "0.7.25".into(),
