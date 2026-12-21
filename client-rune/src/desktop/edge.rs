@@ -44,9 +44,14 @@ const SINGLE: Duration = Duration::from_millis(250);
 /// A wheel turn this long over the collapsed bar moves it to the next computer's limits.
 const NOTCH: f32 = 40.0;
 const DETACH: f32 = 28.0;
+/// Begin fading in labels once the sliding strip has room for text.
+const LABEL_START: f32 = 36.0;
 /// Width added to the resting strip by each bookmark hover stage.
 const TITLE: f32 = 100.0;
 const PREVIEW: f32 = 198.0;
+/// Keep the same native surface through both hover stages. A queued resize can
+/// otherwise move the mask out of the still-narrow window under a resting pointer.
+const STRIP_WINDOW: f32 = LEFT + WIDTH + PREVIEW;
 /// How long the computer's name shows on the bar after it moved to it.
 const NAMED: Duration = Duration::from_secs(1);
 
@@ -434,7 +439,7 @@ pub(crate) fn install(
     let at = saved.max(TOP);
     #[cfg(not(target_os = "windows"))]
     let at = fit_with_limit(saved, bottom_margin(height(&[])));
-    let spec = rune::OverlaySpec::new("Genmubot usage", (LEFT + WIDTH, height(&[])), view)
+    let spec = rune::OverlaySpec::new("Genmubot usage", (STRIP_WINDOW, height(&[])), view)
         .edge(rune::ScreenEdge::Top)
         .margin(at)
         .align(rune::Align::End)
@@ -719,8 +724,8 @@ impl Edge {
             turned: 0.0,
             geo: Geo {
                 top: at,
-                size: (LEFT + WIDTH, bar),
-                slab: [LEFT, 0.0, WIDTH, bar],
+                size: (STRIP_WINDOW, bar),
+                slab: [STRIP_WINDOW - WIDTH, 0.0, WIDTH, bar],
             },
         }
     }
@@ -744,15 +749,10 @@ impl Edge {
         let bar_top = fit_with_limit(self.at, bottom(bar));
         let rest = WIDTH + self.reveal;
         if self.grow == 0.0 && !self.open {
-            // Resize the native surface once per stage. Only the input mask and
-            // glass move during a slide, and both stay anchored to the bezel.
-            let window = self
-                .slide
-                .map_or(rest, |(from, to, _)| WIDTH + from.max(to));
             return Geo {
                 top: bar_top,
-                size: (LEFT + window, bar),
-                slab: [LEFT + window - rest, 0.0, rest, bar],
+                size: (STRIP_WINDOW, bar),
+                slab: [STRIP_WINDOW - rest, 0.0, rest, bar],
             };
         }
         let card = self.page(&bottom) + 2.0 * (FILLET + INSET);
@@ -809,7 +809,8 @@ impl Edge {
     }
 
     fn show_grip(&self) -> bool {
-        self.hover && !self.open && self.grow == 0.0 && self.reveal == 0.0
+        // Keep the handle attached during the retreat, then fade it at rest.
+        (self.hover || self.reveal > 0.0) && !self.open && self.grow == 0.0
     }
 
     fn slide_to(&mut self, width: f32) {
@@ -1389,7 +1390,7 @@ fn peek(edge: &Edge, k: &rune_kit::Kit, opacity: f32) -> El {
         .pl(16.0)
         .pr(4.0)
         .gap(GAP)
-        .opacity(opacity * ease((width / TITLE).min(1.0)))
+        .opacity(opacity * ease(((width - LABEL_START) / (TITLE - LABEL_START)).clamp(0.0, 1.0)))
         .a11y_hidden();
     for (i, ring) in edge.rings.iter().enumerate() {
         let height = RING + DROP + LINE + if ring.name.is_some() { LINE } else { 0.0 };
@@ -1453,18 +1454,12 @@ fn peek(edge: &Edge, k: &rune_kit::Kit, opacity: f32) -> El {
                         .opacity(extra)
                 })),
         );
-        if extra > 0.0 {
-            let tone = crate::theme::parse(&ring.color).unwrap_or(k.c.bg_accent);
-            info = info.child(
-                crate::view::parts::progress(
-                    k,
-                    f32::from(ring.left) / 100.0,
-                    tone,
-                    ring.tip.clone(),
-                )
+        // Reserve the meter's space so the label doesn't jump when details fade in.
+        let tone = crate::theme::parse(&ring.color).unwrap_or(k.c.bg_accent);
+        info = info.child(
+            crate::view::parts::progress(k, f32::from(ring.left) / 100.0, tone, ring.tip.clone())
                 .opacity(extra),
-            );
-        }
+        );
         labels = labels.child(row().w_full().h(height).center_y().child(info));
     }
     labels
@@ -1527,7 +1522,9 @@ fn view(edge: &Edge, cx: &mut Cx<Edge>) -> El {
         .absolute(x, y)
         .clip_corners([CORNER, 0.0, 0.0, CORNER])
         .child(bar)
-        .children((edge.reveal > 36.0 && detail < 0.5).then(|| peek(edge, &k, 1.0 - 2.0 * detail)))
+        .children(
+            (edge.reveal > LABEL_START && detail < 0.5).then(|| peek(edge, &k, 1.0 - 2.0 * detail)),
+        )
         .children((edge.open || edge.grow > 0.0).then(|| usage_card(edge, &k, w, detail)))
         .opacity(if edge.axis == Some(Axis::Detach) {
             0.55
@@ -1592,15 +1589,19 @@ fn view(edge: &Edge, cx: &mut Cx<Edge>) -> El {
                 1.0
             }),
     );
-    let mut hovered = rune::el().size(size.0, size.1).child(slab).on_hover_change(
-        |edge: &mut Edge, inside, tx| {
+    // Only the slab and its grip should trigger hover. The unused part of the
+    // preview window belongs to the application underneath.
+    let mut hovered = rune::el()
+        .size(size.0, size.1)
+        .hover_passes_below()
+        .child(slab)
+        .on_hover_change(|edge: &mut Edge, inside, tx| {
             edge.hover = inside;
             if !inside && !edge.open {
                 edge.slide_to(0.0);
                 tx.wake_after(Duration::ZERO);
             }
-        },
-    );
+        });
     if edge.show_grip() {
         hovered = hovered.child(zoom);
     }
@@ -1609,6 +1610,7 @@ fn view(edge: &Edge, cx: &mut Cx<Edge>) -> El {
         hovered = rune::el()
             .size(size.0, size.1)
             .child(hovered)
+            .hover_passes_below()
             .hover_delays(delay, Duration::ZERO)
             .on_hover_change(move |edge: &mut Edge, inside, tx| {
                 if inside
