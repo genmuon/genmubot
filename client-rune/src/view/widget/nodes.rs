@@ -523,16 +523,25 @@ fn part(cx: &Cx, node: &Value, path: &str) -> El {
                     },
                 );
             }
-            let mut list = stack(col());
-            for (i, row) in children(cx, node, path).into_iter().enumerate() {
-                if lined && i > 0 {
-                    // The rule is as wide as the rows it parts.
-                    let side = if cx.reply.is_some() { 0.0 } else { 8.0 };
-                    list = list.child(el().w_full().px(side).child(crate::theme::hairline(k)));
+            let build = || {
+                let mut list = stack(col());
+                for (i, row) in children(cx, node, path).into_iter().enumerate() {
+                    if lined && i > 0 {
+                        // The rule is as wide as the rows it parts.
+                        let side = if cx.reply.is_some() { 0.0 } else { 8.0 };
+                        list = list.child(el().w_full().px(side).child(crate::theme::hairline(k)));
+                    }
+                    list = list.child(row);
                 }
-                list = list.child(row);
+                list
+            };
+            if cx.reply.is_none()
+                && let Some(card) = cx.card
+            {
+                crate::view::connector_widget::project_rows(cx.s, k, cx.id, card, &key, build)
+            } else {
+                build()
             }
-            list
         }
         "row" => list_row(cx, node, path),
         "pairs" => pairs(cx, node),

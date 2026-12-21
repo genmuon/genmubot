@@ -662,9 +662,10 @@ fn desktop_frame_budget() {
             ..State::default()
         };
         setup(&mut state);
+        crate::app_spec::register_title_font(&state.language);
         let mut rt = Runtime::new(state, fixtures::window, (1920., 1080.), Env::new(false, 2.));
         for &font in spec.fonts {
-            rt.add_font(font);
+            rt.add_static_font(font);
         }
         rt.set_font_families(spec.families.0, spec.families.1);
         rt.track_marks = true;

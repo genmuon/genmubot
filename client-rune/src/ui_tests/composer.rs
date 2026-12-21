@@ -1861,7 +1861,7 @@ fn a_zoomed_composer_wraps_the_draft_and_keeps_the_recipient_accessible() {
         "room {:?}",
         rt.state.composer_room
     );
-    fn editor(node: &Value) -> Option<&Value> {
+    fn editor(node: &rune::rune_json::Value) -> Option<&rune::rune_json::Value> {
         if node["role"] == "multiline-text-input" {
             return Some(node);
         }

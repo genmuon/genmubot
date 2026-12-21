@@ -212,8 +212,8 @@ impl MotionState {
             self.glass.borrow_mut().remove(&id);
         }
     }
-    pub(crate) fn retain_glass(&self, mounted: &HashSet<u32>) {
-        self.glass.borrow_mut().retain(|id, _| mounted.contains(id));
+    pub(crate) fn retain_glass(&self, mounted: impl Fn(u32) -> bool) {
+        self.glass.borrow_mut().retain(|id, _| mounted(*id));
     }
     /// Glass.css's six-second, 90-step edge. Reduced motion shows the resting edge.
     pub(crate) fn glass_edge(&self, id: u32) -> [f32; 2] {
@@ -546,7 +546,7 @@ mod tests {
         s.observe(1000.0, true, true);
         s.step_glass(34.0, true);
         assert_eq!(s.glass_edge(4), [0.0, 1.0]);
-        s.retain_glass(&HashSet::new());
+        s.retain_glass(|_| false);
         assert_eq!(s.glass_edge(4), [0.0, 0.0]);
         s.step_glass(35.0, true);
     }

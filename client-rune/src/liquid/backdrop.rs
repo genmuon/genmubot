@@ -2,7 +2,31 @@
 //! an isolated layer, or any change to the inputs goes through the normal full draw.
 use super::*;
 use rune::render::{KIND_LAYER, KIND_LAYER_END};
-use wgpu::{TextureFormat, TextureUsages as Usage, util::TextureBlitter};
+use rune_render_core::pass::blit::{BackdropBlit, plan_copy};
+use wgpu::{TextureFormat, TextureUsages as Usage};
+
+pub(super) fn copy(
+    blitter: &BackdropBlit,
+    enc: &mut wgpu::CommandEncoder,
+    source: &wgpu::TextureView,
+    target: &wgpu::TextureView,
+) {
+    let src = source.texture();
+    let size = [src.width(), src.height()];
+    let plan = plan_copy(None, [0.0; 2], size, [0; 2], size);
+    blitter.encode(
+        enc,
+        src,
+        src.format(),
+        target,
+        size,
+        false,
+        plan,
+        [0.0; 2],
+        size,
+        [0; 2],
+    );
+}
 
 #[derive(PartialEq)]
 struct Inputs {
@@ -20,7 +44,7 @@ pub(super) struct Backdrop {
     inputs: Inputs,
     prefix: Vec<Instance>,
     pixels: Option<wgpu::TextureView>,
-    blitter: Option<TextureBlitter>,
+    blitter: Option<BackdropBlit>,
 }
 
 impl Backdrop {
@@ -132,17 +156,17 @@ impl Backdrop {
         let view = kept.create_view(&Default::default());
         let blitter = self
             .blitter
-            .get_or_insert_with(|| TextureBlitter::new(device, from.format()));
+            .get_or_insert_with(|| BackdropBlit::new(device, from.format()));
         if from.usage().contains(Usage::TEXTURE_BINDING) {
             // Keep the copy on Metal's render path, as Rune does for its backdrop.
-            blitter.copy(device, enc, target, &view);
+            copy(blitter, enc, target, &view);
         } else {
             enc.copy_texture_to_texture(from.as_image_copy(), kept.as_image_copy(), from.size());
         }
         self.pixels = Some(view);
     }
 
-    pub(super) fn pixels(&self) -> Option<(&wgpu::TextureView, &TextureBlitter)> {
+    pub(super) fn pixels(&self) -> Option<(&wgpu::TextureView, &BackdropBlit)> {
         self.pixels.as_ref().zip(self.blitter.as_ref())
     }
 }

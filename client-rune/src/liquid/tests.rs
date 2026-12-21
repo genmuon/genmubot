@@ -4,6 +4,8 @@ use rune::{
     render::{Gpu, Offscreen, Renderer},
 };
 
+include!("frame_probe.rs");
+
 fn rgb(value: u32) -> rune::Color {
     let channel = |shift: u32| {
         let encoded = ((value >> shift) & 255u32) as f32 / 255.0;

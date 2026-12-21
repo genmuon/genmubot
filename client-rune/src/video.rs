@@ -11,6 +11,7 @@ pub(crate) mod audio;
 mod windows;
 
 use genmubot_client_core::StreamResponse;
+use rune::wgpu;
 use std::collections::VecDeque;
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -570,6 +571,7 @@ impl Video {
 
 impl Gpu {
     fn new(device: &wgpu::Device) -> Self {
+        wgpu::register_wgsl_compiler();
         let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
@@ -871,6 +873,72 @@ mod tests {
         let mut bad_called = false;
         truncated.planes(&mut |_| bad_called = true);
         assert!(!bad_called);
+    }
+
+    #[test]
+    fn nv12_draws_bt709_colors_in_the_video_slot() {
+        use rune::render::{Offscreen, Renderer};
+
+        let gpu = rune::render::Gpu::headless();
+        let (device, queue) = (&gpu.device, &gpu.queue);
+        let feed = Feed::fixture(Some((3, 3)));
+        let mut video = Video::default();
+        for (srgb, format) in [
+            (true, wgpu::TextureFormat::Rgba8Unorm),
+            (false, wgpu::TextureFormat::Rgba8UnormSrgb),
+        ] {
+            let mut rt = rune::Runtime::new(
+                (),
+                |_, _| {
+                    rune::el()
+                        .size(8., 8.)
+                        .child(rune::effect(MARK).absolute(1., 1.).size(6., 6.))
+                },
+                (8., 8.),
+                rune::Env::new(false, 1.),
+            );
+            rt.set_srgb_blend(srgb);
+            rt.frame(0.);
+            let target = Offscreen::with_format(device, 8, 8, format);
+            let mut renderer = Renderer::new(device, format);
+            renderer.set_srgb_blend(srgb);
+            renderer.prepare(device, queue, &mut rt.text.atlas, &rt.instances, (8, 8));
+
+            // Y=64, Cb=128, Cr=192. Odd width leaves a padding byte in each luma row.
+            for (full_range, expected) in [(true, [166, 34, 65]), (false, [172, 21, 57])] {
+                *feed.latest.lock().unwrap() = Some(Box::new(Nv12Frame {
+                    data: [[64, 64, 64, 0].repeat(3), [128, 192].repeat(4)].concat(),
+                    luma_row: 4,
+                    chroma_offset: 12,
+                    chroma_row: 4,
+                    size: [3, 3],
+                    full_range,
+                }));
+                video.prepare(device, queue, Some(&feed));
+                let mut encoder = device.create_command_encoder(&Default::default());
+                renderer.draw_with(&mut encoder, &target.view, [0.; 4], &mut |pass, site| {
+                    assert_eq!(site.mark, MARK);
+                    video.draw(device, queue, pass, site);
+                });
+                target.copy(&mut encoder);
+                queue.submit([encoder.finish()]);
+                let bytes = target.read(device);
+                assert_eq!(bytes.len(), 8 * 8 * 4);
+                for (i, pixel) in bytes.as_chunks::<4>().0.iter().enumerate() {
+                    if (1..7).contains(&(i % 8)) && (1..7).contains(&(i / 8)) {
+                        for (actual, want) in pixel.iter().zip(expected) {
+                            assert!(
+                                actual.abs_diff(want) <= 2,
+                                "{format:?} {full_range} {i} {pixel:?}"
+                            );
+                        }
+                        assert_eq!(pixel[3], 255);
+                    } else {
+                        assert_eq!(*pixel, [0; 4]);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

@@ -223,7 +223,7 @@ fn return_in_the_comment_box_picks_the_highlighted_name_instead_of_sending() {
     };
     key(&mut rt, rune::Key::Down);
     // A screen reader hears which name the arrows moved to.
-    fn selected(node: &serde_json::Value, key: &str) -> Option<bool> {
+    fn selected(node: &rune::rune_json::Value, key: &str) -> Option<bool> {
         if node["key"] == key {
             let states = node["states"].as_array();
             return Some(states.is_some_and(|s| s.iter().any(|s| s == "selected")));

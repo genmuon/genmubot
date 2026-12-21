@@ -577,8 +577,17 @@ pub(super) fn chat(
         let has_thinking = !s.thinking.is_empty() || (has_optimistic && !s.is_room_selected());
         let base_len = s.messages.len();
         let total_rows = base_len + usize::from(has_optimistic) + usize::from(has_thinking);
+        let mut messages = super::virtual_column();
+        if s.chat_away {
+            // Keep the initial bottom-pinned mount budgeted. While reading history,
+            // leave room for the refill trigger before the visible edge. Rune
+            // reserves 5% of the viewport between the two thresholds.
+            messages = messages
+                .virtual_overscan(0.14, 0.08)
+                .virtual_fill(rune::VirtualFill::Eager);
+        }
         scroll = scroll.child(
-            super::virtual_column()
+            messages
                 .key("messages")
                 // A row anchor survives changes in earlier replies' heights.
                 .on_mount(|s: &mut State, tx| {

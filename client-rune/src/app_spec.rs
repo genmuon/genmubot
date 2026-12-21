@@ -2,21 +2,34 @@
 use crate::{fixtures, view::bot_details::Tab};
 use crate::{model::State, view};
 use rune::{AppSpec, Tx};
+#[cfg(not(target_os = "macos"))]
+use std::sync::OnceLock;
 
-/// Embedded fonts ride deflate-compressed in OUT_DIR and inflate once on first UI startup.
+// Let macOS page in the original font tables on demand instead of retaining
+// both compressed bytes and a heap copy in every desktop process.
+#[cfg(target_os = "macos")]
 pub(crate) fn fonts() -> &'static [&'static [u8]] {
-    static FONTS: std::sync::OnceLock<&'static [&'static [u8]]> = std::sync::OnceLock::new();
+    &[include_bytes!("../assets/fonts/Allo.ttf")]
+}
+
+#[cfg(target_os = "macos")]
+fn title_font_bytes(language: &str) -> &'static [u8] {
+    if matches!(language, "ja" | "zh-Hant") {
+        include_bytes!("../assets/fonts/GenmuSerifJP.ttf")
+    } else {
+        include_bytes!("../assets/fonts/GenmuSerifSC.ttf")
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+/// Fonts common to all languages, inflated once for every window.
+pub(crate) fn fonts() -> &'static [&'static [u8]] {
+    static FONTS: OnceLock<&'static [&'static [u8]]> = OnceLock::new();
     FONTS.get_or_init(|| {
         let packed: &[&[u8]] = &[
             include_bytes!(concat!(env!("OUT_DIR"), "/Allo.ttf")),
-            // A Mac draws Chinese and Japanese with its own PingFang and Hiragino Sans, which have every
-            // character these two do. An iPhone keeps them: Rune finds no PingFang there.
-            #[cfg(not(target_os = "macos"))]
             include_bytes!(concat!(env!("OUT_DIR"), "/NotoSansSC.ttf")),
-            #[cfg(not(target_os = "macos"))]
             include_bytes!(concat!(env!("OUT_DIR"), "/NotoSansJP.ttf")),
-            include_bytes!(concat!(env!("OUT_DIR"), "/GenmuSerifSC.ttf")),
-            include_bytes!(concat!(env!("OUT_DIR"), "/GenmuSerifJP.ttf")),
             // Android 13 and later draw emoji from a COLRv1 font Rune can't paint; the app brings Noto
             // Color Emoji's bitmap build instead.
             #[cfg(target_os = "android")]
@@ -31,6 +44,30 @@ pub(crate) fn fonts() -> &'static [&'static [u8]] {
             .collect();
         Box::leak(inflated.into_boxed_slice())
     })
+}
+
+// The saved language is known only after AppSpec construction. Inflate the other
+// title face only if a later language switch needs it (see theme::titled).
+#[cfg(not(target_os = "macos"))]
+fn title_font_bytes(language: &str) -> &'static [u8] {
+    static SC: OnceLock<Box<[u8]>> = OnceLock::new();
+    static JP: OnceLock<Box<[u8]>> = OnceLock::new();
+    let (face, packed): (_, &[u8]) = if matches!(language, "ja" | "zh-Hant") {
+        (
+            &JP,
+            include_bytes!(concat!(env!("OUT_DIR"), "/GenmuSerifJP.ttf")),
+        )
+    } else {
+        (
+            &SC,
+            include_bytes!(concat!(env!("OUT_DIR"), "/GenmuSerifSC.ttf")),
+        )
+    };
+    face.get_or_init(|| genmubot_client_core::packed::bytes(packed).into_boxed_slice())
+}
+
+pub(crate) fn register_title_font(language: &str) {
+    rune::text::add_static_font(title_font_bytes(language));
 }
 
 pub(crate) const MONO: &str = "ui-monospace";
@@ -63,6 +100,7 @@ thread_local! {
 pub(crate) fn follow_language(language: &str, tx: &mut Tx) {
     let wanted = sans(language);
     if CHOSEN.replace(wanted) != wanted {
+        tx.add_static_font(title_font_bytes(language));
         tx.set_font_families(wanted, MONO);
     }
 }
@@ -70,6 +108,7 @@ pub(crate) fn follow_language(language: &str, tx: &mut Tx) {
 pub fn workbench(poll: fn(&mut State, f64, &mut Tx) -> bool) -> AppSpec<State> {
     AppSpec {
         setup: Some(|state, wake| {
+            register_title_font(&state.language);
             crate::art::set_wake(Some(std::sync::Arc::clone(&wake)));
             state.images = Some(rune::ImageCache::new(wake));
         }),
@@ -270,6 +309,40 @@ pub fn workbench(poll: fn(&mut State, f64, &mut Tx) -> bool) -> AppSpec<State> {
 
 #[cfg(test)]
 mod font_tests {
+    #[test]
+    fn title_faces_follow_the_language_and_reach_new_windows() {
+        let mut spec = super::workbench(|_, _, _| false);
+        spec.view = |_, _| rune::el();
+        let mut rt = spec
+            .with_state(crate::model::State {
+                language: "ja".into(),
+                ..Default::default()
+            })
+            .headless_runtime((480., 640.), rune::Env::default());
+        rt.frame(0.);
+        for (language, expected) in [
+            ("ja", "Genmu Serif JP"),
+            ("zh", "Genmu Serif SC"),
+            ("zh-Hant", "Genmu Serif JP"),
+            ("en", "Genmu Serif SC"),
+        ] {
+            if language != rt.state.language {
+                rt.update(|s, tx| {
+                    s.language = language.into();
+                    super::follow_language(language, tx);
+                });
+            }
+            let kit = crate::theme::with_system(&rt.state, false);
+            let title = crate::theme::title_font(&rt.state, &kit).family;
+            assert_eq!(rt.text.resolved_family(title).as_deref(), Some(expected));
+            let window = rune::text::TextSystem::for_window(
+                super::fonts(),
+                (super::sans(language), super::MONO),
+            );
+            assert_eq!(window.resolved_family(title).as_deref(), Some(expected));
+        }
+    }
+
     #[test]
     fn japanese_puts_a_japanese_face_before_the_chinese_ones() {
         let at = |list: &str, face: &str| list.find(face).unwrap();

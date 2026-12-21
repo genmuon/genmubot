@@ -214,6 +214,92 @@ fn github_poll_uses_current_grants_in_saved_order_when_due() {
 }
 
 #[test]
+fn repository_menu_keeps_keyboard_focus_and_updates_disabled_rows_at_the_limit() {
+    let mut s = State::default();
+    crate::fixtures::github_repositories(&mut s);
+    s.panel_cache.insert(
+        REPOS.into(),
+        (0..1000)
+            .map(|i| json!({"name": format!("org/app-{i:04}")}))
+            .collect(),
+    );
+    s.repositories.chosen = (1..LIMIT).map(|i| format!("org/app-{i:04}")).collect();
+    let mut rt = rune::Runtime::new(
+        s,
+        |s, _| {
+            let k = crate::theme::kit(false);
+            col()
+                .size(320., 480.)
+                .scroll(rune::ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(menu(s, &k).unwrap().build(&k))
+        },
+        (320., 480.),
+        rune::Env::new(false, 1.0),
+    );
+    rt.frame(0.);
+    rt.update(|_, tx| tx.focus("repository-org/app-0000", true));
+    rt.frame(0.);
+    rt.update(|s, _| {
+        s.panel_cache.insert(CALENDAR.into(), json!({}));
+    });
+    rt.frame(0.);
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Enter,
+        mods: rune::Mods::default(),
+    });
+    rt.frame(0.);
+    assert_eq!(rt.state.repositories.chosen.len(), LIMIT);
+    let disabled = |rt: &rune::Runtime<State>| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("repository-org/app-0008"))
+            .unwrap()
+            .disabled
+    };
+    assert!(disabled(&rt));
+    rt.update(|s, _| s.repositories.chosen.clear());
+    rt.frame(0.);
+    assert!(!disabled(&rt));
+}
+
+#[test]
+fn refreshed_pr_rows_show_the_new_subject_and_open_the_new_pull() {
+    let mut s = State::default();
+    crate::fixtures::github_widget(&mut s);
+    let path = updates_path(&s, "github").unwrap();
+    let mut rt = rune::Runtime::new(
+        s,
+        |s, _| {
+            body(
+                s,
+                &crate::theme::kit(false),
+                "fixture-github",
+                "github",
+                [360., 480.],
+            )
+        },
+        (360., 480.),
+        rune::Env::new(false, 1.0),
+    );
+    rt.frame(0.);
+    rt.update(|s, _| {
+        let pr = &mut s.panel_cache.get_mut(&path).unwrap()["projects"][0]["updates"][0];
+        pr["subject"] = json!("Updated PR");
+        pr["number"] = json!(801);
+    });
+    rt.frame(0.);
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.text.as_deref() == Some("Updated PR"))
+    );
+    crate::view::market::tests::tap(&mut rt, "widget-row-r.0.0.0");
+    assert!(pull::path(rt.state.connector_widgets.pull.as_ref().unwrap()).ends_with("&number=801"));
+}
+
+#[test]
 fn large_connector_lists_mount_on_demand_and_keep_the_full_quote() {
     let mut s = State {
         fixture: true,

@@ -3231,7 +3231,7 @@ mod tests {
         let key = window_key(&rt.state, "item");
         rt.with_window(&key, |w| {
             w.frame(0.0);
-            assert!(w.accessibility_action("widget-face", rune::accesskit::Action::Click, None));
+            assert!(w.accessibility_action("widget-face", rune::rune_a11y::Action::Click, None));
             w.frame(0.0);
         })
         .unwrap();

@@ -57,6 +57,15 @@ requires loopback port 4317 to be free. It includes the desktop rendering tests
 and the separate localization suite. Do not connect a private Mac to public pull
 requests as a self-hosted runner.
 
+When the Rune revision changes, the Mac check also compares two local builds
+against the merge base with `origin/main` (the parent on main). Set
+`RUNE_COMPARE_BASE` to a reviewed commit for multi-commit upgrades or shallow
+checkouts. To compare any two revisions, check out the candidate and run
+`python3 scripts/compare-rune.py --base <commit> --csv <new-file>`.
+The check alternates five measured pairs after warm-up. It flags metrics that
+increase in every pair for review. Offscreen submission and synchronous readback
+include the update time. Neither measures display refresh or server latency.
+
 For packaging changes add `--packaging`. Install both Darwin Rust targets and
 Xcode first. This also builds the Swift helper and checks both Rust binaries for
 Apple silicon and Intel. Pull requests and manual previews use hosted Windows

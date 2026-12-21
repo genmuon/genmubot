@@ -2535,7 +2535,13 @@ fn retire_dictation(state: &mut State) {
 }
 
 pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
+    let changed = poll_updates(state, now, tx);
+    // Preferences and language actions can both change the face needed by this frame.
     crate::app_spec::follow_language(&state.language, tx);
+    changed
+}
+
+fn poll_updates(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     crate::view::panels::screen::left(state);
     crate::view::panels::screen::sync_docked(state);
     crate::view::panels::screen::sync_virtual_browser_docked(state);

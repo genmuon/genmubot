@@ -1,6 +1,6 @@
 //! The web's BotFace drawing, composed from its original path data. Never fetches an avatar.
 use crate::model::State;
-use rune::{El, SurfaceFit, el, text};
+use rune::{El, SurfaceFit, el, text, wgpu};
 use serde_json::Value;
 use std::{
     collections::{HashMap, VecDeque},

@@ -1152,11 +1152,6 @@ pub(super) fn message_row_indexed(
     {
         content = content.child(pills);
     }
-    let face = if user {
-        crate::art::owner_avatar(s, k, 32.0).key("message-owner-avatar")
-    } else {
-        face_for(s, speaker.or(bot), i, 20.0, settings_width, k)
-    };
     let mut bubble = col().min_w(0.0).shrink().gap(4.0);
     if let Some(name) = speaker_name.filter(|_| !speaks) {
         bubble = bubble.child(text(name).font(font(k, 12.0, 600.0)).color(k.c.text_muted));
@@ -1484,7 +1479,7 @@ pub(super) fn message_row_indexed(
                                 .color(k.c.text_accent)
                                 .a11y_hidden(),
                         ),
-                    None => face,
+                    None => crate::art::owner_avatar(s, k, 32.0).key("message-owner-avatar"),
                 }
                 .mt(-6.0),
             );
@@ -1492,6 +1487,7 @@ pub(super) fn message_row_indexed(
     } else {
         // A reply carries its small face in its bubble.
         if s.avatars_bot && !speaks {
+            let face = face_for(s, speaker.or(bot), i, 20.0, settings_width, k);
             line = line.child(face.mt(if speaker_name.is_some() { 1.0 } else { -6.0 }));
         }
         // The owner's avatar column stays clear, so a long reply ends where the owner's does.

@@ -44,6 +44,7 @@ cargo test --locked --manifest-path server/Cargo.toml
 cargo clippy --locked --manifest-path client-rune/Cargo.toml --all-targets -- -D warnings
 cargo test --locked --manifest-path client-rune/Cargo.toml --lib
 cargo test --locked --manifest-path client-rune/Cargo.toml --lib localization_tests -- --ignored --test-threads=1
+python3 scripts/compare-rune.py --if-upgraded
 
 if [ "${1:-}" = --packaging ]; then
   export MACOSX_DEPLOYMENT_TARGET=14.0

@@ -1708,46 +1708,68 @@ pub(super) fn menu(s: &State, k: &Kit) -> Option<super::menu::Menu> {
             .collect()
     };
     let pending = team(kind) && (s.busy || !team_settings_ready(s));
-    let selection = move |name: &String| {
+    let selection = move |picked: &[String], name: &String| {
         let checked = picked.contains(name);
         (checked, pending || (!checked && picked.len() >= LIMIT))
     };
     if names.len() > 32 {
         let (row_height, gap) = list.row_metrics();
-        let kit = k.clone();
-        let keys = names.clone();
         let height = (row_height + gap) * names.len() as f32 - gap;
-        let rows = super::virtual_column()
-            .key("github-repository-list")
-            .w_full()
-            .gap(gap)
-            .virtual_rows(
-                names.len(),
-                row_height,
-                move |_: &State, i| format!("repository-{}", keys[i]).into(),
-                move |_: &State, i| {
-                    let name = &names[i];
-                    let (checked, disabled) = selection(name);
-                    let line = super::menu::line(
-                        &kit,
-                        format!("repository-{name}"),
-                        name.clone(),
-                        None,
-                        None,
-                        false,
-                        Some(checked),
-                        false,
-                    )
-                    .min_h(row_height);
-                    if disabled {
-                        super::menu::disabled_line(line)
-                    } else {
-                        let repo = name.clone();
-                        line.on_press(move |s: &mut State| toggle(s, kind, &repo))
-                    }
-                },
-            )
-            .virtual_rows_version((kind, s.panel_cache.revision(&at(kind, REPOS)), &query));
+        // virtual_rows_version covers keys only. A region can keep the mounted rows too:
+        // both lazy closures depend only on the directory and the inputs below.
+        let keys_version = (
+            s.backend_session,
+            kind,
+            s.panel_cache.revision(&at(kind, REPOS)),
+            &query,
+        );
+        let version = (
+            keys_version,
+            &picked,
+            pending,
+            row_height.to_bits(),
+            gap.to_bits(),
+            k.dark,
+            &k.c,
+            &k.ty,
+        );
+        let rows = rune::region_with("github-repository-list", version, || {
+            let picked = picked.clone();
+            let kit = k.clone();
+            let keys = names.clone();
+            super::virtual_column()
+                .w_full()
+                // Match Menu::build's raw entry height so the region root stays unchanged.
+                .h(height)
+                .gap(gap)
+                .virtual_rows(
+                    names.len(),
+                    row_height,
+                    move |_: &State, i| format!("repository-{}", keys[i]).into(),
+                    move |_: &State, i| {
+                        let name = &names[i];
+                        let (checked, disabled) = selection(&picked, name);
+                        let line = super::menu::line(
+                            &kit,
+                            format!("repository-{name}"),
+                            name.clone(),
+                            None,
+                            None,
+                            false,
+                            Some(checked),
+                            false,
+                        )
+                        .min_h(row_height);
+                        if disabled {
+                            super::menu::disabled_line(line)
+                        } else {
+                            let repo = name.clone();
+                            line.on_press(move |s: &mut State| toggle(s, kind, &repo))
+                        }
+                    },
+                )
+                .virtual_rows_version(keys_version)
+        });
         list = list.raw(rows, row_width, height);
     } else if names.is_empty() {
         list = list.raw(
@@ -1761,7 +1783,7 @@ pub(super) fn menu(s: &State, k: &Kit) -> Option<super::menu::Menu> {
         );
     } else {
         for name in names.iter() {
-            let (checked, disabled) = selection(name);
+            let (checked, disabled) = selection(&picked, name);
             let repo = name.clone();
             list = list
                 .item(format!("repository-{name}"), name, move |s| {
@@ -2152,6 +2174,51 @@ fn project_stack<'a>(
         }));
     }
     std::cell::Ref::map(cache.borrow(), |c| c.as_ref().unwrap())
+}
+
+// Only the built-in PR feed owns these rows. Leave the fold and bookmark controls
+// outside the memo, and keep scripted widgets and quoted cards on their normal path.
+pub(super) fn project_rows(
+    s: &State,
+    k: &Kit,
+    id: &str,
+    card: &Value,
+    key: &str,
+    build: impl FnOnce() -> El,
+) -> El {
+    let Some(item) = super::island_dock::island(s, id) else {
+        return build();
+    };
+    let Some(kind @ ("github" | "team-github")) = kind(item) else {
+        return build();
+    };
+    let cache = s.connector_widgets.pr_cards[slot(kind)].borrow();
+    let Some(feed) = cache.as_ref().filter(|feed| {
+        feed.stack
+            .list("c")
+            .iter()
+            .any(|candidate| std::ptr::eq(candidate, card))
+    }) else {
+        return build();
+    };
+    let version = (
+        (
+            feed.revision,
+            &feed.path,
+            feed.filter.state(),
+            &feed.query,
+            feed.language,
+            feed.date,
+        ),
+        (
+            s.backend_session,
+            kind,
+            item["name"].as_str(),
+            read_only(item),
+        ),
+        (k.dark, &k.c, &k.ty),
+    );
+    rune::memo(format!("{id}-{key}"), version, build)
 }
 
 fn github(s: &State, k: &Kit, id: &str, kind: &'static str, width: f32) -> (Option<El>, El) {

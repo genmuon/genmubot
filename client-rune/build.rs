@@ -75,16 +75,17 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=../shared/packed.rs");
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    for font in [
-        "assets/fonts/Allo.ttf",
-        "assets/fonts/GenmuSerifSC.ttf",
-        "assets/fonts/GenmuSerifJP.ttf",
-    ] {
-        packed::pack_cached(font);
-    }
+    // The standalone installer also uses the packed Allo font on macOS.
+    packed::pack_cached("assets/fonts/Allo.ttf");
     if target_os != "macos" {
-        packed::pack_cached("assets/fonts/NotoSansSC.ttf");
-        packed::pack_cached("assets/fonts/NotoSansJP.ttf");
+        for font in [
+            "assets/fonts/GenmuSerifSC.ttf",
+            "assets/fonts/GenmuSerifJP.ttf",
+            "assets/fonts/NotoSansSC.ttf",
+            "assets/fonts/NotoSansJP.ttf",
+        ] {
+            packed::pack_cached(font);
+        }
     }
     if target_os == "android" {
         packed::pack_cached("assets/fonts/NotoColorEmoji.ttf");

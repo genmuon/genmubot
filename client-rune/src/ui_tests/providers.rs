@@ -866,7 +866,7 @@ fn a_saved_vendor_key_is_an_input_placeholder_and_models_come_from_the_catalogue
     }]);
     s.ed("providers-open", "openai");
     let mut rt = runtime(s, (1180.0, 800.0));
-    fn password_placeholder(node: &Value) -> Option<&str> {
+    fn password_placeholder(node: &rune::rune_json::Value) -> Option<&str> {
         if node["role"] == "password-input" && node["name"] == "API Key" {
             return node["placeholder"].as_str();
         }

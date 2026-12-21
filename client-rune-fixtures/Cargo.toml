@@ -9,15 +9,7 @@ publish = false
 [dependencies]
 genmubot-client-core = { path = "../client-core" }
 genmubot-rune = { path = "../client-rune" }
-rune = { git = "https://github.com/genmuon/rune", rev = "aa8ae9550d9471c49d718c71ec4604b2f702829e", features = ["native-file-dialog"] }
+rune = { git = "https://github.com/genmuon/rune", rev = "c0082a4de0b97da4aadad141c1d2b61599e301af", features = ["native-file-dialog"] }
 serde_json = "1"
 
 [workspace]
-
-[patch.crates-io]
-# Vendored patches required by Rune's own Cargo.toml (Cargo does not inherit `[patch]` from dependencies).
-wgpu-hal = { git = "https://github.com/genmuon/rune", rev = "aa8ae9550d9471c49d718c71ec4604b2f702829e" }
-naga = { git = "https://github.com/genmuon/rune", rev = "aa8ae9550d9471c49d718c71ec4604b2f702829e" }
-winit = { git = "https://github.com/genmuon/rune", rev = "aa8ae9550d9471c49d718c71ec4604b2f702829e" }
-sctk-adwaita = { git = "https://github.com/genmuon/rune", rev = "aa8ae9550d9471c49d718c71ec4604b2f702829e" }
-parley_engine = { git = "https://github.com/genmuon/rune", rev = "aa8ae9550d9471c49d718c71ec4604b2f702829e" }

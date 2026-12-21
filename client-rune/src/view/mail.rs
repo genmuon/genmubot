@@ -2848,14 +2848,44 @@ fn list(s: &View<'_>, k: &Kit) -> El {
                 ),
             ))
     } else {
-        super::divided(
-            k,
-            page.list
-                .iter()
-                .filter(|item| !starred_only || item.flagged == Some(true))
-                .map(|item| mail_row(s, k, item))
-                .collect(),
-        )
+        // Keep each pane's handlers bound to its mailbox. Page writes and flag changes
+        // already bump list_revision, so typing in chat need not rebuild every summary.
+        let version = (
+            (
+                s.mail.session,
+                s.mail.settings_page,
+                s.docked,
+                s.ready,
+                s.mail.busy,
+            ),
+            (
+                b.revision,
+                b.list_revision,
+                b.key(),
+                b.filter,
+                b.role(),
+                b.pop(),
+            ),
+            (b.selecting, &b.selected, visible_count),
+            (
+                k.dark,
+                &k.c,
+                &k.ty,
+                &s.language,
+                chrono::Local::now().date_naive(),
+            ),
+        );
+        let island = s.mail.current.as_deref().unwrap_or_default();
+        rune::memo(format!("mail-list-{island}"), version, || {
+            super::divided(
+                k,
+                page.list
+                    .iter()
+                    .filter(|item| !starred_only || item.flagged == Some(true))
+                    .map(|item| mail_row(s, k, item))
+                    .collect(),
+            )
+        })
     };
     let list = if visible_count > 0 {
         crate::theme::card(k)
