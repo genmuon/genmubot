@@ -2341,10 +2341,14 @@ fn scope_tabs(s: &State, k: &Kit, team_page: bool, iconic: bool) -> El {
         ),
     ];
     tabs::choices(k, strip, "保险箱").children(choices.map(|(key, short, full, glyph, bots)| {
-        let name = tr(full);
-        let tab = tabs::held(
+        tabs::scope(
+            k,
             strip,
             key,
+            (short, full),
+            glyph,
+            iconic,
+            bots == bot_tab,
             s.busy,
             move |s| {
                 if bots {
@@ -2353,21 +2357,7 @@ fn scope_tabs(s: &State, k: &Kit, team_page: bool, iconic: bool) -> El {
                     choose_shared(s, team_page)
                 }
             },
-            |choose| {
-                tabs::tab(
-                    k,
-                    strip,
-                    key,
-                    &tr(short),
-                    Some(glyph),
-                    !iconic,
-                    bots == bot_tab,
-                    s.busy,
-                    choose,
-                )
-            },
-        );
-        super::icon_key::say_name(tab.label(name.clone()).help(name.clone()), name)
+        )
     }))
 }
 

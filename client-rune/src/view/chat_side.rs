@@ -1386,6 +1386,7 @@ fn tab_keys(
     use crate::model::ChatSideTab;
     let tab = |tab: ChatSideTab, key: &str, name: &str, glyph: &'static rune::Icon| {
         let chosen = active == tab;
+        let lifted = super::lens::lifted(key);
         let button = super::tabs::held(
             "chat-side-tabs",
             key,
@@ -1398,20 +1399,21 @@ fn tab_keys(
                     glyph,
                     28.0,
                     k,
-                    super::icon_key::Look::default(),
+                    if chosen || lifted {
+                        super::icon_key::Look::inline()
+                    } else {
+                        super::icon_key::Look::default()
+                    },
                     choose,
                 )
             },
         );
-        let button = if chosen && !super::lens::lifted(key) {
-            button
-                .fill(rune::Color::TRANSPARENT)
-                .paint_order(-1)
-                .child(super::motion::selection(
-                    crate::theme::chosen(k, rune::el()),
-                    "chat-side-tabs",
-                    crate::theme::radius::PILL,
-                ))
+        let button = if chosen && !lifted {
+            button.paint_order(-1).child(super::motion::selection(
+                crate::theme::chosen(k, rune::el()),
+                "chat-side-tabs",
+                crate::theme::radius::PILL,
+            ))
         } else {
             button
         };
@@ -2176,6 +2178,11 @@ mod tests {
         rt.pointer_up(ox, oy);
         rt.frame(0.);
         assert_eq!(rt.state.chat_side_tab, crate::model::ChatSideTab::Overview);
+        assert!(
+            !rt.elements()
+                .iter()
+                .any(|el| el.key.as_deref() == Some("tab-lens"))
+        );
     }
 
     #[test]

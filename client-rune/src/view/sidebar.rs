@@ -2184,13 +2184,14 @@ fn tab(
         )
         .on_press(move |s: &mut State| press(s))
         .press_scale(0.96);
-    let tab = if selected && !super::lens::lifted(key) {
+    let lifted = super::lens::lifted(key);
+    let tab = if selected && !lifted {
         tab.paint_order(-1).child(super::motion::selection(
             crate::theme::chosen(k, rune::el()),
             "mobile-nav",
             crate::theme::radius::PILL,
         ))
-    } else if !selected {
+    } else if !selected && !lifted {
         tab.hover(crate::theme::hover_fill(k))
     } else {
         tab

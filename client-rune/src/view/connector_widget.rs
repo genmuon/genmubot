@@ -2097,41 +2097,32 @@ fn pr_search_box(s: &State, k: &Kit, kind: &'static str) -> El {
     let idx = slot(kind);
     let tail = if team(kind) { "-team" } else { "" };
     let edit = &s.connector_widgets.pr_query[idx];
-    let has_text = !edit.text.is_empty();
-    let mut bar = row()
-        .key("github-pr-search-row")
-        .w_full()
-        .gap(4.0)
-        .center_y()
-        .child(
-            crate::theme::search(
-                k,
-                TextInput::new(edit)
-                    .label(tr("搜索 PR"))
-                    .placeholder(tr("搜索 PR 标题、编号或作者"))
-                    .on_edit(move |s: &mut State| &mut s.connector_widgets.pr_query[idx])
-                    .on_key(move |s: &mut State, event, _| {
-                        crate::theme::escape_clears(&mut s.connector_widgets.pr_query[idx], event)
-                    }),
-                edit.focused,
-            )
+    let input = TextInput::new(edit)
+        .label(tr("搜索 PR"))
+        .placeholder(tr("搜索 PR 标题、编号或作者"))
+        .on_edit(move |s: &mut State| &mut s.connector_widgets.pr_query[idx])
+        .on_key(move |s: &mut State, event, _| {
+            crate::theme::escape_clears(&mut s.connector_widgets.pr_query[idx], event)
+        });
+    let input = if edit.text.is_empty() {
+        input
+    } else {
+        input.trailing(super::panels::search_clear(
+            k,
+            format!("github-pr-search-clear{tail}"),
+            "清除搜索",
+            false,
+            move |s| {
+                s.connector_widgets.pr_query[idx] = rune::TextEdit::new("");
+            },
+        ))
+    };
+    row().key("github-pr-search-row").w_full().center_y().child(
+        crate::theme::search(k, input, edit.focused)
             .key(format!("github-pr-search{tail}"))
             .grow(1.0)
             .min_w(0.0),
-        );
-    if has_text {
-        bar = bar.child(icon_button(
-            format!("github-pr-search-clear{tail}"),
-            tr("清除搜索"),
-            &icons::X,
-            28.0,
-            k,
-            move |s: &mut State| {
-                s.connector_widgets.pr_query[idx] = rune::TextEdit::new("");
-            },
-        ));
-    }
-    bar
+    )
 }
 
 // Chat input can redraw the dock on every keystroke. Keep only the rendered row data for the
@@ -2918,59 +2909,61 @@ fn notion(s: &State, k: &Kit, id: &str, kind: &'static str) -> (Option<El>, El) 
     // Both Notion widgets may be open at once: the team one's keys are its own.
     let tail = if team(kind) { "-team" } else { "" };
     let has_search = !state.query[slot].text.is_empty() || state.searched[slot].is_some();
-    let mut top = row().w_full().gap(6.0).center_y().child(
-        crate::theme::search(
+    let input = TextInput::new(&state.query[slot])
+        .label(tr("搜索 Notion"))
+        .placeholder(tr("搜索 Notion"))
+        .on_edit(move |s: &mut State| &mut s.connector_widgets.query[slot])
+        .on_submit(move |s: &mut State, _| search(s, kind))
+        .on_key(move |s: &mut State, event, _| {
+            if event.key != rune::Key::Escape {
+                return false;
+            }
+            let had_text = !s.connector_widgets.query[slot].text.is_empty();
+            let had_search = s.connector_widgets.searched[slot].is_some();
+            if !had_text && !had_search {
+                return false;
+            }
+            let focused = s.connector_widgets.query[slot].focused;
+            s.connector_widgets.query[slot] = rune::TextEdit::new("");
+            s.connector_widgets.query[slot].focused = focused;
+            s.connector_widgets.searched[slot] = None;
+            read(s);
+            true
+        });
+    let input = if has_search {
+        input.trailing(super::panels::search_clear(
             k,
-            TextInput::new(&state.query[slot])
-                .label(tr("搜索 Notion"))
-                .placeholder(tr("搜索 Notion"))
-                .on_edit(move |s: &mut State| &mut s.connector_widgets.query[slot])
-                .on_submit(move |s: &mut State, _| search(s, kind))
-                .on_key(move |s: &mut State, event, _| {
-                    if event.key != rune::Key::Escape {
-                        return false;
-                    }
-                    let had_text = !s.connector_widgets.query[slot].text.is_empty();
-                    let had_search = s.connector_widgets.searched[slot].is_some();
-                    if !had_text && !had_search {
-                        return false;
-                    }
-                    let focused = s.connector_widgets.query[slot].focused;
-                    s.connector_widgets.query[slot] = rune::TextEdit::new("");
-                    s.connector_widgets.query[slot].focused = focused;
-                    s.connector_widgets.searched[slot] = None;
-                    read(s);
-                    true
-                }),
-            state.query[slot].focused,
-        )
-        .key(format!("notion-search{tail}"))
-        .grow(1.0)
-        .min_w(0.0),
-    );
-    if has_search {
-        top = top.child(icon_button(
             format!("notion-search-clear{tail}"),
-            tr("清除搜索"),
-            &icons::X,
-            28.0,
-            k,
-            move |s: &mut State| {
+            "清除搜索",
+            false,
+            move |s| {
                 s.connector_widgets.query[slot] = rune::TextEdit::new("");
                 s.connector_widgets.searched[slot] = None;
                 read(s);
             },
+        ))
+    } else {
+        input
+    };
+    let top = row()
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .child(
+            crate::theme::search(k, input, state.query[slot].focused)
+                .key(format!("notion-search{tail}"))
+                .grow(1.0)
+                .min_w(0.0),
+        )
+        .child(icon_button_off(
+            format!("notion-new{tail}"),
+            tr("新建页面"),
+            &icons::PLUS,
+            28.0,
+            k,
+            !s.ready,
+            move |s: &mut State| notion::create(s, kind),
         ));
-    }
-    top = top.child(icon_button_off(
-        format!("notion-new{tail}"),
-        tr("新建页面"),
-        &icons::PLUS,
-        28.0,
-        k,
-        !s.ready,
-        move |s: &mut State| notion::create(s, kind),
-    ));
     let page = col().gap(10.0).children(stale_banner(s, k, kind));
     let value = match reply(s, k, &notion_path(s, kind), kind) {
         Ok(value) => value,

@@ -8,11 +8,20 @@ use crate::model::State;
 #[derive(Clone, Copy, Default)]
 pub struct Look {
     secondary: bool,
+    inline: bool,
     disabled: bool,
     accent: bool,
 }
 
 impl Look {
+    /// An icon inside a field or a selection that already supplies its own surface.
+    pub(in crate::view) fn inline() -> Self {
+        Self {
+            inline: true,
+            ..Self::default()
+        }
+    }
+
     /// A plain raised key at rest, the theme colour only under the pointer (inside glass).
     pub fn secondary() -> Self {
         Self {
@@ -262,14 +271,16 @@ fn icon_key_in_radius<S: 'static>(
         k.c.text_weak.alpha(0.06)
     };
     if look.disabled {
-        let base = if look.secondary {
+        let base = if look.secondary || look.inline {
             base
         } else {
             base.fill(rest)
         };
         return base.child(glyph).opacity(0.45);
     }
-    let e = if look.secondary {
+    let e = if look.inline {
+        base.child(glyph)
+    } else if look.secondary {
         crate::theme::raised_on(k, base, crate::theme::face_fill(k)).child(glyph.group_color(over))
     } else {
         base.fill(rest)
@@ -285,7 +296,11 @@ fn icon_key_in_radius<S: 'static>(
     crate::theme::focus_ring(
         k,
         e.hover_group()
-            .press(super::menu::sunken(k))
+            .press(if look.inline {
+                rune::Color::TRANSPARENT
+            } else {
+                super::menu::sunken(k)
+            })
             .origin(0.5, 1.0)
             .press_scale((size - 1.0) / size)
             .press_motion(

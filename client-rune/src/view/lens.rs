@@ -379,13 +379,9 @@ pub(crate) fn glass(s: &State, k: &rune_kit::Kit, origin: [f32; 2], zoom: f32) -
     let mut lift = Transition::scale(scale)
         .allow_small_scale()
         .fade_last(0.01)
-        .springs(if column {
-            // The selected row returns on release. Never draw a second,
-            // shrinking lens on top of its label and border.
-            SpringPair::new(spring, Spring::NONE)
-        } else {
-            SpringPair::with_exit_ratio(spring, 0.6)
-        });
+        // The chosen face returns on release. A shrinking exit lens would
+        // refract the new face and its label a second time.
+        .springs(SpringPair::new(spring, Spring::NONE));
     lift.insertion.opacity = 1.0;
     let travel = if column {
         Spring::from_motion(0.16, 0.08)

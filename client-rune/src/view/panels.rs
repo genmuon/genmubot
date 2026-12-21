@@ -290,6 +290,26 @@ pub(in crate::view) fn filter_well(k: &Kit, field: El, focused: bool, trailing: 
     )
 }
 
+/// A search's clear key stays inside the field. It has no separate raised or pressed face.
+pub(super) fn search_clear(
+    k: &Kit,
+    key: impl Into<String>,
+    label: &str,
+    disabled: bool,
+    clear: impl Fn(&mut State) + 'static,
+) -> El {
+    super::icon_key::icon_key(
+        key,
+        tr(label),
+        &super::icons::X,
+        28.0,
+        k,
+        super::icon_key::Look::inline().disabled(disabled),
+        clear,
+    )
+    .help(tr(label))
+}
+
 /// [`input_well`] as a search: the magnifier first and `trailing` at its end ([`filter_well`]).
 pub fn search_well(s: &State, k: &Kit, key: &str, name: &str, trailing: Vec<El>) -> El {
     search_well_with(s, k, key, name, trailing, |input| input)

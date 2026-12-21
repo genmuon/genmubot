@@ -182,9 +182,10 @@ impl ChoiceGroup {
                 option = option.items_center();
             }
             let can_lift = capsule && !self.multiple && !disabled;
+            let lifted = can_lift && super::lens::lifted(&choice.key);
             if selected && self.multiple {
                 option = crate::theme::chosen(k, option);
-            } else if selected && !(can_lift && super::lens::lifted(&choice.key)) {
+            } else if selected && !lifted {
                 let radius = if capsule {
                     crate::theme::radius::LG
                 } else {
@@ -195,7 +196,7 @@ impl ChoiceGroup {
                     &self.key,
                     radius,
                 ));
-            } else if !selected && !disabled {
+            } else if !selected && !disabled && !lifted {
                 option = option
                     .hover(crate::theme::hover_fill(k))
                     .press(k.c.text_base.alpha(0.05));
