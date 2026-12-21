@@ -437,7 +437,7 @@ pub(super) fn choices(
             let kit = k.clone();
             let across = if paired && shown.len() > PAIRED { 2 } else { 1 };
             let keys: Vec<String> = shown.iter().step_by(across).map(|m| m.0.clone()).collect();
-            section = section.child(crate::view::parts::scrollbar(
+            section = section.child(crate::view::parts::dialog_scroll(
                 k,
                 col()
                     .key(format!("provider-model-scroll-{id}"))

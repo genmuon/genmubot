@@ -661,8 +661,8 @@ fn confirming(s: &State, k: &Kit, bot: &Value, sheet: El, mobile: bool) -> El {
             s.bot_details.confirm = None
         }
     };
-    let card = crate::theme::card(k)
-        .child(dialog.clip_rounded(crate::theme::radius::MD))
+    let card = crate::theme::surface(col().w_full(), s, k, 7)
+        .child(dialog.clip_rounded(crate::theme::glass_radius(s)))
         // ConfirmDialog is locked while its action is in flight.
         .modal(true, dismiss);
     let holder = if mobile {
@@ -680,13 +680,12 @@ fn confirming(s: &State, k: &Kit, bot: &Value, sheet: El, mobile: bool) -> El {
             .child(card.w(400.0).max_w_full())
     };
     sheet
-        .child(
-            el().absolute(0.0, 0.0)
-                .w_full()
-                .h_full()
-                .fill(rune::Color::BLACK.alpha(0.16)),
-        )
-        .child(holder)
+        .child(crate::theme::shade(
+            el().absolute(0.0, 0.0).w_full().h_full().a11y_hidden(),
+            s,
+            k,
+        ))
+        .child(holder.transition(super::motion::dialog_fade(s)))
 }
 
 pub(super) fn has_side_settings(bot: &Value) -> bool {
@@ -854,7 +853,7 @@ pub(super) fn panel_with_width(s: &State, k: &Kit, width: f32) -> El {
             .min_h(0.0)
             .min_w(0.0)
             .child(header)
-            .child(super::parts::bare_scrollbar(k, content));
+            .child(super::parts::bare_dialog_scroll(k, content));
         return confirming(s, k, bot, root.child(page), true);
     }
 
@@ -906,7 +905,7 @@ pub(super) fn panel_with_width(s: &State, k: &Kit, width: f32) -> El {
         .min_h(0.0)
         .min_w(0.0)
         .child(header)
-        .child(super::parts::scrollbar(k, content));
+        .child(super::parts::dialog_scroll(k, content));
     let page = super::motion::settings_page(
         s,
         tab_slug(tab),

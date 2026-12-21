@@ -756,7 +756,7 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
         .child(header)
         .child(filter_bar)
         .children(show_status_filter(s).then(|| status_filter(s, k)))
-        .child(crate::view::parts::scrollbar(k, results))
+        .child(crate::view::parts::dialog_scroll(k, results))
 }
 
 fn show_status_filter(s: &State) -> bool {

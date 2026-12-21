@@ -452,7 +452,7 @@ pub(crate) fn card(state: &State, k: &Kit, width: f32) -> El {
     let body = if html_request(state, &id).is_some() {
         body
     } else {
-        super::parts::bare_scrollbar(
+        super::parts::bare_dialog_scroll(
             k,
             body.scroll(rune::ScrollSpec {
                 stick_bottom: false,
@@ -1641,7 +1641,7 @@ fn compose(s: &View<'_>, k: &Kit, body: El) -> El {
             .collect();
         editor = editor
             .child(crate::theme::hairline(k))
-            .child(super::parts::bare_scrollbar(
+            .child(super::parts::bare_dialog_scroll(
                 k,
                 super::divided(k, rows)
                     .key("mail-draft-files")
@@ -3576,7 +3576,7 @@ pub(super) fn when(raw: Option<&str>, language: &str, full: bool) -> String {
 // or attachment list cannot push the entire message out of the window.
 fn letter_section(k: &Kit, group: El, inline_html: bool, limit: f32) -> El {
     if inline_html {
-        super::parts::bare_scrollbar(
+        super::parts::bare_dialog_scroll(
             k,
             group
                 .max_h(limit)

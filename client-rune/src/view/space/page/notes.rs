@@ -418,7 +418,7 @@ pub(super) fn card(s: &State, k: &Kit, path: &str, notes: &Notes) -> El {
                     }
                 }
             }
-            card = card.child(crate::view::parts::scrollbar(
+            card = card.child(crate::view::parts::dialog_scroll(
                 k,
                 col()
                     .key("page-notes-list")

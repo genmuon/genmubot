@@ -3675,18 +3675,15 @@ fn moving(s: &State, k: &Kit, item: &Value, writable: bool) -> El {
         )
 }
 
-fn scrolled(k: &Kit, key: &str, inner: El) -> El {
-    super::parts::scrollbar(
-        k,
-        col()
-            .key(key.to_owned())
-            .w_full()
-            .min_h(0.0)
-            .scroll(ScrollSpec {
-                stick_bottom: false,
-            })
-            .child(inner),
-    )
+fn list_viewport(key: &str, inner: El) -> El {
+    col()
+        .key(key.to_owned())
+        .w_full()
+        .min_h(0.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(inner)
 }
 
 fn trash(s: &State, k: &Kit) -> El {
@@ -3744,7 +3741,7 @@ fn trash(s: &State, k: &Kit) -> El {
             super::grouped(k, rows)
         }
     };
-    scrolled(k, "space-trash", inner)
+    super::parts::scrollbar(k, list_viewport("space-trash", inner))
 }
 
 fn when(at: i64) -> String {
@@ -3923,7 +3920,7 @@ fn recent(s: &State, k: &Kit) -> El {
             listed(k, rows)
         }
     };
-    scrolled(k, "space-recent-list", inner)
+    super::parts::scrollbar(k, list_viewport("space-recent-list", inner))
 }
 
 fn history(s: &State, k: &Kit, path: &str) -> El {
@@ -3980,7 +3977,7 @@ fn history(s: &State, k: &Kit, path: &str) -> El {
             super::grouped(k, rows)
         }
     };
-    scrolled(k, "space-history-list", inner)
+    super::parts::dialog_scroll(k, list_viewport("space-history-list", inner))
 }
 
 fn version(s: &State, k: &Kit, path: &str, id: &str, said: &Result<String, String>) -> El {
@@ -4041,22 +4038,19 @@ fn version(s: &State, k: &Kit, path: &str, id: &str, said: &Result<String, Strin
                 .key("space-version-undo"),
         );
     }
+    let version = list_viewport(
+        "space-version",
+        crate::theme::card(k)
+            .min_w(0.0)
+            .px(12.0)
+            .py(12.0)
+            .child(body),
+    );
     col()
         .w_full()
         .gap(12.0)
         .min_h(0.0)
-        .child(
-            scrolled(
-                k,
-                "space-version",
-                crate::theme::card(k)
-                    .min_w(0.0)
-                    .px(12.0)
-                    .py(12.0)
-                    .child(body),
-            )
-            .grow(1.0),
-        )
+        .child(super::parts::dialog_scroll(k, version).grow(1.0))
         .child(buttons)
 }
 

@@ -2626,7 +2626,7 @@ fn overlay(s: &State, k: &Kit, data: &Rows) -> Option<El> {
         (Some(at), Some(grid)) if at[0] + size[0] > grid[0] + grid[2] => Align::End,
         _ => Align::Start,
     };
-    let scrolled = crate::view::parts::bare_scrollbar(
+    let scrolled = crate::view::parts::bare_dialog_scroll(
         k,
         col()
             .w_full()

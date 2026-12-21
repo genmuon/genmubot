@@ -463,12 +463,21 @@ fn a_settings_dropdown_and_its_dialog_keep_the_opaque_theme_when_switching_looks
             .find(|e| e.key.as_deref() == Some("provider-preferred-codex-content"))
             .unwrap();
         assert_eq!(dropdown.fill.a, 1.0, "{look}");
+        assert_eq!(dropdown.backdrop_blur, 0.0, "{look}");
+        let blurs: Vec<_> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| e.backdrop_blur > 0.0)
+            .collect();
+        assert_eq!(blurs.len(), 1, "{look}");
+        assert_eq!(blurs[0].key.as_deref(), Some("modal-shade"));
+        assert_eq!(blurs[0].backdrop_blur, 8.0);
         assert!(
-            !rt.instances
+            rt.instances
                 .iter()
-                .any(|i| matches!(i.params[1], KIND_EFFECT | KIND_BACKDROP_BLUR)),
-            "{look}"
+                .any(|i| i.params[1] == KIND_BACKDROP_BLUR)
         );
+        assert!(!rt.instances.iter().any(|i| i.params[1] == KIND_EFFECT));
     }
     rt.tap_key("option0");
     assert!(rt.no("provider-preferred-codex-content"));

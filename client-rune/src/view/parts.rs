@@ -245,7 +245,7 @@ pub(crate) fn list_box(k: &Kit, key: &str, shown: f32, lines: impl IntoIterator<
         }
         list = list.child(line.w_full().min_h(32.0).px(10.0));
     }
-    crate::theme::card(k).child(scrollbar(k, list).clip_rounded(crate::theme::radius::MD))
+    crate::theme::card(k).child(dialog_scroll(k, list).clip_rounded(crate::theme::radius::MD))
 }
 
 /// A tooltip: a raised surface, 6 by 8 inside, caption type in tabular figures, with the
@@ -785,6 +785,20 @@ pub fn scrollbar(k: &Kit, viewport: El) -> El {
 pub fn bare_scrollbar(k: &Kit, viewport: El) -> El {
     use rune_kit::ScrollBar;
     viewport.scroll_bar_styled(bare_style(k))
+}
+
+/// A dialog's vertical scroll area. Leave the fixed header and footer outside it.
+#[track_caller]
+pub fn dialog_scroll(k: &Kit, viewport: El) -> El {
+    bare_dialog_scroll(k, viewport.pr(SCROLL_ROOM))
+}
+
+/// Like [`dialog_scroll`] when the content already leaves room for the thumb.
+#[track_caller]
+pub fn bare_dialog_scroll(k: &Kit, viewport: El) -> El {
+    // Rune fades only edges with hidden content. Reveal focused rows clear of that fade.
+    const FADE: f32 = 16.0;
+    bare_scrollbar(k, viewport.scroll_edge_fade(FADE).scroll_margin(FADE))
 }
 
 /// [`bare_scrollbar`] for a viewport that scrolls both ways (`scroll_xy`): a bar on the right

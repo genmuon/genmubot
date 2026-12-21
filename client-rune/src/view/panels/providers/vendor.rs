@@ -903,7 +903,7 @@ pub(super) fn sync_dialog(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
     let body = if height > clamped {
         let max_body =
             (clamped - crate::view::confirm_dialog::height(s, k, &title, "", width)).max(80.0);
-        crate::view::parts::bare_scrollbar(
+        crate::view::parts::bare_dialog_scroll(
             k,
             crate::theme::ring_room(body.max_h(max_body + 2.0 * crate::theme::RING).scroll(
                 rune::ScrollSpec {

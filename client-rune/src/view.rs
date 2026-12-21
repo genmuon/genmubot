@@ -967,8 +967,20 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     if !narrow {
         let rail_right = dock_left + dock_width + island_dock::RAIL;
         // Bookmark captions can extend over the adjacent Company or Market card.
-        if !s.popouts.has_stage() {
-            window = window.children(stage::card(s, &k, [width, height], zoom, rail_right));
+        if !s.popouts.has_stage()
+            && let Some(card) = stage::card(s, &k, [width, height], zoom, rail_right)
+        {
+            // Leave the dock and its drag targets available beside this floating card.
+            window = window
+                .child(crate::theme::shade(
+                    el().key("stage-shade")
+                        .absolute(rail_right, 0.0)
+                        .size((width - rail_right).max(0.0), height)
+                        .a11y_hidden(),
+                    s,
+                    &k,
+                ))
+                .child(card.transition(motion::dialog_fade(s)));
         }
         let shelf_top = if dock_width == 0.0 {
             (dock_box.top + 12.0).max(chrome_clearance)
@@ -1082,28 +1094,19 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             centred
         };
         let reduced = cx.is_reduced_motion();
-        window = window.child(
-            crate::theme::shade(
-                el().key("modal-shade")
-                    .absolute(0.0, 0.0)
-                    .size(width, height),
-                s,
-                &k,
-            )
-            .a11y_hidden()
-            .transition(motion::overlay_transition(
-                rune::Transition::opacity(),
-                false,
-                reduced,
-            )),
-        );
+        window = window.child(panels::modal_shade(
+            s,
+            &k,
+            Some("modal-shade"),
+            [width, height],
+        ));
         window = window.child(crate::theme::page_probe(s));
         let sheet_motion = if narrow && panels::is_settings_page(panel) && !reduced {
             // A full phone sheet covers another list. Keep both sets of text from blending.
-            motion::page_enter(0.0, 14.0)
-        } else if pinned && !reduced {
+            motion::overlay_transition(rune::Transition::offset(0.0, 14.0), false, reduced)
+        } else if pinned {
             // Native WebView and PDF previews keep their final host rectangle.
-            rune::Transition::opacity()
+            motion::dialog_fade(s)
         } else {
             motion::anchored_overlay(
                 s,
@@ -1165,6 +1168,13 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 })
                 .modal(panel != panels::screen::PAGE, dismiss_sheet),
         );
+    } else if s.popouts.shades_main() && !cx.window_focused() {
+        window = window.child(panels::modal_shade(
+            s,
+            &k,
+            Some("popout-shade"),
+            [width, height],
+        ));
     }
     if !s.popouts.has_stage() && !s.popouts.has_panel() {
         window = sheet_layers(
@@ -2843,8 +2853,7 @@ pub(crate) fn clip_inside(content: El, corners: [f32; 4]) -> El {
     col()
         .w_full()
         .h_full()
-        .clip_corners(corners)
-        .child(content.w_full().h_full())
+        .child(content.w_full().h_full().clip_corners(corners))
 }
 
 fn open_panel(s: &mut State, panel: &str, path: Option<&str>) {

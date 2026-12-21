@@ -741,7 +741,7 @@ pub(super) fn news_layer(s: &State, k: &Kit, view: [f32; 2], reduced: bool) -> V
         ));
     }
 
-    let list = super::parts::bare_scrollbar(
+    let list = super::parts::bare_dialog_scroll(
         k,
         col()
             .key("release-notes-scroll")

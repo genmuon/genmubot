@@ -1226,7 +1226,7 @@ pub fn panel(s: &State, k: &Kit, width: f32) -> El {
         } else {
             body
         };
-        super::parts::scrollbar(
+        super::parts::dialog_scroll(
             k,
             col()
                 .key("settings-page-scroll")
@@ -1491,7 +1491,7 @@ fn settings_nav(s: &State, current: &str, k: &Kit, mobile: bool) -> El {
         }
     }
     // A team admin's list runs past a short screen or window: it scrolls.
-    super::parts::bare_scrollbar(
+    super::parts::bare_dialog_scroll(
         k,
         nav.min_h(0.0).scroll(ScrollSpec {
             stick_bottom: false,
@@ -1866,7 +1866,7 @@ pub(in crate::view) fn dialog_sheet(
         .h_full()
         .child(header)
         .children(page_alert(s, k, 12.0))
-        .child(super::parts::scrollbar(
+        .child(super::parts::dialog_scroll(
             k,
             col()
                 .key("settings-page-scroll")
@@ -1920,24 +1920,22 @@ pub(in crate::view) fn stacked_w(
     }
     let w = width.min(view[0] - 40.0);
     let h = height.min(760.0).min(view[1] - 32.0);
-    crate::theme::shade(
-        el().key("stacked-dialog-layer")
-            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .center(),
-        s,
-        k,
-    )
-    .child(
-        crate::theme::surface(
-            super::clip_inside(sheet, [crate::theme::glass_radius(s); 4]),
-            s,
-            k,
-            13,
+    el().key("stacked-dialog-layer")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .center()
+        .child(modal_shade(s, k, Some("stacked-dialog-shade"), view))
+        .child(
+            crate::theme::surface(
+                super::clip_inside(sheet, [crate::theme::glass_radius(s); 4]),
+                s,
+                k,
+                13,
+            )
+            .role("dialog")
+            .size(w, h)
+            .transition(super::motion::dialog_fade(s))
+            .modal(true, close),
         )
-        .role("dialog")
-        .size(w, h)
-        .modal(true, close),
-    )
 }
 
 /// Keys, ARIA metadata, and dimensions for a modal surface over a blurred scrim.
@@ -1951,7 +1949,7 @@ pub(in crate::view) struct ModalShell {
     pub fixed_height: bool,
 }
 
-fn modal_shade(s: &State, k: &Kit, key: Option<&'static str>, bounds: [f32; 2]) -> El {
+pub(super) fn modal_shade(s: &State, k: &Kit, key: Option<&'static str>, bounds: [f32; 2]) -> El {
     let mut base = el().absolute(0.0, 0.0).size(bounds[0], bounds[1]);
     if let Some(key) = key {
         base = base.key(key);
@@ -2001,7 +1999,11 @@ pub(in crate::view) fn modal_overlay(
     el().absolute(0.0, 0.0)
         .size(bounds[0], bounds[1])
         .child(shade)
-        .child(sheet.modal(true, close))
+        .child(
+            sheet
+                .transition(super::motion::dialog_fade(s))
+                .modal(true, close),
+        )
 }
 
 /// Window-level animated scrim + page probe + centered modal surface.
@@ -2016,9 +2018,7 @@ pub(in crate::view) fn modal_layer(
     reduced: bool,
     close: impl Fn(&mut State) + 'static,
 ) -> [El; 3] {
-    let shade = modal_shade(s, k, shell.shade_key, view).transition(
-        super::motion::overlay_transition(rune::Transition::opacity(), false, reduced),
-    );
+    let shade = modal_shade(s, k, shell.shade_key, view);
     let (sheet, rect) = modal_surface(s, k, body, shell, view);
     let sheet = sheet
         .transition(super::motion::anchored_overlay(

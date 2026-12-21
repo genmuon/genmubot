@@ -426,7 +426,7 @@ fn memory_history_drawer(
         }
         list = list.child(item);
     }
-    card = card.child(crate::view::parts::scrollbar(
+    card = card.child(crate::view::parts::dialog_scroll(
         k,
         col()
             .key("memory-history-list")
@@ -1476,7 +1476,7 @@ fn ask_card(s: &State, k: &Kit, path: &str, ask: &Ask) -> El {
                 .on_press(move |s: &mut State| accept(s, &take))
                 .build(k)
                 .key("page-ask-accept");
-            card.child(crate::view::parts::scrollbar(
+            card.child(crate::view::parts::dialog_scroll(
                 k,
                 col()
                     .key("page-ask-said")
@@ -1634,7 +1634,7 @@ pub(crate) fn changed_note(s: &State, k: &Kit, path: &str) -> Option<El> {
                 .replica
                 .as_ref()
                 .map(Replica::text)?;
-            card = card.child(crate::view::parts::scrollbar(
+            card = card.child(crate::view::parts::dialog_scroll(
                 k,
                 col()
                     .key("space-changed-lines")
@@ -1779,7 +1779,7 @@ fn toc_sidebar(s: &State, k: &Kit, path: &str, entries: &[TocEntry], active: Opt
                 .color(k.c.text_faint)
                 .px(8.0),
         )
-        .child(crate::view::parts::bare_scrollbar(
+        .child(crate::view::parts::bare_dialog_scroll(
             k,
             col()
                 .w_full()
@@ -2101,7 +2101,7 @@ pub(crate) fn view(s: &State, k: &Kit, path: &str) -> El {
         page = page.child(notes::card(s, k, path, &ed.notes));
     }
     let scroll = |content: El| {
-        crate::view::parts::scrollbar(
+        crate::view::parts::dialog_scroll(
             k,
             col()
                 .key("page-scroll")
