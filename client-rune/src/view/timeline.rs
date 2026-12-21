@@ -925,7 +925,7 @@ pub(super) fn message_row_indexed(
                 let face = face_for(s, who, i, size, settings_width, k);
                 match &checklist {
                     Some(list) => list.avatar(k, face, size),
-                    None => crate::art::owner_avatar(s, k, 32.0).key("message-owner-avatar"),
+                    None => face,
                 }
             }),
             checklist.is_some() && island_dock::narrow(s),

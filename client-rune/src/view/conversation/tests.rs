@@ -22,6 +22,8 @@ fn scrolling_long_history_reuses_the_window_and_keeps_the_viewport_filled() {
         rt.frame(1.0 / 120.0);
     }
     assert!(rt.state.chat_away);
+    assert!(rt.find("message-bot-avatar").is_some());
+    assert!(rt.find("message-owner-avatar").is_some());
     let first = rt.state.chat_anchor.as_ref().unwrap().0.clone();
     let before = rt.stats.commits;
     let frames = 48;
