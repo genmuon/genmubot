@@ -1538,9 +1538,9 @@ pub struct State {
     pub chat_side: bool,
     /// Active tab in `chat_side` (Overview / Changes / Terminal in Developer Mode).
     pub chat_side_tab: ChatSideTab,
-    /// Custom dragged width for compact `chat_side` tabs (`Overview` / `Context`; `0.0` uses `280pt`).
+    /// Custom dragged width for compact `chat_side` tabs (`Overview` / `Context` / `Changes`; `0.0` uses `280pt`).
     pub chat_side_width: f32,
-    /// Custom dragged width for wide `chat_side` tabs (`Changes` / `Terminal` / `Browser`; `0.0` uses `460pt`).
+    /// Custom dragged width for wide `chat_side` tabs (`Terminal` / `Browser`; `0.0` uses `460pt`).
     pub chat_side_wide_width: f32,
     /// Custom dragged height for `chat_side` (0.0: as tall as its tab wants, up to the window).
     pub chat_side_height: f32,

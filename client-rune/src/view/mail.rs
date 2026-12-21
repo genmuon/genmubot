@@ -2367,83 +2367,72 @@ fn list_tools(s: &View<'_>, k: &Kit, pane_w: f32) -> El {
     let search_edit_id = search_island.clone();
     let search_key_id = search_island.clone();
     let has_search = !b.search.text.is_empty() || !b.query.is_empty();
-    let mut search_bar = row().w_full().gap(4.0).center_y().child(
-        crate::theme::search(
+    let input = TextInput::new(&b.search)
+        .label(tr("搜索邮件"))
+        .placeholder(tr("搜索邮件"))
+        .disabled(blocked)
+        .on_edit(s.edit(move |s: &mut State| {
+            &mut s
+                .mail
+                .boxes
+                .entry(search_edit_id.clone())
+                .or_default()
+                .search
+        }))
+        .on_submit(s.tx(|s: &mut State, _| {
+            let q = s
+                .mail
+                .mailbox()
+                .map(|b| b.search.text.clone())
+                .unwrap_or_default();
+            s.mail.search(q);
+        }))
+        .on_key(move |s: &mut State, event, _| {
+            if event.key != rune::Key::Escape {
+                return false;
+            }
+            if s.mail
+                .boxes
+                .get(&search_key_id)
+                .is_some_and(|b| b.search.preedit().is_some())
+            {
+                return true;
+            }
+            let has_input = s
+                .mail
+                .boxes
+                .get(&search_key_id)
+                .is_some_and(|b| !b.search.text.is_empty() || !b.query.is_empty());
+            if !has_input {
+                return false;
+            }
+            if s.mail.current.as_deref() != Some(search_key_id.as_str()) {
+                s.mail.cancel_assistant();
+            }
+            s.mail.activate(Some(search_key_id.clone()));
+            s.mail.ui.settings_page = false;
+            let needs_refresh = s
+                .mail
+                .mailbox_mut()
+                .map(|b| {
+                    let focused = b.search.focused;
+                    b.search = rune::TextEdit::new("");
+                    b.search.focused = focused;
+                    !b.query.is_empty()
+                })
+                .unwrap_or(false);
+            if needs_refresh {
+                s.mail.search(String::new());
+            }
+            true
+        });
+    let input = if has_search {
+        input.trailing(super::panels::search_clear(
             k,
-            TextInput::new(&b.search)
-                .label(tr("搜索邮件"))
-                .placeholder(tr("搜索邮件"))
-                .disabled(blocked)
-                .on_edit(s.edit(move |s: &mut State| {
-                    &mut s
-                        .mail
-                        .boxes
-                        .entry(search_edit_id.clone())
-                        .or_default()
-                        .search
-                }))
-                .on_submit(s.tx(|s: &mut State, _| {
-                    let q = s
-                        .mail
-                        .mailbox()
-                        .map(|b| b.search.text.clone())
-                        .unwrap_or_default();
-                    s.mail.search(q);
-                }))
-                .on_key(move |s: &mut State, event, _| {
-                    if event.key != rune::Key::Escape {
-                        return false;
-                    }
-                    if s.mail
-                        .boxes
-                        .get(&search_key_id)
-                        .is_some_and(|b| b.search.preedit().is_some())
-                    {
-                        return true;
-                    }
-                    let has_input = s
-                        .mail
-                        .boxes
-                        .get(&search_key_id)
-                        .is_some_and(|b| !b.search.text.is_empty() || !b.query.is_empty());
-                    if !has_input {
-                        return false;
-                    }
-                    if s.mail.current.as_deref() != Some(search_key_id.as_str()) {
-                        s.mail.cancel_assistant();
-                    }
-                    s.mail.activate(Some(search_key_id.clone()));
-                    s.mail.ui.settings_page = false;
-                    let needs_refresh = s
-                        .mail
-                        .mailbox_mut()
-                        .map(|b| {
-                            let focused = b.search.focused;
-                            b.search = rune::TextEdit::new("");
-                            b.search.focused = focused;
-                            !b.query.is_empty()
-                        })
-                        .unwrap_or(false);
-                    if needs_refresh {
-                        s.mail.search(String::new());
-                    }
-                    true
-                }),
-            b.search.focused,
-        )
-        .key("mail-search")
-        .grow(1.0)
-        .min_w(0.0),
-    );
-    if has_search {
-        search_bar = search_bar.child(tool(
-            s,
             "mail-search-clear",
             "清空搜索",
-            &super::icons::X,
             blocked,
-            k,
-            |s| {
+            s.action(|s| {
                 let needs_refresh = s
                     .mail
                     .mailbox_mut()
@@ -2457,9 +2446,17 @@ fn list_tools(s: &View<'_>, k: &Kit, pane_w: f32) -> El {
                 if needs_refresh {
                     s.mail.search(String::new());
                 }
-            },
-        ));
-    }
+            }),
+        ))
+    } else {
+        input
+    };
+    let mut search_bar = row().w_full().gap(4.0).center_y().child(
+        crate::theme::search(k, input, b.search.focused)
+            .key("mail-search")
+            .grow(1.0)
+            .min_w(0.0),
+    );
     if let Some(pane) = s.mail.current.clone().filter(|_| !has_search && s.docked) {
         let target = super::island_dock::glance::Destination::Mail {
             pane,

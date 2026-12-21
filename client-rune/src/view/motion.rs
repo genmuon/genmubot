@@ -942,6 +942,12 @@ mod tests {
             // A gap can keep the glass lifted without becoming a drop target.
             rt.pointer_up(x, first_gap);
             rt.frame(0.);
+            assert!(rt.presented("selection-nav-settings").is_some());
+            assert!(
+                !rt.elements()
+                    .iter()
+                    .any(|e| e.key.as_deref() == Some("tab-lens"))
+            );
             rt.settle_all();
             rt.frame(0.);
             assert_eq!(rt.state.panel.as_deref(), Some("settings"));

@@ -1153,7 +1153,12 @@ fn search_bar_submits_query_and_escape_or_clear_restores_folder() {
     click(&mut rt, "mail-search/value/input");
     rt.ime(rune::Ime::Commit("invoice".into()));
     rt.frame(0.0);
-    assert!(rt.find("mail-search-clear").is_some());
+    let [x, _, w, _] = rt.presented("mail-search").unwrap().0;
+    let [cx, _, cw, _] = rt.presented("mail-search-clear").unwrap().0;
+    assert!(
+        cx >= x && cx + cw <= x + w,
+        "clear stays in the search field"
+    );
 
     rt.key(rune::KeyEvent {
         key: rune::Key::Enter,

@@ -280,6 +280,43 @@ fn personal_vault_lists_safe_metadata_and_replaces_only_entered_fields() {
 }
 
 #[test]
+fn vault_scopes_keep_their_bounds_on_hover_and_switch() {
+    for width in [390., 1120.] {
+        let mut rt = open_rt((width, 860.), fixtures::personal_vault);
+        let bounds = rect(&rt, "vault-scopes");
+        let shared = rect(&rt, "vault-scope-shared");
+        for key in ["vault-scope-bots", "vault-scope-shared"] {
+            hover(&mut rt, key);
+            assert_eq!(rect(&rt, "vault-scopes"), bounds);
+            rt.tap_key(key);
+            settle_rt(&mut rt);
+            assert_eq!(rect(&rt, "vault-scopes"), bounds);
+            assert_eq!(rect(&rt, "vault-scope-shared"), shared);
+        }
+    }
+}
+
+#[test]
+fn vault_category_has_no_separate_face() {
+    for look in ["flow", "solid", "clay"] {
+        let mut rt = open_rt((1120., 860.), fixtures::personal_vault);
+        rt.upd(move |s| s.glass_mode = look.into());
+        settle_rt(&mut rt);
+        for hovered in [false, true] {
+            if hovered {
+                hover(&mut rt, "vault-categories");
+            }
+            let category = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("vault-categories"))
+                .unwrap();
+            assert_eq!(category.fill.a, 0., "{look}, hovered={hovered}");
+        }
+    }
+}
+
+#[test]
 fn personal_vault_uses_the_selected_bot_scope_for_each_item() {
     use crate::view::vault;
     const ID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";

@@ -1280,7 +1280,7 @@ fn side_identity(s: &State, k: &Kit, bot: &Value) -> El {
         super::round_icon_button(
             "bot-side-settings",
             tr("Bot 设置"),
-            &super::icons::SLIDERS_HORIZONTAL,
+            &super::icons::GEAR,
             28.0,
             k,
             move |s| {
@@ -1293,7 +1293,7 @@ fn side_identity(s: &State, k: &Kit, bot: &Value) -> El {
     });
     row()
         .w_full()
-        .px(4.)
+        .pl(4.)
         .py(2.)
         .center_y()
         .gap(4.)

@@ -1859,15 +1859,18 @@ fn the_chat_side_is_pulled_wider_and_shorter_like_a_widget_and_its_tabs_keep_the
         ]
         .map(|key| rect(rt, key));
         let [left, _, width, _] = rect(rt, "chat-side");
+        let [x, y, w, h] = rect(rt, "chat-side-tabs");
+        assert_eq!(h, 28.0);
+        assert_eq!(left + width - (x + w), 12.0);
+        let [gear, _, size, _] = rect(rt, "bot-side-settings");
+        assert_eq!(gear + size, x + w, "gear aligned with the switch track");
         for pair in keys.windows(2) {
-            assert_eq!(pair[1][0] - (pair[0][0] + pair[0][2]), 8.0);
+            assert_eq!(pair[1][0] - (pair[0][0] + pair[0][2]), 2.0);
         }
-        assert_eq!(keys.map(|[.., w, h]| [w, h]), [[28.0, 28.0]; 3]);
-        assert_eq!(
-            left + width - (keys[2][0] + keys[2][2]),
-            8.0,
-            "against the panel's right"
-        );
+        for [tx, ty, tw, th] in keys {
+            assert!(tx > x && tx + tw < x + w);
+            assert_eq!([ty - y, tw, th], [2.0, 30.0, 24.0]);
+        }
     };
     header(&rt);
     let tab = |rt: &Runtime<State>, key: &str| {
@@ -1900,7 +1903,11 @@ fn the_chat_side_is_pulled_wider_and_shorter_like_a_widget_and_its_tabs_keep_the
         tab(&rt, "chat-side-tab-changes"),
         ("tab", true, tr("代码"), tr("代码"))
     );
-    assert_eq!(rect(&rt, "chat-side")[2], 460.0);
+    assert_eq!(
+        rect(&rt, "chat-side")[2],
+        w,
+        "code keeps the overview width"
+    );
     rt.tap_key("chat-side-tab-overview");
     let drag = |rt: &mut Runtime<State>, grip: &str, dx: f32, dy: f32| {
         let (x, y) = rt.find(grip).unwrap();
@@ -1953,7 +1960,7 @@ fn the_chat_side_is_pulled_wider_and_shorter_like_a_widget_and_its_tabs_keep_the
     assert_eq!(rt.state.chat_side_width, 340.0);
     assert_eq!(rect(&rt, "chat-side")[2..], [520.0, 280.0]);
     rt.tap_key("chat-side-tab-changes");
-    assert_eq!(rect(&rt, "chat-side")[2..], [520.0, 280.0]);
+    assert_eq!(rect(&rt, "chat-side")[2..], [340.0, 280.0]);
     rt.tap_key("chat-side-tab-overview");
     assert_eq!(rect(&rt, "chat-side")[2..], [340.0, 280.0]);
     rt.tap_key("chat-side-tab-terminal");

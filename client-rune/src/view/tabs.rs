@@ -161,8 +161,7 @@ pub fn named(
         .tab_hover
         .as_ref()
         .is_some_and(|(at, pointed)| at == strip && pointed == key);
-    let open = (selected && !iconic) || hovered;
-    let here = (strip.to_owned(), key.to_owned());
+    let open = !iconic && (selected || hovered);
     let tab = held(strip, key, disabled, choose, |choose| {
         tab(
             k,
@@ -176,17 +175,54 @@ pub fn named(
             choose,
         )
     });
-    // Closed to its glyph, a rested finger reads its name ([`say_name`](super::icon_key::say_name)).
+    let tab = super::icon_key::say_name(tab, name.to_owned());
+    if iconic {
+        // Lift in place, leaving the label in the tooltip and the neighbours stationary.
+        return if disabled {
+            tab
+        } else {
+            tab.hover_scale(1.05).hover_motion(motion(), motion())
+        };
+    }
     // Leaving an individual tab does NOT clear `tab_hover`: `choices` clears it when the pointer
     // leaves the whole strip, so crossing the 2pt gap between adjacent tabs glides seamlessly
     // without snapping the hovered tab closed in between.
-    super::icon_key::say_name(tab, name.to_owned()).on_hover_change(
-        move |s: &mut State, inside, _| {
-            if inside {
-                s.tab_hover = Some(here.clone());
-            }
-        },
-    )
+    let here = (strip.to_owned(), key.to_owned());
+    tab.on_hover_change(move |s: &mut State, inside, _| {
+        if inside {
+            s.tab_hover = Some(here.clone());
+        }
+    })
+}
+
+/// Scope switches keep both targets in place. Expose the full title even when only the glyph fits.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn scope(
+    k: &Kit,
+    strip: &str,
+    key: &str,
+    (short, full): (&str, &str),
+    glyph: &'static Icon,
+    iconic: bool,
+    selected: bool,
+    disabled: bool,
+    choose: impl Fn(&mut State) + 'static,
+) -> El {
+    let name = tr(full);
+    let button = held(strip, key, disabled, choose, |choose| {
+        tab(
+            k,
+            strip,
+            key,
+            &tr(short),
+            Some(glyph),
+            !iconic,
+            selected,
+            disabled,
+            choose,
+        )
+    });
+    super::icon_key::say_name(button.label(name.clone()).help(name.clone()), name)
 }
 
 /// Tabs compact, for a narrow pane: every tab's glyph, and only the chosen one's name beside it.
@@ -413,13 +449,14 @@ fn tab_body<S: 'static>(
         tab = tab.help(name.to_owned());
     }
     tab = tab.child(content);
-    if selected && !super::lens::lifted(key) {
+    let lifted = super::lens::lifted(key);
+    if selected && !lifted {
         tab = tab.paint_order(-1).child(super::motion::selection(
             chosen(k, rune::el()),
             strip,
             crate::theme::radius::PILL,
         ));
-    } else if !selected {
+    } else if !selected && !lifted {
         tab = tab
             .fill(rune::Color::TRANSPARENT)
             .hover(crate::theme::hover_fill(k));
@@ -618,6 +655,48 @@ mod tests {
                     },
                 )),
         )
+    }
+
+    #[test]
+    fn compact_icon_tabs_keep_their_width_on_hover() {
+        let mut rt = Runtime::new(
+            State::default(),
+            |s, _| {
+                let k = crate::theme::kit(false);
+                col()
+                    .w_full()
+                    .child(choices(&k, "compact", "Scope").self_start().child(named(
+                        s,
+                        &k,
+                        "compact",
+                        "compact-tab",
+                        "A long tab title",
+                        &super::super::icons::INBOX,
+                        true,
+                        false,
+                        false,
+                        |_| {},
+                    )))
+            },
+            (320., 120.),
+            Env::new(false, 1.),
+        );
+        rt.frame(0.);
+        rt.settle_all();
+        rt.frame(0.);
+        let bounds = rt.presented("compact").unwrap().0;
+        let (x, y) = rt.find("compact-tab").unwrap();
+        rt.pointer_move(x, y);
+        rt.frame(0.);
+        rt.frame(0.08);
+        assert!(rt.presented_pose("compact-tab").unwrap().moving());
+        rt.settle_all();
+        rt.frame(0.);
+        assert_eq!(rt.presented("compact").unwrap().0, bounds);
+        let [left, top, width, height] = rt.presented("compact-tab").unwrap().0;
+        assert!((left + width / 2. - x).abs() < 0.5);
+        assert!((top + height / 2. - y).abs() < 0.5);
+        assert!(width <= CLOSED_WIDTH + GAP);
     }
 
     #[test]

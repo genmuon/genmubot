@@ -279,9 +279,35 @@ pub(in crate::view) fn filter_well(k: &Kit, field: El, focused: bool, trailing: 
             .center_y()
             .child(field.grow(1.0).min_w(0.0))
             .children(divided.then(|| rune::el().w(0.5).h(16.0).fill(crate::theme::separator(k))))
-            .children(trailing),
+            // The well already owns the surface. Leave only the filter's
+            // label, arrow and focus ring on its side of the divider.
+            .children(trailing.into_iter().map(|key| {
+                key.fill(rune::Color::TRANSPARENT)
+                    .hover(rune::Color::TRANSPARENT)
+                    .hover_group()
+            })),
         focused,
     )
+}
+
+/// A search's clear key stays inside the field. It has no separate raised or pressed face.
+pub(super) fn search_clear(
+    k: &Kit,
+    key: impl Into<String>,
+    label: &str,
+    disabled: bool,
+    clear: impl Fn(&mut State) + 'static,
+) -> El {
+    super::icon_key::icon_key(
+        key,
+        tr(label),
+        &super::icons::X,
+        28.0,
+        k,
+        super::icon_key::Look::inline().disabled(disabled),
+        clear,
+    )
+    .help(tr(label))
 }
 
 /// [`input_well`] as a search: the magnifier first and `trailing` at its end ([`filter_well`]).
