@@ -8,6 +8,7 @@ use std::{
     time::Duration,
 };
 
+mod edge_peek;
 mod gesture;
 pub(crate) mod glance;
 mod layout;
@@ -28,12 +29,13 @@ pub(super) use layout::{BOT, PANEL_FLOOR, PANEL_GAP, TAB_FLOOR};
 use layout::{MIN_HEIGHT, Space};
 pub(super) use resize::OWNER_WIDTH;
 pub(crate) use resize::PanelBox;
+pub(crate) const USAGE: &str = "usage";
 pub(super) const RAIL: f32 = 48.0;
 pub(super) const OWNER_HEIGHT: f32 = 52.0;
 const STEP: f32 = 32.0;
 const COLUMN: f32 = RAIL / 2.0;
-const TAB_DWELL: Duration = Duration::from_millis(135);
-const PREVIEW_DWELL: Duration = Duration::from_millis(600);
+pub(crate) const TAB_DWELL: Duration = Duration::from_millis(135);
+pub(crate) const PREVIEW_DWELL: Duration = Duration::from_millis(600);
 const LABEL_PAD: f32 = 10.0;
 // Leave room for the longest built-in title at 18 pt text and 80% interface size.
 pub(super) const MAX_LABEL: f32 = 216.0;
@@ -74,6 +76,11 @@ pub(crate) struct DockState {
     pub(crate) layouts_revision: u64,
     pub(super) collapsed: bool,
     flyout: Option<String>,
+    edge_peek: Option<edge_peek::Peek>,
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    strip_position: Option<[f32; 2]>,
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    usage_wheel: f32,
     pub(crate) glance: glance::Glance,
     visits: HashMap<String, u32>,
     pub(crate) windows: BTreeMap<String, windows::WidgetWindow>,
@@ -137,7 +144,7 @@ struct Bookmark<'a> {
 }
 
 pub(super) fn island<'a>(s: &'a State, id: &str) -> Option<&'a Value> {
-    if id.is_empty() || matches!(id, BOT | SPACE) {
+    if id.is_empty() || matches!(id, BOT | SPACE | USAGE) {
         return None;
     }
     s.islands
@@ -153,7 +160,10 @@ fn market(s: &State) -> bool {
 
 fn bookmark<'a>(s: &State, item: &'a Value) -> Option<Bookmark<'a>> {
     let id = item["id"].as_str()?;
-    if id.is_empty() || matches!(id, BOT | SPACE) || !super::connector_widget::visible(s, item) {
+    if id.is_empty()
+        || matches!(id, BOT | SPACE | USAGE)
+        || !super::connector_widget::visible(s, item)
+    {
         return None;
     }
     let name = super::connector_widget::name(item)
@@ -176,6 +186,7 @@ fn pane_bookmark<'a>(s: &'a State, id: &str) -> Option<Bookmark<'a>> {
     let (id, name, emoji) = match id {
         BOT => (BOT, "Bot".into(), "☉"),
         SPACE => (SPACE, tr("资料空间"), "▤"),
+        USAGE => (USAGE, tr("用量"), ""),
         _ => return bookmark(s, island(s, id)?),
     };
     Some(Bookmark {
@@ -237,6 +248,7 @@ pub(super) fn measure(s: &State, width: f32, height: f32, top: f32, narrow: bool
 
 fn visible_pane(s: &State, id: &str) -> bool {
     matches!(id, BOT | SPACE)
+        || (id == USAGE && !cfg!(any(target_os = "android", target_os = "ios")))
         || island(s, id)
             .is_some_and(|item| dockable(item) && super::connector_widget::visible(s, item))
 }
@@ -252,6 +264,7 @@ fn columns(s: &State) -> Vec<Vec<&str>> {
         // another device left for it.
         |id| {
             s.island_dock.window(id).is_none()
+                && !(space.narrow && id == USAGE)
                 && visible_pane(s, id)
                 && s.replies.preview.as_ref().is_none_or(|pin| pin["id"] != id)
         },
@@ -397,7 +410,9 @@ fn positioned<'a>(s: &State, columns: &[Vec<&'a str>]) -> Vec<Vec<Pane<'a>>> {
 }
 
 fn widget_pane(s: &State, k: &Kit, id: &str, size: [f32; 2]) -> El {
-    if id == SPACE {
+    if id == USAGE {
+        super::panels::usage::widget(s, k, size)
+    } else if id == SPACE {
         super::space::pane(s, k)
     } else if island(s, id).is_some_and(|item| item["kind"] == "mail") {
         super::mail::widget(s, k, id, size)
@@ -556,6 +571,73 @@ pub(super) fn foreground(s: &State, id: &str, main_visible: bool) -> bool {
     s.island_dock.window(id).map_or(main_visible, |window| {
         !window.is_closed() && window.is_minimized() != Some(true)
     })
+}
+
+pub(crate) fn usage_widget_shown(s: &State) -> bool {
+    usage_present(s) && showing_body(s, USAGE, true)
+}
+
+pub(crate) fn usage_present(s: &State) -> bool {
+    detached(s, USAGE)
+        || ((s.fixture || crate::desktop::shown())
+            && s.island_dock
+                .layout
+                .columns
+                .iter()
+                .flatten()
+                .any(|id| id == USAGE)
+            && is_shown(s, USAGE))
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub(crate) fn release_usage_edge(s: &mut State, screen: (i32, i32), scale: f32, tx: &mut rune::Tx) {
+    if !s.ready || !s.usage_edge || usage_present(s) {
+        return;
+    }
+    let point = windows::desktop_point(screen, scale);
+    s.usage_edge = false;
+    if crate::desktop::shown()
+        && windows::dock_requested(s, false, point, crate::desktop::main_placement)
+    {
+        if super::sidebar::on_bar(s, USAGE) {
+            s.island_dock.layout.remove(USAGE);
+        } else {
+            show(s, USAGE);
+        }
+        sync(s);
+    } else {
+        windows::float_usage(s, screen, scale, tx);
+    }
+    tx.animated();
+}
+
+pub(in crate::view) fn set_usage_edge(s: &mut State, enabled: bool) {
+    s.usage_edge = enabled;
+    if enabled {
+        windows::remove(s, USAGE);
+        s.island_dock.layout.remove(USAGE);
+        sync(s);
+    }
+}
+
+fn park_usage_edge(s: &mut State, point: (f32, f32), tx: &mut rune::Tx) -> bool {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        use crate::desktop::edge;
+        if edge::near_right(point)
+            && s.panel_cache
+                .get(&s.edge_limits())
+                .is_some_and(|board| !edge::visible_rings(board, &s.usage_edge_hidden).is_empty())
+        {
+            set_usage_edge(s, true);
+            edge::set_at(point.1);
+            tx.animated();
+            return true;
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let _ = (s, point, tx);
+    false
 }
 
 pub(crate) fn is_shown(s: &State, id: &str) -> bool {
@@ -805,6 +887,13 @@ pub(super) fn show_widgets(s: &mut State) {
 }
 
 pub(crate) fn show(s: &mut State, id: &str) {
+    if id == USAGE {
+        if narrow(s) && !detached(s, id) {
+            s.open_usage();
+            return;
+        }
+        super::panels::usage::open_widget(s);
+    }
     s.island_dock.flyout = None;
     close_popup(s);
     if !narrow(s) && s.stage.open.is_some() && !s.popouts.has_stage() && columns(s).is_empty() {
@@ -823,7 +912,7 @@ pub(crate) fn show(s: &mut State, id: &str) {
         return;
     }
     s.island_dock.collapsed = false;
-    if matches!(id, BOT | SPACE) {
+    if matches!(id, BOT | SPACE | USAGE) {
         reveal(s, id);
         return;
     }
@@ -866,11 +955,12 @@ pub(crate) fn sync(s: &mut State) {
     // them. Its place stays for that device; here it is simply not drawn.
     // Known limit: a pin whose device is gone keeps its place, at most 64 a device.
     s.island_dock.layout.retain(|id| {
-        matches!(id, BOT | SPACE)
+        matches!(id, BOT | SPACE | USAGE)
             || (id.starts_with("reply-") && !islands().any(|item| item["id"] == id))
             || islands().any(|item| item["id"] == id && dockable(item))
     });
-    let exists = |id: &str| matches!(id, BOT | SPACE) || islands().any(|item| item["id"] == id);
+    let exists =
+        |id: &str| matches!(id, BOT | SPACE | USAGE) || islands().any(|item| item["id"] == id);
     s.island_dock.visits.retain(|id, _| exists(id));
     s.island_dock.drag_rects.retain(|id, _| exists(id));
     if matches!(&s.island_dock.popup, Some(Popup::Bookmark { id, menu, .. }) if
@@ -963,6 +1053,11 @@ pub(crate) fn open_saved(s: &mut State, id: &str) {
 pub(crate) fn reset(s: &mut State) {
     s.popouts = Default::default();
     close_popup(s);
+    edge_peek::dismiss(s);
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        s.island_dock.usage_wheel = 0.;
+    }
     s.island_dock.close_windows();
     s.island_dock.pulling = None;
     s.island_dock.carry = None;
@@ -978,6 +1073,7 @@ pub(crate) fn reset(s: &mut State) {
 fn manage(s: &mut State, id: &str) {
     if island(s, id).is_some()
         || glance::link(s, id).is_some()
+        || id == USAGE
         || id == SPACE && glance::has_folders(s)
     {
         close_popup(s);
@@ -1034,7 +1130,7 @@ pub(super) fn open_header_menu(s: &mut State, id: &str) {
         close_popup(s);
         return;
     }
-    if island(s, id).is_some() || detached(s, id) {
+    if id == USAGE || island(s, id).is_some() || detached(s, id) {
         close_popup(s);
         s.error = None;
         s.island_dock.popup = Some(Popup::Bookmark {
@@ -1125,8 +1221,38 @@ pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
         match id.as_str() {
             BOT => return Some(dock(super::sidebar::add_menu(s).sep())),
             SPACE => return Some(dock(super::space::desktop_menu(s))),
+            USAGE => return Some(dock(super::menu::Menu::new(256.0))),
             _ => {}
         }
+    }
+    let popout = |mut list: super::menu::Menu| {
+        if !narrow(s) && !detached(s, id) && windows::allowed(s, id) {
+            let target = id.clone();
+            let session = s.backend_session;
+            list = list.item_tx(
+                "island-popout",
+                tr("在新窗口中打开"),
+                move |s: &mut State, tx| {
+                    if s.backend_session != session {
+                        return;
+                    }
+                    s.panel = None;
+                    s.menu_at = None;
+                    close_popup(s);
+                    windows::open(s, &target, tx);
+                },
+            );
+        }
+        list
+    };
+    if id == USAGE {
+        let list = super::menu::Menu::new(256.0);
+        let list = if from_header {
+            list
+        } else {
+            glance::menu(s, id, list)
+        };
+        return Some(layouts(popout(list)));
     }
     if !from_header && (glance::link(s, id).is_some() || id == SPACE) {
         return Some(layouts(glance::menu(s, id, super::menu::Menu::new(256.0))));
@@ -1198,23 +1324,7 @@ pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
     if !desktop && (!from_header || compact) {
         list = glance::menu(s, id, list);
     }
-    if !narrow(s) && !detached(s, id) && windows::allowed(s, id) {
-        let target = id.clone();
-        let session = s.backend_session;
-        list = list.item_tx(
-            "island-popout",
-            tr("在新窗口中打开"),
-            move |s: &mut State, tx| {
-                if s.backend_session != session {
-                    return;
-                }
-                s.panel = None;
-                s.menu_at = None;
-                close_popup(s);
-                windows::open(s, &target, tx);
-            },
-        );
-    }
+    list = popout(list);
     if super::connector_widget::read_only(item) {
         return Some(layouts(list));
     }
@@ -1363,6 +1473,7 @@ fn bookmark_mark(_s: &State, k: &Kit, item: &Bookmark<'_>, size: f32) -> El {
                 .color(k.c.text_base)
                 .group_color(k.c.text_accent)
         }
+        USAGE => super::panels::usage::widget_mark(_s, k, size),
         BOT => rune::icon(&super::panels::icons::BOT, size)
             .color(k.c.text_base)
             .group_color(k.c.text_accent),
@@ -1587,13 +1698,13 @@ pub(super) fn rail_key(
     corner: Option<El>,
     markers: impl IntoIterator<Item = El>,
 ) -> El {
-    let mark = if key == "space-entry" {
-        returning(
-            s,
-            SPACE,
-            mark,
-            is_shown(s, SPACE) || glance::fixed(s, SPACE),
-        )
+    let shortcut = match key {
+        "space-entry" => Some(SPACE),
+        "usage-entry" => Some(USAGE),
+        _ => None,
+    };
+    let mark = if let Some(id) = shortcut {
+        returning(s, id, mark, is_shown(s, id) || glance::fixed(s, id))
     } else {
         mark
     };
@@ -1760,7 +1871,7 @@ pub(super) fn rail_key(
         .radius(crate::theme::radius::MD)
         .press(k.c.pressed)
         .child(face);
-    let button = if key == "space-entry" && glance::linked(s) == Some(SPACE) {
+    let button = if shortcut.is_some() && glance::linked(s) == shortcut {
         button.child(linked_tab(k))
     } else {
         button
@@ -1787,7 +1898,27 @@ fn preview_gestures(key: El, id: &str, preview: fn(&mut State, &str)) -> El {
     })
 }
 
-/// Space keeps its normal drag behaviour when pinned beside the account shortcuts.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn usage_scroll(key: El) -> El {
+    key.on_wheel(|s: &mut State, wheel, _| {
+        if !s.moves_bots() || s.online_desktops().is_empty() {
+            return false;
+        }
+        s.island_dock.usage_wheel += wheel.dy;
+        if s.island_dock.usage_wheel.abs() >= 40. {
+            let step = if s.island_dock.usage_wheel > 0. {
+                -1
+            } else {
+                1
+            };
+            s.island_dock.usage_wheel = 0.;
+            s.turn_edge_computer(step);
+        }
+        true
+    })
+}
+
+/// Built-in bookmarks retain drag and keyboard support beside the account shortcuts.
 pub(super) fn bookmark_button(s: &State, k: &Kit, key: El, id: &str) -> El {
     let open = id.to_owned();
     let mut key = key.on_press(move |s: &mut State, tx: &mut rune::Tx| {
@@ -1795,10 +1926,16 @@ pub(super) fn bookmark_button(s: &State, k: &Kit, key: El, id: &str) -> El {
             glance::press(s, &open)
         }
     });
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    if id == USAGE {
+        key = usage_scroll(key);
+    }
     if id != BOT {
         key = preview_gestures(key, id, glance::hold);
-        if id == SPACE {
-            key = key.on_secondary_press(|s: &mut State, at, _| open_menu(s, SPACE, Some(at)));
+        if matches!(id, SPACE | USAGE) {
+            let target = id.to_owned();
+            key =
+                key.on_secondary_press(move |s: &mut State, at, _| open_menu(s, &target, Some(at)));
         }
     }
     if narrow(s) {
@@ -1823,6 +1960,7 @@ pub(super) fn bookmark_button(s: &State, k: &Kit, key: El, id: &str) -> El {
                     && s.island_dock.flyout.as_deref().is_some_and(|key| {
                         key.strip_prefix("island-bookmark-") == Some(id.as_str())
                             || (key == "space-entry" && id == SPACE)
+                            || (key == "usage-entry" && id == USAGE)
                     })
                 {
                     glance::enter(s, &id, false);

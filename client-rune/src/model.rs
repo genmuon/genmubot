@@ -2838,13 +2838,11 @@ impl State {
         until.checked_duration_since(Instant::now())
     }
 
-    /// The workbench is a team sub-account's (bootstrap `team: {company, user, admin}`): the
-    /// one switch that hides the personal account's plans, payments, market and Computer Use.
-    /// The limits the screen edge's bar shows.
+    /// The limits shared by the usage bookmark, widget and screen edge.
     pub(crate) fn edge_limits(&self) -> String {
         match &self.usage_edge_computer {
-            Some(id) => format!("{USAGE_LIMITS}?computer={id}"),
-            None => USAGE_LIMITS.into(),
+            Some(id) if self.moves_bots() => format!("{USAGE_LIMITS}?computer={id}"),
+            _ => USAGE_LIMITS.into(),
         }
     }
 
@@ -2865,8 +2863,6 @@ impl State {
             .collect()
     }
 
-    /// A wheel notch on the collapsed edge bar: the next (`step` 1) or previous online computer,
-    /// round from the primary.
     /// Whether a specific quota ring is visible on the screen-edge usage bar.
     pub(crate) fn edge_ring_visible(&self, provider: &str, ring_key: &str) -> bool {
         !self
@@ -2931,6 +2927,10 @@ impl State {
 
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub(crate) fn turn_edge_computer(&mut self, step: i32) {
+        if !self.moves_bots() {
+            self.usage_edge_computer = None;
+            return;
+        }
         let ids: Vec<Option<String>> = std::iter::once(None)
             .chain(self.online_desktops().into_iter().map(|(id, _)| Some(id)))
             .collect();
@@ -3371,9 +3371,11 @@ impl State {
         self.read_usage_panel();
     }
 
-    /// The usage page shows, in the window or on the screen edge's card.
+    /// Only a visible report needs scan and activity updates. Compact badges use the quota cache.
     pub fn usage_shown(&self) -> bool {
-        self.panel.as_deref() == Some("usage") || self.usage.edge
+        self.panel.as_deref() == Some("usage")
+            || self.usage.edge
+            || crate::view::island_dock::usage_widget_shown(self)
     }
 
     pub(crate) fn read_usage_panel(&mut self) {

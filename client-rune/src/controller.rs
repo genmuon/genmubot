@@ -3877,8 +3877,19 @@ fn poll_mail(state: &mut State, tx: &mut Tx) -> bool {
 }
 
 fn poll_usage(state: &mut State, tx: &mut Tx) {
-    if !state.usage_shown() || !state.ready {
+    if !state.ready || !state.usage_shown() {
         return;
+    }
+    // Restoring the saved dock or making room for a hidden column bypasses the bookmark.
+    // A failed read still waits for the user's retry.
+    if state.usage.report.is_null()
+        && !state.usage.pending
+        && state.usage.error.is_none()
+        && state.backend_session.is_some()
+        && !state.snapshot_preview
+        && crate::view::island_dock::usage_widget_shown(state)
+    {
+        crate::view::panels::usage::open_widget(state);
     }
     let now = Instant::now();
     if let Some(due) = state.usage.next_scan {

@@ -352,7 +352,7 @@ fn usage_the_remote_screen_the_cat_and_the_market_open_from_the_avatar_menu() {
     ));
     let mut rt = runtime(state(), (1120.0, 780.0));
     rt.tap_key("usage-entry");
-    assert_eq!(rt.panel(), Some("usage"));
+    rt.shown(&["island-pane-usage"]);
     for key in ["market-entry", "owner-menu-market"] {
         let mut rt = runtime(state(), (1120.0, 780.0));
         if key.starts_with("owner-menu") {

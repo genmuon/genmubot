@@ -1454,6 +1454,7 @@ pub fn startup_update_failed(s: &mut State) {
 pub fn shelf(s: &mut State) {
     use crate::mail_operations::{Page, Summary};
     mail_inbox(s);
+    sample_usage(s);
     s.developer = true;
     s.island_dock.layout.columns = vec![vec!["bots".into()]];
     s.islands[0]["name"] = loc(s, "工作邮箱", "Work mail", "仕事用メール").into();
@@ -2261,6 +2262,10 @@ pub fn apple_connector(s: &mut State) {
 /// The usage page with a month of Codex, Claude and OpenCode records.
 pub fn usage(s: &mut State) {
     usage_empty(s);
+    sample_usage(s);
+}
+
+fn sample_usage(s: &mut State) {
     s.usage.days = 30;
     let today = chrono::Local::now().date_naive();
     let daily: Vec<_> = (0..30u64)

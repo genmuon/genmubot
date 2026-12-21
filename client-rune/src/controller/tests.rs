@@ -2429,6 +2429,29 @@ fn usage_reports_a_closed_command_channel() {
     assert_eq!(state.usage.error.as_deref(), Some("后台连接已结束。"));
 }
 
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+#[test]
+fn restored_usage_widget_starts_one_read_and_never_loops_on_failure() {
+    let (mut state, _, _) = connected();
+    let mut tx = Tx::default();
+    state.island_dock.layout.columns = vec![vec![crate::view::island_dock::USAGE.into()]];
+    poll_usage(&mut state, &mut tx);
+    assert!(state.usage.pending);
+    assert!(!state.actions.is_empty());
+    state.actions.clear();
+    poll_usage(&mut state, &mut tx);
+    assert!(state.actions.is_empty());
+    assert!(apply(
+        &mut state,
+        panel_ev("/usage?days=30", Err("fixture")),
+        &mut tx
+    ));
+    assert!(!state.usage.pending);
+    assert!(state.usage.error.is_some());
+    poll_usage(&mut state, &mut tx);
+    assert!(state.actions.is_empty());
+}
+
 #[test]
 fn usage_ignores_a_stale_range_and_polls_scanning_and_today_only_while_open() {
     let (mut state, _, _) = connected();

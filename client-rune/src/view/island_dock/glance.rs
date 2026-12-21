@@ -17,6 +17,28 @@ pub(super) use links::{bookmarks, group, link, over_rail, sort_groups, toggle_st
 pub(in crate::view) use panel::{drag_chip, in_chat, overlay};
 use rows::warm;
 
+pub(super) fn warm_edge(s: &mut State, id: &str) {
+    warm(s, id);
+}
+
+pub(super) fn edge_rows(s: &State, id: &str) -> Vec<(String, String, String)> {
+    if id == BOT {
+        return s
+            .bots
+            .iter()
+            .filter(|bot| bot["deleted"] != true)
+            .filter_map(|bot| bot["name"].as_str())
+            .filter(|name| !name.is_empty())
+            .take(3)
+            .map(|name| (name.to_owned(), String::new(), String::new()))
+            .collect();
+    }
+    rows::list(s, id, 3)
+        .into_iter()
+        .map(|r| (r.title, r.detail, r.end))
+        .collect()
+}
+
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct Saved {
@@ -199,6 +221,9 @@ pub(super) fn anchor_key(s: &State) -> Option<String> {
             .map(|b| key(b.id));
     }
     let id = current(s)?;
+    if id == USAGE {
+        return Some("usage-entry".to_owned());
+    }
     if pinned_space(s, id) {
         return Some("space-entry".to_owned());
     }

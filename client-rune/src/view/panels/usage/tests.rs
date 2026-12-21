@@ -583,7 +583,7 @@ fn a_members_usage_from_saved_turns_labels_the_count_as_runs() {
 }
 
 #[test]
-fn usage_bookmark_keeps_a_tall_card_in_reach_while_scrolling() {
+fn usage_bookmark_uses_the_shared_glance_and_opens_all_limits_in_the_dock() {
     let mut state = State {
         fixture: true,
         ready: true,
@@ -605,7 +605,7 @@ fn usage_bookmark_keeps_a_tall_card_in_reach_while_scrolling() {
     let mut rt = Runtime::new(
         state,
         crate::view::view,
-        (761.0, 520.0),
+        (1180.0, 520.0),
         Env::new(false, 1.0),
     );
     rt.frame(0.0);
@@ -614,33 +614,174 @@ fn usage_bookmark_keeps_a_tall_card_in_reach_while_scrolling() {
     let (x, y) = rt.find("usage-entry").unwrap();
     rt.pointer_move(x, y);
     rt.frame(0.0);
-    rt.frame(0.14);
-    rt.frame(0.12);
-    rt.settle_all();
-    rt.frame(0.0);
-    let card = rt.presented("usage-peek").unwrap().0;
-    let [left, top, width, height] = card;
-    assert!(left >= 0.0 && top >= 0.0 && left + width <= 761.0 && top + height <= 520.0);
-    // The far edge would slide out from under the pointer if the tab closed.
-    let (x, y) = (left + width * 0.9, top + height / 2.0);
-    rt.pointer_move(x, y);
-    rt.frame(0.0);
-    rt.frame(0.25);
-    rt.settle_all();
-    rt.frame(0.0);
-    assert_eq!(rt.presented("usage-peek").unwrap().0, card);
-    rt.wheel_xy(x, y, 0.0, -2500.0);
-    rt.frame(0.0);
-    rt.settle_all();
-    rt.frame(0.0);
-    let last = rt.presented("usage-limit-cli5").unwrap().0;
-    assert!(last[1] >= top && last[1] + last[3] <= top + height);
-    rt.pointer_move(760.0, 1.0);
-    rt.frame(0.0);
-    rt.frame(0.25);
-    rt.settle_all();
-    rt.frame(0.0);
+    for _ in 0..20 {
+        rt.frame(1.0 / 60.0);
+    }
     assert!(rt.find("usage-peek").is_none());
+    assert!(rt.find("widget-glance").is_none());
+    for _ in 0..40 {
+        rt.frame(1.0 / 60.0);
+    }
+    rt.settle_all();
+    rt.frame(0.0);
+    let [left, top, width, height] = rt.presented("glance-card-usage").unwrap().0;
+    assert!(left >= 0.0 && top >= 0.0 && left + width <= 1180.5 && top + height <= 520.5);
+    assert!(rt.find("glance-row-usage-2").is_some());
+    assert!(rt.find("glance-row-usage-3").is_none());
+    assert!(rt.find("usage-peek").is_none());
+    let (x, y) = rt.find("glance-row-usage-0").unwrap();
+    rt.pointer_move(x, y);
+    rt.frame(0.);
+    tap(&mut rt, "glance-row-usage-0");
+    rt.settle_all();
+    rt.frame(0.);
+    assert!(rt.find("island-pane-usage").is_some());
+    assert!(rt.state.usage_shown());
+    assert!(rt.state.panel.is_none());
+    rt.update_if(|_, tx| {
+        tx.scroll_into_view("usage-limit-cli5-1");
+        false
+    });
+    rt.frame(0.);
+    rt.settle_all();
+    rt.frame(0.);
+    let [_, top, _, height] = rt.presented("usage-widget-scroll").unwrap().0;
+    let [_, row, _, h] = rt.presented("usage-limit-cli5-1").unwrap().0;
+    assert!(row >= top - 0.5 && row + h <= top + height + 0.5);
+    tap(&mut rt, "usage-minimize");
+    assert!(!rt.state.usage_shown());
+}
+
+#[test]
+fn enabling_the_edge_strip_replaces_the_in_workbench_usage_pane() {
+    let mut state = State {
+        fixture: true,
+        ready: true,
+        ..State::default()
+    };
+    crate::fixtures::shelf(&mut state);
+    let mut rt = Runtime::new(state, crate::view::view, (1180., 800.), Env::new(false, 1.));
+    rt.frame(0.);
+    rt.settle_all();
+    rt.frame(0.);
+    tap(&mut rt, "usage-entry");
+    assert!(crate::view::island_dock::usage_present(&rt.state));
+    crate::view::island_dock::set_usage_edge(&mut rt.state, true);
+    assert!(rt.state.usage_edge);
+    assert!(!crate::view::island_dock::usage_present(&rt.state));
+    rt.frame(0.);
+    rt.settle_all();
+    rt.frame(0.);
+    assert!(rt.find("usage-entry").is_some());
+    assert!(rt.find("usage-widget").is_none());
+}
+
+#[test]
+fn the_narrowest_usage_column_keeps_the_chart_tip_inside_the_plot() {
+    let mut s = State {
+        fixture: true,
+        ..State::default()
+    };
+    crate::fixtures::usage(&mut s);
+    s.panel = None;
+    s.usage.active_bar = Some(29);
+    let mut rt = Runtime::new(
+        s,
+        |s, _| widget(s, &crate::theme::kit(false), [230., 320.]),
+        (230., 320.),
+        Env::new(false, 1.),
+    );
+    rt.frame(0.);
+    rt.update_if(|_, tx| {
+        tx.scroll_into_view("usage-plot");
+        false
+    });
+    rt.frame(0.);
+    rt.settle_all();
+    rt.frame(0.);
+    let plot @ [x, _, width, _] = rt.presented("usage-plot").unwrap().0;
+    let tip @ [left, _, w, _] = rt.presented("usage-chart-tip").unwrap().0;
+    assert!(
+        left >= x - 0.5 && left + w <= x + width + 0.5,
+        "plot {plot:?}, tip {tip:?}, right edges {} vs {}",
+        x + width,
+        left + w
+    );
+}
+
+#[test]
+fn the_glance_distinguishes_each_quota_window_and_its_own_reset() {
+    let mut s = State::default();
+    s.panel_cache.insert(
+        USAGE_LIMITS.into(),
+        json!({"groups":[
+            {"id":"codex","name":"Codex","rows":[
+                {"label":"5h","left":90,"reset":"1h"},
+                {"label":"Weekly","left":18,"reset":"3d"}
+            ]}
+        ]}),
+    );
+    assert_eq!(
+        widget_rows(&s),
+        vec![
+            ("Codex · Weekly".into(), "3d".into(), t("剩 {0}%", &["18"])),
+            ("Codex · 5h".into(), "1h".into(), t("剩 {0}%", &["90"])),
+        ]
+    );
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[test]
+fn the_usage_widget_shares_device_filters_and_never_mixes_quota_sources() {
+    let mut s = State {
+        ready: true,
+        fixture: true,
+        ..State::default()
+    };
+    s.panel_cache.insert(
+        "/computers".into(),
+        json!({"computers": [
+            {"id":"main"}, {"id":"mac","name":"Studio","online":true}
+        ]}),
+    );
+    s.panel_cache.insert(
+        USAGE_LIMITS.into(),
+        json!({"groups":[
+            {"id":"claude","name":"Claude","rows":[{"label":"5h","left":50}]}
+        ]}),
+    );
+    s.turn_edge_computer(1);
+    assert_eq!(widget_rows(&s)[0].0, "Studio");
+    s.panel_cache.insert(s.edge_limits(), json!({"groups":[
+        {"id":"codex","name":"Codex","rows":[{"label":"5h","left":65},{"label":"7d","left":15,"reset":"3d"}]},
+        {"id":"claude","name":"Claude","rows":[{"label":"5h","left":3}]}
+    ]}));
+    s.usage_edge_hidden.push("claude".into());
+    let rows = widget_rows(&s);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        rows[0],
+        (
+            "Codex · 7d".into(),
+            "3d · Studio".into(),
+            t("剩 {0}%", &["15"])
+        )
+    );
+    assert_eq!(
+        rows[1],
+        ("Codex · 5h".into(), "Studio".into(), t("剩 {0}%", &["65"]))
+    );
+    s.usage_edge_hidden.clear();
+    s.boot = json!({"team":{"admin":false,"user":"member"}});
+    s.actions.clear();
+    open_widget(&mut s);
+    assert_eq!(s.edge_limits(), USAGE_LIMITS);
+    assert_eq!(widget_rows(&s)[0].2, t("剩 {0}%", &["50"]));
+    s.turn_edge_computer(1);
+    assert!(s.usage_edge_computer.is_none());
+    assert!(!s.actions.iter().any(
+        |a| matches!(a, Action::ReadPanel(p) if p == "/computers" || p.contains("?computer="))
+    ));
 }
 
 #[test]
@@ -816,7 +957,7 @@ fn opening_today_at_the_bottom_reveals_the_rows_without_another_swipe() {
 }
 
 #[test]
-fn usage_shows_ranges_today_limits_and_chart_from_the_native_owner_bar() {
+fn the_usage_rail_opens_a_live_widget_with_ranges_today_limits_and_chart() {
     let day = Local::now().date_naive().to_string();
     let mut state = State {
         fixture: true,
@@ -835,6 +976,11 @@ fn usage_shows_ranges_today_limits_and_chart_from_the_native_owner_bar() {
         rt.frame(0.0);
     }
     tap(&mut rt, "usage-entry");
+    rt.settle_all();
+    rt.frame(0.);
+    assert!(rt.find("island-pane-usage").is_some());
+    assert!(rt.state.usage_shown());
+    assert!(rt.state.panel.is_none());
     assert!(rt.find("usage-loading").is_some());
     for expected in ["/usage?days=30", USAGE_LIMITS, USAGE_TODAY] {
         assert!(
@@ -901,11 +1047,22 @@ fn usage_shows_ranges_today_limits_and_chart_from_the_native_owner_bar() {
         matches!(rt.state.actions.last(), Some(Action::ReadPanel(path)) if path == "/usage?days=30")
     );
 
+    rt.update_if(|_, tx| {
+        tx.scroll_into_view("usage-range-7");
+        false
+    });
+    rt.frame(0.);
     tap(&mut rt, "usage-range-7");
     assert_eq!(rt.state.usage.days, 7);
     assert!(
         matches!(rt.state.actions.last(), Some(Action::ReadPanel(path)) if path == "/usage?days=7")
     );
+    tap(&mut rt, "island-more-usage");
+    assert_eq!(
+        rt.state.panel.as_deref(),
+        Some(crate::view::island_dock::MENU)
+    );
+    assert!(rt.find("island-popout").is_some());
 }
 
 #[test]

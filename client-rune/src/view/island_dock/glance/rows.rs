@@ -23,6 +23,10 @@ pub(super) fn warm(s: &mut State, id: &str) {
     }
     let target = link(s, id).map(|l| l.target.clone());
     let pane = target.as_ref().map_or(id, Destination::pane);
+    if pane == USAGE {
+        s.dispatch(crate::model::Action::ReadPanel(s.edge_limits()));
+        return;
+    }
     if pane == SPACE {
         let path = match &target {
             Some(Destination::Folder { path }) => path.clone(),
@@ -436,6 +440,19 @@ fn collect_reply_rows(
 pub(super) fn list(s: &State, id: &str, limit: usize) -> Vec<Row> {
     let dest = link(s, id).map(|l| &l.target);
     let pane = links::target(s, id);
+    if pane == USAGE {
+        return crate::view::panels::usage::widget_rows(s)
+            .into_iter()
+            .take(limit)
+            .map(|(title, detail, end)| Row {
+                title,
+                detail,
+                end,
+                item: None,
+                visit: Visit::Widget,
+            })
+            .collect();
+    }
     if pane == SPACE {
         return in_space(s, dest, limit);
     }

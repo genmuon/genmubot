@@ -2288,9 +2288,15 @@ pub(super) fn owner_keys(s: &State, k: &Kit) -> Vec<El> {
         let off = entry_off(s, id);
         let press = move |s: &mut State| open_entry(s, id);
         let mut button = if rail {
-            let key =
-                rail_key(s, k, key, &name, rail_glyph(k, icon, selected), None, []).disabled(off);
-            if id == super::space::BOOKMARK {
+            let mark = if id == super::island_dock::USAGE {
+                panels::usage::widget_mark(s, k, 20.0)
+            } else {
+                rail_glyph(k, icon, selected)
+            };
+            let key = rail_key(s, k, key, &name, mark, None, [])
+                .label(name.clone())
+                .disabled(off);
+            if matches!(id, super::space::BOOKMARK | super::island_dock::USAGE) {
                 super::island_dock::bookmark_button(s, k, key, id)
             } else {
                 key.on_press(press)
@@ -2304,11 +2310,7 @@ pub(super) fn owner_keys(s: &State, k: &Kit) -> Vec<El> {
             }
         }
         .label(name);
-        if id == "usage" {
-            // Keep the 250ms peek independent of the rail's shorter hover delay.
-            if rail {
-                button = el().self_start().child(button);
-            }
+        if id == "usage" && !rail {
             button = button
                 .hover_delays(Duration::from_millis(250), panels::usage::PEEK_LEAVE)
                 .on_hover_change(super::panels::usage_hover)

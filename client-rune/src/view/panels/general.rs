@@ -301,7 +301,7 @@ pub(super) fn general(s: &State, k: &Kit) -> El {
                 "侧边用量栏",
                 s.usage_edge,
                 false,
-                |s| s.usage_edge = !s.usage_edge,
+                |s| crate::view::island_dock::set_usage_edge(s, !s.usage_edge),
             ),
             k,
         ));

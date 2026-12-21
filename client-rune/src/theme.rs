@@ -1744,7 +1744,10 @@ pub(crate) fn overlay_opacity(tint: f32) -> f32 {
 /// A detached status strip fills its native bounds, so there is no room for an outer
 /// shadow. On macOS the tint lives inside the material as Rune skips its own fill.
 pub(crate) fn island_surface(content: El, s: &crate::model::State, k: &Kit) -> El {
-    let radius = ISLAND / 2.0;
+    compact_surface(content, s, k, ISLAND / 2.0)
+}
+
+pub(crate) fn compact_surface(content: El, s: &crate::model::State, k: &Kit, radius: f32) -> El {
     let outer = rune::col().key("widget-compact").clip_rounded(radius);
     let face = sheet(s, k);
     if !native_glass(s) {

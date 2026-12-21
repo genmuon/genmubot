@@ -15,6 +15,10 @@ use rune_kit::{ButtonVariant, ControlSize, Kit, TextInput};
 use serde_json::Value;
 use std::time::Duration;
 
+mod widget;
+pub(crate) use widget::open_widget;
+pub(in crate::view) use widget::{widget, widget_mark, widget_rows};
+
 const PROVIDERS: [(&str, &str); 5] = [
     ("codex", "Codex"),
     ("claude", "Claude"),
@@ -452,19 +456,38 @@ pub(crate) fn toggle_wide<H: Host>(h: &mut H) {
 }
 
 pub(crate) fn panel<H: Host>(h: &H, k: &Kit, width: f32) -> El {
+    report(h, k, width, limits_board(h.usage_state()), None, None)
+}
+
+fn report<H: Host>(
+    h: &H,
+    k: &Kit,
+    width: f32,
+    board: Option<&Value>,
+    computer: Option<El>,
+    controls: Option<El>,
+) -> El {
     let s = h.usage_state();
-    let mut body = col().key("usage-report").w_full().gap(20.0);
     if s.usage.storage && storage_shown(s) {
         return storage::<H>(h, k, width);
     }
-    // The quota comes first: how much is left matters more than what was spent.
-    let board = limits_board(s);
-    if !groups(board).is_empty() {
+    // Quotas belong to the selected computer. Ranges and units affect the workbench report only.
+    let mut body = col().key("usage-report").w_full().gap(20.0);
+    if !groups(board).is_empty() || computer.is_some() {
         body = body.child(
-            section("usage-limits", "额度", k)
-                .child(bubble(limit_list(groups(board), k, width), k)),
+            col()
+                .key("usage-limits")
+                .w_full()
+                .min_w(0.0)
+                .gap(12.0)
+                .child(super::heading_with(k, "额度", computer))
+                .children(
+                    (!groups(board).is_empty())
+                        .then(|| bubble(limit_list(groups(board), k, width), k)),
+                ),
         );
     }
+    body = body.children(controls);
     if let Some(error) = &s.usage.error {
         body = body.child(failed::<H>("usage-error", error, k, |s| {
             s.read_usage_report(s.usage.days)
@@ -674,7 +697,7 @@ fn records<H: Host>(h: &H, k: &Kit, width: f32) -> El {
         details = details.opacity(0.55);
     }
     let (days, weekly) = columns_in(report, priced, Local::now().date_naive());
-    let inner = width - 2.0 * BUBBLE;
+    let inner = (width - 2.0 * BUBBLE).max(1.0);
     details = details.child(bubble(
         col()
             .key("usage-overview")
@@ -770,32 +793,46 @@ fn overview(s: &State, priced: bool, currency: &Currency<'_>, k: &Kit, width: f3
         } else {
             value.map_or_else(|| "—".to_owned(), show)
         };
+        let title = text(*name)
+            .font(font(k, 14.0, 500.0))
+            .color(k.c.text_base)
+            .max_lines(1)
+            .truncate();
+        let count = note(&count_label(requests, runs), k)
+            .min_w(0.0)
+            .max_lines(1)
+            .truncate();
+        let labels = if width < PROVIDERS_BESIDE {
+            col().gap(2.0).child(title).child(count)
+        } else {
+            row()
+                .gap(6.0)
+                .center_y()
+                .child(title)
+                .child(count.grow(1.0))
+        };
         lines.push(
-            row().key(format!("usage-provider-{id}")).w_full().child(
-                row()
-                    .w_full()
-                    .gap(6.0)
-                    .center_y()
-                    .child(
-                        el().size(8.0, 8.0)
-                            .radius(crate::theme::radius::PILL)
-                            .fill(provider_color(s, i, k))
-                            .a11y_hidden(),
-                    )
-                    .child(super::providers::provider_mark(id, k).a11y_hidden())
-                    .child(text(*name).font(font(k, 14.0, 500.0)).color(k.c.text_base))
-                    .child(
-                        note(&count_label(requests, runs), k)
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .max_lines(1),
-                    )
-                    .child(
-                        text(display)
-                            .font(tnum(font(k, 14.0, 600.0)))
-                            .color(k.c.text_base),
-                    ),
-            ),
+            row()
+                .key(format!("usage-provider-{id}"))
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(
+                    el().size(8.0, 8.0)
+                        .radius(crate::theme::radius::PILL)
+                        .fill(provider_color(s, i, k))
+                        .a11y_hidden(),
+                )
+                .child(super::providers::provider_mark(id, k).a11y_hidden())
+                .child(labels.grow(1.0).min_w(0.0))
+                .child(
+                    text(display)
+                        .font(tnum(font(k, 14.0, 600.0)))
+                        .color(k.c.text_base)
+                        .max_lines(1)
+                        .truncate()
+                        .max_w(PROVIDERS_BESIDE.min(width) * 0.5),
+                ),
         );
     }
     let requests = count_label(number(totals, "requests"), number(totals, "runs"));
@@ -901,10 +938,18 @@ fn overview(s: &State, priced: bool, currency: &Currency<'_>, k: &Kit, width: f3
             row()
                 .gap(10.0)
                 .items_end()
+                .flex_wrap()
                 .child(
                     text(show(whole))
-                        .font(tnum(font(k, 32.0, 600.0)))
-                        .color(k.c.text_base),
+                        .font(tnum(font(
+                            k,
+                            if width < PROVIDERS_BESIDE { 20.0 } else { 32.0 },
+                            600.0,
+                        )))
+                        .color(k.c.text_base)
+                        .shrink()
+                        .max_lines(1)
+                        .truncate(),
                 )
                 .child(note(&requests, k).pb(6.0)),
         )
@@ -1040,6 +1085,8 @@ fn breakdown<H: Host>(h: &H, priced: bool, currency: &Currency<'_>, k: &Kit) -> 
     let s = h.usage_state();
     let mode = s.usage.breakdown;
     let switch = crate::view::tabs::choices_in(k, "usage-breakdown", "明细")
+        .min_w(0.0)
+        .scroll_x()
         .child(choice(
             h,
             k,
@@ -2543,7 +2590,8 @@ fn chart<H: Host>(
             }
         }));
     plot = plot.child(bars);
-    let every = rows.len().div_ceil(4).max(1);
+    let ticks = ((plot_width / 48.0) as usize).clamp(1, 4);
+    let every = rows.len().div_ceil(ticks).max(1);
     for (i, value) in rows
         .iter()
         .enumerate()
@@ -2560,7 +2608,9 @@ fn chart<H: Host>(
     }
     if let Some(i) = s.usage.active_bar.filter(|i| *i < rows.len()) {
         let value = &rows[i];
-        let x = (center(i) - 40.0).clamp(AXIS_WIDTH, (width - 143.0).max(AXIS_WIDTH));
+        let tip_width = width.min(140.0);
+        let right = (width - tip_width - 3.0).max(0.0);
+        let x = (center(i) - 40.0).clamp(AXIS_WIDTH.min(right), right);
         let tip = crate::view::parts::tooltip(
             k,
             col()
@@ -2578,7 +2628,7 @@ fn chart<H: Host>(
         )
         .key("usage-chart-tip")
         .absolute(x, 18.0)
-        .w(140.0)
+        .w(tip_width)
         .a11y_hidden();
         plot = plot.child(tip);
     } else if peak > 0.0
@@ -2593,7 +2643,7 @@ fn chart<H: Host>(
                 .a11y_hidden(),
         );
     }
-    let legend = row().gap(10.0).children(
+    let legend = row().gap(10.0).min_w(0.0).flex_wrap().children(
         shown
             .iter()
             .map(|&i| series_label(PROVIDERS[i].1, colors[i], k)),

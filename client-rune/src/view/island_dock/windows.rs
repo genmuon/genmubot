@@ -7,6 +7,34 @@ use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+mod snap;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Side {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+pub(super) fn snapped(s: &State, id: &str) -> Option<Side> {
+    let w = s.island_dock.windows.get(id)?;
+    w.side.filter(|_| w.mode == Mode::Icon)
+}
+
+// A newly mounted fixed-size icon may not yet have native bounds. Its saved
+// frame is also its content frame because these windows have no system chrome.
+pub(super) fn edge_placement(s: &State, id: &str) -> Option<WindowPlacement> {
+    let w = s.island_dock.windows.get(id)?;
+    w.handle.as_ref()?.placement().or_else(|| {
+        snapped(s, id)?;
+        let mut p = w.placement()?;
+        p.content_position = p.position;
+        Some(p)
+    })
+}
+
 pub(super) const SUPPORTED: bool = cfg!(any(
     target_os = "macos",
     target_os = "windows",
@@ -27,6 +55,11 @@ pub(crate) struct WidgetWindow {
     mode: Mode,
     frame: Option<Frame>,
     compact: Option<Frame>,
+    // Keep a parked icon's slot while its full window is open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    side: Option<Side>,
+    #[serde(skip)]
+    usage_press: Option<Instant>,
     #[serde(skip)]
     live: Live,
 }
@@ -100,6 +133,10 @@ impl WidgetWindow {
     fn placement(&self) -> Option<WindowPlacement> {
         if !self.compact() {
             return self.frame?.placement();
+        }
+        // A newly parked face may still have a preview handle on another monitor.
+        if self.mode == Mode::Icon && self.side.is_some() {
+            return self.compact?.validated();
         }
         self.compact
             .and_then(Frame::validated)
@@ -249,6 +286,9 @@ impl Drop for WidgetWindow {
 }
 
 pub(super) fn remove(s: &mut State, id: &str) {
+    if snapped(s, id).is_some() {
+        super::edge_peek::dismiss(s);
+    }
     if let Some(window) = s.island_dock.window(id).cloned() {
         popout::dismiss_window_menu(s, Some(window.key()));
     }
@@ -332,6 +372,18 @@ fn refresh_islands(s: &mut State, tx: &mut Tx) -> bool {
 /// The main window may never be shown on a login launch. Wait for the live
 /// workbench, not a preview or the previous account's list.
 pub(crate) fn poll_windows(s: &mut State, tx: &mut Tx) -> bool {
+    let peek_changed = super::edge_peek::poll(s, tx);
+    if let Some(w) = s.island_dock.windows.get_mut(USAGE)
+        && let Some(due) = w.usage_press
+    {
+        if let Some(delay) = due.checked_duration_since(Instant::now()) {
+            tx.wake_after(delay);
+        } else {
+            w.usage_press = None;
+            change_mode(s, USAGE, Mode::Full, tx);
+            return true;
+        }
+    }
     if let Some(at) = s.island_dock.placement_due {
         if let Some(left) = at.checked_duration_since(Instant::now()) {
             tx.wake_after(left);
@@ -347,13 +399,19 @@ pub(crate) fn poll_windows(s: &mut State, tx: &mut Tx) -> bool {
         return true;
     }
     if !s.ready || !s.bots_loaded || s.snapshot_preview {
-        return false;
+        return peek_changed;
     }
     if !s.island_dock.restore_pending {
-        return refresh_islands(s, tx);
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        let peek_changed = snap::strip_moved(s) || peek_changed;
+        return refresh_islands(s, tx) || peek_changed;
     }
+    snap::restore(s);
     for id in s.island_dock.windows.keys().cloned().collect::<Vec<_>>() {
         if allowed(s, &id) {
+            if id == USAGE {
+                crate::view::panels::usage::open_widget(s);
+            }
             spawn(s, &id, tx);
         } else {
             remove(s, &id);
@@ -377,6 +435,15 @@ pub(super) fn open(s: &mut State, id: &str, tx: &mut Tx) {
     tear_off(s, id, None, tx);
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub(super) fn float_usage(s: &mut State, screen: (i32, i32), scale: f32, tx: &mut Tx) {
+    let mut preview = Preview::begin(s, None, [0., 0.], screen, scale);
+    if let Some(frame) = &mut preview.window.frame {
+        snap::fit_new(frame, preview.point);
+    }
+    tear_off(s, USAGE, Some(preview), tx);
+}
+
 pub(super) fn tear_off(s: &mut State, id: &str, preview: Option<Preview>, tx: &mut Tx) {
     if !allowed(s, id) {
         return;
@@ -389,18 +456,24 @@ pub(super) fn tear_off(s: &mut State, id: &str, preview: Option<Preview>, tx: &m
         }
         return;
     }
-    if narrow(s) {
+    if narrow(s) && id != USAGE {
         return;
+    }
+    if id == USAGE {
+        crate::view::panels::usage::open_widget(s);
     }
     if id == BOT {
         super::super::bot_pulls::dismiss(s);
     }
     let entry = s.island_dock.windows.entry(id.to_owned()).or_default();
+    let point = preview.as_ref().map(|p| p.point);
     if let Some(preview) = preview {
         *entry = preview.window;
     }
-    activate(s, id, tx);
-    s.island_dock.layouts_revision = s.island_dock.layouts_revision.wrapping_add(1);
+    if !point.is_some_and(|point| snap::park(s, id, point, tx)) {
+        activate(s, id, tx);
+        s.island_dock.layouts_revision = s.island_dock.layouts_revision.wrapping_add(1);
+    }
     super::sync(s);
 }
 
@@ -440,6 +513,7 @@ fn activate(s: &mut State, id: &str, tx: &mut Tx) {
 pub(super) struct Preview {
     window: WidgetWindow,
     grab: [f32; 2],
+    point: (f32, f32),
 }
 
 impl Preview {
@@ -470,13 +544,15 @@ impl Preview {
             scale: f64::from(scale),
         };
         let window = WidgetWindow {
-            frame: Some(frame),
             handle: None,
-            mode: Mode::Full,
-            compact: None,
-            live: Live::Static,
+            frame: Some(frame),
+            ..Default::default()
         };
-        Self { window, grab }
+        Self {
+            window,
+            grab,
+            point: desktop_point(point, scale),
+        }
     }
 
     pub(super) fn reaches_edge(&self, [x, y]: [f32; 2], [width, height]: [f32; 2]) -> bool {
@@ -502,6 +578,7 @@ impl Preview {
     }
 
     pub(super) fn follow(&mut self, point: (i32, i32), scale: f32) {
+        self.point = desktop_point(point, scale);
         let position = grabbed_origin(point, self.grab, scale);
         if let Some(frame) = &mut self.window.frame
             && frame.position != position
@@ -582,7 +659,8 @@ fn create(
         || entry.display_mode().size(),
         WindowPlacement::logical_content_size,
     );
-    let options = window_options(entry.display_mode(), preview);
+    let parked = entry.mode == Mode::Icon && entry.side.is_some();
+    let options = window_options(entry.display_mode(), preview).always_on_top(preview || parked);
     let render = if preview { preview_view } else { view };
     let mut spec = popout::shared_window(key, title, size, render)
         .on_placement(placed)
@@ -605,7 +683,7 @@ fn create(
     {
         spec = spec.on_created(crate::desktop::window_size::prepare_widget);
     }
-    if preview || s.island_dock.restore_pending || entry.mode == Mode::Island {
+    if preview || parked || s.island_dock.restore_pending || entry.mode == Mode::Island {
         spec = spec.open_inactive();
     }
     if let Some(p) = placement {
@@ -618,11 +696,16 @@ fn change_mode(s: &mut State, id: &str, mode: Mode, tx: &mut Tx) {
     if !allowed(s, id) {
         return;
     }
+    super::edge_peek::dismiss(s);
     let Some(entry) = s.island_dock.windows.get_mut(id) else {
         return;
     };
     if entry.mode == mode {
         return;
+    }
+    entry.usage_press = None;
+    if mode == Mode::Island {
+        entry.side = None;
     }
     if mode == Mode::Full
         && let Some(parked) = entry.compact.and_then(Frame::validated)
@@ -726,15 +809,19 @@ fn placed(s: &mut State, p: WindowPlacement, tx: &mut Tx) -> bool {
             {
                 crate::desktop::windows_chrome::round_widget(handle);
             }
-            entry.compact = Some(frame);
+            // Dragging a parked icon is provisional until release.
+            if entry.side.is_none() {
+                entry.compact = Some(frame);
+            }
         } else {
             if frame.placement().is_none() {
                 return false;
             }
             // A manual move of the full window supersedes the previous parking spot.
-            if entry
-                .frame
-                .is_some_and(|old| old.position != frame.position || old.scale != frame.scale)
+            if entry.side.is_none()
+                && entry
+                    .frame
+                    .is_some_and(|old| old.position != frame.position || old.scale != frame.scale)
             {
                 entry.compact = None;
             }
@@ -764,7 +851,7 @@ fn dock(s: &mut State, id: &str) {
 
 // macOS expresses both endpoints in the pixels of their respective displays.
 // Compare in desktop points there. Windows and X11 share a physical pixel grid.
-fn desktop_point((x, y): (i32, i32), scale: f32) -> (f32, f32) {
+pub(super) fn desktop_point((x, y): (i32, i32), scale: f32) -> (f32, f32) {
     let unit = if cfg!(target_os = "macos") {
         scale
     } else {
@@ -783,7 +870,7 @@ fn inside(p: WindowPlacement, point: (f32, f32)) -> bool {
 }
 
 // Overlap is ordinary window placement. Dock for an explicit Shift-drag or a drop on the rail.
-fn dock_requested(
+pub(super) fn dock_requested(
     s: &State,
     shift: bool,
     point: (f32, f32),
@@ -895,11 +982,19 @@ fn movable(header: El, id: &str) -> El {
                 .get(&id)
                 .and_then(|entry| entry.handle.as_ref())
                 .filter(|w| Some(w.key()) == tx.window_key())
+                .cloned()
             else {
                 return;
             };
             if drag.phase != Phase::Up {
                 tx.live_only();
+            }
+            if drag.cancelled() {
+                if drag.data == 2.0 {
+                    let [_, _, ox, oy] = drag.data_rect();
+                    move_window(&w, ox, oy);
+                }
+                return;
             }
             let Some(point) = drag.screen_point() else {
                 if drag.phase == Phase::Down {
@@ -909,7 +1004,7 @@ fn movable(header: El, id: &str) -> El {
             };
             let (x, y) = desktop_point(point, tx.scale());
             if drag.phase == Phase::Down {
-                if let Some(p) = w.placement() {
+                if let Some(p) = edge_placement(s, &id) {
                     let (ox, oy) = desktop_point(p.position, p.scale as f32);
                     drag.set_data_rect([x, y, ox, oy]);
                     drag.data = 1.0;
@@ -918,12 +1013,6 @@ fn movable(header: El, id: &str) -> El {
             }
             let [px, py, ox, oy] = drag.data_rect();
             if drag.data == 0.0 {
-                return;
-            }
-            if drag.cancelled() {
-                if drag.data == 2.0 {
-                    move_window(w, ox, oy);
-                }
                 return;
             }
             let (dx, dy) = (x - px, y - py);
@@ -936,23 +1025,30 @@ fn movable(header: El, id: &str) -> El {
                 return;
             }
             if drag.data != 2.0 {
+                super::edge_peek::dismiss(s);
+                if let Some(entry) = s.island_dock.windows.get_mut(&id) {
+                    entry.usage_press = None;
+                }
                 s.island_dock.dropped = Some(id.clone());
                 drag.data = 2.0;
             }
-            if drag.phase == Phase::Up
-                && dock_requested(
+            if drag.phase == Phase::Up {
+                if dock_requested(
                     s,
                     drag.press_mods().shift,
                     (x, y),
                     crate::desktop::main_placement,
-                )
-            {
-                tx.animated();
-                dock(s, &id);
-            } else {
-                move_window(w, ox + dx, oy + dy);
-                tx.live_only();
+                ) {
+                    tx.animated();
+                    dock(s, &id);
+                    return;
+                }
+                if snap::park(s, &id, (x, y), tx) {
+                    return;
+                }
+                snap::release(s, &id, tx);
             }
+            move_window(&w, ox + dx, oy + dy);
         })
 }
 
@@ -1096,7 +1192,6 @@ fn compact_view(s: &State, k: &Kit, id: &str, mode: Mode) -> El {
         .key("widget-face")
         .role("button")
         .label(label.clone())
-        .help(label)
         .focusable(true)
         .hover_group()
         .hover(crate::theme::hover_fill(k))
@@ -1115,12 +1210,43 @@ fn compact_view(s: &State, k: &Kit, id: &str, mode: Mode) -> El {
             if let Some(id) = current(s, tx.window_key()).cloned()
                 && !gesture::ends_drag(s, &id, tx)
             {
-                change_mode(s, &id, Mode::Full, tx);
+                if id == USAGE
+                    && tx.press_point().is_some()
+                    && let Some(w) = s.island_dock.windows.get_mut(USAGE)
+                {
+                    // As on the usage strip, double-click returns to the main window.
+                    let delay = Duration::from_millis(250);
+                    w.usage_press = Some(Instant::now() + delay);
+                    tx.wake_after(delay);
+                } else {
+                    change_mode(s, &id, Mode::Full, tx);
+                }
             }
         })
         .on_secondary_press(|s: &mut State, _, tx: &mut Tx| {
             dock_current(s, tx);
         });
+    let face = if id == USAGE {
+        let face = face.on_double_press(|s: &mut State, tx: &mut Tx| {
+            if current(s, tx.window_key()).is_some_and(|id| id == USAGE)
+                && let Some(w) = s.island_dock.windows.get_mut(USAGE)
+            {
+                w.usage_press = None;
+                super::edge_peek::dismiss(s);
+                crate::desktop::return_to_window();
+            }
+        });
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        let face = super::usage_scroll(face);
+        face
+    } else {
+        face
+    };
+    let face = if snapped(s, id).is_some() {
+        super::edge_peek::bind(face, id)
+    } else {
+        face.help(label)
+    };
     let face = crate::theme::focus_ring(k, face, ISLAND / 2.0);
     if folded {
         let notice = if id == BOT {
@@ -1248,6 +1374,149 @@ mod tests {
         }
         let preview = window_options(Mode::Full, true);
         assert!(preview.borderless && preview.click_through && preview.always_on_top);
+    }
+
+    #[test]
+    fn parking_an_island_keeps_one_widget_and_restores_the_icon_after_expansion() {
+        let display = rune::Display {
+            id: None,
+            name: None,
+            primary: false,
+            position: (-1440, 0),
+            size: (1440, 900),
+            scale: 1.,
+        };
+        let (mut rt, _) = opened(|_| {}, "item");
+        rt.update(|s, tx| change_mode(s, "item", Mode::Island, tx));
+        rt.frame(0.);
+        rt.update(|s, tx| {
+            assert!(snap::park_on(s, "item", (-1440., 205.), &[display], tx));
+        });
+        rt.frame(0.);
+        assert_eq!(rt.shared_window_keys().len(), 1);
+        assert_eq!(snapped(&rt.state, "item"), Some(Side::Left));
+        let saved = serde_json::to_value(&rt.state.island_dock.windows).unwrap();
+        assert_eq!(saved["item"]["side"], "left");
+        let parked = rt.state.island_dock.windows["item"].placement().unwrap();
+        assert_eq!(parked.position, (-1434, 183));
+        rt.update(|s, tx| change_mode(s, "item", Mode::Full, tx));
+        rt.frame(0.);
+        assert_eq!(snapped(&rt.state, "item"), None);
+        rt.update(|s, tx| change_mode(s, "item", Mode::Icon, tx));
+        rt.frame(0.);
+        assert_eq!(snapped(&rt.state, "item"), Some(Side::Left));
+        assert_eq!(
+            rt.state.island_dock.windows["item"]
+                .placement()
+                .unwrap()
+                .position,
+            parked.position
+        );
+        rt.update(|s, tx| snap::release(s, "item", tx));
+        assert_eq!(snapped(&rt.state, "item"), None);
+        assert_eq!(rt.shared_window_keys().len(), 1);
+        let mut next = state();
+        next.island_dock.restore_windows(&saved);
+        assert_eq!(snapped(&next, "item"), Some(Side::Left));
+    }
+
+    #[test]
+    fn bookmark_drop_parks_and_hovers_in_a_separate_window() {
+        // A scoped virtual desktop gives the real drop handler monitor geometry.
+        rune::try_run_windows_with_args(
+            Default::default(),
+            ["--list-windows", "--scale", "1"].map(String::from),
+            |_| {
+                let mut rt = runtime();
+                rt.set_window_pixels(Some((100, 80)));
+                minimize(&mut rt.state, "item");
+                rt.frame(0.);
+                rt.settle_all();
+                rt.frame(0.);
+                let (x, y) = rt.find("island-bookmark-item").unwrap();
+                rt.pointer_down(x, y);
+                rt.pointer_move(-99., y);
+                rt.frame(0.);
+                rt.pointer_up(-99., y);
+                rt.frame(0.);
+                assert_eq!(snapped(&rt.state, "item"), Some(Side::Left));
+                let icon = rt
+                    .state
+                    .island_dock
+                    .window("item")
+                    .unwrap()
+                    .key()
+                    .to_owned();
+                let position = edge_placement(&rt.state, "item").unwrap().position;
+                for drag in [false, true] {
+                    rt.with_window(&icon, |w| {
+                        w.set_window_pixels(Some(position));
+                        w.frame(0.);
+                        let (x, y) = w.find("widget-face").unwrap();
+                        w.pointer_move(x, y);
+                        w.frame(0.);
+                        assert!(w.state.island_dock.edge_peek.is_none());
+                        for _ in 0..15 {
+                            w.frame(1. / 60.);
+                        }
+                    })
+                    .unwrap();
+                    rt.frame(0.);
+                    let peek = rt
+                        .shared_window_keys()
+                        .into_iter()
+                        .find(|key| key.starts_with("edge-peek-"))
+                        .unwrap()
+                        .to_owned();
+                    assert_eq!(rt.shared_window_keys().len(), 2);
+                    rt.with_window(&peek, |w| {
+                        w.frame(0.);
+                        assert!(w.presented("edge-preview-rows").is_none());
+                    })
+                    .unwrap();
+                    rt.update(|s, tx| {
+                        assert!(edge_peek::poll_at(s, tx, Instant::now() + PREVIEW_DWELL));
+                    });
+                    rt.frame(0.);
+                    rt.with_window(&peek, |w| {
+                        w.frame(0.);
+                        w.settle_all();
+                        w.frame(0.);
+                        assert!(w.presented("edge-preview-rows").is_some());
+                    })
+                    .unwrap();
+                    rt.with_window(&icon, |w| {
+                        let (x, y) = w.find("widget-face").unwrap();
+                        if drag {
+                            w.pointer_down(x, y);
+                        }
+                        w.pointer_move(150., y);
+                        w.frame(0.);
+                        if drag {
+                            assert!(w.state.island_dock.edge_peek.is_none());
+                            w.pointer_up(150., y);
+                            w.frame(0.);
+                        } else {
+                            assert!(w.state.island_dock.edge_peek.is_some());
+                            w.update(|s, tx| {
+                                assert!(edge_peek::poll_at(
+                                    s,
+                                    tx,
+                                    Instant::now() + Duration::from_secs(1)
+                                ));
+                            });
+                        }
+                    })
+                    .unwrap();
+                    rt.frame(0.);
+                    assert!(rt.state.island_dock.edge_peek.is_none());
+                    assert_eq!(rt.shared_window_keys(), [icon.as_str()]);
+                    assert_eq!(snapped(&rt.state, "item"), (!drag).then_some(Side::Left));
+                }
+                Vec::<rune::AnyWindowSpec>::new()
+            },
+        )
+        .unwrap();
     }
 
     #[test]
@@ -2630,9 +2899,8 @@ mod tests {
                 scale: 1.,
             }),
             mode: Mode::Icon,
-            compact: None,
-            live: Live::Static,
             handle: None,
+            ..Default::default()
         };
         let park = WindowPlacement {
             position: (-500, 50),

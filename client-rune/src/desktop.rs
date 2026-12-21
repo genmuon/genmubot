@@ -597,10 +597,12 @@ pub fn poll(state: &mut State, tx: &mut Tx) -> bool {
                 state.dispatch(crate::model::Action::ReadPanel(
                     crate::model::USAGE_LIMITS.into(),
                 ));
-                if state.usage_edge && state.moves_bots() {
+                if state.moves_bots()
+                    && (state.usage_edge || crate::view::island_dock::usage_widget_shown(state))
+                {
                     state.dispatch(crate::model::Action::ReadPanel("/computers".into()));
                 }
-                if state.usage_edge_computer.is_some() {
+                if state.moves_bots() && state.usage_edge_computer.is_some() {
                     state.dispatch(crate::model::Action::ReadPanel(state.edge_limits()));
                 }
             }

@@ -1697,7 +1697,7 @@ fn edge_usage_section(s: &State, k: &Kit, id: &str) -> El {
         crate::theme::Button::new(tr("开启侧边用量栏"))
             .control_size(ControlSize::Small)
             .variant(ButtonVariant::Ghost)
-            .on_press(|s: &mut State| s.usage_edge = true)
+            .on_press(|s: &mut State| crate::view::island_dock::set_usage_edge(s, true))
             .build(k)
             .key("provider-edge-enable-global")
     });
