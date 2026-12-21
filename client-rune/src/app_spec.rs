@@ -115,6 +115,14 @@ pub(crate) fn follow_language(language: &str, tx: &mut Tx) {
     }
 }
 
+pub(crate) fn auxiliary_window() -> rune::WindowOptions {
+    // Only the workbench owns a taskbar button. Keep Alt+Tab and keyboard focus.
+    rune::WindowOptions::default()
+        .borderless(true)
+        .transparent(true)
+        .windows(|options| options.skip_taskbar(true))
+}
+
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub(crate) fn desktop_app<S: 'static>(spec: AppSpec<S>) -> rune::App<S> {
     let app = rune::App::new(spec);
