@@ -7,10 +7,11 @@ Each invariant belongs to one fix and is marked with how it holds:
 - **Property test**: inputs generated at random with proptest.
 - **Counterexample**: a test once found an input that broke it.
 
-Run any test by name with `cargo test <name>`.
+Run Rust tests by name with `cargo test --manifest-path <crate>/Cargo.toml <name>`.
 
 | Source | Invariant | How it holds | Test |
 |---|---|---|---|
+| Repository hygiene | Check tracked files and new source files without reading ignored local files. | Exhaustive over tracked, tracked despite ignore, untracked, ignored file and ignored directory cases. The previous tree walk reported ignored cache files. | `python3 scripts/test-hygiene.py` |
 | Desktop typography | The first live layout uses the Chinese body face, Allo for Latin and the separate title face. Four 14 pt Han characters keep a 56 pt advance. | Counterexample. Deferred system fallback selected a non-body face and optical tracking changed the same line with display scale. Check three weights at 100%, 125% and 200%. | `desktop_body_faces_and_advances_are_stable_from_first_layout` |
 | OpenCode Console | The managed CLI requires its installation and a published model. An administrator with a personal workbench can select a published Console model. Hidden, unlisted, and revoked choices cannot run. | Counterexample | `console_launch_respects_the_workbench_model_list`, `team_console_requires_its_managed_cli_even_after_selection` |
 | Bot sharing | A department missing from the current choices cannot be displayed or submitted as company-wide. | Counterexample | `unavailable_department_is_never_the_company_scope` |

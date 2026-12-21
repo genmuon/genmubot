@@ -33,27 +33,14 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: Check Rust formatting
-        run: |
-          cargo fmt --manifest-path widget/Cargo.toml -- --check
-          cargo fmt --manifest-path collab/Cargo.toml -- --check
-          cargo fmt --manifest-path client-core/Cargo.toml -- --check
-          cargo fmt --manifest-path server/Cargo.toml -- --check
-          cargo fmt --manifest-path client-rune/Cargo.toml -- --check
-      - name: Check version sync
-        run: python3 scripts/bump.py --check
-      - name: Test version-only detection
-        run: python3 scripts/test-version-only.py
+      - name: Run quick checks
+        run: python3 scripts/check-quick.py
       - name: Identify an exact version bump
         if: github.event_name == 'pull_request'
         id: scope
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
         run: python3 scripts/version_only.py "$BASE" >> "$GITHUB_OUTPUT"
-      - name: Check server error localization
-        run: node --test shared/server-errors.test.mjs
-      - name: Check repository hygiene
-        run: python3 scripts/check-hygiene.py
 
   widget-collab-ubuntu:
     needs: checks
