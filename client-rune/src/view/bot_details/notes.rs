@@ -48,6 +48,9 @@ pub(super) fn view(s: &State, k: &Kit, bot: &Value) -> El {
 }
 
 pub(super) fn layers(s: &State, k: &Kit, bot: &Value) -> Vec<El> {
+    if !s.edits.contains_key(crate::view::SELECT_OPEN) {
+        return Vec::new();
+    }
     let mut layer = Vec::new();
     let _ = personality(s, k, bot, Some(&mut layer));
     layer
@@ -89,5 +92,5 @@ fn personality(s: &State, k: &Kit, bot: &Value, layer: Option<&mut Vec<El>>) -> 
         },
         layer,
     );
-    Some(line("性格", k).child(field))
+    Some(line("性格", k).child(el().max_w(168.0).min_w(0.0).child(field)))
 }

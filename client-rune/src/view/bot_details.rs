@@ -183,7 +183,21 @@ fn selected_side_bot(s: &State) -> Option<&Value> {
 
 /// Bind the side panel to the current chat after selection or a Bot list update.
 pub(crate) fn sync_side_bot(s: &mut State) -> bool {
-    if !s.chat_side || super::island_dock::narrow(s) || s.panel.as_deref() == Some("bot-settings") {
+    if s.panel.as_deref() == Some("bot-settings") {
+        let demoted = s
+            .bot_details
+            .bot
+            .as_deref()
+            .and_then(|id| s.bots.iter().find(|bot| bot["id"].as_str() == Some(id)))
+            .is_some_and(crate::model::chat_only);
+        if demoted {
+            s.panel = None;
+            reset_page(s);
+            return true;
+        }
+        return false;
+    }
+    if !s.chat_side || super::island_dock::narrow(s) {
         return false;
     }
     let target = selected_side_bot(s).and_then(|bot| bot["id"].as_str());
@@ -233,19 +247,22 @@ fn reset_access_view(s: &mut State) {
 fn leave(s: &mut State) {
     s.bot_details.confirm = None;
     s.bot_details.open_tool_grant = None;
+    s.bot_details.repos_open = false;
+    s.edits.remove(AVATAR_HOVER);
+    preview::close(s);
     reset_access_view(s);
     channels::reset(s);
 }
 pub(super) fn page_title(s: &State, tab: Tab) -> String {
     tr(if tab == Tab::Access {
-        s.bot_details.access_page.title()
+        access::effective_page(s).title()
     } else {
         label(tab)
     })
 }
 
 pub(super) fn track_access_scroll(s: &State, scroll: El) -> El {
-    if s.bot_details.tab == Some(Tab::Access) && s.bot_details.access_page == access::Page::Home {
+    if s.bot_details.tab == Some(Tab::Access) && access::effective_page(s) == access::Page::Home {
         let saved = s.bot_details.access_scroll.clone();
         scroll.on_scroll_offset(move |pos| {
             saved.set(pos.offset[1]);
@@ -256,11 +273,12 @@ pub(super) fn track_access_scroll(s: &State, scroll: El) -> El {
 }
 
 pub(super) fn go_back(s: &mut State, tx: &mut Tx) {
-    if s.bot_details.tab == Some(Tab::Access) && s.bot_details.access_page != access::Page::Home {
+    if s.bot_details.tab == Some(Tab::Access) && access::effective_page(s) != access::Page::Home {
         s.edits.remove(crate::view::SELECT_OPEN);
         s.bot_details.access_page = access::Page::Home;
         s.bot_details.open_tool_grant = None;
         s.bot_details.repos_open = false;
+        preview::close(s);
         channels::reset(s);
         tx.scroll_to_instant(
             access::scroll_key(s),
@@ -269,8 +287,20 @@ pub(super) fn go_back(s: &mut State, tx: &mut Tx) {
         );
     } else {
         back(s);
+        tx.scroll_to_instant(access::scroll_key(s), 0.0, 0.0);
     }
     tx.instant();
+}
+
+pub(super) fn step_back_side(s: &mut State, tx: &mut Tx) -> bool {
+    if let Some(bot) = side_target(s)
+        && side_tab(s, bot).is_some()
+    {
+        go_back(s, tx);
+        true
+    } else {
+        false
+    }
 }
 
 /// Back to the list of pages.
@@ -285,10 +315,26 @@ fn reset_page(s: &mut State) {
     s.bot_details.next_poll = None;
     s.bot_details.library = Default::default();
 }
-pub(super) fn side_closed(s: &mut State) {
-    if side_target(s).is_some() {
+pub(super) fn leave_overview(s: &mut State) {
+    if !super::island_dock::narrow(s)
+        && s.panel.as_deref() != Some("bot-settings")
+        && s.bot_details.bot == s.selected
+    {
         s.bot_details.avatar_editing = false;
+        s.bot_details.renaming = false;
         leave(s);
+    }
+}
+
+pub(super) fn side_closed(s: &mut State) {
+    leave_overview(s);
+}
+
+pub(super) fn reopen_side(s: &mut State) {
+    if side_target(s).is_some()
+        && let Some(tab) = s.bot_details.tab
+    {
+        select_tab(s, tab);
     }
 }
 /// A page chosen from the list, which the side panel shows for whichever Bot the chat is with;
@@ -520,6 +566,7 @@ pub(super) fn navigation(k: &Kit, bot: &Value, open: Option<Tab>) -> El {
         let entry = super::nav_row(k, key, &title, glyph, open == Some(tab), 32.0).role("button");
         list = list.child(super::nav_choice(entry, move |s, tx| {
             enter(s, &target, tab);
+            tx.scroll_to_instant(access::scroll_key(s), 0.0, 0.0);
             tx.instant();
         }));
     }
@@ -643,6 +690,9 @@ pub fn panel(s: &State, k: &Kit) -> El {
     let Some(bot) = s.bots.iter().find(|bot| bot["id"].as_str() == Some(id)) else {
         return card(k).child(copy(tr("这个 Bot 已不在列表中。"), k));
     };
+    if crate::model::chat_only(bot) {
+        return card(k).child(copy(tr("仅管理员可修改"), k));
+    }
     let tab = page_of(s, bot);
     let root = col()
         .key("bot-details")
@@ -677,7 +727,10 @@ pub fn panel(s: &State, k: &Kit) -> El {
             .key("bot-details-page-title")
             .font(crate::theme::title_font(s, k).lh(crate::theme::line(k, 23.8)))
             .color(k.c.text_base)
-            .grow(1.0),
+            .min_w(0.0)
+            .grow(1.0)
+            .max_lines(1)
+            .truncate(),
         )
         .child(super::icon_button(
             "bot-details-close",
@@ -1092,7 +1145,10 @@ fn pages(k: &Kit, bot: &Value) -> El {
                     [k.c.text_weak, k.c.text_accent],
                     false,
                 ));
-            super::nav_choice(row, move |s, _| enter(s, &target, tab))
+            super::nav_choice(row, move |s, tx| {
+                enter(s, &target, tab);
+                tx.scroll_to_instant(access::scroll_key(s), 0.0, 0.0);
+            })
         })
         .collect();
     rows(k, items).key("bot-side-pages")
@@ -1172,7 +1228,9 @@ pub(super) fn overlays(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
             }
         })];
     }
-    if let Some(tab @ (Tab::Access | Tab::Memory)) = s.bot_details.tab
+    if showing(s)
+        && s.bot_details.confirm.is_none()
+        && let Some(tab @ (Tab::Access | Tab::Memory)) = s.bot_details.tab
         && !s.bot_details.avatar_editing
         && let Some(bot) = s
             .bot_details
@@ -1669,7 +1727,7 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
             read_routines(s, &bot);
             routines::poll_runs(s, &bot);
         }
-        Some(Tab::Access) if s.bot_details.access_page == access::Page::Home => {
+        Some(Tab::Access) if access::effective_page(s) == access::Page::Home => {
             read_access_computers(s, &bot);
         }
         Some(Tab::Access) => {
@@ -1677,7 +1735,7 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
             let Some(current) = s.bots.iter().find(|item| item["id"] == bot) else {
                 return changed;
             };
-            match s.bot_details.access_page {
+            match access::effective_page(s) {
                 access::Page::Processes if current.get("members").is_none() => request(
                     s,
                     BotAction::ReadProcesses { bot: bot.clone() },
@@ -1695,9 +1753,12 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
 /// Keep unsaved words, release local pending flags when the backend generation ends.
 pub fn session_reset(s: &mut State) {
     s.bot_details.avatar_editing = false;
+    s.bot_details.repos_open = false;
     s.bot_details.reading.clear();
     s.bot_details.backgrounds.reset();
     s.bot_details.next_poll = None;
+    s.edits.remove(AVATAR_HOVER);
+    preview::close(s);
     reset_access_view(s);
     channels::reset(s);
 }

@@ -320,9 +320,11 @@ pub(in crate::view) fn sync_dev_context(s: &mut State) -> bool {
         return false;
     }
     let path = dev_context_path(bot_id, s.thread.as_deref());
-    if s.panel_cache.contains_key(&path) {
+    let stamp = (s.chat_view, s.backend_session);
+    if s.panel_cache.contains_key(&path) || s.replies.dev_context_read == Some(stamp) {
         return false;
     }
+    s.replies.dev_context_read = Some(stamp);
     s.panel_cache.insert(path.clone(), Value::Null);
     s.dispatch(Action::ReadPanel(path));
     true
@@ -453,6 +455,7 @@ pub(super) fn dev_context_pills(
     // The PR: a dot while it is followed, then its number; it opens the PR card.
     if let (true, Some((repo, number, following))) = (chips, ctx.pull) {
         let url = format!("https://github.com/{repo}/pull/{number}");
+        let pull_bot = bot_id.to_owned();
         let ink = if following {
             success_dot
         } else {
@@ -470,7 +473,7 @@ pub(super) fn dev_context_pills(
                         .max_lines(1),
                 )
                 .on_press(move |s: &mut State| {
-                    let kind = if s.team().is_some() {
+                    let kind = if s.is_team_bot(&pull_bot) {
                         "team-github"
                     } else {
                         "github"

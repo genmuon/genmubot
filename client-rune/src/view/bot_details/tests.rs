@@ -2663,3 +2663,99 @@ fn access_details_keep_each_page_title_once() {
         );
     }
 }
+
+#[test]
+fn leaving_overview_or_demoting_role_cleans_up_ephemeral_settings_and_overlays() {
+    let mut s = state();
+    s.panel = None;
+    s.chat_side = true;
+    s.chat_side_tab = crate::model::ChatSideTab::Overview;
+    s.selected = Some("bot".into());
+    s.bot_details.bot = Some("bot".into());
+    s.bot_details.tab = Some(Tab::Access);
+    s.bot_details.access_page = access::Page::Channels;
+    s.panel_cache.insert(
+        "/bots/bot/slack".into(),
+        json!({"slack": null, "steps": ["Create app"]}),
+    );
+    let mut rt = Runtime::new(
+        s,
+        |s, _| {
+            let k = crate::theme::kit(false);
+            crate::view::chat_side::panel(s, &k, 800.0)
+        },
+        (320.0, 800.0),
+        Env::new(false, 1.0),
+    );
+    rt.frame(0.0);
+    tap(&mut rt, "slack-connect");
+    replace(&mut rt, "slack-token", "xoxb-secret-token");
+    assert!(rt.find("slack-token").is_some());
+
+    rt.update(|s, _| {
+        s.bot_details.renaming = true;
+        s.bot_details.avatar_editing = true;
+        s.edits.insert(AVATAR_HOVER.into(), TextEdit::default());
+        s.edits
+            .insert(crate::view::SELECT_OPEN.into(), TextEdit::new("bot-access"));
+        s.edits.insert(
+            "github-preview-config".into(),
+            TextEdit::new("/developer/preview-provider?repo=org%2Frepo"),
+        );
+        s.edits.insert(
+            "/developer/preview-provider?repo=org%2Frepo-host".into(),
+            TextEdit::new("preview.example.com"),
+        );
+        crate::view::chat_side::open_tab(s, crate::model::ChatSideTab::Changes);
+    });
+    assert!(!rt.state.bot_details.renaming);
+    assert!(!rt.state.bot_details.avatar_editing);
+    assert!(!rt.state.edits.contains_key(AVATAR_HOVER));
+    assert!(!rt.state.edits.contains_key(crate::view::SELECT_OPEN));
+    assert!(!rt.state.edits.contains_key("github-preview-config"));
+    assert!(
+        overlays(&rt.state, &crate::theme::kit(false), [1200.0, 800.0]).is_empty(),
+        "settings dropdown layers must not render over non-Overview tabs"
+    );
+
+    // Returning to Access -> Channels shows the open Slack form and secret draft were cleared.
+    rt.update(|s, _| {
+        crate::view::chat_side::open_tab(s, crate::model::ChatSideTab::Overview);
+        s.bot_details.access_page = access::Page::Channels;
+    });
+    rt.frame(0.0);
+    assert!(rt.find("slack-token").is_none());
+
+    // Role demotion while mobile settings sheet is open closes the sheet cleanly.
+    rt.update(|s, _| {
+        s.panel = Some("bot-settings".into());
+        s.bots[0]["team"] = json!({"role": "member"});
+        assert!(sync_side_bot(s));
+        assert_eq!(s.panel, None);
+    });
+}
+
+#[test]
+fn routines_page_surfaces_refresh_error_even_with_cached_list() {
+    let mut s = state();
+    let path = Resource::Routines("bot".into()).path();
+    s.panel_cache.insert(
+        path.clone(),
+        json!({"routines": [{"id": "r1", "bot_id": "bot", "name": "Daily", "enabled": true}]}),
+    );
+    s.bot_details
+        .errors
+        .insert(path, "Failed to reload routines".into());
+    let mut rt = Runtime::new(
+        s,
+        |s, _| routines::view(s, &crate::theme::kit(false), &s.bots[0]),
+        (320.0, 480.0),
+        Env::new(false, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(
+        rt.elements()
+            .into_iter()
+            .any(|el| el.text.as_deref() == Some("Failed to reload routines"))
+    );
+}

@@ -754,6 +754,7 @@ fn room_member_ids(bot: &Value) -> impl Iterator<Item = &str> {
 }
 
 pub(crate) fn chat_model_node_changed(s: &mut State, bot: &str) {
+    s.invalidate_dev_context(bot);
     if s.selected.as_deref() == Some(bot) {
         s.company_conversation_model = Value::Null;
         if s.bots

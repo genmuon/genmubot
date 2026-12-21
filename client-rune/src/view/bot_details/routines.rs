@@ -442,7 +442,7 @@ pub(in crate::view) fn routine_card(s: &State, k: &Kit, routine: &Value, mode: C
         );
     }
 
-    let is_team_bot = team_bot(s, bot_value);
+    let is_team_bot = s.is_team_bot(&bot_id);
     let expanded = s.routines.runs.contains(&rid);
     let runs_rid = rid.clone();
     let runs_cache = runs_path(&rid);
@@ -655,10 +655,6 @@ pub(in crate::view) fn routine_card(s: &State, k: &Kit, routine: &Value, mode: C
     )
 }
 
-fn team_bot(s: &State, bot: Option<&Value>) -> bool {
-    bot.map_or_else(|| s.team().is_some(), |b| b["team"].is_object())
-}
-
 fn for_bot<'a>(s: &'a State, bot: &'a str) -> Option<impl Iterator<Item = (&'a str, &'a Value)>> {
     let path = Resource::Routines(bot.into()).path();
     let items = s.panel_cache.get(&path)?["routines"].as_array()?;
@@ -673,7 +669,7 @@ pub(super) fn poll_runs(s: &mut State, bot: &str) {
     if s.routines.runs.is_empty() {
         return;
     }
-    let team = team_bot(s, s.bots.iter().find(|b| b["id"] == bot));
+    let team = s.is_team_bot(bot);
     let paths = for_bot(s, bot)
         .into_iter()
         .flatten()
@@ -708,9 +704,13 @@ pub(super) fn view(s: &State, k: &Kit, bot: &Value) -> El {
             !s.ready,
             super::super::panels::routines::open,
         ));
-    let mut page = col().w_full().gap(5.0).child(toolbar);
+    let path = Resource::Routines(id.into()).path();
+    let mut page = col()
+        .w_full()
+        .gap(5.0)
+        .child(toolbar)
+        .children(error(s, &path, k));
     let Some(items) = for_bot(s, id) else {
-        let path = Resource::Routines(id.into()).path();
         if !s.ready {
             return page;
         }
@@ -718,7 +718,7 @@ pub(super) fn view(s: &State, k: &Kit, bot: &Value) -> El {
             return page.child(crate::view::loading(k));
         }
         let target = id.to_owned();
-        return page.children(error(s, &path, k)).child(
+        return page.child(
             button(
                 k,
                 "bot-routines-reload",

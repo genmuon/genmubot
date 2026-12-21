@@ -1142,19 +1142,20 @@ fn waiting_tray(s: &State, k: &Kit, indices: &[usize]) -> El {
                         .color(k.c.text_muted)
                         .max_lines(1),
                 )
-                .on_press(move |s: &mut State| {
+                .on_press(move |s: &mut State, tx: &mut rune::Tx| {
                     reveal_chat(s);
                     // A click in the chat already open should scroll to the actual question
                     // or approval, even when the reader is looking at older messages.
+                    let target_thread = s.normalize_bot_thread(&home, thread.as_deref());
                     if s.selected.as_deref() == Some(home.as_str())
-                        && s.thread == thread
+                        && s.thread.as_deref() == target_thread
                         && let Some(entry_id) = s
                             .messages
                             .iter()
                             .find(|m| m["action"]["id"] == id)
                             .and_then(crate::model::message_entry_id)
                     {
-                        super::chat_side::jump_to_waiting(s, &home, entry_id);
+                        super::chat_side::jump_to_waiting(s, tx, &home, entry_id);
                     } else {
                         s.select_bot_and_thread(&home, thread.as_deref());
                     }

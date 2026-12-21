@@ -1092,3 +1092,57 @@ fn narrow_viewport_hides_view_in_sidebar_button_on_changes_card() {
         "narrow viewport must hide the side-panel trigger on changes cards"
     );
 }
+
+#[test]
+fn system_origin_turns_show_snippets_and_jumped_latest_turn_stays_open_on_new_turn() {
+    let s = State {
+        developer: true,
+        ready: true,
+        selected: Some("bot".into()),
+        bots: vec![json!({"id": "bot"})],
+        messages: vec![
+            json!({"role": "system", "origin": "routine", "task_id": "r-1", "text": "Nightly audit check"}),
+            json!({"role": "changes", "task_id": "r-1", "files": [{"path": "src/lib.rs", "added": 2, "removed": 1, "diff": "@@ -1 +1,2 @@\n-old\n+new\n+line"}]}),
+        ],
+        ..State::default()
+    };
+    super::island_dock::measure(&s, 1280.0, 800.0, 0.0, false);
+    let mut rt = Runtime::new(
+        s,
+        |s, _| {
+            let k = crate::theme::kit(false);
+            let (head, _) = line(s, &s.messages[1], &k);
+            row()
+                .child(col().w(520.0).child(head))
+                .children(s.chat_side.then(|| super::chat_side::panel(s, &k, 480.0)))
+        },
+        (960.0, 480.0),
+        Env::new(false, 1.0),
+    );
+    rt.frame(0.0);
+    let (sx, sy) = rt.find("changes-r-1-side").unwrap();
+    rt.pointer_down(sx, sy);
+    rt.pointer_up(sx, sy);
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|el| el.text.as_deref() == Some("Nightly audit check")),
+        "system/routine prompt snippet should render in Changes sidebar"
+    );
+    assert!(rt.find("side-changes-r-1-src/lib.rs").is_some());
+
+    // Appending a newer turn keeps the explicitly jumped-to turn `r-1` expanded.
+    rt.update(|s, _| {
+        s.messages.push(json!({
+            "role": "changes",
+            "task_id": "r-2",
+            "files": [{"path": "src/next.rs", "added": 1, "removed": 0}]
+        }));
+    });
+    rt.frame(0.0);
+    assert!(rt.find("side-changes-r-1-src/lib.rs").is_some());
+    assert!(rt.find("side-changes-r-2-src/next.rs").is_some());
+}

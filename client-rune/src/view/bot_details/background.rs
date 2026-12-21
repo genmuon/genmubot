@@ -242,7 +242,10 @@ pub(super) fn profile(s: &State, k: &Kit, bot: &Value) -> El {
         rune::text(tr("聊天背景"))
             .font(crate::theme::font(k, 13.0, 500.0))
             .color(k.c.text_base)
-            .grow(1.0),
+            .min_w(0.0)
+            .grow(1.0)
+            .max_lines(1)
+            .truncate(),
     );
     if key.is_some() {
         let target = id.clone();
@@ -282,13 +285,20 @@ pub(super) fn side_row(s: &State, k: &Kit, bot: &Value) -> El {
             rune::text(tr("聊天背景"))
                 .font(crate::theme::font(k, 13.0, 500.0))
                 .color(k.c.text_base)
-                .grow(1.0),
+                .min_w(0.0)
+                .grow(1.0)
+                .max_lines(1)
+                .truncate(),
         )
         .child(match shown {
             Some(Ok(pixels)) => preview_thumb(pixels, 28.0),
             _ => rune::text(label.clone())
                 .font(crate::theme::font(k, 13.0, 400.0))
-                .color(k.c.text_muted),
+                .color(k.c.text_muted)
+                .min_w(0.0)
+                .shrink()
+                .max_lines(1)
+                .truncate(),
         });
     if key.is_some() {
         let target = id.clone();

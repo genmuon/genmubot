@@ -12,6 +12,12 @@ pub(in crate::view) fn sync(s: &mut State) -> bool {
     else {
         return false;
     };
+    if s.bots
+        .iter()
+        .any(|b| b["id"].as_str() == Some(bot) && b["members"].is_array())
+    {
+        return false;
+    }
     // Refresh on opening the overview, changing conversations or finishing a
     // turn. Streaming text, typing and hover must never poll the server.
     let idle = !s.running && s.thinking.is_empty();
@@ -46,16 +52,17 @@ pub(in crate::view) fn section(s: &State, k: &Kit) -> Option<(El, f32)> {
     if !open {
         return Some((head, 24.));
     }
-    let show_source = items
-        .iter()
-        .any(|item| item.str_nonempty("thread") != s.thread.as_deref());
+    let show_source = items.iter().any(|item| {
+        s.normalize_bot_thread(bot, item.str_nonempty("thread")) != s.thread.as_deref()
+    });
     let choices = show_source.then(|| conversation::conversation_choices(s, bot));
+    let scale = (s.font_size / 14.0).clamp(1.0, 1.35);
     let mut rows = Vec::with_capacity(items.len());
-    let mut total = 24. + 4. + (items.len() - 1) as f32; // heading, gap and hairlines
+    let mut total = (24. * scale).ceil() + 4. + (items.len() - 1) as f32; // heading, gap and hairlines
     for item in items {
         let entry_id = item["entry_id"].as_i64()?;
         let ordinal = item["ordinal"].as_u64()? as usize;
-        let thread = item.str_nonempty("thread");
+        let thread = s.normalize_bot_thread(bot, item.str_nonempty("thread"));
         let source = choices.as_ref().and_then(|tabs| {
             let (index, (_, saved)) = tabs
                 .iter()
@@ -93,7 +100,7 @@ pub(in crate::view) fn section(s: &State, k: &Kit) -> Option<(El, f32)> {
             .color(k.c.text_base)
             .max_lines(1)
             .truncate();
-        let height = if source.is_some() { 40. } else { 32. };
+        let height = ((if source.is_some() { 40. } else { 32. }) * scale).ceil();
         total += height;
         let name = if let Some(source) = source {
             col().gap(2.).child(title).child(

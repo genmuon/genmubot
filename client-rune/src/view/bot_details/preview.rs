@@ -29,6 +29,14 @@ fn is_open(s: &State, team: bool, repo: &str) -> bool {
     s.edits.get(OPEN).is_some_and(|edit| edit.text == expected)
 }
 
+pub(super) fn close(s: &mut State) {
+    s.edits.remove(OPEN);
+    s.edits.retain(|key, _| {
+        !key.starts_with(&format!("{TEAM_PATH}?repo="))
+            && !key.starts_with(&format!("{PERSONAL_PATH}?repo="))
+    });
+}
+
 fn read(s: &mut State, path: &str) {
     if s.ready && !s.panel_cache.get(path).is_some_and(Value::is_null) {
         s.panel_cache.insert(path.into(), Value::Null);
@@ -183,7 +191,11 @@ pub(super) fn form(s: &State, k: &Kit, team: bool, repo: &str, disabled: bool) -
     });
     let creator_id = creator.parse::<u64>().ok().filter(|id| *id > 0);
     let valid = creator_id.is_some() && !environment.is_empty() && valid_host;
-    if (!host.is_empty() && !valid_host) || (!creator.is_empty() && creator_id.is_none()) {
+    let partial_empty_env = environment.is_empty() && (!host.is_empty() || !creator.is_empty());
+    if (!host.is_empty() && !valid_host)
+        || (!creator.is_empty() && creator_id.is_none())
+        || partial_empty_env
+    {
         body = body.child(crate::view::field::field_error(
             k,
             tr("填写预览环境、HTTPS 主机名（如 preview.example.com）和正整数 GitHub 部署者 ID。"),

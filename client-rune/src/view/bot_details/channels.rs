@@ -853,7 +853,7 @@ fn setup(s: &State, k: &Kit, id: &str, channel: Channel, data: Option<&Value>) -
         setup = setup.child(
             row()
                 .gap(8.0)
-                .child(muted((index + 1).to_string(), k).w(10.0))
+                .child(muted((index + 1).to_string(), k).min_w(14.0))
                 .child(copy(t_server(step), k).grow(1.0).min_w(0.0)),
         );
     }

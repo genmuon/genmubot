@@ -226,13 +226,21 @@ fn toggle(
         .build(k)
         .key(key)
 }
+pub(super) fn effective_page(s: &State) -> Page {
+    match s.bot_details.access_page {
+        Page::Ssh if !crate::capabilities::ssh_deployment(s) => Page::Home,
+        Page::Development if !s.developer => Page::Home,
+        page => page,
+    }
+}
+
 /// The open select's menu, mounted over the card.
 pub(super) fn layers(s: &State, k: &Kit, bot: &Value) -> Vec<El> {
     let mut layer = Vec::new();
     if !s.edits.contains_key(crate::view::SELECT_OPEN) {
         return layer;
     }
-    match s.bot_details.access_page {
+    match effective_page(s) {
         Page::Sharing => {
             security_selects(s, k, bot, 0.0, Some(&mut layer));
         }
@@ -1300,6 +1308,9 @@ fn ssh_card(s: &State, k: &Kit, bot: &Value, path: String) -> El {
                 enabled,
                 disabled || !can_manage,
                 move |s| {
+                    if locked(s) || !can_manage {
+                        return;
+                    }
                     s.dispatch(Action::Team {
                         path: target.clone(),
                         change: TeamChange::Put(json!({"enabled": !enabled})),
@@ -1801,7 +1812,7 @@ fn overview(s: &State, k: &Kit, bot: &Value) -> El {
 }
 
 pub(super) fn view(s: &State, k: &Kit, bot: &Value) -> El {
-    let page = s.bot_details.access_page;
+    let page = effective_page(s);
     let content = match page {
         Page::Home => overview(s, k, bot),
         Page::Sharing => rows(k, security_selects(s, k, bot, select_width(k), None)),
@@ -2651,7 +2662,11 @@ fn processes(s: &State, k: &Kit, bot: &str) -> Option<El> {
                 .py(6.0)
                 .center_y()
                 .gap(10.0)
-                .child(copy(process["command"].as_str().unwrap_or(""), k).grow(1.0))
+                .child(
+                    copy(process["command"].as_str().unwrap_or(""), k)
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
                 .child(button(
                     k,
                     format!("bot-process-stop-{pid}"),

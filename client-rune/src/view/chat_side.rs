@@ -32,16 +32,28 @@ fn changes_eligible(s: &State, bot: Option<&Value>) -> bool {
     crate::capabilities::chat_side_dev_tabs(s) && super::conversation::context_eligible(bot, false)
 }
 
+fn width_bounds(s: &State) -> (f32, f32) {
+    let window_w = super::island_dock::window_width(s);
+    if window_w <= 0.0 {
+        return (MIN_WIDTH, MAX_WIDTH);
+    }
+    let left_reserve = (super::island_dock::RAIL + 20.0).min(window_w * 0.25);
+    let max_w = (window_w - left_reserve - 10.0).clamp(180.0, MAX_WIDTH);
+    (MIN_WIDTH.min(max_w), max_w)
+}
+
 pub(super) fn width(s: &State) -> f32 {
     use crate::model::ChatSideTab;
+    let (min_w, max_w) = width_bounds(s);
     if s.chat_side_width > 0.0 && crate::capabilities::chat_side_resizable(s) {
-        return s.chat_side_width.clamp(MIN_WIDTH, MAX_WIDTH);
+        return s.chat_side_width.clamp(min_w, max_w);
     }
-    match s.chat_side_tab {
+    let base = match s.chat_side_tab {
         ChatSideTab::Terminal if can_show_terminal(s) => DEV_TAB_WIDTH,
         ChatSideTab::Browser if s.virtual_browser_active() => DEV_TAB_WIDTH,
         _ => WIDTH,
-    }
+    };
+    base.clamp(min_w, max_w)
 }
 
 pub(crate) fn virtual_browser_bot_id(s: &State) -> Option<String> {
@@ -71,6 +83,7 @@ pub(super) fn close(s: &mut State) {
         super::bot_details::side_closed(s);
         s.chat_side = false;
         s.chat_side_drag = None;
+        s.chat_side_drawn = 0.0;
         super::panels::screen::leave_docked(s);
         super::panels::screen::leave_virtual_browser_docked(s);
     }
@@ -88,6 +101,15 @@ pub(super) fn toggle(s: &mut State) {
 pub(super) fn close_overlay(s: &mut State) {
     if s.chat_side && is_overlay_sheet(s) {
         close(s);
+    }
+}
+
+pub(super) fn escape_overlay(s: &mut State) -> bool {
+    if s.chat_side && is_overlay_sheet(s) {
+        close(s);
+        true
+    } else {
+        false
     }
 }
 
@@ -117,39 +139,56 @@ pub(super) fn open(s: &mut State) {
 }
 
 pub(super) fn open_tab(s: &mut State, tab: crate::model::ChatSideTab) {
+    let entering_overview = !s.chat_side || s.chat_side_tab != crate::model::ChatSideTab::Overview;
     s.chat_side = true;
     super::bot_details::sync_side_bot(s);
-    match tab {
+    let effective = match tab {
         crate::model::ChatSideTab::Terminal => {
             super::panels::screen::leave_virtual_browser_docked(s);
             if let Some(bot_id) = terminal_bot_id(s) {
+                super::bot_details::leave_overview(s);
                 s.chat_side_tab = tab;
                 super::panels::screen::show_bot_docked(s, &bot_id);
+                tab
             } else {
                 s.chat_side_tab = crate::model::ChatSideTab::Overview;
                 super::panels::screen::leave_docked(s);
+                crate::model::ChatSideTab::Overview
             }
         }
         crate::model::ChatSideTab::Browser => {
             super::panels::screen::leave_docked(s);
             if let Some(bot_id) = virtual_browser_bot_id(s) {
+                super::bot_details::leave_overview(s);
                 s.chat_side_tab = tab;
                 super::panels::screen::show_virtual_browser_docked(s, &bot_id);
+                tab
             } else {
                 s.chat_side_tab = crate::model::ChatSideTab::Overview;
                 super::panels::screen::leave_virtual_browser_docked(s);
+                crate::model::ChatSideTab::Overview
             }
         }
         crate::model::ChatSideTab::Overview
         | crate::model::ChatSideTab::Context
         | crate::model::ChatSideTab::Changes => {
+            if tab != crate::model::ChatSideTab::Overview {
+                super::bot_details::leave_overview(s);
+            }
+            if tab == crate::model::ChatSideTab::Context {
+                s.replies.dev_context_read = None;
+            }
             s.chat_side_tab = tab;
             super::panels::screen::leave_docked(s);
             super::panels::screen::leave_virtual_browser_docked(s);
-            if tab == crate::model::ChatSideTab::Overview {
-                s.replies.recent_read = None;
-                sync_bookmarks(s);
-            }
+            tab
+        }
+    };
+    if effective == crate::model::ChatSideTab::Overview {
+        s.replies.recent_read = None;
+        sync_bookmarks(s);
+        if entering_overview {
+            super::bot_details::reopen_side(s);
         }
     }
 }
@@ -163,6 +202,11 @@ pub(super) fn open_changes_turn(s: &mut State, task: &str, tx: &mut rune::Tx) {
     let folded = format!("{key}-folded");
     if latest {
         s.edits.remove(&folded);
+        if !task.is_empty() {
+            s.edits
+                .entry(format!("chat-side-changes-head-{task}-false-folded"))
+                .or_default();
+        }
     } else {
         s.edits.entry(folded).or_default();
     }
@@ -285,7 +329,12 @@ pub(super) fn attachment(s: &State, k: &Kit, file: &Value, key: &str) -> El {
         name: name.clone(),
         open,
     };
-    let key = format!("{key}-{id}");
+    let key_suffix = if id.is_empty() {
+        name.as_str()
+    } else {
+        id.as_str()
+    };
+    let key = format!("{key}-{key_suffix}");
     let (glyph, title) = if crate::attachments::attachment_kind(&name) == Some("mail") {
         (
             &super::panels::icons::MAIL,
@@ -350,20 +399,35 @@ fn named(
     super::list_row::states(k, e, false)
 }
 
-pub(super) fn jump_to_waiting(s: &mut State, bot: &str, entry_id: i64) {
+pub(super) fn jump_to_waiting(s: &mut State, tx: &mut rune::Tx, bot: &str, entry_id: i64) {
     super::stage::close(s);
     close_overlay(s);
-    s.follow_search_hit(&crate::model::SearchHit {
-        entry_id,
-        bot_id: bot.to_owned(),
-        text: String::new(),
-        from: "bot".into(),
-        thread: s.thread.clone(),
-    });
+    if let Some(session) = s.backend_session.or(s.fixture.then_some(0)) {
+        s.search.location = Some(crate::model::SearchLocation {
+            scope: crate::composition::Scope::new(session, bot.to_owned(), s.thread.as_deref()),
+            entry_id,
+            assistant: true,
+            card: None,
+        });
+    }
+    if let Some(index) = s
+        .messages
+        .iter()
+        .position(|m| crate::presentation::has_entry(m, entry_id))
+    {
+        let key = s.message_key_at(index).into_owned();
+        s.flash_search_entry(entry_id, tx);
+        tx.scroll_center_in_instant("chat-scroll", key);
+    }
 }
 
 fn ask(s: &State, k: &Kit, i: usize, index: usize, what: String) -> El {
-    let key = s.message_key_at(index).into_owned();
+    let fallback_key = s.message_key_at(index).into_owned();
+    let action_id = s.messages[index]["action"]
+        .str_nonempty("id")
+        .unwrap_or_default()
+        .to_owned();
+    let fallback_entry = crate::model::message_entry_id(&s.messages[index]).unwrap_or(0);
     super::list_row::boxed(
         k,
         row()
@@ -388,7 +452,22 @@ fn ask(s: &State, k: &Kit, i: usize, index: usize, what: String) -> El {
             .on_press(move |s: &mut State, tx: &mut rune::Tx| {
                 super::stage::close(s);
                 close_overlay(s);
-                tx.scroll_center_in_instant("chat-scroll", key.clone());
+                let resolved = (!action_id.is_empty())
+                    .then(|| {
+                        s.messages
+                            .iter()
+                            .position(|m| m["action"]["id"].as_str() == Some(action_id.as_str()))
+                    })
+                    .flatten();
+                let (key, entry_id) = match resolved {
+                    Some(idx) => (
+                        s.message_key_at(idx).into_owned(),
+                        crate::model::message_entry_id(&s.messages[idx]).unwrap_or(fallback_entry),
+                    ),
+                    None => (fallback_key.clone(), fallback_entry),
+                };
+                s.flash_search_entry(entry_id, tx);
+                tx.scroll_center_in_instant("chat-scroll", key);
             }),
     )
 }
@@ -408,13 +487,15 @@ fn jump_to_entry(
     }
     super::stage::close(s);
     close_overlay(s);
-    if s.thread == hit.thread
+    let target_thread = s.normalize_bot_thread(&hit.bot_id, hit.thread.as_deref());
+    if s.thread.as_deref() == target_thread
         && let Some(index) = s
             .messages
             .iter()
             .position(|m| crate::presentation::has_entry(m, hit.entry_id))
     {
         let key = super::timeline::message_search_target(s, index, hit.entry_id, card);
+        s.flash_search_entry(hit.entry_id, tx);
         tx.scroll_center_in_instant("chat-scroll", key);
     } else {
         s.follow_entry(hit, card);
@@ -428,10 +509,18 @@ pub(super) fn sync_bookmarks(s: &mut State) -> bool {
     let Some(bot_id) = s.selected.as_deref() else {
         return false;
     };
-    let path = crate::model::bookmarks_path(bot_id);
-    if s.panel_cache.contains_key(&path) {
+    if s.bots
+        .iter()
+        .any(|b| b["id"].as_str() == Some(bot_id) && b["members"].is_array())
+    {
         return false;
     }
+    let path = crate::model::bookmarks_path(bot_id);
+    let stamp = (s.chat_view, s.backend_session);
+    if s.panel_cache.contains_key(&path) || s.replies.bookmarks_read == Some(stamp) {
+        return false;
+    }
+    s.replies.bookmarks_read = Some(stamp);
     s.panel_cache.insert(path.clone(), Value::Null);
     s.dispatch(Action::ReadPanel(path));
     true
@@ -465,7 +554,9 @@ fn bookmarks_section(s: &State, k: &Kit) -> Option<El> {
             preview_raw.to_owned()
         };
         let from = item["from"].as_str().unwrap_or("bot").to_owned();
-        let thread = item.str_nonempty("thread").map(str::to_owned);
+        let thread = s
+            .normalize_bot_thread(bot_id, item.str_nonempty("thread"))
+            .map(str::to_owned);
         let hit = crate::model::SearchHit {
             entry_id,
             bot_id: bot_id.to_owned(),
@@ -553,6 +644,7 @@ fn section_heading(s: &State, k: &Kit, key: &str, title: &str, len: usize) -> (E
 /// The pages of the Bot's settings, then what the conversation holds.
 fn overview(s: &State, k: &Kit, bot: Option<&Value>) -> El {
     let mut body = col().key("chat-side-body").gap(4.0).min_h(0.0);
+    let mut has_sections = false;
     // A group's settings are its own card, and whoever only chats with a team Bot has none.
     let settings = bot.filter(|bot| super::bot_details::has_side_settings(bot));
     if let Some(members) = bot.and_then(|b| b["members"].as_array()) {
@@ -569,9 +661,11 @@ fn overview(s: &State, k: &Kit, bot: Option<&Value>) -> El {
     } else if settings.is_none()
         && let Some(picker) = bot.and_then(|b| super::conversation::thread_picker(s, k, b))
     {
+        has_sections = true;
         body = body.child(picker.mb(8.0));
     }
     if let Some(bot) = settings {
+        has_sections = true;
         // A page gone into is all the panel holds, until its way back in the title bar.
         if let Some((tab, page)) = super::bot_details::side_page(s, k, bot) {
             let page = page
@@ -596,12 +690,14 @@ fn overview(s: &State, k: &Kit, bot: Option<&Value>) -> El {
     } else if let Some(readiness) =
         bot.and_then(|bot| super::bot_details::development_readiness(s, k, bot))
     {
+        has_sections = true;
         body = body.instant_changes().child(readiness);
     } else {
         body = body.instant_changes();
     }
     let waiting = waiting_entries(s);
     if !waiting.is_empty() {
+        has_sections = true;
         let (head, open) = section_heading(s, k, "chat-side-waiting", "等你处理", waiting.len());
         body = body.child(head);
         if open {
@@ -614,6 +710,7 @@ fn overview(s: &State, k: &Kit, bot: Option<&Value>) -> El {
         }
     }
     if let Some((task, steps)) = progress(s) {
+        has_sections = true;
         let done = steps.iter().filter(|step| step.1 == "completed").count();
         let count = text(format!("{done}/{}", steps.len()))
             .font(crate::theme::tnum(font(k, 12.0, 500.0)))
@@ -629,20 +726,26 @@ fn overview(s: &State, k: &Kit, bot: Option<&Value>) -> El {
             ));
         }
     }
+    let recent_section = recent::section(s, k).map(|(section, _)| section);
+    if recent_section.is_some() {
+        has_sections = true;
+    }
     body = body
         .on_drawn_layout_tx(|s: &mut State, _, tx| {
             if !(sync_bookmarks(s) | recent::sync(s)) {
                 tx.live_only();
             }
         })
-        .children(recent::section(s, k).map(|(section, _)| section));
+        .children(recent_section);
     if let Some(bookmarks) = bookmarks_section(s, k) {
+        has_sections = true;
         body = body.child(bookmarks);
     }
     let space = settings.is_some_and(|bot| bot["special"].is_null());
     if !space {
         let (files, documents) = (files(s), documents(s));
         if !files.is_empty() || !documents.is_empty() {
+            has_sections = true;
             body = body.child(super::panels::heading_with(k, "文件", None).px(6.0));
             for item in files {
                 body = body.child(attachment(s, k, item, "chat-side-file"));
@@ -651,6 +754,9 @@ fn overview(s: &State, k: &Kit, bot: Option<&Value>) -> El {
                 body = body.child(document(k, path));
             }
         }
+    }
+    if !has_sections {
+        body = body.child(super::empty_note(k, "暂无记录").key("chat-side-empty"));
     }
     body.children(settings.and_then(|bot| super::bot_details::side_delete(s, k, bot)))
 }
@@ -724,13 +830,14 @@ fn context_stacked_bar(
     max_tokens: u64,
     pct: u64,
     fallback_ink: rune::Color,
+    show_segments: bool,
 ) -> El {
     let mut active = meter
         .breakdown
         .iter()
         .filter(|cat| cat.tokens > 0)
         .peekable();
-    if active.peek().is_none() {
+    if !show_segments || active.peek().is_none() {
         return super::parts::progress(k, pct as f32 / 100.0, fallback_ink, tr("上下文"));
     }
     let mut bar = row()
@@ -902,13 +1009,7 @@ fn context_body(s: &State, k: &Kit, meter: &super::conversation::DevContextMeter
                     .pb(4.0)
                     .gap(4.0);
                 for (idx, item) in cat.items.iter().enumerate() {
-                    let display_name = match item.name.as_str() {
-                        "Genmubot 运行指令" => tr("Genmubot 运行指令"),
-                        "共享记忆" => tr("共享记忆"),
-                        "公司说明" => tr("公司说明"),
-                        "操作手册" => tr("操作手册"),
-                        other => other.to_owned(),
-                    };
+                    let display_name = genmubot_client_core::i18n::t_server(&item.name);
                     items_col = items_col.child(
                         row()
                             .key(format!("chat-side-context-item-{section_id}-{idx}"))
@@ -978,6 +1079,8 @@ fn context_body(s: &State, k: &Kit, meter: &super::conversation::DevContextMeter
             Some(tr("新对话暂无可压缩内容"))
         } else if !can_compact {
             Some(tr("当前对话暂不支持压缩"))
+        } else if !s.ready {
+            Some(tr("后台尚未连接"))
         } else {
             None
         }
@@ -1093,7 +1196,7 @@ fn context_body(s: &State, k: &Kit, meter: &super::conversation::DevContextMeter
             meter
                 .max_tokens
                 .zip(meter.pct)
-                .map(|(max, pct)| context_stacked_bar(k, meter, max, pct, ink)),
+                .map(|(max, pct)| context_stacked_bar(k, meter, max, pct, ink, s.developer)),
         )
         .children(meter.max_tokens.is_none().then(|| {
             text(tr("还不知道这个模型的上下文上限，先按对话轮数显示。"))
@@ -1185,7 +1288,8 @@ fn changes_body(s: &State, k: &Kit) -> El {
     }
     let mut prompts = std::collections::HashMap::new();
     for m in &s.messages {
-        if m["role"] == "user"
+        if (m["role"] == "user" || (m["role"] == "system" && m["notice"] != true))
+            && !matches!(m["origin"].as_str(), Some("setup" | "compact"))
             && let Some(task) = m.str_nonempty("task_id")
         {
             prompts.entry(task).or_insert(m);
@@ -1348,7 +1452,8 @@ pub(super) fn height(s: &State, room: f32) -> Option<f32> {
 /// widens it. Only what the grip holds is kept; the other side keeps following its tab.
 fn pull(s: &mut State, from: [f32; 2], [x, y]: [i8; 2], [dx, dy]: [f32; 2], room: f32) {
     if x != 0 && dx.abs() > 1.0 {
-        s.chat_side_width = (from[0] - dx).clamp(MIN_WIDTH, MAX_WIDTH);
+        let (min_w, max_w) = width_bounds(s);
+        s.chat_side_width = (from[0] - dx).clamp(min_w, max_w);
     }
     if y != 0 && dy.abs() > 1.0 {
         s.chat_side_height = (from[1] + dy).clamp(MIN_HEIGHT.min(room), room);
@@ -1421,16 +1526,21 @@ fn grips(s: &State, k: &Kit, room: f32, zoom: f32) -> [El; 3] {
         if corner {
             return handle.a11y_hidden();
         }
-        let (value, most) = if x != 0 {
-            (start[0], MAX_WIDTH)
+        let (least, value, most) = if x != 0 {
+            let (min_w, max_w) = width_bounds(s);
+            (min_w, start[0], max_w)
         } else {
-            (start[1], room)
+            (MIN_HEIGHT.min(room), start[1], room)
         };
         let edge = tr(if x != 0 { "左" } else { "下" });
         handle
             .center()
             .hover_group()
-            .range_value(f64::from(value), 0.0, f64::from(most.max(value)))
+            .range_value(
+                f64::from(value),
+                f64::from(least.min(value)),
+                f64::from(most.max(value)),
+            )
             .child(super::parts::resize_bar(k, x != 0, false))
             .role("separator")
             .label(genmubot_client_core::i18n::t(
@@ -1667,7 +1777,7 @@ pub(super) fn panel(s: &State, k: &Kit, room: f32) -> El {
         });
     }
     inner = inner.on_layout(|s: &mut State, [.., h]| s.chat_side_drawn = h);
-    if crate::capabilities::chat_side_resizable(s) || active_tab == ChatSideTab::Browser {
+    if crate::capabilities::chat_side_resizable(s) {
         inner = inner.children(grips(s, k, room, zoom));
     }
     crate::theme::surface(inner, s, k, 18).radius(crate::theme::radius::LG)
@@ -2156,5 +2266,147 @@ mod tests {
 
         let (tokens, api, note) = show(None);
         assert!(tokens.is_empty() && api.is_empty() && note.is_empty());
+    }
+
+    #[test]
+    fn bookmarks_skip_rooms_and_do_not_loop_on_failed_reads_until_view_changes() {
+        let mut room_state = State {
+            ready: true,
+            backend_session: Some(1),
+            bots: vec![json!({"id": "room-1", "name": "Ops Room", "members": ["b1", "b2"]})],
+            selected: Some("room-1".into()),
+            chat_side: true,
+            ..State::default()
+        };
+        assert!(!sync_bookmarks(&mut room_state));
+        assert!(!recent::sync(&mut room_state));
+        assert!(room_state.actions.is_empty());
+
+        let mut bot_state = State {
+            ready: true,
+            backend_session: Some(1),
+            bots: vec![json!({"id": "b1", "name": "Coder"})],
+            selected: Some("b1".into()),
+            chat_side: true,
+            ..State::default()
+        };
+        let path = crate::model::bookmarks_path("b1");
+        assert!(sync_bookmarks(&mut bot_state));
+        assert_eq!(bot_state.actions.len(), 1);
+        bot_state.actions.clear();
+
+        // A failed bookmark read removes the null placeholder without triggering a per-frame loop.
+        crate::controller::apply_panel(&mut bot_state, path, Err("unavailable".into()));
+        assert!(!sync_bookmarks(&mut bot_state));
+        assert!(bot_state.actions.is_empty());
+
+        // Invalidating shortcuts or switching chat views allows a fresh read.
+        bot_state.invalidate_chat_shortcuts("b1");
+        assert!(sync_bookmarks(&mut bot_state));
+    }
+
+    #[test]
+    fn private_team_thread_shortcuts_scroll_in_place_and_preserve_draft() {
+        use rune::{Env, Runtime};
+        let mut s = State {
+            ready: true,
+            backend_session: Some(2),
+            boot: json!({"team": {"company": "c1", "me": "alice"}}),
+            bots: vec![json!({"id": "b1", "name": "TeamBot", "team": {"role": "member"}})],
+            selected: Some("b1".into()),
+            private_thread: Some("u-alice-b1".into()),
+            thread: None,
+            chat_side: true,
+            composer: rune::TextEdit::new("unsent private draft"),
+            messages: vec![json!({"id": "77", "entry": 77, "role": "assistant", "text": "Answer"})],
+            ..State::default()
+        };
+        s.sync_message_keys();
+        s.panel_cache.insert(
+            crate::model::bookmarks_path("b1"),
+            json!({
+                "bookmarks": [{
+                    "entry_id": 77,
+                    "thread": "u-alice-b1",
+                    "from": "bot",
+                    "preview": "Private decision"
+                }]
+            }),
+        );
+        s.panel_cache.insert(
+            crate::model::recent_cards_path("b1"),
+            json!({
+                "cards": [{
+                    "entry_id": 77,
+                    "ordinal": 0,
+                    "thread": "u-alice-b1",
+                    "title": "Private card"
+                }]
+            }),
+        );
+        let k = crate::theme::kit(false);
+        // While already in the default private thread (`s.thread == None`), cards from `u-alice-b1`
+        // should not add a redundant source subtitle row.
+        let (_, compact_h) = recent::section(&s, &k).expect("recent cards rendered");
+        assert_eq!(compact_h, 24. + 4. + 32.);
+
+        // When viewing `:shared`, the card resolves the normalized `(None, None)` choice title.
+        s.thread = Some(crate::composition::SHARED_CHAT_THREAD.into());
+        let (_, with_source_h) = recent::section(&s, &k).expect("recent cards with source");
+        assert_eq!(with_source_h, 24. + 4. + 40.);
+        s.thread = None;
+
+        let mut rt = Runtime::new(
+            s,
+            |s, _| {
+                let k = crate::theme::kit(false);
+                panel(s, &k, 900.0)
+            },
+            (320.0, 900.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        let (bx, by) = rt.find("chat-side-bookmark-77").unwrap();
+        rt.pointer_down(bx, by);
+        rt.pointer_up(bx, by);
+        rt.frame(0.0);
+        assert_eq!(rt.state.thread, None);
+        assert!(rt.state.search.location.is_none());
+        assert!(!rt.state.chat_loading);
+        assert_eq!(rt.state.search.highlight.map(|(entry, _)| entry), Some(77));
+        assert_eq!(rt.state.composer.text, "unsent private draft");
+    }
+
+    #[test]
+    fn width_clamps_on_zoomed_desktop_and_dev_context_recovers_after_error() {
+        let mut s = State {
+            ready: true,
+            developer: true,
+            backend_session: Some(1),
+            bots: vec![json!({"id": "b1", "name": "Coder"})],
+            selected: Some("b1".into()),
+            chat_side: true,
+            chat_side_width: 640.0,
+            ..State::default()
+        };
+        // Logical width 600pt (e.g. 780px physical width at 130% UI zoom) keeps the left resize
+        // edge inside the window.
+        super::island_dock::measure(&s, 600.0, 720.0, 10.0, false);
+        let clamped = width(&s);
+        assert!(clamped <= 522.0 && 600.0 - clamped - 10.0 >= 68.0);
+        super::island_dock::measure(&s, 1440.0, 900.0, 10.0, false);
+        assert_eq!(width(&s), 640.0);
+
+        let ctx_path = crate::view::dev_context_path("b1", None);
+        assert!(super::conversation::sync_dev_context(&mut s));
+        s.actions.clear();
+        crate::controller::apply_panel(&mut s, ctx_path.clone(), Err("transient".into()));
+        assert!(!s.panel_cache.contains_key(&ctx_path));
+        assert!(!super::conversation::sync_dev_context(&mut s));
+        assert!(s.actions.is_empty());
+
+        // Explicitly opening the Context tab clears the failed read stamp so it retries.
+        open_tab(&mut s, crate::model::ChatSideTab::Context);
+        assert!(super::conversation::sync_dev_context(&mut s));
     }
 }

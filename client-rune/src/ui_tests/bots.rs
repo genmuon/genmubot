@@ -1967,3 +1967,24 @@ fn sidebar_fallback_after_switching_bots_still_accepts_settings() {
     rt.tap_key("bot-tab-access");
     rt.shown(&["chat-side-page", "chat-side-back"]);
 }
+
+#[test]
+fn sidebar_escape_steps_back_from_settings_page_and_dismisses_floating_overlay() {
+    let mut wide = open_rt((1180.0, 800.0), |s| {
+        s.chat_side = true;
+    });
+    wide.on_key = Some(window_key);
+    wide.tap_key("bot-tab-memory");
+    assert!(wide.has("chat-side-page") && wide.no("bot-side-home"));
+    key_press(&mut wide, Key::Escape);
+    settle_rt(&mut wide);
+    assert!(wide.state.chat_side && wide.has("bot-side-home") && wide.no("chat-side-page"));
+
+    let mut floating = runtime(state(), (800.0, 700.0));
+    floating.on_key = Some(window_key);
+    floating.tap_key("chat-side-toggle");
+    assert!(floating.state.chat_side && floating.has("chat-side"));
+    key_press(&mut floating, Key::Escape);
+    settle_rt(&mut floating);
+    assert!(!floating.state.chat_side && floating.no("chat-side"));
+}

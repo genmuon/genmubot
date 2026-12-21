@@ -536,6 +536,12 @@ pub fn window_key(s: &mut State, event: &rune::KeyEvent, tx: &mut rune::Tx) -> b
         }
         return true;
     }
+    if s.panel.is_none()
+        && s.stage.open.is_none()
+        && (bot_details::step_back_side(s, tx) || chat_side::escape_overlay(s))
+    {
+        return true;
+    }
     false
 }
 
@@ -893,8 +899,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             clear = top + CORNER_HEIGHT + 4.0;
             chat_top = chat_top.max(clear - 10.0);
             // With the side panel open, the toolbar is as wide as the panel under it.
-            if side_open {
-                tools = tools.min_w(side_w);
+            if side_open && room > 0.0 {
+                tools = tools.min_w(side_w.min(room));
             }
             corner = Some(tools.pin(None, Some(top), Some(right), None));
         }

@@ -54,6 +54,11 @@ pub(crate) fn toggle_file_selection(s: &mut State, task: &str, path: &str) {
     let set = s.changes.selected.entry(key.clone()).or_default();
     if !set.remove(path) {
         set.insert(path.to_owned());
+        if !task.is_empty() {
+            s.edits
+                .entry(format!("chat-side-changes-head-{task}-false-folded"))
+                .or_default();
+        }
     }
     if set.is_empty() {
         s.changes.selected.remove(&key);
@@ -209,7 +214,14 @@ fn submit_diff_note(s: &mut State, note_key: &str, location: &str, excerpt: &str
 
 /// Interactive unified diff for developer mode: same dual-gutter line numbers and tint as [`diff`],
 /// plus clicking any `+`/`-`/context line toggles an inline annotation bar to ask the Bot to edit.
-pub(super) fn diff_interactive(s: &State, k: &Kit, key: &str, path: &str, diff_text: &str) -> El {
+pub(super) fn diff_interactive(
+    s: &State,
+    k: &Kit,
+    key: &str,
+    task: &str,
+    path: &str,
+    diff_text: &str,
+) -> El {
     let rows = super::diff::render_body(k, diff_text, false, |parsed, idx, line, mut shown| {
         let first = line.raw.as_bytes().first().copied();
         let line_no = line.new_num.or(line.old_num);
@@ -225,6 +237,8 @@ pub(super) fn diff_interactive(s: &State, k: &Kit, key: &str, path: &str, diff_t
         };
         let is_open = s.edits.contains_key(&note_key);
         let toggle_key = note_key.clone();
+        let side_fold_key = (key.starts_with("side-changes-") && !task.is_empty())
+            .then(|| format!("chat-side-changes-head-{task}-false-folded"));
         shown = shown
             .key(format!("{key}-line-{idx}"))
             .cursor(rune::Cursor::Pointer)
@@ -234,6 +248,9 @@ pub(super) fn diff_interactive(s: &State, k: &Kit, key: &str, path: &str, diff_t
                     let mut edit = rune::TextEdit::new("");
                     edit.focused = true;
                     s.edits.insert(toggle_key.clone(), edit);
+                    if let Some(fold_key) = &side_fold_key {
+                        s.edits.entry(fold_key.clone()).or_default();
+                    }
                 }
             });
         let mut after = Vec::new();
@@ -417,7 +434,7 @@ fn file(
     let mut block = col().w_full().min_w(0.0).gap(4.0).child(header_line);
     if let (true, Some(shown)) = (opened, shown) {
         block = block.child(if s.developer {
-            diff_interactive(s, k, &key, path, shown)
+            diff_interactive(s, k, &key, task, path, shown)
         } else {
             diff(k, shown)
         });
@@ -447,8 +464,7 @@ fn open_pr_card(s: &mut State, url: &str) {
     let team_bot = s
         .selected
         .as_deref()
-        .and_then(|id| s.bots.iter().find(|b| b["id"] == id))
-        .map_or_else(|| s.team().is_some(), |b| b["team"].is_object());
+        .map_or_else(|| s.team().is_some(), |id| s.is_team_bot(id));
     let kind = if team_bot { "team-github" } else { "github" };
     super::connector_widget::pull::open_link_with(s, url, kind);
 }
@@ -1152,6 +1168,13 @@ fn list_with(s: &State, m: &Value, k: &Kit, prefix: &str) -> El {
                 off,
                 move |s: &mut State| {
                     if s.queue_revert_turn_with(&preflight_task, Vec::new(), true, true) {
+                        if !preflight_task.is_empty() {
+                            s.edits
+                                .entry(format!(
+                                    "chat-side-changes-head-{preflight_task}-false-folded"
+                                ))
+                                .or_default();
+                        }
                         s.changes.preview = Some(RollbackPreview {
                             key: preflight_key.clone(),
                             loading: true,
@@ -1164,12 +1187,22 @@ fn list_with(s: &State, m: &Value, k: &Kit, prefix: &str) -> El {
         if any_reverted {
             has_actions = true;
             let reapply_task = task.clone();
+            let reapply_confirm = confirm.clone();
+            let reapply_skey = skey.clone();
             actions = actions.child(button_off(
                 format!("{key}-reapply"),
                 tr("重新应用"),
                 k,
                 off,
                 move |s: &mut State| {
+                    s.edits.remove(&reapply_confirm);
+                    if s.changes
+                        .preview
+                        .as_ref()
+                        .is_some_and(|p| p.key == reapply_skey)
+                    {
+                        s.changes.preview = None;
+                    }
                     s.queue_reapply_turn(&reapply_task, Vec::new());
                 },
             ));
