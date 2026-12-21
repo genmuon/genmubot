@@ -3173,7 +3173,7 @@ mod tests {
         for _ in 0..4 {
             rt.frame(0.0);
         }
-        fn heard(node: &Value) -> Option<String> {
+        fn heard(node: &rune::rune_json::Value) -> Option<String> {
             if node["key"] == "grid-sort" {
                 return node["name"].as_str().map(str::to_owned);
             }

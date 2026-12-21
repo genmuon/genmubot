@@ -7,6 +7,7 @@ use rune::{
     Compositor, El, Frame,
     compose::DeviceKey,
     render::{EffectPhase, Instance, KIND_EFFECT, KIND_RADIAL, KIND_RECT},
+    wgpu,
 };
 use rune_fx::{Fx, FxOptions, FxRenderer, FxSlot, LensParams, Shape};
 use std::collections::HashSet;
@@ -564,9 +565,15 @@ impl Compositor<State> for Liquid {
                 .at(1.0)
             })
             .collect();
-        let fx = self
-            .fx
-            .get_or_insert_with(|| FxRenderer::new(device, f.format, FxOptions::default()));
+        let fx = self.fx.get_or_insert_with(|| {
+            rune::gpu::register_wgsl_compiler();
+            FxRenderer::with_distort_shader(
+                device,
+                f.format,
+                FxOptions::default(),
+                include_str!("liquid/lens.wgsl"),
+            )
+        });
         fx.set_srgb_blend(f.srgb_blend());
         fx.add_format(device, f.ui.layer_format());
         let placements: Vec<_> = slots
@@ -703,7 +710,7 @@ impl Compositor<State> for Liquid {
         };
         if let Some((kept, blitter)) = reuse {
             f.ui.encode_layers_with_backdrop(f.encoder, &mut draw);
-            blitter.copy(device, f.encoder, kept, target);
+            backdrop::copy(blitter, f.encoder, kept, target);
             f.ui.draw_target_range_with(
                 f.encoder,
                 target,

@@ -110,12 +110,12 @@ fn only_detached_widgets_tick_and_read_when_the_workbench_is_hidden() {
             if button == "widget-island" {
                 assert!(w.accessibility_action(
                     "island-more-desk",
-                    rune::accesskit::Action::Click,
+                    rune::rune_a11y::Action::Click,
                     None
                 ));
                 w.frame(0.0);
             }
-            assert!(w.accessibility_action(button, rune::accesskit::Action::Click, None));
+            assert!(w.accessibility_action(button, rune::rune_a11y::Action::Click, None));
             w.frame(0.0);
         })
         .unwrap();

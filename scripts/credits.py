@@ -106,6 +106,7 @@ authorization of the copyright holder.
 by_hand = [
     ("T3 Code", "MIT", "https://github.com/pingdotgg/t3code", MIT.format("2026 T3 Tools Inc.")),
     ("Tinybar", "MIT", "https://github.com/ThiloReintjes/tinybar", MIT.format("2026 Tinybar contributors")),
+    ("Glisse", "MIT", "https://github.com/0kzh/glisse", MIT.format("2026 Kelvin Zhang")),
     ("Open Computer Use", "MIT", "https://github.com/iFurySt/open-computer-use", MIT.format("2026 Leo")),
     ("Cua Driver", "MIT", "https://github.com/trycua/cua", MIT.format("2025 Cua AI, Inc.")),
     ("yabai", "MIT", "https://github.com/asmvik/yabai", MIT.format("2019 Åsmund Vikane")),

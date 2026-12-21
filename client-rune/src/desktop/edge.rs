@@ -1364,7 +1364,7 @@ fn windows_work_area() -> Option<(windows_sys::Win32::Foundation::RECT, f64)> {
         Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint},
         UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
     };
-    // SAFETY: the desktop origin selects the primary monitor, as it does in Rune's winit backend.
+    // SAFETY: the desktop origin selects the primary monitor.
     let monitor = unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) };
     let mut info = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
