@@ -50,12 +50,12 @@ fn github_preview_click_opens_only_a_freshly_approved_link_for_the_same_revision
     );
     let mut runtime = Runtime::new(
         state,
-        |s, _| github_ci(s, &crate::theme::kit(false), "turn", URL).unwrap_or_else(col),
+        |s, _| github_ci(s, &crate::theme::kit(false), "ci", "turn", URL).unwrap_or_else(col),
         (390.0, 260.0),
         Env::new(false, 1.0),
     );
     runtime.frame(0.0);
-    let (x, y) = runtime.find(&format!("{path}-preview")).unwrap();
+    let (x, y) = runtime.find("ci-preview").unwrap();
     runtime.pointer_down(x, y);
     runtime.pointer_up(x, y);
     runtime.frame(0.0);
@@ -129,7 +129,7 @@ fn github_preview_opens_from_its_result_card_and_hides_the_link_without_access()
         (390.0, 260.0),
         Env::new(false, 1.0),
     );
-    let preview = format!("{path}-preview");
+    let preview = "changes-turn-ci-0-preview";
     let checks = |rt: &Runtime<State>| {
         rt.elements().iter().any(|element| {
             element
@@ -140,7 +140,7 @@ fn github_preview_opens_from_its_result_card_and_hides_the_link_without_access()
     };
     runtime.frame(0.0);
     assert!(!checks(&runtime));
-    let (x, y) = runtime.find(&preview).unwrap();
+    let (x, y) = runtime.find(preview).unwrap();
     runtime.pointer_down(x, y);
     runtime.pointer_up(x, y);
     runtime.frame(0.0);
@@ -162,7 +162,7 @@ fn github_preview_opens_from_its_result_card_and_hides_the_link_without_access()
         s.panel_cache.insert(checks_path.clone(), ready.clone());
     });
     runtime.frame(0.0);
-    assert!(runtime.find(&format!("{checks_path}-preview")).is_some());
+    assert!(runtime.find(preview).is_some());
     assert!(checks(&runtime));
 
     runtime.update(|s, _| {
@@ -173,7 +173,7 @@ fn github_preview_opens_from_its_result_card_and_hides_the_link_without_access()
         );
     });
     runtime.frame(0.0);
-    assert!(runtime.find(&preview).is_none());
+    assert!(runtime.find(preview).is_none());
     assert!(runtime.elements().iter().any(|element| {
         element.text.as_deref() == Some(tr("预览访问尚未验证").as_str())
     }));
@@ -185,8 +185,8 @@ fn github_preview_opens_from_its_result_card_and_hides_the_link_without_access()
         s.panel_cache.insert(path.clone(), ready.clone());
     });
     runtime.frame(0.0);
-    assert!(runtime.find(&preview).is_some());
-    assert!(runtime.find(&format!("{path}-refresh")).is_some());
+    assert!(runtime.find(preview).is_some());
+    assert!(runtime.find("changes-turn-ci-0-refresh").is_some());
 
     // Private u-* tab keeps another member from seeing the author's preview.
     runtime.update(|s, _| {
@@ -194,8 +194,8 @@ fn github_preview_opens_from_its_result_card_and_hides_the_link_without_access()
         s.panel_cache.insert(path.clone(), ready);
     });
     runtime.frame(0.0);
-    assert!(runtime.find(&preview).is_none());
-    assert!(runtime.find(&format!("{path}-refresh")).is_none());
+    assert!(runtime.find(preview).is_none());
+    assert!(runtime.find("changes-turn-ci-0-refresh").is_none());
 }
 
 #[test]
@@ -539,6 +539,7 @@ fn diff_interactive_line_click_stages_reply_and_sends_and_side_button_opens_chan
         ready: true,
         backend_session: Some(1),
         selected: Some("bot-1".into()),
+        bots: vec![json!({"id":"bot-1"})],
         messages: vec![json!({
             "role": "changes",
             "task_id": "t1",
@@ -555,7 +556,9 @@ fn diff_interactive_line_click_stages_reply_and_sends_and_side_button_opens_chan
         .edits
         .insert("changes-t1".into(), rune::TextEdit::default());
     assert_eq!(
-        latest_changes(&state).and_then(|m| m["task_id"].as_str()),
+        side_turns(&state)
+            .next()
+            .and_then(|(m, _, _)| m["task_id"].as_str()),
         Some("t1")
     );
 
@@ -724,11 +727,11 @@ fn selective_revert_cumulative_preview_and_reapply_ui_flow() {
     };
 
     assert_eq!(
-        turn_prompt_snippet(&state, "t1").as_deref(),
+        turn_prompt_snippet(Some(&state.messages[0])).as_deref(),
         Some("修复登录超时并添加重试逻辑")
     );
     assert_eq!(
-        turn_relative_time(&state, &state.messages[1], "t1").as_deref(),
+        turn_relative_time(&state.messages[1], Some(&state.messages[0])).as_deref(),
         Some("刚刚")
     );
     assert!(has_later_changes(&state, "t1"));
@@ -962,12 +965,93 @@ fn rollback_here_requires_revertable_files_and_later_unreverted_turn() {
 }
 
 #[test]
+fn side_results_jump_to_older_checks_and_keep_pr_controls_separate() {
+    const URL: &str = "https://github.com/org/project/pull/7";
+    let mut s = State {
+        developer: true,
+        ready: true,
+        selected: Some("bot".into()),
+        bots: vec![json!({"id":"bot"})],
+        messages: vec![
+            json!({"role":"user","task_id":"t","text":"Run  tests\nonly"}),
+            json!({"role":"changes","task_id":"t","result":{
+                "pulls":[{"url":URL,"verified":true}],
+                "checks":[{"command":"cargo test","passed":true}]
+            }}),
+        ],
+        ..State::default()
+    };
+    super::island_dock::measure(&s, 1280.0, 800.0, 0.0, false);
+    s.edits
+        .insert("changes-t".into(), rune::TextEdit::default());
+    s.messages.extend((0..14).map(|n| {
+        json!({
+            "role":"changes","task_id":format!("turn-{n}"),
+            "result":{"delivered":[{"id":"doc","filename":"notes.md"}]}
+        })
+    }));
+    let path = ci_path(&s, "t", URL).unwrap();
+    s.panel_cache.insert(
+        path.clone(),
+        json!({
+            "state":"OPEN","head_sha":"current","status":"passed",
+            "preview":{"status":"ready","url":"https://preview.example.com/7"}
+        }),
+    );
+    let mut rt = Runtime::new(
+        s,
+        |s, _| {
+            let k = crate::theme::kit(false);
+            let (head, body) = line(s, &s.messages[1], &k);
+            row()
+                .child(col().w(520.0).child(head).children(body))
+                .children(s.chat_side.then(|| super::chat_side::panel(s, &k, 360.0)))
+        },
+        (960.0, 360.0),
+        Env::new(false, 1.0),
+    );
+    rt.frame(0.);
+    assert!(rt.find("changes-t-inline-preview-0").is_none());
+    let (x, y) = rt.find("changes-t-side").unwrap();
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.);
+    rt.settle_all();
+    rt.frame(0.);
+    for key in [
+        "changes-t-ci-0-preview",
+        "side-changes-t-ci-0-preview",
+        "side-changes-t-check-0",
+    ] {
+        let (_, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+        assert!((0.0..360.0).contains(&y), "{key} outside viewport at {y}");
+    }
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|el| el.text.as_deref() == Some("Run tests only"))
+    );
+    rt.update(|s, _| {
+        s.messages
+            .push(json!({"role":"changes","task_id":"new","files":[{"path":"a.rs"}]}));
+        s.preview_polls.in_flight.insert(path.clone());
+        s.actions.clear();
+        request_ci(s, &path);
+        assert!(s.actions.is_empty());
+    });
+    rt.frame(0.);
+    assert!(rt.presented("side-changes-t-check-0").is_some());
+    assert!(rt.presented("side-changes-t-ci-0-preview").is_some());
+}
+
+#[test]
 fn narrow_viewport_hides_view_in_sidebar_button_on_changes_card() {
     let base = |is_narrow: bool| {
         let s = State {
             developer: true,
             ready: true,
             selected: Some("bot-1".into()),
+            bots: vec![json!({"id":"bot-1"})],
             messages: vec![json!({
                 "role": "changes",
                 "task_id": "t-narrow",
@@ -992,6 +1076,9 @@ fn narrow_viewport_hides_view_in_sidebar_button_on_changes_card() {
     );
     wide.frame(0.0);
     assert!(wide.find("changes-t-narrow-side").is_some());
+    wide.update(|s, _| s.bots[0]["members"] = json!(["member"]));
+    wide.frame(0.0);
+    assert!(wide.find("changes-t-narrow-side").is_none());
 
     let mut narrow = Runtime::new(
         base(true),
@@ -1004,4 +1091,58 @@ fn narrow_viewport_hides_view_in_sidebar_button_on_changes_card() {
         narrow.find("changes-t-narrow-side").is_none(),
         "narrow viewport must hide the side-panel trigger on changes cards"
     );
+}
+
+#[test]
+fn system_origin_turns_show_snippets_and_jumped_latest_turn_stays_open_on_new_turn() {
+    let s = State {
+        developer: true,
+        ready: true,
+        selected: Some("bot".into()),
+        bots: vec![json!({"id": "bot"})],
+        messages: vec![
+            json!({"role": "system", "origin": "routine", "task_id": "r-1", "text": "Nightly audit check"}),
+            json!({"role": "changes", "task_id": "r-1", "files": [{"path": "src/lib.rs", "added": 2, "removed": 1, "diff": "@@ -1 +1,2 @@\n-old\n+new\n+line"}]}),
+        ],
+        ..State::default()
+    };
+    super::island_dock::measure(&s, 1280.0, 800.0, 0.0, false);
+    let mut rt = Runtime::new(
+        s,
+        |s, _| {
+            let k = crate::theme::kit(false);
+            let (head, _) = line(s, &s.messages[1], &k);
+            row()
+                .child(col().w(520.0).child(head))
+                .children(s.chat_side.then(|| super::chat_side::panel(s, &k, 480.0)))
+        },
+        (960.0, 480.0),
+        Env::new(false, 1.0),
+    );
+    rt.frame(0.0);
+    let (sx, sy) = rt.find("changes-r-1-side").unwrap();
+    rt.pointer_down(sx, sy);
+    rt.pointer_up(sx, sy);
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|el| el.text.as_deref() == Some("Nightly audit check")),
+        "system/routine prompt snippet should render in Changes sidebar"
+    );
+    assert!(rt.find("side-changes-r-1-src/lib.rs").is_some());
+
+    // Appending a newer turn keeps the explicitly jumped-to turn `r-1` expanded.
+    rt.update(|s, _| {
+        s.messages.push(json!({
+            "role": "changes",
+            "task_id": "r-2",
+            "files": [{"path": "src/next.rs", "added": 1, "removed": 0}]
+        }));
+    });
+    rt.frame(0.0);
+    assert!(rt.find("side-changes-r-1-src/lib.rs").is_some());
+    assert!(rt.find("side-changes-r-2-src/next.rs").is_some());
 }

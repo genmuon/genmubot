@@ -54,6 +54,11 @@ pub(crate) fn toggle_file_selection(s: &mut State, task: &str, path: &str) {
     let set = s.changes.selected.entry(key.clone()).or_default();
     if !set.remove(path) {
         set.insert(path.to_owned());
+        if !task.is_empty() {
+            s.edits
+                .entry(format!("chat-side-changes-head-{task}-false-folded"))
+                .or_default();
+        }
     }
     if set.is_empty() {
         s.changes.selected.remove(&key);
@@ -135,25 +140,17 @@ pub(super) fn has_later_changes(s: &State, task: &str) -> bool {
     })
 }
 
-pub(super) fn turn_prompt_snippet(s: &State, task: &str) -> Option<String> {
-    if task.is_empty() {
-        return None;
+pub(super) fn turn_prompt_snippet(prompt: Option<&Value>) -> Option<String> {
+    let mut chars = prompt?["text"]
+        .as_str()?
+        .split_whitespace()
+        .flat_map(|word| std::iter::once(' ').chain(word.chars()))
+        .skip(1);
+    let mut snippet: String = chars.by_ref().take(60).collect();
+    if chars.next().is_some() {
+        snippet.push('…');
     }
-    let raw = s
-        .messages
-        .iter()
-        .find(|m| m["role"] == "user" && m["task_id"].as_str() == Some(task))
-        .and_then(|m| m["text"].as_str())?;
-    let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    if collapsed.is_empty() {
-        return None;
-    }
-    let truncated: String = collapsed.chars().take(60).collect();
-    Some(if collapsed.chars().count() > 60 {
-        format!("{truncated}…")
-    } else {
-        truncated
-    })
+    (!snippet.is_empty()).then_some(snippet)
 }
 
 pub(super) fn format_relative_time(ts: &str) -> Option<String> {
@@ -172,19 +169,14 @@ pub(super) fn format_relative_time(ts: &str) -> Option<String> {
     })
 }
 
-pub(super) fn turn_relative_time(s: &State, m: &Value, task: &str) -> Option<String> {
+pub(super) fn turn_relative_time(m: &Value, prompt: Option<&Value>) -> Option<String> {
     let from_msg = |row: &Value| {
         row["created_at"]
             .as_str()
             .or_else(|| row["timestamp"].as_str())
             .and_then(format_relative_time)
     };
-    from_msg(m).or_else(|| {
-        s.messages
-            .iter()
-            .find(|row| row["role"] == "user" && row["task_id"].as_str() == Some(task))
-            .and_then(from_msg)
-    })
+    from_msg(m).or_else(|| prompt.and_then(from_msg))
 }
 
 fn open(s: &State, key: &str) -> bool {
@@ -222,7 +214,14 @@ fn submit_diff_note(s: &mut State, note_key: &str, location: &str, excerpt: &str
 
 /// Interactive unified diff for developer mode: same dual-gutter line numbers and tint as [`diff`],
 /// plus clicking any `+`/`-`/context line toggles an inline annotation bar to ask the Bot to edit.
-pub(super) fn diff_interactive(s: &State, k: &Kit, key: &str, path: &str, diff_text: &str) -> El {
+pub(super) fn diff_interactive(
+    s: &State,
+    k: &Kit,
+    key: &str,
+    task: &str,
+    path: &str,
+    diff_text: &str,
+) -> El {
     let rows = super::diff::render_body(k, diff_text, false, |parsed, idx, line, mut shown| {
         let first = line.raw.as_bytes().first().copied();
         let line_no = line.new_num.or(line.old_num);
@@ -238,6 +237,8 @@ pub(super) fn diff_interactive(s: &State, k: &Kit, key: &str, path: &str, diff_t
         };
         let is_open = s.edits.contains_key(&note_key);
         let toggle_key = note_key.clone();
+        let side_fold_key = (key.starts_with("side-changes-") && !task.is_empty())
+            .then(|| format!("chat-side-changes-head-{task}-false-folded"));
         shown = shown
             .key(format!("{key}-line-{idx}"))
             .cursor(rune::Cursor::Pointer)
@@ -247,6 +248,9 @@ pub(super) fn diff_interactive(s: &State, k: &Kit, key: &str, path: &str, diff_t
                     let mut edit = rune::TextEdit::new("");
                     edit.focused = true;
                     s.edits.insert(toggle_key.clone(), edit);
+                    if let Some(fold_key) = &side_fold_key {
+                        s.edits.entry(fold_key.clone()).or_default();
+                    }
                 }
             });
         let mut after = Vec::new();
@@ -430,7 +434,7 @@ fn file(
     let mut block = col().w_full().min_w(0.0).gap(4.0).child(header_line);
     if let (true, Some(shown)) = (opened, shown) {
         block = block.child(if s.developer {
-            diff_interactive(s, k, &key, path, shown)
+            diff_interactive(s, k, &key, task, path, shown)
         } else {
             diff(k, shown)
         });
@@ -460,8 +464,7 @@ fn open_pr_card(s: &mut State, url: &str) {
     let team_bot = s
         .selected
         .as_deref()
-        .and_then(|id| s.bots.iter().find(|b| b["id"] == id))
-        .map_or_else(|| s.team().is_some(), |b| b["team"].is_object());
+        .map_or_else(|| s.team().is_some(), |id| s.is_team_bot(id));
     let kind = if team_bot { "team-github" } else { "github" };
     super::connector_widget::pull::open_link_with(s, url, kind);
 }
@@ -556,9 +559,11 @@ fn ci_path(s: &State, task: &str, url: &str) -> Option<String> {
 }
 
 fn request_ci(s: &mut State, path: &str) {
-    if s.ready && !s.panel_cache.get(path).is_some_and(Value::is_null) {
+    if s.ready
+        && !s.preview_polls.in_flight.contains(path)
+        && !s.panel_cache.get(path).is_some_and(Value::is_null)
+    {
         s.preview_polls.pending.remove(path);
-        s.preview_polls.in_flight.remove(path);
         s.panel_cache.insert(path.to_owned(), Value::Null);
         s.dispatch(Action::ReadPanel(path.to_owned()));
     }
@@ -749,7 +754,7 @@ pub(crate) fn github_preview_answered(
     link
 }
 
-fn preview_result(s: &State, k: &Kit, path: &str, result: &Value) -> Option<El> {
+fn preview_result(s: &State, k: &Kit, key: &str, path: &str, result: &Value) -> Option<El> {
     if !preview_is_open(result) {
         return None;
     }
@@ -765,7 +770,7 @@ fn preview_result(s: &State, k: &Kit, path: &str, result: &Value) -> Option<El> 
                     head_sha: head_sha.to_owned(),
                 };
                 return Some(button_off(
-                    format!("{path}-preview"),
+                    format!("{key}-preview"),
                     tr("打开预览"),
                     k,
                     !s.ready,
@@ -783,11 +788,10 @@ fn preview_result(s: &State, k: &Kit, path: &str, result: &Value) -> Option<El> 
     Some(ci_line(k, &message).role("status"))
 }
 
-fn github_ci(s: &State, k: &Kit, task: &str, url: &str) -> Option<El> {
+fn github_ci(s: &State, k: &Kit, key: &str, task: &str, url: &str) -> Option<El> {
     let path = ci_path(s, task, url)?;
     let loaded = s.panel_cache.get(&path);
-    let pending = loaded.is_some_and(Value::is_null)
-        || (loaded.is_none() && s.preview_polls.in_flight.contains(&path));
+    let pending = loaded.is_some_and(Value::is_null) || s.preview_polls.in_flight.contains(&path);
     if !s.developer
         && loaded.is_some_and(|value| {
             value.is_object() && value.get("error").is_none() && !value["preview"].is_object()
@@ -795,19 +799,19 @@ fn github_ci(s: &State, k: &Kit, task: &str, url: &str) -> Option<El> {
     {
         return None;
     }
-    let label = if loaded.is_some() && !pending {
+    let label = if loaded.is_some_and(Value::is_object) {
         tr("刷新")
     } else if s.developer {
-        tr("检查结果")
+        format!("PR · {}", tr("检查结果"))
     } else {
         tr("预览")
     };
-    let request = button_off(format!("{path}-refresh"), label, k, pending || !s.ready, {
+    let request = button_off(format!("{key}-refresh"), label, k, pending || !s.ready, {
         let path = path.clone();
         move |s: &mut State| request_ci(s, &path)
     });
     let mut result = col().gap(3.0).min_w(0.0).px(6.0).child(request);
-    if pending {
+    if pending && !loaded.is_some_and(Value::is_object) {
         return Some(result.child(super::loading(k)));
     }
     if let Some(loaded) = loaded.filter(|value| value.is_object()) {
@@ -819,7 +823,7 @@ fn github_ci(s: &State, k: &Kit, task: &str, url: &str) -> Option<El> {
             };
             return Some(result.child(super::field::field_error(k, message)));
         }
-        result = result.children(preview_result(s, k, &path, loaded));
+        result = result.children(preview_result(s, k, key, &path, loaded));
         if s.developer {
             result = ci_details(k, loaded, result);
         }
@@ -1164,6 +1168,13 @@ fn list_with(s: &State, m: &Value, k: &Kit, prefix: &str) -> El {
                 off,
                 move |s: &mut State| {
                     if s.queue_revert_turn_with(&preflight_task, Vec::new(), true, true) {
+                        if !preflight_task.is_empty() {
+                            s.edits
+                                .entry(format!(
+                                    "chat-side-changes-head-{preflight_task}-false-folded"
+                                ))
+                                .or_default();
+                        }
                         s.changes.preview = Some(RollbackPreview {
                             key: preflight_key.clone(),
                             loading: true,
@@ -1176,12 +1187,22 @@ fn list_with(s: &State, m: &Value, k: &Kit, prefix: &str) -> El {
         if any_reverted {
             has_actions = true;
             let reapply_task = task.clone();
+            let reapply_confirm = confirm.clone();
+            let reapply_skey = skey.clone();
             actions = actions.child(button_off(
                 format!("{key}-reapply"),
                 tr("重新应用"),
                 k,
                 off,
                 move |s: &mut State| {
+                    s.edits.remove(&reapply_confirm);
+                    if s.changes
+                        .preview
+                        .as_ref()
+                        .is_some_and(|p| p.key == reapply_skey)
+                    {
+                        s.changes.preview = None;
+                    }
                     s.queue_reapply_turn(&reapply_task, Vec::new());
                 },
             ));
@@ -1210,16 +1231,12 @@ fn list_with(s: &State, m: &Value, k: &Kit, prefix: &str) -> El {
     }
     if let Some(pulls) = result["pulls"].as_array().filter(|pulls| !pulls.is_empty()) {
         list = list.child(section(k, "PR"));
-        for item in pulls {
+        for (index, item) in pulls.iter().enumerate() {
             if let Some(link) = item["url"].as_str() {
                 list = list.children(pull(k, &key, link));
                 if item["verified"] == true {
-                    list = list.children(github_ci(
-                        s,
-                        k,
-                        m["task_id"].as_str().unwrap_or_default(),
-                        link,
-                    ));
+                    list =
+                        list.children(github_ci(s, k, &format!("{key}-ci-{index}"), &task, link));
                 }
             }
         }
@@ -1242,7 +1259,7 @@ fn list_with(s: &State, m: &Value, k: &Kit, prefix: &str) -> El {
 }
 
 /// The sum of the run's lines added and removed.
-fn total(k: &Kit, m: &Value) -> El {
+pub(super) fn total(k: &Kit, m: &Value) -> El {
     let files = m["files"].as_array().map(Vec::as_slice).unwrap_or_default();
     if files.is_empty() {
         let mut total = row().gap(8.0);
@@ -1251,7 +1268,11 @@ fn total(k: &Kit, m: &Value) -> El {
             ("pulls", &icons::GITHUB),
             ("checks", &icons::LIST_CHECKS),
         ] {
-            let count = m["result"][field].as_array().map_or(0, Vec::len);
+            let count = if field == "checks" {
+                latest_checks(&m["result"]).count()
+            } else {
+                m["result"].list(field).len()
+            };
             if count > 0 {
                 total = total.child(
                     row()
@@ -1329,9 +1350,29 @@ pub(super) fn host<'a>(s: &'a State, task: &Value) -> Option<&'a Value> {
         .max_by_key(|m| m["activity"].is_object() || m["steps"].is_array())
 }
 
-/// The newest turn-changes message in this conversation, if any.
-pub(super) fn latest_changes(s: &State) -> Option<&Value> {
-    s.messages.iter().rev().find(|m| m["role"] == "changes")
+fn has_results(m: &Value) -> bool {
+    !m.list("files").is_empty()
+        || ["delivered", "pulls", "checks"]
+            .iter()
+            .any(|field| !m["result"].list(field).is_empty())
+}
+
+/// Include check-only and PR-only turns. Historical disclosures stay attached to their task
+/// when a new result arrives. The newest turn starts open and folds once it becomes history.
+pub(super) fn side_turns(s: &State) -> impl Iterator<Item = (&Value, String, bool)> {
+    s.messages
+        .iter()
+        .rev()
+        .filter(|m| m["role"] == "changes" && has_results(m))
+        .enumerate()
+        .map(|(idx, m)| {
+            let latest = idx == 0;
+            let key = match m.str_nonempty("task_id") {
+                Some(task) => format!("chat-side-changes-head-{task}-{latest}"),
+                None => format!("chat-side-changes-head-{idx}"),
+            };
+            (m, key, latest)
+        })
 }
 
 fn inline_pulls(s: &State, k: &Kit, key: &str, task: &str, m: &Value) -> Vec<El> {
@@ -1452,7 +1493,6 @@ pub(super) fn line(s: &State, m: &Value, k: &Kit) -> (El, Option<El>) {
     let task = m["task_id"].as_str().unwrap_or_default().to_owned();
     let key = format!("changes-{task}");
     let opened = open(s, &key);
-    let has_files = m["files"].as_array().is_some_and(|files| !files.is_empty());
     let title = title(m);
     let failed = failed_checks(&m["result"]);
     let label = failed
@@ -1500,7 +1540,7 @@ pub(super) fn line(s: &State, m: &Value, k: &Kit) -> (El, Option<El>) {
         .find(|item| item["verified"] == true)
         .and_then(|item| item["url"].as_str())
         .map(str::to_owned);
-    let inline = inline_pulls(s, k, &key, &task, m);
+    let inline = (!opened).then(|| inline_pulls(s, k, &key, &task, m));
     head = head
         .child(disclosure_chevron(k, opened))
         .on_press(move |s: &mut State| {
@@ -1513,29 +1553,31 @@ pub(super) fn line(s: &State, m: &Value, k: &Kit) -> (El, Option<El>) {
                 request_ci(s, &path);
             }
         });
-    let side_btn = (s.developer && has_files && !super::island_dock::narrow(s)).then(|| {
-        let side_task = m["task_id"].as_str().unwrap_or_default().to_owned();
-        row()
-            .key(format!("{key}-side"))
-            .role("button")
-            .label(tr("在侧栏查看"))
-            .focusable(true)
-            .h(24.0)
-            .px(8.0)
-            .center_y()
-            .radius(crate::theme::radius::PILL)
-            .fill(k.c.text_base.alpha(0.06))
-            .hover(crate::theme::hover_fill(k))
-            .focus_halo(k, crate::theme::radius::PILL)
-            .child(
-                text(tr("在侧栏查看"))
-                    .font(font(k, 12.0, 500.0))
-                    .color(k.c.text_weak),
-            )
-            .on_press(move |s: &mut State| {
-                super::chat_side::open_changes_turn(s, &side_task);
-            })
-    });
+    let side_btn =
+        (super::chat_side::can_show_changes(s) && !super::island_dock::narrow(s) && has_results(m))
+            .then(|| {
+                let side_task = m["task_id"].as_str().unwrap_or_default().to_owned();
+                row()
+                    .key(format!("{key}-side"))
+                    .role("button")
+                    .label(tr("在侧栏查看"))
+                    .focusable(true)
+                    .h(24.0)
+                    .px(8.0)
+                    .center_y()
+                    .radius(crate::theme::radius::PILL)
+                    .fill(k.c.text_base.alpha(0.06))
+                    .hover(crate::theme::hover_fill(k))
+                    .focus_halo(k, crate::theme::radius::PILL)
+                    .child(
+                        text(tr("在侧栏查看"))
+                            .font(font(k, 12.0, 500.0))
+                            .color(k.c.text_weak),
+                    )
+                    .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                        super::chat_side::open_changes_turn(s, &side_task, tx);
+                    })
+            });
     let header = row()
         .key(format!("{key}-wrap"))
         .gap(6.0)
@@ -1543,7 +1585,7 @@ pub(super) fn line(s: &State, m: &Value, k: &Kit) -> (El, Option<El>) {
         .flex_wrap()
         .min_w(0.0)
         .child(head)
-        .children(inline)
+        .children(inline.into_iter().flatten())
         .children(side_btn);
     let files = opened.then(|| list(s, m, k).pl(12.0));
     (header, files)

@@ -1348,6 +1348,7 @@ impl MutationJob {
             }
             Action::Routine { bot_id, change } => {
                 let r_bot = bot_id.clone();
+                let team_bot = !r_bot.is_empty() && state.is_none_or(|s| s.is_team_bot(&r_bot));
                 let (saved, deleted, ran) = match &change {
                     crate::model::RoutineChange::Create(_) => (true, None, None),
                     crate::model::RoutineChange::Update { body, .. } => {
@@ -1376,9 +1377,7 @@ impl MutationJob {
                         }
                         if let Some(rid) = ran {
                             let fetch_path = crate::view::panels::routines::runs_request_path(
-                                &rid,
-                                &r_bot,
-                                !r_bot.is_empty(),
+                                &rid, &r_bot, team_bot,
                             );
                             ctx.refresh_panel(
                                 crate::view::panels::routines::runs_path(&rid),
@@ -5443,8 +5442,10 @@ pub(crate) fn apply_prepared_chat(
             }
         }
         state.panel_cache.remove(&ctx_path);
+        state.replies.dev_context_read = None;
     } else if was_running && !state.running {
         state.panel_cache.remove(&ctx_path);
+        state.replies.dev_context_read = None;
     }
     // A finished run may have spent past the budget (`poll_budget`).
     if was_running && !state.running {
@@ -5817,6 +5818,13 @@ fn apply_panel_default(
                     .insert(path.to_owned(), json!({"error": error}));
                 return PanelDefaultOutcome::Handled(true);
             }
+            if crate::model::is_dev_context_read(path) {
+                let removed = state
+                    .panel_cache
+                    .remove(path)
+                    .is_some_and(|old| !old.is_null());
+                return PanelDefaultOutcome::Handled(removed);
+            }
             if crate::view::github_ci_read(path) || crate::model::dev_workbench_read(path) {
                 let github_ci = crate::view::github_ci_read(path);
                 state
@@ -5996,6 +6004,7 @@ fn apply_turn_forgot(state: &mut State, scope: crate::composition::Scope, task: 
         return false;
     }
     state.invalidate_chat_shortcuts(&scope.conversation.bot);
+    state.invalidate_dev_context(&scope.conversation.bot);
     if state.composition_scope().as_ref() != Some(&scope) {
         return state.chat_side && state.selected.as_deref() == Some(&scope.conversation.bot);
     }
@@ -6280,6 +6289,7 @@ pub(crate) fn apply_company_model_saved(state: &mut State, session: u32, model: 
     if state.backend_session != Some(session) {
         return false;
     }
+    let target_bot = model["bot"].as_str().map(str::to_owned);
     let bot = state.bots.iter_mut().find(|bot| bot["id"] == model["bot"]);
     let shared = bot.as_ref().is_some_and(|bot| bot["team"].is_object());
     if model["thread"].is_null() || shared {
@@ -6309,6 +6319,9 @@ pub(crate) fn apply_company_model_saved(state: &mut State, session: u32, model: 
     } else {
         return false;
     }
+    if let Some(bot_id) = target_bot {
+        state.invalidate_dev_context(&bot_id);
+    }
     true
 }
 
@@ -6330,6 +6343,7 @@ pub(crate) fn apply_bot_saved(
     if state.backend_session != Some(session) || value["id"] != bot {
         return false;
     }
+    let mut model_changed = false;
     if let Some(current) = state.bots.iter_mut().find(|current| current["id"] == bot) {
         if same_model_computer(current, &value) {
             let source_changed = model_source_changed(current, &value);
@@ -6343,6 +6357,11 @@ pub(crate) fn apply_bot_saved(
                 "provider_change_blocked_reason",
             ] {
                 if let Some(saved) = value.get(key) {
+                    if matches!(key, "provider" | "vendor" | "model")
+                        && current.get(key) != Some(saved)
+                    {
+                        model_changed = true;
+                    }
                     current[key] = saved.clone();
                 }
             }
@@ -6371,6 +6390,9 @@ pub(crate) fn apply_bot_saved(
             }
         }
     }
+    if model_changed {
+        state.invalidate_dev_context(&bot);
+    }
     if avatar_saved && state.bot_details.bot.as_deref() == Some(&bot) {
         state.bot_details.avatar_editing = false;
     }
@@ -6394,6 +6416,7 @@ fn apply_tab_model_saved(
         return false;
     }
     let model = value["model"].take();
+    state.invalidate_dev_context(&bot);
     if let Some(current) = state
         .threads
         .iter_mut()

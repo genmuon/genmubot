@@ -11,6 +11,8 @@ pub(crate) struct Replies {
     fields: VecDeque<(String, Value)>,
     pub(in crate::view) pins: Vec<Value>,
     pub(crate) recent_read: Option<(u64, u64, bool)>,
+    pub(crate) bookmarks_read: Option<(u64, Option<u32>)>,
+    pub(crate) dev_context_read: Option<(u64, Option<u32>)>,
     pub(in crate::view) preview: Option<std::sync::Arc<Value>>,
     /// Why the last button pressed in a pinned card could not open: the card and the
     /// reason. Its pane shows it, since the chat's notice may not be on that screen.

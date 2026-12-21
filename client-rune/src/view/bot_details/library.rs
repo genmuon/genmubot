@@ -30,14 +30,18 @@ fn space_folder(bot: &str) -> String {
 
 pub(super) fn read(s: &mut State, bot: &str) {
     super::super::space::for_mention(s, &space_folder(bot), true);
+    read_files(s, bot);
+    if let Some(path) = s.bot_details.library.folder.clone() {
+        read_folder(s, bot, &path);
+    }
+}
+
+fn read_files(s: &mut State, bot: &str) {
     request(
         s,
         BotAction::ReadLibraryFiles { bot: bot.into() },
         Resource::LibraryFiles(bot.into()),
     );
-    if let Some(path) = s.bot_details.library.folder.clone() {
-        read_folder(s, bot, &path);
-    }
 }
 
 fn read_folder(s: &mut State, bot: &str, path: &str) {
@@ -166,7 +170,7 @@ fn file_row(
     }
 }
 
-fn sent(s: &State, k: &Kit, bot: &str) -> El {
+fn sent(s: &State, k: &Kit, bot: &str, listed: &[Value]) -> El {
     let resource = Resource::LibraryFiles(bot.into());
     let key = resource.path();
     let section = col()
@@ -195,7 +199,8 @@ fn sent(s: &State, k: &Kit, bot: &str) -> El {
             .as_u64()
             .map(super::super::composer_attachments::file_size);
         let subtitle = size.map_or_else(|| source.clone(), |size| format!("{source} · {size}"));
-        let open = attachment_kind(name).map(|_| {
+        let kind = attachment_kind(name);
+        let open = kind.map(|_| {
             let (bot, file, title) = (target.clone(), file.clone(), title.clone());
             Box::new(move |s: &mut State| {
                 if current(s, &bot) {
@@ -205,8 +210,7 @@ fn sent(s: &State, k: &Kit, bot: &str) -> El {
                 }
             }) as Box<dyn Fn(&mut State)>
         });
-        let mail = (attachment_kind(name) == Some("mail"))
-            .then(|| super::super::source_card::mail_title(item));
+        let mail = (kind == Some("mail")).then(|| super::super::source_card::mail_title(item));
         rows.push(file_row(
             s,
             k,
@@ -228,6 +232,9 @@ fn sent(s: &State, k: &Kit, bot: &str) -> El {
     }
     if s.selected.as_deref() == Some(bot) {
         for path in super::super::chat_side::documents(s) {
+            if listed.iter().any(|item| item["path"] == path) {
+                continue;
+            }
             let name = path.rsplit('/').next().unwrap_or(&path).to_owned();
             let key = format!("bot-library-doc-{path}");
             let open = Box::new(move |s: &mut State| super::super::space::go_to(s, &path));
@@ -286,7 +293,7 @@ fn folder(s: &State, k: &Kit, bot: &str) -> El {
                 .key("bot-library-parent")
                 .role("button")
                 .label(format!("{} · {folder}", tr("返回")))
-                .focusable(true)
+                .focusable(s.ready)
                 .focus_halo(k, crate::theme::radius::MD)
                 .w_full()
                 .min_h(32.0)
@@ -303,7 +310,8 @@ fn folder(s: &State, k: &Kit, bot: &str) -> El {
                     text(folder.to_owned())
                         .font(super::font(k, 13.0, 500.0))
                         .color(k.c.text_base)
-                        .max_lines(1),
+                        .min_w(0.0)
+                        .truncate(),
                 )
                 .on_press(move |s: &mut State| {
                     if s.ready {
@@ -331,7 +339,7 @@ fn folder(s: &State, k: &Kit, bot: &str) -> El {
                 )
                 .role("button")
                 .label(name.to_owned())
-                .focusable(true)
+                .focusable(s.ready)
                 .focus_halo(k, crate::theme::radius::MD)
                 .hover(crate::theme::hover_fill(k))
                 .on_press(move |s: &mut State| {
@@ -403,14 +411,27 @@ fn status(
     empty: &str,
 ) -> El {
     let key = resource.path();
-    if let Some(notice) = error(s, &key, k) {
-        section.child(notice).child(button(
+    let notice = if let Some(notice) = error(s, &key, k) {
+        notice
+    } else if has_entries {
+        return section;
+    } else if s.panel_cache.contains_key(&key) {
+        return section.child(super::super::empty_note(k, empty));
+    } else if s.bot_details.reading.contains(&key) {
+        return section.child(super::super::loading(k));
+    } else if !s.ready {
+        return section;
+    } else {
+        muted(tr("未能加载文件列表"), k)
+    };
+    section.child(notice).child(
+        button(
             k,
             format!("bot-library-retry-{key}"),
             tr("重试"),
             !s.ready,
             move |s| match &resource {
-                Resource::LibraryFiles(bot) if current(s, bot) => read(s, bot),
+                Resource::LibraryFiles(bot) if current(s, bot) => read_files(s, bot),
                 Resource::LibraryFolder { bot, path }
                     if current(s, bot) && s.bot_details.library.folder.as_ref() == Some(path) =>
                 {
@@ -418,46 +439,25 @@ fn status(
                 }
                 _ => {}
             },
-        ))
-    } else if has_entries {
-        section
-    } else if s.panel_cache.contains_key(&key) {
-        section.child(super::super::empty_note(k, empty))
-    } else if s.bot_details.reading.contains(&key) {
-        section.child(muted(tr("正在读取…"), k))
-    } else if !s.ready {
-        section.child(muted(tr("后台尚未连接。"), k))
-    } else {
-        section.child(muted(tr("未能加载文件列表"), k)).child(
-            button(
-                k,
-                format!("bot-library-retry-{key}"),
-                tr("重试"),
-                false,
-                move |s| match &resource {
-                    Resource::LibraryFiles(bot) if current(s, bot) => read(s, bot),
-                    Resource::LibraryFolder { bot, path }
-                        if current(s, bot)
-                            && s.bot_details.library.folder.as_ref() == Some(path) =>
-                    {
-                        read_folder(s, bot, path)
-                    }
-                    _ => {}
-                },
-            )
-            .self_start(),
         )
-    }
+        .self_start(),
+    )
 }
 
 /// What Space shows of the Bot's folder there, each opening in Space; none for a Bot
 /// working in a folder of the owner's.
-fn space(s: &State, k: &Kit, bot: &str) -> Option<El> {
-    let items = super::super::space::mention_items(s, &space_folder(bot))?.ok()?;
-    let rows = items
+fn space(s: &State, k: &Kit, items: &[Value]) -> Option<El> {
+    let rows: Vec<_> = items
         .iter()
         .filter_map(|item| {
-            let path = item["path"].as_str()?.to_owned();
+            let path = item["path"].as_str()?;
+            // These built-in documents have their own settings page. Keep user files intact.
+            if item["fixed"] == true
+                && matches!(path.rsplit('/').next(), Some("memory" | "persona"))
+            {
+                return None;
+            }
+            let path = path.to_owned();
             let name = super::super::space::title(item);
             let icon = if item["kind"] == "folder" {
                 &super::super::panels::icons::FOLDER
@@ -487,19 +487,18 @@ fn space(s: &State, k: &Kit, bot: &str) -> Option<El> {
             )
         })
         .collect();
-    Some(super::super::grouped(k, rows))
+    (!rows.is_empty()).then(|| super::super::grouped(k, rows))
 }
 
 pub(super) fn view(s: &State, k: &Kit, bot: &Value) -> El {
     let id = bot["id"].as_str().unwrap_or_default();
     let mut root = col().w_full().gap(16.0);
-    let space = space(s, k, id);
-    let own = space.is_none();
-    if let Some(rows) = space {
-        root = root.child(rows);
-    }
-    root = root.child(sent(s, k, id));
-    if own
+    let items = super::super::space::mention_items(s, &space_folder(id))
+        .and_then(Result::ok)
+        .unwrap_or_default();
+    root = root.children(space(s, k, &items));
+    root = root.child(sent(s, k, id, &items));
+    if items.is_empty()
         && bot["project"].as_str().is_some_and(|path| !path.is_empty())
         && bot.get("members").is_none()
         && bot["special"].is_null()
@@ -507,4 +506,44 @@ pub(super) fn view(s: &State, k: &Kit, bot: &Value) -> El {
         root = root.child(folder(s, k, id));
     }
     root
+}
+
+#[cfg(test)]
+#[test]
+fn library_citations_do_not_repeat_rows_and_retry_only_reads_the_failed_list() {
+    use rune::{Env, Runtime};
+    use serde_json::json;
+
+    let mut s = State {
+        ready: true,
+        fixture: true,
+        panel: Some("bot-settings".into()),
+        selected: Some("a".into()),
+        bots: vec![json!({"id":"a"})],
+        messages: vec![json!({"text":"[Report](<genmubot-space:bots/a/report>)"})],
+        ..State::default()
+    };
+    s.bot_details.bot = s.selected.clone();
+    s.bot_details.tab = Some(Tab::Library);
+    s.bot_details.library.folder = Some("work".into());
+    let path = Resource::LibraryFiles("a".into()).path();
+    s.bot_details.errors.insert(path.clone(), "offline".into());
+    crate::view::space::scene_folder(
+        &mut s,
+        "bots/a",
+        vec![json!({"path":"bots/a/report","name":"Report","kind":"page"})],
+    );
+    let mut rt = Runtime::new(
+        s,
+        |s, _| view(s, &crate::theme::kit(false), &s.bots[0]),
+        (320.0, 480.0),
+        Env::new(false, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(rt.find("bot-library-space-bots/a/report").is_some());
+    assert!(rt.find("bot-library-doc-bots/a/report").is_none());
+    crate::view::market::tests::tap(&mut rt, &format!("bot-library-retry-{path}"));
+    assert!(
+        matches!(rt.state.actions.as_slice(), [Action::BotOperation(BotAction::ReadLibraryFiles { bot })] if bot == "a")
+    );
 }

@@ -536,7 +536,9 @@ pub fn window_key(s: &mut State, event: &rune::KeyEvent, tx: &mut rune::Tx) -> b
         }
         return true;
     }
-    false
+    s.panel.is_none()
+        && s.stage.open.is_none()
+        && (bot_details::step_back_side(s, tx) || chat_side::escape_overlay(s))
 }
 
 pub fn open_link(s: &mut State, url: &str) {
@@ -893,12 +895,12 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             clear = top + CORNER_HEIGHT + 4.0;
             chat_top = chat_top.max(clear - 10.0);
             // With the side panel open, the toolbar is as wide as the panel under it.
-            if side_open {
-                tools = tools.min_w(side_w);
+            if side_open && room > 0.0 {
+                tools = tools.min_w(side_w.min(room));
             }
             corner = Some(tools.pin(None, Some(top), Some(right), None));
         }
-        let side = side_open && width - sidebar_width - side_w - 30.0 >= MIN_CHAT_WIDTH;
+        let side = side_open && chat_side::fits_beside_chat(width, sidebar_width, side_w);
         // Under the toolbar when it is in the corner; the panel's height is what is left.
         let side_top = side_top(dock_box.top, caption_height, zoom).max(clear);
         let side_room = height - side_top - 10.0;
@@ -913,6 +915,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         if side {
             body = body.child(
                 col()
+                    .instant_changes()
                     .h_full()
                     .min_h(0.0)
                     .pt(side_top - 10.0)
@@ -921,6 +924,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         } else if side_open {
             side_over = Some(
                 col()
+                    .instant_changes()
                     .absolute(width - side_w - 10.0, side_top)
                     .h(side_room)
                     .child(chat_side::panel(s, &k, side_room)),

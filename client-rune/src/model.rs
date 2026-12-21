@@ -1538,15 +1538,17 @@ pub struct State {
     pub chat_side: bool,
     /// Active tab in `chat_side` (Overview / Changes / Terminal in Developer Mode).
     pub chat_side_tab: ChatSideTab,
-    /// Custom dragged width for `chat_side` (0.0 uses tab default: 280pt Overview / 480pt Dev tabs).
+    /// Custom dragged width for compact `chat_side` tabs (`Overview` / `Context`; `0.0` uses `280pt`).
     pub chat_side_width: f32,
+    /// Custom dragged width for wide `chat_side` tabs (`Changes` / `Terminal` / `Browser`; `0.0` uses `460pt`).
+    pub chat_side_wide_width: f32,
     /// Custom dragged height for `chat_side` (0.0: as tall as its tab wants, up to the window).
     pub chat_side_height: f32,
     /// The height `chat_side` was last laid out at, where a pull of its bottom edge starts.
     pub chat_side_drawn: f32,
-    /// The drawn `[width, height]` and saved `[chat_side_width, chat_side_height]` preferences
-    /// when a pull of `chat_side`'s edges began, so cancelling restores automatic (`0.0`) sizing.
-    pub chat_side_drag: Option<([f32; 2], [f32; 2])>,
+    /// The drawn `[width, height]` and saved `[chat_side_width, chat_side_wide_width, chat_side_height]`
+    /// preferences when a pull of `chat_side`'s edges began, so cancelling restores automatic (`0.0`) sizing.
+    pub chat_side_drag: Option<([f32; 2], [f32; 3])>,
     /// Active personal virtual browser metadata from `GET /api/bots/{id}/chat`.
     pub virtual_browser: Option<Value>,
     /// Per-conversation Developer Plan Mode toggle (keyed by `draft_key()`).
@@ -1843,6 +1845,7 @@ impl Default for State {
             chat_side: false,
             chat_side_tab: ChatSideTab::Overview,
             chat_side_width: 0.0,
+            chat_side_wide_width: 0.0,
             chat_side_height: 0.0,
             chat_side_drawn: 0.0,
             chat_side_drag: None,
@@ -2057,7 +2060,14 @@ impl State {
     pub fn clear_messages(&mut self) {
         self.chat_away = false;
         self.chat_anchor = None;
-        self.edits.retain(|key, _| !key.starts_with("secret-"));
+        self.edits.retain(|key, _| {
+            !key.starts_with("secret-")
+                && !key.starts_with("diff-note-")
+                && !((key.starts_with("changes-")
+                    || key.starts_with("side-changes-")
+                    || key.starts_with("normal-changes-"))
+                    && key.ends_with("-confirm"))
+        });
         self.search.clear_location();
         self.thinking.clear();
         self.plans.clear();
@@ -2802,6 +2812,48 @@ impl State {
         self.panel_cache.remove(&recent_cards_path(bot));
         if self.selected.as_deref() == Some(bot) {
             self.replies.recent_read = None;
+            self.replies.bookmarks_read = None;
+        }
+    }
+
+    pub(crate) fn invalidate_dev_context(&mut self, bot: &str) {
+        let base = crate::view::dev_context_path(bot, None);
+        let prefix = format!("{base}?thread=");
+        self.panel_cache
+            .retain(|key, _| key != &base && !key.starts_with(&prefix));
+        if self.selected.as_deref() == Some(bot) {
+            self.replies.dev_context_read = None;
+        }
+    }
+
+    pub(crate) fn is_team_bot(&self, bot_id: &str) -> bool {
+        self.bots
+            .iter()
+            .find(|b| b["id"].as_str() == Some(bot_id))
+            .map_or_else(|| self.team().is_some(), |b| b["team"].is_object())
+    }
+
+    pub(crate) fn normalize_bot_thread<'a>(
+        &self,
+        bot_id: &str,
+        thread: Option<&'a str>,
+    ) -> Option<&'a str> {
+        let thread = thread.filter(|t| !t.is_empty())?;
+        if self.selected.as_deref() == Some(bot_id)
+            && self.chat_only()
+            && self.private_thread.as_deref() == Some(thread)
+        {
+            None
+        } else {
+            Some(thread)
+        }
+    }
+
+    pub(crate) fn flash_search_entry(&mut self, entry_id: i64, tx: &mut rune::Tx) {
+        if entry_id > 0 {
+            let duration = Duration::from_millis(1800);
+            self.search.highlight = Some((entry_id, Instant::now() + duration));
+            tx.wake_after(duration);
         }
     }
 
@@ -3456,10 +3508,12 @@ impl State {
         let Some(session) = self.backend_session.or(self.fixture.then_some(0)) else {
             return;
         };
-        let thread = hit.thread.clone().filter(|value| !value.is_empty());
         if self.selected.as_deref() != Some(&hit.bot_id) {
             self.select_bot(hit.bot_id.clone());
         }
+        let thread = self
+            .normalize_bot_thread(&hit.bot_id, hit.thread.as_deref())
+            .map(str::to_owned);
         // Read the latest page even for the currently open tab, then walk toward the hit.
         self.select_thread(thread);
         self.error = None;
@@ -4098,6 +4152,18 @@ pub(crate) fn team_deployment_read(path: &str) -> bool {
 pub(crate) fn development_readiness_for(bot: &Value) -> Option<String> {
     let id = bot["id"].as_str().filter(|_| bot["team"].is_object())?;
     Some(format!("/bots/{}/development-readiness", segment(id)))
+}
+
+pub(crate) fn is_dev_context_read(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/bots/") else {
+        return false;
+    };
+    let route = rest.split('?').next().unwrap_or(rest);
+    let mut parts = route.split('/');
+    matches!(
+        (parts.next(), parts.next(), parts.next()),
+        (Some(bot), Some("dev-context"), None) if !bot.is_empty()
+    )
 }
 
 /// Read-only developer workbench endpoints fetched asynchronously via `Action::ReadPanel`.

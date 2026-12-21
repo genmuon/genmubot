@@ -269,14 +269,17 @@ pub(in crate::view) fn routine_card(s: &State, k: &Kit, routine: &Value, mode: C
                 .child(
                     text(name.clone())
                         .font(font(k, title_size, 500.0).lh(crate::theme::line(k, title_lh)))
-                        .color(k.c.text_base),
+                        .color(k.c.text_base)
+                        .min_w(0.0)
+                        .wrap_anywhere(),
                 )
                 .children(bot_pill),
         )
         .child(
             text(subtitle)
                 .font(font(k, 12.0, 400.0).lh(crate::theme::line(k, 16.8)))
-                .color(k.c.text_muted),
+                .color(k.c.text_muted)
+                .wrap_anywhere(),
         );
 
     let toggle_rid = rid.clone();
@@ -439,8 +442,7 @@ pub(in crate::view) fn routine_card(s: &State, k: &Kit, routine: &Value, mode: C
         );
     }
 
-    let is_team_bot = bot_value.is_some_and(|b| b["team"].is_object())
-        || (bot_value.is_none() && s.team().is_some());
+    let is_team_bot = s.is_team_bot(&bot_id);
     let expanded = s.routines.runs.contains(&rid);
     let runs_rid = rid.clone();
     let runs_cache = runs_path(&rid);
@@ -653,11 +655,36 @@ pub(in crate::view) fn routine_card(s: &State, k: &Kit, routine: &Value, mode: C
     )
 }
 
+fn for_bot<'a>(s: &'a State, bot: &'a str) -> Option<impl Iterator<Item = (&'a str, &'a Value)>> {
+    let path = Resource::Routines(bot.into()).path();
+    let items = s.panel_cache.get(&path)?["routines"].as_array()?;
+    Some(
+        items
+            .iter()
+            .filter_map(move |r| (r["bot_id"] == bot).then_some((r.str_nonempty("id")?, r))),
+    )
+}
+
+pub(super) fn poll_runs(s: &mut State, bot: &str) {
+    if s.routines.runs.is_empty() {
+        return;
+    }
+    let team = s.is_team_bot(bot);
+    let paths = for_bot(s, bot)
+        .into_iter()
+        .flatten()
+        .filter(|(id, _)| s.routines.runs.contains(*id))
+        .map(|(id, _)| super::super::panels::routines::runs_request_path(id, bot, team))
+        .collect::<Vec<_>>();
+    for path in paths {
+        s.dispatch(Action::ReadPanel(path));
+    }
+}
+
 pub(super) fn view(s: &State, k: &Kit, bot: &Value) -> El {
-    let id = bot["id"].as_str().unwrap_or("").to_owned();
-    let path = Resource::Routines(id.clone()).path();
+    let id = bot["id"].as_str().unwrap_or_default();
     let disabled = locked(s);
-    let create_target = id.clone();
+    let create_target = id.to_owned();
     let toolbar = row()
         .w_full()
         .gap(6.0)
@@ -677,36 +704,36 @@ pub(super) fn view(s: &State, k: &Kit, bot: &Value) -> El {
             !s.ready,
             super::super::panels::routines::open,
         ));
-    let mut page = col().w_full().gap(5.0).child(toolbar);
-    if let Some(error) = error(s, &path, k) {
-        page = page.child(error);
-    }
-    let Some(items) = s
-        .panel_cache
-        .get(&path)
-        .and_then(|value| value["routines"].as_array())
-    else {
-        let target = id.clone();
-        return page.child(muted(tr("正在读取…"), k)).child(
+    let path = Resource::Routines(id.into()).path();
+    let mut page = col()
+        .w_full()
+        .gap(5.0)
+        .child(toolbar)
+        .children(error(s, &path, k));
+    let Some(items) = for_bot(s, id) else {
+        if !s.ready {
+            return page;
+        }
+        if s.bot_details.reading.contains(&path) {
+            return page.child(crate::view::loading(k));
+        }
+        let target = id.to_owned();
+        return page.child(
             button(
                 k,
                 "bot-routines-reload",
                 tr("重新读取"),
-                !s.ready,
+                false,
                 move |s| super::read_routines(s, &target),
             )
             .self_start(),
         );
     };
-    if items.is_empty() {
+    let mut items = items.peekable();
+    if items.peek().is_none() {
         return page.child(super::super::empty_note(k, "没有定时任务"));
     }
-    for routine in items {
-        if routine["id"].as_str().is_none_or(str::is_empty)
-            || routine["bot_id"].as_str() != Some(&id)
-        {
-            continue;
-        }
+    for (_, routine) in items {
         page = page.child(routine_card(s, k, routine, CardMode::BotDetails));
     }
     page
@@ -717,6 +744,76 @@ mod tests {
     use super::*;
     use rune::{Env, Runtime};
     use serde_json::json;
+
+    #[test]
+    fn sidebar_polls_only_expanded_runs_of_the_visible_bot() {
+        let mut s = State {
+            ready: true,
+            panel: Some("bot-settings".into()),
+            boot: json!({"team": {}}),
+            bots: vec![json!({"id":"a"}), json!({"id":"b", "team":{}})],
+            ..State::default()
+        };
+        s.bot_details.tab = Some(Tab::Routines);
+        s.routines.runs.extend(["one".to_owned(), "two".to_owned()]);
+        for (bot, expected) in [
+            ("a", "/routines/one/runs"),
+            ("b", "/routines/two/runs?bot=b"),
+        ] {
+            s.bot_details.bot = Some(bot.into());
+            s.bot_details.next_poll = None;
+            s.panel_cache.insert(
+                Resource::Routines(bot.into()).path(),
+                json!({"routines":[{"id":"one","bot_id":"a"}, {"id":"two","bot_id":"b"}, {"id":"closed","bot_id":bot}]}),
+            );
+            super::super::poll(&mut s, &mut Tx::default());
+            let runs: Vec<_> = s
+                .actions
+                .iter()
+                .filter_map(|a| match a {
+                    Action::ReadPanel(path) if path.starts_with("/routines/") => {
+                        Some(path.as_str())
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(runs, [expected]);
+            s.actions.clear();
+        }
+    }
+
+    #[test]
+    fn routine_reload_only_appears_after_the_request_finishes() {
+        let mut s = State {
+            ready: true,
+            fixture: true,
+            bots: vec![json!({"id":"a"})],
+            ..State::default()
+        };
+        let path = Resource::Routines("a".into()).path();
+        super::super::read_routines(&mut s, "a");
+        let mut rt = Runtime::new(
+            s,
+            |s, _| view(s, &crate::theme::kit(false), &s.bots[0]),
+            (320.0, 360.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        assert!(rt.find("bot-routines-reload").is_none());
+        rt.update(|s, _| {
+            crate::controller::apply_panel(s, path.clone(), Err("offline".into()));
+        });
+        rt.frame(0.0);
+        assert!(rt.find("bot-routines-reload").is_some());
+        assert!(
+            !rt.elements()
+                .iter()
+                .any(|el| el.text == Some(tr("正在读取…")))
+        );
+        crate::view::market::tests::tap(&mut rt, "bot-routines-reload");
+        assert!(rt.state.bot_details.reading.contains(&path));
+        assert!(rt.find("bot-routines-reload").is_none());
+    }
 
     #[test]
     fn edit_button_opens_prepopulated_routine_form_in_routines_panel() {

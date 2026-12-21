@@ -2064,6 +2064,8 @@ fn a_bot_s_space_page_lists_its_folder_there_and_the_documents_the_chat_cites() 
         s.chat_side = true;
     });
     rt.frame(0.0);
+    assert!(rt.find("chat-side-doc-mine/周报.md").is_some());
+    tap(&mut rt, "bot-side-settings");
     tap(&mut rt, "bot-tab-library");
     assert!(sent(&rt).contains(&Op::List("bots/b1".into())));
     answer(

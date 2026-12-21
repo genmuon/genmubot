@@ -1768,7 +1768,14 @@ fn the_chat_side_lists_files_by_name_only_where_there_is_no_space_page() {
         "attachments": [{"id": "f1", "filename": "立绘.png", "size_bytes": 1200}]})];
     let mut rt = runtime(s, (1180.0, 800.0));
     rt.tap_key("chat-side-toggle");
+    assert!(rt.has("chat-side-file-f1") && rt.has("bot-side-settings") && rt.no("bot-tab-library"));
+    rt.tap_key("chat-side-files");
+    assert!(rt.no("chat-side-file-f1"));
+    rt.tap_key("chat-side-files");
+    assert!(rt.has("chat-side-file-f1"));
+    rt.tap_key("bot-side-settings");
     assert!(rt.has("bot-tab-library") && rt.no("chat-side-file-f1"));
+    rt.tap_key("chat-side-back");
     rt.upd(|s| s.bots[0]["special"] = json!("cat"));
     assert!(rt.no("bot-tab-library") && rt.has("chat-side-file-f1"));
     rt.upd(|s| s.bots[0]["members"] = json!(["beta"]));
@@ -1826,20 +1833,20 @@ fn the_chat_side_is_pulled_wider_and_shorter_like_a_widget_and_its_tabs_keep_the
     let [_, top, w, h] = rect(&rt, "chat-side");
     assert_eq!(w, 280.0);
     let header = |rt: &Runtime<State>| {
+        assert!(rt.no("chat-side-close"));
         let keys = [
             "chat-side-tab-overview",
             "chat-side-tab-changes",
             "chat-side-tab-terminal",
-            "chat-side-close",
         ]
         .map(|key| rect(rt, key));
         let [left, _, width, _] = rect(rt, "chat-side");
         for pair in keys.windows(2) {
             assert_eq!(pair[1][0] - (pair[0][0] + pair[0][2]), 8.0);
         }
-        assert_eq!(keys.map(|[.., w, h]| [w, h]), [[28.0, 28.0]; 4]);
+        assert_eq!(keys.map(|[.., w, h]| [w, h]), [[28.0, 28.0]; 3]);
         assert_eq!(
-            left + width - (keys[3][0] + keys[3][2]),
+            left + width - (keys[2][0] + keys[2][2]),
             8.0,
             "against the panel's right"
         );
@@ -1875,7 +1882,7 @@ fn the_chat_side_is_pulled_wider_and_shorter_like_a_widget_and_its_tabs_keep_the
         tab(&rt, "chat-side-tab-changes"),
         ("tab", true, tr("代码"), tr("代码"))
     );
-    assert_eq!(rect(&rt, "chat-side")[2], 280.0);
+    assert_eq!(rect(&rt, "chat-side")[2], 460.0);
     rt.tap_key("chat-side-tab-overview");
     let drag = |rt: &mut Runtime<State>, grip: &str, dx: f32, dy: f32| {
         let (x, y) = rt.find(grip).unwrap();
@@ -1917,12 +1924,21 @@ fn the_chat_side_is_pulled_wider_and_shorter_like_a_widget_and_its_tabs_keep_the
         },
     );
     assert_eq!(rt.state.chat_side_height, 280.0);
-    // Closed and opened again, the panel keeps its size; the shell's tab does too.
-    rt.tap_key("chat-side-close");
+    // Closed and opened again, each tier keeps its own size: compact 340pt, wide 460pt (or dragged).
+    rt.tap_key("chat-side-toggle");
     rt.tap_key("chat-side-toggle");
     assert_eq!(rect(&rt, "chat-side")[2..], [340.0, 280.0]);
     rt.tap_key("chat-side-tab-terminal");
+    assert_eq!(rect(&rt, "chat-side")[2..], [460.0, 280.0]);
+    drag(&mut rt, "chat-side-resize", -60.0, 0.0);
+    assert_eq!(rt.state.chat_side_wide_width, 520.0);
+    assert_eq!(rt.state.chat_side_width, 340.0);
+    assert_eq!(rect(&rt, "chat-side")[2..], [520.0, 280.0]);
+    rt.tap_key("chat-side-tab-changes");
+    assert_eq!(rect(&rt, "chat-side")[2..], [520.0, 280.0]);
+    rt.tap_key("chat-side-tab-overview");
     assert_eq!(rect(&rt, "chat-side")[2..], [340.0, 280.0]);
+    rt.tap_key("chat-side-tab-terminal");
     assert_eq!(tabs(&rt), before);
     // Pressed twice, the bottom edge gives the height back to the tab: the shell's whole room.
     let (x, y) = rt.find("chat-side-resize-bottom").unwrap();

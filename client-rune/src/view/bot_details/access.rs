@@ -226,13 +226,21 @@ fn toggle(
         .build(k)
         .key(key)
 }
+pub(super) fn effective_page(s: &State) -> Page {
+    match s.bot_details.access_page {
+        Page::Ssh if !crate::capabilities::ssh_deployment(s) => Page::Home,
+        Page::Development if !s.developer => Page::Home,
+        page => page,
+    }
+}
+
 /// The open select's menu, mounted over the card.
 pub(super) fn layers(s: &State, k: &Kit, bot: &Value) -> Vec<El> {
     let mut layer = Vec::new();
     if !s.edits.contains_key(crate::view::SELECT_OPEN) {
         return layer;
     }
-    match s.bot_details.access_page {
+    match effective_page(s) {
         Page::Sharing => {
             security_selects(s, k, bot, 0.0, Some(&mut layer));
         }
@@ -1301,6 +1309,9 @@ fn ssh_card(s: &State, k: &Kit, bot: &Value, path: String) -> El {
                 enabled,
                 disabled || !can_manage,
                 move |s| {
+                    if locked(s) || !can_manage {
+                        return;
+                    }
                     s.dispatch(Action::Team {
                         path: target.clone(),
                         change: TeamChange::Put(json!({"enabled": !enabled})),
@@ -1388,12 +1399,14 @@ fn grants_card(s: &State, k: &Kit, bot: &Value) -> Option<El> {
     }
     let collapsed = s.bot_details.grants_collapsed;
     let header_controls = row()
+        .w_full()
         .gap(6.0)
         .center_y()
         .child(
             crate::view::badge::badge(total_grants.to_string(), crate::view::badge::Tone::Plain, k)
                 .key("bot-grants-count"),
         )
+        .child(el().grow(1.0))
         .child(
             super::super::text_link(
                 k,
@@ -1405,16 +1418,11 @@ fn grants_card(s: &State, k: &Kit, bot: &Value) -> Option<El> {
             )
             .expanded(!collapsed),
         );
-    let mut section =
-        col()
-            .key("bot-grants-card")
-            .w_full()
-            .gap(8.0)
-            .child(super::super::panels::heading_with(
-                k,
-                "已授权记录",
-                Some(header_controls),
-            ));
+    let mut section = col()
+        .key("bot-grants-card")
+        .w_full()
+        .gap(8.0)
+        .child(header_controls);
     if collapsed {
         return Some(section);
     }
@@ -1662,20 +1670,11 @@ fn overview(s: &State, k: &Kit, bot: &Value) -> El {
     let mut page = col().w_full().min_w(0.0).gap(12.0).child(rows(k, items));
     let mut items = Vec::new();
     let selected = connector_selection(s, bot);
-    let failed = crate::model::team_connectors_for(bot)
-        .is_some_and(|path| s.bot_details.errors.contains_key(&path))
-        || s.bot_details
-            .errors
-            .contains_key(&Resource::Mailboxes(id.clone()).path());
-    let unverified = selected.enabled.iter().any(|c| c["status"] != "connected");
-    let count = if failed {
+    let unverified =
+        !selected.loading && selected.enabled.iter().any(|c| c["status"] != "connected");
+    let count = if selected.failed {
         tr("加载失败")
-    } else if (selected.available.is_none() && bot["team"].is_object())
-        || (selected.boxes.is_none()
-            && s.bot_details
-                .reading
-                .contains(&Resource::Mailboxes(id.clone()).path()))
-    {
+    } else if selected.loading {
         tr("加载中")
     } else if selected.total_count == 0 {
         tr("未连接")
@@ -1688,12 +1687,17 @@ fn overview(s: &State, k: &Kit, bot: &Value) -> El {
             ],
         )
     };
-    let count = if unverified && !failed {
+    let count = if unverified && !selected.failed {
         format!("{} · {}", count, tr("尚未验证"))
     } else {
         count
     };
-    items.push(item(k, Page::Connectors, count, failed || unverified));
+    items.push(item(
+        k,
+        Page::Connectors,
+        count,
+        selected.failed || unverified,
+    ));
     if crate::capabilities::ssh_deployment(s)
         && let Some(path) = crate::model::team_deployment_for(bot)
     {
@@ -1808,7 +1812,7 @@ fn overview(s: &State, k: &Kit, bot: &Value) -> El {
 }
 
 pub(super) fn view(s: &State, k: &Kit, bot: &Value) -> El {
-    let page = s.bot_details.access_page;
+    let page = effective_page(s);
     let content = match page {
         Page::Home => overview(s, k, bot),
         Page::Sharing => rows(k, security_selects(s, k, bot, select_width(k), None)),
@@ -2150,7 +2154,9 @@ fn connector_catalog<'a>(s: &'a State, bot: &Value) -> Option<&'a Vec<Value>> {
 }
 
 struct ConnectorSelection<'a> {
-    available: Option<&'a Vec<Value>>,
+    failed: bool,
+    loading: bool,
+    mail_blocked: bool,
     known_ids: Vec<String>,
     chosen: Vec<String>,
     enabled: Vec<&'a Value>,
@@ -2193,16 +2199,24 @@ fn connector_selection<'a>(s: &'a State, bot: &Value) -> ConnectorSelection<'a> 
     });
     let mailbox_path = Resource::Mailboxes(id.into()).path();
     let boxes = s.panel_cache.get(&mailbox_path).and_then(Value::as_array);
+    let failed = s.bot_details.errors.contains_key(&mailbox_path)
+        || crate::model::team_connectors_for(bot)
+            .is_some_and(|path| s.bot_details.errors.contains_key(&path));
+    let loading = (team && available.is_none())
+        || (boxes.is_none() && s.bot_details.reading.contains(&mailbox_path));
+    let mail_blocked = s.team().is_some_and(|team| team["mail_allowed"] == false);
     let enabled_boxes = boxes
         .into_iter()
         .flatten()
-        .filter(|mailbox| mailbox["on"] == true)
+        .filter(|mailbox| !mail_blocked && mailbox["on"] == true)
         .count();
     let total_boxes = boxes.map_or(0, Vec::len);
     let enabled_count = enabled.len() + enabled_boxes;
     let total_count = enabled.len() + disabled.len() + total_boxes;
     ConnectorSelection {
-        available,
+        failed,
+        loading,
+        mail_blocked,
         known_ids,
         chosen,
         enabled,
@@ -2218,7 +2232,9 @@ fn connectors(s: &State, k: &Kit, bot: &Value, selection: ConnectorSelection<'_>
     let disabled = locked(s);
     let team = bot["team"].is_object();
     let ConnectorSelection {
-        available,
+        failed,
+        loading,
+        mail_blocked,
         known_ids,
         chosen,
         enabled: enabled_connectors,
@@ -2228,10 +2244,9 @@ fn connectors(s: &State, k: &Kit, bot: &Value, selection: ConnectorSelection<'_>
         total_count,
     } = selection;
     let mailbox_path = Resource::Mailboxes(id.clone()).path();
-    let mut header_end = row().gap(6.0).center_y().flex_wrap().min_w(0.0);
-    let mut has_header_end = false;
-    if total_count > 0 {
-        has_header_end = true;
+    let mut header_end = row().w_full().gap(6.0).center_y().flex_wrap().min_w(0.0);
+    let show_count = total_count > 0 && !loading && !failed;
+    if show_count {
         header_end = header_end.child(
             crate::view::badge::badge(
                 genmubot_client_core::i18n::t(
@@ -2249,20 +2264,23 @@ fn connectors(s: &State, k: &Kit, bot: &Value, selection: ConnectorSelection<'_>
         );
     }
     if !team {
-        has_header_end = true;
-        header_end = header_end.child(super::super::text_link(
-            k,
-            "bot-open-connections",
-            &tr("添加连接"),
-            |s| {
-                super::super::panels::close(s);
-                super::super::market::sheet::open(s, super::super::market::sheet::APPS);
-            },
-        ));
+        header_end = header_end
+            .child(el().grow(1.0))
+            .child(super::super::text_link(
+                k,
+                "bot-open-connections",
+                &tr("添加连接"),
+                |s| {
+                    super::super::panels::close(s);
+                    super::super::market::sheet::open(s, super::super::market::sheet::APPS);
+                },
+            ));
     }
-    let mut section = col().key("bot-connectors-card").w_full().gap(5.0).child(
-        super::super::panels::heading_with(k, "应用连接", has_header_end.then_some(header_end)),
-    );
+    let mut section = col()
+        .key("bot-connectors-card")
+        .w_full()
+        .gap(5.0)
+        .children((show_count || !team).then_some(header_end));
     if bot["project_tools_unavailable"] == true {
         section = section.child(
             muted(
@@ -2272,8 +2290,6 @@ fn connectors(s: &State, k: &Kit, bot: &Value, selection: ConnectorSelection<'_>
             .key("bot-project-tools-unavailable"),
         );
     }
-    let loading = boxes.is_none() && s.bot_details.reading.contains(&mailbox_path);
-    let mut pending = loading;
     if let Some(error) = error(s, &mailbox_path, k) {
         let bot = id.clone();
         section = section.child(error).child(
@@ -2281,7 +2297,7 @@ fn connectors(s: &State, k: &Kit, bot: &Value, selection: ConnectorSelection<'_>
                 k,
                 "bot-mailboxes-retry",
                 tr("重试"),
-                !s.ready || loading,
+                !s.ready || s.bot_details.reading.contains(&mailbox_path),
                 move |s| {
                     request(
                         s,
@@ -2292,33 +2308,29 @@ fn connectors(s: &State, k: &Kit, bot: &Value, selection: ConnectorSelection<'_>
             )
             .self_start(),
         );
-        pending = true;
     }
-    if let Some(path) = crate::model::team_connectors_for(bot) {
-        if let Some(error) = error(s, &path, k) {
-            section = section.child(error).child(
-                button(
-                    k,
-                    "bot-connectors-retry",
-                    tr("重试"),
-                    !s.ready,
-                    move |s| {
-                        s.bot_details.errors.remove(&path);
-                        s.dispatch(Action::ReadPanel(path.clone()));
-                    },
-                )
-                .self_start(),
-            );
-            pending = true;
-        } else if available.is_none() {
-            pending = true;
-            section = section.child(muted(tr("正在读取…"), k));
-        }
+    if let Some(path) = crate::model::team_connectors_for(bot)
+        && let Some(error) = error(s, &path, k)
+    {
+        section = section.child(error).child(
+            button(
+                k,
+                "bot-connectors-retry",
+                tr("重试"),
+                !s.ready,
+                move |s| {
+                    s.bot_details.errors.remove(&path);
+                    s.dispatch(Action::ReadPanel(path.clone()));
+                },
+            )
+            .self_start(),
+        );
+    }
+    if loading && !failed {
+        section = section.child(muted(tr("加载中"), k));
     }
     if total_count == 0 {
-        return if loading {
-            section.child(muted(tr("加载中"), k))
-        } else if pending {
+        return if loading || failed {
             section
         } else {
             section.child(super::super::empty_note(k, "还没有连接器"))
@@ -2334,6 +2346,8 @@ fn connectors(s: &State, k: &Kit, bot: &Value, selection: ConnectorSelection<'_>
         &disabled_connectors[..]
     };
     let mut items = Vec::new();
+    let known_ids = Rc::new(known_ids);
+    let chosen = Rc::new(chosen);
     for connector in enabled_connectors
         .into_iter()
         .chain(shown_disabled.iter().copied())
@@ -2361,7 +2375,7 @@ fn connectors(s: &State, k: &Kit, bot: &Value, selection: ConnectorSelection<'_>
             active,
             disabled,
             move |s| {
-                let mut next = initial.clone();
+                let mut next = initial.as_ref().clone();
                 if active {
                     next.retain(|id| id != &changed);
                 } else if !next.contains(&changed) {
@@ -2423,7 +2437,6 @@ fn connectors(s: &State, k: &Kit, bot: &Value, selection: ConnectorSelection<'_>
         .expanded(expanded);
         items.push(line("", k).child(more));
     }
-    let mail_blocked = s.team().is_some_and(|team| team["mail_allowed"] == false);
     for mailbox in boxes.into_iter().flatten() {
         let island = mailbox["island"].as_str().unwrap_or("").to_owned();
         let target = id.clone();
@@ -2436,7 +2449,7 @@ fn connectors(s: &State, k: &Kit, bot: &Value, selection: ConnectorSelection<'_>
             k,
             format!("bot-mailbox-{island}"),
             tr("允许使用邮箱"),
-            on,
+            on && !mail_blocked,
             disabled || mail_blocked,
             move |s| {
                 queue(
@@ -2627,11 +2640,10 @@ fn processes(s: &State, k: &Kit, bot: &str) -> Option<El> {
     if err.is_none() && items.is_none_or(Vec::is_empty) {
         return None;
     }
-    let mut section = col().w_full().gap(10.0).children(err);
+    let section = col().w_full().gap(10.0).children(err);
     if items.is_none_or(Vec::is_empty) {
         return Some(section);
     }
-    section = section.child(heading("还在后台运行", k));
     let mut entries = Vec::new();
     for process in items.into_iter().flatten() {
         let Some(pid) = process["pid"]
@@ -2650,7 +2662,11 @@ fn processes(s: &State, k: &Kit, bot: &str) -> Option<El> {
                 .py(6.0)
                 .center_y()
                 .gap(10.0)
-                .child(copy(process["command"].as_str().unwrap_or(""), k).grow(1.0))
+                .child(
+                    copy(process["command"].as_str().unwrap_or(""), k)
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
                 .child(button(
                     k,
                     format!("bot-process-stop-{pid}"),

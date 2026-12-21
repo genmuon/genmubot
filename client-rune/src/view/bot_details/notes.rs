@@ -25,13 +25,16 @@ pub(super) fn view(s: &State, k: &Kit, bot: &Value) -> El {
         .iter()
         .map(|(title, part)| {
             let path = format!("bots/{id}/{part}");
-            line(title, k).child(button(
-                k,
-                format!("bot-note-{part}-open"),
-                tr("打开"),
-                false,
-                move |s| crate::view::space::reveal(s, &path),
-            ))
+            line(title, k).child(
+                button(
+                    k,
+                    format!("bot-note-{part}-open"),
+                    tr("打开"),
+                    !s.ready,
+                    move |s| crate::view::space::reveal(s, &path),
+                )
+                .label(genmubot_client_core::i18n::t("打开 {0}", &[&tr(title)])),
+            )
         })
         .collect();
     if let Some(choice) = personality(s, k, bot, None) {
@@ -42,10 +45,12 @@ pub(super) fn view(s: &State, k: &Kit, bot: &Value) -> El {
         .gap(6.0)
         .child(rows(k, items))
         .children(market.then(|| muted(tr("市场 Bot 的人格由创作者维护"), k).wrap_anywhere()))
-        .child(muted(tr("点击「打开」可在资料空间中查看和编辑。"), k).wrap_anywhere())
 }
 
 pub(super) fn layers(s: &State, k: &Kit, bot: &Value) -> Vec<El> {
+    if !s.edits.contains_key(crate::view::SELECT_OPEN) {
+        return Vec::new();
+    }
     let mut layer = Vec::new();
     let _ = personality(s, k, bot, Some(&mut layer));
     layer
@@ -87,5 +92,5 @@ fn personality(s: &State, k: &Kit, bot: &Value, layer: Option<&mut Vec<El>>) -> 
         },
         layer,
     );
-    Some(line("性格", k).child(field))
+    Some(line("性格", k).child(el().max_w(168.0).min_w(0.0).child(field)))
 }

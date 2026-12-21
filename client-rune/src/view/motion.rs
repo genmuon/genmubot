@@ -993,7 +993,9 @@ mod tests {
         s.developer = true;
         let mut rt = Runtime::new(s, crate::view::view, (1380.0, 850.0), Env::new(false, 1.0));
         for (key, gone) in [
-            ("bot-tab-access", "chat-side-tabs"),
+            ("bot-side-settings", "chat-side-tabs"),
+            ("bot-tab-access", "bot-side-settings-home"),
+            ("chat-side-back", "chat-side-page"),
             ("chat-side-back", "chat-side-back"),
         ] {
             rt.frame(0.0);
