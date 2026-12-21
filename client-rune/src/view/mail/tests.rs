@@ -1215,6 +1215,37 @@ fn search_bar_submits_query_and_escape_or_clear_restores_folder() {
 }
 
 #[test]
+fn inbox_rows_follow_flag_changes_readiness_and_selection() {
+    let mut rt = runtime(docked_inbox());
+    rt.update(|s, _| s.ready = false);
+    rt.frame(0.);
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("mail-star-1") && e.disabled)
+    );
+    rt.update(|s, _| {
+        s.ready = true;
+        let b = s.mail.mailbox_mut().unwrap();
+        let key = b.key();
+        b.pages.get_mut(&key).unwrap().list[0].flagged = Some(true);
+        b.list_revision += 1;
+    });
+    rt.frame(0.);
+    click(&mut rt, "mail-star-1");
+    assert!(matches!(rt.state.mail.actions.pop_front(),
+        Some(MailAction::Mark { ids, flagged: Some(false), .. }) if ids == ["1"]));
+    rt.update(|s, _| {
+        s.mail.busy = false;
+        s.mail.mailbox_mut().unwrap().selecting = true;
+    });
+    rt.frame(0.);
+    assert!(rt.find("mail-star-1").is_none());
+    click(&mut rt, "mail-message-1");
+    assert!(rt.state.mail.mailbox().unwrap().selected.contains("1"));
+}
+
+#[test]
 fn star_toggle_on_row_and_letter_and_starred_filter() {
     let mut rt = runtime(docked_inbox());
     rt.frame(0.0);

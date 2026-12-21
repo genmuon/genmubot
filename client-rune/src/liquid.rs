@@ -10,7 +10,6 @@ use rune::{
     wgpu,
 };
 use rune_fx::{Fx, FxOptions, FxRenderer, FxSlot, LensParams, Shape};
-use std::collections::HashSet;
 
 mod backdrop;
 use backdrop::Backdrop;
@@ -370,11 +369,32 @@ pub struct Liquid {
 }
 
 impl Compositor<State> for Liquid {
+    // All custom passes are marked effects. Let Rune reuse undamaged pixels
+    // and scroll its copy ring when the window has no compositor markers.
+    fn draws_own(&self) -> bool {
+        false
+    }
+
     fn release_gpu(&mut self) {
         *self = Self::default();
     }
 
     fn render(&mut self, f: &mut Frame<'_, State>) {
+        let primary = matches!(f.rt.window_key(), None | Some("main"));
+        let marked = f.rt.core().paint.has_compositor_markers();
+        let mounted = if marked {
+            f.rt.instances.iter().filter(|i| is_slot(i)).count()
+        } else {
+            0
+        };
+        if primary && mounted == 0 {
+            f.rt.state.motion.retain_glass(|_| false);
+        }
+        if !marked {
+            self.release_gpu();
+            f.draw_ui();
+            return;
+        }
         let key = f.device_key();
         if self.device != Some(key) {
             self.fx = None;
@@ -385,7 +405,6 @@ impl Compositor<State> for Liquid {
             self.device = Some(key);
         }
         // A remote screen is painted only by its host, even with several widget windows.
-        let primary = matches!(f.rt.window_key(), None | Some("main"));
         let feed = if f
             .rt
             .state
@@ -404,27 +423,17 @@ impl Compositor<State> for Liquid {
         if !optical {
             self.page = None;
         }
-        let mounted: HashSet<u32> =
-            f.rt.instances
-                .iter()
-                .filter(|i| is_slot(i))
-                .map(|i| surface_id(mark_of(i)))
-                .collect();
-        if primary {
-            f.rt.state.motion.retain_glass(&mounted);
-        }
-        let raw_instances = paint::css_shadows(&f.rt.instances, &f.rt.marks);
+        let raw_instances = &f.rt.instances[..];
         let (device, queue, size) = (f.device, f.queue, f.size);
         let clear = f.rt.clear_color();
         // Nothing optical is allocated for a frame without a glass slot, but its page is still
         // kept: the glass that mounts next (the window after its start screen) fades in, inside
         // layers that see nothing of the page.
-        if mounted.is_empty() {
+        if mounted == 0 {
             self.fx = None;
             self.under = None;
             self.backdrop = None;
-            f.ui.prepare(device, queue, &mut f.rt.text.atlas, &raw_instances, size);
-            std::mem::drop(raw_instances);
+            f.ui.prepare(device, queue, &mut f.rt.text.atlas, raw_instances, size);
             let page = &mut self.page;
             f.ui.draw_with_backdrop(f.encoder, f.target, clear, &mut |phase, s| {
                 if s.mark == crate::video::MARK {
@@ -468,11 +477,11 @@ impl Compositor<State> for Liquid {
                 .map(|[a, b, _]| (a, b)),
             accent: kit.c.bg_accent,
         };
-        let mut instances = Vec::with_capacity(raw_instances.len() + mounted.len() * 12);
+        let mut instances = Vec::with_capacity(raw_instances.len() + mounted * 12);
         // Copy unchanged stretches together. The indices include all the fills inserted
         // before each backdrop stop, including the page probe under a fading layer.
-        let mut stops = Vec::new();
-        let mut slots = Vec::with_capacity(mounted.len());
+        let mut stops = Vec::with_capacity(mounted + 1);
+        let mut slots = Vec::with_capacity(mounted);
         let mut from = 0;
         let mut rail_edge = None;
         let mut tab: Option<Instance> = None;
@@ -501,9 +510,19 @@ impl Compositor<State> for Liquid {
             if slot.params[1] != KIND_EFFECT || mark_of(slot) & PREFIX == 0 {
                 continue;
             }
+            let begin = instances.len();
             instances.extend_from_slice(&raw_instances[from..=i]);
+            let insets = if mark_of(slot) != PAGE && raw_instances.len() == f.rt.marks.len() {
+                let end = raw_instances
+                    .get(i + 1)
+                    .is_some_and(|next| next.params[1] == rune::render::KIND_LAYER_END)
+                    && f.rt.marks.get(i + 1) == Some(&mark_of(slot));
+                paint::css_shadows(&mut instances[begin..], &f.rt.marks[from..=i], end)
+            } else {
+                0
+            };
             from = i + 1;
-            let at = (instances.len() - 1) as u32;
+            let at = (instances.len() - 1 - insets) as u32;
             stops.push(at);
             if mark_of(slot) == PAGE {
                 continue;
@@ -517,11 +536,19 @@ impl Compositor<State> for Liquid {
                     rail_edge = Some(slot.rect[0] + slot.rect[2]);
                 } else {
                     paint.over(slot, edge, opaque_fallback, &mut instances);
+                    if insets > 0 {
+                        instances[at as usize + 1..].rotate_left(insets);
+                    }
                 }
             }
         }
         instances.extend_from_slice(&raw_instances[from..]);
-        std::mem::drop(raw_instances);
+        // Only a hovered edge needs the membership check. Reuse the render slots.
+        if primary {
+            f.rt.state
+                .motion
+                .retain_glass(|id| slots.iter().any(|(_, i)| surface_id(mark_of(i)) == id));
+        }
         if !can_backdrop {
             self.under = None;
             self.backdrop = None;
@@ -676,9 +703,9 @@ impl Compositor<State> for Liquid {
                     // before the frame, so that is the previous frame's page. A fade already
                     // under way reads the copy kept from under it, which it is not part of.
                     let seen = if under_fresh {
-                        under.clone()
+                        under.as_ref()
                     } else {
-                        page.clone()
+                        page.as_ref()
                     };
                     let held = seen.filter(|v| {
                         s.in_layer
@@ -692,7 +719,7 @@ impl Compositor<State> for Liquid {
                         ready[k] = false;
                         return;
                     }
-                    if let Some(bd) = held.as_ref().or(s.backdrop) {
+                    if let Some(bd) = held.or(s.backdrop) {
                         fx.blur_backdrop(device, queue, enc, bd, k);
                         ready[k] = true;
                     } else {
@@ -818,5 +845,9 @@ mod memory_tests {
         assert!(liquid.under.is_some());
         render_once(&gpu, &mut liquid, page_without_glass);
         assert!(liquid.under.is_none());
+        assert!(liquid.fx.is_none() && liquid.page.is_none() && liquid.backdrop.is_none());
+        assert!(!liquid.draws_own());
+        render_once(&gpu, &mut liquid, page_with_settled_glass);
+        assert!(liquid.fx.is_some());
     }
 }

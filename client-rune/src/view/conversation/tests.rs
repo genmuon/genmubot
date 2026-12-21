@@ -2,6 +2,52 @@ use super::*;
 use serde_json::json;
 
 #[test]
+fn scrolling_long_history_reuses_the_window_and_keeps_the_viewport_filled() {
+    use rune::{Env, Runtime};
+
+    let mut s = State::default();
+    crate::fixtures::long_chat(&mut s);
+    let mut rt = Runtime::new(s, crate::fixtures::window, (1280.0, 800.0), Env::default());
+    rt.check_live_only(false);
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+
+    // Leave the bottom padding and the transition to reading history behind.
+    let (x, y) = rt.find("chat-scroll").unwrap();
+    let height = rt.state.composer_drag_scroll.chat_rect.get()[3];
+    let step = height / 12.0;
+    for _ in 0..12 {
+        rt.wheel(x, y, step);
+        rt.frame(1.0 / 120.0);
+    }
+    assert!(rt.state.chat_away);
+    let first = rt.state.chat_anchor.as_ref().unwrap().0.clone();
+    let before = rt.stats.commits;
+    let frames = 48;
+    for _ in 0..frames {
+        rt.wheel(x, y, step);
+        rt.frame(1.0 / 120.0);
+        let covered: f32 = rt
+            .elements()
+            .iter()
+            .filter(|e| {
+                e.key
+                    .as_deref()
+                    .is_some_and(|k| k.starts_with("message-fixture-"))
+            })
+            .map(|e| e.visible[3])
+            .sum();
+        assert!(covered >= height - 2.0, "rows cover {covered} of {height}");
+    }
+    let commits = rt.stats.commits - before;
+    assert!(commits * 3 < frames, "{commits} commits in {frames} frames");
+    let (last, _) = rt.state.chat_anchor.as_ref().unwrap();
+    assert_ne!(last, &first);
+    assert!(rt.find(last).is_some());
+}
+
+#[test]
 fn dev_context_path_formats_bot_and_optional_thread() {
     assert_eq!(dev_context_path("bot-1", None), "/bots/bot-1/dev-context");
     assert_eq!(

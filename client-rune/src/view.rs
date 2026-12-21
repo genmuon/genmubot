@@ -226,8 +226,8 @@ impl<K, V> BoundedCache<K, V> {
     }
 
     pub(in crate::view) fn clear(&mut self) {
-        self.entries.clear();
-        self.order.clear();
+        self.entries = Default::default();
+        self.order = Default::default();
         self.total_bytes = 0;
     }
 

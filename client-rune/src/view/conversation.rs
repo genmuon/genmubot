@@ -570,6 +570,14 @@ pub(super) fn chat(
         scroll = scroll.child(
             super::virtual_column()
                 .key("messages")
+                // Refill the bounded overscan in one pass while reading history.
+                // Pacing variable-height replies one row at a time forces repeated
+                // window commits. Keep the initial bottom-pinned mount budgeted.
+                .virtual_fill(if s.chat_away {
+                    rune::VirtualFill::Eager
+                } else {
+                    rune::VirtualFill::Budgeted
+                })
                 // A row anchor survives changes in earlier replies' heights.
                 .on_mount(|s: &mut State, tx| {
                     if let Some((row, at)) = s.chat_positions.remove(&s.draft_key())

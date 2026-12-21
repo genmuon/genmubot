@@ -107,6 +107,7 @@ fn close(state: &mut State, tx: &mut Tx) {
     controller::save_snapshot_if_ready(state);
     desktop::on_close(state, tx);
     release_window_caches(state);
+    tx.request_cold_trim();
     // Without a tray the last visible window is the way back into the workbench.
     #[cfg(any(target_os = "linux", feature = "fixtures"))]
     if (state.fixture || (cfg!(target_os = "linux") && state.bridge.is_some()))
