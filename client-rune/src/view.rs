@@ -2735,7 +2735,7 @@ fn menu_layer(
             reduced,
         ));
         if thread_select {
-            fit_select(surface.w(chat_side::width(s) - 32.0), key, size[1])
+            fit_select(surface.w(chat_side::thread_picker_width(s)), key, size[1])
         } else {
             surface.h(size[1]).anchored_fit(key, preferred, align, 6.0)
         }

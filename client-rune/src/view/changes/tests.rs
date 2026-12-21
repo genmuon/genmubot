@@ -1144,5 +1144,19 @@ fn system_origin_turns_show_snippets_and_jumped_latest_turn_stays_open_on_new_tu
     });
     rt.frame(0.0);
     assert!(rt.find("side-changes-r-1-src/lib.rs").is_some());
-    assert!(rt.find("side-changes-r-2-src/next.rs").is_some());
+    let row_key = "side-changes-r-2-src/next.rs";
+    assert!(rt.find(row_key).is_some());
+    let path = "client/views/conversation/long_directory_name/example_test.rs";
+    rt.update(|s, _| s.messages[2]["files"][0]["path"] = json!(path));
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    let key = format!("side-changes-r-2-{path}");
+    let row = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some(&key))
+        .unwrap();
+    assert_eq!(row.help.as_deref(), Some(path));
+    assert_eq!(row.rect[3], 24.0);
 }

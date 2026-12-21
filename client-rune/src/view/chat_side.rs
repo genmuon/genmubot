@@ -12,6 +12,8 @@ pub(super) mod recent;
 
 pub(super) const WIDTH: f32 = 280.0;
 const DEV_TAB_WIDTH: f32 = 460.0;
+const PANEL_PAD: f32 = 8.0;
+const BODY_PAD: f32 = 4.0;
 const MIN_WIDTH: f32 = 280.0;
 const MAX_WIDTH: f32 = 640.0;
 const MIN_HEIGHT: f32 = 240.0;
@@ -45,10 +47,9 @@ fn width_bounds(s: &State) -> (f32, f32) {
 fn is_wide_tab(s: &State) -> bool {
     use crate::model::ChatSideTab;
     match s.chat_side_tab {
-        ChatSideTab::Changes => can_show_changes(s),
         ChatSideTab::Terminal => can_show_terminal(s),
         ChatSideTab::Browser => s.virtual_browser_active(),
-        ChatSideTab::Overview | ChatSideTab::Context => false,
+        ChatSideTab::Overview | ChatSideTab::Context | ChatSideTab::Changes => false,
     }
 }
 
@@ -65,6 +66,10 @@ pub(super) fn width(s: &State) -> f32 {
     }
     let base = if wide { DEV_TAB_WIDTH } else { WIDTH };
     base.clamp(min_w, max_w)
+}
+
+pub(super) fn thread_picker_width(s: &State) -> f32 {
+    width(s) - 2.0 * (PANEL_PAD + BODY_PAD)
 }
 
 pub(crate) fn virtual_browser_bot_id(s: &State) -> Option<String> {
@@ -1384,54 +1389,22 @@ fn tab_keys(
     can_browser: bool,
 ) -> El {
     use crate::model::ChatSideTab;
+    const STRIP: &str = "chat-side-tabs";
     let tab = |tab: ChatSideTab, key: &str, name: &str, glyph: &'static rune::Icon| {
-        let chosen = active == tab;
-        let lifted = super::lens::lifted(key);
-        let button = super::tabs::held(
-            "chat-side-tabs",
+        super::tabs::scope(
+            k,
+            STRIP,
             key,
+            (name, name),
+            glyph,
+            true,
+            active == tab,
             false,
             move |s| open_tab(s, tab),
-            |choose| {
-                super::icon_key::round_icon_key(
-                    key,
-                    tr(name),
-                    glyph,
-                    28.0,
-                    k,
-                    if chosen || lifted {
-                        super::icon_key::Look::inline()
-                    } else {
-                        super::icon_key::Look::default()
-                    },
-                    choose,
-                )
-            },
-        );
-        let button = if chosen && !lifted {
-            button.paint_order(-1).child(super::motion::selection(
-                crate::theme::chosen(k, rune::el()),
-                "chat-side-tabs",
-                crate::theme::radius::PILL,
-            ))
-        } else {
-            button
-        };
-        button
-            .instant_changes()
-            .role("tab")
-            .checked(chosen)
-            .focus_selected(chosen)
-            .help(tr(name))
+        )
     };
-    row()
-        .key("chat-side-tabs")
-        .instant_changes()
-        .role("tablist")
-        .label(tr("工作台"))
-        .focus_group()
-        .gap(8.0)
-        .center_y()
+    super::tabs::choices(k, STRIP, "工作台")
+        .mr(BODY_PAD)
         .child(tab(
             ChatSideTab::Overview,
             "chat-side-tab-overview",
@@ -1766,7 +1739,7 @@ pub(super) fn panel(s: &State, k: &Kit, room: f32) -> El {
         .label(tr("这段对话"))
         .w(side_w)
         .min_h(0.0)
-        .padding(8.0)
+        .padding(PANEL_PAD)
         .gap(6.0)
         .child(header);
     let pulled = height(s, room);
@@ -1801,13 +1774,15 @@ pub(super) fn panel(s: &State, k: &Kit, room: f32) -> El {
             // As tall as what it holds, scrolling once that is more than the window has.
             let scroll = col()
                 .key("chat-side-scroll")
+                // Let the scrollbar use the panel inset, keeping the rows aligned with the tabs.
+                .mr(-super::parts::SCROLL_ROOM)
                 .shrink()
                 .min_h(0.0)
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })
                 .child(
-                    body.px(4.0)
+                    body.px(BODY_PAD)
                         .pb(12.0)
                         .transition(super::motion::page_enter(0.0, 6.0)),
                 );
@@ -1912,7 +1887,7 @@ mod tests {
         assert!(!crate::capabilities::chat_side_dev_tabs(&s));
 
         // Developer mode uses two-tier default widths when custom widths are 0:
-        // compact (280pt) for Overview/Context and wide (460pt) for Changes/Terminal/Browser.
+        // compact (280pt) for Overview/Context/Changes and wide (460pt) for Terminal/Browser.
         s.developer = true;
         s.chat_side_width = 0.0;
         s.chat_side_wide_width = 0.0;
@@ -1921,7 +1896,7 @@ mod tests {
         s.chat_side_tab = ChatSideTab::Context;
         assert_eq!(width(&s), 280.0);
         s.chat_side_tab = ChatSideTab::Changes;
-        assert_eq!(width(&s), 460.0);
+        assert_eq!(width(&s), 280.0);
         s.chat_side_tab = ChatSideTab::Terminal;
         assert_eq!(width(&s), 460.0);
 
@@ -1931,6 +1906,8 @@ mod tests {
         s.chat_side_tab = ChatSideTab::Overview;
         assert_eq!(width(&s), 320.0);
         s.chat_side_tab = ChatSideTab::Changes;
+        assert_eq!(width(&s), 320.0);
+        s.chat_side_tab = ChatSideTab::Terminal;
         assert_eq!(width(&s), 540.0);
         s.chat_side_wide_width = 900.0;
         assert_eq!(width(&s), 640.0);
@@ -2120,7 +2097,7 @@ mod tests {
     }
 
     #[test]
-    fn tab_switch_lands_instantly_and_uses_round_tab_keys() {
+    fn sidebar_tabs_slide_on_one_track_and_commit_on_release() {
         use rune::{Env, Runtime};
         let s = State {
             ready: true,
@@ -2196,6 +2173,7 @@ mod tests {
             selected: Some("b1".into()),
             chat_side: true,
             chat_side_tab: crate::model::ChatSideTab::Context,
+            virtual_browser: Some(json!({"active":true})),
             ..State::default()
         };
         let compacted_at = (chrono::Utc::now() - chrono::Duration::hours(2)).to_rfc3339();
@@ -2240,6 +2218,12 @@ mod tests {
             .find(|e| e.path.ends_with("chat-side-title"))
             .expect("chat-side-title rendered");
         assert_eq!(title_el.text.as_deref(), Some(tr("上下文").as_str()));
+        let [left, _, width, _] = rt.presented("chat-side-tabs").unwrap().0;
+        assert!(title_el.rect[0] + title_el.rect[2] <= left);
+        assert!(rt.find("chat-side-tab-browser").is_some());
+        assert!(rt.find("chat-side-tab-terminal").is_some());
+        assert!(rt.find("chat-side-tab-changes").is_some());
+        assert_eq!(width, 162.0, "five tabs on the compact track");
 
         // Multi-segment bar, breakdown rows, and compacted note render.
         assert!(rt.find("chat-side-context-bar").is_some());

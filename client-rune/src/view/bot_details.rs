@@ -1156,7 +1156,7 @@ fn identity_with(s: &State, k: &Kit, bot: &Value, show_settings_gear: bool) -> E
         super::round_icon_button_tx(
             "bot-side-settings",
             tr("Bot 设置"),
-            &super::icons::SLIDERS_HORIZONTAL,
+            &super::icons::GEAR,
             28.0,
             k,
             move |s, tx| open_side_settings(s, &gear_bot, tx),
@@ -1165,7 +1165,7 @@ fn identity_with(s: &State, k: &Kit, bot: &Value, show_settings_gear: bool) -> E
     });
     row()
         .w_full()
-        .px(4.)
+        .pl(4.)
         .py(2.)
         .center_y()
         .gap(4.)
