@@ -183,6 +183,15 @@ pub fn vault_tokens<'a>(values: impl Iterator<Item = &'a str>) -> Vec<String> {
                         .any(|template| template.sensitive(&key))
                     {
                         add(&mut tokens, &field);
+                        if let Ok(encoded) = serde_json::to_string(&field) {
+                            if let Some(escaped) =
+                                encoded.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+                            {
+                                if escaped != field {
+                                    add(&mut tokens, escaped);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -413,7 +422,9 @@ impl Item {
             if !vault_templates::valid(key, value) {
                 return Err(bad("保险箱项目字段格式无效"));
             }
-            if self.title == *value || (value.len() >= 8 && self.title.contains(value)) {
+            if template.sensitive(key)
+                && (self.title == *value || (value.len() >= 8 && self.title.contains(value)))
+            {
                 return Err(bad("请勿将私密字段填在项目名称里"));
             }
         }
@@ -1689,6 +1700,14 @@ async fn save_bot_item(
     let target = resolve_vault_target(&a, &headers, Some(&bot), true)?;
     let item = Item::parse_ordinary(&body)?;
     item.check_bot_template()?;
+    if item
+        .key_title()
+        .is_some_and(|title| !valid_key_name(title.trim()))
+    {
+        return Err(bad(
+            "密钥名须以字母或下划线开头，最多 64 个字母、数字、下划线、点或连字符",
+        ));
+    }
     mutate_vault(a, target, &raw_id, true, move |vault, scope, id| {
         vault.check_key_name(scope, id, &item)?;
         vault.put(scope, id, item, |_, _| Ok(()))
@@ -2127,6 +2146,47 @@ mod tests {
         let plain = Item::secret("MAIL", VALUE);
         assert!(parse(&body).checked(Some(&plain)).is_err());
         assert!(plain.checked(Some(&saved)).is_err());
+
+        // Non-sensitive fields such as email address, host, or database name are valid item titles
+        // in personal/shared vaults, while sensitive fields remain blocked from appearing in titles.
+        let mail_named_by_address = parse(&json!({
+            "kind":"key","title":"owner@example.invalid","template":"imap",
+            "fields":{"address":"owner@example.invalid","password":VALUE,"in_host":"imap.example.invalid"}
+        }));
+        assert!(mail_named_by_address.checked(None).is_ok());
+
+        let db_named_by_db = parse(&json!({
+            "kind":"key","title":"analytics_production","template":"database",
+            "fields":{"host":"db.example.invalid","port":"5432","database":"analytics_production","username":"app","password":VALUE}
+        }));
+        assert!(db_named_by_db.checked(None).is_ok());
+
+        // Invalid base_url or host:port inside host field must be rejected, while JSON-escaped secrets are redacted.
+        assert!(parse(&json!({
+            "kind":"key","title":"BAD_API","template":"api",
+            "fields":{"base_url":"not-a-url","api_key":VALUE}
+        }))
+        .checked(None)
+        .is_err());
+        assert!(parse(&json!({
+            "kind":"key","title":"BAD_HOST","template":"imap",
+            "fields":{"address":"owner@example.invalid","password":VALUE,"in_host":"imap.example.invalid:993"}
+        })).checked(None).is_err());
+
+        let quoted_secret = "syn\"thetic\\secret";
+        let staged = staged_value(
+            parse(&json!({
+                "kind":"key","title":"DB","template":"database",
+                "fields":{"host":"db.example.invalid","port":"5432","database":"app","username":"u","password":quoted_secret}
+            }))
+            .checked(None)
+            .unwrap()
+            .ordinary_secret()
+            .unwrap(),
+        );
+        let redactions = vault_tokens([staged.as_str()].into_iter());
+        assert!(redactions.iter().any(|t| t == quoted_secret));
+        assert!(redactions.iter().any(|t| t == r#"syn\"thetic\\secret"#));
         #[cfg(unix)]
         {
             let ssh = Item::deployment_key("MAIL", VALUE, vec![]);

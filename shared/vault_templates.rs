@@ -151,8 +151,21 @@ pub fn valid(key: &str, value: &str) -> bool {
             value.contains("-----BEGIN PRIVATE KEY-----")
                 && value.contains("-----END PRIVATE KEY-----")
         }
+        "base_url" => {
+            !value.chars().any(char::is_whitespace)
+                && (value.starts_with("https://") || value.starts_with("http://"))
+                && value
+                    .split_once("://")
+                    .is_some_and(|(_, rest)| !rest.is_empty() && !rest.starts_with('/'))
+        }
         "in_host" | "out_host" | "host" => {
-            !value.contains('/') && !value.chars().any(char::is_whitespace)
+            !value.contains('/')
+                && !value.chars().any(char::is_whitespace)
+                && if value.starts_with('[') {
+                    value.ends_with(']') && value[1..value.len() - 1].contains(':')
+                } else {
+                    !value.contains(':')
+                }
         }
         _ => !value.contains(['\n', '\r']),
     }
