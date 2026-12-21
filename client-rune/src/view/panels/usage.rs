@@ -277,7 +277,7 @@ pub(crate) fn storage_shown(s: &State) -> bool {
         .is_some_and(|team| team["user"] != "owner" || team["guest"] == true)
 }
 
-/// The two pages share the title row on every surface. Members have usage only.
+/// Usage sheets show both tabs. The widget uses a single switch in its header.
 pub(crate) fn page_tabs<H: Host>(h: &H, k: &Kit, width: f32) -> Option<El> {
     use crate::view::{icons, tabs};
     let s = h.usage_state();

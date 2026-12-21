@@ -159,19 +159,11 @@ fn computer_key(s: &State, k: &Kit, name: Option<String>, width: f32) -> Option<
 }
 
 pub(in crate::view) fn widget(s: &State, k: &Kit, [width, _]: [f32; 2]) -> El {
-    let header = row()
-        .key("usage-widget-header")
-        .w_full()
-        .min_h(36.)
-        .center_y()
-        .gap(2.)
-        .pl(12.)
-        .pr(6.)
-        .pt(6.)
-        .pb(4.)
+    let storage = storage_shown(s) && s.usage.storage;
+    let header = island_dock::header("usage-widget-header")
         .children(island_dock::heading_mark(s, k, USAGE))
         .child(
-            text(tr("用量"))
+            text(tr(if storage { "存储" } else { "用量" }))
                 .role("heading")
                 .font(font(k, 15., 600.))
                 .color(k.c.text_base)
@@ -181,21 +173,22 @@ pub(in crate::view) fn widget(s: &State, k: &Kit, [width, _]: [f32; 2]) -> El {
                 .truncate(),
         )
         .children(scan_status(s, k, true))
-        .children(page_tabs(s, k, width));
-    let header = if island_dock::detached(s, USAGE) {
-        header.children(island_dock::desktop_keys(k, USAGE, "usage-minimize", 28.))
-    } else {
-        header
-            .child(island_dock::more_key(k, USAGE, 28., false))
-            .child(icon_button(
-                "usage-minimize",
-                tr("最小化"),
-                &icons::MINIMIZE2,
-                28.,
+        .children(storage_shown(s).then(|| {
+            let (key, label, icon) = if storage {
+                ("usage-page-usage", "用量", &icons::CHART_COLUMN)
+            } else {
+                ("usage-page-storage", "存储", &icons::PIE_CHART)
+            };
+            icon_button(
+                key,
+                tr(label),
+                icon,
+                island_dock::key_size(s, USAGE),
                 k,
-                |s| island_dock::minimize(s, USAGE),
-            ))
-    };
+                move |s| s.show_usage_storage(!storage),
+            )
+        }));
+    let header = island_dock::header_actions(s, k, USAGE, header, "usage-minimize", |_| {});
     let inner = (width - 24.).max(1.);
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     let (board, computer) = {
@@ -226,7 +219,7 @@ pub(in crate::view) fn widget(s: &State, k: &Kit, [width, _]: [f32; 2]) -> El {
         .h_full()
         .min_h(0.)
         .w_full()
-        .child(island_dock::drag_header(s, header, USAGE))
+        .child(header)
         // The body already reserves 12pt on both sides. Extra scrollbar padding would
         // silently take another 8pt from the plot after its labels and tip were positioned.
         .child(parts::bare_scrollbar(k, scroll))

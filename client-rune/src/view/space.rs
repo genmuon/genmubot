@@ -308,11 +308,6 @@ impl SpaceState {
         self.inside().is_none() && matches!(self.listings.get(self.folder()), Some(Ok((_, true))))
     }
 
-    fn show_recent(&self) -> bool {
-        self.inside()
-            .map_or_else(|| self.trail.is_empty(), |item| item["kind"] == "recent")
-    }
-
     #[cfg(test)]
     pub(crate) fn going(&self) -> Option<&str> {
         self.going.as_deref()
@@ -1783,16 +1778,7 @@ fn press(s: &mut State, item: &Value) {
             s.space.trash = None;
             s.space.shown = Some(normalized);
         }
-        "recent" => {
-            s.space.exit_selection();
-            s.space.recent = None;
-            s.space.shown = Some(serde_json::json!({
-                "path": "recent",
-                "name": "最近成果与修改",
-                "kind": "recent",
-                "fixed": true,
-            }));
-        }
+        "recent" => open_recent(s),
         // The phone has no web view: the file's name and size instead.
         _ if cfg!(any(target_os = "ios", target_os = "android")) || s.fixture => {
             s.space.shown = Some(normalized)
@@ -1917,28 +1903,20 @@ fn toggle_search(s: &mut State) {
     };
 }
 
-fn toggle_recent(s: &mut State) {
+fn open_recent(s: &mut State) {
     s.space.close_menus();
     s.space.exit_selection();
     s.space.error = None;
     s.space.search = None;
     s.space.found = None;
     s.space.asked = None;
-    if s.space
-        .shown
-        .as_ref()
-        .is_some_and(|item| item["kind"] == "recent")
-    {
-        s.space.shown = None;
-    } else {
-        s.space.recent = None;
-        s.space.shown = Some(serde_json::json!({
-            "path": "recent",
-            "name": "最近成果与修改",
-            "kind": "recent",
-            "fixed": true,
-        }));
-    }
+    s.space.recent = None;
+    s.space.shown = Some(serde_json::json!({
+        "path": "recent",
+        "name": "最近成果与修改",
+        "kind": "recent",
+        "fixed": true,
+    }));
 }
 
 fn find(s: &mut State) {
@@ -1965,12 +1943,28 @@ fn open_add(s: &mut State) {
     s.menu_at = None;
 }
 
-pub(super) fn desktop_menu(s: &State) -> super::menu::Menu {
+fn show_recent(s: &State) -> bool {
+    let space = &s.space;
+    // Keep the phone's only menu item and its anchor until the open menu closes.
+    let open =
+        super::island_dock::narrow(s) && super::island_dock::menu_widget(s) == Some(BOOKMARK);
+    space.inside().is_none()
+        && space.trail.is_empty()
+        && (open
+            || space.search.is_some()
+            || !matches!(space.listings.get(""), Some(Ok((items, _))) if !items.is_empty() || space.company == Some(true)))
+}
+
+pub(super) fn has_header_actions(s: &State) -> bool {
+    show_recent(s) || s.space.can_add()
+}
+
+pub(super) fn header_menu(s: &State) -> super::menu::Menu {
     let mut menu = super::menu::Menu::new(200.);
-    if s.space.show_recent() {
+    if show_recent(s) {
         menu = menu.item("space-recent", tr("最近"), |s| {
             super::panels::close(s);
-            toggle_recent(s);
+            open_recent(s);
         });
     }
     if s.space.can_add() {
@@ -1979,6 +1973,7 @@ pub(super) fn desktop_menu(s: &State) -> super::menu::Menu {
                 super::panels::close(s);
                 open_add(s);
             })
+            .trailing(&icons::CHEVRON_RIGHT)
             .disabled(!s.ready || s.space.busy());
     }
     menu
@@ -1986,7 +1981,6 @@ pub(super) fn desktop_menu(s: &State) -> super::menu::Menu {
 
 pub(super) fn pane(s: &State, k: &Kit) -> El {
     let space = &s.space;
-    let desktop = super::island_dock::detached(s, BOOKMARK);
     let inside = space.inside();
     let writable = space.can_add();
     let deep = inside.is_some() || !space.trail.is_empty();
@@ -1998,7 +1992,7 @@ pub(super) fn pane(s: &State, k: &Kit) -> El {
             .last()
             .map_or_else(|| tr("资料空间"), |(_, name)| name.clone()),
     };
-    let mut header = header("space-header");
+    let mut header = super::island_dock::header("space-header");
     if inside.is_none() && !deep {
         header = header.children(super::island_dock::heading_mark(s, k, BOOKMARK));
     }
@@ -2020,63 +2014,20 @@ pub(super) fn pane(s: &State, k: &Kit) -> El {
         } else {
             heading(k, "space-title", name, deep)
         })
-        .children((!desktop && space.show_recent()).then(|| {
-            icon_button(
-                "space-recent",
-                tr("最近"),
-                &icons::CLOCK,
-                28.0,
-                k,
-                toggle_recent,
-            )
-        }))
         .children(inside.is_none().then(|| {
             icon_button(
                 "space-search",
                 tr("搜索"),
                 &icons::SEARCH,
-                28.0,
+                super::island_dock::key_size(s, BOOKMARK),
                 k,
                 toggle_search,
             )
-        }))
-        .children((!desktop && writable).then(|| {
-            s.motion.mark_mounted_anchor(ADD);
-            icon_button_off(
-                ADD,
-                tr("新建"),
-                &icons::PLUS,
-                28.0,
-                k,
-                !s.ready || space.busy(),
-                open_add,
-            )
         }));
-    let header = if desktop {
-        header.children(super::island_dock::desktop_keys(
-            k,
-            BOOKMARK,
-            "space-minimize",
-            28.0,
-        ))
-    } else {
-        header
-            .on_secondary_press(|s: &mut State, at, _| {
-                super::island_dock::open_header_menu(s, BOOKMARK);
-                s.menu_at = Some([at.x, at.y]);
-            })
-            .child(icon_button(
-                "space-minimize",
-                tr("最小化"),
-                &icons::MINIMIZE2,
-                28.0,
-                k,
-                |s| {
-                    s.space.exit_selection();
-                    super::island_dock::minimize(s, BOOKMARK);
-                },
-            ))
-    };
+    let header =
+        super::island_dock::header_actions(s, k, BOOKMARK, header, "space-minimize", |s| {
+            s.space.exit_selection()
+        });
     let mut body = col()
         .key("space-body")
         .w_full()
@@ -2103,7 +2054,7 @@ pub(super) fn pane(s: &State, k: &Kit) -> El {
         .h_full()
         .min_h(0.0)
         .w_full()
-        .child(super::island_dock::drag_header(s, header, BOOKMARK));
+        .child(header);
     if writable {
         let folder = space.folder().to_owned();
         pane = pane.on_drop_files(move |s: &mut State, files, _| {
@@ -2241,19 +2192,6 @@ pub(crate) fn card(s: &State, k: &Kit) -> El {
 }
 
 /// A widget panel's header: 36 high, padded 6 6 4 12, keys 2 apart.
-fn header(key: &str) -> El {
-    row()
-        .key(key)
-        .w_full()
-        .min_h(36.0)
-        .center_y()
-        .gap(2.0)
-        .pl(12.0)
-        .pr(6.0)
-        .pt(6.0)
-        .pb(4.0)
-}
-
 fn heading(k: &Kit, key: &str, name: String, after_key: bool) -> El {
     text(name)
         .key(key)
@@ -2268,8 +2206,7 @@ fn heading(k: &Kit, key: &str, name: String, after_key: bool) -> El {
 }
 
 /// The title as a path, as Windows 11's settings write theirs: the folder above in the muted
-/// ink, a chevron, this folder. Folders further up are behind a … key with no chevron of its
-/// own: the pane is narrow, and the line never wraps.
+/// ink, a chevron, this folder. Keep the bookmark or ancestor key at the start of the path.
 fn crumbs(s: &State, k: &Kit, name: String) -> El {
     let depth = s.space.trail.len();
     let font = crate::theme::font(k, 15.0, 600.0);
@@ -2310,7 +2247,7 @@ fn crumbs(s: &State, k: &Kit, name: String) -> El {
     if depth > 1 {
         s.motion.mark_mounted_anchor(CRUMBS);
         path = path.child(
-            crumb(CRUMBS, tr("上一级"), rune::icon(&icons::DOTS, 16.0))
+            crumb(CRUMBS, tr("上一级"), rune::icon(&icons::ARROW_UP, 16.0))
                 .on_press(|s: &mut State| {
                     s.space.close_menus();
                     s.panel = Some(CRUMBS.into());
@@ -2321,6 +2258,15 @@ fn crumbs(s: &State, k: &Kit, name: String) -> El {
                     tx.live_only();
                 }),
         );
+    } else {
+        path = path.children(valid_link_path(s.space.folder()).map(|path| {
+            super::island_dock::glance::pin_button(
+                s,
+                k,
+                "space-bookmark-folder",
+                super::island_dock::glance::Destination::Folder { path },
+            )
+        }));
     }
     path.child(
         crumb(
@@ -2353,18 +2299,6 @@ fn crumbs(s: &State, k: &Kit, name: String) -> El {
             .ml(4.0)
             .truncate()
             .min_w(48.0),
-    )
-    .children(
-        valid_link_path(s.space.folder())
-            .filter(|_| depth <= 1)
-            .map(|path| {
-                super::island_dock::glance::pin_button(
-                    s,
-                    k,
-                    "space-bookmark-folder",
-                    super::island_dock::glance::Destination::Folder { path },
-                )
-            }),
     )
 }
 
@@ -3245,10 +3179,10 @@ fn open_menu(s: &mut State, item: &Value, at: Option<rune::PointerPress>) {
 }
 
 pub(super) fn menu_anchor(s: &State, panel: &str) -> Option<String> {
-    if panel == ADD && super::island_dock::detached(s, BOOKMARK) {
-        return Some(format!("island-more-{BOOKMARK}"));
+    if panel == ADD {
+        return Some(super::island_dock::more_anchor(BOOKMARK));
     }
-    if matches!(panel, ADD | CRUMBS) {
+    if panel == CRUMBS {
         return Some(panel.to_owned());
     }
     let path = s.space.menu.as_ref()?["path"].as_str()?;

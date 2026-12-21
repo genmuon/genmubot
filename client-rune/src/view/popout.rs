@@ -360,7 +360,7 @@ pub(super) fn menu_pane(s: &State) -> Option<&str> {
         Some(connector_widget::MENU | connector_widget::TEAM_MENU) => {
             connector_widget::menu_widget(s)
         }
-        Some("bot-add" | "bot-menu") => Some(island_dock::BOT),
+        Some("bot-menu") => Some(island_dock::BOT),
         Some(space::ADD | space::CRUMBS | space::MENU) => Some(space::BOOKMARK),
         Some(mail::FOLDERS_MENU) => s.mail.current.as_deref(),
         Some(context_menu::PANEL) => match &s.context_menu {
@@ -481,8 +481,7 @@ pub(super) fn sheet_panel(s: &State) -> Option<&str> {
         context_menu::PANEL | connector_widget::pull::BOT_MENU => s.menu_over.as_deref(),
         "bot-menu" if !s.bot_menu.deleting => None,
         "message-tools" if !s.message_menu.as_ref().is_some_and(|m| m.confirm_delete) => None,
-        "bot-add"
-        | sidebar::OWNER_MENU
+        sidebar::OWNER_MENU
         | "composer-tools"
         | super::repositories::PICKER
         | "composer-model"

@@ -953,7 +953,7 @@ fn the_github_widget_keeps_its_repository_choices_in_a_menu_off_the_page() {
     assert_eq!(rt.state.repositories.chosen.len(), 2);
     rt.upd(|s| s.panel = None);
     assert!(rt.no(last) && rt.no("choose-repositories"));
-    rt.tap_key("island-repositories-gh");
+    rt.clicks(&["island-more-gh", "island-repositories-gh"]);
     assert_eq!(rt.panel(), Some(menu));
 }
 
@@ -987,7 +987,11 @@ fn github_widget_can_pick_and_filter_the_last_of_a_thousand_repositories() {
     s.boot = json!({"connectors":[{"id":"github","status":"connected"}]});
     s.islands = vec![json!({"id":"gh","kind":"github","name":"GitHub"})];
     let mut rt = runtime(s, (1180.0, 800.0));
-    rt.clicks(&["island-bookmark-gh", "island-repositories-gh"]);
+    rt.clicks(&[
+        "island-bookmark-gh",
+        "island-more-gh",
+        "island-repositories-gh",
+    ]);
     assert_eq!(rt.panel(), Some(super::connector_widget::MENU));
     let path = "/project-updates/repositories";
     assert_eq!(reads(&rt).iter().filter(|p| *p == path).count(), 1);
@@ -1041,7 +1045,11 @@ fn the_github_menu_slider_sets_how_many_prs_each_repository_reads() {
     s.repositories.chosen = vec!["org/a".into()];
     s.put("/project-updates/repositories", json!([{"name":"org/a"}]));
     let mut rt = runtime(s, (1180.0, 800.0));
-    rt.clicks(&["island-bookmark-gh", "island-repositories-gh"]);
+    rt.clicks(&[
+        "island-bookmark-gh",
+        "island-more-gh",
+        "island-repositories-gh",
+    ]);
     settle_rt(&mut rt);
     rt.clear();
     // Above the list; dragging only moves the key, letting go at the far left reads one each.
@@ -1860,7 +1868,7 @@ fn the_github_widget_carries_project_updates_and_keeps_four_authorized_repositor
             {"name":"org/../invalid"}
         ])),
     );
-    rt.tap_key("island-repositories-gh");
+    rt.clicks(&["island-more-gh", "island-repositories-gh"]);
     assert!(rt.no("repository-org/../invalid"));
     for key in ["a", "b", "c", "d", "e", "f", "g", "h", "i"] {
         rt.tap_key(&format!("repository-org/{key}"));

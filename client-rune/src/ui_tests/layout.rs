@@ -1225,7 +1225,7 @@ fn bot_context_menu_uses_the_click_and_its_submenu_follows_the_visible_row() {
 #[test]
 fn dropdowns_follow_the_live_control_without_a_cached_rectangle() {
     for zoom in [100., 130.] {
-        for button in ["new-bot", "settings-entry", "composer-plus"] {
+        for button in ["island-more-bots", "settings-entry", "composer-plus"] {
             let mut rt = open_rt((1450., 960.), |s| s.ui_size = zoom);
             let anchor = if button == "composer-plus" {
                 "composer"

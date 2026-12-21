@@ -326,6 +326,7 @@ fn notes_opens_existing_agents_md_without_creating_a_copy_even_with_empty_cache(
             .listings
             .insert("mine".into(), Ok((Vec::new(), true)));
     });
+    tap(&mut rt, "island-more-space");
     tap(&mut rt, ADD);
     tap(&mut rt, "space-new-notes");
     let Some(Action::Space(request)) = rt.state.actions.pop() else {
@@ -930,7 +931,7 @@ fn detached_space_menus_use_window_local_coordinates() {
     rt.frame(0.0);
     rt.update(|s, tx| {
         fixture(s, "mine");
-        assert_eq!(menu_anchor(s, ADD).as_deref(), Some(ADD));
+        assert_eq!(menu_anchor(s, ADD).as_deref(), Some("island-more-space"));
         crate::view::island_dock::fixture_detach(s, BOOKMARK, tx);
     });
     rt.frame(0.0);
@@ -954,18 +955,52 @@ fn detached_space_menus_use_window_local_coordinates() {
 }
 
 #[test]
+fn the_phone_recent_menu_stays_anchored_when_the_root_arrives() {
+    let mut rt = shelf((390.0, 844.0));
+    rt.update(|s, _| {
+        fixture(s, "");
+        s.space.listings.remove("");
+    });
+    rt.frame(0.0);
+    tap(&mut rt, "island-more-space");
+    assert!(rt.find("space-recent").is_some());
+    rt.update(|s, _| {
+        s.space.listings.insert(
+            String::new(),
+            Ok((
+                vec![json!({"path":"mine","kind":"folder","name":"Mine"})],
+                false,
+            )),
+        );
+    });
+    rt.frame(0.0);
+    assert!(rt.find("island-more-space").is_some());
+    tap(&mut rt, "space-recent");
+    assert_eq!(rt.state.space_shown().as_deref(), Some("recent"));
+    assert!(rt.find("island-more-space").is_none());
+}
+
+#[test]
 fn the_bookmark_walks_into_folders_opens_a_page_with_the_server_and_leaves_it() {
     let mut rt = shelf((1180.0, 800.0));
     rt.update(|s, _| fixture(s, ""));
     rt.frame(0.0);
     assert!(rt.find("space-pane").is_some());
     // The top is the server's categories: nothing to add, rename or delete there.
+    tap(&mut rt, "island-more-space");
     assert!(rt.find(ADD).is_none());
+    assert!(rt.find("space-recent").is_none());
+    tap(&mut rt, "island-more-space");
     right_click(&mut rt, "space-item-mine");
     assert_ne!(rt.state.panel.as_deref(), Some(MENU));
     tap(&mut rt, "space-item-mine");
     assert_eq!(rt.state.space.folder(), "mine");
+    let bookmark = rt.presented("space-bookmark-folder").unwrap().0;
+    let parent = rt.presented("space-back").unwrap().0;
+    assert!(bookmark[0] + bookmark[2] <= parent[0]);
+    tap(&mut rt, "island-more-space");
     assert!(rt.find(ADD).is_some());
+    tap(&mut rt, "island-more-space");
     tap(&mut rt, "space-item-mine/周报.md");
     assert_eq!(rt.state.space_shown().as_deref(), Some("mine/周报.md"));
     // The page opens in a card over the window; the pane stays on its folder.
@@ -1005,6 +1040,7 @@ fn new_rename_and_delete_go_to_the_server_and_delete_asks_first() {
     let mut rt = shelf((1180.0, 800.0));
     rt.update(|s, _| fixture(s, "mine"));
     rt.frame(0.0);
+    tap(&mut rt, "island-more-space");
     tap(&mut rt, ADD);
     tap(&mut rt, "space-new-table");
     assert_eq!(
@@ -2311,11 +2347,11 @@ fn recent_view_loads_renders_sources_opens_items_and_exposes_menu() {
         s.space.company = Some(true);
     });
     rt.frame(0.0);
-    assert!(rt.find("space-recent").is_some());
+    assert!(rt.find("space-recent").is_none());
     assert!(rt.find("space-item-recent").is_some());
 
-    // Toggle recent view from top toolbar and verify Op::Recent is queued when not in fixture mode.
-    tap(&mut rt, "space-recent");
+    // Open the Recent row and verify Op::Recent is queued when not in fixture mode.
+    tap(&mut rt, "space-item-recent");
     assert_eq!(rt.state.space_shown().as_deref(), Some("recent"));
     rt.update(|s, tx| {
         s.fixture = false;

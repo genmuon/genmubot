@@ -631,16 +631,8 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
     let header_switcher = (narrow && !cfg!(any(target_os = "macos", windows)))
         .then(|| s.hooks.navigation().team_switcher_trigger(s, k, true))
         .flatten();
-    let key_size = 32.0;
-    let head = row()
-        .key("bot-panel-header")
-        .min_h(36.0)
-        .pl(12.0)
-        .pr(6.0)
-        .pt(6.0)
-        .pb(12.0)
-        .gap(8.0)
-        .center_y()
+    let key_size = island_dock::key_size(s, BOT);
+    let head = island_dock::header("bot-panel-header")
         .child(
             row()
                 .grow(1.0)
@@ -649,7 +641,8 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
                 .gap(8.0)
                 .child(
                     text("Bot")
-                        .font(crate::theme::title_font(s, k))
+                        .role("heading")
+                        .font(crate::theme::font(k, 15., 600.))
                         .color(k.c.text_base),
                 )
                 .children(header_switcher),
@@ -667,47 +660,8 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
             )
             .size(key_size, key_size),
         );
-    let head = head.children((!desktop).then(|| {
-        s.motion.mark_mounted_anchor("new-bot");
-        icon_button("new-bot", tr("新建"), &icons::PLUS, key_size, k, |s| {
-            s.menu_at = None;
-            open_panel(s, "bot-add", None)
-        })
-        .size(key_size, key_size)
-        .label(tr("新建"))
-    }));
-    let head = if narrow {
-        head
-    } else if desktop {
-        head.children(island_dock::desktop_keys(
-            k,
-            BOT,
-            "sidebar-minimize",
-            key_size,
-        ))
-    } else {
-        head.on_secondary_press(|s: &mut State, at, _| {
-            island_dock::open_header_menu(s, BOT);
-            s.menu_at = Some([at.x, at.y]);
-        })
-        .child(
-            icon_button(
-                "sidebar-minimize",
-                tr("最小化"),
-                &icons::MINIMIZE2,
-                key_size,
-                k,
-                |s| island_dock::minimize(s, BOT),
-            )
-            .size(key_size, key_size)
-            .label(tr("最小化 Bot 面板")),
-        )
-    };
-    let mut bot_panel = col()
-        .key("bot-panel")
-        .grow(1.0)
-        .min_h(0.0)
-        .child(island_dock::drag_header(s, head, BOT));
+    let head = island_dock::header_actions(s, k, BOT, head, "sidebar-minimize", |_| {});
+    let mut bot_panel = col().key("bot-panel").grow(1.0).min_h(0.0).child(head);
     if narrow
         && s.selected.is_none()
         && let Some(error) = &s.error

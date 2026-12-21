@@ -2483,7 +2483,6 @@ fn menu_layer(
             let (list, label) = nav.extension_menu(s, k, kind, menu)?;
             (list, nav.extension_menu_trigger(s, kind, menu), label)
         }
-        "bot-add" => (sidebar::add_menu(s), Some("new-bot".to_owned()), "新建"),
         sidebar::OWNER_MENU => (
             sidebar::owner_menu(s, k),
             Some("settings-entry".to_owned()),
@@ -2695,18 +2694,20 @@ fn menu_layer(
         let [x, y, w, h] = menu::sheet_frame(size, view);
         surface.absolute(x, y).size(w, h).transition(sheet_motion())
     } else if let Some(key) = named {
-        let end = ext_menu.is_some_and(|(kind, _)| {
-            kind != crate::hooks::ExtensionMenuKind::TeamSwitcher || cfg!(windows)
-        }) || matches!(
-            panel,
-            "composer-model"
-                | "composer-speed"
-                | bot_details::APPROVAL_MENU
-                | conversation::MORE_MENU
-                | conversation::CONTEXT_MENU
-                | conversation::ROOM_MODE_MENU
-                | conversation::ROOM_SUMMARIZE_MENU
-        );
+        let end = key.starts_with("island-more-")
+            || ext_menu.is_some_and(|(kind, _)| {
+                kind != crate::hooks::ExtensionMenuKind::TeamSwitcher || cfg!(windows)
+            })
+            || matches!(
+                panel,
+                "composer-model"
+                    | "composer-speed"
+                    | bot_details::APPROVAL_MENU
+                    | conversation::MORE_MENU
+                    | conversation::CONTEXT_MENU
+                    | conversation::ROOM_MODE_MENU
+                    | conversation::ROOM_SUMMARIZE_MENU
+            );
         let align = if end {
             rune::Align::End
         } else {

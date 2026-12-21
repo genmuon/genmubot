@@ -744,36 +744,6 @@ fn change_mode(s: &mut State, id: &str, mode: Mode, tx: &mut Tx) {
     s.island_dock.layouts_revision = s.island_dock.layouts_revision.wrapping_add(1);
 }
 
-pub(in crate::view) fn desktop_keys(
-    k: &Kit,
-    id: &str,
-    key: impl Into<String>,
-    size: f32,
-) -> [El; 3] {
-    use super::super::icon_key::icon_key_tx;
-    [
-        more_key(k, id, size, false),
-        icon_key_tx(
-            format!("island-dock-{id}"),
-            tr("放回侧边栏"),
-            &icons::LOG_OUT,
-            size,
-            k,
-            Default::default(),
-            dock_current,
-        ),
-        icon_key_tx(
-            key,
-            tr("最小化"),
-            &icons::MINIMIZE2,
-            size,
-            k,
-            Default::default(),
-            shrink,
-        ),
-    ]
-}
-
 pub(super) fn dock_current(s: &mut State, tx: &mut Tx) {
     if let Some(id) = current(s, tx.window_key()).cloned() {
         dock(s, &id);
@@ -797,7 +767,7 @@ pub(super) fn show_island(s: &mut State, tx: &mut Tx) {
     }
 }
 
-fn shrink(s: &mut State, tx: &mut Tx) {
+pub(super) fn shrink(s: &mut State, tx: &mut Tx) {
     if let Some(id) = current(s, tx.window_key()).cloned() {
         change_mode(s, &id, Mode::Icon, tx);
     }
@@ -2129,7 +2099,31 @@ mod tests {
         use crate::{fixtures, view::space};
         for (setup, id, sibling, minimize) in [
             (
-                fixtures::github_widget as fn(&mut State),
+                fixtures::calendar_widget as fn(&mut State),
+                "fixture-calendar",
+                "island-refresh-fixture-calendar",
+                "island-minimize-fixture-calendar",
+            ),
+            (
+                fixtures::notion_widget,
+                "fixture-notion",
+                "island-refresh-fixture-notion",
+                "island-minimize-fixture-notion",
+            ),
+            (
+                fixtures::shelf,
+                USAGE,
+                "usage-page-storage",
+                "usage-minimize",
+            ),
+            (
+                fixtures::widgets,
+                "fixture-widget",
+                "island-refresh-fixture-widget",
+                "island-minimize-fixture-widget",
+            ),
+            (
+                fixtures::github_widget,
                 "fixture-github",
                 "island-refresh-fixture-github",
                 "island-minimize-fixture-github",
@@ -2180,9 +2174,16 @@ mod tests {
                 assert_eq!(expected.0, expected.1, "{sibling}");
                 assert_eq!(expected.2, [crate::theme::radius::MD; 4], "{sibling}");
                 let more = format!("island-more-{id}");
-                let dock_btn = format!("island-dock-{id}");
-                for button in [more.as_str(), dock_btn.as_str(), minimize] {
+                assert_eq!(expected.0, 28.);
+                assert!(w.find(&format!("island-dock-{id}")).is_none());
+                for button in [more.as_str(), minimize] {
                     assert_eq!(shape(button), expected, "{id} {button}");
+                }
+                let [mut x, y, ..] = w.presented(sibling).unwrap().0;
+                for key in [more.as_str(), minimize] {
+                    let [left, top, ..] = w.presented(key).unwrap().0;
+                    assert_eq!((left - x, top), (expected.0 + 2., y), "{id}: {key}");
+                    x = left;
                 }
                 for hidden in [
                     "widget-dock",
@@ -2196,7 +2197,19 @@ mod tests {
                     assert!(w.find(hidden).is_none(), "{id} {hidden}");
                 }
                 press(w, &more);
-                assert!(w.find("widget-dock").is_some(), "{id}");
+                for key in ["widget-dock", "widget-island"] {
+                    assert_eq!(
+                        w.elements()
+                            .iter()
+                            .filter(|el| el.key.as_deref() == Some(key))
+                            .count(),
+                        1,
+                        "{id}: {key}"
+                    );
+                }
+                for key in ["island-popout", "island-layouts", "island-collapse-all"] {
+                    assert!(w.find(key).is_none(), "{id}: {key}");
+                }
                 match id {
                     BOT => assert!(w.find("bot-add-new").is_some()),
                     space::BOOKMARK => assert!(w.find(space::ADD).is_some()),
@@ -2204,7 +2217,15 @@ mod tests {
                         assert!(w.find("mail-assistant").is_some());
                         assert!(w.find("mail-refresh").is_some());
                     }
-                    _ => assert!(w.find("island-repositories-fixture-github").is_some()),
+                    "fixture-github" => {
+                        assert!(w.find("island-repositories-fixture-github").is_some())
+                    }
+                    "fixture-widget" => assert!(w.find("island-ask").is_some()),
+                    "fixture-notion" | "fixture-calendar" => {
+                        assert!(w.find("island-rename").is_some())
+                    }
+                    USAGE => assert!(w.find("island-rename").is_none()),
+                    _ => unreachable!(),
                 }
                 press(w, "widget-dock");
             })
@@ -2212,7 +2233,7 @@ mod tests {
             rt.frame(0.);
             assert!(!detached(&rt.state, id));
             assert!(rt.state.island_dock.popup.is_none());
-            assert!(rt.state.panel.is_none());
+            assert!(rt.state.panel.is_none(), "{id}: {:?}", rt.state.panel);
         }
     }
 
@@ -2277,9 +2298,10 @@ mod tests {
             rt.with_window(&space, |w| {
                 press(w, "island-more-space");
                 assert_eq!(w.find(space::ADD).is_some(), folder == "mine");
-                assert_eq!(w.find("space-recent").is_some(), folder.is_empty());
+                assert!(w.find("space-recent").is_none());
                 if folder.is_empty() {
-                    press(w, "space-recent");
+                    press(w, "island-more-space");
+                    press(w, "space-item-recent");
                     assert!(w.state.panel.is_none());
                 } else {
                     press(w, space::ADD);
@@ -3449,6 +3471,11 @@ mod tests {
         let run = crate::view::widget::run_scope(&rt.state, "item").unwrap();
         rt.with_window(&key, |w| {
             w.frame(0.);
+            press(w, "island-more-reply-local");
+            assert!(w.find("widget-dock").is_some());
+            assert!(w.find("island-delete").is_some());
+            assert!(w.find("island-ask").is_none());
+            press(w, "island-more-reply-local");
             let action = w
                 .elements()
                 .iter()
@@ -3550,7 +3577,7 @@ mod tests {
     }
 
     #[test]
-    fn direct_header_and_compact_actions_dock_without_opening_menus_or_phantom_chips() {
+    fn header_menu_and_compact_actions_dock_without_leaving_menus_or_phantom_chips() {
         let (mut rt, key) = opened(crate::fixtures::mail_inbox, "fixture-mail");
         let mut row_key = String::new();
         rt.with_window(&key, |w| {
@@ -3583,7 +3610,8 @@ mod tests {
             w.pointer_up(rx + 24., ry + 8.);
             w.frame(0.016);
             assert!(w.state.carry_window.is_none());
-            press(w, "island-dock-fixture-mail");
+            press(w, "island-more-fixture-mail");
+            press(w, "widget-dock");
         })
         .unwrap();
         rt.frame(0.);
