@@ -2160,6 +2160,7 @@ fn list(s: &State, k: &Kit, scope: Scope<'_>, items: &[Item<'_>], left: Vec<El>)
     let active = value(s, FILTER, "");
     let shown = category_label(Kind::read(&active), items);
     // The categories ride at the search's end, quiet: searching and filtering are one thing.
+    let accent = k.c.text_accent;
     let categories = menu_button(
         k,
         FILTER_TRIGGER,
@@ -2171,10 +2172,17 @@ fn list(s: &State, k: &Kit, scope: Scope<'_>, items: &[Item<'_>], left: Vec<El>)
                 row()
                     .gap(4.0)
                     .center_y()
-                    .child(text(shown.clone()).font(style).color(ink))
+                    .child(
+                        text(shown.clone())
+                            .font(style)
+                            .color(ink)
+                            .group_color(accent)
+                            .max_lines(1),
+                    )
                     .child(
                         rune::icon(&icons::CHEVRON_DOWN, 14.0)
                             .color(ink)
+                            .group_color(accent)
                             .a11y_hidden(),
                     )
             }),
@@ -2311,40 +2319,56 @@ pub(in crate::view) fn personal_tools(s: &State, k: &Kit, iconic: bool) -> El {
 
 fn scope_tabs(s: &State, k: &Kit, team_page: bool, iconic: bool) -> El {
     let bot_tab = showing_bots(s, team_page);
-    let (label, glyph) = if team_page {
-        ("全员共享", &panels::icons::USERS_GROUP)
+    let (short, full, glyph) = if team_page {
+        ("共享", "全员共享", &panels::icons::USERS_GROUP)
     } else {
-        ("个人保险箱", &icons::USER)
+        ("个人", "个人保险箱", &icons::USER)
     };
-    tabs::choices(k, "vault-scopes", "保险箱")
-        .child(tabs::named(
-            s,
-            k,
-            "vault-scopes",
-            "vault-scope-shared",
-            &tr(label),
-            glyph,
-            iconic,
-            !bot_tab,
-            s.busy,
-            move |s| choose_shared(s, team_page),
-        ))
-        .child(tabs::named(
-            s,
-            k,
-            "vault-scopes",
+    // Keep both targets in place while the selected face slides between them.
+    let strip = "vault-scopes";
+    let choices = [
+        ("vault-scope-shared", short, full, glyph, false),
+        (
             "vault-scope-bots",
-            &tr(if team_page {
+            "Bot",
+            if team_page {
                 "团队 Bot 密钥"
             } else {
                 "个人 Bot 密钥"
-            }),
+            },
             &panels::icons::BOT,
-            iconic,
-            bot_tab,
+            true,
+        ),
+    ];
+    tabs::choices(k, strip, "保险箱").children(choices.map(|(key, short, full, glyph, bots)| {
+        let name = tr(full);
+        let tab = tabs::held(
+            strip,
+            key,
             s.busy,
-            move |s| choose_bots(s, team_page),
-        ))
+            move |s| {
+                if bots {
+                    choose_bots(s, team_page)
+                } else {
+                    choose_shared(s, team_page)
+                }
+            },
+            |choose| {
+                tabs::tab(
+                    k,
+                    strip,
+                    key,
+                    &tr(short),
+                    Some(glyph),
+                    !iconic,
+                    bots == bot_tab,
+                    s.busy,
+                    choose,
+                )
+            },
+        );
+        super::icon_key::say_name(tab.label(name.clone()).help(name.clone()), name)
+    }))
 }
 
 fn workspace(s: &State, k: &Kit, team_page: bool, answer: Option<&Value>) -> El {

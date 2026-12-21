@@ -353,17 +353,18 @@ pub(crate) fn glass(s: &State, k: &rune_kit::Kit, origin: [f32; 2], zoom: f32) -
     };
     let left = middle - width * 0.5;
     let top = y + h * 0.5 - height * 0.5;
+    let column = held.track == Track::Column;
     let glass = el()
         .key("tab-lens")
         .absolute((left - origin[0]) / zoom, (top - origin[1]) / zoom)
         .size(width / zoom, height / zoom)
-        .radius(crate::theme::radius::PILL);
-    let glass = if crate::theme::uses_glass(s) {
-        let id = if held.track == Track::Column {
-            NAV_GLASS
+        .radius(if column {
+            crate::theme::radius::LG
         } else {
-            GLASS
-        };
+            crate::theme::radius::PILL
+        });
+    let glass = if crate::theme::uses_glass(s) {
+        let id = if column { NAV_GLASS } else { GLASS };
         crate::liquid::slot(glass, id, crate::liquid::Weight::Pill, 0.0)
     } else {
         crate::theme::raised_on(
@@ -378,9 +379,15 @@ pub(crate) fn glass(s: &State, k: &rune_kit::Kit, origin: [f32; 2], zoom: f32) -
     let mut lift = Transition::scale(scale)
         .allow_small_scale()
         .fade_last(0.01)
-        .springs(SpringPair::with_exit_ratio(spring, 0.6));
+        .springs(if column {
+            // The selected row returns on release. Never draw a second,
+            // shrinking lens on top of its label and border.
+            SpringPair::new(spring, Spring::NONE)
+        } else {
+            SpringPair::with_exit_ratio(spring, 0.6)
+        });
     lift.insertion.opacity = 1.0;
-    let travel = if held.track == Track::Column {
+    let travel = if column {
         Spring::from_motion(0.16, 0.08)
     } else {
         spring

@@ -279,7 +279,13 @@ pub(in crate::view) fn filter_well(k: &Kit, field: El, focused: bool, trailing: 
             .center_y()
             .child(field.grow(1.0).min_w(0.0))
             .children(divided.then(|| rune::el().w(0.5).h(16.0).fill(crate::theme::separator(k))))
-            .children(trailing),
+            // The well already owns the surface. Leave only the filter's
+            // label, arrow and focus ring on its side of the divider.
+            .children(trailing.into_iter().map(|key| {
+                key.fill(rune::Color::TRANSPARENT)
+                    .hover(rune::Color::TRANSPARENT)
+                    .hover_group()
+            })),
         focused,
     )
 }
