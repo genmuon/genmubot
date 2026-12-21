@@ -1668,10 +1668,10 @@ fn memory_receipt_pills(m: &Value, index: usize, bot: Option<&Value>, k: &Kit) -
     Some(
         row()
             .key(format!("memory-receipt-{msg_id}"))
+            .min_w(0.0)
             .gap(6.0)
             .flex_wrap()
             .center_y()
-            .self_start()
             .children(pills),
     )
 }
