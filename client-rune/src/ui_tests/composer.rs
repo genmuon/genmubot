@@ -190,6 +190,109 @@ fn creating_a_room_requires_two_eligible_bots_and_preserves_their_order() {
 }
 
 #[test]
+fn commander_room_creation_sets_the_lead_without_affecting_ordinary_room_modes() {
+    let mut rt = runtime(state(), (1180.0, 800.0));
+    rt.clicks(&["new-bot", "bot-collaboration"]);
+    assert!(rt.has("room-list") && rt.has("collab-create"));
+    rt.clicks(&[
+        "rooms-new",
+        "room-member-alpha",
+        "room-member-beta",
+        "room-save",
+    ]);
+    assert!(rt.no("room-mode-auto") && rt.has("room-lead-beta"));
+    rt.clicks(&["room-lead-beta", "room-save"]);
+    assert!(
+        matches!(last_act(&rt), Some(Action::SaveRoom { id: None, members, mode, .. })
+        if mode == "commander" && members == &["beta", "alpha"])
+    );
+}
+
+#[test]
+fn commander_room_picker_excludes_remote_company_bots_only_for_collaboration() {
+    let mut s = state();
+    s.bots[1]["team"] = json!({"role":"admin"});
+    assert!(crate::view::room::can_create(&s));
+    assert!(!crate::view::room::can_collaborate(&s));
+    s.bots.push(json!({"id":"gamma","name":"本地"}));
+    assert!(crate::view::room::can_collaborate(&s));
+    let mut rt = runtime(s, (1180., 800.));
+    rt.clicks(&["new-bot", "bot-collaboration", "rooms-new"]);
+    assert!(rt.has("room-member-gamma") && rt.no("room-member-beta"));
+
+    let mut s = commander_room();
+    s.bots
+        .push(json!({"id":"other","name":"共享","team":{"role":"admin"}}));
+    let mut rt = runtime(s, (1180., 800.));
+    click_chat_action(&mut rt, "bot-settings");
+    assert!(rt.no("room-add") && rt.no("room-member-other"));
+}
+
+fn commander_room() -> State {
+    let mut s = state();
+    s.bots.push(
+        json!({"id":"team","name":"协作组","members":["alpha","beta"],
+        "room_mode":"commander","coordination":{"commander":"alpha","phase":"idle"}}),
+    );
+    s.selected = Some("team".into());
+    s
+}
+
+#[test]
+fn commander_room_has_one_recipient_and_no_round_robin_or_peer_model_switches() {
+    let mut s = commander_room();
+    assert!(crate::view::panels::composer_catalogue_paths(&s).is_empty());
+    s.pending_computer_moves.insert("beta".into(), 1);
+    assert!(!s.send_waits_for_computer("team"));
+    s.pending_computer_moves.insert("alpha".into(), 1);
+    assert!(s.send_waits_for_computer("team"));
+    s.pending_computer_moves.clear();
+    s.bots[2]["coordination"]["phase"] = json!("planning");
+    let mut rt = runtime(s, (1180., 800.));
+    assert!(rt.has("room-list") && rt.has("commander-recipient"));
+    rt.hidden(&[
+        "room-mode-pill",
+        "room-summarize-btn",
+        "composer-options",
+        "chat-side-toggle",
+    ]);
+    click_chat_action(&mut rt, "bot-settings");
+    rt.hidden(&["room-remove-alpha", "room-remove-beta", "room-mode-auto"]);
+    rt.clicks(&["room-close", "rooms-close"]);
+    assert!(rt.no("room-list") && rt.has("new-bot"));
+
+    let mut rt = runtime(commander_room(), (390., 844.));
+    assert!(rt.has("commander-recipient") && rt.no("room-list"));
+    rt.tap_key("back-bots");
+    assert!(rt.has("room-list") && rt.no("commander-recipient"));
+    rt.tap_key("rooms-close");
+    assert!(rt.no("room-list") && rt.has("new-bot"));
+}
+
+#[test]
+fn commander_room_projects_live_and_finished_plans_only_from_assistant_messages() {
+    let mut s = commander_room();
+    let draft = "安排如下。\n```genmubot-plan\n{";
+    let complete = format!("{draft}}}\n```");
+    let messages = vec![
+        json!({"role":"user","text":draft}),
+        json!({"role":"assistant","streaming":true,"text":draft}),
+        json!({"role":"assistant","text":complete,"parts":[{"text":draft},{"text":"}\n```\n结束。"}]}),
+        json!({"role":"assistant","streaming":true,"text":"方案\n```genmu"}),
+    ];
+    s.replace_messages(messages.clone());
+    assert_eq!(s.messages[0], messages[0]);
+    assert_eq!(s.messages[1]["text"], "安排如下。");
+    assert_eq!(s.messages[2]["text"], "安排如下。");
+    assert_eq!(s.messages[2]["parts"][0]["text"], "安排如下。");
+    assert_eq!(s.messages[2]["parts"][1]["text"], "\n结束。");
+    assert_eq!(s.messages[3]["text"], "方案\n");
+    s.bots[2]["room_mode"] = json!("auto");
+    s.replace_messages(messages.clone());
+    assert_eq!(s.messages, messages);
+}
+
+#[test]
 fn the_room_title_edits_members_without_replacing_the_room_name() {
     let mut s = state();
     s.bots.extend([

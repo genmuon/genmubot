@@ -11,7 +11,7 @@ pub(super) fn room_header_pills(
     let Some(bot) = bot.filter(|b| b["members"].is_array()) else {
         return pills;
     };
-    if !s.ready || crate::model::chat_only(bot) {
+    if bot["room_mode"] == super::room::COMMANDER || !s.ready || crate::model::chat_only(bot) {
         return pills;
     }
     let compact = narrow || spare < 360.0;
@@ -118,7 +118,11 @@ pub(super) fn room_header_pills(
 pub(in crate::view) fn room_mode_menu(s: &State) -> Option<menu::Menu> {
     let id = s.selected.as_deref()?;
     let bot = s.bots.iter().find(|b| b["id"] == id)?;
-    if !bot["members"].is_array() || !s.ready || crate::model::chat_only(bot) {
+    if bot["room_mode"] == super::room::COMMANDER
+        || !bot["members"].is_array()
+        || !s.ready
+        || crate::model::chat_only(bot)
+    {
         return None;
     }
     let current = super::room::normalize_mode(bot["room_mode"].as_str());
@@ -154,7 +158,11 @@ pub(in crate::view) fn room_mode_menu(s: &State) -> Option<menu::Menu> {
 pub(in crate::view) fn room_summarize_menu(s: &State, k: &Kit) -> Option<menu::Menu> {
     let id = s.selected.as_deref()?;
     let bot = s.bots.iter().find(|b| b["id"] == id)?;
-    if !bot["members"].is_array() || !s.ready || crate::model::chat_only(bot) {
+    if bot["room_mode"] == super::room::COMMANDER
+        || !bot["members"].is_array()
+        || !s.ready
+        || crate::model::chat_only(bot)
+    {
         return None;
     }
     let disabled = s.messages.is_empty() || s.chat_loading || s.running || s.busy || !s.ready;

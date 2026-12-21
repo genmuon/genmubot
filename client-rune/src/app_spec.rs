@@ -157,6 +157,12 @@ pub fn workbench(poll: fn(&mut State, f64, &mut Tx) -> bool) -> AppSpec<State> {
             ("image-region", crate::view::content::image_region::scene),
             ("groups", fixtures::groups),
             ("working-room", fixtures::working_room),
+            ("commander-plan", |s| {
+                crate::view::coordination::fixture::scene(s, false)
+            }),
+            ("commander-board", |s| {
+                crate::view::coordination::fixture::scene(s, true)
+            }),
             ("models", fixtures::models),
             ("model-picker", fixtures::model_picker),
             ("model-switch-saving", |s| {

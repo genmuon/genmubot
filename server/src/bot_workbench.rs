@@ -142,6 +142,9 @@ pub(super) fn append_event(
         SELECT COALESCE(r.room_id,t.bot_id),e.task_id,'event:'||e.id,'task_event',e.id,e.created_at
         FROM events e JOIN tasks t ON t.id=e.task_id LEFT JOIN room_runs r ON r.task_id=t.id
         WHERE e.id=?1 AND e.task_id NOT IN (SELECT task_id FROM forgotten_turns)
+        AND (r.room_id IS NULL OR (e.kind IN ('connector_action','connector_action_started','connector_action_finished')
+            AND json_extract(e.data,'$.automatic') IS NOT 1)
+            OR NOT EXISTS (SELECT 1 FROM bot_messages bm WHERE bm.task_id=e.task_id AND bm.origin='room_work'))
         AND (t.status<>'queued' OR NOT EXISTS (SELECT 1 FROM bot_messages m WHERE m.task_id=t.id AND json_extract(m.payload,'$.queue')=1))")?
         .execute([event_id])?;
     if event_inserted > 0 {

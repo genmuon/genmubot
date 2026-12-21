@@ -6,6 +6,9 @@ use rusqlite::OptionalExtension;
 use std::collections::BTreeSet;
 
 mod conversation;
+pub(crate) mod coordination;
+pub use coordination::{coordinate, Coordinate};
+pub(crate) use coordination::{is_coordinated_turn, recover};
 
 pub use conversation::{
     brief, earlier, heard, pass, react, release, retry, supplement, supplement_target,
@@ -15,7 +18,13 @@ pub const PROVIDER: &str = "room";
 pub const MODE_AUTO: &str = "auto";
 pub const MODE_MENTIONS_ONLY: &str = "mentions_only";
 pub const MODE_ROUND_ROBIN: &str = "round_robin";
-const VALID_MODES: [&str; 3] = [MODE_AUTO, MODE_MENTIONS_ONLY, MODE_ROUND_ROBIN];
+pub const MODE_COMMANDER: &str = "commander";
+const VALID_MODES: [&str; 4] = [
+    MODE_AUTO,
+    MODE_MENTIONS_ONLY,
+    MODE_ROUND_ROBIN,
+    MODE_COMMANDER,
+];
 /// A message from the user buys this many replies in a row, however the bots hand on.
 const MAX_HOPS: i64 = 8;
 /// What a member reads of what was said since it last spoke: the newest lines, as many as fit.
@@ -37,6 +46,7 @@ pub fn init(c: &Connection) -> rusqlite::Result<()> {
     c.execute_batch("CREATE TABLE IF NOT EXISTS room_members(room_id TEXT NOT NULL REFERENCES bots(id),bot_id TEXT NOT NULL REFERENCES bots(id),position INTEGER NOT NULL,PRIMARY KEY(room_id,bot_id));
 CREATE TABLE IF NOT EXISTS room_runs(task_id TEXT PRIMARY KEY REFERENCES tasks(id),room_id TEXT NOT NULL REFERENCES bots(id),hops INTEGER NOT NULL,seen INTEGER NOT NULL DEFAULT 0,queue TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS room_runs_room ON room_runs(room_id);
+CREATE TABLE IF NOT EXISTS room_coordination(room_id TEXT PRIMARY KEY REFERENCES bots(id) ON DELETE CASCADE, plan TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS room_settings(room_id TEXT PRIMARY KEY REFERENCES bots(id) ON DELETE CASCADE, mode TEXT NOT NULL DEFAULT 'auto');")
 }
 
@@ -157,6 +167,9 @@ fn inviting_room(
         )
         .optional()?
         .ok_or_else(|| bad("只有群聊成员的有效任务才能邀请 Bot。"))?;
+    if mode(c, &room)? == MODE_COMMANDER {
+        return Err(conflict("请在协作群里管理成员"));
+    }
     let current = members(c, &room)?;
     if !current.iter().any(|(id, _)| id == bot) || fleet::stopped(c, task)? {
         return Err(conflict("发起邀请的 Bot 已退出群聊或停止任务。"));
@@ -328,6 +341,9 @@ pub async fn create(State(a): State<App>, Json(r): Json<NewRoom>) -> ApiResult {
         [&id],
     )?;
     seat(&tx, &id, &r.members)?;
+    if mode == Some(MODE_COMMANDER) {
+        coordination::create(&tx, &id, &r.members[0])?;
+    }
     if let Some(mode) = mode {
         tx.execute(
             "INSERT INTO room_settings(room_id,mode) VALUES(?1,?2) ON CONFLICT(room_id) DO UPDATE SET mode=excluded.mode",
@@ -366,6 +382,9 @@ pub async fn set_mode(
         let room = bot_workbench::bot(&a, &c, &id)?;
         if room["provider"] != PROVIDER {
             return Err(bad("这不是群聊"));
+        }
+        if mode == MODE_COMMANDER || room["room_mode"] == MODE_COMMANDER {
+            return Err(conflict("协作群不能切换发言模式"));
         }
         c.execute(
             "INSERT INTO room_settings(room_id,mode) VALUES(?1,?2) ON CONFLICT(room_id) DO UPDATE SET mode=excluded.mode",
@@ -428,6 +447,9 @@ pub async fn summarize(
         if room["provider"] != PROVIDER {
             return Err(bad("这不是群聊"));
         }
+        if room["room_mode"] == MODE_COMMANDER {
+            return Err(conflict("请直接让指挥官总结"));
+        }
         let current = members(&c, &id)?;
         let chosen_bot = match r.bot_id.as_deref() {
             Some(bot_id) => {
@@ -483,6 +505,9 @@ pub async fn set_members(
         return Err(bad("这不是群聊"));
     }
     valid(&a, &tx, &r.members)?;
+    if mode(&tx, &id)? == MODE_COMMANDER {
+        coordination::check_seats(&tx, &id, &r.members[0])?;
+    }
     seat(&tx, &id, &r.members)?;
     let removed = {
         let mut q = tx.prepare("SELECT t.id FROM room_runs r JOIN tasks t ON t.id=r.task_id WHERE r.room_id=?1 AND t.status IN ('queued','running') AND t.bot_id NOT IN (SELECT bot_id FROM room_members WHERE room_id=?1)")?;
@@ -518,6 +543,7 @@ pub fn hush(a: &App, c: &Connection, task: &str) -> rusqlite::Result<Vec<String>
         None if is_room(c, &owner)? => owner,
         None => return Ok(Vec::new()),
     };
+    coordination::stop(c, &room)?;
     let mut woken = Vec::new();
     for id in active(c, &room)? {
         woken.extend(super::halt(a, c, &id)?);

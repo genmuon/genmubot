@@ -33,6 +33,7 @@ pub(crate) mod connector_widget;
 pub mod content;
 pub(crate) mod context_menu;
 pub(crate) mod conversation;
+pub(crate) mod coordination;
 pub mod copy_field;
 pub(crate) mod diff;
 pub(crate) mod emoji_picker;
@@ -387,6 +388,9 @@ fn has_active_preedit(s: &State) -> bool {
         || s.connector_widgets.has_active_preedit()
         || s.grid.has_active_preedit()
         || s.room.has_active_preedit()
+        || s.collaboration_filter
+            .as_ref()
+            .is_some_and(|edit| edit.preedit().is_some())
         || s.new_bot_look.has_active_preedit()
         || s.screen.has_active_preedit()
         || s.routines.form.as_ref().is_some_and(|form| {
@@ -805,8 +809,15 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         motion::clear_pins(s);
     }
     let dock_box = island_dock::geometry(s);
-    let dock_width = if narrow { 0.0 } else { island_dock::width(s) };
-    let dock_left = if dock_width > 0.0 {
+    let collaborating = s.collaborating();
+    let dock_width = if narrow {
+        0.0
+    } else if collaborating {
+        (width * 0.21).clamp(230., 320.)
+    } else {
+        island_dock::width(s)
+    };
+    let dock_left = if dock_width > 0.0 && !collaborating {
         dock_box.left
     } else {
         10.0
@@ -818,7 +829,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     };
     let stage_alone =
         narrow && stage::available(s) && s.stage.open.is_some() && !s.popouts.has_stage();
-    let list_only = narrow && s.selected.is_none() && s.panel.is_none() && !stage_alone;
+    let list_only =
+        narrow && s.selected.is_none() && (s.panel.is_none() || collaborating) && !stage_alone;
     let mut body = row()
         .key("workbench")
         .grow(1.0)
@@ -838,7 +850,24 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         },
         height - widget_top - island_dock::TAB_FLOOR,
     ];
-    if let Some(panels) = island_dock::panels(s, &k, narrow, phone_size).filter(|_| !stage_alone) {
+    if collaborating {
+        if !narrow || list_only {
+            let w = if narrow { width } else { dock_width };
+            body = body.child(
+                col()
+                    .w(w)
+                    .h_full()
+                    .pt(if narrow {
+                        narrow_title_inset
+                    } else {
+                        dock_box.top - 10.
+                    })
+                    .child(sidebar::rooms(s, &k, narrow, w)),
+            );
+        }
+    } else if let Some(panels) =
+        island_dock::panels(s, &k, narrow, phone_size).filter(|_| !stage_alone)
+    {
         let (top, bottom) = if narrow {
             // Off the Bot list, the widget bookmarks run along the top.
             let top = if on_bots_tab {
@@ -886,9 +915,12 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         let (top, right) = (corner_top(caption_height, zoom), CORNER_RIGHT);
         let room = width - sidebar_width - right - 20.0;
         // Beside the chat while that leaves the chat 420pt, over its right edge in less.
-        let side_open = !narrow && s.chat_side && s.selected.is_some();
+        let side_open = !narrow && !collaborating && s.chat_side && s.selected.is_some();
         let side_w = chat_side::width(s);
-        if !narrow && let Some(mut tools) = conversation::corner_tools(s, &k, width * zoom, room) {
+        if !narrow
+            && !collaborating
+            && let Some(mut tools) = conversation::corner_tools(s, &k, width * zoom, room)
+        {
             clear = top + CORNER_HEIGHT + 4.0;
             chat_top = chat_top.max(clear - 10.0);
             // With the side panel open, the toolbar is as wide as the panel under it.
@@ -963,7 +995,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         };
         window = window.child(trigger.absolute(left, top));
     }
-    if !narrow {
+    if !narrow && !collaborating {
         let rail_right = dock_left + dock_width + island_dock::RAIL;
         // Bookmark captions can extend over the adjacent Company or Market card.
         if !s.popouts.has_stage()
@@ -998,7 +1030,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         }
         window = window.children(island_dock::drop_indicator(s, &k));
     }
-    window = window.children(island_dock::glance::overlay(s, &k));
+    if !collaborating {
+        window = window.children(island_dock::glance::overlay(s, &k));
+    }
     window = window.children(widget::overlays(s, &k));
     let drop_target = chat_drop::phone_target(s, &k);
     let showing_target = drop_target.is_some();
@@ -1011,13 +1045,13 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     if owns_carry && (s.bot_carried.is_none() || !island_dock::detached(s, island_dock::BOT)) {
         window = window.children(mail::drag_chip(s, &k, preview_width).into_iter().flatten());
     }
-    if !narrow && s.island_dock.collapsed {
+    if !collaborating && !narrow && s.island_dock.collapsed {
         window = window.child(
             owner_bar(s, &k)
                 .pin(Some(10.0), None, None, Some(10.0))
                 .w(island_dock::OWNER_WIDTH),
         );
-    } else if narrow && s.selected.is_none() {
+    } else if !collaborating && narrow && s.selected.is_none() {
         if !showing_target {
             window = window.child(tab_bar(s, &k, width - 20.0).pin(
                 Some(10.0),

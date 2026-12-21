@@ -313,7 +313,9 @@ pub fn choices(
                 kind: ChoiceKind::WorkspaceRoot,
             });
         }
-        if let Some(people) = context.people {
+        if let Some(people) = context.people
+            && context.bot["room_mode"] != crate::model::COMMANDER
+        {
             let members = context.bot["members"]
                 .as_array()
                 .map(|ids| ids.iter().filter_map(Value::as_str).collect::<HashSet<_>>());
@@ -346,7 +348,7 @@ pub fn choices(
                     },
                 });
             }
-        } else {
+        } else if context.people.is_none() {
             if !crate::model::chat_only(context.bot) {
                 if context.company_models {
                     for group in models::company_groups(context.vendors) {

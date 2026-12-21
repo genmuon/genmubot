@@ -349,6 +349,176 @@ pub(super) fn add_menu(s: &State) -> super::menu::Menu {
         super::room::open(s, None)
     })
     .disabled(!super::room::can_create(s))
+    .item("bot-collaboration", tr("协作"), |s| {
+        super::panels::close(s);
+        reveal_chat(s);
+        if !island_dock::narrow(s)
+            && let Some(id) = s
+                .bots
+                .iter()
+                .find(|b| listed_room(b))
+                .and_then(|b| b["id"].as_str())
+        {
+            s.select_bot(id.to_owned());
+        } else {
+            s.deselect_bot();
+            s.collaboration_list = true;
+        }
+    })
+    .icon(&icons::USERS)
+}
+
+fn listed_room(bot: &Value) -> bool {
+    bot["room_mode"] == super::room::COMMANDER && bot["deleted"] != true && bot["hidden"] != true
+}
+
+/// Use the Bot list's rows, context menus and virtual scroll area in the collaboration workspace.
+pub(super) fn rooms(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
+    let can_create = super::room::can_collaborate(s);
+    let key = if narrow { 32. } else { 28. };
+    let header = island_dock::header("rooms-header")
+        .child(icon_button(
+            "rooms-close",
+            tr("返回 Bot 列表"),
+            &icons::ARROW_LEFT,
+            key,
+            k,
+            State::deselect_bot,
+        ))
+        .child(
+            text(tr("群聊"))
+                .role("heading")
+                .font(font(k, 15., 600.))
+                .grow(1.)
+                .min_w(0.)
+                .truncate()
+                .color(k.c.text_base),
+        )
+        .child(icon_button(
+            "rooms-search",
+            tr("搜索群聊"),
+            &icons::SEARCH,
+            key,
+            k,
+            |s| s.collaboration_filter = s.collaboration_filter.is_none().then(Default::default),
+        ))
+        .child(icon_button_off(
+            "rooms-new",
+            tr("新建群聊"),
+            &icons::PLUS,
+            key,
+            k,
+            !s.ready || s.busy || !can_create,
+            super::room::create_collaboration,
+        ));
+    let query = s
+        .collaboration_filter
+        .as_ref()
+        .map(|v| v.text.trim().to_lowercase())
+        .unwrap_or_default();
+    let search = s.collaboration_filter.as_ref().map(|edit| {
+        crate::theme::search(
+            k,
+            rune_kit::TextInput::new(edit)
+                .label(tr("搜索群聊"))
+                .placeholder(tr("搜索群聊"))
+                .on_edit(|s: &mut State| s.collaboration_filter.get_or_insert_default()),
+            edit.focused,
+        )
+        .key("room-filter")
+        .mx(10.)
+        .mb(6.)
+    });
+    let mut rows = Vec::new();
+    for (id, label, pinned) in [
+        ("room-pinned", "置顶", true),
+        ("room-recent", "最近", false),
+    ] {
+        let group: Vec<_> = s
+            .bots
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| listed_room(b) && (b["pinned"] == true) == pinned)
+            .filter(|(_, b)| {
+                query.is_empty()
+                    || [b["name"].as_str(), b["coordination"]["title"].as_str()]
+                        .into_iter()
+                        .flatten()
+                        .any(|v| v.to_lowercase().contains(&query))
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if group.is_empty() {
+            continue;
+        }
+        let folded = s.folded_groups.contains(id) && query.is_empty();
+        if query.is_empty() {
+            rows.push(Contact::Group(
+                id.into(),
+                tr(label),
+                folded && group.iter().any(|&i| s.bots[i]["unread"] == true),
+                0,
+            ));
+        }
+        if !folded {
+            rows.extend(group.into_iter().map(Contact::Bot));
+        }
+    }
+    let list = if rows.is_empty() {
+        let label = if !query.is_empty() {
+            tr("未找到群聊")
+        } else if !can_create {
+            genmubot_client_core::i18n::t("至少选择 {0} 位（最多 {1} 位）", &["2", "6"])
+        } else {
+            tr("暂无群聊")
+        };
+        let empty = empty_state(s, k, &icons::USERS, &label, true);
+        if query.is_empty() && !can_create {
+            empty.child(button_off(
+                "rooms-create-bot",
+                tr("创建新 Bot"),
+                k,
+                s.busy || !s.ready,
+                open_new_bot,
+            ))
+        } else if narrow && query.is_empty() {
+            empty.child(button_off(
+                "rooms-create",
+                tr("新建群聊"),
+                k,
+                s.busy || !s.ready,
+                super::room::create_collaboration,
+            ))
+        } else {
+            empty
+        }
+    } else {
+        contact_list(Rc::new(rows), k, true, width, 0).key("room-rows")
+    };
+    let panel = col()
+        .key("room-list")
+        .grow(1.)
+        .min_h(0.)
+        .child(header)
+        .children(search)
+        .child(super::parts::scrollbar(
+            k,
+            col()
+                .key("room-scroll")
+                .px(8.)
+                .pb(8.)
+                .grow(1.)
+                .min_h(0.)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(list),
+        ));
+    if narrow {
+        panel
+    } else {
+        crate::theme::surface(panel, s, k, 1)
+    }
 }
 
 /// What a heading keeps clear on the right, as the rows under it do (`list_row::pressable`):
@@ -1485,11 +1655,16 @@ fn avatar_badge(bot: &Value, avatar: f32, k: &Kit) -> Option<El> {
     const SIZE: f32 = 20.0;
     let at = avatar - SIZE + 2.0;
     let badge = el().size(SIZE, SIZE).absolute(at, at).center();
-    if bot["team"].is_object() {
+    let collaboration = bot["room_mode"] == super::room::COMMANDER;
+    if bot["team"].is_object() || collaboration {
         Some(
             badge
                 .key("contact-team-mark")
-                .label(tr("团队 Bot"))
+                .label(tr(if collaboration {
+                    "协作"
+                } else {
+                    "团队 Bot"
+                }))
                 .radius(crate::theme::radius::PILL)
                 .border(1.5, k.c.page)
                 .fill(k.c.bg_accent)
@@ -1570,7 +1745,12 @@ static DANCE_HOP: [[f32; 2]; 4] = [[0.0, 0.0], [0.35, 1.0], [0.7, 0.0], [1.0, 0.
 static DANCE_SWAY: [[f32; 2]; 5] = [[0.0, 0.5], [0.25, 1.0], [0.5, 0.5], [0.75, 0.0], [1.0, 0.5]];
 
 fn face(s: &State, bot: &Value, size: f32, k: &Kit) -> El {
-    let face = crate::art::sidebar_avatar(s, bot, size, k.dark);
+    let face = crate::art::sidebar_avatar(
+        s,
+        super::room::commander(s, bot).unwrap_or(bot),
+        size,
+        k.dark,
+    );
     if !busy(bot) || bot["avatar_shape"] == "shape_13" || s.motion.reduced_motion() {
         return face;
     }
@@ -1732,6 +1912,24 @@ pub(crate) fn select_status_bot(s: &mut State, id: &str) {
 }
 
 fn bot_subtitle(bot: &Value) -> String {
+    if bot["room_mode"] == super::room::COMMANDER {
+        let plan = &bot["coordination"];
+        let phase = tr(match plan["phase"].as_str() {
+            Some("planning") => "正在规划",
+            Some("proposed") => "待确认",
+            Some("running") => "进行中",
+            Some("paused") => "已暂停",
+            Some("review") => "等你处理",
+            Some("done") => "已完成",
+            Some("failed") => "执行失败",
+            _ => "等待需求",
+        });
+        return if let Some(title) = plan.str_nonempty("title") {
+            format!("{phase} · {}", crate::presentation::redact_text(title, &[]))
+        } else {
+            phase
+        };
+    }
     match bot_status(bot) {
         Some(BotStatus::Waiting) => {
             genmubot_client_core::i18n::t("{0} 项等你处理", &[&pending_count(bot).to_string()])

@@ -76,7 +76,7 @@ pub(in crate::view) fn send_menu(s: &State) -> menu::Menu {
 }
 
 pub(super) fn open_send_menu(s: &mut State, at: [f32; 2]) {
-    if s.ready && s.running {
+    if s.ready && s.running && !s.collaborating() {
         open_panel(s, SEND_MENU, None);
         s.menu_at = Some(at);
     }
@@ -777,7 +777,12 @@ pub(super) fn composer(
     let room = bot.is_some_and(|bot| bot["members"].is_array());
     let plan_available = crate::capabilities::plan_mode(s) && !room && !archived(s);
     let plan_active = plan_available && s.is_plan_mode();
-    let name = bot.and_then(|b| b["name"].as_str()).unwrap_or("Bot");
+    let collaborating = bot.is_some_and(|b| b["room_mode"] == super::room::COMMANDER);
+    let lead = bot.and_then(|b| super::room::commander(s, b));
+    let name = lead
+        .or(bot)
+        .and_then(|b| b["name"].as_str())
+        .unwrap_or("Bot");
     let references = s.selected_references();
     let draft = !s.composer.text.trim().is_empty()
         || !s.selected_attachments().is_empty()
@@ -806,7 +811,7 @@ pub(super) fn composer(
     let dictating = s.pending_dictation.is_some();
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     let dictating = false;
-    let options_open = disclose && s.composer_options_open;
+    let options_open = !collaborating && disclose && s.composer_options_open;
     // While editing, the box stays one line until the words no longer fit on it. Its room
     // depends on the keys beside it: Input options (with `disclose`) and send (with words).
     // Never one line in a shape yet (a draft at launch, a resize past `disclose`), it tries, and
@@ -840,7 +845,8 @@ pub(super) fn composer(
     // At high zoom a docked widget can leave less room than a phone. Keep
     // the same Input options key when the draft wraps, so Send stays in its row.
     let tight = !room && (1.0..320.0).contains(&s.composer_width);
-    let show_controls = !disclose || options_open || composer_panel || (!compact && !tight);
+    let show_controls =
+        !collaborating && (!disclose || options_open || composer_panel || (!compact && !tight));
 
     let line_height = line(k, 22.5);
     let label = genmubot_client_core::i18n::t("给 {0} 发消息", &[name]);
@@ -919,7 +925,7 @@ pub(super) fn composer(
                 }
             }
             // Keep the controls mounted as Tab moves from the editor to its toolbar.
-            if event.key == rune::Key::Tab && !show_controls {
+            if event.key == rune::Key::Tab && !collaborating && !show_controls {
                 s.composer_options_open = true;
             }
             if event.key != rune::Key::Enter {
@@ -1112,6 +1118,18 @@ pub(super) fn composer(
                     }
                 }),
         )
+        .children(lead.map(|who| {
+            row()
+                .key("commander-recipient")
+                .center_y()
+                .gap(4.)
+                .child(crate::art::avatar(s, who, 24., k.dark))
+                .children((width > 460.).then(|| {
+                    text(tr("指挥官"))
+                        .font(font(k, 13., 500.))
+                        .color(k.c.text_muted)
+                }))
+        }))
         .children(show_controls.then(|| {
             // The editor gets the middle of the idle line. A room's chips can wrap when open.
             let chips = super::panels::model_chips(s, k, narrow)
@@ -1207,22 +1225,24 @@ pub(super) fn composer(
     } else {
         (actions, None)
     };
-    let actions = actions.children((!show_controls || options_open || fold_settings).then(|| {
-        super::icon_key::icon_key(
-            "composer-options",
-            tr("输入选项"),
-            &icons::SLIDERS_HORIZONTAL,
-            key,
-            k,
-            if options_open {
-                super::icon_key::Look::secondary()
-            } else {
-                super::icon_key::Look::default()
-            },
-            |s: &mut State| s.composer_options_open = !s.composer_options_open,
-        )
-        .expanded(options_open)
-    }));
+    let actions = actions.children(
+        (!collaborating && (!show_controls || options_open || fold_settings)).then(|| {
+            super::icon_key::icon_key(
+                "composer-options",
+                tr("输入选项"),
+                &icons::SLIDERS_HORIZONTAL,
+                key,
+                k,
+                if options_open {
+                    super::icon_key::Look::secondary()
+                } else {
+                    super::icon_key::Look::default()
+                },
+                |s: &mut State| s.composer_options_open = !s.composer_options_open,
+            )
+            .expanded(options_open)
+        }),
+    );
     let voice_enabled = enabled
         && cfg!(any(
             target_os = "macos",

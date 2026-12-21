@@ -1508,6 +1508,7 @@ pub fn drain(a: &App, bot_id: &str) {
 }
 
 pub fn resume_waiting(a: &App) -> rusqlite::Result<()> {
+    rooms::recover(a)?;
     let bots = {
         let c = a.read_db();
         let mut query = c.prepare("SELECT DISTINCT bot_id FROM tasks WHERE status='queued'")?;

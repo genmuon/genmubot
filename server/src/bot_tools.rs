@@ -1113,6 +1113,11 @@ impl Scope {
             if !active {
                 return Err("This task is no longer running".into());
             }
+            if matches!(name, "bot_ask" | "ask_user" | rooms::INVITATION)
+                && rooms::is_coordinated_turn(&c, &self.task).map_err(|e| e.to_string())?
+            {
+                return Err("Return any blockers to the room lead.".into());
+            }
             if widget_tool(name) && !widgets_for_task(&c, &self.task) {
                 return Err(islands::WIDGETS_DISABLED.into());
             }

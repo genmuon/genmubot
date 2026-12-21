@@ -231,20 +231,28 @@ pub(super) fn reject_claimed(
         decider(&a, &tx, headers, &action, TeamDecision::Once)?;
     }
     let claimed = claim(&tx, &action, &d.payload_hash, "rejected")?;
-    if claimed {
+    let failed_room = if claimed {
+        action["status"] = json!("rejected");
+        let task = action["task_id"].as_str().unwrap();
         action_event(
             &tx,
-            action["task_id"].as_str().unwrap(),
+            task,
             "connector_action_finished",
             json!({"action_id":id,"status":"rejected"}),
         )?;
-        action["status"] = json!("rejected");
-    }
+        rooms::coordination::settle_rejection(&tx, task)?
+    } else {
+        None
+    };
     if let Some((link_id, msg_id)) = channel_msg {
         crate::channels::record_approval_message(&tx, link_id, msg_id, &id, "reject")?;
     }
     tx.commit()?;
     drop(c);
+    if let Some(room) = failed_room {
+        a.sync.bump_bots();
+        a.sync.bump_chat(&room);
+    }
     // A rejection creates no continuation to wake a waiting child report.
     if claimed {
         bot_workbench::drain(&a, action["bot_id"].as_str().unwrap());
@@ -1316,6 +1324,18 @@ pub(super) fn tell_bot(
             &a.hooks.policy().central_main_thread(a, bot)?,
         );
     if still_here && !archived && !fleet::stopped(tx, task)? {
+        let combined;
+        let content = match room.as_ref() {
+            Some((room, _)) if rooms::mode(tx, room)? == rooms::MODE_COMMANDER => {
+                let Some(result) = rooms::coordination::approval_result(tx, room, task, content)?
+                else {
+                    return Ok(());
+                };
+                combined = result;
+                &combined
+            }
+            _ => content,
+        };
         let request_id = match channel_kind.filter(|_| room.is_none()) {
             Some(kind) => channel_approval_request_id(kind, id),
             None => format!("{REQUEST_PREFIX}{id}"),

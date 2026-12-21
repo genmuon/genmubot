@@ -5237,6 +5237,18 @@ fn mutate(
             }
             Ok(result)
         }
+        Action::Coordinate {
+            room,
+            plan_id,
+            action,
+            index,
+        } => {
+            let mut body = json!({"plan_id": plan_id, "action": action});
+            if let Some(i) = index {
+                body["index"] = json!(i);
+            }
+            api.post(&format!("/rooms/{}/coordination", encode(&room)), body)
+        }
         Action::SetRoomMode { id, mode } => api.patch(
             &format!("/rooms/{}/mode", encode(&id)),
             json!({"mode": mode}),

@@ -879,6 +879,7 @@ pub fn business_router(a: &App, extra: Router<App>) -> Router<App> {
         )
         .route("/api/bots/{id}/reactions", post(reactions::set))
         .route("/api/rooms", post(rooms::create))
+        .route("/api/rooms/{id}/coordination", post(rooms::coordinate))
         .route("/api/rooms/{id}/members", post(rooms::set_members))
         .route(
             "/api/rooms/{id}/mode",

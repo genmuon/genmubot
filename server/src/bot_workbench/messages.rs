@@ -342,6 +342,8 @@ pub fn room_turn_told(
     hops: i64,
     note: &str,
 ) -> Result<String, ApiError> {
+    let coordinated = rooms::mode(tx, room)? == rooms::MODE_COMMANDER;
+    let worker = coordinated && rooms::coordination::lead(tx, room)? != bot;
     let message = insert(
         a,
         tx,
@@ -350,17 +352,34 @@ pub fn room_turn_told(
             request_id: &Uuid::new_v4().to_string(),
             content: "群聊消息",
             prompt: Some(note),
-            payload: "{}",
-            origin: "room",
+            payload: if coordinated && !worker {
+                r#"{"mode":"plan"}"#
+            } else {
+                "{}"
+            },
+            origin: if worker { "room_work" } else { "room" },
             attached: &[],
             room: Some((room, hops)),
             author: None,
         },
     )?;
+    let thread = if worker {
+        format!("room:{room}:{message}")
+    } else {
+        rooms::thread(room)
+    };
     tx.execute(
         "INSERT INTO thread_tasks(task_id,thread_id) SELECT task_id,?2 FROM bot_messages WHERE id=?1",
-        params![message, rooms::thread(room)],
+        params![message, thread],
     )?;
+    if coordinated && !worker {
+        let task: String = tx.query_row(
+            "SELECT task_id FROM bot_messages WHERE id=?1",
+            [&message],
+            |r| r.get(0),
+        )?;
+        rooms::coordination::preparing(tx, room, bot, &task)?;
+    }
     Ok(message)
 }
 /// A line from the bot that no run wrote, and that its conversation never hears about.
@@ -561,7 +580,11 @@ pub fn enqueue_approval_result(
         || "{}".into(),
         |model| json!({"mentions":model}).to_string(),
     );
-    enqueue_message(
+    let worker = match room {
+        Some((id, _)) if rooms::mode(c, id)? == rooms::MODE_COMMANDER => Some(id),
+        _ => None,
+    };
+    let id = enqueue_message(
         a,
         c,
         NewMessage {
@@ -570,12 +593,20 @@ pub fn enqueue_approval_result(
             content,
             prompt: Some(content),
             payload: &payload,
-            origin: "system",
+            origin: if worker.is_some() {
+                "room_work"
+            } else {
+                "system"
+            },
             attached: &[],
             room,
             author: None,
         },
-    )
+    )?;
+    if let Some(room) = worker {
+        rooms::coordination::continued(c, room, previous, &id)?;
+    }
+    Ok(id)
 }
 
 fn enqueue_message(

@@ -44,14 +44,14 @@ pub fn delivered(a: &App, c: &Connection, task: &str) -> rusqlite::Result<()> {
     if !a.hooks.policy().shared(a) {
         c.prepare_cached(
             "INSERT INTO personal_unread_entries(entry_id,bot_id,tab)
-             SELECT ce.id,ce.bot_id,CASE WHEN COALESCE(tt.thread_id,'')='room:'||ce.bot_id THEN ''
+             SELECT ce.id,ce.bot_id,CASE WHEN instr(tt.thread_id||':','room:'||ce.bot_id||':')=1 THEN ''
                ELSE COALESCE(tt.thread_id,'') END FROM bot_chat_entries ce
              JOIN bot_messages m ON m.task_id=ce.task_id
              LEFT JOIN thread_tasks tt ON tt.task_id=ce.task_id
              WHERE ce.task_id=?1 AND ce.kind='task_event'
-               AND json_extract(m.payload,'$.hidden') IS NULL
+               AND json_extract(m.payload,'$.hidden') IS NULL AND m.origin<>'room_work'
                AND COALESCE(tt.thread_id,'') NOT LIKE 'bg:%'
-               AND (COALESCE(tt.thread_id,'') NOT LIKE 'room:%' OR tt.thread_id='room:'||ce.bot_id)
+               AND (COALESCE(tt.thread_id,'') NOT LIKE 'room:%' OR instr(tt.thread_id||':','room:'||ce.bot_id||':')=1)
              ORDER BY ce.id DESC LIMIT 1",
         )?
         .execute([task])?;
@@ -80,7 +80,7 @@ pub fn latest_all(c: &Connection) -> rusqlite::Result<std::collections::HashMap<
 
 const NOTICE: &str =
     "SELECT ce.id, ce.task_id, COALESCE(x.provider,b.provider), e.kind, e.data,
-     CASE WHEN COALESCE(tt.thread_id,'')='room:'||ce.bot_id THEN '' ELSE COALESCE(tt.thread_id,'') END
+     CASE WHEN instr(tt.thread_id||':','room:'||ce.bot_id||':')=1 THEN '' ELSE COALESCE(tt.thread_id,'') END
      FROM bot_chat_entries ce JOIN events e ON e.id=ce.event_id JOIN bots b ON b.id=ce.bot_id
      LEFT JOIN task_context x ON x.task_id=ce.task_id LEFT JOIN thread_tasks tt ON tt.task_id=ce.task_id";
 

@@ -26,7 +26,10 @@ pub fn entry_shown(task: &str, chat: &str) -> String {
     entry_tab(&of(task), chat)
 }
 pub(super) fn entry_tab(tab: &str, chat: &str) -> String {
-    format!("COALESCE(NULLIF({tab},'room:'||{chat}),'')")
+    // The report and worker approval cards have isolated sessions within this same room.
+    format!(
+        "CASE WHEN instr({tab}||':','room:'||{chat}||':')=1 THEN '' ELSE COALESCE({tab},'') END"
+    )
 }
 pub fn thread_of(c: &Connection, task: &str) -> rusqlite::Result<String> {
     c.query_row(&format!("SELECT {}", of("?1")), [task], |r| r.get(0))

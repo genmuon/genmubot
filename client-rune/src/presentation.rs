@@ -29,6 +29,53 @@ use serde_json::{Map, Value, json};
 // The chat presentation rules (which entries are visible, execution details) are owned by
 // this module.
 mod replies;
+
+/// The plan is rendered as a single live diagram. Project both the text used by
+/// copy/search and the Markdown parts, including an unfinished streamed fence.
+pub(crate) fn hide_coordination_plan(message: &mut Value) {
+    fn strip(row: &mut Value, mut in_plan: bool) -> bool {
+        const OPEN: &str = "```genmubot-plan";
+        let live = row["streaming"] == true;
+        let Some(Value::String(text)) = row.get_mut("text") else {
+            return in_plan;
+        };
+        let mut offset = 0;
+        while let Some(start) = if in_plan {
+            Some(0)
+        } else {
+            text[offset..].find(OPEN).map(|i| i + offset)
+        } {
+            let body = if in_plan { 0 } else { start + OPEN.len() };
+            let Some(end) = text[body..].find("```") else {
+                text.truncate(text[..start].trim_end().len());
+                return true;
+            };
+            text.replace_range(start..body + end + 3, "");
+            in_plan = false;
+            offset = start;
+        }
+        if live
+            && let Some(i) = text.rfind("```")
+            && OPEN.starts_with(&text[i..])
+        {
+            text.truncate(i);
+        }
+        if offset != 0 {
+            text.truncate(text.trim_end().len());
+        }
+        false
+    }
+    if message["role"] != "assistant" {
+        return;
+    }
+    strip(message, false);
+    if let Some(parts) = message.get_mut("parts").and_then(Value::as_array_mut) {
+        let mut in_plan = false;
+        for part in parts {
+            in_plan = strip(part, in_plan);
+        }
+    }
+}
 mod web_rules;
 pub use replies::{ReplyModels, entry_ids, has_entry, message_key, reply_bubbles};
 /// What one chat entry says in the reply, if it is the Bot's words.
