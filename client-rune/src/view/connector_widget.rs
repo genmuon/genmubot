@@ -1021,7 +1021,7 @@ pub(super) fn refresh_key(s: &State, k: &Kit, id: &str, kind: &'static str) -> E
         format!("island-refresh-{id}"),
         tr("刷新"),
         &icons::REFRESH,
-        super::widget::header_key_size(s),
+        super::island_dock::key_size(s, id),
         k,
         !s.ready,
         move |s| manual_refresh(s, kind),
@@ -1450,28 +1450,7 @@ pub(super) fn menu_widget(s: &State) -> Option<&str> {
 }
 
 pub(super) fn menu_anchor(s: &State) -> Option<String> {
-    menu_widget(s).map(|id| {
-        if super::island_dock::detached(s, id) || super::island_dock::narrow(s) {
-            format!("island-more-{id}")
-        } else {
-            format!("island-repositories-{id}")
-        }
-    })
-}
-
-/// The header key that opens the repository choices.
-pub(super) fn repositories_key(s: &State, k: &Kit, id: &str, kind: &'static str) -> El {
-    let key = format!("island-repositories-{id}");
-    s.motion.mark_mounted_anchor(&key);
-    icon_button_off(
-        key,
-        tr("选择仓库"),
-        &icons::LIST_CHECKS,
-        super::widget::header_key_size(s),
-        k,
-        !s.ready,
-        move |s: &mut State| open_menu(s, kind),
-    )
+    menu_widget(s).map(super::island_dock::more_anchor)
 }
 
 pub(super) fn open_menu(s: &mut State, kind: &str) {
