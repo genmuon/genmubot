@@ -224,6 +224,19 @@ impl<S: 'static> Menu<S> {
         self
     }
 
+    /// A widget's actions and window commands are independently optional.
+    pub(super) fn group(mut self, next: Self) -> Self {
+        if self.entries.is_empty() {
+            return next;
+        }
+        if !next.entries.is_empty() {
+            self = self.sep();
+            self.cap = self.cap.max(next.cap);
+            self.entries.extend(next.entries);
+        }
+        self
+    }
+
     pub fn sep(mut self) -> Self {
         self.entries.push(Entry::Sep);
         self

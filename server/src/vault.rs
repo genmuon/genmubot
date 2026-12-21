@@ -1,5 +1,9 @@
 //! Typed vault items. Lists carry only display metadata; the payload is authenticated at rest.
-use crate::{bad, ApiError, ApiResult, App};
+use crate::{
+    bad,
+    vault_templates::{self, Template},
+    ApiError, ApiResult, App,
+};
 use axum::{
     body::Bytes,
     extract::{DefaultBodyLimit, Path, State},
@@ -122,6 +126,100 @@ fn provided_deployments<'de, D: serde::Deserializer<'de>>(
     Vec::deserialize(deserializer).map(Some)
 }
 
+type Fields = BTreeMap<String, String>;
+
+// Keep the encrypted item schema readable by older servers. Only explicitly
+// tagged keys are templates, even if an ordinary secret happens to be JSON.
+fn decode_template(value: &str) -> Option<(Template, Fields)> {
+    if !value.starts_with("{\"_genmubot\":") {
+        return None;
+    }
+    let mut fields: Fields = serde_json::from_str(value).ok()?;
+    let template = Template::read(&fields.remove("_genmubot")?)?;
+    if fields.remove("protocol").as_deref() != template.protocol()
+        || fields
+            .keys()
+            .any(|key| !template.fields().iter().any(|(name, _)| key == *name))
+        || template
+            .fields()
+            .iter()
+            .any(|(key, _)| !template.optional(key) && !fields.contains_key(*key))
+    {
+        return None;
+    }
+    Some((template, fields))
+}
+
+/// Match complete credentials, multiline key bodies and individual secrets
+/// that a command might extract from a structured credentials file.
+pub fn vault_tokens<'a>(values: impl Iterator<Item = &'a str>) -> Vec<String> {
+    fn add(tokens: &mut Vec<String>, value: &str) {
+        if value.trim().is_empty() {
+            return;
+        }
+        if value.contains('\n') {
+            tokens.extend(
+                value
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| {
+                        !line.is_empty()
+                            && !line.starts_with("-----BEGIN ")
+                            && !line.starts_with("-----END ")
+                    })
+                    .map(str::to_owned),
+            );
+        }
+        tokens.push(value.to_owned());
+    }
+    let mut tokens = Vec::new();
+    for value in values {
+        add(&mut tokens, value);
+        if value.starts_with('{') {
+            if let Ok(fields) = serde_json::from_str::<Fields>(value) {
+                for (key, field) in fields {
+                    if Template::ALL
+                        .iter()
+                        .any(|template| template.sensitive(&key))
+                    {
+                        add(&mut tokens, &field);
+                        if let Ok(encoded) = serde_json::to_string(&field) {
+                            if let Some(escaped) =
+                                encoded.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+                            {
+                                if escaped != field {
+                                    add(&mut tokens, escaped);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    tokens
+        .sort_unstable_by(|left, right| right.len().cmp(&left.len()).then_with(|| left.cmp(right)));
+    tokens.dedup();
+    tokens
+}
+
+/// A command receives the original scalar or a JSON credentials file, without vault metadata.
+pub fn staged_value(value: &str) -> String {
+    let Some((template, mut fields)) = decode_template(value) else {
+        return value.to_owned();
+    };
+    if template == Template::Api && !fields.contains_key("base_url") {
+        return fields.remove("api_key").unwrap_or_default();
+    }
+    if let [(key, _)] = template.fields() {
+        return fields.remove(*key).unwrap_or_default();
+    }
+    if let Some(protocol) = template.protocol() {
+        fields.insert("protocol".into(), protocol.into());
+    }
+    json!(fields).to_string()
+}
+
 #[derive(Clone, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Item {
@@ -129,6 +227,11 @@ pub struct Item {
     title: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     value: Option<String>,
+    // Request-only patch. Persist the merged key in value.
+    #[serde(skip_serializing)]
+    template: Option<String>,
+    #[serde(skip_serializing)]
+    fields: Option<Fields>,
     #[serde(skip_serializing_if = "Option::is_none")]
     username: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -194,6 +297,7 @@ impl Item {
         {
             return Err(bad("保险箱项目格式无效"));
         }
+        item.check_bot_template()?;
         Ok((item, ssh_before))
     }
 
@@ -202,6 +306,8 @@ impl Item {
             kind: Kind::Key,
             title: title.to_owned(),
             value: Some(value.to_owned()),
+            template: None,
+            fields: None,
             username: None,
             website: None,
             holder: None,
@@ -241,7 +347,98 @@ impl Item {
         }
     }
 
+    fn check_bot_template(&self) -> Result<(), ApiError> {
+        if self.fields.as_ref().is_some_and(|fields| {
+            fields.contains_key("private_key")
+                || fields
+                    .values()
+                    .any(|value| crate::chat_secrets::private_key(value.as_bytes()))
+        }) {
+            return Err(bad("保险箱项目格式无效"));
+        }
+        Ok(())
+    }
+
+    fn template_fields(&self) -> Option<(Template, Fields)> {
+        decode_template(self.ordinary_secret()?)
+    }
+
+    fn merge_template(&mut self, saved: Option<&Self>) -> Result<(), ApiError> {
+        let previous = saved.and_then(Self::template_fields);
+        let (id, patch) = match (self.template.take(), self.fields.take()) {
+            (None, None) if previous.is_none() && self.template_fields().is_none() => return Ok(()),
+            (Some(id), Some(fields))
+                if self.kind == Kind::Key && self.value.is_none() && self.ssh.is_none() =>
+            {
+                (id, fields)
+            }
+            _ => return Err(bad("保险箱项目格式无效")),
+        };
+        let template = Template::read(&id).ok_or_else(|| bad("保险箱项目格式无效"))?;
+        let mut fields = match previous {
+            Some((old, fields)) if old.id() == id => fields,
+            None if saved.is_none() => Fields::new(),
+            _ => return Err(bad("不能更改保险箱项目的类型")),
+        };
+        // Continue following the address only when the login is still the default.
+        if patch.contains_key("address") && fields.get("user") == fields.get("address") {
+            fields.remove("user");
+        }
+        for (key, value) in patch {
+            if !template.fields().iter().any(|(name, _)| key == *name)
+                || value.contains('\0')
+                || value.len() > VALUE_LIMIT
+            {
+                return Err(bad("保险箱项目字段格式无效"));
+            }
+            if value.trim().is_empty() {
+                fields.remove(&key);
+            } else if template.sensitive(&key) {
+                fields.insert(key, value);
+            } else {
+                fields.insert(key, value.trim().to_owned());
+            }
+        }
+        for &(key, _) in template.fields() {
+            if key == "out_port" && !fields.contains_key("out_host") {
+                fields.remove(key);
+                continue;
+            }
+            if !fields.contains_key(key) {
+                let default = if key == "user" {
+                    fields.get("address").map_or("", String::as_str)
+                } else {
+                    template.default_value(key)
+                };
+                if default.is_empty() {
+                    if template.optional(key) {
+                        continue;
+                    }
+                    return Err(bad("请填写此类保险箱项目对应的字段"));
+                }
+                fields.insert(key.to_owned(), default.to_owned());
+            }
+            let value = &fields[key];
+            if !vault_templates::valid(key, value) {
+                return Err(bad("保险箱项目字段格式无效"));
+            }
+            if template.sensitive(key)
+                && (self.title == *value || (value.len() >= 8 && self.title.contains(value)))
+            {
+                return Err(bad("请勿将私密字段填在项目名称里"));
+            }
+        }
+        if let Some(protocol) = template.protocol() {
+            fields.insert("protocol".into(), protocol.into());
+        }
+        fields.insert("_genmubot".into(), id);
+        self.value = Some(serde_json::to_string(&fields).map_err(|_| bad("保险箱项目格式无效"))?);
+        Ok(())
+    }
+
     pub fn checked(mut self, saved: Option<&Self>) -> Result<Self, ApiError> {
+        self.title = self.title.trim().to_owned();
+        self.merge_template(saved)?;
         if let Some(saved) = saved {
             if saved.kind != self.kind {
                 return Err(bad("不能更改保险箱项目的类型"));
@@ -306,7 +503,6 @@ impl Item {
                 return Err(bad("这个 Bot 已有同名 SSH 部署目标"));
             }
         }
-        self.title = self.title.trim().to_owned();
         if self.title.is_empty()
             || self.title.len() > 256
             || self.title.chars().any(char::is_control)
@@ -399,6 +595,9 @@ impl Item {
             Kind::Key | Kind::Login => String::new(),
         };
         let mut summary = json!({"id":id,"kind":self.kind,"title":self.title,"subtitle":subtitle});
+        if let Some((template, _)) = self.template_fields() {
+            summary["template"] = json!(template.id());
+        }
         if let Some(ssh) = &self.ssh {
             summary["ssh"] = json!(ssh);
         }
@@ -709,6 +908,8 @@ impl Vault {
             .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "没有这个保险箱项目".into()))?;
         let mut item = if item.ssh.is_some() {
             item.summary(id)
+        } else if let Some((template, fields)) = item.template_fields() {
+            json!({"kind":item.kind, "title":item.title, "template":template.id(), "fields":fields})
         } else {
             serde_json::to_value(item).map_err(|_| unavailable())?
         };
@@ -1248,7 +1449,7 @@ pub fn bot_keys(a: &App, bot: &str, task: &str) -> Result<BTreeMap<String, Strin
             names
                 .entry(name.to_ascii_lowercase())
                 .and_modify(|key| *key = None)
-                .or_insert_with(|| Some((name.to_owned(), value.to_owned())));
+                .or_insert_with(|| Some((name.to_owned(), staged_value(value))));
         }
     }
     Ok(names.into_values().flatten().collect())
@@ -1498,6 +1699,15 @@ async fn save_bot_item(
 ) -> ApiResult {
     let target = resolve_vault_target(&a, &headers, Some(&bot), true)?;
     let item = Item::parse_ordinary(&body)?;
+    item.check_bot_template()?;
+    if item
+        .key_title()
+        .is_some_and(|title| !valid_key_name(title.trim()))
+    {
+        return Err(bad(
+            "密钥名须以字母或下划线开头，最多 64 个字母、数字、下划线、点或连字符",
+        ));
+    }
     mutate_vault(a, target, &raw_id, true, move |vault, scope, id| {
         vault.check_key_name(scope, id, &item)?;
         vault.put(scope, id, item, |_, _| Ok(()))
@@ -1791,6 +2001,224 @@ mod tests {
                 .0,
             StatusCode::OK
         );
+    }
+
+    #[tokio::test]
+    async fn mail_template_patches_survive_reopen_and_stage_only_the_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = bot_fixture(dir.path());
+        let path = format!("/api/vault/bots/alpha/items/{ID}");
+        let address = "owner@example.invalid";
+        for fields in [
+            json!({"address":"old@example.invalid","password":VALUE,"in_host":"imap.example.invalid"}),
+            json!({"address":address,"out_host":"smtp.example.invalid","out_port":"587"}),
+            json!({}),
+        ] {
+            let body = json!({"kind":"key","template":"imap","title":"MAIL","fields":fields});
+            assert_eq!(
+                request(&a, Method::PUT, &path, body, None).await.0,
+                StatusCode::OK
+            );
+        }
+        let listing = request(&a, Method::GET, ROUTE, Value::Null, None).await.1;
+        assert_eq!(
+            listing["bots"][0]["items"][0],
+            json!({"id":ID,"kind":"key","template":"imap","title":"MAIL","subtitle":""})
+        );
+        let detail = request(&a, Method::GET, &path, Value::Null, None).await.1;
+        let mut fields = json!({
+            "address":address,"user":address,"password":VALUE,
+            "in_host":"imap.example.invalid","in_port":"993",
+            "out_host":"smtp.example.invalid","out_port":"587"
+        });
+        assert_eq!(
+            detail["item"],
+            json!({"id":ID,"kind":"key","template":"imap","title":"MAIL","fields":fields})
+        );
+
+        let vault = store(&a).unwrap();
+        let scope = bot_scope(&personal(&a).unwrap(), "alpha");
+        let stored = serde_json::to_value(vault.item(&scope, ID).unwrap()).unwrap();
+        assert!(stored.get("fields").is_none() && stored.get("template").is_none());
+        assert!(stored["value"].as_str().unwrap().contains("_genmubot"));
+        a.db()
+            .execute(
+                "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key)
+                        VALUES('turn','alpha','','running','turn')",
+                [],
+            )
+            .unwrap();
+        let keys = bot_keys(&a, "alpha", "turn").unwrap();
+        fields["protocol"] = json!("imap");
+        assert_eq!(
+            serde_json::from_str::<Value>(&keys["MAIL"]).unwrap(),
+            fields
+        );
+        let redactions = a.hooks.execution().vault_tokens(&keys);
+        assert!(redactions.contains(&keys["MAIL"]));
+        assert!(redactions.iter().any(|secret| secret == VALUE));
+    }
+
+    #[test]
+    fn receive_only_mail_omits_smtp_and_keeps_custom_login_on_address_change() {
+        let save = |fields: Value, previous: Option<&Item>| {
+            let body = json!({"kind":"key","template":"pop3","title":"MAIL","fields":fields});
+            Item::parse_ordinary(body.to_string().as_bytes())
+                .unwrap()
+                .checked(previous)
+                .unwrap()
+        };
+        let item = save(
+            json!({
+                "address":"old@example.invalid","user":"custom","password":VALUE,
+                "in_host":"pop.example.invalid","out_port":"465"
+            }),
+            None,
+        );
+        let fields = item.template_fields().unwrap().1;
+        assert_eq!(fields["in_port"], "995");
+        assert!(!fields.contains_key("out_port"));
+        let item = save(
+            json!({"address":"new@example.invalid","out_host":"smtp.example.invalid"}),
+            Some(&item),
+        );
+        let fields = item.template_fields().unwrap().1;
+        assert_eq!(fields["user"], "custom");
+        assert_eq!(fields["out_port"], "465");
+        let item = save(json!({"user":"","out_host":""}), Some(&item));
+        let fields = item.template_fields().unwrap().1;
+        assert_eq!(fields["user"], "new@example.invalid");
+        assert!(!fields.contains_key("out_host") && !fields.contains_key("out_port"));
+    }
+
+    #[test]
+    fn scalar_templates_stage_verbatim_and_plain_json_stays_opaque() {
+        for (id, key) in [
+            ("token", "api_token"),
+            ("service", "service_account_token"),
+            ("api", "api_key"),
+        ] {
+            let secret = format!("  {VALUE}  ");
+            let fields = json!({key:secret});
+            let body = json!({"kind":"key","title":"BOT_KEY","template":id,"fields":fields});
+            let item = Item::parse_ordinary(body.to_string().as_bytes())
+                .unwrap()
+                .checked(None)
+                .unwrap();
+            assert_eq!(staged_value(item.ordinary_secret().unwrap()), secret);
+            let raw = fields.to_string();
+            let ordinary = Item::secret("PLAIN", &raw).checked(None).unwrap();
+            assert!(ordinary.summary(ID).get("template").is_none());
+            assert_eq!(staged_value(ordinary.ordinary_secret().unwrap()), raw);
+        }
+    }
+
+    #[test]
+    fn templates_reject_mixed_types_invalid_patches_and_private_titles() {
+        let body = json!({"kind":"key","title":"MAIL","template":"imap",
+            "fields":{"address":"owner@example.invalid","password":VALUE,"in_host":"imap.example.invalid"}});
+        let parse = |body: &Value| Item::parse(body.to_string().as_bytes()).unwrap();
+        let saved = parse(&body).checked(None).unwrap();
+        for change in [
+            json!({"kind":"login"}),
+            json!({"value":VALUE}),
+            json!({"ssh":[]}),
+            json!({"template":"pop3"}),
+            json!({"template":"unknown"}),
+            json!({"fields":null}),
+            json!({"fields":{"unknown":VALUE}}),
+            json!({"fields":{"in_port":"65536"}}),
+            json!({"fields":{"password":""}}),
+            json!({"fields":{"password":"x".repeat(VALUE_LIMIT)}}),
+            json!({"title":format!("mail-{VALUE}"),"fields":{}}),
+        ] {
+            let mut patch = body.clone();
+            patch
+                .as_object_mut()
+                .unwrap()
+                .extend(change.as_object().unwrap().clone());
+            let error = parse(&patch)
+                .checked(Some(&saved))
+                .err()
+                .expect("invalid patch");
+            assert!(!error.1.contains(VALUE));
+        }
+        let plain = Item::secret("MAIL", VALUE);
+        assert!(parse(&body).checked(Some(&plain)).is_err());
+        assert!(plain.checked(Some(&saved)).is_err());
+
+        // Non-sensitive fields such as email address, host, or database name are valid item titles
+        // in personal/shared vaults, while sensitive fields remain blocked from appearing in titles.
+        let mail_named_by_address = parse(&json!({
+            "kind":"key","title":"owner@example.invalid","template":"imap",
+            "fields":{"address":"owner@example.invalid","password":VALUE,"in_host":"imap.example.invalid"}
+        }));
+        assert!(mail_named_by_address.checked(None).is_ok());
+
+        let db_named_by_db = parse(&json!({
+            "kind":"key","title":"analytics_production","template":"database",
+            "fields":{"host":"db.example.invalid","port":"5432","database":"analytics_production","username":"app","password":VALUE}
+        }));
+        assert!(db_named_by_db.checked(None).is_ok());
+
+        // Invalid base_url or host:port inside host field must be rejected, while JSON-escaped secrets are redacted.
+        assert!(parse(&json!({
+            "kind":"key","title":"BAD_API","template":"api",
+            "fields":{"base_url":"not-a-url","api_key":VALUE}
+        }))
+        .checked(None)
+        .is_err());
+        assert!(parse(&json!({
+            "kind":"key","title":"BAD_HOST","template":"imap",
+            "fields":{"address":"owner@example.invalid","password":VALUE,"in_host":"imap.example.invalid:993"}
+        })).checked(None).is_err());
+
+        let quoted_secret = "syn\"thetic\\secret";
+        let staged = staged_value(
+            parse(&json!({
+                "kind":"key","title":"DB","template":"database",
+                "fields":{"host":"db.example.invalid","port":"5432","database":"app","username":"u","password":quoted_secret}
+            }))
+            .checked(None)
+            .unwrap()
+            .ordinary_secret()
+            .unwrap(),
+        );
+        let redactions = vault_tokens([staged.as_str()].into_iter());
+        assert!(redactions.iter().any(|t| t == quoted_secret));
+        assert!(redactions.iter().any(|t| t == r#"syn\"thetic\\secret"#));
+        #[cfg(unix)]
+        {
+            let ssh = Item::deployment_key("MAIL", VALUE, vec![]);
+            assert!(parse(&body).checked(Some(&ssh)).is_err());
+            assert!(ssh.checked(Some(&saved)).is_err());
+            let (item, _) = Item::parse_team_edit(body.to_string().as_bytes()).unwrap();
+            assert!(item.checked(None).is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn private_key_templates_are_for_storage_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = bot_fixture(dir.path());
+        let private = "-----BEGIN PRIVATE KEY-----\nsynthetic\n-----END PRIVATE KEY-----\n";
+        let body = json!({"kind":"key","title":"APP","template":"apple",
+            "fields":{"key_id":"example-key","private_key":private}});
+        let path = format!("/api/vault/bots/alpha/items/{ID}");
+        assert_eq!(
+            request(&a, Method::PUT, &path, body.clone(), None).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        #[cfg(unix)]
+        assert!(Item::parse_team_edit(body.to_string().as_bytes()).is_err());
+        assert_eq!(
+            request(&a, Method::PUT, ROUTE_ID, body, None).await.0,
+            StatusCode::OK
+        );
+        let detail = request(&a, Method::GET, ROUTE_ID, Value::Null, None)
+            .await
+            .1;
+        assert_eq!(detail["item"]["fields"]["private_key"], private);
     }
 
     mod multiline_secret_properties {

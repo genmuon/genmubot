@@ -286,7 +286,7 @@ pub(super) fn step_back_panel(s: &mut State) -> bool {
 pub(super) fn close_panel(s: &mut State) {
     s.bot_details.renaming = false;
     s.bot_details.avatar_editing = false;
-    leave(s);
+    back(s);
 }
 
 /// Back to the list of pages on narrow viewports.

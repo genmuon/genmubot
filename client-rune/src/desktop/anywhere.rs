@@ -240,7 +240,7 @@ pub(crate) fn install(
     // `App::release_gpu_when_closed` is Rune's App-level GPU release flag (App has no
     // `release_gpu_when_hidden`); for non-launcher windows, Rune's `Host::hide()` also drops
     // the native window, GPU device, and atlases whenever `win.hide()` is called.
-    let popup_native = rune::App::new(popup_spec)
+    let popup_native = crate::app_spec::desktop_app(popup_spec)
         .windowless()
         .release_gpu_when_closed()
         .in_window_popup_menus(true)

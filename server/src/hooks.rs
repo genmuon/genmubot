@@ -2078,8 +2078,8 @@ pub trait ExecutionHooks: Send + Sync {
         Ok(Vec::new())
     }
 
-    fn vault_tokens(&self, _keys: &BTreeMap<String, String>) -> Vec<String> {
-        Vec::new()
+    fn vault_tokens(&self, keys: &BTreeMap<String, String>) -> Vec<String> {
+        crate::vault::vault_tokens(keys.values().map(String::as_str))
     }
 
     #[cfg(unix)]

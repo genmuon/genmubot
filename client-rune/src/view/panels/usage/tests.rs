@@ -1183,7 +1183,14 @@ fn the_usage_rail_opens_a_live_widget_with_ranges_today_limits_and_chart() {
     assert!(
         matches!(rt.state.actions.last(), Some(Action::ReadPanel(path)) if path == "/usage?days=7")
     );
-    tap(&mut rt, "island-more-usage");
+    assert!(rt.find("island-more-usage").is_none());
+    assert!(rt.find("usage-page-usage").is_some() && rt.find("usage-page-storage").is_some());
+    let (x, y) = rt.find("usage-widget-header").unwrap();
+    rt.secondary_down(x, y);
+    rt.secondary_up(x, y);
+    rt.frame(0.);
+    rt.settle_all();
+    rt.frame(0.);
     assert_eq!(
         rt.state.panel.as_deref(),
         Some(crate::view::island_dock::MENU)

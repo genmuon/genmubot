@@ -1581,7 +1581,8 @@ fn bot_routines_formats_company_watch_offers_ai_fix_and_jumps_to_thread() {
     assert_eq!(rt.state.selected.as_deref(), Some("bot"));
     assert_eq!(rt.state.thread.as_deref(), Some("thread-legal"));
 
-    rt.state.panel = Some("bot-settings".into());
+    open(&mut rt.state, "bot", 820.0);
+    select_tab(&mut rt.state, Tab::Routines);
     rt.state.composer = TextEdit::new("unfinished");
     rt.frame(0.0);
     tap(&mut rt, "bot-routine-ai-fix-watch-co");
@@ -2109,6 +2110,31 @@ fn team_access_reads_nodes_once_on_entry_and_refreshes_after_the_interval() {
     s.bot_details.next_poll = Some(Instant::now());
     poll(&mut s, &mut Tx::default());
     assert_eq!(reads(&s), 1);
+}
+
+#[test]
+fn closing_settings_stops_tab_reads_while_the_same_chat_stays_open() {
+    for tab in [Tab::Channels, Tab::Access, Tab::Routines] {
+        let mut s = state();
+        s.fixture = false;
+        s.selected = Some("bot".into());
+        s.chat_side = true;
+        s.chat_side_tab = crate::model::ChatSideTab::Overview;
+        for visible in [true, false, true] {
+            if visible {
+                open(&mut s, "bot", 1180.0);
+                select_tab(&mut s, tab);
+            } else {
+                super::super::panels::close(&mut s);
+                assert!(s.chat_side && s.panel.is_none());
+            }
+            s.actions.clear();
+            s.bot_details.reading.clear();
+            s.bot_details.next_poll = None;
+            poll(&mut s, &mut Tx::default());
+            assert_eq!(!s.actions.is_empty(), visible, "{tab:?}");
+        }
+    }
 }
 
 #[test]

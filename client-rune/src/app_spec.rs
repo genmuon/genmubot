@@ -9,7 +9,17 @@ use std::sync::OnceLock;
 // both compressed bytes and a heap copy in every desktop process.
 #[cfg(target_os = "macos")]
 pub(crate) fn fonts() -> &'static [&'static [u8]] {
-    &[include_bytes!("../assets/fonts/Allo.ttf")]
+    static FONTS: &[&[u8]] = &[include_bytes!("../assets/fonts/Allo.ttf")];
+    // Prepare the shared system faces before Rune defers fallback loading for live
+    // windows. Otherwise the title face can win while the first paragraph is shaped.
+    static READY: std::sync::Once = std::sync::Once::new();
+    if rune::text::fonts::system_fonts::system_fonts_enabled() {
+        READY.call_once(|| {
+            let mut text = rune::text::TextSystem::for_window(FONTS, (sans("zh"), MONO));
+            text.load_installed("PingFang TC, Hiragino Sans");
+        });
+    }
+    FONTS
 }
 
 #[cfg(target_os = "macos")]
@@ -103,6 +113,20 @@ pub(crate) fn follow_language(language: &str, tx: &mut Tx) {
         tx.add_static_font(title_font_bytes(language));
         tx.set_font_families(wanted, MONO);
     }
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+pub(crate) fn desktop_app<S: 'static>(spec: AppSpec<S>) -> rune::App<S> {
+    let app = rune::App::new(spec);
+    // Keep Han advances at one em, independent of display scale and optical tracking.
+    #[cfg(target_os = "macos")]
+    let app = app
+        .family_features("PingFang SC", "'trak' 0")
+        .family_features("PingFang TC", "'trak' 0");
+    // Use grayscale DirectWrite for small CJK strokes on both opaque and glass surfaces.
+    #[cfg(windows)]
+    let app = app.font_smoothing(rune::FontSmoothing::DirectWrite);
+    app
 }
 
 pub fn workbench(poll: fn(&mut State, f64, &mut Tx) -> bool) -> AppSpec<State> {
@@ -309,6 +333,61 @@ pub fn workbench(poll: fn(&mut State, f64, &mut Tx) -> bool) -> AppSpec<State> {
 
 #[cfg(test)]
 mod font_tests {
+    #[test]
+    #[cfg(any(target_os = "macos", windows))]
+    fn desktop_body_faces_and_advances_are_stable_from_first_layout() {
+        use rune::text::{TextLayout, fonts, resolved_family_of};
+        #[cfg(target_os = "macos")]
+        if !fonts::system_fonts::system_fonts_enabled()
+            || fonts::system_fonts::installed_family_files("PingFang SC").is_empty()
+        {
+            return;
+        }
+
+        let mut spec = super::workbench(|_, _, _| false);
+        spec.view = |_, _| rune::el();
+        // Interactive windows defer system fallbacks. Plain headless tests load them synchronously.
+        let mut rt = fonts::face_weights::with_boot_async_system_fallbacks(
+            std::sync::Arc::new(|| {}),
+            || {
+                super::desktop_app(spec)
+                    .with_state(crate::model::State {
+                        language: "zh".into(),
+                        ..Default::default()
+                    })
+                    .headless_runtime((480., 640.), rune::Env::default())
+            },
+        );
+        #[cfg(windows)]
+        assert_eq!(rt.font_smoothing(), rune::FontSmoothing::DirectWrite);
+        let kit = crate::theme::with_system(&rt.state, false);
+        let title = crate::theme::title_font(&rt.state, &kit);
+        let family = |text: &mut rune::text::TextSystem, sample: &str, style, scale| {
+            let layout = text.layout_rich(sample, &[], style, scale, None);
+            resolved_family_of(&TextLayout::Single(layout)).unwrap()
+        };
+        let expected = if cfg!(windows) {
+            "Noto Sans SC"
+        } else {
+            "PingFang SC"
+        };
+        let sample = "\u{66f4}\u{65b0}\u{8bf4}\u{660e}";
+        // Check the very first shape before a frame can drain background font arrivals.
+        let regular = crate::theme::ui(14., 400.);
+        assert_eq!(family(&mut rt.text, sample, regular, 1.), expected);
+        rt.frame(0.);
+        for scale in [1., 1.25, 2.] {
+            for weight in [400., 500., 600.] {
+                let body = crate::theme::ui(14., weight);
+                assert_eq!(family(&mut rt.text, sample, body, scale), expected);
+                let (width, _) = rt.text.measure(sample, body, scale);
+                assert!((width - 56.).abs() < 0.05, "{scale}x {weight}: {width}");
+                assert_eq!(family(&mut rt.text, "Bot 123", body, scale), "Allo");
+                assert_eq!(family(&mut rt.text, sample, title, scale), "Genmu Serif SC");
+            }
+        }
+    }
+
     #[test]
     fn title_faces_follow_the_language_and_reach_new_windows() {
         let mut spec = super::workbench(|_, _, _| false);

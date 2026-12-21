@@ -277,7 +277,7 @@ pub(crate) fn storage_shown(s: &State) -> bool {
         .is_some_and(|team| team["user"] != "owner" || team["guest"] == true)
 }
 
-/// The two pages share the title row on every surface. Members have usage only.
+/// Shared Usage and Storage page tabs across the sheet, widget header, and edge card.
 pub(crate) fn page_tabs<H: Host>(h: &H, k: &Kit, width: f32) -> Option<El> {
     use crate::view::{icons, tabs};
     let s = h.usage_state();
@@ -295,8 +295,12 @@ pub(crate) fn page_tabs<H: Host>(h: &H, k: &Kit, width: f32) -> Option<El> {
         let choose = move |s: &mut State| s.show_usage_storage(to);
         let iconic = width < SHEET;
         if h.is_main() && width < 300.0 {
-            // Keep hover labels out of the row when even one could push out the window keys.
+            // Show the active page's title on the left when it fits; otherwise keep pure icons.
             let label = tr(name);
+            let label_w = rune::text::measure(&label, &[], font(k, 12.0, 600.0), None)
+                .0
+                .ceil();
+            let show_active_label = chosen && (label_w + 152.0 <= width);
             let tab = tabs::held(strip, key, false, choose, |choose| {
                 tabs::tab(
                     k,
@@ -304,7 +308,7 @@ pub(crate) fn page_tabs<H: Host>(h: &H, k: &Kit, width: f32) -> Option<El> {
                     key,
                     &label,
                     Some(glyph),
-                    false,
+                    show_active_label,
                     chosen,
                     false,
                     choose,

@@ -207,7 +207,78 @@ fn edge_hover_follows_the_bookmark_stages_without_mounting_the_report() {
     rt.pointer_move(-10.0, -10.0);
     poll(&mut rt, Duration::ZERO);
     assert_eq!(rt.state.reveal, 0.0);
-    assert_eq!(rt.state.geo.size.0, WIDTH + LEFT);
+    assert_eq!(rt.state.geo.size.0, STRIP_WINDOW);
+}
+
+#[test]
+fn a_stationary_pointer_stays_on_the_rings_through_both_hover_stages() {
+    let app = App::new(crate::app_spec::workbench(|_, _, _| false));
+    for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+        let mut e = edge(&app, 100.0);
+        e.set_rings(rings(&board()).into_iter().take(3).collect(), |_| None);
+        let size = e.geo.size;
+        let mut rt = rune::Runtime::new(e, view, size, rune::Env::new(false, scale));
+        rt.frame(0.0);
+        let (x, y) = rt.find("usage-edge").unwrap();
+
+        // The reserved space must neither start a hover nor intercept clicks.
+        rt.pointer_move(x - WIDTH, y);
+        rt.frame(0.0);
+        rt.frame(1.0);
+        assert!(!rt.state.hover && rt.state.slide.is_none());
+        assert!(
+            rt.hit_regions()
+                .iter()
+                .all(|r| r[0] >= size.0 - WIDTH - 0.5)
+        );
+
+        let sweep = |rt: &mut rune::Runtime<Edge>, target: f32| {
+            assert_eq!(rt.state.slide.unwrap().1, target);
+            for step in 0..=8 {
+                rt.update(|e, tx| {
+                    if let Some((_, _, start)) = &mut e.slide {
+                        *start = Instant::now() - GROW * step / 8;
+                    }
+                    tick(e, 0.0, tx);
+                });
+                rt.frame(0.0);
+                // The OS can still be using the previous viewport when tick cuts the mask.
+                let [left, _, w, _] = rt.state.geo.slab;
+                assert!(left <= x && x < left + w);
+                assert_eq!(rt.state.geo.size, size);
+                assert!(
+                    rt.hit_regions()
+                        .iter()
+                        .any(|r| r[0] <= x && x < r[2] && r[1] <= y && y < r[3])
+                );
+                assert_eq!(rt.state.hover, target > 0.0);
+                if target > 0.0 || step < 8 {
+                    let (grip, _) = rt.presented("usage-edge-zoom").unwrap();
+                    assert!((grip[0] + grip[2] - left).abs() <= 1.0);
+                }
+            }
+            assert_eq!(rt.state.reveal, target);
+        };
+        rt.pointer_move(x, y);
+        rt.frame(0.0);
+        for (wait, target) in [(TAB_DWELL, TITLE), (PREVIEW_DWELL, PREVIEW)] {
+            rt.frame(wait.as_secs_f64() + 0.01);
+            rt.frame(0.0);
+            sweep(&mut rt, target);
+        }
+        // Cross the preview and its grip before leaving through the transparent margin.
+        for px in [size.0 - PREVIEW, LEFT / 2.0] {
+            rt.pointer_move(px, y);
+            rt.frame(0.0);
+            assert!(rt.state.hover && rt.state.slide.is_none());
+        }
+        rt.pointer_move(LEFT / 2.0, y - GRIP);
+        rt.frame(0.0);
+        sweep(&mut rt, 0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        assert!(rt.presented("usage-edge-zoom").is_none());
+    }
 }
 
 #[test]
@@ -221,7 +292,7 @@ fn edge_drag_distinguishes_vertical_moves_from_pulling_a_widget_out() {
     let mut rt = rune::Runtime::new(
         edge(&app, 100.0),
         view,
-        (LEFT + WIDTH, 300.0),
+        (STRIP_WINDOW, 300.0),
         rune::Env::new(false, 2.0),
     );
     rt.set_window_pixels(Some((400, 120)));
@@ -362,8 +433,8 @@ fn the_bar_grows_left_and_down_into_the_card_and_back() {
         edge.geo,
         Geo {
             top: 200.0,
-            size: (LEFT + WIDTH, bar),
-            slab: [LEFT, 0.0, WIDTH, bar]
+            size: (STRIP_WINDOW, bar),
+            slab: [STRIP_WINDOW - WIDTH, 0.0, WIDTH, bar]
         }
     );
     let card = 300.0 + 2.0 * (FILLET + INSET);
@@ -397,7 +468,7 @@ fn the_bar_grows_left_and_down_into_the_card_and_back() {
     // Folded back and settled, the window is the bar again.
     edge.open = false;
     edge.place(screen);
-    assert_eq!(edge.geo.size, (LEFT + WIDTH, bar));
+    assert_eq!(edge.geo.size, (STRIP_WINDOW, bar));
 }
 
 #[test]
@@ -688,7 +759,7 @@ fn the_last_rings_name_sits_clear_of_the_bars_rounded_end() {
     let mut edge = edge(&app, 100.0);
     edge.set_rings(rings(&board()), |_| None);
     let bar = height(&edge.rings);
-    let mut rt = rune::Runtime::new(edge, view, (LEFT + WIDTH, bar), rune::Env::new(false, 1.0));
+    let mut rt = rune::Runtime::new(edge, view, (STRIP_WINDOW, bar), rune::Env::new(false, 1.0));
     rt.frame(0.0);
     rt.settle_all();
     rt.frame(0.0);
@@ -715,7 +786,7 @@ fn the_last_rings_name_sits_clear_of_the_bars_rounded_end() {
     assert!(
         words
             .iter()
-            .all(|r| r[0] >= LEFT && r[0] + r[2] <= LEFT + WIDTH)
+            .all(|r| r[0] >= STRIP_WINDOW - WIDTH && r[0] + r[2] <= STRIP_WINDOW)
     );
 }
 

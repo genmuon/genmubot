@@ -820,7 +820,10 @@ fn main() -> ExitCode {
         min_size: Some(SIZE),
         ..AppSpec::new("Genmubot", SIZE, State::default, view)
     };
-    let mut app = App::new(spec)
+    let app = App::new(spec);
+    #[cfg(windows)]
+    let app = app.font_smoothing(rune::FontSmoothing::DirectWrite);
+    let mut app = app
         .args(args.iter().map(|arg| arg.to_string_lossy().into_owned()))
         .chrome(Chrome {
             full_size_content: true,

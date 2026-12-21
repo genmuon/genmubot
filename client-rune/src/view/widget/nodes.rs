@@ -100,7 +100,7 @@ pub(super) fn answer(
         && let Some(title) = str_of(node, "title")
         && pin["name"] == title
         && rune::text::measure(title, &[], font(k, 15., 600.), None).0
-            <= room + 6. - 2. * (super::header_key_size(s) + 2.)
+            <= room + 6. - 2. * (crate::view::island_dock::key_size(s, id) + 2.)
     {
         return card(&cx, node, &root, None);
     }

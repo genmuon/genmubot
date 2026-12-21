@@ -500,6 +500,60 @@ fn cat_action_pills_only_render_for_cat_assistant_replies_not_other_bots_or_end_
 }
 
 #[test]
+fn receipt_links_keep_both_rounded_ends_clear() {
+    use serde_json::json;
+    for scale in [1.0, 1.25, 2.0] {
+        for width in [320.0, 720.0] {
+            let s = State {
+                bots: vec![json!({"id": "main", "main": true})],
+                selected: Some("main".into()),
+                messages: vec![json!({
+                    "id": 42, "role": "assistant", "text": "Done",
+                    "memory_receipt": {
+                        "memory_updated": true, "shared_updated": true,
+                        "skills": ["email", "dispatch".repeat(16)]
+                    }
+                })],
+                ..State::default()
+            };
+            let mut rt = Runtime::new(s, notes, (width, 500.0), Env::new(false, scale));
+            rt.frame(0.0);
+            let elements = rt.elements();
+            let [x, _, w, _] = rt.presented("memory-receipt-42").unwrap().0;
+            for key in [
+                "receipt-memory-42",
+                "receipt-shared-42",
+                "receipt-skill-42-0",
+                "receipt-skill-42-1",
+            ] {
+                let pill = elements
+                    .iter()
+                    .find(|e| e.key.as_deref() == Some(key))
+                    .unwrap();
+                let [left, _, right, _] = pill.inset;
+                assert_eq!((left, right), (10.0, 10.0), "{key} at {scale}x");
+                let [start, _, size, _] = pill.rect;
+                assert!(
+                    start >= x - 0.5 && start + size <= (x + w).min(width) + 0.5,
+                    "{key}: {:?} in {x}+{w}",
+                    pill.rect
+                );
+                let label = elements
+                    .iter()
+                    .find(|e| e.text.is_some() && e.text == pill.label)
+                    .unwrap();
+                assert_eq!(
+                    label.text_cut,
+                    key == "receipt-skill-42-1",
+                    "{key}: {:?}",
+                    label.rect
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn memory_receipt_pills_render_and_open_space_targets() {
     use serde_json::json;
 

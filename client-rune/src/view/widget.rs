@@ -1937,15 +1937,6 @@ fn failure(s: &State, k: &Kit, id: &str, error: &str) -> El {
     )
 }
 
-/// A widget pane's header keys: a phone's finger needs bigger ones than a pointer.
-pub(super) fn header_key_size(s: &State) -> f32 {
-    if super::island_dock::narrow(s) {
-        32.0
-    } else {
-        28.0
-    }
-}
-
 /// A source can be refreshed only while its current widget can read it.
 pub(super) fn refresh_enabled(s: &State, id: &str) -> Option<bool> {
     let live = s.widgets.live.get(id)?;
@@ -1969,7 +1960,7 @@ pub(super) fn refresh_key(s: &State, k: &Kit, id: &str) -> Option<El> {
         format!("island-refresh-{id}"),
         tr("刷新"),
         &icons::REFRESH,
-        header_key_size(s),
+        super::island_dock::key_size(s, &id),
         k,
         !enabled,
         move |s| refresh_sources(s, &id),

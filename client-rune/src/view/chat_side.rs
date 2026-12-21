@@ -1745,9 +1745,16 @@ pub(super) fn panel(s: &State, k: &Kit, room: f32) -> El {
                     stick_bottom: false,
                 })
                 .child(
-                    body.px(4.0)
-                        .pb(12.0)
-                        .transition(super::motion::page_enter(0.0, 6.0)),
+                    // One arrival per route. Loading the first change or updating
+                    // the context meter must not move the panel a second time.
+                    col()
+                        .key(format!("chat-side-pane-{active_tab:?}"))
+                        .w_full()
+                        .transition(rune::Transition::none())
+                        .sequence(super::motion::side_arrival(
+                            active_tab == ChatSideTab::Overview,
+                        ))
+                        .child(body.px(4.0).pb(12.0)),
                 );
             let inner = inner.shrink();
             match pulled {
@@ -2090,7 +2097,7 @@ mod tests {
         // Single frame after click: changes content must already be at full opacity (instant).
         rt.frame(0.0);
         assert_eq!(rt.state.chat_side_tab, crate::model::ChatSideTab::Changes);
-        let (_, opacity) = rt
+        let (entering, opacity) = rt
             .presented("chat-side-changes-empty")
             .expect("changes empty state rendered on first frame");
         assert_eq!(opacity, 1.0);
@@ -2100,6 +2107,7 @@ mod tests {
         rt.settle_all();
         rt.frame(0.0);
         assert_eq!(rt.presented(selection).unwrap().0[0], target);
+        assert!(entering[0] > rt.presented("chat-side-changes-empty").unwrap().0[0]);
         // Sliding the same icons back previews the move, committing only on release.
         let (ox, oy) = rt.find("chat-side-tab-overview").unwrap();
         rt.pointer_down(cx, cy);

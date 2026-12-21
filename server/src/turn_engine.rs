@@ -1011,7 +1011,7 @@ impl TurnInput {
         compact: bool,
     ) -> String {
         let vault = if !compact && a.hooks.policy().shared(a) {
-            "此任务若有 GENMUBOT_VAULT_DIR，目录中的只读文件是管理员为当前团队 Bot 配置的密钥。按名称把文件交给需要认证的命令使用，不要读取内容到对话或把它复制到工作目录。环境变量未设置时，这次任务没有可用的团队保险箱文件。\n\n"
+            "此任务若有 GENMUBOT_VAULT_DIR，目录中的只读文件是管理员为当前团队 Bot 配置的密钥（邮箱、数据库等结构化凭据为 JSON）。按名称把文件交给需要认证的命令使用，不要读取私密字段到对话或把它复制到工作目录。环境变量未设置时，这次任务没有可用的团队保险箱文件。\n\n"
         } else {
             ""
         };
@@ -2511,6 +2511,17 @@ async fn run_turn_engine_loop(
         if let Some(done) = progress.as_deref() {
             body.push_str("\n\n");
             body.push_str(done);
+        }
+        if !prepared.compact_mode && !a.hooks.policy().shared(a) && !now.vault_keys.is_empty() {
+            let names = now
+                .vault_keys
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ");
+            body = format!(
+                "此任务在 GENMUBOT_VAULT_DIR 目录下挂载了当前 Bot 的只读保险箱凭据文件：{names}（单值密钥为原值，邮箱、数据库等结构化凭据为 JSON）。按名称把文件交给需要认证的命令使用，不要把密码或密钥打印到对话或复制到工作目录。\n\n{body}"
+            );
         }
         now.prompt = &body;
         now.resume_id = plan.resume_id.as_deref();
