@@ -1023,7 +1023,7 @@ fn files_tab(s: &State, k: &Kit, blocked: bool) -> El {
                 .map(|notice| super::notice::caution(k, notice.clone())),
         )
         .children((!state.files.is_empty()).then(|| {
-            super::parts::scrollbar(
+            super::parts::dialog_scroll(
                 k,
                 col()
                     .key("migration-files-list")
@@ -1085,7 +1085,7 @@ fn local_cli_tab(s: &State, k: &Kit, blocked: bool) -> El {
         if listing.chats.is_empty() && listing.errors.is_empty() {
             choices = choices.child(super::empty_note(k, "没有本机 CLI 对话"));
         }
-        body = body.child(super::parts::scrollbar(
+        body = body.child(super::parts::dialog_scroll(
             k,
             col()
                 .key("local-chat-choices")

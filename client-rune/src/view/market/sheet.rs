@@ -209,7 +209,7 @@ fn nav(s: &State, k: &Kit, narrow: bool) -> El {
             move |s, _| choose(s, id),
         ));
     }
-    super::super::parts::bare_scrollbar(
+    super::super::parts::bare_dialog_scroll(
         k,
         nav.min_h(0.0).scroll(ScrollSpec {
             stick_bottom: false,
@@ -350,7 +350,7 @@ pub(crate) fn page(s: &State, k: &Kit, narrow: bool) -> El {
         }))
         .children(tools.map(|tools| row().w_full().px(16.0).pb(10.0).child(tools)))
         .children(super::super::panels::page_alert(s, k, 16.0))
-        .child(super::super::parts::scrollbar(
+        .child(super::super::parts::dialog_scroll(
             k,
             col()
                 .key(format!("market-scroll-{page}"))

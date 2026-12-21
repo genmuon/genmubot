@@ -3508,7 +3508,7 @@ pub(super) fn popup(s: &State, k: &Kit, width: f32, height: f32) -> Option<El> {
     });
     if super::popout::in_prompt(s) {
         return Some(
-            super::parts::bare_scrollbar(
+            super::parts::bare_dialog_scroll(
                 k,
                 page.child(footer).w_full().h_full().scroll(ScrollSpec {
                     stick_bottom: false,
@@ -3529,7 +3529,7 @@ pub(super) fn popup(s: &State, k: &Kit, width: f32, height: f32) -> Option<El> {
     );
     let w = (width.min(360.0) - 24.0).max(1.0);
     let popup_height = if icon { 480.0 } else { 220.0 };
-    let body = super::parts::bare_scrollbar(
+    let body = super::parts::bare_dialog_scroll(
         k,
         page.child(footer)
             .max_h((height - 32.0).max(1.0))

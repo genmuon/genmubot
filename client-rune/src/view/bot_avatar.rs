@@ -230,17 +230,13 @@ fn confirmation(
         return None;
     }
     let title = tr("运气不错！你获得了隐藏版头像！");
-    let dialog = el()
+    let dialog = crate::theme::surface(el(), s, k, 7)
+        .transition(super::motion::dialog_fade(s))
         .key("bot-avatar-reroll-dialog")
         .role("alertdialog")
         .label(&title)
         .w_full()
         .max_w(340.0)
-        .radius(crate::theme::radius::LG)
-        .clip_rounded(crate::theme::radius::LG)
-        .fill(k.c.bg_base)
-        .border(0.5, k.c.border_muted)
-        .shadow(8.0, 24.0, rune::Color::BLACK.alpha(0.18))
         .child(
             super::confirm_dialog::Confirm::ask(
                 k,
@@ -253,14 +249,19 @@ fn confirmation(
                 k,
                 move |s| edit(s).asking = false,
                 move |s| roll(s, edit, use_robot),
-            ),
+            )
+            .clip_rounded(crate::theme::glass_radius(s)),
         )
         .modal(true, move |s: &mut State| edit(s).asking = false);
     Some(
         el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
             .padding(16.0)
             .center()
-            .fill(crate::theme::scrim(s, k))
+            .child(crate::theme::shade(
+                el().absolute(0.0, 0.0).w_full().h_full().a11y_hidden(),
+                s,
+                k,
+            ))
             .child(dialog),
     )
 }

@@ -1734,7 +1734,7 @@ pub fn glass_radius(s: &crate::model::State) -> f32 {
 /// Height of an island and diameter of its folded icon, in points.
 pub(crate) const ISLAND: f32 = 44.0;
 
-/// Only Flow samples content behind the UI. The other looks use their own paper.
+/// Only Flow uses an optical surface. Dialog backdrops work across all looks.
 pub(crate) fn uses_glass(s: &crate::model::State) -> bool {
     s.glass_mode == "flow"
 }
@@ -1779,14 +1779,11 @@ pub(crate) fn compact_surface(content: El, s: &crate::model::State, k: &Kit, rad
     )
 }
 
-/// The dimmer separates a dialog from its parent in every look. Only Flow blurs it.
+/// A dialog defocuses its parent without changing the material of the dialog itself.
 pub(crate) fn shade(e: El, s: &crate::model::State, k: &Kit) -> El {
-    let shade = e.fill(scrim(s, k));
-    if uses_glass(s) {
-        shade.backdrop_blur(4.0)
-    } else {
-        shade
-    }
+    e.backdrop_blur(8.0)
+        .fill(scrim(s, k))
+        .transition(crate::view::motion::backdrop_fade(s))
 }
 
 pub fn scrim(s: &crate::model::State, k: &Kit) -> Color {
@@ -1796,9 +1793,9 @@ pub fn scrim(s: &crate::model::State, k: &Kit) -> Color {
         0.3
     };
     if k.dark {
-        Color::BLACK.alpha(0.12 + 0.6 * tint)
+        Color::BLACK.alpha(0.20 + 0.12 * tint)
     } else {
-        base_ink(false).alpha(0.06 + 0.3 * tint)
+        base_ink(false).alpha(0.09 + 0.08 * tint)
     }
 }
 
@@ -1929,6 +1926,15 @@ pub fn surface(e: El, s: &crate::model::State, k: &Kit, id: u32) -> El {
         }
         _ => (solid_face(e, s, k), false),
     };
+    // The broad contact shadow separates the top and sides too, including on Clay.
+    if matches!(id, 5 | 7 | 13 | 15) {
+        return face.box_shadow(rune::Shadow {
+            y: 3.0,
+            blur: 30.0,
+            color: c("#100d20").alpha(if k.dark { 0.36 } else { 0.15 }),
+            ..Default::default()
+        });
+    }
     // A menu or hover card floats over panes of its own colour, a white widget under a white
     // menu: a hairline and a near shadow keep its edge.
     // Glass keeps its lens in its own border field and clay draws no border of its own, so they
