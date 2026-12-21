@@ -5627,7 +5627,11 @@ pub fn apply_panel(state: &mut State, path: String, value: Result<Value, String>
     {
         state.bot_details.reading.remove(&path);
     }
-    if crate::model::team_connectors_read(&path)
+    let scope_read = state.hooks.policy().team_org_path == Some(&path)
+        && (state.bot_details.reading.remove(&path)
+            || (value.is_ok() && state.bot_details.errors.contains_key(&path)));
+    if scope_read
+        || crate::model::team_connectors_read(&path)
         || crate::model::team_deployment_read(&path)
         || crate::model::development_readiness_read(&path)
         || crate::view::panels::routines::reads_bot_routines(&path)

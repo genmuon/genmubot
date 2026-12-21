@@ -455,7 +455,7 @@ fn security_selects(
         rows.push(select_row(
             "共享给",
             k,
-            select_w,
+            168.0,
             super::super::select_sm(
                 s,
                 k,
@@ -474,6 +474,7 @@ fn security_selects(
                 layer,
             ),
         ));
+        rows.extend(panels::team_scope_retry(s, k));
         let target = id.clone();
         let private = bot["team"]["private"] == true;
         rows.push(line("允许私密聊天", k).child(toggle(
@@ -1615,6 +1616,9 @@ fn item(k: &Kit, page: Page, summary: String, warning: bool) -> El {
         .on_press(move |s: &mut State, tx: &mut rune::Tx| {
             s.edits.remove(crate::view::SELECT_OPEN);
             s.bot_details.access_page = page;
+            if page == Page::Sharing {
+                panels::refresh_team_scope(s);
+            }
             s.bot_details.grants_collapsed = false;
             s.bot_details.next_poll = None;
             tx.scroll_to_instant(scroll_key(s), 0.0, 0.0);
@@ -1638,16 +1642,12 @@ fn overview(s: &State, k: &Kit, bot: &Value) -> El {
     let mut items = runtime_selects(s, k, bot, select_width(k), None);
     if bot["team"]["role"] == "admin" {
         let scope = bot["team"]["department"].as_str().unwrap_or(panels::NOBODY);
-        let name = panels::team_scope_choices(s)
-            .into_iter()
-            .find(|(id, _)| id == scope)
-            .map(|(_, name)| name)
-            .unwrap_or_else(|| {
-                bot["team"]["department_name"]
-                    .as_str()
-                    .unwrap_or(scope)
-                    .to_owned()
-            });
+        let name = panels::team_scope_label(s, scope).unwrap_or_else(|| {
+            bot["team"]["department_name"]
+                .as_str()
+                .unwrap_or(scope)
+                .to_owned()
+        });
         items.push(item(k, Page::Sharing, name, false));
     }
     if bot["approval_by_operation"].is_object() {
