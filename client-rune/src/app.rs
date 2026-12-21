@@ -7,7 +7,7 @@ use crate::{
 };
 use desktop::{configuration::Arguments, instance::Claim};
 use model::State;
-use rune::{App, Chrome, Tx};
+use rune::{Chrome, Tx};
 
 fn can_defer_business_poll(state: &State, time: f64, motion_changed: bool) -> bool {
     if motion_changed
@@ -214,7 +214,7 @@ fn run_with_hooks(hooks: std::sync::Arc<dyn crate::hooks::ClientHooks>) -> Resul
     // Rune ends the process the moment the app quits unless told otherwise; the update
     // installer, the backend's shutdown and the window size all run after `try_run` returns.
     rune::orderly_exit();
-    let mut app = App::new(spec)
+    let mut app = app_spec::desktop_app(spec)
         .args(rune_args)
         .turn_scope_with_key(view::popout::enter, view::popout::leave)
         .chrome(Chrome {
