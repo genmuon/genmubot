@@ -2240,6 +2240,7 @@ pub(super) fn folders_menu(s: &State, k: &Kit) -> Option<super::menu::Menu> {
                         Phase::Move if drag.dx.hypot(drag.dy) > 6.0 => {
                             drag.data = 1.0;
                             // A folder chip follows the pointer, and the row of tabs lights up for it.
+                            s.carry_window = Some(tx.window_key().unwrap_or("main").to_owned());
                             s.mail.folder_drag = s.mail.row_rects.get(&rect_key).map(|rect| {
                                 (
                                     [rect[0] / zoom + drag.x, rect[1] / zoom + drag.y],
@@ -2250,6 +2251,7 @@ pub(super) fn folders_menu(s: &State, k: &Kit) -> Option<super::menu::Menu> {
                         }
                         Phase::Move => tx.live_only(),
                         Phase::Up => {
+                            s.carry_window = None;
                             let dropped = s.mail.folder_drag.take();
                             if drag.cancelled() || drag.data < 1.0 {
                                 return;
@@ -3213,7 +3215,7 @@ fn mail_row(s: &View<'_>, k: &Kit, item: &Summary) -> El {
     let line = line
         .touch_drag_axis(true)
         .on_drag(s.drag(move |s: &mut State, drag, tx| {
-            let point = super::chat_drop::pointer(s, drag);
+            let loc = super::chat_drop::locate(s, drag, tx);
             match drag.phase {
                 Phase::Down => {
                     drag.data = 0.0;
@@ -3224,18 +3226,14 @@ fn mail_row(s: &View<'_>, k: &Kit, item: &Summary) -> El {
                             drag.data = 1.0;
                             s.mail.dragging = Some(reference.clone());
                         }
-                        if !tx
-                            .window_key()
-                            .is_some_and(|key| key.starts_with("widget-"))
-                        {
-                            super::chat_drop::track(s, point, drag, |s| {
-                                Some(super::chat_drop::Item::Letter(
-                                    reference.clone(),
-                                    s.mail.scope()?,
-                                ))
-                            });
-                        }
-                        s.mail.drag_chip = Some((point, chip_subject.clone()));
+                        super::chat_drop::track_cross(s, loc.workbench, drag, |s| {
+                            Some(super::chat_drop::Item::Letter(
+                                reference.clone(),
+                                s.mail.scope()?,
+                            ))
+                        });
+                        s.carry_window = Some(loc.owner);
+                        s.mail.drag_chip = Some((loc.chip, chip_subject.clone()));
                         tx.instant();
                     } else {
                         tx.live_only();
@@ -3244,14 +3242,12 @@ fn mail_row(s: &View<'_>, k: &Kit, item: &Summary) -> El {
                 Phase::Up => {
                     s.mail.dragging = None;
                     s.mail.drag_chip = None;
+                    s.carry_window = None;
                     if drag.data < 1.0 {
                         return;
                     }
-                    let cancelled = drag.cancelled()
-                        || tx
-                            .window_key()
-                            .is_some_and(|key| key.starts_with("widget-"));
-                    super::chat_drop::finish(s, (!cancelled).then_some(point), tx);
+                    let target = (!drag.cancelled()).then_some(loc.workbench).flatten();
+                    super::chat_drop::finish(s, target, tx);
                 }
             }
         }));

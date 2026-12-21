@@ -221,6 +221,213 @@ fn card_row(
     })
 }
 
+fn reply_value_text(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.trim().to_owned(),
+        Value::Number(n) => n.to_string(),
+        Value::Bool(b) => if *b { "✓" } else { "—" }.to_owned(),
+        _ => String::new(),
+    }
+}
+
+fn reply_item(
+    pane: &str,
+    name: &str,
+    title: String,
+    detail: String,
+    end: String,
+    quote_line: String,
+    readonly: bool,
+) -> Option<Row> {
+    let title = title.trim().to_owned();
+    if title.is_empty() {
+        return None;
+    }
+    let mut quoted = json!({"t":"card","p":{"title":name}});
+    quoted["c"] = Value::Array(vec![json!({"t":"text","p":{"value":quote_line}})]);
+    let card = source_card::describe("widget", &quoted, name);
+    let quote = widget::markdown(&quoted);
+    let item = (!readonly && !quote.trim().is_empty()).then(|| chat_drop::Item::Card {
+        island: pane.to_owned(),
+        name: name.to_owned(),
+        card,
+        quote,
+    });
+    Some(Row {
+        title,
+        detail,
+        end,
+        item,
+        visit: Visit::Widget,
+    })
+}
+
+fn collect_reply_rows(
+    pane: &str,
+    name: &str,
+    root: &Value,
+    node: &Value,
+    readonly: bool,
+    limit: usize,
+    out: &mut Vec<Row>,
+) {
+    if out.len() >= limit {
+        return;
+    }
+    if let Some(s) = node.as_str() {
+        let first = s
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("");
+        if !first.is_empty()
+            && first != name
+            && let Some(r) = reply_item(
+                pane,
+                name,
+                first.to_owned(),
+                String::new(),
+                String::new(),
+                s.trim().to_owned(),
+                readonly,
+            )
+        {
+            out.push(r);
+        }
+        return;
+    }
+    let p = &node["p"];
+    match node["t"].as_str() {
+        Some("row") => {
+            if let Some(r) = card_row(pane, "widget", name, root, node, readonly) {
+                out.push(r);
+            }
+            return;
+        }
+        Some("stat") => {
+            let label = reply_value_text(&p["label"]);
+            let val = reply_value_text(&p["value"]);
+            let (title, end) = if label.is_empty() {
+                (val.clone(), String::new())
+            } else {
+                (label, val)
+            };
+            let quote = if end.is_empty() {
+                title.clone()
+            } else {
+                format!("{title}: {end}")
+            };
+            if let Some(r) = reply_item(pane, name, title, String::new(), end, quote, readonly) {
+                out.push(r);
+            }
+            return;
+        }
+        Some("pairs") => {
+            for pair in p.list("items") {
+                if out.len() >= limit {
+                    break;
+                }
+                let k = reply_value_text(&pair[0]);
+                let v = reply_value_text(&pair[1]);
+                let quote = if v.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{k}: {v}")
+                };
+                if let Some(r) = reply_item(pane, name, k, String::new(), v, quote, readonly) {
+                    out.push(r);
+                }
+            }
+            return;
+        }
+        Some("slider" | "input" | "filter") => {
+            let mut label = reply_value_text(&p["label"]);
+            if label.is_empty() {
+                label = reply_value_text(&p["placeholder"]);
+            }
+            let val = reply_value_text(&p["value"]);
+            let (title, end) = if label.is_empty() {
+                (val.clone(), String::new())
+            } else {
+                (label, val)
+            };
+            let quote = if end.is_empty() {
+                title.clone()
+            } else {
+                format!("{title}: {end}")
+            };
+            if let Some(r) = reply_item(pane, name, title, String::new(), end, quote, readonly) {
+                out.push(r);
+            }
+            return;
+        }
+        Some("check" | "toggle") => {
+            let label = reply_value_text(&p["label"]);
+            let on = p["value"] == true;
+            let mark = if on { "✓" } else { "—" }.to_owned();
+            let quote = format!("[{}] {label}", if on { "x" } else { " " });
+            if let Some(r) = reply_item(pane, name, label, String::new(), mark, quote, readonly) {
+                out.push(r);
+            }
+            return;
+        }
+        Some("progress" | "ring") => {
+            let label = reply_value_text(&p["label"]);
+            let val = reply_value_text(&p["value"]);
+            let max = reply_value_text(&p["max"]);
+            let end = if max.is_empty() {
+                val
+            } else {
+                format!("{val}/{max}")
+            };
+            let (title, end) = if label.is_empty() {
+                (end, String::new())
+            } else {
+                (label, end)
+            };
+            let quote = if end.is_empty() {
+                title.clone()
+            } else {
+                format!("{title}: {end}")
+            };
+            if let Some(r) = reply_item(pane, name, title, String::new(), end, quote, readonly) {
+                out.push(r);
+            }
+            return;
+        }
+        Some("text") => {
+            let val = reply_value_text(&p["value"]);
+            let first = val
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or("");
+            if !first.is_empty()
+                && first != name
+                && let Some(r) = reply_item(
+                    pane,
+                    name,
+                    first.to_owned(),
+                    String::new(),
+                    String::new(),
+                    val,
+                    readonly,
+                )
+            {
+                out.push(r);
+            }
+            return;
+        }
+        _ => {}
+    }
+    for child in node.list("c") {
+        if out.len() >= limit {
+            break;
+        }
+        collect_reply_rows(pane, name, root, child, readonly, limit, out);
+    }
+}
+
 pub(super) fn list(s: &State, id: &str, limit: usize) -> Vec<Row> {
     let dest = link(s, id).map(|l| &l.target);
     let pane = links::target(s, id);
@@ -235,6 +442,19 @@ pub(super) fn list(s: &State, id: &str, limit: usize) -> Vec<Row> {
     }
     let kind = entry.connector.unwrap_or("widget");
     let readonly = island(s, pane).is_none_or(connector_widget::read_only);
+    if let Some(tree) = widget::reply_tree(s, pane) {
+        let mut result = Vec::new();
+        collect_reply_rows(
+            pane,
+            &entry.name,
+            &tree,
+            &tree,
+            readonly,
+            limit,
+            &mut result,
+        );
+        return result;
+    }
     let mut result = Vec::new();
     let mut collect = |node: &Value| {
         for part in node.list("c").iter().flat_map(|c| {

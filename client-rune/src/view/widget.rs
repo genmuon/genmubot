@@ -597,6 +597,11 @@ pub(super) fn displayed<'a>(s: &'a State, id: &str) -> Option<&'a Value> {
         .filter(|tree| !tree.is_null())
 }
 
+pub(super) fn reply_tree(s: &State, id: &str) -> Option<Arc<Value>> {
+    let source = s.replies.pin(id).and_then(|p| p["source"].as_str())?;
+    parsed(source, false, s.replies.values(id))
+}
+
 pub(super) fn markdown(card: &Value) -> String {
     nodes::markdown(card)
 }

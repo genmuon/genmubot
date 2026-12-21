@@ -560,6 +560,81 @@ pub(super) fn handle(s: &State, k: &Kit, id: &str, source: &str, root: &Value, o
     island_dock::answer_handle(s, button, target, new)
 }
 
+pub(in crate::view) fn recent_pin_key(
+    s: &State,
+    k: &Kit,
+    entry_id: i64,
+    ordinal: usize,
+) -> Option<El> {
+    if !s.ready || s.busy {
+        return None;
+    }
+    let chat = s.selected.as_deref()?;
+    let index = s
+        .messages
+        .iter()
+        .position(|m| crate::presentation::has_entry(m, entry_id))?;
+    let (part, msg_key) = crate::view::timeline::card_part_and_key(s, index, entry_id)?;
+    if part["streaming"] == true {
+        return None;
+    }
+    let source = crate::view::markdown::reply_card_source(part["text"].as_str()?, ordinal)?;
+    let root = parsed(&source, false, None)?;
+    let speaker = part["speaker_id"]
+        .as_str()
+        .or_else(|| s.messages[index]["speaker_id"].as_str());
+    let owner = author(&s.bots, chat, speaker)?;
+    let id = genmubot_client_core::preferences::reply_card_id(&s.draft_key(), &msg_key, ordinal);
+    let live = live_id(s, &root, owner);
+    let target = live.unwrap_or(&id).to_owned();
+    let pinned = s.replies.pins.iter().any(|p| p["id"] == id);
+    let new = (live.is_none() && !pinned).then(|| {
+        let name = reply::card_name(&root);
+        json!({
+            "kind": "reply",
+            "id": id,
+            "name": if name.is_empty() { tr("挂件") } else { name },
+            "source": source,
+            "bot_id": owner,
+            "chat_id": chat,
+        })
+    });
+    let session = s.backend_session;
+    let view = s.chat_view;
+    let label = if live.is_some() {
+        tr("打开实时挂件")
+    } else if pinned {
+        tr("打开挂件")
+    } else {
+        tr("固定到侧边栏")
+    };
+    let glyph = if live.is_some() {
+        &icons::REFRESH
+    } else {
+        &icons::PIN
+    };
+    Some(crate::view::icon_key::icon_key(
+        format!("chat-side-pin-{entry_id}-{ordinal}"),
+        label,
+        glyph,
+        24.,
+        k,
+        if pinned {
+            crate::view::icon_key::Look::accent()
+        } else {
+            Default::default()
+        },
+        move |s| {
+            if session != s.backend_session || view != s.chat_view || !s.ready {
+                return;
+            }
+            if new.as_ref().is_none_or(|p| pin_card(s, p)) {
+                island_dock::show(s, &target);
+            }
+        },
+    ))
+}
+
 pub(in crate::view) fn pin_card(s: &mut State, pin: &Value) -> bool {
     let Some(id) = pin["id"].as_str() else {
         return false;

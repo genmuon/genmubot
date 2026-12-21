@@ -33,13 +33,14 @@ fn reveal(s: &State, drop: bool, content: El) -> El {
 fn header(s: &State, k: &Kit, b: &Bookmark<'_>) -> El {
     let id = b.id;
     let open = id.to_owned();
-    let drop = hovering(s, id);
+    let beside_rail = !narrow(s);
+    let hover = hovering(s, id);
     let mut line = row()
         .w_full()
         .min_w(0.0)
-        .h(if drop { STEP } else { HEAD })
+        .h(if beside_rail { STEP } else { HEAD })
         .center_y()
-        .pl(if drop { LABEL_PAD } else { PAD })
+        .pl(if beside_rail { LABEL_PAD } else { PAD })
         .pr(PAD)
         .gap(if narrow(s) { 4.0 } else { 6.0 })
         .child(theme::focus_ring(
@@ -51,16 +52,16 @@ fn header(s: &State, k: &Kit, b: &Bookmark<'_>) -> El {
                 .label(b.name.clone())
                 .center_y()
                 .gap(6.0)
-                .h(if drop { STEP } else { 36. })
+                .h(if beside_rail { STEP } else { 36. })
                 .grow(1.0)
                 .min_w(0.0)
                 .hover_group()
-                .children((!drop).then(|| bookmark_mark(s, k, b, 16.0)))
+                .children((!beside_rail).then(|| bookmark_mark(s, k, b, 16.0)))
                 .child(
                     text(b.name.clone())
                         .min_w(0.0)
                         .truncate()
-                        .font(if drop {
+                        .font(if beside_rail {
                             font(k, 12., 500.)
                         } else {
                             font(k, 14., 600.)
@@ -70,7 +71,7 @@ fn header(s: &State, k: &Kit, b: &Bookmark<'_>) -> El {
                 )
                 .children(
                     b.connector
-                        .filter(|_| !drop)
+                        .filter(|_| !beside_rail)
                         .and_then(|kind| connector_widget::team_icon(kind, k)),
                 )
                 .on_press(move |s: &mut State| expand(s, &open)),
@@ -89,7 +90,7 @@ fn header(s: &State, k: &Kit, b: &Bookmark<'_>) -> El {
     let action = id.to_owned();
     line = line.child(reveal(
         s,
-        drop,
+        hover,
         control(
             format!("glance-expand-{id}"),
             tr("展开"),
@@ -101,7 +102,7 @@ fn header(s: &State, k: &Kit, b: &Bookmark<'_>) -> El {
 
     line.child(reveal(
         s,
-        drop,
+        hover,
         control(
             format!("glance-close-{id}"),
             tr("关闭"),
@@ -246,7 +247,8 @@ fn card(
     entries: Vec<rows::Row>,
     height: f32,
 ) -> El {
-    let drop = hovering(s, b.id);
+    let beside_rail = !narrow(s);
+    let hover = hovering(s, b.id);
     let mut body = col()
         .px(PAD)
         .pb(4.0)
@@ -272,12 +274,10 @@ fn card(
         }
         body = body.child(line(s, k, b.id, i, entry));
     }
-    let enter = if s.motion.reduced_motion() || drop {
+    let enter = if s.motion.reduced_motion() || beside_rail {
         Transition::none()
-    } else if narrow(s) {
-        crate::view::motion::page_enter(0.0, 12.0)
     } else {
-        crate::view::motion::page_enter(12.0, 0.0)
+        crate::view::motion::page_enter(0.0, 12.0)
     };
     let list = col()
         .min_h(0.)
@@ -285,7 +285,7 @@ fn card(
         .children((!above).then(|| theme::hairline(k)))
         .child(body.grow(1.0))
         .children(above.then(|| theme::hairline(k)));
-    let list = reveal(s, drop, list);
+    let list = reveal(s, hover, list);
     let title = header(s, k, b);
     let face = col()
         .key(format!("glance-card-{}", b.id))
@@ -298,12 +298,8 @@ fn card(
         .grow(1.)
         .clip_rounded(radius::LG)
         .child(face);
-    // Tuck the right rim under the rail, mirroring the rail's own left inset.
-    // Only trim the meeting edge. Leave room on the left for the outer shadow.
-    let joined = !drop && !narrow(s) && !columns(s).is_empty();
-    let inset = if joined { 3. } else { 0. };
-    let panel = col().mr(-inset).pr(inset).grow(1.).min_h(0.).min_w(0.);
-    let surface = if drop {
+    let panel = col().grow(1.).min_h(0.).min_w(0.);
+    let surface = if beside_rail {
         panel
     } else {
         theme::surface(panel, s, k, 128).radius(radius::LG)
@@ -317,17 +313,6 @@ fn card(
         height
     };
     let card = flight(s, b.id, surface, content, height, true);
-    let card = if joined {
-        col()
-            .ml(-40.)
-            .pl(40.)
-            .clip_x()
-            .grow(1.)
-            .min_h(0.)
-            .child(card)
-    } else {
-        card
-    };
     col()
         .key("glance-surface")
         .grow(1.)
@@ -456,22 +441,18 @@ fn visible(s: &State) -> bool {
 }
 
 fn content(s: &State, k: &Kit, max: f32, above: bool) -> Option<(El, f32)> {
-    if max <= HEAD {
+    let head = if !narrow(s) && s.island_dock.glance.stack.is_none() {
+        STEP
+    } else {
+        HEAD
+    };
+    if max <= head {
         return None;
     }
     let g = &s.island_dock.glance;
-    let drop = !g.held && g.peek.is_some();
-    let edge = if drop {
-        0.
-    } else if narrow(s) {
-        32.
-    } else {
-        40.
-    };
     let mut pane = col()
         .key("widget-glance")
         .w_full()
-        .pl(edge)
         .min_w(0.0)
         .min_h(0.0)
         .hover_delays(Duration::ZERO, TAB_DWELL)
@@ -488,7 +469,6 @@ fn content(s: &State, k: &Kit, max: f32, above: bool) -> Option<(El, f32)> {
         let front = current(s)?;
         let b = links::entry(s, front)?;
         let entries = rows::list(s, front, 3);
-        let head = if drop { STEP } else { HEAD };
         let height = (head + (LINE + 1.0) * entries.len().max(1) as f32 + 6.0).min(max);
         pane = pane.child(card(s, k, &b, above, entries, height));
         height
@@ -516,33 +496,40 @@ pub(in crate::view) fn in_chat(s: &State, k: &Kit, height: f32) -> (Option<El>, 
     (Some(strip), sheet)
 }
 
+pub(in crate::view) fn drag_chip(s: &State, k: &Kit) -> Option<El> {
+    let drag = s.island_dock.glance.dragging.as_ref()?;
+    let [x, y] = drag.point;
+    let ink = if drag.workbench.is_some_and(|at| links::over_rail(s, at)) {
+        k.c.text_accent
+    } else {
+        k.c.text_muted
+    };
+    Some(
+        theme::surface(
+            row()
+                .center()
+                .size(32.0, 32.0)
+                .child(rune::icon(&icons::BOOKMARK, 16.0).color(ink)),
+            s,
+            k,
+            130,
+        )
+        .key("bookmark-drag")
+        .absolute(x - 16.0, y - 16.0)
+        .inert(),
+    )
+}
+
 pub(in crate::view) fn overlay(s: &State, k: &Kit) -> Vec<El> {
     let dock = &s.island_dock;
     let g = &dock.glance;
     let space = dock.space.get();
     let mobile = space.narrow;
     let mut layers = Vec::new();
-    if let Some(drag) = &g.dragging {
-        let [x, y] = drag.point;
-        let ink = if links::over_rail(s, drag.point) {
-            k.c.text_accent
-        } else {
-            k.c.text_muted
-        };
-        layers.push(
-            theme::surface(
-                row()
-                    .center()
-                    .size(32.0, 32.0)
-                    .child(rune::icon(&icons::BOOKMARK, 16.0).color(ink)),
-                s,
-                k,
-                130,
-            )
-            .key("bookmark-drag")
-            .absolute(x - 16.0, y - 16.0)
-            .inert(),
-        );
+    if s.carry_window.as_deref().unwrap_or("main") == "main"
+        && let Some(chip) = drag_chip(s, k)
+    {
+        layers.push(chip);
     }
     if !visible(s) || !shown(s) || mobile && s.selected.is_some() {
         return layers;
@@ -555,23 +542,35 @@ pub(in crate::view) fn overlay(s: &State, k: &Kit) -> Vec<El> {
         space.height - box_.bottom
     };
     let lanes = columns(s);
-    if let Some(id) = g.peek.as_deref().filter(|_| !g.held && !mobile) {
-        let key = key(id);
-        if let Some([x, y, _, _]) = rune::memo::window_layout(&key).or_else(|| {
-            (id == SPACE)
-                .then(|| rune::memo::window_layout("space-entry"))
-                .flatten()
-        }) {
-            let left = x + RAIL;
-            let w = (MAX_LABEL + LABEL_PAD * 2.).min(space.width - left - PAD);
-            // Never move a row under the pointer when the final bookmark opens.
-            let y = y.clamp(top, (bottom - STEP).max(top));
-            let above = bottom - y < STEP + LINE + PAD && y - top > bottom - y - STEP;
-            let room = if above { y + STEP - top } else { bottom - y };
-            if w > 0.
-                && let Some((pane, height)) = content(s, k, room, above)
-            {
-                let origin = if above { y + STEP - height } else { y };
+    if !mobile {
+        let Some(anchor) = anchor_key(s) else {
+            return layers;
+        };
+        let [x, y] = rune::memo::window_layout(&anchor)
+            .map(|[x, y, _, _]| [x, y])
+            .unwrap_or_else(|| {
+                let rail_x = if lanes.is_empty() {
+                    PANEL_GAP
+                } else {
+                    box_.left + width(s)
+                };
+                let rail_y = anchor
+                    .strip_prefix("island-bookmark-")
+                    .and_then(|id| dock.drag_rects.get(id))
+                    .map_or(top + 12.0, |r| r[1] / theme::zoom(s));
+                [rail_x, rail_y]
+            });
+        let left = x + RAIL;
+        let w = (MAX_LABEL + LABEL_PAD * 2.).min(space.width - left - PAD);
+        // Never move a row under the pointer when the final bookmark opens.
+        let y = y.clamp(top, (bottom - STEP).max(top));
+        let above = bottom - y < STEP + LINE + PAD && y - top > bottom - y - STEP;
+        let room = if above { y + STEP - top } else { bottom - y };
+        if w > 0.
+            && let Some((pane, height)) = content(s, k, room, above)
+        {
+            let origin = if above { y + STEP - height } else { y };
+            if g.stack.is_none() {
                 // Continue the tab's lens behind the list. It stays outside the rail's
                 // scroll clip so the last visible bookmark can open a full preview.
                 let overlap = if theme::uses_glass(s) {
@@ -608,37 +607,15 @@ pub(in crate::view) fn overlay(s: &State, k: &Kit) -> Vec<El> {
                     )
                     .inert();
                 layers.push(glass);
-                let pane = pane.absolute(left, origin).w(w).instant_entrances();
-                layers.push(pane);
             }
+            layers.push(pane.absolute(left, origin).w(w).instant_entrances());
         }
         return layers;
     }
     // Outside a conversation the phone widget occupies the full window width.
-    let w = if mobile {
-        space.width
-    } else if lanes.len() > 1 {
-        space.secondary
-    } else {
-        space.primary
-    };
-    let x = if mobile {
-        0.0
-    } else if lanes.is_empty() {
-        PANEL_GAP + RAIL
-    } else {
-        box_.left + width(s) - w
-    };
+    let w = space.width;
     if let Some((pane, h)) = content(s, k, bottom - top, false) {
-        let anchor = g.peek.as_ref().and_then(|id| dock.drag_rects.get(id));
-        let y = if mobile {
-            bottom - h
-        } else {
-            anchor
-                .map_or(top, |r| r[1] / theme::zoom(s) - HEAD)
-                .clamp(top, (bottom - h).max(top))
-        };
-        layers.push(pane.absolute(x, y).w(w));
+        layers.push(pane.absolute(0.0, bottom - h).w(w));
     }
     layers
 }

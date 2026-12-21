@@ -358,6 +358,21 @@ pub(super) fn has_reply_card(source: &str, streaming: bool) -> bool {
         })
 }
 
+pub(in crate::view) fn reply_card_source(source: &str, ordinal: usize) -> Option<String> {
+    if !source.contains(super::widget::REPLY_CARD) {
+        return None;
+    }
+    cached_segments_for(source, false)
+        .iter()
+        .filter_map(|segment| match segment {
+            Segment::Code(code) if code.language == super::widget::REPLY_CARD => {
+                Some(code.source().to_owned())
+            }
+            _ => None,
+        })
+        .nth(ordinal)
+}
+
 /// A Bot's reply: its links to files are to files in its folder, a group's member's own.
 pub(super) fn reply(
     s: &State,

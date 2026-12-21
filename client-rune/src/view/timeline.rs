@@ -362,7 +362,10 @@ fn reply_part(message: &Value, entry: i64) -> Option<(usize, &Value)> {
 }
 
 /// Keep local field IDs and jump targets aligned when narration is inserted between cards.
-fn reply_parts<'a>(row: &'a str, parts: &'a [Value]) -> impl Iterator<Item = (&'a Value, String)> {
+fn reply_parts<'r, 'p>(
+    row: &'r str,
+    parts: &'p [Value],
+) -> impl Iterator<Item = (&'p Value, String)> + use<'r, 'p> {
     let mut cards = 0;
     parts.iter().enumerate().map(move |(index, part)| {
         let key = if super::markdown::has_reply_card(
@@ -381,6 +384,22 @@ fn reply_parts<'a>(row: &'a str, parts: &'a [Value]) -> impl Iterator<Item = (&'
         };
         (part, key)
     })
+}
+
+pub(in crate::view) fn card_part_and_key(
+    s: &State,
+    index: usize,
+    entry: i64,
+) -> Option<(&Value, String)> {
+    let message = s.messages.get(index)?;
+    let row = s.message_key_at(index);
+    if reply_part(message, entry).is_some()
+        && let Some((part, key)) =
+            reply_parts(&row, message.list("parts")).find(|(p, _)| p["id"].as_i64() == Some(entry))
+    {
+        return Some((part, key));
+    }
+    Some((message, row.into_owned()))
 }
 
 /// Rune mounts the virtual row before centring the exact part or card inside it.

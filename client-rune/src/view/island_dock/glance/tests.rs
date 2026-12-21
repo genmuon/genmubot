@@ -86,8 +86,8 @@ fn a_stationary_pointer_opens_below_the_caption_without_covering_the_bot_list() 
     assert!(rt.find(&caption).is_none());
     advance(&mut rt, 12);
     let (tx, ty) = rt.find(&caption).expect("caption");
-    advance(&mut rt, 47);
-    assert!(!shown(&rt.state), "wait a full second after the title");
+    advance(&mut rt, 22);
+    assert!(!shown(&rt.state), "wait for preview dwell after the title");
     advance(&mut rt, 10);
     settle(&mut rt);
     assert_eq!(current(&rt.state), Some(MAIL));
@@ -146,9 +146,9 @@ fn crossing_a_caption_does_not_skip_the_wait_or_leave_a_stale_preview() {
     assert!(!shown(&rt.state));
     let (x, y) = rt.find(PULLS).unwrap();
     travel(&mut rt, x, y);
-    advance(&mut rt, 34);
+    advance(&mut rt, 22);
     assert!(!shown(&rt.state));
-    advance(&mut rt, 32);
+    advance(&mut rt, 12);
     settle(&mut rt);
     assert_eq!(current(&rt.state), Some(GH));
     let row = "glance-row-fixture-github-0";
@@ -315,7 +315,7 @@ fn a_single_held_preview_keeps_its_controls_and_right_edge_when_switching() {
         for (id, other) in [(GH, MAIL), (MAIL, GH), (GH, MAIL)] {
             let [x, _, width, _] = rect(&rt, "widget-glance");
             let [left, _, card, _] = rect(&rt, &format!("glance-card-{id}"));
-            assert!((left + card - x - width).abs() < 0.5);
+            assert!((left - x).abs() < 0.5 && (left + card - x - width).abs() < 0.5);
             assert!(left >= 0. && left + card <= w + 0.5);
             assert!(rt.find("glance-back-glass").is_none());
             assert!(rt.find(&format!("glance-open-{other}")).is_none());
@@ -352,11 +352,57 @@ fn the_held_preview_overlay_tracks_the_full_widget_edge() {
         rt.update(|s, _| enter(s, GH, true));
         settle(&mut rt);
         let [left, _, card, _] = rect(&rt, "glance-card-fixture-github");
-        assert!(left >= x - 0.5 && (left + card - x - width).abs() < 0.5);
-        if !narrow(&rt.state) {
-            assert!((left + card - rect(&rt, "island-shelf")[0]).abs() < 0.5);
+        if narrow(&rt.state) {
+            assert!((left - x).abs() < 0.5 && (left + card - x - width).abs() < 0.5);
+        } else {
+            let [rail_x, _, rail_w, _] = rect(&rt, "island-shelf");
+            assert!(x + width <= rail_x + 0.5);
+            assert!((left - (rail_x + rail_w)).abs() < 0.5);
         }
     }
+}
+
+#[test]
+fn hovering_a_stacked_bookmark_opens_and_dismisses_the_chooser_unless_clicked() {
+    let mut rt = screen(fixtures::shelf, 1180., 780.);
+    rt.update(|s, _| {
+        let folder = s.mail.boxes[MAIL].folder.clone();
+        links::add(
+            s,
+            Destination::Mail {
+                pane: MAIL.into(),
+                folder,
+                filter: Filter::Unread,
+            },
+        );
+        toggle_stack(s, MAIL);
+    });
+    settle(&mut rt);
+    let [rail_x, _, rail_w, _] = rect(&rt, "island-shelf");
+    let (x, y) = rt.find(INBOX).unwrap();
+    travel(&mut rt, x, y);
+    advance(&mut rt, 22);
+    assert!(!shown(&rt.state));
+    advance(&mut rt, 12);
+    settle(&mut rt);
+    assert_eq!(rt.state.island_dock.glance.stack.as_deref(), Some("mail"));
+    assert!(!rt.state.island_dock.glance.held);
+    let [chooser_x, _, _, _] = rect(&rt, "glance-chooser");
+    assert!((chooser_x - (rail_x + rail_w)).abs() < 0.5);
+    let (mx, my) = rt.find(&format!("glance-member-{MAIL}")).unwrap();
+    travel(&mut rt, mx, my);
+    assert_eq!(rt.state.island_dock.glance.stack.as_deref(), Some("mail"));
+    travel(&mut rt, 940., 420.);
+    assert!(!shown(&rt.state));
+    click(&mut rt, INBOX);
+    settle(&mut rt);
+    assert_eq!(rt.state.island_dock.glance.stack.as_deref(), Some("mail"));
+    assert!(rt.state.island_dock.glance.held);
+    travel(&mut rt, 940., 420.);
+    assert_eq!(rt.state.island_dock.glance.stack.as_deref(), Some("mail"));
+    click(&mut rt, INBOX);
+    settle(&mut rt);
+    assert!(!shown(&rt.state));
 }
 
 #[test]
@@ -892,4 +938,61 @@ fn a_mail_bookmark_replaces_the_queued_preview_of_the_same_mailbox() {
     assert!(matches!(s.mail.actions.back(), Some(MailAction::Refresh {
         scope, filter: Some(Filter::Read), q, ..
     }) if *scope == selected && q.is_empty()));
+}
+
+#[test]
+fn link_bookmarks_reorder_on_the_rail_and_pinned_reply_cards_preview_live_rows() {
+    let mut rt = screen(fixtures::shelf, 1180., 780.);
+    rt.update(|s, _| {
+        let folder = s.mail.boxes[MAIL].folder.clone();
+        links::add(
+            s,
+            Destination::Mail {
+                pane: MAIL.into(),
+                folder,
+                filter: Filter::Unread,
+            },
+        );
+        let source = serde_json::json!({
+            "t": "card",
+            "p": {"title": "Extra spend"},
+            "c": [
+                {"t": "slider", "p": {"key": "daily", "label": "Per day", "min": 0, "max": 50, "step": 1, "value": 5}},
+                {"t": "stat", "p": {"label": "Total", "value": "150 USD"}}
+            ]
+        });
+        let bot = s.selected.clone().unwrap();
+        s.replies.pins.push(serde_json::json!({
+            "kind": "reply",
+            "id": "reply-spend",
+            "name": "Extra spend",
+            "bot_id": bot,
+            "chat_id": bot,
+            "source": source.to_string(),
+        }));
+    });
+    settle(&mut rt);
+    let link_id = rt.state.island_dock.glance.saved.links[0].id.clone();
+    let before: Vec<String> = bookmarks(&rt.state)
+        .into_iter()
+        .map(|b| b.id.to_owned())
+        .collect();
+    assert_eq!(before.last().map(String::as_str), Some(link_id.as_str()));
+    rt.update(|s, _| move_bookmark(s, &link_id, -1));
+    settle(&mut rt);
+    let after: Vec<String> = bookmarks(&rt.state)
+        .into_iter()
+        .map(|b| b.id.to_owned())
+        .collect();
+    let pos = after.iter().position(|id| id == &link_id).unwrap();
+    assert_eq!(pos + 2, after.len());
+
+    rt.update(|s, _| enter(s, "reply-spend", true));
+    settle(&mut rt);
+    assert!(rt.find("glance-more-reply-spend").is_none());
+    assert!(rt.find("glance-row-reply-spend-0").is_some());
+    assert!(rt.find("glance-row-reply-spend-1").is_some());
+    click(&mut rt, "glance-add-reply-spend-1");
+    settle(&mut rt);
+    assert!(rt.state.selected_references().reply.is_some());
 }

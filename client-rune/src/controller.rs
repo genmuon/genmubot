@@ -6864,7 +6864,7 @@ pub(crate) fn apply_shared_preferences(state: &mut State, value: &Value) {
             .iter()
             .filter_map(Value::as_str)
             .filter(|id| !id.is_empty() && id.len() <= 200)
-            .take(26)
+            .take(160)
             .map(str::to_owned)
             .collect();
     }

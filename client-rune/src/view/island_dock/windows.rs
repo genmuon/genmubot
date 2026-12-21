@@ -55,7 +55,7 @@ enum Live {
 impl Live {
     fn for_pane(s: &State, id: &str) -> Self {
         if id == BOT {
-            return if super::super::sidebar::live_work(s) {
+            return if super::super::sidebar::live_attention(s) {
                 Self::Working
             } else {
                 Self::Idle
@@ -641,10 +641,19 @@ pub(in crate::view) fn desktop_keys(
     id: &str,
     key: impl Into<String>,
     size: f32,
-) -> [El; 2] {
+) -> [El; 3] {
     use super::super::icon_key::icon_key_tx;
     [
         more_key(k, id, size, false),
+        icon_key_tx(
+            format!("island-dock-{id}"),
+            tr("放回侧边栏"),
+            &icons::LOG_OUT,
+            size,
+            k,
+            Default::default(),
+            dock_current,
+        ),
         icon_key_tx(
             key,
             tr("最小化"),
@@ -666,7 +675,17 @@ pub(super) fn dock_current(s: &mut State, tx: &mut Tx) {
 pub(super) fn show_island(s: &mut State, tx: &mut Tx) {
     if let Some(id) = current(s, tx.window_key()).cloned() {
         super::super::panels::close(s);
-        change_mode(s, &id, Mode::Island, tx);
+        let next = if s
+            .island_dock
+            .windows
+            .get(&id)
+            .is_some_and(WidgetWindow::is_island)
+        {
+            Mode::Full
+        } else {
+            Mode::Island
+        };
+        change_mode(s, &id, next, tx);
     }
 }
 
@@ -763,13 +782,23 @@ fn inside(p: WindowPlacement, point: (f32, f32)) -> bool {
     (x..x + w).contains(&point.0) && (y..y + h).contains(&point.1)
 }
 
-// Overlap is ordinary window placement. Dock only for an explicit Shift-drag.
+// Overlap is ordinary window placement. Dock for an explicit Shift-drag or a drop on the rail.
 fn dock_requested(
+    s: &State,
     shift: bool,
     point: (f32, f32),
     main: impl FnOnce() -> Option<WindowPlacement>,
 ) -> bool {
-    shift && main().is_some_and(|p| inside(p, point))
+    if !shift && (narrow(s) || s.island_dock.collapsed || s.motion.anchor("island-shelf").is_none())
+    {
+        return false;
+    }
+    let Some(p) = main() else {
+        return false;
+    };
+    shift && inside(p, point)
+        || relative_point(p, point, crate::theme::zoom(s))
+            .is_some_and(|wb| glance::over_rail(s, wb))
 }
 
 fn relative_point(p: WindowPlacement, point: (f32, f32), zoom: f32) -> Option<[f32; 2]> {
@@ -788,6 +817,15 @@ fn relative_point(p: WindowPlacement, point: (f32, f32), zoom: f32) -> Option<[f
 /// A record leaving a separate window must land in the actual workbench, not at
 /// the same local coordinates on the display underneath the source card.
 pub fn workbench_point(s: &State, drag: &rune::Drag, tx: &Tx) -> Option<[f32; 2]> {
+    workbench_point_with(s, drag, tx, crate::desktop::main_placement)
+}
+
+pub(in crate::view) fn workbench_point_with(
+    s: &State,
+    drag: &rune::Drag,
+    tx: &Tx,
+    main: impl FnOnce() -> Option<WindowPlacement>,
+) -> Option<[f32; 2]> {
     let Some(key) = tx.window_key().filter(|key| *key != "main") else {
         return Some(super::super::chat_drop::pointer(s, drag));
     };
@@ -799,11 +837,7 @@ pub fn workbench_point(s: &State, drag: &rune::Drag, tx: &Tx) -> Option<[f32; 2]
     if inside(source.placement()?, point) {
         return None;
     }
-    relative_point(
-        crate::desktop::main_placement()?,
-        point,
-        crate::theme::zoom(s),
-    )
+    relative_point(main()?, point, crate::theme::zoom(s))
 }
 
 fn move_window(w: &rune::WindowHandle, x: f32, y: f32) {
@@ -885,6 +919,7 @@ fn movable(header: El, id: &str) -> El {
             }
             if drag.phase == Phase::Up
                 && dock_requested(
+                    s,
                     drag.press_mods().shift,
                     (x, y),
                     crate::desktop::main_placement,
@@ -965,6 +1000,26 @@ fn view(s: &State, cx: &mut rune::Cx<State>) -> El {
             )
             .children(super::super::widget::overlays_for(s, &k, Some(id)));
     }
+    if cx
+        .window_key()
+        .is_some_and(|key| s.carry_window.as_deref() == Some(key))
+    {
+        let chip_w = size[0].min(220.);
+        canvas = canvas
+            .children(
+                super::super::widget::carried(s, &k, chip_w)
+                    .into_iter()
+                    .flatten(),
+            )
+            .children(
+                (id != BOT || s.bot_carried.is_none())
+                    .then(|| super::super::mail::drag_chip(s, &k, chip_w))
+                    .flatten()
+                    .into_iter()
+                    .flatten(),
+            )
+            .children(glance::drag_chip(s, &k));
+    }
     if popout::blocks_widget(s, cx.window_key()) {
         return window.child(canvas.inert());
     }
@@ -1040,6 +1095,9 @@ fn compact_view(s: &State, k: &Kit, id: &str, mode: Mode) -> El {
             {
                 change_mode(s, &id, Mode::Full, tx);
             }
+        })
+        .on_secondary_press(|s: &mut State, _, tx: &mut Tx| {
+            dock_current(s, tx);
         });
     let face = crate::theme::focus_ring(k, face, ISLAND / 2.0);
     if folded {
@@ -1094,6 +1152,15 @@ fn compact_view(s: &State, k: &Kit, id: &str, mode: Mode) -> El {
         .center_y()
         .size(mode.size().0, ISLAND)
         .child(movable(face, id))
+        .child(super::super::icon_key::round_icon_key_tx(
+            "widget-compact-dock",
+            tr("放回侧边栏"),
+            &icons::LOG_OUT,
+            28.0,
+            k,
+            Default::default(),
+            dock_current,
+        ))
         .child(super::super::icon_key::round_icon_key_tx(
             "widget-shrink",
             tr("最小化"),
@@ -1708,7 +1775,8 @@ mod tests {
                 assert_eq!(expected.0, expected.1, "{sibling}");
                 assert_eq!(expected.2, [crate::theme::radius::MD; 4], "{sibling}");
                 let more = format!("island-more-{id}");
-                for button in [more.as_str(), minimize] {
+                let dock_btn = format!("island-dock-{id}");
+                for button in [more.as_str(), dock_btn.as_str(), minimize] {
                     assert_eq!(shape(button), expected, "{id} {button}");
                 }
                 for hidden in [
@@ -2377,6 +2445,18 @@ mod tests {
         });
         rt.frame(0.);
         assert_eq!(shown(&rt.state), Mode::Icon);
+        rt.update(|s, tx| {
+            s.waiting = vec![json!({"id":"ask","bot_id":"shared","can_decide":true})];
+            assert!(poll_windows(s, tx))
+        });
+        rt.frame(0.);
+        assert_eq!(shown(&rt.state), Mode::Island);
+        rt.update(|s, tx| {
+            s.waiting.clear();
+            assert!(poll_windows(s, tx))
+        });
+        rt.frame(0.);
+        assert_eq!(shown(&rt.state), Mode::Icon);
         assert_eq!(rt.shared_window_keys().len(), 1);
         rt.update(|s, tx| change_mode(s, BOT, Mode::Icon, tx));
         rt.frame(0.);
@@ -2792,6 +2872,10 @@ mod tests {
 
     #[test]
     fn overlapping_the_workbench_never_docks_an_ordinary_drag() {
+        let mut rt = runtime();
+        rt.frame(0.);
+        rt.settle_all();
+        rt.frame(0.);
         let main = || {
             Some(WindowPlacement {
                 content_position: (-360, 100),
@@ -2800,13 +2884,18 @@ mod tests {
                 ..Default::default()
             })
         };
+        let idle = State::default();
         let point = (-220., 184.);
-        assert!(!dock_requested(false, point, || panic!(
-            "ordinary drag queried the workbench"
+        assert!(!dock_requested(&idle, false, point, || panic!(
+            "ordinary drag without an open rail queried the workbench"
         )));
-        assert!(!dock_requested(true, point, || None));
-        assert!(!dock_requested(true, (850., 184.), main));
-        assert!(dock_requested(true, point, main));
+        assert!(!dock_requested(&rt.state, false, point, main));
+        assert!(!dock_requested(&rt.state, true, point, || None));
+        assert!(!dock_requested(&rt.state, true, (850., 184.), main));
+        assert!(dock_requested(&rt.state, true, point, main));
+        let [rail_x, rail_y, rail_w, rail_h] = rt.presented("island-shelf").unwrap().0;
+        let on_rail = (-360. + rail_x + rail_w * 0.5, 100. + rail_y + rail_h * 0.5);
+        assert!(dock_requested(&rt.state, false, on_rail, main));
     }
 
     #[test]
@@ -3054,5 +3143,76 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.state.island_dock.windows.is_empty());
         assert!(!is_shown(&rt.state, "item"));
+    }
+
+    #[test]
+    fn direct_header_and_compact_actions_dock_without_opening_menus_or_phantom_chips() {
+        let (mut rt, key) = opened(crate::fixtures::mail_inbox, "fixture-mail");
+        let mut row_key = String::new();
+        rt.with_window(&key, |w| {
+            w.frame(0.);
+            row_key = w
+                .elements()
+                .iter()
+                .find_map(|e| {
+                    e.key
+                        .as_deref()
+                        .filter(|k| k.starts_with("mail-message-"))
+                        .map(str::to_owned)
+                })
+                .unwrap();
+            let (rx, ry) = w.find(&row_key).unwrap();
+            w.pointer_down(rx, ry);
+            w.pointer_move(rx + 24., ry + 8.);
+            w.frame(0.016);
+            assert_eq!(w.state.carry_window.as_deref(), Some(key.as_str()));
+            assert!(w.find("mail-drag-chip").is_some());
+        })
+        .unwrap();
+        rt.frame(0.);
+        assert!(
+            rt.find("mail-drag-chip").is_none(),
+            "detached drag chip must not appear inside the main workbench while still in the widget"
+        );
+        rt.with_window(&key, |w| {
+            let (rx, ry) = w.find(&row_key).unwrap();
+            w.pointer_up(rx + 24., ry + 8.);
+            w.frame(0.016);
+            assert!(w.state.carry_window.is_none());
+            press(w, "island-dock-fixture-mail");
+        })
+        .unwrap();
+        rt.frame(0.);
+        assert!(!detached(&rt.state, "fixture-mail"));
+        assert!(is_shown(&rt.state, "fixture-mail"));
+
+        rt.update(|s, tx| {
+            open(s, "fixture-mail", tx);
+            change_mode(s, "fixture-mail", Mode::Island, tx);
+        });
+        rt.frame(0.);
+        let island_key = rt.shared_window_keys()[0].to_owned();
+        rt.with_window(&island_key, |w| press(w, "widget-compact-dock"))
+            .unwrap();
+        rt.frame(0.);
+        assert!(!detached(&rt.state, "fixture-mail"));
+
+        rt.update(|s, tx| {
+            open(s, "fixture-mail", tx);
+            change_mode(s, "fixture-mail", Mode::Icon, tx);
+        });
+        rt.frame(0.);
+        let icon_key = rt.shared_window_keys()[0].to_owned();
+        rt.with_window(&icon_key, |w| {
+            w.frame(0.);
+            let (fx, fy) = w.find("widget-face").unwrap();
+            w.secondary_down(fx, fy);
+            w.secondary_up(fx, fy);
+            w.frame(0.);
+        })
+        .unwrap();
+        rt.frame(0.);
+        assert!(!detached(&rt.state, "fixture-mail"));
+        assert!(is_shown(&rt.state, "fixture-mail"));
     }
 }

@@ -13,8 +13,8 @@ mod tests;
 pub(in crate::view) use links::{
     Destination, drop_folder, drop_repository, folder_menu, pin_button,
 };
-pub(super) use links::{bookmarks, group, link, toggle_stack};
-pub(in crate::view) use panel::{in_chat, overlay};
+pub(super) use links::{all, bookmarks, group, link, over_rail, toggle_stack};
+pub(in crate::view) use panel::{drag_chip, in_chat, overlay};
 use rows::warm;
 
 #[derive(Default, Serialize, Deserialize)]
@@ -181,15 +181,35 @@ pub(super) fn active(s: &State, id: &str) -> bool {
 
 pub(super) fn linked(s: &State) -> Option<&str> {
     let g = &s.island_dock.glance;
-    if g.stack.is_some() {
+    if g.stack.is_some() || shown(s) {
         return None;
     }
-    current(s).or_else(|| {
-        g.expanded
-            .as_ref()
-            .filter(|v| allowed(s, &v.source) && is_shown(s, links::target(s, &v.source)))
-            .map(|v| v.source.as_str())
-    })
+    g.expanded
+        .as_ref()
+        .filter(|v| allowed(s, &v.source) && is_shown(s, links::target(s, &v.source)))
+        .map(|v| v.source.as_str())
+}
+
+pub(super) fn anchor_key(s: &State) -> Option<String> {
+    let g = &s.island_dock.glance;
+    if let Some(kind) = g.stack.as_deref() {
+        return bookmarks(s)
+            .into_iter()
+            .find(|b| links::family(s, b) == Some(kind))
+            .map(|b| key(b.id));
+    }
+    let id = current(s)?;
+    if pinned_space(s, id) {
+        return Some("space-entry".to_owned());
+    }
+    if let Some(kind) = group(s, id)
+        && let Some(rep) = bookmarks(s)
+            .into_iter()
+            .find(|b| links::family(s, b) == Some(kind))
+    {
+        return Some(key(rep.id));
+    }
+    Some(key(id))
 }
 
 pub(super) fn hovering(s: &State, id: &str) -> bool {
@@ -316,6 +336,24 @@ pub(super) fn menu(
             toggle_stack(s, &target);
         });
     }
+    if !pinned_space(s, id) {
+        if sort_to(s, id, -1).is_some() {
+            let earlier = id.to_owned();
+            list = list.item("island-earlier", tr("向前移动"), move |s| {
+                crate::view::panels::close(s);
+                move_bookmark(s, &earlier, -1);
+                close_popup(s);
+            });
+        }
+        if sort_to(s, id, 1).is_some() {
+            let later = id.to_owned();
+            list = list.item("island-later", tr("向后移动"), move |s| {
+                crate::view::panels::close(s);
+                move_bookmark(s, &later, 1);
+                close_popup(s);
+            });
+        }
+    }
     if link(s, id).is_some() {
         let remove = id.to_owned();
         list = list.item("glance-remove", tr("移除书签"), move |s| {
@@ -334,10 +372,11 @@ pub(super) fn press(s: &mut State, id: &str) {
     }
     if let Some(kind) = group(s, id) {
         let g = &mut s.island_dock.glance;
-        let close = g.stack.as_deref() == Some(kind);
+        let close = g.stack.as_deref() == Some(kind) && g.held;
         g.dismiss();
         if !close {
             g.stack = Some(kind.to_owned());
+            g.held = true;
         }
         s.island_dock.flyout = None;
         return;
@@ -354,15 +393,19 @@ pub(super) fn hold(s: &mut State, id: &str) {
 }
 
 pub(super) fn enter(s: &mut State, id: &str, held: bool) {
-    if (!held
-        && (s.island_dock.glance.held
-            || s.island_dock.glance.stack.is_some()
-            || group(s, id).is_some()))
+    if (!held && s.island_dock.glance.held)
         || !s.ready
         || !allowed(s, id)
         || s.island_dock.carry.as_ref().is_some_and(|c| c.moved)
         || s.chat_carry.is_some()
     {
+        return;
+    }
+    if !held && let Some(kind) = group(s, id) {
+        let g = &mut s.island_dock.glance;
+        g.peek = None;
+        g.stack = Some(kind.to_owned());
+        g.held = false;
         return;
     }
     let g = &mut s.island_dock.glance;
@@ -378,10 +421,9 @@ pub(super) fn enter(s: &mut State, id: &str, held: bool) {
 pub(super) fn leave(s: &mut State, tx: &rune::Tx) {
     let g = &s.island_dock.glance;
     if !g.held
-        && g.peek.is_some()
+        && shown(s)
         && !tx.is_hovered("widget-glance")
-        && !tx.is_hovered(&key(g.peek.as_ref().unwrap()))
-        && !(g.peek.as_deref() == Some(SPACE) && tx.is_hovered("space-entry"))
+        && !anchor_key(s).is_some_and(|k| tx.is_hovered(&k))
         && s.chat_carry.is_none()
     {
         s.island_dock.glance.dismiss();

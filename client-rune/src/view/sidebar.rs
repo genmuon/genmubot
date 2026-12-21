@@ -1973,6 +1973,17 @@ pub(super) fn live_work(s: &State) -> bool {
         })
 }
 
+pub(super) fn live_attention(s: &State) -> bool {
+    live_work(s)
+        || s.waiting.iter().any(|w| w["can_decide"] != false)
+        || s.bots.iter().any(|b| {
+            b["team"].is_null()
+                && b["deleted"] != true
+                && b["hidden"] != true
+                && pending_count(b) > 0
+        })
+}
+
 fn news(s: &State) -> News {
     let mut news = News {
         working: live_work(s),

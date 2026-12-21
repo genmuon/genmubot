@@ -4327,7 +4327,7 @@ mod localization_tests {
                     let [left, _, total, _] = pos("widget-glance");
                     let [_, c, _, _] = pos("composer");
                     assert!(
-                        x > left
+                        (x - left).abs() < 0.5
                             && (x + width - left - total).abs() < 0.5
                             && (w > 600. || y + height <= c + 0.5),
                         "{lang} {w} at {scale}%: preview {x},{y} {width}x{height}, composer {c}"

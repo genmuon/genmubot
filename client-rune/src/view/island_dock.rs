@@ -16,7 +16,7 @@ mod resize;
 mod windows;
 pub(crate) use windows::poll_windows;
 pub use windows::workbench_point;
-pub(super) use windows::{desktop_keys, show_related};
+pub(super) use windows::{desktop_keys, show_related, workbench_point_with};
 
 #[cfg(test)]
 pub(crate) fn fixture_detach(s: &mut State, id: &str, tx: &mut rune::Tx) {
@@ -33,6 +33,7 @@ pub(super) const OWNER_HEIGHT: f32 = 52.0;
 const STEP: f32 = 32.0;
 const COLUMN: f32 = RAIL / 2.0;
 const TAB_DWELL: Duration = Duration::from_millis(135);
+const PREVIEW_DWELL: Duration = Duration::from_millis(600);
 const LABEL_PAD: f32 = 10.0;
 // Leave room for the longest built-in title at 18 pt text and 80% interface size.
 pub(super) const MAX_LABEL: f32 = 216.0;
@@ -1093,8 +1094,32 @@ pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
     let desktop = from_header && detached(s, id);
     let compact = from_header && !desktop && narrow(s);
     let dock = |list: super::menu::Menu| {
-        list.item_tx("widget-island", tr("灵动岛"), windows::show_island)
-            .item_tx("widget-dock", tr("放回侧边栏"), windows::dock_current)
+        let is_island = s
+            .island_dock
+            .windows
+            .get(id)
+            .is_some_and(windows::WidgetWindow::is_island);
+        let mut list = list.item_tx("widget-island", tr("灵动岛"), windows::show_island);
+        if is_island {
+            list = list.checked(true);
+        }
+        list.item_tx("widget-dock", tr("放回侧边栏"), windows::dock_current)
+    };
+    let layouts = |list: super::menu::Menu| {
+        if narrow(s) || desktop {
+            return list;
+        }
+        list.sep()
+            .item("island-layouts", tr("挂件布局"), |s| {
+                super::panels::close(s);
+                open_layouts(s);
+            })
+            .item("island-collapse-all", tr("收起全部挂件"), |s| {
+                super::panels::close(s);
+                close_popup(s);
+                s.island_dock.collapsed = true;
+                sync(s);
+            })
     };
     if desktop {
         match id.as_str() {
@@ -1104,7 +1129,7 @@ pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
         }
     }
     if !from_header && (glance::link(s, id).is_some() || id == SPACE) {
-        return Some(glance::menu(s, id, super::menu::Menu::new(256.0)));
+        return Some(layouts(glance::menu(s, id, super::menu::Menu::new(256.0))));
     }
     let item = island(s, id)?;
     let blocked = s.busy || !s.ready;
@@ -1209,7 +1234,7 @@ pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
         )
     };
     if super::connector_widget::read_only(item) {
-        return Some(moves(list));
+        return Some(layouts(moves(list)));
     }
     list = list
         .item(
@@ -1260,6 +1285,7 @@ pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
     if !from_header {
         list = moves(list);
     }
+    list = layouts(list);
     list = list.sep().item(
         "island-delete",
         tr(if mail {
@@ -1297,7 +1323,7 @@ fn pinned_space(s: &State, id: &str) -> bool {
 fn sort_to(s: &State, id: &str, offset: isize) -> Option<(String, bool)> {
     let visible = glance::bookmarks(s)
         .into_iter()
-        .filter(|item| glance::link(s, item.id).is_none() && (item.id != BOT || !is_shown(s, BOT)))
+        .filter(|item| item.id != BOT || !is_shown(s, BOT))
         .collect::<Vec<_>>();
     let from = visible.iter().position(|item| item.id == id)?;
     let to = from.saturating_add_signed(offset).min(visible.len() - 1);
@@ -1309,19 +1335,21 @@ fn move_bookmark(s: &mut State, id: &str, offset: isize) {
     let Some((target, _)) = sort_to(s, id, offset) else {
         return;
     };
-    let rows = items(s);
-    let mut order = rows
-        .iter()
+    let mut order = glance::all(s)
+        .into_iter()
         .map(|item| item.id.to_owned())
         .collect::<Vec<_>>();
-    let from_index = order
-        .iter()
-        .position(|value| value == id)
-        .expect("visible bookmark in shelf");
-    let to_index = order
-        .iter()
-        .position(|value| *value == target)
-        .expect("visible bookmark in shelf");
+    for extra in items(s) {
+        if !order.iter().any(|existing| existing == extra.id) {
+            order.push(extra.id.to_owned());
+        }
+    }
+    let Some(from_index) = order.iter().position(|value| value == id) else {
+        return;
+    };
+    let Some(to_index) = order.iter().position(|value| *value == target) else {
+        return;
+    };
     let moved = order.remove(from_index);
     order.insert(to_index, moved);
     s.island_dock.order = order;
@@ -1581,10 +1609,8 @@ pub(super) fn rail_key(
         mark
     };
     let active = expanded_tab(s);
-    let source = key
-        .strip_prefix("island-bookmark-")
-        .or((key == "space-entry").then_some(SPACE));
-    let expanded = active == Some(key) && !source.is_some_and(|id| glance::hovering(s, id));
+    let expanded =
+        active == Some(key) && (narrow(s) || glance::anchor_key(s).as_deref() != Some(key));
     let style = font(k, 12.0, 500.0);
     // Only shape the active name. The rail always owns the icon and status.
     let reach = if expanded {
@@ -1793,11 +1819,11 @@ pub(super) fn bookmark_button(s: &State, k: &Kit, key: El, id: &str) -> El {
     // cancels this dwell on exit, including a sweep across adjacent icons.
     let slot = |key| {
         let slot = row().self_start().child(key);
-        if id == BOT || glance::group(s, id).is_some() {
+        if id == BOT {
             return slot;
         }
         let id = id.to_owned();
-        slot.hover_delays(TAB_DWELL + Duration::from_secs(1), Duration::ZERO)
+        slot.hover_delays(TAB_DWELL + PREVIEW_DWELL, Duration::ZERO)
             .on_hover_change(move |s: &mut State, inside, tx| {
                 if inside
                     && !tx.pressing()
@@ -1815,8 +1841,19 @@ pub(super) fn bookmark_button(s: &State, k: &Kit, key: El, id: &str) -> El {
                 }
             })
     };
-    if glance::link(s, id).is_some() {
-        return slot(key);
+    if id == BOT {
+        let tab = gesture::bind(s, key, id, true);
+        if !gesture::carried(s, id) {
+            return slot(tab);
+        }
+        let tab = tab.fill(crate::theme::sheet(s, k));
+        return gesture::lift(
+            s,
+            id,
+            tab.scale(1.06)
+                .rotate(-2f32.to_radians())
+                .shadow(10.0, 24.0, Color::BLACK.alpha(0.2)),
+        );
     }
     let tab = gesture::bind(s, key, id, true);
     if !gesture::carried(s, id) {
@@ -4489,11 +4526,17 @@ mod tests {
         for escape in [true, false] {
             rt.pointer_down(x, y);
             rt.frame(0.);
-            for dx in [0., 240., 0.] {
-                rt.pointer_move(x + dx, y + STEP);
+            for (px, on_rail, near_edge) in [
+                (x, true, false),
+                (x + 240., false, false),
+                (1430., false, true),
+                (x + 240., false, false),
+                (x, true, false),
+            ] {
+                rt.pointer_move(px, y + STEP);
                 rt.frame(0.);
-                assert_eq!(rt.find("dock-sort-indicator").is_some(), dx == 0.);
-                assert_eq!(rt.shared_window_keys().len(), usize::from(dx != 0.));
+                assert_eq!(rt.find("dock-sort-indicator").is_some(), on_rail);
+                assert_eq!(rt.shared_window_keys().len(), usize::from(near_edge));
             }
             if escape {
                 rt.key(rune::KeyEvent {

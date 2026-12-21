@@ -151,6 +151,7 @@ pub(super) fn entry<'a>(s: &'a State, id: &str) -> Option<Bookmark<'a>> {
         let mut b = pane_bookmark(s, l.target.pane())?;
         b.id = &l.id;
         b.name = l.target.name(s);
+        b.pinned = false;
         return Some(b);
     }
     pane_bookmark(s, id)
@@ -176,7 +177,7 @@ pub(super) fn members<'a>(s: &'a State, family_id: &str) -> Vec<Bookmark<'a>> {
         .collect()
 }
 
-fn all(s: &State) -> Vec<Bookmark<'_>> {
+pub(in crate::view::island_dock) fn all(s: &State) -> Vec<Bookmark<'_>> {
     let mut rows = items(s);
     rows.retain(|b| !pinned_space(s, b.id));
     rows.extend(
@@ -187,6 +188,16 @@ fn all(s: &State) -> Vec<Bookmark<'_>> {
             .iter()
             .filter_map(|l| entry(s, &l.id)),
     );
+    rows.sort_by_key(|item| {
+        (
+            !item.pinned,
+            s.island_dock
+                .order
+                .iter()
+                .position(|id| id == item.id)
+                .unwrap_or(usize::MAX),
+        )
+    });
     rows
 }
 
@@ -289,10 +300,11 @@ pub(in crate::view) fn drop_repository(
 pub(in crate::view) struct DragLink {
     target: Destination,
     pub(super) point: [f32; 2],
+    pub(super) workbench: Option<[f32; 2]>,
     session: Option<u32>,
 }
 
-pub(super) fn over_rail(s: &State, p: [f32; 2]) -> bool {
+pub(in crate::view::island_dock) fn over_rail(s: &State, p: [f32; 2]) -> bool {
     if narrow(s) || s.island_dock.collapsed {
         return false;
     }
@@ -378,22 +390,25 @@ pub(in crate::view) fn pin_button(s: &State, k: &Kit, key: &str, target: Destina
         return key;
     }
     key.on_drag(move |s: &mut State, d, tx| {
-        let point = chat_drop::pointer(s, d);
+        let loc = chat_drop::locate(s, d, tx);
         match d.phase {
             Phase::Move if d.dx.hypot(d.dy) >= 6.0 => {
+                s.carry_window = Some(loc.owner);
                 s.island_dock.glance.dragging = Some(DragLink {
                     target: drag.clone(),
-                    point,
+                    point: loc.chip,
+                    workbench: loc.workbench,
                     session,
                 });
                 tx.local_only();
                 tx.instant();
             }
             Phase::Up => {
+                s.carry_window = None;
                 if let Some(carry) = s.island_dock.glance.dragging.take()
                     && !d.cancelled()
                     && carry.session == s.backend_session
-                    && over_rail(s, point)
+                    && loc.workbench.is_some_and(|at| over_rail(s, at))
                 {
                     add(s, carry.target);
                 }

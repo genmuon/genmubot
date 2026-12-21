@@ -253,13 +253,14 @@ fn bind_source(
                         let [x, y, w, h] = s.island_dock.drag_rects.get(&to)?.map(|v| v / zoom);
                         Some([x, if after { y + h + 2.0 } else { y - 4.0 }, w, 2.0])
                     });
+            let is_link = glance::link(s, &id).is_some();
             // Measure once for both the drop target and the initial grab offset.
-            let lanes = if moved && !on_rail && (!detach || carry.preview.is_none()) {
+            let lanes = if moved && !on_rail && !is_link && (!detach || carry.preview.is_none()) {
                 positioned(s, &columns(s))
             } else {
                 Vec::new()
             };
-            let over = if moved && !on_rail && !detach {
+            let over = if moved && !on_rail && !detach && !is_link {
                 target(s, &id, [x / zoom, y / zoom], &lanes)
             } else {
                 None
@@ -273,18 +274,33 @@ fn bind_source(
                 && !detached(s, &id)
                 && let Some(point) = drag.screen_point()
             {
-                let preview = carry.preview.get_or_insert_with(|| {
-                    windows::Preview::begin(s, pane, carry.start, point, tx.scale())
-                });
-                preview.follow(point, tx.scale());
-                // A bookmark needs a full pane immediately. An existing pane can ride
-                // its own surface until its leading edge reaches the window boundary.
                 let viewport = [space.width * zoom, space.height * zoom];
-                if !preview.live()
-                    && drag.phase == Phase::Move
-                    && (shelf || pin.is_some() || detach || preview.reaches_edge([x, y], viewport))
-                {
-                    preview.show(s, &id, tx);
+                let margin = 28.0 * zoom;
+                let near_edge = x < margin
+                    || y < margin
+                    || x >= viewport[0] - margin
+                    || y >= viewport[1] - margin;
+                let wants_preview = if pane.is_some() {
+                    detach
+                        || carry
+                            .preview
+                            .as_ref()
+                            .is_some_and(|p| p.reaches_edge([x, y], viewport))
+                        || windows::Preview::begin(s, pane, carry.start, point, tx.scale())
+                            .reaches_edge([x, y], viewport)
+                } else {
+                    detach || near_edge
+                };
+                if wants_preview {
+                    let preview = carry.preview.get_or_insert_with(|| {
+                        windows::Preview::begin(s, pane, carry.start, point, tx.scale())
+                    });
+                    preview.follow(point, tx.scale());
+                    if !preview.live() && drag.phase == Phase::Move {
+                        preview.show(s, &id, tx);
+                    }
+                } else {
+                    carry.preview = None;
                 }
             } else {
                 carry.preview = None;
