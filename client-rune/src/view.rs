@@ -2695,18 +2695,21 @@ fn menu_layer(
         let [x, y, w, h] = menu::sheet_frame(size, view);
         surface.absolute(x, y).size(w, h).transition(sheet_motion())
     } else if let Some(key) = named {
-        let end = ext_menu.is_some_and(|(kind, _)| {
-            kind != crate::hooks::ExtensionMenuKind::TeamSwitcher || cfg!(windows)
-        }) || matches!(
-            panel,
-            "composer-model"
-                | "composer-speed"
-                | bot_details::APPROVAL_MENU
-                | conversation::MORE_MENU
-                | conversation::CONTEXT_MENU
-                | conversation::ROOM_MODE_MENU
-                | conversation::ROOM_SUMMARIZE_MENU
-        );
+        let end = key.starts_with("island-more-")
+            || matches!(key, "new-bot" | space::ADD)
+            || ext_menu.is_some_and(|(kind, _)| {
+                kind != crate::hooks::ExtensionMenuKind::TeamSwitcher || cfg!(windows)
+            })
+            || matches!(
+                panel,
+                "composer-model"
+                    | "composer-speed"
+                    | bot_details::APPROVAL_MENU
+                    | conversation::MORE_MENU
+                    | conversation::CONTEXT_MENU
+                    | conversation::ROOM_MODE_MENU
+                    | conversation::ROOM_SUMMARIZE_MENU
+            );
         let align = if end {
             rune::Align::End
         } else {

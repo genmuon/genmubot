@@ -449,7 +449,7 @@ pub(super) fn anchored_overlay(
         .map(str::to_owned)
         .or_else(|| match panel {
             "bot-menu" => s.bot_menu.bot.as_ref().map(|id| format!("bot-{id}")),
-            "new-bot" => Some("new-bot".into()),
+            "new-bot" => Some("new-bot".to_owned()),
             "settings"
             | "appearance"
             | "providers"

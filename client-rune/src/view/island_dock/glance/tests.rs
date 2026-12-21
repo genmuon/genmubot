@@ -652,6 +652,9 @@ fn dragging_a_row_uses_the_same_draft_target_and_never_follows_a_chat_switch() {
         travel(&mut rt, x, y);
         advance(&mut rt, 75);
         settle(&mut rt);
+        assert!(rt.find("glance-open-fixture-github").is_some());
+        assert!(rt.find("glance-expand-fixture-github").is_none());
+        assert!(rt.find("glance-close-fixture-github").is_none());
         let (x, y) = rt.find("glance-row-fixture-github-0").unwrap();
         travel(&mut rt, x, y);
         let (cx, cy) = rt.find("composer").unwrap();
