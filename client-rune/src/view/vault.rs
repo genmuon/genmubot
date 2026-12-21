@@ -1,5 +1,6 @@
 //! Personal, shared team, and Bot vaults share metadata and secure detail handling.
 use crate::model::JsonExt;
+use crate::vault_templates::{self, Template};
 use rune::{El, Icon, TextEdit, col, row, text};
 use rune_kit::{ButtonVariant, ControlSize, Kit, TextInput};
 use serde_json::{Value, json};
@@ -53,6 +54,9 @@ const NAME: &str = "company-vault-name";
 const SECRET: &str = "company-vault-value";
 const DELETE: &str = "company-vault-delete";
 const PRIVATE_FIELD: &str = "vault-private-";
+const LOADED_FIELD: &str = "vault-loaded-";
+const LOADED_DONE: &str = "vault-loaded-done";
+const PREFILL_TICKET: &str = "vault-prefill-ticket";
 const VIEW_FIELD: &str = "vault-read-";
 const VIEW_TICKET: &str = "vault-detail-ticket";
 const VIEWED: &str = "vault-detail-open";
@@ -73,17 +77,46 @@ const SSH_FIELDS: [(&str, &str, &str); 4] = [
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
     Key,
+    Ssh,
+    Credential(Template),
     Login,
     Card,
     Contact,
 }
 
 impl Kind {
-    const ALL: [Self; 4] = [Self::Key, Self::Login, Self::Card, Self::Contact];
+    const BASIC: [Self; 4] = [Self::Key, Self::Login, Self::Card, Self::Contact];
+
+    fn all() -> impl Iterator<Item = Self> {
+        Self::BASIC
+            .into_iter()
+            .chain([Self::Ssh])
+            .chain(Template::ALL.into_iter().map(Self::Credential))
+    }
+
+    fn for_item(item: &Value) -> Option<Self> {
+        match item["kind"].as_str()? {
+            "key" if item["ssh"].is_array() => Some(Self::Ssh),
+            "key" if let Some(id) = item["template"].as_str() => {
+                Template::read(id).map(Self::Credential)
+            }
+            id => Self::BASIC.into_iter().find(|kind| kind.id() == id),
+        }
+    }
+
+    fn is_key(self) -> bool {
+        matches!(self, Self::Key | Self::Ssh | Self::Credential(_))
+    }
+
+    fn wire_kind(self) -> &'static str {
+        if self.is_key() { "key" } else { self.id() }
+    }
 
     fn id(self) -> &'static str {
         match self {
             Self::Key => "key",
+            Self::Ssh => "ssh",
+            Self::Credential(t) => t.id(),
             Self::Login => "login",
             Self::Card => "card",
             Self::Contact => "contact",
@@ -91,12 +124,25 @@ impl Kind {
     }
 
     fn read(id: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|kind| kind.id() == id)
+        Self::all().find(|kind| kind.id() == id)
     }
 
     fn label(self) -> &'static str {
         match self {
             Self::Key => "密钥",
+            Self::Ssh => "SSH 密钥",
+            Self::Credential(t) => match t {
+                Template::Imap => "邮箱（IMAP）",
+                Template::Pop3 => "邮箱（POP3）",
+                Template::Smtp => "发信（SMTP）",
+                Template::Api => "API Key",
+                Template::Token => "访问令牌",
+                Template::OAuth => "OAuth 客户端",
+                Template::Cloud => "云访问密钥",
+                Template::Database => "数据库",
+                Template::Apple => "App Store Connect",
+                Template::Service => "服务账号令牌",
+            },
             Self::Login => "登录信息",
             Self::Card => "银行卡",
             Self::Contact => "联系信息",
@@ -105,7 +151,20 @@ impl Kind {
 
     fn glyph(self) -> &'static Icon {
         match self {
-            Self::Key => &panels::icons::SHIELD_CHECK,
+            Self::Key => &icons::VAULT_KEY,
+            Self::Ssh => &icons::TERMINAL,
+            Self::Credential(t) => match t {
+                Template::Imap => &panels::icons::MAIL,
+                Template::Pop3 => &icons::INBOX,
+                Template::Smtp => &icons::SEND,
+                Template::Api => &icons::CODE,
+                Template::Token => &icons::VAULT_TOKEN,
+                Template::OAuth => &panels::icons::SHIELD_CHECK,
+                Template::Cloud => &icons::VAULT_CLOUD,
+                Template::Database => &panels::icons::SERVER,
+                Template::Apple => &icons::STORE,
+                Template::Service => &panels::icons::BOT,
+            },
             Self::Login => &icons::HYPERLINK,
             Self::Card => &icons::CARD,
             Self::Contact => &icons::USER,
@@ -115,6 +174,8 @@ impl Kind {
     fn private_fields(self) -> impl Iterator<Item = (&'static str, &'static str)> {
         let fields: &'static [(&str, &str)] = match self {
             Self::Key => &[("value", "密钥")],
+            Self::Ssh => &[("value", "私钥")],
+            Self::Credential(t) => t.fields(),
             Self::Login => &[
                 ("username", "用户名"),
                 ("website", "网站"),
@@ -145,7 +206,7 @@ impl<'a> Item<'a> {
     fn read(item: &'a Value) -> Option<Self> {
         Some(Self {
             id: item["id"].as_str()?,
-            kind: Kind::read(item["kind"].as_str()?)?,
+            kind: Kind::for_item(item)?,
             title: item["title"].as_str()?,
             subtitle: item.str_nonempty("subtitle"),
             legacy: false,
@@ -358,7 +419,7 @@ pub(crate) fn answered(s: &mut State, path: &str, result: Result<Value, String>)
             Ok(reply) => {
                 let Some(item) = Item::read(&reply["item"]).filter(|item| {
                     item.id == id
-                        && item.kind == Kind::Key
+                        && item.kind == Kind::Ssh
                         && item.ssh.is_some()
                         && item.public_key.is_some()
                 }) else {
@@ -447,8 +508,10 @@ fn close_form(s: &mut State) {
             SECRET,
             DELETE,
             SHARED_EDIT,
+            PREFILL_TICKET,
+            LOADED_DONE,
         ],
-        &[PRIVATE_FIELD, "vault-ssh-"],
+        &[PRIVATE_FIELD, LOADED_FIELD, "vault-ssh-"],
     );
 }
 
@@ -513,6 +576,13 @@ fn start_form(s: &mut State, scope: Scope<'_>, item: Item<'_>, existing: bool) {
     }
     if let Some(key) = item.public_key {
         set_text(s, SSH_PUBLIC_KEY, key);
+    } else if let Kind::Credential(t) = item.kind {
+        for &(key, _) in t.fields() {
+            let initial = if existing { "" } else { t.default_value(key) };
+            let mut edit = TextEdit::new(initial);
+            edit.set_secure(t.sensitive(key));
+            s.edits.insert(input_key(key), edit);
+        }
     } else if item.kind != Kind::Contact {
         s.edits.insert(SECRET.into(), TextEdit::new("").secure());
     }
@@ -588,7 +658,7 @@ fn new_ssh_item(s: &mut State, scope: Scope<'_>) {
     if !s.developer {
         return;
     }
-    new_item(s, scope, Kind::Key);
+    new_item(s, scope, Kind::Ssh);
     if s.edits.contains_key(EDIT) {
         set_text(s, SSH_GENERATE, "1");
         s.edits.remove(SECRET);
@@ -599,9 +669,12 @@ fn begin_item(s: &mut State, scope: Scope<'_>, kind: Kind) {
     if !scope.may_manage(s) {
         return;
     }
-    let chat_key = kind == Kind::Key && s.edits.contains_key(CHAT_ENTRY);
+    let chat_key = kind.is_key() && s.edits.contains_key(CHAT_ENTRY);
     scope.bind(s);
     new_item(s, scope, kind);
+    if kind == Kind::Ssh && s.edits.contains_key(EDIT) {
+        add_ssh_target(s);
+    }
     if chat_key {
         set_text(s, CHAT_ENTRY, "1");
     }
@@ -613,10 +686,12 @@ fn open_item(s: &mut State, scope: Scope<'_>, item: Item<'_>) {
     }
     scope.bind(s);
     start_form(s, scope, item, true);
-    if scope == Scope::Shared
-        && let Some(draft) = Draft::read(s, scope)
-    {
-        request_details(s, scope, &draft);
+    if let Some(draft) = Draft::read(s, scope) {
+        if scope == Scope::Shared {
+            request_details(s, scope, &draft);
+        } else if matches!(draft.kind, Kind::Credential(_)) {
+            request_prefill(s, scope, &draft);
+        }
     }
 }
 
@@ -662,7 +737,7 @@ pub(crate) fn open_chat_form(s: &mut State, bot: &str, kind: Option<Kind>) {
         }
         Some(Destination::Personal) => {
             panels::open_personal_vault(s);
-            if kind.is_none_or(|kind| kind == Kind::Key) {
+            if kind.is_none_or(|kind| kind.is_key() && kind != Kind::Credential(Template::Apple)) {
                 set_text(s, SCOPE, "bots");
                 set_text(s, BOT, bot);
                 Scope::PersonalBot(bot)
@@ -753,8 +828,22 @@ impl Draft {
     fn ssh_available(&self, s: &State, scope: Scope<'_>) -> bool {
         crate::capabilities::ssh_deployment(s)
             && matches!(scope, Scope::Bot(_))
-            && self.kind == Kind::Key
+            && matches!(self.kind, Kind::Key | Kind::Ssh)
     }
+}
+
+fn request_prefill(s: &mut State, scope: Scope<'_>, draft: &Draft) {
+    if !scope.may_view(s) || !draft.is_open(s, scope) || !draft.existing || draft.legacy {
+        return;
+    }
+    let Some(ticket) = random_id() else {
+        return;
+    };
+    set_text(s, PREFILL_TICKET, &ticket);
+    s.dispatch(Action::ReadVaultItem {
+        path: draft.request(scope).0,
+        ticket,
+    });
 }
 
 fn request_details(s: &mut State, scope: Scope<'_>, draft: &Draft) {
@@ -765,6 +854,7 @@ fn request_details(s: &mut State, scope: Scope<'_>, draft: &Draft) {
         s.error = Some(tr("无法读取项目"));
         return;
     };
+    s.edits.remove(PREFILL_TICKET);
     hide_details(s);
     set_text(s, VIEW_TICKET, &ticket);
     s.error = None;
@@ -786,35 +876,80 @@ pub(crate) fn detail_answered(
     let Some(draft) = Draft::read(s, scope) else {
         return false;
     };
+    let is_view = s
+        .edits
+        .get(VIEW_TICKET)
+        .is_some_and(|current| current.text == ticket);
+    let is_prefill = s
+        .edits
+        .get(PREFILL_TICKET)
+        .is_some_and(|current| current.text == ticket);
     if draft.legacy
         || s.edits.contains_key(SSH_ORIGINAL)
         || !draft.existing
         || draft.request(scope).0 != path
-        || s.edits
-            .get(VIEW_TICKET)
-            .is_none_or(|current| current.text != ticket)
+        || (!is_view && !is_prefill)
     {
         return false;
     }
-    hide_details(s);
+    s.edits.remove(PREFILL_TICKET);
+    if is_view {
+        hide_details(s);
+    }
     match result {
         Ok(mut response) => {
             let Some(item) = response
                 .get_mut("item")
-                .filter(|item| item["id"] == draft.id && item["kind"] == draft.kind.id())
+                .filter(|item| item["id"] == draft.id && Kind::for_item(item) == Some(draft.kind))
             else {
-                s.error = Some(tr("无法读取项目"));
+                if is_view {
+                    s.error = Some(tr("无法读取项目"));
+                }
                 return true;
             };
-            for (key, _) in draft.kind.private_fields() {
-                if let Value::String(value) = item[key].take() {
-                    s.edits
-                        .insert(format!("{VIEW_FIELD}{key}"), TextEdit::new(value).secure());
+            let item = if matches!(draft.kind, Kind::Credential(_)) {
+                let Some(fields) = item.get_mut("fields").filter(|v| v.is_object()) else {
+                    if is_view {
+                        s.error = Some(tr("无法读取项目"));
+                    }
+                    return true;
+                };
+                fields
+            } else {
+                item
+            };
+            if let Kind::Credential(t) = draft.kind {
+                s.edits.retain(|key, _| !key.starts_with(LOADED_FIELD));
+                set_text(s, LOADED_DONE, "1");
+                for &(key, _) in t.fields() {
+                    if !t.sensitive(key)
+                        && let Some(val) = item[key].as_str().filter(|v| !v.is_empty())
+                    {
+                        set_text(s, &loaded_key(key), val);
+                        let input = input_key(key);
+                        if !s.edits.contains_key(&removal_key(key))
+                            && s.edits.get(&input).is_none_or(|edit| edit.text.is_empty())
+                        {
+                            set_text(s, &input, val);
+                        }
+                    }
                 }
             }
-            set_text(s, VIEWED, "1");
+            if is_view {
+                for (key, _) in draft.kind.private_fields() {
+                    if let Value::String(value) = item[key].take() {
+                        s.edits
+                            .insert(format!("{VIEW_FIELD}{key}"), TextEdit::new(value).secure());
+                    }
+                }
+                set_text(s, VIEWED, "1");
+            }
         }
-        Err(error) => s.error = Some(error),
+        Err(error) => {
+            if is_view {
+                s.error = Some(error);
+            }
+        }
     }
     true
 }
@@ -825,6 +960,14 @@ fn input_key(key: &str) -> String {
     } else {
         format!("{PRIVATE_FIELD}{key}")
     }
+}
+
+fn removal_key(key: &str) -> String {
+    format!("{PRIVATE_FIELD}remove-{key}")
+}
+
+fn loaded_key(key: &str) -> String {
+    format!("{LOADED_FIELD}{key}")
 }
 
 fn entered<'a>(s: &'a State, key: &str) -> Option<&'a str> {
@@ -854,7 +997,7 @@ fn save(s: &mut State, scope: Scope<'_>, draft: &Draft) {
             return;
         };
         if !crate::capabilities::ssh_deployment(s)
-            || draft.kind != Kind::Key
+            || draft.kind != Kind::Ssh
             || draft.existing
             || draft.legacy
             || !valid_team_key(title)
@@ -900,9 +1043,46 @@ fn save(s: &mut State, scope: Scope<'_>, draft: &Draft) {
             None => return,
         }
     } else {
-        json!({"kind":draft.kind.id(),"title":title})
+        json!({"kind":draft.kind.wire_kind(),"title":title})
     };
-    if !draft.legacy && credential_editable {
+    if let Kind::Credential(t) = draft.kind {
+        if template_error(s, t, draft.existing).is_some() {
+            return;
+        }
+        let removing_out_host = s.edits.contains_key(&removal_key("out_host"))
+            || (draft.existing
+                && s.edits.contains_key(&loaded_key("out_host"))
+                && entered(s, "out_host").is_none());
+        body["template"] = json!(t.id());
+        body["fields"] = Value::Object(
+            t.fields()
+                .iter()
+                .filter_map(|&(key, _)| {
+                    if key == "out_port" && removing_out_host {
+                        return None;
+                    }
+                    if s.edits.contains_key(&removal_key(key)) {
+                        return Some((key.to_owned(), json!("")));
+                    }
+                    let loaded = s.edits.get(&loaded_key(key)).map(|edit| edit.text.as_str());
+                    match entered(s, key) {
+                        Some(val) => {
+                            let normalized = if t.sensitive(key) { val } else { val.trim() };
+                            if draft.existing && loaded == Some(normalized) {
+                                None
+                            } else {
+                                Some((key.to_owned(), json!(val)))
+                            }
+                        }
+                        None if draft.existing && t.optional(key) && loaded.is_some() => {
+                            Some((key.to_owned(), json!("")))
+                        }
+                        None => None,
+                    }
+                })
+                .collect(),
+        );
+    } else if !draft.legacy && credential_editable {
         for (key, _) in draft.kind.private_fields() {
             if !(managed && key == "value")
                 && let Some(text) = entered(s, key)
@@ -1003,7 +1183,11 @@ fn secret_input(
     } else {
         String::new()
     };
-    let input = if key == SECRET && s.edits.get(KIND).is_some_and(|kind| kind.text == "key") {
+    let input = if key == SECRET
+        && s.edits
+            .get(KIND)
+            .is_some_and(|kind| matches!(kind.text.as_str(), "key" | "ssh"))
+    {
         key_input(s, k, &key, &label, &placeholder, disabled, submit)
     } else {
         theme::well(
@@ -1024,6 +1208,194 @@ fn secret_input(
     crate::view::field::field(k, label, false, input.key(key))
 }
 
+fn template_error(s: &State, t: Template, existing: bool) -> Option<&'static str> {
+    let mut incomplete = false;
+    for &(key, _) in t.fields() {
+        if s.edits.contains_key(&removal_key(key)) {
+            continue;
+        }
+        if let Some(value) = entered(s, key) {
+            let value = if t.sensitive(key) {
+                value
+            } else {
+                value.trim()
+            };
+            if !vault_templates::valid(key, value) {
+                return Some(match key {
+                    "address" => "邮箱地址不对。",
+                    "port" | "in_port" | "out_port" => "端口须为 1–65535 的数字",
+                    "in_host" | "out_host" | "host" | "base_url" => "服务器地址无效。",
+                    "private_key" => "这不是密钥文件",
+                    _ => "保险箱项目字段格式无效",
+                });
+            }
+        } else if !t.optional(key)
+            && ((!existing && t.default_value(key).is_empty())
+                || (existing && s.edits.contains_key(&loaded_key(key))))
+        {
+            incomplete = true;
+        }
+    }
+    incomplete.then_some("")
+}
+
+fn switch_mail_template(s: &mut State, from: Template, to: Template) {
+    if from == to {
+        return;
+    }
+    set_text(s, KIND, to.id());
+    if s.edits
+        .get(FILTER)
+        .is_some_and(|edit| edit.text == from.id())
+    {
+        set_text(s, FILTER, to.id());
+    }
+    let old_in_port = from.default_value("in_port");
+    let new_in_port = to.default_value("in_port");
+    for &(key, _) in to.fields() {
+        let id = input_key(key);
+        if let Some(existing) = s.edits.get_mut(&id) {
+            existing.set_secure(to.sensitive(key));
+            if key == "in_port"
+                && (existing.text.trim().is_empty() || existing.text.trim() == old_in_port)
+            {
+                existing.text = new_in_port.into();
+            }
+        } else {
+            let mut edit = TextEdit::new(to.default_value(key));
+            edit.set_secure(to.sensitive(key));
+            s.edits.insert(id, edit);
+        }
+    }
+    for &(key, _) in from.fields() {
+        if !to.fields().iter().any(|(k, _)| *k == key) {
+            s.edits.remove(&input_key(key));
+        }
+    }
+}
+
+fn credential_fields(
+    s: &State,
+    k: &Kit,
+    t: Template,
+    disabled: bool,
+    existing: bool,
+    can_submit: bool,
+    submit: impl Fn(&mut State) + Clone + 'static,
+) -> El {
+    let loaded_done = s.edits.contains_key(LOADED_DONE);
+    let field = |(key, label): (&'static str, &'static str)| {
+        let id = input_key(key);
+        let bind = id.clone();
+        let submit = panels::on_submit(can_submit, submit.clone());
+        let remove = removal_key(key);
+        let removed = s.edits.contains_key(&remove);
+        let input_disabled = disabled
+            || removed
+            || (key == "out_port" && s.edits.contains_key(&removal_key("out_host")));
+        let label = if key == "private_key" {
+            format!("{} (.p8)", tr("私钥"))
+        } else {
+            tr(label)
+        };
+        let placeholder = if input_disabled {
+            "—".to_owned()
+        } else if existing && (t.sensitive(key) || !loaded_done) {
+            tr("留空保留原值")
+        } else if key == "user" {
+            tr("留空使用邮箱地址")
+        } else {
+            t.default_value(key).into()
+        };
+        let control = if t.sensitive(key) {
+            key_input(s, k, &id, &label, &placeholder, input_disabled, submit)
+        } else {
+            let edit = s.edit(&id);
+            theme::well(
+                k,
+                TextInput::new(&edit)
+                    .label(&label)
+                    .placeholder(&placeholder)
+                    .disabled(input_disabled)
+                    .width(None)
+                    .on_edit(move |s: &mut State| s.edit_mut(&bind))
+                    .on_submit(submit)
+                    .plain()
+                    .build(k),
+                edit.focused,
+            )
+        };
+        let optional = t.optional(key) && key != "out_port";
+        let can_remove = existing
+            && optional
+            && entered(s, key).is_none()
+            && (t.sensitive(key) || !loaded_done || s.edits.contains_key(&loaded_key(key)));
+        let control = control.key(id);
+        let control = if can_remove {
+            let action = small_action(
+                k,
+                &format!("vault-remove-{key}"),
+                if removed { "恢复" } else { "移除" },
+                disabled,
+                move |s| {
+                    if removed {
+                        s.edits.remove(&remove);
+                    } else {
+                        set_text(s, &remove, "1");
+                    }
+                },
+            );
+            row()
+                .w_full()
+                .center_y()
+                .gap(6.0)
+                .child(control.w(0.0).min_w(0.0).grow(1.0))
+                .child(action)
+        } else {
+            control
+        };
+        crate::view::field::field(k, label, optional && key != "user", control)
+    };
+    let mut content = col().w_full().gap(9.0);
+    if !existing && matches!(t, Template::Imap | Template::Pop3 | Template::Smtp) {
+        let protocols = [
+            (Template::Imap, "vault-protocol-imap", "IMAP".to_owned()),
+            (Template::Pop3, "vault-protocol-pop3", "POP3".to_owned()),
+            (Template::Smtp, "vault-protocol-smtp", tr("发信（SMTP）")),
+        ];
+        let switcher = tabs::choices(k, "vault-mail-protocol", "邮箱").children(protocols.map(
+            |(target, key, caption)| {
+                tabs::choice_on(
+                    k,
+                    "vault-mail-protocol",
+                    key,
+                    &caption,
+                    t == target,
+                    disabled,
+                    move |s| switch_mail_template(s, t, target),
+                )
+            },
+        ));
+        content = content.child(row().w_full().min_w(0.0).scroll_x().child(switcher));
+    }
+    let mut fields = t.fields().iter().copied().peekable();
+    while let Some(entry) = fields.next() {
+        let mut line = field(entry);
+        if let Some(port) =
+            fields.next_if(|(key, _)| matches!(*key, "in_port" | "out_port" | "port"))
+        {
+            line = row()
+                .w_full()
+                .gap(10.0)
+                .items_end()
+                .child(line.w(0.0).min_w(0.0).grow(1.0))
+                .child(field(port).w(92.0));
+        }
+        content = content.child(line);
+    }
+    content
+}
+
 fn form(s: &State, k: &Kit, scope: Scope<'_>, rows: &[Item<'_>], draft: Draft) -> El {
     if scope == Scope::Shared
         && draft.existing
@@ -1037,12 +1409,10 @@ fn form(s: &State, k: &Kit, scope: Scope<'_>, rows: &[Item<'_>], draft: Draft) -
     let generate_pending = s.edits.contains_key(SSH_GENERATE_PENDING);
     let public_key = s.edits.get(SSH_PUBLIC_KEY);
     let disabled = !scope.may_manage(s) || generate_pending;
-    let name_needed = draft.kind == Kind::Key
-        && (matches!(scope, Scope::Bot(_))
-            || matches!(scope, Scope::PersonalBot(_)) && s.edits.contains_key(CHAT_ENTRY));
+    let name_needed = draft.kind.is_key() && scope.bot().is_some();
     let duplicate = name_needed
         && rows.iter().any(|item| {
-            item.kind == Kind::Key
+            item.kind.is_key()
                 && (item.title == title
                     || matches!(scope, Scope::PersonalBot(_))
                         && item.title.eq_ignore_ascii_case(title))
@@ -1055,7 +1425,9 @@ fn form(s: &State, k: &Kit, scope: Scope<'_>, rows: &[Item<'_>], draft: Draft) -
     let missing_card_number =
         !generating && draft.kind == Kind::Card && !draft.existing && entered(s, "value").is_none();
     let missing_value = !generating
-        && ((draft.legacy || !draft.existing || converting)
+        && ((draft.legacy
+            || (!draft.existing && !matches!(draft.kind, Kind::Credential(_)))
+            || converting)
             && !draft
                 .kind
                 .private_fields()
@@ -1069,7 +1441,12 @@ fn form(s: &State, k: &Kit, scope: Scope<'_>, rows: &[Item<'_>], draft: Draft) -
                 || entered(s, "value").is_some())
     });
     let credential_editable = draft.credential_editable(s, scope);
+    let problem = match draft.kind {
+        Kind::Credential(t) => template_error(s, t, draft.existing),
+        _ => None,
+    };
     let save_disabled = disabled
+        || problem.is_some()
         || title.is_empty()
         || duplicate
         || bad_name
@@ -1129,10 +1506,27 @@ fn form(s: &State, k: &Kit, scope: Scope<'_>, rows: &[Item<'_>], draft: Draft) -
             .build(k)
             .key(DELETE)
     });
+    let name_placeholder = if name_needed {
+        match draft.kind {
+            Kind::Ssh => "DEPLOY_KEY",
+            Kind::Credential(Template::Imap | Template::Pop3 | Template::Smtp) => "MAIL_ACCOUNT",
+            Kind::Credential(Template::Database) => "DATABASE",
+            Kind::Credential(Template::Cloud) => "CLOUD_CREDENTIALS",
+            Kind::Credential(Template::OAuth) => "OAUTH_CLIENT",
+            _ => "API_KEY",
+        }
+    } else {
+        ""
+    };
     let name_field = if draft.legacy {
         muted(draft.id.as_str(), k)
     } else {
         field_with(s, k, NAME, "名称", "", |input| {
+            let input = if name_placeholder.is_empty() {
+                input
+            } else {
+                input.placeholder(name_placeholder)
+            };
             if generating {
                 input.on_submit(panels::on_submit(!save_disabled, submit.clone()))
             } else {
@@ -1146,7 +1540,7 @@ fn form(s: &State, k: &Kit, scope: Scope<'_>, rows: &[Item<'_>], draft: Draft) -
         && public_key.is_none()
         && credential_editable
         && !draft.legacy
-        && draft.kind == Kind::Key;
+        && matches!(draft.kind, Kind::Key | Kind::Ssh);
     let mut body = theme::card(k)
         .key("vault-editor")
         .w_full()
@@ -1158,6 +1552,18 @@ fn form(s: &State, k: &Kit, scope: Scope<'_>, rows: &[Item<'_>], draft: Draft) -
                 .w_full()
                 .center_y()
                 .gap(8.0)
+                .child(
+                    rune::icon(
+                        if generating {
+                            &icons::VAULT_KEY_PLUS
+                        } else {
+                            draft.kind.glyph()
+                        },
+                        16.0,
+                    )
+                    .color(k.c.text_accent)
+                    .a11y_hidden(),
+                )
                 .child(
                     text(tr(if generating {
                         "生成 SSH 密钥"
@@ -1213,6 +1619,19 @@ fn form(s: &State, k: &Kit, scope: Scope<'_>, rows: &[Item<'_>], draft: Draft) -
         body = body
             .child(crate::theme::hairline(k))
             .child(detail_fields(s, k, draft.kind));
+    } else if let Kind::Credential(t) = draft.kind {
+        body = body.child(credential_fields(
+            s,
+            k,
+            t,
+            disabled,
+            draft.existing,
+            !save_disabled,
+            submit.clone(),
+        ));
+        if let Some(msg) = problem.filter(|msg| !msg.is_empty()) {
+            body = body.child(crate::view::field::field_error(k, tr(msg)));
+        }
     } else if !single_key_secret && !generating && public_key.is_none() && credential_editable {
         for (key, label) in draft.kind.private_fields() {
             body = body.child(crate::theme::hairline(k)).child(secret_input(
@@ -1290,19 +1709,21 @@ fn form(s: &State, k: &Kit, scope: Scope<'_>, rows: &[Item<'_>], draft: Draft) -
         .on_press(close_form)
         .build(k)
         .key("company-vault-cancel");
-    let save_button = small_primary(
-        k,
-        "company-vault-save",
-        if generating {
-            "生成 SSH 密钥"
-        } else if checks_ssh {
-            "保存并测试连接"
-        } else {
-            "保存"
-        },
-        save_disabled,
-        submit,
-    );
+    let save_button = (!(details && visible)).then(|| {
+        small_primary(
+            k,
+            "company-vault-save",
+            if generating {
+                "生成 SSH 密钥"
+            } else if checks_ssh {
+                "保存并测试连接"
+            } else {
+                "保存"
+            },
+            save_disabled,
+            submit,
+        )
+    });
     body.child(theme::hairline(k)).child(
         row()
             .w_full()
@@ -1311,7 +1732,7 @@ fn form(s: &State, k: &Kit, scope: Scope<'_>, rows: &[Item<'_>], draft: Draft) -
             .children(delete_button)
             .child(rune::el().grow(1.0))
             .child(cancel_button)
-            .child(save_button),
+            .children(save_button),
     )
 }
 
@@ -1378,9 +1799,19 @@ fn shared_details(s: &State, k: &Kit, draft: Draft) -> El {
                         .color(k.c.text_base),
                 )
                 .child(
-                    text(tr(kind.label()))
-                        .font(font(k, 12.0, 400.0))
-                        .color(k.c.text_muted),
+                    row()
+                        .center_y()
+                        .gap(5.0)
+                        .child(
+                            rune::icon(kind.glyph(), 14.0)
+                                .color(k.c.text_muted)
+                                .a11y_hidden(),
+                        )
+                        .child(
+                            text(tr(kind.label()))
+                                .font(font(k, 12.0, 400.0))
+                                .color(k.c.text_muted),
+                        ),
                 ),
         )
         .children(pending.then(|| reading(s, k)))
@@ -1851,6 +2282,12 @@ fn ssh_settings(
 fn detail_line(s: &State, k: &Kit, field: &str, label: &str) -> Option<El> {
     let key = format!("{VIEW_FIELD}{field}");
     let value = s.edits.get(&key)?;
+    let label = match field {
+        "in_port" => format!("{} · {}", tr("收信服务器"), tr(label)),
+        "out_port" => format!("{} · {}", tr("发信服务器"), tr(label)),
+        "private_key" => format!("{} (.p8)", tr("私钥")),
+        _ => tr(label),
+    };
     let copy = theme::Button::new(tr("复制"))
         .variant(ButtonVariant::Ghost)
         .control_size(ControlSize::Small)
@@ -1871,11 +2308,7 @@ fn detail_line(s: &State, k: &Kit, field: &str, label: &str) -> Option<El> {
                     .gap(2.0)
                     .min_w(0.0)
                     .grow(1.0)
-                    .child(
-                        text(tr(label))
-                            .font(font(k, 12.0, 500.0))
-                            .color(k.c.text_muted),
-                    )
+                    .child(text(label).font(font(k, 12.0, 500.0)).color(k.c.text_muted))
                     .child(
                         text(&value.text)
                             .secure()
@@ -1968,10 +2401,21 @@ pub fn menu(s: &State, name: &str) -> Option<(crate::view::menu::Menu, &'static 
     let disabled = s.busy || !s.ready;
     let menu = crate::view::menu::Menu::new(230.0);
     if name == FILTER_MENU {
-        let (_, selected) = workspace_scope(s, answer)?;
+        let (scope, selected) = workspace_scope(s, answer)?;
+        let bot = scope.bot().is_some();
         let items = items(selected);
         let active = value(s, FILTER, "");
-        let menu = CATEGORIES.into_iter().fold(menu, |menu, category| {
+        let categories = std::iter::once(None).chain(
+            Kind::all()
+                .filter(|kind| {
+                    (!bot && Kind::BASIC.contains(kind))
+                        || (bot && *kind == Kind::Key)
+                        || active == kind.id()
+                        || items.iter().any(|i| i.kind == *kind)
+                })
+                .map(Some),
+        );
+        let menu = categories.fold(menu, |menu, category| {
             let id = category.map_or("", Kind::id);
             menu.item(
                 format!("vault-category-{}", category.map_or("all", Kind::id)),
@@ -1981,6 +2425,7 @@ pub fn menu(s: &State, name: &str) -> Option<(crate::view::menu::Menu, &'static 
                     set_text(s, FILTER, id);
                 },
             )
+            .icon(category.map_or(&panels::icons::VAULT, Kind::glyph))
             .checked(active == id)
         });
         return Some((menu, "分类"));
@@ -1990,9 +2435,8 @@ pub fn menu(s: &State, name: &str) -> Option<(crate::view::menu::Menu, &'static 
         if !scope.can_manage(s) {
             return None;
         }
-        let menu = if crate::capabilities::ssh_deployment(s)
-            && let Scope::Bot(bot) = scope
-        {
+        let ssh = crate::capabilities::ssh_deployment(s) && matches!(scope, Scope::Bot(_));
+        let menu = if ssh && let Scope::Bot(bot) = scope {
             let bot = bot.to_owned();
             menu.item("vault-new-ssh-key", tr("生成 SSH 密钥"), move |s| {
                 close_menu(s);
@@ -2002,22 +2446,49 @@ pub fn menu(s: &State, name: &str) -> Option<(crate::view::menu::Menu, &'static 
                     new_ssh_item(s, scope);
                 }
             })
-            .icon(Kind::Key.glyph())
+            .icon(&icons::VAULT_KEY_PLUS)
             .disabled(disabled)
         } else {
             menu
         };
+        let bot = scope.bot().is_some();
         let scope = scope.owned();
-        let menu = Kind::ALL.into_iter().fold(menu, |menu, kind| {
+        let base_kinds: &[Kind] = if bot { &[Kind::Key] } else { &Kind::BASIC };
+        let templates: &[Template] = &[
+            Template::Imap,
+            Template::Api,
+            Template::OAuth,
+            Template::Cloud,
+            Template::Database,
+            Template::Apple,
+        ];
+        let kinds = ssh
+            .then_some(Kind::Ssh)
+            .into_iter()
+            .chain(base_kinds.iter().copied())
+            .chain(
+                templates
+                    .iter()
+                    .copied()
+                    .filter(|t| !bot || *t != Template::Apple)
+                    .map(Kind::Credential),
+            );
+        let menu = kinds.fold(menu, |menu, kind| {
+            let menu = if matches!(kind, Kind::Credential(Template::Imap)) {
+                menu.sep()
+            } else {
+                menu
+            };
+            let label = if kind == Kind::Credential(Template::Imap) {
+                tr("邮箱")
+            } else {
+                tr(kind.label())
+            };
             let scope = scope.clone();
-            menu.item(
-                format!("vault-new-{}", kind.id()),
-                tr(kind.label()),
-                move |s| {
-                    close_menu(s);
-                    begin_item(s, scope.borrowed(), kind);
-                },
-            )
+            menu.item(format!("vault-new-{}", kind.id()), label, move |s| {
+                close_menu(s);
+                begin_item(s, scope.borrowed(), kind);
+            })
             .icon(kind.glyph())
             .disabled(disabled)
         });
@@ -2133,14 +2604,6 @@ fn item_line(s: &State, k: &Kit, item: &Item<'_>, scope: Scope<'_>) -> El {
     })
 }
 
-const CATEGORIES: [Option<Kind>; 5] = [
-    None,
-    Some(Kind::Key),
-    Some(Kind::Login),
-    Some(Kind::Card),
-    Some(Kind::Contact),
-];
-
 fn category_label(category: Option<Kind>, items: &[Item<'_>]) -> String {
     let count = items
         .iter()
@@ -2248,6 +2711,7 @@ fn list(s: &State, k: &Kit, scope: Scope<'_>, items: &[Item<'_>], left: Vec<El>)
             kind.is_none_or(|kind| item.kind == kind)
                 && (query.is_empty()
                     || item.title.to_lowercase().contains(&query)
+                    || tr(item.kind.label()).to_lowercase().contains(&query)
                     || item
                         .subtitle
                         .is_some_and(|subtitle| subtitle.to_lowercase().contains(&query)))
@@ -2458,6 +2922,42 @@ pub(in crate::view) fn personal_page(s: &State, k: &Kit) -> El {
 #[cfg(test)]
 mod oss_tests {
     use super::*;
+
+    #[test]
+    fn vault_templates_have_unique_icons_and_preserve_their_fields() {
+        let mut names = std::collections::BTreeSet::from([icons::VAULT_KEY_PLUS.name]);
+        let mut shapes = std::collections::BTreeSet::from([icons::VAULT_KEY_PLUS.body]);
+        let mut state = State::default();
+        for kind in Kind::all() {
+            assert!(names.insert(kind.glyph().name), "{kind:?}");
+            assert!(shapes.insert(kind.glyph().body), "{kind:?}");
+            assert_eq!(Kind::read(kind.id()), Some(kind));
+            let Kind::Credential(t) = kind else { continue };
+            new_item(&mut state, Scope::Personal, kind);
+            assert!(template_error(&state, t, false).is_some());
+            for &(key, _) in t.fields() {
+                let edit = state.edits.get_mut(&input_key(key)).unwrap();
+                assert_eq!(edit.is_secure(), t.sensitive(key), "{key}");
+                edit.text = match key {
+                    "address" => "mail@example.invalid",
+                    "base_url" => "https://api.example.invalid/v1",
+                    "private_key" => {
+                        "-----BEGIN PRIVATE KEY-----\nfixture\n-----END PRIVATE KEY-----"
+                    }
+                    "in_port" | "out_port" | "port" => "1234",
+                    _ => "fixture",
+                }
+                .into();
+            }
+            assert!(template_error(&state, t, false).is_none());
+            close_form(&mut state);
+            assert!(!state.edits.keys().any(|key| key.starts_with(PRIVATE_FIELD)));
+        }
+        assert_eq!(
+            Kind::for_item(&json!({"kind":"key","ssh":[]})),
+            Some(Kind::Ssh)
+        );
+    }
 
     #[test]
     fn the_key_field_keeps_its_words_as_far_from_the_left_edge_as_the_right() {

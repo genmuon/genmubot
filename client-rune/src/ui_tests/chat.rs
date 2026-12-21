@@ -953,7 +953,7 @@ fn the_github_widget_keeps_its_repository_choices_in_a_menu_off_the_page() {
     assert_eq!(rt.state.repositories.chosen.len(), 2);
     rt.upd(|s| s.panel = None);
     assert!(rt.no(last) && rt.no("choose-repositories"));
-    rt.tap_key("island-repositories-gh");
+    rt.clicks(&["island-more-gh", "island-repositories-gh"]);
     assert_eq!(rt.panel(), Some(menu));
 }
 
@@ -987,7 +987,11 @@ fn github_widget_can_pick_and_filter_the_last_of_a_thousand_repositories() {
     s.boot = json!({"connectors":[{"id":"github","status":"connected"}]});
     s.islands = vec![json!({"id":"gh","kind":"github","name":"GitHub"})];
     let mut rt = runtime(s, (1180.0, 800.0));
-    rt.clicks(&["island-bookmark-gh", "island-repositories-gh"]);
+    rt.clicks(&[
+        "island-bookmark-gh",
+        "island-more-gh",
+        "island-repositories-gh",
+    ]);
     assert_eq!(rt.panel(), Some(super::connector_widget::MENU));
     let path = "/project-updates/repositories";
     assert_eq!(reads(&rt).iter().filter(|p| *p == path).count(), 1);
@@ -1041,7 +1045,11 @@ fn the_github_menu_slider_sets_how_many_prs_each_repository_reads() {
     s.repositories.chosen = vec!["org/a".into()];
     s.put("/project-updates/repositories", json!([{"name":"org/a"}]));
     let mut rt = runtime(s, (1180.0, 800.0));
-    rt.clicks(&["island-bookmark-gh", "island-repositories-gh"]);
+    rt.clicks(&[
+        "island-bookmark-gh",
+        "island-more-gh",
+        "island-repositories-gh",
+    ]);
     settle_rt(&mut rt);
     rt.clear();
     // Above the list; dragging only moves the key, letting go at the far left reads one each.
@@ -1837,7 +1845,10 @@ fn the_github_widget_carries_project_updates_and_keeps_four_authorized_repositor
         rt.no("island-edit-gh"),
         "no 让 AI 改 on an app's own widget"
     );
+    assert!(rt.no("island-refresh-gh"));
+    rt.tap_key("island-more-gh");
     assert!(rt.has("island-refresh-gh"));
+    rt.tap_key("island-more-gh");
     // The last choice's PRs are asked for alongside the list, not after it; the server checks
     // the grant, and a choice no longer on the list is dropped once it is back.
     assert_eq!(
@@ -1860,7 +1871,7 @@ fn the_github_widget_carries_project_updates_and_keeps_four_authorized_repositor
             {"name":"org/../invalid"}
         ])),
     );
-    rt.tap_key("island-repositories-gh");
+    rt.clicks(&["island-more-gh", "island-repositories-gh"]);
     assert!(rt.no("repository-org/../invalid"));
     for key in ["a", "b", "c", "d", "e", "f", "g", "h", "i"] {
         rt.tap_key(&format!("repository-org/{key}"));
@@ -1925,13 +1936,13 @@ fn the_github_widget_carries_project_updates_and_keeps_four_authorized_repositor
     assert!(rt.shows("合成更新"));
     // A failed read stays as a notice until the owner refreshes; then it is read again.
     rt.clear();
-    rt.tap_key("island-refresh-gh");
+    rt.clicks(&["island-more-gh", "island-refresh-gh"]);
     assert_eq!(reads(&rt), ["/project-updates/repositories", path]);
     assert!(
         rt.shows("合成更新"),
         "keep the current rows while refreshing"
     );
-    rt.tap_key("island-refresh-gh");
+    rt.clicks(&["island-more-gh", "island-refresh-gh"]);
     assert_eq!(reads(&rt), ["/project-updates/repositories", path]);
     rt.upd(|s| {
         s.actions.clear();
@@ -1944,7 +1955,7 @@ fn the_github_widget_carries_project_updates_and_keeps_four_authorized_repositor
     });
     assert!(reads(&rt).is_empty(), "a failure is not retried on its own");
     assert!(rt.has_text("合成失败"));
-    rt.tap_key("island-refresh-gh");
+    rt.clicks(&["island-more-gh", "island-refresh-gh"]);
     // The PRs asked for with the first refresh are still on their way.
     assert_eq!(reads(&rt), ["/project-updates/repositories"]);
     // With developer mode off the widget and its bookmark are hidden, and come back with it.

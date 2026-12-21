@@ -1486,7 +1486,7 @@ pub(super) fn composer(
             .is_some_and(|shown| shown == error)
     };
     if let Some(error) = &s.error
-        && !super::bot_details::shows_page_error(s, bot, narrow)
+        && !super::bot_details::shows_page_error(s, narrow)
         && offline_trouble(s).is_none()
         && !shown_in_attachment_banner(error)
     {

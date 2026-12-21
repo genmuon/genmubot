@@ -1,9 +1,6 @@
-//! The chat's side panel: beside the chat, the Bot's settings and what this conversation holds
-//! at a glance, as the right-hand panels of other agents' apps have it. The pages of the Bot's
-//! settings (view/bot_details.rs), each opening in the panel, its Space holding the chat's
-//! files; then what waits on the owner, and the task list the Bot is on (else the last it
-//! finished). A chat without those settings lists its files here instead. Opened from the
-//! toolbar or a Bot avatar in a message. Phones use a settings sheet.
+//! The chat's side panel: beside the chat, what this conversation holds at a glance (pending
+//! questions, task progress, recent cards, bookmarks, and files), plus quick inline Bot rename,
+//! avatar editing, and a one-click gear to open the two-column Bot settings dialog.
 use super::*;
 use crate::presentation::Step;
 use std::collections::HashSet;
@@ -97,10 +94,6 @@ pub(crate) fn terminal_bot_id(s: &State) -> Option<String> {
 pub(super) fn close(s: &mut State) {
     if s.chat_side {
         super::bot_details::side_closed(s);
-        if s.panel.as_deref() != Some("bot-settings") {
-            s.bot_details.side_settings = false;
-            s.bot_details.tab = None;
-        }
         s.chat_side = false;
         s.chat_side_drag = None;
         s.chat_side_drawn = 0.0;
@@ -159,7 +152,6 @@ pub(super) fn open(s: &mut State) {
 }
 
 pub(super) fn open_tab(s: &mut State, tab: crate::model::ChatSideTab) {
-    let entering_overview = !s.chat_side || s.chat_side_tab != crate::model::ChatSideTab::Overview;
     s.chat_side = true;
     super::bot_details::sync_side_bot(s);
     let effective = match tab {
@@ -207,9 +199,6 @@ pub(super) fn open_tab(s: &mut State, tab: crate::model::ChatSideTab) {
     if effective == crate::model::ChatSideTab::Overview {
         s.replies.recent_read = None;
         sync_bookmarks(s);
-        if entering_overview {
-            super::bot_details::reopen_side(s);
-        }
     }
 }
 
@@ -686,37 +675,9 @@ fn overview(s: &State, k: &Kit, bot: Option<&Value>) -> El {
     }
     if let Some(bot) = settings {
         has_sections = true;
-        // A settings subpage or the Bot settings home takes the whole panel until Back.
-        if let Some((tab, page)) = super::bot_details::side_page(s, k, bot) {
-            let page = page
-                .key("chat-side-page")
-                .pt(4.0)
-                .pb(8.0)
-                .transition(super::motion::page_enter(12.0, 0.0))
-                .enter_in_instant();
-            let page = if tab == super::bot_details::Tab::Access {
-                page
-            } else {
-                page.instant_changes()
-            };
-            return body.child(page);
-        }
-        if super::bot_details::side_settings_open(s, bot) {
-            return body.child(
-                super::bot_details::side_settings_home(s, k, bot)
-                    .pt(4.0)
-                    .pb(8.0)
-                    .instant_changes()
-                    .transition(super::motion::page_enter(12.0, 0.0))
-                    .enter_in_instant(),
-            );
-        }
-        body = body.instant_changes().child(
-            super::bot_details::side_home(s, k, bot)
-                .pb(6.0)
-                .transition(super::motion::page_enter(-12.0, 0.0))
-                .enter_in_instant(),
-        );
+        body = body
+            .instant_changes()
+            .child(super::bot_details::side_home(s, k, bot).pb(6.0));
     } else if let Some(readiness) =
         bot.and_then(|bot| super::bot_details::development_readiness(s, k, bot))
     {
@@ -1655,44 +1616,25 @@ pub(super) fn panel(s: &State, k: &Kit, room: f32) -> El {
         ChatSideTab::Changes if show_dev_tabs => ChatSideTab::Changes,
         _ => ChatSideTab::Overview,
     };
-    let page = (active_tab == ChatSideTab::Overview)
-        .then(|| settings.and_then(|bot| super::bot_details::side_tab(s, bot)))
-        .flatten();
-    let settings_home = active_tab == ChatSideTab::Overview
-        && page.is_none()
-        && settings.is_some_and(|bot| super::bot_details::side_settings_open(s, bot));
-    let in_settings = page.is_some() || settings_home;
     let title = match active_tab {
         ChatSideTab::Context => tr("上下文"),
         ChatSideTab::Changes => tr("代码"),
         ChatSideTab::Terminal => tr("终端"),
         ChatSideTab::Browser => tr("浏览器"),
-        ChatSideTab::Overview => match page {
-            Some(tab) => super::bot_details::page_title(s, tab),
-            None if settings_home => tr("Bot 设置"),
-            // When tabs are visible, label the Overview tab; otherwise the name stands under its face.
-            None if settings.is_some() => {
+        ChatSideTab::Overview => {
+            // When tabs are visible, label the Overview tab; otherwise the name stands beside its face.
+            if settings.is_some() {
                 if show_tabs {
                     tr("概览")
                 } else {
                     String::new()
                 }
+            } else {
+                bot.and_then(|bot| bot["name"].as_str())
+                    .map_or_else(|| tr("这段对话"), str::to_owned)
             }
-            None => bot
-                .and_then(|bot| bot["name"].as_str())
-                .map_or_else(|| tr("这段对话"), str::to_owned),
-        },
+        }
     };
-    let back = in_settings.then(|| {
-        round_icon_button_tx(
-            "chat-side-back",
-            tr("返回"),
-            &icons::ARROW_LEFT,
-            28.0,
-            k,
-            super::bot_details::go_back,
-        )
-    });
     let title_el = if title.is_empty() {
         el().key("chat-side-title")
             .min_w(0.0)
@@ -1709,17 +1651,15 @@ pub(super) fn panel(s: &State, k: &Kit, room: f32) -> El {
             .min_w(0.0)
             .grow(1.0)
     };
-    // The back button and the overview title share the same space; the highlighted top-right
-    // toggle directly above the panel owns collapsing it on desktop.
+    // The highlighted top-right toggle directly above the panel owns collapsing it on desktop.
     let header = row()
         .instant_changes()
         .min_h(28.0)
         .gap(8.0)
         .center_y()
-        .pl(if back.is_some() { 0.0 } else { 6.0 })
-        .children(back)
+        .pl(6.0)
         .child(title_el)
-        .children((show_tabs && !in_settings).then(|| {
+        .children(show_tabs.then(|| {
             tab_keys(
                 k,
                 active_tab,
@@ -1782,15 +1722,17 @@ pub(super) fn panel(s: &State, k: &Kit, room: f32) -> El {
                     stick_bottom: false,
                 })
                 .child(
-                    body.px(BODY_PAD)
-                        .pb(12.0)
-                        .transition(super::motion::page_enter(0.0, 6.0)),
+                    // One arrival per route. Loading the first change or updating
+                    // the context meter must not move the panel a second time.
+                    col()
+                        .key(format!("chat-side-pane-{active_tab:?}"))
+                        .w_full()
+                        .transition(rune::Transition::none())
+                        .sequence(super::motion::side_arrival(
+                            active_tab == ChatSideTab::Overview,
+                        ))
+                        .child(body.px(BODY_PAD).pb(12.0)),
                 );
-            let scroll = if page == Some(super::bot_details::Tab::Access) {
-                super::bot_details::track_access_scroll(s, scroll)
-            } else {
-                scroll
-            };
             let inner = inner.shrink();
             match pulled {
                 Some(h) => inner.h(h),
@@ -2134,7 +2076,7 @@ mod tests {
         // Single frame after click: changes content must already be at full opacity (instant).
         rt.frame(0.0);
         assert_eq!(rt.state.chat_side_tab, crate::model::ChatSideTab::Changes);
-        let (_, opacity) = rt
+        let (entering, opacity) = rt
             .presented("chat-side-changes-empty")
             .expect("changes empty state rendered on first frame");
         assert_eq!(opacity, 1.0);
@@ -2144,6 +2086,7 @@ mod tests {
         rt.settle_all();
         rt.frame(0.0);
         assert_eq!(rt.presented(selection).unwrap().0[0], target);
+        assert!(entering[0] > rt.presented("chat-side-changes-empty").unwrap().0[0]);
         // Sliding the same icons back previews the move, committing only on release.
         let (ox, oy) = rt.find("chat-side-tab-overview").unwrap();
         rt.pointer_down(cx, cy);

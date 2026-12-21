@@ -946,11 +946,37 @@ fn detached_space_menus_use_window_local_coordinates() {
         assert!(w.find("menu-layer").is_some());
     })
     .unwrap();
-    assert_eq!(
-        menu_anchor(&rt.state, ADD).as_deref(),
-        Some("island-more-space")
-    );
+    assert_eq!(menu_anchor(&rt.state, ADD).as_deref(), Some(ADD));
     assert_eq!(menu_anchor(&rt.state, CRUMBS).as_deref(), Some(CRUMBS));
+}
+
+#[test]
+fn the_phone_recent_menu_stays_anchored_when_the_root_arrives() {
+    let mut rt = shelf((390.0, 844.0));
+    rt.update(|s, _| {
+        fixture(s, "");
+        s.space.listings.remove("");
+    });
+    rt.frame(0.0);
+    assert!(rt.find("island-more-space").is_none());
+    assert!(rt.find("space-recent").is_some());
+    tap(&mut rt, "space-recent");
+    assert_eq!(rt.state.space_shown().as_deref(), Some("recent"));
+    tap(&mut rt, "space-back");
+    assert!(rt.find("space-recent").is_some());
+    rt.update(|s, _| {
+        s.space.listings.insert(
+            String::new(),
+            Ok((
+                vec![json!({"path":"mine","kind":"folder","name":"Mine"})],
+                false,
+            )),
+        );
+    });
+    rt.frame(0.0);
+    assert!(rt.find("space-recent").is_none());
+    assert!(rt.find("space-item-recent").is_some());
+    assert!(rt.find("island-more-space").is_none());
 }
 
 #[test]
@@ -960,11 +986,17 @@ fn the_bookmark_walks_into_folders_opens_a_page_with_the_server_and_leaves_it() 
     rt.frame(0.0);
     assert!(rt.find("space-pane").is_some());
     // The top is the server's categories: nothing to add, rename or delete there.
+    assert!(rt.find("island-more-space").is_none());
     assert!(rt.find(ADD).is_none());
+    assert!(rt.find("space-recent").is_none());
     right_click(&mut rt, "space-item-mine");
     assert_ne!(rt.state.panel.as_deref(), Some(MENU));
     tap(&mut rt, "space-item-mine");
     assert_eq!(rt.state.space.folder(), "mine");
+    let bookmark = rt.presented("space-bookmark-folder").unwrap().0;
+    let parent = rt.presented("space-back").unwrap().0;
+    assert!(bookmark[0] + bookmark[2] <= parent[0]);
+    assert!(rt.find("island-more-space").is_none());
     assert!(rt.find(ADD).is_some());
     tap(&mut rt, "space-item-mine/周报.md");
     assert_eq!(rt.state.space_shown().as_deref(), Some("mine/周报.md"));
@@ -2075,7 +2107,7 @@ fn a_bot_s_space_page_lists_its_folder_there_and_the_documents_the_chat_cites() 
     // Its folder there stands for its working folder, and the cited document is beside the files.
     assert!(rt.find("bot-library-toggle").is_none());
     assert!(rt.find("bot-library-doc-mine/周报.md").is_some());
-    assert!(rt.find("chat-side-doc-mine/周报.md").is_none());
+    assert!(rt.find("chat-side-doc-mine/周报.md").is_some());
     tap(&mut rt, "bot-library-space-bots/b1/outputs");
     assert!(rt.find("space-pane").is_some());
     // A Bot working in a folder of the owner's has none there, and that folder instead.
@@ -2084,6 +2116,7 @@ fn a_bot_s_space_page_lists_its_folder_there_and_the_documents_the_chat_cites() 
             .listings
             .insert("bots/b1".into(), Err("没有".into()));
         s.chat_side = true;
+        s.panel = Some("bot-settings".into());
         s.bot_details.tab = Some(crate::view::bot_details::Tab::Library);
     });
     rt.frame(0.0);
@@ -2311,11 +2344,11 @@ fn recent_view_loads_renders_sources_opens_items_and_exposes_menu() {
         s.space.company = Some(true);
     });
     rt.frame(0.0);
-    assert!(rt.find("space-recent").is_some());
+    assert!(rt.find("space-recent").is_none());
     assert!(rt.find("space-item-recent").is_some());
 
-    // Toggle recent view from top toolbar and verify Op::Recent is queued when not in fixture mode.
-    tap(&mut rt, "space-recent");
+    // Open the Recent row and verify Op::Recent is queued when not in fixture mode.
+    tap(&mut rt, "space-item-recent");
     assert_eq!(rt.state.space_shown().as_deref(), Some("recent"));
     rt.update(|s, tx| {
         s.fixture = false;

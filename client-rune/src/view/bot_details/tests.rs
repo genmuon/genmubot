@@ -3,15 +3,18 @@ use crate::view::market::tests::tap;
 use rune::{Cx, Env, Runtime};
 use serde_json::json;
 
-fn view(s: &State, _: &mut Cx<State>) -> El {
+fn view(s: &State, cx: &mut Cx<State>) -> El {
     let k = crate::theme::kit(false);
+    let size = cx.window_size();
     el().w_full()
         .h_full()
-        .child(panel(s, &k).w_full().h_full())
-        .children(overlays(s, &k, [820.0, 1200.0]))
+        .child(panel_with_width(s, &k, size.0).w_full().h_full())
+        .children(overlays(s, &k, [size.0, size.1]))
 }
-fn mobile_view(s: &State, _: &mut Cx<State>) -> El {
-    panel(s, &crate::theme::kit(false)).w_full().h_full()
+fn mobile_view(s: &State, cx: &mut Cx<State>) -> El {
+    panel_with_width(s, &crate::theme::kit(false), cx.window_size().0)
+        .w_full()
+        .h_full()
 }
 fn state() -> State {
     let mut s = State {
@@ -81,7 +84,6 @@ fn phone_bot_settings_can_confirm_deletion_with_files() {
 fn bot_connections_explain_when_the_project_cannot_show_a_secret_card() {
     let mut s = state();
     s.bot_details.tab = Some(Tab::Access);
-    s.bot_details.access_page = access::Page::Connectors;
     s.bots[0]["provider"] = json!("cursor");
     s.bots[0]["project_tools_unavailable"] = json!(true);
     let mut rt = Runtime::new(s, view, (820.0, 720.0), Env::new(false, 1.0));
@@ -132,22 +134,25 @@ fn operation(action: &Action) -> Option<&BotAction> {
 
 #[test]
 fn a_page_keeps_its_header_fixed_over_long_content() {
-    let mut s = state();
-    s.bot_details.tab = None;
     let routines = (0..20)
         .map(|index| json!({"id":format!("routine-{index}"),"bot_id":"bot","name":"Daily","enabled":true}))
         .collect::<Vec<_>>();
-    s.panel_cache
-        .insert("/bots/bot/routines".into(), json!({"routines":routines}));
-    let mut rt = Runtime::new(s, view, (820.0, 300.0), Env::new(false, 1.0));
-    rt.frame(0.0);
     let title = |rt: &Runtime<State>| {
         rt.elements()
             .into_iter()
             .find(|item| item.key.as_deref() == Some("bot-details-page-title"))
             .and_then(|item| item.text)
     };
-    // The list of pages is under the Bot's name.
+
+    // Mobile narrow sheet starts on the Bot's page list, then keeps the page header fixed on scroll.
+    let mut s = state();
+    s.bot_details.tab = None;
+    s.panel_cache.insert(
+        "/bots/bot/routines".into(),
+        json!({"routines": routines.clone()}),
+    );
+    let mut rt = Runtime::new(s, view, (390.0, 300.0), Env::new(false, 1.0));
+    rt.frame(0.0);
     assert_eq!(title(&rt).as_deref(), Some("普通助手"));
     tap(&mut rt, "bot-tab-routines");
     assert_eq!(title(&rt), Some(tr("定时任务")));
@@ -162,6 +167,24 @@ fn a_page_keeps_its_header_fixed_over_long_content() {
     assert_eq!(rt.presented("bot-details-header").unwrap().0, header);
     tap(&mut rt, "bot-details-close");
     assert!(rt.state.panel.is_none());
+
+    // Desktop two-column card keeps both the left rail and the right header fixed while scrolling.
+    let mut s = state();
+    s.bot_details.tab = Some(Tab::Routines);
+    s.panel_cache
+        .insert("/bots/bot/routines".into(), json!({"routines": routines}));
+    let mut rt = Runtime::new(s, view, (820.0, 300.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    let nav = rt.presented("bot-details-nav").unwrap().0;
+    let header = rt.presented("bot-details-header").unwrap().0;
+    let body = rt.presented("bot-details-body").unwrap().0;
+    let first = rt.find("bot-routine-run-routine-0").unwrap();
+    assert!(rt.find("bot-tab-profile").is_some());
+    rt.wheel(body[0] + 40.0, body[1] + 40.0, -180.0);
+    rt.frame(0.0);
+    assert!(rt.find("bot-routine-run-routine-0").unwrap().1 < first.1);
+    assert_eq!(rt.presented("bot-details-nav").unwrap().0, nav);
+    assert_eq!(rt.presented("bot-details-header").unwrap().0, header);
 }
 
 #[test]
@@ -354,15 +377,14 @@ fn access_selects_stay_aligned_after_choosing_a_long_computer_name() {
             view
         } else {
             s.selected = Some("bot".into());
-            s.panel = None;
-            s.chat_side = true;
+            s.panel = Some("bot-settings".into());
             crate::view::view
         };
         let mut rt = Runtime::new(s, render, size, Env::new(false, 1.0));
         rt.frame(0.0);
         rt.settle_all();
         rt.frame(0.0);
-        let measure = |rt: &mut Runtime<State>| {
+        let measure = |rt: &Runtime<State>| {
             [
                 "bot-access-trigger",
                 "bot-cap-trigger",
@@ -372,20 +394,11 @@ fn access_selects_stay_aligned_after_choosing_a_long_computer_name() {
                 "bot-computer-trigger",
             ]
             .map(|key| {
-                rt.update(|s, _| {
-                    s.bot_details.access_page = match key {
-                        "bot-access-trigger" | "bot-computer-trigger" => access::Page::Home,
-                        _ => access::Page::Quota,
-                    }
-                });
-                rt.frame(0.0);
-                rt.settle_all();
-                rt.frame(0.0);
                 let ([left, _, width, height], _) = rt.presented(key).unwrap();
                 [left, width, height]
             })
         };
-        let before = measure(&mut rt);
+        let before = measure(&rt);
         assert!(before.iter().all(|field| *field == before[0]), "{before:?}");
         let child = |rt: &Runtime<State>, key: &str| {
             rt.elements()
@@ -408,7 +421,7 @@ fn access_selects_stay_aligned_after_choosing_a_long_computer_name() {
         });
         rt.settle_all();
         rt.frame(0.0);
-        assert_eq!(measure(&mut rt), before);
+        assert_eq!(measure(&rt), before);
         let value = child(&rt, "bot-computer-trigger/value");
         assert_eq!(value.text.as_deref(), Some(name.as_str()));
         assert_eq!(
@@ -539,7 +552,6 @@ fn in_a_team_only_admins_move_bots_and_a_team_bot_runs_on_an_admins_computer() {
         s.bots[0]["computer"] = json!("mac-0123456789ab");
     });
     rt.frame(0.0);
-    assert!(rt.find("bot-open-quota").is_none());
     tap(&mut rt, "bot-backup-0-trigger");
     tap(&mut rt, "option0");
     assert!(rt.state.actions.is_empty());
@@ -552,15 +564,13 @@ fn in_a_team_only_admins_move_bots_and_a_team_bot_runs_on_an_admins_computer() {
         s.bots[0]["backups"] = json!(["claude"]);
     });
     rt.frame(0.0);
-    assert!(rt.find("bot-backup-0-trigger").is_none());
+    assert!(rt.find("bot-backup-0-trigger").is_some());
+    assert!(rt.find("bot-backup-1-trigger").is_some());
     assert!(
         rt.elements()
             .iter()
             .any(|el| el.text.as_ref().is_some_and(|t| t.contains("Claude Code")))
     );
-    tap(&mut rt, "bot-open-quota");
-    assert!(rt.find("bot-backup-0-trigger").is_some());
-    assert!(rt.find("bot-backup-1-trigger").is_some());
     assert_eq!(
         rt.state.providers_path(Some("bot")),
         "/providers?bot=bot&computer=mac-0123456789ab"
@@ -690,7 +700,6 @@ fn revoked_personal_bot_can_only_return_its_folder() {
 fn following_prs_sits_under_github_for_developers() {
     let mut s = state();
     s.bot_details.tab = Some(Tab::Access);
-    s.bot_details.access_page = access::Page::Connectors;
     let mut rt = Runtime::new(s, view, (820.0, 2400.0), Env::new(false, 1.0));
     rt.frame(0.0);
     assert!(rt.find("bot-connector-github").is_some());
@@ -719,7 +728,6 @@ fn github_repositories_are_chosen_under_github_for_everyone() {
     let mut s = state();
     s.developer = true;
     s.bot_details.tab = Some(Tab::Access);
-    s.bot_details.access_page = access::Page::Connectors;
     let mut rt = Runtime::new(s, view, (820.0, 2400.0), Env::new(false, 1.0));
     rt.frame(0.0);
     tap(&mut rt, "bot-github-repos");
@@ -787,7 +795,6 @@ fn oversized_github_catalog_can_be_narrowed_to_a_small_selection() {
     let mut s = state();
     s.developer = true;
     s.bot_details.tab = Some(Tab::Access);
-    s.bot_details.access_page = access::Page::Connectors;
     s.bot_details.repos_open = true;
     let names: Vec<_> = (0..1002)
         .map(|index| json!({"name": format!("org/repo{index:04}")}))
@@ -899,7 +906,6 @@ fn shared_custom_connector_grants_remain_explicit_and_default_to_off() {
         ]}),
     );
     select_tab(&mut s, Tab::Access);
-    s.bot_details.access_page = access::Page::Connectors;
     let mut rt = Runtime::new(s, view, (820.0, 1300.0), Env::new(false, 1.0));
     rt.frame(0.0);
     assert_eq!(
@@ -917,7 +923,6 @@ fn shared_bot_access_only_lists_its_own_workbench_connectors() {
     s.boot["team"] = json!({"user":"owner","admin":true});
     s.bots[0]["team"] = json!({"role":"admin"});
     select_tab(&mut s, Tab::Access);
-    s.bot_details.access_page = access::Page::Connectors;
     let path = crate::model::team_connectors_for(&s.bots[0]).unwrap();
     assert!(
         s.actions
@@ -943,7 +948,6 @@ fn shared_bot_access_only_lists_its_own_workbench_connectors() {
     let mut workbench_reply = rt.state.bots[0].clone();
     workbench_reply.as_object_mut().unwrap().remove("team");
     for (option, expected) in [("option2", Access::Full), ("option0", Access::ReadOnly)] {
-        tap(&mut rt, "bot-details-back");
         tap(&mut rt, "bot-access-trigger");
         tap(&mut rt, option);
         if expected == Access::Full {
@@ -970,7 +974,6 @@ fn shared_bot_access_only_lists_its_own_workbench_connectors() {
             );
         });
         rt.frame(0.0);
-        tap(&mut rt, "bot-open-connectors");
         assert!(rt.find("bot-connector-github").is_none());
         assert!(rt.find("bot-open-connections").is_none());
         assert!(rt.find("bot-connector-notion").is_some());
@@ -983,7 +986,6 @@ fn shared_bot_access_only_lists_its_own_workbench_connectors() {
 fn ordinary_access_controls_preserve_disconnected_apps_and_offer_antigravity_caps() {
     let mut s = state();
     s.bot_details.tab = Some(Tab::Access);
-    s.bot_details.access_page = access::Page::Quota;
     s.bots[0]["connectors"] = json!(["github"]);
     s.bots[0]["provider"] = json!("antigravity");
     s.bots[0]["daily_tokens"] = json!(1000000);
@@ -1001,8 +1003,6 @@ fn ordinary_access_controls_preserve_disconnected_apps_and_offer_antigravity_cap
             .any(|action| matches!(action, BotAction::SetDailyTokens { tokens: None, .. }))
     );
     rt.state.actions.clear();
-    tap(&mut rt, "bot-details-back");
-    tap(&mut rt, "bot-open-connectors");
     tap(&mut rt, "bot-connector-gmail");
     let apps = rt
         .state
@@ -1108,7 +1108,6 @@ fn company_closed_mail_preserves_grants_until_reopened() {
     for on in [false, true] {
         let mut s = state();
         s.bot_details.tab = Some(Tab::Access);
-        s.bot_details.access_page = access::Page::Connectors;
         s.boot["team"] = json!({"company":"gen12345678","user":"tanaka","mail_allowed":false});
         let path = Resource::Mailboxes("bot".into()).path();
         let grants = json!([{"island":"mailbox","address":"me@example.test","on":on}]);
@@ -1135,7 +1134,6 @@ fn personal_and_older_team_servers_keep_mail_grant_controls() {
     ] {
         let mut s = state();
         s.bot_details.tab = Some(Tab::Access);
-        s.bot_details.access_page = access::Page::Connectors;
         s.boot["team"] = team;
         s.panel_cache.insert(
             Resource::Mailboxes("bot".into()).path(),
@@ -1153,7 +1151,6 @@ fn personal_and_older_team_servers_keep_mail_grant_controls() {
 fn connector_selection_state(chosen: Value) -> State {
     let mut s = state();
     s.bot_details.tab = Some(Tab::Access);
-    s.bot_details.access_page = access::Page::Connectors;
     s.boot["team"] = json!({"company":"gen12345678","user":"tanaka"});
     s.boot["connectors"]
         .as_array_mut()
@@ -1183,7 +1180,6 @@ fn choose_connector(rt: &mut Runtime<State>, id: &str) -> Option<Vec<String>> {
 fn a_standing_tool_yes_is_listed_by_app_and_revoked_one_at_a_time() {
     let mut s = state();
     s.bot_details.tab = Some(Tab::Access);
-    s.bot_details.access_page = access::Page::Grants;
     let command = "Bash(inspect fixture files in the workspace\nreport the first result\nreport the second result)";
     s.bots[0]["tool_grants"] = json!([
         {"connector":"notion","tool":"patch_page"},
@@ -1317,7 +1313,6 @@ fn routine_automatic_pause_requires_resume_and_delete_requires_confirm() {
 fn process_stop_is_a_scoped_server_request_and_failed_signal_does_not_claim_exit() {
     let mut s = state();
     s.bot_details.tab = Some(Tab::Access);
-    s.bot_details.access_page = access::Page::Processes;
     s.panel_cache.insert(
         "/bots/bot/processes".into(),
         json!([{"pid":31234,"command":"synthetic fixture command"}]),
@@ -1456,18 +1451,16 @@ fn text_buttons_hug_their_caption_on_every_page() {
     rt.frame(0.0);
     for tab in [
         Tab::Profile,
+        Tab::Access,
+        Tab::Channels,
         Tab::Memory,
         Tab::Library,
-        Tab::Access,
         Tab::Routines,
     ] {
         page(&mut rt, tab);
         for e in rt.elements() {
             let key = e.key.unwrap_or_default();
-            if tab == Tab::Access && key.starts_with("bot-open-") {
-                // Navigation rows are targets across the entire list width.
-                assert!(e.rect[2] > 1100.0 && e.rect[2] <= 1180.0);
-            } else if e.role == "button" {
+            if e.role == "button" {
                 assert!(e.rect[2] < 200.0, "{tab:?}: {key} is {} wide", e.rect[2]);
             }
         }
@@ -1507,7 +1500,6 @@ fn personal_developer_mode_unlocks_preview_settings_on_personal_route() {
     let mut s = state();
     s.developer = true;
     s.bot_details.tab = Some(Tab::Access);
-    s.bot_details.access_page = access::Page::Connectors;
     s.bot_details.repos_open = true;
     s.panel_cache.insert(
         "/connectors?bot=bot".into(),
@@ -1589,7 +1581,8 @@ fn bot_routines_formats_company_watch_offers_ai_fix_and_jumps_to_thread() {
     assert_eq!(rt.state.selected.as_deref(), Some("bot"));
     assert_eq!(rt.state.thread.as_deref(), Some("thread-legal"));
 
-    rt.state.panel = Some("bot-settings".into());
+    open(&mut rt.state, "bot", 820.0);
+    select_tab(&mut rt.state, Tab::Routines);
     rt.state.composer = TextEdit::new("unfinished");
     rt.frame(0.0);
     tap(&mut rt, "bot-routine-ai-fix-watch-co");
@@ -1668,7 +1661,6 @@ fn bot_access_shows_thread_grants_and_revokes_via_revoke_tool_grant() {
     let mut s = state();
     s.selected = Some("bot".into());
     s.bot_details.tab = Some(Tab::Access);
-    s.bot_details.access_page = access::Page::Grants;
     s.threads = vec![json!({"id": "t-1", "title": "发布检查"})];
     s.bots[0]["thread_grants"] = json!([
         {"connector": "permission@t-1", "thread": "t-1", "tool": "Bash(cargo test)"},
@@ -1745,7 +1737,6 @@ mod team_connector_properties {
 
             let mut s = state();
             s.bot_details.tab = Some(Tab::Access);
-    s.bot_details.access_page=access::Page::Connectors;
             s.bots[0]["team"] = json!({"role": "admin"});
             s.boot["connectors"] = json!(personal_list.clone());
             s.panel_cache.insert("/connectors".into(), json!({"connectors": personal_list}));
@@ -1795,7 +1786,6 @@ mod team_connector_properties {
 fn bot_backups_offer_mixed_cli_and_vendor_candidates_excluding_primary_and_errored() {
     let mut s = state();
     s.bot_details.tab = Some(Tab::Access);
-    s.bot_details.access_page = access::Page::Quota;
     // Bot runs on Anthropic API vendor; Codex CLI, Claude CLI, Ollama (no key), and OpenRouter are eligible,
     // while Anthropic (primary vendor) and offline LM Studio (errored) must be excluded.
     s.bots[0]["provider"] = json!("claude");
@@ -1893,7 +1883,6 @@ fn bot_backups_gate_vendors_on_work_computer_and_disable_on_company_policy() {
     // 1. Work-computer bot offers CLI backups, but omits `vendor:<id>` from remote catalogue.
     let mut s = state();
     s.bot_details.tab = Some(Tab::Access);
-    s.bot_details.access_page = access::Page::Quota;
     s.bots[0]["provider"] = json!("codex");
     s.bots[0]["computer"] = json!("mac-2");
     s.bots[0]["backups"] = json!([]);
@@ -1939,7 +1928,6 @@ fn bot_backups_gate_vendors_on_work_computer_and_disable_on_company_policy() {
     rt.frame(0.0);
     assert!(rt.find("bot-backup-0-trigger").is_none());
     assert!(rt.find("bot-backup-hint").is_none());
-    assert!(rt.find("bot-open-quota").is_none());
     tap(&mut rt, "bot-cap-trigger");
     tap(&mut rt, "option0");
     assert!(rt.state.actions.is_empty());
@@ -1953,7 +1941,6 @@ fn bot_backups_gate_vendors_on_work_computer_and_disable_on_company_policy() {
 fn bot_backups_cap_at_eight_slots_and_tighten_candidate_usability() {
     let mut s = state();
     s.bot_details.tab = Some(Tab::Access);
-    s.bot_details.access_page = access::Page::Quota;
     s.bots[0]["provider"] = json!("claude");
     s.bots[0]["vendor"] = json!("anthropic");
     // 5 CLIs + 5 usable vendors = 10 eligible candidates, plus 3 unusable vendors that must be excluded.
@@ -2011,7 +1998,6 @@ fn bot_backups_cap_at_eight_slots_and_tighten_candidate_usability() {
 fn bot_backups_preserve_offline_local_vendor_in_slot_zero_when_editing_slot_one() {
     let mut s = state();
     s.bot_details.tab = Some(Tab::Access);
-    s.bot_details.access_page = access::Page::Quota;
     s.bots[0]["provider"] = json!("claude");
     s.bots[0]["vendor"] = json!("anthropic");
     s.bots[0]["backups"] = json!(["vendor:ollama"]);
@@ -2072,32 +2058,24 @@ fn access_overview_uses_effective_limits_and_only_visible_approval_modes() {
     assert!(labels(&rt).contains(&tr("只读")));
     assert!(!labels(&rt).contains(&tr("完全")));
     assert!(labels(&rt).contains(&tr("自动")));
-    assert!(rt.find("bot-open-sharing").is_none());
+    assert!(labels(&rt).contains(&tr("权限上限")));
+    assert!(rt.find("bot-sharing-trigger").is_none());
+    assert!(rt.find("team-approval-files-trigger").is_some());
+    assert!(rt.find("team-approval-ssh-trigger").is_none());
     rt.update(|s, _| s.developer = true);
     rt.frame(0.0);
-    assert!(labels(&rt).contains(&tr("按操作")));
-    tap(&mut rt, "bot-open-approvals");
     assert!(rt.find("team-approval-files-trigger").is_some());
     assert!(rt.find("team-approval-ssh-trigger").is_some());
-    tap(&mut rt, "bot-details-back");
-    assert!(labels(&rt).contains(&tr("权限上限")));
-    assert!(rt.find("team-approval-files-trigger").is_none());
 }
 
 #[test]
 fn narrow_access_returns_to_the_same_row_and_only_retries_a_failed_read() {
     let mut s = state();
-    s.bot_details.tab = Some(Tab::Access);
-    s.bots[0]["approval_by_operation"] = json!({});
+    s.bot_details.tab = None;
     let mut rt = Runtime::new(s, mobile_view, (320.0, 285.0), Env::new(false, 1.0));
     rt.frame(0.0);
-    rt.update(|s, tx| tx.scroll_to_instant(access::scroll_key(s), 0.0, 105.0));
-    rt.frame(0.0);
-    rt.settle_all();
-    rt.frame(0.0);
-    let row = rt.presented("bot-open-channels").unwrap().0;
-    assert!(rt.state.bot_details.access_scroll.get() > 0.0, "{row:?}");
-    tap(&mut rt, "bot-open-channels");
+    let row = rt.presented("bot-tab-channels").unwrap().0;
+    tap(&mut rt, "bot-tab-channels");
     assert!(rt.find("bot-channels-card").is_some(), "{row:?}");
     assert!(rt.find("telegram-read-again").is_none());
     rt.update(|s, _| {
@@ -2108,7 +2086,7 @@ fn narrow_access_returns_to_the_same_row_and_only_retries_a_failed_read() {
     rt.frame(0.0);
     assert!(rt.find("telegram-read-again").is_some());
     tap(&mut rt, "bot-details-back");
-    assert_eq!(rt.presented("bot-open-channels").unwrap().0, row);
+    assert_eq!(rt.presented("bot-tab-channels").unwrap().0, row);
 }
 
 #[test]
@@ -2135,6 +2113,31 @@ fn team_access_reads_nodes_once_on_entry_and_refreshes_after_the_interval() {
 }
 
 #[test]
+fn closing_settings_stops_tab_reads_while_the_same_chat_stays_open() {
+    for tab in [Tab::Channels, Tab::Access, Tab::Routines] {
+        let mut s = state();
+        s.fixture = false;
+        s.selected = Some("bot".into());
+        s.chat_side = true;
+        s.chat_side_tab = crate::model::ChatSideTab::Overview;
+        for visible in [true, false, true] {
+            if visible {
+                open(&mut s, "bot", 1180.0);
+                select_tab(&mut s, tab);
+            } else {
+                super::super::panels::close(&mut s);
+                assert!(s.chat_side && s.panel.is_none());
+            }
+            s.actions.clear();
+            s.bot_details.reading.clear();
+            s.bot_details.next_poll = None;
+            poll(&mut s, &mut Tx::default());
+            assert_eq!(!s.actions.is_empty(), visible, "{tab:?}");
+        }
+    }
+}
+
+#[test]
 fn access_overview_does_not_poll_hidden_controls() {
     let mut s = state();
     s.fixture = false;
@@ -2150,18 +2153,32 @@ fn access_overview_does_not_poll_hidden_controls() {
         .iter()
         .filter_map(operation)
         .collect::<Vec<_>>();
-    assert!(matches!(actions.as_slice(), [BotAction::ReadComputers { bot }] if bot == "bot"));
+    assert!(matches!(
+        actions.as_slice(),
+        [
+            BotAction::ReadComputers { bot: c_bot },
+            BotAction::ReadProcesses { bot: p_bot },
+        ] if c_bot == "bot" && p_bot == "bot"
+    ));
     rt.state.actions.clear();
     rt.update(|s, tx| {
         s.boot["team"] = json!({"user":"member","admin":false});
+        s.bots[0]["members"] = json!(["other"]);
         s.bot_details.reading.clear();
         s.bot_details.next_poll = None;
         poll(s, tx);
     });
     assert!(rt.state.actions.is_empty());
-    rt.state.boot["team"] = Value::Null;
-    tap(&mut rt, "bot-open-channels");
+    rt.update(|s, _| {
+        s.boot["team"] = Value::Null;
+        s.bots[0].as_object_mut().unwrap().remove("members");
+    });
+    rt.frame(0.0);
+    tap(&mut rt, "bot-tab-channels");
     rt.update(|s, tx| {
+        s.actions.clear();
+        s.bot_details.reading.clear();
+        s.bot_details.next_poll = None;
         poll(s, tx);
     });
     let actions = rt
@@ -2197,88 +2214,70 @@ fn access_overview_opens_one_section_and_resets_on_bot_switch() {
     let mut rt = Runtime::new(s, view, (820.0, 2400.0), Env::new(false, 1.0));
     rt.frame(0.0);
 
+    // Permissions, inline connectors, and grants coexist directly on Tab::Access while Channels has its own rail tab.
     assert!(rt.find("bot-access-trigger").is_some());
-    assert!(rt.find("bot-open-connectors").is_some());
-    assert!(rt.find("bot-open-channels").is_some());
-    assert!(rt.find("bot-open-files").is_none());
-    assert!(rt.find("bot-connectors-card").is_none());
-    assert!(rt.find("bot-grants-card").is_none());
+    assert!(rt.find("bot-connectors-card").is_some());
+    assert!(rt.find("bot-grants-card").is_some());
     assert!(rt.find("bot-channels-card").is_none());
-    let texts: Vec<_> = rt.elements().into_iter().filter_map(|e| e.text).collect();
-    assert!(texts.iter().any(|t| t == "1/2 已启用"), "{texts:?}");
-    assert!(texts.iter().any(|t| t == "1/3 已连接"), "{texts:?}");
+    assert!(rt.find("bot-tab-channels").is_some());
+    let badge = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("bot-connectors-count"))
+        .and_then(|e| e.label);
+    assert_eq!(badge.as_deref(), Some("1/2 已启用"));
+
     rt.update(|s, _| {
         let open = TextEdit::new("bot-stale-select");
         s.edits.insert(crate::view::SELECT_OPEN.into(), open);
     });
-    tap(&mut rt, "bot-open-grants");
+    tap(&mut rt, "bot-tab-channels");
     assert!(!rt.state.edits.contains_key(crate::view::SELECT_OPEN));
-    assert!(rt.find("bot-grants-card").is_some());
-    assert!(rt.find("bot-access-trigger").is_none());
-    assert!(rt.find("bot-connectors-card").is_none());
-    tap(&mut rt, "bot-details-back");
-    tap(&mut rt, "bot-open-connectors");
-    assert!(rt.find("bot-grants-card").is_none());
-    assert!(rt.find("bot-connectors-card").is_some());
-    assert!(rt.find("bot-channels-card").is_none());
-    tap(&mut rt, "bot-details-back");
-    tap(&mut rt, "bot-open-channels");
     assert!(rt.find("bot-connectors-card").is_none());
     assert!(rt.find("bot-channels-card").is_some());
     assert!(rt.find("bot-feishu").is_none());
 
     rt.update(|s, _| {
-        open(s, "other", 390.0);
+        open(s, "other", 820.0);
         s.bot_details.tab = Some(Tab::Access);
     });
     rt.frame(0.0);
-    assert_eq!(rt.state.bot_details.access_page, access::Page::Home);
     assert!(rt.find("bot-access-trigger").is_some());
-    assert!(rt.find("bot-open-connectors").is_some());
+    assert!(rt.find("bot-connectors-card").is_some());
     assert!(rt.find("bot-channels-card").is_none());
 
-    // Session reset and closing the side panel reset access view state as well.
+    // Session reset and closing the panel reset access view state as well.
     rt.update(|s, _| {
-        s.bot_details.access_page = access::Page::Connectors;
         s.bot_details.grants_collapsed = true;
         s.bot_details.connectors_expanded = true;
         session_reset(s);
     });
-    assert_eq!(rt.state.bot_details.access_page, access::Page::Home);
     assert!(!rt.state.bot_details.grants_collapsed);
     assert!(!rt.state.bot_details.connectors_expanded);
 
     rt.update(|s, _| {
-        s.panel = None;
-        s.chat_side = true;
-        s.selected = Some("other".into());
-        s.bot_details.bot = Some("other".into());
-        s.bot_details.access_page = access::Page::Channels;
         s.bot_details.grants_collapsed = true;
         s.bot_details.connectors_expanded = true;
-        side_closed(s);
+        close_panel(s);
     });
-    assert_eq!(rt.state.bot_details.access_page, access::Page::Home);
     assert!(!rt.state.bot_details.grants_collapsed);
     assert!(!rt.state.bot_details.connectors_expanded);
-    rt.update(|s, _| {
-        s.panel = Some("bot-settings".into());
-    });
 
-    // Room bots do not show the Channels entry or card.
+    // Room bots hide the Channels tab and fall back to Access if Channels was selected.
     rt.update(|s, _| {
         s.bots[1]["members"] = json!(["bot"]);
+        s.bot_details.tab = Some(Tab::Channels);
     });
     rt.frame(0.0);
-    assert!(rt.find("bot-open-channels").is_none());
+    assert!(rt.find("bot-tab-channels").is_none());
     assert!(rt.find("bot-channels-card").is_none());
+    assert!(rt.find("bot-access-trigger").is_some());
 }
 
 #[test]
 fn unified_channels_card_sorts_active_first_and_opens_one_idle_form_at_a_time() {
     let mut s = state();
-    s.bot_details.tab = Some(Tab::Access);
-    s.bot_details.access_page = access::Page::Channels;
+    s.bot_details.tab = Some(Tab::Channels);
     s.panel_cache
         .insert("/bots/bot/telegram".into(), json!({"telegram": null}));
     s.panel_cache.insert(
@@ -2367,14 +2366,11 @@ fn access_overview_only_opens_menus_with_alternatives() {
                 .insert("/computers".into(), json!({"computers":computers}));
             let mut rt = Runtime::new(s, view, (320.0, 760.0), Env::new(false, 1.0));
             rt.frame(0.0);
-            assert!(rt.find("bot-open-files").is_none());
-            assert!(rt.find("bot-open-node").is_none());
             assert_eq!(rt.find("bot-computer-trigger").is_some(), remote);
             assert_eq!(rt.find("bot-access-trigger").is_some(), levels > 1);
             assert!(rt.find("bot-widgets").is_some());
             if levels > 1 {
                 tap(&mut rt, "bot-access-trigger");
-                assert_eq!(rt.state.bot_details.access_page, access::Page::Home);
                 assert!(rt.find("option1").is_some());
                 assert_eq!(rt.find("option2").is_some(), levels == 3);
                 tap(&mut rt, "option0");
@@ -2398,18 +2394,15 @@ fn access_overview_keeps_grouped_quota_and_skips_runtime_settings_for_rooms() {
         |action| matches!(action, BotAction::SetComputerUse { bot, enabled: true } if bot == "bot")
     ));
     rt.state.actions.clear();
-    assert!(rt.find("bot-backup-0-trigger").is_none());
-    tap(&mut rt, "bot-open-quota");
     assert!(rt.find("bot-cap-trigger").is_some());
     assert!(rt.find("bot-backup-0-trigger").is_some());
-    assert!(rt.find("bot-widgets").is_none());
-    tap(&mut rt, "bot-details-back");
+    assert!(rt.find("bot-widgets").is_some());
     rt.update(|s, _| s.bots[0]["members"] = json!(["other"]));
     rt.frame(0.0);
     assert!(rt.find("bot-access-trigger").is_some());
     assert!(rt.find("bot-computer-trigger").is_none());
-    assert!(rt.find("bot-open-quota").is_none());
     assert!(rt.find("bot-cap-trigger").is_none());
+    assert!(rt.find("bot-backup-0-trigger").is_none());
     assert!(rt.find("bot-widgets").is_none());
 }
 
@@ -2417,7 +2410,6 @@ fn access_overview_keeps_grouped_quota_and_skips_runtime_settings_for_rooms() {
 fn opening_grants_lists_all_records_and_allows_manual_collapse() {
     let mut s = state();
     s.bot_details.tab = Some(Tab::Access);
-    s.bot_details.access_page = access::Page::Grants;
     // 0 grants: card hidden.
     let mut rt = Runtime::new(s, view, (820.0, 2400.0), Env::new(false, 1.0));
     rt.frame(0.0);
@@ -2462,7 +2454,6 @@ fn opening_grants_lists_all_records_and_allows_manual_collapse() {
 fn connectors_sort_enabled_first_and_collapse_overflow_beyond_six_disabled() {
     let mut s = state();
     s.bot_details.tab = Some(Tab::Access);
-    s.bot_details.access_page = access::Page::Connectors;
     let mut catalog = Vec::new();
     for i in 0..8 {
         catalog.push(json!({
@@ -2555,7 +2546,7 @@ fn team_connector_retry_keeps_its_scope_and_never_reveals_the_personal_catalog()
     let path = crate::model::team_connectors_for(&s.bots[0]).unwrap();
     crate::controller::apply_panel(&mut s, path.clone(), Err("Offline".into()));
     let mut rt = Runtime::new(s, view, (390.0, 800.0), Env::new(false, 1.0));
-    tap(&mut rt, "bot-open-connectors");
+    rt.frame(0.0);
     assert!(rt.find("bot-open-connections").is_none());
     assert!(rt.find("bot-connector-github").is_none());
     tap(&mut rt, "bot-connectors-retry");
@@ -2572,8 +2563,7 @@ fn team_connector_retry_keeps_its_scope_and_never_reveals_the_personal_catalog()
 #[test]
 fn channel_retry_leaves_other_failures_and_reads_alone() {
     let mut s = state();
-    s.bot_details.tab = Some(Tab::Access);
-    s.bot_details.access_page = access::Page::Channels;
+    s.bot_details.tab = Some(Tab::Channels);
     // A failed refresh of an idle channel must not open the setup form.
     s.panel_cache
         .insert("/bots/bot/telegram".into(), json!({"telegram":null}));
@@ -2600,7 +2590,7 @@ fn team_connectors_show_one_loading_state_and_count_only_effective_mail_access()
     let mail = Resource::Mailboxes("bot".into()).path();
     select_tab(&mut s, Tab::Access);
     let mut rt = Runtime::new(s, view, (320.0, 760.0), Env::new(false, 1.0));
-    tap(&mut rt, "bot-open-connectors");
+    rt.frame(0.0);
     let loading = [tr("正在读取…"), tr("加载中")];
     assert_eq!(
         rt.elements()
@@ -2641,57 +2631,48 @@ fn access_details_keep_each_page_title_once() {
         json!([{"pid":1,"command":"test"}]),
     );
     let mut rt = Runtime::new(s, mobile_view, (320.0, 760.0), Env::new(false, 1.0));
-    for page in [
-        access::Page::Connectors,
-        access::Page::Channels,
-        access::Page::Grants,
-        access::Page::Processes,
-    ] {
-        rt.update(|s, _| s.bot_details.access_page = page);
-        rt.frame(0.0);
-        rt.settle_all();
-        rt.frame(0.0);
-        let title = tr(page.title());
+    rt.frame(0.0);
+    for section_title in ["权限和连接", "应用连接", "已授权记录", "还在后台运行"]
+    {
+        let expected = tr(section_title);
         assert_eq!(
             rt.elements()
                 .into_iter()
                 .filter_map(|e| e.text)
-                .filter(|text| text == &title)
+                .filter(|text| text == &expected)
                 .count(),
             1,
-            "{page:?}"
+            "{section_title}"
         );
     }
+    rt.update(|s, _| s.bot_details.tab = Some(Tab::Channels));
+    rt.frame(0.0);
+    let channels_title = tr("消息通道");
+    assert_eq!(
+        rt.elements()
+            .into_iter()
+            .filter_map(|e| e.text)
+            .filter(|text| text == &channels_title)
+            .count(),
+        1,
+    );
 }
 
 #[test]
 fn leaving_overview_or_demoting_role_cleans_up_ephemeral_settings_and_overlays() {
     let mut s = state();
-    s.panel = None;
-    s.chat_side = true;
-    s.chat_side_tab = crate::model::ChatSideTab::Overview;
-    s.selected = Some("bot".into());
-    s.bot_details.bot = Some("bot".into());
-    s.bot_details.tab = Some(Tab::Access);
-    s.bot_details.access_page = access::Page::Channels;
+    s.bot_details.tab = Some(Tab::Channels);
     s.panel_cache.insert(
         "/bots/bot/slack".into(),
         json!({"slack": null, "steps": ["Create app"]}),
     );
-    let mut rt = Runtime::new(
-        s,
-        |s, _| {
-            let k = crate::theme::kit(false);
-            crate::view::chat_side::panel(s, &k, 800.0)
-        },
-        (320.0, 800.0),
-        Env::new(false, 1.0),
-    );
+    let mut rt = Runtime::new(s, view, (820.0, 800.0), Env::new(false, 1.0));
     rt.frame(0.0);
     tap(&mut rt, "slack-connect");
     replace(&mut rt, "slack-token", "xoxb-secret-token");
     assert!(rt.find("slack-token").is_some());
 
+    // Closing the Bot settings dialog resets open channel drafts, inline edits, and dropdown menus.
     rt.update(|s, _| {
         s.bot_details.renaming = true;
         s.bot_details.avatar_editing = true;
@@ -2706,27 +2687,44 @@ fn leaving_overview_or_demoting_role_cleans_up_ephemeral_settings_and_overlays()
             "/developer/preview-provider?repo=org%2Frepo-host".into(),
             TextEdit::new("preview.example.com"),
         );
-        crate::view::chat_side::open_tab(s, crate::model::ChatSideTab::Changes);
+        close_panel(s);
+        s.panel = None;
     });
     assert!(!rt.state.bot_details.renaming);
     assert!(!rt.state.bot_details.avatar_editing);
     assert!(!rt.state.edits.contains_key(AVATAR_HOVER));
     assert!(!rt.state.edits.contains_key(crate::view::SELECT_OPEN));
     assert!(!rt.state.edits.contains_key("github-preview-config"));
+
+    // Reopening Channels shows the open Slack form and secret draft were cleared.
+    rt.update(|s, _| {
+        s.panel = Some("bot-settings".into());
+        s.bot_details.tab = Some(Tab::Channels);
+    });
+    rt.frame(0.0);
+    assert!(rt.find("slack-token").is_none());
+
+    // Switching sidebar tabs away from Overview clears inline rename and avatar hover state too.
+    rt.update(|s, _| {
+        s.panel = None;
+        s.chat_side = true;
+        s.chat_side_tab = crate::model::ChatSideTab::Overview;
+        s.selected = Some("bot".into());
+        s.bot_details.bot = Some("bot".into());
+        s.bot_details.renaming = true;
+        s.bot_details.avatar_editing = true;
+        s.edits.insert(AVATAR_HOVER.into(), TextEdit::default());
+        crate::view::chat_side::open_tab(s, crate::model::ChatSideTab::Changes);
+    });
+    assert!(!rt.state.bot_details.renaming);
+    assert!(!rt.state.bot_details.avatar_editing);
+    assert!(!rt.state.edits.contains_key(AVATAR_HOVER));
     assert!(
         overlays(&rt.state, &crate::theme::kit(false), [1200.0, 800.0]).is_empty(),
         "settings dropdown layers must not render over non-Overview tabs"
     );
 
-    // Returning to Access -> Channels shows the open Slack form and secret draft were cleared.
-    rt.update(|s, _| {
-        crate::view::chat_side::open_tab(s, crate::model::ChatSideTab::Overview);
-        s.bot_details.access_page = access::Page::Channels;
-    });
-    rt.frame(0.0);
-    assert!(rt.find("slack-token").is_none());
-
-    // Role demotion while mobile settings sheet is open closes the sheet cleanly.
+    // Role demotion while the Bot settings dialog is open closes it cleanly.
     rt.update(|s, _| {
         s.panel = Some("bot-settings".into());
         s.bots[0]["team"] = json!({"role": "member"});

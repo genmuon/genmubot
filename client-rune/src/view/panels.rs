@@ -487,6 +487,9 @@ pub fn step_back(s: &mut State) -> bool {
     if vault::dismiss_personal_form(s) {
         return true;
     }
+    if s.panel.as_deref() == Some("bot-settings") && super::bot_details::step_back_panel(s) {
+        return true;
+    }
     if s.panel.as_deref() == Some("bot-menu") && s.bot_menu.moving {
         s.bot_menu.moving = false;
         s.bot_menu.confirm_delete_group = None;
@@ -545,6 +548,7 @@ pub fn close(s: &mut State) {
         Some(vault::PERSONAL_PAGE) => vault::discard_personal(s),
         Some(routines::PAGE) => routines::close(s),
         Some("search") => s.close_search(),
+        Some("bot-settings") => super::bot_details::close_panel(s),
         Some("bot-menu") => {
             s.bot_menu.moving = false;
             s.bot_menu.confirm_delete_group = None;
@@ -592,6 +596,9 @@ pub fn close(s: &mut State) {
     step_back(s);
     s.panel = None;
     s.edits.remove("settings-mobile-reading");
+    if s.panel.is_none() {
+        super::bot_details::sync_side_bot(s);
+    }
 }
 
 pub fn open_account(s: &mut State) {
@@ -1010,7 +1017,7 @@ pub fn panel(s: &State, k: &Kit, width: f32) -> El {
         return super::timeline::tools_panel(s, k);
     }
     if page == "bot-settings" {
-        return super::bot_details::panel(s, k);
+        return super::bot_details::panel_with_width(s, k, width);
     }
     if page == "bot-menu" {
         return super::bot_menu::panel(s, k);

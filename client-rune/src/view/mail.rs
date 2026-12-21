@@ -518,7 +518,7 @@ pub(super) fn widget(state: &State, k: &Kit, id: &str, [width, height]: [f32; 2]
     let fallback = MailUi::default();
     let mut view = View::new(state, Some(id.to_owned()), false, &fallback);
     view.docked = true;
-    let header = super::island_dock::drag_header(state, head(&view, k, id), id);
+    let header = head(&view, k, id);
     let island = id.to_owned();
     let mut tools = signed_in(&view).then(|| {
         super::island_dock::glance::toolbar(state, id, list_tools(&view, k, width).px(12.0).pt(4.0))
@@ -611,7 +611,7 @@ fn tool(
         tr(label),
         glyph,
         if view.docked {
-            super::widget::header_key_size(view)
+            super::island_dock::key_size(view, view.mail.current.as_deref().unwrap_or_default())
         } else {
             28.0
         },
@@ -863,7 +863,11 @@ fn delete_mailbox(s: &mut State) {
     }
 }
 
-pub(super) fn header_menu(state: &State, id: &str) -> super::menu::Menu {
+pub(super) fn header_menu(
+    state: &State,
+    id: &str,
+    controls: super::menu::Menu,
+) -> super::menu::Menu {
     let fallback = MailUi::default();
     let s = View::new(state, Some(id.to_owned()), false, &fallback);
     let blocked = s.mail.busy || !s.ready || s.mail.session.is_none();
@@ -879,25 +883,24 @@ pub(super) fn header_menu(state: &State, id: &str) -> super::menu::Menu {
             .disabled(blocked)
             .item("mail-assistant", tr("邮件助手"), pick(assistant))
             .disabled(blocked)
-            .sep()
+            .group(controls)
     } else if can_delete_mailbox(&s) {
-        menu.item(
-            "mail-delete-mailbox",
-            t("删除 {0}", &[&island_name(&s, id)]),
-            pick(delete_mailbox),
+        controls.group(
+            menu.item(
+                "mail-delete-mailbox",
+                t("删除 {0}", &[&island_name(&s, id)]),
+                pick(delete_mailbox),
+            )
+            .disabled(blocked)
+            .danger(),
         )
-        .disabled(blocked)
-        .danger()
-        .sep()
     } else {
-        menu
+        controls
     }
 }
 
 fn head(s: &View<'_>, k: &Kit, id: &str) -> El {
     let blocked = s.mail.busy || !s.ready || s.mail.session.is_none();
-    let desktop = super::island_dock::detached(s, id);
-    let compact = !desktop && super::island_dock::narrow(s);
     let name = island_name(s, id);
     let name = name.as_str();
     if !s.docked {
@@ -966,18 +969,8 @@ fn head(s: &View<'_>, k: &Kit, id: &str) -> El {
         ));
         return super::reader::head(k, bar);
     }
-    let mut head = row()
-        .key("mail-widget-header")
+    let mut head = super::island_dock::header("mail-widget-header")
         .label(name.to_owned())
-        .w_full()
-        .min_h(36.0)
-        .pt(6.0)
-        .pb(4.0)
-        .pl(12.0)
-        .pr(6.0)
-        .gap(2.0)
-        .center_y();
-    head = head
         .children(super::island_dock::heading_mark(s, k, id))
         .child(
             text(name.to_owned())
@@ -990,26 +983,6 @@ fn head(s: &View<'_>, k: &Kit, id: &str) -> El {
                 .min_w(0.0),
         );
     if signed_in(s) {
-        if !desktop && !compact {
-            head = head.child(tool(
-                s,
-                "mail-assistant",
-                "邮件助手",
-                &super::panels::icons::BOT,
-                blocked,
-                k,
-                assistant,
-            ));
-            head = head.child(tool(
-                s,
-                "mail-refresh",
-                "刷新",
-                &super::icons::REFRESH,
-                blocked,
-                k,
-                |s| s.mail.refresh(),
-            ));
-        }
         head = head.child(tool(
             s,
             "mail-write",
@@ -1026,41 +999,17 @@ fn head(s: &View<'_>, k: &Kit, id: &str) -> El {
                 open_card(s);
             },
         ));
-    } else if !desktop && !compact && can_delete_mailbox(s) {
-        head = head.child(super::icon_key::icon_key(
-            "mail-delete-mailbox",
-            t("删除 {0}", &[name]),
-            &super::icons::TRASH_2,
-            28.0,
-            k,
-            super::icon_key::Look::default().disabled(blocked),
-            s.action(delete_mailbox),
-        ));
     }
-    if desktop {
-        return head.children(super::island_dock::desktop_keys(
-            k,
-            id,
-            "mail-minimize",
-            28.0,
-        ));
-    }
-    if compact {
-        head = head.child(super::island_dock::more_key(k, id, 32.0, blocked));
-    }
-    let minimize = id.to_owned();
-    head.child(tool(
+    super::island_dock::header_actions(
         s,
-        "mail-minimize",
-        "最小化",
-        &super::icons::MINIMIZE2,
-        s.mail.busy,
         k,
-        move |s| {
-            s.mail.hide();
-            super::island_dock::minimize(s, &minimize);
-        },
-    ))
+        id,
+        "mail-widget-header",
+        head,
+        None,
+        "mail-minimize",
+        s.action(|s| s.mail.hide()),
+    )
 }
 
 fn panel_body(s: &View<'_>, k: &Kit) -> El {

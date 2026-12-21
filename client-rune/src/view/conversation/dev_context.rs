@@ -513,6 +513,11 @@ pub(super) fn dev_context_pills(
             chip = chip.on_press(move |s: &mut State| {
                 if !s.chat_only() {
                     super::bot_details::open(s, &id, settings_width);
+                    if s.bot_details.bot.as_deref() == Some(id.as_str())
+                        && super::bot_details::showing(s)
+                    {
+                        super::bot_details::select_tab(s, super::bot_details::Tab::Access);
+                    }
                 } else if let Some(path) = readiness.as_deref() {
                     open_panel(s, READINESS_PANEL, None);
                     super::bot_details::request_development_readiness(s, path);

@@ -297,10 +297,6 @@ fn pane(s: &State, k: &Kit, placement: Option<(&str, [f32; 2])>) -> El {
     let widget = placement.map(|(id, _)| id);
     let item = widget.and_then(|id| super::island_dock::island(s, id));
     let answer = item.is_some_and(|item| item["kind"] == "reply");
-    let read_only = item.is_some_and(super::connector_widget::read_only);
-    let desktop = widget.filter(|id| super::island_dock::detached(s, id));
-    let inline = widget.filter(|_| desktop.is_none());
-    let compact = inline.is_some() && !read_only && super::island_dock::narrow(s);
     let title = match widget {
         Some(_) => item
             .and_then(super::connector_widget::name)
@@ -349,22 +345,8 @@ fn pane(s: &State, k: &Kit, placement: Option<(&str, [f32; 2])>) -> El {
     } else {
         slot(s, k, None)
     };
-    let widget_id = widget.map(str::to_owned);
-    let close_key = widget
-        .map(|id| format!("island-minimize-{id}"))
-        .unwrap_or_else(|| "content-close".into());
-    let key_size = super::widget::header_key_size(s);
-    // A widget's pane keeps the dock's own bar; a file reads as every reading card does.
     let header = match widget {
-        Some(id) => row()
-            .key("content-header")
-            .min_h(36.0)
-            .pl(12.0)
-            .pr(6.0)
-            .pt(6.0)
-            .pb(4.0)
-            .gap(2.0)
-            .center_y()
+        Some(id) => super::island_dock::header("content-header")
             // A team widget's mark follows its name, apart from the keys at the end.
             .child(
                 row()
@@ -409,81 +391,47 @@ fn pane(s: &State, k: &Kit, placement: Option<(&str, [f32; 2])>) -> El {
                 .child(super::reader::title(s, k, "content-title", title))
                 .children(line_badge)
         }
-    }
-    .children(
-        inline
-            .zip(connector)
-            .filter(|(_, kind)| {
-                !compact && !read_only && super::connector_widget::app(kind) == "github"
-            })
-            .map(|(id, kind)| super::connector_widget::repositories_key(s, k, id, kind)),
-    )
-    .children(
-        widget
-            .filter(|_| !compact)
-            .zip(connector)
-            .map(|(id, kind)| super::connector_widget::refresh_key(s, k, id, kind)),
-    )
-    .children(
-        widget
-            .filter(|_| !compact && !answer && connector.is_none())
-            .and_then(|id| super::widget::refresh_key(s, k, id)),
-    )
-    .children(
-        inline
-            .filter(|_| !compact && !answer && connector.is_none())
-            .map(|id| {
-                let id = id.to_owned();
-                icon_button_off(
-                    format!("island-edit-{id}"),
-                    tr("让 AI 改"),
-                    &icons::SPARKLES,
-                    key_size,
-                    k,
-                    !s.ready || s.busy,
-                    move |s| super::island_dock::open_ask(s, &id),
-                )
-            }),
-    )
-    .children(
-        inline
-            .filter(|_| !read_only)
-            .map(|id| super::island_dock::more_key(k, id, key_size, !s.ready || s.busy)),
-    )
-    .children(
-        widget
-            .is_none()
-            .then(|| image_region::select_button(s, k))
-            .flatten(),
-    )
-    .children(widget.is_none().then(|| download(s, k)).flatten())
-    .children(widget.is_none().then(|| super::full_key(s, k)));
-    let header = if let Some(id) = desktop {
-        header.children(super::island_dock::desktop_keys(k, id, close_key, key_size))
-    } else {
-        header.child(icon_button(
-            close_key,
-            tr(if widget.is_some() {
-                "最小化"
-            } else {
-                "关闭面板"
-            }),
-            if widget.is_some() {
-                &icons::MINIMIZE2
-            } else {
-                &icons::X
-            },
-            if widget.is_some() { key_size } else { 28.0 },
-            k,
-            move |s| match widget_id.as_deref() {
-                Some(id) => super::island_dock::minimize(s, id),
-                None => close(s),
-            },
-        ))
     };
     let header = match widget {
-        Some(id) => super::island_dock::drag_header(s, header, id),
-        None => super::reader::head(k, header),
+        Some(id) => {
+            let read_only_refresh = (item.is_some_and(super::connector_widget::read_only)
+                && !super::island_dock::detached(s, id))
+            .then(|| {
+                connector
+                    .map(|kind| super::connector_widget::refresh_key(s, k, id, kind))
+                    .or_else(|| {
+                        (!answer)
+                            .then(|| super::widget::refresh_key(s, k, id))
+                            .flatten()
+                    })
+            })
+            .flatten();
+            super::island_dock::header_actions(
+                s,
+                k,
+                id,
+                "content-header",
+                header,
+                read_only_refresh,
+                format!("island-minimize-{id}"),
+                |_| {},
+            )
+        }
+        None => super::reader::head(
+            k,
+            header
+                .children(image_region::select_button(s, k))
+                .children(download(s, k))
+                .child(super::full_key(s, k))
+                .child(icon_button(
+                    "content-close",
+                    tr("关闭面板"),
+                    &icons::X,
+                    28.,
+                    k,
+                    close,
+                )),
+        ),
     };
     let side = if widget.is_some() {
         12.0
@@ -700,12 +648,12 @@ mod tests {
 
     #[test]
     fn a_widget_pane_s_header_keys_grow_for_a_finger_on_a_phone() {
-        // A connector pane's own keys (GitHub's repositories and refresh) share the same row.
+        // Refresh moves into More on narrow surfaces. Editing and repository choices stay there.
         let panes = [
             (
                 crate::fixtures::phone_widgets as fn(&mut State),
                 "fixture-widget",
-                &["edit", "more", "minimize"][..],
+                &["refresh", "more", "minimize"][..],
             ),
             (
                 |s| {
@@ -715,7 +663,7 @@ mod tests {
                     s.island_dock.layout.columns = vec![vec!["fixture-github".into()]];
                 },
                 "fixture-github",
-                &["repositories", "refresh", "more", "minimize"],
+                &["refresh", "more", "minimize"],
             ),
         ];
         for (fixture, id, keys) in panes {
@@ -729,7 +677,7 @@ mod tests {
                 rt.frame(0.0);
                 let elements = rt.elements();
                 for key in keys {
-                    let tucked = side == 32.0 && !matches!(*key, "more" | "minimize");
+                    let tucked = !matches!(*key, "more" | "minimize");
                     let key = format!("island-{key}-{id}");
                     if tucked {
                         assert!(rt.find(&key).is_none(), "{key} at {size:?}");
@@ -743,13 +691,25 @@ mod tests {
                     assert_eq!(rect[2], side, "{key} at {size:?}");
                 }
                 assert!(rt.find(&format!("island-delete-{id}")).is_none());
+                assert!(rt.find(&format!("island-edit-{id}")).is_none());
+                assert!(rt.find(&format!("island-repositories-{id}")).is_none());
                 let (x, y) = rt.find(&format!("island-more-{id}")).unwrap();
                 rt.pointer_down(x, y);
                 rt.pointer_up(x, y);
                 rt.frame(0.);
                 rt.settle_all();
                 rt.frame(0.);
+                assert!(
+                    rt.find(&format!("island-refresh-{id}")).is_some(),
+                    "{id} at {size:?}"
+                );
                 assert!(rt.find("island-delete").is_some(), "{id} at {size:?}");
+                let key = if id == "fixture-widget" {
+                    "island-ask"
+                } else {
+                    "island-repositories-fixture-github"
+                };
+                assert!(rt.find(key).is_some(), "{id} at {size:?}");
             }
         }
     }

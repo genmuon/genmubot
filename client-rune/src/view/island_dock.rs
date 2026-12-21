@@ -16,8 +16,8 @@ mod prompts;
 mod resize;
 mod windows;
 pub(crate) use windows::poll_windows;
+pub(super) use windows::show_related;
 pub use windows::workbench_point;
-pub(super) use windows::{desktop_keys, show_related};
 
 #[cfg(test)]
 pub(crate) fn fixture_detach(s: &mut State, id: &str, tx: &mut rune::Tx) {
@@ -491,7 +491,10 @@ pub(super) fn panels(s: &State, k: &Kit, narrow: bool, phone_size: [f32; 2]) -> 
                     crate::theme::surface(content, s, k, glass)
                 }
             };
-            let cell = col().key(format!("island-pane-{id}")).min_h(MIN_HEIGHT);
+            let cell = col()
+                .key(format!("island-pane-{id}"))
+                .min_h(MIN_HEIGHT)
+                .hover_group();
             let cell = if let Some(height) = pane_height {
                 cell.h(height).child(pane)
             } else {
@@ -695,7 +698,7 @@ pub(crate) fn covers_content(s: &State) -> bool {
 
 pub(super) use gesture::{answer_handle, ends_drag as ends_answer_drag};
 
-pub(super) fn drag_header(s: &State, header: El, id: &str) -> El {
+fn drag_header(s: &State, header: El, id: &str) -> El {
     if detached(s, id) {
         return windows::drag_header(header, id);
     }
@@ -1115,21 +1118,116 @@ fn open_menu(s: &mut State, id: &str, at: Option<rune::PointerPress>) {
     }
 }
 
-pub(super) fn more_key(k: &Kit, id: &str, size: f32, disabled: bool) -> El {
-    let id = id.to_owned();
-    icon_button_off(
-        format!("island-more-{id}"),
-        tr("更多操作"),
-        &icons::DOTS,
-        size,
-        k,
-        disabled,
-        move |s| open_header_menu(s, &id),
-    )
+/// All expanded widgets keep the same trailing controls and drag surface.
+pub(super) fn header(key: &str) -> El {
+    row()
+        .key(key)
+        .w_full()
+        .min_h(36.)
+        .center_y()
+        .gap(2.)
+        .pl(12.)
+        .pr(6.)
+        .pt(6.)
+        .pb(4.)
 }
 
-/// The detached Bot list and Space use the same header menu as other widgets.
-pub(super) fn open_header_menu(s: &mut State, id: &str) {
+pub(super) fn key_size(s: &State, id: &str) -> f32 {
+    if narrow(s) && !detached(s, id) {
+        32.
+    } else {
+        28.
+    }
+}
+
+pub(super) fn more_anchor(id: &str) -> String {
+    format!("island-more-{id}")
+}
+
+fn has_header_menu(s: &State, id: &str) -> bool {
+    detached(s, id) || island(s, id).is_some_and(|item| !super::connector_widget::read_only(item))
+}
+
+fn header_menu_open_for(s: &State, id: &str) -> bool {
+    (s.panel.as_deref() == Some(MENU) && menu_widget(s) == Some(id))
+        || (matches!(
+            s.panel.as_deref(),
+            Some(super::connector_widget::MENU | super::connector_widget::TEAM_MENU)
+        ) && super::connector_widget::menu_widget(s) == Some(id))
+        || (id == BOT && s.panel.as_deref() == Some("bot-add"))
+        || (id == SPACE && s.panel.as_deref() == Some(super::space::ADD))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn header_actions(
+    s: &State,
+    k: &Kit,
+    id: &str,
+    header_key: &str,
+    mut head: El,
+    extra_chrome: Option<El>,
+    minimize_key: impl Into<String>,
+    before_minimize: impl Fn(&mut State) + 'static,
+) -> El {
+    let desktop = detached(s, id);
+    let size = key_size(s, id);
+    let has_menu = has_header_menu(s, id);
+    let can_context_menu = has_menu || (!narrow(s) && windows::allowed(s, id));
+    if can_context_menu {
+        let target = id.to_owned();
+        head = head.on_secondary_press(move |s: &mut State, at, _| {
+            open_header_menu(s, &target);
+            s.menu_at = Some([at.x, at.y]);
+        });
+    }
+    let show_minimize = desktop || id != BOT || !narrow(s);
+    if has_menu || show_minimize || extra_chrome.is_some() {
+        let keep_chrome = narrow(s) || header_menu_open_for(s, id);
+        let mut chrome = row()
+            .key(format!("island-chrome-{id}"))
+            .center_y()
+            .gap(2.)
+            .group_opacity(if keep_chrome { 1.0 } else { 0.0 }, 1.0)
+            .group_focus_within(header_key)
+            .children(extra_chrome);
+        if has_menu {
+            let key = more_anchor(id);
+            s.motion.mark_mounted_anchor(&key);
+            let target = id.to_owned();
+            chrome = chrome.child(icon_button(
+                key,
+                tr("更多操作"),
+                &icons::DOTS,
+                size,
+                k,
+                move |s| open_header_menu(s, &target),
+            ));
+        }
+        if show_minimize {
+            let target = id.to_owned();
+            chrome = chrome.child(super::icon_key::icon_key_tx(
+                minimize_key,
+                tr("最小化"),
+                &icons::MINIMIZE2,
+                size,
+                k,
+                super::icon_key::Look::default().disabled(!desktop && s.mail.busy_for(id)),
+                move |s, tx| {
+                    if desktop {
+                        windows::shrink(s, tx);
+                    } else {
+                        before_minimize(s);
+                        minimize(s, &target);
+                    }
+                },
+            ));
+        }
+        head = head.child(chrome);
+    }
+    drag_header(s, head, id)
+}
+
+fn open_header_menu(s: &mut State, id: &str) {
     if s.panel.as_deref() == Some(MENU)
         && matches!(
             &s.island_dock.popup,
@@ -1184,7 +1282,7 @@ pub(super) fn menu_trigger(s: &State) -> Option<String> {
             id,
             from_header: true,
             ..
-        }) => Some(format!("island-more-{id}")),
+        }) => has_header_menu(s, id).then(|| more_anchor(id)),
         Some(Popup::Bookmark { id, .. }) if pinned_space(s, id) => Some("space-entry".into()),
         Some(Popup::Bookmark { id, .. }) if pinned_usage(s, id) => Some("usage-entry".into()),
         Some(Popup::Bookmark { id, .. }) if id == BOT => Some("sidebar-restore".into()),
@@ -1193,8 +1291,8 @@ pub(super) fn menu_trigger(s: &State) -> Option<String> {
     }
 }
 
-/// The bookmark's menu, in order: rename, icon, ask, pin, clear, then delete
-/// set apart. Moving earlier and later stay for the keyboard, which cannot drag.
+/// Keep widget actions, window placement and destructive commands in separate groups.
+/// Bookmark ordering and shelf layout commands belong to the shelf.
 pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
     let Some(Popup::Bookmark {
         id,
@@ -1208,102 +1306,68 @@ pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
     let from_header = *from_header;
     let desktop = from_header && detached(s, id);
     let compact = from_header && !desktop && narrow(s);
-    let dock = |list: super::menu::Menu| {
-        let is_island = s
-            .island_dock
-            .windows
-            .get(id)
-            .is_some_and(windows::WidgetWindow::is_island);
-        let mut list = list.item_tx("widget-island", tr("灵动岛"), windows::show_island);
-        if is_island {
-            list = list.checked(true);
-        }
-        list.item_tx("widget-dock", tr("放回侧边栏"), windows::dock_current)
-    };
+    let mut window = super::menu::Menu::new(256.);
+    if desktop {
+        window = window
+            .item_tx("widget-island", tr("灵动岛"), windows::show_island)
+            .item_tx("widget-dock", tr("放回侧边栏"), windows::dock_current);
+    } else if !narrow(s) && !detached(s, id) && windows::allowed(s, id) {
+        let target = id.clone();
+        let session = s.backend_session;
+        window = window.item_tx(
+            "island-popout",
+            tr("在新窗口中打开"),
+            move |s: &mut State, tx| {
+                if s.backend_session != session {
+                    return;
+                }
+                super::panels::close(s);
+                windows::open(s, &target, tx);
+            },
+        );
+    }
     let layouts = |list: super::menu::Menu| {
-        if narrow(s) || desktop {
+        if narrow(s) || from_header {
             return list;
         }
-        list.sep()
-            .item("island-layouts", tr("挂件布局"), |s| {
-                super::panels::close(s);
-                open_layouts(s);
-            })
-            .item("island-collapse-all", tr("收起全部挂件"), |s| {
-                super::panels::close(s);
-                close_popup(s);
-                s.island_dock.collapsed = true;
-                sync(s);
-            })
-    };
-    if desktop {
-        match id.as_str() {
-            BOT => return Some(dock(super::sidebar::add_menu(s).sep())),
-            SPACE => return Some(dock(super::space::desktop_menu(s))),
-            USAGE => return Some(dock(super::menu::Menu::new(256.0))),
-            _ => {}
-        }
-    }
-    let popout = |mut list: super::menu::Menu| {
-        if !narrow(s) && !detached(s, id) && windows::allowed(s, id) {
-            let target = id.clone();
-            let session = s.backend_session;
-            list = list.item_tx(
-                "island-popout",
-                tr("在新窗口中打开"),
-                move |s: &mut State, tx| {
-                    if s.backend_session != session {
-                        return;
-                    }
-                    s.panel = None;
-                    s.menu_at = None;
+        list.group(
+            super::menu::Menu::new(256.)
+                .item("island-layouts", tr("挂件布局"), |s| {
+                    super::panels::close(s);
+                    open_layouts(s);
+                })
+                .item("island-collapse-all", tr("收起全部挂件"), |s| {
+                    super::panels::close(s);
                     close_popup(s);
-                    windows::open(s, &target, tx);
-                },
-            );
-        }
-        list
+                    s.island_dock.collapsed = true;
+                    sync(s);
+                }),
+        )
     };
+    if from_header && matches!(id.as_str(), BOT | SPACE | USAGE) {
+        return Some(window);
+    }
     if id == BOT {
         let mut list = super::menu::Menu::new(256.0);
-        if !from_header {
-            if sort_to(s, id, -1).is_some() {
-                list = list.item("island-earlier", tr("向前移动"), |s| {
-                    super::panels::close(s);
-                    move_bookmark(s, BOT, -1);
-                    close_popup(s);
-                });
-            }
-            if sort_to(s, id, 1).is_some() {
-                list = list.item("island-later", tr("向后移动"), |s| {
-                    super::panels::close(s);
-                    move_bookmark(s, BOT, 1);
-                    close_popup(s);
-                });
-            }
+        if sort_to(s, id, -1).is_some() {
+            list = list.item("island-earlier", tr("向前移动"), |s| {
+                super::panels::close(s);
+                move_bookmark(s, BOT, -1);
+                close_popup(s);
+            });
         }
-        return Some(layouts(popout(list)));
+        if sort_to(s, id, 1).is_some() {
+            list = list.item("island-later", tr("向后移动"), |s| {
+                super::panels::close(s);
+                move_bookmark(s, BOT, 1);
+                close_popup(s);
+            });
+        }
+        return Some(layouts(list.group(window)));
     }
-    if id == USAGE {
-        let list = super::menu::Menu::new(256.0);
-        let list = if from_header {
-            list
-        } else {
-            glance::menu(s, id, list)
-        };
-        return Some(layouts(popout(list)));
-    }
-    if id == SPACE {
-        let list = super::menu::Menu::new(256.0);
-        let list = if from_header {
-            list
-        } else {
-            glance::menu(s, id, list)
-        };
-        return Some(layouts(popout(list)));
-    }
-    if !from_header && glance::link(s, id).is_some() {
-        return Some(layouts(glance::menu(s, id, super::menu::Menu::new(256.0))));
+    if matches!(id.as_str(), USAGE | SPACE) || glance::link(s, id).is_some() {
+        let list = glance::menu(s, id, super::menu::Menu::new(256.0));
+        return Some(layouts(list.group(window)));
     }
     let item = island(s, id)?;
     let blocked = s.busy || !s.ready;
@@ -1323,16 +1387,14 @@ pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
     // Fit the longest localized action at maximum text size. The menu still measures
     // its rows and only grows to this limit when needed.
     let mut list = super::menu::Menu::new(368.0);
-    if compact && mail {
-        list = super::mail::header_menu(s, id);
-    } else if compact && let Some(kind) = super::connector_widget::kind(item) {
+    if from_header && let Some(kind) = super::connector_widget::kind(item) {
         list = list
             .item(format!("island-refresh-{id}"), tr("刷新"), move |s| {
                 super::panels::close(s);
                 super::connector_widget::manual_refresh(s, kind);
             })
             .disabled(!s.ready);
-    } else if compact && let Some(enabled) = super::widget::refresh_enabled(s, id) {
+    } else if from_header && let Some(enabled) = super::widget::refresh_enabled(s, id) {
         list = list
             .item(
                 format!("island-refresh-{id}"),
@@ -1344,39 +1406,34 @@ pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
             )
             .disabled(!enabled);
     }
-    if desktop || compact && !mail {
-        if mail {
-            return Some(dock(super::mail::header_menu(s, id)));
-        }
-        if super::connector_widget::read_only(item) {
-            return Some(dock(list));
-        }
-        if let Some(kind) = super::connector_widget::kind(item)
-            && super::connector_widget::app(kind) == "github"
-        {
-            list = list
-                .item(
-                    format!("island-repositories-{id}"),
-                    tr("选择仓库"),
-                    move |s| {
-                        super::panels::close(s);
-                        super::connector_widget::open_menu(s, kind);
-                    },
-                )
-                .disabled(!s.ready);
-        }
-        if desktop {
-            list = dock(list).sep();
-        }
-    }
-    if !desktop && (!from_header || compact) {
+    if !from_header || compact {
         list = glance::menu(s, id, list);
     }
-    list = popout(list);
     if super::connector_widget::read_only(item) {
-        return Some(layouts(list));
+        return Some(layouts(list.group(window)));
     }
-    list = list
+    if from_header
+        && let Some(kind) = super::connector_widget::kind(item)
+        && super::connector_widget::app(kind) == "github"
+    {
+        list = list
+            .item(
+                format!("island-repositories-{id}"),
+                tr("选择仓库"),
+                move |s| {
+                    super::panels::close(s);
+                    super::connector_widget::open_menu(s, kind);
+                },
+            )
+            .trailing(&icons::CHEVRON_RIGHT)
+            .disabled(!s.ready);
+    }
+    if page {
+        list = list
+            .item("island-ask", tr("让 AI 改"), pick(open_ask))
+            .disabled(blocked);
+    }
+    let settings = super::menu::Menu::new(368.)
         .item(
             "island-rename",
             tr("重命名"),
@@ -1388,13 +1445,7 @@ pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
             tr("更换图标"),
             pick(|s, id| edit(s, id, Menu::Icon)),
         )
-        .disabled(blocked);
-    if page && (!from_header || desktop || compact) {
-        list = list
-            .item("island-ask", tr("让 AI 改"), pick(open_ask))
-            .disabled(blocked);
-    }
-    list = list
+        .disabled(blocked)
         .item(
             "island-pin",
             tr(if pinned { "取消置顶" } else { "置顶" }),
@@ -1413,6 +1464,11 @@ pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
             }),
         )
         .disabled(blocked);
+    list = layouts(list.group(settings).group(window));
+    if mail && from_header {
+        return Some(super::mail::header_menu(s, id, list));
+    }
+    list = list.sep();
     if page {
         list = list
             .item(
@@ -1422,8 +1478,7 @@ pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
             )
             .disabled(blocked);
     }
-    list = layouts(list);
-    list = list.sep().item(
+    list = list.item(
         "island-delete",
         tr(if mail {
             "管理邮箱挂件"
@@ -2601,8 +2656,9 @@ fn begin_edit(s: &mut State, id: &str) {
     }
 }
 
-pub(super) fn open_ask(s: &mut State, id: &str) {
+fn open_ask(s: &mut State, id: &str) {
     if island(s, id).is_some_and(|item| item["kind"].is_null()) {
+        let from_header = menu_widget(s) == Some(id);
         close_popup(s);
         s.error = None;
         s.island_dock.server_error = false;
@@ -2612,7 +2668,7 @@ pub(super) fn open_ask(s: &mut State, id: &str) {
             id: id.into(),
             session: s.backend_session,
             menu: Menu::Ask,
-            from_header: false,
+            from_header,
         });
     }
 }
@@ -5137,7 +5193,8 @@ mod tests {
             && snapshot.payload().get("reply").is_none()));
         assert!(rt.state.island_dock.popup.is_none());
         click(&mut rt, "island-bookmark-one");
-        click(&mut rt, "island-edit-one");
+        click(&mut rt, "island-more-one");
+        click(&mut rt, "island-ask");
         click(&mut rt, "island-ask-input/value/input");
         rt.ime(Ime::Commit("put dates first".into()));
         rt.frame(0.0);
@@ -5287,6 +5344,7 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.find(&format!("island-delete-{ID}")).is_none());
         assert!(rt.find(&format!("island-repositories-{ID}")).is_none());
+        assert!(rt.find(&format!("island-more-{ID}")).is_none());
         assert!(rt.find(&format!("island-refresh-{ID}")).is_some());
         assert!(rt.find(&format!("island-minimize-{ID}")).is_some());
 
@@ -6037,7 +6095,9 @@ mod tests {
         ] {
             assert!(menu.contains(expected), "missing {expected}");
         }
-        assert!(!menu.contains("island-ask"));
+        assert!(menu.contains("island-ask"));
+        assert!(!menu.contains("island-layouts"));
+        assert!(!menu.contains("island-collapse-all"));
         assert!(!menu.contains("island-earlier"));
         assert!(!menu.contains("island-later"));
 

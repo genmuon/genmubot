@@ -536,9 +536,7 @@ pub fn window_key(s: &mut State, event: &rune::KeyEvent, tx: &mut rune::Tx) -> b
         }
         return true;
     }
-    s.panel.is_none()
-        && s.stage.open.is_none()
-        && (bot_details::step_back_side(s, tx) || chat_side::escape_overlay(s))
+    s.panel.is_none() && s.stage.open.is_none() && chat_side::escape_overlay(s)
 }
 
 pub fn open_link(s: &mut State, url: &str) {
@@ -1868,27 +1866,23 @@ fn link_capsule(
         .label(label)
         .focusable(true)
         .h(24.0)
+        .px(10.0)
         .center_y()
         .radius(crate::theme::radius::PILL)
         .focus_halo(k, crate::theme::radius::PILL)
         .fill(ink.alpha(0.07))
         .hover(ink.alpha(0.12));
-    let link = match glyph {
-        // TextLink.css `:has(svg:last-child)`: the label is a bare text node, so the glyph is
-        // the last element and the right padding drops to 3.
+    let words = text(label.to_owned())
+        .font(crate::theme::font(k, 12.0, 500.0))
+        .color(ink);
+    match glyph {
         Some(glyph) => link
-            .pl(10.0)
-            .pr(3.0)
+            .shrink()
             .gap(2.0)
-            .child(rune::icon(glyph, 14.0).color(ink)),
-        None => link.px(10.0),
-    };
-    link.child(
-        text(label.to_owned())
-            .font(crate::theme::font(k, 12.0, 500.0))
-            .color(ink)
-            .max_lines(1),
-    )
+            .child(rune::icon(glyph, 14.0).color(ink))
+            .child(words.truncate_middle().help_when_truncated(label)),
+        None => link.child(words.max_lines(1)),
+    }
 }
 
 /// Disclosure.css: the chevron (stroke 2.4) turns a quarter round as the body opens.
@@ -2240,6 +2234,8 @@ fn sheet_title(s: &State, panel: &str) -> String {
             "检查开发环境"
         } else if panel == conversation::COMPUTER_GRANTS_PANEL {
             conversation::COMPUTER_GRANTS_TITLE
+        } else if panel == "bot-settings" {
+            "Bot 设置"
         } else {
             "设置"
         })
@@ -2695,18 +2691,21 @@ fn menu_layer(
         let [x, y, w, h] = menu::sheet_frame(size, view);
         surface.absolute(x, y).size(w, h).transition(sheet_motion())
     } else if let Some(key) = named {
-        let end = ext_menu.is_some_and(|(kind, _)| {
-            kind != crate::hooks::ExtensionMenuKind::TeamSwitcher || cfg!(windows)
-        }) || matches!(
-            panel,
-            "composer-model"
-                | "composer-speed"
-                | bot_details::APPROVAL_MENU
-                | conversation::MORE_MENU
-                | conversation::CONTEXT_MENU
-                | conversation::ROOM_MODE_MENU
-                | conversation::ROOM_SUMMARIZE_MENU
-        );
+        let end = key.starts_with("island-more-")
+            || matches!(key, "new-bot" | space::ADD)
+            || ext_menu.is_some_and(|(kind, _)| {
+                kind != crate::hooks::ExtensionMenuKind::TeamSwitcher || cfg!(windows)
+            })
+            || matches!(
+                panel,
+                "composer-model"
+                    | "composer-speed"
+                    | bot_details::APPROVAL_MENU
+                    | conversation::MORE_MENU
+                    | conversation::CONTEXT_MENU
+                    | conversation::ROOM_MODE_MENU
+                    | conversation::ROOM_SUMMARIZE_MENU
+            );
         let align = if end {
             rune::Align::End
         } else {

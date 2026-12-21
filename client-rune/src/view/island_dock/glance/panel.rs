@@ -87,32 +87,27 @@ fn header(s: &State, k: &Kit, b: &Bookmark<'_>) -> El {
             move |s| open_menu(s, &entry, None),
         ));
     }
-    let action = id.to_owned();
-    line = line.child(reveal(
-        s,
-        hover,
-        control(
-            format!("glance-expand-{id}"),
-            tr("展开"),
-            &icons::MAXIMIZE2,
-            k,
-            move |s| expand(s, &action),
-        ),
-    ));
-
-    line.child(reveal(
-        s,
-        hover,
-        control(
-            format!("glance-close-{id}"),
-            tr("关闭"),
-            &icons::X,
-            k,
-            |s| {
-                escape(s);
-            },
-        ),
-    ))
+    if !hover {
+        let action = id.to_owned();
+        line = line
+            .child(control(
+                format!("glance-expand-{id}"),
+                tr("展开"),
+                &icons::MAXIMIZE2,
+                k,
+                move |s| expand(s, &action),
+            ))
+            .child(control(
+                format!("glance-close-{id}"),
+                tr("关闭"),
+                &icons::X,
+                k,
+                |s| {
+                    escape(s);
+                },
+            ));
+    }
+    line
 }
 
 fn ready(s: &State, item: &chat_drop::Item) -> bool {

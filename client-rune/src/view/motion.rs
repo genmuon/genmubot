@@ -73,6 +73,26 @@ pub(super) fn page_enter(dx: f32, dy: f32) -> Transition {
     ))
 }
 
+// Native windows have no preceding commit to transition from. A one-shot
+// sequence also survives instant layout updates in the chat sidebar.
+const fn slide(x: f32, y: f32) -> [rune::Beat; 2] {
+    [
+        rune::Beat::new(0.).translate(x, y),
+        rune::Beat::new(0.24).easing(Easing::cubic(0.2, 0.76, 0.22, 1.)),
+    ]
+}
+
+pub(super) fn page_arrival() -> rune::Sequence {
+    const UP: &[rune::Beat] = &slide(0., 14.);
+    rune::Sequence::new(UP)
+}
+
+pub(super) fn side_arrival(back: bool) -> rune::Sequence {
+    const FORWARD: &[rune::Beat] = &slide(12., 0.);
+    const BACK: &[rune::Beat] = &slide(-12., 0.);
+    rune::Sequence::new(if back { BACK } else { FORWARD })
+}
+
 #[derive(Default)]
 struct PinArrivals {
     known: Option<HashSet<String>>,
@@ -329,7 +349,7 @@ pub(super) fn observe(s: &State, width: f32, reduced: bool) {
     if !s
         .panel
         .as_deref()
-        .is_some_and(super::panels::is_settings_page)
+        .is_some_and(|panel| panel == "bot-settings" || super::panels::is_settings_page(panel))
     {
         s.motion.settings.observe(None);
     }
@@ -339,7 +359,7 @@ pub(super) fn settings_page(s: &State, page: &str, content: El, dx: f32) -> El {
     let track = &s.motion.settings;
     track.observe(Some(page));
     let enter = if track.switched.get() && !s.motion.reduced_motion() {
-        page_enter(dx, if dx == 0.0 { 8.0 } else { 0.0 })
+        page_enter(dx, if dx == 0.0 { 14.0 } else { 0.0 })
     } else {
         Transition::none()
     };
@@ -449,7 +469,7 @@ pub(super) fn anchored_overlay(
         .map(str::to_owned)
         .or_else(|| match panel {
             "bot-menu" => s.bot_menu.bot.as_ref().map(|id| format!("bot-{id}")),
-            "new-bot" => Some("new-bot".into()),
+            "new-bot" => Some("new-bot".to_owned()),
             "settings"
             | "appearance"
             | "providers"
@@ -588,6 +608,7 @@ mod tests {
         for reduced in [false, true] {
             let mut rt = chat_runtime(reduced);
             let before = rt.presented("chat-page-alpha").unwrap();
+            let scroll = rt.presented("chat-scroll").unwrap();
             let composer = rt.presented("composer-zone").unwrap();
 
             let (x, y) = rt.find("bot-beta").unwrap();
@@ -598,6 +619,11 @@ mod tests {
             assert_eq!(rt.presented("chat-page-beta").unwrap(), before);
             assert_eq!(rt.presented("composer-zone").unwrap(), composer);
             assert!(rt.find("chat-page-alpha").is_none());
+            rt.frame(0.04);
+            let (during, ink) = rt.presented("chat-scroll").unwrap();
+            assert_eq!(ink, 1.);
+            assert_eq!(during[1] > scroll.0[1], !reduced, "{during:?} {scroll:?}");
+            assert_eq!(rt.presented("composer-zone").unwrap(), composer);
 
             let (x, y) = rt.find("composer-input/scroll/input").unwrap();
             rt.pointer_down(x, y);
@@ -606,6 +632,14 @@ mod tests {
             rt.ime(Ime::Commit("中".into()));
             rt.frame(0.0);
             assert_eq!(rt.state.composer.text, "中");
+            rt.settle_all();
+            rt.frame(0.);
+            assert_eq!(rt.presented("chat-scroll").unwrap(), scroll);
+            rt.update(|s, _| {
+                s.replace_messages(vec![json!({"role":"assistant","content":"Ready"})]);
+            });
+            rt.frame(0.);
+            assert_eq!(rt.presented("chat-scroll").unwrap(), scroll);
         }
     }
 
@@ -992,34 +1026,83 @@ mod tests {
     }
 
     #[test]
-    fn returning_to_the_bot_overview_removes_the_back_button_before_showing_the_title() {
+    fn sidebar_tabs_travel_without_moving_the_title() {
+        for reduced in [false, true] {
+            let mut s = State::default();
+            crate::fixtures::chat_gallery(&mut s);
+            s.chat_side = true;
+            s.developer = true;
+            let mut rt = Runtime::new(s, crate::view::view, (1380., 850.), Env::new(false, 1.));
+            rt.set_system_reduced_motion(reduced);
+            rt.frame(0.);
+            for (key, page) in [
+                ("chat-side-tab-changes", "chat-side-pane-Changes"),
+                ("chat-side-tab-overview", "chat-side-pane-Overview"),
+            ] {
+                rt.settle_all();
+                rt.frame(0.);
+                let (x, y) = rt.find(key).unwrap();
+                rt.pointer_down(x, y);
+                rt.pointer_up(x, y);
+                rt.frame(0.);
+                rt.frame(0.04);
+                let during = rt.presented(page).unwrap();
+                let header = rt.presented("chat-side-title").unwrap();
+                rt.settle_all();
+                rt.frame(0.);
+                let end = rt.presented(page).unwrap();
+                assert_eq!(rt.presented("chat-side-title").unwrap(), header);
+                assert_eq!(during.1, 1.);
+                assert_eq!(
+                    during.0[0] != end.0[0],
+                    !reduced,
+                    "{key}: {during:?} {end:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn desktop_bot_settings_switches_pages_with_stationary_rail_and_intact_chat_side_tabs() {
         let mut s = State::default();
         crate::fixtures::chat_gallery(&mut s);
         s.chat_side = true;
         s.developer = true;
         let mut rt = Runtime::new(s, crate::view::view, (1380.0, 850.0), Env::new(false, 1.0));
-        for (key, gone) in [
-            ("bot-side-settings", "chat-side-tabs"),
-            ("bot-tab-access", "bot-side-settings-home"),
-            ("chat-side-back", "chat-side-page"),
-            ("chat-side-back", "chat-side-back"),
-        ] {
-            rt.frame(0.0);
-            rt.settle_all();
-            rt.frame(0.0);
-            let (x, y) = rt.find(key).unwrap();
-            rt.pointer_down(x, y);
-            rt.pointer_up(x, y);
-            rt.frame(0.0);
-            rt.frame(0.04);
-            assert_eq!(rt.presented("chat-side-title").unwrap().1, 1.0);
-            assert!(
-                !rt.elements()
-                    .iter()
-                    .any(|el| el.key.as_deref() == Some(gone)),
-                "{gone} still visible after {key}"
-            );
-        }
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+
+        let (x, y) = rt.find("bot-side-settings").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+
+        assert_eq!(rt.presented("chat-side-title").unwrap().1, 1.0);
+        assert!(rt.find("chat-side-tabs").is_some());
+        let nav = rt.presented("bot-details-nav").unwrap();
+        let previous = rt.presented("settings-page-bot-profile").unwrap().0;
+
+        let (x, y) = rt.find("bot-tab-access").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        rt.frame(0.04);
+
+        let (page, opacity) = rt.presented("settings-page-bot-access").unwrap();
+        assert_eq!(rt.presented("bot-details-nav").unwrap(), nav);
+        assert!(rt.find("settings-page-bot-profile").is_none());
+        assert!(rt.find("chat-side-tabs").is_some());
+        assert_eq!(opacity, 1.0);
+        assert!(page[1] > previous[1]);
+        rt.settle_all();
+        rt.frame(0.0);
+        assert_eq!(
+            rt.presented("settings-page-bot-access").unwrap().0,
+            previous
+        );
     }
 
     #[test]

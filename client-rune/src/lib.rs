@@ -38,6 +38,8 @@ pub mod theme;
 // Phones don't count yet either; the shared views and dispatch call into it.
 #[cfg_attr(any(target_os = "ios", target_os = "android"), allow(dead_code))]
 pub mod usage;
+#[path = "../../shared/vault_templates.rs"]
+pub mod vault_templates;
 pub mod view;
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]

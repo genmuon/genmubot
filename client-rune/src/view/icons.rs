@@ -13,6 +13,10 @@ macro_rules! icons {
 }
 
 icons! {
+    VAULT_KEY_PLUS = "vault-key-add", r#"<path d="M14 14a6 6 0 1 0-4-4l-8 8v4h4v-3h3v-3h3zM16.5 7.5h.01M18 16v6m-3-3h6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#;
+    VAULT_KEY = "vault-key", r#"<path d="M14 14a6 6 0 1 0-4-4l-8 8v4h4v-3h3v-3h3zM16.5 7.5h.01" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#;
+    VAULT_TOKEN = "vault-token", r#"<path d="M3 6h18v4a2 2 0 0 0 0 4v4H3v-4a2 2 0 0 0 0-4zM15 6v2m0 3v2m0 3v2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#;
+    VAULT_CLOUD = "vault-cloud", r#"<path d="M7 19a5 5 0 0 1-.8-9.94 6.5 6.5 0 0 1 12.6 1.2A4.5 4.5 0 0 1 18 19H7z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>"#;
     SEARCH = "web-Search", r#"<circle stroke-width="1.8" fill="none" stroke="currentColor" stroke-linecap="round" cx="11.5" cy="11.5" r="9.5"/><path stroke-width="1.8" fill="none" stroke="currentColor" stroke-linecap="round" d="M18.2173 18.2178L21.9999 22.0004"/>"#;
     PLUS = "web-Plus", r#"<path stroke-width="1.8" fill="none" stroke="currentColor" stroke-linecap="round" d="M4 12L20 12"/><path stroke-width="1.8" fill="none" stroke="currentColor" stroke-linecap="round" d="M12.0204 4L12.0205 20.0003"/>"#;
     MINUS = "web-Minus", r#"<path stroke-width="1.8" fill="none" stroke="currentColor" stroke-linecap="round" d="M4 12L20 12"/>"#;
