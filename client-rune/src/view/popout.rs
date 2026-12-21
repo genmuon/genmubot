@@ -47,9 +47,7 @@ pub fn file_dialog<T>(s: &State, tx: &Tx, start: impl Fn(rfd::AsyncFileDialog) -
 
 pub(super) fn frameless() -> WindowOptions {
     // A native Win32 shadow reserves non-client space even for a borderless island.
-    WindowOptions::default()
-        .borderless(true)
-        .transparent(true)
+    crate::app_spec::auxiliary_window()
         .macos(|options| options.accepts_first_mouse(true).shadow(true))
 }
 

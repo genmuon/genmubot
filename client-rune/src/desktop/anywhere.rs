@@ -227,10 +227,8 @@ pub(crate) fn install(
 
     // Nonactivating panel without `launcher` prewarming: the native window and GPU surface are
     // created lazily on first "Ask Bot" and destroyed immediately when hidden.
-    let popup_opts = rune::WindowOptions::default()
+    let popup_opts = crate::app_spec::auxiliary_window()
         .visible(false)
-        .borderless(true)
-        .transparent(true)
         .resizable(false)
         .min_size((0.0, 0.0))
         .always_on_top(!cfg!(target_os = "macos"))
