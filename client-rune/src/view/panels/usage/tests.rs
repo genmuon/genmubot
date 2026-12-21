@@ -178,7 +178,7 @@ fn gemini_priced_usage_stays_in_cost_mode_without_forcing_token_fallback() {
             let k = crate::theme::kit(false);
             col()
                 .w_full()
-                .children(ranges(s, &k))
+                .children(ranges(s, &k, 680.0))
                 .child(panel(s, &k, 680.0))
         },
         (720.0, 900.0),
@@ -442,6 +442,132 @@ fn api_bridge_runs_only_spend_for_claude_and_codex_shows_split_and_vendors() {
     assert!(rt.find("usage-provider-codex").is_some());
     assert!(texts("usage-provider-claude").iter().any(|t| t == "$3.00"));
     assert!(texts("usage-provider-codex").iter().any(|t| t == "$1.50"));
+}
+
+#[test]
+fn usage_statement_keeps_unknown_amounts_distinct_from_zero_and_tokens() {
+    let mut state = State::default();
+    state.usage.report = json!({
+        "priced":true, "totals":{"requests":2,"tokens":400,"cost":null},
+        "api":{"requests":1,"tokens":150,"cost":null}
+    });
+    let mut rt = Runtime::new(
+        state,
+        |s, _| {
+            overview(
+                s,
+                s.usage.unit != UsageUnit::Tokens,
+                &Currency::new(s),
+                &crate::theme::kit(false),
+                320.,
+            )
+        },
+        (320., 300.),
+        Env::new(false, 1.),
+    );
+    let cell = |rt: &Runtime<State>, key: &str| {
+        let path = format!("/{key}/");
+        rt.elements()
+            .into_iter()
+            .filter(|e| !e.exiting && e.path.contains(&path))
+            .filter_map(|e| e.text)
+            .collect::<Vec<_>>()
+    };
+    rt.frame(0.);
+    assert!(cell(&rt, "usage-total").contains(&"—".into()));
+    rt.update(|s, _| s.usage.report["api"]["cost"] = json!(0.0));
+    rt.frame(0.);
+    assert!(cell(&rt, "usage-api").contains(&"$0.00".into()));
+    assert!(cell(&rt, "usage-plan").contains(&"—".into()));
+    rt.update(|s, _| s.usage.unit = UsageUnit::Tokens);
+    rt.frame(0.);
+    assert_eq!(cell(&rt, "usage-api"), ["API", "150"]);
+    assert_eq!(cell(&rt, "usage-plan"), [tr("订阅"), "250".into()]);
+    assert!(cell(&rt, "usage-total").contains(&"400".into()));
+}
+
+#[test]
+fn usage_statement_aligns_counts_and_amounts_across_widget_and_sheet_widths() {
+    for width in [174., 240., 316., 448., 880.] {
+        let mut s = State::default();
+        crate::fixtures::usage(&mut s);
+        let mut rt = Runtime::new(
+            s,
+            |s, cx| {
+                overview(
+                    s,
+                    true,
+                    &Currency::new(s),
+                    &crate::theme::kit(false),
+                    cx.window_size().0,
+                )
+            },
+            (width, 600.),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.);
+        rt.settle_all();
+        rt.frame(0.);
+        let rect = |key: &str| rt.presented(key).unwrap().0;
+        let [cx, _, cw, _] = rect("usage-total-count");
+        for key in [
+            "usage-provider-codex",
+            "usage-provider-claude",
+            "usage-provider-opencode",
+            "usage-total",
+        ] {
+            let [x, y, w, h] = rect(&format!("{key}-count"));
+            let [vx, vy, vw, vh] = rect(&format!("{key}-value"));
+            assert!((vx + vw - width).abs() <= 0.5, "{key} at {width}");
+            assert!(x + w <= vx + 0.5, "{key} at {width}");
+            if width >= 316. {
+                assert!((x + w - cx - cw).abs() <= 0.5);
+                assert!((y + h / 2. - vy - vh / 2.).abs() <= 0.5);
+            }
+        }
+        let [x, y, w, h] = rect("usage-unpriced-note");
+        let [count, top, _, height] = rect("usage-total-count");
+        assert!(
+            x + w <= width + 0.5 && (x + w <= count || y >= top + height - 0.5),
+            "{width} {x} {y} {w} {h}"
+        );
+        let report = &rt.state.usage.report;
+        for field in ["requests", "tokens"] {
+            assert_eq!(
+                number(&report["totals"], field),
+                report
+                    .list("models")
+                    .iter()
+                    .map(|model| number(model, field))
+                    .sum::<u64>()
+            );
+        }
+    }
+}
+
+#[test]
+fn chart_legend_follows_visible_series_without_hiding_unpriced_providers() {
+    let mut s = State::default();
+    crate::fixtures::usage(&mut s);
+    let mut rt = Runtime::new(
+        s,
+        |s, _| records(s, &crate::theme::kit(false), 480.),
+        (480., 1200.),
+        Env::new(false, 1.),
+    );
+    let in_legend = |rt: &Runtime<State>| {
+        rt.elements().iter().any(|e| {
+            !e.exiting
+                && e.path.contains("/usage-chart-legend/")
+                && e.text.as_deref() == Some("OpenCode")
+        })
+    };
+    rt.frame(0.);
+    assert!(rt.find("usage-provider-opencode").is_some());
+    assert!(!in_legend(&rt));
+    rt.update(|s, _| s.usage.unit = UsageUnit::Tokens);
+    rt.frame(0.);
+    assert!(in_legend(&rt));
 }
 
 #[test]
@@ -1084,7 +1210,7 @@ fn a_held_unit_keeps_its_label_and_never_lands_in_the_adjacent_range() {
                 col()
                     .w_full()
                     .h_full()
-                    .children(ranges(s, &k))
+                    .children(ranges(s, &k, 680.0))
                     .children(crate::view::lens::glass(s, &k, [0.; 2], 1.))
             },
             (920., 90.),
@@ -1143,7 +1269,7 @@ fn unit_toggle_switches_cost_and_tokens_consistently_and_discloses_unpriced_toke
             let k = crate::theme::kit(false);
             col()
                 .w_full()
-                .children(ranges(s, &k))
+                .children(ranges(s, &k, 680.0))
                 .child(panel(s, &k, 680.0))
         },
         (720.0, 900.0),
@@ -1352,7 +1478,7 @@ fn csv_export_button_dispatches_export_action() {
     });
     let mut rt = Runtime::new(
         state,
-        |s, _| ranges(s, &crate::theme::kit(false)).unwrap(),
+        |s, _| ranges(s, &crate::theme::kit(false), 760.0).unwrap(),
         (800.0, 120.0),
         Env::new(false, 1.0),
     );

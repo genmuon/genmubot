@@ -1906,6 +1906,50 @@ mod tests {
     }
 
     #[test]
+    fn the_smallest_detached_usage_widget_keeps_its_filters_and_window_keys_in_view() {
+        for zoom in [80., 100., 130.] {
+            let (mut rt, key) = opened(
+                |s| {
+                    crate::fixtures::usage(s);
+                    s.ui_size = zoom;
+                    s.usage.report["scanning"] = json!(true);
+                },
+                USAGE,
+            );
+            rt.with_window(&key, |w| {
+                w.set_viewport((280., 600.), 1.);
+                w.frame(0.);
+                w.settle_all();
+                w.frame(0.);
+                let (x, y) = w.find("usage-page-storage").unwrap();
+                w.pointer_move(x, y);
+                w.frame(0.);
+                w.settle_all();
+                w.frame(0.);
+                for (key, parent) in [
+                    ("usage-page-storage", "usage-widget-header"),
+                    ("usage-minimize", "usage-widget-header"),
+                    ("usage-range-0", "usage-ranges"),
+                    ("usage-export-csv", "usage-toolbar"),
+                ] {
+                    let [x, y, width, height] = w.presented(key).unwrap().0;
+                    let [left, top, pw, ph] = w.presented(parent).unwrap().0;
+                    assert!(
+                        x >= left - 0.5
+                            && y >= top - 0.5
+                            && x + width <= left + pw + 0.5
+                            && y + height <= top + ph + 0.5,
+                        "{zoom}% {key} {:?} in {:?}",
+                        w.presented(key),
+                        w.presented(parent)
+                    );
+                }
+            })
+            .unwrap();
+        }
+    }
+
+    #[test]
     fn a_bot_pull_preview_fits_the_smallest_desktop_list_at_both_zooms() {
         for zoom in [80.0, 130.0] {
             let mut rt = runtime();

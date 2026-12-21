@@ -273,6 +273,50 @@ fn the_folded_bar_drops_the_report_and_reduced_motion_skips_the_zoom() {
 }
 
 #[test]
+fn the_edge_tracks_storage_loading_errors_reports_and_return_to_usage() {
+    let app = App::new(crate::app_spec::workbench(|_, _, _| false));
+    let mut main = State::default();
+    crate::fixtures::usage(&mut main);
+    main.usage.edge = true;
+    main.show_usage_storage(true);
+    let e = edge(&app, 100.);
+    let mut rt = rune::Runtime::new(
+        e,
+        |e, _| usage_page(e, &crate::theme::kit(false), 520.),
+        (520., 900.),
+        rune::Env::new(false, 1.),
+    );
+    let sync = |rt: &mut rune::Runtime<Edge>, main: &State| {
+        rt.update(|edge, _| apply_storage(&mut edge.view, storage_page(main)));
+        rt.frame(0.);
+        rt.settle_all();
+        rt.frame(0.);
+    };
+    sync(&mut rt, &main);
+    assert!(rt.find("usage-storage-loading").is_some());
+    assert!(rt.find("usage-toolbar").is_none());
+    main.usage.storage_error = Some("offline".into());
+    sync(&mut rt, &main);
+    assert!(rt.find("usage-storage-error").is_some());
+    main.usage.storage_error = None;
+    main.panel_cache
+        .insert(USAGE_STORAGE.into(), json!({"free":4096, "kinds":[]}));
+    sync(&mut rt, &main);
+    assert!(rt.find("usage-storage-total").is_some());
+    assert!(rt.find("usage-storage-error").is_none());
+    main.show_usage_storage(false);
+    sync(&mut rt, &main);
+    assert!(rt.find("usage-toolbar").is_some());
+    assert!(!rt.state.view.panel_cache.contains_key(USAGE_STORAGE));
+    main.usage.storage = true;
+    main.usage.edge = false;
+    assert!(storage_page(&main).is_none());
+    main.usage.edge = true;
+    main.boot["team"] = json!({"user":"member"});
+    assert!(storage_page(&main).is_none());
+}
+
+#[test]
 fn the_usage_card_keeps_its_leading_edge_and_contents_on_reversal() {
     let app = App::new(crate::app_spec::workbench(|_, _, _| false));
     let mut e = edge(&app, 100.0);

@@ -250,7 +250,7 @@ fn number(data: &Value, name: &str) -> u64 {
     data[name].as_u64().unwrap_or_default()
 }
 
-pub(crate) fn scan_status(s: &State, k: &Kit) -> Option<El> {
+pub(crate) fn scan_status(s: &State, k: &Kit, compact: bool) -> Option<El> {
     let report = &s.usage.report;
     (report["scanning"] == true && s.usage.error.is_none() && !s.usage.storage).then(|| {
         let label = t(
@@ -267,7 +267,8 @@ pub(crate) fn scan_status(s: &State, k: &Kit) -> Option<El> {
             .center_y()
             .gap(6.0)
             .child(crate::view::parts::spinner(k, 14.0))
-            .child(note(&label, k))
+            .children((!compact).then(|| note(&label, k).max_lines(1).truncate()))
+            .help(label)
     })
 }
 
@@ -275,41 +276,73 @@ pub(crate) fn storage_shown(s: &State) -> bool {
     !s.team().is_some_and(|team| team["user"] != "owner")
 }
 
-/// The sheet's two pages as the main window's title-row tabs; a team member has only usage.
-pub(crate) fn page_tabs(s: &State, k: &Kit, iconic: bool) -> Option<El> {
+/// The two pages share the title row on every surface. Members have usage only.
+pub(crate) fn page_tabs<H: Host>(h: &H, k: &Kit, width: f32) -> Option<El> {
+    use crate::view::{icons, tabs};
+    let s = h.usage_state();
+    if !storage_shown(s) {
+        return None;
+    }
     let strip = "usage-pages";
-    let storage = s.usage.storage;
-    let tab = |key: &str, name: &str, glyph: &'static rune::Icon, chosen: bool, to: bool| {
-        crate::view::tabs::named(
-            s,
-            k,
-            strip,
-            key,
-            &tr(name),
-            glyph,
-            iconic,
-            chosen,
-            false,
-            move |s: &mut State| s.show_usage_storage(to),
-        )
+    let track = if h.is_main() {
+        tabs::choices(k, strip, "用量和存储")
+    } else {
+        tabs::choices_in(k, strip, "用量和存储")
     };
-    storage_shown(s).then(|| {
-        crate::view::tabs::choices(k, strip, "用量和存储")
-            .child(tab(
-                "usage-page-usage",
-                "用量",
-                &crate::view::icons::CHART_COLUMN,
-                !storage,
+    let tab = |key: &str, name: &str, glyph: &'static rune::Icon, to: bool| {
+        let chosen = s.usage.storage == to;
+        let choose = move |s: &mut State| s.show_usage_storage(to);
+        let iconic = width < SHEET;
+        if h.is_main() && width < 300.0 {
+            // Keep hover labels out of the row when even one could push out the window keys.
+            let label = tr(name);
+            let tab = tabs::held(strip, key, false, choose, |choose| {
+                tabs::tab(
+                    k,
+                    strip,
+                    key,
+                    &label,
+                    Some(glyph),
+                    false,
+                    chosen,
+                    false,
+                    choose,
+                )
+            });
+            crate::view::icon_key::say_name(tab.help(label.clone()), label)
+        } else if h.is_main() {
+            tabs::named(
+                s,
+                k,
+                strip,
+                key,
+                &tr(name),
+                glyph,
+                iconic,
+                chosen,
                 false,
-            ))
-            .child(tab(
-                "usage-page-storage",
-                "存储",
-                &crate::view::icons::PIE_CHART,
-                storage,
-                true,
-            ))
-    })
+                choose,
+            )
+        } else {
+            tabs::tab(
+                k,
+                strip,
+                key,
+                &tr(name),
+                Some(glyph),
+                chosen && !iconic,
+                chosen,
+                false,
+                move |h: &mut H| h.on_main(choose),
+            )
+            .help(tr(name))
+        }
+    };
+    Some(
+        track
+            .child(tab("usage-page-usage", "用量", &icons::CHART_COLUMN, false))
+            .child(tab("usage-page-storage", "存储", &icons::PIE_CHART, true)),
+    )
 }
 
 /// Workbench windows share the tab lens. The edge overlay forwards its choices
@@ -332,67 +365,32 @@ fn choice<H: Host>(
     }
 }
 
-/// The row under the title: the range and unit filters and the export key. The screen edge's
-/// card, whose header cannot hold [`page_tabs`], also switches pages here; with storage shown the
-/// main window has no row at all.
-pub(crate) fn ranges<H: Host>(h: &H, k: &Kit) -> Option<El> {
+/// Keep the range, unit and export on one line. The unit key reserves the wider
+/// of its two labels so changing units never moves the neighboring actions.
+pub(crate) fn ranges<H: Host>(h: &H, k: &Kit, width: f32) -> Option<El> {
+    use crate::view::{icon_key, icons, tabs};
     let s = h.usage_state();
-    let storage = s.usage.storage && storage_shown(s);
-    let page = |key: &str, name: &str, chosen: bool, to: bool| {
-        choice(h, k, "usage-pages", key, &tr(name), chosen, move |s| {
-            s.show_usage_storage(to)
-        })
-    };
-    let mut line = row()
-        .w_full()
-        .px(20.0)
-        .py(6.0)
-        .gap(12.0)
-        .center_y()
-        .justify_between()
-        .flex_wrap();
-    if !h.is_main() && storage_shown(s) {
-        line = line.child(
-            crate::view::tabs::choices_in(k, "usage-pages", "用量和存储")
-                .child(page("usage-page-usage", "用量", !storage, false))
-                .child(page("usage-page-storage", "存储", storage, true)),
-        );
+    if s.usage.storage && storage_shown(s) {
+        return None;
     }
-    if storage {
-        return (!h.is_main()).then_some(line);
-    }
-    let mut controls = row()
-        .min_w(0.0)
-        .shrink()
-        .gap(8.0)
-        .center_y()
-        .flex_wrap()
-        .child(
-            crate::view::tabs::choices_in(k, "usage-ranges", "时间范围")
-                .min_w(0.0)
-                .scroll_x()
-                .children(USAGE_RANGES.iter().map(|&(days, label, _)| {
-                    choice(
-                        h,
-                        k,
-                        "usage-ranges",
-                        &format!("usage-range-{days}"),
-                        &tr(label),
-                        s.usage.days == days,
-                        move |s| s.read_usage_report(days),
-                    )
-                })),
-        );
-    if s.usage.report["priced"] == true {
+    let labels = USAGE_RANGES.map(|(_, name, _)| tr(name));
+    let natural = tabs::text_width(k, labels.iter().map(String::as_str));
+    let mut room = width - 28.0 - 8.0;
+    let unit = (s.usage.report["priced"] == true).then(|| {
         let priced = effective_priced(s.usage.unit, &s.usage.report);
-        controls = controls.child(
-            crate::view::tabs::choices_in(k, "usage-unit", "计量单位")
+        let cost = tr("金额");
+        let tokens = tr("Token");
+        room -= 8.0;
+        let both = tabs::text_width(k, [cost.as_str(), tokens.as_str()].into_iter());
+        if width >= 400.0 && natural + both <= room {
+            room -= both;
+            return tabs::choices_in(k, "usage-unit", "计量单位")
                 .child(choice(
                     h,
                     k,
                     "usage-unit",
                     "usage-unit-cost",
-                    &tr("金额"),
+                    &cost,
                     priced,
                     |s| s.usage.unit = UsageUnit::Cost,
                 ))
@@ -401,36 +399,125 @@ pub(crate) fn ranges<H: Host>(h: &H, k: &Kit) -> Option<El> {
                     k,
                     "usage-unit",
                     "usage-unit-tokens",
-                    &tr("Token"),
+                    &tokens,
                     !priced,
                     |s| s.usage.unit = UsageUnit::Tokens,
-                )),
-        );
-    }
-    let export_label = if s.usage.export_busy {
-        tr("导出中…")
-    } else {
-        tr("导出 CSV")
-    };
-    controls = controls.child(
-        crate::theme::Button::new(export_label)
-            .variant(ButtonVariant::Neutral)
+                ));
+        }
+        let (label, target, next) = if priced {
+            (cost, tokens, UsageUnit::Tokens)
+        } else {
+            (tokens, cost, UsageUnit::Cost)
+        };
+        let measure = |name| {
+            rune::text::measure(name, &[], font(k, 12.0, 600.0), None)
+                .0
+                .ceil()
+        };
+        let text_width = measure(&label).max(measure(&target)) + 16.0;
+        let arrows = room - text_width - 18.0 >= natural - 36.0;
+        let key_width = text_width + if arrows { 18.0 } else { 0.0 };
+        room -= key_width;
+        let name = format!("{} · {}", tr("计量单位"), label);
+        crate::theme::Button::new(label.clone())
+            .variant(ButtonVariant::Ghost)
             .control_size(ControlSize::Small)
-            .disabled(s.usage.export_busy || s.usage.report.is_null())
-            .build(k)
-            .key("usage-export-csv")
-            .on_press(|h: &mut H| {
-                h.on_main(|s| {
-                    if !s.usage.export_busy && !s.usage.report.is_null() {
-                        s.usage.export_busy = true;
-                        let days = s.usage.days;
-                        s.dispatch(Action::ExportUsageCsv { days });
-                    }
-                })
+            .label_with(move |style, ink| {
+                row()
+                    .center_y()
+                    .gap(4.0)
+                    .child(text(label).font(style).color(ink).max_lines(1).truncate())
+                    .children(arrows.then(|| rune::icon(&icons::REPEAT, 14.0).color(ink)))
             })
-            .press_scale(0.96),
+            .build(k)
+            .key("usage-unit")
+            .label(name)
+            .help(target)
+            .px(8.0)
+            .min_h(28.0)
+            .size(key_width, 28.0)
+            .on_press(move |h: &mut H| h.on_main(move |s| s.usage.unit = next))
+    });
+    // At the smallest sizes keep all three dates reachable even with long translations.
+    let compact_dates = natural - room > 48.0;
+    let names = if compact_dates {
+        ["7", "30", &labels[2]]
+    } else {
+        labels.each_ref().map(String::as_str)
+    };
+    let needed = if compact_dates {
+        tabs::text_width(k, names.into_iter())
+    } else {
+        natural
+    };
+    let pad = (12.0 - (needed - room).max(0.0) / (2 * labels.len()) as f32).clamp(3.0, 12.0);
+    let dates = tabs::choices_in(k, "usage-ranges", "时间范围")
+        .min_w(0.0)
+        .shrink()
+        .scroll_x()
+        .children(
+            USAGE_RANGES
+                .into_iter()
+                .zip(names)
+                .map(|((days, name, _), label)| {
+                    let button = choice(
+                        h,
+                        k,
+                        "usage-ranges",
+                        &format!("usage-range-{days}"),
+                        label,
+                        s.usage.days == days,
+                        move |s| s.read_usage_report(days),
+                    )
+                    .px(pad);
+                    if compact_dates && days != 0 {
+                        button.label(tr(name)).help(tr(name))
+                    } else {
+                        button
+                    }
+                }),
+        );
+    let export_label = tr(if s.usage.export_busy {
+        "导出中…"
+    } else {
+        "导出 CSV"
+    });
+    let export = icon_key::icon_key_in(
+        "usage-export-csv",
+        export_label.clone(),
+        &icons::DOWNLOAD,
+        28.0,
+        k,
+        icon_key::Look::default().disabled(s.usage.export_busy || s.usage.report.is_null()),
+        |h: &mut H| {
+            h.on_main(|s| {
+                if !s.usage.export_busy && !s.usage.report.is_null() {
+                    s.usage.export_busy = true;
+                    let days = s.usage.days;
+                    s.dispatch(Action::ExportUsageCsv { days });
+                }
+            })
+        },
+        |base| {
+            let base = base.help(export_label.clone());
+            if h.is_main() {
+                icon_key::say_name(base, export_label)
+            } else {
+                base
+            }
+        },
     );
-    Some(line.child(controls))
+    Some(
+        row()
+            .key("usage-toolbar")
+            .w_full()
+            .py(6.0)
+            .gap(8.0)
+            .center_y()
+            .justify_between()
+            .child(dates)
+            .child(row().gap(8.0).center_y().children(unit).child(export)),
+    )
 }
 
 /// How wide the usage sheet is, in the main window and as the screen edge's card.
@@ -750,14 +837,11 @@ fn figure(row: &Value, priced: bool) -> Option<f64> {
     }
 }
 
-/// The range's total, large, and under it each provider's part of it.
+/// The two sources of a priced total are actual API charges and the equivalent
+/// cost of subscription use. Keep that distinction above the provider rows.
 fn overview(s: &State, priced: bool, currency: &Currency<'_>, k: &Kit, width: f32) -> El {
     let report = &s.usage.report;
     let totals = &report["totals"];
-    let models = report["models"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or_default();
     let count_label = |requests, runs| match (requests, runs) {
         (0, runs) if runs > 0 => t("{0} 次运行", &[&count(runs)]),
         (requests, 0) => t("{0} 次请求", &[&count(requests)]),
@@ -767,103 +851,65 @@ fn overview(s: &State, priced: bool, currency: &Currency<'_>, k: &Kit, width: f3
             t("{0} 次运行", &[&count(runs)])
         ),
     };
-    let show = |value: f64| {
-        if priced {
-            currency.amount(value, 2)
-        } else {
-            compact(value)
-        }
+    let show = |value: Option<f64>| match value {
+        None => "—".to_owned(),
+        Some(value) if priced => currency.amount(value, 2),
+        Some(value) => compact(value),
     };
-    let whole = figure(totals, priced).unwrap_or_default();
-    let mut lines = Vec::new();
-    for (i, (id, name)) in PROVIDERS.iter().enumerate() {
-        let mine: Vec<&Value> = models.iter().filter(|m| m["provider"] == *id).collect();
-        if mine.is_empty() {
-            continue;
-        }
-        let value = mine
-            .iter()
-            .filter_map(|m| figure(m, priced))
-            .reduce(|a, b| a + b);
-        let requests = mine.iter().map(|m| number(m, "requests")).sum();
-        let runs = mine.iter().map(|m| number(m, "runs")).sum();
-        let display = if *id == "antigravity" {
-            let tokens: u64 = mine.iter().map(|m| number(m, "tokens")).sum();
-            format!("{} Token", compact(tokens as f64))
-        } else {
-            value.map_or_else(|| "—".to_owned(), show)
-        };
-        let title = text(*name)
-            .font(font(k, 14.0, 500.0))
-            .color(k.c.text_base)
-            .max_lines(1)
-            .truncate();
-        let count = note(&count_label(requests, runs), k)
-            .min_w(0.0)
-            .max_lines(1)
-            .truncate();
-        let labels = if width < PROVIDERS_BESIDE {
-            col().gap(2.0).child(title).child(count)
-        } else {
-            row()
-                .gap(6.0)
-                .center_y()
-                .child(title)
-                .child(count.grow(1.0))
-        };
-        lines.push(
-            row()
-                .key(format!("usage-provider-{id}"))
-                .w_full()
-                .gap(6.0)
-                .center_y()
-                .child(
-                    el().size(8.0, 8.0)
-                        .radius(crate::theme::radius::PILL)
-                        .fill(provider_color(s, i, k))
-                        .a11y_hidden(),
-                )
-                .child(super::providers::provider_mark(id, k).a11y_hidden())
-                .child(labels.grow(1.0).min_w(0.0))
-                .child(
-                    text(display)
-                        .font(tnum(font(k, 14.0, 600.0)))
-                        .color(k.c.text_base)
-                        .max_lines(1)
-                        .truncate()
-                        .max_w(PROVIDERS_BESIDE.min(width) * 0.5),
-                ),
-        );
-    }
-    let requests = count_label(number(totals, "requests"), number(totals, "runs"));
-    // Bots on a vendor's key are paid by the call: that part apart from a subscription's, which
-    // is only what the same tokens would have cost.
+    let whole = figure(totals, priced);
     let api = &report["api"];
-    let split = (number(api, "requests") > 0 || number(api, "runs") > 0).then(|| {
-        // A model with no price leaves the amount unknown: a dash, never a free $0.
+    let measure = |text: &str, style| rune::text::measure(text, &[], style, None).0.ceil();
+    let mut summary = col().key("usage-summary").w_full().gap(8.0);
+    if number(api, "requests") > 0 || number(api, "runs") > 0 {
         let paid = figure(api, priced);
-        let plan = paid.map(|paid| (whole - paid).max(0.0));
-        let (api_ink, plan_ink) = (k.c.text_accent, k.c.text_accent.alpha(0.3));
-        let part = |key: &str, label: &str, value: Option<f64>, ink: Color| {
-            row()
-                .key(key)
-                .gap(6.0)
-                .center_y()
-                .child(
-                    el().size(8.0, 8.0)
-                        .radius(crate::theme::radius::PILL)
-                        .fill(ink)
-                        .a11y_hidden(),
-                )
-                .child(note(&tr(label), k))
-                .child(
-                    text(value.map_or_else(|| "—".to_owned(), show))
-                        .font(tnum(font(k, 14.0, 600.0)))
-                        .color(k.c.text_base),
-                )
+        let plan = whole.zip(paid).map(|(total, paid)| (total - paid).max(0.0));
+        let labels = if priced {
+            [tr("API 实际花费"), tr("订阅折算")]
+        } else {
+            ["API".into(), tr("订阅")]
         };
-        let mut split = col().w_full().gap(8.0);
-        // Use each part's share so small totals fill the available width too.
+        let values = [show(paid), show(plan)];
+        let amount = tnum(font(k, 20.0, 600.0));
+        let fits = labels
+            .iter()
+            .zip(&values)
+            .map(|(label, value)| measure(label, font(k, 12.0, 400.0)).max(measure(value, amount)))
+            .sum::<f32>()
+            + 16.0
+            <= width;
+        let mut parts = if fits {
+            row().justify_between().gap(16.0)
+        } else {
+            col().gap(4.0)
+        };
+        for (i, key) in ["usage-api", "usage-plan"].into_iter().enumerate() {
+            let mut part = if fits {
+                let stack = col().gap(2.0);
+                if i == 0 { stack } else { stack.items_end() }
+            } else {
+                row().w_full().center_y().gap(8.0).flex_wrap()
+            };
+            let label = note(&labels[i], k);
+            part = part.child(if fits {
+                label
+            } else {
+                label.grow(1.0).min_w(0.0)
+            });
+            parts = parts.child(
+                part.key(key).child(
+                    text(&values[i])
+                        .font(if fits {
+                            amount
+                        } else {
+                            tnum(font(k, 14.0, 600.0))
+                        })
+                        .color(k.c.text_base)
+                        .max_w(width)
+                        .wrap_anywhere(),
+                ),
+            );
+        }
+        summary = summary.child(parts.w_full());
         if let (Some(paid), Some(plan)) = (paid, plan)
             && let total = paid + plan
             && total > 0.0
@@ -872,107 +918,189 @@ fn overview(s: &State, priced: bool, currency: &Currency<'_>, k: &Kit, width: f3
                 el().key(key)
                     .w(0.0)
                     .grow((value / total) as f32)
-                    .h(6.0)
+                    .h(3.0)
                     .radius(crate::theme::radius::PILL)
                     .fill(ink)
             };
-            split = split.child(
+            summary = summary.child(
                 row()
                     .key("usage-split")
                     .w_full()
-                    .max_w(PROVIDERS_BESIDE + 120.0)
                     .gap(2.0)
                     .a11y_hidden()
-                    .children((paid > 0.0).then(|| share("usage-split-api", paid, api_ink)))
-                    .children((plan > 0.0).then(|| share("usage-split-plan", plan, plan_ink))),
+                    .children((paid > 0.0).then(|| share("usage-split-api", paid, k.c.text_accent)))
+                    .children(
+                        (plan > 0.0)
+                            .then(|| share("usage-split-plan", plan, k.c.text_accent.alpha(0.24))),
+                    ),
             );
         }
-        // Whose keys the paid part went to. A vendor's models the price list does not have are
-        // missing from its amount, which says how many tokens that leaves out.
-        let vendors = report.list("vendors").iter();
-        let vendors = vendors.enumerate().map(|(i, vendor)| -> El {
-            let unpriced = number(vendor, "unpriced");
-            row()
-                .key(format!("usage-vendor-{i}"))
-                .gap(6.0)
-                .center_y()
-                .flex_wrap()
-                .child(note(&vendor_name(report, &vendor["vendor"]), k))
-                .child(
-                    text(figure(vendor, priced).map_or_else(|| "—".to_owned(), show))
-                        .font(tnum(font(k, 12.0, 500.0)))
-                        .color(k.c.text_base),
-                )
-                .children(
-                    (priced && unpriced > 0)
-                        .then(|| note(&t("{0} Token 未计价", &[&compact(unpriced as f64)]), k)),
-                )
-        });
-        let vendors: Vec<El> = vendors.collect();
-        split
-            .child(
-                row()
-                    .gap(16.0)
-                    .flex_wrap()
-                    .child(part("usage-api", "API 实际花费", paid, api_ink))
-                    .child(part("usage-plan", "订阅折算", plan, plan_ink)),
-            )
-            .children((!vendors.is_empty()).then(|| {
+        // A key vendor can differ from the CLI which made the request.
+        let vendors = report.list("vendors");
+        if !vendors.is_empty() {
+            let vendors = vendors.iter().enumerate().map(|(i, vendor)| {
+                let unpriced = number(vendor, "unpriced");
+                col()
+                    .key(format!("usage-vendor-{i}"))
+                    .w_full()
+                    .gap(2.0)
+                    .child(
+                        row()
+                            .w_full()
+                            .center_y()
+                            .gap(8.0)
+                            .child(
+                                note(&vendor_name(report, &vendor["vendor"]), k)
+                                    .grow(1.0)
+                                    .min_w(0.0),
+                            )
+                            .child(
+                                text(show(figure(vendor, priced)))
+                                    .font(tnum(font(k, 12.0, 500.0)))
+                                    .color(k.c.text_base)
+                                    .max_w(width * 0.5)
+                                    .wrap_anywhere(),
+                            ),
+                    )
+                    .children(
+                        (priced && unpriced > 0)
+                            .then(|| note(&t("{0} Token 未计价", &[&compact(unpriced as f64)]), k)),
+                    )
+            });
+            summary = summary.child(
                 col()
                     .key("usage-vendors")
+                    .w_full()
                     .gap(4.0)
-                    .pl(14.0)
-                    .children(vendors)
-            }))
-    });
-    // The total with its count of requests beside it, and unpriced token disclosure when priced.
-    let unpriced = if priced { unpriced_tokens(report) } else { 0 };
-    let unpriced_note = (unpriced > 0).then(|| {
-        note(&t("另含 {0} 未计价 Token", &[&compact(unpriced as f64)]), k)
-            .key("usage-unpriced-note")
-            .mt(4.0)
-    });
-    let total = col()
-        .min_w(0.0)
-        .child(
-            row()
-                .gap(10.0)
-                .items_end()
-                .flex_wrap()
-                .child(
-                    text(show(whole))
-                        .font(tnum(font(
-                            k,
-                            if width < PROVIDERS_BESIDE { 20.0 } else { 32.0 },
-                            600.0,
-                        )))
-                        .color(k.c.text_base)
-                        .shrink()
-                        .max_lines(1)
-                        .truncate(),
-                )
-                .child(note(&requests, k).pb(6.0)),
-        )
-        .children(unpriced_note)
-        .children(split.map(|split| split.mt(12.0)));
-    // Each provider beside the total, or under it where the page is a phone's.
-    let providers = col().gap(8.0).children(lines);
-    if width >= PROVIDERS_BESIDE + 160.0 {
-        row()
-            .key("usage-summary")
-            .w_full()
-            .gap(16.0)
-            .center_y()
-            .child(total.grow(1.0))
-            .child(providers.w(PROVIDERS_BESIDE))
-    } else {
-        col()
-            .key("usage-summary")
-            .w_full()
-            .gap(12.0)
-            .child(total)
-            .child(providers.w_full())
+                    .children(vendors),
+            );
+        }
     }
+    let mut entries = Vec::new();
+    for (id, name) in PROVIDERS {
+        let rows: Vec<_> = report
+            .list("models")
+            .iter()
+            .filter(|m| m["provider"] == id)
+            .collect();
+        if rows.is_empty() {
+            continue;
+        }
+        let requests = rows.iter().map(|m| number(m, "requests")).sum();
+        let runs = rows.iter().map(|m| number(m, "runs")).sum();
+        let value = if id == "antigravity" {
+            let tokens: u64 = rows.iter().map(|m| number(m, "tokens")).sum();
+            format!("{} Token", compact(tokens as f64))
+        } else {
+            show(
+                rows.iter()
+                    .filter_map(|m| figure(m, priced))
+                    .reduce(|a, b| a + b),
+            )
+        };
+        entries.push((
+            Some(id),
+            name.to_owned(),
+            count_label(requests, runs),
+            value,
+        ));
+    }
+    entries.push((
+        None,
+        tr(if priced { "合计" } else { "Token 合计" }),
+        count_label(number(totals, "requests"), number(totals, "runs")),
+        show(whole),
+    ));
+    // Give the figures a common right edge even when a provider has no price.
+    // Move counts under their labels as a group when any translation needs the room.
+    let value_font = tnum(font(k, 14.0, 600.0));
+    let count_font = tnum(font(k, 12.0, 400.0));
+    let name_font = font(k, 13.0, 500.0);
+    let mut amount_width = (width * 0.22).min(120.0);
+    let mut label_width: f32 = 0.0;
+    for (id, name, count, value) in &entries {
+        amount_width = amount_width.max(measure(value, value_font));
+        let mark = if id.is_some() { 24.0 } else { 0.0 };
+        label_width = label_width.max(mark + measure(name, name_font) + measure(count, count_font));
+    }
+    let compact_rows = amount_width + label_width + 24.0 > width;
+    let amount_width = amount_width.min(width * 0.5);
+    let unpriced = if priced { unpriced_tokens(report) } else { 0 };
+    let mut lines = Vec::new();
+    for (id, name, count, value) in entries {
+        let key = id.map_or_else(
+            || "usage-total".to_owned(),
+            |id| format!("usage-provider-{id}"),
+        );
+        let mut extra = (id.is_none() && unpriced > 0)
+            .then(|| t("另含 {0} 未计价 Token", &[&compact(unpriced as f64)]));
+        let inline = !compact_rows
+            && extra.as_ref().is_some_and(|hint| {
+                measure(&name, name_font)
+                    + measure(hint, count_font)
+                    + measure(&count, count_font)
+                    + amount_width
+                    + 32.0
+                    <= width
+            });
+        let hint = |line: String| note(&line, k).key("usage-unpriced-note");
+        let title = text(name)
+            .font(if id.is_some() {
+                name_font
+            } else {
+                font(k, 13.0, 600.0)
+            })
+            .color(k.c.text_base)
+            .min_w(0.0)
+            .shrink()
+            .max_lines(1)
+            .truncate();
+        let count = text(count)
+            .key(format!("{key}-count"))
+            .font(count_font)
+            .color(k.c.text_muted)
+            .wrap_anywhere();
+        let labels = if compact_rows {
+            col().gap(2.0).child(title).child(count)
+        } else {
+            let mut label = row().center_y().gap(8.0).child(title);
+            if inline {
+                label = label.children(extra.take().map(hint));
+            }
+            row()
+                .center_y()
+                .gap(8.0)
+                .child(label.grow(1.0).min_w(0.0))
+                .child(count)
+        };
+        let value = text(value)
+            .key(format!("{key}-value"))
+            .font(if id.is_none() {
+                value_font
+            } else {
+                tnum(font(k, 13.0, 500.0))
+            })
+            .color(k.c.text_base)
+            .max_w(amount_width)
+            .wrap_anywhere();
+        let line = row()
+            .w_full()
+            .min_h(32.0)
+            .py(4.0)
+            .gap(8.0)
+            .center_y()
+            .children(id.map(|id| super::providers::provider_mark(id, k).a11y_hidden()))
+            .child(labels.grow(1.0).min_w(0.0))
+            .child(row().w(amount_width).justify_end().child(value));
+        lines.push(
+            col()
+                .key(key)
+                .w_full()
+                .child(line)
+                .children(extra.map(hint)),
+        );
+    }
+    summary.child(super::list_rows(k, col().w_full(), lines))
 }
 
 /// What the vendor of a line paid on a key is called: its name where the report has one, else
@@ -987,9 +1115,6 @@ fn vendor_name(report: &Value, vendor: &Value) -> String {
         .and_then(|row| row["name"].as_str())
         .map_or_else(|| tr("已删除的供应商"), str::to_owned)
 }
-
-/// How wide the providers' lines are beside the total.
-const PROVIDERS_BESIDE: f32 = 240.0;
 
 /// The range's tokens as the cache saw them, and what reading from it saved.
 fn tokens(totals: &Value, priced: bool, currency: &Currency<'_>, k: &Kit) -> El {
@@ -2493,7 +2618,10 @@ fn chart<H: Host>(
 ) -> El {
     let s = h.usage_state();
     let colors: [Color; N] = std::array::from_fn(|i| provider_color(s, i, k));
-    let shown = shown(&s.usage.report);
+    // Unpriced models stay in the statement, but have no segment in a cost chart.
+    let shown: Vec<_> = (0..N)
+        .filter(|&i| rows.iter().any(|row| row.values[i] > 0.0))
+        .collect();
     let short = |value: f64| {
         if priced {
             currency.brief(value)
@@ -2643,11 +2771,16 @@ fn chart<H: Host>(
                 .a11y_hidden(),
         );
     }
-    let legend = row().gap(10.0).min_w(0.0).flex_wrap().children(
-        shown
-            .iter()
-            .map(|&i| series_label(PROVIDERS[i].1, colors[i], k)),
-    );
+    let legend = row()
+        .key("usage-chart-legend")
+        .gap(10.0)
+        .min_w(0.0)
+        .flex_wrap()
+        .children(
+            shown
+                .iter()
+                .map(|&i| series_label(PROVIDERS[i].1, colors[i], k)),
+        );
     col()
         .key("usage-chart")
         .w_full()

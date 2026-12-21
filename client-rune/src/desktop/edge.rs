@@ -1,7 +1,7 @@
 //! The usage bar hugs the right screen edge and shows each CLI limit as a ring.
 //! Only Flow on macOS uses system glass. Hover to reveal limits, drag vertically
 //! to reposition or inward to detach. Click for the report or double-click for the app.
-use crate::model::State;
+use crate::model::{State, USAGE_STORAGE};
 use crate::view::island_dock::{PREVIEW_DWELL, TAB_DWELL};
 use rune::{App, AppHandle, Cx, El, Shape, canvas, col, row, text};
 use serde_json::Value;
@@ -153,9 +153,36 @@ struct Shown {
     active_bar: Option<usize>,
     wide: bool,
     export_busy: bool,
+    storage: Option<StoragePage>,
     boot: Value,
     bots: Vec<Value>,
     computer: Option<String>,
+}
+
+/// An open storage page with no report yet is loading, not an empty disk.
+#[derive(Clone, PartialEq)]
+struct StoragePage {
+    report: Option<Value>,
+    error: Option<String>,
+}
+
+fn storage_page(state: &State) -> Option<StoragePage> {
+    (state.usage.edge && state.usage.storage && crate::view::panels::usage::storage_shown(state))
+        .then(|| StoragePage {
+            report: state.panel_cache.get(USAGE_STORAGE).cloned(),
+            error: state.usage.storage_error.clone(),
+        })
+}
+
+fn apply_storage(view: &mut State, page: Option<StoragePage>) {
+    view.usage.storage = page.is_some();
+    view.panel_cache.remove(USAGE_STORAGE);
+    view.usage.storage_error = page.and_then(|page| {
+        if let Some(report) = page.report {
+            view.panel_cache.insert(USAGE_STORAGE.into(), report);
+        }
+        page.error
+    });
 }
 
 pub(crate) struct Bar {
@@ -507,6 +534,7 @@ impl Bar {
                 active_bar: state.usage.active_bar,
                 wide: state.usage.wide,
                 export_busy: state.usage.export_busy,
+                storage: storage_page(state),
                 boot: Value::Null,
                 bots: Vec::new(),
                 computer,
@@ -587,6 +615,7 @@ impl Bar {
                     view.usage.active_bar = shown.active_bar;
                     view.usage.wide = shown.wide;
                     view.usage.export_busy = shown.export_busy;
+                    apply_storage(view, shown.storage);
                     view.boot = shown.boot;
                     view.bots = shown.bots;
                     edge.set_rings(shown.rings, bottom_margin);
@@ -1218,9 +1247,13 @@ fn usage_page(edge: &Edge, k: &rune_kit::Kit, width: f32) -> El {
             text(crate::theme::tr("用量"))
                 .font(crate::theme::title_font(&edge.view, k))
                 .color(k.c.text_base)
-                .grow(1.0),
+                .grow(1.0)
+                .min_w(0.0)
+                .max_lines(1)
+                .truncate(),
         )
-        .children(usage::scan_status(&edge.view, k))
+        .children(usage::scan_status(&edge.view, k, width < usage::SHEET))
+        .children(usage::page_tabs(edge, k, width))
         .child({
             let (label, glyph) = usage::wide_key(&edge.view);
             crate::view::icon_key::icon_key_in(
@@ -1247,7 +1280,7 @@ fn usage_page(edge: &Edge, k: &rune_kit::Kit, width: f32) -> El {
     col()
         .w_full()
         .child(header)
-        .children(usage::ranges(edge, k))
+        .children(usage::ranges(edge, k, width - 40.0).map(|line| line.px(20.0)))
         .child(
             col()
                 .w_full()
@@ -1272,7 +1305,7 @@ fn usage_card(edge: &Edge, k: &rune_kit::Kit, w: f32, opacity: f32) -> El {
         genmubot_client_core::i18n::locale(),
     );
     let page = rune::memo("usage-edge-page", version, || usage_page(edge, k, width));
-    let card = crate::view::parts::scrollbar(
+    let card = crate::view::parts::bare_scrollbar(
         k,
         col()
             .key("usage-edge-card")

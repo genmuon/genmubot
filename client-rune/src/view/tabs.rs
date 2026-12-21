@@ -215,7 +215,7 @@ pub(in crate::view) fn compact(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn tab<S: 'static>(
+pub(in crate::view) fn tab<S: 'static>(
     k: &Kit,
     strip: &str,
     key: &str,

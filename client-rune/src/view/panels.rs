@@ -1053,32 +1053,24 @@ pub fn panel(s: &State, k: &Kit, width: f32) -> El {
             },
         )
     };
-    header = header.child(
-        text(page_title)
-            .font(crate::theme::title_font(s, k))
-            .color(k.c.text_base)
-            .grow(1.0),
-    );
-    if page == "usage"
-        && let Some(status) = usage::scan_status(s, k)
-    {
-        header = header.child(status);
-    }
+    let title = text(page_title)
+        .font(crate::theme::title_font(s, k))
+        .color(k.c.text_base)
+        .grow(1.0);
     let usage_sheet = if mobile {
         viewport
     } else {
         (viewport - 40.0).min(usage::sheet(s))
     };
-    // The sheet's pages stand in the title row; under 500pt, on a row of their own under it.
-    let usage_tabs = (page == "usage")
-        .then(|| usage::page_tabs(s, k, usage_sheet < 520.0))
-        .flatten();
-    let (usage_tabs, usage_tabs_under) = if usage_sheet >= 500.0 {
-        (usage_tabs, None)
+    header = if page == "usage" {
+        let compact = usage_sheet < usage::SHEET;
+        header
+            .child(title.min_w(0.0).max_lines(1).truncate())
+            .children(usage::scan_status(s, k, compact))
+            .children(usage::page_tabs(s, k, usage_sheet))
     } else {
-        (None, usage_tabs)
+        header.child(title)
     };
-    header = header.children(usage_tabs);
     // A window with room past the narrow sheet can widen it; a phone's is the screen already.
     if page == "usage" && !mobile && width / crate::theme::zoom(s) - 40.0 > usage::SHEET + 40.0 {
         let (label, glyph) = usage::wide_key(s);
@@ -1116,6 +1108,7 @@ pub fn panel(s: &State, k: &Kit, width: f32) -> El {
         close,
     ));
     let body_inset = if mobile { 12.0 } else { 20.0 };
+    let usage_width = (usage_sheet - 2.0 * body_inset).max(1.0);
     let content = match page {
         "account" => s.hooks.navigation().account_page(s, k),
         OWNED_TEAMS_PAGE => s.hooks.navigation().team_cards_page(s, k, mobile),
@@ -1128,11 +1121,7 @@ pub fn panel(s: &State, k: &Kit, width: f32) -> El {
         "providers" => providers(s, k, mobile),
         vault::PERSONAL_PAGE => vault::personal_page(s, k),
         // Less .panel-body's padding on both sides.
-        "usage" => usage::panel(
-            s,
-            k,
-            (usage_sheet - if mobile { 24.0 } else { 40.0 }).max(1.0),
-        ),
+        "usage" => usage::panel(s, k, usage_width),
         "about" => about(s, k),
         super::conversation::READINESS_PANEL => s
             .bots
@@ -1156,21 +1145,13 @@ pub fn panel(s: &State, k: &Kit, width: f32) -> El {
         .min_w(0.0)
         .min_h(0.0)
         .child(header)
-        .children(usage_tabs_under.map(|tabs| {
-            row()
-                .w_full()
-                .px(20.0)
-                .pb(4.0)
-                .justify_end()
-                .child(tabs.shrink())
-        }))
         .children(
             (page != "usage" || s.usage.error.as_deref() != s.error.as_deref())
                 .then(|| page_alert(s, k, if mobile { 12.0 } else { 20.0 }))
                 .flatten(),
         );
     let page_content = if page == "usage" {
-        page_content.children(usage::ranges(s, k))
+        page_content.children(usage::ranges(s, k, usage_width).map(|line| line.px(body_inset)))
     } else {
         page_content
     };

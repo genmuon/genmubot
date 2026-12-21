@@ -2280,7 +2280,7 @@ fn sample_usage(s: &mut State) {
         })
         .collect();
     s.usage.report = json!({"days":30,"priced":true,
-        "totals":{"requests":412,"tokens":5_830_000,"input":3_100_000,"cached":2_200_000,"cache_write":310_000,"output":220_000,"cost":61.4,
+        "totals":{"requests":450,"tokens":6_370_000,"input":3_640_000,"cached":2_200_000,"cache_write":310_000,"output":220_000,"cost":61.4,
                   "costs":{"input":15.5,"cache_read":4.4,"cache_write":7.75,"output":33.75},"saved":39.6},
         "api":{"requests":152,"tokens":2_130_000,"cost":23.2},
         "daily":daily,

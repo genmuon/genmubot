@@ -170,7 +170,8 @@ pub(in crate::view) fn widget(s: &State, k: &Kit, [width, _]: [f32; 2]) -> El {
                 .min_w(0.)
                 .truncate(),
         )
-        .children(page_tabs(s, k, width < 440.));
+        .children(scan_status(s, k, true))
+        .children(page_tabs(s, k, width));
     let header = if island_dock::detached(s, USAGE) {
         header.children(island_dock::desktop_keys(k, USAGE, "usage-minimize", 28.))
     } else {
@@ -193,7 +194,7 @@ pub(in crate::view) fn widget(s: &State, k: &Kit, [width, _]: [f32; 2]) -> El {
     };
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let (board, computer) = (limits_board(s), None);
-    let controls = ranges(s, k).map(|line| line.px(0.).py(0.).children(scan_status(s, k)));
+    let controls = ranges(s, k, inner).map(|line| line.py(0.));
     let scroll = col()
         .key("usage-widget-scroll")
         .w_full()
