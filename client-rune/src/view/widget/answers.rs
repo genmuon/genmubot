@@ -629,6 +629,10 @@ pub(in crate::view) fn recent_pin_key(
                 return;
             }
             if new.as_ref().is_none_or(|p| pin_card(s, p)) {
+                if s.panel.as_deref() == Some(crate::view::conversation::THREAD_MENU) {
+                    crate::view::panels::close(s);
+                }
+                crate::view::chat_side::close_overlay(s);
                 island_dock::show(s, &target);
             }
         },

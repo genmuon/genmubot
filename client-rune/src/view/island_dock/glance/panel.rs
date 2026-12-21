@@ -324,7 +324,7 @@ fn card(
         .children(return_origin(s, b.id, true))
 }
 
-fn stack(s: &State, k: &Kit, kind: &str, max: f32) -> Option<El> {
+fn stack(s: &State, k: &Kit, kind: &str, max: f32, above: bool) -> Option<(El, f32)> {
     let members = links::members(s, kind);
     let first = members.first()?.id.to_owned();
     let mut list = col().min_h(0.0).w_full().scroll(ScrollSpec {
@@ -398,38 +398,73 @@ fn stack(s: &State, k: &Kit, kind: &str, max: f32) -> Option<El> {
     })
     .min_w(0.)
     .shrink();
-    Some(
-        theme::surface(
-            col()
-                .key("glance-chooser")
-                .clip_rounded(radius::LG)
-                .w_full()
-                .max_h(max)
-                .padding(PAD)
-                .gap(4.0)
-                .child(list)
-                .child(
-                    row()
-                        .center_y()
-                        .gap(PAD)
-                        .child(split)
-                        .child(el().grow(1.0))
-                        .child(control(
-                            "glance-dismiss-stack".into(),
-                            tr("关闭"),
-                            &icons::X,
-                            k,
-                            |s| {
-                                s.island_dock.glance.dismiss();
-                            },
-                        )),
-                ),
-            s,
+    let height = members.len() as f32 * 45.0 + 56.0;
+    let dismiss = || {
+        control(
+            "glance-dismiss-stack".into(),
+            tr("关闭"),
+            &icons::X,
             k,
-            132,
+            |s| s.island_dock.glance.dismiss(),
         )
-        .transition(Transition::none()),
-    )
+    };
+    let body = col()
+        .w_full()
+        .min_h(0.)
+        .padding(PAD)
+        .gap(4.0)
+        .child(list)
+        .child(
+            row()
+                .center_y()
+                .gap(PAD)
+                .child(split)
+                .child(el().grow(1.0))
+                .children(narrow(s).then(dismiss)),
+        );
+    let chooser = col()
+        .key("glance-chooser")
+        .clip_rounded(radius::LG)
+        .w_full()
+        .min_h(0.)
+        .transition(Transition::none());
+    if narrow(s) {
+        return Some((
+            theme::surface(chooser.max_h(max).child(body), s, k, 132),
+            height.min(max),
+        ));
+    }
+    // Keep the original caption under the pointer, including on an upward reveal.
+    let hover = !s.island_dock.glance.held;
+    let caption = row()
+        .key("glance-stack-caption")
+        .h(STEP)
+        .center_y()
+        .pl(LABEL_PAD)
+        .pr(PAD)
+        .gap(PAD)
+        .child(
+            text(members[0].name.clone())
+                .min_w(0.)
+                .grow(1.)
+                .truncate()
+                .color(k.c.text_base)
+                .font(font(k, 12., 500.)),
+        )
+        .child(reveal(s, hover, dismiss()));
+    let list = col()
+        .grow(1.)
+        .min_h(0.)
+        .children((!above).then(|| theme::hairline(k)))
+        .child(body.grow(1.))
+        .children(above.then(|| theme::hairline(k)));
+    let list = reveal(s, hover, list);
+    let pane = chooser.grow(1.).children(if above {
+        [list, caption]
+    } else {
+        [caption, list]
+    });
+    Some((pane, (height + STEP).min(max)))
 }
 
 fn visible(s: &State) -> bool {
@@ -441,11 +476,7 @@ fn visible(s: &State) -> bool {
 }
 
 fn content(s: &State, k: &Kit, max: f32, above: bool) -> Option<(El, f32)> {
-    let head = if !narrow(s) && s.island_dock.glance.stack.is_none() {
-        STEP
-    } else {
-        HEAD
-    };
+    let head = if !narrow(s) { STEP } else { HEAD };
     if max <= head {
         return None;
     }
@@ -462,9 +493,9 @@ fn content(s: &State, k: &Kit, max: f32, above: bool) -> Option<(El, f32)> {
             }
         });
     let h = if let Some(kind) = &g.stack {
-        let chooser = stack(s, k, kind, max)?;
+        let (chooser, height) = stack(s, k, kind, max, above)?;
         pane = pane.child(chooser);
-        (links::members(s, kind).len() as f32 * 45.0 + 56.0).min(max)
+        height
     } else {
         let front = current(s)?;
         let b = links::entry(s, front)?;
@@ -522,7 +553,6 @@ pub(in crate::view) fn drag_chip(s: &State, k: &Kit) -> Option<El> {
 
 pub(in crate::view) fn overlay(s: &State, k: &Kit) -> Vec<El> {
     let dock = &s.island_dock;
-    let g = &dock.glance;
     let space = dock.space.get();
     let mobile = space.narrow;
     let mut layers = Vec::new();
@@ -570,44 +600,42 @@ pub(in crate::view) fn overlay(s: &State, k: &Kit) -> Vec<El> {
             && let Some((pane, height)) = content(s, k, room, above)
         {
             let origin = if above { y + STEP - height } else { y };
-            if g.stack.is_none() {
-                // Continue the tab's lens behind the list. It stays outside the rail's
-                // scroll clip so the last visible bookmark can open a full preview.
-                let overlap = if theme::uses_glass(s) {
-                    TAB_OVERLAP
-                } else {
-                    0.
-                };
-                // Keep the closing lens separate from its rows. Another tab
-                // can take over the lens without leaving text over the chat.
-                let exit = if s.motion.reduced_motion() {
-                    Transition::none()
-                } else if overlap > 0. {
-                    let anchor = rune::Vec2::new(0., if above { 1. } else { 0. });
-                    Transition::scale_anchor(0.5, anchor)
-                        .allow_small_scale()
-                        .combined(Transition::offset(-0.5 * w * theme::zoom(s), 0.))
-                } else {
-                    Transition::opacity()
-                };
-                let glass = el()
-                    .key("glance-extension")
-                    .absolute(left - overlap, origin)
-                    .size(w + overlap, height)
-                    .radius(radius::LG)
-                    .fill(theme::sheet(s, k))
-                    .mark(crate::liquid::BOOKMARK_TAB)
-                    .matched("island-shelf-tab")
-                    .matched_in_place()
-                    .matched_motion(FLOW)
-                    .transition(Transition::asymmetric(Transition::none(), exit))
-                    .transition_motion(
-                        rune::Anim::INSTANT,
-                        rune::Curve::tween(0.18, rune::Easing::EASE_OUT),
-                    )
-                    .inert();
-                layers.push(glass);
-            }
+            // Continue the tab's lens behind the list. It stays outside the rail's
+            // scroll clip so the last visible bookmark can open a full preview.
+            let overlap = if theme::uses_glass(s) {
+                TAB_OVERLAP
+            } else {
+                0.
+            };
+            // Keep the closing lens separate from its rows. Another tab
+            // can take over the lens without leaving text over the chat.
+            let exit = if s.motion.reduced_motion() {
+                Transition::none()
+            } else if overlap > 0. {
+                let anchor = rune::Vec2::new(0., if above { 1. } else { 0. });
+                Transition::scale_anchor(0.5, anchor)
+                    .allow_small_scale()
+                    .combined(Transition::offset(-0.5 * w * theme::zoom(s), 0.))
+            } else {
+                Transition::opacity()
+            };
+            let glass = el()
+                .key("glance-extension")
+                .absolute(left - overlap, origin)
+                .size(w + overlap, height)
+                .radius(radius::LG)
+                .fill(theme::sheet(s, k))
+                .mark(crate::liquid::BOOKMARK_TAB)
+                .matched("island-shelf-tab")
+                .matched_in_place()
+                .matched_motion(FLOW)
+                .transition(Transition::asymmetric(Transition::none(), exit))
+                .transition_motion(
+                    rune::Anim::INSTANT,
+                    rune::Curve::tween(0.18, rune::Easing::EASE_OUT),
+                )
+                .inert();
+            layers.push(glass);
             layers.push(pane.absolute(left, origin).w(w).instant_entrances());
         }
         return layers;

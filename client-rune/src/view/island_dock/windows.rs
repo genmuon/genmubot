@@ -817,15 +817,6 @@ fn relative_point(p: WindowPlacement, point: (f32, f32), zoom: f32) -> Option<[f
 /// A record leaving a separate window must land in the actual workbench, not at
 /// the same local coordinates on the display underneath the source card.
 pub fn workbench_point(s: &State, drag: &rune::Drag, tx: &Tx) -> Option<[f32; 2]> {
-    workbench_point_with(s, drag, tx, crate::desktop::main_placement)
-}
-
-pub(in crate::view) fn workbench_point_with(
-    s: &State,
-    drag: &rune::Drag,
-    tx: &Tx,
-    main: impl FnOnce() -> Option<WindowPlacement>,
-) -> Option<[f32; 2]> {
     let Some(key) = tx.window_key().filter(|key| *key != "main") else {
         return Some(super::super::chat_drop::pointer(s, drag));
     };
@@ -833,11 +824,42 @@ pub(in crate::view) fn workbench_point_with(
         .popouts
         .window(key)
         .or_else(|| s.island_dock.by_key(key))?;
-    let point = desktop_point(drag.screen_point()?, tx.scale());
+    let screen = drag.screen_point()?;
+    let point = desktop_point(screen, tx.scale());
     if inside(source.placement()?, point) {
         return None;
     }
-    relative_point(main()?, point, crate::theme::zoom(s))
+    let main = crate::desktop::main_window()?;
+    let frame = main.placement()?;
+    #[cfg(any(target_os = "macos", windows))]
+    let exposed = |local| crate::desktop::receives_drop(&main, local, screen);
+    // Without a native z-order query, reject ambiguous points inside a sibling.
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let exposed = |_| {
+        !s.island_dock
+            .windows
+            .values()
+            .filter_map(|w| w.handle.as_ref())
+            .chain(s.popouts.open_windows())
+            .any(|w| {
+                w.key() != key
+                    && !w.is_closed()
+                    && !w.is_concealed()
+                    && w.is_minimized() != Some(true)
+                    && w.placement().is_some_and(|p| inside(p, point))
+            })
+    };
+    drop_point(frame, point, crate::theme::zoom(s), exposed)
+}
+
+fn drop_point(
+    frame: WindowPlacement,
+    point: (f32, f32),
+    zoom: f32,
+    exposed: impl FnOnce([f32; 2]) -> bool,
+) -> Option<[f32; 2]> {
+    let local = relative_point(frame, point, 1.)?;
+    exposed(local).then(|| local.map(|v| v / zoom))
 }
 
 fn move_window(w: &rune::WindowHandle, x: f32, y: f32) {
@@ -1240,6 +1262,24 @@ mod tests {
         assert_eq!(point((-1350, 600)), Some([100., 200.]));
         assert_eq!(point((-1601, 600)), None);
         assert_eq!(point((0, 600)), None);
+    }
+
+    #[test]
+    fn a_sibling_over_the_chat_blocks_the_drop_only_where_it_covers_the_workbench() {
+        let main = WindowPlacement {
+            content_position: (-1600, 100),
+            content_size: (1600, 1200),
+            scale: 2.,
+            ..Default::default()
+        };
+        let drop_at = |xy| {
+            drop_point(main, desktop_point(xy, 2.), 1.25, |[x, y]| {
+                !(100.0..200.0).contains(&x) || !(200.0..300.0).contains(&y)
+            })
+        };
+        assert_eq!(drop_at((-1350, 600)), None);
+        assert_eq!(drop_at((-1200, 600)), Some([160., 200.]));
+        assert_eq!(drop_at((0, 600)), None);
     }
 
     #[test]

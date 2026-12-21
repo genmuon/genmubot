@@ -389,7 +389,13 @@ fn hovering_a_stacked_bookmark_opens_and_dismisses_the_chooser_unless_clicked() 
     assert!(!rt.state.island_dock.glance.held);
     let [chooser_x, _, _, _] = rect(&rt, "glance-chooser");
     assert!((chooser_x - (rail_x + rail_w)).abs() < 0.5);
+    let [_, tab_y, _, tab_h] = rect(&rt, INBOX);
+    let [_, title_y, _, title_h] = rect(&rt, "glance-stack-caption");
+    assert!((title_y - tab_y).abs() < 0.5 && (tab_h - title_h).abs() < 0.5);
+    let [_, glass_y, _, glass_h] = rect(&rt, "glance-extension");
+    assert!((glass_y - title_y).abs() < 0.5 && glass_h > title_h);
     let (mx, my) = rt.find(&format!("glance-member-{MAIL}")).unwrap();
+    assert!(my > title_y + title_h);
     travel(&mut rt, mx, my);
     assert_eq!(rt.state.island_dock.glance.stack.as_deref(), Some("mail"));
     travel(&mut rt, 940., 420.);
@@ -992,7 +998,50 @@ fn link_bookmarks_reorder_on_the_rail_and_pinned_reply_cards_preview_live_rows()
     assert!(rt.find("glance-more-reply-spend").is_none());
     assert!(rt.find("glance-row-reply-spend-0").is_some());
     assert!(rt.find("glance-row-reply-spend-1").is_some());
-    click(&mut rt, "glance-add-reply-spend-1");
+    for i in [0, 1] {
+        click(&mut rt, &format!("glance-add-reply-spend-{i}"));
+        settle(&mut rt);
+    }
+    let reply = rt.state.selected_references().reply.unwrap();
+    let daily = reply.card.as_deref().unwrap();
+    assert_eq!(daily.title, "Per day");
+    assert!(daily.meta.starts_with('5') && daily.meta.ends_with(" · Extra spend"));
+    assert_eq!(reply.name.as_deref(), Some("Extra spend"));
+    assert!(reply.text.contains("Per day: 5"));
+    assert_eq!(reply.sources.len(), 1);
+    let total = &reply.sources[0];
+    assert_eq!(total.card.title, "Total");
+    assert_eq!(total.card.meta, "150 USD · Extra spend");
+    assert_eq!(total.name, "Extra spend");
+    assert!(total.text.contains("Total: 150 USD"));
+    assert_eq!(
+        crate::composition::MessageReply::from_value(&reply.value()).unwrap(),
+        reply
+    );
+}
+
+#[test]
+fn pinning_a_recent_card_from_the_member_drawer_dismisses_the_menu() {
+    let mut rt = screen(
+        |s| {
+            fixtures::recent_cards(s);
+            s.chat_side = false;
+            s.developer = false;
+            s.bots[0]["team"] = serde_json::json!({"role":"member","private":false});
+        },
+        1120.,
+        780.,
+    );
+    click(&mut rt, "chat-side-toggle");
     settle(&mut rt);
-    assert!(rt.state.selected_references().reply.is_some());
+    assert_eq!(
+        rt.state.panel.as_deref(),
+        Some(crate::view::conversation::THREAD_MENU)
+    );
+    click(&mut rt, "chat-side-pin-20-0");
+    settle(&mut rt);
+    assert!(rt.state.panel.is_none());
+    assert_eq!(rt.state.replies.pins.len(), 1);
+    let id = rt.state.replies.pins[0]["id"].as_str().unwrap();
+    assert!(is_shown(&rt.state, id));
 }

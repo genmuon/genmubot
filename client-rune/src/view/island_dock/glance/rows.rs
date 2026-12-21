@@ -245,7 +245,12 @@ fn reply_item(
     }
     let mut quoted = json!({"t":"card","p":{"title":name}});
     quoted["c"] = Value::Array(vec![json!({"t":"text","p":{"value":quote_line}})]);
-    let card = source_card::describe("widget", &quoted, name);
+    let meta = if end.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{end} · {name}")
+    };
+    let card = source_card::summary("widget", &title, &meta);
     let quote = widget::markdown(&quoted);
     let item = (!readonly && !quote.trim().is_empty()).then(|| chat_drop::Item::Card {
         island: pane.to_owned(),

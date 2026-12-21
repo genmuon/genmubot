@@ -1342,6 +1342,55 @@ pub(crate) fn main_placement() -> Option<rune::WindowPlacement> {
     main_window()?.placement()
 }
 
+/// Use the same frontmost-window test as Rune's native drag routing. An
+/// ordinary pointer drag keeps delivering events to its source even when
+/// another window covers just the destination row.
+#[cfg(any(target_os = "macos", windows))]
+pub(crate) fn receives_drop(
+    window: &rune::WindowHandle,
+    _local: [f32; 2],
+    _screen: (i32, i32),
+) -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::{
+            Foundation::POINT,
+            UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, WindowFromPoint},
+        };
+        let (x, y) = _screen;
+        windows_chrome::with_hwnd(window, |hwnd| {
+            // SAFETY: Only compare the live window handles, without dereferencing them.
+            unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) == hwnd }
+        })
+        .unwrap_or(false)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_app_kit::{NSView, NSWindow};
+        let Some(mtm) = objc2::MainThreadMarker::new() else {
+            return false;
+        };
+        window
+            .with_raw_handle(|handle| {
+                let rune::raw_window_handle::RawWindowHandle::AppKit(raw) = handle.as_raw() else {
+                    return false;
+                };
+                // SAFETY: Rune lends its live NSView only for this main-thread callback.
+                let view = unsafe { raw.ns_view.cast::<NSView>().as_ref() };
+                view.window().is_some_and(|window| {
+                    let rect = window.contentRectForFrameRect(window.frame());
+                    let point = objc2_foundation::NSPoint::new(
+                        rect.origin.x + f64::from(_local[0]),
+                        rect.origin.y + rect.size.height - f64::from(_local[1]),
+                    );
+                    NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(point, 0, mtm)
+                        == window.windowNumber()
+                })
+            })
+            .unwrap_or(false)
+    }
+}
+
 fn window_on_screen(window: &rune::WindowHandle) -> bool {
     window_visible_state(window, true)
 }

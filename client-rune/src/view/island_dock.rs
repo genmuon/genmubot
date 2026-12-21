@@ -16,7 +16,7 @@ mod resize;
 mod windows;
 pub(crate) use windows::poll_windows;
 pub use windows::workbench_point;
-pub(super) use windows::{desktop_keys, show_related, workbench_point_with};
+pub(super) use windows::{desktop_keys, show_related};
 
 #[cfg(test)]
 pub(crate) fn fixture_detach(s: &mut State, id: &str, tx: &mut rune::Tx) {
@@ -1215,26 +1215,8 @@ pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
             },
         );
     }
-    let moves = |list: super::menu::Menu| {
-        list.item(
-            "island-earlier",
-            tr("向前移动"),
-            pick(|s, id| {
-                move_bookmark(s, id, -1);
-                close_popup(s);
-            }),
-        )
-        .item(
-            "island-later",
-            tr("向后移动"),
-            pick(|s, id| {
-                move_bookmark(s, id, 1);
-                close_popup(s);
-            }),
-        )
-    };
     if super::connector_widget::read_only(item) {
-        return Some(layouts(moves(list)));
+        return Some(layouts(list));
     }
     list = list
         .item(
@@ -1282,9 +1264,6 @@ pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
             )
             .disabled(blocked);
     }
-    if !from_header {
-        list = moves(list);
-    }
     list = layouts(list);
     list = list.sep().item(
         "island-delete",
@@ -1319,12 +1298,18 @@ fn pinned_space(s: &State, id: &str) -> bool {
     id == SPACE && !narrow(s) && super::sidebar::on_bar(s, SPACE)
 }
 
+// Phones already have a Bot tab. Desktop shows the bookmark only without an inline Bot pane.
+fn shelf_bookmarks<'a>(s: &'a State, narrow: bool, shown: &[Vec<&str>]) -> Vec<Bookmark<'a>> {
+    let mut visible = glance::bookmarks(s);
+    if narrow || shown.iter().any(|ids| ids.contains(&BOT)) {
+        visible.retain(|item| item.id != BOT);
+    }
+    visible
+}
+
 /// The bookmark `id` would take the place of, moved `offset` keys along its own partition.
 fn sort_to(s: &State, id: &str, offset: isize) -> Option<(String, bool)> {
-    let visible = glance::bookmarks(s)
-        .into_iter()
-        .filter(|item| item.id != BOT || !is_shown(s, BOT))
-        .collect::<Vec<_>>();
+    let visible = shelf_bookmarks(s, narrow(s), &columns(s));
     let from = visible.iter().position(|item| item.id == id)?;
     let to = from.saturating_add_signed(offset).min(visible.len() - 1);
     (to != from && visible[from].pinned == visible[to].pinned)
@@ -1335,23 +1320,27 @@ fn move_bookmark(s: &mut State, id: &str, offset: isize) {
     let Some((target, _)) = sort_to(s, id, offset) else {
         return;
     };
-    let mut order = glance::all(s)
+    // Move by visible slot, even if two stacks' members were interleaved before grouping.
+    let mut groups = glance::sort_groups(s);
+    let Some(from) = groups.iter().position(|group| group[0].id == id) else {
+        return;
+    };
+    let Some(to) = groups.iter().position(|group| group[0].id == target) else {
+        return;
+    };
+    let moved = groups.remove(from);
+    groups.insert(to, moved);
+
+    // A pinned widget can have unpinned folder or repository bookmarks in its stack.
+    let mut rows = groups.into_iter().flatten().collect::<Vec<_>>();
+    rows.sort_by_key(|item| !item.pinned);
+    let mut order = rows
         .into_iter()
         .map(|item| item.id.to_owned())
         .collect::<Vec<_>>();
-    for extra in items(s) {
-        if !order.iter().any(|existing| existing == extra.id) {
-            order.push(extra.id.to_owned());
-        }
+    if pinned_space(s, SPACE) {
+        order.push(SPACE.into());
     }
-    let Some(from_index) = order.iter().position(|value| value == id) else {
-        return;
-    };
-    let Some(to_index) = order.iter().position(|value| *value == target) else {
-        return;
-    };
-    let moved = order.remove(from_index);
-    order.insert(to_index, moved);
     s.island_dock.order = order;
 }
 
@@ -1888,17 +1877,12 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
     // Resolve the visible panes once for the entire shelf, not once per bookmark.
     let shown = columns(s);
     let tucked = !narrow && !shown.is_empty();
-    let items = glance::bookmarks(s);
+    let visible = shelf_bookmarks(s, narrow, &shown);
     let mut initials = if narrow {
         HashMap::new()
     } else {
-        bookmark_initials(&items)
+        bookmark_initials(&visible)
     };
-    let visible = items
-        .into_iter()
-        // The phone's tab bar already leads to the Bot list.
-        .filter(|item| item.id != BOT || (!narrow && !shown.iter().any(|ids| ids.contains(&BOT))))
-        .collect::<Vec<_>>();
     let shortcuts = if narrow {
         Vec::new()
     } else {
@@ -3692,6 +3676,86 @@ mod tests {
     }
 
     #[test]
+    fn dragging_or_using_the_menu_moves_whole_interleaved_stacks() {
+        let mut s = workbench();
+        s.fixture = true;
+        s.islands = vec![
+            json!({"id":"a","name":"Mail A","kind":"mail"}),
+            json!({"id":"b","name":"Notes B","kind":"notion"}),
+            json!({"id":"c","name":"Calendar"}),
+            json!({"id":"a2","name":"Mail A2","kind":"mail"}),
+            json!({"id":"b2","name":"Notes B2","kind":"notion"}),
+        ];
+        glance::toggle_stack(&mut s, "a");
+        glance::toggle_stack(&mut s, "b");
+        let mut rt = Runtime::new(s, crate::view::view, (1440., 860.), Env::new(false, 1.));
+        rt.frame(0.);
+        let (x, y) = rt.find("island-bookmark-a").unwrap();
+        rt.pointer_down(x, y);
+        rt.frame(0.);
+        rt.pointer_move(x, y + STEP);
+        rt.frame(0.);
+        assert!(rt.find("dock-sort-indicator").is_some());
+        rt.pointer_up(x, y + STEP);
+        rt.frame(0.);
+        let order = |s: &State| {
+            s.island_dock
+                .order
+                .iter()
+                .filter(|id| !matches!(id.as_str(), BOT | SPACE))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(order(&rt.state), ["b", "b2", "a", "a2", "c"]);
+
+        rt.update(|s, _| {
+            open_menu(s, "a", None);
+            s.menu_at = Some([120., 120.]);
+        });
+        rt.frame(0.);
+        rt.settle_all();
+        rt.frame(0.);
+        for key in ["island-earlier", "island-later"] {
+            let count = rt
+                .elements()
+                .iter()
+                .filter(|e| e.key.as_deref() == Some(key))
+                .count();
+            assert_eq!(count, 1, "{key}");
+        }
+        tap_quote(&mut rt, "island-earlier");
+        assert_eq!(order(&rt.state), ["a", "a2", "b", "b2", "c"]);
+    }
+
+    #[test]
+    fn movement_actions_stop_at_the_visible_pin_boundary_and_hide_the_phone_bot_tab() {
+        let mut s = workbench();
+        s.islands
+            .push(json!({"id":"other","name":"Other","pinned":true}));
+        s.islands
+            .push(json!({"id":"second","name":"Second","kind":"mail"}));
+        glance::toggle_stack(&mut s, "pinned");
+        manage(&mut s, "pinned");
+        let menu = bookmark_menu(&s).unwrap();
+        assert!(!menu.contains("island-earlier"));
+        assert!(menu.contains("island-later"));
+        move_bookmark(&mut s, "pinned", 1);
+        assert_eq!(&s.island_dock.order[..2], ["other", "pinned"]);
+        assert_eq!(glance::group_ids(&s, "mail"), ["pinned", "second"]);
+        let menu = bookmark_menu(&s).unwrap();
+        assert!(menu.contains("island-earlier"));
+        assert!(!menu.contains("island-later"));
+        let order = s.island_dock.order.clone();
+        move_bookmark(&mut s, "pinned", 1);
+        assert_eq!(s.island_dock.order, order);
+
+        measure(&s, 390., 720., 0., true);
+        s.selected = Some("chat".into());
+        assert!(sort_to(&s, SPACE, -1).is_none());
+        assert_eq!(sort_to(&s, SPACE, 1), Some(("one".into(), true)));
+    }
+
+    #[test]
     fn opening_and_refreshing_widget_use_only_its_authoritative_version() {
         use super::super::widget::{Job, finish, poll, run_scope};
         let mut s = workbench();
@@ -4983,9 +5047,8 @@ mod tests {
         crate::fixtures::member_team_github(&mut s);
         manage(&mut s, ID);
         let menu = bookmark_menu(&s).unwrap();
-        for allowed in ["island-earlier", "island-later"] {
-            assert!(menu.contains(allowed));
-        }
+        assert!(menu.contains("island-earlier"));
+        assert!(!menu.contains("island-later"));
         for hidden in [
             "island-rename",
             "island-icon",

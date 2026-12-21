@@ -149,24 +149,7 @@ pub(super) struct Located {
 }
 
 pub(super) fn locate(s: &State, drag: &Drag, tx: &Tx) -> Located {
-    locate_with(s, drag, tx, crate::desktop::main_placement)
-}
-
-pub(in crate::view) fn locate_with(
-    s: &State,
-    drag: &Drag,
-    tx: &Tx,
-    main: impl FnOnce() -> Option<rune::WindowPlacement>,
-) -> Located {
-    let local = pointer(s, drag);
-    let Some(key) = tx.window_key().filter(|key| *key != "main") else {
-        return Located {
-            workbench: Some(local),
-            chip: local,
-            owner: "main".to_owned(),
-        };
-    };
-    if let Some(wb) = dock::workbench_point_with(s, drag, tx, main) {
+    if let Some(wb) = dock::workbench_point(s, drag, tx) {
         Located {
             workbench: Some(wb),
             chip: wb,
@@ -175,8 +158,8 @@ pub(in crate::view) fn locate_with(
     } else {
         Located {
             workbench: None,
-            chip: local,
-            owner: key.to_owned(),
+            chip: pointer(s, drag),
+            owner: tx.window_key().unwrap_or("main").to_owned(),
         }
     }
 }

@@ -181,6 +181,10 @@ impl Cards {
     pub(crate) fn top(&self) -> Option<&WindowHandle> {
         self.panel().or_else(|| live(&self.stage))
     }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    pub(super) fn open_windows(&self) -> impl Iterator<Item = &WindowHandle> {
+        [self.panel(), live(&self.stage)].into_iter().flatten()
+    }
     pub(super) fn window(&self, key: &str) -> Option<&WindowHandle> {
         self.by_key(Some(key)).map(|h| &h.window)
     }
