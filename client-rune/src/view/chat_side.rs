@@ -683,12 +683,7 @@ fn overview(s: &State, k: &Kit, bot: Option<&Value>) -> El {
         has_sections = true;
         // A settings subpage or the Bot settings home takes the whole panel until Back.
         if let Some((tab, page)) = super::bot_details::side_page(s, k, bot) {
-            let page = page
-                .key("chat-side-page")
-                .pt(4.0)
-                .pb(8.0)
-                .transition(super::motion::page_enter(12.0, 0.0))
-                .enter_in_instant();
+            let page = page.key("chat-side-page").pt(4.0).pb(8.0);
             let page = if tab == super::bot_details::Tab::Access {
                 page
             } else {
@@ -701,17 +696,12 @@ fn overview(s: &State, k: &Kit, bot: Option<&Value>) -> El {
                 super::bot_details::side_settings_home(s, k, bot)
                     .pt(4.0)
                     .pb(8.0)
-                    .instant_changes()
-                    .transition(super::motion::page_enter(12.0, 0.0))
-                    .enter_in_instant(),
+                    .instant_changes(),
             );
         }
-        body = body.instant_changes().child(
-            super::bot_details::side_home(s, k, bot)
-                .pb(6.0)
-                .transition(super::motion::page_enter(-12.0, 0.0))
-                .enter_in_instant(),
-        );
+        body = body
+            .instant_changes()
+            .child(super::bot_details::side_home(s, k, bot).pb(6.0));
     } else if let Some(readiness) =
         bot.and_then(|bot| super::bot_details::development_readiness(s, k, bot))
     {
@@ -1805,9 +1795,18 @@ pub(super) fn panel(s: &State, k: &Kit, room: f32) -> El {
                     stick_bottom: false,
                 })
                 .child(
-                    body.px(4.0)
-                        .pb(12.0)
-                        .transition(super::motion::page_enter(0.0, 6.0)),
+                    // One arrival per route. Loading the first change or updating
+                    // the context meter must not move the panel a second time.
+                    col()
+                        .key(format!(
+                            "chat-side-pane-{active_tab:?}-{page:?}-{settings_home}"
+                        ))
+                        .w_full()
+                        .transition(rune::Transition::none())
+                        .sequence(super::motion::side_arrival(
+                            active_tab == ChatSideTab::Overview && !in_settings,
+                        ))
+                        .child(body.px(4.0).pb(12.0)),
                 );
             let scroll = if page == Some(super::bot_details::Tab::Access) {
                 super::bot_details::track_access_scroll(s, scroll)
@@ -2155,7 +2154,7 @@ mod tests {
         // Single frame after click: changes content must already be at full opacity (instant).
         rt.frame(0.0);
         assert_eq!(rt.state.chat_side_tab, crate::model::ChatSideTab::Changes);
-        let (_, opacity) = rt
+        let (entering, opacity) = rt
             .presented("chat-side-changes-empty")
             .expect("changes empty state rendered on first frame");
         assert_eq!(opacity, 1.0);
@@ -2165,6 +2164,7 @@ mod tests {
         rt.settle_all();
         rt.frame(0.0);
         assert_eq!(rt.presented(selection).unwrap().0[0], target);
+        assert!(entering[0] > rt.presented("chat-side-changes-empty").unwrap().0[0]);
         // Sliding the same icons back previews the move, committing only on release.
         let (ox, oy) = rt.find("chat-side-tab-overview").unwrap();
         rt.pointer_down(cx, cy);
