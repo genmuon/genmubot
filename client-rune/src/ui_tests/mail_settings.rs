@@ -2193,3 +2193,146 @@ fn an_isolated_mac_keeps_a_draft_when_the_bots_native_cli_model_cannot_run() {
     });
     assert!(!rt.state.node_model_unavailable("alpha"));
 }
+
+#[test]
+fn vault_mail_uses_one_responsive_editor_for_both_servers() {
+    for width in [390.0, 1280.0] {
+        let mut rt = open_rt((width, 844.), fixtures::personal_vault);
+        rt.tap_key("company-vault-add");
+        assert!(rt.has("vault-new-imap") && rt.no("vault-new-pop3") && rt.no("vault-new-smtp"));
+        assert!(rt.no("vault-new-token") && rt.no("vault-new-service"));
+        rt.tap_key("vault-new-imap");
+        assert_eq!(rt.edit("vault-private-in_port"), "993");
+        assert_eq!(rt.edit("vault-private-out_port"), "465");
+        for (host, port) in [("in_host", "in_port"), ("out_host", "out_port")] {
+            let [x, y, w, _] = rect(&rt, &format!("vault-private-{host}"));
+            let [px, py, pw, _] = rect(&rt, &format!("vault-private-{port}"));
+            assert!(x >= 0. && x + w <= px && px + pw <= width && (y - py).abs() < 1.);
+        }
+        // Switching protocol tabs inside the form updates default incoming port and preserves typed fields.
+        set_ed(&mut rt, "vault-private-address", "mail@example.invalid");
+        rt.tap_key("vault-protocol-pop3");
+        assert_eq!(rt.edit("vault-private-address"), "mail@example.invalid");
+        assert_eq!(rt.edit("vault-private-in_port"), "995");
+        rt.tap_key("vault-protocol-smtp");
+        assert!(rt.no("vault-private-in_host") && rt.has("vault-private-out_host"));
+        assert_eq!(rt.edit("vault-private-address"), "mail@example.invalid");
+        assert!(rt.state.edits["vault-private-password"].is_secure());
+        rt.tap_key("company-vault-cancel");
+        assert!(
+            rt.state
+                .edits
+                .keys()
+                .all(|key| !key.starts_with("vault-private-"))
+        );
+    }
+
+    // Bot vault menu only offers Bot-usable credentials (no personal login/card/contact items)
+    // and enforces valid identifier names across every key/template form.
+    let mut rt = open_rt((1120., 844.), fixtures::personal_vault);
+    rt.tap_key("vault-scope-bots");
+    rt.tap_key("company-vault-add");
+    assert!(
+        rt.has("vault-new-key")
+            && rt.has("vault-new-imap")
+            && rt.no("vault-new-login")
+            && rt.no("vault-new-card")
+            && rt.no("vault-new-contact")
+            && rt.no("vault-new-apple")
+    );
+    rt.tap_key("vault-new-key");
+    set_ed(&mut rt, "company-vault-name", "中文密钥名");
+    set_ed(&mut rt, "company-vault-value", "synthetic-secret");
+    assert!(rt.shows(&tr(
+        "密钥名须以字母或下划线开头，最多 64 个字母、数字、下划线、点或连字符"
+    )));
+    rt.upd(|s| s.actions.clear());
+    rt.tap_key("company-vault-save");
+    assert!(rt.state.actions.is_empty());
+}
+
+#[test]
+fn vault_template_edits_send_only_changed_fields_and_discard_revealed_values() {
+    use crate::view::vault;
+    let mut rt = open_rt((1120., 900.), fixtures::personal_vault);
+    let id = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    rt.upd(|s| {
+        vault::answered(
+            s,
+            vault::PERSONAL_PATH,
+            Ok(json!({"items":[
+                {"kind":"key","template":"imap","id":id,"title":"MAIL"}
+            ]})),
+        );
+    });
+    rt.clicks(&["vault-categories", "vault-category-imap"]);
+    rt.tap_key(&format!("company-vault-edit-{id}"));
+    // Opening a template item automatically requests non-sensitive prefill without revealing secrets.
+    let Some(Action::ReadVaultItem { path, ticket }) = last_act(&rt) else {
+        panic!("prefill detail request")
+    };
+    let (path, prefill_ticket) = (path.clone(), ticket.clone());
+    assert_eq!(rt.edit("vault-private-out_port"), "");
+    rt.upd(|s| {
+        assert!(vault::detail_answered(
+            s,
+            &path,
+            &prefill_ticket,
+            Ok(json!({"item":{
+                "id":id,"kind":"key","template":"imap","fields":{
+                    "address":"ops@example.invalid","user":"ops@example.invalid",
+                    "password":"fixture-only","in_host":"old.example.invalid","in_port":"993",
+                    "out_host":"smtp.example.invalid","out_port":"587"
+                }
+            }})),
+        ));
+        assert!(!s.edits.contains_key("vault-read-password"));
+        assert_eq!(s.edit("vault-private-password").text, "");
+    });
+    assert_eq!(rt.edit("vault-private-address"), "ops@example.invalid");
+    assert_eq!(rt.edit("vault-private-in_host"), "old.example.invalid");
+    assert_eq!(rt.edit("vault-private-out_host"), "smtp.example.invalid");
+    assert_eq!(rt.edit("vault-private-out_port"), "587");
+
+    rt.tap_key("vault-view");
+    let Some(Action::ReadVaultItem { path, ticket }) = last_act(&rt) else {
+        panic!("detail request")
+    };
+    let (path, ticket) = (path.clone(), ticket.clone());
+    rt.upd(|s| {
+        assert!(vault::detail_answered(
+            s,
+            &path,
+            &ticket,
+            Ok(json!({"item":{
+                "id":id,"kind":"key","template":"imap","fields":{
+                    "address":"ops@example.invalid","user":"ops@example.invalid",
+                    "password":"fixture-only","in_host":"old.example.invalid","in_port":"993",
+                    "out_host":"smtp.example.invalid","out_port":"587"
+                }
+            }})),
+        ));
+        assert!(s.edits["vault-read-password"].is_secure());
+        assert!(
+            !s.panel_cache[vault::PERSONAL_PATH]
+                .to_string()
+                .contains("fixture-only")
+        );
+    });
+    assert!(
+        rt.has("vault-copy-password")
+            && rt.has("vault-copy-out_port")
+            && rt.no("company-vault-save")
+    );
+    rt.tap_key("vault-view");
+    assert!(!rt.state.edits.contains_key("vault-read-password") && rt.has("company-vault-save"));
+
+    // Clearing a prefilled optional field (`out_host`) removes it, and unchanged prefilled fields are omitted.
+    set_ed(&mut rt, "vault-private-out_host", "");
+    set_ed(&mut rt, "vault-private-in_host", "mail.example.invalid");
+    rt.tap_key("company-vault-save");
+    rt.team_put(
+        &path,
+        json!({"kind":"key","title":"MAIL","template":"imap","fields":{"in_host":"mail.example.invalid","out_host":""}}),
+    );
+}

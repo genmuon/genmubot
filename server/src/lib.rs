@@ -80,6 +80,8 @@ mod turn_engine;
 pub mod upgrade;
 pub mod usage;
 pub mod vault;
+#[path = "../../shared/vault_templates.rs"]
+pub mod vault_templates;
 pub mod virtual_browser;
 use axum::{
     extract::{DefaultBodyLimit, Path, Query, Request, State},
