@@ -643,17 +643,68 @@ fn mail_change_approval_reads_the_letters_it_names_once() {
     assert!(shown("me@example.com"));
 }
 
-#[test]
-fn pasted_multiline_secret_answer_keeps_bytes_masked_and_can_retry() {
+fn pending_secret_question() -> Runtime<State> {
     let mut s = state();
     s.messages = vec![
         json!({"id":"question-entry","role":"question","text":"安全输入", "action":{"id":"q-1","bot_id":"alpha","payload_hash":"question-hash","status":"pending","request":{"body":{"questions":[{"question":"请输入测试值","secret":true}]}}}}),
     ];
     let mut rt = runtime(s, (1120.0, 780.0));
-    let input = "secret-q-1-question-hash";
     rt.tap_key("secret-q-1-question-hash/scroll/input");
+    rt
+}
+
+#[test]
+fn chat_secret_mask_tracks_typing_deletion_and_paste() {
+    let mut rt = pending_secret_question();
+    let field = "secret-q-1-question-hash";
+    let check = |rt: &Runtime<State>, length: usize| {
+        let edit = &rt.state.edits[field];
+        assert!(edit.is_masked());
+        assert_eq!(edit.text.chars().count(), length);
+        assert_eq!(edit.display().0, "•".repeat(length));
+    };
+    for n in 1..=24 {
+        key_press(&mut rt, Key::Text("x".into()));
+        check(&rt, n);
+    }
+    for n in (0..24).rev() {
+        key_press(&mut rt, Key::Backspace);
+        check(&rt, n);
+    }
+    rt.paste("a界b");
+    rt.frame(0.0);
+    check(&rt, 3);
+    key_press(&mut rt, Key::Left);
+    rt.paste("xy");
+    rt.frame(0.0);
+    check(&rt, 5);
+    assert_eq!(rt.state.edits[field].text, "a界xyb");
+    key_mods(
+        &mut rt,
+        Key::Left,
+        Mods {
+            shift: true,
+            ..Mods::default()
+        },
+    );
+    rt.paste("z");
+    rt.frame(0.0);
+    check(&rt, 5);
+    assert_eq!(rt.state.edits[field].text, "a界xzb");
+    assert!(rt.state.actions.is_empty());
+}
+
+#[test]
+fn pasted_multiline_secret_answer_keeps_bytes_masked_and_can_retry() {
+    let mut rt = pending_secret_question();
+    let input = "secret-q-1-question-hash";
     rt.paste("synthetic-first-line\r\nsynthetic-second-line\r\n");
     rt.frame(0.0);
+    key_press(&mut rt, Key::End);
+    assert_eq!(
+        rt.state.edits[input].display().0,
+        rune::edit::MULTILINE_SECURE_MASK
+    );
     let expected = "synthetic-first-line\r\nsynthetic-second-line\r\n";
     assert_eq!(rt.state.edit(input).text, expected);
     assert!(
