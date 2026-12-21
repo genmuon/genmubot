@@ -11,12 +11,11 @@
 
 ## Testing
 
-<!-- List the exact commands you ran and their results. -->
+<!-- Include the tested commit, commands, results and any unverified behavior. -->
 
-- [ ] `cargo fmt --check` passes
-- [ ] `cargo clippy --locked -- -D warnings` passes on touched crates
+- [ ] `python3 scripts/check-quick.py` passes
+- [ ] Clippy passes on touched crates with warnings denied
 - [ ] Relevant unit tests pass
-- [ ] `node --test shared/server-errors.test.mjs` passes (if server errors changed)
 
 ## Contributor Checklist
 

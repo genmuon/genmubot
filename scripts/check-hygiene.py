@@ -37,9 +37,13 @@ GENMUBOT_TEAM_ALLOWLIST = {
 COMMENT_EXTENSIONS = {".rs", ".toml", ".ps1", ".sh", ".py", ".swift"}
 
 
-def tracked_files():
-    out = subprocess.check_output(["git", "ls-files"], cwd=ROOT, text=True)
-    return [ROOT / line for line in out.splitlines() if line and (ROOT / line).is_file()]
+def source_files():
+    # Keep tracked files even when an ignore rule also matches them.
+    names = subprocess.check_output(
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"], cwd=ROOT
+    )
+    paths = (ROOT / os.fsdecode(name) for name in names.split(b"\0") if name)
+    return [p for p in paths if not p.is_symlink() and p.is_file()]
 
 
 def check_emails(rev_range):
@@ -90,13 +94,15 @@ def check_erp_and_internal_leaks(files):
     return failures
 
 
-def check_licenses():
+def check_licenses(files):
     failures = []
     spdx = "// SPDX-License-Identifier: AGPL-3.0-only"
     pkg = ROOT / "helper/macos/Package.swift"
     if spdx not in pkg.read_text(encoding="utf-8"):
         failures.append("SEC-A5-04: helper/macos/Package.swift missing SPDX header")
-    for swift_file in sorted((ROOT / "helper/macos").rglob("*.swift")):
+    for swift_file in files:
+        if swift_file.suffix != ".swift" or not swift_file.is_relative_to(ROOT / "helper/macos"):
+            continue
         if swift_file == pkg or ".build" in swift_file.parts:
             continue
         if spdx not in swift_file.read_text(encoding="utf-8"):
@@ -152,21 +158,10 @@ def main():
     )
     args = parser.parse_args()
 
-    files = tracked_files()
-    # Also include untracked files in working tree when checking local edits (e.g. new files).
-    for extra in sorted(ROOT.rglob("*")):
-        if (
-            extra.is_file()
-            and ".git" not in extra.parts
-            and ".build" not in extra.parts
-            and "target" not in extra.parts
-        ):
-            if extra not in files:
-                files.append(extra)
-
+    files = source_files()
     failures = []
     failures.extend(check_erp_and_internal_leaks(files))
-    failures.extend(check_licenses())
+    failures.extend(check_licenses(files))
     failures.extend(check_comments(files))
     if args.check_emails is not None:
         failures.extend(

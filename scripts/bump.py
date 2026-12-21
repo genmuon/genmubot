@@ -3,7 +3,7 @@
 
 The server, the desktop and iPhone clients, the code they share and the Mac helper all carry the same
 number, read from server/Cargo.toml. Every release increments the last field, carrying at 99.
---check rejects mismatched versions or fields outside 0..99 (scripts/verify.py runs it).
+--check rejects mismatched versions or fields outside 0..99.
 """
 from datetime import date
 from pathlib import Path

@@ -1,0 +1,7 @@
+# Genmubot Personal Edition
+
+- Keep a local source build usable without an account. Use the existing [extension points](docs/open-core-architecture.md) for optional integrations. Keep commercial dependencies and feature gates out of this tree.
+- Work on a branch. Run the app with a temporary `HOME` and an unused `GENMUBOT_PORT` so tests cannot attach to a running workbench. Keep credentials, private paths and real user data out of fixtures, logs and PRs.
+- Start with the failing behavior. Test the fix against the actual implementation and record the invariant in [docs/properties.md](docs/properties.md). For a renamed entry or button, update the [assistant manual](server/src/cat/manual.md) and translations together.
+- Run `python3 scripts/check-quick.py` and the [affected crate checks](CONTRIBUTING.md#local-development--verification). For UI changes, exercise the native client at wide and narrow sizes. Report the tested commit, commands, results and any missing coverage in the PR.
+- Keep releases and deployments separate from development. A passing check does not authorize a merge or publication.

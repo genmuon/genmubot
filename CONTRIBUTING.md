@@ -21,32 +21,28 @@ Please open an issue or discussion **before** starting large architectural rewri
 
 ## Local Development & Verification
 
-Prerequisites: stable Rust **1.98+** (`edition = "2024"`), a system C compiler, Node.js 22+ (for `shared/server-errors.test.mjs`), and the platform packages listed in the [README](README.md#prerequisites). These are the commands CI runs (`.github/workflows/ci.yml`).
+Use stable Rust 1.98+ with rustfmt and Clippy, a C compiler, Python 3.11+, Git, Node.js 22+ and the [platform dependencies](README.md#prerequisites).
+
+Run the [first CI job](.github/workflows/ci.yml) locally from the repository root.
 
 ```sh
-# Format check
-cargo fmt --manifest-path widget/Cargo.toml -- --check
-cargo fmt --manifest-path collab/Cargo.toml -- --check
-cargo fmt --manifest-path client-core/Cargo.toml -- --check
-cargo fmt --manifest-path server/Cargo.toml -- --check
-cargo fmt --manifest-path client-rune/Cargo.toml -- --check
+python3 scripts/check-quick.py
+```
 
-# Build & lint
+This checks formatting across five Rust manifests, version consistency, version-only classification, server error translations and repository hygiene. The hygiene scan includes tracked files and new, non-ignored source files.
+
+Then run Clippy and tests for each affected crate. The root Cargo workspace covers only the server. For example, for a widget change run
+
+```sh
 cargo clippy --locked --manifest-path widget/Cargo.toml --all-targets -- -D warnings
-cargo clippy --locked --manifest-path collab/Cargo.toml --all-targets -- -D warnings
-cargo clippy --locked --manifest-path client-core/Cargo.toml --all-targets -- -D warnings
-cargo clippy --locked --manifest-path server/Cargo.toml --all-targets -- -D warnings
-cargo clippy --locked --manifest-path client-rune/Cargo.toml --all-targets -- -D warnings
+cargo test --locked --manifest-path widget/Cargo.toml
+```
+
+Use the corresponding manifest for `collab`, `client-core` or `server`. For native desktop changes use `client-rune/Cargo.toml` for Clippy and run both suites.
+
+```sh
 cargo test --locked --manifest-path client-rune/Cargo.toml --lib
 cargo test --locked --manifest-path client-rune/Cargo.toml --lib localization_tests -- --ignored --test-threads=1
-
-# Run tests
-cargo test --locked --manifest-path widget/Cargo.toml
-cargo test --locked --manifest-path collab/Cargo.toml
-cargo test --locked --manifest-path client-core/Cargo.toml
-cargo test --locked --manifest-path server/Cargo.toml
-node --test shared/server-errors.test.mjs
-python3 scripts/bump.py --check
 ```
 
 ### macOS checks
