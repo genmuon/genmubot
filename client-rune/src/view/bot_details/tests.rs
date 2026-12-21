@@ -23,7 +23,7 @@ fn state() -> State {
         selected: Some("other".into()),
         developer: false,
         bots: vec![
-            json!({"id":"bot","name":"普通助手","provider":"codex","special":null,"market":null,"main":false,"hidden":false,"can_change_provider":true,"access":"workspace","daily_tokens":null,"backups":[],"connectors":null,"computer_use":false,"computer_grants":[]}),
+            json!({"id":"bot","name":"普通助手","provider":"codex","special":null,"main":false,"hidden":false,"can_change_provider":true,"access":"workspace","daily_tokens":null,"backups":[],"connectors":null,"computer_use":false,"computer_grants":[]}),
             json!({"id":"other","name":"另一个","main":true,"special":null,"can_change_provider":true}),
         ],
         boot: json!({"connectors":[{"id":"github","name":"GitHub","status":"connected"},{"id":"gmail","name":"Gmail","status":"configured_unverified"},{"id":"notion","name":"Notion","status":"disconnected"}]}),
@@ -204,11 +204,11 @@ fn phone_details_start_on_page_list_and_open_daily_capabilities_without_develope
     assert_eq!(rt.state.space_shown().as_deref(), Some("bots/bot/memory"));
 }
 #[test]
-fn special_cat_profile_allows_name_and_angle_only_but_no_market_or_admin_actions() {
+fn special_cat_profile_allows_name_and_angle_only_but_no_admin_actions() {
     let mut s = state();
     s.bots[0] = json!({
         "id":"bot","name":"小灰","avatar_shape":"shape_13","avatar_angle":-20,
-        "special":"cat","market":{"paused":true},"main":false,"hidden":true,
+        "special":"cat","main":false,"hidden":true,
         "can_change_provider":true
     });
     s.panel_cache
@@ -222,13 +222,7 @@ fn special_cat_profile_allows_name_and_angle_only_but_no_market_or_admin_actions
     tap(&mut rt, "bot-tab-profile");
     rt.update(|s, _| s.bot_details.tab = Some(Tab::Access));
     rt.frame(0.0);
-    for absent in [
-        "bot-market-resume",
-        "bot-market-network",
-        "telegram-connect",
-        "bot-details-delete",
-        "bot-details-main",
-    ] {
+    for absent in ["telegram-connect", "bot-details-delete", "bot-details-main"] {
         assert!(rt.find(absent).is_none(), "unexpected {absent}");
     }
     assert!(rt.find("bot-name-edit").is_some());

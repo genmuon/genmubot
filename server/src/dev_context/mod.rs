@@ -37,7 +37,7 @@ pub struct ThreadQuery {
 // ============================================================================
 
 /// Lists markdown skills under `<workspace>/skills/*.md` without following symlinks.
-/// Hidden bots (market traded bots and special bots like the cat) return an empty list.
+/// Hidden bots (special bots like the cat) return an empty list.
 pub async fn skills(
     State(a): State<App>,
     Path(bot): Path<String>,
@@ -108,7 +108,7 @@ pub async fn skills(
 }
 
 fn is_skills_hidden(c: &Connection, bot: &str) -> Result<bool, ApiError> {
-    if crate::special::is(c, bot)? || crate::market::traded(c, bot).is_some() {
+    if crate::special::is(c, bot)? {
         return Ok(true);
     }
     // Also honor `memory::hidden(..., true)` when the bot has a managed workspace.
@@ -380,7 +380,6 @@ pub(crate) fn estimate_text_tokens(text: &str) -> u64 {
 struct ContextBreakdownInputs {
     workspace_root: Option<PathBuf>,
     bot_name: String,
-    traded: bool,
     skills_hidden: bool,
     disabled_skills: std::collections::HashSet<String>,
     shared_skills: Vec<(String, String)>,
@@ -791,7 +790,6 @@ fn compute_thread_context(
 
     let breakdown_inputs = if used_tokens > 0 || turns > 0 || has_session {
         let is_cat = crate::cat::is(c, bot).unwrap_or(false);
-        let traded = crate::market::traded(c, bot).is_some();
         let skills_hidden = is_skills_hidden(c, bot).unwrap_or(true);
         let workspace_root = if !project.is_empty() && !skills_hidden {
             crate::attachments::inside(a, project, "")
@@ -811,20 +809,14 @@ fn compute_thread_context(
         } else {
             crate::skills::disabled_for_bot(c, bot).unwrap_or_default()
         };
-        let shared_skills = if skills_hidden || traded {
+        let shared_skills = if skills_hidden {
             Vec::new()
         } else {
             crate::skills::enabled_shared_skills(c).unwrap_or_default()
         };
-        let shared_memory = if traded {
-            String::new()
-        } else {
-            crate::memory::shared_text(c).unwrap_or_default()
-        };
-        let team_context = if traded {
-            String::new()
-        } else {
-            c.query_row(
+        let shared_memory = crate::memory::shared_text(c).unwrap_or_default();
+        let team_context = c
+            .query_row(
                 "SELECT value FROM app_settings WHERE key=?1",
                 [crate::hooks::TEAM_CONTEXT],
                 |r| r.get::<_, String>(0),
@@ -832,9 +824,8 @@ fn compute_thread_context(
             .optional()
             .ok()
             .flatten()
-            .unwrap_or_default()
-        };
-        let managed_projects_dir = if !traded && !a.hooks.policy().shared(a) {
+            .unwrap_or_default();
+        let managed_projects_dir = if !a.hooks.policy().shared(a) {
             c.query_row(
                 "SELECT project FROM managed_bot_workspaces WHERE bot_id=?1",
                 [bot],
@@ -876,21 +867,19 @@ fn compute_thread_context(
         let mut tool_defs = if is_cat {
             crate::bot_tools::cat_definitions()
         } else {
-            let team = !traded;
             let mut tools = crate::bot_tools::definitions_with_provider(
                 a.tool_provider.as_ref(),
                 computer_use,
-                team,
+                true,
                 false,
                 widgets,
             );
-            if crate::runner::asks_permission(access_tier, false, traded) {
+            if crate::runner::asks_permission(access_tier, false) {
                 if let Some(arr) = tools.as_array_mut() {
                     arr.push(crate::approvals::permission::definition());
                 }
             }
             if access_tier != crate::runner::Access::ReadOnly
-                && !traded
                 && computer_use
                 && on_server
                 && !a.hooks.policy().in_team(a)
@@ -920,7 +909,6 @@ fn compute_thread_context(
         Some(ContextBreakdownInputs {
             workspace_root,
             bot_name: bot_name.to_owned(),
-            traded,
             skills_hidden,
             disabled_skills,
             shared_skills,
@@ -1184,11 +1172,9 @@ fn build_context_breakdown(
         .collect();
 
     // 5. Memory files (MEMORY.md + shared memory)
-    if !inp.traded {
-        let shared_mem_tokens = estimate_text_tokens(&inp.shared_memory);
-        if shared_mem_tokens > 0 {
-            memory_pairs.push(("共享记忆".into(), shared_mem_tokens));
-        }
+    let shared_mem_tokens = estimate_text_tokens(&inp.shared_memory);
+    if shared_mem_tokens > 0 {
+        memory_pairs.push(("共享记忆".into(), shared_mem_tokens));
     }
     memory_pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     let raw_memory: u64 = memory_pairs.iter().map(|(_, t)| *t).sum();

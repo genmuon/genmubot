@@ -1,10 +1,12 @@
-//! Market: one card for what a Bot can be given. Apps (connectors), Assistants (the Bot market)
-//! and Skills (the Bots' skills). It is a Workbench as Company is (`stage`), laid out the same
-//! way.
+//! Market: one card for what a Bot can be given. Apps (connectors), Assistants (starter Bot
+//! templates) and Skills (the Bots' skills). It is a Workbench as Company is (`stage`), laid out
+//! the same way.
 use super::*;
-use crate::model::{TeamChange, TeamReply};
+use crate::model::{Action, TeamChange, TeamReply};
 use crate::view::panels::connections;
+use genmubot_client_core::i18n::t;
 use rune::ScrollSpec;
+use rune_kit::Kit;
 
 pub(crate) const APPS: &str = "apps";
 pub(crate) const ASSISTANTS: &str = "assistants";
@@ -36,7 +38,7 @@ pub(crate) fn shown(s: &State) -> bool {
     super::super::stage::shows(s, super::super::stage::MARKET)
 }
 
-/// The public Bot market is the personal account's; Team Edition uses internal team templates.
+/// Official starter Bot templates are shown in Personal Edition; Team Edition uses internal team templates.
 fn assistants(s: &State) -> bool {
     s.team().is_none()
 }
@@ -111,7 +113,6 @@ fn choose(s: &mut State, page: &'static str) {
 pub(crate) fn step_back(s: &mut State) -> bool {
     match current(s) {
         APPS => connections::back(s),
-        ASSISTANTS => super::back(s),
         TEMPLATES => s.edits.remove(TEAM_TEMPLATE_DELETE).is_some(),
         SKILLS => s.edits.remove(SHARED_SKILL_DELETE).is_some(),
         _ => false,
@@ -237,7 +238,7 @@ pub(crate) fn page(s: &State, k: &Kit, narrow: bool) -> El {
     let inner = (width - 32.0 - super::super::parts::SCROLL_ROOM).max(240.0);
     let wide = inner >= 560.0;
     let iconic = width < 520.0;
-    let (crumb, tabs, tools, body, foot) = match page {
+    let (crumb, tabs, tools, body, foot): (_, _, _, _, Option<El>) = match page {
         APPS => (
             connections::crumb(s),
             connections::tabs(s, k, iconic),
@@ -246,11 +247,11 @@ pub(crate) fn page(s: &State, k: &Kit, narrow: bool) -> El {
             None,
         ),
         ASSISTANTS => (
-            super::crumb(s),
-            super::tabs(s, k, iconic),
-            super::tools(s, k),
-            super::body(s, k, wide),
-            super::page_foot(s, k),
+            None,
+            None,
+            None,
+            starter_templates(s, k, wide).instant_changes(),
+            None,
         ),
         TEMPLATES => (
             None,
@@ -405,9 +406,152 @@ pub(crate) fn page(s: &State, k: &Kit, narrow: bool) -> El {
 fn crumb_of(s: &State) -> Option<String> {
     match current(s) {
         APPS => connections::crumb(s),
-        ASSISTANTS => super::crumb(s),
         _ => None,
     }
+}
+
+const STARTER_TEMPLATES: &[(&str, &str, &str, &str, &str)] = &[
+    (
+        "daily-brief",
+        "📰",
+        "每日简报助手",
+        "汇总待办、重点动态与日程提醒",
+        "每天帮我整理关键待办、近期进展与需要优先处理的事项，用精炼要点输出。",
+    ),
+    (
+        "code-reviewer",
+        "🔍",
+        "代码审查助手",
+        "检查代码改动中的缺陷、边界与可维护性问题",
+        "负责审查代码变更，重点指出潜在缺陷、安全隐患、边界条件遗漏与更简洁的实现方式。",
+    ),
+    (
+        "writer",
+        "✍️",
+        "写作与润色助手",
+        "起草文档、邮件与多语言地道翻译",
+        "帮我起草和润色文档、公告与往来邮件，保持表达自然清晰，并按需提供地道的多语言翻译。",
+    ),
+    (
+        "researcher",
+        "🧭",
+        "调研分析助手",
+        "围绕课题搜集资料、对比方案并提炼结论",
+        "针对我给出的主题或问题展开深入调研，梳理关键事实、对比不同方案优劣并给出明确建议。",
+    ),
+    (
+        "ops-monitor",
+        "🛡️",
+        "巡检监控助手",
+        "定时检查服务状态或关键指标，有异常才提醒",
+        "按计划巡检我指定的服务、接口或数据变化，平时保持静默，发现异常或重要变化时及时提醒并给出排查建议。",
+    ),
+    (
+        "widget-maker",
+        "🧩",
+        "桌面挂件助手",
+        "根据需求设计并持续迭代原生桌面挂件",
+        "根据我想关注的信息和交互方式，帮我构思、生成并优化工作台原生桌面挂件。",
+    ),
+];
+
+fn starter_templates(s: &State, k: &Kit, wide: bool) -> El {
+    let mut out = col().key("starter-template-list").w_full().gap(10.0);
+    let per = if wide { 2 } else { 1 };
+    for chunk in STARTER_TEMPLATES.chunks(per) {
+        let mut line = row()
+            .w_full()
+            .gap(8.0)
+            .children(chunk.iter().map(|item| starter_template_card(s, k, item)));
+        if chunk.len() < per {
+            line = line.child(el().grow(1.0).w(0.0).min_w(0.0));
+        }
+        out = out.child(line);
+    }
+    out
+}
+
+fn starter_template_card(
+    s: &State,
+    k: &Kit,
+    &(id, emoji, name, summary, purpose): &(
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+    ),
+) -> El {
+    let actions = row()
+        .w_full()
+        .justify_end()
+        .gap(6.0)
+        .center_y()
+        .flex_wrap()
+        .child(super::super::panels::small_primary(
+            k,
+            &format!("starter-template-install-{id}"),
+            "安装",
+            s.busy,
+            move |s| {
+                s.error = None;
+                super::super::stage::close(s);
+                s.dispatch(Action::CreateBot {
+                    name: tr(name),
+                    emoji: emoji.to_owned(),
+                    appearance: serde_json::Map::new(),
+                    group: None,
+                    approval: None,
+                    purpose: tr(purpose),
+                    provider: None,
+                });
+            },
+        ));
+    crate::theme::card(k)
+        .key(format!("starter-template-{id}"))
+        .grow(1.0)
+        .w(0.0)
+        .min_w(0.0)
+        .padding(12.0)
+        .gap(8.0)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text(emoji)
+                        .font(crate::theme::font(k, 20.0, 400.0))
+                        .color(k.c.text_base),
+                )
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text(tr(name))
+                                .font(crate::theme::font(k, 13.0, 600.0))
+                                .color(k.c.text_base)
+                                .max_lines(1),
+                        )
+                        .child(
+                            text(tr(summary))
+                                .font(crate::theme::font(k, 12.0, 400.0))
+                                .color(k.c.text_muted)
+                                .max_lines(2),
+                        ),
+                ),
+        )
+        .child(actions)
+}
+
+fn array<'a>(value: &'a Value, key: &str) -> &'a [Value] {
+    value[key].as_array().map(Vec::as_slice).unwrap_or_default()
+}
+
+fn str_at<'a>(value: &'a Value, key: &str) -> &'a str {
+    value[key].as_str().unwrap_or("")
 }
 
 fn skill_query(s: &State) -> &str {
@@ -1747,5 +1891,70 @@ mod tests {
         assert!(step_back(&mut rt.state));
         assert!(!rt.state.edits.contains_key(SHARED_SKILL_DELETE));
         assert!(!step_back(&mut rt.state));
+    }
+
+    #[test]
+    fn assistants_page_renders_starter_templates_and_installs_bot() {
+        fn unwrap(action: &Action) -> &Action {
+            match action {
+                Action::Scoped { action, .. } => action.as_ref(),
+                other => other,
+            }
+        }
+
+        let mut s = State {
+            ready: true,
+            backend_session: Some(1),
+            error: Some("stale error".into()),
+            ..State::default()
+        };
+        s.stage.card.set([0.0, 0.0, 860.0, 640.0]);
+        open(&mut s, ASSISTANTS);
+        assert!(!step_back(&mut s));
+        assert!(crumb_of(&s).is_none());
+
+        let mut rt = Runtime::new(
+            s,
+            |s, _| page(s, &crate::theme::kit(false), false),
+            (860.0, 640.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+
+        for (id, ..) in STARTER_TEMPLATES {
+            assert!(
+                rt.find(&format!("starter-template-{id}")).is_some(),
+                "missing starter template card {id}"
+            );
+            assert!(
+                rt.find(&format!("starter-template-install-{id}")).is_some(),
+                "missing starter template install button {id}"
+            );
+        }
+
+        rt.update(|s, _| s.error = Some("stale error".into()));
+        rt.frame(0.0);
+        let (x, y) = rt.find("starter-template-install-daily-brief").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+
+        assert!(rt.state.error.is_none());
+        assert!(!shown(&rt.state));
+        assert!(rt.state.actions.iter().any(|action| matches!(
+            unwrap(action),
+            Action::CreateBot {
+                name,
+                emoji,
+                appearance,
+                group: None,
+                approval: None,
+                purpose,
+                provider: None,
+            } if name == &tr("每日简报助手")
+                && emoji == "📰"
+                && appearance.is_empty()
+                && purpose == &tr("每天帮我整理关键待办、近期进展与需要优先处理的事项，用精炼要点输出。")
+        )));
     }
 }

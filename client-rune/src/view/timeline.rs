@@ -1605,11 +1605,9 @@ fn memory_receipt_pills(m: &Value, index: usize, bot: Option<&Value>, k: &Kit) -
     if !memory_updated && !shared_updated && skills.is_empty() {
         return None;
     }
-    let bot_accessible = bot["id"].as_str().filter(|id| {
-        crate::presentation::valid_receipt_skill(id)
-            && bot["market"].is_null()
-            && bot["special"].is_null()
-    });
+    let bot_accessible = bot["id"]
+        .as_str()
+        .filter(|id| crate::presentation::valid_receipt_skill(id) && bot["special"].is_null());
     let msg_id = m["id"]
         .as_str()
         .map(str::to_owned)

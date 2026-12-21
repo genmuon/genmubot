@@ -92,9 +92,6 @@ pub fn validate(package: &Package) -> Result<(), String> {
     {
         return Err("文件太多".into());
     }
-    if !crate::runner::walled(&package.requests.provider) {
-        return Err("从市场获取的 Bot 只能用 Codex 或 Claude Code 运行".into());
-    }
     for (path, text) in &package.files {
         if !allowed(path) {
             return Err(format!("{path} 不能放进包里"));
@@ -319,10 +316,10 @@ mod tests {
         assert!(validate(&fine).is_ok());
     }
     #[test]
-    fn a_traded_bot_never_runs_on_cursor() {
-        let mut bad = package();
-        bad.requests.provider = "cursor".into();
-        assert!(validate(&bad).is_err());
+    fn any_provider_is_accepted_in_a_portable_package() {
+        let mut cursor = package();
+        cursor.requests.provider = "cursor".into();
+        assert!(validate(&cursor).is_ok());
     }
     #[test]
     fn a_folder_gives_up_only_what_a_package_may_carry() {

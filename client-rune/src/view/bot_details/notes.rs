@@ -14,13 +14,7 @@ const PERSONALITIES: [(&str, &str); 6] = [
 
 pub(super) fn view(s: &State, k: &Kit, bot: &Value) -> El {
     let id = bot["id"].as_str().unwrap_or_default();
-    let market = !bot["market"].is_null();
-    // A bought or rented Bot keeps its seller's persona.
-    let notes: &[(&str, &str)] = if market {
-        &[("记忆", "memory")]
-    } else {
-        &[("人格", "persona"), ("记忆", "memory")]
-    };
+    let notes: &[(&str, &str)] = &[("人格", "persona"), ("记忆", "memory")];
     let mut items: Vec<El> = notes
         .iter()
         .map(|(title, part)| {
@@ -40,11 +34,7 @@ pub(super) fn view(s: &State, k: &Kit, bot: &Value) -> El {
     if let Some(choice) = personality(s, k, bot, None) {
         items.insert(1, choice);
     }
-    col()
-        .w_full()
-        .gap(6.0)
-        .child(rows(k, items))
-        .children(market.then(|| muted(tr("市场 Bot 的人格由创作者维护"), k).wrap_anywhere()))
+    col().w_full().gap(6.0).child(rows(k, items))
 }
 
 pub(super) fn layers(s: &State, k: &Kit, bot: &Value) -> Vec<El> {
@@ -58,9 +48,6 @@ pub(super) fn layers(s: &State, k: &Kit, bot: &Value) -> Vec<El> {
 
 /// Only where the server says which one the persona has: one whose persona the owner may change.
 fn personality(s: &State, k: &Kit, bot: &Value, layer: Option<&mut Vec<El>>) -> Option<El> {
-    if !bot["market"].is_null() {
-        return None;
-    }
     let current = bot.get("personality")?.as_str();
     let current = PERSONALITIES
         .iter()

@@ -1471,12 +1471,11 @@ fn targets(s: &State, mut menu: Menu, path: &str, id: &str) -> Menu {
     menu
 }
 
-/// Your own Bots, as (id, name): not a group's, not a special one, not one bought or rented,
-/// which has no space tools.
+/// Your own Bots, as (id, name): not a group's and not a special one.
 fn own_bots(s: &State) -> Vec<(String, String)> {
     s.bots
         .iter()
-        .filter(|b| b["members"].is_null() && b["special"].is_null() && b["market"].is_null())
+        .filter(|b| b["members"].is_null() && b["special"].is_null())
         .filter_map(|b| Some((b["id"].as_str()?.to_owned(), b["name"].as_str()?.to_owned())))
         .collect()
 }
@@ -2783,7 +2782,7 @@ mod tests {
         s.bots = vec![
             json!({"id": "b1", "name": "助手"}),
             json!({"id": "g", "name": "群", "members": []}),
-            json!({"id": "m", "name": "买来的", "market": {}}),
+            json!({"id": "s", "name": "专属", "special": "cat"}),
             json!({"id": "d1", "name": "同名"}),
             json!({"id": "d2", "name": "同名"}),
         ];
@@ -2798,7 +2797,7 @@ mod tests {
                 })
                 .collect()
         };
-        let after = json!(["小明", "助手", "群", "买来的", "同名"]);
+        let after = json!(["小明", "助手", "群", "专属", "同名"]);
         hand_over(&mut s, "mine/t.table", "r1", &["小明".into()], Some(&after));
         let sent = told(&s);
         assert_eq!(sent.len(), 1);

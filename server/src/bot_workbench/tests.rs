@@ -7765,15 +7765,10 @@ async fn batched_list_and_chat_helpers_match_unbatched_byte_for_byte() {
         )
         .unwrap();
 
-        // b2: market bot + attachment-only user message
+        // b2: second bot + attachment-only user message
         c.execute(
             "INSERT INTO bots(id,name,provider,project) VALUES('b2','Bot2','claude',?1)",
             [root.to_str().unwrap()],
-        )
-        .unwrap();
-        c.execute(
-            "INSERT INTO market_bots(bot_id,listing_id,version,files,network,paused) VALUES('b2','list-1','1.0','[]',1,0)",
-            [],
         )
         .unwrap();
         c.execute(

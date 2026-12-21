@@ -1179,7 +1179,7 @@ mod tests {
             .unwrap_err();
             assert!(err.contains("保险箱"), "{provider}: {err}");
 
-            // When OS fallback is disallowed (traded, ScopedDesktopProfile::Machine/Api, team),
+            // When OS fallback is disallowed (ScopedDesktopProfile::Machine/Api, team, review),
             // older claude AND codex stay strictly fail-closed even if Seatbelt/bwrap exists.
             assert!(
                 resolve_boundary_with(

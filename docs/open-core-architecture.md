@@ -25,7 +25,7 @@ Everything an individual power user needs to self-host Genmubot with **no local 
 - **Standalone Mail Client**: Full IMAP, SMTP, and **POP3** support + Gmail / Microsoft OAuth.
 - **Personal Channels**: Telegram, Slack, Discord.
 - **Local Computer Use & Virtual Browser**: Personal local screen control and sandboxed browser.
-- **Free Bot Market**: Publish and install bots from Market › Assistants at no charge; a source build runs its own local market until `GENMUBOT_MARKET_URL` names a shared one (see [market.md](market.md)).
+- **Starter Templates & Skill Import**: One-click Bot templates in Market › Assistants, 200+ app connectors in Market › Apps, and public GitHub Markdown skill import in Market › Skills.
 - **3-Tab AI Migration**: Paste memory (with one-click export prompt), import ChatGPT/Claude `.zip`/`conversations.json`/`memories.json` & `CLAUDE.md`/`AGENTS.md`/`.cursorrules`, and read local Codex / Claude Code CLI logs.
 
 ## Privacy Defaults & Optional Official Relays

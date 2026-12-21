@@ -20,7 +20,7 @@ Antigravity in an existing folder cannot show the Genmubot secure input card. To
 
 ## Tools
 
-`ask_user`, `task_plan`, `send_file`, `connector_list`, `connector_request`, `connector_tools`, `connector_call`, `github_clone`, `github_push`, `memory_share`, `chat_search`, `routine_list`, `routine_create`, `routine_delete`, `island_list`, `island_read`, `island_save`, `island_delete`; `space_list`, `space_search`, `space_read`, `space_write`, `table_edit`, `space_delete`, `space_move` (the [space](space.md)), `bot_list`, `bot_ask`, `background_start`, `background_add` and `background_stop` unless the bot came from the market; `room_invite` in a group chat; plus the `computer_*` tools when the bot has [computer use](computer-use.md) on. A review run gets only `connector_list` and `connector_request`.
+`ask_user`, `task_plan`, `send_file`, `connector_list`, `connector_request`, `connector_tools`, `connector_call`, `github_clone`, `github_push`, `memory_share`, `chat_search`, `routine_list`, `routine_create`, `routine_delete`, `island_list`, `island_read`, `island_save`, `island_delete`; `space_list`, `space_search`, `space_read`, `space_write`, `table_edit`, `space_delete`, `space_move` (the [space](space.md)), `bot_list`, `bot_ask`, `background_start`, `background_add` and `background_stop`; `room_invite` in a group chat; plus the `computer_*` tools when the bot has [computer use](computer-use.md) on. A review run gets only `connector_list` and `connector_request`.
 
 Scope is fixed when the run starts. Every tool declares `readOnlyHint: true`, because headless CLIs cancel calls they think need approval. The real decision is on the server: writes wait for the owner there.
 

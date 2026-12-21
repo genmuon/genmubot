@@ -1082,7 +1082,7 @@ fn member_role_summary(c: &Connection, bot: &str) -> String {
         if !summary.is_empty() {
             parts.push(summary);
         }
-    } else if !special::is(c, bot).unwrap_or(false) && market::traded(c, bot).is_none() {
+    } else if !special::is(c, bot).unwrap_or(false) {
         let project: Option<String> = c
             .query_row("SELECT project FROM bots WHERE id=?1", [bot], |r| r.get(0))
             .optional()
@@ -1092,12 +1092,6 @@ fn member_role_summary(c: &Connection, bot: &str) -> String {
             let summary = summarize_soul(&std::path::PathBuf::from(proj).join("AGENTS.md"));
             if !summary.is_empty() {
                 parts.push(summary);
-            }
-        }
-    } else if let Ok(info) = market::summary(c, bot) {
-        for field in ["title", "summary", "description"] {
-            if let Some(s) = info[field].as_str().filter(|s| !s.is_empty()) {
-                parts.push(s.to_owned());
             }
         }
     }

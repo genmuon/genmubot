@@ -41,7 +41,6 @@ pub mod islands;
 pub mod limits;
 pub mod local_chats;
 pub mod mail;
-pub mod market;
 pub mod market_server;
 pub mod mcp;
 pub mod memory;
@@ -109,7 +108,6 @@ pub use bootstrap::{
     app, app_with_bundle, block_on_current_thread, block_on_multi_thread, desktop_runtime_db, port,
     run_cli, service_router, solo_app, start_desktop_execution,
 };
-pub(crate) use http_middleware::reachable;
 pub use http_middleware::{
     apply_conditional_etag, compute_weak_etag, etag_matches, extract_if_none_match, gzip_response,
     supports_conditional_etag,
@@ -531,7 +529,6 @@ CREATE INDEX IF NOT EXISTS idx_events_bot_file_bot ON events(json_extract(data,'
     routines::init(c)?;
     channels::init(c)?;
     islands::init(c)?;
-    market::init(c)?;
     computer::init(c)?;
     fleet::init(c)?;
     bot_pulls::follow::init(c)?;
@@ -661,7 +658,7 @@ mod m4_perf_tests {
     use super::*;
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn prepare_turn_launch_does_not_hold_db_lock_across_disk_io_or_scrub() {
+    async fn prepare_turn_launch_does_not_hold_db_lock_across_disk_io() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("wal-prepare.sqlite3");
         let conn = Connection::open(&db_path).unwrap();
@@ -702,7 +699,6 @@ mod m4_perf_tests {
             plan_mode: false,
             compact_mode: false,
             keep_awake: false,
-            traded: None,
             backup: Vec::new(),
             isolated_desktop: false,
             computer: None,

@@ -1328,7 +1328,7 @@ impl<'a> Caller<'a> {
                 if !canonical.is_file() {
                     return None;
                 }
-                let (access, project, traded) = {
+                let (access, project) = {
                     let c = a.db.lock().unwrap();
                     let (access, _) = bot_config::run_settings(&c, bot).ok()?;
                     let project = bot_workbench::bot(a, &c, bot)
@@ -1336,8 +1336,7 @@ impl<'a> Caller<'a> {
                         .get("project")?
                         .as_str()?
                         .to_owned();
-                    let traded = market::traded(&c, bot).is_some();
-                    (access, project, traded)
+                    (access, project)
                 };
                 let project_path = std::path::Path::new(&project);
                 let data_dir = a.data_dir();
@@ -1347,12 +1346,11 @@ impl<'a> Caller<'a> {
                 if protected.iter().any(|wall| canonical.starts_with(wall)) {
                     return None;
                 }
-                if traded || access != crate::runner::Access::Full {
+                if access != crate::runner::Access::Full {
                     let root = std::fs::canonicalize(project_path).ok()?;
-                    let allowed_in_space = !traded
-                        && std::fs::canonicalize(a.space.root.join("mine"))
-                            .ok()
-                            .is_some_and(|mine| canonical.starts_with(&mine));
+                    let allowed_in_space = std::fs::canonicalize(a.space.root.join("mine"))
+                        .ok()
+                        .is_some_and(|mine| canonical.starts_with(&mine));
                     if !canonical.starts_with(&root) && !allowed_in_space {
                         return None;
                     }

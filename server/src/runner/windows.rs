@@ -166,18 +166,16 @@ mod tests {
     #[test]
     fn only_own_explicit_full_bots_run_on_the_supported_clis() {
         for provider in ["codex", "claude", "opencode", "cursor", "antigravity"] {
-            assert!(check_launch(provider, Access::Full, false, false, false).is_ok());
+            assert!(check_launch(provider, Access::Full, false, false).is_ok());
             for access in [Access::ReadOnly, Access::Workspace] {
-                assert!(check_launch(provider, access, false, false, false).is_err());
+                assert!(check_launch(provider, access, false, false).is_err());
             }
             assert_eq!(
-                check_launch(provider, Access::Full, true, false, false).is_ok(),
+                check_launch(provider, Access::Full, true, false).is_ok(),
                 matches!(provider, "codex" | "claude")
             );
-            assert!(check_launch(provider, Access::Full, false, true, false).is_err());
-            assert!(check_launch(provider, Access::Full, false, false, true).is_err());
-            assert!(check_launch(provider, Access::Full, true, true, false).is_err());
-            assert!(check_launch(provider, Access::Full, true, false, true).is_err());
+            assert!(check_launch(provider, Access::Full, false, true).is_err());
+            assert!(check_launch(provider, Access::Full, true, true).is_err());
         }
     }
 

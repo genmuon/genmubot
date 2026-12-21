@@ -91,7 +91,7 @@ fn test_app(project: &FsPath) -> App {
 }
 
 #[tokio::test]
-async fn skills_lists_markdown_parses_frontmatter_skips_symlinks_and_hides_market_bots() {
+async fn skills_lists_markdown_parses_frontmatter_skips_symlinks_and_hides_special_bots() {
     let dir = tempfile::tempdir().unwrap();
     #[cfg(unix)]
     let outside = tempfile::tempdir().unwrap();
@@ -146,25 +146,9 @@ async fn skills_lists_markdown_parses_frontmatter_skips_symlinks_and_hides_marke
     assert_eq!(list[2]["title"], "plain");
     assert_eq!(list[2]["summary"], "Just a body line without heading.");
 
-    // Bought/rented market bot returns empty skills cleanly.
-    a.db.lock()
-        .unwrap()
-        .execute(
-            "INSERT INTO market_bots(bot_id,listing_id,version,files) VALUES('b1','listing-1','1.0','[]')",
-            [],
-        )
-        .unwrap();
-    let hidden_res = skills(State(a.clone()), Path("b1".into()), HeaderMap::new())
-        .await
-        .unwrap()
-        .0;
-    assert_eq!(hidden_res["skills"], json!([]));
-
-    // Special bot (cat) also returns empty skills cleanly.
+    // Special bot (cat) returns empty skills cleanly.
     {
         let c = a.db.lock().unwrap();
-        c.execute("DELETE FROM market_bots WHERE bot_id='b1'", [])
-            .unwrap();
         crate::settings::set(&c, "cat_bot", "b1").unwrap();
     }
     let cat_res = skills(State(a), Path("b1".into()), HeaderMap::new())

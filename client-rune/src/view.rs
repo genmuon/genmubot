@@ -416,7 +416,6 @@ fn has_active_preedit(s: &State) -> bool {
         })
         || s.space.has_active_preedit()
         || s.island_dock.has_active_preedit()
-        || s.market.has_active_preedit()
         || s.onboarding.has_active_preedit()
 }
 

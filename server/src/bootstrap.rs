@@ -118,10 +118,10 @@ pub fn app_with_bundle(c: Connection, bundle: ServerBundle) -> App {
         cached_language: Default::default(),
     }
 }
-/// Assemble the listening service so the embedded market keeps its own reachability/auth guard.
+/// Assemble the listening service with the desktop gate and OAuth callback redirect.
 pub fn service_router(
     a: App,
-    data: &std::path::Path,
+    _data: &std::path::Path,
 ) -> Result<Router, Box<dyn std::error::Error>> {
     let extra = if a.desktop {
         desktop_setup::routes()
@@ -131,16 +131,7 @@ pub fn service_router(
     let workbench = workbench_router(a.clone(), extra);
     let workbench = a.hooks.lifecycle().apply_desktop_gate(&a, workbench);
     // Outside the guards: it only turns the browser around to the guarded callback.
-    let workbench = workbench.route(connectors::MCP_CALLBACK, get(mcp_callback));
-    // Market API calls loop back from the primary, outside the native workbench selection gate.
-    // Viewers have no business database and must never open an embedded market.
-    // Skip opening the unused local `market.sqlite3` when a remote market URL is configured.
-    let open_market = a.hooks.lifecycle().is_business_mode(&a);
-    Ok(if open_market && market::remote().is_none() {
-        workbench.nest("/market", market::embedded(&a, &data.join("market"))?)
-    } else {
-        workbench
-    })
+    Ok(workbench.route(connectors::MCP_CALLBACK, get(mcp_callback)))
 }
 
 pub(crate) async fn bind_listener(
@@ -521,7 +512,6 @@ async fn run_server(desktop: bool) -> Result<(), Box<dyn std::error::Error>> {
             channels::spawn_all(&a);
         }
         node::take_back(&a);
-        market::spawn_watcher(a.clone());
         a.hooks.lifecycle().start_background_tasks(&a, replaced)?;
     } else {
         drop(preopened_db);

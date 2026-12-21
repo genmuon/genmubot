@@ -54,7 +54,6 @@ pub enum Confirmation {
         files: bool,
     },
     FullAccess,
-    ResumeMarketBot,
     DisconnectChannel(Channel),
     DeleteRoutine(String),
     /// Runs on: the desktop picked (None is the primary), the name it is shown by, and whether
@@ -1088,9 +1087,6 @@ fn profile(s: &State, k: &Kit, bot: &Value) -> El {
     items.push(background::profile(s, k, bot).min_h(32.0).px(10.0).py(3.0));
     profile_actions(k, bot, &id, disabled, &mut items);
     section = section.child(rows(k, items));
-    if bot["special"].is_null() && bot["market"].is_object() {
-        section = section.child(market_section(s, k, &id, &bot["market"]));
-    }
     if bot["main"] != true && bot["special"].is_null() {
         section = section.child(
             crate::theme::Button::new(tr("删除这个 Bot"))
@@ -1430,72 +1426,6 @@ fn avatar_changes(s: &State) -> serde_json::Map<String, Value> {
     changes
 }
 
-fn market_section(s: &State, k: &Kit, id: &str, market: &Value) -> El {
-    let mut items = Vec::new();
-    if market["paused"] == true {
-        items.push(
-            row()
-                .w_full()
-                .min_h(32.0)
-                .px(10.0)
-                .py(8.0)
-                .gap(8.0)
-                .center_y()
-                .child(muted(tr("平台已下架，暂停运行"), k).grow(1.0).min_w(0.0))
-                .child(button(
-                    k,
-                    "bot-market-resume",
-                    tr("继续运行"),
-                    locked(s),
-                    |s| {
-                        s.bot_details.confirm = Some(Confirmation::ResumeMarketBot);
-                    },
-                )),
-        );
-    }
-    let id = id.to_owned();
-    let network = market["network"] == true;
-    items.push(
-        row()
-            .w_full()
-            .min_h(36.0)
-            .px(10.0)
-            .py(8.0)
-            .gap(8.0)
-            .center_y()
-            .child(
-                col()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .gap(2.0)
-                    .child(copy(tr("允许联网"), k))
-                    .child(muted(tr("你告诉它的内容可能被发出去"), k)),
-            )
-            .child(
-                crate::theme::Toggle::new(network)
-                    .label(tr("允许联网"))
-                    .hide_label()
-                    .disabled(locked(s))
-                    .on_toggle(move |s| {
-                        queue(
-                            s,
-                            BotAction::SetMarketNetwork {
-                                bot: id.clone(),
-                                network: !network,
-                            },
-                        )
-                    })
-                    .build(k)
-                    .key("bot-market-network"),
-            ),
-    );
-    col()
-        .w_full()
-        .gap(5.0)
-        .child(heading("来自市场", k))
-        .child(rows(k, items))
-}
-
 /// What a page asked to be sure of, and how tall that is at `width`.
 fn confirm(s: &State, k: &Kit, bot: &Value, width: f32) -> Option<(El, f32)> {
     let confirmation = s.bot_details.confirm.clone()?;
@@ -1530,12 +1460,6 @@ fn confirm(s: &State, k: &Kit, bot: &Value, width: f32) -> Option<(El, f32)> {
                 true,
             )
         }
-        Confirmation::ResumeMarketBot => (
-            tr("继续运行这个 Bot？"),
-            tr("它被平台下架过，可能有问题"),
-            tr("继续运行"),
-            false,
-        ),
         Confirmation::DeleteRoutine(_) => (
             tr("删除这个定时任务？"),
             tr("删除后将不再按计划自动运行，已有的对话记录会保留，无法恢复。"),
@@ -1601,10 +1525,6 @@ fn confirm(s: &State, k: &Kit, bot: &Value, width: f32) -> Option<(El, f32)> {
                     },
                 }
             }
-            Confirmation::ResumeMarketBot => BotAction::ResumeMarketBot {
-                bot: id.clone(),
-                intent: Intent::ResumeMarketBot { bot: id.clone() },
-            },
             Confirmation::MoveComputer(computer, _, copy) => BotAction::SetComputer {
                 bot: id.clone(),
                 computer: computer.clone(),

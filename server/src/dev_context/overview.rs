@@ -66,7 +66,7 @@ pub(super) fn load_bot_clones_db(c: &Connection, bot: &str) -> rusqlite::Result<
     })
 }
 
-/// Read-only multi-bot developer overview across all visible non-special, non-traded bots.
+/// Read-only multi-bot developer overview across all visible non-special bots.
 /// Zero external network calls; respects team shared mode bot and thread visibility boundaries.
 pub async fn dev_overview(State(a): State<App>, headers: HeaderMap) -> ApiResult {
     let shared = a.hooks.policy().shared(&a);
@@ -95,7 +95,7 @@ pub async fn dev_overview(State(a): State<App>, headers: HeaderMap) -> ApiResult
             let mut stmt = c.prepare_cached(
                 "SELECT name FROM sqlite_schema
                  WHERE type='table'
-                   AND name IN ('bot_tracked_pulls','connector_actions','github_clones','market_bots','bot_github_repos')",
+                   AND name IN ('bot_tracked_pulls','connector_actions','github_clones','bot_github_repos')",
             )?;
             for name in stmt.query_map([], |r| r.get::<_, String>(0))? {
                 tables.insert(name?);
@@ -104,18 +104,10 @@ pub async fn dev_overview(State(a): State<App>, headers: HeaderMap) -> ApiResult
         let has_pulls = tables.contains("bot_tracked_pulls");
         let has_actions = tables.contains("connector_actions");
         let has_clones = tables.contains("github_clones");
-        let has_market_bots = tables.contains("market_bots");
         let has_github_repos = tables.contains("bot_github_repos");
         let now = crate::time_util::now();
 
         let cat_id = crate::cat::id(&c)?;
-        let mut traded_bots = std::collections::HashSet::new();
-        if has_market_bots {
-            let mut stmt = c.prepare_cached("SELECT bot_id FROM market_bots")?;
-            for bot_id in stmt.query_map([], |r| r.get::<_, String>(0))? {
-                traded_bots.insert(bot_id?);
-            }
-        }
 
         let mut bot_stmt = c.prepare_cached(
             "SELECT b.id, b.name, b.project, b.created_at
@@ -134,7 +126,6 @@ pub async fn dev_overview(State(a): State<App>, headers: HeaderMap) -> ApiResult
             .into_iter()
             .filter(|(bot_id, _, _, _)| {
                 cat_id.as_deref() != Some(bot_id.as_str())
-                    && !traded_bots.contains(bot_id)
                     && (!shared || a.hooks.policy().central_bot_allowed(&headers, bot_id))
             })
             .collect();
