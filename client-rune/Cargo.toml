@@ -170,3 +170,20 @@ strip = true
 # slower than what ships, so tests and debug runs would time out on widgets that are fine.
 [profile.dev.package.rquickjs-sys]
 opt-level = 3
+
+# Scroll refills run layout and paint on the UI thread. Keep the rest of the
+# distribution size-optimized, including the installer.
+[profile.dist.package.rune-runtime]
+opt-level = 3
+
+[profile.dist.package.rune-layout]
+opt-level = 3
+
+[profile.dist.package.rune-runtime-paint]
+opt-level = 3
+
+[profile.dist.package.rune-text]
+opt-level = 3
+
+[profile.dist.package.rune-el]
+opt-level = 3
