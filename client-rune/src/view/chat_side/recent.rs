@@ -1,7 +1,7 @@
 //! A small index of the original answers. No controls, field values or copies of
 //! the card are kept here. Both pinned cards and the chat still use their own IDs.
 use super::*;
-use crate::view::{changes, conversation, list_row, stage, timeline};
+use crate::view::{changes, conversation, list_row};
 use genmubot_widget::reply::RECENT_CARDS;
 
 pub(in crate::view) fn sync(s: &mut State) -> bool {
@@ -42,10 +42,7 @@ pub(in crate::view) fn section(s: &State, k: &Kit) -> Option<(El, f32)> {
     if items.is_empty() {
         return None;
     }
-    let count = text(items.len().to_string())
-        .font(crate::theme::tnum(font(k, 12.0, 500.0)))
-        .color(k.c.text_weak);
-    let (head, open) = fold(s, k, "chat-side-recent", tr("近期交互"), count, true);
+    let (head, open) = section_heading(s, k, "chat-side-recent", "近期交互", items.len());
     if !open {
         return Some((head, 24.));
     }
@@ -137,25 +134,7 @@ pub(in crate::view) fn section(s: &State, k: &Kit) -> Option<(El, f32)> {
             .child(rune::icon(&icons::GRID2_X2, 15.).color(k.c.text_muted))
             .child(name.grow(1.).min_w(0.))
             .on_press(move |s: &mut State, tx: &mut rune::Tx| {
-                if !s.ready || s.busy || s.selected.as_deref() != Some(hit.bot_id.as_str()) {
-                    return;
-                }
-                if s.panel.as_deref() == Some(conversation::THREAD_MENU) {
-                    crate::view::panels::close(s);
-                }
-                stage::close(s);
-                close_overlay(s);
-                if s.thread == hit.thread
-                    && let Some(index) = s
-                        .messages
-                        .iter()
-                        .position(|m| crate::presentation::has_entry(m, entry_id))
-                {
-                    let key = timeline::message_search_target(s, index, entry_id, Some(ordinal));
-                    tx.scroll_center_in_instant("chat-scroll", key);
-                } else {
-                    s.follow_entry(&hit, Some(ordinal));
-                }
+                jump_to_entry(s, tx, &hit, Some(ordinal));
             });
         rows.push(list_row::boxed(k, button));
     }

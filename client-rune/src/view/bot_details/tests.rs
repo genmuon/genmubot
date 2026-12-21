@@ -2568,3 +2568,98 @@ fn team_connector_retry_keeps_its_scope_and_never_reveals_the_personal_catalog()
     assert!(rt.find("bot-connectors-retry").is_none());
     assert!(rt.find("bot-connector-github").is_none());
 }
+
+#[test]
+fn channel_retry_leaves_other_failures_and_reads_alone() {
+    let mut s = state();
+    s.bot_details.tab = Some(Tab::Access);
+    s.bot_details.access_page = access::Page::Channels;
+    // A failed refresh of an idle channel must not open the setup form.
+    s.panel_cache
+        .insert("/bots/bot/telegram".into(), json!({"telegram":null}));
+    for path in ["/bots/bot/telegram", "/bots/bot/slack"] {
+        s.bot_details.errors.insert(path.into(), "Offline".into());
+    }
+    s.actions.clear();
+    let mut rt = Runtime::new(s, view, (320.0, 760.0), Env::new(false, 1.0));
+    rt.frame(0.0);
+    assert!(rt.find("telegram-cancel").is_none());
+    tap(&mut rt, "telegram-read-again");
+    assert!(rt.find("slack-read-again").is_some());
+    assert!(rt.find("telegram-read-again").is_none());
+    assert_eq!(rt.state.actions.iter().filter_map(operation).count(), 1);
+    assert!(rt.state.bot_details.reading.contains("/bots/bot/telegram"));
+}
+
+#[test]
+fn team_connectors_show_one_loading_state_and_count_only_effective_mail_access() {
+    let mut s = state();
+    s.bots[0]["team"] = json!({"role":"admin"});
+    s.boot["team"] = json!({"company":"gen12345678","user":"tanaka","mail_allowed":false});
+    let path = crate::model::team_connectors_for(&s.bots[0]).unwrap();
+    let mail = Resource::Mailboxes("bot".into()).path();
+    select_tab(&mut s, Tab::Access);
+    let mut rt = Runtime::new(s, view, (320.0, 760.0), Env::new(false, 1.0));
+    tap(&mut rt, "bot-open-connectors");
+    let loading = [tr("正在读取…"), tr("加载中")];
+    assert_eq!(
+        rt.elements()
+            .into_iter()
+            .filter_map(|e| e.text)
+            .filter(|text| loading.contains(text))
+            .count(),
+        1
+    );
+    rt.update(|s, _| {
+        s.panel_cache.insert(path, json!({"connectors":[]}));
+        s.bot_details.reading.remove(&mail);
+        s.panel_cache.insert(
+            mail,
+            json!([{"island":"mailbox","address":"me@example.test","on":true}]),
+        );
+    });
+    rt.frame(0.0);
+    let badge = |rt: &Runtime<State>| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("bot-connectors-count"))
+            .and_then(|e| e.label)
+    };
+    assert_eq!(badge(&rt).as_deref(), Some("0/1 已启用"));
+    rt.update(|s, _| s.boot["team"]["mail_allowed"] = json!(true));
+    rt.frame(0.0);
+    assert_eq!(badge(&rt).as_deref(), Some("1/1 已启用"));
+}
+
+#[test]
+fn access_details_keep_each_page_title_once() {
+    let mut s = state();
+    s.bot_details.tab = Some(Tab::Access);
+    s.bots[0]["tool_grants"] = json!([{"connector":"github","tool":"read_issue"}]);
+    s.panel_cache.insert(
+        Resource::Processes("bot".into()).path(),
+        json!([{"pid":1,"command":"test"}]),
+    );
+    let mut rt = Runtime::new(s, mobile_view, (320.0, 760.0), Env::new(false, 1.0));
+    for page in [
+        access::Page::Connectors,
+        access::Page::Channels,
+        access::Page::Grants,
+        access::Page::Processes,
+    ] {
+        rt.update(|s, _| s.bot_details.access_page = page);
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        let title = tr(page.title());
+        assert_eq!(
+            rt.elements()
+                .into_iter()
+                .filter_map(|e| e.text)
+                .filter(|text| text == &title)
+                .count(),
+            1,
+            "{page:?}"
+        );
+    }
+}

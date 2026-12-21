@@ -31,8 +31,8 @@ pub(crate) use composer::can_start_thread;
 pub(super) use composer::{cycle_thread, send_menu, start_new_thread_shortcut, switch_visible_bot};
 pub(crate) use dev_context::dev_context_path;
 pub(super) use dev_context::{
-    ContextCategoryKey, ContextTone, DevContextMeter, context_menu, context_meter,
-    format_context_tokens, sync_dev_context,
+    ContextCategoryKey, ContextTone, DevContextMeter, context_eligible, context_menu,
+    context_meter, format_context_tokens, sync_dev_context,
 };
 pub(super) use room_bar::{room_mode_menu, room_summarize_menu};
 pub(super) use thread_menus::{
@@ -212,8 +212,13 @@ fn chat_tools(
     let team_developer = s.developer && bot.is_some_and(|bot| bot["team"].is_object());
     let name = bot.and_then(|b| b["name"].as_str()).unwrap_or("Bot");
     let (title, context, can_switch, pending) = heading(s, bot_id, bot, name);
-    let list_only = narrow || (s.chat_only() && !team_developer && !s.chat_side);
-    if !room && (can_switch || !list_only || super::chat_side::recent::has_cards(s, bot_id)) {
+    let list_only = narrow || (!room && s.chat_only() && !team_developer && !s.chat_side);
+    let show_side = if room {
+        !narrow
+    } else {
+        can_switch || !list_only || super::chat_side::recent::has_cards(s, bot_id)
+    };
+    if show_side {
         let open = if list_only {
             s.panel.as_deref() == Some(THREAD_MENU)
         } else {

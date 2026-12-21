@@ -160,7 +160,7 @@ pub fn open(s: &mut State, bot: &str, width: f32) {
         }
     }
     s.panel = None;
-    super::chat_side::open(s);
+    super::chat_side::open_tab(s, crate::model::ChatSideTab::Overview);
 }
 pub(super) fn rename(s: &mut State, bot: &str) {
     open(s, bot, 1180.0);
@@ -200,7 +200,11 @@ pub(crate) fn sync_side_bot(s: &mut State) -> bool {
 }
 
 fn side_target(s: &State) -> Option<&Value> {
-    if s.chat_side && !super::island_dock::narrow(s) && s.bot_details.bot == s.selected {
+    if s.chat_side
+        && s.chat_side_tab == crate::model::ChatSideTab::Overview
+        && !super::island_dock::narrow(s)
+        && s.bot_details.bot == s.selected
+    {
         selected_side_bot(s)
     } else {
         None
@@ -492,28 +496,25 @@ fn error(s: &State, path: &str, k: &Kit) -> Option<El> {
 }
 
 /// The pages, listed: what the settings open on; `open` is the one unfolded under it.
-pub(super) fn navigation(k: &Kit, bot: &Value, open: Option<Tab>) -> El {
+fn settings_pages() -> [(Tab, &'static str, &'static rune::Icon); 5] {
     use super::{icons::SPARKLES, panels::icons as glyphs};
+    [
+        (Tab::Profile, "bot-tab-profile", &glyphs::BOT),
+        (Tab::Library, "bot-tab-library", &glyphs::FOLDER),
+        (Tab::Memory, "bot-tab-memory", &SPARKLES),
+        (Tab::Access, "bot-tab-access", &glyphs::SHIELD_CHECK),
+        (Tab::Routines, "bot-tab-routines", &glyphs::CALENDAR_CLOCK),
+    ]
+}
+
+pub(super) fn navigation(k: &Kit, bot: &Value, open: Option<Tab>) -> El {
     let special = !bot["special"].is_null();
     let id = bot["id"].as_str().unwrap_or("").to_owned();
     let mut list = col().w_full().gap(1.0).role("list");
-    for tab in [
-        Tab::Profile,
-        Tab::Memory,
-        Tab::Library,
-        Tab::Access,
-        Tab::Routines,
-    ] {
+    for (tab, key, glyph) in settings_pages() {
         if special && tab != Tab::Profile {
             continue;
         }
-        let (key, glyph): (_, &'static rune::Icon) = match tab {
-            Tab::Profile => ("bot-tab-profile", &glyphs::BOT),
-            Tab::Memory => ("bot-tab-memory", &SPARKLES),
-            Tab::Access => ("bot-tab-access", &glyphs::SHIELD_CHECK),
-            Tab::Routines => ("bot-tab-routines", &glyphs::CALENDAR_CLOCK),
-            Tab::Library => ("bot-tab-library", &glyphs::FOLDER),
-        };
         let title = tr(label(tab));
         let target = id.clone();
         let entry = super::nav_row(k, key, &title, glyph, open == Some(tab), 32.0).role("button");
@@ -730,6 +731,29 @@ fn can_make_main(bot: &Value) -> bool {
         && !bot["team"].is_object()
 }
 
+fn profile_actions(k: &Kit, bot: &Value, id: &str, disabled: bool, items: &mut Vec<El>) {
+    if can_make_main(bot) {
+        let target = id.to_owned();
+        items.push(line("主 Bot", k).child(button(
+            k,
+            "bot-details-main",
+            tr("设为主 Bot"),
+            disabled,
+            move |s| {
+                queue(
+                    s,
+                    BotAction::MakeMain {
+                        bot: target.clone(),
+                    },
+                )
+            },
+        )));
+    }
+    if bot["hidden"] == true {
+        items.push(restore_hidden_row(k, id, disabled));
+    }
+}
+
 fn restore_hidden_row(k: &Kit, id: &str, disabled: bool) -> El {
     let target = id.to_owned();
     line("已从侧边栏隐藏", k).child(button(
@@ -862,26 +886,7 @@ fn profile(s: &State, k: &Kit, bot: &Value) -> El {
         items.push(name);
     }
     items.push(background::profile(s, k, bot).min_h(32.0).px(10.0).py(3.0));
-    if can_make_main(bot) {
-        let target = id.clone();
-        items.push(line("主 Bot", k).child(button(
-            k,
-            "bot-details-main",
-            tr("设为主 Bot"),
-            disabled,
-            move |s| {
-                queue(
-                    s,
-                    BotAction::MakeMain {
-                        bot: target.clone(),
-                    },
-                )
-            },
-        )));
-    }
-    if bot["hidden"] == true {
-        items.push(restore_hidden_row(k, &id, disabled));
-    }
+    profile_actions(k, bot, &id, disabled, &mut items);
     section = section.child(rows(k, items));
     if bot["special"].is_null() && bot["market"].is_object() {
         section = section.child(market_section(s, k, &id, &bot["market"]));
@@ -952,31 +957,7 @@ pub(super) fn side_home(s: &State, k: &Kit, bot: &Value) -> El {
         home = home.child(pages(k, bot));
     }
     let mut items = vec![background::side_row(s, k, bot)];
-    // A team Bot is never anyone's Main Bot; the Main Bot stays one until another is made it.
-    if can_make_main(bot) {
-        let target = id.clone();
-        items.push(
-            line("主 Bot", k).child(
-                crate::theme::Toggle::new(false)
-                    .label(tr("主 Bot"))
-                    .hide_label()
-                    .disabled(disabled)
-                    .on_toggle(move |s| {
-                        queue(
-                            s,
-                            BotAction::MakeMain {
-                                bot: target.clone(),
-                            },
-                        )
-                    })
-                    .build(k)
-                    .key("bot-details-main"),
-            ),
-        );
-    }
-    if bot["hidden"] == true {
-        items.push(restore_hidden_row(k, &id, disabled));
-    }
+    profile_actions(k, bot, &id, disabled, &mut items);
     home = home.child(rows(k, items));
     if !special && bot["market"].is_object() {
         home = home.child(market_section(s, k, &id, &bot["market"]));
@@ -984,7 +965,7 @@ pub(super) fn side_home(s: &State, k: &Kit, bot: &Value) -> El {
     home
 }
 
-/// A big face, pressed to change it, and the name under it, pressed to edit it right there.
+/// Keep the editable name and avatar together above the conversation picker.
 fn identity(s: &State, k: &Kit, bot: &Value) -> El {
     use crate::theme::radius;
     let disabled = locked(s);
@@ -992,10 +973,8 @@ fn identity(s: &State, k: &Kit, bot: &Value) -> El {
     let changeable = !disabled && (bot["special"] == "cat" || bot["special"].is_null());
     let mut face = el()
         .key("bot-avatar-edit")
-        .w(72.0)
-        .h(72.0)
-        .self_center()
-        .child(crate::art::avatar(s, bot, 72.0, k.dark));
+        .size(46.0, 46.0)
+        .child(crate::art::avatar(s, bot, 46.0, k.dark));
     if changeable {
         if s.edits.contains_key(AVATAR_HOVER) {
             face = face.child(
@@ -1007,7 +986,7 @@ fn identity(s: &State, k: &Kit, bot: &Value) -> El {
                     .radius(radius::PILL)
                     .fill(k.c.bg_accent)
                     .child(rune::icon(&super::panels::icons::PENCIL, 13.0).color(k.c.submit_fg))
-                    .absolute(50.0, 50.0)
+                    .absolute(24.0, 24.0)
                     .a11y_hidden(),
             );
         }
@@ -1029,7 +1008,7 @@ fn identity(s: &State, k: &Kit, bot: &Value) -> El {
             });
         face = crate::theme::focus_ring(k, face, radius::PILL);
     }
-    let mut card = col().w_full().gap(6.0).pt(6.0).child(face);
+    let mut card = col().w(0.).min_w(0.).grow(1.).gap(3.0);
     if s.bot_details.renaming {
         let (input, save, cancel, name_error) =
             rename_controls(s, k, bot["id"].as_str().unwrap_or(""), disabled, true);
@@ -1049,16 +1028,21 @@ fn identity(s: &State, k: &Kit, bot: &Value) -> El {
     } else {
         let mut title = row()
             .key("bot-name-edit")
-            .self_center()
-            .max_w(super::chat_side::WIDTH - 40.0)
+            .w_full()
+            .help(name.clone())
+            .min_w(0.)
             .px(8.0)
             .py(2.0)
             .radius(radius::MD)
             .child(
                 text(name.clone())
-                    .font(font(k, 20.0, 600.0).lh(crate::theme::line(k, 28.0)))
+                    .font(font(k, 15.0, 600.0))
                     .color(k.c.text_base)
-                    .max_lines(2),
+                    .min_w(0.)
+                    .grow(1.)
+                    .wrap_anywhere()
+                    .max_lines(2)
+                    .truncate(),
             );
         if !disabled {
             title = title
@@ -1075,39 +1059,42 @@ fn identity(s: &State, k: &Kit, bot: &Value) -> El {
         card = card.child(
             super::badge::badge(tr("主 Bot"), super::badge::Tone::Iris, k)
                 .key("bot-side-main-tag")
-                .self_center(),
+                .self_start()
+                .ml(8.0),
         );
     }
-    card
+    row()
+        .w_full()
+        .px(4.)
+        .py(2.)
+        .center_y()
+        .gap(4.)
+        .child(face)
+        .child(card)
 }
 
 /// The pages, a row each, every one the same: its mark, its name and an arrow in.
 fn pages(k: &Kit, bot: &Value) -> El {
-    use super::{icons::SPARKLES, panels::icons as glyphs};
-    let id = bot["id"].as_str().unwrap_or("").to_owned();
-    let items = [
-        (Tab::Library, "bot-tab-library", &glyphs::FOLDER),
-        (Tab::Memory, "bot-tab-memory", &SPARKLES),
-        (Tab::Access, "bot-tab-access", &glyphs::SHIELD_CHECK),
-        (Tab::Routines, "bot-tab-routines", &glyphs::CALENDAR_CLOCK),
-    ]
-    .into_iter()
-    .map(|(tab, key, glyph): (Tab, &str, &'static rune::Icon)| {
-        let target = id.clone();
-        let row = super::nav_row(k, key, &tr(label(tab)), glyph, false, 36.0)
-            .px(10.0)
-            .role("button")
-            .child(el().grow(1.0))
-            .child(super::icons::hover_glyph(
-                &super::icons::CHEVRON_RIGHT,
-                14.0,
-                1.8,
-                [k.c.text_weak, k.c.text_accent],
-                false,
-            ));
-        super::nav_choice(row, move |s, _| enter(s, &target, tab))
-    })
-    .collect();
+    let id = bot["id"].as_str().unwrap_or("");
+    let items = settings_pages()
+        .into_iter()
+        .filter(|(tab, _, _)| *tab != Tab::Profile)
+        .map(|(tab, key, glyph)| {
+            let target = id.to_owned();
+            let row = super::nav_row(k, key, &tr(label(tab)), glyph, false, 36.0)
+                .px(10.0)
+                .role("button")
+                .child(el().grow(1.0))
+                .child(super::icons::hover_glyph(
+                    &super::icons::CHEVRON_RIGHT,
+                    14.0,
+                    1.8,
+                    [k.c.text_weak, k.c.text_accent],
+                    false,
+                ));
+            super::nav_choice(row, move |s, _| enter(s, &target, tab))
+        })
+        .collect();
     rows(k, items).key("bot-side-pages")
 }
 
@@ -1680,17 +1667,7 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
     match s.bot_details.tab {
         Some(Tab::Routines) => {
             read_routines(s, &bot);
-            let is_team_bot = s
-                .bots
-                .iter()
-                .find(|item| item["id"].as_str() == Some(bot.as_str()))
-                .is_some_and(|b| b["team"].is_object())
-                || s.team().is_some();
-            for routine in s.routines.runs.clone() {
-                s.dispatch(Action::ReadPanel(
-                    super::panels::routines::runs_request_path(&routine, &bot, is_team_bot),
-                ));
-            }
+            routines::poll_runs(s, &bot);
         }
         Some(Tab::Access) if s.bot_details.access_page == access::Page::Home => {
             read_access_computers(s, &bot);

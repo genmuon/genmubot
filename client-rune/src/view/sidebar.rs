@@ -947,7 +947,8 @@ pub(super) fn tray_action_summary(s: &State, action: &Value) -> String {
     let connector = action["connector"].as_str().unwrap_or("");
     let request = &action["request"];
     let path = request["path"].as_str().unwrap_or("");
-    if connector == "question" {
+    if connector == "question" || (connector.is_empty() && request["body"]["questions"].is_array())
+    {
         let first = &request["body"]["questions"][0];
         if first["secret"] == true {
             return tr("安全输入");

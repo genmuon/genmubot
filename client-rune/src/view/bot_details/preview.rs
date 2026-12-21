@@ -39,10 +39,13 @@ fn read(s: &mut State, path: &str) {
 pub(crate) fn answered(s: &mut State, path: String, value: Result<Value, String>) {
     match value {
         Ok(data) => {
-            for (name, _) in FIELDS {
-                s.edits.remove(&format!("{path}-{name}"));
+            // A refresh after reopening the form must not discard unsaved edits.
+            if !s.panel_cache.get(&path).is_some_and(Value::is_null) {
+                for (name, _) in FIELDS {
+                    s.edits.remove(&format!("{path}-{name}"));
+                }
+                s.edits.remove(&format!("{path}-{ALLOW_PRIVATE}"));
             }
-            s.edits.remove(&format!("{path}-{ALLOW_PRIVATE}"));
             s.panel_cache.insert(path, data);
         }
         Err(error) => {
@@ -52,6 +55,9 @@ pub(crate) fn answered(s: &mut State, path: String, value: Result<Value, String>
 }
 
 fn change(s: &mut State, path: &str, change: TeamChange) {
+    if operations_locked(s) {
+        return;
+    }
     if let Some(data) = s.panel_cache.get_mut(path).and_then(Value::as_object_mut) {
         data.remove("error");
     }
@@ -66,11 +72,11 @@ pub(super) fn toggle(s: &State, k: &Kit, team: bool, repo: &str) -> El {
     let open = is_open(s, team, repo);
     let label = genmubot_client_core::i18n::t("配置 {0} 的预览", &[repo]);
     let repo = repo.to_owned();
-    crate::view::button_off(
+    button(
+        k,
         format!("preview-config-{repo}"),
         tr("预览"),
-        k,
-        s.busy || !s.ready,
+        operations_locked(s),
         move |s| {
             let route = path(team, &repo);
             if s.edits.get(OPEN).is_some_and(|edit| edit.text == route) {
@@ -100,15 +106,20 @@ pub(super) fn form(s: &State, k: &Kit, team: bool, repo: &str, disabled: bool) -
         body = body.child(crate::view::field::field_error(k, error));
     }
     let Some(provider) = data.get("provider") else {
-        return Some(body.child(crate::view::button_off(
-            format!("{path}-retry"),
-            tr("重试"),
-            k,
-            !s.ready,
-            move |s| read(s, &path),
-        )));
+        return Some(
+            body.child(
+                button(
+                    k,
+                    format!("{path}-retry"),
+                    tr("重试"),
+                    !s.ready,
+                    move |s| read(s, &path),
+                )
+                .self_start(),
+            ),
+        );
     };
-    let disabled = disabled || !s.ready;
+    let disabled = disabled || operations_locked(s);
     let mut values = [String::new(), String::new(), String::new()];
     for (index, (name, label)) in FIELDS.into_iter().enumerate() {
         let key = format!("{path}-{name}");
@@ -168,31 +179,35 @@ pub(super) fn form(s: &State, k: &Kit, team: bool, repo: &str, disabled: bool) -
     let origin = format!("https://{host}/");
     let valid_host = url::Url::parse(&origin).is_ok_and(|url| {
         url.as_str() == origin
-            && matches!(url.host(), Some(url::Host::Domain(name)) if name.contains('.'))
+            && matches!(url.host(), Some(url::Host::Domain(name)) if name == host && name.contains('.'))
     });
-    let creator = creator.parse::<u64>().ok().filter(|id| *id > 0);
-    let valid = creator.is_some() && !environment.is_empty() && valid_host;
-    if !valid {
-        body = body.child(crate::view::copy(
-            tr("填写预览环境、HTTPS 主机名（如 preview.example.com）和正整数 GitHub 部署者 ID。"),
+    let creator_id = creator.parse::<u64>().ok().filter(|id| *id > 0);
+    let valid = creator_id.is_some() && !environment.is_empty() && valid_host;
+    if (!host.is_empty() && !valid_host) || (!creator.is_empty() && creator_id.is_none()) {
+        body = body.child(crate::view::field::field_error(
             k,
+            tr("填写预览环境、HTTPS 主机名（如 preview.example.com）和正整数 GitHub 部署者 ID。"),
         ));
     }
+    let changed = provider["environment"] != environment
+        || provider["host"] != host
+        || provider["creator_id"].as_u64() != creator_id
+        || provider[ALLOW_PRIVATE].as_bool().unwrap_or(false) != allow_private;
     if s.busy {
         body = body.child(crate::view::copy(tr("正在处理"), k).role("status"));
     }
-    let save = crate::view::button_off(
-        format!("{path}-save"),
-        tr("保存"),
+    let save = crate::view::panels::small_primary(
         k,
-        disabled || !valid,
+        &format!("{path}-save"),
+        "保存",
+        disabled || !valid || !changed,
         {
             let path = path.clone();
             move |s: &mut State| {
                 let payload = json!({
                     "environment": environment,
                     "host": host,
-                    "creator_id": creator,
+                    "creator_id": creator_id,
                     "allow_private": allow_private,
                 });
                 change(s, &path, TeamChange::Put(payload));
@@ -200,17 +215,24 @@ pub(super) fn form(s: &State, k: &Kit, team: bool, repo: &str, disabled: bool) -
         },
     );
     let remove = provider.is_object().then(|| {
-        crate::view::button_off(
+        button(
+            k,
             format!("{path}-remove"),
             tr("移除"),
-            k,
             disabled,
             move |s| change(s, &path, TeamChange::Delete),
         )
     });
     Some(
-        body.child(crate::theme::hairline(k))
-            .child(row().gap(8.0).child(save).children(remove)),
+        body.child(crate::theme::hairline(k)).child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .flex_wrap()
+                .justify_end()
+                .children(remove)
+                .child(save),
+        ),
     )
 }
 
@@ -221,7 +243,11 @@ mod tests {
 
     #[test]
     fn preview_form_keeps_the_draft_after_an_error_and_clears_it_after_saving() {
-        let mut state = State::default();
+        let mut state = State {
+            fixture: true,
+            ready: true,
+            ..State::default()
+        };
         let path = path(true, "org/repo");
         let key = format!("{path}-host");
         let private_key = format!("{path}-{ALLOW_PRIVATE}");
@@ -240,6 +266,16 @@ mod tests {
         assert_eq!(
             state.panel_cache[&path]["provider"]["host"],
             "old.example.com"
+        );
+        assert_eq!(state.edits[&key].text, "new.example.com");
+        assert_eq!(state.edits[&private_key].text, "true");
+
+        // Reopening refreshes the saved provider, not either field of the draft.
+        read(&mut state, &path);
+        answered(
+            &mut state,
+            path.clone(),
+            Ok(json!({"provider":{"host":"old.example.com","allow_private":false}})),
         );
         assert_eq!(state.edits[&key].text, "new.example.com");
         assert_eq!(state.edits[&private_key].text, "true");

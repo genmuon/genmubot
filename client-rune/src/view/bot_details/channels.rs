@@ -121,17 +121,21 @@ pub(super) fn forget(s: &mut State, bot: &str) {
 }
 
 pub(super) fn read(s: &mut State, bot: &str) {
+    for &channel in available_channels(s) {
+        read_one(s, bot, channel);
+    }
+}
+
+fn read_one(s: &mut State, bot: &str, channel: Channel) {
     if !current(s, bot) {
         return;
     }
-    for &channel in available_channels(s) {
-        let action = BotAction::Channel {
-            bot: bot.into(),
-            channel,
-            operation: ChannelAction::Read,
-        };
-        request(s, action, resource(bot, channel));
-    }
+    let action = BotAction::Channel {
+        bot: bot.into(),
+        channel,
+        operation: ChannelAction::Read,
+    };
+    request(s, action, resource(bot, channel));
 }
 
 /// What only Telegram is asked: to make its bot, and to wear the Bot's look.
@@ -469,11 +473,7 @@ pub(super) fn section(s: &State, k: &Kit, bot: &Value) -> El {
         .key("bot-channels-card")
         .w_full()
         .gap(5.0)
-        .child(super::super::panels::heading_with(
-            k,
-            "消息通道",
-            Some(summary),
-        ))
+        .child(summary.self_start())
         .child(list)
 }
 
@@ -489,7 +489,6 @@ fn channel_item(s: &State, k: &Kit, id: &str, channel: Channel, divider: bool) -
         .filter(|linked| linked.is_object());
     let read_error = s.bot_details.errors.contains_key(&path);
     let read_failed = linked.is_none()
-        && data.is_none()
         && read_error
         && !form.open
         && form.creating.is_none()
@@ -543,7 +542,7 @@ fn channel_item(s: &State, k: &Kit, id: &str, channel: Channel, divider: bool) -
             format!("{slug}-read-again"),
             tr("重试"),
             waiting,
-            move |s| read(s, &bot),
+            move |s| read_one(s, &bot, channel),
         );
         let detail = error(s, &path, k).map(|notice| {
             col()

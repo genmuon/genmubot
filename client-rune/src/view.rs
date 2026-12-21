@@ -898,7 +898,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             }
             corner = Some(tools.pin(None, Some(top), Some(right), None));
         }
-        let side = side_open && width - sidebar_width - side_w - 30.0 >= MIN_CHAT_WIDTH;
+        let side = side_open && chat_side::fits_beside_chat(width, sidebar_width, side_w);
         // Under the toolbar when it is in the corner; the panel's height is what is left.
         let side_top = side_top(dock_box.top, caption_height, zoom).max(clear);
         let side_room = height - side_top - 10.0;

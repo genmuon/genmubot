@@ -13,7 +13,7 @@ pub(crate) fn dev_context_path(bot_id: &str, thread: Option<&str>) -> String {
 
 /// Whether the toolbar reads this conversation's context: a wide window and a plain Bot.
 /// Everyone gets the context ring; only developers get the repository and PR chips.
-pub(super) fn context_eligible(bot: Option<&Value>, narrow: bool) -> bool {
+pub(in crate::view) fn context_eligible(bot: Option<&Value>, narrow: bool) -> bool {
     !narrow && bot.is_some_and(|b| !b["members"].is_array() && b["special"].is_null())
 }
 
@@ -109,6 +109,10 @@ pub(in crate::view) struct DevContextMeter {
 
 impl DevContextMeter {
     pub(super) fn parse(value: &Value) -> Option<Self> {
+        Self::read(value, false)
+    }
+
+    fn read(value: &Value, details: bool) -> Option<Self> {
         if !value.is_object() {
             return None;
         }
@@ -126,6 +130,7 @@ impl DevContextMeter {
             .or_else(|| max_tokens.map(|max| max.saturating_sub(used_tokens)));
         let breakdown = value["breakdown"]
             .as_array()
+            .filter(|_| details)
             .map(|arr| {
                 arr.iter()
                     .filter_map(|entry| {
@@ -269,10 +274,15 @@ impl<'a> DevContext<'a> {
     }
 }
 
-pub(in crate::view) fn context_meter(s: &State) -> Option<DevContextMeter> {
-    let id = s.selected.as_deref()?;
-    let bot = s.bots.iter().find(|b| b["id"] == id);
-    dev_context(s, id, bot, false)?.context
+pub(in crate::view) fn context_meter(s: &State, bot: Option<&Value>) -> Option<DevContextMeter> {
+    if !context_eligible(bot, false) {
+        return None;
+    }
+    let ctx = dev_context_value(s, s.selected.as_deref()?)?;
+    DevContextMeter::read(
+        &ctx["context"],
+        s.chat_side_tab == crate::model::ChatSideTab::Context,
+    )
 }
 
 pub(super) fn dev_context<'a>(
@@ -306,7 +316,7 @@ pub(in crate::view) fn sync_dev_context(s: &mut State) -> bool {
     let Some(bot) = s.bots.iter().find(|b| b["id"].as_str() == Some(bot_id)) else {
         return false;
     };
-    if bot["members"].is_array() || !bot["special"].is_null() {
+    if !context_eligible(Some(bot), false) {
         return false;
     }
     let path = dev_context_path(bot_id, s.thread.as_deref());

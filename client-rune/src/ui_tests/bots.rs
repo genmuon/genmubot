@@ -1854,3 +1854,116 @@ fn optimistic_send_renders_outgoing_user_bubble_and_working_row_on_frame_zero() 
     assert!(rt.has("thinking-pending-send"));
     assert!(rt.has("message-working"));
 }
+
+#[test]
+fn sidebar_settings_are_reachable_from_every_workbench_tab() {
+    use crate::model::ChatSideTab::*;
+    for tab in [Overview, Context, Changes, Terminal, Browser] {
+        let mut rt = open_rt((1140., 740.), fixtures::chat_dev_corner);
+        rt.upd(|s| {
+            let bot = s.selected.clone().unwrap();
+            s.chat_side_tab = tab;
+            crate::view::bot_details::rename(s, &bot);
+        });
+        assert!(rt.has("bot-name-input"), "rename from {tab:?}");
+        assert_eq!(rt.state.chat_side_tab, Overview);
+        rt.tap_key("bot-tab-library");
+        rt.shown(&["chat-side-back", "chat-side-title"]);
+        assert!(rt.no("chat-side-tabs"));
+        rt.tap_key("chat-side-back");
+        rt.shown(&["bot-side-home", "chat-side-tab-changes"]);
+    }
+}
+
+#[test]
+fn sidebar_lists_shared_context_categories_once_and_keeps_their_details() {
+    let mut rt = open_rt((1140., 840.), fixtures::chat_dev_corner);
+    rt.tap_key(conversation::CONTEXT_MENU);
+    let title = tr("记忆文件");
+    assert_eq!(
+        rt.elements()
+            .iter()
+            .filter(|e| !e.exiting && e.text.as_deref() == Some(&title))
+            .count(),
+        1
+    );
+    rt.tap_key("chat-side-context-section-memory");
+    rt.shown(&[
+        "chat-side-context-items-memory",
+        "chat-side-context-cat-free",
+    ]);
+}
+
+#[test]
+fn sidebar_shows_fixed_notes_only_on_their_settings_page() {
+    let mut rt = open_rt((1140., 740.), |s| {
+        fixtures::chat_side(s, crate::view::bot_details::Tab::Library)
+    });
+    let bot = rt.state.selected.clone().unwrap();
+    assert!(rt.has(&format!("bot-library-space-bots/{bot}/outputs")));
+    for part in ["memory", "persona"] {
+        assert!(rt.no(&format!("bot-library-space-bots/{bot}/{part}")));
+    }
+    rt.clicks(&["chat-side-back", "bot-tab-memory"]);
+    rt.shown(&["bot-note-persona-open", "bot-note-memory-open"]);
+}
+
+#[test]
+fn sidebar_room_can_reopen_its_plan_without_bot_management_tools() {
+    let mut rt = open_rt((1280., 800.), fixtures::working_room);
+    rt.clicks(&["chat-side-toggle", "chat-side-close", "chat-side-toggle"]);
+    rt.shown(&["chat-side-plan", "chat-side-close"]);
+    rt.hidden(&["bot-name-edit", "bot-tab-access", "chat-side-tabs"]);
+}
+
+#[test]
+fn sidebar_questions_open_in_place_and_only_show_the_latest_pending_decision() {
+    let mut rt = open_rt((1280., 900.), |s| {
+        fixtures::questions(s);
+        let mut last = s.messages.last().unwrap().clone();
+        last["id"] = json!("other-event");
+        s.messages.push(last);
+    });
+    rt.tap_key("chat-side-toggle");
+    rt.shown(&["chat-side-waiting-0", "chat-side-waiting-1"]);
+    assert!(rt.no("chat-side-waiting-2"));
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.path.contains("chat-side-waiting-1/") && e.text == Some(tr("安全输入")))
+    );
+    rt.tap_key("chat-side-waiting-0");
+    assert!(rt.state.search.location.is_none());
+    rt.tap_key("chat-side-waiting");
+    assert!(rt.no("chat-side-waiting-0"));
+}
+
+#[test]
+fn sidebar_bookmarks_do_not_reload_a_visible_turn_or_duplicate_an_entry() {
+    let mut rt = open_rt((1280., 840.), |s| {
+        s.messages[0]["entry"] = json!(40);
+        s.panel_cache.insert(crate::model::bookmarks_path("alpha"),
+            json!({"bookmarks":[{"entry_id":40,"preview":"Release notes"},{"entry_id":40,"preview":"Duplicate"}]}));
+    });
+    rt.tap_key("chat-side-toggle");
+    assert!(rt.shows("Release notes") && !rt.shows("Duplicate"));
+    rt.tap_key("chat-side-bookmark-40");
+    assert!(rt.state.search.location.is_none() && !rt.state.chat_loading);
+    rt.tap_key("chat-side-bookmarks");
+    assert!(rt.no("chat-side-bookmark-40"));
+}
+
+#[test]
+fn sidebar_fallback_after_switching_bots_still_accepts_settings() {
+    let mut rt = open_rt((1180., 740.), |s| {
+        s.chat_side = true;
+        s.chat_side_tab = crate::model::ChatSideTab::Context;
+        s.bots[0]["name"] = json!("SupercalifragilisticLongName88");
+    });
+    settle_rt(&mut rt);
+    let side = rect(&rt, "chat-side");
+    let name = rect(&rt, "bot-name-edit");
+    assert!(name[0] >= side[0] && name[0] + name[2] <= side[0] + side[2] - 8.);
+    rt.tap_key("bot-tab-access");
+    rt.shown(&["chat-side-page", "chat-side-back"]);
+}

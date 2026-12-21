@@ -186,6 +186,9 @@ fn choose_label(has_key: bool) -> String {
 }
 
 fn clear_bg(s: &mut State, bot: &str) {
+    if s.file_picker.is_some() {
+        return;
+    }
     queue(
         s,
         BotAction::SetBackground {
@@ -202,7 +205,7 @@ fn with_notes(
     line: El,
     pad: bool,
 ) -> El {
-    let solid_note = (s.glass_mode == "solid").then(|| {
+    let solid_note = (s.glass_mode == "solid" && shown.is_some_and(Result::is_ok)).then(|| {
         let note = super::muted(
             tr("纯色主题下不显示聊天背景，可在外观设置中切换为流光或软陶主题"),
             k,
@@ -289,17 +292,14 @@ pub(super) fn side_row(s: &State, k: &Kit, bot: &Value) -> El {
         });
     if key.is_some() {
         let target = id.clone();
-        line = line.child(super::super::icon_button(
+        line = line.child(super::super::icon_button_off(
             "bot-background-clear",
             tr("移除"),
             &super::super::icons::X,
             24.0,
             k,
-            move |s: &mut State| {
-                if !locked(s) {
-                    clear_bg(s, &target);
-                }
-            },
+            disabled,
+            move |s| clear_bg(s, &target),
         ));
     }
     if !disabled {
@@ -390,6 +390,36 @@ fn pick(s: &mut State, tx: &mut Tx, bot: String) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    #[test]
+    fn a_pending_picker_blocks_removal_from_the_sidebar() {
+        let mut s = State {
+            ready: true,
+            fixture: true,
+            bots: vec![json!({"id":"a","background":"0123456789abcdef"})],
+            ..State::default()
+        };
+        crate::view::composer_attachments::native_picker(
+            &mut s,
+            &mut Tx::default(),
+            std::future::ready(None),
+            |_, _| {},
+        );
+        let mut rt = rune::Runtime::new(
+            s,
+            |s, _| side_row(s, &crate::theme::kit(false), &s.bots[0]),
+            (320.0, 100.0),
+            rune::Env::new(false, 1.0),
+        );
+        crate::view::market::tests::tap(&mut rt, "bot-background-clear");
+        assert!(rt.state.actions.is_empty());
+        rt.update(|s, _| s.file_picker = None);
+        crate::view::market::tests::tap(&mut rt, "bot-background-clear");
+        assert!(
+            matches!(rt.state.actions.as_slice(), [crate::model::Action::BotOperation(BotAction::SetBackground { bot, file: None })] if bot == "a")
+        );
+    }
 
     #[test]
     fn backgrounds_decode_each_server_format_and_reject_markup() {
