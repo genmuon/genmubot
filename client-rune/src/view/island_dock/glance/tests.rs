@@ -331,6 +331,66 @@ fn the_preview_title_and_expand_button_open_the_same_widget() {
 }
 
 #[test]
+fn minimizing_after_hover_returns_to_the_resting_bookmark() {
+    for target in [PULLS, "glance-open-fixture-github"] {
+        let mut rt = screen(fixtures::shelf, 1180., 780.);
+        let width = rect(&rt, PULLS)[2];
+        let (x, y) = rt.find(PULLS).unwrap();
+        travel(&mut rt, x, y);
+        advance(&mut rt, 60);
+        settle(&mut rt);
+        assert!(hovering(&rt.state, GH));
+        click(&mut rt, target);
+        settle(&mut rt);
+        click(&mut rt, "island-minimize-fixture-github");
+        travel(&mut rt, 900., 500.);
+        assert!(!shown(&rt.state), "{target}");
+        assert!(rt.find("widget-glance").is_none());
+        assert_eq!(rect(&rt, PULLS)[2], width);
+    }
+}
+
+#[test]
+fn notion_preview_shows_progress_only_while_reading_and_keeps_the_header_action() {
+    let mut rt = screen(fixtures::shelf, 1180., 780.);
+    let path = "/connector-widgets/notion?q=";
+    rt.update(|s, _| {
+        s.panel_cache.remove(path);
+        enter(s, "fixture-notion", true);
+    });
+    settle(&mut rt);
+    assert!(rt.find("glance-more-fixture-notion").is_none());
+    assert!(rt.find("glance-loading").is_some());
+    assert!(rt.find("glance-expand-fixture-notion").is_some());
+    rt.update(|s, _| {
+        connector_widget::answer(s, path.into(), Ok(serde_json::json!({"pages": []})))
+    });
+    settle(&mut rt);
+    assert!(rt.find("glance-loading").is_none());
+    assert!(rt.find("glance-more-fixture-notion").is_none());
+    assert!(rt.find("glance-empty").is_some());
+    rt.update(|s, _| connector_widget::manual_refresh(s, "notion"));
+    settle(&mut rt);
+    assert!(rt.find("glance-loading").is_some());
+    rt.update(|s, _| {
+        connector_widget::answer(s, format!("{path}&fresh=true"), Err("Unavailable".into()));
+    });
+    settle(&mut rt);
+    assert!(rt.find("glance-loading").is_none());
+    assert!(rt.find("glance-failed").is_some());
+    assert!(rt.find("glance-more-fixture-notion").is_none());
+    rt.update(|s, _| {
+        connector_widget::manual_refresh(s, "notion");
+        let pages =
+            serde_json::json!({"pages": [{"title": "Plan", "url": "https://www.notion.so/plan"}]});
+        connector_widget::answer(s, format!("{path}&fresh=true"), Ok(pages));
+    });
+    settle(&mut rt);
+    assert!(rt.find("glance-loading").is_none());
+    assert!(rt.find("glance-row-fixture-notion-0").is_some());
+}
+
+#[test]
 fn minimizing_an_expanded_card_restores_only_its_own_preview() {
     for (w, h) in [(1180., 780.), (390., 844.)] {
         let mut rt = screen(fixtures::shelf_github, w, h);

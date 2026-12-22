@@ -252,6 +252,52 @@ fn line(s: &State, k: &Kit, id: &str, index: usize, entry: rows::Row) -> El {
     line
 }
 
+fn empty_body(s: &State, k: &Kit, b: &Bookmark<'_>) -> El {
+    let pane = links::target(s, b.id);
+    let (reading, failed) = if let Some(kind) = b.connector {
+        let paths = connector_widget::paths(s, kind);
+        (
+            paths
+                .iter()
+                .any(|path| s.connector_widgets.reading.contains(path)),
+            paths.iter().any(|path| {
+                s.panel_cache
+                    .get(path)
+                    .is_some_and(|v| v["error"].is_string())
+            }),
+        )
+    } else if b.mail {
+        (
+            s.mail.busy_for(pane),
+            s.mail.ui_for(pane).is_some_and(|ui| ui.error.is_some()),
+        )
+    } else if pane == SPACE {
+        let folder = match link(s, b.id).map(|l| &l.target) {
+            Some(Destination::Folder { path }) => path.as_str(),
+            _ => s.space.folder(),
+        };
+        space::folder_status(s, folder)
+    } else if pane == USAGE {
+        let limits = s.panel_cache.get(&s.edge_limits());
+        (
+            s.ready && limits.is_none(),
+            limits.is_some_and(|v| v["error"].is_string()),
+        )
+    } else {
+        widget::preview_status(s, pane)
+    };
+    let line = row().w_full().h(LINE).center().role("status");
+    if reading {
+        line.key("glance-loading")
+            .label(tr("加载中"))
+            .child(crate::view::parts::spinner(k, 16.0))
+    } else if failed {
+        line.key("glance-failed").child(muted(tr("加载失败"), k))
+    } else {
+        line.key("glance-empty").child(muted(tr("暂无记录"), k))
+    }
+}
+
 fn card(
     s: &State,
     k: &Kit,
@@ -273,13 +319,7 @@ fn card(
             stick_bottom: false,
         });
     if entries.is_empty() {
-        let id = b.id.to_owned();
-        let label = tr("打开");
-        let more = button(format!("glance-more-{id}"), label, k, move |s| {
-            expand(s, &id)
-        })
-        .preserve_focus_on_press(KEEPS_FOCUS);
-        body = body.child(row().h(LINE).center().child(more.tab_index(tab_stop(s))));
+        body = body.child(empty_body(s, k, b));
     }
     for (i, entry) in entries.into_iter().enumerate() {
         if i > 0 {

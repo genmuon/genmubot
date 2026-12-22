@@ -694,8 +694,8 @@ pub(super) fn expand(s: &mut State, id: &str) {
     } else {
         None
     };
-    let g = &mut s.island_dock.glance;
-    g.dismiss();
+    s.island_dock.flyout = None;
+    s.island_dock.glance.dismiss();
     if let Some(dest) = target {
         dest.open(s)
     } else if id == SPACE {
