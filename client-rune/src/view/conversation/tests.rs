@@ -659,7 +659,9 @@ mod conversation_properties {
             // Single line must never be clipped, even with a tiny saved height.
             // Rune snaps the scroll clip rect to integer pixels at scale=1 (up to 0.5pt),
             // and Parley quantizes text line height to 1/64pt (~0.016pt).
-            let (one_scroll_h, one_text_h, one_vis_h) = measure(make_state(make_text(1)));
+            // One glyph stays on one visual line even at maximum font size.
+            // The numbered samples below can soft-wrap in a narrow composer.
+            let (one_scroll_h, one_text_h, one_vis_h) = measure(make_state("字".to_owned()));
             prop_assert!(
                 one_scroll_h >= one_text_h
                     && one_scroll_h >= line_height
