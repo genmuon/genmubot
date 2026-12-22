@@ -21,7 +21,7 @@ pub(super) fn warm(s: &mut State, id: &str) {
     if !s.ready || !allowed(s, id) {
         return;
     }
-    let target = link(s, id).map(|l| l.target.clone());
+    let target = links::destination(s, id);
     let pane = target.as_ref().map_or(id, Destination::pane);
     if pane == USAGE {
         if s.moves_bots() && !s.panel_cache.contains_key("/computers") {
@@ -441,7 +441,8 @@ fn collect_reply_rows(
 }
 
 pub(super) fn list(s: &State, id: &str, limit: usize) -> Vec<Row> {
-    let dest = link(s, id).map(|l| &l.target);
+    let dest = links::destination(s, id);
+    let dest = dest.as_ref();
     let pane = links::target(s, id);
     if pane == USAGE {
         return crate::view::panels::usage::widget_rows(s)
@@ -493,6 +494,7 @@ pub(super) fn list(s: &State, id: &str, limit: usize) -> Vec<Row> {
                 break;
             }
             if let Some(Destination::Repository { repo, .. }) = dest
+                && !repo.is_empty()
                 && part["p"]["pull"]["repo"] != *repo
             {
                 continue;

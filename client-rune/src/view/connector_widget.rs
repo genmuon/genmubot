@@ -1339,9 +1339,10 @@ pub(super) fn has_project(s: &State, kind: &str, repo: &str) -> bool {
     }
 }
 
+/// An empty name stands for every repository, here and in [`visit_cards`].
 pub(super) fn focus_project(s: &mut State, id: &str, repo: String) {
     if let Some(kind) = s.islands.iter().find(|v| v["id"] == id).and_then(kind)
-        && has_project(s, kind, &repo)
+        && (repo.is_empty() || has_project(s, kind, &repo))
     {
         let idx = slot(kind);
         s.connector_widgets.pr_query[idx] = rune::TextEdit::new(&repo);
@@ -1405,11 +1406,16 @@ pub(super) fn visit_cards(
                 return;
             };
             if let Some(repo) = repo {
-                if has_project(s, kind, repo)
-                    && let Some(found) = value.list("projects").iter().find(|p| p["repo"] == repo)
-                    && let Some(card) = project(found, &[repo.to_owned()], PrFilter::All, "", limit)
-                {
-                    visit(&card);
+                for found in value.list("projects") {
+                    let name = found["repo"].as_str().unwrap_or_default();
+                    if (repo.is_empty() || name == repo)
+                        && has_project(s, kind, name)
+                        && let Some(card) =
+                            project(found, &[name.to_owned()], PrFilter::All, "", limit)
+                        && !visit(&card)
+                    {
+                        break;
+                    }
                 }
             } else {
                 let feed = project_stack(s, slot(kind), &path, &picked, value);

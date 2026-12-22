@@ -468,6 +468,96 @@ fn a_saved_bookmark_puts_its_widget_away_only_while_that_shows_it() {
 }
 
 #[test]
+fn a_widgets_own_bookmark_shows_everything_again_after_a_saved_one() {
+    let mut rt = screen(fixtures::shelf, 1180., 780.);
+    rt.update(|s, _| {
+        let repos = ["example/docs", "example/studio"];
+        s.repositories.chosen = repos.map(String::from).into();
+        s.panel_cache.insert(
+            "/project-updates/repositories".into(),
+            repos.map(|repo| serde_json::json!({"name": repo})).into(),
+        );
+        let feed = repos.map(|repo| {
+            let updates = [serde_json::json!({"number": 1, "subject": repo, "labels": []})];
+            serde_json::json!({"repo": repo, "status": "ok", "updates": updates})
+        });
+        s.panel_cache.insert(
+            connector_widget::updates_path(s, "github").unwrap(),
+            serde_json::json!({"projects": feed}),
+        );
+        for target in [
+            Destination::Mail {
+                pane: MAIL.into(),
+                folder: "INBOX".into(),
+                filter: Filter::Starred,
+            },
+            Destination::Repository {
+                pane: GH.into(),
+                repo: "example/studio".into(),
+            },
+        ] {
+            links::add(s, target);
+        }
+    });
+    settle(&mut rt);
+    let press = |rt: &mut Runtime<State>, id: &str| {
+        rt.update(|s, _| s.mail.actions.clear());
+        click(rt, &key(id));
+        settle(rt);
+        advance(rt, 60);
+    };
+    let saved = &rt.state.island_dock.glance.saved.links;
+    let [starred, studio] = [0, 1].map(|n| saved[n].id.clone());
+    for (own, saved, rows) in [(MAIL, starred.as_str(), [3, 0]), (GH, &studio, [2, 1])] {
+        let rows = |s: &State| [own, saved].map(|id| rows::list(s, id, 9).len()) == rows;
+        press(&mut rt, saved);
+        assert!(links::showing(&rt.state, saved) && !links::showing(&rt.state, own));
+        press(&mut rt, own);
+        assert!(links::showing(&rt.state, own) && !links::showing(&rt.state, saved));
+        assert!(rows(&rt.state), "{own}");
+        press(&mut rt, own);
+        assert!(!is_shown(&rt.state, own));
+
+        // Closed, too. A preview lists what a press will open and leaves the widget alone.
+        press(&mut rt, saved);
+        press(&mut rt, saved);
+        rt.update(|s, _| enter(s, own, true));
+        settle(&mut rt);
+        assert!(rows(&rt.state), "{own}");
+        assert!(links::destination(&rt.state, own).is_some());
+        press(&mut rt, own);
+        assert!(links::showing(&rt.state, own) && !links::showing(&rt.state, saved));
+        press(&mut rt, own);
+    }
+
+    // Not while the mailbox works or a letter is open, nor for a filter that no bookmark has.
+    let filter = |s: &State| s.mail.boxes[MAIL].filter;
+    press(&mut rt, &starred);
+    rt.update(|s, _| s.mail.refresh());
+    click(&mut rt, INBOX);
+    settle(&mut rt);
+    assert!(is_shown(&rt.state, MAIL) && filter(&rt.state) == Filter::Starred);
+    advance(&mut rt, 60);
+    rt.update(|s, _| s.mail.mailbox_mut().unwrap().letter = Some(Default::default()));
+    press(&mut rt, MAIL);
+    assert!(!is_shown(&rt.state, MAIL) && filter(&rt.state) == Filter::Starred);
+    rt.update(|s, _| {
+        let b = s.mail.mailbox_mut().unwrap();
+        b.letter = None;
+        b.filter = Filter::Read;
+    });
+    press(&mut rt, MAIL);
+    assert!(is_shown(&rt.state, MAIL) && filter(&rt.state) == Filter::Read);
+    // On the desktop its window only comes to the front.
+    rt.update(|s, tx| {
+        s.mail.mailbox_mut().unwrap().filter = Filter::Starred;
+        assert!(links::destination(s, MAIL).is_some());
+        windows::open(s, MAIL, tx);
+        assert!(links::destination(s, MAIL).is_none());
+    });
+}
+
+#[test]
 fn a_hold_replaces_the_only_preview_without_moving_the_conversation() {
     let mut rt = screen(fixtures::shelf, 1180., 780.);
     let chat = rect(&rt, "chat-surface");

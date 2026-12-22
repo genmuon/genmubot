@@ -165,13 +165,13 @@ pub(crate) fn mail_changed(s: &mut State) {
         return;
     }
     if let Some(id) = current(s)
-        && let Some(Destination::Mail { pane, .. }) = link(s, id).map(|l| &l.target)
+        && let Some(Destination::Mail { pane, .. }) = links::destination(s, id)
         && s.mail
             .boxes
-            .get(pane)
+            .get(&pane)
             .is_some_and(|b| !b.needs_refresh && !b.relogin && !b.behind && b.page().is_some())
         && s.mail
-            .ui_for(pane)
+            .ui_for(&pane)
             .is_none_or(|ui| ui.error.is_none() && !ui.settings_page)
     {
         let id = id.to_owned();
@@ -600,6 +600,7 @@ pub(super) fn expand(s: &mut State, id: &str) {
     }
     let target = link(s, id).map(|v| v.target.clone());
     let pane = links::target(s, id).to_owned();
+    let whole = links::destination(s, id).filter(|_| !s.mail.busy_for(&pane));
     let origin = if is_shown(s, &pane) {
         s.island_dock
             .glance
@@ -623,6 +624,13 @@ pub(super) fn expand(s: &mut State, id: &str) {
         super::show_space(s);
     } else {
         super::show(s, id);
+        match whole {
+            Some(Destination::Mail { folder, filter, .. }) => s.mail.open_filter(folder, filter),
+            Some(Destination::Repository { repo, .. }) => {
+                connector_widget::focus_project(s, id, repo)
+            }
+            _ => {}
+        }
     }
     // A phone leaves the conversation as part of opening a pane.
     s.island_dock.glance.expanded = origin.filter(|_| is_shown(s, &pane));

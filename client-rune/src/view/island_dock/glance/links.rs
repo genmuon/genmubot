@@ -160,11 +160,44 @@ pub(super) fn target<'a>(s: &'a State, id: &'a str) -> &'a str {
     link(s, id).map_or(id, |l| l.target.pane())
 }
 
+/// What this bookmark opens inside its widget. A widget's own keeps the view it was left with,
+/// unless that is the filter of a saved bookmark: then it shows everything again.
+pub(super) fn destination(s: &State, id: &str) -> Option<Destination> {
+    if let Some(l) = link(s, id) {
+        return Some(l.target.clone());
+    }
+    let mut saved = s.island_dock.glance.saved.links.iter().map(|l| &l.target);
+    let filter = saved.find(|target| target.pane() == id && target.listed(s))?;
+    let pane = id.to_owned();
+    let whole = match filter {
+        // A place, not a filter.
+        Destination::Folder { .. } => return None,
+        Destination::Repository { .. } => Destination::Repository {
+            pane,
+            repo: String::new(),
+        },
+        Destination::Mail { .. } => {
+            // An open letter stays.
+            let b = s.mail.boxes.get(id).filter(|b| b.letter.is_none())?;
+            Destination::Mail {
+                pane,
+                folder: b.named("inbox").unwrap_or("INBOX").to_owned(),
+                filter: if b.unread_only {
+                    Filter::Unread
+                } else {
+                    Filter::All
+                },
+            }
+        }
+    };
+    (!whole.listed(s) && !detached(s, id)).then_some(whole)
+}
+
 /// An open pane already shows what this bookmark opens.
 pub(super) fn showing(s: &State, id: &str) -> bool {
     let pane = target(s, id);
     columns(s).into_iter().flatten().any(|shown| shown == pane)
-        && link(s, id).is_none_or(|l| l.target.listed(s))
+        && destination(s, id).is_none_or(|target| target.listed(s))
 }
 
 pub(super) fn entry<'a>(s: &'a State, id: &str) -> Option<Bookmark<'a>> {
