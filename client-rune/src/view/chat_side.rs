@@ -144,7 +144,7 @@ fn is_overlay_sheet(s: &State) -> bool {
 }
 
 pub(super) fn fits_beside_chat(window: f32, dock: f32, side: f32) -> bool {
-    window - dock - side - 30. >= super::MIN_CHAT_WIDTH
+    window - dock - side - 30. >= super::island_dock::CHAT_WIDTH
 }
 
 pub(super) fn open(s: &mut State) {

@@ -914,7 +914,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         let mut clear = 0.0_f32;
         let (top, right) = (corner_top(caption_height, zoom), CORNER_RIGHT);
         let room = width - sidebar_width - right - 20.0;
-        // Beside the chat while that leaves the chat 420pt, over its right edge in less.
+        // Beside the chat while that leaves it as wide as the panes on the left do, over its
+        // right edge in less.
         let side_open = !narrow && !collaborating && s.chat_side && s.selected.is_some();
         let side_w = chat_side::width(s);
         if !narrow

@@ -1703,6 +1703,24 @@ fn selecting_a_conversation_uncovers_the_chat_only_when_the_panel_overlaps_it() 
     }
 }
 
+/// The panel leaves the chat what the panes on the left leave it, and floats only in less.
+#[test]
+fn the_side_panel_docks_until_the_chat_would_be_narrower_than_beside_a_pane() {
+    let open = |width: f32| {
+        let mut rt = open_rt((width, 720.0), |_| {});
+        rt.tap_key("chat-side-toggle");
+        let (list, side) = (rect(&rt, "sidebar"), rect(&rt, "chat-side"));
+        let chat = rect(&rt, "chat-scroll");
+        let docked = chat[0] + chat[2] <= side[0];
+        (side[0] - list[0] - list[2] - 20.0, docked)
+    };
+    let (room, docked) = open(1180.0);
+    assert!(docked, "{room}");
+    let limit = 1180.0 - (room - 360.0);
+    assert!(open(limit + 1.0).1);
+    assert!(!open(limit - 1.0).1);
+}
+
 #[test]
 fn narrow_chat_and_members_open_only_their_conversations_on_the_right() {
     for width in [320.0, 1180.0] {

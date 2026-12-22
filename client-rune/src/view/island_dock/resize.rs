@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 pub(crate) const OWNER_WIDTH: f32 = 276.0;
 pub(super) const MIN_WIDTH: f32 = 230.0;
 pub(super) const MAX_WIDTH: f32 = 440.0;
-pub(super) const CHAT_WIDTH: f32 = 360.0;
+pub(crate) const CHAT_WIDTH: f32 = 360.0;
 const MIN_PANEL_HEIGHT: f32 = 320.0;
 const SNAP: f32 = 6.0;
 const HALF_GRIP: f32 = 4.0;
