@@ -1864,7 +1864,12 @@ pub(super) fn rail_key(
         .fade_last(0.01)
         .springs(rune::SpringPair::new(open, close))
     };
-    let join = RAIL - TAB_OVERLAP;
+    // The lens melts the tab into the rail; the outline it gets without one would run across it.
+    let join = if crate::theme::system_opaque(s) {
+        RAIL
+    } else {
+        RAIL - TAB_OVERLAP
+    };
     let face = row()
         .key("face")
         .absolute(0.0, 0.0)

@@ -431,6 +431,20 @@ fn a_preview_is_outlined_while_a_system_setting_takes_its_glass_away() {
     assert!(!outlined(&rt));
 }
 
+/// The lens melts a tab into the rail; an outline would run across it.
+#[test]
+fn a_name_tab_starts_at_the_rails_edge_while_a_system_setting_takes_its_glass_away() {
+    let mut rt = screen(fixtures::shelf, 1180., 780.);
+    let (x, y) = rt.find("island-add").unwrap();
+    travel(&mut rt, x, y);
+    for (on, inside) in [(false, TAB_OVERLAP), (true, 0.), (false, TAB_OVERLAP)] {
+        rt.set_system_reduced_transparency(on);
+        settle(&mut rt);
+        let edge = rect(&rt, "island-add")[0] + RAIL;
+        assert_eq!(edge - rect(&rt, "extension")[0], inside);
+    }
+}
+
 #[test]
 fn a_keyboard_user_can_expand_from_the_preview_title() {
     let mut rt = screen(fixtures::shelf_glance, 1180., 780.);
