@@ -430,10 +430,15 @@ pub(super) fn fit_beside(s: &mut State, id: &str, main: Option<WindowPlacement>)
         })
     };
     while covers_a_title(frame) {
-        frame.position.1 += step;
-        if frame.position.1 > last {
-            frame.position = (frame.position.0 + inward, origin.1);
+        let mut next = (frame.position.0, frame.position.1 + step);
+        if next.1 > last {
+            next = (next.0 + inward, origin.1);
         }
+        // Known limit: on a screen full of titles, further widgets share the last place.
+        if fit(next, frame.size, origin, area) != next {
+            break;
+        }
+        frame.position = next;
     }
     let entry = s.island_dock.windows.entry(id.to_owned()).or_default();
     entry.frame.get_or_insert(frame);

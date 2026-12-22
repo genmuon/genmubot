@@ -3416,6 +3416,24 @@ mod tests {
     }
 
     #[test]
+    fn widgets_stay_on_a_screen_that_has_no_room_for_another_title() {
+        let main = WindowPlacement {
+            content_size: (500, 700),
+            scale: 1.,
+            work_area: Some(((0, 0), (500, 700))),
+            ..Default::default()
+        };
+        let mut s = state();
+        for n in 0..8 {
+            let id = format!("widget-{n}");
+            snap::fit_beside(&mut s, &id, Some(main));
+            let f = s.island_dock.windows[&id].frame.unwrap();
+            assert!((0..=500 - f.size.0 as i32).contains(&f.position.0));
+            assert!((0..=700 - f.size.1 as i32).contains(&f.position.1));
+        }
+    }
+
+    #[test]
     fn zoom_shortcuts_follow_the_workbench_without_stealing_chat_keys() {
         use rune::{Key, KeyEvent, Mods};
         let (mut rt, key) = opened(|s| s.composer = TextEdit::new("next"), "item");
