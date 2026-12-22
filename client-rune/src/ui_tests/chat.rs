@@ -870,6 +870,7 @@ fn an_action_on_a_message_leaves_the_keyboard_in_the_message_box() {
             ("retry-failed", "one two "),
             ("retry-stopped", "one two "),
             ("ask-cat-error-failed", "one two "),
+            ("question-ask-0-copy-link-0", "one two "),
             ("code-copy-1", "one two "),
             ("code-wrap-1", "one two "),
             ("code-expand-1", "one two "),
@@ -885,6 +886,12 @@ fn an_action_on_a_message_leaves_the_keyboard_in_the_message_box() {
                     s.messages[1]["task_id"] = json!(end);
                     s.messages[1]["retryable"] = json!(true);
                     s.messages[1]["failed"] = json!(end == "failed");
+                }
+                if key.starts_with("question-") {
+                    let questions =
+                        json!([{"question":"Open https://example.com/page","options":["Done"]}]);
+                    s.messages[1] = json!({"id":2,"role":"question","text":"","action":{"id":"ask",
+                        "payload_hash":"p","status":"pending","request":{"body":{"questions":questions}}}});
                 }
                 if key.starts_with("code-") {
                     let lines = "echo\n".repeat(30);
