@@ -2179,14 +2179,19 @@ fn news(s: &State) -> News {
     news
 }
 
-pub(super) fn news_dot(s: &State, k: &Kit) -> Option<El> {
+/// What the Bot list has to say in words; what waits for the owner comes first.
+pub(super) fn news_words(s: &State) -> Option<String> {
     let news = news(s);
     if news.pending > 0 {
-        let label = genmubot_client_core::i18n::t("{0} 项等你处理", &[&news.pending.to_string()]);
-        Some(super::badge::dot(label, k))
+        let count = news.pending.to_string();
+        Some(genmubot_client_core::i18n::t("{0} 项等你处理", &[&count]))
     } else {
-        unread_dot(news.unread, k)
+        news.unread.then(|| tr("未读"))
     }
+}
+
+pub(super) fn news_dot(s: &State, k: &Kit) -> Option<El> {
+    news_words(s).map(|label| super::badge::dot(label, k))
 }
 
 pub(super) fn news_marks(s: &State, k: &Kit, island: bool) -> Option<El> {

@@ -2112,7 +2112,7 @@ pub(super) fn bookmark_button(s: &State, k: &Kit, key: El, id: &str) -> El {
 
 pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
     if !narrow && s.island_dock.collapsed {
-        let restore = icon_button(
+        let mut restore = icon_button(
             "island-restore-all",
             tr("恢复挂件"),
             &icons::LAYOUT_DASHBOARD,
@@ -2124,6 +2124,16 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
             },
         )
         .help(tr("恢复挂件"));
+        // The Bot list's bookmark is hidden too. Its marks stay on the one key that is left,
+        // in the same two columns as on the rail.
+        if let Some(words) = super::sidebar::news_words(s) {
+            restore = restore.a11y_value(words).w(RAIL).pr(COLUMN - 4.0).child(
+                el().key("marker")
+                    .absolute(COLUMN, 0.0)
+                    .size(COLUMN, STEP)
+                    .children(shelf_badge(s, BOT, k, false)),
+            );
+        }
         return crate::theme::surface(restore, s, k, 200).radius(crate::theme::radius::MD);
     }
     // Resolve the visible panes once for the entire shelf, not once per bookmark.
@@ -4616,6 +4626,56 @@ mod tests {
             rt.settle_all();
             rt.frame(0.);
             assert_eq!(positions(&rt), pinned);
+        }
+    }
+
+    /// The value a screen reader hears after the name of a control.
+    fn spoken_value(rt: &Runtime<State>, key: &str) -> Option<String> {
+        let (_, node) = (rt.accessibility_tree().nodes.into_iter())
+            .find(|(_, node)| node.author_id() == Some(key))
+            .unwrap_or_else(|| panic!("missing {key}"));
+        node.value().map(str::to_owned)
+    }
+
+    #[test]
+    fn hidden_widgets_leave_what_the_bots_wait_for_on_the_restore_key() {
+        let key = "island-restore-all";
+        for (pending, unread, count, spoken) in [
+            (0, false, None, None),
+            (0, true, None, Some(tr("未读"))),
+            (
+                135,
+                true,
+                Some("99+"),
+                Some(genmubot_client_core::i18n::t("{0} 项等你处理", &["135"])),
+            ),
+        ] {
+            let mut s = workbench();
+            s.bots =
+                vec![json!({"id":"chat","name":"Bot","unread":unread,"pending_actions":pending})];
+            s.selected = Some("chat".into());
+            collapse(&mut s);
+            let mut rt = Runtime::new(s, crate::view::view, (1180.0, 800.0), Env::new(false, 1.0));
+            rt.frame(0.0);
+            assert_eq!(spoken_value(&rt, key), spoken);
+            let [x, y, w, h] = rt.presented(key).unwrap().0;
+            assert_eq!((w, h), (if spoken.is_some() { RAIL } else { STEP }, STEP));
+            let marks = (rt.elements().into_iter())
+                .filter(|e| e.path.contains(&format!("{key}/marker/")) && e.role == "status")
+                .collect::<Vec<_>>();
+            assert_eq!(marks.len(), usize::from(pending > 0) + usize::from(unread));
+            assert_eq!(marks.iter().find_map(|e| e.text.as_deref()), count);
+            for mark in &marks {
+                let [left, top, width, height] = mark.rect;
+                assert!(left >= x + COLUMN && left + width <= x + w);
+                assert!(top >= y && top + height <= y + h);
+            }
+            // The number belongs to the key: a press on it brings the widgets back.
+            let (x, y) = (x + w - 4.0, y + h / 2.0);
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.0);
+            assert!(!rt.state.island_dock.collapsed);
         }
     }
 
