@@ -2609,6 +2609,7 @@ mod tests {
 
     #[test]
     fn the_rail_asks_in_the_workbench_beside_a_card_in_its_own_window() {
+        use crate::mail_operations::Confirmation;
         fn right_click(rt: &mut rune::Runtime<State>, key: &str) {
             rt.frame(0.);
             rt.settle_all();
@@ -2618,7 +2619,7 @@ mod tests {
             rt.secondary_up(x, y);
         }
         type Ask = fn(&mut rune::Runtime<State>);
-        let ask: [(_, Ask, _); 4] = [
+        let ask: [(_, Ask, _); 5] = [
             (
                 "island-popup",
                 |rt| {
@@ -2640,6 +2641,22 @@ mod tests {
                     press(rt, "island-rename");
                 },
                 "island-popup-close",
+            ),
+            (
+                "mail-confirmation",
+                |rt| {
+                    right_click(rt, "island-bookmark-fixture-mail");
+                    rt.frame(0.);
+                    rt.update(|s, _| {
+                        // A row of the menu closes it and asks.
+                        s.panel = None;
+                        close_popup(s);
+                        s.mail.activate(Some("fixture-mail".into()));
+                        let scope = s.mail.scope();
+                        s.mail.confirmation = scope.map(Confirmation::DeleteMailbox);
+                    });
+                },
+                "mail-confirm-cancel",
             ),
         ];
         for (dialog, ask, answer) in ask {
@@ -2678,6 +2695,34 @@ mod tests {
             assert_eq!(rt.state.popouts.panel().unwrap().key(), card, "{answer}");
             assert_eq!(rt.state.edits["pull-review-body"].text, "Typed in the card");
         }
+    }
+
+    #[test]
+    fn a_menu_beside_a_dialog_in_its_own_window_leaves_nothing_behind() {
+        let mut rt = runtime();
+        let poll = |rt: &mut rune::Runtime<State>| {
+            rt.update(|s, tx| _ = popout::poll(s, 0., tx));
+            rt.frame(0.);
+            rt.settle_all();
+            rt.frame(0.);
+        };
+        rt.update(|s, _| crate::fixtures::shelf(s));
+        press(&mut rt, "island-add");
+        poll(&mut rt);
+        assert!(rt.state.popouts.panel().is_some());
+        let (x, y) = rt.find("island-bookmark-fixture-github").unwrap();
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        poll(&mut rt);
+        assert!(rt.find("workbench-menu").is_some());
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Escape,
+            mods: Default::default(),
+        });
+        poll(&mut rt);
+        assert!(rt.find("workbench-menu").is_none());
+        assert_eq!(rt.state.panel, None);
+        assert!(!covers_content(&rt.state));
     }
 
     #[test]

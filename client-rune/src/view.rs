@@ -1227,6 +1227,10 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         window = window.children(layer);
         if popout::card_apart(s) {
             window = window.children(island_dock::popup(s, &k, width, height));
+            if mail::deleting(s) {
+                let reduced = cx.is_reduced_motion();
+                window = window.children(mail::confirm_layer(s, &k, [width, height], reduced));
+            }
         }
     }
     if let Some(notice) = s.edits.get(COMPANY_LINK_NOTICE) {
@@ -2403,7 +2407,9 @@ fn sheet_layers(
     window = window.children(space::layer(s, k, [width, height]));
     window = window.children(connector_widget::notion::layer(s, k, [width, height]));
     window = window.children(panels::overlays(s, k, [width, height]));
-    window = window.children(mail::confirm_layer(s, k, [width, height], reduced));
+    if !popout::card_apart(s) || !mail::deleting(s) {
+        window = window.children(mail::confirm_layer(s, k, [width, height], reduced));
+    }
     window = window.children(content::link_layer(s, k, [width, height], reduced));
     window
 }

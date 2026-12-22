@@ -4120,6 +4120,13 @@ pub(super) fn dismiss_confirm(state: &mut State) {
     }
 }
 
+/// Whether the open question is to delete a mailbox. It is asked in the workbench, as the dialogs
+/// of the rail are.
+pub(super) fn deleting(s: &State) -> bool {
+    confirmation(s, &MailUi::default())
+        .is_some_and(|view| matches!(view.mail.confirmation, Some(Confirmation::DeleteMailbox(_))))
+}
+
 /// The confirmation a mailbox is waiting on, as ConfirmDialog over the whole window.
 pub(super) fn confirm_layer(state: &State, k: &Kit, view: [f32; 2], reduced: bool) -> Vec<El> {
     let fallback = MailUi::default();

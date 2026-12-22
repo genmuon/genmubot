@@ -367,11 +367,16 @@ fn menu_turn(s: &State, key: &str) -> bool {
     if s.popouts.menu_owner(key) {
         // The menu is still open, or just closed. A real navigation wins. What a menu of the
         // rail asks leaves the card where it is.
-        let asks = key == "main" && s.panel.is_none() && island_dock::dialog_size(s).is_some();
+        let asks = key == "main"
+            && s.panel.is_none()
+            && (island_dock::dialog_size(s).is_some() || mail::deleting(s));
         return (asks || panel(s).is_none()) && s.popouts.observed_stage == s.stage.open;
     }
     let widget = Some(key).filter(|key| *key != "main");
+    // A dialog in its own window is no card. It has no page that a menu could stand beside.
     s.popouts.panel().is_some()
+        && (s.popouts.observed.as_deref())
+            .is_some_and(|page| !needs_window(s, &s.popouts.panel, Some(page)))
         && widget_menu_open(s, widget)
         && widget.is_none_or(|key| s.island_dock.by_key(key).is_some())
 }
