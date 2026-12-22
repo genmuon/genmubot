@@ -383,13 +383,26 @@ pub(super) fn rail_has_badge(s: &State, show_bots: bool) -> bool {
         })
 }
 
-pub(super) fn collaboration_dot(s: &State, k: &Kit) -> Option<El> {
+fn rooms_news(s: &State) -> News {
     let mut rooms = News::default();
     for bot in s.bots.iter().filter(|b| listed_room(b)) {
         rooms.unread |= bot["unread"] == true;
         rooms.pending += pending_count(bot);
     }
-    attention_dot(rooms, k)
+    rooms
+}
+
+pub(super) fn collaboration_dot(s: &State, k: &Kit) -> Option<El> {
+    attention_dot(rooms_news(s), k)
+}
+
+/// What the bookmarks of the Bots and the group chats have to say together, in words and marks.
+pub(super) fn hidden_news(s: &State, k: &Kit) -> Option<(String, El)> {
+    let (mut news, rooms) = (news(s), rooms_news(s));
+    news.unread |= rooms.unread;
+    news.pending += rooms.pending;
+    let marks = bookmark_marks(&news, k)?;
+    Some((attention_words(news)?, marks))
 }
 
 pub(super) fn rooms(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
@@ -2286,22 +2299,24 @@ fn attention_dot(news: News, k: &Kit) -> Option<El> {
     attention_words(news).map(|label| super::badge::dot(label, k))
 }
 
+fn bookmark_marks(news: &News, k: &Kit) -> Option<El> {
+    (news.pending > 0 || news.unread).then(|| {
+        el().w_full()
+            .h_full()
+            .center()
+            .children((news.pending > 0).then(|| {
+                let label =
+                    genmubot_client_core::i18n::t("{0} 项等你处理", &[&news.pending.to_string()]);
+                super::badge::bookmark_count(news.pending, true, k).label(label)
+            }))
+            .children(unread_dot(news.unread, k).map(super::badge::bookmark_dot))
+    })
+}
+
 pub(super) fn news_marks(s: &State, k: &Kit, island: bool) -> Option<El> {
     let news = news(s);
     if !island {
-        return (news.pending > 0 || news.unread).then(|| {
-            el().w_full()
-                .h_full()
-                .center()
-                .children((news.pending > 0).then(|| {
-                    let label = genmubot_client_core::i18n::t(
-                        "{0} 项等你处理",
-                        &[&news.pending.to_string()],
-                    );
-                    super::badge::bookmark_count(news.pending, true, k).label(label)
-                }))
-                .children(unread_dot(news.unread, k).map(super::badge::bookmark_dot))
-        });
+        return bookmark_marks(&news, k);
     }
     let working = news.working;
     (working || news.unread || news.pending > 0).then(|| {

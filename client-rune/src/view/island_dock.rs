@@ -295,7 +295,7 @@ fn needs_marker_column(s: &State) -> bool {
         return true;
     }
     let show_bots = !columns(s).iter().any(|ids| ids.contains(&BOT));
-    super::sidebar::rail_has_badge(s, show_bots)
+    !s.island_dock.fresh.is_empty() || super::sidebar::rail_has_badge(s, show_bots)
 }
 
 pub(super) fn rail_width(s: &State) -> f32 {
@@ -2252,7 +2252,7 @@ fn gave_way(s: &State, k: &Kit, id: &str) -> Option<El> {
         .then(|| {
             el().key("gave-way")
                 .absolute(0.0, 0.0)
-                .size(RAIL, STEP)
+                .size(rail_width(s), STEP)
                 .radius(crate::theme::radius::MD)
                 .fill(k.c.bg_accent.alpha(0.3))
                 .paint_order(-1)
@@ -2385,14 +2385,14 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
             }
         })
         .help(tr("恢复挂件"));
-        // The Bot list's bookmark is hidden too. Its marks stay on the one key that is left,
-        // in the same two columns as on the rail.
-        if let Some(words) = super::sidebar::news_words(s) {
+        // The bookmarks of the Bots and the group chats are hidden too. Their marks stay on the
+        // one key that is left, in the same two columns as on the rail.
+        if let Some((words, marks)) = super::sidebar::hidden_news(s, k) {
             restore = restore.a11y_value(words).w(RAIL).pr(COLUMN - 4.0).child(
                 el().key("marker")
                     .absolute(COLUMN, 0.0)
                     .size(COLUMN, STEP)
-                    .children(shelf_badge(s, BOT, k, false)),
+                    .child(marks),
             );
         }
         return crate::theme::surface(restore, s, k, 200).radius(crate::theme::radius::MD);
@@ -4987,6 +4987,13 @@ mod tests {
         assert!(rt.find("island-badge-collaboration").is_some());
         rt.update(|s, _| s.bots[1]["unread"] = json!(false));
         check(&mut rt, STEP);
+        rt.update(|s, _| {
+            s.island_dock.fresh.insert("one".into());
+        });
+        check(&mut rt, RAIL);
+        assert!(rt.find("island-badge-one").is_some());
+        rt.update(|s, _| s.island_dock.fresh.clear());
+        check(&mut rt, STEP);
         rt.update(|s, _| s.island_dock.layout.columns.clear());
         check(&mut rt, RAIL);
         rt.update(|s, _| s.bots[0]["unread"] = json!(false));
@@ -5286,19 +5293,20 @@ mod tests {
     #[test]
     fn hidden_widgets_leave_what_the_bots_wait_for_on_the_restore_key() {
         let key = "island-restore-all";
-        for (pending, unread, count, spoken) in [
-            (0, false, None, None),
-            (0, true, None, Some(tr("未读"))),
-            (
-                135,
-                true,
-                Some("99+"),
-                Some(genmubot_client_core::i18n::t("{0} 项等你处理", &["135"])),
-            ),
+        let waiting = |n: &str| Some(genmubot_client_core::i18n::t("{0} 项等你处理", &[n]));
+        // What the Bot has, what the group chat has, and what the key shows and says.
+        for (pending, unread, group, count, spoken) in [
+            (0, false, 0, None, None),
+            (0, true, 0, None, Some(tr("未读"))),
+            (135, true, 0, Some("99+"), waiting("135")),
+            (0, false, 2, Some("2"), waiting("2")),
+            (1, true, 2, Some("3"), waiting("3")),
         ] {
             let mut s = workbench();
-            s.bots =
-                vec![json!({"id":"chat","name":"Bot","unread":unread,"pending_actions":pending})];
+            s.bots = vec![
+                json!({"id":"chat","name":"Bot","unread":unread,"pending_actions":pending}),
+                json!({"id":"group","name":"Group","members":["chat"],"pending_actions":group}),
+            ];
             s.selected = Some("chat".into());
             collapse(&mut s);
             let mut rt = Runtime::new(s, crate::view::view, (1180.0, 800.0), Env::new(false, 1.0));
@@ -5309,7 +5317,10 @@ mod tests {
             let marks = (rt.elements().into_iter())
                 .filter(|e| e.path.contains(&format!("{key}/marker/")) && e.role == "status")
                 .collect::<Vec<_>>();
-            assert_eq!(marks.len(), usize::from(pending > 0) + usize::from(unread));
+            assert_eq!(
+                marks.len(),
+                usize::from(count.is_some()) + usize::from(unread)
+            );
             assert_eq!(marks.iter().find_map(|e| e.text.as_deref()), count);
             for mark in &marks {
                 let [left, top, width, height] = mark.rect;
