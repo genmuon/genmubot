@@ -83,8 +83,8 @@ pub(crate) enum Call {
     TeamResume,
     Providers,
     SaveVendor {
-        id: String,
-        api_key: String,
+        id: Option<String>,
+        body: Value,
     },
     SetProvider {
         bot: String,
@@ -298,13 +298,9 @@ impl Call {
                     .map_or_else(|| Err(String::new()), |t| t.ready(api)),
             ),
             Self::Providers => (Kind::Providers, api.get_slow("/providers", 65)),
-            Self::SaveVendor { id, api_key } => (
+            Self::SaveVendor { id, body } => (
                 Kind::SaveVendor,
-                api.patch_slow(
-                    &format!("/vendors/{}", segment(&id)),
-                    json!({"api_key":api_key}),
-                    65,
-                ),
+                crate::controller::save_vendor(api, id.as_deref(), body, None),
             ),
             Self::SetProvider {
                 bot,

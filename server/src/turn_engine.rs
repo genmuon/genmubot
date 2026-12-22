@@ -187,14 +187,9 @@ pub async fn turn_tools(
         tools.as_array_mut().unwrap().retain(|tool| {
             !matches!(
                 tool["name"].as_str(),
-                Some("bot_list" | "bot_ask" | "ask_user" | rooms::INVITATION)
+                Some("bot_list" | "bot_ask" | "ask_user")
             )
         });
-    } else if a.hooks.policy().shared(a) || room.is_none() {
-        tools
-            .as_array_mut()
-            .unwrap()
-            .retain(|tool| tool["name"] != rooms::INVITATION);
     }
     if a.hooks.policy().shared(a) {
         bot_tools::describe_team_bot_tools(&mut tools);
@@ -1973,11 +1968,15 @@ pub(crate) fn claim_and_plan_turn(
     }
     // Worker registration keeps the Bot busy. Only a worker holding the project
     // lock may consume the editable prompt and start the turn.
+    // `claude` and `codex` machine-scoped launches pass `--no-session-persistence` / `--ephemeral`,
+    // whereas `antigravity` natively persists its conversation brain under Seatbelt and supports
+    // `--conversation` resume for the owner's personal Bots (`team_author.is_none()`).
+    let ephemeral_host_cli = host_subscription && meta.provider != "antigravity";
     let saved = (|| -> rusqlite::Result<_> {
         let tx = c.unchecked_transaction()?;
         let plan = if resolved.is_err() {
             bot_workbench::RunPlan::default()
-        } else if host_subscription || team_author.is_some() {
+        } else if ephemeral_host_cli || team_author.is_some() {
             bot_workbench::plan_without_cli_session(&tx, bot, id)?
         } else {
             let plan = bot_workbench::plan_start(
@@ -2016,7 +2015,7 @@ pub(crate) fn claim_and_plan_turn(
         if plan_mode {
             running["mode"] = "plan".into();
         }
-        if host_subscription || team_author.is_some() {
+        if ephemeral_host_cli || team_author.is_some() {
             running["ephemeral_cli"] = true.into();
         }
         // Record the primary too: a personal Bot may move before its owner opens a failed turn.
@@ -2966,9 +2965,7 @@ pub async fn settle_turn(
     if a.hooks.telemetry().enabled(a) {
         record_turn_telemetry(a, &c, id, provider);
     }
-    if !routines::settle(&c, id, provider) {
-        rooms::react(&c, id, provider);
-    }
+    routines::settle(&c, id, provider);
     if let Err(e) = bot_workbench::drop_deltas(&c, Some(id)) {
         eprintln!("could not trim the finished run: {e}");
     }
