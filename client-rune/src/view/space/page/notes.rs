@@ -59,8 +59,7 @@ fn named(s: &State, path: &str, notes: &Notes) -> Vec<(String, Option<String>)> 
             .map(|name| (name.clone(), None))
             .collect();
     }
-    s.bots
-        .iter()
+    s.work_bots()
         .filter(|bot| bot["provider"] != "room")
         .filter_map(|bot| {
             Some((

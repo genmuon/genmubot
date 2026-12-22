@@ -2245,6 +2245,10 @@ fn sample_usage(s: &mut State) {
         "totals":{"requests":450,"tokens":6_370_000,"input":3_640_000,"cached":2_200_000,"cache_write":310_000,"output":220_000,"cost":61.4,
                   "costs":{"input":15.5,"cache_read":4.4,"cache_write":7.75,"output":33.75},"saved":39.6},
         "api":{"requests":152,"tokens":2_130_000,"cost":23.2},
+        "per_bot":[
+            {"bot_id":"review","bot_name":loc(s,"审阅","Reviewer","レビュー"),"runs":84,"tokens":4_100_000},
+            {"bot_id":"editor","bot_name":loc(s,"编辑","Editor","編集"),"runs":36,"tokens":2_270_000}
+        ],
         "daily":daily,
         "models":[{"provider":"codex","model":"gpt-5.5","requests":260,"tokens":3_700_000,"cost":38.2},
                   {"provider":"claude","model":"claude-opus-5-5","api":true,"requests":152,"tokens":2_130_000,"cost":23.2},
@@ -2268,11 +2272,11 @@ fn sample_usage(s: &mut State) {
             "(Saved GITHUB_TOKEN to .genmubot/secrets.env. Source it before use and never print it.)",
             "（GITHUB_TOKEN を .genmubot/secrets.env に保存済み。使用前に source し、出力しないこと。）",
         ),"runs":28,"tokens":1_100_000},
-        {"id":"idle","name":loc(s, "小猫", "Kitten", "こねこ"),"runs":0,"tokens":0}]}),
+        {"id":"editor","name":loc(s, "编辑", "Editor", "編集"),"runs":0,"tokens":0}]}),
     );
 }
 
-/// The usage page widened into two columns.
+/// The usage page at its wider desktop size.
 pub fn usage_wide(s: &mut State) {
     usage(s);
     s.usage.wide = true;
@@ -3496,7 +3500,7 @@ pub fn working_room(s: &mut State) {
         ),
         member(
             "fixture-cat",
-            loc(s, "小猫", "Kitten", "こねこ"),
+            loc(s, "编辑", "Editor", "編集"),
             "shape_13",
             "🤖",
         ),
@@ -4962,25 +4966,31 @@ mod localization_tests {
 
     #[test]
     #[ignore = "changes the process language; run localization_tests serially"]
-    fn a_narrow_room_shows_its_whole_english_speaking_mode() {
+    fn a_narrow_legacy_room_shows_the_full_choose_commander_action() {
         let _guard = LanguageGuard;
-        genmubot_client_core::i18n::set_language("en");
-        let mut s = State {
-            language: "en".into(),
-            ..State::default()
-        };
-        working_room(&mut s);
-        let mut rt = Runtime::new(s, window, (720.0, 860.0), Env::new(false, 1.0));
-        rt.frame(0.0);
-        rt.settle_all();
-        rt.frame(0.0);
-        let name = genmubot_client_core::i18n::t("智能协作", &[]);
-        let mode = rt
-            .elements()
-            .into_iter()
-            .find(|e| e.text.as_deref() == Some(name.as_str()))
-            .unwrap_or_else(|| panic!("no {name:?}"));
-        assert!(!mode.text_cut, "{name:?} is cut at {:?}", mode.rect);
+        for &(lang, _) in &genmubot_client_core::i18n::LANGUAGES {
+            genmubot_client_core::i18n::set_language(lang);
+            let mut s = State {
+                language: lang.into(),
+                ..State::default()
+            };
+            working_room(&mut s);
+            let mut rt = Runtime::new(s, window, (390.0, 844.0), Env::new(false, 1.0));
+            rt.frame(0.0);
+            rt.settle_all();
+            rt.frame(0.0);
+            let name = genmubot_client_core::i18n::t("指定指挥官", &[]);
+            let action = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.text.as_deref() == Some(name.as_str()))
+                .unwrap_or_else(|| panic!("{lang}: no {name:?}"));
+            assert!(
+                !action.text_cut && action.rect[0] + action.rect[2] <= 390.,
+                "{lang}: {name:?} is cut at {:?}",
+                action.rect
+            );
+        }
     }
 
     #[test]
