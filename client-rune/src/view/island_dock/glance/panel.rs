@@ -45,6 +45,7 @@ fn header(s: &State, k: &Kit, b: &Bookmark<'_>) -> El {
     let beside_rail = !narrow(s);
     let hover = hovering(s, id);
     let mut line = row()
+        .key("glance-head")
         .w_full()
         .min_w(0.0)
         .h(if beside_rail { STEP } else { HEAD })
@@ -262,6 +263,7 @@ fn card(
     let beside_rail = !narrow(s);
     let hover = hovering(s, b.id);
     let mut body = col()
+        .key("glance-rows")
         .px(PAD)
         .pb(4.0)
         .w_full()
@@ -290,7 +292,9 @@ fn card(
     } else {
         crate::view::motion::page_enter(0.0, 12.0)
     };
+    // The keys keep the focus when the preview turns over.
     let list = col()
+        .key("glance-list")
         .min_h(0.)
         .grow(1.)
         .children((!above).then(|| theme::hairline(k)))
@@ -426,6 +430,7 @@ fn stack(s: &State, k: &Kit, kind: &str, max: f32, above: bool) -> Option<(El, f
         .tab_index(tab_stop(s))
     };
     let body = col()
+        .key("glance-rows")
         .w_full()
         .min_h(0.)
         .padding(PAD)
@@ -470,6 +475,7 @@ fn stack(s: &State, k: &Kit, kind: &str, max: f32, above: bool) -> Option<(El, f
         )
         .child(reveal(s, hover, dismiss()));
     let list = col()
+        .key("glance-list")
         .grow(1.)
         .min_h(0.)
         .children((!above).then(|| theme::hairline(k)))

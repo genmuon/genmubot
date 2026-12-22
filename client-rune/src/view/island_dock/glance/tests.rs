@@ -984,6 +984,37 @@ fn splitting_a_stack_over_a_narrow_chat_gives_the_keyboard_to_its_bookmark() {
 }
 
 #[test]
+fn a_preview_or_list_that_turns_over_keeps_the_keyboard() {
+    let (row, member) = ("glance-row-fixture-mail-0", "glance-member-fixture-mail");
+    for (control, first) in [
+        ("glance-open-fixture-mail", row),
+        (row, row),
+        (member, member),
+    ] {
+        let mut rt = screen(fixtures::shelf, 1180., 640.);
+        rt.set_full_keyboard_access(true);
+        rt.update(move |s, _| {
+            let extra = |n| serde_json::json!({"id": format!("extra-{n}"), "name": "Extra", "kind": "github"});
+            s.islands.splice(0..0, (0..12).map(extra));
+            if first == member {
+                stack_mail(s, &[Filter::Unread]);
+                s.island_dock.glance.dismiss();
+            }
+            super::hold(s, MAIL);
+        });
+        settle(&mut rt);
+        rt.update(move |_, tx| tx.focus(control, true));
+        settle(&mut rt);
+        assert!(rect(&rt, first)[1] > rect(&rt, INBOX)[1], "{control}");
+        // A lower window has room only above the bookmark.
+        rt.set_viewport((1180., 470.), 1.);
+        settle(&mut rt);
+        assert!(rect(&rt, first)[1] < rect(&rt, INBOX)[1], "{control}");
+        assert_eq!(focused(&rt).as_deref(), Some(control));
+    }
+}
+
+#[test]
 fn a_pane_that_closes_gives_the_keyboard_to_its_bookmark() {
     for (w, id, minimize, bookmark) in [
         (1180., MAIL, "mail-minimize", INBOX),
