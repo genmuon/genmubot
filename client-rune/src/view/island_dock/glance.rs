@@ -549,16 +549,21 @@ pub(super) fn press(s: &mut State, id: &str) {
 /// The second press of a double-click. The first may have shifted the rail under the pointer,
 /// so it can land on another bookmark. A stack's own list opens and closes at any pace.
 pub(super) fn repeated(s: &mut State, id: &str, tx: &rune::Tx) -> bool {
-    let now = tx
+    let again = second_press(s, tx);
+    s.island_dock.glance.pressed = tx
         .press_point()
         .map(|p| ([p.window_x, p.window_y], tx.clock()));
-    let last = std::mem::replace(&mut s.island_dock.glance.pressed, now);
-    (group(s, id).is_none() || tx.press_clicks() < 2)
-        && now
-            .zip(last)
-            .is_some_and(|(([x, y], now), ([a, b], then))| {
-                now - then <= tx.double_click_interval() && (x - a).hypot(y - b) < STEP / 2.
-            })
+    (group(s, id).is_none() || tx.press_clicks() < 2) && again
+}
+
+/// The first press of this double-click was on a bookmark.
+pub(super) fn second_press(s: &State, tx: &rune::Tx) -> bool {
+    tx.press_point()
+        .zip(s.island_dock.glance.pressed)
+        .is_some_and(|(p, ([x, y], then))| {
+            tx.clock() - then <= tx.double_click_interval()
+                && (p.window_x - x).hypot(p.window_y - y) < STEP / 2.
+        })
 }
 
 /// Puts an open widget away, together with any preview. A mailbox at work stays.

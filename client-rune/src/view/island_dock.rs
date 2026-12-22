@@ -2105,6 +2105,16 @@ pub(super) fn rail_key(
     crate::theme::focus_ring(k, button, crate::theme::radius::MD)
 }
 
+/// A press on a key of the rail that is no bookmark. The first press of a double-click on a
+/// bookmark can move the rail and bring this key under the pointer.
+pub(super) fn once(press: impl Fn(&mut State) + 'static) -> impl Fn(&mut State, &mut rune::Tx) {
+    move |s, tx| {
+        if !glance::second_press(s, tx) {
+            press(s);
+        }
+    }
+}
+
 fn preview_gestures(key: El, id: &str, preview: fn(&mut State, &str)) -> El {
     let hold = id.to_owned();
     let space = id.to_owned();
@@ -2122,6 +2132,8 @@ fn preview_gestures(key: El, id: &str, preview: fn(&mut State, &str)) -> El {
             glance::escape(s);
             preview(s, &space);
             if let Some(first) = glance::first_key(s) {
+                // A list that was open already can be scrolled down.
+                tx.scroll_into_view(first.clone());
                 tx.focus(first, true);
             }
             tx.animated();
@@ -2534,6 +2546,7 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
                     .instant_entrances(),
             )
             .child(add.instant_entrances());
+        let strip = ends_preview(strip);
         return if s.motion.reduced_motion() {
             strip
         } else {
@@ -2560,7 +2573,7 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
         [],
     )
     .label(tr("新建挂件"))
-    .on_press(open_new_widget)
+    .on_press(once(open_new_widget))
     .on_secondary_press(|s, _, _| open_layouts(s));
     let mut footer = Some(
         col()
@@ -2650,12 +2663,22 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
         // one more bookmark makes the rail scroll, and fly there while the rail moves.
         list = col().key("island-bookmarks-scroll-area").child(list);
     }
-    col()
+    let rail = col()
         .key("island-shelf")
         .role("toolbar")
         .label(tr("挂件"))
         .size(RAIL, h)
         .frame_motion(glance::FLOW)
+        .child(glass)
+        .child(list)
+        .children(footer);
+    ends_preview(rail)
+}
+
+/// A passing preview ends when the pointer leaves the bookmarks. A window can turn narrow under
+/// a resting pointer: the strip then takes the place of the rail and has to notice it as well.
+fn ends_preview(bookmarks: El) -> El {
+    bookmarks
         .hover_delays(Duration::ZERO, TAB_DWELL)
         .on_hover_change(|s: &mut State, inside, tx| {
             if inside {
@@ -2665,9 +2688,6 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
                 tx.animated();
             }
         })
-        .child(glass)
-        .child(list)
-        .children(footer)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -2709,3 +2709,161 @@ fn stacking_promotes_real_widget_over_earlier_shortcut_and_moving_preserves_unlo
         assert!(s.island_dock.order.iter().any(|id| id == "unloaded-widget"));
     });
 }
+
+#[test]
+fn a_fast_double_click_that_closes_a_widget_presses_no_other_key_of_the_rail() {
+    // One pane fits. Closing it brings the Bot list back and takes that list's bookmark off
+    // the rail, so the keys below move up under the pointer.
+    let mut wrong = vec![];
+    for (w, h, zoom) in [(800., 700., 100.), (1100., 800., 130.)] {
+        for id in ["fixture-notion", USAGE, SPACE] {
+            let mut rt = screen(fixtures::shelf, w, h);
+            rt.update(|s, _| {
+                s.ui_size = zoom;
+                if id == SPACE {
+                    s.owner_bar.push(SPACE.to_owned());
+                }
+                s.mail.actions.clear();
+                show(s, id);
+            });
+            settle(&mut rt);
+            advance(&mut rt, 60);
+            let (x, y) = rt.find(&bookmark_key(&rt.state, id)).unwrap();
+            for _ in 0..2 {
+                rt.pointer_down(x, y);
+                rt.pointer_up(x, y);
+                rt.frame(0.1);
+            }
+            settle(&mut rt);
+            let s = &rt.state;
+            assert!(!is_shown(s, id), "{w} {id}");
+            if popup_open(s) {
+                wrong.push(format!("{w} at {zoom} %, {id}: New widget opened"));
+            }
+            if s.stage.open.is_some() {
+                wrong.push(format!("{w} at {zoom} %, {id}: the Market opened"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn a_passing_preview_ends_with_the_rail_it_came_from() {
+    // A tiling key makes the window narrow while the pointer rests on the first bookmark.
+    let mut wrong = vec![];
+    for list in [false, true] {
+        for chat in [true, false] {
+            let mut rt = screen(fixtures::shelf, 1180., 780.);
+            rt.update(|s, _| {
+                if list {
+                    stack_mail(s, &[Filter::Unread]);
+                    s.island_dock.glance.dismiss();
+                }
+                s.mail.actions.clear();
+                if !chat {
+                    s.deselect_bot();
+                    show(s, "fixture-calendar");
+                }
+            });
+            settle(&mut rt);
+            rest_on(&mut rt, INBOX);
+            assert!(passing(&rt.state) && shown(&rt.state));
+            rt.set_viewport((600., 780.), 1.);
+            settle(&mut rt);
+            advance(&mut rt, 60);
+            assert!(narrow(&rt.state));
+            // The pointer goes on in the middle of the page.
+            travel(&mut rt, 300., 400.);
+            advance(&mut rt, 60);
+            settle(&mut rt);
+            if shown(&rt.state) {
+                let what = if list { "list" } else { "preview" };
+                let [x, y, w, h] = rect(&rt, "widget-glance");
+                wrong.push(format!(
+                    "chat {chat}: the {what} still covers {w}x{h} at {x},{y}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn tab_brings_a_row_of_a_tall_stack_into_view_with_its_whole_ring() {
+    let mut cut = vec![];
+    for (w, h) in [(1180., 520.), (390., 640.)] {
+        let mut rt = screen(fixtures::shelf_glance, w, h);
+        rt.set_full_keyboard_access(true);
+        rt.update(|s, tx| {
+            s.owner_bar.push(SPACE.to_owned());
+            for i in 0..14 {
+                let path = format!("mine/folder-{i}");
+                links::add(s, Destination::Folder { path });
+            }
+            let first = s.island_dock.glance.saved.links[0].id.clone();
+            toggle_stack(s, &first);
+            s.island_dock.glance.stack = group(s, &first).map(str::to_owned);
+            s.island_dock.glance.held = true;
+            tx.focus(format!("glance-member-{first}"), true);
+        });
+        settle(&mut rt);
+        // The list clips at the top of its buttons.
+        let [_, edge, _, _] = rect(&rt, "glance-unstack");
+        let mut rows = 0;
+        loop {
+            let key = focused(&rt).unwrap();
+            if key == "glance-unstack" {
+                break;
+            }
+            rows += 1;
+            let [_, y, _, height] = rect(&rt, &key);
+            let below = edge - (y + height);
+            if below < crate::theme::RING {
+                cut.push(format!("{w}x{h}: {below} pt below {key}"));
+            }
+            press_key(&mut rt, Key::Tab);
+        }
+        assert_eq!(rows, 28, "a row and its bin for each of the 14 folders");
+    }
+    assert!(cut.is_empty(), "{cut:#?}");
+}
+
+#[test]
+fn space_shows_the_row_that_it_moves_the_keyboard_to() {
+    let mut rt = screen(fixtures::shelf_glance, 1180., 520.);
+    rt.set_full_keyboard_access(true);
+    let mut first = String::new();
+    rt.update(|s, _| {
+        s.owner_bar.push(SPACE.to_owned());
+        for i in 0..14 {
+            let path = format!("mine/folder-{i}");
+            links::add(s, Destination::Folder { path });
+        }
+        first = s.island_dock.glance.saved.links[0].id.clone();
+        toggle_stack(s, &first);
+        s.island_dock.glance.dismiss();
+    });
+    settle(&mut rt);
+    let bookmark = bookmark_key(&rt.state, &first);
+    press_focused(&mut rt, &bookmark);
+    // Tab goes down the list, which scrolls along, and round to the bookmark again.
+    press_key(&mut rt, Key::Tab);
+    while focused(&rt).as_deref() != Some(&*bookmark) {
+        press_key(&mut rt, Key::Tab);
+    }
+    assert!(shown(&rt.state));
+    press_key(&mut rt, Key::Text(" ".into()));
+    advance(&mut rt, 60);
+    settle(&mut rt);
+    let row = format!("glance-member-{first}");
+    assert_eq!(focused(&rt).as_deref(), Some(&*row));
+    let all = rt.elements();
+    let row = all.iter().find(|e| e.key.as_deref() == Some(&*row));
+    let row = row.unwrap();
+    assert_eq!(
+        row.visible[3], row.rect[3],
+        "the row with the keyboard is out of sight at y {}, above the window",
+        row.rect[1]
+    );
+}

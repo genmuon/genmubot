@@ -147,7 +147,7 @@ fn team_key(s: &State, k: &Kit, size: f32) -> Option<El> {
             rail_key(s, k, key, &name, rail_glyph(k, icon, selected), None, badge)
                 .label(name)
                 .disabled(!s.ready)
-                .on_press(toggle_company),
+                .on_press(island_dock::once(toggle_company)),
         );
     }
     let mut button =
@@ -2425,7 +2425,7 @@ pub(super) fn owner_keys(s: &State, k: &Kit) -> Vec<El> {
                 tx.live_only();
             })
             .label(me)
-            .on_press(open_owner_menu),
+            .on_press(island_dock::once(open_owner_menu)),
     ];
     let upgrade = if rail {
         panels::providers::cli_upgrade(s).map(|(title, ready)| {
@@ -2447,7 +2447,7 @@ pub(super) fn owner_keys(s: &State, k: &Kit) -> Vec<El> {
             button
                 .label(title)
                 .disabled(!ready)
-                .on_press(panels::providers::start_cli_upgrade)
+                .on_press(island_dock::once(panels::providers::start_cli_upgrade))
         })
     } else {
         panels::cli_upgrade_button(s, k)
@@ -2488,7 +2488,7 @@ pub(super) fn owner_keys(s: &State, k: &Kit) -> Vec<El> {
                 let key = super::island_dock::mark_open(s, k, key, id);
                 super::island_dock::bookmark_button(s, k, key, id)
             } else {
-                key.on_press(press)
+                key.on_press(island_dock::once(press))
             }
         } else {
             let button = icon_button_off(key, name, icon, size, k, off, press);

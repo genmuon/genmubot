@@ -342,9 +342,13 @@ fn card(
 fn stack(s: &State, k: &Kit, kind: &str, max: f32, above: bool) -> Option<(El, f32)> {
     let members = links::members(s, kind);
     let first = members.first()?.id.to_owned();
-    let mut list = col().min_h(0.0).shrink().scroll(ScrollSpec {
-        stick_bottom: false,
-    });
+    let mut list = col()
+        .min_h(0.0)
+        .shrink()
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .scroll_margin(theme::RING);
     for (idx, b) in members.iter().enumerate() {
         let id = b.id.to_owned();
         let show = id.clone();
