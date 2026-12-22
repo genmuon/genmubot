@@ -42,6 +42,32 @@ pub fn thread(room: &str) -> String {
     format!("room:{room}")
 }
 
+/// Queue a member's task and its remaining speakers in the caller's transaction.
+/// The Bot workbench returns a message ID. Room handoffs and plans track the task ID.
+fn queue_turn(
+    a: &App,
+    c: &Connection,
+    room: &str,
+    member: &str,
+    hops: i64,
+    note: &str,
+    queue: &str,
+) -> Result<String, ApiError> {
+    let message = bot_workbench::room_turn_told(a, c, member, room, hops, note)?;
+    let task: String = c.query_row(
+        "SELECT task_id FROM bot_messages WHERE id=?1",
+        [message],
+        |r| r.get(0),
+    )?;
+    if !queue.is_empty() {
+        c.execute(
+            "UPDATE room_runs SET queue=?2 WHERE task_id=?1",
+            params![task, queue],
+        )?;
+    }
+    Ok(task)
+}
+
 pub fn init(c: &Connection) -> rusqlite::Result<()> {
     c.execute_batch("CREATE TABLE IF NOT EXISTS room_members(room_id TEXT NOT NULL REFERENCES bots(id),bot_id TEXT NOT NULL REFERENCES bots(id),position INTEGER NOT NULL,PRIMARY KEY(room_id,bot_id));
 CREATE TABLE IF NOT EXISTS room_runs(task_id TEXT PRIMARY KEY REFERENCES tasks(id),room_id TEXT NOT NULL REFERENCES bots(id),hops INTEGER NOT NULL,seen INTEGER NOT NULL DEFAULT 0,queue TEXT NOT NULL DEFAULT '');

@@ -29,28 +29,29 @@ fn state(id: &str) -> State {
     s
 }
 
+struct Admin;
+impl crate::hooks::SessionHooks for Admin {
+    fn is_team_admin(&self, _: &State) -> bool {
+        true
+    }
+}
+impl crate::hooks::ClientHooks for Admin {
+    fn session(&self) -> &dyn crate::hooks::SessionHooks {
+        self
+    }
+    fn navigation(&self) -> &dyn crate::hooks::NavigationHooks {
+        &crate::hooks::NoopClientHooks
+    }
+    fn decorators(&self) -> &dyn crate::hooks::DecoratorHooks {
+        &crate::hooks::NoopClientHooks
+    }
+    fn runtime(&self) -> &dyn crate::hooks::RuntimeHooks {
+        &crate::hooks::NoopClientHooks
+    }
+}
+
 #[test]
 fn reconnect_stays_in_the_original_scope_and_preserves_an_open_editor() {
-    struct Admin;
-    impl crate::hooks::SessionHooks for Admin {
-        fn is_team_admin(&self, _: &State) -> bool {
-            true
-        }
-    }
-    impl crate::hooks::ClientHooks for Admin {
-        fn session(&self) -> &dyn crate::hooks::SessionHooks {
-            self
-        }
-        fn navigation(&self) -> &dyn crate::hooks::NavigationHooks {
-            &crate::hooks::NoopClientHooks
-        }
-        fn decorators(&self) -> &dyn crate::hooks::DecoratorHooks {
-            &crate::hooks::NoopClientHooks
-        }
-        fn runtime(&self) -> &dyn crate::hooks::RuntimeHooks {
-            &crate::hooks::NoopClientHooks
-        }
-    }
     let mut s = State {
         ready: true,
         boot: json!({"team":{"admin":false},"connectors":[{"id":"github","name":"personal"}]}),
@@ -161,6 +162,142 @@ fn apple_form<const ON_PHONE: bool>(s: &State, _: &mut rune::Cx<State>) -> El {
 
 fn whole(s: &State, _: &mut rune::Cx<State>) -> El {
     crate::view::market::sheet::page(s, &crate::theme::kit(false), false)
+}
+
+fn bot_settings() -> State {
+    let mut s = state("notion");
+    crate::view::stage::close(&mut s);
+    s.selected = Some("chat".into());
+    s.bots = vec![
+        json!({"id":"target", "name":"Reports", "connectors":[]}),
+        json!({"id":"chat", "name":"Support", "connectors":null}),
+    ];
+    s.bot_details.bot = Some("target".into());
+    s
+}
+
+fn assert_grant(s: &State, ids: &[&str]) {
+    let changes: Vec<_> = s
+        .actions
+        .iter()
+        .filter_map(|action| {
+            let Action::Scoped { session: 7, action } = action else {
+                return None;
+            };
+            if let Action::BotOperation(crate::bot_operations::BotAction::SetConnectors {
+                bot,
+                connectors,
+            }) = action.as_ref()
+            {
+                assert_eq!(bot, "target");
+                return Some(json!(connectors));
+            }
+            None
+        })
+        .collect();
+    assert_eq!(changes, vec![json!(ids)]);
+}
+
+#[test]
+fn bot_connection_uses_the_original_bot_and_current_permissions() {
+    for width in [390.0, 1040.0] {
+        let mut s = bot_settings();
+        open_for_bot(&mut s, "target", false, None);
+        select(&mut s, Some("apple".into()));
+        *editor(&mut s, "private_key") = TextEdit::new(apple_key()).secure();
+        request(&mut s, Kind::Save);
+        let write = take_write(&mut s);
+        let mut reply = item(&s).unwrap().clone();
+        reply["status"] = "connected".into();
+        assert!(finish(
+            &mut s,
+            &write.scope,
+            write.decode(Ok(reply)),
+            Instant::now()
+        ));
+        assert!(s.connections.edits.is_empty());
+        assert!(!bot_details::operations_locked(&s));
+        s.bot_details.bot = Some("chat".into());
+        s.bots[0]["connectors"] = json!(["notion"]);
+        let mut rt = Runtime::new(s, whole, (width, 880.0), Env::new(false, 1.0));
+        tap(&mut rt, "connection-bot-grant");
+        assert_grant(&rt.state, &["notion", "apple"]);
+        assert!(rt.state.bots[1]["connectors"].is_null());
+        rt.update(|s, _| {
+            s.actions.clear();
+            s.bots[0]["connectors"] = Value::Null;
+        });
+        tap(&mut rt, "connection-bot-grant");
+        assert_grant(&rt.state, &["github", "notion", "google_play"]);
+    }
+}
+
+#[test]
+fn team_connection_requires_both_admin_rights_and_keeps_grants_explicit() {
+    let mut s = bot_settings();
+    s.bots[0]["team"] = json!({"role":"admin"});
+    open_for_bot(&mut s, "target", true, None);
+    assert!(s.stage.open.is_none());
+    s.hooks = std::sync::Arc::new(Admin);
+    s.bots[0]["team"]["role"] = "member".into();
+    open_for_bot(&mut s, "target", true, None);
+    assert!(s.stage.open.is_none());
+    s.bots[0]["team"]["role"] = "admin".into();
+    let path = crate::model::team_connectors_for(&s.bots[0]).unwrap();
+    let catalog = json!({"connectors":[added("configured_unverified")]});
+    s.panel_cache.insert(TEAM.into(), catalog);
+    open_for_bot(&mut s, "target", true, Some(ADDED));
+    request(&mut s, Kind::Verify);
+    let write = take_write(&mut s);
+    assert!(write.scope.team);
+    assert!(finish(
+        &mut s,
+        &write.scope,
+        Ok(Answer::Connector(added("connected"))),
+        Instant::now()
+    ));
+    assert!(s.actions.iter().any(|a| matches!(a, Action::Scoped {action, ..} if matches!(action.as_ref(), Action::ReadPanel(p) if p == &path))));
+    assert!(!bot_details::operations_locked(&s));
+    assert!(bot_permission(&s, &crate::theme::kit(false), item(&s).unwrap()).is_none());
+    s.panel_cache
+        .insert(path, json!({"connectors":[added("connected")]}));
+    let mut rt = Runtime::new(s, whole, (840.0, 840.0), Env::new(false, 1.0));
+    tap(&mut rt, "connection-bot-grant");
+    assert_grant(&rt.state, &[ADDED]);
+    rt.update(|s, _| {
+        s.actions.clear();
+        s.bots[0]["team"]["role"] = "member".into();
+    });
+    rt.frame(0.0);
+    assert!(rt.find("connection-bot-grant").is_none());
+    assert!(!available(&rt.state));
+    let mut tx = Tx::default();
+    assert!(poll(&mut rt.state, Instant::now(), &mut tx));
+    assert!(rt.state.connections.source_bot.is_none());
+    assert!(rt.state.actions.is_empty());
+}
+
+#[test]
+fn closing_or_switching_ownership_discards_the_bot_and_its_credential_edits() {
+    let mut s = bot_settings();
+    s.hooks = std::sync::Arc::new(Admin);
+    for leave in [0, 1, 2] {
+        open_for_bot(&mut s, "target", false, Some("apple"));
+        *editor(&mut s, "private_key") = TextEdit::new(SECRET).secure();
+        assert!(source_bot(&s).is_some());
+        match leave {
+            0 => crate::view::stage::close(&mut s),
+            1 => show_team(&mut s, true),
+            _ => {
+                s.backend_session = Some(8);
+                assert!(!available(&s));
+                assert!(poll(&mut s, Instant::now(), &mut Tx::default()));
+            }
+        }
+        assert!(s.connections.source_bot.is_none());
+        assert!(s.connections.edits.is_empty());
+        assert!(!bot_details::operations_locked(&s));
+    }
 }
 
 #[test]

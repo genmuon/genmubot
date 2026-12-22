@@ -813,6 +813,13 @@ fn a_key_takes_the_focus_from_another_field_only_if_it_takes_that_field_away() {
     rt.tap_key("space-search");
     assert_eq!(focused(&rt).as_deref(), Some("space-search"));
     rt.tap_key("space-minimize");
+    // The search of the group chats goes the same way.
+    rt.clicks(&["island-bookmark-collaboration", "rooms-search"]);
+    type_on(&mut rt, "one ");
+    assert_eq!(rt.state.collaboration_filter.as_ref().unwrap().text, "one ");
+    rt.tap_key("rooms-search");
+    assert_eq!(focused(&rt).as_deref(), Some("rooms-search"));
+    rt.tap_key("rooms-minimize");
     // The terminal types into itself.
     for key in ["chat-side-tab-changes", "chat-side-toggle"] {
         rt.tap_key("chat-side-tab-terminal");
@@ -1133,8 +1140,17 @@ fn a_menu_opened_while_typing_takes_the_keys_and_then_gives_the_keyboard_back() 
         ((1280.0, 860.0), "island-add", false),
         ((1280.0, 860.0), "island-bookmark-fixture-mail", true),
         ((390.0, 844.0), "message-tools-2", true),
+        ((1280.0, 860.0), "choose-model-error-failed", false),
     ] {
         let mut rt = half_typed(size);
+        if opener.ends_with("-failed") {
+            rt.upd(|s| {
+                s.replace_messages(vec![json!({
+                    "id":1,"role":"assistant","task_id":"failed","failed":true,
+                    "text":tr("模型服务暂时异常，请稍后重试")
+                })]);
+            });
+        }
         if opener.starts_with("island-bookmark-") {
             right_click(&mut rt, opener);
             settle_rt(&mut rt);
@@ -1263,7 +1279,10 @@ fn every_list_that_opens_another_chat_hands_the_keyboard_to_its_message_box() {
         (&["bot-hidden-hidden"][..], ("hidden", None)),
         (&["waiting-tray-item-ask"], ("alpha", Some("saved"))),
         (&["bot-pulls-header-beta"], ("beta", None)),
-        (&["new-bot", "bot-collaboration"], ("room", None)),
+        (
+            &["island-bookmark-collaboration", "bot-room"],
+            ("room", None),
+        ),
         (
             &["chat-side-toggle", "chat-side-bookmark-99"],
             ("alpha", Some("saved")),
@@ -1299,6 +1318,16 @@ fn every_list_that_opens_another_chat_hands_the_keyboard_to_its_message_box() {
         assert_eq!(open, (Some(chat.0), chat.1), "{keys:?}");
         assert_eq!(rt.state.composer.text, "one ", "{keys:?}");
     }
+
+    // The preview of the group chats is a list too.
+    let mut rt = open_rt((1180.0, 800.0), |s| {
+        s.bots.push(json!({"id":"room","name":"Room","members":[]}));
+        island_dock::glance::fixture(s, "collaboration", false);
+    });
+    rt.tap_key("glance-row-collaboration-0");
+    type_on(&mut rt, "one ");
+    assert_eq!(rt.state.selected.as_deref(), Some("room"));
+    assert_eq!(rt.state.composer.text, "one ");
 }
 
 #[test]

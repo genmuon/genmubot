@@ -3852,7 +3852,7 @@ fn open_providers_page_does_not_double_poll_on_snapshots() {
         "snapshots must not double-poll /providers while poll_providers timer is armed"
     );
 
-    // A snapshot where cli_jobs actually changes refreshes /providers immediately.
+    // The worker handles a stage change before emitting the snapshot. Do not read it twice.
     apply_ev(
         &mut state,
         snap_ev(
@@ -3861,7 +3861,7 @@ fn open_providers_page_does_not_double_poll_on_snapshots() {
             vec![],
         ),
     );
-    assert_eq!(count_reads(&state, "/providers"), 1);
+    assert_eq!(count_reads(&state, "/providers"), 0);
 }
 
 #[test]
@@ -4909,7 +4909,9 @@ fn room_mode_saved_and_partial_room_saved_preserve_existing_fields() {
     assert_eq!(state.bots[0]["room_mode"], "round_robin");
     assert_eq!(state.selected.as_deref(), Some("room-1"));
 
-    // Full RoomSaved for a newly created room pushes and selects it.
+    // Newly created rooms must also be visible on return to the list.
+    state.collaboration_filter = Some(rune::TextEdit::new("unrelated"));
+    state.folded_groups.insert("room-recent".into());
     state.panel = Some("room".into());
     assert!(apply_ev(
         &mut state,
@@ -4929,6 +4931,8 @@ fn room_mode_saved_and_partial_room_saved_preserve_existing_fields() {
     assert_eq!(state.panel, None);
     assert!(state.bots.iter().any(|b| b["id"] == "room-2"));
     assert_eq!(state.selected.as_deref(), Some("room-2"));
+    assert!(state.collaboration_filter.is_none());
+    assert!(!state.folded_groups.contains("room-recent"));
 
     // Quick header switch updates room_mode when session matches and ignores stale sessions.
     assert!(!apply_ev(
@@ -4951,7 +4955,6 @@ fn room_mode_saved_and_partial_room_saved_preserve_existing_fields() {
 #[test]
 fn switching_workbenches_clears_the_commander_room_filter() {
     let mut state = State {
-        collaboration_list: true,
         collaboration_filter: Some(rune::TextEdit::new("private project")),
         ..Default::default()
     };

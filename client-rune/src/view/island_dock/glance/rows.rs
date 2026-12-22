@@ -11,6 +11,7 @@ pub(super) struct Row {
 }
 
 enum Visit {
+    Collaboration(String),
     Letter(MailRef, Scope),
     Resource(Value),
     Connector(Value),
@@ -443,6 +444,26 @@ fn collect_reply_rows(
 pub(super) fn list(s: &State, id: &str, limit: usize) -> Vec<Row> {
     let dest = link(s, id).map(|l| &l.target);
     let pane = links::target(s, id);
+    if pane == COLLAB {
+        return [true, false]
+            .into_iter()
+            .flat_map(|pinned| {
+                s.bots.iter().filter(move |bot| {
+                    (bot["pinned"] == true) == pinned && sidebar::listed_room(bot)
+                })
+            })
+            .filter_map(|bot| {
+                Some(Row {
+                    title: bot.str_nonempty("name")?.to_owned(),
+                    detail: sidebar::bot_subtitle(bot),
+                    end: String::new(),
+                    item: None,
+                    visit: Visit::Collaboration(bot.str_nonempty("id")?.to_owned()),
+                })
+            })
+            .take(limit)
+            .collect();
+    }
     if pane == USAGE {
         return crate::view::panels::usage::widget_rows(s)
             .into_iter()
@@ -524,6 +545,10 @@ pub(super) fn list(s: &State, id: &str, limit: usize) -> Vec<Row> {
 }
 
 impl Row {
+    pub(super) fn opens_chat(&self) -> bool {
+        matches!(self.visit, Visit::Collaboration(_))
+    }
+
     pub(super) fn visit(&self, s: &mut State, id: &str) {
         if !allowed(s, id) {
             return;
@@ -538,6 +563,14 @@ impl Row {
         }
         s.island_dock.glance.dismiss();
         match &self.visit {
+            Visit::Collaboration(room) => {
+                if s.bots
+                    .iter()
+                    .any(|b| b["id"] == room.as_str() && sidebar::listed_room(b))
+                {
+                    sidebar::open_row(s, room);
+                }
+            }
             Visit::Letter(reference, _) => {
                 s.mail.activate(Some(pane));
                 if s.mail

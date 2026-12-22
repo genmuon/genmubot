@@ -58,29 +58,53 @@ pub(super) fn connector_auth_error(message: &str) -> bool {
         )
 }
 
-fn provider_setup_error(message: &str) -> bool {
-    message.starts_with("Cannot launch ")
+const MODEL_ACCESS_DENIED: &str = "模型供应商拒绝了访问，请确认账号有权使用这个模型，或切换模型";
+
+fn provider_action(message: &str) -> Option<String> {
+    if message.starts_with("Cannot launch ")
         || mentions(
             message,
             &[
                 "这个模型的程序还没装好，到设置的模型页安装",
-                "执行设备上的 CLI 未通过身份验证，请在「模型供应商」检查该设备的登录状态",
-                "模型供应商拒绝了访问，请确认账号有权使用这个模型，或切换模型",
-                "模型供应商拒绝了这次请求，到设置的模型供应商页检查 API Key 和模型",
-                "请在「模型供应商」里这台 Mac 的分页登录对应 CLI，然后重试。",
-                "无法确认这台 Mac 的 Codex 订阅登录。",
-                "请在「模型供应商」开启「用于团队」并至少开放一个模型",
-                "请先在设置中配置至少一个模型或 CLI",
-                "该节点尚未配置这个供应商的 API Key",
-                "还没给 {0} 填 API Key，到设置的模型供应商页填上再发消息",
-                "这个 API Key 被拒绝了",
-                "公司的 API Key 无效",
-                "读不到公司的 API Key",
                 "这个 CLI 还没有安装",
                 "请先安装这个 CLI",
+            ],
+        )
+    {
+        Some(tr("安装 CLI"))
+    } else if mentions(
+        message,
+        &[
+            "执行设备上的 CLI 未通过身份验证，请在「模型供应商」检查该设备的登录状态",
+            "请在「模型供应商」里这台 Mac 的分页登录对应 CLI，然后重试。",
+            "无法确认这台 Mac 的 Codex 订阅登录。",
+        ],
+    ) {
+        Some(tr("检查 CLI 登录"))
+    } else if mentions(
+        message,
+        &[
+            "模型供应商拒绝了这次请求，到设置的模型供应商页检查 API Key 和模型",
+            "该节点尚未配置这个供应商的 API Key",
+            "还没给 {0} 填 API Key，到设置的模型供应商页填上再发消息",
+            "这个 API Key 被拒绝了",
+            "公司的 API Key 无效",
+            "读不到公司的 API Key",
+        ],
+    ) {
+        Some(tr("检查 API Key"))
+    } else {
+        mentions(
+            message,
+            &[
+                MODEL_ACCESS_DENIED,
+                "请在「模型供应商」开启「用于团队」并至少开放一个模型",
+                "请先在设置中配置至少一个模型或 CLI",
                 "本机 Claude Code 版本过旧，不支持当前模型。请到「设置 › 模型供应商」升级 Claude Code，或在终端运行 claude update 后重试。",
             ],
         )
+        .then(|| tr("配置模型供应商"))
+    }
 }
 
 fn manages_providers(s: &State) -> bool {
@@ -156,8 +180,8 @@ pub(super) fn recovery_button(
             move |s| connections::reconnect(s, team, app),
         ));
     }
-    let permission = (turn.is_some_and(|m| m["execution_permission"] == true)
-        && !provider_setup_error(message))
+    let setup = provider_action(message);
+    let permission = (turn.is_some_and(|m| m["execution_permission"] == true) && setup.is_none())
         || mentions(
             message,
             &[
@@ -258,7 +282,7 @@ pub(super) fn recovery_button(
             crate::presentation::LIMIT_UNKNOWN,
             crate::presentation::SPEND_LIMIT,
         ],
-    ) && !provider_setup_error(message);
+    ) && setup.is_none();
     // The usage page leaves the conversation and its draft alone, so a room's member offers it too.
     let usage = limit.then(|| {
         super::button_off(
@@ -275,7 +299,13 @@ pub(super) fn recovery_button(
     if (limit
         || mentions(
             message,
-            &[crate::composition::models::GEMINI_SOURCE_REQUIRED],
+            &[
+                crate::composition::models::GEMINI_SOURCE_REQUIRED,
+                MODEL_ACCESS_DENIED,
+                "模型供应商无法处理这次请求，请检查所选模型和参数",
+                "模型供应商服务暂时异常，请稍后重试或切换其他模型",
+                "模型服务暂时异常，请稍后重试",
+            ],
         ))
         && s.selected.as_deref() == Some(id)
         && !bot["team"].is_object()
@@ -283,16 +313,19 @@ pub(super) fn recovery_button(
         && super::panels::extras::model_target(s, Some(id)).is_some()
     {
         let id = id.to_owned();
-        let choose = super::button_off(
-            format!("choose-model-error-{task}"),
-            tr("选择模型"),
-            k,
-            disabled,
-            move |s| {
-                if s.selected.as_deref() == Some(&id) {
-                    super::panels::extras::open_model_picker(s, &id);
-                }
-            },
+        let choose = super::icon_key::keeps_typing(
+            super::button_off(
+                format!("choose-model-error-{task}"),
+                tr("选择模型"),
+                k,
+                disabled,
+                move |s| {
+                    if s.selected.as_deref() == Some(&id) {
+                        super::panels::extras::open_model_picker(s, &id);
+                    }
+                },
+            ),
+            super::quota::PHONE,
         );
         return Some(match usage {
             Some(usage) => row()
@@ -308,10 +341,8 @@ pub(super) fn recovery_button(
     if usage.is_some() {
         return usage;
     }
-    if !manages_providers(s)
-        || !super::bot_details::has_side_settings(bot)
-        || !provider_setup_error(message)
-    {
+    let label = setup?;
+    if !manages_providers(s) || !super::bot_details::has_side_settings(bot) {
         return None;
     }
     let key = if task.is_empty() {
@@ -322,18 +353,15 @@ pub(super) fn recovery_button(
     let id = id.to_owned();
     let run = turn.map_or(Value::Null, |m| m["run"].clone());
     let device = run["execution_node"].as_str().map(|node| {
+        let path = crate::model::computers_for(bot);
         if node == "server" {
-            return tr("当前工作台");
+            return super::primary_computer(s, &path);
         }
-        s.panel_cache
-            .get(&crate::model::computers_for(bot))
-            .or_else(|| s.panel_cache.get("/computers"))
-            .and_then(|data| data["computers"].as_array())
-            .and_then(|computers| computers.iter().find(|c| c["id"] == node))
-            .and_then(|c| c["name"].as_str())
-            .map_or_else(|| tr("执行节点"), str::to_owned)
+        s.work_computers(&path)
+            .find(|(id, ..)| *id == node)
+            .map_or_else(|| tr("执行节点"), |(_, name, _)| name.to_owned())
     });
-    let setup = super::button_off(key, tr("配置模型供应商"), k, disabled, move |s| {
+    let setup = super::button_off(key, label, k, disabled, move |s| {
         open_bot_providers(s, Some((&id, &run)));
     });
     Some(if let Some(name) = device {
@@ -466,22 +494,21 @@ mod tests {
         super::super::timeline::message_row(s, 0, &crate::theme::kit(false), 640.0)
     }
 
-    #[test]
-    fn gemini_recovery_opens_the_model_picker_and_never_replays_a_turn() {
+    fn check_model_switch(provider: &str, cause: &str, width: f32) {
         let state = State {
             ready: true,
             selected: Some("helper".into()),
-            bots: vec![json!({"id":"helper","provider":"gemini"})],
+            bots: vec![json!({"id":"helper","provider":provider})],
             composer: TextEdit::new("unsent draft"),
             messages: vec![json!({
-                "role":"assistant","task_id":"job","failed":true,
-                "run":{"provider":"gemini"},
-                "text":tr(crate::composition::models::GEMINI_SOURCE_REQUIRED)
+                "role":"assistant","task_id":"job","failed":true,"retryable":true,
+                "run":{"provider":provider},"text":tr(cause)
             })],
             ..Default::default()
         };
-        let mut rt = Runtime::new(state, failed_turn, (640.0, 400.0), Env::new(false, 1.0));
+        let mut rt = Runtime::new(state, failed_turn, (width, 500.0), Env::new(false, 1.0));
         rt.frame(0.0);
+        assert!(rt.find("retry-job").is_some());
         let (x, y) = rt.find("choose-model-error-job").unwrap();
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
@@ -490,6 +517,27 @@ mod tests {
         assert_eq!(rt.state.model_menu.target.as_deref(), Some("helper"));
         assert_eq!(rt.state.composer.text, "unsent draft");
         assert!(rt.state.actions.iter().all(|action| !action.is_mutation()));
+    }
+
+    #[test]
+    fn gemini_recovery_opens_the_model_picker_and_never_replays_a_turn() {
+        check_model_switch(
+            "gemini",
+            crate::composition::models::GEMINI_SOURCE_REQUIRED,
+            640.0,
+        );
+    }
+
+    #[test]
+    fn unavailable_models_offer_a_switch_without_replaying_the_turn() {
+        for cause in [
+            MODEL_ACCESS_DENIED,
+            "模型供应商无法处理这次请求，请检查所选模型和参数",
+            "模型供应商服务暂时异常，请稍后重试或切换其他模型",
+            "模型服务暂时异常，请稍后重试",
+        ] {
+            check_model_switch("codex", cause, 365.0);
+        }
     }
 
     #[test]
@@ -796,25 +844,31 @@ mod tests {
 
     #[test]
     fn recovery_keeps_transient_errors_and_member_permissions_separate_from_setup() {
-        assert!(provider_setup_error(
-            "Cannot launch codex; install the official CLI"
-        ));
-        assert!(provider_setup_error(&genmubot_client_core::i18n::t_server(
-            "还没给 DeepSeek 填 API Key，到设置的模型供应商页填上再发消息"
-        )));
-        assert!(provider_setup_error(&tr(
-            "执行设备上的 CLI 未通过身份验证，请在「模型供应商」检查该设备的登录状态"
-        )));
-        assert!(provider_setup_error(&tr(
-            "无法确认这台 Mac 的 Codex 订阅登录。"
-        )));
-        assert!(!provider_setup_error(&tr(
-            "模型的额度用完了或请求太频繁，过一会儿再试"
-        )));
-        assert!(!provider_setup_error(&tr("连不上模型服务，检查网络后重试")));
-        assert!(!provider_setup_error(&tr(
-            "模型供应商服务暂时异常，请稍后重试或切换其他模型"
-        )));
+        for (cause, label) in [
+            ("Cannot launch codex; install the official CLI", "安装 CLI"),
+            (
+                "还没给 DeepSeek 填 API Key，到设置的模型供应商页填上再发消息",
+                "检查 API Key",
+            ),
+            (
+                "执行设备上的 CLI 未通过身份验证，请在「模型供应商」检查该设备的登录状态",
+                "检查 CLI 登录",
+            ),
+            ("无法确认这台 Mac 的 Codex 订阅登录。", "检查 CLI 登录"),
+        ] {
+            assert_eq!(provider_action(cause), Some(tr(label)));
+            assert_eq!(
+                provider_action(&genmubot_client_core::i18n::t_server(cause)),
+                Some(tr(label))
+            );
+        }
+        for cause in [
+            "模型的额度用完了或请求太频繁，过一会儿再试",
+            "连不上模型服务，检查网络后重试",
+            "模型供应商服务暂时异常，请稍后重试或切换其他模型",
+        ] {
+            assert!(provider_action(&tr(cause)).is_none());
+        }
         let mut s = State {
             ready: true,
             boot: json!({"team":{"admin":false}}),

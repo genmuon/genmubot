@@ -1,7 +1,7 @@
 //! A peek borrows the space in front of the dock. It never edits the
 //! synchronized full-size layout or takes a pane away from another window.
 use super::*;
-use crate::view::{chat_drop, connector_widget, mail, source_card, space, widget};
+use crate::view::{chat_drop, connector_widget, mail, sidebar, source_card, space, widget};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -52,6 +52,7 @@ impl EdgeRow {
                     b["id"].as_str() == Some(bot_id.as_str())
                         && b["deleted"] != true
                         && b["hidden"] != true
+                        && !sidebar::listed_room(b)
                 }) {
                     s.select_bot(bot_id.clone());
                     if !s.fixture {
@@ -71,7 +72,9 @@ pub(super) fn edge_rows(s: &State, id: &str) -> Vec<EdgeRow> {
         return s
             .bots
             .iter()
-            .filter(|bot| bot["deleted"] != true && bot["hidden"] != true)
+            .filter(|bot| {
+                bot["deleted"] != true && bot["hidden"] != true && !sidebar::listed_room(bot)
+            })
             .filter_map(|bot| {
                 let bot_id = bot["id"].as_str()?.trim();
                 let name = bot["name"].as_str()?.trim();
@@ -521,9 +524,11 @@ pub(in crate::view) fn phone(s: &mut State) {
     if !shown(s) {
         let id = bookmarks(s)
             .into_iter()
-            .find(|i| i.id != BOT && i.id != SPACE)
-            .map(|i| i.id.to_owned())
-            .unwrap_or_else(|| SPACE.to_owned());
+            .find(|i| !matches!(i.id, BOT | SPACE | COLLAB))
+            .map(|i| i.id)
+            .or_else(|| s.bots.iter().any(sidebar::listed_room).then_some(COLLAB))
+            .unwrap_or(SPACE)
+            .to_owned();
         hold(s, &id);
     }
 }

@@ -170,9 +170,12 @@ fn line(s: &State, k: &Kit, id: &str, index: usize, entry: rows::Row) -> El {
                 .max_lines(1)
                 .truncate()
         }))
-        .on_press(move |s: &mut State| {
+        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
             if s.chat_view == view && s.backend_session == session {
                 label.visit(s, &clicked);
+                if label.opens_chat() {
+                    crate::view::conversation::type_next(s, tx);
+                }
             }
         });
     let plus = item.filter(|_| s.selected.is_some()).map(|item| {

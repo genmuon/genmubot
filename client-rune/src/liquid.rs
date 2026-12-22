@@ -68,14 +68,9 @@ pub fn slot(e: El, id: u32, weight: Weight, tint: f32) -> El {
         Weight::Sheet => 14.0,
         Weight::Composer => 12.0,
     };
-    let reach = if id == BOOKMARK_RAIL {
-        BACKDROP_REACH + crate::view::island_dock::TAB_REACH
-    } else {
-        BACKDROP_REACH
-    };
     e.effect(mark(id, weight))
         .effect_backdrop(true)
-        .effect_backdrop_reach(reach)
+        .effect_backdrop_reach(BACKDROP_REACH)
         .effect_data([-1.0, bezel, 0.0, tint])
 }
 
@@ -484,10 +479,10 @@ impl Compositor<State> for Liquid {
         let mut stops = Vec::with_capacity(mounted + 1);
         let mut slots = Vec::with_capacity(mounted);
         let mut from = 0;
-        let mut rail_edge = None;
+        let mut rail = None;
         let mut tab: Option<Instance> = None;
         for (i, slot) in raw_instances.iter().enumerate() {
-            if let Some(edge) = rail_edge
+            if let Some((_, edge)) = rail
                 && slot.params[1] == KIND_RECT
                 && f.rt.marks.get(i) == Some(&BOOKMARK_TAB)
                 && slot.rect[0] < edge
@@ -534,7 +529,7 @@ impl Compositor<State> for Liquid {
                 let edge = f.rt.state.motion.glass_edge(id);
                 let opaque_fallback = !can_backdrop || slot.params[0] == 0.0;
                 if id == BOOKMARK_RAIL && !opaque_fallback {
-                    rail_edge = Some(slot.rect[0] + slot.rect[2]);
+                    rail = Some((at, slot.rect[0] + slot.rect[2]));
                 } else {
                     paint.over(slot, edge, opaque_fallback, &mut instances);
                     if insets > 0 {
@@ -563,15 +558,26 @@ impl Compositor<State> for Liquid {
             });
             return;
         }
-        let cut = Backdrop::cut(&mut instances).unwrap_or(0);
+        let mut cut = Backdrop::cut(&mut instances, &stops, f.rt.core().scrolling()).unwrap_or(0);
+        if let (Some((at, edge)), Some(arm)) = (rail, &tab) {
+            // Rune measures the extra backdrop reach in device pixels. Include the
+            // visible tip and any preview extending below the last row.
+            let rail = &mut instances[at as usize];
+            let [x, y, w, h] = arm.rect;
+            rail.params[0] += (x + w - edge).max(y + h - rail.rect[1] - rail.rect[3]);
+            // The tab was removed from the instance stream. Its position is
+            // therefore absent from the prefix comparison.
+            if at < cut {
+                cut = 0;
+            }
+        }
+        Backdrop::join_page(&mut instances, &stops);
         f.ui.prepare(device, queue, &mut f.rt.text.atlas, &instances, size);
-        let stable = Backdrop::prepare(&mut self.backdrop, f, &instances[..cut as usize], &paint);
-        let (reuse, mut capture) = match self.backdrop.as_mut() {
-            Some(b) if stable && b.pixels().is_some() => (b.pixels(), None),
-            Some(b) if stable => (None, Some(b)),
-            _ => (None, None),
-        };
-        let start = if reuse.is_some() { cut } else { 0 };
+        let ready_to_cache =
+            Backdrop::prepare(&mut self.backdrop, f, &instances[..cut as usize], &paint);
+        let background = self.backdrop.as_mut().filter(|_| ready_to_cache);
+        let reuse = background.as_ref().is_some_and(|b| b.pixels().is_some());
+        let start = if reuse { cut } else { 0 };
         let slots = &slots[slots.partition_point(|(at, _)| *at < start)..];
         let layers: Vec<_> = slots
             .iter()
@@ -637,12 +643,6 @@ impl Compositor<State> for Liquid {
                 return;
             }
             if let EffectPhase::Backdrop(enc) = &mut phase {
-                if !s.in_layer
-                    && s.index == cut
-                    && let Some(b) = capture.take()
-                {
-                    b.capture(device, enc, target);
-                }
                 if s.in_layer {
                     layered = Some(layered.map_or(s.index, |first| first.min(s.index)));
                 } else if let Some(like) = s.backdrop
@@ -736,15 +736,27 @@ impl Compositor<State> for Liquid {
                 EffectPhase::Draw(_) => {}
             }
         };
-        if let Some((kept, blitter)) = reuse {
+        if let Some(background) = background {
             f.ui.encode_layers_with_backdrop(f.encoder, &mut draw);
+            let (kept, blitter) = background.target(device, target.texture());
+            if !reuse {
+                let [r, g, b, a] = clear.map(f64::from);
+                f.ui.draw_target_range_with(
+                    f.encoder,
+                    kept,
+                    f.format,
+                    wgpu::LoadOp::Clear(wgpu::Color { r, g, b, a }),
+                    0..cut,
+                    &mut draw,
+                );
+            }
             backdrop::copy(blitter, f.encoder, kept, target);
             f.ui.draw_target_range_with(
                 f.encoder,
                 target,
                 f.format,
                 wgpu::LoadOp::Load,
-                start..instances.len() as u32,
+                cut..instances.len() as u32,
                 &mut draw,
             );
         } else {

@@ -226,15 +226,6 @@ pub(super) fn isolated(c: &Connection, task: &str) -> bool {
         .and_then(|mut q|q.exists([task])).unwrap_or(true)
 }
 
-fn queue(a: &App, c: &Connection, room: &str, bot: &str) -> Result<String, ApiError> {
-    let msg = bot_workbench::room_turn_told(a, c, bot, room, 0, "")?;
-    let task: String = c.query_row(
-        "SELECT task_id FROM bot_messages WHERE id=?1",
-        [&msg],
-        |r| r.get(0),
-    )?;
-    Ok(task)
-}
 fn dispatch(a: &App, c: &Connection, room: &str, p: &mut Plan) -> Result<Vec<String>, ApiError> {
     let mut wake = vec![];
     if p.phase != "running" {
@@ -261,14 +252,14 @@ fn dispatch(a: &App, c: &Connection, room: &str, p: &mut Plan) -> Result<Vec<Str
             p.phase = "failed".into();
             break;
         }
-        let task = queue(a, c, room, &t.bot_id)?;
+        let task = queue_turn(a, c, room, &t.bot_id, 0, "", "")?;
         wake.push(t.bot_id.clone());
         p.tasks[i].task_id = task;
         p.tasks[i].status = "running".into();
     }
     if p.report.is_empty() && p.tasks.iter().all(|t| t.status == "completed") {
         if present(&p.commander) {
-            p.report = queue(a, c, room, &p.commander)?;
+            p.report = queue_turn(a, c, room, &p.commander, 0, "", "")?;
             // Summarize from the approved handoffs without replaying the planning session.
             c.execute(
                 "UPDATE thread_tasks SET thread_id=?2 WHERE task_id=?1",
