@@ -40,6 +40,10 @@ enum Drop {
     Edit {
         marker: [f32; 4],
     },
+    /// Back on the rail, an open pane goes away.
+    Rail {
+        marker: [f32; 4],
+    },
 }
 
 pub(super) fn contains([x, y, w, h]: [f32; 4], [px, py]: [f32; 2]) -> bool {
@@ -65,6 +69,12 @@ fn target(s: &State, carry: &Carry, point: [f32; 2], lanes: &[Vec<Pane<'_>>]) ->
     // The new-column target extends past the rail, under floating cards.
     if !dockable(s, from) || super::super::stage::covers(s, point) {
         return None;
+    }
+    if glance::over_rail(s, point) && lanes.iter().flatten().any(|pane| pane.id == from) {
+        let marker = s.motion.anchor("island-shelf")?;
+        return (!s.mail.busy_for(from)).then(|| Drop::Rail {
+            marker: marker.map(|v| v / crate::theme::zoom(s)),
+        });
     }
     let right = lanes
         .last()
@@ -360,6 +370,9 @@ fn bind_source(
             if carry.moved {
                 s.island_dock.dropped = Some(id.clone());
             }
+            if !shelf {
+                s.island_dock.glance.pressed = Some((drag.window_point(), tx.clock()));
+            }
             if let Some(pin) = s.replies.preview.take()
                 && (detach || matches!(carry.over, Some(Drop::Place { .. })))
                 && !super::super::widget::answers::pin_card(s, &pin)
@@ -379,6 +392,7 @@ fn bind_source(
                     }
                     Drop::Quote { .. } => super::super::connector_widget::quote(s, &id),
                     Drop::Edit { .. } => begin_edit(s, &id),
+                    Drop::Rail { .. } => glance::put_away(s, &id),
                 }
             }
         })
@@ -426,7 +440,7 @@ pub(super) fn indicator(s: &State, k: &Kit) -> Option<El> {
     }
     let destination = carry.over.as_ref()?;
     let (marker, words) = match destination {
-        Drop::Place { marker, .. } => (*marker, None),
+        Drop::Place { marker, .. } | Drop::Rail { marker } => (*marker, None),
         Drop::Quote { marker } => (*marker, Some(tr("引用到对话"))),
         Drop::Edit { marker } => {
             let mut words = tr("让 AI 改");
@@ -449,24 +463,24 @@ pub(super) fn indicator(s: &State, k: &Kit) -> Option<El> {
         .size(width, height)
         .radius(crate::theme::radius::XS)
         .a11y_hidden();
-    Some(if let Some(words) = words {
+    Some(if let Drop::Place { .. } = destination {
+        indicator.fill(k.c.bg_accent)
+    } else {
         indicator
             .fill(k.c.bg_accent.alpha(0.06))
-            // Dragged over: a 2pt accent outline.
+            // Dragged over: a 2pt accent outline, also around the pane under the pointer.
             .border(2.0, k.c.bg_accent)
+            .raise()
             // At the top. The pane hangs from the pointer, often in a window of its own,
             // and would cover the middle.
             .justify_center()
             .items_start()
             .pt(12.0)
-            .child(
+            .children(words.map(|words| {
                 super::super::conversation::drop_hint(k, words)
                     .max_w(width - 24.0)
                     .border(1.0, k.c.bg_accent)
-                    .raise(),
-            )
-    } else {
-        indicator.fill(k.c.bg_accent)
+            }))
     })
 }
 

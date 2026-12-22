@@ -113,8 +113,9 @@ pub(crate) struct Glance {
     expanded: Option<Expanded>,
     stack: Option<String>,
     pub(in crate::view) dragging: Option<links::DragLink>,
-    /// Where and when the pointer last pressed a bookmark. While it stays, no preview follows.
-    pressed: Option<([f32; 2], f64)>,
+    /// Where and when the pointer last pressed a bookmark or let go of a pane. While it stays,
+    /// no preview follows.
+    pub(super) pressed: Option<([f32; 2], f64)>,
 }
 
 struct Expanded {

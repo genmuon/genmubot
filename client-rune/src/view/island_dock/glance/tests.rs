@@ -361,6 +361,53 @@ fn pressing_the_bookmark_of_an_open_widget_puts_it_away() {
 }
 
 #[test]
+fn an_open_pane_dropped_on_the_rail_goes_away() {
+    let carry = |rt: &mut Runtime<State>, id: &str, (x, y): (f32, f32)| {
+        let [left, top, ..] = rect(rt, &format!("island-pane-{id}"));
+        rt.pointer_down(left + 40., top + 18.);
+        rt.pointer_move(left + 52., top + 18.);
+        rt.frame(0.);
+        rt.pointer_move(x, y);
+        rt.frame(0.);
+        let target = rt.presented("dock-drop-indicator").map(|(rect, _)| rect);
+        rt.pointer_up(x, y);
+        settle(rt);
+        advance(rt, 60);
+        assert!(
+            !shown(&rt.state),
+            "no preview of what lies under the pointer"
+        );
+        assert!(rt.state.selected_references().reply.is_none());
+        target
+    };
+    for zoom in [100., 130.] {
+        let mut rt = screen(fixtures::shelf, 1400., 900.);
+        rt.update(|s, _| {
+            s.ui_size = zoom;
+            // It keeps the rail where it is when the other widget goes.
+            show(s, "fixture-calendar");
+            show(s, "fixture-notion");
+        });
+        settle(&mut rt);
+        let rail = rect(&rt, "island-shelf");
+        let at = rt.find(PULLS).unwrap();
+        let target = carry(&mut rt, "fixture-notion", at).expect("the rail is the target");
+        assert!(rail.iter().zip(target).all(|(a, b)| (a - b).abs() < 1.));
+        assert!(!is_shown(&rt.state, "fixture-notion"));
+        assert!(is_shown(&rt.state, "fixture-calendar"));
+        assert_eq!(rect(&rt, "island-shelf"), rail);
+    }
+    // A mailbox at work stays.
+    let mut rt = screen(fixtures::shelf, 1180., 780.);
+    click(&mut rt, INBOX);
+    settle(&mut rt);
+    let at = rt.find(PULLS).unwrap();
+    assert!(rt.state.mail.busy_for(MAIL));
+    assert_eq!(carry(&mut rt, MAIL, at), None);
+    assert!(is_shown(&rt.state, MAIL));
+}
+
+#[test]
 fn a_fast_double_click_on_a_bookmark_counts_once() {
     // In the smaller window a widget takes the place of the Bot list, whose bookmark then
     // comes up and shifts the others under the pointer.
