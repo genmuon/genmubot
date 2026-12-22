@@ -555,6 +555,7 @@ fn focus_left(s: &mut State, id: &str, tx: &mut rune::Tx) {
     } else {
         glance::bookmark_key(s, id)
     };
+    tx.scroll_into_view(key.clone());
     tx.focus(key, true);
 }
 

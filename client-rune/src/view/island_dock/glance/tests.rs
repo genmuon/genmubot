@@ -968,6 +968,29 @@ fn a_pane_opened_from_a_narrow_chat_gives_the_keyboard_to_its_bookmark_there() {
 }
 
 #[test]
+fn a_bookmark_scrolled_out_of_sight_comes_back_with_the_keyboard() {
+    let mut rt = screen(fixtures::shelf, 1180., 480.);
+    rt.set_full_keyboard_access(true);
+    rt.update(|s, tx| {
+        for i in 0..20 {
+            s.islands.push(serde_json::json!({
+                "id": format!("extra-{i}"), "name": "Extra", "kind": "github"
+            }));
+        }
+        show(s, "extra-19");
+        tx.focus(INBOX, true);
+    });
+    settle(&mut rt);
+    let bookmark = key("extra-19");
+    assert!(rect(&rt, &bookmark)[1] > 480.);
+    press_focused(&mut rt, "island-minimize-extra-19");
+    settle(&mut rt);
+    assert_eq!(focused(&rt), Some(bookmark.clone()));
+    let [_, y, _, h] = rect(&rt, &bookmark);
+    assert!(y > 0. && y + h < 480., "{y}");
+}
+
+#[test]
 fn a_pane_that_moves_keeps_the_keyboard_until_it_leaves_the_window() {
     type Change = fn(&mut State);
     fn place(s: &mut State, side: layout::Placement) {
