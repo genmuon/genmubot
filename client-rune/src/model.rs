@@ -732,7 +732,7 @@ pub enum TeamReply {
 
 /// Active tab inside the right-hand `chat_side` panel (Developer Mode unlocks Changes & Terminal;
 /// an active personal virtual browser unlocks Browser even outside Developer Mode).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, Deserialize)]
 pub enum ChatSideTab {
     #[default]
     Overview,
@@ -741,6 +741,15 @@ pub enum ChatSideTab {
     Changes,
     Terminal,
     Browser,
+}
+
+/// How `chat_side` stands, as this device keeps it for the next start.
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, Deserialize)]
+pub struct ChatSideSaved {
+    pub open: bool,
+    pub tab: ChatSideTab,
+    /// `[chat_side_width, chat_side_wide_width, chat_side_height]`.
+    pub size: [f32; 3],
 }
 
 #[derive(Clone, Debug)]
@@ -1554,6 +1563,10 @@ pub struct State {
     /// The drawn `[width, height]` and saved `[chat_side_width, chat_side_wide_width, chat_side_height]`
     /// preferences when a pull of `chat_side`'s edges began, so cancelling restores automatic (`0.0`) sizing.
     pub chat_side_drag: Option<([f32; 2], [f32; 3])>,
+    /// `chat_side` as the last wide window left it.
+    pub chat_side_saved: ChatSideSaved,
+    /// `chat_side_saved` was read at the start and waits for a wide window to bring it back.
+    pub chat_side_restore: bool,
     /// Active personal virtual browser metadata from `GET /api/bots/{id}/chat`.
     pub virtual_browser: Option<Value>,
     /// Per-conversation Developer Plan Mode toggle (keyed by `draft_key()`).
@@ -1856,6 +1869,8 @@ impl Default for State {
             chat_side_height: 0.0,
             chat_side_drawn: 0.0,
             chat_side_drag: None,
+            chat_side_saved: ChatSideSaved::default(),
+            chat_side_restore: false,
             virtual_browser: None,
             plan_mode: HashMap::new(),
             slash_active: 0,

@@ -2136,6 +2136,79 @@ fn team_reconnect_keeps_live_edits_until_server_or_workbench_changes() {
     assert_eq!(rt.state.repositories.chosen, ["personal/own"]);
 }
 
+/// The chat's side panel stands after a restart as a wide window left it, but opens only where it
+/// docks, and no shell starts by itself. A narrow window leaves what was saved alone.
+#[test]
+fn a_restart_brings_the_chat_side_back_where_it_docks() {
+    use crate::model::ChatSideTab;
+    use genmubot_client_core::Preferences;
+
+    let scope = pref_scope("account-a", "primary-a");
+    let home = tempfile::tempdir().unwrap();
+    // One run of the app `width` wide: how the panel stands at its start, before `change`.
+    let run = |width: f32, change: &dyn Fn(&mut State)| {
+        let mut prefs = Preferences::load(Some(home.path())).unwrap();
+        let mut value = prefs.navigation(&scope);
+        value["selected"] = json!("alpha");
+        let (state, receive, events) = connected();
+        let mut rt = runtime(state, (width, 860.0));
+        let connect = |rt: &mut rune::Runtime<State>, session| {
+            send_reconnect(&events, session, "account-a", "primary-a", value.clone());
+            send_ready(&events, "connected");
+            events
+                .send(snap_ev(
+                    json!({}),
+                    vec![json!({"id": "alpha", "name": "Alpha"})],
+                    vec![],
+                ))
+                .unwrap();
+            for _ in 0..3 {
+                rt_poll(rt);
+                rt.frame(0.0);
+            }
+        };
+        connect(&mut rt, 1);
+        let s = &rt.state;
+        let sizes = [
+            s.chat_side_width,
+            s.chat_side_wide_width,
+            s.chat_side_height,
+        ];
+        let start = (s.chat_side, s.chat_side_tab, sizes);
+        rt.update(|s, _| change(s));
+        // A reconnect reads the same file again, and the panel stays as it is.
+        connect(&mut rt, 2);
+        let left = receive.try_iter().filter_map(|command| match command {
+            Command::Preferences { value, .. } => Some(value),
+            _ => None,
+        });
+        prefs.save_snapshot(&scope, &left.last().unwrap()).unwrap();
+        start
+    };
+    let (unset, pulled) = ([0.0; 3], [320.0, 500.0, 400.0]);
+    let start = run(1280.0, &|s| {
+        (s.chat_side, s.chat_side_tab) = (true, ChatSideTab::Context);
+        [
+            s.chat_side_width,
+            s.chat_side_wide_width,
+            s.chat_side_height,
+        ] = pulled;
+    });
+    assert_eq!(start, (false, ChatSideTab::Overview, unset));
+    assert_eq!(run(390.0, &|_| {}), (false, ChatSideTab::Overview, unset));
+    let start = run(1280.0, &|s| {
+        s.developer = true;
+        s.chat_side_tab = ChatSideTab::Terminal;
+    });
+    assert_eq!(start, (true, ChatSideTab::Context, pulled));
+    let start = run(1280.0, &|s| s.chat_side = false);
+    assert_eq!(start, (true, ChatSideTab::Overview, pulled));
+    let start = run(1280.0, &|s| s.chat_side = true);
+    assert_eq!(start, (false, ChatSideTab::Overview, pulled));
+    // Here it would cover the chat.
+    assert_eq!(run(900.0, &|_| {}), (false, ChatSideTab::Overview, pulled));
+}
+
 #[test]
 fn late_previous_scope_preferences_and_send_receipts_cannot_change_the_new_scope() {
     let (mut state, receive, events) = connected();

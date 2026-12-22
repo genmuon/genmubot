@@ -176,6 +176,45 @@ pub(super) fn open(s: &mut State) {
     s.chat_side_tab = chosen;
 }
 
+/// Follows how the panel stands for the next start, once it has brought back how the last one
+/// left it. A narrow window has no panel: it neither restores nor changes what is saved.
+pub(crate) fn remember(s: &mut State) -> bool {
+    use crate::model::ChatSideTab;
+    if super::island_dock::window_width(s) <= 0.0
+        || super::island_dock::narrow(s)
+        || s.chat_side_drag.is_some()
+    {
+        return false;
+    }
+    let restored = std::mem::take(&mut s.chat_side_restore) && !s.chat_side;
+    if restored {
+        let saved = s.chat_side_saved;
+        [
+            s.chat_side_width,
+            s.chat_side_wide_width,
+            s.chat_side_height,
+        ] = saved.size;
+        s.chat_side_tab = match saved.tab {
+            // No shell and no browser starts by itself.
+            ChatSideTab::Terminal | ChatSideTab::Browser => ChatSideTab::Overview,
+            tab => tab,
+        };
+        if saved.open && !is_overlay_sheet(s) {
+            open(s);
+        }
+    }
+    s.chat_side_saved = crate::model::ChatSideSaved {
+        open: s.chat_side,
+        tab: s.chat_side_tab,
+        size: [
+            s.chat_side_width,
+            s.chat_side_wide_width,
+            s.chat_side_height,
+        ],
+    };
+    restored
+}
+
 pub(super) fn open_tab(s: &mut State, tab: crate::model::ChatSideTab) {
     s.chat_side = true;
     super::bot_details::sync_side_bot(s);

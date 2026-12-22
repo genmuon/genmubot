@@ -23,6 +23,7 @@ pub(crate) use changes::{github_ci_read, github_preview_answered};
 pub use popout::file_dialog;
 pub(crate) mod chat_drop;
 mod chat_side;
+pub(crate) use chat_side::remember as remember_chat_side;
 pub mod checkbox;
 pub mod choice_group;
 mod code_block;

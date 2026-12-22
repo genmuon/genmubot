@@ -2156,7 +2156,10 @@ fn saved(state: &State) -> Value {
             && v.chars().count() <= 24_000
             && !crate::composition::protected_chat_text(v)
     });
-    json!({"selected":state.selected,"selectionCleared":state.selection_explicitly_cleared,"threadOf":state.thread_of,"modelHistory":state.model_history,"drafts":drafts,"composerHeight":state.composer_height,"pending":state.pending,"islandOrder":state.island_dock.order,"foldedGroups":state.folded_groups,"dockColumns":state.island_dock.layout.columns,"dockLayouts":state.island_dock.layouts,"shelfPreferences":state.island_dock.glance.saved,"desktopWidgets":state.island_dock.windows,"replyCards":state.replies.saved(),"dockPanel":state.island_dock.panel,"dockSecondWidth":state.island_dock.layout.second,"dockHeights":state.island_dock.layout.heights,"projectUpdateRepos":state.repositories.chosen,"projectUpdateCount":state.repositories.pr_count,"theme":if state.dark {"dark"}else{"light"},"language":state.language,"developerMode":if state.developer {"on"}else{"off"},"glassMode":state.glass_mode,"flowPalette":state.flow_palette,"glassColors":state.glass_colors,"glassSolid":state.glass_solid,"glassClay":state.glass_clay,"glassTint":state.glass_tint,"fontSize":state.font_size,"uiSize":state.ui_size,"avatarsOwner":state.avatars_owner,"ownerBar":state.owner_bar,"usageEdgeHidden":state.usage_edge_hidden,"selectionBar":state.selection_bar,"usageNarrow":!state.usage.wide,"avatarsBot":state.avatars_bot,"notify":if state.notify {"on"}else{"off"},"notificationPreview":state.notification_preview,"send":state.send_key,"themeMode":state.theme_mode,"downloadFolder":state.download_folder})
+    let mut saved = json!({"selected":state.selected,"selectionCleared":state.selection_explicitly_cleared,"threadOf":state.thread_of,"modelHistory":state.model_history,"drafts":drafts,"composerHeight":state.composer_height,"pending":state.pending,"islandOrder":state.island_dock.order,"foldedGroups":state.folded_groups,"dockColumns":state.island_dock.layout.columns,"dockLayouts":state.island_dock.layouts,"shelfPreferences":state.island_dock.glance.saved,"desktopWidgets":state.island_dock.windows,"replyCards":state.replies.saved(),"dockPanel":state.island_dock.panel,"dockSecondWidth":state.island_dock.layout.second,"dockHeights":state.island_dock.layout.heights,"projectUpdateRepos":state.repositories.chosen,"projectUpdateCount":state.repositories.pr_count,"theme":if state.dark {"dark"}else{"light"},"language":state.language,"developerMode":if state.developer {"on"}else{"off"},"glassMode":state.glass_mode,"flowPalette":state.flow_palette,"glassColors":state.glass_colors,"glassSolid":state.glass_solid,"glassClay":state.glass_clay,"glassTint":state.glass_tint,"fontSize":state.font_size,"uiSize":state.ui_size,"avatarsOwner":state.avatars_owner,"ownerBar":state.owner_bar,"usageEdgeHidden":state.usage_edge_hidden,"selectionBar":state.selection_bar,"usageNarrow":!state.usage.wide,"avatarsBot":state.avatars_bot,"notify":if state.notify {"on"}else{"off"},"notificationPreview":state.notification_preview,"send":state.send_key,"themeMode":state.theme_mode,"downloadFolder":state.download_folder});
+    // One more key above is more than the macro takes.
+    saved["chatSide"] = json!(state.chat_side_saved);
+    saved
 }
 
 /// The look this device last drew, for screens shown before the primary answers (the startup
@@ -2359,6 +2362,8 @@ fn preferences_fingerprint(state: &State) -> (u64, u64) {
     state.folded_groups.hash(&mut h);
     state.island_dock.layout.columns.hash(&mut h);
     state.island_dock.layouts_revision.hash(&mut h);
+    let side = &state.chat_side_saved;
+    (side.open, side.tab, side.size.map(f32::to_bits)).hash(&mut h);
     state.island_dock.panel.left.to_bits().hash(&mut h);
     state.island_dock.panel.right.to_bits().hash(&mut h);
     state.island_dock.panel.top.to_bits().hash(&mut h);
@@ -2531,7 +2536,8 @@ fn poll_updates(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     crate::view::panels::screen::left(state);
     crate::view::panels::screen::sync_docked(state);
     crate::view::panels::screen::sync_virtual_browser_docked(state);
-    let picker_changed = crate::view::poll_file_picker(state, tx)
+    let picker_changed = crate::view::remember_chat_side(state)
+        | crate::view::poll_file_picker(state, tx)
         | crate::view::poll_copied(state)
         | crate::view::panels::screen::poll(state, tx)
         | crate::view::bot_details::poll(state, tx)
@@ -2702,6 +2708,10 @@ fn poll_updates(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                 }
                 bridge.attempts.clear();
                 bridge.reset_mail_caches();
+                if let Ok(saved) = serde_json::from_value(value["chatSide"].clone()) {
+                    state.chat_side_saved = saved;
+                    state.chat_side_restore = true;
+                }
             } else {
                 // A reconnect may read an older on-disk snapshot than the current
                 // editor. Keep the live drafts, including the selected composer.
