@@ -1674,6 +1674,12 @@ fn the_toolbar_names_the_open_conversation_of_a_bot_that_has_several() {
         rt.tap_key(tab);
         assert!(rt.no(conversation::THREAD_MENU) && rt.has(NAME));
     }
+    // Who is typing goes on: a space does not press what took the name's place.
+    rt.tap_key("composer-input");
+    rt.tap_key(NAME);
+    key_press(&mut rt, Key::Text(" ".into()));
+    assert!(rt.state.chat_side);
+    assert_eq!(rt.state.composer.text, " ");
 }
 
 /// What is typed is read by whoever reads the conversation: one the team reads says so, and a
