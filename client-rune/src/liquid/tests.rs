@@ -265,6 +265,52 @@ fn gpu_lens_shows_its_backdrop_and_leaves_its_sibling_alone() {
 }
 
 #[test]
+fn scrolling_shares_only_covered_backdrops_and_keeps_modal_caching() {
+    use bytemuck::Zeroable;
+    use rune::render::{KIND_LAYER, KIND_SHADOW};
+
+    let effect = |id: u32, reach: f32| Instance {
+        rect: [15.0, 15.0, 414.0, 1170.0],
+        params: [1.0 + reach, KIND_EFFECT, 0.0, 1.5],
+        border: [(id & 65535) as f32, (id >> 16) as f32, 0.0, 0.0],
+        ..Instance::zeroed()
+    };
+    let page = effect(PAGE, 0.0);
+    let panel = effect(mark(1, Weight::Sheet), BACKDROP_REACH * 1.5);
+    let shadow = Instance {
+        rect: [51.0, 87.0, 342.0, 1098.0],
+        params: [0.0, KIND_SHADOW, 42.0, 1.0],
+        ..Instance::zeroed()
+    };
+    let mut draw = [page, shadow, panel];
+    Backdrop::join_page(&mut draw, &[0, 2]);
+    assert_eq!((draw[0].params[0], draw[2].params[0]), (0.0, 1.0));
+
+    let mut outside = shadow;
+    outside.rect[0] += 500.0;
+    for middle in [
+        outside,
+        Instance::zeroed(),
+        Instance {
+            params: [0.0, KIND_LAYER, 0.0, 1.0],
+            ..Instance::zeroed()
+        },
+    ] {
+        let mut draw = [page, middle, panel];
+        Backdrop::join_page(&mut draw, &[0, 2]);
+        assert_eq!(draw[0].params[0], 1.0);
+        assert_eq!(draw[2].params[0], panel.params[0]);
+    }
+
+    let composer = effect(mark(4, Weight::Composer), BACKDROP_REACH);
+    let mut draw = [page, panel, composer, page];
+    let stops = [0, 1, 2, 3];
+    assert_eq!(Backdrop::cut(&mut draw[..3], &stops[..3], false), Some(2));
+    assert_eq!(Backdrop::cut(&mut draw[..3], &stops[..3], true), None);
+    assert_eq!(Backdrop::cut(&mut draw, &stops, true), Some(3));
+}
+
+#[test]
 fn bookmark_and_rail_share_one_unbroken_lens() {
     fn rail(_: &State, _: &mut Cx<State>) -> El {
         el().size(160.0, 110.0)

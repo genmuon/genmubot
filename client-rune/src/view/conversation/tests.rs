@@ -3,11 +3,16 @@ use serde_json::json;
 
 #[test]
 fn scrolling_long_history_reuses_the_window_and_keeps_the_viewport_filled() {
+    history_scroll((1280.0, 800.0));
+    history_scroll((390.0, 844.0));
+}
+
+fn history_scroll(size: (f32, f32)) {
     use rune::{Env, Runtime};
 
     let mut s = State::default();
     crate::fixtures::long_chat(&mut s);
-    let mut rt = Runtime::new(s, crate::fixtures::window, (1280.0, 800.0), Env::default());
+    let mut rt = Runtime::new(s, crate::fixtures::window, size, Env::default());
     rt.check_live_only(false);
     rt.frame(0.0);
     rt.settle_all();
@@ -24,12 +29,20 @@ fn scrolling_long_history_reuses_the_window_and_keeps_the_viewport_filled() {
     assert!(rt.state.chat_away);
     assert!(rt.find("message-bot-avatar").is_some());
     assert!(rt.find("message-owner-avatar").is_some());
+    let lines = rt
+        .elements()
+        .into_iter()
+        .filter(|e| e.path.contains("message-head/") && e.text.is_some())
+        .map(|e| e.rect[3])
+        .collect::<Vec<_>>();
+    assert!(
+        !lines.is_empty() && lines.iter().all(|h| (*h - 16.0).abs() < 0.1),
+        "{lines:?}"
+    );
     let first = rt.state.chat_anchor.as_ref().unwrap().0.clone();
     let before = rt.stats.commits;
     let frames = 48;
-    for _ in 0..frames {
-        rt.wheel(x, y, step);
-        rt.frame(1.0 / 120.0);
+    let check_coverage = |rt: &Runtime<State>| {
         let covered: f32 = rt
             .elements()
             .iter()
@@ -41,6 +54,11 @@ fn scrolling_long_history_reuses_the_window_and_keeps_the_viewport_filled() {
             .map(|e| e.visible[3])
             .sum();
         assert!(covered >= height - 2.0, "rows cover {covered} of {height}");
+    };
+    for _ in 0..frames {
+        rt.wheel(x, y, step);
+        rt.frame(1.0 / 120.0);
+        check_coverage(&rt);
     }
     let commits = rt.stats.commits - before;
     assert!(commits * 3 < frames, "{commits} commits in {frames} frames");
@@ -55,6 +73,11 @@ fn scrolling_long_history_reuses_the_window_and_keeps_the_viewport_filled() {
         assert!(rt.find(anchor).is_some());
     }
     assert_ne!(rt.state.chat_anchor.as_ref().unwrap().0, last);
+    for jump in [0.5, 1.25, -0.75, 1.5, -1.5, 0.75, -1.25, -0.5] {
+        rt.wheel(x, y, jump * height);
+        rt.frame(1.0 / 120.0);
+        check_coverage(&rt);
+    }
 }
 
 #[test]

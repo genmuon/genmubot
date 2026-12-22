@@ -48,9 +48,47 @@ pub(super) struct Backdrop {
 }
 
 impl Backdrop {
+    // The page probe and first lens write into the same Rune backdrop. A single
+    // full copy at the lens gives identical pixels if the only intervening paint
+    // is already inside the lens's copy window. Keep separate passes for layers.
+    pub(super) fn join_page(instances: &mut [Instance], stops: &[u32]) {
+        let &[page, lens, ..] = stops else { return };
+        let (page, lens) = (page as usize, lens as usize);
+        let slot = &instances[lens];
+        let reach = slot.params[0] - 1.0;
+        if mark_of(&instances[page]) != PAGE
+            || instances[page].params[0] != 1.0
+            || !is_slot(slot)
+            || reach <= 0.0
+            || instances[..page].iter().any(|i| i.params[1] == KIND_LAYER)
+        {
+            return;
+        }
+        let [x, y, w, h] = slot.rect;
+        if instances[page + 1..lens].iter().all(|i| {
+            i.params[1] == rune::render::KIND_SHADOW
+                && i.quad_bounds().is_some_and(|[l, t, r, b]| {
+                    l >= x - reach && t >= y - reach && r <= x + w + reach && b <= y + h + reach
+                })
+        }) {
+            instances[page].params[0] = 0.0;
+            instances[lens].params[0] = 1.0;
+        }
+    }
+
     // Prefer the shaded background under a modal. Otherwise keep the page
     // behind the composer while the user types. Neither cut splits a layer.
-    pub(super) fn cut(instances: &mut [Instance]) -> Option<u32> {
+    pub(super) fn cut(instances: &mut [Instance], stops: &[u32], scrolling: bool) -> Option<u32> {
+        // A moving chat cannot reuse the prefix behind the composer. A modal
+        // has a second page probe and may still have a stationary background.
+        if scrolling
+            && !stops
+                .iter()
+                .skip(1)
+                .any(|&i| mark_of(&instances[i as usize]) == PAGE)
+        {
+            return None;
+        }
         let mut depth = 0;
         let mut page = None;
         let mut composer = None;
@@ -85,14 +123,16 @@ impl Backdrop {
         prefix: &[Instance],
         paint: &Paint,
     ) -> bool {
+        if prefix.is_empty() {
+            *saved = None;
+            return false;
+        }
         let tex = f.target.texture();
         let Some(resources) = f.ui.prefix_resources(prefix.len() as u32).filter(|_| {
-            !prefix.is_empty()
-                && matches!(
-                    f.format,
-                    TextureFormat::Bgra8Unorm | TextureFormat::Rgba8Unorm
-                )
-                && tex.format() == f.format
+            matches!(
+                f.format,
+                TextureFormat::Bgra8Unorm | TextureFormat::Rgba8Unorm
+            ) && tex.format() == f.format
                 && (tex.width(), tex.height()) == f.size
                 && f.rt.surfaces.is_empty()
         }) else {
