@@ -826,8 +826,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         motion::clear_pins(s);
     }
     let dock_box = island_dock::geometry(s);
-    let collaboration_page =
-        s.is_room_selected() && (s.collaborating() || !coordination::viewing_history(s));
+    let collaborating = s.collaborating();
     let dock_width = if narrow { 0.0 } else { island_dock::width(s) };
     let dock_left = if dock_width > 0.0 {
         dock_box.left
@@ -909,7 +908,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         let (top, right) = (corner_top(caption_height, zoom), CORNER_RIGHT);
         let room = width - sidebar_width - right - 20.0;
         // Beside the chat while that leaves the chat 420pt, over its right edge in less.
-        let side_open = !narrow && !collaboration_page && s.chat_side && s.selected.is_some();
+        let side_open = !narrow && !collaborating && s.chat_side && s.selected.is_some();
         let side_w = chat_side::width(s);
         if !narrow && let Some(mut tools) = conversation::corner_tools(s, &k, width * zoom, room) {
             clear = top + CORNER_HEIGHT + 4.0;

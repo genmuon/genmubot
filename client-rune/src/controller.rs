@@ -6242,14 +6242,19 @@ pub(crate) fn apply_room_saved(state: &mut State, session: u32, room: Value) -> 
     }
     let mut changed = present;
     if state.panel.as_deref() == Some("room") {
-        if present && state.room.is_new() {
+        let is_new = state.room.is_new();
+        if present && is_new {
             state.collaboration_filter = None;
             state.folded_groups.remove("room-recent");
         }
         state.room = Default::default();
         state.panel = None;
-        if present && state.selected.as_deref() != Some(&id) {
-            state.select_bot(id);
+        if present {
+            if is_new {
+                crate::view::sidebar::open_row(state, &id);
+            } else if state.selected.as_deref() != Some(&id) {
+                state.select_bot(id);
+            }
         }
         changed = true;
     }

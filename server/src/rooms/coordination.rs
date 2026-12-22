@@ -402,6 +402,7 @@ pub async fn coordinate(
         }
         let wake = dispatch(&a, &tx, &room, &mut p)?;
         save(&tx, &room, &p)?;
+        bot_workbench::acknowledge_all(&a, &tx, &room)?;
         tx.commit()?;
         (wake, json!(p))
     };

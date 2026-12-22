@@ -332,14 +332,9 @@ fn commander_room_has_one_recipient_and_no_round_robin_or_peer_model_switches() 
         "room-list",
         "commander-recipient",
         "new-bot",
-        "coord-work",
-        "coord-members",
+        "chat-scroll",
+        "room-members-btn",
     ]);
-    rt.tap_key("coord-records");
-    rt.shown(&["chat-scroll", "coord-back"]);
-    rt.tap_key("bot-team");
-    rt.shown(&["coord-members", "coord-records"]);
-    rt.hidden(&["chat-scroll"]);
 
     // Idle commander rooms allow reassigning the commander directly from the members dialog.
     let mut rt = runtime(commander_room(), (1180., 800.));
@@ -403,30 +398,38 @@ fn collaboration_previews_only_name_the_actual_authors_and_members() {
     s.boot["team"] = json!({"me":"self"});
     s.bots.push(json!({"id":"other","name":"Private Bot"}));
     s.messages = vec![
-        json!({"role":"user","text":"First","author":{"user":"peer","name":"Luna"}}),
-        json!({"role":"file","file":{"filename":"report.pdf"},"speaker":"beta"}),
-        json!({"role":"assistant","attachments":[{"filename":"notes.txt"}],"speaker":"other"}),
+        json!({"id":1,"entry":1,"role":"user","text":"First","author":{"user":"peer","name":"Luna"}}),
+        json!({"id":2,"entry":2,"role":"assistant","text":"Done","speaker":"beta"}),
+        json!({"id":3,"entry":3,"role":"assistant","text":"Note","speaker":"other"}),
     ];
     let rt = runtime(s, (1180., 800.));
-    let authors = rt
+    let texts = rt
         .elements()
         .into_iter()
-        .filter(|e| e.path.contains("coord-records/"))
+        .filter(|e| e.path.contains("messages/"))
         .filter_map(|e| e.text)
         .collect::<Vec<_>>();
-    for name in ["Luna", "翻译", "Bot", "report.pdf", "notes.txt"] {
-        assert!(authors.iter().any(|author| author == name), "{authors:?}");
+    for name in ["Luna", "翻译"] {
+        assert!(texts.iter().any(|t| t.contains(name)), "{texts:?}");
     }
     assert!(
-        !authors
+        !texts
             .iter()
-            .any(|author| author == "Private Bot" || author == "小助手")
+            .any(|t| t.contains("Private Bot") || t == "小助手"),
+        "{texts:?}"
     );
 }
 
 #[test]
 fn reopening_or_switching_collaborations_keeps_each_draft_on_its_own_workspace() {
     let mut s = commander_room();
+    s.bots[2]["coordination"] = json!({
+        "plan_id":"p1",
+        "phase":"running",
+        "commander":"alpha",
+        "title":"Ship",
+        "tasks":[{"bot_id":"beta","title":"Draft","status":"running"}]
+    });
     s.bots
         .push(json!({"id":"project","name":"Project","members":["alpha","beta"]}));
     s.composer = TextEdit::new("team draft");
@@ -436,17 +439,22 @@ fn reopening_or_switching_collaborations_keeps_each_draft_on_its_own_workspace()
         "coord-records",
         "bot-project",
     ]);
-    rt.shown(&["coord-members", "coord-records"]);
-    rt.hidden(&["chat-scroll", "commander-recipient"]);
+    rt.shown(&["chat-scroll", "chat-empty", "room-members-btn"]);
+    rt.hidden(&["coord-board", "commander-recipient"]);
     assert_eq!(rt.state.selected.as_deref(), Some("project"));
     assert!(rt.state.composer.text.is_empty());
     rt.upd(|s| s.composer = TextEdit::new("project draft"));
-    rt.clicks(&["coord-records", "bot-project"]);
-    rt.shown(&["coord-members", "coord-records"]);
+    rt.tap_key("bot-project");
+    rt.shown(&["chat-scroll", "chat-empty"]);
     assert_eq!(rt.state.composer.text, "project draft");
-    rt.clicks(&["coord-records", "bot-team"]);
-    rt.shown(&["coord-members", "coord-records", "commander-recipient"]);
+    rt.tap_key("bot-team");
+    rt.shown(&["coord-board", "coord-records", "commander-recipient"]);
     rt.hidden(&["chat-scroll"]);
+    assert_eq!(rt.state.composer.text, "team draft");
+    rt.tap_key("coord-records");
+    rt.shown(&["chat-scroll", "coord-back"]);
+    rt.tap_key("bot-team");
+    rt.shown(&["coord-board", "coord-records"]);
     assert_eq!(rt.state.composer.text, "team draft");
     assert!(
         !rt.state
@@ -454,6 +462,35 @@ fn reopening_or_switching_collaborations_keeps_each_draft_on_its_own_workspace()
             .iter()
             .any(|a| matches!(a, Action::Send { .. } | Action::Coordinate { .. }))
     );
+}
+
+#[test]
+fn collaboration_waiting_approvals_belong_to_collaboration_list_and_island_only() {
+    let mut s = commander_room();
+    s.selected = None;
+    s.waiting = vec![json!({
+        "id": "act-room-1",
+        "status": "pending",
+        "can_decide": true,
+        "home": "team",
+        "bot_id": "beta",
+        "connector": "gmail",
+        "payload_hash": "h1",
+        "request": {"method": "POST", "path": "/send"}
+    })];
+    let mut rt = runtime(s, (1180., 800.));
+    // Collaboration approval must NOT wake Bot list Dynamic Island or appear in Bot list waiting tray.
+    assert!(!super::sidebar::live_attention(&rt.state));
+    assert!(super::sidebar::collaboration_live_attention(&rt.state));
+    rt.hidden(&["waiting-tray-toggle", "group-waiting"]);
+    rt.tap_key("island-bookmark-collaboration");
+    rt.shown(&[
+        "group-room-waiting",
+        "rooms-waiting-tray-toggle",
+        "rooms-waiting-tray-item-act-room-1",
+    ]);
+    rt.tap_key("rooms-waiting-tray-item-act-room-1");
+    assert_eq!(rt.state.selected.as_deref(), Some("team"));
 }
 
 #[test]
@@ -489,12 +526,8 @@ fn collaboration_widget_opens_existing_discussions_without_a_commander() {
         rt.shown(&["room-list", "bot-project"]);
         rt.tap_key("bot-project");
         assert_eq!(rt.state.selected.as_deref(), Some("project"));
-        rt.shown(&["coord-work", "coord-members", "coord-records", "input"]);
-        rt.hidden(&["chat-scroll", "chat-empty", "commander-recipient"]);
-        rt.tap_key("coord-records");
-        rt.shown(&["chat-scroll", "coord-back"]);
-        rt.tap_key("coord-back");
-        rt.shown(&["coord-members", "coord-records"]);
+        rt.shown(&["chat-scroll", "chat-empty", "empty-starter-0", "input"]);
+        rt.hidden(&["coord-work", "commander-recipient"]);
         if size.0 < 760. {
             rt.tap_key("back-bots");
             rt.shown(&["bot-project", "room-list", "tab-widgets"]);
@@ -676,8 +709,7 @@ fn room_header_controls_appear_only_for_active_rooms_and_dispatch_mode_and_summa
             last_act(&rt),
             Some(Action::SummarizeRoom { id, target: sent }) if id == "room" && sent == target
         ));
-        rt.shown(&["coord-back", "chat-scroll"]);
-        rt.tap_key("coord-back");
+        rt.shown(&["chat-scroll"]);
     }
 
     // Hidden when not ready.

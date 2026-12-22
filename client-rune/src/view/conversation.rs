@@ -214,7 +214,7 @@ fn chat_tools(
     let (title, context, can_switch, pending) = heading(s, bot_id, bot, name);
     let list_only = narrow || (!room && s.chat_only() && !team_developer && !s.chat_side);
     let collaborating = bot.is_some_and(|b| b["room_mode"] == super::room::COMMANDER);
-    let show_side = if collaborating || (room && !super::coordination::viewing_history(s)) {
+    let show_side = if collaborating {
         false
     } else if room {
         !narrow
@@ -270,7 +270,6 @@ fn chat_tools(
     }
     if room
         && !narrow
-        && !super::coordination::showing_roster(s)
         && let Some(room_bot) = bot
     {
         let room_id = bot_id.to_owned();
@@ -428,7 +427,7 @@ pub(super) fn corner_tools(s: &State, k: &Kit, settings_width: f32, room: f32) -
 // Known limit: a fixed estimate, not a measurement; measure the strip if it ever runs over.
 const PILLS_ROOM: f32 = 560.0;
 
-const CHAT_COLUMN: f32 = 850.0;
+pub(super) const CHAT_COLUMN: f32 = 850.0;
 
 pub(super) fn chat(
     s: &State,
@@ -487,8 +486,7 @@ pub(super) fn chat(
     let bot = s.bots.iter().find(|b| b["id"] == bot_id);
     let name = bot.and_then(|b| b["name"].as_str()).unwrap_or("Bot");
     let collaborating = bot.is_some_and(|b| b["room_mode"] == super::room::COMMANDER);
-    let room = bot.filter(|b| b["members"].is_array());
-    let history_visible = room.is_none() || super::coordination::viewing_history(s);
+    let history_visible = !collaborating || super::coordination::viewing_history(s);
     let header = navigation_header(s, k, bot_id, bot, narrow, settings_width);
     // A minimized panel leaves just the rail. Only Hide All has a horizontal
     // shortcut row. If the details pane leaves too little room, stack above it.
@@ -503,14 +501,19 @@ pub(super) fn chat(
     } else {
         0.0
     };
+    let reserved = if shortcuts && !stack {
+        island_dock::OWNER_WIDTH
+    } else {
+        island_dock::RAIL
+    };
+    let workspace_left = if narrow {
+        pad_right
+    } else {
+        pad_right + reserved
+    };
     let pad_left = if narrow {
         pad_right
     } else {
-        let reserved = if shortcuts && !stack {
-            island_dock::OWNER_WIDTH
-        } else {
-            island_dock::RAIL
-        };
         let margin = (content_width - CHAT_COLUMN).max(0.0) * 0.5;
         pad_right + (reserved - margin).max(0.0)
     };
@@ -807,15 +810,14 @@ pub(super) fn chat(
         .grow(1.0)
         .min_h(0.0)
         .transition(rune::Transition::none())
-        .child(if let Some(room) = room {
+        .child(if collaborating {
             super::coordination::content(
-                room,
                 s,
                 k,
                 history,
                 content_width,
                 height - bottom,
-                [pad_left, pad_right],
+                [workspace_left, pad_left, pad_right],
             )
         } else {
             history

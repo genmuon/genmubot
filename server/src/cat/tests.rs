@@ -103,7 +103,7 @@ async fn the_cat_finds_what_a_question_is_about() {
             "协作",
             "「Create collaboration」",
         ),
-        ("zh", "协作列表", "协作", "进入协作页面"),
+        ("zh", "协作列表", "协作", "直接打开对话"),
         ("zh", "创建协作", "协作", "「协作列表」"),
         ("en", "Collaborations", "协作", "「Chat history」"),
         (
