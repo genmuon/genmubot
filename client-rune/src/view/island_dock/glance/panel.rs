@@ -506,13 +506,19 @@ fn content(s: &State, k: &Kit, max: f32, above: bool) -> Option<(El, f32)> {
     }
     let g = &s.island_dock.glance;
     let bookmark = anchor_key(s)?;
+    let back = bookmark.clone();
     let mut pane = col()
         .key("widget-glance")
         .role("dialog")
         .label(links::entry(s, first_id(s)?)?.name)
         // The list or card inside names its bookmark first. That one can go with the preview.
         .focus_return(way_in(s))
-        .on_focus_within_change(drop_unseen)
+        .on_focus_within_change(move |s: &mut State, inside, tx| {
+            if tx.focus_visible() && tx.focus_within(&back) {
+                tx.scroll_into_view(back.clone());
+            }
+            drop_unseen(s, inside, tx);
+        })
         .w_full()
         .min_w(0.0)
         .min_h(0.0)
