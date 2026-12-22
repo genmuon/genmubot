@@ -2281,7 +2281,7 @@ fn a_catalog_change_cannot_move_setup_or_an_unsaved_key_to_another_provider() {
 
 #[test]
 fn api_key_card_is_a_peer_and_closes_when_switching_to_a_subscription() {
-    for width in [320.0, 920.0] {
+    for width in [320.0, 390.0, 1180.0] {
         let mut rt = state_runtime(
             State {
                 fixture: true,
@@ -2301,6 +2301,9 @@ fn api_key_card_is_a_peer_and_closes_when_switching_to_a_subscription() {
         let free = rect("onboarding-models-free");
         let own = rect("onboarding-models-own");
         let api = rect("onboarding-models-api");
+        assert_eq!(free[3], 40.0, "model row at {width}");
+        assert_eq!(own[1] - free[1] - free[3], 8.0, "row gap at {width}");
+        assert_eq!(rect("onboarding-servers")[3], 32.0, "back at {width}");
         let line = |text: &str| {
             let label = tr(text);
             elements
