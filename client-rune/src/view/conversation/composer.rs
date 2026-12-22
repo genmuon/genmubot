@@ -1637,19 +1637,16 @@ pub(super) fn composer(
                         .truncate(),
                     )
                     .child(
-                        super::icon_key::keeps_typing(
-                            link_capsule(
-                                k,
-                                "composer-plan-exit",
-                                &tr(if s.developer {
-                                    "切回执行"
-                                } else {
-                                    "开始执行"
-                                }),
-                                k.c.text_muted,
-                                None,
-                            ),
-                            super::quota::PHONE,
+                        link_capsule(
+                            k,
+                            "composer-plan-exit",
+                            &tr(if s.developer {
+                                "切回执行"
+                            } else {
+                                "开始执行"
+                            }),
+                            k.c.text_muted,
+                            None,
                         )
                         .on_press(|s: &mut State| s.set_plan_mode(false)),
                     )

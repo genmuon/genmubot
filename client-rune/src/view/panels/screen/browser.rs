@@ -300,7 +300,7 @@ fn chrome_bar(s: &State, k: &Kit, docked: bool) -> El {
             |s| nav_action(s, "reload"),
         ))
         .child(address)
-        .child(takeover);
+        .child(takeover.preserve_focus_on_press(!crate::view::quota::PHONE));
 
     if docked {
         bar = bar.child(nav_key(

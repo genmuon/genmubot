@@ -1892,7 +1892,7 @@ fn link_capsule(
     ink: Color,
     glyph: Option<&'static rune::Icon>,
 ) -> El {
-    let link = row()
+    let link = icon_key::keeps_typing(row(), quota::PHONE)
         .key(key)
         .role("button")
         .label(label)

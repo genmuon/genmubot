@@ -652,8 +652,14 @@ fn part(cx: &Cx, node: &Value, path: &str) -> El {
         "button" => return row().child(button(cx, node).key(key)),
         "input" => input(cx, node, &key),
         "select" => select(cx, node, &key),
-        "toggle" if cx.reply.is_some() => toggle(cx, node).build(k).w_full().min_h(32.0),
-        "toggle" => toggle(cx, node).build(k).w_full(),
+        "toggle" => {
+            let switch = keeps_typing(cx, toggle(cx, node).build(k)).w_full();
+            if cx.reply.is_some() {
+                switch.min_h(32.0)
+            } else {
+                switch
+            }
+        }
         "check" => check(cx, node, true),
         "slider" => slider(cx, node, &key),
         "tabs" | "filter" => tabs(cx, node, &key),
@@ -1584,10 +1590,8 @@ fn list_row(cx: &Cx, node: &Value, path: &str) -> El {
         let at = child_path(path, i, child);
         line = line.child(match child["t"].as_str() {
             Some("toggle") if !separate => {
-                let switch = toggle(cx, child)
-                    .hide_label()
-                    .build(k)
-                    .key(format!("widget-toggle-{at}"));
+                let switch = toggle(cx, child).hide_label().build(k);
+                let switch = keeps_typing(cx, switch).key(format!("widget-toggle-{at}"));
                 if cx.reply.is_some() {
                     switch.min_h(32.)
                 } else {

@@ -2275,6 +2275,7 @@ fn folder_tab(
         disabled,
         view.action(pick),
     )
+    .preserve_focus_on_press(super::conversation::typing(view, super::quota::PHONE))
 }
 
 fn list_tools(s: &View<'_>, k: &Kit, pane_w: f32) -> El {
@@ -3163,6 +3164,7 @@ fn mail_row(s: &View<'_>, k: &Kit, item: &Summary) -> El {
     .role("button")
     .label(label)
     .focusable(true)
+    .preserve_focus_on_press(super::conversation::typing(s, super::quota::PHONE))
     .focus_halo(k, crate::theme::radius::MD)
     .press_scale(0.985);
     let line = line

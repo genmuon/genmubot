@@ -1700,7 +1700,8 @@ fn approval(s: &State, k: &Kit, id: &str, item: &Value, busy: bool) -> El {
                     });
                 })
                 .build(k)
-                .key("widget-approve"),
+                .key("widget-approve")
+                .preserve_focus_on_press(!super::quota::PHONE),
         ),
     )
 }
@@ -1754,7 +1755,8 @@ fn secret(s: &State, k: &Kit, id: &str, name: &str, busy: bool) -> El {
                 .disabled(!ready)
                 .on_press(save)
                 .build(k)
-                .key(format!("widget-secret-save-{name}")),
+                .key(format!("widget-secret-save-{name}"))
+                .preserve_focus_on_press(!super::quota::PHONE),
         ),
     )
 }
@@ -1802,7 +1804,8 @@ fn confirm(s: &State, k: &Kit, id: &str, ask: &Value, sending: bool) -> El {
                 .disabled(sending)
                 .on_press(move |s: &mut State| decline(s, &cancel_id))
                 .build(k)
-                .key("widget-request-cancel"),
+                .key("widget-request-cancel")
+                .preserve_focus_on_press(!super::quota::PHONE),
         )
         .child(
             crate::theme::Button::new(tr("确认"))
@@ -1812,7 +1815,8 @@ fn confirm(s: &State, k: &Kit, id: &str, ask: &Value, sending: bool) -> El {
                 .disabled(sending)
                 .on_press(move |s: &mut State| accept(s, &accept_id))
                 .build(k)
-                .key("widget-request-confirm"),
+                .key("widget-request-confirm")
+                .preserve_focus_on_press(!super::quota::PHONE),
         );
     notice(
         k,
@@ -1905,7 +1909,8 @@ fn schedule_warning(s: &State, k: &Kit, id: &str, error: &str) -> El {
                     super::island_dock::ask_fix(s, &island, &said, "schedule")
                 })
                 .build(k)
-                .key("widget-schedule-fix"),
+                .key("widget-schedule-fix")
+                .preserve_focus_on_press(!super::quota::PHONE),
         )
 }
 
@@ -1930,7 +1935,8 @@ fn failure(s: &State, k: &Kit, id: &str, error: &str) -> El {
                         s.widgets.clear_hover(&again);
                     })
                     .build(k)
-                    .key("widget-retry"),
+                    .key("widget-retry")
+                    .preserve_focus_on_press(!super::quota::PHONE),
             )
             .child(
                 crate::theme::Button::new(tr("让 AI 修"))
@@ -1940,7 +1946,8 @@ fn failure(s: &State, k: &Kit, id: &str, error: &str) -> El {
                         super::island_dock::ask_fix(s, &island, &said, "runtime")
                     })
                     .build(k)
-                    .key("widget-fix"),
+                    .key("widget-fix")
+                    .preserve_focus_on_press(!super::quota::PHONE),
             ),
     )
 }

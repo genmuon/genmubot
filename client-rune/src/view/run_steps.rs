@@ -334,7 +334,7 @@ fn step_row(k: &Kit, key: String, step: &Value, live: bool, view: StepView) -> E
         .child(el().size(16.0, 18.0).center().child(mark))
         .child(words);
     if let StepView::Developer(Some(opened)) = view {
-        item = item
+        item = super::icon_key::keeps_typing(item, super::quota::PHONE)
             .role("button")
             .expanded(opened)
             .focusable(true)

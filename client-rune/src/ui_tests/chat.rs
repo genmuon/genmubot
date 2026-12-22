@@ -1233,19 +1233,42 @@ fn an_action_on_a_message_leaves_the_keyboard_in_the_message_box() {
     }
 }
 
-/// These keys go away once they are pressed. The focus does not pass to what is left beside them,
-/// such as the next starter or Withdraw, for the next space to press.
-/// Everything around a chat that opens nothing: questions, the cards of a reply, the side panel's
-/// rows and headings, the keys of a group plan, the Bot list and the edges of the panes.
+/// Everything around a chat that opens nothing: questions, the cards and results of a reply, the
+/// side panel, a group's plan, the Bot list, widgets and the edges of the panes.
 #[test]
 fn no_press_around_a_chat_takes_the_keyboard_from_the_message_box() {
-    let scenes: [fn(&mut State); 6] = [
+    use crate::model::ChatSideTab;
+    fn results(s: &mut State, tab: ChatSideTab, developer: bool) {
+        fixtures::chat(s);
+        (s.developer, s.chat_side, s.chat_side_tab) = (developer, true, tab);
+        let done = json!({"elapsed_secs": 8, "finished": true});
+        let steps =
+            json!([{"id": "s", "kind": "command", "text": "cargo check", "status": "done"}]);
+        s.messages = vec![
+            json!({"id": 1, "entry": 1, "role": "assistant", "text": "", "task_id": "t0",
+                "activity": done, "run_steps": steps}),
+            json!({"id": 2, "entry": 2, "role": "assistant", "text": "Done", "task_id": "t1",
+                "thinking": "Read the file first.", "activity": done, "run_steps": steps}),
+            json!({"id": 3, "role": "changes", "task_id": "t1",
+            "files": [{"path": "a.rs", "added": 1, "removed": 1, "diff": "-x\n+y\n"}],
+            "result": {
+                "pulls": [{"url": "https://github.com/example/app/pull/42", "verified": true}],
+                "checks": [{"command": "cargo test", "passed": false, "exit_code": 1}]
+            }}),
+        ];
+    }
+    let scenes: [fn(&mut State); 11] = [
         fixtures::chat,
         fixtures::questions,
         fixtures::reply_cards,
         fixtures::reply_form,
         fixtures::recent_cards,
+        fixtures::github_widget,
+        fixtures::mail_folders,
+        fixtures::widget_checks,
         |s| coordination::fixture::scene(s, true),
+        |s| results(s, ChatSideTab::Overview, true),
+        |s| results(s, ChatSideTab::Changes, true),
     ];
     let mut pressed = std::collections::BTreeSet::new();
     for scene in scenes {
@@ -1255,23 +1278,25 @@ fn no_press_around_a_chat_takes_the_keyboard_from_the_message_box() {
                 ..State::default()
             };
             scene(&mut s);
+            s.panel = None;
             let mut rt = runtime(s, (1440.0, 900.0));
             settle_rt(&mut rt);
             rt
         };
-        let mut rt = open();
-        let keys: Vec<_> = rt
-            .elements()
-            .into_iter()
+        let live = |rt: &Runtime<State>| -> Vec<String> {
+            let all = rt.elements().into_iter();
             // A slider takes the arrow keys.
-            .filter(|e| e.focusable && !e.disabled && e.role != "slider")
-            .filter_map(|e| e.key)
-            .collect();
+            all.filter(|e| e.focusable && !e.disabled && e.role != "slider")
+                .filter_map(|e| e.key)
+                .collect()
+        };
+        let mut rt = open();
+        let keys = live(&rt);
         for key in keys {
             if !pressed.insert(key.clone()) {
                 continue;
             }
-            if rt.no(&key) {
+            if !live(&rt).contains(&key) {
                 rt = open();
             }
             rt.tap_key(MESSAGE_BOX);
@@ -1293,7 +1318,8 @@ fn no_press_around_a_chat_takes_the_keyboard_from_the_message_box() {
                     .iter()
                     .any(|key| rt.has(key));
             let now = focused(&rt);
-            assert!(opened || now.as_deref() == Some("input"), "{key} {now:?}");
+            let field = matches!(now.as_deref(), Some("input" | "terminal-keyboard"));
+            assert!(opened || field, "{key} {now:?}");
             rt = open();
         }
     }
@@ -1303,11 +1329,18 @@ fn no_press_around_a_chat_takes_the_keyboard_from_the_message_box() {
         "coord-flow",
         "group-none",
         "dock-resize-right",
+        "widget-approve",
+        "github-pr-filter-open",
+        "mail-folder-Sent",
+        "bubble-changes-t1-revert",
+        "side-changes-t1-a.rs",
     ] {
         assert!(pressed.contains(key), "{key} was not there to press");
     }
 }
 
+/// These keys go away once they are pressed. The focus does not pass to what is left beside them,
+/// such as the next starter or Withdraw, for the next space to press.
 #[test]
 fn a_key_that_goes_away_leaves_the_next_space_nothing_to_press() {
     for size in [(1180.0, 800.0), (390.0, 844.0)] {
