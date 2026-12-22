@@ -66,6 +66,51 @@ fn a_running_task_turns_the_send_key_into_stop_until_something_is_typed() {
 }
 
 #[test]
+fn a_queue_keeps_the_empty_composer_and_stop_key_on_one_line() {
+    for (width, key_size) in [(320., 36.), (390., 36.), (1180., 28.)] {
+        let mut s = state();
+        s.running = true;
+        s.thinking = vec![("active".into(), "alpha".into(), String::new())];
+        s.supplement_task = Some("active".into());
+        s.follow_up = Some(true);
+        let mut rt = runtime(s, (width, 800.));
+        let [_, _, _, height] = rect(&rt, "composer-controls");
+        rt.upd(|s| {
+            s.queued_messages = Some(vec![crate::model::QueuedMessage {
+                task: "pending".into(),
+                text: "Next".into(),
+                receiving: false,
+                follow_up: None,
+                has_attachments: false,
+                held: false,
+            }]);
+        });
+        settle_rt(&mut rt);
+        let [_, top, _, after] = rect(&rt, "composer-controls");
+        assert_eq!(height, after, "queue changed the editor height at {width}");
+        let [_, y, w, h] = rect(&rt, "composer-input");
+        let [_, sy, _, sh] = rect(&rt, "stop");
+        assert!(w > 0. && (y + h / 2. - sy - sh / 2.).abs() < 0.5);
+        let mut right = 0.;
+        for key in [
+            "queue-promote-pending",
+            "queue-edit-pending",
+            "queue-cancel-pending",
+        ] {
+            let [x, y, w, h] = rect(&rt, key);
+            assert!(
+                x >= right + 8. && x + w <= width && y + h <= top,
+                "{key} at {width}"
+            );
+            assert_eq!(h, key_size);
+            right = x + w;
+        }
+        rt.tap_key("stop");
+        assert!(matches!(rt.state.actions.as_slice(), [Action::Stop(id)] if id == "active"));
+    }
+}
+
+#[test]
 fn a_held_message_can_resume_with_attachments_without_sending_the_draft() {
     let mut s = state();
     s.composer = TextEdit::new("keep draft");
@@ -177,6 +222,33 @@ fn composer_send_options_preserve_the_draft_and_allow_pending_message_changes() 
 }
 
 #[test]
+fn the_first_streaming_frame_defaults_to_queue_but_a_question_still_takes_a_reply() {
+    for answering in [false, true] {
+        let mut s = state();
+        s.running = true;
+        s.supplement_task = None;
+        s.queued_messages = Some(Vec::new());
+        if answering {
+            s.messages
+                .push(json!({"role":"question","action":{"status":"pending"}}));
+        }
+        s.composer = TextEdit::new("next");
+        s.queue_send();
+        let Some(Action::Send { origin, .. }) = s.actions.pop() else {
+            panic!("not sent")
+        };
+        assert_eq!(
+            origin,
+            if answering {
+                SendOrigin::Composer
+            } else {
+                SendOrigin::QueuedComposer
+            }
+        );
+    }
+}
+
+#[test]
 fn enter_respects_the_running_engines_capability_and_up_edits_only_a_pending_draft() {
     for (supported, attachment) in [
         (None, false),
@@ -254,7 +326,7 @@ fn enter_respects_the_running_engines_capability_and_up_edits_only_a_pending_dra
 fn a_group_offers_queue_and_supplement_while_its_members_speak() {
     let mut s = state();
     s.bots
-        .push(json!({"id":"room","name":"合成群","members":["alpha","beta"]}));
+        .push(json!({"id":"room","name":"合成群","members":["alpha","beta"],"room_mode":"commander","coordination":{"commander":"alpha","phase":"idle"}}));
     s.selected = Some("room".into());
     s.running = true;
     s.supplement_task = Some("speaking".into());
@@ -630,6 +702,56 @@ fn the_owner_bar_asks_the_cat_opening_it_or_bringing_it_once() {
             |a| matches!(a, Action::Send { bot, sent, .. } if bot == "cat" && sent == "又一个报错")
         ));
     }
+}
+
+#[test]
+fn help_returns_to_the_original_thread_without_joining_bot_choices() {
+    for width in [1180.0, 390.0] {
+        let mut s = state();
+        s.bots_loaded = true;
+        s.bots.push(json!({
+            "id":"support","name":"Help","special":"cat","pinned":true,"used":100
+        }));
+        s.thread = Some("original".into());
+        s.composer = TextEdit::new("work draft");
+        s.drafts.insert("support".into(), "help draft".into());
+        let mut rt = runtime(s, (width, 800.0));
+        assert_eq!(
+            super::sidebar::ordered_visible_bot_ids(&rt.state),
+            ["alpha", "beta"]
+        );
+        let pick = super::selection_bar::target(&rt.state, "bot:support").unwrap();
+        assert_ne!(pick.0, "support");
+        rt.upd(|s| super::sidebar::ask_cat(s, None));
+        rt.shown(&["help-back"]);
+        rt.hidden(&["bot-support", "bot-side-settings"]);
+        assert_eq!(rt.state.selected.as_deref(), Some("support"));
+        assert_eq!(rt.state.composer.text, "help draft");
+        rt.upd(|s| super::sidebar::ask_cat(s, None));
+        rt.tap_key("help-back");
+        assert_eq!(rt.state.selected.as_deref(), Some("alpha"));
+        assert_eq!(rt.state.thread.as_deref(), Some("original"));
+        assert_eq!(rt.state.composer.text, "work draft");
+        assert!(rt.state.help_return.is_none());
+    }
+}
+
+#[test]
+fn help_can_close_to_an_empty_bot_list_after_an_access_change() {
+    let mut s = state();
+    s.bots_loaded = true;
+    s.bots
+        .push(json!({"id":"support","name":"Help","special":"cat"}));
+    super::sidebar::ask_cat(&mut s, None);
+    s.bots.retain(|bot| bot["special"] == "cat");
+    s.leave_help();
+    assert!(s.selected.is_none());
+    assert!(super::sidebar::ordered_visible_bot_ids(&s).is_empty());
+    assert!(super::selection_bar::favourite(&s).is_none());
+    super::sidebar::ask_cat(&mut s, None);
+    assert_eq!(s.selected.as_deref(), Some("support"));
+    s.leave_help();
+    assert!(s.selected.is_none());
 }
 
 #[test]

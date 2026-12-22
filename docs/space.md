@@ -23,7 +23,7 @@ Paths are separated by `/`, and the first segment is the category. Names startin
 | `files/…` | Company files | `/files` mounted from the NAS; team members see only the folders an admin opened to them | View only |
 | `company/…` | Company space | The data directory of the Team Edition's company entry, served at `/api/team/space` | By folder permissions |
 
-The special Bot (Kitty) doesn't appear under `bots`.
+The help conversation in Ask Kitty has no folder under `bots`.
 
 Outputs is the first item under each Bot. Genmubot's fixed instructions to Bots (`memory::guide`) tell them to save files they make for the user in `outputs/` by default, in a subfolder per job, unless the user names another place.
 

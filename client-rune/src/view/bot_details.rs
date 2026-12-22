@@ -122,8 +122,7 @@ fn load(s: &mut State, bot: &str) -> bool {
         s.error = Some(tr("找不到这个 Bot，请刷新后再试。"));
         return false;
     };
-    // A team Bot someone only chats with has no settings for them.
-    if crate::model::chat_only(&found) {
+    if !has_side_settings(&found) {
         return false;
     }
     s.bot_details.bot = Some(bot.into());
@@ -143,7 +142,7 @@ pub fn open(s: &mut State, bot: &str, width: f32) {
     }
     let narrow = width <= 760.0 || super::island_dock::narrow(s);
     s.bot_details.narrow_open = narrow;
-    super::bot_pulls::dismiss(s);
+    super::bot_intro::dismiss(s);
     super::popout::show(s, "bot-settings");
     let special = s
         .bots
@@ -181,7 +180,7 @@ pub(crate) fn sync_side_bot(s: &mut State) -> bool {
             .bot
             .as_deref()
             .and_then(|id| s.bots.iter().find(|bot| bot["id"].as_str() == Some(id)))
-            .is_some_and(crate::model::chat_only);
+            .is_some_and(|bot| !has_side_settings(bot));
         if demoted {
             s.panel = None;
             reset_page(s);
@@ -695,8 +694,13 @@ fn confirming(s: &State, k: &Kit, bot: &Value, sheet: El, mobile: bool) -> El {
         .child(holder.transition(super::motion::dialog_fade(s)))
 }
 
-pub(super) fn has_side_settings(bot: &Value) -> bool {
+/// Help still supports shared-memory receipts and provider recovery without a Bot profile.
+pub(super) fn can_manage_chat(bot: &Value) -> bool {
     !crate::model::chat_only(bot) && !bot["members"].is_array()
+}
+
+pub(super) fn has_side_settings(bot: &Value) -> bool {
+    bot["special"] != "cat" && can_manage_chat(bot)
 }
 
 /// Whether the open Bot settings dialog already renders `s.error`, suppressing the duplicate chat toast.
@@ -715,7 +719,7 @@ pub(super) fn shows_page_error(s: &State, narrow: bool) -> bool {
 fn nav_identity(s: &State, k: &Kit, bot: &Value) -> El {
     use crate::theme::radius;
     let disabled = locked(s);
-    let changeable = !disabled && (bot["special"] == "cat" || bot["special"].is_null());
+    let changeable = !disabled && bot["special"].is_null();
     let name = bot["name"].as_str().unwrap_or("Bot").to_owned();
     let mut face = el()
         .key("bot-nav-avatar")
@@ -774,7 +778,7 @@ pub(super) fn panel_with_width(s: &State, k: &Kit, width: f32) -> El {
     let Some(id) = s.bot_details.bot.as_deref() else {
         return card(k).child(copy(tr("请选择 Bot"), k));
     };
-    let Some(bot) = s.bots.iter().find(|bot| bot["id"].as_str() == Some(id)) else {
+    let Some(bot) = s.work_bots().find(|bot| bot["id"].as_str() == Some(id)) else {
         return card(k).child(copy(tr("这个 Bot 已不在列表中。"), k));
     };
     if crate::model::chat_only(bot) {
@@ -1042,7 +1046,6 @@ fn rename_controls(
 fn profile(s: &State, k: &Kit, bot: &Value) -> El {
     let id = bot["id"].as_str().unwrap_or("").to_owned();
     let disabled = locked(s);
-    let cat = bot["special"] == "cat";
     let avatar = bot.clone();
     let mut section = col().w_full().gap(16.0);
 
@@ -1065,7 +1068,7 @@ fn profile(s: &State, k: &Kit, bot: &Value) -> El {
                 k,
                 "bot-avatar-edit",
                 tr("更改"),
-                disabled || (!cat && !bot["special"].is_null()),
+                disabled || !bot["special"].is_null(),
                 move |s| edit_avatar(s, &avatar),
             )),
     ];
@@ -1164,7 +1167,7 @@ fn side_identity(s: &State, k: &Kit, bot: &Value) -> El {
     let dialog_open = s.panel.as_deref() == Some("bot-settings");
     let side_renaming =
         !dialog_open && s.bot_details.renaming && s.bot_details.bot.as_deref() == Some(id.as_str());
-    let changeable = !disabled && (bot["special"] == "cat" || bot["special"].is_null());
+    let changeable = !disabled && bot["special"].is_null();
     let avatar_key = if dialog_open {
         "bot-side-avatar-edit"
     } else {
@@ -1217,10 +1220,10 @@ fn side_identity(s: &State, k: &Kit, bot: &Value) -> El {
             });
         face = crate::theme::focus_ring(k, face, radius::PILL);
     }
-    let mut card = col().w(0.).min_w(0.).grow(1.).gap(3.0);
-    if side_renaming {
+    let card = if side_renaming {
         let (input, save, cancel, name_error) = rename_controls(s, k, &id, disabled, true);
-        card = card
+        col()
+            .gap(3.0)
             .child(input.w_full())
             .children(name_error.map(|err| super::field::field_error(k, tr(err))))
             .child(
@@ -1232,11 +1235,11 @@ fn side_identity(s: &State, k: &Kit, bot: &Value) -> El {
                     .child(save),
             )
             // The panel scrolls, and would cut the field's focus ring at its sides.
-            .px(crate::theme::RING);
+            .px(crate::theme::RING)
     } else {
+        let main = bot["main"] == true;
         let mut title = row()
             .key(name_key)
-            .w_full()
             .help(name.clone())
             .min_w(0.)
             .px(8.0)
@@ -1247,9 +1250,9 @@ fn side_identity(s: &State, k: &Kit, bot: &Value) -> El {
                     .font(font(k, 15.0, 600.0))
                     .color(k.c.text_base)
                     .min_w(0.)
-                    .grow(1.)
+                    .shrink()
                     .wrap_anywhere()
-                    .max_lines(2)
+                    .max_lines(if main { 1 } else { 2 })
                     .truncate(),
             );
         if !disabled {
@@ -1268,16 +1271,15 @@ fn side_identity(s: &State, k: &Kit, bot: &Value) -> El {
                 });
             title = crate::theme::focus_ring(k, title, radius::MD);
         }
-        card = card.child(title);
-    }
-    if bot["main"] == true {
-        card = card.child(
-            super::badge::badge(tr("主 Bot"), super::badge::Tone::Iris, k)
-                .key("bot-side-main-tag")
-                .self_start()
-                .ml(8.0),
-        );
-    }
+        if main {
+            row().center_y().child(title.shrink()).child(
+                super::badge::badge(tr("主 Bot"), super::badge::Tone::Iris, k)
+                    .key("bot-side-main-tag"),
+            )
+        } else {
+            title
+        }
+    };
     let gear = (!side_renaming).then(|| {
         let gear_bot = id;
         super::round_icon_button(
@@ -1301,21 +1303,17 @@ fn side_identity(s: &State, k: &Kit, bot: &Value) -> El {
         .center_y()
         .gap(4.)
         .child(face)
-        .child(card)
+        .child(card.w(0.).min_w(0.).grow(1.))
         .children(gear)
 }
 
 pub(super) fn side_dialog(s: &State) -> Option<(&'static str, [f32; 2])> {
-    use super::bot_avatar::{ANGLE_HEIGHT, FULL_HEIGHT, SHEET_W, dialog_height};
-    let bot = side_target(s)?;
+    use super::bot_avatar::{FULL_HEIGHT, SHEET_W, dialog_height};
+    side_target(s)?;
     if s.bot_details.confirm.is_some() {
         Some(("bot-confirm", [400., 280.]))
     } else if s.bot_details.avatar_editing {
-        let height = if bot["special"] == "cat" {
-            ANGLE_HEIGHT
-        } else {
-            dialog_height(&s.bot_details.avatar_look, SHEET_W, FULL_HEIGHT)
-        };
+        let height = dialog_height(&s.bot_details.avatar_look, SHEET_W, FULL_HEIGHT);
         Some(("bot-avatar", [SHEET_W, height]))
     } else {
         None
@@ -1376,7 +1374,6 @@ fn avatar_dialog(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
         return Vec::new();
     }
     let id = bot["id"].as_str().unwrap_or("").to_owned();
-    let cat = bot["special"] == "cat";
     let disabled = locked(s);
     let emoji = s.bot_details.avatar.text.trim();
     let close: fn(&mut State) = |s| s.bot_details.avatar_editing = false;
@@ -1389,11 +1386,7 @@ fn avatar_dialog(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
             if locked(s) || s.bot_details.bot.as_deref() != Some(id.as_str()) {
                 return;
             }
-            let body = if cat {
-                serde_json::json!({"avatar_angle": s.bot_details.avatar_look.angle})
-            } else {
-                Value::Object(avatar_changes(s))
-            };
+            let body = Value::Object(avatar_changes(s));
             if body.as_object().is_some_and(|changes| changes.is_empty()) {
                 s.bot_details.avatar_editing = false;
             } else {
@@ -1406,11 +1399,7 @@ fn avatar_dialog(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
     );
     super::bot_avatar::Dialog {
         look: &s.bot_details.avatar_look,
-        choices: if cat {
-            super::bot_avatar::Choices::AngleOnly(bot)
-        } else {
-            super::bot_avatar::Choices::Full(emoji)
-        },
+        choices: super::bot_avatar::Choices::Full(emoji),
         disabled,
         edit: |s| &mut s.bot_details.avatar_look,
         use_robot: |s| s.bot_details.avatar.replace_text("🤖"),

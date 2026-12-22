@@ -12,8 +12,8 @@ pub mod action_card;
 pub mod badge;
 pub mod bot_avatar;
 pub mod bot_details;
+pub mod bot_intro;
 pub mod bot_menu;
-pub mod bot_pulls;
 mod card_window;
 mod cat_actions;
 pub(crate) mod changes;
@@ -37,7 +37,7 @@ pub(crate) mod coordination;
 pub mod copy_field;
 pub(crate) mod diff;
 pub(crate) mod emoji_picker;
-mod field;
+pub(crate) mod field;
 pub mod icon_key;
 pub mod icons;
 pub mod island_dock;
@@ -826,7 +826,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         motion::clear_pins(s);
     }
     let dock_box = island_dock::geometry(s);
-    let collaborating = s.collaborating();
+    let collaboration_page = coordination::workspace_visible(s);
     let dock_width = if narrow { 0.0 } else { island_dock::width(s) };
     let dock_left = if dock_width > 0.0 {
         dock_box.left
@@ -908,7 +908,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         let (top, right) = (corner_top(caption_height, zoom), CORNER_RIGHT);
         let room = width - sidebar_width - right - 20.0;
         // Beside the chat while that leaves the chat 420pt, over its right edge in less.
-        let side_open = !narrow && !collaborating && s.chat_side && s.selected.is_some();
+        let side_open = !narrow && !collaboration_page && s.chat_side && s.selected.is_some();
         let side_w = chat_side::width(s);
         if !narrow && let Some(mut tools) = conversation::corner_tools(s, &k, width * zoom, room) {
             clear = top + CORNER_HEIGHT + 4.0;
@@ -986,7 +986,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         window = window.child(trigger.absolute(left, top));
     }
     if !narrow {
-        let rail_right = dock_left + dock_width + island_dock::RAIL;
+        let rail_right = dock_left + dock_width + island_dock::rail_width(s);
         // Bookmark captions can extend over the adjacent Company or Market card.
         if !s.popouts.has_stage()
             && let Some(card) = stage::card(s, &k, [width, height], zoom, rail_right)
@@ -1638,7 +1638,7 @@ pub fn select_field(
     )
 }
 
-fn select_trigger(
+pub(crate) fn select_trigger(
     k: &Kit,
     field: El,
     value: El,
@@ -1704,10 +1704,11 @@ pub fn select_menu(
     min_width: f32,
     choose: impl Fn(&mut State, usize, &mut rune::Tx) + Clone + 'static,
 ) -> [El; 2] {
+    const MAX_WIDTH: f32 = 368.0;
     let list = options
         .iter()
         .enumerate()
-        .fold(menu::Menu::new(368.0), |list, (i, option)| {
+        .fold(menu::Menu::new(MAX_WIDTH), |list, (i, option)| {
             let choose = choose.clone();
             list.item_tx(format!("option{i}"), option.clone(), move |s, tx| {
                 s.edits.remove(SELECT_OPEN);
@@ -1715,7 +1716,7 @@ pub fn select_menu(
             })
             .checked(current == Some(i))
         });
-    hung_menu(s, k, key, label, list, min_width)
+    hung_menu(s, k, key, label, list, min_width.min(MAX_WIDTH))
 }
 
 /// Whether the list hung under `{key}-trigger` is open: one is at a time.
@@ -1774,8 +1775,8 @@ pub(crate) fn hung_menu(
     .key(format!("{key}-content"))
     .role("menu")
     .label(label.to_owned())
-    // As wide as its trigger, at most Menu's cap: a long name is cut, not the window.
-    .w(w.max(min_width).min(368.0));
+    // Menu::size already caps long names. A wider field can still set its own minimum.
+    .w(w.max(min_width));
     [
         rune_kit::scrim(format!("{key}-scrim"), close),
         fit_select(surface, &anchor, h)
@@ -2552,11 +2553,6 @@ fn menu_layer(
             Some(panel.to_owned()),
             "批准方式",
         ),
-        "composer-speed" => (
-            panels::composer_speed_menu(s),
-            Some(panel.to_owned()),
-            "速度",
-        ),
         conversation::THREAD_MENU => (
             conversation::thread_menu(s, k, narrow)?,
             Some(
@@ -2578,16 +2574,6 @@ fn menu_layer(
             conversation::context_menu(s, k)?,
             Some(panel.to_owned()),
             "压缩上下文",
-        ),
-        conversation::ROOM_MODE_MENU => (
-            conversation::room_mode_menu(s)?,
-            Some(conversation::ROOM_MODE_PILL.to_owned()),
-            "发言模式",
-        ),
-        conversation::ROOM_SUMMARIZE_MENU => (
-            conversation::room_summarize_menu(s, k)?,
-            Some(conversation::ROOM_SUMMARIZE_BTN.to_owned()),
-            "总结沉淀",
         ),
         conversation::SEND_MENU => (
             conversation::send_menu(s),
@@ -2653,25 +2639,33 @@ fn menu_layer(
             bot_details::APPROVAL_MENU
                 | conversation::THREAD_MENU
                 | conversation::MORE_MENU
-                | conversation::ROOM_MODE_MENU
-                | conversation::ROOM_SUMMARIZE_MENU
                 | repositories::PICKER
         ) || anchor.is_none()
             || popout::menu_pane(s).is_some_and(|id| !island_dock::is_shown(s, id)));
     let list = list.sheet(sheet);
     let size = list.size(k);
-    let scrolled = |list: menu::Menu| {
+    let activity = (thread_drawer && s.thread_tools.is_none())
+        .then(|| chat_side::activity(s, k))
+        .flatten();
+    let with_activity = activity.is_some();
+    let scrolled = |list: menu::Menu, activity: Option<El>| {
+        let viewport = col().w_full().min_h(0.0);
+        let viewport = if activity.is_some() {
+            viewport.shrink()
+        } else {
+            viewport.h_full()
+        };
         parts::bare_scrollbar(
             k,
-            col()
-                .w_full()
-                .h_full()
+            viewport
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })
-                .child(list.build(k)),
+                .child(list.build(k))
+                .children(activity.map(|section| section.px(10.0).pb(10.0))),
         )
     };
+    let content = scrolled(list, activity);
     let sheet_motion = || {
         motion::overlay_transition(
             rune::Transition::offset(0.0, 24.0).combined(rune::Transition::opacity()),
@@ -2684,22 +2678,24 @@ fn menu_layer(
             panels::close(s);
         }
     };
-    let content = scrolled(list);
     let content = if thread_drawer {
         chat_side::thread_drawer(s, k, content)
     } else {
         content
     };
-    let mut surface = crate::theme::surface(
-        clip_inside(content, [crate::theme::corner(s, 10); 4]),
-        s,
-        k,
-        10,
-    )
-    .key("workbench-menu")
-    .role("menu")
-    .label(tr(label))
-    .w(size[0]);
+    let corners = [crate::theme::corner(s, 10); 4];
+    let content = if with_activity {
+        col()
+            .min_h(0.0)
+            .child(content.w_full().shrink().clip_corners(corners))
+    } else {
+        clip_inside(content, corners)
+    };
+    let mut surface = crate::theme::surface(content, s, k, 10)
+        .key("workbench-menu")
+        .role("menu")
+        .label(tr(label))
+        .w(size[0]);
     // Resolve the button in the window and frame that draw it, including a moving or
     // scrolling panel. Only a true pointer menu has window coordinates to convert.
     let named = anchor.as_deref().filter(|_| !thread_drawer && !sheet);
@@ -2709,15 +2705,18 @@ fn menu_layer(
             .as_deref()
             .and_then(|key| cx.window_layout(key))
             .map_or(8.0, |[_, y, _, h]| y + h + 6.0);
-        let h = (size[1] + chat_side::THREAD_HEADER).min((view[1] - top - 8.0).max(0.0));
-        surface
-            .absolute(view[0] - w - 8.0, top)
-            .size(w, h)
-            .transition(motion::overlay_transition(
-                rune::Transition::offset(24.0, 0.0).combined(rune::Transition::opacity()),
-                true,
-                reduced,
-            ))
+        let room = (view[1] - top - 8.0).max(0.0);
+        let drawer = surface.absolute(view[0] - w - 8.0, top).w(w);
+        let drawer = if with_activity {
+            drawer.max_h(room)
+        } else {
+            drawer.h((size[1] + chat_side::THREAD_HEADER).min(room))
+        };
+        drawer.transition(motion::overlay_transition(
+            rune::Transition::offset(24.0, 0.0).combined(rune::Transition::opacity()),
+            true,
+            reduced,
+        ))
     } else if sheet {
         let [x, y, w, h] = menu::sheet_frame(size, view);
         surface.absolute(x, y).size(w, h).transition(sheet_motion())
@@ -2730,12 +2729,9 @@ fn menu_layer(
             || matches!(
                 panel,
                 "composer-model"
-                    | "composer-speed"
                     | bot_details::APPROVAL_MENU
                     | conversation::MORE_MENU
                     | conversation::CONTEXT_MENU
-                    | conversation::ROOM_MODE_MENU
-                    | conversation::ROOM_SUMMARIZE_MENU
             );
         let align = if end {
             rune::Align::End
@@ -2829,7 +2825,7 @@ fn menu_layer(
         let sub = groups.size(k);
         let (key, title) = bot_menu::aside_row(s);
         let submenu = crate::theme::surface(
-            clip_inside(scrolled(groups), [crate::theme::corner(s, 12); 4]),
+            clip_inside(scrolled(groups, None), [crate::theme::corner(s, 12); 4]),
             s,
             k,
             12,
@@ -2878,7 +2874,7 @@ pub(crate) fn clip_inside(content: El, corners: [f32; 4]) -> El {
 }
 
 fn open_panel(s: &mut State, panel: &str, path: Option<&str>) {
-    bot_pulls::dismiss(s);
+    bot_intro::dismiss(s);
     s.mail.cancel_assistant();
     s.edits.remove(sidebar::SIGN_OUT_CONFIRM);
     s.with_hooks(|h, s| {

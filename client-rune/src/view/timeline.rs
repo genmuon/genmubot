@@ -483,6 +483,7 @@ impl TimelineIndexKey {
                 Some("assistant" | "plan") => {
                     message["task_id"].as_str().hash(&mut hash);
                     (message["notice"] == true).hash(&mut hash);
+                    process_only(message).hash(&mut hash);
                     (message["activity"].is_object() || message["steps"].is_array())
                         .hash(&mut hash);
                 }
@@ -605,7 +606,7 @@ impl TimelineIndex {
                 }
             }
             let role = m["role"].as_str().unwrap_or("");
-            if role == "assistant" {
+            if role == "assistant" && !process_only(m) {
                 last_assistant = Some(i);
             } else if role == "user" {
                 last_user = Some(i);
@@ -738,6 +739,21 @@ pub(super) fn message_row(s: &State, i: usize, k: &Kit, settings_width: f32) -> 
     message_row_indexed(s, i, k, settings_width, None)
 }
 
+// A run can publish activity before its first word or finish with only a tool result.
+fn process_only(m: &Value) -> bool {
+    matches!(m["role"].as_str(), Some("plan" | "changes"))
+        || m["role"] == "assistant"
+            && m["text"].as_str().is_none_or(|v| v.trim().is_empty())
+            && m.list("parts")
+                .iter()
+                .all(|part| part["text"].as_str().is_none_or(|v| v.trim().is_empty()))
+            && m.list("attachments").is_empty()
+            && m["reply"].is_null()
+            && m["failed"] != true
+            && m["end_note"].is_null()
+            && m["memory_receipt"].is_null()
+}
+
 pub(super) fn message_row_indexed(
     s: &State,
     i: usize,
@@ -747,28 +763,10 @@ pub(super) fn message_row_indexed(
 ) -> El {
     let m = &s.messages[i];
     let role = m["role"].as_str().unwrap_or("");
-    let task_host = |task: &Value| match index {
-        Some(idx) => idx.host(s, task),
-        None => super::changes::host(s, task),
-    };
-    // A run's changes sit on its reply's own line; alone, they keep close under what is above.
-    // Outside developer mode only what the run delivered, if anything.
-    if role == "changes"
-        && (task_host(&m["task_id"]).is_some() || super::changes::shown(s, m).is_none())
-    {
+    if process_only(m) {
         return col();
     }
-    let noted = s.messages.get(i + 1).is_some_and(|next| {
-        next["role"] == "changes"
-            && next["task_id"] == m["task_id"]
-            && task_host(&next["task_id"]).is_none()
-            && super::changes::shown(s, next).is_some()
-    });
-    let mut entry = col()
-        .w_full()
-        .min_w(0.0)
-        .pb(if noted { 2.0 } else { 16.0 })
-        .gap(8.0);
+    let mut entry = col().w_full().min_w(0.0).pb(16.0).gap(8.0);
     let search_hit = s.search.highlight.map(|(id, _)| id);
     let highlighted_part = search_hit.and_then(|id| reply_part(m, id).map(|(index, _)| index));
     if highlighted_part.is_none()
@@ -787,7 +785,7 @@ pub(super) fn message_row_indexed(
         None => s.messages[..i]
             .iter()
             .rev()
-            .find(|before| before["role"] == "assistant"),
+            .find(|before| before["role"] == "assistant" && !process_only(before)),
     };
     let timestamp = cached_timestamp(m);
     if role == "assistant"
@@ -818,30 +816,6 @@ pub(super) fn message_row_indexed(
         // Under the replies, past the avatar column, like a finished task's list.
         return entry.child(system_note(s, m, k));
     }
-    if role == "changes" {
-        let Some(m) = super::changes::shown(s, m) else {
-            return col();
-        };
-        let (head, files) = super::changes::line(s, &m, k);
-        return entry.child(head.self_start()).children(files);
-    }
-    let checklist = matches!(role, "plan" | "assistant")
-        .then(|| steps::Checklist::read(s, m))
-        .flatten();
-    if role == "plan" {
-        if let Some(list) = checklist {
-            entry = entry.child(
-                list.render(
-                    s,
-                    k,
-                    text(tr("任务清单"))
-                        .font(font(k, 13.0, 600.0))
-                        .color(k.c.text_base),
-                ),
-            );
-        }
-        return entry.children(super::conversation::task_summary_indexed(s, m, k, index));
-    }
     if role == "approval" {
         return entry.child(action_card(s, m, k));
     }
@@ -866,9 +840,6 @@ pub(super) fn message_row_indexed(
     let big = plain
         && matches!(role, "user" | "assistant")
         && m["streaming"] != true
-        && m["steps"].is_null()
-        && m["run_steps"].is_null()
-        && m["thinking"].is_null()
         && m["end_note"].is_null()
         && m["memory_receipt"].is_null()
         && m.list("attachments").is_empty()
@@ -912,48 +883,25 @@ pub(super) fn message_row_indexed(
     }
     // Keep the speaker and the model with the reply, including in a group.
     let speaks = bot_reply || role == "question";
-    let live = m["task_id"]
-        .as_str()
-        .filter(|_| role == "assistant" && m["streaming"] == true);
-    let has_steps = checklist.is_some();
-    let summary = (role == "assistant")
-        .then(|| super::conversation::task_summary_indexed(s, m, k, index))
-        .flatten();
     if speaks {
         let who = speaker.or(bot);
-        // The live dots and step sit by the model; the process list stays below.
-        let working = live
-            .filter(|_| m["activity"]["finished"] != true)
-            .and_then(|task| super::conversation::working(s, k, task));
-        let (beside, below) = if has_steps {
-            (None, working)
-        } else {
-            (working, None)
-        };
-        let head = reply_head(
+        content = content.child(reply_head(
             s,
             (who, speaker_name.unwrap_or(bot_name)),
             s.avatars_bot.then(|| {
-                let size = crate::theme::line(k, HEAD_FACE);
-                let face = face_for(s, who, i, size, settings_width, k);
-                match &checklist {
-                    Some(list) => list.avatar(k, face, size),
-                    None => face,
-                }
+                face_for(
+                    s,
+                    who,
+                    i,
+                    crate::theme::line(k, HEAD_FACE),
+                    settings_width,
+                    k,
+                )
             }),
-            checklist.is_some() && island_dock::narrow(s),
-            beside,
             m.get("run"),
             k,
-        );
-        content = content
-            .child(match checklist {
-                Some(list) => list.render(s, k, head),
-                None => head,
-            })
-            .children(below);
+        ));
     }
-    content = content.children(summary);
     // Keep actual replies above the message. Dropped items sit together below it.
     let reference = m
         .get("reply")
@@ -1161,9 +1109,6 @@ pub(super) fn message_row_indexed(
                 .color(k.c.text_muted)
                 .self_end(),
         );
-    }
-    if has_steps {
-        bubble = bubble.w_full();
     }
     bubble = bubble.child(content);
     let mut tools = None;
@@ -1585,7 +1530,7 @@ pub(super) fn optimistic_user_row(s: &State, m: &Value, k: &Kit) -> El {
 fn memory_receipt_pills(m: &Value, index: usize, bot: Option<&Value>, k: &Kit) -> Option<El> {
     let receipt = m.get("memory_receipt").filter(|v| v.is_object())?;
     // Use the same resolved speaker as the message header. A room is never a file owner.
-    let bot = bot.filter(|bot| super::bot_details::has_side_settings(bot))?;
+    let bot = bot.filter(|bot| super::bot_details::can_manage_chat(bot))?;
     let memory_updated = receipt["memory_updated"] == true;
     let shared_updated = receipt["shared_updated"] == true;
     let skills: Vec<&str> = receipt
@@ -1691,56 +1636,51 @@ pub(super) const HEAD_FACE: f32 = 20.0;
 /// The model's mark beside the name, before the font size.
 const HEAD_MARK: f32 = 16.0;
 
-/// The first line of a Bot's bubble: its small face, its name, the model it is set to, and while
-/// it works, the dots and what it is doing.
-pub(super) fn reply_head(
+/// Message identity stays with the speaker when a task changes model or delegates.
+fn reply_head(
     s: &State,
     (who, name): (Option<&Value>, &str),
     face: Option<El>,
-    stacked: bool,
-    working: Option<El>,
     run: Option<&Value>,
     k: &Kit,
 ) -> El {
     let model = who.and_then(|b| super::panels::reply_model(s, b, run));
     // Match both lines to the icon. A fractional line box can move the text
     // by one device pixel when a virtual row is measured again.
-    let identity = if stacked {
-        col().gap(1.0)
-    } else {
-        row().gap(6.0).center_y()
-    }
-    .min_w(0.0)
-    .shrink()
-    .child(
-        text(name)
-            .font(font(k, 12.0, 600.0).lh(line(k, HEAD_MARK)))
-            .color(k.c.text_base)
-            .max_lines(1)
-            .shrink(),
-    )
-    .children(model.map(|(source, name)| {
-        row()
-            .key("message-model")
-            .gap(4.0)
-            .center_y()
-            .min_w(0.0)
-            .child(
-                super::panels::providers::provider_mark_at(
-                    &source,
-                    k,
-                    crate::theme::line(k, HEAD_MARK),
+    let identity = row()
+        .gap(6.0)
+        .center_y()
+        .min_w(0.0)
+        .shrink()
+        .child(
+            text(name)
+                .font(font(k, 12.0, 600.0).lh(line(k, HEAD_MARK)))
+                .color(k.c.text_base)
+                .max_lines(1)
+                .shrink(),
+        )
+        .children(model.map(|(source, name)| {
+            row()
+                .key("message-model")
+                .gap(4.0)
+                .center_y()
+                .min_w(0.0)
+                .child(
+                    super::panels::providers::provider_mark_at(
+                        &source,
+                        k,
+                        crate::theme::line(k, HEAD_MARK),
+                    )
+                    .a11y_hidden(),
                 )
-                .a11y_hidden(),
-            )
-            .child(
-                text(name)
-                    .font(font(k, 12.0, 400.0).lh(line(k, HEAD_MARK)))
-                    .color(k.c.text_muted)
-                    .max_lines(1)
-                    .shrink(),
-            )
-    }));
+                .child(
+                    text(name)
+                        .font(font(k, 12.0, 400.0).lh(line(k, HEAD_MARK)))
+                        .color(k.c.text_muted)
+                        .max_lines(1)
+                        .shrink(),
+                )
+        }));
     row()
         .key("message-head")
         .gap(6.0)
@@ -1748,7 +1688,6 @@ pub(super) fn reply_head(
         .min_w(0.0)
         .children(face)
         .child(identity)
-        .children(working.map(|working| working.ml(4.0)))
 }
 
 /// A Bot's face by its words; pressed, the chat's own settings (a group's members and name).
@@ -2081,7 +2020,7 @@ fn unread_divider_row(s: &State) -> Option<usize> {
     let after = s.unread_divider_after?;
     let mut seen_earlier = false;
     for (i, m) in s.messages.iter().enumerate() {
-        if m["role"] == "changes" {
+        if process_only(m) {
             continue;
         }
         if let Some(id) = crate::model::message_entry_id(m)
@@ -3290,47 +3229,74 @@ fn secret_card(
         body.push(super::notice::danger(k, tr("此对话无权填写密钥。")));
         return;
     };
-    let key = format!("secret-{id}-{hash}");
-    let can_submit = s.ready && !s.busy && !s.edit(&key).text.trim().is_empty();
+    let inputs = std::rc::Rc::new(State::secret_inputs(action));
+    let complete = |s: &State, inputs: &[(String, String)]| {
+        !inputs.is_empty()
+            && inputs.iter().all(|(key, _)| {
+                s.edits
+                    .get(key)
+                    .is_some_and(|edit| !edit.text.trim().is_empty())
+            })
+    };
+    let can_submit = s.ready && !s.busy && complete(s, &inputs);
     let chat_view = s.chat_view;
-    let (submit_key, submit_id, submit_hash, submit_bot) =
-        (key.clone(), id.clone(), hash.clone(), bot.clone());
+    let (submit_inputs, submit_id, submit_hash, submit_bot) =
+        (inputs.clone(), id.clone(), hash.clone(), bot.clone());
     let submit = move |s: &mut State| {
         if !s.ready
             || s.busy
             || s.chat_view != chat_view
             || s.selected.as_deref() != Some(submit_bot.as_str())
             || chat_destination(s, &submit_bot) != Some(destination)
+            || !complete(s, &submit_inputs)
         {
             return;
         }
         // Keep the masked value while this exact question is pending. This allows a
         // manual retry after failure. Navigation or a changed reply clears it.
-        if let Some(edit) = s
-            .edits
-            .get(&submit_key)
-            .filter(|edit| !edit.text.trim().is_empty())
-        {
-            s.dispatch(Action::Answer {
-                id: submit_id.clone(),
-                payload_hash: submit_hash.clone(),
-                answer: "secret".into(),
-                secret: Some(edit.text.clone()),
-                skip: false,
-                bot: Some(submit_bot.clone()),
-            });
-        }
+        let (first, name) = &submit_inputs[0];
+        let secret = if name.is_empty() {
+            s.edits[first].text.clone()
+        } else {
+            let mut bytes = Vec::new();
+            let fields = submit_inputs
+                .iter()
+                .map(|(key, name)| (name, &s.edits[key].text));
+            serde::Serializer::collect_map(&mut serde_json::Serializer::new(&mut bytes), fields)
+                .expect("string fields serialize to JSON");
+            String::from_utf8(bytes).expect("JSON is UTF-8")
+        };
+        s.dispatch(Action::Answer {
+            id: submit_id.clone(),
+            payload_hash: submit_hash.clone(),
+            answer: "secret".into(),
+            secret: Some(secret),
+            skip: false,
+            bot: Some(submit_bot.clone()),
+        });
     };
-    let submit_input = submit.clone();
-    body.push(key_input(
-        s,
-        k,
-        &key,
-        question,
-        &fallback,
-        !s.ready || s.busy,
-        move |s, _| submit_input(s),
-    ));
+    for (key, name) in inputs.iter() {
+        let submit_input = submit.clone();
+        let (label, placeholder) = if name.is_empty() {
+            (question, fallback.as_str())
+        } else {
+            (name.as_str(), "")
+        };
+        let input = key_input(
+            s,
+            k,
+            key,
+            label,
+            placeholder,
+            !s.ready || s.busy,
+            move |s, _| submit_input(s),
+        );
+        body.push(if name.is_empty() {
+            input
+        } else {
+            super::field::field(k, name, false, input)
+        });
+    }
     let skip_id = id.clone();
     footer.push(ghost_off(
         format!("secret-skip-{id}"),
@@ -3346,7 +3312,9 @@ fn secret_card(
             {
                 return;
             }
-            s.edits.remove(&key);
+            for (key, _) in inputs.iter() {
+                s.edits.remove(key);
+            }
             s.dispatch(Action::Answer {
                 id: skip_id.clone(),
                 payload_hash: hash.clone(),

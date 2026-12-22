@@ -1050,35 +1050,84 @@ fn poll_refreshes_calendar_on_day_rollover_and_notion_only_when_not_searching() 
 }
 
 #[test]
-fn manual_notion_refresh_appends_fresh_once_and_caches_under_canonical_path() {
-    let mut s = State {
-        ready: true,
-        islands: vec![json!({"id": "no", "kind": "notion"})],
-        ..State::default()
-    };
-    super::island_dock::fixture_show(&mut s, "no");
-    let canonical = "/connector-widgets/notion?q=";
-    let fresh = "/connector-widgets/notion?q=&fresh=1";
-    s.panel_cache
-        .insert(canonical.into(), json!({"sections": []}));
-    s.connector_widgets.reading.clear();
-    s.actions.clear();
-
-    manual_refresh(&mut s, "notion");
-    assert!(
+fn manual_calendar_refresh_keeps_the_visible_week_and_expires_other_weeks_in_scope() {
+    let mut s = shared_calendars();
+    let path = calendar_path(&s, "calendar");
+    let other = calendar_week_path(&s, "calendar", 1);
+    let team = calendar_path(&s, "team-calendar");
+    let previous = json!({"events":[{"title":"Planning"}]});
+    for key in [&path, &other, &team] {
+        s.panel_cache.insert(key.clone(), previous.clone());
+    }
+    manual_refresh(&mut s, "calendar");
+    manual_refresh(&mut s, "calendar");
+    assert_eq!(s.panel_cache.get(&path), Some(&previous));
+    assert_eq!(s.panel_cache.get(&team), Some(&previous));
+    assert!(!s.panel_cache.contains_key(&other));
+    assert_eq!(
         s.actions
             .iter()
-            .any(|a| matches!(a, Action::ReadPanel(p) if p == fresh))
+            .filter(|a| matches!(a, Action::ReadPanel(p) if p == &path))
+            .count(),
+        1
     );
-    assert!(!s.connector_widgets.notion_fresh[0]);
+}
 
-    answer(
-        &mut s,
-        fresh.into(),
-        Ok(json!({"sections": [{"label": "私人", "pages": [{"title": "新页"}]}]})),
-    );
-    assert!(s.panel_cache.contains_key(canonical));
-    assert!(!s.panel_cache.contains_key(fresh));
+#[test]
+fn manual_notion_refresh_appends_fresh_once_and_caches_under_canonical_path() {
+    for (kind, canonical, search) in [
+        ("notion", "/connector-widgets/notion?q=", None),
+        (
+            "team-notion",
+            "/team/connector-widgets/notion?q=a%26b",
+            Some("a&b"),
+        ),
+    ] {
+        let mut s = State {
+            ready: true,
+            islands: vec![json!({"id": "no", "kind": kind})],
+            ..State::default()
+        };
+        super::island_dock::fixture_show(&mut s, "no");
+        let idx = slot(kind);
+        s.connector_widgets.searched[idx] = search.map(str::to_owned);
+        s.panel_cache
+            .insert(canonical.into(), json!({"sections": []}));
+        s.connector_widgets.reading.clear();
+        s.actions.clear();
+
+        let now = Instant::now();
+        s.connector_widgets.read_at[APP_NOTION][idx] = Some(now);
+        manual_refresh(&mut s, kind);
+        manual_refresh(&mut s, kind);
+        poll_one(&mut s, kind, now + NOTION_EVERY, true, true);
+        read(&mut s);
+        let fresh = format!("{canonical}&fresh=true");
+        assert_eq!(
+            s.actions
+                .iter()
+                .filter_map(|a| match a {
+                    Action::ReadPanel(p) if p.contains("/connector-widgets/notion") => Some(p),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            [&fresh]
+        );
+        assert!(s.connector_widgets.reading.contains(canonical));
+        assert_eq!(s.panel_cache.get(canonical), Some(&json!({"sections": []})));
+        let pages = json!({"sections": [{"label": "Private", "pages": [{"title": "New"}]}]});
+        answer(&mut s, fresh.clone(), Ok(pages.clone()));
+        assert!(!s.connector_widgets.reading.contains(canonical));
+        assert_eq!(s.panel_cache.get(canonical), Some(&pages));
+        assert!(!s.panel_cache.contains_key(&fresh));
+        manual_refresh(&mut s, kind);
+        answer(
+            &mut s,
+            fresh,
+            Ok(json!({"_connector_error": true, "status":403, "error":"Denied"})),
+        );
+        assert_eq!(s.panel_cache.get(canonical).unwrap()["status"], 403);
+    }
 }
 
 #[test]

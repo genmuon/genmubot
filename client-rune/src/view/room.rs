@@ -1,5 +1,4 @@
 //! The workbench's collaboration creation and member editor.
-use super::choice_group::{Choice, ChoiceGroup};
 use super::*;
 use rune_kit::{ButtonVariant, TextInput};
 
@@ -7,57 +6,14 @@ const FEWEST: usize = 2;
 const MOST: usize = 6;
 
 pub(super) use crate::model::COMMANDER;
-pub(super) const DEFAULT_MODE: &str = "auto";
-
-pub(super) const MODES: [(&str, &str, &str); 3] = [
-    ("auto", "智能协作", "按上下文自然接力，@ 成员可点名接手"),
-    (
-        "mentions_only",
-        "仅 @ 发言",
-        "仅被 @ 的成员回复，避免无关接力",
-    ),
-    ("round_robin", "依次发言", "成员按顺序各发言一轮"),
-];
-
-pub(super) fn normalize_mode(raw: Option<&str>) -> &'static str {
-    match raw {
-        Some("mentions_only") => "mentions_only",
-        Some("round_robin") => "round_robin",
-        Some(COMMANDER) => COMMANDER,
-        _ => DEFAULT_MODE,
-    }
-}
-
-pub(super) fn mode_label(mode: &str) -> &'static str {
-    MODES
-        .iter()
-        .find(|(id, _, _)| *id == mode)
-        .map_or("智能协作", |(_, label, _)| *label)
-}
-
-pub(super) fn mode_subtitle(mode: &str) -> &'static str {
-    MODES
-        .iter()
-        .find(|(id, _, _)| *id == mode)
-        .map_or("按上下文自然接力，@ 成员可点名接手", |(_, _, sub)| *sub)
-}
-
-fn mode_icon(mode: &str) -> &'static rune::Icon {
-    match mode {
-        "mentions_only" => &icons::BELL,
-        "round_robin" => &icons::REPEAT,
-        _ => &icons::SPARKLES,
-    }
-}
-
+#[derive(Default)]
 pub(crate) struct RoomDraft {
     id: Option<String>,
     original_name: String,
     original_members: Vec<String>,
-    original_mode: String,
+    needs_lead: bool,
     name: rune::TextEdit,
     members: Vec<String>,
-    mode: String,
     adding: bool,
     choosing_lead: bool,
 }
@@ -72,26 +28,10 @@ impl RoomDraft {
     }
 }
 
-impl Default for RoomDraft {
-    fn default() -> Self {
-        Self {
-            id: None,
-            original_name: String::new(),
-            original_members: Vec::new(),
-            original_mode: DEFAULT_MODE.to_owned(),
-            name: rune::TextEdit::default(),
-            members: Vec::new(),
-            mode: DEFAULT_MODE.to_owned(),
-            adding: false,
-            choosing_lead: false,
-        }
-    }
-}
-
-fn eligible(bot: &Value, mode: &str, existing: bool) -> bool {
+fn eligible(bot: &Value, existing: bool) -> bool {
     // The coordinator can schedule only local workbench members. A shared
     // company Bot lives on a different workbench even when listed here.
-    (mode != COMMANDER || !bot["team"].is_object())
+    !bot["team"].is_object()
         && (existing
             || (bot["id"].is_string()
                 && !bot["members"].is_array()
@@ -101,13 +41,9 @@ fn eligible(bot: &Value, mode: &str, existing: bool) -> bool {
 }
 
 pub(super) fn can_create(s: &State) -> bool {
-    enough_members(s, DEFAULT_MODE)
-}
-
-fn enough_members(s: &State, mode: &str) -> bool {
     s.bots
         .iter()
-        .filter(|bot| eligible(bot, mode, false))
+        .filter(|bot| eligible(bot, false))
         .take(FEWEST)
         .count()
         == FEWEST
@@ -131,11 +67,13 @@ pub(super) fn open(s: &mut State, id: Option<&str>) {
             .collect();
         room.name = rune::TextEdit::new(&room.original_name);
         room.members = room.original_members.clone();
-        let mode = normalize_mode(bot["room_mode"].as_str()).to_owned();
-        room.original_mode = mode.clone();
-        room.mode = mode;
-    } else if enough_members(s, COMMANDER) {
-        room.mode = COMMANDER.into();
+        room.needs_lead = bot["room_mode"] != COMMANDER;
+        room.choosing_lead = room.needs_lead
+            && room.members.len() >= FEWEST
+            && room
+                .members
+                .iter()
+                .all(|id| s.bots.iter().any(|b| b["id"] == *id && eligible(b, true)));
     }
     s.room = room;
     s.error = None;
@@ -173,7 +111,7 @@ pub(super) fn title(s: &State) -> &'static str {
 }
 
 fn members_frozen(s: &State) -> bool {
-    s.room.mode == COMMANDER
+    !s.room.needs_lead
         && s.room.id.as_ref().is_some_and(|id| {
             !s.bots.iter().any(|b| {
                 b["id"] == *id
@@ -186,18 +124,17 @@ fn request(s: &State) -> Option<Action> {
     let room = &s.room;
     let name = room.name.text.trim();
     let rename = name != room.original_name;
-    let reseat = room.members != room.original_members;
-    let mode_changed = room.mode != room.original_mode;
+    let reseat = room.needs_lead || room.members != room.original_members;
     if !s.ready
         || s.busy
         || !(FEWEST..=MOST).contains(&room.members.len())
         || (reseat && members_frozen(s))
-        || (room.id.is_some() && (name.is_empty() || !(rename || reseat || mode_changed)))
+        || (room.id.is_some() && (name.is_empty() || !(rename || reseat)))
         || name.chars().count() > 30
         || room.members.iter().any(|id| {
-            !s.bots.iter().any(|bot| {
-                bot["id"] == *id && eligible(bot, &room.mode, room.original_members.contains(id))
-            })
+            !s.bots
+                .iter()
+                .any(|bot| bot["id"] == *id && eligible(bot, room.original_members.contains(id)))
         })
     {
         return None;
@@ -208,8 +145,7 @@ fn request(s: &State) -> Option<Action> {
         members: room.members.clone(),
         rename,
         reseat,
-        mode: room.mode.clone(),
-        mode_changed,
+        upgrade: room.needs_lead,
     })
 }
 
@@ -217,12 +153,12 @@ fn save(s: &mut State) {
     if s.panel.as_deref() != Some("room") {
         return;
     }
-    if !s.room.is_new() && s.room.choosing_lead {
+    if !s.room.is_new() && !s.room.needs_lead && s.room.choosing_lead {
         s.room.choosing_lead = false;
         return;
     }
     if let Some(action) = request(s) {
-        if s.room.mode == COMMANDER && s.room.is_new() && !s.room.choosing_lead {
+        if (s.room.is_new() || s.room.needs_lead) && !s.room.choosing_lead {
             s.room.choosing_lead = true;
         } else {
             s.dispatch(action);
@@ -264,7 +200,6 @@ fn member_model_tag(s: &State, bot: &Value, k: &Kit, show: bool) -> Option<El> {
 pub(super) fn panel(s: &State, k: &Kit) -> El {
     let room = &s.room;
     let editing = room.id.is_some();
-    let commanding = room.mode == COMMANDER;
     let choosing = room.choosing_lead;
     let frozen = members_frozen(s);
     let full = room.members.len() >= MOST;
@@ -278,12 +213,12 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
             continue;
         };
         let selected = room.members.iter().any(|member| member == id);
-        if !selected && (choosing || frozen || !eligible(bot, &room.mode, false)) {
+        if !selected && (choosing || frozen || !eligible(bot, false)) {
             continue;
         }
         let name = bot["name"].as_str().unwrap_or("Bot");
         let member = id.to_owned();
-        let leader = commanding && room.members.first() == Some(&member);
+        let leader = (!room.needs_lead || choosing) && room.members.first() == Some(&member);
         if choosing {
             list.push(
                 super::list_row::pressable(k, leader)
@@ -321,7 +256,6 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
             continue;
         }
         if !editing {
-            // Creation mode: entire row is pressable with hover & focus ring (no empty button wrapper).
             let disabled = s.busy || (!selected && full);
             list.push(
                 super::list_row::pressable(k, selected)
@@ -456,36 +390,6 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
     let missing_name = editing && room.name.text.trim().is_empty();
     let mut fields = col().gap(8.0);
     if !choosing {
-        if !editing {
-            fields = fields.child(
-                ChoiceGroup::new("room-kind", tr("协作"))
-                    .fit_row()
-                    .disabled(s.busy)
-                    .choice(
-                        Choice::new("room-commander", tr("指挥官"), commanding, |s| {
-                            s.room.members.retain(|id| {
-                                s.bots
-                                    .iter()
-                                    .any(|b| b["id"] == *id && eligible(b, COMMANDER, false))
-                            });
-                            s.room.mode = COMMANDER.into();
-                        })
-                        .disabled(!enough_members(s, COMMANDER)),
-                    )
-                    .choice(Choice::new(
-                        "room-discussion",
-                        tr("自由讨论"),
-                        !commanding,
-                        |s| {
-                            if s.room.mode == COMMANDER {
-                                s.room.mode = DEFAULT_MODE.into();
-                            }
-                        },
-                    ))
-                    .build(k)
-                    .self_start(),
-            );
-        }
         fields = fields.child(
             col()
                 .gap(6.0)
@@ -530,48 +434,6 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
                         .wrap_anywhere()
                 })),
         );
-        if !commanding {
-            const STRIP: &str = "room-mode";
-            let pane_w = super::island_dock::window_width(s).min(420.0);
-            let iconic = pane_w < 240.0 + (s.font_size - 14.0).max(0.0) * 10.0;
-            fields = fields.child(
-                col()
-                    .gap(6.0)
-                    .child(
-                        text(tr("发言模式"))
-                            .font(font(k, 13.0, 500.0))
-                            .color(k.c.text_base),
-                    )
-                    .child(
-                        super::tabs::choices(k, STRIP, "发言模式")
-                            .self_start()
-                            .children(MODES.iter().map(|&(value, label, _)| {
-                                let selected = room.mode == value;
-                                super::tabs::named(
-                                    s,
-                                    k,
-                                    STRIP,
-                                    &format!("room-mode-{value}"),
-                                    &tr(label),
-                                    mode_icon(value),
-                                    iconic,
-                                    selected,
-                                    s.busy,
-                                    move |s| {
-                                        s.room.mode = value.to_owned();
-                                    },
-                                )
-                            })),
-                    )
-                    .child(
-                        text(tr(mode_subtitle(&room.mode)))
-                            .key("room-mode-hint")
-                            .font(font(k, 12.0, 400.0))
-                            .color(k.c.text_muted)
-                            .wrap_anywhere(),
-                    ),
-            );
-        }
         let mut header_end = row().center_y().gap(8.0).child(
             text(if room.members.len() < FEWEST {
                 genmubot_client_core::i18n::t(
@@ -748,17 +610,17 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
                     },
                 ))
                 .child(
-                    crate::theme::Button::new(tr(if editing && choosing {
+                    crate::theme::Button::new(tr(if !choosing && (!editing || room.needs_lead) {
+                        "下一步"
+                    } else if editing && choosing && !room.needs_lead {
                         "确定"
                     } else if editing {
                         "保存"
-                    } else if commanding && !choosing {
-                        "下一步"
                     } else {
                         "创建协作"
                     }))
                     .variant(ButtonVariant::Submit)
-                    .disabled(if editing && choosing {
+                    .disabled(if editing && choosing && !room.needs_lead {
                         s.busy
                     } else {
                         request(s).is_none()

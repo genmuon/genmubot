@@ -37,8 +37,11 @@ fn state() -> State {
 #[test]
 fn memory_skills_are_read_and_imported_only_for_the_bot_being_edited() {
     use crate::view::market::sheet;
-    for width in [390., 850.] {
+    for (width, team) in [(390., false), (850., false), (390., true), (850., true)] {
         let mut s = state();
+        if team {
+            s.bots[0]["team"] = json!({"role":"admin"});
+        }
         select_tab(&mut s, Tab::Memory);
         let path = sheet::bot_skills_path("bot");
         assert!(
@@ -59,6 +62,11 @@ fn memory_skills_are_read_and_imported_only_for_the_bot_being_edited() {
         rt.frame(0.);
         assert!(rt.find("skill-open-bots/bot/skills/email.md").is_some());
         assert!(rt.find("skill-open-bots/other/skills/email.md").is_none());
+        assert!(rt.find("skill-toggle-bots/bot/skills/email.md").is_some());
+        assert_eq!(
+            rt.find("skill-share-bots/bot/skills/email.md").is_some(),
+            !team
+        );
         let url = "https://github.com/example/example/blob/main/SKILL.md";
         rt.update(|s, _| {
             s.edits
@@ -317,45 +325,30 @@ fn phone_details_start_on_page_list_and_open_daily_capabilities_without_develope
     assert_eq!(rt.state.space_shown().as_deref(), Some("bots/bot/memory"));
 }
 #[test]
-fn special_cat_profile_allows_name_and_angle_only_but_no_admin_actions() {
+fn help_keeps_its_existing_identity_but_never_opens_a_bot_profile() {
     let mut s = state();
     s.bots[0] = json!({
         "id":"bot","name":"小灰","avatar_shape":"shape_13","avatar_angle":-20,
         "special":"cat","main":false,"hidden":true,
         "can_change_provider":true
     });
-    s.panel_cache
-        .insert("/bots/bot/telegram".into(), json!({"telegram":null}));
-    s.bot_details.tab = None;
-    let mut rt = Runtime::new(s, view, (820.0, 1200.0), Env::new(false, 1.0));
-    rt.frame(0.0);
-    for absent in ["bot-tab-memory", "bot-tab-access", "bot-tab-routines"] {
-        assert!(rt.find(absent).is_none(), "unexpected {absent}");
+    let original = s.bots[0].clone();
+    // An earlier snapshot may already have had this Bot's settings open.
+    assert!(sync_side_bot(&mut s));
+    assert!(s.panel.is_none());
+    for width in [390., 1180.] {
+        open(&mut s, "bot", width);
+        assert!(s.panel.is_none());
+        assert!(!showing(&s));
+        assert!(can_manage_chat(&s.bots[0]));
+        assert!(!has_side_settings(&s.bots[0]));
     }
-    tap(&mut rt, "bot-tab-profile");
-    rt.update(|s, _| s.bot_details.tab = Some(Tab::Access));
-    rt.frame(0.0);
-    for absent in ["telegram-connect", "bot-details-delete", "bot-details-main"] {
-        assert!(rt.find(absent).is_none(), "unexpected {absent}");
-    }
-    assert!(rt.find("bot-name-edit").is_some());
-    assert!(rt.find("bot-details-restore").is_some());
-    tap(&mut rt, "bot-avatar-edit");
-    assert!(rt.find("bot-avatar-emoji-picker").is_none());
-    assert!(rt.find("bot-avatar-input").is_none());
-    assert!(rt.find("bot-avatar-shape_05").is_none());
-    assert!(rt.find("bot-avatar-body-color").is_none());
-    tap(&mut rt, "bot-avatar-angle");
-    rt.key(rune::KeyEvent {
-        key: rune::Key::Right,
-        mods: rune::Mods::default(),
-    });
-    rt.frame(0.0);
-    tap(&mut rt, "bot-avatar-save");
-    assert!(rt.state.actions.iter().any(|action| matches!(
-        action,
-        Action::SaveBot { id, body } if id == "bot" && *body == json!({"avatar_angle":5})
-    )));
+    assert_eq!(s.bots[0], original);
+    assert!(
+        !s.actions
+            .iter()
+            .any(|a| matches!(a, Action::SaveBot { .. }))
+    );
 }
 
 #[test]

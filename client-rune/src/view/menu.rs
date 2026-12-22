@@ -76,6 +76,12 @@ impl<S: 'static> Menu<S> {
         self
     }
 
+    /// A form selector uses the same height for its trigger and choices.
+    pub(crate) fn select_rows(mut self) -> Self {
+        self.row = 32.0;
+        self
+    }
+
     pub(super) fn compact(mut self) -> Self {
         self.row = 24.0;
         self.gap = 0.0;

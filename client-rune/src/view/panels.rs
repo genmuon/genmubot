@@ -26,7 +26,7 @@ pub(crate) use extras::{
 };
 use extras::{about, composer_tools};
 pub(super) use extras::{begin as begin_reply_models, model_anchor, model_menu, reply_model};
-pub(super) use extras::{composer_speed, composer_speed_menu, model_chips};
+pub(super) use extras::{composer_speed, model_chips};
 pub use extras::{heading, heading_with};
 use general::general;
 pub(crate) use providers::provider_mark;
@@ -160,7 +160,7 @@ pub(super) fn overlays(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
             .into_iter()
             .chain(
                 (!super::island_dock::detached(s, super::island_dock::BOT))
-                    .then(|| super::bot_pulls::peek(s, k))
+                    .then(|| super::bot_intro::peek(s, k, view[1]))
                     .flatten(),
             )
             .chain(
@@ -700,6 +700,7 @@ pub(crate) fn owned_team_rows(
         // Touch and keyboard never see the tooltip, so a greyed Connect says why in the row too.
         let status = (!online && !deleting).then(|| {
             text(tr(owned_team_server_status(team)))
+                .wrap()
                 .font(crate::theme::font(k, 12.0, 400.0))
                 .color(k.c.text_muted)
         });
@@ -736,8 +737,13 @@ pub(crate) fn owned_team_rows(
                 .center_y()
                 .gap(8.0)
                 .padding(8.0)
-                .child(super::copy(name, k).grow(1.0).min_w(0.0))
-                .children(status)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .child(super::copy(name, k).max_lines(1).help(name.to_owned()))
+                        .children(status),
+                )
                 .children(action),
         );
     }
@@ -947,7 +953,7 @@ pub fn open(s: &mut State, panel: &str, path: Option<&str>) {
     }
     s.with_hooks(|h, s| h.navigation().team_cards_put_away(s));
     choose_owned_team_settings(s, None);
-    super::bot_pulls::dismiss(s);
+    super::bot_intro::dismiss(s);
     super::popout::show(s, panel);
     // What went wrong on the last page is not this one's to show.
     s.error = None;
@@ -1413,7 +1419,10 @@ fn settings_nav(s: &State, current: &str, k: &Kit, mobile: bool) -> El {
                 if mobile { MOBILE_ROW } else { 32.0 },
             )
             .role("button"),
-            move |s, _| open(s, page, path),
+            move |s, _| {
+                let selected = (page == "providers").then(|| s.providers_page());
+                open(s, page, selected.as_deref().or(path));
+            },
         ));
     }
     if mobile {

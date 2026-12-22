@@ -146,33 +146,15 @@ fn propose(a: &App, turn: &str, proposal: &Value) {
 }
 
 #[tokio::test]
-async fn repeated_completion_wakes_the_next_speaker_only_once() {
-    let (a, _dir, _) = fixture().await;
-    let room = create_room(&a, MODE_ROUND_ROBIN).await;
-    let first = request(&a, &room, "Review these changes").await;
+async fn repeated_completion_cannot_start_an_unconfirmed_plan() {
+    let (a, _dir, room) = fixture().await;
+    let first = request(&a, &room, "@a Review these changes").await;
     input(&a, &first);
+    propose(&a, &first, &plan());
     for _ in 0..2 {
-        crate::settle_turn(
-            &a,
-            &first,
-            "b",
-            "codex",
-            Ok(()),
-            false,
-            tokio::spawn(async { Ok(()) }),
-        )
-        .await;
-        let next = queued(&a, &room, "a");
-        assert_eq!(active(&a.db(), &room).unwrap(), [next.as_str()]);
-        let queue: String = a
-            .db()
-            .query_row(
-                "SELECT queue FROM room_runs WHERE task_id=?1",
-                [&next],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(queue, "c,d");
+        assert!(pass(&a, &mut a.db(), &first).is_empty());
+        assert!(active(&a.db(), &room).unwrap().is_empty());
+        assert_eq!(board(&a, &room)["phase"], "proposed");
     }
 }
 
@@ -272,27 +254,6 @@ async fn only_the_commander_can_speak_and_only_the_user_can_start_and_approve() 
         .unwrap();
     assert!(!still_unread);
 
-    // Compare the same request, participants and three worker results. Count
-    // actual room context bytes, not estimated tokens or provider billing.
-    let classic = create_room(&a, MODE_ROUND_ROBIN).await;
-    let first = request(&a, &classic, &content).await;
-    let mut before = input(&a, &first).len();
-    finish(
-        &a,
-        &first,
-        "Please implement, document and test CSV export.",
-    );
-    for (member, reply) in [
-        ("a", "api-ready"),
-        ("c", "docs-ready @a @b"),
-        ("d", "qa-ready"),
-    ] {
-        let turn = queued(&a, &classic, member);
-        before += input(&a, &turn).len();
-        finish(&a, &turn, reply);
-    }
-    let after =
-        planning.len() + api_prompt.len() + docs_prompt.len() + qa_prompt.len() + report.len();
     let replies = |id: &str| -> i64 {
         a.db()
             .query_row(
@@ -303,13 +264,7 @@ async fn only_the_commander_can_speak_and_only_the_user_can_start_and_approve() 
             )
             .unwrap()
     };
-    println!(
-        "Room input bytes {before} -> {after}, visible outputs {} -> {}",
-        replies(&classic),
-        replies(&room)
-    );
-    assert!(after < before);
-    assert_eq!((replies(&classic), replies(&room)), (4, 2));
+    assert_eq!(replies(&room), 2);
 }
 
 async fn started(a: &App, room: &str) -> (Value, String, String) {
@@ -576,30 +531,12 @@ async fn revisions_invalidate_old_approval_and_cannot_be_bypassed_through_room_c
     input(&a, &lead);
     propose(&a, &lead, &plan());
     let first = board(&a, &room);
-    assert!(set_mode(
-        State(a.clone()),
-        Path(room.clone()),
-        Json(RoomModeRequest {
-            mode: MODE_AUTO.into()
-        })
-    )
-    .await
-    .is_err());
     assert!(set_members(
         State(a.clone()),
         Path(room.clone()),
         Json(Seats {
+            commander: None,
             members: vec!["a".into(), "c".into()]
-        })
-    )
-    .await
-    .is_err());
-    assert!(summarize(
-        State(a.clone()),
-        Path(room.clone()),
-        Json(SummarizeRequest {
-            target: Some("chat".into()),
-            bot_id: Some("a".into())
         })
     )
     .await
@@ -688,6 +625,7 @@ async fn commander_can_change_when_idle_or_done_and_uses_read_only_lookup_tools(
         State(a.clone()),
         Path(room.clone()),
         Json(Seats {
+            commander: None,
             members: vec!["a".into(), "b".into(), "c".into()],
         }),
     )
@@ -751,69 +689,56 @@ async fn commander_can_change_when_idle_or_done_and_uses_read_only_lookup_tools(
 async fn compare_worker_briefs() {
     for history in [0, 100] {
         let (a, _dir, room) = fixture().await;
-        let classic = create_room(&a, MODE_ROUND_ROBIN).await;
+        let id = &room;
         let content = "Implement UTF-8 output";
-        let mut turns = Vec::new();
-        for id in [&classic, &room] {
-            {
-                let mut c = a.db();
-                for n in 0..history {
-                    let line = format!(
-                        "Earlier message {n} {}",
-                        "unrelated background. ".repeat(12)
-                    );
-                    let message = bot_workbench::enqueue(
-                        &a,
-                        &mut c,
-                        id,
-                        &format!("old-{n}"),
-                        &line,
-                        &line,
-                        "user",
-                    )
-                    .unwrap();
-                    c.execute(
-                        "UPDATE tasks SET status='completed' WHERE id=?1",
-                        [task_for(&c, &message)],
-                    )
-                    .unwrap();
-                }
+
+        {
+            let mut c = a.db();
+            for n in 0..history {
+                let line = format!(
+                    "Earlier message {n} {}",
+                    "unrelated background. ".repeat(12)
+                );
+                let message = bot_workbench::enqueue(
+                    &a,
+                    &mut c,
+                    id,
+                    &format!("old-{n}"),
+                    &line,
+                    &line,
+                    "user",
+                )
+                .unwrap();
+                c.execute(
+                    "UPDATE tasks SET status='completed' WHERE id=?1",
+                    [task_for(&c, &message)],
+                )
+                .unwrap();
             }
-            let lead = request(&a, id, content).await;
-            input(&a, &lead);
-            if id == classic.as_str() {
-                finish(&a, &lead, "Please implement, document and test CSV export.");
-            } else {
-                propose(&a, &lead, &plan());
-                let _ = action(&a, id, &board(&a, id), "start").await.unwrap();
-            }
-            turns.push(queued(&a, id, "a"));
         }
-        // Keep each turn queued. The same reader sees identical input for each
-        // sample. Measure construction only, excluding dispatch and provider I/O.
+        let lead = request(&a, id, content).await;
+        input(&a, &lead);
+        propose(&a, &lead, &plan());
+        let _ = action(&a, id, &board(&a, id), "start").await.unwrap();
+        let worker = queued(&a, id, "a");
         let c = a.db();
-        let read = |i: usize| brief(&a, &c, &turns[i]).unwrap().unwrap();
-        let baseline = read(0);
-        let scoped = read(1);
-        assert_eq!(baseline.contains("Earlier message"), history > 0);
-        assert!(!scoped.contains("Earlier message"));
-        assert!(baseline.contains(content) && scoped.contains(content));
-        let mut samples = [Vec::new(), Vec::new()];
+        let read = || brief(&a, &c, &worker).unwrap().unwrap();
+        let scoped = read();
+        assert!(!scoped.contains("Earlier message") && scoped.contains(content));
+        let mut samples = Vec::new();
         for i in 0..110 {
-            for j in [i % 2, 1 - i % 2] {
-                let start = std::time::Instant::now();
-                let _ = std::hint::black_box(read(j));
-                if i >= 10 {
-                    samples[j].push(start.elapsed());
-                }
+            let start = std::time::Instant::now();
+            std::hint::black_box(read());
+            if i >= 10 {
+                samples.push(start.elapsed());
             }
         }
-        for sample in &mut samples {
-            sample.sort_unstable();
-        }
+        samples.sort_unstable();
         println!(
-            "history={history} samples=100 worker room brief (round-robin -> commander), bytes {} -> {}, median {:?} -> {:?}, p95 {:?} -> {:?}",
-            baseline.len(), scoped.len(), samples[0][49], samples[1][49], samples[0][94], samples[1][94]
+            "history={history} samples=100 worker brief bytes {} median {:?} p95 {:?}",
+            scoped.len(),
+            samples[49],
+            samples[94]
         );
     }
 }

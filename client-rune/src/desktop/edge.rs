@@ -152,10 +152,7 @@ struct Shown {
     error: Option<String>,
     days: u32,
     unit: crate::model::UsageUnit,
-    breakdown: crate::model::UsageBreakdown,
-    tokens_open: bool,
     today_open: bool,
-    active_bar: Option<usize>,
     wide: bool,
     export_busy: bool,
     storage: Option<StoragePage>,
@@ -540,10 +537,7 @@ impl Bar {
                 error: None,
                 days: state.usage.days,
                 unit: state.usage.unit,
-                breakdown: state.usage.breakdown,
-                tokens_open: state.usage.tokens_open,
                 today_open: state.usage.today_open,
-                active_bar: state.usage.active_bar,
                 wide: state.usage.wide,
                 export_busy: state.usage.export_busy,
                 storage: storage_page(state),
@@ -621,10 +615,7 @@ impl Bar {
                     view.usage.error = shown.error;
                     view.usage.days = shown.days;
                     view.usage.unit = shown.unit;
-                    view.usage.breakdown = shown.breakdown;
-                    view.usage.tokens_open = shown.tokens_open;
                     view.usage.today_open = shown.today_open;
-                    view.usage.active_bar = shown.active_bar;
                     view.usage.wide = shown.wide;
                     view.usage.export_busy = shown.export_busy;
                     apply_storage(view, shown.storage);
