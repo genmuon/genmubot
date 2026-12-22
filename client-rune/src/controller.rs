@@ -6239,6 +6239,10 @@ pub(crate) fn apply_room_saved(state: &mut State, session: u32, room: Value) -> 
     }
     let mut changed = present;
     if state.panel.as_deref() == Some("room") {
+        if present && state.room.is_new() {
+            state.collaboration_filter = None;
+            state.folded_groups.remove("room-recent");
+        }
         state.room = Default::default();
         state.panel = None;
         if present && state.selected.as_deref() != Some(&id) {
@@ -6733,7 +6737,9 @@ fn reset_business_state(state: &mut State) {
     state.chat_model_reads.clear();
     state.company_conversation_model = Value::Null;
     state.room = Default::default();
-    state.reset_collaboration();
+    state.collaboration_ui = Default::default();
+    state.collaboration_filter = None;
+    state.hidden_rooms_open = false;
     state.repositories = Default::default();
     state.island_dock = Default::default();
     state.replies = Default::default();
@@ -6907,14 +6913,7 @@ pub(crate) fn apply_shared_preferences(state: &mut State, value: &Value) {
         state.island_dock.panel = crate::view::island_dock::PanelBox::restore(&value["dockPanel"]);
     }
     if let Some(order) = value.get("islandOrder") {
-        state.island_dock.order = order
-            .as_list()
-            .iter()
-            .filter_map(Value::as_str)
-            .filter(|id| !id.is_empty() && id.len() <= 200)
-            .take(160)
-            .map(str::to_owned)
-            .collect();
+        state.island_dock.restore_order(order);
     }
     if let Some(value) = value.get("theme") {
         state.dark = value == "dark";

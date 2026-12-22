@@ -1300,7 +1300,6 @@ pub struct State {
     pub(crate) menu_over: Option<String>,
     pub(crate) room: crate::view::room::RoomDraft,
     pub(crate) collaboration_ui: crate::view::coordination::Ui,
-    pub(crate) collaboration_list: bool,
     pub(crate) collaboration_filter: Option<TextEdit>,
     pub(crate) model_history: Vec<crate::composition::models::RecentModel>,
     pub(crate) model_menu: crate::view::panels::ModelMenuState,
@@ -1348,6 +1347,7 @@ pub struct State {
     pub(crate) update_notice: Option<UpdateNotice>,
     pub(crate) dismissed_update: Option<UpdateNotice>,
     pub(crate) hidden_bots_open: bool,
+    pub(crate) hidden_rooms_open: bool,
     /// How much of the update package has arrived, 0–100.
     pub(crate) update_percent: u8,
     pub(crate) update_command: Option<UpdateCommand>,
@@ -1678,7 +1678,6 @@ impl Default for State {
             menu_over: None,
             room: Default::default(),
             collaboration_ui: Default::default(),
-            collaboration_list: false,
             collaboration_filter: None,
             model_history: Vec::new(),
             model_menu: Default::default(),
@@ -1717,6 +1716,7 @@ impl Default for State {
             update_notice: None,
             dismissed_update: None,
             hidden_bots_open: false,
+            hidden_rooms_open: false,
             update_percent: 0,
             release_notes: None,
             update_command: None,
@@ -2750,13 +2750,11 @@ impl State {
         self.long_send.contains_key(&self.draft_key())
     }
     pub(crate) fn collaborating(&self) -> bool {
-        self.selected
-            .as_deref()
-            .map_or(self.collaboration_list, |id| {
-                self.bots
-                    .iter()
-                    .any(|bot| bot["id"] == id && bot["room_mode"] == COMMANDER)
-            })
+        self.selected.as_deref().is_some_and(|id| {
+            self.bots
+                .iter()
+                .any(|bot| bot["id"] == id && bot["room_mode"] == COMMANDER)
+        })
     }
 
     pub(crate) fn is_room_selected(&self) -> bool {
@@ -3316,14 +3314,8 @@ impl State {
             .is_some_and(|vb| vb["active"] == true)
     }
 
-    pub(crate) fn reset_collaboration(&mut self) {
-        self.collaboration_ui = Default::default();
-        self.collaboration_list = false;
-        self.collaboration_filter = None;
-    }
-
     fn reset_active_chat(&mut self, clear_threads: bool) {
-        self.reset_collaboration();
+        self.collaboration_ui = Default::default();
         self.composer_drag_scroll.reset();
         self.clear_messages();
         self.reactions.clear();

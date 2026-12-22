@@ -410,6 +410,15 @@ pub(super) fn menu_pane(s: &State) -> Option<&str> {
         Some(connector_widget::MENU | connector_widget::TEAM_MENU) => {
             connector_widget::menu_widget(s)
         }
+        Some("bot-menu")
+            if s.bot_menu.bot.as_deref().is_some_and(|id| {
+                s.bots
+                    .iter()
+                    .any(|b| b["id"] == id && sidebar::listed_room(b))
+            }) =>
+        {
+            Some(island_dock::COLLAB)
+        }
         Some("bot-menu" | "bot-add") => Some(island_dock::BOT),
         Some(space::ADD | space::CRUMBS | space::MENU) => Some(space::BOOKMARK),
         Some(mail::FOLDERS_MENU) => s.mail.current.as_deref(),

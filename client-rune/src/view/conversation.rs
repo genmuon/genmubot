@@ -330,7 +330,7 @@ fn chat_tools(
         .children(narrow.then(|| {
             round_icon_button(
                 "back-bots",
-                tr(if collaborating {
+                tr(if room {
                     "返回群聊列表"
                 } else {
                     "返回 Bot 列表"
@@ -340,7 +340,9 @@ fn chat_tools(
                 k,
                 move |s| {
                     s.deselect_bot();
-                    s.collaboration_list = collaborating;
+                    if room {
+                        island_dock::show(s, island_dock::COLLAB);
+                    }
                 },
             )
         }))
@@ -383,19 +385,6 @@ pub(super) fn chat(
 ) -> El {
     let settings_width = width * crate::theme::zoom(s);
     let Some(bot_id) = s.selected.as_deref() else {
-        if s.collaboration_list {
-            return col()
-                .key("collab-welcome")
-                .h_full()
-                .center()
-                .child(button_off(
-                    "collab-create",
-                    tr("新建群聊"),
-                    k,
-                    !super::room::can_create(s) || !s.ready || s.busy,
-                    |s| super::room::open(s, None),
-                ));
-        }
         let mut welcome = col()
             .w_full()
             .max_w(280.0)
@@ -449,7 +438,7 @@ pub(super) fn chat(
     let content_width = available - 20.0; // 10pt workbench inset or gap on either side.
     let pad_right = if narrow { 16.0 } else { 20.0 };
     let gutter = super::timeline::owner_gutter(s);
-    let shortcuts = !collaborating && !narrow && s.island_dock.collapsed;
+    let shortcuts = !narrow && s.island_dock.collapsed;
     let beside = content_width - 2.0 * pad_right - gutter - island_dock::OWNER_WIDTH;
     let stack = shortcuts && beside < super::MIN_CHAT_WIDTH;
     let bottom = if stack {
@@ -457,7 +446,7 @@ pub(super) fn chat(
     } else {
         0.0
     };
-    let pad_left = if narrow || collaborating {
+    let pad_left = if narrow {
         pad_right
     } else {
         let reserved = if shortcuts && !stack {

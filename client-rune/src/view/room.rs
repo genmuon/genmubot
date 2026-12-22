@@ -63,6 +63,10 @@ pub(crate) struct RoomDraft {
 }
 
 impl RoomDraft {
+    pub(crate) fn is_new(&self) -> bool {
+        self.id.is_none()
+    }
+
     pub(crate) fn has_active_preedit(&self) -> bool {
         self.name.preedit().is_some()
     }
@@ -156,7 +160,7 @@ pub(super) fn title(s: &State) -> &'static str {
     } else if s.room.id.is_some() {
         "成员和名称"
     } else {
-        "新建群聊"
+        "创建协作"
     }
 }
 
@@ -205,7 +209,7 @@ fn save(s: &mut State) {
     if s.panel.as_deref() == Some("room")
         && let Some(action) = request(s)
     {
-        if s.room.mode == COMMANDER && s.room.id.is_none() && !s.room.choosing_lead {
+        if s.room.mode == COMMANDER && s.room.is_new() && !s.room.choosing_lead {
             s.room.choosing_lead = true;
         } else {
             s.dispatch(action);
@@ -469,14 +473,12 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
                 .w_full()
                 .center_y()
                 .flex_wrap()
+                .justify_between()
                 .gap(8.0)
                 .child(
                     text(tr("群成员"))
                         .font(font(k, 13.0, 500.0))
-                        .color(k.c.text_base)
-                        .min_w(0.0)
-                        .wrap_anywhere()
-                        .grow(1.0),
+                        .color(k.c.text_base),
                 )
                 .child(
                     text(if room.members.len() < FEWEST {
@@ -610,12 +612,10 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
                 .child(
                     crate::theme::Button::new(tr(if editing {
                         "保存"
-                    } else if choosing {
-                        "创建群聊"
-                    } else if commanding {
+                    } else if commanding && !choosing {
                         "下一步"
                     } else {
-                        "创建"
+                        "创建协作"
                     }))
                     .variant(ButtonVariant::Submit)
                     .disabled(request(s).is_none())

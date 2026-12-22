@@ -96,6 +96,8 @@ async fn the_cat_finds_what_a_question_is_about() {
         ("en", "remote screen", "远程屏幕", "Take control"),
         ("en", "developer mode", "开发者模式", "GitHub"),
         ("en", "group chat", "群聊", "@"),
+        ("zh", "协作列表", "群聊", "点群名"),
+        ("en", "Collaborations", "群聊", "「Create collaboration」"),
         (
             "en",
             "widgets",
@@ -104,7 +106,7 @@ async fn the_cat_finds_what_a_question_is_about() {
         ),
         ("ja", "定期タスク", "定时任务（按时自动做事）", "定期タスク"),
         ("ja", "リモート画面", "远程屏幕", "リモート画面"),
-        ("ja", "グループチャット", "群聊", "「グループを作成」"),
+        ("ja", "グループチャット", "群聊", "「共同作業を作成」"),
         ("ja", "承認", "等你批准、提问与密钥安全", "承認"),
         ("ja", "ダークモード", "设置、外观、数据与更新", "ダーク"),
     ] {

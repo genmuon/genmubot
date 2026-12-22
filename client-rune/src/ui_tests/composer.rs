@@ -208,7 +208,8 @@ fn one_group_entry_defaults_to_a_commander_at_both_widths() {
         s.selected = None;
         let mut rt = runtime(s, size);
         rt.tap_key("new-bot");
-        assert!(rt.no("bot-collaboration"));
+        rt.hidden(&["bot-collaboration", "settings-modal", "modal-shade"]);
+        rt.shown(&["bot-add-new", "bot-add-room"]);
         rt.tap_key("bot-add-room");
         assert!(rt.has("room-commander") && rt.has("room-discussion"));
         assert!(rt.no("room-mode-auto"));
@@ -283,7 +284,21 @@ fn commander_room_has_one_recipient_and_no_round_robin_or_peer_model_switches() 
     s.pending_computer_moves.clear();
     s.bots[2]["coordination"]["phase"] = json!("planning");
     let mut rt = runtime(s, (1180., 800.));
-    assert!(rt.has("room-list") && rt.has("commander-recipient"));
+    rt.shown(&[
+        "new-bot",
+        "island-bookmark-collaboration",
+        "commander-recipient",
+    ]);
+    rt.hidden(&["room-list", "bot-team"]);
+    rt.tap_key("island-bookmark-collaboration");
+    rt.shown(&[
+        "room-list",
+        "rooms-search",
+        "rooms-new",
+        "rooms-minimize",
+        "bot-team",
+        "new-bot",
+    ]);
     rt.hidden(&[
         "room-mode-pill",
         "room-summarize-btn",
@@ -297,41 +312,105 @@ fn commander_room_has_one_recipient_and_no_round_robin_or_peer_model_switches() 
         "room-mode-auto",
         "room-discussion",
     ]);
-    rt.clicks(&["room-close", "rooms-close"]);
-    assert!(rt.no("room-list") && rt.has("new-bot"));
-
-    rt.tap_key("bot-team");
-    assert!(rt.has("room-list") && rt.has("commander-recipient"));
+    rt.clicks(&["room-close", "rooms-minimize"]);
+    rt.hidden(&["room-list", "bot-team"]);
+    rt.shown(&[
+        "new-bot",
+        "island-bookmark-collaboration",
+        "commander-recipient",
+    ]);
+    rt.clicks(&["island-bookmark-collaboration", "bot-team"]);
+    rt.shown(&["room-list", "commander-recipient", "new-bot"]);
 
     let mut s = commander_room();
     s.selected = None;
     let mut rt = runtime(s, (390., 844.));
+    rt.hidden(&["room-list", "bot-team"]);
+    rt.tap_key("tab-widgets");
+    rt.shown(&["island-bookmark-collaboration", "room-list", "bot-team"]);
     rt.tap_key("bot-team");
     assert!(rt.has("commander-recipient") && rt.no("room-list"));
     rt.tap_key("back-bots");
     assert!(rt.has("room-list") && rt.no("commander-recipient"));
     rt.tap_key("rooms-new");
     assert!(rt.has("room-discussion") && rt.no("room-mode-auto"));
-    rt.clicks(&["room-close", "rooms-close"]);
+    rt.clicks(&["room-close", "tab-bots"]);
     assert!(rt.no("room-list") && rt.has("new-bot"));
 }
 
 #[test]
-fn existing_discussions_open_from_the_bot_list_without_a_commander_room() {
+fn collaboration_widget_filters_and_reports_news_separately_from_bots() {
+    let mut s = commander_room();
+    s.selected = None;
+    s.bots[2]["coordination"]["title"] = json!("Launch plan");
+    s.bots[2]["unread"] = json!(true);
+    s.bots
+        .push(json!({"id":"project","name":"Project","members":["alpha","beta"]}));
+    let mut rt = runtime(s, (1180., 800.));
+    rt.shown(&["island-badge-collaboration", "bot-alpha"]);
+    assert!(super::sidebar::news_dot(&rt.state, &crate::theme::kit(false)).is_none());
+    rt.clicks(&["island-bookmark-collaboration", "rooms-search"]);
+    rt.shown(&["room-filter", "bot-team", "bot-project"]);
+    rt.tap_key("room-filter");
+    key_press(&mut rt, Key::Text("launch".into()));
+    rt.shown(&["bot-team", "bot-alpha"]);
+    assert!(rt.no("bot-project"));
+    rt.clicks(&["rooms-search", "bot-project"]);
+    rt.shown(&["bot-team", "bot-project", "new-bot"]);
+    rt.upd(|s| s.bots[2]["unread"] = json!(false));
+    rt.hidden(&["island-badge-collaboration", "room-filter"]);
+    rt.upd(|s| s.bots[2]["pending_actions"] = json!(2));
+    rt.tap_key("group-room-recent");
+    rt.shown(&["island-badge-collaboration", "group-approvals-room-recent"]);
+    assert!(super::sidebar::news_dot(&rt.state, &crate::theme::kit(false)).is_none());
+}
+
+#[test]
+fn hidden_collaborations_are_restored_from_their_own_list() {
+    let mut s = commander_room();
+    s.selected = None;
+    s.bots[2]["hidden"] = json!(true);
+    s.bots
+        .push(json!({"id":"other","name":"Other","hidden":true}));
+    let mut rt = runtime(s, (1180., 800.));
+    rt.clicks(&["island-bookmark-collaboration", "group-hidden-rooms"]);
+    rt.shown(&["sidebar-unhide-team", "group-hidden"]);
+    rt.hidden(&["sidebar-unhide-other", "bot-team"]);
+    rt.clicks(&["group-hidden", "group-hidden-rooms"]);
+    rt.shown(&["sidebar-unhide-other"]);
+    rt.hidden(&["sidebar-unhide-team"]);
+}
+
+#[test]
+fn collaboration_widget_opens_existing_discussions_without_a_commander() {
     for size in [(1180., 800.), (390., 844.)] {
         let mut s = state();
         s.selected = None;
         s.bots
             .push(json!({"id":"project","name":"Project","members":["alpha","beta"]}));
         let mut rt = runtime(s, size);
+        rt.hidden(&["room-list", "bot-project"]);
+        rt.tap_key(if size.0 < 760. {
+            "tab-widgets"
+        } else {
+            "island-bookmark-collaboration"
+        });
+        rt.shown(&["room-list", "bot-project"]);
         rt.tap_key("bot-project");
         assert_eq!(rt.state.selected.as_deref(), Some("project"));
-        rt.hidden(&["room-list", "commander-recipient"]);
+        assert!(rt.no("commander-recipient"));
         if size.0 < 760. {
             rt.tap_key("back-bots");
-            assert!(rt.has("bot-project") && rt.has("new-bot"));
+            rt.shown(&["bot-project", "room-list", "tab-widgets"]);
+            rt.tap_key("tab-bots");
+            rt.hidden(&["bot-project", "room-list"]);
         } else {
-            assert!(rt.has("room-mode-pill") && rt.has("room-summarize-btn"));
+            rt.shown(&[
+                "room-mode-pill",
+                "room-summarize-btn",
+                "room-list",
+                "new-bot",
+            ]);
         }
     }
 }
