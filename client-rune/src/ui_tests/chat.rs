@@ -840,6 +840,15 @@ fn a_press_on_a_chip_beside_the_side_panel_key_leaves_the_keyboard_in_the_messag
 }
 
 #[test]
+fn starring_a_mail_leaves_the_keyboard_in_the_message_box() {
+    let mut rt = open_rt((1280.0, 860.0), fixtures::mail_inbox);
+    rt.clicks(&[MESSAGE_BOX, "mail-star-1"]);
+    type_on(&mut rt, "see you ");
+    assert_eq!(rt.state.composer.text, "see you ");
+    assert!(rt.state.panel.is_none(), "a space opened the mail");
+}
+
+#[test]
 fn an_archived_conversation_has_no_message_box_to_leave_the_keyboard_in() {
     let mut rt = half_typed((1280.0, 860.0));
     rt.upd(|s| s.threads = vec![json!({"id":"old","title":"Old","archived":true})]);

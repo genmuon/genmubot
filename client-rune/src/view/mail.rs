@@ -3005,7 +3005,7 @@ fn star_button(s: &View<'_>, k: &Kit, key: String, id: String, flagged: bool, bl
     } else {
         rune::icon(&super::icons::STAR_EDGE, 14.0).color(k.c.text_muted.alpha(0.55))
     };
-    let button = el()
+    let button = super::icon_key::keeps_typing(el(), super::quota::PHONE)
         .key(key)
         .size(24.0, 24.0)
         .center()
