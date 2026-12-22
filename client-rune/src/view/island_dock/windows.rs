@@ -2838,6 +2838,8 @@ mod tests {
         .unwrap();
         rt.frame(0.0);
         assert!(rt.find("bot-add-new").is_none());
+        assert!(!popout::has_sheet(&rt.state));
+        assert!(rt.find("settings-modal").is_none());
         rt.state.panel = None;
         rt.with_window(&key, |w| press(w, "sidebar-search"))
             .unwrap();
