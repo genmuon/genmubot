@@ -700,8 +700,6 @@ pub(crate) fn owned_team_rows(
         // Touch and keyboard never see the tooltip, so a greyed Connect says why in the row too.
         let status = (!online && !deleting).then(|| {
             text(tr(owned_team_server_status(team)))
-                .shrink()
-                .min_w(0.0)
                 .wrap()
                 .font(crate::theme::font(k, 12.0, 400.0))
                 .color(k.c.text_muted)
@@ -739,8 +737,13 @@ pub(crate) fn owned_team_rows(
                 .center_y()
                 .gap(8.0)
                 .padding(8.0)
-                .child(super::copy(name, k).grow(1.0).min_w(0.0))
-                .children(status)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .child(super::copy(name, k).max_lines(1).help(name.to_owned()))
+                        .children(status),
+                )
                 .children(action),
         );
     }

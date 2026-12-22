@@ -16,10 +16,14 @@ const ROW_INSET: f32 = 10.0;
 const ROW_GAP: f32 = 12.0;
 
 fn control_width(k: &Kit, name: &str, width: Option<f32>) -> f32 {
-    let label = rune::text::measure(&tr(name), &[], super::general::label_font(k), None)
+    (width.unwrap_or(f32::INFINITY) - 2.0 * ROW_INSET - ROW_GAP - label_width(k, name)).min(280.0)
+}
+
+fn label_width(k: &Kit, name: &str) -> f32 {
+    rune::text::measure(&tr(name), &[], super::general::label_font(k), None)
         .0
-        .ceil();
-    (width.unwrap_or(f32::INFINITY) - 2.0 * ROW_INSET - ROW_GAP - label - 2.0).min(280.0)
+        .ceil()
+        + 2.0
 }
 
 fn setting_row(name: &str, trailing: El, k: &Kit) -> El {
@@ -33,7 +37,7 @@ fn setting_row(name: &str, trailing: El, k: &Kit) -> El {
         .child(
             super::general::label(name, k)
                 .grow(1.0)
-                .min_w(0.0)
+                .min_w(label_width(k, name))
                 .max_lines(1),
         )
         .child(trailing)
@@ -122,7 +126,7 @@ fn palette_row(s: &State, k: &Kit, width: Option<f32>) -> El {
             "flow-palette",
             "palette-follow",
             &name,
-            &icons::LINK,
+            &icons::HYPERLINK,
             true,
             follows,
             false,
@@ -422,13 +426,19 @@ fn swatches(s: &State, k: &Kit, slot: &'static str, compact_width: Option<f32>) 
             compact_width,
         ));
         if room < count * side + (count - 1.0) * 3.0 {
-            label = format!("{} {}", tr("颜色"), if slot == "flow-0" { 1 } else { 2 });
-            room = control_width(k, &label, compact_width);
+            let first = format!("{} 1", tr("颜色"));
+            let second = format!("{} 2", tr("颜色"));
+            room = control_width(k, &first, compact_width).min(control_width(
+                k,
+                &second,
+                compact_width,
+            ));
+            label = if slot == "flow-0" { first } else { second };
         }
     }
-    let tight = room < count * side + (count - 1.0) * 3.0;
+    let tight = room < count * side + (count - 1.0) * 4.0;
     if tight {
-        room += 2.0 * (ROW_INSET - 5.0) + ROW_GAP - 4.0;
+        room += 2.0 * (ROW_INSET - 4.0) + ROW_GAP - 4.0;
     }
     let gap = ((room - count * side) / (count - 1.0))
         .floor()
@@ -556,12 +566,18 @@ fn swatches(s: &State, k: &Kit, slot: &'static str, compact_width: Option<f32>) 
         ));
     }
     let choices = if count * side + (count - 1.0) * gap > room {
-        choices.shrink().min_w(0.0).w(room.max(48.0)).scroll_x()
+        // Leave the selection and focus rings inside the scroll clip.
+        choices
+            .shrink()
+            .min_w(0.0)
+            .w(room.max(48.0))
+            .padding(4.0)
+            .scroll_x()
     } else {
         choices
     };
     let row = setting_row(&label, choices, k).key(format!("swatch-row-{slot}"));
-    if tight { row.px(5.0).gap(4.0) } else { row }
+    if tight { row.px(4.0).gap(4.0) } else { row }
 }
 
 /// Active ring, disabled dim, and subtle hover ring on circular colour swatches.
