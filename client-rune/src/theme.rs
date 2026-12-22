@@ -303,7 +303,7 @@ fn selection_alpha(dark: bool, colour: Color) -> f32 {
 
 /// A selected glass row needs the label ink even on a tinted sheet.
 pub(crate) fn row_caption(s: &crate::model::State, k: &Kit, selected: bool) -> Color {
-    if selected && uses_glass(s) {
+    if selected && s.glass_mode == "flow" {
         k.c.text_accent
     } else {
         k.c.text_muted
@@ -1734,9 +1734,21 @@ pub fn glass_radius(s: &crate::model::State) -> f32 {
 /// Height of an island and diameter of its folded icon, in points.
 pub(crate) const ISLAND: f32 = 44.0;
 
+/// Keeps the system's Increase contrast and Reduce transparency for the window being drawn.
+/// Every root calls it before it builds a kit: a widget can be open without the main window.
+pub(crate) fn observe<S>(s: &crate::model::State, cx: &rune::Cx<S>) {
+    s.increased_contrast.set(cx.system_increased_contrast());
+    s.reduced_transparency.set(cx.system_reduced_transparency());
+}
+
+/// Either setting asks for opaque surfaces on a plain page, whatever look is chosen.
+pub(crate) fn system_opaque(s: &crate::model::State) -> bool {
+    s.increased_contrast.get() || s.reduced_transparency.get()
+}
+
 /// Only Flow uses an optical surface. Dialog backdrops work across all looks.
 pub(crate) fn uses_glass(s: &crate::model::State) -> bool {
-    s.glass_mode == "flow"
+    s.glass_mode == "flow" && !system_opaque(s)
 }
 
 /// Avoid copying the page into a backdrop texture when no glass will sample it.
@@ -2097,7 +2109,7 @@ pub fn aurora(s: &crate::model::State, k: &Kit, width: f32, height: f32) -> El {
         .absolute(0.0, 0.0)
         .size(width, height)
         .clip_rounded(0.0);
-    let background = (s.glass_mode != "solid")
+    let background = (s.glass_mode != "solid" && !system_opaque(s))
         .then(|| crate::view::bot_details::background::selected(s))
         .flatten();
     if let Some(pixels) = background {
@@ -2109,7 +2121,7 @@ pub fn aurora(s: &crate::model::State, k: &Kit, width: f32, height: f32) -> El {
                 .a11y_hidden(),
         );
     }
-    if s.glass_mode != "flow" {
+    if !uses_glass(s) {
         return layers;
     }
     // Fixed, feathered corners keep colour out of the reading area at any aspect ratio.

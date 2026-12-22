@@ -1472,6 +1472,49 @@ fn conversation_menu_respects_the_current_look_and_returns_to_the_same_thread() 
 }
 
 #[test]
+fn the_systems_contrast_and_transparency_settings_replace_the_glass_while_they_are_on() {
+    use crate::view::bot_details::background;
+    use rune::render::KIND_EFFECT;
+    for size in [(390.0, 844.0), (1180.0, 800.0)] {
+        let mut s = state();
+        s.glass_colors = vec!["#ff0055".into()];
+        s.backend_session = Some(7);
+        s.bots[0]["background"] = json!("0123456789abcdef");
+        let read = background::next_read(&mut s).unwrap();
+        let picture = rune::Pixels::new();
+        picture.set(1, 1, vec![0, 0, 0, 255]);
+        assert!(background::receive(&mut s, read, Ok(picture)));
+        let mut rt = runtime(s, size);
+        let lenses = |rt: &Runtime<State>| {
+            rt.instances
+                .iter()
+                .filter(|i| i.params[1] == KIND_EFFECT)
+                .count()
+        };
+        let behind = |rt: &Runtime<State>| {
+            ["aurora-0", "aurora-1", "bot-chat-background"].map(|key| rt.has(key))
+        };
+        assert!(lenses(&rt) > 0);
+        assert_eq!(behind(&rt), [true; 3]);
+        let glass = format!("{:?}", rt.instances);
+        let settings: [fn(&mut Runtime<State>, bool); 2] = [
+            |rt, on| rt.set_system_increased_contrast(on),
+            |rt, on| rt.set_system_reduced_transparency(on),
+        ];
+        for (i, set) in settings.into_iter().enumerate() {
+            set(&mut rt, true);
+            settle_rt(&mut rt);
+            assert_eq!(lenses(&rt), 0, "{i} {size:?}");
+            assert_eq!(behind(&rt), [false; 3], "{i} {size:?}");
+            assert_eq!(rt.state.glass_mode, "flow", "the chosen look stays");
+            set(&mut rt, false);
+            settle_rt(&mut rt);
+            assert_eq!(format!("{:?}", rt.instances), glass, "{i} {size:?}");
+        }
+    }
+}
+
+#[test]
 fn a_long_conversation_name_stays_inside_the_heading_and_picker() {
     let title = "公司资料挂载验收：请实际执行只读挂载并汇报结果";
     for size in [(320.0, 640.0), (1180.0, 800.0)] {

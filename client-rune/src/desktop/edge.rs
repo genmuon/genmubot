@@ -1469,6 +1469,7 @@ fn view(edge: &Edge, cx: &mut Cx<Edge>) -> El {
     edge.view
         .motion
         .observe(edge.geo.size.0, false, cx.is_reduced_motion());
+    crate::theme::observe(&edge.view, cx);
     let k = crate::theme::with_system_unscaled(&edge.view, cx.system_dark());
     let Geo {
         size,

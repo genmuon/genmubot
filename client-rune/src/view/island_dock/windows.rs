@@ -1092,6 +1092,7 @@ fn view(s: &State, cx: &mut rune::Cx<State>) -> El {
     else {
         return el();
     };
+    crate::theme::observe(s, cx);
     if let Some(entry) = s.island_dock.windows.get(id).filter(|e| e.compact()) {
         let k = crate::theme::with_system_unscaled(s, cx.system_dark());
         return compact_view(s, &k, id, entry.display_mode());
@@ -2451,6 +2452,47 @@ mod tests {
                 })
                 .unwrap();
             }
+        }
+    }
+
+    #[test]
+    fn widget_and_card_windows_follow_the_systems_contrast_and_transparency_settings() {
+        let (mut rt, widget) = opened(crate::fixtures::github_widget, "fixture-github");
+        rt.update(|s, tx| {
+            s.glass_colors = vec!["#8494FF".into()];
+            s.panel = Some("appearance".into());
+            popout::poll(s, 0., tx);
+        });
+        rt.frame(0.);
+        let settings = rt.state.popouts.panel().unwrap().key().to_owned();
+        for window in [widget, settings] {
+            rt.with_window(&window, |w| {
+                let shows_through = |w: &mut rune::Runtime<State>| {
+                    w.frame(0.);
+                    w.settle_all();
+                    w.frame(0.);
+                    let light = w
+                        .elements()
+                        .iter()
+                        .any(|e| e.key.as_deref() == Some("aurora-0"));
+                    let lens = w
+                        .instances
+                        .iter()
+                        .any(|i| i.params[1] == rune::render::KIND_EFFECT);
+                    light || lens
+                };
+                assert!(shows_through(w));
+                w.set_system_increased_contrast(true);
+                assert!(!shows_through(w));
+                w.set_system_increased_contrast(false);
+                assert!(shows_through(w));
+                w.set_system_reduced_transparency(true);
+                assert!(!shows_through(w));
+                w.set_system_reduced_transparency(false);
+                assert!(shows_through(w));
+                assert_eq!(w.state.glass_mode, "flow");
+            })
+            .unwrap();
         }
     }
 

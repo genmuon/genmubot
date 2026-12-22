@@ -343,7 +343,7 @@ impl MotionState {
 pub(super) fn observe(s: &State, width: f32, reduced: bool) {
     s.motion.observe(
         width,
-        s.glass_mode == "flow" && (!s.fixture || s.boot["_rune_fixture_animation"] == true),
+        crate::theme::uses_glass(s) && (!s.fixture || s.boot["_rune_fixture_animation"] == true),
         reduced,
     );
     if !s
