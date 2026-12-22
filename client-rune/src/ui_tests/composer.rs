@@ -320,6 +320,31 @@ fn leaving_commander_rooms_reopens_the_conversation_they_were_opened_from() {
     assert!(rt.has("new-bot"));
 }
 
+/// Back hands the keyboard to the message box of the conversation that opens again, as the room's
+/// key handed it to the room's.
+#[test]
+fn leaving_commander_rooms_goes_on_typing_in_the_conversation() {
+    let mut s = commander_room();
+    s.selected = Some("beta".into());
+    let mut rt = runtime(s, (1180., 800.));
+    let write = |rt: &mut Runtime<State>, words: &str| {
+        for c in words.chars() {
+            key_press(rt, Key::Text(c.to_string()));
+        }
+        let s = &rt.state;
+        (s.selected.clone().unwrap(), s.composer.text.clone())
+    };
+    rt.tap_key("composer-input");
+    assert_eq!(write(&mut rt, "half "), ("beta".into(), "half ".into()));
+    rt.clicks(&["new-bot", "bot-collaboration"]);
+    assert_eq!(write(&mut rt, "a b"), ("team".into(), "a b".into()));
+    rt.tap_key("rooms-close");
+    assert_eq!(
+        write(&mut rt, "a line"),
+        ("beta".into(), "half a line".into())
+    );
+}
+
 #[test]
 fn commander_room_projects_live_and_finished_plans_only_from_assistant_messages() {
     let mut s = commander_room();

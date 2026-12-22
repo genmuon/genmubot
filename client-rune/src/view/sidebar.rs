@@ -378,18 +378,22 @@ pub(super) fn rooms(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
     let can_create = super::room::can_collaborate(s);
     let key = if narrow { 32. } else { 28. };
     let header = island_dock::header("rooms-header")
-        .child(icon_button(
+        .child(super::icon_key::icon_key_tx(
             "rooms-close",
             tr("返回 Bot 列表"),
             &icons::ARROW_LEFT,
             key,
             k,
-            move |s| {
+            Default::default(),
+            move |s, tx| {
                 // On a phone the list of Bots is a page of its own.
                 if narrow {
                     s.deselect_bot();
                 } else {
                     s.leave_collaboration();
+                    if s.selected.is_some() {
+                        super::conversation::type_next(s, tx);
+                    }
                 }
             },
         ))
