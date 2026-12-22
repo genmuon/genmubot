@@ -936,6 +936,12 @@ fn an_action_on_a_message_leaves_the_keyboard_in_the_message_box() {
             type_on(&mut rt, "two ");
             assert_eq!(rt.state.composer.text, text, "{key} {size:?}");
             assert_eq!(rt.state.actions.len(), asked, "{key} {size:?}");
+            // Escape brings the half-typed message back.
+            if key == "message-edit-1" {
+                key_press(&mut rt, Key::Escape);
+                type_on(&mut rt, "three ");
+                assert_eq!(rt.state.composer.text, "one three ", "{size:?}");
+            }
         }
     }
 }

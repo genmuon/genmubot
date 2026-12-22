@@ -950,6 +950,7 @@ pub(super) fn composer(
                 }
                 if s.editing_current_turn() {
                     s.cancel_edit_turn();
+                    s.composer.focused = true;
                     return true;
                 }
             }
