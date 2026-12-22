@@ -313,6 +313,17 @@ pub(super) fn bookmark_key(s: &State, id: &str) -> String {
     key(id)
 }
 
+/// The key that leads to the bookmarks where the window does not show them.
+pub(super) fn way_in(s: &State) -> &'static str {
+    if !narrow(s) {
+        "island-restore-all"
+    } else if s.selected.is_some() {
+        "composer-plus"
+    } else {
+        "tab-widgets"
+    }
+}
+
 /// The widget of the open preview, or the first one of the open list.
 fn first_id(s: &State) -> Option<&str> {
     match s.island_dock.glance.stack.as_deref() {

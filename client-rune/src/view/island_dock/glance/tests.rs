@@ -919,6 +919,55 @@ fn a_pane_that_closes_gives_the_keyboard_to_its_bookmark() {
 }
 
 #[test]
+fn a_pane_without_a_bookmark_in_sight_gives_the_keyboard_to_what_leads_there() {
+    type Change = fn(&mut Runtime<State>);
+    let narrowed: Change = |rt| rt.set_viewport((600., 780.), 1.);
+    let cases: [(&str, &str, Change, Option<&str>); 3] = [
+        (
+            GH,
+            "island-minimize-fixture-github",
+            |rt| rt.update(|s, _| collapse(s)),
+            Some("island-restore-all"),
+        ),
+        // The chat is left alone in the window.
+        (
+            GH,
+            "island-minimize-fixture-github",
+            narrowed,
+            Some("composer-plus"),
+        ),
+        (BOT, "bot-fixture-work", narrowed, None),
+    ];
+    for (id, control, change, next) in cases {
+        let mut rt = screen(fixtures::shelf, 1180., 780.);
+        rt.set_full_keyboard_access(true);
+        rt.update(move |s, tx| {
+            show(s, id);
+            tx.focus(control, true);
+        });
+        settle(&mut rt);
+        assert_eq!(focused(&rt).as_deref(), Some(control));
+        change(&mut rt);
+        settle(&mut rt);
+        assert!(rt.find(PULLS).is_none());
+        assert_eq!(focused(&rt).as_deref(), next, "{id}");
+    }
+}
+
+#[test]
+fn a_pane_opened_from_a_narrow_chat_gives_the_keyboard_to_its_bookmark_there() {
+    let mut rt = screen(fixtures::shelf, 600., 780.);
+    rt.set_full_keyboard_access(true);
+    rt.update(|s, _| enter(s, GH, true));
+    settle(&mut rt);
+    press_focused(&mut rt, "glance-expand-fixture-github");
+    assert!(is_shown(&rt.state, GH));
+    press_focused(&mut rt, "island-minimize-fixture-github");
+    assert!(shown(&rt.state) && rt.state.selected.is_some());
+    assert_eq!(focused(&rt).as_deref(), Some(PULLS));
+}
+
+#[test]
 fn a_pane_that_moves_keeps_the_keyboard_until_it_leaves_the_window() {
     type Change = fn(&mut State);
     fn place(s: &mut State, side: layout::Placement) {

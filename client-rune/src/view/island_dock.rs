@@ -535,15 +535,27 @@ fn focus_left(s: &mut State, id: &str, tx: &mut rune::Tx) {
     {
         return;
     }
-    if !tx.focus_visible() {
-        // Nobody saw it. Left on a neighbour, it would turn the next space into a press.
+    let chat = narrow(s) && s.selected.is_some();
+    if !tx.focus_visible() || chat && id == BOT {
+        // Nobody saw it, or a chat took the place of the list. Left on a neighbour, it would
+        // turn the next space into a press.
         tx.blur();
-    } else if narrow(s) && on_bots_tab(s) {
-        // The page of the Bots has no bookmarks.
-        tx.focus("tab-widgets", true);
-    } else {
-        tx.focus(glance::bookmark_key(s, id), true);
+        return;
     }
+    // A narrow chat shows the bookmarks only with a preview, the page of the Bots never.
+    let bare = if chat {
+        !glance::shown(s)
+    } else if narrow(s) {
+        on_bots_tab(s)
+    } else {
+        s.island_dock.collapsed
+    };
+    let key = if bare {
+        glance::way_in(s).to_owned()
+    } else {
+        glance::bookmark_key(s, id)
+    };
+    tx.focus(key, true);
 }
 
 // A letter opened from the shelf can outlive its transient preview.
