@@ -51,11 +51,11 @@ fn click(rt: &mut Runtime<State>, key: &str) {
 
 fn hold(rt: &mut Runtime<State>, key: &str) {
     let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
-    rt.pointer_down(x, y);
+    rt.touch(1, rune::TouchPhase::Started, x, y, 1.);
     rt.frame(0.);
     rt.frame(0.6);
     rt.frame(0.);
-    rt.pointer_up(x, y);
+    rt.touch(1, rune::TouchPhase::Ended, x, y, 1.6);
     settle(rt);
 }
 
@@ -323,6 +323,32 @@ fn a_hold_replaces_the_only_preview_without_moving_the_conversation() {
     hold(&mut rt, INBOX);
     rt.update(|s, _| s.island_dock.glance.change_view());
     assert!(current(&rt.state).is_none());
+}
+
+#[test]
+fn a_mouse_that_waits_on_a_bookmark_still_sorts_or_clicks() {
+    let mut rt = screen(fixtures::shelf, 1180., 780.);
+    let press = |rt: &mut Runtime<State>, key: &str| {
+        let (x, y) = rt.find(key).unwrap();
+        rt.pointer_down(x, y);
+        rt.frame(0.);
+        rt.frame(0.8);
+        rt.frame(0.);
+        assert!(!shown(&rt.state));
+        (x, y)
+    };
+    let (x, y) = press(&mut rt, INBOX);
+    rt.pointer_move(x, y + STEP);
+    rt.frame(0.);
+    assert!(rt.find("dock-sort-indicator").is_some());
+    rt.pointer_up(x, y + STEP);
+    settle(&mut rt);
+    assert!(rect(&rt, INBOX)[1] > rect(&rt, PULLS)[1]);
+
+    let (x, y) = press(&mut rt, PULLS);
+    rt.pointer_up(x, y);
+    settle(&mut rt);
+    assert!(is_shown(&rt.state, GH) && !shown(&rt.state));
 }
 
 #[test]

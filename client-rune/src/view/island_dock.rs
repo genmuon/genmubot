@@ -2006,6 +2006,8 @@ fn preview_gestures(key: El, id: &str, preview: fn(&mut State, &str)) -> El {
         preview(s, &hold);
         tx.animated();
     })
+    // However long a mouse waits, its press stays a click or a drag.
+    .long_press_pointer_kinds([rune::PointerKind::Touch])
     .on_key(move |s: &mut State, event, tx| {
         if matches!(&event.key, rune::Key::Text(t) if t == " ")
             && event.mods == rune::Mods::default()
