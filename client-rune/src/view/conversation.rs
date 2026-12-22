@@ -147,7 +147,7 @@ fn virtual_browser_pill(s: &State, k: &Kit, bot_id: &str, narrow: bool) -> Optio
             super::chat_side::open_tab(s, crate::model::ChatSideTab::Browser);
         }
     });
-    Some(crate::theme::surface(pill, s, k, 3).radius(crate::theme::radius::PILL))
+    Some(crate::theme::surface(pill, s, k, 3))
 }
 
 /// The phone title is informational. Only the right panel opens the list. A wide chat only
@@ -868,27 +868,24 @@ pub(super) fn chat(
             row()
                 .pin(Some(0.0), None, Some(0.0), Some(8.0))
                 .justify_center()
-                .child(
-                    crate::theme::surface(
-                        round_icon_button_tx(
-                            "chat-latest",
-                            tr("回到最新"),
-                            &icons::CHEVRON_DOWN,
-                            32.0,
-                            k,
-                            |_: &mut State, tx| tx.scroll_to_bottom("chat-scroll"),
-                        )
-                        .children(unread.then(|| {
-                            super::badge::dot(tr("未读"), k)
-                                .key("chat-new-below")
-                                .absolute(22., 2.)
-                        })),
-                        s,
+                .child(crate::theme::surface(
+                    round_icon_button_tx(
+                        "chat-latest",
+                        tr("回到最新"),
+                        &icons::CHEVRON_DOWN,
+                        32.0,
                         k,
-                        19,
+                        |_: &mut State, tx| tx.scroll_to_bottom("chat-scroll"),
                     )
-                    .radius(crate::theme::radius::PILL),
-                ),
+                    .children(unread.then(|| {
+                        super::badge::dot(tr("未读"), k)
+                            .key("chat-new-below")
+                            .absolute(22., 2.)
+                    })),
+                    s,
+                    k,
+                    19,
+                )),
         );
     }
     let (bookmarks, previews) = island_dock::glance::in_chat(s, k, height - bottom);

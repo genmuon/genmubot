@@ -4,6 +4,8 @@ use std::rc::Rc;
 
 const HEAD: f32 = 44.0;
 const LINE: f32 = 54.0;
+// A centred row leaves this much space above and below its highlight.
+const LINE_GAP: f32 = 2.0;
 const PAD: f32 = 8.0;
 
 fn control(
@@ -65,7 +67,6 @@ fn header(s: &State, k: &Kit, b: &Bookmark<'_>) -> El {
                 .label(b.name.clone())
                 .center_y()
                 .gap(6.0)
-                .radius(radius::MD)
                 .pl(6.0)
                 .h(if beside_rail { 28. } else { 36. })
                 .grow(1.0)
@@ -148,15 +149,14 @@ fn line(s: &State, k: &Kit, id: &str, index: usize, entry: rows::Row) -> El {
         .focusable(true)
         .tab_index(tab_stop(s))
         .preserve_focus_on_press(KEEPS_FOCUS)
-        .radius(radius::MD)
         .hover_group()
         .hover(theme::hover_fill(k))
         .press(k.c.pressed)
         .min_w(0.0)
         .grow(1.0)
         .center_y()
-        .h(LINE - 4.0)
-        .px(4.0)
+        .h(LINE - 2.0 * LINE_GAP)
+        .px(12.0 - row_inset(s))
         .gap(6.0)
         .child(
             col()
@@ -309,10 +309,11 @@ fn card(
 ) -> El {
     let beside_rail = !narrow(s);
     let hover = hovering(s, b.id);
+    let inset = row_inset(s);
     let mut body = col()
         .key("glance-rows")
-        .px(PAD)
-        .pb(4.0)
+        .px(inset)
+        .py(inset - LINE_GAP)
         .w_full()
         .min_w(0.0)
         .min_h(0.0)
@@ -352,13 +353,13 @@ fn card(
     let content = col()
         .min_h(0.0)
         .grow(1.)
-        .clip_rounded(radius::LG)
+        .clip_rounded(theme::glass_radius(s))
         .child(face);
     let panel = col().grow(1.).min_h(0.).min_w(0.);
     let surface = if beside_rail {
         panel
     } else {
-        theme::surface(panel, s, k, 128).radius(radius::LG)
+        theme::surface(panel, s, k, 128)
     }
     .transition(Transition::none());
     // A tall draft or keyboard can shrink the sheet below its preferred height.
@@ -381,6 +382,7 @@ fn card(
 }
 
 fn stack(s: &State, k: &Kit, kind: &str, max: f32, above: bool) -> Option<(El, f32)> {
+    let inset = row_inset(s);
     let members = links::members(s, kind);
     let first = members.first()?.id.to_owned();
     let mut list = col()
@@ -412,8 +414,7 @@ fn stack(s: &State, k: &Kit, kind: &str, max: f32, above: bool) -> Option<(El, f
                 .grow(1.0)
                 .hover_group()
                 .hover(theme::hover_fill(k))
-                .radius(radius::MD)
-                .px(6.0)
+                .px(14.0 - inset)
                 .child(bookmark_mark(s, k, b, 16.0))
                 .child(
                     text(b.name.clone())
@@ -463,7 +464,7 @@ fn stack(s: &State, k: &Kit, kind: &str, max: f32, above: bool) -> Option<(El, f
     .preserve_focus_on_press(KEEPS_FOCUS)
     .min_w(0.)
     .shrink();
-    let height = members.len() as f32 * 45.0 + 56.0;
+    let height = members.len() as f32 * 45.0 + 40.0 + 2.0 * inset;
     let dismiss = || {
         control(
             "glance-dismiss-stack".into(),
@@ -479,7 +480,7 @@ fn stack(s: &State, k: &Kit, kind: &str, max: f32, above: bool) -> Option<(El, f
         .w_full()
         .min_h(0.)
         .shrink()
-        .padding(PAD)
+        .padding(inset)
         .gap(theme::RING)
         .child(theme::ring_room(list))
         .child(
@@ -492,7 +493,7 @@ fn stack(s: &State, k: &Kit, kind: &str, max: f32, above: bool) -> Option<(El, f
         );
     let chooser = col()
         .key("glance-chooser")
-        .clip_rounded(radius::LG)
+        .clip_rounded(theme::glass_radius(s))
         .w_full()
         .min_h(0.)
         .transition(Transition::none());
@@ -582,7 +583,8 @@ fn content(s: &State, k: &Kit, max: f32, above: bool) -> Option<(El, f32)> {
         let front = current(s)?;
         let b = links::entry(s, front)?;
         let entries = rows::list(s, front, 3);
-        let height = (head + (LINE + 1.0) * entries.len().max(1) as f32 + 6.0).min(max);
+        let padding = 2.0 * (row_inset(s) - LINE_GAP);
+        let height = (head + (LINE + 1.0) * entries.len().max(1) as f32 + padding).min(max);
         let card = card(s, k, &b, above, entries, height);
         pane = pane.child(card.focus_return(bookmark));
         height
@@ -596,8 +598,9 @@ pub(in crate::view) fn in_chat(s: &State, k: &Kit, height: f32) -> (Option<El>, 
     if !narrow(s) || !visible(s) || !shown(s) {
         return (None, None);
     }
-    let strip = theme::surface(super::super::shelf(s, k, true, 36.0).px(4.0), s, k, 131)
-        .radius(radius::LG)
+    let inset = theme::corner(s, 131) - radius::MD;
+    let strip = super::super::shelf(s, k, true, STEP + 2.0 * inset).px(inset);
+    let strip = theme::surface(strip, s, k, 131)
         .mb(PAD)
         .focus_return(way_in(s))
         .on_focus_within_change(drop_unseen);
@@ -708,7 +711,7 @@ pub(in crate::view) fn overlay(s: &State, k: &Kit) -> Vec<El> {
                 .key("glance-extension")
                 .absolute(left - overlap, origin)
                 .size(w + overlap, height)
-                .radius(radius::LG)
+                .radius(theme::glass_radius(s))
                 .fill(theme::sheet(s, k))
                 .mark(crate::liquid::BOOKMARK_TAB)
                 .matched("island-shelf-tab")
