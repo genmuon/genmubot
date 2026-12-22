@@ -412,6 +412,33 @@ fn hovering_a_stacked_bookmark_opens_and_dismisses_the_chooser_unless_clicked() 
 }
 
 #[test]
+fn a_keyboard_user_can_expand_from_the_preview_title() {
+    let mut rt = screen(fixtures::shelf_glance, 1180., 780.);
+    rt.set_full_keyboard_access(true);
+    rt.update(|_, tx| tx.focus("glance-open-fixture-mail", true));
+    settle(&mut rt);
+    rt.key(KeyEvent {
+        key: Key::Text(" ".into()),
+        mods: Default::default(),
+    });
+    settle(&mut rt);
+    assert!(is_shown(&rt.state, MAIL));
+}
+
+#[test]
+fn a_short_window_keeps_the_front_controls_inside_the_preview_budget() {
+    let rt = screen(fixtures::shelf_github, 390., 240.);
+    let [_, y, _, h] = rect(&rt, "widget-glance");
+    let [_, top, _, height] = rect(&rt, "glance-close-fixture-github");
+    assert!(rt.find("glance-expand-fixture-github").is_some());
+    assert!(
+        h <= 64.5 && top >= y && top + height <= y + h,
+        "{h}: {y} {top} {height}"
+    );
+    assert_eq!(current(&rt.state), Some(GH));
+}
+
+#[test]
 fn a_preview_is_outlined_while_a_system_setting_takes_its_glass_away() {
     let mut rt = screen(fixtures::shelf_glance, 1180., 780.);
     let outlined = |rt: &Runtime<State>| {
@@ -443,33 +470,6 @@ fn a_name_tab_starts_at_the_rails_edge_while_a_system_setting_takes_its_glass_aw
         let edge = rect(&rt, "island-add")[0] + RAIL;
         assert_eq!(edge - rect(&rt, "extension")[0], inside);
     }
-}
-
-#[test]
-fn a_keyboard_user_can_expand_from_the_preview_title() {
-    let mut rt = screen(fixtures::shelf_glance, 1180., 780.);
-    rt.set_full_keyboard_access(true);
-    rt.update(|_, tx| tx.focus("glance-open-fixture-mail", true));
-    settle(&mut rt);
-    rt.key(KeyEvent {
-        key: Key::Text(" ".into()),
-        mods: Default::default(),
-    });
-    settle(&mut rt);
-    assert!(is_shown(&rt.state, MAIL));
-}
-
-#[test]
-fn a_short_window_keeps_the_front_controls_inside_the_preview_budget() {
-    let rt = screen(fixtures::shelf_github, 390., 240.);
-    let [_, y, _, h] = rect(&rt, "widget-glance");
-    let [_, top, _, height] = rect(&rt, "glance-close-fixture-github");
-    assert!(rt.find("glance-expand-fixture-github").is_some());
-    assert!(
-        h <= 64.5 && top >= y && top + height <= y + h,
-        "{h}: {y} {top} {height}"
-    );
-    assert_eq!(current(&rt.state), Some(GH));
 }
 
 #[test]
