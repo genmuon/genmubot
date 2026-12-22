@@ -1715,6 +1715,24 @@ fn only_a_conversation_the_team_reads_says_so_beside_its_name() {
     }
 }
 
+/// A screen reader says the label, then the tooltip unless that begins with the whole label.
+#[test]
+fn a_conversation_the_team_reads_is_named_once_to_a_screen_reader() {
+    let rt = open_rt((1180.0, 800.0), |s| {
+        s.bots[0]["team"] = json!({"role":"admin","department":""});
+        s.threads = vec![json!({"id":"extra","title":"本周计划"})];
+    });
+    let nodes = rt.accessibility_tree().nodes;
+    let (_, key) = nodes
+        .iter()
+        .find(|(_, node)| node.author_id() == Some("chat-conversation"))
+        .unwrap();
+    let heard = [key.label(), key.value(), key.description()];
+    let heard = heard.into_iter().flatten().collect::<Vec<_>>().join("\n");
+    assert!(heard.contains("团队可见"), "{heard}");
+    assert_eq!(heard.matches("主对话").count(), 1, "{heard}");
+}
+
 /// The name takes the room the rest of the toolbar leaves it, then goes; the ring, the keys and
 /// the panel's edges stay where they are. That the team reads it is never cut: the chips go first.
 #[test]
