@@ -2254,6 +2254,42 @@ fn the_chat_side_of_one_account_does_not_reach_another() {
     }
 }
 
+/// Opening the panel while the app is still reading its settings does not lose its pulled size.
+#[test]
+fn a_chat_side_opened_during_the_start_takes_its_saved_size() {
+    use crate::model::ChatSideTab;
+    use genmubot_client_core::Preferences;
+
+    let home = tempfile::tempdir().unwrap();
+    let scope = pref_scope("account-a", "primary-a");
+    let mut value = Preferences::load(Some(home.path()))
+        .unwrap()
+        .navigation(&scope);
+    value["selected"] = json!("alpha");
+    value["chatSide"] = json!({"open": false, "tab": "Changes", "size": [320.0, 500.0, 400.0]});
+    let (mut state, _receive, events) = connected();
+    state.snapshot_preview = true;
+    state.snapshot_scope = Some(scope);
+    state.bots = vec![json!({"id": "alpha", "name": "Alpha"})];
+    let mut rt = runtime(state, (1280.0, 860.0));
+    settle(&mut rt);
+    let (x, y) = rt.find("chat-side-toggle").unwrap();
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    // Pulled lower before the settings came: this one stays.
+    rt.update(|s, _| s.chat_side_height = 250.0);
+    sign_in(&mut rt, &events, 1, "a", &value);
+    let s = &rt.state;
+    assert!(s.chat_side && s.chat_side_tab == ChatSideTab::Overview);
+    let sizes = [
+        s.chat_side_width,
+        s.chat_side_wide_width,
+        s.chat_side_height,
+    ];
+    assert_eq!(sizes, [320.0, 500.0, 250.0]);
+    assert_eq!(saved(s)["chatSide"]["size"], json!(sizes));
+}
+
 #[test]
 fn late_previous_scope_preferences_and_send_receipts_cannot_change_the_new_scope() {
     let (mut state, receive, events) = connected();

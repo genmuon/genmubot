@@ -194,21 +194,29 @@ pub(crate) fn remember(s: &mut State) -> bool {
     {
         return false;
     }
-    let restored = std::mem::take(&mut s.chat_side_restore) && !s.chat_side;
+    let restored = std::mem::take(&mut s.chat_side_restore);
+    // One opened or pulled before the settings were read stays so.
     if restored {
         let saved = s.chat_side_saved;
-        [
-            s.chat_side_width,
-            s.chat_side_wide_width,
-            s.chat_side_height,
-        ] = saved.size;
-        s.chat_side_tab = match saved.tab {
-            // No shell and no browser starts by itself.
-            ChatSideTab::Terminal | ChatSideTab::Browser => ChatSideTab::Overview,
-            tab => tab,
-        };
-        if saved.open && !is_overlay_sheet(s) {
-            open(s);
+        let sizes = [
+            &mut s.chat_side_width,
+            &mut s.chat_side_wide_width,
+            &mut s.chat_side_height,
+        ];
+        for (size, saved) in sizes.into_iter().zip(saved.size) {
+            if *size == 0.0 {
+                *size = saved;
+            }
+        }
+        if !s.chat_side {
+            s.chat_side_tab = match saved.tab {
+                // No shell and no browser starts by itself.
+                ChatSideTab::Terminal | ChatSideTab::Browser => ChatSideTab::Overview,
+                tab => tab,
+            };
+            if saved.open && !is_overlay_sheet(s) {
+                open(s);
+            }
         }
     }
     s.chat_side_saved = crate::model::ChatSideSaved {
