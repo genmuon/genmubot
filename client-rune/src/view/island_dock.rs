@@ -1397,7 +1397,7 @@ pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
         window = window
             .item_tx("widget-island", tr("灵动岛"), windows::show_island)
             .item_tx("widget-dock", tr("放回侧边栏"), windows::dock_current);
-    } else if !stack && !narrow(s) && !detached(s, id) && windows::allowed(s, id) {
+    } else if !narrow(s) && !detached(s, id) && windows::allowed(s, id) {
         let target = id.clone();
         let session = s.backend_session;
         window = window.item_tx(
@@ -1452,7 +1452,8 @@ pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
     }
     if stack || matches!(id.as_str(), USAGE | SPACE) || glance::link(s, id).is_some() {
         let list = glance::menu(s, id, super::menu::Menu::new(256.0));
-        return Some(layouts(list.group(window)));
+        // A stack stays on the rail: no window for one of its members.
+        return Some(layouts(if stack { list } else { list.group(window) }));
     }
     let item = island(s, id)?;
     let blocked = s.busy || !s.ready;
