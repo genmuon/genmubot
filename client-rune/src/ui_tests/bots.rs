@@ -1787,6 +1787,67 @@ fn recent_cards_share_the_phone_and_member_drawer_and_dismiss_it_on_jump() {
 }
 
 #[test]
+fn the_phone_s_drawer_has_what_waits_and_the_files_and_makes_way_for_a_choice() {
+    let ask = |id: &str, entry: i64, question: &str| {
+        json!({"id":entry.to_string(),"entry":entry,"role":"question","action":{"id":id,
+            "status":"pending","connector":"question","request":{"body":{"questions":[{"question":question}]}}}})
+    };
+    let mut rt = open_rt((390., 844.), |s| {
+        s.messages = vec![
+            json!({"id":"1","entry":1,"role":"user","text":"见 [周报](<genmubot-space:mine/周报.md>)",
+                "attachments":[{"id":"a","filename":"报价.pdf"},{"id":"b","filename":"素材.zip"}]}),
+            ask("q-1", 2, &"这一版的报价先发给谁确认？".repeat(20)),
+            ask("q-2", 3, "发给谁？\n先看价格再定。"),
+        ];
+        s.put(
+            crate::model::recent_cards_path("alpha"),
+            json!({"cards":[{"title":"报价","thread":"","entry_id":1,"ordinal":0}]}),
+        );
+    });
+    // Each stands clear of the next, a long question and one of two lines too.
+    let order = [
+        "chat-side-waiting",
+        "chat-side-waiting-0",
+        "chat-side-waiting-1",
+        "thread-main",
+        "thread-menu-new",
+        "chat-side-recent",
+        "chat-side-card-1-0",
+        "chat-side-files",
+        "chat-side-file-a",
+        "chat-side-file-b",
+        "chat-side-doc-mine/周报.md",
+    ];
+    rt.tap_key("chat-side-toggle");
+    let places = order.map(|key| rect(&rt, key));
+    for (pair, keys) in places.windows(2).zip(order.windows(2)) {
+        let gap = pair[1][1] - pair[0][1] - pair[0][3];
+        assert!((-0.5..16.0).contains(&gap), "{gap} between {keys:?}");
+    }
+    let drawer = rect(&rt, "chat-side");
+    assert!(places[10][1] + places[10][3] <= drawer[1] + drawer[3]);
+
+    rt.tap_key("chat-side-waiting-1");
+    assert!(rt.no("chat-side") && rt.panel().is_none());
+    assert_eq!(rt.state.search.highlight.unwrap().0, 2);
+    rt.clicks(&["chat-side-toggle", "chat-side-file-b"]);
+    assert!(rt.no("chat-side") && rt.panel().is_none());
+    assert!(matches!(last_act(&rt), Some(Action::Download(_))));
+    rt.clicks(&["chat-side-toggle", "chat-side-file-a"]);
+    assert!(rt.no("chat-side") && rt.state.content.is_some());
+    rt.upd(crate::view::content::close);
+    assert!(rt.no("chat-side"));
+    rt.clicks(&["chat-side-toggle", "chat-side-doc-mine/周报.md"]);
+    assert!(rt.no("chat-side") && rt.no("chat-header"));
+
+    // Nothing waits: the conversations come first.
+    let mut rt = open_rt((390., 844.), |_| {});
+    rt.tap_key("chat-side-toggle");
+    rt.shown(&["thread-main"]);
+    rt.hidden(&["chat-side-waiting", "chat-side-files"]);
+}
+
+#[test]
 fn the_phone_s_drawer_asks_for_recent_cards_each_time_it_opens() {
     let mut rt = open_rt((390., 844.), |s| {
         s.fixture = false;

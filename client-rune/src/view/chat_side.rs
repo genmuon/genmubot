@@ -112,8 +112,16 @@ pub(super) fn toggle(s: &mut State) {
 
 /// Keep a docked panel visible, but get a floating panel out of the way of the result.
 pub(super) fn close_overlay(s: &mut State) {
+    close_drawer(s);
     if s.chat_side && is_overlay_sheet(s) {
         close(s);
+    }
+}
+
+/// The phone's drawer makes way for what was chosen in it.
+fn close_drawer(s: &mut State) {
+    if s.panel.as_deref() == Some(super::conversation::THREAD_MENU) {
+        super::panels::close(s);
     }
 }
 
@@ -436,6 +444,7 @@ pub(super) fn attachment(s: &State, k: &Kit, file: &Value, key: &str) -> El {
         if !s.ready || id.is_empty() || bot.is_empty() {
             return;
         }
+        close_drawer(s);
         if open {
             super::content::open_file(s, bot.clone(), id.clone(), name.clone());
         } else {
@@ -573,9 +582,6 @@ fn jump_to_entry(
 ) {
     if !s.ready || s.busy || s.selected.as_deref() != Some(hit.bot_id.as_str()) {
         return;
-    }
-    if s.panel.as_deref() == Some(super::conversation::THREAD_MENU) {
-        super::panels::close(s);
     }
     super::stage::close(s);
     close_overlay(s);
@@ -731,6 +737,56 @@ fn section_heading(s: &State, k: &Kit, key: &str, title: &str, len: usize) -> (E
     fold(s, k, key, tr(title), count, true)
 }
 
+/// As tall as `fold` draws a heading.
+const HEAD: f32 = 24.0;
+
+/// What waits on the person, and how tall that stands: the phone's drawer sizes itself from it.
+pub(super) fn waiting_section(s: &State, k: &Kit) -> Option<(El, f32)> {
+    let waiting = waiting_entries(s);
+    if waiting.is_empty() {
+        return None;
+    }
+    let (head, open) = section_heading(s, k, "chat-side-waiting", "等你处理", waiting.len());
+    let section = col().gap(4.0).child(head);
+    if !open {
+        return Some((section, HEAD));
+    }
+    // The gap, then each row with the hairline between two; a question keeps its line breaks.
+    let row = |(_, what): &(usize, String)| {
+        let words = rune::text::measure(what, &[], font(k, 13.0, 400.0), None).1;
+        (words + 8.0).max(32.0) + 1.0
+    };
+    let height = HEAD + 3.0 + waiting.iter().map(row).sum::<f32>();
+    let rows = waiting
+        .into_iter()
+        .enumerate()
+        .map(|(i, (index, what))| ask(s, k, i, index, what))
+        .collect();
+    Some((section.child(super::panels::list(k, rows)), height))
+}
+
+/// The files of this chat and the documents it links to, and how tall they stand.
+pub(super) fn files_section(s: &State, k: &Kit) -> Option<(El, f32)> {
+    let (files, documents) = (files(s), documents(s));
+    let total = files.len() + documents.len();
+    if total == 0 {
+        return None;
+    }
+    let (head, open) = section_heading(s, k, "chat-side-files", "文件", total);
+    let mut section = col().gap(4.0).child(head);
+    if !open {
+        return Some((section, HEAD));
+    }
+    for item in files {
+        section = section.child(attachment(s, k, item, "chat-side-file"));
+    }
+    for path in documents {
+        section = section.child(document(k, path));
+    }
+    // Each row after a gap.
+    Some((section, HEAD + total as f32 * 32.0))
+}
+
 /// The pages of the Bot's settings, then what the conversation holds.
 fn overview(s: &State, k: &Kit, bot: Option<&Value>) -> El {
     let mut body = col().key("chat-side-body").gap(4.0).min_h(0.0);
@@ -767,19 +823,9 @@ fn overview(s: &State, k: &Kit, bot: Option<&Value>) -> El {
     } else {
         body = body.instant_changes();
     }
-    let waiting = waiting_entries(s);
-    if !waiting.is_empty() {
+    if let Some((waiting, _)) = waiting_section(s, k) {
         has_sections = true;
-        let (head, open) = section_heading(s, k, "chat-side-waiting", "等你处理", waiting.len());
-        body = body.child(head);
-        if open {
-            let rows = waiting
-                .into_iter()
-                .enumerate()
-                .map(|(i, (index, what))| ask(s, k, i, index, what))
-                .collect();
-            body = body.child(super::panels::list(k, rows));
-        }
+        body = body.child(waiting);
     }
     for (i, (task, steps, member)) in progress(s).into_iter().enumerate() {
         has_sections = true;
@@ -823,20 +869,9 @@ fn overview(s: &State, k: &Kit, bot: Option<&Value>) -> El {
         has_sections = true;
         body = body.child(bookmarks);
     }
-    let (files, documents) = (files(s), documents(s));
-    let total_files = files.len() + documents.len();
-    if total_files > 0 {
+    if let Some((files, _)) = files_section(s, k) {
         has_sections = true;
-        let (head, open) = section_heading(s, k, "chat-side-files", "文件", total_files);
-        body = body.child(head);
-        if open {
-            for item in files {
-                body = body.child(attachment(s, k, item, "chat-side-file"));
-            }
-            for path in documents {
-                body = body.child(document(k, path));
-            }
-        }
+        body = body.child(files);
     }
     if !has_sections {
         body = body.child(super::empty_note(k, "暂无记录").key("chat-side-empty"));
