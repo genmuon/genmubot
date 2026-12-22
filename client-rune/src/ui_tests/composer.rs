@@ -2476,7 +2476,12 @@ fn a_phone_reaches_bots_widgets_and_the_owner_pages_from_its_tab_bar() {
     ];
     let mut rt = runtime(s, (390.0, 780.0));
     // The tabs stand where the desktop has the owner bar, and the list keeps to itself.
-    rt.hidden(&["owner-bar", "settings-entry", "island-shelf"]);
+    rt.hidden(&[
+        "owner-bar",
+        "settings-entry",
+        "island-shelf",
+        "sidebar-minimize",
+    ]);
     let presented = |rt: &Runtime<State>, key: &str| rect(rt, key);
     let bar = presented(&rt, "tab-bar");
     assert!(bar[0] >= 0.0 && bar[0] + bar[2] <= 390.0 && bar[1] + bar[3] <= 780.0);
