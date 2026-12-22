@@ -259,7 +259,7 @@ pub(super) fn peek(s: &State, k: &Kit, height: f32) -> Option<El> {
     }
     const HEADER: f32 = 28.;
     const PADDING: f32 = 8.;
-    const GAP: f32 = 2.;
+    const GAP: f32 = 4.;
     let jump = id.to_owned();
     let header = row()
         .key(format!("bot-intro-header-{id}"))
@@ -271,7 +271,7 @@ pub(super) fn peek(s: &State, k: &Kit, height: f32) -> Option<El> {
         .cursor(rune::Cursor::Pointer)
         .w_full()
         .min_h(HEADER)
-        .px(6.0)
+        .px(10.0)
         .gap(8.0)
         .center_y()
         .radius(crate::theme::radius::MD)
@@ -284,6 +284,7 @@ pub(super) fn peek(s: &State, k: &Kit, height: f32) -> Option<El> {
                 .max_lines(1)
                 .truncate(),
         )
+        .child(rune::icon(&super::icons::CHEVRON_RIGHT, 14.).color(k.c.text_muted))
         .on_press(move |s: &mut State| {
             dismiss(s);
             super::sidebar::reveal_chat(s);
@@ -312,45 +313,46 @@ pub(super) fn peek(s: &State, k: &Kit, height: f32) -> Option<El> {
             .scroll(rune::ScrollSpec {
                 stick_bottom: false,
             })
-            .px(6.)
+            .px(3.)
+            .pt(1.)
             .pb(4.)
-            .gap(4.)
+            .gap(8.)
             .child(
-                text(cached.intro.clone())
-                    .key("bot-intro-text")
-                    .w_full()
-                    .min_w(0.)
-                    .font(font(k, 13., 400.))
-                    .color(k.c.text_weak)
-                    .wrap_anywhere()
-                    .max_lines(6),
+                crate::theme::card(k)
+                    .key("bot-intro-summary")
+                    .px(10.)
+                    .py(8.)
+                    .child(
+                        text(cached.intro.clone())
+                            .key("bot-intro-text")
+                            .w_full()
+                            .min_w(0.)
+                            .font(font(k, 13., 400.))
+                            .color(k.c.text_base)
+                            .wrap_anywhere()
+                            .max_lines(6),
+                    ),
             );
         if !cached.recent.is_empty() {
-            body = body.child(
-                row()
-                    .key("bot-intro-recent")
-                    .w_full()
-                    .center_y()
-                    .pt(5.)
-                    .gap(8.)
-                    .child(
-                        text(tr("最近完成"))
-                            .font(font(k, 12., 600.))
-                            .color(k.c.text_muted)
-                            .truncate(),
-                    )
-                    .child(crate::theme::hairline(k).w(0.).grow(1.)),
-            );
+            let mut rows = vec![
+                row().w_full().min_h(26.).center_y().child(
+                    text(tr("最近完成"))
+                        .font(font(k, 12., 600.))
+                        .color(k.c.text_weak)
+                        .truncate(),
+                ),
+            ];
             for (index, title) in cached.recent.iter().enumerate() {
-                body = body.child(
+                rows.push(
                     row()
                         .key(format!("bot-intro-work-{index}"))
+                        .role("listitem")
                         .w_full()
                         .min_w(0.)
-                        .min_h(20.)
+                        .min_h(30.)
                         .center_y()
                         .gap(6.)
-                        .child(rune::icon(&super::icons::CHECK, 13.).color(k.c.icon_accent))
+                        .child(rune::icon(&super::icons::CHECK, 14.).color(k.c.icon_accent))
                         .child(
                             text(title.clone())
                                 .min_w(0.)
@@ -361,6 +363,7 @@ pub(super) fn peek(s: &State, k: &Kit, height: f32) -> Option<El> {
                         ),
                 );
             }
+            body = body.child(super::grouped(k, rows).key("bot-intro-recent"));
         }
         card = card.child(body);
     } else {

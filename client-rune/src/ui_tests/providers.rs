@@ -2074,7 +2074,7 @@ fn avatar_intros_follow_completed_work_without_fetching_pulls() {
             ));
         });
         assert!(rt.shows("翻译游戏文案。") && rt.has("bot-intro-text"));
-        assert!(rt.no("bot-intro-recent"));
+        assert!(rt.has("bot-intro-summary") && rt.no("bot-intro-recent"));
         settle_rt(&mut rt);
         let line_height = rect(&rt, "bot-intro-text")[3];
         rt.upd(|s| {
@@ -2121,15 +2121,22 @@ fn avatar_intros_follow_completed_work_without_fetching_pulls() {
         assert!(rt.shows("维护游戏翻译和术语表。") && !rt.shows("翻译游戏文案。"));
         settle_rt(&mut rt);
         assert!(rt.has("bot-intro-recent") && !rt.shows("过期记录"));
-        let mut bottom = rect(&rt, "bot-intro-text")[1];
+        let [left, top, width, height] = rect(&rt, "bot-intro-summary");
+        let [x, y, w, h] = rect(&rt, "bot-intro-text");
+        assert!(x > left && y > top && x + w < left + width && y + h < top + height);
+        let [list_x, list_y, list_w, list_h] = rect(&rt, "bot-intro-recent");
+        assert_eq!((list_x, list_w), (left, width));
+        assert!(list_y > top + height);
+        let mut bottom = list_y;
         for (i, title) in ["校对游戏术语", "翻译活动文案", "整理角色台词"]
             .iter()
             .enumerate()
         {
             assert!(rt.shows(title));
-            let [_, y, _, h] = rect(&rt, &format!("bot-intro-work-{i}"));
-            assert!(y > bottom && h > 0.);
-            bottom = y;
+            let [x, y, w, h] = rect(&rt, &format!("bot-intro-work-{i}"));
+            assert!(x > list_x && x + w < list_x + list_w);
+            assert!(y > bottom && h > 0. && y + h < list_y + list_h);
+            bottom = y + h;
         }
         let (x, y) = rt.find("bot-intro-header-beta").unwrap();
         rt.pointer_move(x, y);
