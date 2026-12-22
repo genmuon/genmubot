@@ -2037,7 +2037,12 @@ fn preview_gestures(key: El, id: &str, preview: fn(&mut State, &str)) -> El {
         if matches!(&event.key, rune::Key::Text(t) if t == " ")
             && event.mods == rune::Mods::default()
         {
+            // On the bookmark of an open list, `preview` alone would close it.
+            glance::escape(s);
             preview(s, &space);
+            if let Some(first) = glance::first_key(s) {
+                tx.focus(first, true);
+            }
             tx.animated();
             return true;
         }

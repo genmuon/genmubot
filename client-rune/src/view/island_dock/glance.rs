@@ -313,6 +313,21 @@ pub(super) fn bookmark_key(s: &State, id: &str) -> String {
     key(id)
 }
 
+/// The widget of the open preview, or the first one of the open list.
+fn first_id(s: &State) -> Option<&str> {
+    match s.island_dock.glance.stack.as_deref() {
+        Some(kind) => links::members(s, kind).first().map(|b| b.id),
+        None => current(s),
+    }
+}
+
+/// Where Space puts the keyboard: never on the button that closes what it opened.
+pub(super) fn first_key(s: &State) -> Option<String> {
+    let list = s.island_dock.glance.stack.is_some();
+    let control = if list { "member" } else { "open" };
+    first_id(s).map(|id| format!("glance-{control}-{id}"))
+}
+
 pub(super) fn hovering(s: &State, id: &str) -> bool {
     let g = &s.island_dock.glance;
     !g.held && g.peek.as_deref() == Some(id)

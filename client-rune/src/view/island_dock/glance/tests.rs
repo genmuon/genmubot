@@ -748,6 +748,92 @@ fn space_and_escape_are_non_destructive() {
 }
 
 #[test]
+fn space_moves_the_keyboard_into_the_preview_or_list_it_opens() {
+    // Beside the rail, on the page of a narrow window and over its conversation.
+    for (w, chat) in [(1180., true), (600., false), (600., true)] {
+        for (stacked, first) in [
+            (false, "glance-open-fixture-mail"),
+            (true, "glance-member-fixture-mail"),
+        ] {
+            let mut rt = screen(fixtures::shelf, w, 780.);
+            rt.set_full_keyboard_access(true);
+            rt.update(|s, _| {
+                if !chat {
+                    s.deselect_bot();
+                    show(s, GH);
+                }
+                if stacked {
+                    stack_mail(s, &[Filter::Unread]);
+                }
+                // The conversation shows its bookmarks only with a preview.
+                enter(s, GH, true);
+            });
+            settle(&mut rt);
+            // The second time it is open already.
+            for _ in 0..2 {
+                press_focused(&mut rt, INBOX);
+                // Held down, it goes no further than the first control.
+                rt.repeat_key(KeyEvent {
+                    key: Key::Text(" ".into()),
+                    mods: Default::default(),
+                });
+                settle(&mut rt);
+                assert_eq!(focused(&rt).as_deref(), Some(first), "{w}");
+                assert_eq!(rt.state.island_dock.glance.stack.is_some(), stacked);
+            }
+            let all = rt.elements();
+            let preview = all
+                .iter()
+                .find(|e| e.key.as_deref() == Some("widget-glance"));
+            let preview = preview.unwrap();
+            assert_eq!(preview.role, "dialog");
+            assert_eq!(preview.label.as_deref(), Some("工作邮箱"));
+            press_key(&mut rt, Key::Escape);
+            assert!(!shown(&rt.state));
+            let back = if chat && narrow(&rt.state) {
+                "composer-plus"
+            } else {
+                INBOX
+            };
+            assert_eq!(focused(&rt).as_deref(), Some(back), "{w}");
+        }
+    }
+}
+
+#[test]
+fn what_hovering_opens_leaves_the_keyboard_alone() {
+    for stacked in [false, true] {
+        let mut rt = screen(fixtures::shelf, 1180., 780.);
+        rt.set_full_keyboard_access(true);
+        if stacked {
+            rt.update(|s, _| stack_mail(s, &[Filter::Unread]));
+            settle(&mut rt);
+        }
+        rt.update(|_, tx| tx.focus(INBOX, true));
+        settle(&mut rt);
+        rest_on(&mut rt, INBOX);
+        assert!(passing(&rt.state));
+        assert_eq!(focused(&rt).as_deref(), Some(INBOX));
+        // The preview is the last thing in the window. Tab goes on with the first one.
+        rt.update(|_, tx| tx.focus("dock-resize-left", true));
+        settle(&mut rt);
+        press_key(&mut rt, Key::Tab);
+        assert!(passing(&rt.state));
+        assert_eq!(focused(&rt).as_deref(), Some("sidebar-search"));
+        // Nor does it take a key from someone who types.
+        travel(&mut rt, 700., 300.);
+        assert!(!shown(&rt.state));
+        click(&mut rt, "composer-input/scroll/input");
+        press_key(&mut rt, Key::Text("a".into()));
+        rest_on(&mut rt, INBOX);
+        assert!(passing(&rt.state));
+        press_key(&mut rt, Key::Text(" ".into()));
+        press_key(&mut rt, Key::Text("b".into()));
+        assert_eq!(rt.state.composer.text, "a b");
+    }
+}
+
+#[test]
 fn a_closing_preview_or_list_gives_the_keyboard_back_to_its_bookmark() {
     // Beside the rail, on the page of a narrow window and over its conversation.
     for (w, chat) in [(1180., true), (600., false), (600., true)] {

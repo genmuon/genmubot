@@ -30,6 +30,11 @@ fn reveal(s: &State, drop: bool, content: El) -> El {
     content.sequence(rune::Sequence::new(REVEAL))
 }
 
+/// The place of a control in the order of Tab. What hovering opened is for the pointer alone.
+fn tab_stop(s: &State) -> i32 {
+    if passing(s) { -1 } else { 0 }
+}
+
 fn header(s: &State, k: &Kit, b: &Bookmark<'_>) -> El {
     let id = b.id;
     let open = id.to_owned();
@@ -40,7 +45,8 @@ fn header(s: &State, k: &Kit, b: &Bookmark<'_>) -> El {
         .min_w(0.0)
         .h(if beside_rail { STEP } else { HEAD })
         .center_y()
-        .pl(if beside_rail { LABEL_PAD } else { PAD })
+        // The title keeps 6 of it, so that its focus ring stands clear of the words.
+        .pl(if beside_rail { LABEL_PAD } else { PAD } - 6.0)
         .pr(PAD)
         .gap(if narrow(s) { 4.0 } else { 6.0 })
         .child(theme::focus_ring(
@@ -48,11 +54,14 @@ fn header(s: &State, k: &Kit, b: &Bookmark<'_>) -> El {
             row()
                 .key(format!("glance-open-{id}"))
                 .focusable(true)
+                .tab_index(tab_stop(s))
                 .role("button")
                 .label(b.name.clone())
                 .center_y()
                 .gap(6.0)
-                .h(if beside_rail { STEP } else { 36. })
+                .radius(radius::MD)
+                .pl(6.0)
+                .h(if beside_rail { 28. } else { 36. })
                 .grow(1.0)
                 .min_w(0.0)
                 .hover_group()
@@ -131,6 +140,7 @@ fn line(s: &State, k: &Kit, id: &str, index: usize, entry: rows::Row) -> El {
         .role("button")
         .label(format!("{} · {}", entry.title, entry.detail))
         .focusable(true)
+        .tab_index(tab_stop(s))
         .radius(radius::MD)
         .hover_group()
         .hover(theme::hover_fill(k))
@@ -206,6 +216,7 @@ fn line(s: &State, k: &Kit, id: &str, index: usize, entry: rows::Row) -> El {
             },
         )
         .help(help)
+        .tab_index(tab_stop(s))
     });
     if !narrow(s)
         && let Some(item) = entry.item.clone()
@@ -256,12 +267,10 @@ fn card(
     if entries.is_empty() {
         let id = b.id.to_owned();
         let label = tr("打开");
-        body = body.child(row().h(LINE).center().child(button(
-            format!("glance-more-{id}"),
-            label,
-            k,
-            move |s| expand(s, &id),
-        )));
+        let more = button(format!("glance-more-{id}"), label, k, move |s| {
+            expand(s, &id)
+        });
+        body = body.child(row().h(LINE).center().child(more.tab_index(tab_stop(s))));
     }
     for (i, entry) in entries.into_iter().enumerate() {
         if i > 0 {
@@ -322,7 +331,7 @@ fn card(
 fn stack(s: &State, k: &Kit, kind: &str, max: f32, above: bool) -> Option<(El, f32)> {
     let members = links::members(s, kind);
     let first = members.first()?.id.to_owned();
-    let mut list = col().min_h(0.0).w_full().scroll(ScrollSpec {
+    let mut list = col().min_h(0.0).scroll(ScrollSpec {
         stick_bottom: false,
     });
     for (idx, b) in members.iter().enumerate() {
@@ -338,6 +347,7 @@ fn stack(s: &State, k: &Kit, kind: &str, max: f32, above: bool) -> Option<(El, f
                 .role("button")
                 .label(b.name.clone())
                 .focusable(true)
+                .tab_index(tab_stop(s))
                 .h(44.0)
                 .gap(PAD)
                 .center_y()
@@ -378,6 +388,7 @@ fn stack(s: &State, k: &Kit, kind: &str, max: f32, above: bool) -> Option<(El, f
                 k,
                 move |s| links::ask_remove(s, &id),
             )
+            .tab_index(tab_stop(s))
         });
         list = list.child(
             row()
@@ -391,6 +402,7 @@ fn stack(s: &State, k: &Kit, kind: &str, max: f32, above: bool) -> Option<(El, f
     let split = button("glance-unstack", tr("拆分书签"), k, move |s| {
         toggle_stack(s, &first)
     })
+    .tab_index(tab_stop(s))
     .min_w(0.)
     .shrink();
     let height = members.len() as f32 * 45.0 + 56.0;
@@ -402,13 +414,14 @@ fn stack(s: &State, k: &Kit, kind: &str, max: f32, above: bool) -> Option<(El, f
             k,
             |s| s.island_dock.glance.dismiss(),
         )
+        .tab_index(tab_stop(s))
     };
     let body = col()
         .w_full()
         .min_h(0.)
         .padding(PAD)
         .gap(4.0)
-        .child(list)
+        .child(theme::ring_room(list))
         .child(
             row()
                 .center_y()
@@ -477,6 +490,8 @@ fn content(s: &State, k: &Kit, max: f32, above: bool) -> Option<(El, f32)> {
     let g = &s.island_dock.glance;
     let mut pane = col()
         .key("widget-glance")
+        .role("dialog")
+        .label(links::entry(s, first_id(s)?)?.name)
         .focus_return(anchor_key(s)?)
         .w_full()
         .min_w(0.0)
