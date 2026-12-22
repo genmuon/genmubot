@@ -2180,7 +2180,7 @@ fn gave_way(s: &State, k: &Kit, id: &str) -> Option<El> {
 pub(super) fn bookmark_button(s: &State, k: &Kit, key: El, id: &str) -> El {
     let open = id.to_owned();
     let mut key = key
-        // A preview closed with the mouse would hand its bookmark a focus that nobody sees.
+        // A menu closed with the mouse would hand its bookmark a focus that nobody sees.
         .keyboard_focus_only()
         // A list opens over a chat without stopping the typing. A phone folds its keyboard.
         .preserve_focus_on_press(!super::quota::PHONE)

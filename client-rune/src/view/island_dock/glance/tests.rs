@@ -948,17 +948,26 @@ fn a_preview_without_a_bookmark_in_sight_gives_the_keyboard_to_what_leads_there(
 
 #[test]
 fn a_preview_closed_with_the_mouse_leaves_no_unseen_focus_behind() {
-    // The bookmarks go with it: from the page of the Bots, and with a list over a chat.
-    for (chat, from, close) in [
+    // Beside the rail the bookmark stays. In a narrow window the bookmarks go with it: from the
+    // page of the Bots, and with a list over a chat.
+    for (w, chat, from, close) in [
         (
+            1180.,
             false,
             "glance-open-fixture-mail",
             "glance-close-fixture-mail",
         ),
-        (true, "glance-member-fixture-mail", INBOX),
-        (true, INBOX, INBOX),
+        (1180., true, "glance-member-fixture-mail", INBOX),
+        (
+            600.,
+            false,
+            "glance-open-fixture-mail",
+            "glance-close-fixture-mail",
+        ),
+        (600., true, "glance-member-fixture-mail", INBOX),
+        (600., true, INBOX, INBOX),
     ] {
-        let mut rt = screen(fixtures::shelf, 600., 780.);
+        let mut rt = screen(fixtures::shelf, w, 780.);
         rt.set_full_keyboard_access(true);
         rt.update(move |s, _| {
             if chat {
@@ -975,8 +984,23 @@ fn a_preview_closed_with_the_mouse_leaves_no_unseen_focus_behind() {
         assert_eq!(focused(&rt).as_deref(), Some(from));
         click(&mut rt, close);
         settle(&mut rt);
-        assert!(!shown(&rt.state) && !rt.has_focus(), "{from}");
+        assert!(!shown(&rt.state) && !rt.has_focus(), "{from} at {w}");
     }
+}
+
+#[test]
+fn a_menu_closed_with_the_mouse_leaves_no_unseen_focus_on_its_bookmark() {
+    let mut rt = screen(fixtures::shelf, 1180., 780.);
+    rt.set_full_keyboard_access(true);
+    let (x, y) = rt.find(PULLS).unwrap();
+    rt.secondary_down(x, y);
+    rt.secondary_up(x, y);
+    settle(&mut rt);
+    assert!(rt.state.panel.is_some() && rt.has_focus());
+    rt.pointer_down(1140., 700.);
+    rt.pointer_up(1140., 700.);
+    settle(&mut rt);
+    assert!(rt.state.panel.is_none() && !rt.has_focus());
 }
 
 #[test]
