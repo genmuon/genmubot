@@ -1984,7 +1984,7 @@ fn active_clock_freezes_and_resumes_without_charging_for_approval() {
 }
 
 #[test]
-fn pre_token_thinking_rows_display_live_elapsed_timer_and_hide_once_streaming() {
+fn elapsed_timer_stays_in_the_sidebar_before_and_during_streaming() {
     use rune::{Env, Runtime, Tx};
 
     let started_rfc = "2026-12-08T00:00:00Z";
@@ -2012,46 +2012,34 @@ fn pre_token_thinking_rows_display_live_elapsed_timer_and_hide_once_streaming() 
         s,
         |s, _| {
             let k = crate::theme::kit(false);
-            thinking_rows(s, &k)
+            col()
+                .child(thinking_rows(s, &k))
+                .children(super::super::chat_side::activity(s, &k))
         },
         (720.0, 240.0),
         Env::new(false, 1.0),
     );
     rt.frame(0.0);
 
-    assert!(rt.find("thinking-elapsed-t-live").is_some());
+    assert!(rt.find("plan-t-live").is_some());
     let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
     let expected_12s = genmubot_client_core::i18n::t("用时 {0}", &[&duration(12)]);
-    assert!(texts.iter().any(|t| t == &expected_12s));
+    assert!(texts.iter().any(|t| t.contains(&expected_12s)));
 
     // Advancing task_clock_ms updates the elapsed display.
     rt.update(|s, _| s.task_clock_ms = started_ms + 65_000);
     rt.frame(0.0);
     let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
     let expected_65s = genmubot_client_core::i18n::t("用时 {0}", &[&duration(65)]);
-    assert!(texts.iter().any(|t| t == &expected_65s));
+    assert!(texts.iter().any(|t| t.contains(&expected_65s)));
 
-    // Once a streaming assistant bubble exists, working() suppresses the duplicate timer.
     rt.update(|s, _| {
-        s.messages.push(json!({
-            "id": 2,
-            "role": "assistant",
-            "task_id": "t-live",
-            "streaming": true,
-            "text": "开始了",
-        }));
+        s.messages.push(json!({"id": 2, "role": "assistant", "task_id": "t-live", "streaming": true, "text": "开始了"}));
     });
-    let mut working_rt = Runtime::new(
-        rt.state,
-        |s, _| {
-            let k = crate::theme::kit(false);
-            working(s, &k, "t-live").unwrap_or_else(el)
-        },
-        (720.0, 120.0),
-        Env::new(false, 1.0),
-    );
-    working_rt.frame(0.0);
-    assert!(working_rt.find("thinking-elapsed-t-live").is_none());
+    rt.frame(0.);
+    assert!(rt.find("thinking-t-live").is_some());
+    assert!(rt.find("thinking-elapsed-t-live").is_none());
+    assert!(rt.find("plan-t-live").is_some());
 
     // poll_task_time returns false when not thinking.
     let mut idle = State::default();

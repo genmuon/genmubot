@@ -561,7 +561,13 @@ pub async fn notion(State(a): State<App>, Query(search): Query<Search>) -> ApiRe
     // this time, has the usual. The teamspaces are asked at the same time, not after it.
     let reply = |name: &str| {
         let tool = tool(name);
-        async move { call(tool?, json!({})).await.ok() }
+        async move {
+            match tool {
+                Some(tool) => call(tool, json!({})).await,
+                // A missing optional tool is a complete fallback, unlike a failed request.
+                None => Ok(Value::Null),
+            }
+        }
     };
     let (tabs, teams_reply) = tokio::join!(reply("get-sidebar-tabs"), reply("get-teams"));
     let mut wanted = tabs.as_ref().map(sidebar).unwrap_or_default();
@@ -591,7 +597,7 @@ pub async fn notion(State(a): State<App>, Query(search): Query<Search>) -> ApiRe
                 .map(|(id, name)| json!({"id": id, "name": name}))
                 .collect();
             let payload = json!({"sections": sections, "teamspaces": teamspaces});
-            if failed.is_none() && tabs.is_some() && teams_reply.is_some() {
+            if failed.is_none() && tabs.is_ok() && teams_reply.is_ok() {
                 store_notion_cache(&a, cache_gen, payload.clone());
             }
             Ok(Json(payload))

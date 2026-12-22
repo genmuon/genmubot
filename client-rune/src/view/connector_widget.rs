@@ -608,14 +608,18 @@ pub(crate) fn read(s: &mut State) {
         .chain(card)
         .chain(notion::reading(s))
         .collect();
+    read_missing(s, wanted);
+    for kind in kinds.into_iter().filter(|kind| app(kind) == "github") {
+        sync_dev_overview(s, kind);
+    }
+}
+
+pub(super) fn read_missing(s: &mut State, wanted: Vec<String>) {
     for path in wanted {
         if s.panel_cache.contains_key(&path) || !s.connector_widgets.reading.insert(path.clone()) {
             continue;
         }
         s.dispatch(Action::ReadPanel(path));
-    }
-    for kind in kinds.into_iter().filter(|kind| app(kind) == "github") {
-        sync_dev_overview(s, kind);
     }
 }
 
@@ -689,12 +693,11 @@ pub(crate) fn answer(s: &mut State, path: String, reply: Result<Value, String>) 
         }
         obj
     });
-    // A failed background read can keep its rows. A directory or a denied GitHub
-    // read must supersede the old result even if the refresh started in place.
+    // Transient failures can keep the old rows. A directory or denied read cannot.
     if !is_ok
         && !cache_path.starts_with(TEAM_FEED)
         && base != REPOS
-        && !(app_i == Some(APP_GITHUB) && matches!(error_status, Some(401 | 403)))
+        && !matches!(error_status, Some(401 | 403))
         && s.panel_cache
             .get(&cache_path)
             .is_some_and(|old| old["error"].is_null())
@@ -971,28 +974,43 @@ fn reload(s: &mut State, path: String) {
         s.panel_cache.remove(&path);
     }
     if s.ready && s.connector_widgets.reading.insert(path.clone()) {
-        s.dispatch(Action::ReadPanel(path));
+        // Only an explicit Notion reload bypasses the server cache. The pending
+        // read and the displayed rows share the normal, scope-specific key.
+        let request = if route(&path).1.starts_with("/connector-widgets/notion?q=") {
+            format!("{path}{FRESH_PARAM}")
+        } else {
+            path
+        };
+        s.dispatch(Action::ReadPanel(request));
     }
 }
 
 pub(super) fn manual_refresh(s: &mut State, kind: &str) {
+    let idx = slot(kind);
     if app(kind) == "github" {
-        let idx = slot(kind);
         s.dev_overview[idx].fetched_at = None;
-        s.connector_widgets.stale_error[APP_GITHUB][idx] = None;
-        for path in paths(s, kind) {
-            reload(s, path);
-        }
-        read(s);
+    } else if !shown_kinds(s, crate::desktop::shown()).contains(&kind) {
+        refresh(s, kind);
         return;
     }
-    if app(kind) == "notion" && s.ready && shown_kinds(s, crate::desktop::shown()).contains(&kind) {
-        let path = notion_path(s, kind);
-        if s.connector_widgets.reading.insert(path.clone()) {
-            s.dispatch(Action::ReadPanel(format!("{path}{FRESH_PARAM}")));
-        }
+    let feeds = paths(s, kind);
+    if app(kind) != "github" {
+        let prefix = at(
+            kind,
+            if app(kind) == "notion" {
+                NOTION
+            } else {
+                CALENDAR
+            },
+        );
+        s.panel_cache
+            .retain(|path, _| !path.starts_with(&prefix) || feeds.contains(path));
     }
-    refresh(s, kind);
+    s.connector_widgets.stale_error[app_index(kind)][idx] = None;
+    for path in feeds {
+        reload(s, path);
+    }
+    read(s);
 }
 
 /// A reply's words are in the language it was read in, and a PR's labels are told apart by
@@ -1251,10 +1269,12 @@ fn reply<'a>(s: &'a State, k: &Kit, path: &str, kind: &'static str) -> Result<&'
     }
 }
 
+pub(super) fn refresh_error<'a>(s: &'a State, kind: &str) -> Option<&'a Value> {
+    s.connector_widgets.stale_error[app_index(kind)][slot(kind)].as_ref()
+}
+
 fn stale_banner(s: &State, k: &Kit, kind: &'static str) -> Option<El> {
-    let app_i = app_index(kind);
-    let idx = slot(kind);
-    let error = s.connector_widgets.stale_error[app_i][idx].as_ref()?;
+    let error = refresh_error(s, kind)?;
     Some(
         row()
             .key(format!("connector-stale-{kind}"))
