@@ -3154,6 +3154,69 @@ fn local_reconnect_after_language_selection_still_requires_model_setup() {
 }
 
 #[test]
+fn fresh_local_setup_reaches_three_matching_model_rows_from_language() {
+    use crate::theme::radius;
+    for size in [(390., 844.), (1180., 780.)] {
+        let mut onboarding = Onboarding {
+            language_first: true,
+            ..Onboarding::desktop()
+        };
+        onboarding.session(
+            Some(8),
+            Ok(json!({"local_only":true, "configured":false, "signed_in":false})),
+            true,
+        );
+        let mut rt = state_runtime(
+            State {
+                onboarding,
+                ..State::default()
+            },
+            size,
+        );
+        press(&mut rt, "onboarding-language-continue");
+        let o = &mut rt.state.onboarding;
+        assert!(matches!(
+            o.take_request(),
+            Some(Request::Call {
+                call: Call::ConnectLocal,
+                ..
+            })
+        ));
+        o.reply(Kind::LocalReady, Ok(json!({"bots":[{"id":"main","main":true}],"platform":"macos","requires_full":false})));
+        assert!(matches!(
+            o.take_request(),
+            Some(Request::Call {
+                call: Call::Providers,
+                ..
+            })
+        ));
+        o.reply(
+            Kind::Providers,
+            Ok(json!({
+                "providers":[{"id":"opencode","enabled":true},{"id":"codex","enabled":true}],
+                "presets":[{"id":"openai","name":"OpenAI"}]
+            })),
+        );
+        redraw(&mut rt);
+        let rows = rt.elements();
+        for (key, expected) in [
+            ("onboarding-card", radius::XL),
+            ("onboarding-models-free", radius::MD),
+            ("onboarding-models-own", radius::MD),
+            ("onboarding-models-api", radius::MD),
+        ] {
+            let row = rows
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("missing {key}"));
+            assert_eq!(row.radius, expected, "{key} {size:?}");
+        }
+        assert!(rt.find("onboarding-customize").is_none());
+        assert!(rt.find("onboarding-skip-models").is_none());
+    }
+}
+
+#[test]
 fn oss_first_run_shows_language_then_models_and_bot_without_genmu_login() {
     let mut onboarding = Onboarding {
         language_first: true,

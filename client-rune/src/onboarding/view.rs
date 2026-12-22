@@ -932,14 +932,13 @@ pub(super) fn choice_card(
                 )
         })
         .on_press(press)
-        .build(k)
+        .build_with_corner(k, crate::theme::radius::MD)
         .key(key)
         .w_full()
         .min_h(60.0)
         .px(if compact { 8.0 } else { 12.0 })
         // A two-line note under the name still clears the edges.
         .py(6.0)
-        .radius(crate::theme::radius::LG)
 }
 
 fn vendor_form(s: &State, k: &Kit, width: f32, busy: bool, layer: &mut Vec<El>) -> El {

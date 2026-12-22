@@ -1035,9 +1035,9 @@ fn contact_row(s: &State, k: &Kit, narrow: bool, width: f32, contact: &Contact) 
                 .role("group")
                 .label(tr("团队 Bot"))
                 .w_full()
-                .px(2.0)
+                .padding(2.0)
                 .gap(2.0)
-                .radius(crate::theme::radius::SM)
+                .radius(crate::theme::radius::MD)
                 .fill(k.c.bg_accent.alpha(if folded { 0.14 } else { 0.10 }))
                 .border(1.0, k.c.bg_accent.alpha(0.42));
             let heading = &rows[0];
@@ -1045,7 +1045,6 @@ fn contact_row(s: &State, k: &Kit, narrow: bool, width: f32, contact: &Contact) 
                 card.child(contact_row(s, k, narrow, width, heading).key(contact_key(s, heading)));
             if !folded {
                 card = card
-                    .pb(2.0)
                     .children(
                         pinned_grid(s, k, width - 4.0, pinned)
                             .map(|grid| grid.key("team-pinned-bots")),
@@ -1118,7 +1117,6 @@ fn contact_row(s: &State, k: &Kit, narrow: bool, width: f32, contact: &Contact) 
                 s.motion.mark_mounted_anchor(&drawn);
                 let heading = super::panels::heading_with(k, name, Some(end))
                     .h(24.0)
-                    .radius(crate::theme::radius::SM)
                     .on_drawn_layout_tx(move |s: &mut State, rect, tx| {
                         s.motion.record_anchor(&drawn, rect);
                         tx.live_only();
@@ -1133,15 +1131,20 @@ fn contact_row(s: &State, k: &Kit, narrow: bool, width: f32, contact: &Contact) 
                     .h(24.0)
                     .pl(12.0)
             };
+            // The team heading sits 2pt inside its card. Other groups are standalone rows.
+            let corner = if id == TEAM_GROUP {
+                crate::theme::radius::SM
+            } else {
+                crate::theme::radius::MD
+            };
             heading
                 .pr(HEADING_END)
-                .radius(crate::theme::radius::SM)
                 .hover(crate::theme::hover_fill(k))
                 .role("button")
                 .label(name.clone())
                 .expanded(open)
                 .focusable(true)
-                .focus_halo(k, crate::theme::radius::SM)
+                .focus_halo(k, corner)
                 .on_press(move |s: &mut State| {
                     if !s.folded_groups.remove(&id) {
                         s.folded_groups.insert(id.clone());
@@ -1264,7 +1267,7 @@ fn waiting_tray(s: &State, k: &Kit, indices: &[usize]) -> El {
         .gap(6.0)
         .center_y()
         .hover(crate::theme::hover_fill(k))
-        .focus_halo(k, crate::theme::radius::SM)
+        .focus_halo(k, crate::theme::radius::MD)
         .child(
             text(title)
                 .font(font(k, 12.0, 600.0))
@@ -1337,7 +1340,7 @@ fn waiting_tray(s: &State, k: &Kit, indices: &[usize]) -> El {
                 .gap(2.0)
                 .hover(crate::theme::hover_fill(k))
                 .press(k.c.pressed)
-                .focus_halo(k, crate::theme::radius::SM)
+                .focus_halo(k, crate::theme::radius::MD)
                 .child(
                     text(bot_name)
                         .font(font(k, 12.0, 600.0))
@@ -2112,14 +2115,13 @@ fn hidden_group_row(s: &State, count: usize, rooms: bool, k: &Kit) -> El {
         .label(title.clone())
         .expanded(open)
         .focusable(true)
-        .focus_halo(k, crate::theme::radius::SM)
+        .focus_halo(k, crate::theme::radius::MD)
         .w_full()
         .h(28.0)
         .px(8.0)
         .pr(HEADING_END)
         .gap(6.0)
         .center_y()
-        .radius(crate::theme::radius::SM)
         .hover(crate::theme::hover_fill(k))
         .press(k.c.pressed)
         .on_press(move |s: &mut State| {
@@ -2399,7 +2401,7 @@ pub(super) fn tab_bar(s: &State, k: &Kit, width: f32) -> El {
         None,
         |s| open_panel(s, "settings", Some("/settings")),
     ));
-    crate::theme::surface(bar, s, k, 8).radius(crate::theme::radius::PILL)
+    crate::theme::surface(bar, s, k, 8)
 }
 
 fn tab(
@@ -2612,7 +2614,7 @@ pub(super) fn owner_bar(s: &State, k: &Kit) -> El {
         .gap(2.0)
         .center_y()
         .children(owner_keys(s, k));
-    crate::theme::surface(owner, s, k, 2).radius(crate::theme::radius::LG)
+    crate::theme::surface(owner, s, k, 2)
 }
 
 fn visible_cat(s: &State) -> Option<String> {

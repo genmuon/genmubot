@@ -1298,16 +1298,10 @@ pub(super) fn message_row_indexed(
             bubble = bubble.child(controls.key("reply-actions").self_start().gap(2.0));
         } else {
             tools = Some(
-                crate::theme::surface(
-                    controls.radius(crate::theme::radius::PILL).padding(2.0),
-                    s,
-                    k,
-                    1000000 + (id % 1000000) as u32,
-                )
-                .key("message-tools")
-                .pin(user.then_some(6.0), Some(0.0), (!user).then_some(6.0), None)
-                .radius(crate::theme::radius::PILL)
-                .group_opacity(if open { 1.0 } else { 0.0 }, 1.0),
+                crate::theme::surface(controls.padding(2.0), s, k, 1000000 + (id % 1000000) as u32)
+                    .key("message-tools")
+                    .pin(user.then_some(6.0), Some(0.0), (!user).then_some(6.0), None)
+                    .group_opacity(if open { 1.0 } else { 0.0 }, 1.0),
             );
         }
         let mut marks = row().gap(4.0).flex_wrap();
