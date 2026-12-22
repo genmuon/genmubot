@@ -36,7 +36,7 @@ fn width_bounds(s: &State) -> (f32, f32) {
     if window_w <= 0.0 {
         return (MIN_WIDTH, MAX_WIDTH);
     }
-    let left_reserve = (super::island_dock::RAIL + 20.0).min(window_w * 0.25);
+    let left_reserve = (super::island_dock::rail_width(s) + 20.0).min(window_w * 0.25);
     let max_w = (window_w - left_reserve - 10.0).clamp(180.0, MAX_WIDTH);
     (MIN_WIDTH.min(max_w), max_w)
 }
@@ -411,6 +411,9 @@ fn named(
 pub(super) fn jump_to_waiting(s: &mut State, tx: &mut rune::Tx, bot: &str, entry_id: i64) {
     super::stage::close(s);
     close_overlay(s);
+    if s.is_room_selected() {
+        super::coordination::open_records(s);
+    }
     if let Some(session) = s.backend_session.or(s.fixture.then_some(0)) {
         s.search.location = Some(crate::model::SearchLocation {
             scope: crate::composition::Scope::new(session, bot.to_owned(), s.thread.as_deref()),
@@ -461,7 +464,7 @@ pub(super) fn ask(s: &State, k: &Kit, i: usize, index: usize, what: String) -> E
             .on_press(move |s: &mut State, tx: &mut rune::Tx| {
                 super::stage::close(s);
                 close_overlay(s);
-                if s.collaborating() {
+                if s.is_room_selected() {
                     super::coordination::open_records(s);
                 }
                 let resolved = (!action_id.is_empty())
@@ -499,6 +502,9 @@ fn jump_to_entry(
     }
     super::stage::close(s);
     close_overlay(s);
+    if s.is_room_selected() {
+        super::coordination::open_records(s);
+    }
     let target_thread = s.normalize_bot_thread(&hit.bot_id, hit.thread.as_deref());
     if s.thread.as_deref() == target_thread
         && let Some(index) = s
@@ -659,16 +665,34 @@ fn overview(s: &State, k: &Kit, bot: Option<&Value>) -> El {
     let mut has_sections = false;
     // A group's settings are its own card, and whoever only chats with a team Bot has none.
     let settings = bot.filter(|bot| super::bot_details::has_side_settings(bot));
-    if let Some(members) = bot.and_then(|b| b["members"].as_array()) {
-        let mut avatars = row().w_full().px(6.).gap(5.).flex_wrap();
+    if let Some((room_id, members)) =
+        bot.and_then(|b| Some((b["id"].as_str()?.to_owned(), b["members"].as_array()?)))
+    {
+        let mut avatars = super::list_row::pressable(k, false)
+            .key("chat-side-members")
+            .label(tr("成员和名称"))
+            .min_h(36.0)
+            .gap(5.0)
+            .disabled(s.busy || !s.ready)
+            .on_press(move |s: &mut State| {
+                if s.ready && !s.busy {
+                    super::room::open(s, Some(&room_id));
+                }
+            });
+        let mut icons_row = row().gap(5.0).flex_wrap().grow(1.0).min_w(0.0).center_y();
         for id in members {
             if let Some(member) = s.bots.iter().find(|b| b["id"] == *id) {
-                avatars = avatars.child(
-                    crate::art::avatar(s, member, 28., k.dark)
+                icons_row = icons_row.child(
+                    crate::art::avatar(s, member, 26., k.dark)
                         .help(member["name"].as_str().unwrap_or("Bot").to_owned()),
                 );
             }
         }
+        avatars = avatars.child(icons_row).child(
+            rune::icon(&icons::CHEVRON_RIGHT, 14.0)
+                .color(k.c.text_muted)
+                .a11y_hidden(),
+        );
         body = body.child(avatars);
     } else if settings.is_none()
         && let Some(picker) = bot.and_then(|b| super::conversation::thread_picker(s, k, b))
@@ -2404,8 +2428,11 @@ mod tests {
         // Logical width 600pt (e.g. 780px physical width at 130% UI zoom) keeps the left resize
         // edge inside the window.
         super::island_dock::measure(&s, 600.0, 720.0, 10.0, false);
-        let clamped = width(&s);
-        assert!(clamped <= 522.0 && 600.0 - clamped - 10.0 >= 68.0);
+        assert_eq!(width(&s), 538.0); // 32pt rail, 20pt gutter and 10pt grip.
+        s.islands
+            .push(json!({"id":"git","name":"GitHub","kind":"github"}));
+        super::island_dock::measure(&s, 600.0, 720.0, 10.0, false);
+        assert_eq!(width(&s), 522.0); // Same clearance with a 48pt rail.
         super::island_dock::measure(&s, 1440.0, 900.0, 10.0, false);
         assert_eq!(width(&s), 640.0);
 

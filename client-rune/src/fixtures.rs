@@ -5031,7 +5031,7 @@ mod localization_tests {
             rt.frame(0.);
             rt.settle_all();
             rt.frame(0.);
-            let label = genmubot_client_core::i18n::t("群成员", &[]);
+            let label = genmubot_client_core::i18n::t("协作成员", &[]);
             let el = rt
                 .elements()
                 .into_iter()

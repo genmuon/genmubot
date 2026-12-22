@@ -19,6 +19,7 @@ pub(super) struct Space {
     pub secondary: f32,
     pub beside: usize,
     pub narrow: bool,
+    pub rail: f32,
     rows: usize,
 }
 
@@ -59,6 +60,7 @@ impl Space {
                 .clamp(MIN_WIDTH, MAX_WIDTH),
             beside,
             narrow,
+            rail: super::STEP,
             rows: (available_height / (MIN_HEIGHT + PANEL_GAP))
                 .floor()
                 .max(1.0) as usize,

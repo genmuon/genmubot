@@ -180,7 +180,7 @@ pub(in crate::view) fn room_summarize_menu(s: &State, k: &Kit) -> Option<menu::M
         None
     };
     let targets: [(&str, &str, &'static rune::Icon); 3] = [
-        ("chat", "发到群里总结", &icons::SPARKLES),
+        ("chat", "在协作中总结", &icons::SPARKLES),
         ("shared_memory", "总结并写入共享记忆", &icons::BOOKMARK),
         ("space", "总结并存到资料空间", &super::panels::icons::FOLDER),
     ];
@@ -214,9 +214,17 @@ pub(in crate::view) fn room_summarize_menu(s: &State, k: &Kit) -> Option<menu::M
                 tr(label),
                 move |s| {
                     super::panels::close(s);
-                    if s.messages.is_empty() || s.chat_loading || s.running || s.busy || !s.ready {
+                    if s.selected.as_deref() != Some(room_id.as_str())
+                        || !s.is_room_selected()
+                        || s.messages.is_empty()
+                        || s.chat_loading
+                        || s.running
+                        || s.busy
+                        || !s.ready
+                    {
                         return;
                     }
+                    crate::view::coordination::open_records(s);
                     s.dispatch(Action::SummarizeRoom {
                         id: room_id.clone(),
                         target: target.to_owned(),

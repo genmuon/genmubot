@@ -3968,6 +3968,7 @@ fn chat_tab_missing(body: &Value, bot: &str, tab: &str) -> bool {
 
 fn shown_chat(state: &State, focused: bool) -> Option<(&str, &ChatReadPoint)> {
     if !focused
+        || crate::view::coordination::workspace_visible(state)
         || !state.ready
         || state.chat_loading
         || state.chat_read_error.is_some()
@@ -5260,7 +5261,9 @@ pub(crate) fn apply_prepared_chat(
                     .get(&draft_key)
                     .is_some_and(|&seen| seen > max_id));
         // Restoring a saved row takes one layout. Keep its read cursor until the user catches up.
-        if stale_seen || !(state.chat_away || state.chat_positions.contains_key(&draft_key)) {
+        if !crate::view::coordination::workspace_visible(state)
+            && (stale_seen || !(state.chat_away || state.chat_positions.contains_key(&draft_key)))
+        {
             state.record_last_read_for(draft_key, max_id, stale_seen);
         }
     }

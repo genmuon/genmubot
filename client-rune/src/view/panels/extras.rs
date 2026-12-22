@@ -156,12 +156,14 @@ impl ModelMenuState {
 /// one element across Bots and reports where it is drawn only when that moves.
 pub(in crate::view) fn model_anchor(s: &State) -> Option<String> {
     let id = s.model_menu.target.as_ref()?;
-    let room = s
+    let multi_member = s
         .bots
         .iter()
         .find(|bot| bot["id"].as_str() == s.selected.as_deref())
-        .is_some_and(|bot| bot["members"].is_array());
-    Some(chip_key(id, room))
+        .is_some_and(|bot| {
+            bot["members"].is_array() && bot["room_mode"] != crate::view::room::COMMANDER
+        });
+    Some(chip_key(id, multi_member))
 }
 
 fn chip_key(id: &str, room: bool) -> String {
@@ -423,6 +425,13 @@ fn open_bot(s: &State) -> Option<&Value> {
 
 pub(in crate::view) fn model_target(s: &State, target: Option<&str>) -> Option<Value> {
     let selected = open_bot(s).filter(|bot| !crate::model::chat_only(bot))?;
+    if selected["room_mode"] == crate::view::room::COMMANDER {
+        let lead =
+            crate::view::room::commander(s, selected).filter(|b| !crate::model::chat_only(b))?;
+        return target
+            .is_none_or(|id| lead["id"] == id)
+            .then(|| with_tab_model(s, lead));
+    }
     if let Some(members) = selected["members"].as_array() {
         let target = target?;
         if !members.iter().any(|id| id == target) {
@@ -532,14 +541,25 @@ pub(in crate::view) fn model_chips(s: &State, k: &Kit, narrow: bool) -> El {
             .child(super::providers::brands::mark(source, k))
             .child(note(caption, k).key("team-model-read-only").truncate());
     }
-    let members = selected["members"].as_array();
-    let bots = if let Some(members) = members {
+    let commander = crate::view::room::commander(s, selected);
+    let members = selected["members"]
+        .as_array()
+        .filter(|_| selected["room_mode"] != crate::view::room::COMMANDER);
+    let bots = if let Some(lead) = commander {
+        if crate::model::chat_only(lead) {
+            Vec::new()
+        } else {
+            vec![with_tab_model(s, lead)]
+        }
+    } else if let Some(members) = members {
         members
             .iter()
             .filter_map(|member| s.bots.iter().find(|bot| &bot["id"] == member))
             .filter(|bot| !crate::model::chat_only(bot))
             .map(|bot| with_tab_model(s, bot))
             .collect()
+    } else if selected["room_mode"] == crate::view::room::COMMANDER {
+        Vec::new()
     } else {
         vec![with_tab_model(s, selected)]
     };
@@ -800,7 +820,11 @@ pub(crate) fn composer_catalogue_paths(s: &State) -> Vec<String> {
         return Vec::new();
     };
     if bot["room_mode"] == crate::view::room::COMMANDER {
-        return Vec::new();
+        return crate::view::room::commander(s, bot)
+            .filter(|lead| !crate::model::chat_only(lead))
+            .and_then(|lead| lead["id"].as_str())
+            .map(|id| vec![s.providers_path(Some(id))])
+            .unwrap_or_default();
     }
     if !bot["members"].is_array() {
         return vec![s.providers_path(bot["id"].as_str())];
@@ -882,15 +906,22 @@ fn cycle_speed(s: &mut State, id: &str) {
 
 pub(in crate::view) fn composer_speed(s: &State, k: &Kit, key: f32) -> Option<El> {
     let bot = open_bot(s)?;
-    let id = bot["id"].as_str()?;
-    let room = bot["members"].is_array();
-    let step = (!room).then(|| speed_step(s, id)).flatten();
+    let single_id = if bot["room_mode"] == crate::view::room::COMMANDER {
+        Some(crate::view::room::commander(s, bot)?["id"].as_str()?)
+    } else if !bot["members"].is_array() {
+        Some(bot["id"].as_str()?)
+    } else {
+        None
+    };
+    let room = single_id.is_none();
+    let step = single_id.and_then(|id| speed_step(s, id));
     let has_speeds = if room {
         room_member_ids(bot).any(|id| speed_step(s, id).is_some())
     } else {
         step.is_some()
     };
-    let enabled = s.ready && has_speeds && (room || s.model_change_status(id).is_none());
+    let enabled =
+        s.ready && has_speeds && single_id.is_none_or(|id| s.model_change_status(id).is_none());
     let index = step.as_ref().map_or(0, |(index, ..)| *index);
     let shown = step.map_or_else(
         || tr("速度"),
@@ -966,7 +997,7 @@ pub(in crate::view) fn composer_speed(s: &State, k: &Kit, key: f32) -> Option<El
                 }),
         )
     } else {
-        let id = id.to_owned();
+        let id = single_id.unwrap_or_default().to_owned();
         Some(button.on_press(move |s: &mut State| cycle_speed(s, &id)))
     }
 }

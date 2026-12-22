@@ -475,17 +475,15 @@ async fn pause_and_retry_never_repeat_successful_siblings_or_release_dependencie
     finish(&a, &docs, "docs-ready");
     finish(&a, &api, "");
     assert_eq!(board(&a, &room)["phase"], "failed");
+    assert_eq!(board(&a, &room)["tasks"][0]["summary"], "worker failed");
     assert!(retry(State(a.clone()), Path((room.clone(), api.clone())))
         .await
         .is_err());
     assert!(active(&a.db(), &room).unwrap().is_empty());
-    assert!(action(&a, &room, &proposal, "retry").await.is_err());
     assert!(control(&a, &room, &proposal, "retry", Some(1))
         .await
         .is_err());
-    let _ = control(&a, &room, &proposal, "retry", Some(0))
-        .await
-        .unwrap();
+    let _ = action(&a, &room, &proposal, "retry").await.unwrap();
     let again = queued(&a, &room, "a");
     assert_ne!(api, again);
     assert_eq!(active(&a.db(), &room).unwrap(), [again.as_str()]);
@@ -610,6 +608,133 @@ async fn revisions_invalidate_old_approval_and_cannot_be_bypassed_through_room_c
     assert!(active(&a.db(), &room).unwrap().is_empty());
     let _ = action(&a, &room, &second, "start").await.unwrap();
     assert!(input(&a, &queued(&a, &room, "c")).contains("Include diagrams"));
+}
+
+#[tokio::test]
+async fn clarifying_replies_keep_the_proposed_plan_until_replaced_or_started() {
+    let (a, _dir, room) = fixture().await;
+    let lead = request(&a, &room, "export CSV").await;
+    input(&a, &lead);
+    propose(&a, &lead, &plan());
+    let first = board(&a, &room);
+    assert_eq!(first["phase"], "proposed");
+
+    let question = request(&a, &room, "Does the export include a BOM?").await;
+    assert_eq!(board(&a, &room)["phase"], "planning");
+    assert!(action(&a, &room, &first, "start").await.is_err());
+    let follow_up_prompt = input(&a, &question);
+    assert!(follow_up_prompt.contains("CSV export") && follow_up_prompt.contains("Export API"));
+    finish(&a, &question, "No, it writes plain UTF-8 without a BOM.");
+
+    let preserved = board(&a, &room);
+    assert_eq!(preserved["phase"], "proposed");
+    assert_eq!(preserved["title"], "CSV export");
+    assert_eq!(preserved["tasks"].as_array().unwrap().len(), 3);
+    assert_ne!(preserved["plan_id"], first["plan_id"]);
+    assert!(action(&a, &room, &first, "start").await.is_err());
+    let started = action(&a, &room, &preserved, "start").await.unwrap().0;
+    assert_eq!(started["phase"], "running");
+}
+
+#[tokio::test]
+async fn multi_failure_retry_keeps_running_phase_and_records_failure_reasons() {
+    let (a, _dir, room) = fixture().await;
+    let (proposal, api, docs) = started(&a, &room).await;
+    // When one parallel worker fails while a sibling is still running, phase stays running.
+    finish(&a, &api, "");
+    let mid = board(&a, &room);
+    assert_eq!(mid["phase"], "running");
+    assert_eq!(mid["tasks"][0]["status"], "failed");
+    assert_eq!(mid["tasks"][0]["summary"], "worker failed");
+    assert_eq!(mid["tasks"][1]["status"], "running");
+
+    // Once the last running sibling fails too, phase transitions to failed.
+    finish(&a, &docs, "");
+    let failed = board(&a, &room);
+    assert_eq!(failed["phase"], "failed");
+    assert_eq!(failed["tasks"][1]["summary"], "worker failed");
+
+    // Single-task retry keeps phase running while the retried worker executes.
+    let retried_one = control(&a, &room, &proposal, "retry", Some(1))
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(retried_one["phase"], "running");
+    let docs_retry = queued(&a, &room, "c");
+    input(&a, &docs_retry);
+    // Remaining failed sibling can also be retried without waiting, or via retry-all after stop.
+    hush(&a, &a.db(), &docs_retry).unwrap();
+    assert_eq!(board(&a, &room)["phase"], "failed");
+
+    // Retrying with index=None resets all failed and cancelled tasks together.
+    let retried_all = action(&a, &room, &proposal, "retry").await.unwrap().0;
+    assert_eq!(retried_all["phase"], "running");
+    assert_eq!(active(&a.db(), &room).unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn commander_can_change_when_idle_or_done_and_uses_read_only_lookup_tools() {
+    let (a, _dir, room) = fixture().await;
+    let updated = set_members(
+        State(a.clone()),
+        Path(room.clone()),
+        Json(Seats {
+            members: vec!["a".into(), "b".into(), "c".into()],
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(updated["coordination"]["commander"], "a");
+
+    // Verify the new commander receives planning turns and read-only lookup tools.
+    let sent = bot_workbench::send(
+        State(a.clone()),
+        Path(room.clone()),
+        to_room(json!({"content":"Plan release","request_id":Uuid::new_v4().to_string()})),
+    )
+    .await
+    .unwrap()
+    .0;
+    let id = sent["task"]["id"].as_str().unwrap();
+    for _ in 0..100 {
+        if task(&a.db(), id).unwrap()["status"] == "completed" {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    let lead_turn = queued(&a, &room, "a");
+    input(&a, &lead_turn);
+    let (tools, exec) = crate::turn_tools(
+        &a,
+        "a",
+        &lead_turn,
+        crate::runner::Access::Full,
+        None,
+        true,
+        true,
+    )
+    .await;
+    let names: Vec<_> = tools
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(names.contains(&"space_read") && names.contains(&"chat_search"));
+    for forbidden in [
+        "space_write",
+        "memory_share",
+        "routine_create",
+        "bot_ask",
+        "ask_user",
+        "room_invite",
+        "github_push",
+    ] {
+        assert!(!names.contains(&forbidden), "unexpected {forbidden}");
+        assert!(exec(forbidden.into(), json!({})).await.is_err());
+    }
+    assert!(exec("space_list".into(), json!({})).await.is_ok());
 }
 
 #[tokio::test]

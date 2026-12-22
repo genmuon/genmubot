@@ -341,7 +341,12 @@ pub(in crate::view) fn asked(request: &Value, whole: bool, omit: &[&str], k: &Ki
     {
         for (name, value) in ordered(fields) {
             if !omit.contains(&name.as_str()) {
-                rows(name, value, 0, &mut shown);
+                // Keep the signed invitation payload unchanged.
+                if request["connector"] == "room_invite" && name == "群聊" {
+                    rows(&tr("协作"), value, 0, &mut shown);
+                } else {
+                    rows(name, value, 0, &mut shown);
+                }
             }
         }
     } else if let Some(body) = request.get("body") {

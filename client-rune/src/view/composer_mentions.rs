@@ -1394,7 +1394,7 @@ mod tests {
             backend_session: Some(1),
             bots: vec![
                 json!({"id": "b1", "name": "助手", "provider": "codex"}),
-                json!({"id": "room1", "name": "群聊", "members": ["b1", "b2"]}),
+                json!({"id": "room1", "name": "协作", "members": ["b1", "b2"]}),
                 json!({"id": "cat", "name": "小猫", "special": "cat"}),
             ],
             selected: Some("b1".into()),

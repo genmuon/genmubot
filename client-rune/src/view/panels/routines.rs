@@ -1305,7 +1305,7 @@ mod tests {
             bots: vec![
                 json!({"id": "bot-a", "name": "小助", "avatar_emoji": "🤖"}),
                 json!({"id": "bot-b", "name": "文案", "avatar_emoji": "✍️"}),
-                json!({"id": "room-1", "name": "群聊", "members": ["bot-a", "bot-b"]}),
+                json!({"id": "room-1", "name": "协作", "members": ["bot-a", "bot-b"]}),
                 json!({"id": "cat", "name": "小猫", "special": "cat"}),
             ],
             ..State::default()
