@@ -2015,6 +2015,32 @@ fn sidebar_bookmarks_do_not_reload_a_visible_turn_or_duplicate_an_entry() {
 }
 
 #[test]
+fn sidebar_keeps_the_main_bot_badge_next_to_the_name() {
+    for (width, name) in [
+        (1180., "Genmubot"),
+        (800., "客户服务与技术支持CustomerSupportBot"),
+    ] {
+        let mut rt = open_rt((width, 740.), |s| {
+            s.chat_side = true;
+            s.bots[0]["main"] = json!(true);
+            s.bots[0]["name"] = json!(name);
+        });
+        let title = rect(&rt, "bot-name-edit");
+        let tag = rect(&rt, "bot-side-main-tag");
+        let gear = rect(&rt, "bot-side-settings");
+        let mid = |r: [f32; 4]| r[1] + r[3] / 2.;
+        assert!((mid(title) - mid(tag)).abs() <= 1. && (mid(tag) - mid(gear)).abs() <= 1.);
+        assert!((0.0..=8.0).contains(&(tag[0] - title[0] - title[2])));
+        assert!(title[2] > 0. && tag[0] + tag[2] <= gear[0]);
+        if name == "Genmubot" {
+            assert!(tag[0] + tag[2] + 12. < gear[0], "badge follows short names");
+        }
+        rt.tap_key("bot-name-edit");
+        assert!(rt.has("bot-name-input"));
+    }
+}
+
+#[test]
 fn sidebar_fallback_after_switching_bots_still_accepts_settings() {
     let mut rt = open_rt((1180., 740.), |s| {
         s.chat_side = true;
