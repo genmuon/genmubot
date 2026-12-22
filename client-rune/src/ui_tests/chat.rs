@@ -854,8 +854,10 @@ fn an_archived_conversation_has_no_message_box_to_leave_the_keyboard_in() {
     rt.upd(|s| s.threads = vec![json!({"id":"old","title":"Old","archived":true})]);
     rt.clicks(&["chat-side-toggle", conversation::THREAD_MENU, "thread-old"]);
     assert!(rt.no(MESSAGE_BOX));
-    rt.tap_key("chat-side-toggle");
-    assert_eq!(focused(&rt).as_deref(), Some("chat-side-toggle"));
+    for key in ["chat-side-tab-changes", "chat-side-toggle"] {
+        rt.tap_key(key);
+        assert_eq!(focused(&rt).as_deref(), Some(key));
+    }
 }
 
 #[test]
