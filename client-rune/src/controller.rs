@@ -6736,7 +6736,13 @@ fn reset_business_state(state: &mut State) {
     state.routines = Default::default();
     crate::view::panels::screen::clear(state);
     state.virtual_browser = None;
+    state.chat_side = false;
     state.chat_side_tab = crate::model::ChatSideTab::Overview;
+    state.chat_side_width = 0.0;
+    state.chat_side_wide_width = 0.0;
+    state.chat_side_height = 0.0;
+    state.chat_side_drag = None;
+    state.chat_side_saved = Default::default();
     state.new_bot_look = Default::default();
     state.bot_menu = Default::default();
     state.model_menu = Default::default();

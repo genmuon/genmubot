@@ -397,6 +397,25 @@ fn send_ready(events: &mpsc::Sender<Event>, message: &str) {
         .unwrap();
 }
 
+/// The account `name` connects with the saved settings `value` and one Bot, "alpha".
+fn sign_in(
+    rt: &mut rune::Runtime<State>,
+    events: &mpsc::Sender<Event>,
+    session: u32,
+    name: &str,
+    value: &Value,
+) {
+    let [owner, primary] = ["account", "primary"].map(|part| format!("{part}-{name}"));
+    send_reconnect(events, session, &owner, &primary, value.clone());
+    send_ready(events, "connected");
+    let bots = vec![json!({"id": "alpha", "name": "Alpha"})];
+    events.send(snap_ev(json!({}), bots, vec![])).unwrap();
+    for _ in 0..3 {
+        rt_poll(rt);
+        rt.frame(0.0);
+    }
+}
+
 fn set_edit(state: &mut State, key: &str, value: &str) {
     state.edits.insert(key.into(), TextEdit::new(value));
 }
@@ -2153,22 +2172,7 @@ fn a_restart_brings_the_chat_side_back_where_it_docks() {
         value["developerMode"] = json!("on");
         let (state, receive, events) = connected();
         let mut rt = runtime(state, (width, 860.0));
-        let connect = |rt: &mut rune::Runtime<State>, session| {
-            send_reconnect(&events, session, "account-a", "primary-a", value.clone());
-            send_ready(&events, "connected");
-            events
-                .send(snap_ev(
-                    json!({}),
-                    vec![json!({"id": "alpha", "name": "Alpha"})],
-                    vec![],
-                ))
-                .unwrap();
-            for _ in 0..3 {
-                rt_poll(rt);
-                rt.frame(0.0);
-            }
-        };
-        connect(&mut rt, 1);
+        sign_in(&mut rt, &events, 1, "a", &value);
         let s = &rt.state;
         let sizes = [
             s.chat_side_width,
@@ -2178,7 +2182,7 @@ fn a_restart_brings_the_chat_side_back_where_it_docks() {
         let start = (s.chat_side, s.chat_side_tab, sizes);
         rt.update(|s, _| change(s));
         // A reconnect reads the same file again, and the panel stays as it is.
-        connect(&mut rt, 2);
+        sign_in(&mut rt, &events, 2, "a", &value);
         let left = receive.try_iter().filter_map(|command| match command {
             Command::Preferences { value, .. } => Some(value),
             _ => None,
@@ -2205,6 +2209,49 @@ fn a_restart_brings_the_chat_side_back_where_it_docks() {
     assert_eq!(start, (false, ChatSideTab::Overview, pulled));
     // Here it would cover the chat.
     assert_eq!(run(900.0, &|_| {}), (false, ChatSideTab::Overview, pulled));
+}
+
+/// Another account's window starts as that account left it, and what this one left stays its own.
+#[test]
+fn the_chat_side_of_one_account_does_not_reach_another() {
+    use crate::model::ChatSideTab;
+    use genmubot_client_core::Preferences;
+
+    let home = tempfile::tempdir().unwrap();
+    let prefs = Preferences::load(Some(home.path())).unwrap();
+    let account = |name: &str, side: Value| {
+        let mut value = prefs.navigation(&pref_scope(&format!("account-{name}"), ""));
+        value["selected"] = json!("alpha");
+        value["developerMode"] = json!("on");
+        value["chatSide"] = side;
+        value
+    };
+    let shut = json!({"open": false, "tab": "Overview", "size": [0.0, 0.0, 0.0]});
+    let open = json!({"open": true, "tab": "Context", "size": [300.0, 0.0, 0.0]});
+    for (theirs, stands) in [
+        (Value::Null, (false, ChatSideTab::Overview, 0.0)),
+        (shut, (false, ChatSideTab::Overview, 0.0)),
+        (open.clone(), (true, ChatSideTab::Context, 300.0)),
+    ] {
+        let (state, receive, events) = connected();
+        let mut rt = runtime(state, (1280.0, 860.0));
+        sign_in(&mut rt, &events, 1, "a", &account("a", open.clone()));
+        rt.update(|s, _| {
+            s.chat_side_tab = ChatSideTab::Changes;
+            s.chat_side_width = 420.0;
+        });
+        rt_poll(&mut rt);
+        receive.try_iter().for_each(drop);
+        sign_in(&mut rt, &events, 2, "b", &account("b", theirs.clone()));
+        let s = &rt.state;
+        let shown = (s.chat_side, s.chat_side_tab, s.chat_side_width);
+        assert_eq!(shown, stands, "{theirs}");
+        for command in receive.try_iter() {
+            if let Command::Preferences { value, .. } = command {
+                assert_eq!(value["chatSide"]["size"][0], stands.2, "{theirs}");
+            }
+        }
+    }
 }
 
 #[test]
