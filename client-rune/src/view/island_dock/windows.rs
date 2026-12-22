@@ -1528,6 +1528,11 @@ mod tests {
                     rt.with_window(&peek, |w| {
                         w.frame(0.);
                         assert!(w.presented("edge-preview-rows").is_none());
+                        for on in [true, false] {
+                            w.set_system_reduced_transparency(on);
+                            w.frame(0.);
+                            assert_eq!(crate::theme::system_opaque(&w.state), on);
+                        }
                     })
                     .unwrap();
                     rt.update(|s, tx| {
