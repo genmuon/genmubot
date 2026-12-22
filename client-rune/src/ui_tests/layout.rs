@@ -1601,7 +1601,7 @@ fn reduced_transparency_closes_a_table_header_and_a_carried_letter() {
 #[test]
 fn increased_contrast_leaves_no_control_ruled_in_the_accent_itself() {
     type Scene = fn(&mut State);
-    let scenes: [(&str, Scene); 4] = [
+    let scenes: [(&str, Scene); 8] = [
         ("a table's chosen cell", |s| {
             fixtures::space_card_table(s, false);
             s.grid.at = Some(("r3".into(), "f3".into()));
@@ -1612,9 +1612,28 @@ fn increased_contrast_leaves_no_control_ruled_in_the_accent_itself() {
             fixtures::mail_compose(s);
             s.mail.compose_mut().unwrap().text.focused = true;
         }),
+        ("the line above new messages", |s| {
+            s.unread_divider_after = Some(1);
+            s.messages = vec![
+                json!({"id":1,"entry":1,"role":"user","text":"Before"}),
+                json!({"id":2,"entry":2,"role":"assistant","text":"New"}),
+            ];
+        }),
+        ("a request that waits", |s| {
+            s.messages = vec![json!({"id":1,"entry":1,"role":"approval","text":"",
+                "action":{"id":"ask","connector":"github","payload_hash":"ask",
+                    "status":"pending","request":{"method":"POST","path":"/x","body":{}}}})];
+        }),
+        ("the Bots of a team", |s| {
+            s.boot["team"] = json!({"company":"gen12345678","user":"suzuki"});
+            s.bots[1]["team"] = json!({"role":"member"});
+        }),
+        ("a workbench handed over", |s| {
+            s.boot["team"] = json!({"company":"gen12345678","user":"suzuki","guest":true});
+        }),
     ];
     for (name, scene) in scenes {
-        let mut s = State::default();
+        let mut s = state();
         scene(&mut s);
         s.theme_mode = "dark".into();
         s.glass_colors = vec!["#3a4fd1".into()];

@@ -1869,45 +1869,6 @@ fn a_handed_workbench_names_whose_it_is_and_leads_back_from_the_bot_list() {
     assert!(rt.has("sidebar-guest-back") && rt.has_text("suzuki的工作台"));
 }
 
-/// The accent may be any colour: at 35% it is 1.6:1 on the paper.
-#[test]
-fn increased_contrast_draws_the_lines_that_point_at_something_in_full() {
-    let mut rt = open_rt((1180.0, 800.0), |s| {
-        s.boot["team"] = json!({"company":"gen12345678","user":"suzuki","me":"tanaka",
-            "admin":false,"guest":true});
-        s.bots[1]["team"] = json!({"role":"member"});
-        s.unread_divider_after = Some(1);
-        s.messages = vec![
-            json!({"id":1,"entry":1,"role":"user","text":"Before"}),
-            json!({"id":2,"entry":2,"role":"assistant","text":"New"}),
-            json!({"id":3,"entry":3,"role":"approval","text":"","action":{"id":"ask",
-                "connector":"github","payload_hash":"ask","status":"pending",
-                "request":{"method":"POST","path":"/repos/o/r/issues","body":{}}}}),
-        ];
-    });
-    for on in [false, true] {
-        rt.set_system_increased_contrast(on);
-        rt.frame(0.0);
-        settle_rt(&mut rt);
-        let line = crate::theme::with_system(&rt.state, false).c.border_focus;
-        let line = line.premul_srgb(1.0);
-        for key in [
-            "unread-divider",
-            "team-bot-bubble",
-            "sidebar-guest",
-            "action-ask",
-        ] {
-            let at = rect(&rt, key);
-            let ruled = rt.instances.iter().any(|i| {
-                let rim = i.rect.iter().zip(at).all(|(a, b)| (a - b).abs() <= 3.0);
-                let level = i.rect[3] == 1.0 && i.rect[1] > at[1] && i.rect[1] < at[1] + at[3];
-                i.border == line && rim || i.fill == line && level
-            });
-            assert_eq!(ruled, on, "{key}");
-        }
-    }
-}
-
 #[test]
 fn normal_mode_file_changes_and_diffs_expand_only_in_the_side_panel() {
     let mut s = state();

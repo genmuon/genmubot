@@ -570,11 +570,11 @@ fn the_accent_fill_is_never_ink() {
     );
 }
 
-/// The accent may be any colour, so with increased contrast a line in it gives way to one that
-/// reaches 3:1 (`theme::accent_line`, `theme::control_line`). Known limit: as above, only a
-/// `bg_accent` written inside the call is seen.
+/// See-through, the accent is 1.6:1 on the paper, so with increased contrast such a line gives
+/// way to one that reaches 3:1 (`theme::accent_line`, `theme::control_line`). Known limit: as
+/// above, only a `bg_accent` written inside the call is seen.
 #[test]
-fn a_line_in_the_accent_gives_way_to_increased_contrast() {
+fn a_see_through_line_in_the_accent_gives_way_to_increased_contrast() {
     let call = regex::Regex::new(r"\.(border|outline)\(").unwrap();
     let mut off = Vec::new();
     for (name, text) in views() {
@@ -585,12 +585,16 @@ fn a_line_in_the_accent_gives_way_to_increased_contrast() {
                 continue;
             };
             let arg = &code[open + 1..close];
-            if arg.contains("bg_accent") && !arg.contains("_line(k, ") {
+            if arg.contains("bg_accent.alpha(") && !arg.contains("_line(k, ") {
                 off.push(format!("{name}:{}", code[..m.start()].lines().count()));
             }
         }
     }
-    assert!(off.is_empty(), "lines in the accent:\n{}", off.join("\n"));
+    assert!(
+        off.is_empty(),
+        "see-through lines in the accent:\n{}",
+        off.join("\n")
+    );
 }
 
 /// Every row a page or entry is reached by turns its glyph to the Bold Duotone drawing under

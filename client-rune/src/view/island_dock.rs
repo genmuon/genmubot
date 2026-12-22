@@ -763,7 +763,10 @@ fn drag_header(s: &State, header: El, id: &str) -> El {
 }
 
 pub(super) fn drop_indicator(s: &State, k: &Kit) -> Option<El> {
-    gesture::indicator(s, k)
+    // Every mark of a drag is a line in the accent.
+    let mut k = k.clone();
+    k.c.bg_accent = crate::theme::accent_line(&k, k.c.bg_accent);
+    gesture::indicator(s, &k)
 }
 
 fn dockable(item: &Value) -> bool {
@@ -5007,6 +5010,30 @@ mod tests {
                     .ends_with(&["two".into(), "one".into()])
             );
             assert!(rt.find("dock-sort-indicator").is_none());
+        }
+    }
+
+    #[test]
+    fn increased_contrast_shows_in_full_where_a_bookmark_lands() {
+        let mut s = workbench();
+        s.fixture = true;
+        s.theme_mode = "dark".into();
+        s.glass_colors = vec!["#3a4fd1".into()];
+        let mut rt = Runtime::new(s, crate::view::view, (1440., 860.), Env::new(false, 1.));
+        for on in [false, true] {
+            rt.set_system_increased_contrast(on);
+            rt.frame(0.);
+            let (x, y) = rt.find("island-bookmark-one").unwrap();
+            rt.pointer_down(x, y);
+            rt.frame(0.);
+            rt.pointer_move(x, y + 28.);
+            rt.frame(0.);
+            let line = crate::theme::for_state(&rt.state).c.border_focus;
+            let at = rt.presented("dock-sort-indicator").unwrap().0;
+            let mark = rt.instances.iter().find(|i| i.rect == at).unwrap();
+            assert_eq!(mark.fill == line.premul_srgb(1.), on);
+            rt.pointer_up(x, y);
+            rt.frame(0.);
         }
     }
 
