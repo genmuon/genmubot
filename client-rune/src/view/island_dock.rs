@@ -556,7 +556,6 @@ fn focus_left(s: &mut State, id: &str, tx: &mut rune::Tx) {
     } else {
         glance::bookmark_key(s, id)
     };
-    tx.scroll_into_view(key.clone());
     tx.focus(key, true);
 }
 
@@ -2110,7 +2109,6 @@ pub(super) fn bookmark_button(s: &State, k: &Kit, key: El, id: &str) -> El {
                 } else {
                     bookmark
                 };
-                tx.scroll_into_view(key.clone());
                 tx.focus(key, true);
             }
         })
@@ -2239,7 +2237,16 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
         row().gap(4.0)
     } else {
         col().key("island-bookmarks").pt(4.0)
-    };
+    }
+    // What closes can hand the focus to a bookmark out of sight.
+    .on_focus_within_change(|_: &mut State, inside, tx| {
+        if inside
+            && tx.focus_visible()
+            && let Some(bookmark) = tx.focused_path().map(str::to_owned)
+        {
+            tx.scroll_into_view(bookmark);
+        }
+    });
     let linked = if narrow { None } else { glance::linked(s) };
     for item in &visible {
         let id = item.id.to_owned();
