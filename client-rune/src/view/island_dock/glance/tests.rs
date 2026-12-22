@@ -1032,8 +1032,8 @@ fn pinning_a_recent_card_from_the_member_drawer_dismisses_the_menu() {
             s.developer = false;
             s.bots[0]["team"] = serde_json::json!({"role":"member","private":false});
         },
-        1120.,
-        780.,
+        390.,
+        844.,
     );
     click(&mut rt, "chat-side-toggle");
     settle(&mut rt);

@@ -167,7 +167,8 @@ fn a_team_bot_checks_development_on_demand_and_hides_a_report_for_the_old_node()
         s.messages.clear();
         let mut rt = runtime(s, (width, 800.0));
         let button = "bot-development-readiness";
-        rt.hidden(&["chat-side-toggle", conversation::MORE_MENU, button]);
+        rt.hidden(&[conversation::MORE_MENU, button]);
+        assert_eq!(rt.has("chat-side-toggle"), !narrow);
         rt.upd(|s| s.developer = true);
         if narrow {
             assert!(rt.no("chat-side-toggle"));
@@ -1531,7 +1532,7 @@ fn everyone_sees_the_context_ring_and_only_developers_the_repository() {
         e.path.contains("chat-side-context/")
             && (e.role == "progressbar" || e.text.as_deref() == Some(""))
     }));
-    // Members can switch conversations without opening Bot settings. The ring keeps its menu.
+    // A member who may only chat compacts in the same tab.
     let mut chat_only = open_rt((1440.0, 900.0), |s| {
         fixtures::chat_dev_corner(s);
         s.developer = false;
@@ -1541,15 +1542,9 @@ fn everyone_sees_the_context_ring_and_only_developers_the_repository() {
         }
     });
     assert!(chat_only.state.chat_only());
-    assert!(chat_only.has(conversation::CONTEXT_MENU) && chat_only.has("chat-side-toggle"));
-    chat_only.tap_key("chat-side-toggle");
-    assert!(chat_only.has("thread-main") && chat_only.no("bot-side-home"));
-    assert!(!chat_only.state.chat_side);
-    chat_only.tap_key("chat-side-close");
     chat_only.tap_key(conversation::CONTEXT_MENU);
-    assert!(!chat_only.state.chat_side);
-    assert_eq!(chat_only.panel(), Some(conversation::CONTEXT_MENU));
-    assert!(chat_only.has("dev-capsule-handoff"));
+    assert!(chat_only.state.chat_side && chat_only.panel().is_none());
+    assert!(chat_only.has("chat-side-context-handoff"));
 }
 
 /// A second press at the same spot closes what the first one opened, whatever else the toolbar
@@ -1776,7 +1771,7 @@ fn recent_cards_share_the_phone_and_member_drawer_and_dismiss_it_on_jump() {
     assert!(!phone.state.chat_side);
 
     // A single shared conversation needs neither a selector nor Bot settings.
-    let mut member = open_rt((1120., 780.), |s| {
+    let mut member = open_rt((390., 844.), |s| {
         s.bots[0]["team"] = json!({"role":"member","private":false});
         s.messages[0]["entry"] = json!(9);
         s.panel_cache.insert(
@@ -1899,20 +1894,19 @@ fn the_side_panel_docks_until_the_chat_would_be_narrower_than_beside_a_pane() {
 }
 
 #[test]
-fn narrow_chat_and_members_open_only_their_conversations_on_the_right() {
-    for width in [320.0, 1180.0] {
+fn a_narrow_chat_opens_only_its_conversations_on_the_right() {
+    let width = 320.0;
+    for member in [false, true] {
         let mut s = state();
-        if width > 320.0 {
+        if member {
             s.bots[0]["team"] = json!({"role":"member"});
             s.private_thread = Some("u-test-alpha".into());
         }
         s.threads = vec![json!({"id":"saved","title":"本周计划"})];
         let mut rt = runtime(s, (width, 680.0));
         assert!(rt.no(conversation::THREAD_MENU));
-        if width == 320.0 {
-            assert!(rt.has("back-bots") && rt.has(conversation::MORE_MENU));
-            assert!(rect(&rt, "chat-header")[3] <= 48.0);
-        }
+        assert!(rt.has("back-bots") && rt.has(conversation::MORE_MENU));
+        assert!(rect(&rt, "chat-header")[3] <= 48.0);
         rt.tap_key("chat-side-toggle");
         rt.shown(&[
             "chat-side",
@@ -1925,15 +1919,88 @@ fn narrow_chat_and_members_open_only_their_conversations_on_the_right() {
         assert!((side[0] + side[2] - width + 8.0).abs() < 0.5, "{side:?}");
         let key = rect(&rt, "chat-side-toggle");
         assert!(side[1] >= key[1] + key[3]);
-        if width > 320.0 {
-            assert!(rt.has("thread-private") && rt.no("thread-actions-saved"));
-        }
+        assert_eq!(rt.has("thread-private"), member);
+        assert_eq!(rt.has("thread-actions-saved"), !member);
         rt.tap_key("chat-side-close");
         assert!(rt.no("chat-side") && rt.state.bot_details.bot.is_none());
-        if width == 320.0 {
-            rt.tap_key("back-bots");
-            assert!(rt.has("bot-panel-header") && rt.no(conversation::THREAD_MENU));
+        rt.tap_key("back-bots");
+        assert!(rt.has("bot-panel-header") && rt.no(conversation::THREAD_MENU));
+    }
+}
+
+/// Whoever may only chat with a team Bot finds in the side panel of a computer what the
+/// conversation holds, and none of what only its admins may do or read.
+#[test]
+fn a_member_s_side_panel_has_the_chat_s_contents_and_none_of_the_bot_s_settings() {
+    for developer in [false, true] {
+        let mut rt = open_rt((1280.0, 860.0), |s| {
+            s.fixture = false;
+            s.developer = developer;
+            s.bots[0]["team"] = json!({"role":"member","department":"","private":true});
+            s.private_thread = Some("u-sato-alpha".into());
+            s.messages = vec![
+                json!({"id":"1","entry":1,"role":"user","text":"整理报价","attachments":[{"id":"a","filename":"报价.pdf"}]}),
+                json!({"id":"2","entry":2,"role":"plan","task_id":"t1","steps":[["整理","completed",3,[]]]}),
+                json!({"id":"3","entry":3,"role":"question","action":{"id":"q","status":"pending","connector":"question",
+                    "request":{"body":{"questions":[{"question":"发给谁？"}]}}}}),
+            ];
+        });
+        rt.tap_key("chat-side-toggle");
+        assert!(rt.state.chat_side && rt.panel().is_none(), "{developer}");
+        let context = dev_context_path("alpha", None);
+        rt.upd(|s| {
+            s.put(
+                crate::model::bookmarks_path("alpha"),
+                json!({"bookmarks":[{"entry_id":2,"preview":"整理"}]}),
+            );
+            s.put(
+                crate::model::recent_cards_path("alpha"),
+                json!({"cards":[{"title":"报价","thread":"","entry_id":2,"ordinal":0}]}),
+            );
+            s.put(
+                context.clone(),
+                json!({"context":{"used_tokens":170_000,"max_tokens":200_000,"turns":24}}),
+            );
+        });
+        rt.shown(&[
+            conversation::THREAD_MENU,
+            "chat-side-waiting-0",
+            "chat-side-plan",
+            "chat-side-recent",
+            "chat-side-bookmark-2",
+            "chat-side-file-a",
+            "chat-side-tab-context",
+        ]);
+        rt.hidden(&[
+            "bot-side-home",
+            "bot-side-settings",
+            "bot-name-edit",
+            "bot-avatar-edit",
+            "chat-side-tab-terminal",
+        ]);
+        assert_eq!(rt.has("chat-side-tab-changes"), developer);
+        rt.tap_key(conversation::THREAD_MENU);
+        rt.shown(&["thread-main", "thread-private", "thread-menu-new"]);
+        rt.tap_key("thread-private");
+        rt.tap_key("chat-side-tab-context");
+        rt.shown(&["chat-side-context-handoff"]);
+        if developer {
+            rt.tap_key("chat-side-tab-changes");
         }
+        rt.tap_key("chat-side-tab-overview");
+        // Nothing the server would refuse a member was asked for.
+        let mut asked = reads(&rt);
+        assert_eq!(asked.len(), rt.state.actions.len());
+        asked.sort();
+        asked.dedup();
+        assert_eq!(
+            asked,
+            [
+                crate::model::bookmarks_path("alpha"),
+                context,
+                crate::model::recent_cards_path("alpha"),
+            ],
+        );
     }
 }
 

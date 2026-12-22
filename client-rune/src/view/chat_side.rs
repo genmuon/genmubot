@@ -1568,8 +1568,7 @@ fn grips(s: &State, k: &Kit, room: f32, zoom: f32) -> [El; 3] {
     [grip([-1, 0]), grip([0, 1]), grip([-1, 1])]
 }
 
-/// On narrow screens and for members without Bot settings, recent cards
-/// follow the conversation choices in the same scroll area.
+/// On narrow screens, recent cards follow the conversation choices in the same scroll area.
 pub(super) const THREAD_HEADER: f32 = 44.0;
 
 pub(super) fn thread_drawer(s: &State, k: &Kit, list: El) -> El {

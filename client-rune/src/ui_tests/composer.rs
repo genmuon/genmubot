@@ -615,9 +615,10 @@ fn a_chat_only_team_bot_with_no_other_threads_needs_no_selector() {
     s.bots[0]["team"] = json!({"department": "", "private": false, "role": "member"});
     s.selected = s.bots[0]["id"].as_str().map(str::to_owned);
     s.messages.clear();
-    let rt = runtime(s, (1120.0, 780.0));
+    let mut rt = runtime(s, (1120.0, 780.0));
     assert!(rt.no(conversation::MORE_MENU));
-    assert!(rt.no(conversation::THREAD_MENU) && rt.no("chat-side-toggle"));
+    rt.tap_key("chat-side-toggle");
+    assert!(rt.has("chat-side") && rt.no(conversation::THREAD_MENU));
     assert_eq!(rt.state.error, None);
     assert_eq!(rt.state.bot_details.bot, None);
     assert_eq!(rt.state.panel, None);

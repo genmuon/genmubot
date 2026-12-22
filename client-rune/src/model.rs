@@ -3331,7 +3331,6 @@ impl State {
             Some(
                 crate::view::conversation::THREAD_MENU
                     | crate::view::conversation::MORE_MENU
-                    | crate::view::conversation::CONTEXT_MENU
                     | crate::view::conversation::ROOM_MODE_MENU
                     | crate::view::conversation::ROOM_SUMMARIZE_MENU
             )

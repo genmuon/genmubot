@@ -2583,11 +2583,6 @@ fn menu_layer(
             Some(panel.to_owned()),
             "更多操作",
         ),
-        conversation::CONTEXT_MENU => (
-            conversation::context_menu(s, k)?,
-            Some(panel.to_owned()),
-            "压缩上下文",
-        ),
         conversation::ROOM_MODE_MENU => (
             conversation::room_mode_menu(s)?,
             Some(conversation::ROOM_MODE_PILL.to_owned()),
@@ -2742,7 +2737,6 @@ fn menu_layer(
                     | "composer-speed"
                     | bot_details::APPROVAL_MENU
                     | conversation::MORE_MENU
-                    | conversation::CONTEXT_MENU
                     | conversation::ROOM_MODE_MENU
                     | conversation::ROOM_SUMMARIZE_MENU
             );

@@ -12,7 +12,7 @@ pub(super) const SEND_MODE: &str = "composer-queue-send";
 pub(super) const SEND_MENU: &str = "composer-send-options";
 pub(crate) const THREAD_MENU: &str = "chat-thread-picker";
 pub(crate) const MORE_MENU: &str = "chat-more";
-/// The context ring in the toolbar, and the menu it opens.
+/// The context ring in the toolbar.
 pub(crate) const CONTEXT_MENU: &str = "dev-capsule-context";
 pub(super) const ROOM_MODE_PILL: &str = "room-mode-pill";
 pub(crate) const ROOM_MODE_MENU: &str = "room-mode-menu";
@@ -31,8 +31,8 @@ pub(crate) use composer::can_start_thread;
 pub(super) use composer::{cycle_thread, send_menu, start_new_thread_shortcut, switch_visible_bot};
 pub(crate) use dev_context::dev_context_path;
 pub(super) use dev_context::{
-    ContextCategoryKey, ContextTone, DevContextMeter, context_eligible, context_menu,
-    context_meter, format_context_tokens, sync_dev_context,
+    ContextCategoryKey, ContextTone, DevContextMeter, context_eligible, context_meter,
+    format_context_tokens, sync_dev_context,
 };
 pub(super) use room_bar::{room_mode_menu, room_summarize_menu};
 pub(super) use thread_menus::{
@@ -195,10 +195,11 @@ fn navigation_header(
     }
     header
         .children(virtual_browser_pill(s, k, bot_id, narrow))
-        .on_drawn_layout_tx(|s: &mut State, _, tx| {
+        .on_drawn_layout_tx(move |s: &mut State, _, tx| {
             // A member with only the shared chat has no selector until a card exists.
             let compact = s.panel.as_deref() == Some(THREAD_MENU)
-                || (s.chat_only()
+                || (narrow
+                    && s.chat_only()
                     && s.private_thread.is_none()
                     && s.threads.is_empty()
                     && !s.messages.is_empty());
@@ -223,29 +224,27 @@ fn chat_tools(
     let room = bot.is_some_and(|b| b["members"].is_array());
     let key_size = if narrow { 32.0 } else { 28.0 };
     let mut keys = Vec::new();
-    let team_developer = s.developer && bot.is_some_and(|bot| bot["team"].is_object());
     let name = bot.and_then(|b| b["name"].as_str()).unwrap_or("Bot");
     let (title, context, can_switch, pending) = heading(s, bot_id, bot, name);
-    let list_only = narrow || (!room && s.chat_only() && !team_developer && !s.chat_side);
     let collaborating = bot.is_some_and(|b| b["room_mode"] == super::room::COMMANDER);
     let show_side = if collaborating {
         false
     } else if room {
         !narrow
     } else {
-        can_switch || !list_only || super::chat_side::recent::has_cards(s, bot_id)
+        can_switch || !narrow || super::chat_side::recent::has_cards(s, bot_id)
     };
     if show_side {
-        let open = if list_only {
+        let open = if narrow {
             s.panel.as_deref() == Some(THREAD_MENU)
         } else {
             s.chat_side
         };
-        if list_only {
+        if narrow {
             s.motion.mark_mounted_anchor("chat-side-toggle");
         }
         // The drawer and Overview's picker show it themselves.
-        let picker = if list_only {
+        let picker = if narrow {
             open
         } else {
             super::chat_side::on_overview(s)
@@ -253,9 +252,9 @@ fn chat_tools(
         if !picker && let Some(badge) = super::sidebar::approval_badge(pending, k) {
             keys.push(badge.key("thread-pending-badge"));
         }
-        let label = tr(if list_only && !can_switch {
+        let label = tr(if narrow && !can_switch {
             "近期交互"
-        } else if list_only {
+        } else if narrow {
             "切换对话"
         } else {
             "这段对话"
@@ -279,7 +278,7 @@ fn chat_tools(
                     super::icon_key::Look::default()
                 },
                 move |s| {
-                    if list_only {
+                    if narrow {
                         s.replies.recent_read = None;
                         open_panel(s, THREAD_MENU, None);
                     } else {
