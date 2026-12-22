@@ -784,6 +784,7 @@ pub(super) fn choice(
         name,
         ChoiceDetail {
             trailing,
+            server: true,
             ..Default::default()
         },
         disabled,
@@ -795,6 +796,7 @@ pub(super) fn choice(
 pub(super) struct ChoiceDetail {
     below: Option<String>,
     trailing: Option<(String, El)>,
+    server: bool,
     compact: bool,
 }
 
@@ -802,6 +804,7 @@ impl ChoiceDetail {
     pub(super) fn note(line: String) -> Self {
         Self {
             below: Some(line),
+            server: true,
             ..Default::default()
         }
     }
@@ -810,6 +813,8 @@ impl ChoiceDetail {
 fn mark_spacing(compact: bool) -> (f32, f32) {
     if compact { (14.0, 4.0) } else { (16.0, 8.0) }
 }
+
+const MODEL_TILE: f32 = 28.0;
 
 fn model_card_width(k: &Kit, o: &Onboarding, compact: bool) -> f32 {
     let measure = |s: &str, size, weight| {
@@ -827,11 +832,11 @@ fn model_card_width(k: &Kit, o: &Onboarding, compact: bool) -> f32 {
         .max(row("使用 API Key", "无需安装 CLI"));
     // Outer padding, row insets, leading tile, three gaps and the disclosure arrow.
     let edges = if compact {
-        2.0 * COMPACT_PADDING + 16.0 + 28.0 + 3.0 * 6.0
+        2.0 * COMPACT_PADDING + 16.0 + 3.0 * 6.0
     } else {
-        2.0 * CARD_PADDING + 24.0 + 36.0 + 3.0 * 12.0
+        2.0 * CARD_PADDING + 24.0 + 3.0 * 12.0
     };
-    edges + 16.0 + content
+    edges + MODEL_TILE + 16.0 + content
 }
 
 fn model_hint(k: &Kit, line: String, compact: bool) -> ChoiceDetail {
@@ -880,6 +885,7 @@ pub(super) fn choice_card(
     let ChoiceDetail {
         below,
         trailing,
+        server,
         compact,
     } = detail;
     let label = trailing
@@ -891,8 +897,8 @@ pub(super) fn choice_card(
     let wash = k.c.bg_accent.alpha(0.16);
     let title = crate::theme::font(k, if compact { 14.0 } else { 15.0 }, 600.0);
     let note = crate::theme::font(k, 12.0, 500.0);
-    let tile = if compact { 28.0 } else { 36.0 };
-    crate::theme::Button::new(label)
+    let tile = if server { 36.0 } else { MODEL_TILE };
+    let choice = crate::theme::Button::new(label)
         .variant(ButtonVariant::GhostMuted)
         .control_size(ControlSize::Large)
         .disabled(disabled)
@@ -935,14 +941,13 @@ pub(super) fn choice_card(
                 )
         })
         .on_press(press)
-        .build(k)
+        .build_with_corner(k, crate::theme::radius::MD)
         .key(key)
         .w_full()
-        .min_h(60.0)
         .px(if compact { 8.0 } else { 12.0 })
-        // A two-line note under the name still clears the edges.
-        .py(6.0)
-        .radius(crate::theme::radius::LG)
+        .py(6.0);
+    // Model choices use the standard row. Server rows can include a two-line note.
+    if server { choice.min_h(60.0) } else { choice }
 }
 
 fn vendor_form(s: &State, k: &Kit, width: f32, busy: bool, layer: &mut Vec<El>) -> El {
@@ -2074,6 +2079,7 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32
             )]));
         }
         Phase::Models if o.model_page == ModelPage::Choices => {
+            card = card.gap(8.0);
             if o.offers_free() {
                 card = card.child(choice_card(
                     k,
@@ -2129,13 +2135,12 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32
                 ));
             }
             if !o.local_only {
-                card = card.child(actions([button(
-                    k,
-                    "onboarding-servers",
-                    &tr("返回服务器选择"),
-                    busy,
-                    |s| s.onboarding.show_servers(),
-                )]));
+                card = card.child(actions([crate::theme::Button::new(tr("返回服务器选择"))
+                    .variant(ButtonVariant::GhostMuted)
+                    .disabled(busy)
+                    .on_press(|s| s.onboarding.show_servers())
+                    .build(k)
+                    .key("onboarding-servers")]));
             }
         }
         Phase::Models if o.model_page == ModelPage::Api => {

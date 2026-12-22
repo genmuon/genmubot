@@ -431,7 +431,8 @@ fn popup_menu(
     for item in rows {
         list = list.child(item);
     }
-    crate::theme::surface(super::parts::bare_scrollbar(k, list), s, k, 10)
+    let viewport = super::parts::bare_scrollbar(k, list).clip_rounded(crate::theme::corner(s, 10));
+    crate::theme::surface(col().w_full().child(viewport), s, k, 10)
         .key(key)
         .role("listbox")
         .w_full()

@@ -21,9 +21,9 @@ const DROP: f32 = 6.0;
 /// A line of the bar's 12-point words: a ring's share, and the name under it.
 const LINE: f32 = 17.0;
 const WIDTH: f32 = RING + 16.0;
-const CORNER: f32 = 22.0;
+const CORNER: f32 = crate::theme::radius::XL;
 /// The concave curves at both ends where the bar flows into the screen's edge.
-const FILLET: f32 = 14.0;
+const FILLET: f32 = crate::theme::radius::LG;
 /// The minimum margin from Rune's top placement origin.
 const TOP: f32 = 40.0;
 const FADE: Duration = Duration::from_millis(250);

@@ -2300,7 +2300,7 @@ pub(crate) fn view(s: &State, k: &Kit, path: &str) -> El {
             let mut card = col()
                 .key(format!("memory-section-card-{sec_idx}"))
                 .w_full()
-                .radius(radius::LG)
+                .radius(radius::MD)
                 .fill(k.c.bg_base)
                 .border(0.5, k.c.border_muted)
                 .shadow(
@@ -2378,7 +2378,7 @@ pub(crate) fn view(s: &State, k: &Kit, path: &str) -> El {
             .self_center()
             .px(24.0)
             .py(20.0)
-            .radius(radius::LG)
+            .radius(radius::MD)
             .fill(k.c.bg_base)
             .border(0.5, k.c.border_muted);
         let mut below = 0.0;

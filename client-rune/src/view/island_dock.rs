@@ -1966,7 +1966,7 @@ pub(super) fn rail_key(
                 .children(joined.then(|| {
                     crate::theme::tab_sheet(el().key("extension"), s, k)
                         .size(width - join, STEP)
-                        .radius(crate::theme::radius::LG)
+                        .radius(crate::theme::glass_radius(s))
                         .matched("island-shelf-tab")
                         .matched_in_place()
                         .matched_motion(TAB_GLIDE)
@@ -2207,7 +2207,7 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
             },
         )
         .help(tr("恢复挂件"));
-        return crate::theme::surface(restore, s, k, 200).radius(crate::theme::radius::MD);
+        return crate::theme::surface(restore, s, k, 200);
     }
     // Resolve the visible panes once for the entire shelf, not once per bookmark.
     let rail = rail_width(s);
@@ -2296,7 +2296,7 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
                 .key(key_name)
                 .role("button")
                 .focusable(true)
-                .h(32.0)
+                .h(STEP)
                 .px(6.0)
                 .gap(4.0)
                 .center_y()
@@ -2396,7 +2396,7 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
             "island-add",
             tr("新建挂件"),
             &icons::PLUS,
-            32.0,
+            STEP,
             k,
             open_new_widget,
         );
@@ -2484,14 +2484,13 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
     // The glass shader uses a uniform corner radius. Tuck its left corners
     // under the panel, clipping only the background, never the buttons.
     let inset = if tucked {
-        crate::theme::radius::LG
+        crate::theme::glass_radius(s)
     } else {
         0.0
     };
     let glass = crate::theme::surface(el().key("island-shelf-glass"), s, k, 199)
         .absolute(-inset, 0.0)
         .size(rail + inset, h)
-        .radius(crate::theme::radius::LG)
         .wheel_passes_below();
     let glass = if tucked {
         el().absolute(0.0, 0.0)
