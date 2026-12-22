@@ -1000,11 +1000,17 @@ pub(super) fn show_bots(s: &mut State) {
     show(s, BOT)
 }
 
-/// The phone's widget tab: the owner's first widget, else the collaborations. While there are
-/// none of either, it offers a new widget.
+/// The phone's widget tab: the collaborations while they have news, else the owner's first widget,
+/// else the collaborations again. While there are none of either, it offers a new widget.
 pub(super) fn show_widgets(s: &mut State) {
     if !on_bots_tab(s) {
         return;
+    }
+    if super::sidebar::collaboration_has_news(s) {
+        show(s, COLLAB);
+        if !on_bots_tab(s) {
+            return;
+        }
     }
     let widgets = items(s)
         .into_iter()
@@ -2916,8 +2922,7 @@ fn shelf_badge(s: &State, id: &str, k: &Kit, island_mode: bool) -> Option<El> {
         return super::sidebar::news_marks(s, k, island_mode);
     }
     if id == COLLAB {
-        return super::sidebar::collaboration_dot(s, k)
-            .map(|dot| dot.key("island-badge-collaboration"));
+        return super::sidebar::collaboration_marks(s, k, island_mode);
     }
     let kind = island(s, id).and_then(|item| item["kind"].as_str())?;
     match kind {

@@ -584,12 +584,9 @@ pub(super) fn sheet_panel(s: &State) -> Option<&str> {
         | super::repositories::PICKER
         | "composer-model"
         | super::bot_details::APPROVAL_MENU
-        | "composer-speed"
         | conversation::THREAD_MENU
         | conversation::MORE_MENU
         | conversation::CONTEXT_MENU
-        | conversation::ROOM_MODE_MENU
-        | conversation::ROOM_SUMMARIZE_MENU
         | conversation::SEND_MENU
         | island_dock::MENU
         | space::MENU

@@ -59,6 +59,17 @@ pub fn delivered(a: &App, c: &Connection, task: &str) -> rusqlite::Result<()> {
     Ok(())
 }
 
+pub fn acknowledge_all(a: &App, c: &Connection, bot: &str) -> rusqlite::Result<()> {
+    if !a.hooks.policy().shared(a) {
+        c.execute("DELETE FROM personal_unread_entries WHERE bot_id=?1", [bot])?;
+        c.execute(
+            "UPDATE bot_metadata SET unread=0 WHERE bot_id=?1 AND unread=1",
+            [bot],
+        )?;
+    }
+    Ok(())
+}
+
 pub fn latest(c: &Connection, bot: &str) -> rusqlite::Result<i64> {
     c.prepare_cached(
         "SELECT COALESCE(MAX(entry_id),0) FROM personal_unread_entries WHERE bot_id=?1",

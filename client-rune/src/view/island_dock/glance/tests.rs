@@ -133,7 +133,10 @@ fn collaboration_preview_opens_visible_rooms_in_list_order_and_keeps_bots_separa
             serde_json::json!({"id":"hidden","name":"Hidden","members":["a","b"],"hidden":true}),
             serde_json::json!({"id":"deleted","name":"Deleted","members":["a","b"],"deleted":true}),
             serde_json::json!({"id":"plan","name":"Plan","members":["fixture-bot-notes","fixture-bot-design"],
-                "room_mode":"commander","pinned":true,"coordination":{"phase":"running","title":"Draft"}}),
+                "room_mode":"commander","pinned":true,"coordination":{
+                    "plan_id":"p1","phase":"running","title":"Draft","commander":"fixture-bot-notes",
+                    "tasks":[{"bot_id":"fixture-bot-design","title":"Draft","status":"running"}]
+                }}),
         ]);
     });
     settle(&mut rt);
@@ -181,7 +184,7 @@ fn phone_widget_preview_reaches_a_discussion_without_other_widgets() {
     settle(&mut rt);
     assert!(!shown(&rt.state));
     assert_eq!(rt.state.selected.as_deref(), Some("chat"));
-    assert!(rt.find("coord-work").is_some() && rt.find("chat-scroll").is_none());
+    assert!(rt.find("chat-scroll").is_some());
 }
 
 #[test]

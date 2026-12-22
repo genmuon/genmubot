@@ -87,19 +87,12 @@ enum Live {
 
 impl Live {
     fn for_pane(s: &State, id: &str) -> Self {
-        use crate::model::BotStatus;
         use crate::view::sidebar;
         if matches!(id, BOT | COLLAB) {
             let active = if id == BOT {
                 sidebar::live_attention(s)
             } else {
-                s.bots.iter().any(|bot| {
-                    sidebar::listed_room(bot)
-                        && (matches!(
-                            sidebar::bot_status(bot),
-                            Some(BotStatus::Working | BotStatus::Waiting)
-                        ) || (s.running && bot["id"].as_str() == s.selected.as_deref()))
-                })
+                sidebar::collaboration_live_attention(s)
             };
             return if active { Self::Working } else { Self::Idle };
         }
@@ -1244,6 +1237,8 @@ fn compact_view(s: &State, k: &Kit, id: &str, mode: Mode) -> El {
     if folded {
         let notice = if id == BOT {
             super::super::sidebar::news_dot(s, k)
+        } else if id == COLLAB {
+            super::super::sidebar::collaboration_dot(s, k)
         } else if item.mail {
             let unread = mail_unread_count(s, id);
             (unread > 0).then(|| {

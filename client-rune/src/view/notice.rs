@@ -339,7 +339,7 @@ pub(super) fn recovery_button(
         return usage;
     }
     let label = setup?;
-    if !manages_providers(s) || !super::bot_details::has_side_settings(bot) {
+    if !manages_providers(s) || !super::bot_details::can_manage_chat(bot) {
         return None;
     }
     let key = if task.is_empty() {

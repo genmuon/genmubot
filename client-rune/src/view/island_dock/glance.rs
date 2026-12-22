@@ -50,7 +50,7 @@ impl EdgeRow {
         match &self.action {
             EdgeAction::OpenPane => show(s, id),
             EdgeAction::Bot(bot_id) => {
-                if s.bots.iter().any(|b| {
+                if s.work_bots().any(|b| {
                     b["id"].as_str() == Some(bot_id.as_str())
                         && b["deleted"] != true
                         && b["hidden"] != true
@@ -72,8 +72,7 @@ impl EdgeRow {
 pub(super) fn edge_rows(s: &State, id: &str) -> Vec<EdgeRow> {
     if id == BOT {
         return s
-            .bots
-            .iter()
+            .work_bots()
             .filter(|bot| {
                 bot["deleted"] != true && bot["hidden"] != true && !sidebar::listed_room(bot)
             })

@@ -215,7 +215,6 @@ pub(in crate::view) fn widget(s: &State, k: &Kit, [width, _]: [f32; 2]) -> El {
         .min_h(0.)
         .w_full()
         .child(header)
-        // The body already reserves 12pt on both sides. Extra scrollbar padding would
-        // silently take another 8pt from the plot after its labels and tip were positioned.
+        // The body already reserves 12pt on both sides.
         .child(parts::bare_scrollbar(k, scroll))
 }
