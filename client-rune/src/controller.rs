@@ -3131,8 +3131,9 @@ fn poll_updates(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                 changed = true;
             }
             Action::NewThread => {
-                // Whoever has the keyboard in the message box goes on in the new conversation.
-                let typing = crate::view::conversation::typing(state, crate::view::quota::PHONE);
+                // Whoever types in the message box goes on in the new conversation. So does a
+                // pointer that chose one: it marks the box even in an archived chat, which has none.
+                let typing = !crate::view::quota::PHONE && state.composer.focused;
                 if let Err(error) = state.new_thread() {
                     state.error = Some(error.into());
                 }

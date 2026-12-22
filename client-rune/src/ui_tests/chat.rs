@@ -823,6 +823,16 @@ fn a_key_takes_the_focus_from_another_field_only_if_it_takes_that_field_away() {
 }
 
 #[test]
+fn an_archived_conversation_has_no_message_box_to_leave_the_keyboard_in() {
+    let mut rt = half_typed((1280.0, 860.0));
+    rt.upd(|s| s.threads = vec![json!({"id":"old","title":"Old","archived":true})]);
+    rt.clicks(&["chat-side-toggle", conversation::THREAD_MENU, "thread-old"]);
+    assert!(rt.no(MESSAGE_BOX));
+    rt.tap_key("chat-side-toggle");
+    assert_eq!(focused(&rt).as_deref(), Some("chat-side-toggle"));
+}
+
+#[test]
 fn an_action_on_a_message_leaves_the_keyboard_in_the_message_box() {
     for size in [(1180.0, 800.0), (390.0, 844.0)] {
         for (key, text) in [
@@ -1042,19 +1052,24 @@ fn a_new_conversation_goes_on_typing_in_its_message_box() {
             "thread-menu-new",
         ],
     ] {
-        let (connected, _worker) = crate::controller::test_support::connected();
-        let mut rt = open_rt((1180.0, 800.0), |s| {
-            s.fixture = false;
-            s.settled = true;
-            s.backend_session = connected.backend_session;
-            s.bridge = connected.bridge;
-        });
-        rt.clicks(keys);
-        rt.update(|s, tx| _ = crate::controller::poll(s, 0.0, tx));
-        settle_rt(&mut rt);
-        type_on(&mut rt, "one ");
-        assert!(rt.state.thread.is_some());
-        assert_eq!(rt.state.composer.text, "one ", "{keys:?}");
+        for archived in [false, true] {
+            let (connected, _worker) = crate::controller::test_support::connected();
+            let mut rt = open_rt((1180.0, 800.0), |s| {
+                s.fixture = false;
+                s.settled = true;
+                s.backend_session = connected.backend_session;
+                s.bridge = connected.bridge;
+                s.thread = archived.then(|| "old".into());
+                s.threads = vec![json!({"id":"old","title":"Old","archived":archived})];
+            });
+            assert_eq!(rt.no(MESSAGE_BOX), archived);
+            rt.clicks(keys);
+            rt.update(|s, tx| _ = crate::controller::poll(s, 0.0, tx));
+            settle_rt(&mut rt);
+            type_on(&mut rt, "one ");
+            assert!(rt.state.thread.as_ref().is_some_and(|id| id != "old"));
+            assert_eq!(rt.state.composer.text, "one ", "{keys:?} {archived}");
+        }
     }
 }
 

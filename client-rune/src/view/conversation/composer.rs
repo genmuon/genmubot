@@ -275,9 +275,9 @@ pub(super) fn save_queue_editor(s: &mut State) -> bool {
 }
 
 /// Whether the message box has the keyboard. A phone folds its keyboard for a press, and nothing
-/// but the message box brings it up again.
+/// but the message box brings it up again. An archived chat has no message box.
 pub(crate) fn typing(s: &State, phone: bool) -> bool {
-    !phone && s.composer.focused
+    !phone && s.composer.focused && !archived(s)
 }
 
 /// A chat chosen from a list with a pointer takes the keyboard, so the next key goes into its
