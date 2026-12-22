@@ -836,37 +836,11 @@ fn dock(s: &mut State, id: &str) {
     }
     remove(s, id);
     if allowed(s, id) {
-        s.island_dock.collapsed = false;
-        if narrow(s) {
-            if id != USAGE {
-                if s.island_dock.layout.columns.is_empty() {
-                    reveal(s, id);
-                } else {
-                    let highest = s
-                        .island_dock
-                        .visits
-                        .values()
-                        .copied()
-                        .max()
-                        .unwrap_or_default();
-                    s.island_dock
-                        .visits
-                        .insert(id.to_owned(), highest.saturating_add(1));
-                    if let Some(col) = s
-                        .island_dock
-                        .layout
-                        .columns
-                        .iter_mut()
-                        .find(|col| col.iter().any(|open| open == id))
-                    {
-                        col.retain(|open| open != id);
-                        col.push(id.to_owned());
-                    } else if let Some(last) = s.island_dock.layout.columns.last_mut() {
-                        last.push(id.to_owned());
-                    }
-                }
-            }
-        } else {
+        // Taking one widget back is not asking for everything else that was hidden.
+        if s.island_dock.collapsed && !narrow(s) {
+            s.island_dock.layout.retain(|open| open == id);
+        }
+        if !narrow(s) || id != USAGE {
             reveal(s, id);
         }
     }
@@ -3924,6 +3898,7 @@ mod tests {
             dock(s, USAGE);
             dock(s, "item");
         });
+        assert!(is_shown(&rt.state, "item"));
         assert_eq!(rt.state.island_dock.layout.columns.len(), 2);
         assert_eq!(
             rt.state.island_dock.layout.heights.get("item"),
@@ -3942,6 +3917,30 @@ mod tests {
         rt.frame(0.0);
         assert!(!detached(&rt.state, "two"));
         assert!(is_shown(&rt.state, "two"));
+    }
+
+    #[test]
+    fn a_widget_taken_back_while_all_are_hidden_leaves_the_others_at_their_bookmarks() {
+        // It left a place among the panes when it moved out, or just its bookmark.
+        for placed in [true, false] {
+            let mut rt = runtime();
+            rt.update(|s, tx| {
+                s.islands
+                    .push(json!({"id":"two","name":"Two","version":"v1"}));
+                show(s, "two");
+                if placed {
+                    show(s, "item");
+                }
+                open(s, "item", tx);
+                super::super::collapse(s);
+            });
+            rt.frame(0.0);
+            assert!(rt.find("island-bookmark-two").is_none());
+            rt.update(|s, _| dock(s, "item"));
+            rt.frame(0.0);
+            assert_eq!(super::super::columns(&rt.state), [["item"]]);
+            assert!(rt.find("island-bookmark-two").is_some());
+        }
     }
 
     #[test]

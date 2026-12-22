@@ -85,6 +85,8 @@ pub(crate) struct DockState {
     usage_wheel: f32,
     pub(crate) glance: glance::Glance,
     visits: HashMap<String, u32>,
+    /// The panes that just made room for another one, while their bookmarks light up.
+    gave_way: Option<(Vec<String>, std::time::Instant)>,
     pub(crate) windows: BTreeMap<String, windows::WidgetWindow>,
     restore_pending: bool,
     /// The native window to expand on the next UI update when navigation has no Tx.
@@ -157,11 +159,6 @@ pub(super) fn island<'a>(s: &'a State, id: &str) -> Option<&'a Value> {
         .iter()
         .find(|item| item["id"] == id)
         .or_else(|| s.replies.pin(id))
-}
-
-/// The Bot market is the personal account's; a team workbench has none.
-fn market(s: &State) -> bool {
-    s.team().is_none()
 }
 
 fn bookmark<'a>(s: &State, item: &'a Value) -> Option<Bookmark<'a>> {
@@ -725,8 +722,16 @@ pub(super) fn minimize(s: &mut State, id: &str) {
         s.mail.ui.settings_page = false;
         s.mail.hide();
     }
-    s.island_dock.layout.remove(id);
+    let space = s.island_dock.space.get();
+    if !space.narrow {
+        s.island_dock.layout.remove(id);
+    } else if is_shown(s, id) {
+        // Only this window turns away. Another device may have the pane open.
+        s.island_dock.layout.show(BOT, space);
+    }
     s.island_dock.feedback.remove(id);
+    // Put away by hand, a pane that has just made room does not light up either.
+    s.island_dock.gave_way = None;
     glance::fold(s, id);
 }
 
@@ -883,20 +888,31 @@ pub(super) fn drop_unknown_replies(s: &mut State) {
 }
 
 fn reveal(s: &mut State, id: &str) {
-    let hidden = !is_shown(s, id);
-    let dock = &mut s.island_dock;
-    let space = dock.space.get();
-    let present = dock.layout.columns.iter().flatten().any(|open| open == id);
-    if hidden && present && !space.narrow {
-        let highest = dock.visits.values().copied().max().unwrap_or_default();
-        dock.visits.insert(id.to_owned(), highest.saturating_add(1));
+    let space = s.island_dock.space.get();
+    if space.narrow {
+        // Turning a page leaves the wide window alone: what it hides, and which pane is on top.
+        s.island_dock.layout.show(id, space);
         return;
     }
+    s.island_dock.collapsed = false;
+    let mut gone = shown_ids(s);
+    let hidden = !is_shown(s, id);
+    let dock = &mut s.island_dock;
+    let present = dock.layout.columns.iter().flatten().any(|open| open == id);
+    let highest = dock.visits.values().copied().max().unwrap_or_default();
     let visits = dock.visits.entry(id.to_owned()).or_default();
-    *visits = visits.saturating_add(1);
-    if !present || (hidden && space.narrow) {
+    // Where panes hide one another, the one drawn is the one with the most visits.
+    let covered = hidden && (present || space.beside == 0);
+    *visits = if covered { highest } else { *visits }.saturating_add(1);
+    if !present {
         drop_unknown_replies(s);
-        s.island_dock.layout.show(id, space);
+    }
+    s.island_dock.layout.show(id, space);
+    let shown = shown_ids(s);
+    gone.retain(|open| !shown.contains(open));
+    if !gone.is_empty() {
+        let until = std::time::Instant::now() + Duration::from_secs(2);
+        s.island_dock.gave_way = Some((gone, until));
     }
 }
 
@@ -909,7 +925,6 @@ fn open_mail_at(s: &mut State, id: &str, saved: Option<(String, crate::mail_oper
         return;
     }
     close_popup(s);
-    s.island_dock.collapsed = false;
     if s.mail.current.as_deref() != Some(id) {
         s.mail.cancel_assistant();
     }
@@ -931,7 +946,7 @@ pub(super) fn show_bots(s: &mut State) {
     show(s, BOT)
 }
 
-/// The phone's widget tab: the owner's first widget, or the market while there is none.
+/// The phone's widget tab: the owner's first widget, or the offer of one while there is none.
 pub(super) fn show_widgets(s: &mut State) {
     if !on_bots_tab(s) {
         return;
@@ -947,11 +962,8 @@ pub(super) fn show_widgets(s: &mut State) {
             return;
         }
     }
-    if market(s) {
-        super::market::sheet::open(s, super::market::sheet::ASSISTANTS);
-    } else {
-        show(s, SPACE);
-    }
+    show(s, SPACE);
+    open_new_widget(s);
 }
 
 pub(crate) fn show(s: &mut State, id: &str) {
@@ -982,7 +994,6 @@ pub(crate) fn show(s: &mut State, id: &str) {
         }
         return;
     }
-    s.island_dock.collapsed = false;
     if matches!(id, BOT | SPACE | USAGE) {
         reveal(s, id);
         return;
@@ -1009,9 +1020,14 @@ pub(crate) fn show(s: &mut State, id: &str) {
 }
 
 pub(crate) fn sync(s: &mut State) {
+    // The arrangement belongs to all of the owner's devices. A narrow window turns pages of
+    // its own, so it never tidies what a computer has open.
+    let narrow = narrow(s);
     if s.bots_loaded && !s.snapshot_preview && s.ready {
         for id in s.replies.retain_access(&s.bots) {
-            s.island_dock.layout.remove(&id);
+            if !narrow {
+                s.island_dock.layout.remove(&id);
+            }
         }
     }
     // What a button said belongs to its pin and goes with it.
@@ -1025,11 +1041,13 @@ pub(crate) fn sync(s: &mut State) {
     // The layout is shared by the account's devices and a pinned reply is kept by one of
     // them. Its place stays for that device; here it is simply not drawn.
     // Known limit: a pin whose device is gone keeps its place, at most 64 a device.
-    s.island_dock.layout.retain(|id| {
-        matches!(id, BOT | SPACE | USAGE)
-            || (id.starts_with("reply-") && !islands().any(|item| item["id"] == id))
-            || islands().any(|item| item["id"] == id && dockable(item))
-    });
+    if !narrow {
+        s.island_dock.layout.retain(|id| {
+            matches!(id, BOT | SPACE | USAGE)
+                || (id.starts_with("reply-") && !islands().any(|item| item["id"] == id))
+                || islands().any(|item| item["id"] == id && dockable(item))
+        });
+    }
     let exists =
         |id: &str| matches!(id, BOT | SPACE | USAGE) || islands().any(|item| item["id"] == id);
     s.island_dock.visits.retain(|id, _| exists(id));
@@ -1109,10 +1127,11 @@ pub(crate) fn saved(before: &[Value], after: &[Value]) -> Option<String> {
     saved.next().is_none().then_some(one)
 }
 
-/// Opens what a Bot just saved beside the chat, not over it on a narrow window and not while
-/// the owner is busy with the dock.
+/// Opens what a Bot just saved beside the chat and the first pane. Where it would have to cover
+/// one of them, or while the owner is busy with the dock, it stays a bookmark.
 pub(crate) fn open_saved(s: &mut State, id: &str) {
-    if !s.island_dock.collapsed && !narrow(s) && !covers_content(s) && !is_shown(s, id) {
+    let room = s.island_dock.space.get().beside > 0;
+    if room && !s.island_dock.collapsed && !covers_content(s) && !is_shown(s, id) {
         show(s, id);
     }
 }
@@ -1130,7 +1149,6 @@ pub(crate) fn reset(s: &mut State) {
     s.island_dock.carry = None;
     s.island_dock.flyout = None;
     s.island_dock.feedback.clear();
-    s.island_dock.visits.clear();
     s.island_dock.layouts.clear();
     s.island_dock.glance = Default::default();
     s.island_dock.layouts_revision = s.island_dock.layouts_revision.wrapping_add(1);
@@ -1382,8 +1400,7 @@ pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
                 })
                 .item("island-collapse-all", tr("收起全部挂件"), |s| {
                     super::panels::close(s);
-                    close_popup(s);
-                    s.island_dock.collapsed = true;
+                    collapse(s);
                     sync(s);
                 }),
         )
@@ -2089,6 +2106,31 @@ fn usage_scroll(key: El) -> El {
     })
 }
 
+/// Light up the bookmark of a pane that made room for another, once, so that the eye finds it.
+fn gave_way(s: &State, k: &Kit, id: &str) -> Option<El> {
+    const FADE: &[rune::Beat] = &[rune::Beat::new(0.0), rune::Beat::new(0.9).opacity(0.0)];
+    let (panes, until) = s.island_dock.gave_way.as_ref()?;
+    // Past its time the light must not return when the rail is built again.
+    if s.motion.reduced_motion() || std::time::Instant::now() >= *until {
+        return None;
+    }
+    let slot = return_key(s, id);
+    panes
+        .iter()
+        .any(|pane| return_key(s, pane) == slot)
+        .then(|| {
+            el().key("gave-way")
+                .absolute(0.0, 0.0)
+                .size(RAIL, STEP)
+                .radius(crate::theme::radius::MD)
+                .fill(k.c.bg_accent.alpha(0.3))
+                .paint_order(-1)
+                .inert()
+                .a11y_hidden()
+                .sequence(rune::Sequence::new(FADE))
+        })
+}
+
 /// Built-in bookmarks retain drag and keyboard support beside the account shortcuts.
 pub(super) fn bookmark_button(s: &State, k: &Kit, key: El, id: &str) -> El {
     let open = id.to_owned();
@@ -2143,6 +2185,7 @@ pub(super) fn bookmark_button(s: &State, k: &Kit, key: El, id: &str) -> El {
     if narrow(s) {
         return key;
     }
+    let key = key.children(gave_way(s, k, id));
     // The Bot list's bookmark comes and goes above the others. Without a key they
     // would trade places, and each icon would fly in from its neighbour's slot.
     let frame = || row().key(format!("bookmark-slot-{id}")).self_start();
@@ -2886,7 +2929,9 @@ fn mutate(s: &mut State, id: &str, expected: Menu, action: Action) {
             }
             Action::DeleteIsland(target) if target == id => {
                 s.replies.pins.retain(|p| p["id"] != id);
-                s.island_dock.layout.remove(id);
+                if !narrow(s) {
+                    s.island_dock.layout.remove(id);
+                }
             }
             _ => return,
         }
@@ -3223,6 +3268,8 @@ pub(super) fn parked(s: &State, id: &str) -> bool {
 
 pub(super) fn collapse(s: &mut State) {
     close_popup(s);
+    // The rail is built anew when it returns, which would play the light again.
+    s.island_dock.gave_way = None;
     s.island_dock.collapsed = true;
 }
 
@@ -3764,6 +3811,30 @@ mod tests {
     }
 
     #[test]
+    fn a_phone_without_widgets_offers_a_new_one_on_the_widgets_tab() {
+        use crate::view::market::tests::tap;
+        for boot in [json!({}), json!({"team":{"company":"northwind"}})] {
+            let s = State {
+                fixture: true,
+                ready: true,
+                boot,
+                ..State::default()
+            };
+            let mut rt = Runtime::new(s, crate::view::view, (390.0, 844.0), Env::new(false, 1.0));
+            rt.frame(0.0);
+            tap(&mut rt, "tab-widgets");
+            assert!(rt.find("island-template-0").is_some());
+            tap(&mut rt, "panel-close");
+            // The page behind the dialog has the plus. The tab does not ask again.
+            for _ in 0..2 {
+                assert!(rt.find("island-template-0").is_none());
+                assert!(is_shown(&rt.state, SPACE) && rt.find("island-add").is_some());
+                tap(&mut rt, "tab-widgets");
+            }
+        }
+    }
+
+    #[test]
     fn phone_headers_keep_secondary_actions_in_the_visible_widgets_menu() {
         for (scene, id, actions) in [
             (
@@ -3847,8 +3918,155 @@ mod tests {
         measure(&s, 1180.0, 800.0, 10.0, false);
         assert_eq!(s.island_dock.layout.columns, original);
         assert_eq!(columns(&s), vec![vec![BOT], vec!["one", "two"]]);
+        // A reconnect to the server leaves on top what was on top.
+        measure(&s, 780.0, 700.0, 10.0, false);
+        show(&mut s, BOT);
         reset(&mut s);
-        assert!(s.island_dock.visits.is_empty());
+        assert_eq!(columns(&s), vec![vec![BOT]]);
+    }
+
+    #[test]
+    fn a_window_with_room_for_one_pane_returns_to_the_bot_list_behind_a_widget() {
+        let mut s = workbench();
+        measure(&s, 880.0, 700.0, 10.0, false);
+        // The list has been opened more often than either widget.
+        for _ in 0..3 {
+            show(&mut s, BOT);
+        }
+        // Nothing fits beside the list, so what a Bot saves waits behind its bookmark.
+        open_saved(&mut s, "one");
+        assert_eq!(columns(&s), vec![vec![BOT]]);
+        for id in ["one", "two"] {
+            show(&mut s, id);
+            assert_eq!(columns(&s), vec![vec![id]]);
+        }
+        // Turning pages in a narrower window leaves on top here what was on top, also right
+        // after a start, when nothing has been opened yet.
+        let mut started = workbench();
+        started.island_dock.layout.columns = s.island_dock.layout.columns.clone();
+        for s in [&mut started, &mut s] {
+            measure(s, 600.0, 700.0, 10.0, true);
+            for _ in 0..3 {
+                show(s, BOT);
+            }
+            measure(s, 880.0, 700.0, 10.0, false);
+            assert_eq!(columns(s), vec![vec!["two"]]);
+        }
+        minimize(&mut s, "two");
+        assert_eq!(columns(&s), vec![vec![BOT]]);
+    }
+
+    #[test]
+    fn a_pane_that_makes_room_for_another_lights_up_its_bookmark_once() {
+        for (size, open, gone) in [
+            // The second column holds a single pane.
+            ((1180.0, 500.0), &["one", "two"][..], "island-bookmark-one"),
+            // It holds two, and the newer one stays.
+            (
+                (1180.0, 650.0),
+                &["one", "post", "two"],
+                "island-bookmark-one",
+            ),
+            // Stacked bookmarks share the one that shows.
+            ((1180.0, 500.0), &["post", "one"], "island-bookmark-pinned"),
+            // The widget covers the list.
+            ((880.0, 700.0), &[BOT, "one"], "sidebar-restore"),
+        ] {
+            for reduced in [false, true] {
+                let mut s = workbench();
+                s.fixture = true;
+                s.islands
+                    .push(json!({"id":"post","name":"Post","kind":"mail"}));
+                glance::toggle_stack(&mut s, "post");
+                let mut rt = Runtime::new(s, crate::view::view, size, Env::new(false, 1.0));
+                rt.set_system_reduced_motion(reduced);
+                rt.frame(0.0);
+                let lit = |rt: &Runtime<State>| {
+                    let mut lit = rt.elements();
+                    lit.retain(|e| e.key.as_deref() == Some("gave-way"));
+                    assert!(lit.len() < 2);
+                    lit.pop().map(|e| {
+                        assert!(e.path.contains(gone), "{}", e.path);
+                        rt.presented("gave-way").unwrap().1
+                    })
+                };
+                let (last, before) = open.split_last().unwrap();
+                rt.update(|s, _| before.iter().for_each(|id| show(s, id)));
+                rt.frame(0.0);
+                assert_eq!(lit(&rt), None);
+                rt.update(|s, _| show(s, last));
+                rt.frame(0.0);
+                rt.frame(0.1);
+                let bright = lit(&rt).map(|opacity| opacity > 0.5);
+                assert_eq!(bright, (!reduced).then_some(true));
+                rt.frame(0.9);
+                assert!(lit(&rt).is_none_or(|opacity| opacity == 0.0));
+                // A pane put away by hand needs no hint, nor does the one that had made room.
+                for id in open.iter().rev() {
+                    rt.update(|s, _| minimize(s, id));
+                    rt.frame(0.0);
+                    rt.frame(0.1);
+                    assert!(lit(&rt).is_none_or(|opacity| opacity == 0.0));
+                    rt.frame(0.4);
+                }
+                // Hiding and restoring everything does not repeat it.
+                rt.update(|s, _| {
+                    open.iter().for_each(|id| show(s, id));
+                    collapse(s);
+                });
+                rt.frame(0.0);
+                rt.frame(0.5);
+                rt.update(|s, _| s.island_dock.collapsed = false);
+                rt.frame(0.0);
+                rt.frame(0.1);
+                assert_eq!(lit(&rt), None);
+            }
+        }
+    }
+
+    #[test]
+    fn a_narrow_window_keeps_the_pane_in_use_and_widening_brings_back_the_rest() {
+        let mut s = workbench();
+        for id in ["one", "two", "one"] {
+            show(&mut s, id);
+        }
+        // Another device pinned a reply, which draws nothing here.
+        s.island_dock.layout.columns[1].push("reply-elsewhere".into());
+        let open = s.island_dock.layout.columns.clone();
+        measure(&s, 600.0, 760.0, 10.0, true);
+        assert_eq!(columns(&s), vec![vec!["one"]]);
+        // A document in a window of its own steps aside for a chat; it is not the page here.
+        minimize(&mut s, SPACE);
+        assert_eq!(columns(&s), vec![vec!["one"]]);
+        minimize(&mut s, "one");
+        assert_eq!(columns(&s), vec![vec![BOT]]);
+        show(&mut s, SPACE);
+        measure(&s, 1180.0, 800.0, 10.0, false);
+        assert_eq!(columns(&s), vec![vec![BOT], vec!["one", "two"]]);
+        // A widget deleted while the window is narrow takes only the page with it.
+        measure(&s, 600.0, 760.0, 10.0, true);
+        show(&mut s, "two");
+        s.islands.retain(|item| item["id"] != "two");
+        // The same reply was pinned here too, and its Bot is gone.
+        s.bots_loaded = true;
+        s.replies.pins = vec![json!({"id":"reply-elsewhere"})];
+        sync(&mut s);
+        assert!(s.replies.pins.is_empty());
+        assert_eq!(columns(&s), vec![vec!["one"]]);
+        assert_eq!(s.island_dock.layout.columns, open);
+        measure(&s, 1180.0, 800.0, 10.0, false);
+        sync(&mut s);
+        assert_eq!(
+            s.island_dock.layout.columns,
+            [vec![BOT], vec!["one", "reply-elsewhere"]]
+        );
+        // What is hidden in the wide window stays hidden there.
+        collapse(&mut s);
+        measure(&s, 600.0, 760.0, 10.0, true);
+        show(&mut s, "one");
+        assert_eq!(columns(&s), vec![vec!["one"]]);
+        measure(&s, 1180.0, 800.0, 10.0, false);
+        assert!(columns(&s).is_empty());
     }
 
     #[test]

@@ -1461,7 +1461,7 @@ pub fn shelf(s: &mut State) {
     mail_inbox(s);
     sample_usage(s);
     s.developer = true;
-    s.island_dock.layout.columns = vec![vec!["bots".into()]];
+    s.island_dock.layout = Default::default();
     s.islands[0]["name"] = loc(s, "工作邮箱", "Work mail", "仕事用メール").into();
     for (id, avatar, name, preview) in [
         (
@@ -2844,7 +2844,7 @@ pub fn bot_list(s: &mut State) {
         "request":{"connector":"github","method":"POST","path":"/repos/genmubot/site/pulls/42/merge","query":{},"body":{"merge_method":"squash"}},
     }]));
     s.selected = None;
-    s.island_dock.layout.columns = vec![vec!["bots".into()]];
+    s.island_dock.layout = Default::default();
 }
 
 pub fn phone_widgets(s: &mut State) {
@@ -4306,7 +4306,7 @@ mod localization_tests {
                 json!({"id":"first","kind":"mail","name":"Inbox","pinned":true}),
                 json!({"id":"second","kind":"mail","name":"Other"}),
             ];
-            s.island_dock.layout.columns = vec![vec!["first".into()]];
+            view::island_dock::fixture_show(&mut s, "first");
             s.island_dock.glance.restore(&json!({"stacks":["mail"]}));
             let mut rt = Runtime::new(s, window, (320., 568.), Env::new(false, 1.));
             rt.frame(0.);

@@ -90,6 +90,9 @@ pub(crate) struct Layout {
     pub(crate) columns: Vec<Vec<String>>,
     pub(crate) second: Option<f32>,
     pub(crate) heights: HashMap<String, f32>,
+    /// The one pane a narrow window shows. The rest is shared by the owner's devices; this
+    /// stays on the device that turned to it, and is never saved.
+    page: Option<String>,
 }
 
 impl Default for Layout {
@@ -98,6 +101,7 @@ impl Default for Layout {
             columns: vec![vec![BOT.into()]],
             second: None,
             heights: HashMap::new(),
+            page: None,
         }
     }
 }
@@ -122,8 +126,7 @@ impl Layout {
         {
             Self {
                 columns,
-                second: None,
-                heights: HashMap::new(),
+                ..Self::default()
             }
         } else {
             Self::default()
@@ -146,22 +149,36 @@ impl Layout {
             .collect();
     }
 
-    /// Keep geometry untouched when the window contracts. Equal priorities keep the most
-    /// recent pane, preserving the phone's single-pane navigation.
+    /// Keep geometry untouched when the window contracts. A narrow window shows its own page,
+    /// or else the last open pane that was opened here while the window was wide; never one that
+    /// only another device opened. Without room beside the chat, equal priorities keep the most
+    /// recent pane.
     pub(super) fn shown(
         &self,
         space: Space,
         available: impl Fn(&str) -> bool,
         priority: impl Fn(&str) -> u32,
     ) -> Vec<Vec<&str>> {
-        if space.beside == 0 {
+        let mut open = self
+            .columns
+            .iter()
+            .flatten()
+            .map(String::as_str)
+            .filter(|id| available(id));
+        if space.narrow {
             return self
-                .columns
-                .iter()
-                .flatten()
-                .map(String::as_str)
+                .page
+                .as_deref()
+                // The Bot list is turned to even while it has a window of its own.
+                .filter(|id| *id == BOT || available(id))
+                .or_else(|| open.rfind(|id| priority(id) > 0))
                 .filter(|id| available(id))
-                .max_by_key(|id| if space.narrow { 0 } else { priority(id) })
+                .map(|id| vec![vec![id]])
+                .unwrap_or_default();
+        }
+        if space.beside == 0 {
+            return open
+                .max_by_key(|id| priority(id))
                 .map(|id| vec![vec![id]])
                 .unwrap_or_default();
         }
@@ -183,13 +200,24 @@ impl Layout {
     }
 
     pub(super) fn show(&mut self, id: &str, space: Space) {
-        if space.beside > 0 && self.columns.iter().flatten().any(|open| open == id) {
+        self.page = Some(id.into());
+        if space.narrow || self.columns.iter().flatten().any(|open| open == id) {
             return;
         }
-        self.remove(id);
-        if space.beside == 0 || self.columns.is_empty() {
+        // Without room beside the first column one pane still opens, in front of it.
+        let fits = space.beside.max(1);
+        if self.columns.is_empty() {
             self.heights.clear();
             self.columns = vec![vec![id.into()]];
+        } else if id == BOT {
+            // The Bot list opens on the left, where it is never the one to make room.
+            let mut beside = self.columns.concat();
+            let extra = beside.len().saturating_sub(fits);
+            if self.columns.len() > 1 || extra > 0 {
+                self.heights.clear();
+            }
+            beside.drain(..extra);
+            self.columns = vec![vec![id.into()], beside];
         } else {
             if self.columns.len() == 1 {
                 self.columns.push(Vec::new());
@@ -199,12 +227,13 @@ impl Layout {
                 self.heights.remove(old);
             }
             second.push(id.into());
-            let extra = second.len().saturating_sub(space.beside);
+            let extra = second.len().saturating_sub(fits);
             second.drain(..extra);
         }
     }
 
     pub(super) fn remove(&mut self, id: &str) {
+        self.page.take_if(|page| *page == id);
         self.retain(|open| open != id);
     }
 
@@ -269,6 +298,7 @@ impl Layout {
                 .insert(to.into(), space.single_height().max(MIN_HEIGHT));
         }
         self.columns = columns;
+        self.page = Some(from.into());
         true
     }
 }
@@ -337,16 +367,51 @@ mod tests {
     }
 
     #[test]
+    fn the_bot_list_returns_to_the_left_with_the_open_panes_beside_it() {
+        let space = Space::new(1180.0, 650.0, 10.0, false);
+        assert_eq!(space.beside, 2);
+        let mut layout = Layout::default();
+        layout.show("one", space);
+        layout.show("two", space);
+        let sizes = HashMap::from([("one".into(), 180.0), ("two".into(), 240.0)]);
+        layout.heights = sizes.clone();
+        let open = layout.columns.clone();
+        layout.remove(BOT);
+        layout.show(BOT, space);
+        assert_eq!(layout.columns, open);
+        assert_eq!(layout.heights, sizes);
+        // A widget opened meanwhile started a second column: the two now share one.
+        layout.remove(BOT);
+        layout.show("three", space);
+        assert_eq!(layout.columns, vec![vec!["one", "two"], vec!["three"]]);
+        layout.show(BOT, space);
+        assert_eq!(layout.columns, vec![vec![BOT], vec!["two", "three"]]);
+        assert!(layout.heights.is_empty());
+    }
+
+    #[test]
     fn a_resize_projects_without_forgetting_the_open_bundle() {
         let mut layout = Layout::default();
         let desktop = Space::default();
         let compact = Space::new(600.0, 760.0, 10.0, true);
         layout.show("one", desktop);
         layout.show("two", desktop);
+        let open = layout.columns.clone();
         assert_eq!(layout.shown(compact, |_| true, |_| 0), vec![vec!["two"]]);
         assert_eq!(layout.shown(desktop, |_| true, |_| 0).len(), 2);
         layout.show("one", compact);
-        assert_eq!(layout.columns, vec![vec!["one"]]);
+        assert_eq!(layout.shown(compact, |_| true, |_| 0), vec![vec!["one"]]);
+        layout.show("three", compact);
+        assert_eq!(layout.shown(compact, |_| true, |_| 0), vec![vec!["three"]]);
+        assert_eq!(layout.columns, open);
+        // A page whose pane is gone falls back to one that was opened here, if any is left.
+        let left = |id: &str| id != "three";
+        assert_eq!(layout.shown(compact, left, |_| 1), vec![vec!["two"]]);
+        assert!(layout.shown(compact, left, |_| 0).is_empty());
+        // Nor does one stay the page that was put away while the window was wide.
+        layout.show("two", desktop);
+        layout.remove("two");
+        assert_eq!(layout.shown(compact, |_| true, |_| 1), vec![vec!["one"]]);
     }
 
     #[test]
@@ -366,6 +431,9 @@ mod tests {
         assert!(layout.place("one", BOT, Placement::Top, space));
         assert!(layout.place("two", BOT, Placement::Right, space));
         assert_eq!(layout.columns, vec![vec!["one", BOT], vec!["two"]]);
+        // The pane dropped last is the one a narrow window keeps.
+        let compact = Space::new(600.0, 760.0, 10.0, true);
+        assert_eq!(layout.shown(compact, |_| true, |_| 0), vec![vec!["two"]]);
         layout.restore_sizes(&json!(334.0), &json!({"one":180,"two":240,"stale":400}));
         assert_eq!(layout.second, Some(334.0));
         assert!(!layout.heights.contains_key("stale"));

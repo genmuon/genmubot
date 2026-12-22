@@ -6898,7 +6898,8 @@ pub(crate) fn apply_shared_preferences(state: &mut State, value: &Value) {
             .map(|count| count as u8);
     }
     if value.get("dockColumns").is_some() {
-        state.island_dock.layout = crate::view::island_dock::Layout::restore(&value["dockColumns"]);
+        state.island_dock.layout.columns =
+            crate::view::island_dock::Layout::restore(&value["dockColumns"]).columns;
     }
     if value.get("dockSecondWidth").is_some() || value.get("dockHeights").is_some() {
         let current = saved(state);
