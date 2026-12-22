@@ -1169,7 +1169,54 @@ fn thinking_stays_outside_the_answer_while_streaming() {
         (rt.has("thinking-t1"), rt.has("thinking-avatar"))
     };
     assert_eq!(shown(false), (true, true));
-    assert_eq!(shown(true), (true, true));
+    // Once the streaming bubble directly above already renders its Bot avatar,
+    // keep the thinking line compact without repeating a second Bot avatar below it.
+    assert_eq!(shown(true), (true, false));
+}
+
+#[test]
+fn queued_optimistic_send_stays_below_active_thinking_and_above_idle_pending_send() {
+    // When idle: optimistic user message renders above the pending-send thinking indicator.
+    let (connected_idle, _rx1, _ev1) = crate::controller::tests::connected();
+    let mut idle = state();
+    idle.bridge = connected_idle.bridge;
+    idle.backend_session = Some(0);
+    idle.settled = true;
+    idle.messages.clear();
+    idle.composer = rune::TextEdit::new("First prompt");
+    idle.queue_send();
+    let rt_idle = runtime(idle, (1180.0, 800.0));
+    let optimistic_y = rt_idle.find("pending-send-status").expect("pending send").1;
+    let pending_thinking_y = rt_idle
+        .find("thinking-pending-send")
+        .expect("pending thinking")
+        .1;
+    assert!(
+        optimistic_y < pending_thinking_y,
+        "idle optimistic message ({optimistic_y}) should sit above pending-send thinking ({pending_thinking_y})"
+    );
+
+    // When a previous turn is actively thinking: keep the live thinking row right beneath
+    // the active turn and place the newly queued user message AFTER it.
+    let (connected_busy, _rx2, _ev2) = crate::controller::tests::connected();
+    let mut busy = state();
+    busy.bridge = connected_busy.bridge;
+    busy.backend_session = Some(0);
+    busy.settled = true;
+    busy.thinking = vec![("t1".into(), "fixture-main".into(), String::new())];
+    busy.messages = vec![json!({
+        "id": 1, "entry": 1, "role": "user", "text": "Turn 1", "task_id": "t1",
+        "created_at": "2026-11-06T12:00:00Z"
+    })];
+    busy.composer = rune::TextEdit::new("Follow-up prompt");
+    busy.queue_send();
+    let rt_busy = runtime(busy, (1180.0, 800.0));
+    let active_thinking_y = rt_busy.find("thinking-t1").expect("active thinking").1;
+    let queued_y = rt_busy.find("pending-send-status").expect("queued send").1;
+    assert!(
+        active_thinking_y < queued_y,
+        "active thinking ({active_thinking_y}) should stay above queued optimistic send ({queued_y})"
+    );
 }
 
 #[test]
