@@ -117,12 +117,16 @@ fn toggle_company(s: &mut State) {
 }
 
 /// The edition supplies the title and pending count for the signed-in user.
-fn team_key(s: &State, k: &Kit, size: f32) -> Option<El> {
+fn company_entry(s: &State) -> Option<&dyn crate::hooks::CompanyStageHooks> {
     if !s.hooks.policy().shows_company_stage {
         return None;
     }
     s.team()?;
-    let company = s.hooks.navigation().company_stage()?;
+    s.hooks.navigation().company_stage()
+}
+
+fn team_key(s: &State, k: &Kit, size: f32) -> Option<El> {
+    let company = company_entry(s)?;
     let name = tr(company.title(s));
     let waiting = company.waiting_count(s);
     let key = "stage-company-key";
@@ -365,6 +369,18 @@ pub(super) fn add_menu(s: &State) -> super::menu::Menu {
 
 pub(super) fn listed_room(bot: &Value) -> bool {
     bot["members"].is_array() && bot["deleted"] != true && bot["hidden"] != true
+}
+
+pub(super) fn rail_has_badge(s: &State, show_bots: bool) -> bool {
+    company_entry(s).is_some_and(|company| company.waiting_count(s) > 0)
+        || s.bots.iter().any(|bot| {
+            let visible = if bot["members"].is_array() {
+                listed_room(bot)
+            } else {
+                show_bots
+            };
+            visible && (bot["unread"] == true || pending_count(bot) > 0)
+        })
 }
 
 pub(super) fn collaboration_dot(s: &State, k: &Kit) -> Option<El> {
@@ -1350,6 +1366,9 @@ fn waiting_tray(s: &State, k: &Kit, indices: &[usize]) -> El {
                         super::chat_side::jump_to_waiting(s, tx, &home, entry_id);
                     } else {
                         s.select_bot_and_thread(&home, thread.as_deref());
+                        if s.is_room_selected() {
+                            super::coordination::open_records(s);
+                        }
                     }
                 }),
         );
@@ -1916,9 +1935,17 @@ fn reveal_from(s: &mut State, pane: &str) {
 }
 
 pub(super) fn open_row(s: &mut State, id: &str) {
-    let room = s.bots.iter().any(|b| b["id"] == id && listed_room(b));
+    let room = s
+        .bots
+        .iter()
+        .any(|b| b["id"] == id && b["members"].is_array());
     reveal_from(s, if room { COLLAB } else { BOT });
-    select_status_bot(s, id);
+    if room {
+        s.select_bot(id.to_owned());
+        super::coordination::return_to_workspace(s);
+    } else {
+        select_status_bot(s, id);
+    }
 }
 
 fn row_menu(s: &mut State, id: &str, at: rune::PointerPress) {
@@ -2175,8 +2202,7 @@ fn hidden_row(s: &State, bot: &Value, k: &Kit) -> El {
                     if open_id.is_empty() {
                         return;
                     }
-                    reveal_chat(s);
-                    s.select_bot(open_id.clone());
+                    open_row(s, &open_id);
                 }),
         )
         .child(restore_btn)

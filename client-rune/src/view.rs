@@ -826,7 +826,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         motion::clear_pins(s);
     }
     let dock_box = island_dock::geometry(s);
-    let collaborating = s.collaborating();
+    let collaboration_page =
+        s.is_room_selected() && (s.collaborating() || !coordination::viewing_history(s));
     let dock_width = if narrow { 0.0 } else { island_dock::width(s) };
     let dock_left = if dock_width > 0.0 {
         dock_box.left
@@ -908,12 +909,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         let (top, right) = (corner_top(caption_height, zoom), CORNER_RIGHT);
         let room = width - sidebar_width - right - 20.0;
         // Beside the chat while that leaves the chat 420pt, over its right edge in less.
-        let side_open = !narrow && !collaborating && s.chat_side && s.selected.is_some();
+        let side_open = !narrow && !collaboration_page && s.chat_side && s.selected.is_some();
         let side_w = chat_side::width(s);
-        if !narrow
-            && !collaborating
-            && let Some(mut tools) = conversation::corner_tools(s, &k, width * zoom, room)
-        {
+        if !narrow && let Some(mut tools) = conversation::corner_tools(s, &k, width * zoom, room) {
             clear = top + CORNER_HEIGHT + 4.0;
             chat_top = chat_top.max(clear - 10.0);
             // With the side panel open, the toolbar is as wide as the panel under it.
@@ -989,7 +987,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         window = window.child(trigger.absolute(left, top));
     }
     if !narrow {
-        let rail_right = dock_left + dock_width + island_dock::RAIL;
+        let rail_right = dock_left + dock_width + island_dock::rail_width(s);
         // Bookmark captions can extend over the adjacent Company or Market card.
         if !s.popouts.has_stage()
             && let Some(card) = stage::card(s, &k, [width, height], zoom, rail_right)
