@@ -4175,10 +4175,8 @@ mod localization_tests {
                         // A crowded phone strip keeps both built-ins as labelled icons.
                         use genmubot_client_core::i18n::t;
                         let label = match key {
-                            "island-bookmark-collaboration" => {
-                                Some(t("打开挂件 {0}", &[&t("协作列表", &[])]))
-                            }
-                            "island-bookmark-space" => Some(t("打开资料空间", &[])),
+                            "island-bookmark-collaboration" => Some(t("协作列表", &[])),
+                            "island-bookmark-space" => Some(t("资料空间", &[])),
                             _ => None,
                         };
                         if let Some(label) = label {
