@@ -836,6 +836,10 @@ fn dock(s: &mut State, id: &str) {
     }
     remove(s, id);
     if allowed(s, id) {
+        // Taking one widget back is not asking for everything else that was hidden.
+        if s.island_dock.collapsed && !narrow(s) {
+            s.island_dock.layout.retain(|open| open == id);
+        }
         s.island_dock.collapsed = false;
         if !narrow(s) || id != USAGE {
             reveal(s, id);
@@ -3720,6 +3724,30 @@ mod tests {
         rt.frame(0.0);
         assert!(!detached(&rt.state, "two"));
         assert!(is_shown(&rt.state, "two"));
+    }
+
+    #[test]
+    fn a_widget_taken_back_while_all_are_hidden_leaves_the_others_at_their_bookmarks() {
+        // It left a place among the panes when it moved out, or just its bookmark.
+        for placed in [true, false] {
+            let mut rt = runtime();
+            rt.update(|s, tx| {
+                s.islands
+                    .push(json!({"id":"two","name":"Two","version":"v1"}));
+                show(s, "two");
+                if placed {
+                    show(s, "item");
+                }
+                open(s, "item", tx);
+                super::super::collapse(s);
+            });
+            rt.frame(0.0);
+            assert!(rt.find("island-bookmark-two").is_none());
+            rt.update(|s, _| dock(s, "item"));
+            rt.frame(0.0);
+            assert_eq!(super::super::columns(&rt.state), [["item"]]);
+            assert!(rt.find("island-bookmark-two").is_some());
+        }
     }
 
     #[test]
