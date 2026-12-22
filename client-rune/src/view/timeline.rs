@@ -10,6 +10,16 @@ pub(super) fn owner_gutter(s: &State) -> f32 {
     if s.avatars_owner { 40.0 } else { 0.0 }
 }
 
+/// How wide the owner's words are in their bubble, as `reply_room` is for a reply's; 0 before a
+/// chat was laid out.
+pub(super) fn said_room(s: &State) -> f32 {
+    let reply = s.widgets.reply_room.get();
+    if reply <= 0.0 {
+        return 0.0;
+    }
+    ((reply + 20.0 + owner_gutter(s)) * 0.78).min(560.0) - 20.0
+}
+
 fn stamp(message: &Value) -> Option<&str> {
     message["created_at"]
         .as_str()
