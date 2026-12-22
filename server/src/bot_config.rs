@@ -2537,7 +2537,7 @@ pub async fn patch(
     if bot["provider"] == rooms::PROVIDER
         && ["main", "provider"].iter().any(|k| fields.contains_key(*k))
     {
-        return Err(bad("群聊没有引擎，不能当主 Bot"));
+        return Err(bad("协作没有引擎，不能当主 Bot"));
     }
     let (provider_before, vendor_before) = (bot["provider"].clone(), bot["vendor"].clone());
     for (k, v) in fields {

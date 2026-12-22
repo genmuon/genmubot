@@ -1978,7 +1978,7 @@ impl State {
     }
 
     pub(crate) fn record_last_read_entry(&mut self) {
-        if self.selected.is_none() {
+        if self.selected.is_none() || crate::view::coordination::workspace_visible(self) {
             return;
         }
         let key = self.draft_key();
@@ -2543,7 +2543,7 @@ impl State {
                 };
                 self.begin_optimistic_send(pending);
             }
-            if origin != SendOrigin::Widget && self.collaborating() {
+            if origin != SendOrigin::Widget && self.is_room_selected() {
                 crate::view::coordination::open_records(self);
             }
             self.actions.push(Action::Send {
@@ -3588,7 +3588,7 @@ impl State {
             .map(str::to_owned);
         // Read the latest page even for the currently open tab, then walk toward the hit.
         self.select_thread(thread);
-        if self.collaborating() {
+        if self.is_room_selected() {
             crate::view::coordination::open_records(self);
         }
         self.error = None;

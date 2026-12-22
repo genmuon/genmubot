@@ -865,13 +865,7 @@ pub(super) fn message_row_indexed(
             .find(|b| b["id"].as_str() == s.selected.as_deref()),
     };
     let bot_name = bot.and_then(|b| b["name"].as_str()).unwrap_or("Bot");
-    let speaker = m["speaker"]
-        .as_str()
-        .filter(|id| {
-            bot.and_then(|b| b["members"].as_array())
-                .is_some_and(|members| members.iter().any(|member| member == *id))
-        })
-        .and_then(|id| s.bots.iter().find(|b| b["id"] == id));
+    let speaker = bot.and_then(|room| super::room::speaker(s, room, m));
     let speaker_name = speaker.and_then(|b| b["name"].as_str());
     let sent_chips = super::conversation::mentions::sent_chips(s, &m["mentions"], k);
     let plain = m["reply"].is_null()

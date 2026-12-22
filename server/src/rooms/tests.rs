@@ -178,7 +178,7 @@ async fn a_mention_wakes_only_that_member_and_a_chain_has_an_end() {
         .collect();
     assert!(!entries.is_empty() && entries.iter().all(|bot| *bot == room));
     let brief = brief(&a, &c, &turn).unwrap().unwrap();
-    assert!(brief.contains("群里还有用户和：甲"));
+    assert!(brief.contains("参与协作的还有用户和：甲"));
     c.execute("UPDATE tasks SET status='completed' WHERE id=?1", [&turn])
         .unwrap();
     event(&c, &turn, "output", json!({"text":"@甲 接手 @乙"})).unwrap();
@@ -434,7 +434,7 @@ async fn a_member_starting_over_hears_the_room_from_the_start() {
         ] {
             assert_eq!(prompt.matches(&line).count(), 1, "{line}\n{prompt}");
         }
-        assert!(!prompt.contains("群聊消息"), "{prompt}");
+        assert!(!prompt.contains("协作消息"), "{prompt}");
         assert!(prompt.contains(bot_workbench::HANDOFF_HEADER), "{prompt}");
     }
 }
@@ -945,7 +945,7 @@ async fn a_room_invitation_requires_the_owners_exact_single_approval() {
         task_id
     };
     let request = |name| request_invite(&a, "a", &task_id, name);
-    assert!(request("b").unwrap_err().1.contains("已经在群里"));
+    assert!(request("b").unwrap_err().1.contains("已加入协作"));
     assert!(request("room").is_err());
     assert!(request_invite(&a, "b", &task_id, "d").is_err());
 
@@ -957,11 +957,12 @@ async fn a_room_invitation_requires_the_owners_exact_single_approval() {
     let mut cards = approvals::in_thread(&a, &a.db(), &room, "").unwrap();
     let card = cards.remove(0);
     assert_eq!(card["id"], draft["action_id"]);
+    assert!(card["request"]["body"]["群聊"].is_string());
     assert_eq!(card["request"]["body"]["受邀 Bot"], "d");
     assert!(card["request"]["body"]["邀请范围"]
         .as_str()
         .unwrap()
-        .contains("历史消息"));
+        .contains("协作的历史消息"));
     assert_ne!(card["standing"], true);
     let decision = |hash: Value| serde_json::from_value(json!({"payload_hash":hash})).unwrap();
     let path = || Path(card["id"].as_str().unwrap().to_owned());
@@ -1542,9 +1543,9 @@ async fn room_summarize_targets_chosen_member_with_max_hops_and_validates_inputs
         } else {
             assert!(
                 prompt.contains("space_write")
-                    && prompt.contains("群聊纪要/<文件名>.md")
-                    && prompt.contains("<genmubot-space:mine/群聊纪要/")
-                    && !prompt.contains("`mine/群聊纪要/`"),
+                    && prompt.contains("协作纪要/<文件名>.md")
+                    && prompt.contains("<genmubot-space:mine/协作纪要/")
+                    && !prompt.contains("`mine/协作纪要/`"),
                 "unexpected space prompt: {prompt}"
             );
         }

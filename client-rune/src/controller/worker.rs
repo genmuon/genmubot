@@ -5232,7 +5232,7 @@ fn mutate(
                     .map_err(|error| {
                         if reseat {
                             genmubot_client_core::i18n::t(
-                                "群成员已保存，群名称保存失败。{0}",
+                                "协作成员已保存，协作名称保存失败。{0}",
                                 &[&error],
                             )
                         } else {
@@ -5246,7 +5246,7 @@ fn mutate(
                     .map_err(|error| {
                         if reseat || rename {
                             genmubot_client_core::i18n::t(
-                                "群资料已保存，发言模式保存失败。{0}",
+                                "协作信息已保存，发言模式保存失败。{0}",
                                 &[&error],
                             )
                         } else {

@@ -778,6 +778,10 @@ fn empty_room_starters_wait_in_the_draft() {
         selected: Some("r1".into()),
         ..State::default()
     });
+    let (x, y) = room_rt.find("coord-records").unwrap();
+    room_rt.pointer_down(x, y);
+    room_rt.pointer_up(x, y);
+    room_rt.frame(0.0);
     for i in 0..3 {
         assert!(room_rt.find(&format!("empty-starter-{i}")).is_some());
         // Hovering one says so before it is pressed.
@@ -883,6 +887,7 @@ mod room_starter_properties {
                 composer: rune::TextEdit::new(&draft),
                 ..State::default()
             };
+            crate::view::coordination::open_records(&mut s);
             let key = s.draft_key();
             s.attachment_ready.insert(key.clone());
             if staged {

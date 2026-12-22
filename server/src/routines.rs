@@ -214,7 +214,7 @@ fn validate_once(at: &str, now: i64) -> Result<i64, ApiError> {
 
 fn check_watch_target(a: &App, c: &Connection, bot: &str, path: &str) -> Result<String, ApiError> {
     if rooms::is_room(c, bot)? {
-        return Err(bad("群聊不能盯资料空间"));
+        return Err(bad("协作不能盯资料空间"));
     }
     if special::is(c, bot)? {
         return Err(bad("特殊 Bot 不能设置定时任务"));
@@ -273,7 +273,7 @@ fn create_shared(
         return Err("A special bot doesn't do schedules".into());
     }
     if rooms::is_room(c, bot).unwrap_or(false) {
-        return Err("A group chat doesn't do schedules".into());
+        return Err("Collaborations cannot run scheduled tasks".into());
     }
     let id = Uuid::new_v4().to_string();
     c.execute(
@@ -428,7 +428,7 @@ pub async fn create_route(
         }
         if rooms::is_room(&tx, &req.bot_id)? {
             return Err(bad(if matches!(trigger, Trigger::Watch(_)) {
-                "群聊不能盯资料空间"
+                "协作不能盯资料空间"
             } else {
                 "定时任务无效"
             }));

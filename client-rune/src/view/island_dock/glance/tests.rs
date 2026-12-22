@@ -107,6 +107,7 @@ fn collaboration_preview_opens_visible_rooms_in_list_order_and_keeps_bots_separa
     settle(&mut rt);
     assert!(!shown(&rt.state));
     assert_eq!(rt.state.selected.as_deref(), Some("plan"));
+    assert!(rt.find("coord-work").is_some() && rt.find("chat-scroll").is_none());
     rt.update(|s, _| {
         s.bots[0]["hidden"] = true.into();
         rows[1].open(s, COLLAB);
@@ -128,6 +129,7 @@ fn phone_widget_preview_reaches_a_discussion_without_other_widgets() {
     settle(&mut rt);
     assert!(!shown(&rt.state));
     assert_eq!(rt.state.selected.as_deref(), Some("chat"));
+    assert!(rt.find("coord-work").is_some() && rt.find("chat-scroll").is_none());
 }
 
 #[test]
@@ -581,7 +583,7 @@ fn the_resting_slot_uses_the_final_column_position_and_reduced_motion_skips_the_
         settle(&mut rt);
         let final_pos = rect(&rt, glyph);
         let slot = rect(&rt, PULLS);
-        assert!((slot[0]..slot[0] + RAIL).contains(&final_pos[0]));
+        assert!((slot[0]..slot[0] + slot[2]).contains(&final_pos[0]));
         assert!((slot[1]..slot[1] + STEP).contains(&final_pos[1]));
         assert_eq!(
             moving == final_pos,
