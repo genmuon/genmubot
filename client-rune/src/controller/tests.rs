@@ -2927,6 +2927,24 @@ fn complete_event_sequence_keeps_restored_selection_thread_and_explicit_deselect
 }
 
 #[test]
+fn provider_loading_skips_only_the_visible_catalogue_prefetch() {
+    let (mut state, _commands, _events) = connected();
+    state.panel = Some("providers".into());
+    state.providers_computer = Some("studio".into());
+    let visible = state.providers_page();
+    state.dispatch(Action::ReadPanel(visible.clone()));
+    state.read_chat_models(visible.clone(), false);
+    assert!(!state.chat_model_reads.contains_key(&visible));
+    for other in ["/providers", "/providers?bot=b&computer=studio"] {
+        state.read_chat_models(other.into(), false);
+        assert!(state.chat_model_reads.contains_key(other));
+    }
+    state.panel = None;
+    state.read_chat_models(visible.clone(), false);
+    assert!(state.chat_model_reads.contains_key(&visible));
+}
+
+#[test]
 fn active_provider_panel_refreshes_on_the_existing_snapshot_tick_without_clearing_forms() {
     let (mut state, _receive, _events) = connected();
     state.panel = Some("providers".into());

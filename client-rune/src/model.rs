@@ -3156,7 +3156,10 @@ impl State {
             )
             || (!refresh
                 && (self.panel_cache.contains_key(&path)
-                    || self.chat_model_reads.contains_key(&path)))
+                    || self.chat_model_reads.contains_key(&path)
+                    // The settings read fills this same cache and follows CLI job changes.
+                    || (crate::view::panels::active_page(self) == Some("providers")
+                        && path == self.providers_page())))
         {
             return;
         }

@@ -1413,7 +1413,10 @@ fn settings_nav(s: &State, current: &str, k: &Kit, mobile: bool) -> El {
                 if mobile { MOBILE_ROW } else { 32.0 },
             )
             .role("button"),
-            move |s, _| open(s, page, path),
+            move |s, _| {
+                let selected = (page == "providers").then(|| s.providers_page());
+                open(s, page, selected.as_deref().or(path));
+            },
         ));
     }
     if mobile {

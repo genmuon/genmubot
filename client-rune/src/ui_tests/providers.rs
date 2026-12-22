@@ -421,6 +421,26 @@ fn the_computer_select_reports_work_connections_even_without_a_computer_helper()
 }
 
 #[test]
+fn provider_loading_reopens_the_selected_computer_from_settings() {
+    let mut s = provider_state();
+    s.put("/computers", json!({"computers":[{"id":"primary","name":"Main"},{"id":"studio","name":"Studio","online":true}]}));
+    let mut rt = runtime(s, (1180.0, 800.0));
+    pick_computer(&mut rt, "studio");
+    rt.tap_key("settings-appearance");
+    rt.clear();
+    rt.tap_key("settings-providers");
+    assert_eq!(rt.state.providers_page(), "/providers?computer=studio");
+    assert!(rt.read("/providers?computer=studio"));
+    assert!(!rt.read("/providers"));
+    assert!(rt.no("provider-toggle-codex"));
+    rt.upd(|s| s.error = Some("offline".into()));
+    assert!(rt.has("providers-retry"));
+    rt.clear();
+    rt.tap_key("providers-retry");
+    assert!(rt.state.error.is_none() && rt.read("/providers?computer=studio"));
+}
+
+#[test]
 fn a_computer_still_loading_shows_none_of_another_s_providers() {
     let mut s = provider_state();
     s.put("/computers", json!({"computers":[{"id":"mac","name":"这台 Mac"},{"id":"mac-0123456789ab","name":"Studio","online":true}]}));

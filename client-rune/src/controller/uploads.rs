@@ -176,6 +176,15 @@ pub(super) struct Uploads {
     results: mpsc::Sender<Event>,
 }
 
+/// Settings, polling and the conversation can ask for the same directory at once.
+pub(super) fn catalogue_read(path: &str) -> bool {
+    crate::model::team_connectors_read(path)
+        || matches!(
+            path,
+            "/computers" | crate::view::panels::providers::TEAM_SYNC_NODES
+        )
+}
+
 impl Uploads {
     pub(super) fn new() -> Self {
         let (results, replies) = mpsc::channel();
@@ -325,7 +334,7 @@ impl Uploads {
     pub(super) fn drain(&mut self, mut emit: impl FnMut(Event)) {
         for reply in self.replies.try_iter() {
             if let Event::PanelFor { session, path, .. } = &reply
-                && crate::model::team_connectors_read(path)
+                && catalogue_read(path)
             {
                 self.catalogues.remove(&(*session, path.clone()));
             }
@@ -357,8 +366,7 @@ impl Uploads {
     }
 
     pub(super) fn read_panel(&mut self, session: u32, path: String, api: Result<Api, String>) {
-        // Selecting a shared Bot and opening Access can request the same catalogue.
-        let catalogue = crate::model::team_connectors_read(&path);
+        let catalogue = catalogue_read(&path);
         if catalogue && !self.catalogues.insert((session, path.clone())) {
             return;
         }
@@ -481,6 +489,25 @@ fn upload(
 mod tests {
     use super::*;
     use crate::model::State;
+
+    #[test]
+    fn provider_loading_shares_device_reads_only_within_one_session() {
+        let mut uploads = Uploads::new();
+        for session in [7, 7, 8] {
+            for path in [
+                "/computers",
+                crate::view::panels::providers::TEAM_SYNC_NODES,
+            ] {
+                uploads.read_panel(session, path.into(), Err("offline".into()));
+            }
+        }
+        assert_eq!(uploads.catalogues.len(), 4);
+        uploads.pool.wait_idle(Duration::from_secs(3));
+        let mut replies = 0;
+        uploads.drain(|_| replies += 1);
+        assert_eq!(replies, 4);
+        assert!(uploads.catalogues.is_empty());
+    }
 
     #[test]
     fn run_ui_wakes_worker_and_preserves_session_gating() {
