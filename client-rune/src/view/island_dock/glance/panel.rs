@@ -491,17 +491,28 @@ fn visible(s: &State) -> bool {
         && (!s.island_dock.collapsed || narrow(s))
 }
 
+/// What closes with the focus inside gives it to the key that leads to the bookmarks. After the
+/// mouse nobody sees it there, and the next space would press that key.
+fn drop_unseen(s: &mut State, inside: bool, tx: &mut rune::Tx) {
+    if !inside && !tx.focus_visible() && tx.focus_within(way_in(s)) {
+        tx.blur();
+    }
+}
+
 fn content(s: &State, k: &Kit, max: f32, above: bool) -> Option<(El, f32)> {
     let head = if !narrow(s) { STEP } else { HEAD };
     if max <= head {
         return None;
     }
     let g = &s.island_dock.glance;
+    let bookmark = anchor_key(s)?;
     let mut pane = col()
         .key("widget-glance")
         .role("dialog")
         .label(links::entry(s, first_id(s)?)?.name)
-        .focus_return(anchor_key(s)?)
+        // The list or card inside names its bookmark first. That one can go with the preview.
+        .focus_return(way_in(s))
+        .on_focus_within_change(drop_unseen)
         .w_full()
         .min_w(0.0)
         .min_h(0.0)
@@ -513,14 +524,15 @@ fn content(s: &State, k: &Kit, max: f32, above: bool) -> Option<(El, f32)> {
         });
     let h = if let Some(kind) = &g.stack {
         let (chooser, height) = stack(s, k, kind, max, above)?;
-        pane = pane.child(chooser);
+        pane = pane.child(chooser.focus_return(bookmark));
         height
     } else {
         let front = current(s)?;
         let b = links::entry(s, front)?;
         let entries = rows::list(s, front, 3);
         let height = (head + (LINE + 1.0) * entries.len().max(1) as f32 + 6.0).min(max);
-        pane = pane.child(card(s, k, &b, above, entries, height));
+        let card = card(s, k, &b, above, entries, height);
+        pane = pane.child(card.focus_return(bookmark));
         height
     };
     Some((pane.h(h).transition(Transition::none()), h))
@@ -532,18 +544,14 @@ pub(in crate::view) fn in_chat(s: &State, k: &Kit, height: f32) -> (Option<El>, 
     if !narrow(s) || !visible(s) || !shown(s) {
         return (None, None);
     }
-    // The bookmarks go with the sheet. What is left is the menu that showed both.
-    let menu = "composer-plus";
     let strip = theme::surface(super::super::shelf(s, k, true, 36.0).px(4.0), s, k, 131)
         .radius(radius::LG)
         .mb(PAD)
-        .focus_return(menu);
+        .focus_return(way_in(s))
+        .on_focus_within_change(drop_unseen);
     let sheet =
         content(s, k, (height * 0.44).min((height - 176.0).max(0.0)), false).map(|(pane, _)| {
-            // Expanding closes the conversation instead, and the pane's own target is there.
-            let back = el().key("glance-back").size(0.0, 0.0).a11y_hidden();
-            pane.child(back.focus_return(menu))
-                .shrink()
+            pane.shrink()
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })
