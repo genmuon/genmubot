@@ -912,8 +912,8 @@ pub(super) fn open_conversation(
         None => title.to_owned(),
     };
     Some(
-        capsule_chip(k, "chat-conversation", Some(label))
-            .help(format!("{title}\n{}", tr("切换对话")))
+        capsule_chip(k, "chat-conversation", Some(label.clone()))
+            .help(format!("{label}\n{}", tr("切换对话")))
             // The picker takes its place, so the message box keeps the keyboard.
             .preserve_focus_on_press(!super::quota::PHONE && s.composer.focused)
             .children(named.then(|| {
