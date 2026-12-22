@@ -559,7 +559,6 @@ pub(super) fn enter(s: &mut State, id: &str, held: bool) {
     {
         return;
     }
-    s.island_dock.glance.pressed = None;
     if !held && let Some(kind) = group(s, id) {
         let g = &mut s.island_dock.glance;
         g.peek = None;
