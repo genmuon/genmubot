@@ -5132,6 +5132,74 @@ mod tests {
     }
 
     #[test]
+    fn the_chat_says_what_a_dropped_widget_becomes_or_shows_no_target() {
+        let (quote, edit) = (tr("引用到对话"), tr("让 AI 改"));
+        let author = "W".repeat(30);
+        for (id, covered, words) in [
+            ("one", false, Some(format!("{edit} · {author}"))),
+            ("one", true, None),
+            ("two", false, Some(edit.clone())),
+            ("pinned", false, None),
+            ("calendar", false, Some(quote.clone())),
+            ("notion", false, None),
+        ] {
+            let mut s = workbench();
+            s.fixture = true;
+            s.bots = vec![
+                json!({"id":"main","name":"Main","main":true}),
+                json!({"id":"author","name":author}),
+            ];
+            s.selected = Some("main".into());
+            s.islands[0]["bot_id"] = "author".into();
+            s.islands.extend(
+                ["calendar", "notion"].map(|kind| json!({"id":kind,"name":kind,"kind":kind})),
+            );
+            // The other app has nothing to quote yet.
+            s.panel_cache.insert(
+                "/connector-widgets/calendar".into(),
+                json!({"events":[{"title":"Review","start":"2099-01-01","end":"2099-01-02",
+                    "all_day":true,"place":"","url":"https://calendar.google.com/a"}]}),
+            );
+            let mut rt = Runtime::new(s, crate::view::view, (780.0, 640.0), Env::new(false, 1.0));
+            rt.frame(0.0);
+            let (x, y) = rt.find(&format!("island-bookmark-{id}")).unwrap();
+            let ([left, top, width, height], _) = rt.presented("chat-surface").unwrap();
+            let to = (left + width * 0.8, top + height * 0.4);
+            rt.pointer_down(x, y);
+            rt.pointer_move(to.0, to.1);
+            rt.frame(0.0);
+            if covered {
+                rt.update(|s, _| s.panel = Some("appearance".into()));
+                rt.pointer_move(to.0 + 1.0, to.1);
+                rt.frame(0.0);
+            }
+            let frame = rt.presented("dock-drop-indicator").map(|(rect, _)| rect);
+            let label = rt.elements().into_iter().find(|e| {
+                e.text
+                    .as_ref()
+                    .is_some_and(|text| text.starts_with(&quote) || text.starts_with(&edit))
+            });
+            assert_eq!(
+                label.as_ref().and_then(|e| e.text.clone()),
+                words,
+                "{id}, covered: {covered}"
+            );
+            assert_eq!(frame.is_some(), words.is_some());
+            if let Some(([left, _, width, _], label)) = frame.zip(label) {
+                let [x, _, w, _] = label.rect;
+                assert!(x > left && x + w < left + width, "{id}: {x} {w}");
+            }
+            rt.pointer_up(to.0, to.1);
+            rt.frame(0.0);
+            assert_eq!(
+                rt.state.selected_references().reply.is_some(),
+                words.is_some(),
+                "{id}, covered: {covered}"
+            );
+        }
+    }
+
+    #[test]
     fn widget_chat_drop_rejects_a_changed_backend_and_mail_stays_out_of_the_edit_flow() {
         for mailbox in [false, true] {
             let mut s = workbench();

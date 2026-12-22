@@ -2559,6 +2559,29 @@ mod tests {
     }
 
     #[test]
+    fn a_card_in_its_own_window_does_not_keep_a_widget_out_of_the_chat() {
+        let mut rt = runtime();
+        rt.update(|s, tx| {
+            crate::fixtures::shelf(s);
+            s.panel = Some("appearance".into());
+            popout::poll(s, 0., tx);
+        });
+        rt.frame(0.);
+        rt.settle_all();
+        rt.frame(0.);
+        let (x, y) = rt.find("island-bookmark-fixture-github").unwrap();
+        let (chat_x, chat_y) = rt.find("composer").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_move(chat_x, chat_y);
+        rt.frame(0.);
+        assert!(rt.find("dock-drop-indicator").is_some());
+        rt.pointer_up(chat_x, chat_y);
+        rt.frame(0.);
+        assert!(rt.state.selected_references().reply.is_some());
+        assert_eq!(rt.state.panel.as_deref(), Some("appearance"));
+    }
+
+    #[test]
     fn removing_a_saved_bookmark_asks_in_front_of_a_card_in_its_own_window() {
         let mut rt = runtime();
         rt.update(|s, tx| {

@@ -1371,6 +1371,16 @@ pub(super) fn cards(s: &State, kind: &str) -> Vec<Value> {
     cards
 }
 
+/// Whether the whole widget has anything to carry.
+pub(super) fn quotable(s: &State, kind: &str) -> bool {
+    let mut any = false;
+    visit_cards(s, kind, None, 1, |_| {
+        any = true;
+        false
+    });
+    any
+}
+
 /// A small preview borrows the same per-revision PR tree as the full widget.
 /// A saved repository can be narrower than the current search or filter.
 pub(super) fn visit_cards(

@@ -33,6 +33,10 @@ enum Drop {
         side: Placement,
         marker: [f32; 4],
     },
+    /// An app's own widget is not a Bot's to change: what it shows is quoted.
+    Quote {
+        marker: [f32; 4],
+    },
     Edit {
         marker: [f32; 4],
     },
@@ -55,7 +59,8 @@ fn dockable(s: &State, id: &str) -> bool {
     matches!(id, BOT | SPACE | USAGE) || island(s, id).is_some_and(super::dockable)
 }
 
-fn target(s: &State, from: &str, point: [f32; 2], lanes: &[Vec<Pane<'_>>]) -> Option<Drop> {
+fn target(s: &State, carry: &Carry, point: [f32; 2], lanes: &[Vec<Pane<'_>>]) -> Option<Drop> {
+    let from = carry.id.as_str();
     let space = s.island_dock.space.get();
     // The new-column target extends past the rail, under floating cards.
     if !dockable(s, from) || super::super::stage::covers(s, point) {
@@ -136,12 +141,24 @@ fn target(s: &State, from: &str, point: [f32; 2], lanes: &[Vec<Pane<'_>>]) -> Op
     {
         return drop(lanes.first()?.first()?, Placement::Right);
     }
-    let marker = chat_target(s, point, right)?;
-    let app = island(s, from)
-        .filter(|item| !super::super::connector_widget::read_only(item))
-        .and_then(super::super::connector_widget::kind)
-        .is_some();
-    (app || edit_owner(s, from).is_some()).then_some(Drop::Edit { marker })
+    let [x, y, w, h] = chat_target(s, point, right)?;
+    let marker = [x + RAIL, y, w - RAIL, h];
+    // Nothing would take the drop under a card or without a connection.
+    if s.panel.is_some() && super::super::popout::covers_main(s)
+        || s.backend_session.is_none() && !s.fixture
+    {
+        return None;
+    }
+    let widget = island(s, from)?;
+    if let Some(kind) = super::super::connector_widget::kind(widget) {
+        let chat = s.selected.is_some() || s.bots.iter().any(|bot| bot["main"] == true);
+        return (chat
+            && !super::super::connector_widget::read_only(widget)
+            && super::super::connector_widget::quotable(s, kind))
+        .then_some(Drop::Quote { marker });
+    }
+    let owner = edit_owner(s, from)?;
+    (carry.owner.as_deref() == Some(owner)).then_some(Drop::Edit { marker })
 }
 
 pub(super) fn bind(s: &State, element: El, id: &str, shelf: bool) -> El {
@@ -273,7 +290,7 @@ fn bind_source(
             let detach =
                 detach || (pane.is_none() && preview_point.is_some() && at_edge(28.0 * zoom));
             let over = if moved && !on_rail && !detach && !is_link {
-                target(s, &id, [x / zoom, y / zoom], &lanes)
+                target(s, &carry, [x / zoom, y / zoom], &lanes)
             } else {
                 None
             };
@@ -360,24 +377,8 @@ fn bind_source(
                         let dock = &mut s.island_dock;
                         dock.layout.place(&id, &to, side, dock.space.get());
                     }
-                    // An app's own widget is not a Bot's to change: what it shows is quoted.
-                    Drop::Edit { .. }
-                        if carry.session == s.backend_session
-                            && s.panel.is_none()
-                            && island(s, &id)
-                                .and_then(super::super::connector_widget::kind)
-                                .is_some() =>
-                    {
-                        super::super::connector_widget::quote(s, &id)
-                    }
-                    Drop::Edit { .. }
-                        if carry.session == s.backend_session
-                            && carry.owner.as_deref() == edit_owner(s, &id)
-                            && s.panel.is_none() =>
-                    {
-                        begin_edit(s, &id)
-                    }
-                    Drop::Edit { .. } => {}
+                    Drop::Quote { .. } => super::super::connector_widget::quote(s, &id),
+                    Drop::Edit { .. } => begin_edit(s, &id),
                 }
             }
         })
@@ -424,9 +425,22 @@ pub(super) fn indicator(s: &State, k: &Kit) -> Option<El> {
         );
     }
     let destination = carry.over.as_ref()?;
-    let (marker, editing) = match destination {
-        Drop::Place { marker, .. } => (*marker, false),
-        Drop::Edit { marker } => (*marker, true),
+    let (marker, words) = match destination {
+        Drop::Place { marker, .. } => (*marker, None),
+        Drop::Quote { marker } => (*marker, Some(tr("引用到对话"))),
+        Drop::Edit { marker } => {
+            let mut words = tr("让 AI 改");
+            // The drop opens the chat of the widget's own Bot.
+            if s.selected != carry.owner
+                && let Some(bot) = s
+                    .bots
+                    .iter()
+                    .find(|bot| bot["id"].as_str() == carry.owner.as_deref())
+            {
+                words += &format!(" · {}", bot["name"].as_str().unwrap_or_default());
+            }
+            (*marker, Some(words))
+        }
     };
     let [x, y, width, height] = marker;
     let indicator = el()
@@ -435,11 +449,22 @@ pub(super) fn indicator(s: &State, k: &Kit) -> Option<El> {
         .size(width, height)
         .radius(crate::theme::radius::XS)
         .a11y_hidden();
-    Some(if editing {
+    Some(if let Some(words) = words {
         indicator
             .fill(k.c.bg_accent.alpha(0.06))
             // Dragged over: a 2pt accent outline.
             .border(2.0, k.c.bg_accent)
+            // At the top. The pane hangs from the pointer, often in a window of its own,
+            // and would cover the middle.
+            .justify_center()
+            .items_start()
+            .pt(12.0)
+            .child(
+                super::super::conversation::drop_hint(k, words)
+                    .max_w(width - 24.0)
+                    .border(1.0, k.c.bg_accent)
+                    .raise(),
+            )
     } else {
         indicator.fill(k.c.bg_accent)
     })
