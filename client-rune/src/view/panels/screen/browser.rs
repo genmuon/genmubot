@@ -157,6 +157,8 @@ pub(super) fn nav_action(s: &mut State, action: &'static str) {
     }
     if ask(s, Ask::Browser(json!({"action": action}))) {
         s.screen.browser.navigating = true;
+        // An address still being typed in would not follow the page.
+        s.screen.browser.url_draft.focused = false;
     }
 }
 
