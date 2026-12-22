@@ -297,8 +297,8 @@ fn contrast_edge(k: &Kit, color: Color) -> Option<rune::Shadow> {
     })
 }
 
-/// A switch or a tick box filled with the accent, which may be any colour: with increased contrast
-/// it gets the edge a chosen row has.
+/// A switch, tick box or slider filled with the accent, which may be any colour: with increased
+/// contrast it gets the edge a chosen row has.
 pub(crate) fn accent_edge(k: &Kit, e: El) -> El {
     contrast_edge(k, k.c.border_active)
         .into_iter()
@@ -2886,12 +2886,25 @@ mod tests {
             observe(s, cx);
             let k = with_system(s, true);
             let plain = || el().size(80.0, 30.0);
+            let slider = crate::view::parts::Slider {
+                key: "slider".into(),
+                label: String::new(),
+                value: 0.5,
+                min: 0.0,
+                max: 1.0,
+                step: 0.1,
+                width: 80.0,
+                value_text: String::new(),
+                ticks: None,
+                disabled: false,
+            };
             let controls = [
                 well(&k, plain(), true),
                 surface(plain(), s, &k, 4),
                 Toggle::new(true).hide_label().build(&k),
                 crate::view::checkbox::mark(&k, true),
                 chosen(&k, plain()),
+                slider.build(&k, |_, _| {}, |_, _| {}),
                 Toggle::new(false).hide_label().build(&k),
                 crate::view::checkbox::mark(&k, false),
             ];
@@ -2902,14 +2915,14 @@ mod tests {
             ..State::default()
         };
         s.composer.focused = true;
-        let mut rt = Runtime::new(s, view, (200.0, 440.0), Env::new(true, 1.0));
+        let mut rt = Runtime::new(s, view, (200.0, 500.0), Env::new(true, 1.0));
         for on in [false, true] {
             rt.set_system_increased_contrast(on);
             rt.frame(0.0);
             rt.settle_all();
             rt.frame(0.0);
             let c = with_system(&rt.state, true).c;
-            let mut lines = vec![c.border_focus; 5];
+            let mut lines = vec![c.border_focus; 6];
             lines.extend([c.border_base, c.text_accent]);
             for (row, line) in lines.into_iter().enumerate() {
                 let line = line.premul_srgb(1.0);

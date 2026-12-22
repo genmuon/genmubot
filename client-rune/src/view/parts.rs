@@ -447,7 +447,8 @@ impl Slider {
                     .a11y_hidden(),
             )
             .children(defined.then(|| {
-                el().key("fill")
+                let fill = el()
+                    .key("fill")
                     .animated_changes()
                     .transition(rune::Transition::none())
                     .size(THUMB / 2.0 + at * travel, 6.0)
@@ -461,7 +462,8 @@ impl Slider {
                         ..Default::default()
                     })
                     .motion(slide)
-                    .a11y_hidden()
+                    .a11y_hidden();
+                crate::theme::accent_edge(k, fill)
             }));
         if let Some(every) = self.ticks.filter(|every| *every > 0.0 && max > min) {
             let first = (min / every).ceil() * every;
