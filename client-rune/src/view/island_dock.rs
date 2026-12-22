@@ -2818,7 +2818,7 @@ fn add_height(lines: usize, mobile: bool) -> f32 {
 
 /// Show what each tap does. A connector that needs setup opens its own connection
 /// page, while a template starts a conversation with the main Bot.
-fn add_dialog(s: &State, k: &Kit, width: f32, height: f32) -> El {
+fn add_dialog(s: &State, k: &Kit, width: f32, height: f32, phone: bool) -> El {
     use super::connector_widget as connector;
     // Sheet insets, scrollbar and group padding leave 52pt outside the rows.
     let room = if super::popout::in_prompt(s) {
@@ -2943,6 +2943,29 @@ fn add_dialog(s: &State, k: &Kit, width: f32, height: f32) -> El {
                     close_popup(s);
                     connector::add(s, kind);
                 }),
+            );
+        } else if phone {
+            // The app's page has no sign-in to offer here either. A phone shows no tooltip, so
+            // the reason keeps a line of its own, and only the icon fades.
+            let note = tr("在电脑上连接");
+            setup.push(
+                action(format!("island-connect-{kind}"), false)
+                    .opacity(1.0)
+                    .w_full()
+                    .label(format!("{name} · {note}"))
+                    .child(mark().opacity(0.55))
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .child(text(name).font(face).color(k.c.text_muted).truncate())
+                            .child(
+                                text(note)
+                                    .font(font(k, 12.0, 400.0))
+                                    .color(k.c.text_muted)
+                                    .truncate(),
+                            ),
+                    ),
             );
         } else {
             setup.push(
@@ -3361,7 +3384,7 @@ pub(super) fn popup(s: &State, k: &Kit, width: f32, height: f32) -> Option<El> {
     let action_title;
     let mut footer_override: Option<El> = None;
     match popup {
-        Popup::Add => return Some(add_dialog(s, k, width, height)),
+        Popup::Add => return Some(add_dialog(s, k, width, height, super::quota::PHONE)),
         Popup::Layouts => return Some(layouts_dialog(s, k, width, height)),
         Popup::Bookmark { id, menu, .. } => {
             let item = island(s, id)?;
@@ -6043,6 +6066,45 @@ mod tests {
                 .any(|action| matches!(action, Action::Send { .. }))
         );
         assert_ne!(super::panels::active_page(&rt.state), Some("account"));
+    }
+
+    #[test]
+    fn a_phone_says_in_the_row_that_an_app_connects_on_a_computer() {
+        let mut s = workbench();
+        s.fixture = true;
+        s.boot = json!({"connectors": [
+            {"id": "calendar", "status": "disconnected"},
+            {"id": "notion", "status": "connected"}
+        ]});
+        open_new_widget(&mut s);
+        // At 280 points no label fits beside its name, whatever the font.
+        fn phone(s: &State, _: &mut rune::Cx<State>) -> El {
+            add_dialog(s, &crate::theme::kit(false), 280.0, 700.0, true)
+        }
+        let mut rt = Runtime::new(s, phone, (280.0, 700.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        let [_, top, _, height] = rt.presented("island-connect-calendar").unwrap().0;
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.path.contains("/island-connect-calendar/")
+                    && e.text.as_deref() == Some(tr("在电脑上连接").as_str())
+                    && e.rect[1] >= top
+                    && e.rect[1] + e.rect[3] <= top + height)
+        );
+        let tap = |rt: &mut Runtime<State>, key: &str| {
+            let [x, y, w, h] = rt.presented(key).unwrap().0;
+            rt.pointer_down(x + w / 2.0, y + h / 2.0);
+            rt.pointer_up(x + w / 2.0, y + h / 2.0);
+            rt.frame(0.0);
+        };
+        tap(&mut rt, "island-connect-calendar");
+        assert!(rt.state.stage.open.is_none() && rt.state.island_dock.popup.is_some());
+        tap(&mut rt, "island-add-notion");
+        assert!(matches!(
+            rt.state.actions.pop(),
+            Some(Action::CreateConnectorIsland(ref kind)) if kind == "notion"
+        ));
     }
 
     #[test]
