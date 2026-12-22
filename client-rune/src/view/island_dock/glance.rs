@@ -265,7 +265,10 @@ pub(super) fn linked(s: &State) -> Option<&str> {
     }
     g.expanded
         .as_ref()
-        .filter(|v| allowed(s, &v.source) && is_shown(s, links::target(s, &v.source)))
+        .filter(|v| {
+            let pane = links::target(s, &v.source);
+            allowed(s, &v.source) && is_shown(s, pane) && !detached(s, pane)
+        })
         .map(|v| v.source.as_str())
 }
 

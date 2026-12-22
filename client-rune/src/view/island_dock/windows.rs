@@ -2664,6 +2664,20 @@ mod tests {
     }
 
     #[test]
+    fn a_widget_that_leaves_for_the_desktop_leaves_no_open_tab() {
+        let id = "fixture-github";
+        let mut rt = runtime();
+        rt.update(|s, _| crate::fixtures::shelf_github(s));
+        press(&mut rt, "glance-expand-fixture-github");
+        assert!(is_shown(&rt.state, id));
+        assert!(rt.find("linked-tab").is_some());
+        rt.update(|s, tx| open(s, id, tx));
+        rt.frame(0.);
+        assert!(detached(&rt.state, id));
+        assert!(rt.find("linked-tab").is_none());
+    }
+
+    #[test]
     fn losing_a_widget_never_moves_its_open_menu_to_the_main_window() {
         let id = "fixture-github";
         let (mut rt, widget) = opened(crate::fixtures::github_widget, id);
