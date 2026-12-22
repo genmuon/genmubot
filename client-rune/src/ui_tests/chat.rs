@@ -1067,6 +1067,24 @@ fn a_key_around_the_message_box_leaves_the_keyboard_in_it() {
     }
 }
 
+#[test]
+fn pulling_the_message_box_taller_leaves_the_keyboard_in_it() {
+    for size in [(1180.0, 800.0), (390.0, 844.0)] {
+        let mut rt = open_rt(size, |_| {});
+        rt.tap_key(MESSAGE_BOX);
+        rt.paste("one\ntwo\nthree ");
+        settle_rt(&mut rt);
+        let (x, y) = rt.find("composer-height-grip").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_move(x, y - 60.0);
+        rt.frame(0.0);
+        rt.pointer_up(x, y - 60.0);
+        type_on(&mut rt, "four ");
+        assert_eq!(rt.state.composer.text, "one\ntwo\nthree four ", "{size:?}");
+        assert!(rt.state.composer_height.is_some(), "{size:?}");
+    }
+}
+
 /// Another device decides the request that has the focus, or its editor closes. The next request
 /// is right below it.
 #[test]

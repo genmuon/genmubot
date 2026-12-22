@@ -773,6 +773,7 @@ pub(super) fn resize_grip(s: &State, k: &Kit, lowest: f32, highest: f32) -> El {
         .role("separator")
         .label(tr("调整输入框高度"))
         .focusable(true)
+        .preserve_focus_on_press(typing(s, super::quota::PHONE))
         .focus_halo(k, crate::theme::radius::XS)
         .range_value(
             f64::from(size(rendered)),
