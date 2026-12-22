@@ -2482,7 +2482,7 @@ pub(super) fn owner_keys(s: &State, k: &Kit) -> Vec<El> {
                 rail_glyph(k, icon, selected)
             };
             let key = rail_key(s, k, key, &name, mark, None, [])
-                .label(name.clone())
+                .label(name)
                 .disabled(off);
             if matches!(id, super::space::BOOKMARK | super::island_dock::USAGE) {
                 super::island_dock::bookmark_button(s, k, key, id)
@@ -2490,14 +2490,13 @@ pub(super) fn owner_keys(s: &State, k: &Kit) -> Vec<El> {
                 key.on_press(press)
             }
         } else {
-            let button = icon_button_off(key, name.clone(), icon, size, k, off, press);
+            let button = icon_button_off(key, name, icon, size, k, off, press);
             if selected {
                 crate::theme::chosen(k, button)
             } else {
                 button
             }
-        }
-        .label(name);
+        };
         if id == "usage" && !rail {
             button = button
                 .hover_delays(Duration::from_millis(250), panels::usage::PEEK_LEAVE)

@@ -1995,6 +1995,20 @@ fn a_bookmark_says_its_name_its_count_and_whether_it_is_open() {
             click(&mut rt, INBOX);
         }
     }
+    // The keys at the foot of the rail say their name only once, too.
+    let mut rt = screen(fixtures::shelf, 1180., 780.);
+    rt.update(|s, _| s.owner_bar.push(SPACE.to_owned()));
+    settle(&mut rt);
+    let all = rt.accessibility_tree().nodes;
+    for key in ["space-entry", "usage-entry"] {
+        let (_, button) = all
+            .iter()
+            .find(|(_, n)| n.author_id() == Some(key))
+            .unwrap();
+        let same = all.iter().filter(|(_, n)| n.label() == button.label());
+        let keys: Vec<_> = same.map(|(_, n)| n.author_id()).collect();
+        assert_eq!(keys, [Some(key)]);
+    }
 }
 
 #[test]
