@@ -257,7 +257,9 @@ fn bind_source(
                 // A lifted bookmark leaves the row whose hover would have closed this.
                 glance::escape(s);
             }
-            let can_detach = moved && windows::allowed(s, &id);
+            // A saved bookmark or a stack is no pane of its own: it stays on the rail.
+            let stays = glance::link(s, &id).is_some() || shelf && glance::group(s, &id).is_some();
+            let can_detach = moved && !stays && windows::allowed(s, &id);
             // A maximized window may fill the display. Accept the last few
             // points at the edge too, without previewing a conflicting dock drop.
             let [x, y] = drag.window_point();
@@ -284,9 +286,8 @@ fn bind_source(
                         let [x, y, w, h] = s.island_dock.drag_rects.get(&to)?.map(|v| v / zoom);
                         Some([x, if after { y + h + 2.0 } else { y - 4.0 }, w, 2.0])
                     });
-            let is_link = glance::link(s, &id).is_some();
             // Measure once for both the drop target and the initial grab offset.
-            let lanes = if moved && !on_rail && !is_link && (!detach || carry.preview.is_none()) {
+            let lanes = if moved && !on_rail && !stays && (!detach || carry.preview.is_none()) {
                 positioned(s, &columns(s))
             } else {
                 Vec::new()
@@ -299,7 +300,7 @@ fn bind_source(
             // same drop on release. An open pane can cross the edge ahead of its pointer.
             let detach =
                 detach || (pane.is_none() && preview_point.is_some() && at_edge(28.0 * zoom));
-            let over = if moved && !on_rail && !detach && !is_link {
+            let over = if moved && !on_rail && !detach && !stays {
                 target(s, &carry, [x / zoom, y / zoom], &lanes)
             } else {
                 None

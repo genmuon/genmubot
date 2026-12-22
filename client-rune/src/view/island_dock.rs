@@ -1309,12 +1309,13 @@ pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
     let from_header = *from_header;
     let desktop = from_header && detached(s, id);
     let compact = from_header && !desktop && narrow(s);
+    let stack = glance::stack_menu(s, id);
     let mut window = super::menu::Menu::new(256.);
     if desktop {
         window = window
             .item_tx("widget-island", tr("灵动岛"), windows::show_island)
             .item_tx("widget-dock", tr("放回侧边栏"), windows::dock_current);
-    } else if !narrow(s) && !detached(s, id) && windows::allowed(s, id) {
+    } else if !stack && !narrow(s) && !detached(s, id) && windows::allowed(s, id) {
         let target = id.clone();
         let session = s.backend_session;
         window = window.item_tx(
@@ -1368,7 +1369,7 @@ pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
         }
         return Some(layouts(list.group(window)));
     }
-    if matches!(id.as_str(), USAGE | SPACE) || glance::link(s, id).is_some() {
+    if stack || matches!(id.as_str(), USAGE | SPACE) || glance::link(s, id).is_some() {
         let list = glance::menu(s, id, super::menu::Menu::new(256.0));
         return Some(layouts(list.group(window)));
     }

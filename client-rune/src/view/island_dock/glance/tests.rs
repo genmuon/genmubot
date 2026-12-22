@@ -1347,6 +1347,82 @@ fn phone_stacks_choose_the_right_filter_and_can_be_split_again() {
 }
 
 #[test]
+fn a_stack_offers_and_follows_only_what_applies_to_all_of_it() {
+    let mut rt = screen(fixtures::shelf, 1180., 780.);
+    rt.set_window_pixels(Some((0, 0)));
+    rt.update(|s, _| {
+        // With Space at the foot of the rail, saved folders make a stack of their own.
+        s.owner_bar.push(SPACE.to_owned());
+        links::add(
+            s,
+            Destination::Repository {
+                pane: GH.into(),
+                repo: "example/studio".into(),
+            },
+        );
+        for path in ["mine/launch", "mine/notes"] {
+            links::add(s, Destination::Folder { path: path.into() });
+        }
+        toggle_stack(s, GH);
+        let folder = s.island_dock.glance.saved.links[1].id.clone();
+        toggle_stack(s, &folder);
+    });
+    settle(&mut rt);
+    let folders = key(&rt.state.island_dock.glance.saved.links[1].id);
+    // The second time its list is already open.
+    for bookmark in [PULLS, PULLS, &folders] {
+        let (x, y) = rt.find(bookmark).unwrap();
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        settle(&mut rt);
+        for entry in [
+            "glance-preview",
+            "glance-stack",
+            "island-layouts",
+            "island-collapse-all",
+        ] {
+            assert!(rt.find(entry).is_some(), "{bookmark}: {entry}");
+        }
+        for entry in [
+            "glance-remove",
+            "island-rename",
+            "island-icon",
+            "island-pin",
+            "island-popout",
+            "island-delete",
+        ] {
+            assert!(rt.find(entry).is_none(), "{bookmark}: {entry}");
+        }
+        click(&mut rt, "glance-preview");
+        settle(&mut rt);
+        assert!(rt.find("glance-chooser").is_some() && current(&rt.state).is_none());
+    }
+
+    let (x, y) = rt.find(PULLS).unwrap();
+    rt.pointer_down(x, y);
+    for at in [900., 1179.] {
+        rt.pointer_move(at, 400.);
+        rt.frame(0.);
+        assert!(rt.find("dock-drop-indicator").is_none(), "{at}");
+        assert!(rt.shared_window_keys().is_empty(), "{at}");
+    }
+    rt.pointer_up(1179., 400.);
+    settle(&mut rt);
+    assert!(!is_shown(&rt.state, GH));
+
+    // A phone's preview of one member keeps that member's menu.
+    let mut rt = screen(fixtures::shelf_glance, 390., 844.);
+    rt.update(|s, _| {
+        stack_mail(s, &[Filter::Unread]);
+        enter(s, MAIL, true);
+    });
+    settle(&mut rt);
+    click(&mut rt, "glance-actions-fixture-mail");
+    settle(&mut rt);
+    assert!(rt.find("island-rename").is_some());
+}
+
+#[test]
 fn removing_a_bookmark_from_a_stack_asks_first() {
     for (setup, w, h) in [
         (fixtures::shelf as fn(&mut State), 1180., 780.),

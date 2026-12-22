@@ -401,6 +401,12 @@ pub(crate) fn fixture(s: &mut State, id: &str, references: bool) {
     }
 }
 
+/// A menu opened on a stack's bookmark is about the whole stack. A member has its own in its
+/// pane and, on a phone, on its preview.
+pub(super) fn stack_menu(s: &State, id: &str) -> bool {
+    s.menu_at.is_some() && menu_widget(s).is_none() && group(s, id).is_some()
+}
+
 pub(super) fn menu(
     s: &State,
     id: &str,
@@ -409,11 +415,18 @@ pub(super) fn menu(
     let Some(b) = links::entry(s, id) else {
         return list;
     };
+    let stack = stack_menu(s, id);
     let target = id.to_owned();
     list = list.item("glance-preview", tr("速览"), move |s| {
         crate::view::panels::close(s);
         close_popup(s);
-        enter(s, &target, true);
+        if stack {
+            // A press would close a list that is already open.
+            s.island_dock.glance.dismiss();
+            press(s, &target);
+        } else {
+            enter(s, &target, true);
+        }
     });
     if let Some(family) = links::family(s, &b)
         && links::members(s, family).len() > 1
@@ -448,7 +461,7 @@ pub(super) fn menu(
             });
         }
     }
-    if link(s, id).is_some() {
+    if !stack && link(s, id).is_some() {
         let remove = id.to_owned();
         list = list.item("glance-remove", tr("移除书签"), move |s| {
             crate::view::panels::close(s);
