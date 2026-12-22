@@ -1444,7 +1444,8 @@ mod tests {
         );
         rt.frame(0.0);
         let (avatar_x, avatar_y) = rt.find("settings-entry").expect("avatar button mounted");
-        assert_eq!(avatar_x, rt.find("island-shelf").unwrap().0);
+        let [rail_left, _, rail_width, _] = rt.presented("island-shelf").unwrap().0;
+        assert_eq!(avatar_x, rail_left + rail_width * 0.5);
         assert!(avatar_y > rt.find("island-add").unwrap().1);
 
         // Simulate hundreds of scrolled-off message/tool anchors recorded during a long chat.
@@ -1472,7 +1473,7 @@ mod tests {
             .find(|e| e.key.as_deref() == Some("workbench-menu"))
             .unwrap()
             .rect;
-        assert_eq!((left, top), (avatar_x + 30., avatar_y - 16.));
+        assert_eq!((left, top), (rail_left + rail_width + 6., avatar_y - 16.));
         assert!(
             menu_x > left && menu_x < left + 160. && menu_y > avatar_y,
             "owner menu drifted away from avatar to ({menu_x}, {menu_y})"

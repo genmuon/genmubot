@@ -117,12 +117,16 @@ fn toggle_company(s: &mut State) {
 }
 
 /// The edition supplies the title and pending count for the signed-in user.
-fn team_key(s: &State, k: &Kit, size: f32) -> Option<El> {
+fn company_entry(s: &State) -> Option<&dyn crate::hooks::CompanyStageHooks> {
     if !s.hooks.policy().shows_company_stage {
         return None;
     }
     s.team()?;
-    let company = s.hooks.navigation().company_stage()?;
+    s.hooks.navigation().company_stage()
+}
+
+fn team_key(s: &State, k: &Kit, size: f32) -> Option<El> {
+    let company = company_entry(s)?;
     let name = tr(company.title(s));
     let waiting = company.waiting_count(s);
     let key = "stage-company-key";
@@ -365,6 +369,18 @@ pub(super) fn add_menu(s: &State) -> super::menu::Menu {
 
 pub(super) fn listed_room(bot: &Value) -> bool {
     bot["members"].is_array() && bot["deleted"] != true && bot["hidden"] != true
+}
+
+pub(super) fn rail_has_badge(s: &State, show_bots: bool) -> bool {
+    company_entry(s).is_some_and(|company| company.waiting_count(s) > 0)
+        || s.bots.iter().any(|bot| {
+            let visible = if bot["members"].is_array() {
+                listed_room(bot)
+            } else {
+                show_bots
+            };
+            visible && (bot["unread"] == true || pending_count(bot) > 0)
+        })
 }
 
 pub(super) fn collaboration_dot(s: &State, k: &Kit) -> Option<El> {

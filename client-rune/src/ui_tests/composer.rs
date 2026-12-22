@@ -2047,7 +2047,10 @@ fn desktop_widget_bookmarks_do_not_take_space_from_the_conversation() {
     assert_eq!(rect("island-shelf")[0], 286.0);
     assert_eq!(rect("chat-surface")[0], 296.0);
     assert_eq!(rect("composer")[0], rect("message-bubble")[0]);
-    assert_eq!(rect("composer")[0], rect("chat-surface")[0] + 48.0 + 20.0);
+    assert_eq!(
+        rect("composer")[0],
+        rect("chat-surface")[0] + rect("island-shelf")[2] + 20.0
+    );
 }
 
 #[test]
@@ -2108,14 +2111,17 @@ fn desktop_bookmark_hover_keeps_the_wider_reply_and_composer_in_place() {
         );
         let key = "island-bookmark-notes";
         let resting = rect(&rt, key);
-        assert!((resting[2] - 48.0 * zoom).abs() < 1.0, "{resting:?}");
+        assert!((resting[2] - 32.0 * zoom).abs() < 1.0, "{resting:?}");
         assert!(resting[0] + resting[2] <= reply[0]);
 
         hover(&mut rt, key);
         rt.frame(0.15);
         settle_rt(&mut rt);
         let expanded = rect(&rt, key);
-        assert!(expanded[2] >= 112.0 * zoom - 1.0, "{expanded:?}");
+        assert!(
+            expanded[2] - resting[2] >= 64.0 * zoom - 1.0,
+            "{expanded:?}"
+        );
         assert_eq!(layout(&rt), before, "hover at {width}, {ui_size}%");
         rt.pointer_move(0.0, 0.0);
         rt.frame(0.0);

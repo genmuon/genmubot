@@ -583,7 +583,7 @@ fn the_resting_slot_uses_the_final_column_position_and_reduced_motion_skips_the_
         settle(&mut rt);
         let final_pos = rect(&rt, glyph);
         let slot = rect(&rt, PULLS);
-        assert!((slot[0]..slot[0] + RAIL).contains(&final_pos[0]));
+        assert!((slot[0]..slot[0] + slot[2]).contains(&final_pos[0]));
         assert!((slot[1]..slot[1] + STEP).contains(&final_pos[1]));
         assert_eq!(
             moving == final_pos,
