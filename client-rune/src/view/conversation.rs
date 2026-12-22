@@ -746,16 +746,42 @@ pub(super) fn chat(
                 - 20.0,
         );
         let row_kit = k.clone();
-        let timeline_index = std::rc::Rc::new(std::cell::OnceCell::<
-            std::sync::Arc<super::timeline::TimelineIndex>,
-        >::new());
+        let timeline_index = super::timeline::TimelineIndex::cached(s);
+        let visible_len = timeline_index.visible_rows.len();
+        let visible_hash = timeline_index.visible_hash;
         let has_optimistic = optimistic_send.is_some();
-        let has_thinking = !s.thinking.is_empty() || (has_optimistic && !s.is_room_selected());
-        let base_len = s.messages.len();
-        let total_rows = base_len
-            + usize::from(has_optimistic)
-            + usize::from(has_thinking)
-            + usize::from(proposal);
+        let has_live_thinking = !s.thinking.is_empty();
+        let has_thinking = has_live_thinking || (has_optimistic && !s.is_room_selected());
+        // Keep active thinking directly beneath the turn it belongs to when a follow-up message
+        // is queued behind it; when idle, keep the optimistic message first and pending-send below.
+        let mut next_slot = visible_len;
+        let (thinking_slot, optimistic_slot) = if has_optimistic && has_live_thinking {
+            let thinking = Some(next_slot);
+            next_slot += 1;
+            let optimistic = Some(next_slot);
+            next_slot += 1;
+            (thinking, optimistic)
+        } else {
+            let optimistic = has_optimistic.then(|| {
+                let idx = next_slot;
+                next_slot += 1;
+                idx
+            });
+            let thinking = has_thinking.then(|| {
+                let idx = next_slot;
+                next_slot += 1;
+                idx
+            });
+            (thinking, optimistic)
+        };
+        let proposal_slot = proposal.then(|| {
+            let idx = next_slot;
+            next_slot += 1;
+            idx
+        });
+        let total_rows = next_slot;
+        let key_index = std::sync::Arc::clone(&timeline_index);
+        let render_index = timeline_index;
         let proposal_width = content_width.min(CHAT_COLUMN) - pad_left - pad_right;
         let mut messages = super::virtual_column();
         if s.chat_away {
@@ -805,50 +831,52 @@ pub(super) fn chat(
                     total_rows,
                     110.0 * (s.font_size / 14.0).clamp(0.85, 1.5),
                     move |s: &State, i| {
-                        if i < base_len {
-                            s.message_key_at(i)
-                        } else if has_optimistic && i == base_len {
+                        if i < visible_len {
+                            s.message_key_at(key_index.visible_rows[i])
+                        } else if optimistic_slot == Some(i) {
                             std::borrow::Cow::Borrowed("message-pending-send")
-                        } else if proposal && i + 1 == total_rows {
+                        } else if proposal_slot == Some(i) {
                             std::borrow::Cow::Borrowed("coordination-proposal")
                         } else {
                             std::borrow::Cow::Borrowed("thinking")
                         }
                     },
                     move |s: &State, i| {
-                        if i < base_len {
-                            let index = timeline_index
-                                .get_or_init(|| super::timeline::TimelineIndex::cached(s));
+                        if i < visible_len {
+                            let real_i = render_index.visible_rows[i];
                             return super::timeline::message_row_indexed(
                                 s,
-                                i,
+                                real_i,
                                 &row_kit,
                                 settings_width,
-                                Some(index.as_ref()),
+                                Some(render_index.as_ref()),
                             );
                         }
-                        if has_optimistic && i == base_len {
+                        if optimistic_slot == Some(i) {
                             if let Some(ref pending_msg) = optimistic_send {
                                 return super::timeline::optimistic_user_row(
                                     s,
                                     pending_msg,
                                     &row_kit,
+                                    visible_len == 0 && thinking_slot.is_none(),
                                 );
                             }
                             return el();
                         }
-                        if proposal && i + 1 == total_rows {
+                        if proposal_slot == Some(i) {
                             return super::coordination::proposal(s, &row_kit, proposal_width);
                         }
-                        thinking_rows(s, &row_kit).w_full()
+                        thinking_rows(s, &row_kit, Some(render_index.as_ref())).w_full()
                     },
                 )
                 .virtual_rows_version((
                     s.selected.as_deref(),
                     s.thread.as_deref(),
                     s.message_keys_revision,
-                    has_optimistic,
-                    has_thinking,
+                    visible_len,
+                    visible_hash,
+                    optimistic_slot,
+                    thinking_slot,
                     s.font_size.to_bits(),
                     s.ui_size.to_bits(),
                     proposal.then(|| bot.and_then(|b| b["coordination"]["plan_id"].as_str())),
@@ -1323,12 +1351,55 @@ fn work_state(s: &State, task: &str) -> WorkState {
     }
 }
 
+fn last_visible_is_streaming_task(
+    s: &State,
+    index: Option<&super::timeline::TimelineIndex>,
+    task: &str,
+) -> bool {
+    let last = match index {
+        Some(idx) => idx.visible_rows.last().and_then(|&i| s.messages.get(i)),
+        None => super::timeline::TimelineIndex::cached(s)
+            .visible_rows
+            .last()
+            .and_then(|&i| s.messages.get(i)),
+    };
+    last.is_some_and(|m| m["role"] == "assistant" && m["task_id"] == task && m["streaming"] == true)
+}
+
 /// Keep the activity on the chat background, independent of reply text and model changes.
-fn thinking_row(s: &State, k: &Kit, task: &str, who: &Value, raw_step: &str) -> El {
+fn thinking_row(
+    s: &State,
+    k: &Kit,
+    task: &str,
+    who: &Value,
+    raw_step: &str,
+    multi: bool,
+    hide_avatar: bool,
+) -> El {
     let step = working_line(who, task, raw_step);
     let reduced = s.motion.reduced_motion();
     let cat = who["avatar_shape"] == "shape_13";
-    let face = s.avatars_bot.then(|| {
+    let avatar_key = if multi {
+        format!("thinking-avatar-{task}")
+    } else {
+        "thinking-avatar".to_owned()
+    };
+    let working_key = if multi {
+        format!("message-working-{task}")
+    } else {
+        "message-working".to_owned()
+    };
+    let quiet_key = if multi {
+        format!("message-quiet-{task}")
+    } else {
+        "message-quiet".to_owned()
+    };
+    let stop_key = if multi {
+        format!("message-quiet-stop-{task}")
+    } else {
+        "message-quiet-stop".to_owned()
+    };
+    let face = (s.avatars_bot && !hide_avatar).then(|| {
         crate::art::thinking_avatar(
             s,
             who,
@@ -1336,18 +1407,38 @@ fn thinking_row(s: &State, k: &Kit, task: &str, who: &Value, raw_step: &str) -> 
             crate::theme::line(k, super::timeline::HEAD_FACE),
             k.dark,
         )
-        .key("thinking-avatar")
+        .key(avatar_key)
     });
+    let speaker = (s.is_room_selected() || (!s.avatars_bot && !hide_avatar)).then(|| {
+        text(who["name"].as_str().unwrap_or("Bot"))
+            .key(format!("thinking-speaker-{task}"))
+            .font(font(k, 12.0, 600.0))
+            .color(k.c.text_muted)
+            .max_lines(1)
+            .shrink()
+    });
+    let open_browser = (raw_step == "web" || raw_step.starts_with("web:"))
+        .then(|| {
+            super::run_steps::open_virtual_browser_link(
+                s,
+                k,
+                format!("working-open-browser-{task}"),
+            )
+        })
+        .flatten();
     let line = row()
-        .key("message-working")
+        .key(working_key)
         .role("status")
         .label(step.clone())
         .gap(9.0)
         .center_y()
+        .flex_wrap()
         .min_w(0.0)
         .children(face)
+        .children(speaker)
         .child(super::parts::thinking_dots(k, cat, reduced))
-        .child(super::parts::shimmer(k, &step, reduced).shrink());
+        .child(super::parts::shimmer(k, &step, reduced).shrink())
+        .children(open_browser);
     let status = col()
         .key(format!("thinking-{task}"))
         .gap(4.0)
@@ -1366,12 +1457,12 @@ fn thinking_row(s: &State, k: &Kit, task: &str, who: &Value, raw_step: &str) -> 
     let can_stop = !s.chat_only() || !super::timeline::TimelineIndex::has_other_author(s, task);
     let task = task.to_owned();
     let stop = (s.ready && can_stop).then(|| {
-        link_capsule(k, "message-quiet-stop", &tr("停止"), k.c.text_accent, None)
+        link_capsule(k, &stop_key, &tr("停止"), k.c.text_accent, None)
             .on_press(move |s: &mut State| s.dispatch(Action::Stop(task.clone())))
     });
     status.child(
         row()
-            .key("message-quiet")
+            .key(quiet_key)
             .gap(6.0)
             .center_y()
             .flex_wrap()
@@ -1391,7 +1482,7 @@ fn thinking_row(s: &State, k: &Kit, task: &str, who: &Value, raw_step: &str) -> 
 /// How long a run may say nothing before the owner hears it may be stuck.
 const QUIET_MINUTES: i64 = 10;
 
-fn thinking_rows(s: &State, k: &Kit) -> El {
+fn thinking_rows(s: &State, k: &Kit, index: Option<&super::timeline::TimelineIndex>) -> El {
     let mut rows = col().key("thinking").gap(16.0).min_w(0.0);
     if s.thinking.is_empty()
         && !s.is_room_selected()
@@ -1401,15 +1492,22 @@ fn thinking_rows(s: &State, k: &Kit) -> El {
             .iter()
             .find(|b| b["id"].as_str() == s.selected.as_deref())
     {
-        return rows.child(thinking_row(s, k, "pending-send", who, ""));
+        return rows.child(thinking_row(s, k, "pending-send", who, "", false, false));
     }
+    let mut active = Vec::new();
     for (i, (task, ..)) in s.thinking.iter().enumerate() {
         if !s.thinking[..i].iter().any(|(id, ..)| id == task)
             && work_state(s, task) == WorkState::Active
             && let Some((who, step)) = worker(s, task)
         {
-            rows = rows.child(thinking_row(s, k, task, who, step));
+            active.push((task.as_str(), who, step));
         }
+    }
+    let multi = active.len() > 1;
+    let room = s.is_room_selected();
+    for (task, who, step) in active {
+        let hide_avatar = !room && last_visible_is_streaming_task(s, index, task);
+        rows = rows.child(thinking_row(s, k, task, who, step, multi, hide_avatar));
     }
     rows
 }

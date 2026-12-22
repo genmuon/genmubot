@@ -446,6 +446,10 @@ fn highlight_search_match(node: El, k: &Kit) -> El {
 pub(super) struct TimelineIndex {
     task_host: std::collections::HashMap<String, (usize, bool)>,
     task_changes: std::collections::HashMap<String, usize>,
+    task_changes_host: std::collections::HashMap<String, usize>,
+    pub(super) visible_rows: Vec<usize>,
+    pub(super) visible_hash: u64,
+    visible_set: std::collections::HashSet<usize>,
     pub(super) pull_rows: Vec<usize>,
     task_authors: std::collections::HashMap<String, Vec<usize>>,
     reactions_by_entry: std::collections::HashMap<i64, Vec<usize>>,
@@ -464,8 +468,19 @@ struct TimelineIndexKey {
     messages_len: usize,
     reactions_len: usize,
     unread_divider_after: Option<i64>,
+    thinking_hash: u64,
     fingerprint: Option<(u64, u64)>,
     shape: u64,
+}
+
+fn thinking_tasks_hash(s: &State) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hash = DefaultHasher::new();
+    s.thinking.len().hash(&mut hash);
+    for (task, ..) in &s.thinking {
+        task.hash(&mut hash);
+    }
+    hash.finish()
 }
 
 impl TimelineIndexKey {
@@ -476,6 +491,7 @@ impl TimelineIndexKey {
             && self.messages_len == s.messages.len()
             && self.reactions_len == s.reactions.len()
             && self.unread_divider_after == s.unread_divider_after
+            && self.thinking_hash == thinking_tasks_hash(s)
             && self.selected.as_deref() == s.selected.as_deref()
             && self.thread.as_deref() == s.thread.as_deref()
             && self.private_thread.as_deref() == s.private_thread.as_deref()
@@ -494,11 +510,19 @@ impl TimelineIndexKey {
                     message["task_id"].as_str().hash(&mut hash);
                     (message["notice"] == true).hash(&mut hash);
                     process_only(message).hash(&mut hash);
+                    (message["streaming"] == true).hash(&mut hash);
                     (message["activity"].is_object() || message["steps"].is_array())
                         .hash(&mut hash);
+                    assistant_has_work_evidence(message).hash(&mut hash);
                 }
-                Some("changes") => message["task_id"].as_str().hash(&mut hash),
+                Some("changes") => {
+                    message["task_id"].as_str().hash(&mut hash);
+                    super::changes::has_results(message).hash(&mut hash);
+                }
                 Some("user") => message["author"].hash(&mut hash),
+                Some("file" | "question" | "approval") => {
+                    message["task_id"].as_str().hash(&mut hash);
+                }
                 _ => {}
             }
             if s.chat_ui_fingerprint.is_some() {
@@ -525,6 +549,7 @@ impl TimelineIndexKey {
             messages_len: s.messages.len(),
             reactions_len: s.reactions.len(),
             unread_divider_after: s.unread_divider_after,
+            thinking_hash: thinking_tasks_hash(s),
             fingerprint: s.chat_ui_fingerprint,
             shape,
         }
@@ -600,13 +625,15 @@ impl TimelineIndex {
         let mut task_host: std::collections::HashMap<String, (usize, bool)> =
             std::collections::HashMap::new();
         let mut task_changes = std::collections::HashMap::new();
+        let mut task_changes_host = std::collections::HashMap::<String, usize>::new();
+        let mut task_fallback_assistant = std::collections::HashMap::<String, (usize, bool)>::new();
+        let mut task_has_visible_reply = std::collections::HashSet::<String>::new();
+        let mut task_live: std::collections::HashSet<String> =
+            s.thinking.iter().map(|(task, ..)| task.clone()).collect();
         let mut pull_rows = Vec::new();
         let mut task_authors = std::collections::HashMap::<String, Vec<usize>>::new();
-        let mut prev_assistant = Vec::with_capacity(s.messages.len());
-        let mut last_assistant = None;
         let mut last_user = None;
         for (i, m) in s.messages.iter().enumerate() {
-            prev_assistant.push(last_assistant);
             if s.chat_ui_fingerprint.is_some() {
                 if m["result"]["pulls"].is_array() {
                     pull_rows.push(i);
@@ -616,12 +643,13 @@ impl TimelineIndex {
                 }
             }
             let role = m["role"].as_str().unwrap_or("");
-            if role == "assistant" && !process_only(m) {
-                last_assistant = Some(i);
-            } else if role == "user" {
+            if role == "user" {
                 last_user = Some(i);
             }
             if let Some(task) = m.str_nonempty("task_id") {
+                if m["streaming"] == true {
+                    task_live.insert(task.to_owned());
+                }
                 if matches!(role, "assistant" | "plan") && m["notice"] != true {
                     let rich = m["activity"].is_object() || m["steps"].is_array();
                     task_host
@@ -633,11 +661,80 @@ impl TimelineIndex {
                             }
                         })
                         .or_insert((i, rich));
+                }
+                if role == "assistant" && m["notice"] != true {
+                    if !process_only(m) {
+                        task_has_visible_reply.insert(task.to_owned());
+                        task_changes_host.insert(task.to_owned(), i);
+                    } else if m["streaming"] != true {
+                        let rich = assistant_has_work_evidence(m);
+                        task_fallback_assistant
+                            .entry(task.to_owned())
+                            .and_modify(|(best_idx, best_rich)| {
+                                if rich >= *best_rich {
+                                    *best_idx = i;
+                                    *best_rich = rich;
+                                }
+                            })
+                            .or_insert((i, rich));
+                    }
+                } else if matches!(role, "file" | "question" | "approval") {
+                    task_has_visible_reply.insert(task.to_owned());
                 } else if role == "changes" {
                     task_changes.entry(task.to_owned()).or_insert(i);
                 }
             }
         }
+        // Promote finished tool-only / file-edit-only turns without prose so they never vanish.
+        let mut promoted_rows = std::collections::HashSet::new();
+        for (task, &(idx, rich)) in &task_fallback_assistant {
+            if task_live.contains(task) || task_has_visible_reply.contains(task) {
+                continue;
+            }
+            let has_changes = task_changes
+                .get(task)
+                .and_then(|&ci| s.messages.get(ci))
+                .is_some_and(super::changes::has_results);
+            if rich || has_changes {
+                promoted_rows.insert(idx);
+                if has_changes {
+                    task_changes_host.entry(task.clone()).or_insert(idx);
+                }
+            }
+        }
+        for (task, &ci) in &task_changes {
+            if task_live.contains(task)
+                || task_has_visible_reply.contains(task)
+                || task_changes_host.contains_key(task)
+            {
+                continue;
+            }
+            if s.messages.get(ci).is_some_and(super::changes::has_results) {
+                promoted_rows.insert(ci);
+                task_changes_host.insert(task.clone(), ci);
+            }
+        }
+        let mut visible_rows = Vec::with_capacity(s.messages.len());
+        let mut visible_set = std::collections::HashSet::with_capacity(s.messages.len());
+        let mut prev_assistant = Vec::with_capacity(s.messages.len());
+        let mut last_assistant = None;
+        for (i, m) in s.messages.iter().enumerate() {
+            prev_assistant.push(last_assistant);
+            let visible = !process_only(m) || promoted_rows.contains(&i);
+            if visible {
+                visible_rows.push(i);
+                visible_set.insert(i);
+                if matches!(m["role"].as_str(), Some("assistant" | "changes")) {
+                    last_assistant = Some(i);
+                }
+            }
+        }
+        let visible_hash = {
+            use std::hash::{DefaultHasher, Hash, Hasher};
+            let mut hash = DefaultHasher::new();
+            visible_rows.hash(&mut hash);
+            hash.finish()
+        };
         let mut reactions_by_entry: std::collections::HashMap<i64, Vec<usize>> =
             std::collections::HashMap::new();
         for (idx, mark) in s.reactions.iter().enumerate() {
@@ -646,10 +743,14 @@ impl TimelineIndex {
             }
         }
         let selected_bot = selected_bot_index(s);
-        let unread_divider_row = unread_divider_row(s);
+        let unread_divider_row = unread_divider_row_in(s, &visible_rows);
         Self {
             task_host,
             task_changes,
+            task_changes_host,
+            visible_rows,
+            visible_hash,
+            visible_set,
             pull_rows,
             task_authors,
             reactions_by_entry,
@@ -684,6 +785,22 @@ impl TimelineIndex {
         let task = task.as_nonempty_str()?;
         let idx = *self.task_changes.get(task)?;
         s.messages.get(idx)
+    }
+
+    fn changes_for_row<'a>(&self, s: &'a State, i: usize, m: &'a Value) -> Option<&'a Value> {
+        if m["role"] == "changes" {
+            return Some(m);
+        }
+        let task = m.str_nonempty("task_id")?;
+        if self.task_changes_host.get(task).copied() != Some(i) {
+            return None;
+        }
+        let idx = *self.task_changes.get(task)?;
+        s.messages.get(idx)
+    }
+
+    pub(super) fn is_visible(&self, i: usize) -> bool {
+        self.visible_set.contains(&i)
     }
 
     fn reaction_indices(&self, m: &Value) -> std::borrow::Cow<'_, [usize]> {
@@ -749,6 +866,12 @@ pub(super) fn message_row(s: &State, i: usize, k: &Kit, settings_width: f32) -> 
     message_row_indexed(s, i, k, settings_width, None)
 }
 
+fn assistant_has_work_evidence(m: &Value) -> bool {
+    !m.list("run_steps").is_empty()
+        || !m.list("steps").is_empty()
+        || m["activity"]["finished"] == true
+}
+
 // A run can publish activity before its first word or finish with only a tool result.
 fn process_only(m: &Value) -> bool {
     matches!(m["role"].as_str(), Some("plan" | "changes"))
@@ -764,6 +887,52 @@ fn process_only(m: &Value) -> bool {
             && m["memory_receipt"].is_null()
 }
 
+fn finished_work_note(m: &Value, k: &Kit) -> Option<El> {
+    let task = m.str_nonempty("task_id").unwrap_or_default().to_owned();
+    let steps = m.list("run_steps");
+    let summary = if !steps.is_empty() {
+        super::run_steps::count(steps, true)
+    } else {
+        tr("已完成")
+    };
+    let open_task = task.clone();
+    Some(
+        row()
+            .key(format!("bubble-completed-{task}"))
+            .gap(8.0)
+            .center_y()
+            .flex_wrap()
+            .child(
+                text(summary)
+                    .font(font(k, 13.0, 400.0))
+                    .color(k.c.text_muted),
+            )
+            .child(
+                row()
+                    .key(format!("bubble-activity-{task}"))
+                    .role("button")
+                    .label(tr("任务过程"))
+                    .focusable(true)
+                    .h(24.0)
+                    .px(8.0)
+                    .gap(4.0)
+                    .center_y()
+                    .radius(crate::theme::radius::PILL)
+                    .fill(k.c.text_base.alpha(0.06))
+                    .hover(crate::theme::hover_fill(k))
+                    .focus_halo(k, crate::theme::radius::PILL)
+                    .child(
+                        text(tr("任务过程"))
+                            .font(font(k, 12.0, 500.0))
+                            .color(k.c.text_weak),
+                    )
+                    .on_press(move |s: &mut State| {
+                        super::chat_side::open_turn_activity(s, &open_task);
+                    }),
+            ),
+    )
+}
+
 pub(super) fn message_row_indexed(
     s: &State,
     i: usize,
@@ -771,11 +940,20 @@ pub(super) fn message_row_indexed(
     settings_width: f32,
     index: Option<&TimelineIndex>,
 ) -> El {
+    let owned_index;
+    let idx = match index {
+        Some(idx) => idx,
+        None => {
+            owned_index = TimelineIndex::cached(s);
+            owned_index.as_ref()
+        }
+    };
     let m = &s.messages[i];
     let role = m["role"].as_str().unwrap_or("");
-    if process_only(m) {
+    if !idx.is_visible(i) {
         return col();
     }
+    let promoted_process = process_only(m);
     let mut entry = col().w_full().min_w(0.0).pb(16.0).gap(8.0);
     let search_hit = s.search.highlight.map(|(id, _)| id);
     let highlighted_part = search_hit.and_then(|id| reply_part(m, id).map(|(index, _)| index));
@@ -785,20 +963,15 @@ pub(super) fn message_row_indexed(
         entry = highlight_search_match(entry, k);
     }
     // Over a bot's first reply of each day: the date and when it answered.
-    let prev_assistant_msg = match index {
-        Some(idx) => idx
-            .prev_assistant
-            .get(i)
-            .copied()
-            .flatten()
-            .and_then(|j| s.messages.get(j)),
-        None => s.messages[..i]
-            .iter()
-            .rev()
-            .find(|before| before["role"] == "assistant" && !process_only(before)),
-    };
+    let prev_assistant_msg = idx
+        .prev_assistant
+        .get(i)
+        .copied()
+        .flatten()
+        .and_then(|j| s.messages.get(j));
     let timestamp = cached_timestamp(m);
-    if role == "assistant"
+    let is_first_visible = idx.visible_rows.first().copied() == Some(i);
+    if matches!(role, "assistant" | "changes")
         && let Some(ts) = &timestamp
         && let (Some(date), Some(hhmm)) = (ts.date, ts.hhmm.as_deref())
         && Some(date) != prev_assistant_msg.and_then(message_day)
@@ -811,15 +984,11 @@ pub(super) fn message_row_indexed(
                 .color(k.c.text_muted)
                 .self_center(),
         );
-    } else if i == 0 {
-        // Room for the hover tools over the first bubble, where the date line would be.
+    } else if is_first_visible {
+        // Room for the hover tools over the first visible bubble, where the date line would be.
         entry = entry.pt(26.0);
     }
-    let show_unread_divider = match index {
-        Some(idx) => idx.unread_divider_row == Some(i),
-        None => unread_divider_row(s) == Some(i),
-    };
-    if show_unread_divider {
+    if idx.unread_divider_row == Some(i) {
         entry = entry.child(unread_divider(k));
     }
     if role == "system" {
@@ -831,13 +1000,7 @@ pub(super) fn message_row_indexed(
     }
     let user = role == "user";
     let body = m["text"].as_str().unwrap_or("");
-    let bot = match index {
-        Some(idx) => idx.selected_bot.and_then(|j| s.bots.get(j)),
-        None => s
-            .bots
-            .iter()
-            .find(|b| b["id"].as_str() == s.selected.as_deref()),
-    };
+    let bot = idx.selected_bot.and_then(|j| s.bots.get(j));
     let bot_name = bot.and_then(|b| b["name"].as_str()).unwrap_or("Bot");
     let speaker = bot.and_then(|room| super::room::speaker(s, room, m));
     let speaker_name = speaker.and_then(|b| b["name"].as_str());
@@ -882,7 +1045,7 @@ pub(super) fn message_row_indexed(
             ]
         });
     // A Bot's reply keeps its actions in a row below its bubble; other messages float them.
-    let bot_reply = matches!(role, "assistant" | "file");
+    let bot_reply = matches!(role, "assistant" | "file" | "changes");
     let prose = bot_reply && !big;
     if prose {
         content = content.gap(8.0);
@@ -1104,6 +1267,15 @@ pub(super) fn message_row_indexed(
     {
         content = content.child(pills);
     }
+    let changes_strip = idx
+        .changes_for_row(s, i, m)
+        .and_then(|row| super::changes::bubble_strip(s, row, k));
+    if promoted_process && role == "assistant" && changes_strip.is_none() {
+        content = content.children(finished_work_note(m, k));
+    }
+    if let Some(strip) = changes_strip {
+        content = content.child(strip);
+    }
     let mut bubble = col().min_w(0.0).shrink().gap(4.0);
     if let Some(name) = speaker_name.filter(|_| !speaks) {
         bubble = bubble.child(text(name).font(font(k, 12.0, 600.0)).color(k.c.text_muted));
@@ -1163,14 +1335,11 @@ pub(super) fn message_row_indexed(
             (time.map(|time| time.pl(8.0).pr(4.0)), None)
         };
         // The newest turn can be taken back: its reply asked for again, its message edited.
-        let latest = match index {
-            Some(idx) => idx
-                .last_user
-                .map(|i| &s.messages[i])
-                .filter(|user| user["task_id"] == m["task_id"])
-                .and_then(|user| latest_turn_for(s, user)),
-            None => latest_turn(s),
-        };
+        let latest = idx
+            .last_user
+            .map(|u| &s.messages[u])
+            .filter(|user| user["task_id"] == m["task_id"])
+            .and_then(|user| latest_turn_for(s, user));
         let regenerate = regenerable_turn(m, latest).map(|task| {
             let task = task.to_owned();
             tool_key(
@@ -1296,29 +1465,14 @@ pub(super) fn message_row_indexed(
             }
             Some(pill)
         };
-        if let Some(idx) = index {
-            for &r_idx in idx.reaction_indices(m).as_ref() {
-                let mark = &s.reactions[r_idx];
-                let Some(entry_id) = mark["entry"].as_i64() else {
-                    continue;
-                };
-                if let Some(pill) = reaction_pill(mark, r_idx, entry_id) {
-                    has_marks = true;
-                    marks = marks.child(pill);
-                }
-            }
-        } else {
-            for (r_idx, mark) in s.reactions.iter().enumerate() {
-                let Some(entry_id) = mark["entry"]
-                    .as_i64()
-                    .filter(|id| crate::presentation::has_entry(m, *id))
-                else {
-                    continue;
-                };
-                if let Some(pill) = reaction_pill(mark, r_idx, entry_id) {
-                    has_marks = true;
-                    marks = marks.child(pill);
-                }
+        for &r_idx in idx.reaction_indices(m).as_ref() {
+            let mark = &s.reactions[r_idx];
+            let Some(entry_id) = mark["entry"].as_i64() else {
+                continue;
+            };
+            if let Some(pill) = reaction_pill(mark, r_idx, entry_id) {
+                has_marks = true;
+                marks = marks.child(pill);
             }
         }
         let bookmarked_entry = s
@@ -1441,7 +1595,7 @@ pub(super) fn message_row_indexed(
     entry.child(line)
 }
 
-pub(super) fn optimistic_user_row(s: &State, m: &Value, k: &Kit) -> El {
+pub(super) fn optimistic_user_row(s: &State, m: &Value, k: &Kit, first_visible: bool) -> El {
     let body = m["text"].as_str().unwrap_or("");
     let bot = s
         .bots
@@ -1525,7 +1679,7 @@ pub(super) fn optimistic_user_row(s: &State, m: &Value, k: &Kit) -> El {
         );
     }
     let mut entry = col().w_full().min_w(0.0).pb(16.0).gap(8.0);
-    if s.messages.is_empty() {
+    if first_visible {
         entry = entry.pt(26.0);
     }
     entry.child(line)
@@ -2020,13 +2174,11 @@ fn regenerable_turn<'a>(message: &Value, latest: Option<&'a str>) -> Option<&'a 
 }
 
 /// First visible message strictly after `s.unread_divider_after`, provided an earlier message exists.
-fn unread_divider_row(s: &State) -> Option<usize> {
+fn unread_divider_row_in(s: &State, visible_rows: &[usize]) -> Option<usize> {
     let after = s.unread_divider_after?;
     let mut seen_earlier = false;
-    for (i, m) in s.messages.iter().enumerate() {
-        if process_only(m) {
-            continue;
-        }
+    for &i in visible_rows {
+        let m = &s.messages[i];
         if let Some(id) = crate::model::message_entry_id(m)
             && id > after
         {
@@ -2035,6 +2187,12 @@ fn unread_divider_row(s: &State) -> Option<usize> {
         seen_earlier = true;
     }
     None
+}
+
+#[cfg(test)]
+fn unread_divider_row(s: &State) -> Option<usize> {
+    let idx = TimelineIndex::cached(s);
+    unread_divider_row_in(s, &idx.visible_rows)
 }
 
 fn unread_divider(k: &Kit) -> El {
