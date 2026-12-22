@@ -4,7 +4,7 @@ use crate::desktop::content::Request;
 use rune::{AnimExt, Phase, Spring, TextEdit, Transition};
 use std::{
     cell::Cell,
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     time::Duration,
 };
 
@@ -83,6 +83,9 @@ pub(crate) struct DockState {
     usage_wheel: f32,
     pub(crate) glance: glance::Glance,
     visits: HashMap<String, u32>,
+    /// Widgets a Bot saved, new or with changed code, that have not been on screen since.
+    /// Known limit: in memory only, so a restart forgets them.
+    pub(crate) fresh: HashSet<String>,
     pub(crate) windows: BTreeMap<String, windows::WidgetWindow>,
     restore_pending: bool,
     /// The native window to expand on the next UI update when navigation has no Tx.
@@ -980,6 +983,7 @@ pub(crate) fn sync(s: &mut State) {
     let exists =
         |id: &str| matches!(id, BOT | SPACE | USAGE) || islands().any(|item| item["id"] == id);
     s.island_dock.visits.retain(|id, _| exists(id));
+    s.island_dock.fresh.retain(|id| exists(id));
     s.island_dock.drag_rects.retain(|id, _| exists(id));
     if matches!(&s.island_dock.popup, Some(Popup::Bookmark { id, menu, .. }) if
         (!exists(id) && glance::link(s,id).is_none()) || (*menu != Menu::Actions && island(s, id).is_none_or(super::connector_widget::read_only)))
@@ -1047,25 +1051,45 @@ pub(crate) fn sync(s: &mut State) {
     }
 }
 
-/// The one widget a Bot saved since the last list, new or changed; none when several came
-/// together.
-pub(crate) fn saved(before: &[Value], after: &[Value]) -> Option<String> {
-    let mut saved = after.iter().filter(|item| {
+/// The widgets Bots saved since the last list, new or changed.
+pub(crate) fn saved(before: &[Value], after: &[Value]) -> Vec<String> {
+    let saved = after.iter().filter(|item| {
         super::widget::is_widget(item)
             && !before
                 .iter()
                 .any(|old| old["id"] == item["id"] && old["version"] == item["version"])
     });
-    let one = saved.next()?["id"].as_str()?.to_owned();
-    saved.next().is_none().then_some(one)
+    saved
+        .filter_map(|item| item["id"].as_str().map(str::to_owned))
+        .collect()
 }
 
-/// Opens what a Bot just saved beside the chat, not over it on a narrow window and not while
-/// the owner is busy with the dock.
+/// Opens what a Bot just saved beside the open chat with that Bot, not over it on a narrow
+/// window and not while the owner is busy with the dock.
 pub(crate) fn open_saved(s: &mut State, id: &str) {
+    let bot = island(s, id).and_then(|item| item["bot_id"].as_str());
+    if bot.is_none() || bot != s.selected.as_deref() {
+        return;
+    }
     if !s.island_dock.collapsed && !narrow(s) && !covers_content(s) && !is_shown(s, id) {
         show(s, id);
     }
+}
+
+/// What Bots just saved and is still not on screen gets a mark on its bookmark.
+pub(crate) fn mark_saved(s: &mut State, saved: Vec<String>) {
+    s.island_dock.fresh.extend(saved);
+    forget_seen(s);
+}
+
+/// A widget on screen is not new any more, whichever way it got there.
+fn forget_seen(s: &mut State) -> bool {
+    let mut fresh = std::mem::take(&mut s.island_dock.fresh);
+    let marked = fresh.len();
+    fresh.retain(|id| !is_shown(s, id) || !showing_body(s, id, true));
+    let changed = fresh.len() < marked;
+    s.island_dock.fresh = fresh;
+    changed
 }
 
 pub(crate) fn reset(s: &mut State) {
@@ -2217,6 +2241,11 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
         } else {
             shelf_badge(s, &id, k, false)
         };
+        // A count or an alert says more than the word.
+        let new = badge.is_none() && s.island_dock.fresh.contains(&id);
+        let badge = badge.or_else(|| {
+            new.then(|| super::badge::bookmark_new(!narrow, k).key(format!("island-badge-{id}")))
+        });
         let open = is_open(&id)
             || glance::active(s, &id)
             || members.iter().any(|v| is_open(v) || glance::active(s, v));
@@ -2291,6 +2320,9 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
             )
         }
         .label(spoken);
+        if new {
+            key = key.a11y_value(tr("新"));
+        }
         if !narrow
             && linked
                 .is_some_and(|front| front == id || members.iter().any(|member| member == front))
@@ -5840,6 +5872,48 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_new_widget_is_marked_and_heard_unless_a_count_says_more() {
+        let badge = |rt: &Runtime<State>, id: &str| {
+            let key = format!("island-badge-{id}");
+            (rt.elements().into_iter()).find(|e| e.key.as_deref() == Some(&key))
+        };
+        for (size, open) in [((1180.0, 800.0), BOT), ((390.0, 800.0), "fixture-notion")] {
+            let mut s = State::default();
+            crate::fixtures::shelf(&mut s);
+            s.selected = None;
+            s.island_dock.layout.columns = vec![vec![open.into()]];
+            s.islands
+                .insert(0, json!({"id":"tides","name":"潮汐","version":"v1"}));
+            s.island_dock.fresh = ["tides", "fixture-mail"].map(String::from).into();
+            let mut rt = Runtime::new(s, crate::view::view, size, Env::new(false, 1.0));
+            rt.frame(0.0);
+            rt.settle_all();
+            rt.frame(0.0);
+            let mark = badge(&rt, "tides").unwrap();
+            assert_eq!(mark.label, Some(tr("新")));
+            assert_eq!(spoken_value(&rt, "island-bookmark-tides"), mark.label);
+            let [x, _, w, _] = rt.presented("island-bookmark-tides").unwrap().0;
+            let start = if open == BOT { x + COLUMN } else { x };
+            assert!(mark.rect[0] >= start && mark.rect[0] + mark.rect[2] <= x + w);
+            assert_ne!(badge(&rt, "fixture-mail").unwrap().label, mark.label);
+            let mail = spoken_value(&rt, "island-bookmark-fixture-mail");
+            assert_ne!(mail, mark.label);
+            assert!(badge(&rt, "fixture-notion").is_none());
+
+            let (x, y) = rt.find("island-bookmark-tides").unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.0);
+            rt.update(|s, _| assert!(forget_seen(s)));
+            rt.frame(0.0);
+            rt.settle_all();
+            rt.frame(0.0);
+            assert!(badge(&rt, "tides").is_none());
+            assert_ne!(spoken_value(&rt, "island-bookmark-tides"), mark.label);
         }
     }
 
