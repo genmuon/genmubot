@@ -37,7 +37,7 @@ pub(crate) mod coordination;
 pub mod copy_field;
 pub(crate) mod diff;
 pub(crate) mod emoji_picker;
-mod field;
+pub(crate) mod field;
 pub mod icon_key;
 pub mod icons;
 pub mod island_dock;

@@ -825,6 +825,13 @@ impl Draft {
             && s.edits.get(EDIT).is_some_and(|edit| edit.text == self.id)
     }
 
+    fn needs_fields(&self, s: &State) -> bool {
+        self.existing
+            && !self.legacy
+            && matches!(self.kind, Kind::Credential(_))
+            && !s.edits.contains_key(LOADED_DONE)
+    }
+
     fn template(&self, s: &State) -> Option<Template> {
         match self.kind {
             Kind::Credential(t) => Some(t),
@@ -925,7 +932,11 @@ pub(crate) fn detail_answered(
                 return true;
             };
             let item = if matches!(draft.kind, Kind::Credential(_)) {
-                let Some(fields) = item.get_mut("fields").filter(|v| v.is_object()) else {
+                let Some(fields) = item.get_mut("fields").filter(|v| {
+                    v.as_object().is_some_and(|fields| {
+                        !fields.is_empty() && fields.values().all(Value::is_string)
+                    })
+                }) else {
                     if is_view {
                         s.error = Some(tr("无法读取项目"));
                     }
@@ -1033,7 +1044,7 @@ fn valid_team_key(name: &str) -> bool {
 }
 
 fn save(s: &mut State, scope: Scope<'_>, draft: &Draft) {
-    if !scope.may_manage(s) || !draft.is_open(s, scope) {
+    if !scope.may_manage(s) || !draft.is_open(s, scope) || draft.needs_fields(s) {
         return;
     }
     let title = value(s, NAME, "");
@@ -1210,7 +1221,8 @@ pub(crate) fn key_input(
         k,
         col()
             .w_full()
-            .padding(8.0)
+            .px(8.0)
+            .py(7.0)
             .child(rune::auto_grow(field, 1, 8)),
         theme::Field::new(edit.focused).disabled(disabled),
     )
@@ -1371,39 +1383,55 @@ fn extra_fields(
                 .disabled(disabled)
                 .on_submit(panels::on_submit(can_submit, submit.clone()))
         });
+        let saved = s.edits.get(&extra_key(i, "saved-name"));
+        let placeholder =
+            if saved.is_some_and(|old| old.text == s.edits[&extra_key(i, "name")].text) {
+                tr("留空保留原值")
+            } else {
+                String::new()
+            };
         let secret = key_input(
             s,
             k,
             &extra_key(i, "value"),
             &tr("密钥"),
-            "",
+            &placeholder,
             disabled,
             panels::on_submit(can_submit, submit.clone()),
         );
-        let field = |label, input| {
-            super::field::field(k, tr(label), false, input)
-                .w(0.0)
+        let remove = super::icon_button_off(
+            format!("vault-extra-remove-{i}"),
+            tr("移除"),
+            &icons::MINUS,
+            32.0,
+            k,
+            disabled,
+            move |s| {
+                s.edits.remove(&extra_key(i, "name"));
+                s.edits.remove(&extra_key(i, "value"));
+            },
+        );
+        // Wrap the pair as a unit in a narrow panel, keeping the remove key beside its value.
+        let value = row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(secret.w(0.0).min_w(0.0).grow(1.0))
+            .child(remove);
+        let field = |label, control, width| {
+            super::field::field(k, tr(label), false, control)
                 .min_w(0.0)
                 .grow(1.0)
+                .flex_basis(width)
         };
         body = body.child(
             row()
                 .w_full()
                 .gap(8.0)
-                .items_end()
+                .flex_wrap()
                 .key(format!("vault-extra-{i}"))
-                .child(field("字段名称", name))
-                .child(field("密钥", secret))
-                .child(panels::quiet_action(
-                    k,
-                    &format!("vault-extra-remove-{i}"),
-                    "移除",
-                    disabled,
-                    move |s| {
-                        s.edits.remove(&extra_key(i, "name"));
-                        s.edits.remove(&extra_key(i, "value"));
-                    },
-                )),
+                .child(field("字段名称", name, 192.0))
+                .child(field("密钥", value, 232.0)),
         );
     }
     let full = extra_rows(s).count() + usize::from(scalar_field(s)) >= MAX_EXTRA_FIELDS;
@@ -1622,6 +1650,45 @@ fn form(s: &State, k: &Kit, scope: Scope<'_>, rows: &[Item<'_>], draft: Draft) -
     let generate_pending = s.edits.contains_key(SSH_GENERATE_PENDING);
     let public_key = s.edits.get(SSH_PUBLIC_KEY);
     let disabled = !scope.may_manage(s) || generate_pending;
+    let cancel_button = theme::Button::new(tr("取消"))
+        .control_size(ControlSize::Small)
+        .variant(ButtonVariant::Ghost)
+        .disabled(s.busy || generate_pending)
+        .on_press(close_form)
+        .build(k)
+        .key("company-vault-cancel");
+    if draft.needs_fields(s) {
+        // Only show an editor once the masked fields have been read. A retry must
+        // use the same scoped prefill path, never the explicit reveal action.
+        let mut content = theme::card(k)
+            .key("vault-prefill")
+            .w_full()
+            .max_w(660.0)
+            .padding(16.0)
+            .gap(8.0)
+            .child(
+                text(title.to_owned())
+                    .font(font(k, 15.0, 600.0))
+                    .color(k.c.text_base)
+                    .truncate(),
+            );
+        let mut actions = row().w_full().gap(8.0).justify_end().child(cancel_button);
+        if s.edits.contains_key(PREFILL_TICKET) {
+            content = content.child(reading(s, k));
+        } else {
+            let target = scope.owned();
+            content = content
+                .child(super::field::field_error(k, tr("无法读取项目")).key("vault-read-error"));
+            actions = actions.child(small_primary(
+                k,
+                "vault-retry",
+                "重试",
+                disabled,
+                move |s| request_prefill(s, target.borrowed(), &draft),
+            ));
+        }
+        return content.child(actions);
+    }
     let name_needed = draft.kind.is_key() && scope.bot().is_some();
     let duplicate = name_needed
         && rows.iter().any(|item| {
@@ -1871,15 +1938,7 @@ fn form(s: &State, k: &Kit, scope: Scope<'_>, rows: &[Item<'_>], draft: Draft) -
         _ => false,
     };
     if extras && !visible {
-        let loading =
-            draft.existing && draft.kind != Kind::Key && !s.edits.contains_key(LOADED_DONE);
-        body = body.child(extra_fields(
-            s,
-            k,
-            disabled || loading,
-            !save_disabled,
-            submit.clone(),
-        ));
+        body = body.child(extra_fields(s, k, disabled, !save_disabled, submit.clone()));
     }
     if !visible && let Some(msg) = problem.filter(|msg| !msg.is_empty()) {
         body = body.child(crate::view::field::field_error(k, tr(msg)));
@@ -1932,13 +1991,6 @@ fn form(s: &State, k: &Kit, scope: Scope<'_>, rows: &[Item<'_>], draft: Draft) -
             );
         }
     }
-    let cancel_button = theme::Button::new(tr("取消"))
-        .control_size(ControlSize::Small)
-        .variant(ButtonVariant::Ghost)
-        .disabled(s.busy || generate_pending)
-        .on_press(close_form)
-        .build(k)
-        .key("company-vault-cancel");
     let save_button = (!(details && visible)).then(|| {
         small_primary(
             k,
@@ -1991,10 +2043,11 @@ fn shared_details(s: &State, k: &Kit, draft: Draft) -> El {
         .on_press(close_form)
         .build(k)
         .key("company-vault-cancel");
-    let mut right = row().center_y().gap(6.0);
+    let mut right = row().center_y().gap(8.0);
     if !visible && !pending {
+        // Opening a shared item already requested its details.
         right = right.child(
-            theme::Button::new(tr("查看"))
+            theme::Button::new(tr("重试"))
                 .control_size(ControlSize::Small)
                 .variant(ButtonVariant::Ghost)
                 .disabled(!Scope::Shared.may_view(s))
@@ -3225,6 +3278,149 @@ mod oss_tests {
             panic!("expected a vault item write")
         };
         body
+    }
+
+    #[test]
+    fn failed_prefill_retries_without_revealing_or_writing_an_empty_item() {
+        use crate::view::market::tests::tap;
+        use rune::{Env, Runtime};
+
+        let mut s = personal_editor();
+        let item = json!({"kind":"key","template":"custom","id":"sdk","title":"Sample",
+            "fields":{"clientId":"example"}});
+        open_item(&mut s, Scope::Personal, Item::read(&item).unwrap());
+        let Some(Action::ReadVaultItem { path, ticket }) = s.actions.pop() else {
+            panic!()
+        };
+        let mut rt = Runtime::new(
+            s,
+            |s, _| {
+                form(
+                    s,
+                    &crate::theme::kit(false),
+                    Scope::Personal,
+                    &[],
+                    Draft::read(s, Scope::Personal).unwrap(),
+                )
+            },
+            (360.0, 640.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        assert!(rt.find("company-reading").is_some());
+        for failure in [
+            None,
+            Some(Err("offline".into())),
+            Some(Ok(
+                json!({"item":{"id":"sdk","kind":"key","template":"custom"}}),
+            )),
+            Some(Ok(
+                json!({"item":{"id":"sdk","kind":"key","template":"custom","fields":{}}}),
+            )),
+        ] {
+            rt.update(|s, tx| {
+                let current = s.edits[PREFILL_TICKET].text.clone();
+                if let Some(result) = failure {
+                    assert!(detail_answered(s, &path, &current, result));
+                } else {
+                    // A fixture sends a dropped command through the real offline rollback.
+                    s.dispatch(Action::ReadVaultItem {
+                        path: path.clone(),
+                        ticket: current,
+                    });
+                    crate::controller::poll(s, 0., tx);
+                }
+                let draft = Draft::read(s, Scope::Personal).unwrap();
+                save(s, Scope::Personal, &draft);
+                assert!(s.actions.is_empty());
+            });
+            rt.frame(0.0);
+            assert!(rt.find("vault-read-error").is_some());
+            assert!(rt.find("company-vault-save").is_none());
+            assert!(rt.find("vault-view").is_none());
+            tap(&mut rt, "vault-retry");
+            rt.update(|s, _| {
+                let Some(Action::ReadVaultItem {
+                    path: target,
+                    ticket: fresh,
+                }) = s.actions.pop()
+                else {
+                    panic!()
+                };
+                assert_eq!(target, path);
+                assert_ne!(fresh, ticket);
+                assert!(!detail_answered(
+                    s,
+                    &path,
+                    &ticket,
+                    Ok(json!({"item":item}))
+                ));
+                assert_eq!(fresh, s.edits[PREFILL_TICKET].text);
+            });
+        }
+        rt.update(|s, _| {
+            let current = s.edits[PREFILL_TICKET].text.clone();
+            assert!(detail_answered(
+                s,
+                &path,
+                &current,
+                Ok(json!({"item":item}))
+            ));
+            assert!(!s.edits.contains_key(VIEWED));
+            assert!(!s.edits.contains_key(VIEW_TICKET));
+            assert_eq!(extra_rows(s).count(), 1);
+            s.edit_mut(&extra_key(0, "value")).text.clear();
+        });
+        rt.frame(0.0);
+        assert!(rt.find("company-vault-save").is_some());
+        assert!(rt.find("vault-retry").is_none());
+        fn retains_value(node: &rune::rune_json::Value) -> bool {
+            node["placeholder"] == tr("留空保留原值").as_str()
+                || node["children"]
+                    .as_array()
+                    .is_some_and(|children| children.iter().any(retains_value))
+        }
+        assert!(retains_value(&rt.accessibility_json()));
+    }
+
+    #[test]
+    fn vault_field_pairs_wrap_by_available_width_and_align_at_control_height() {
+        use rune::{Env, Runtime};
+        for width in [256., 320., 608.] {
+            let mut s = personal_editor();
+            new_item(&mut s, Scope::Personal, Kind::Credential(Template::Custom));
+            set_extra(&mut s, 0, "productCode", "fixture");
+            let mut rt = Runtime::new(
+                s,
+                |s, _| extra_fields(s, &crate::theme::kit(false), false, true, |_| {}),
+                (width, 400.0),
+                Env::new(false, 1.0),
+            );
+            rt.frame(0.0);
+            let all = rt.elements();
+            let rect = |key: &str| {
+                all.iter()
+                    .find(|el| el.key.as_deref() == Some(key))
+                    .unwrap()
+                    .rect
+            };
+            let name = rect(&format!("field-{}", extra_key(0, "name")));
+            let secret = rect(&extra_key(0, "value"));
+            let remove = rect("vault-extra-remove-0");
+            for [x, _, w, h] in [name, secret, remove] {
+                assert_eq!(h, 32.);
+                assert!(x >= 0. && x + w <= width + 0.5);
+            }
+            assert!((secret[1] - remove[1]).abs() < 0.5);
+            if width < 400. {
+                assert!(
+                    name[2] >= width - 1. && secret[1] >= name[1] + name[3],
+                    "{width} {name:?} {secret:?}"
+                );
+            } else {
+                assert!((name[1] - secret[1]).abs() < 0.5);
+            }
+        }
     }
 
     #[test]

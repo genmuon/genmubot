@@ -364,7 +364,7 @@ pub(super) fn queued_messages(s: &State, k: &Kit, narrow: bool) -> Option<El> {
     }
     let disabled = !s.ready || s.busy || s.chat_loading;
     let look = super::icon_key::Look::default().disabled(disabled);
-    let size = if narrow { 36.0 } else { 26.0 };
+    let size = if narrow { 36.0 } else { 28.0 };
     let row_height = if narrow { 40.0 } else { 32.0 };
     let list_height = row_height * rows.min(3) as f32;
     let queue_row = |task: &str, label: String| {
@@ -379,7 +379,7 @@ pub(super) fn queued_messages(s: &State, k: &Kit, narrow: bool) -> Option<El> {
                 rune::Curve::tween(0.14, rune::Easing::EASE_OUT),
                 rune::Curve::tween(0.10, rune::Easing::EASE_OUT),
             )
-            .gap(6.0)
+            .gap(8.0)
             .center_y()
             .child(
                 text(label)
@@ -500,7 +500,7 @@ pub(super) fn queued_messages(s: &State, k: &Kit, narrow: bool) -> Option<El> {
         );
         list = list.child(
             queue_row(task, label)
-                .children(promote)
+                .children(promote.map(|button| button.h(size)))
                 .child(edit)
                 .child(cancel),
         );
@@ -637,7 +637,7 @@ pub(super) fn queued_messages(s: &State, k: &Kit, narrow: bool) -> Option<El> {
                 .child(rune::auto_grow(input, 1, 3))
                 .child(
                     row()
-                        .gap(6.0)
+                        .gap(8.0)
                         .child(el().grow(1.0))
                         .child(
                             crate::theme::Button::new(tr("取消"))
@@ -828,8 +828,6 @@ pub(super) fn composer(
         && !plan_active
         && references.reply.is_none()
         && references.mentions.is_none()
-        && s.queued_messages.as_ref().is_none_or(Vec::is_empty)
-        && s.queue_editor.is_none()
         && !composer_panel;
     let empty = s.composer.text.is_empty() && s.composer.preedit().is_none();
     let idle = only_words && empty;
@@ -1546,13 +1544,16 @@ pub(super) fn composer(
     {
         zone = zone.child(starters);
     }
+    // Queue rows sit above the editor. They change the surface shape, not the line layout.
+    let queue = queued_messages(s, k, narrow);
+    let single_row = compact && queue.is_none();
     let mut form = crate::theme::surface(
         col()
             .key("composer")
             .w_full()
             .min_w(0.0)
             .children(background_runs(s, k))
-            .children(queued_messages(s, k, narrow))
+            .children(queue)
             .children(plan_active.then(|| {
                 row()
                     .key("composer-plan-banner")
@@ -1640,7 +1641,7 @@ pub(super) fn composer(
         k,
         4,
     )
-    .radius(if compact {
+    .radius(if single_row {
         // Interpolate from the actual pill radius. The renderer clamps PILL
         // only after interpolation, which would round the entire expanded box.
         key.max(one_line) / 2.0 + INLINE_PAD

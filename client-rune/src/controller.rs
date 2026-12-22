@@ -433,12 +433,24 @@ impl AsyncJob {
                 let reply = api.and_then(|c| c.post_slow(&path, body, 60));
                 UiApply::state(move |s| apply_connector_widget_read(s, session, path, reply))
             })),
-            Action::ReadVaultItem { path, ticket } => Ok(Self::new(session, move |api| {
-                let reply = api.and_then(|c| c.get_slow(&path, 30));
-                UiApply::for_session(session, move |s| {
-                    crate::view::vault::detail_answered(s, &path, &ticket, reply)
+            Action::ReadVaultItem { path, ticket } => {
+                let fail_path = path.clone();
+                let fail_ticket = ticket.clone();
+                Ok(Self::new(session, move |api| {
+                    let reply = api.and_then(|c| c.get_slow(&path, 30));
+                    UiApply::for_session(session, move |s| {
+                        crate::view::vault::detail_answered(s, &path, &ticket, reply)
+                    })
                 })
-            })),
+                .with_fail(move |s, message| {
+                    crate::view::vault::detail_answered(
+                        s,
+                        &fail_path,
+                        &fail_ticket,
+                        Err(message.into()),
+                    )
+                }))
+            }
             Action::ReadGithubPreview(read) if crate::view::github_ci_read(&read.path) => {
                 Ok(Self::new(session, move |api| {
                     let reply = api.and_then(|c| c.get_slow(&read.path, 30));

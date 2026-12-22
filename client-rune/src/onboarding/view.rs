@@ -943,6 +943,8 @@ pub(super) fn choice_card(
 }
 
 fn vendor_form(s: &State, k: &Kit, width: f32, busy: bool, layer: &mut Vec<El>) -> El {
+    use crate::theme;
+    use crate::view::field::{field, field_error};
     use crate::view::{self, panels::provider_mark};
 
     const SELECT: &str = "onboarding-vendor";
@@ -964,7 +966,7 @@ fn vendor_form(s: &State, k: &Kit, width: f32, busy: bool, layer: &mut Vec<El>) 
     };
     let open = !busy && view::select_open(s, SELECT);
     if open {
-        let mut list = view::menu::Menu::new(width);
+        let mut list = view::menu::Menu::new(width).select_rows();
         let presets = o.presets.iter().filter_map(|preset| {
             let id = preset["id"].as_str()?;
             Some((Some(id), preset["name"].as_str().unwrap_or(id).to_owned()))
@@ -993,7 +995,7 @@ fn vendor_form(s: &State, k: &Kit, width: f32, busy: bool, layer: &mut Vec<El>) 
         }
         layer.extend(view::hung_menu(s, k, SELECT, &label, list, width));
     }
-    let field = view::select_trigger(
+    let trigger = view::select_trigger(
         k,
         row()
             .key("onboarding-vendor-trigger")
@@ -1010,7 +1012,7 @@ fn vendor_form(s: &State, k: &Kit, width: f32, busy: bool, layer: &mut Vec<El>) 
             )
             .child(
                 text(name)
-                    .font(crate::theme::font(k, 15.0, 500.0))
+                    .font(theme::font(k, 13.0, 400.0))
                     .color(k.c.text_base)
                     .grow(1.0)
                     .min_w(0.0)
@@ -1019,8 +1021,7 @@ fn vendor_form(s: &State, k: &Kit, width: f32, busy: bool, layer: &mut Vec<El>) 
         open,
         busy,
         |s| view::toggle_select(s, SELECT),
-    )
-    .h(48.0);
+    );
     let key_optional = active.is_some_and(crate::composition::models::is_key_optional_vendor);
     let ready = !busy && (active.is_some() || custom_allowed) && o.vendor_ready();
     let keys_page = active
@@ -1032,20 +1033,49 @@ fn vendor_form(s: &State, k: &Kit, width: f32, busy: bool, layer: &mut Vec<El>) 
             })
         })
         .map(str::to_owned);
+    let alert = |message: &str| field_error(k, message).key("onboarding-vendor-error");
+    let vendor_input = |key: &'static str,
+                        name: &str,
+                        value: &TextEdit,
+                        edit: fn(&mut Onboarding) -> &mut TextEdit,
+                        error: Option<&str>| {
+        let label = tr(name);
+        let input = TextInput::new(value)
+            .label(label.clone())
+            .width(None)
+            .height(32.0)
+            .invalid(error.is_some())
+            .disabled(busy)
+            .on_edit(move |s: &mut State| edit(&mut s.onboarding))
+            .on_change(|s: &mut State, _| s.onboarding.vendor_error = None)
+            .on_submit(view::panels::on_submit(ready, |s| {
+                s.onboarding.submit_vendor_key()
+            }))
+            .plain()
+            .build(k);
+        let state = theme::Field::new(value.focused)
+            .invalid(error.is_some())
+            .disabled(busy);
+        field(k, label, false, theme::well_state(k, input, state).key(key))
+            .children(error.map(alert))
+    };
     let mut form = col()
         .key("onboarding-vendor-form")
         .w_full()
         .gap(12.0)
-        .child(field);
+        .child(trigger);
     if active.is_none() {
-        form = form.child(input_with(
-            k,
+        let error = (o.vendor_error.is_none()
+            && !o.vendor_url.focused
+            && !o.vendor_url.text.trim().is_empty()
+            && crate::model::api_address(&o.vendor_url.text).is_none())
+        .then(|| tr("接口地址需以 https:// 开头，或使用本地 http://localhost"));
+        form = form.child(vendor_input(
             "onboarding-vendor-url",
-            &tr("API 地址"),
+            "API 地址",
             &o.vendor_url,
             |o| &mut o.vendor_url,
-            |field| field.on_change(|s: &mut State, _| s.onboarding.vendor_error = None),
-            when(ready, |s| s.onboarding.submit_vendor_key()),
+            error.as_deref(),
         ));
     }
     if key_optional {
@@ -1067,36 +1097,15 @@ fn vendor_form(s: &State, k: &Kit, width: f32, busy: bool, layer: &mut Vec<El>) 
                     .wrap_anywhere(),
             );
         }
+        form = form.children(o.vendor_error.as_deref().map(alert));
     } else {
-        form = form.child(input_with(
-            k,
+        form = form.child(vendor_input(
             "onboarding-vendor-key",
-            &tr("粘贴 API Key"),
+            "API Key",
             &o.vendor_key,
             |o| &mut o.vendor_key,
-            |field| field.on_change(|s: &mut State, _| s.onboarding.vendor_error = None),
-            when(ready, |s| s.onboarding.submit_vendor_key()),
+            o.vendor_error.as_deref(),
         ));
-    }
-    let error = o
-        .vendor_error
-        .as_deref()
-        .map(genmubot_client_core::i18n::t_server)
-        .or_else(|| {
-            (active.is_none()
-                && !o.vendor_url.focused
-                && !o.vendor_url.text.trim().is_empty()
-                && crate::model::api_address(&o.vendor_url.text).is_none())
-            .then(|| tr("接口地址需以 https:// 开头，或使用本地 http://localhost"))
-        });
-    if let Some(error) = error {
-        form = form.child(
-            text(error)
-                .key("onboarding-vendor-error")
-                .font(crate::theme::font(k, 13.0, 400.0))
-                .color(crate::theme::danger(k))
-                .wrap_anywhere(),
-        );
     }
     if let Some(url) = keys_page {
         form = form.child(row().w_full().child(external(
@@ -1484,7 +1493,10 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32
     let standard_width = (window_width * 0.34).clamp(400.0, 460.0).max(model_width);
     let look_width = (window_width * 0.44).clamp(440.0, 540.0);
     // Leave space for the swatches even on a narrow phone.
-    let padding = if compact_models || compact_form {
+    let padding = if compact_models && o.model_page == ModelPage::Api {
+        // Keep the focus halo inside the same safe margin as the other controls.
+        COMPACT_PADDING + crate::theme::RING
+    } else if compact_models || compact_form {
         COMPACT_PADDING
     } else if window_width < 360.0 && o.language_first {
         CARD_MARGIN

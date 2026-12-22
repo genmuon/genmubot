@@ -322,9 +322,8 @@ fn queue_reflows_in_place_only_after_a_confirmed_change_in_this_chat() {
             rt.frame(0.0);
             assert_eq!(rt.state.composer.text, "Draft");
             assert!(rt.presented("queue-rule-four").is_none());
-            // A short draft returns to its one-line layout when the last row
-            // leaves, keeping the bottom edge against the same margin.
-            assert!(rt.presented("composer-input").unwrap().0[3] < input[3]);
+            // A short draft stays on the same line as the last queue row leaves.
+            assert_eq!(rt.presented("composer-input").unwrap().0, input);
             assert!((bottom(&rt) - base).abs() < 1.0);
         }
     }

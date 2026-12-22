@@ -2366,6 +2366,7 @@ fn onboarding_vendor_menu_is_anchored_and_only_a_different_pick_clears_the_draft
         press(&mut rt, "onboarding-vendor-trigger");
         let [x, y, w, h] = rt.presented("onboarding-vendor-trigger").unwrap().0;
         let [mx, my, mw, mh] = rt.presented("onboarding-vendor-content").unwrap().0;
+        assert!((h - 32.0).abs() < 0.5, "{width}: trigger height {h}");
         assert!((mw - w).abs() <= 1.0, "{width}: field is {w}, menu is {mw}");
         assert!(mx >= 0.0 && mx + mw <= width + 0.5 && my >= 0.0 && my + mh <= height + 0.5);
         assert!(
@@ -2375,6 +2376,11 @@ fn onboarding_vendor_menu_is_anchored_and_only_a_different_pick_clears_the_draft
         assert!(rt.find("onboarding-vendor-scrim").is_some());
         for id in ["anthropic", "openai"] {
             assert!(rt.find(&format!("onboarding-vendor-mark-{id}")).is_some());
+            let row = rt
+                .presented(&format!("onboarding-vendor-preset-{id}"))
+                .unwrap()
+                .0;
+            assert!((row[3] - 32.0).abs() < 0.5, "{width}: {id} row {row:?}");
         }
         rt.pointer_down(2.0, 2.0);
         rt.pointer_up(2.0, 2.0);
@@ -2394,6 +2400,51 @@ fn onboarding_vendor_menu_is_anchored_and_only_a_different_pick_clears_the_draft
         assert!(rt.state.onboarding.vendor_key.text.is_empty());
         assert!(rt.state.onboarding.vendor_error.is_none());
         assert!(rt.state.onboarding.take_request().is_none());
+    }
+}
+
+#[test]
+fn custom_vendor_keeps_labels_and_places_errors_under_their_fields() {
+    for size in [(320.0, 640.0), (920.0, 740.0)] {
+        let mut onboarding = Onboarding::fixture("models-choice");
+        onboarding.open_model_page(ModelPage::Api);
+        onboarding.pick_vendor_preset(None);
+        onboarding.vendor_url = TextEdit::new("http://example.test/v1");
+        onboarding.vendor_key = TextEdit::new("synthetic-draft").secure();
+        let mut rt = state_runtime(
+            State {
+                fixture: true,
+                onboarding,
+                ..State::default()
+            },
+            size,
+        );
+        let label = |name: &str| {
+            let words = tr(name);
+            rt.elements()
+                .into_iter()
+                .rev()
+                .find(|e| e.text.as_deref() == Some(words.as_str()))
+                .unwrap_or_else(|| panic!("missing {name} label at {size:?}"))
+                .rect
+        };
+        let url = rt.presented("onboarding-vendor-url").unwrap().0;
+        let key = rt.presented("onboarding-vendor-key").unwrap().0;
+        let error = rt.presented("onboarding-vendor-error").unwrap().0;
+        for (label, input) in [(label("API 地址"), url), (label("API Key"), key)] {
+            assert!((input[3] - 32.0).abs() < 0.5);
+            assert!((input[1] - label[1] - label[3] - 4.0).abs() < 0.5);
+        }
+        assert!(error[1] >= url[1] + url[3] && error[1] + error[3] <= label("API Key")[1]);
+        assert!(!shown(&rt, "synthetic-draft"));
+        rt.update(|s, _| {
+            s.onboarding.vendor_url = TextEdit::new("https://example.test/v1");
+            s.onboarding.vendor_error = Some("API Key 无效".into());
+        });
+        redraw(&mut rt);
+        let key = rt.presented("onboarding-vendor-key").unwrap().0;
+        let error = rt.presented("onboarding-vendor-error").unwrap().0;
+        assert!(error[1] >= key[1] + key[3]);
     }
 }
 
