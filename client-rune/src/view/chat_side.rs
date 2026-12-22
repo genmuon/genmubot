@@ -197,9 +197,12 @@ pub(super) fn open(s: &mut State) {
 /// left it. A narrow window has no panel: it neither restores nor changes what is saved.
 pub(crate) fn remember(s: &mut State) -> bool {
     use crate::model::ChatSideTab;
+    // The widgets come after the settings. Whether the panel fits depends on those that are open.
+    let early = s.chat_side_restore && !s.bots_loaded && !s.snapshot_preview;
     if super::island_dock::window_width(s) <= 0.0
         || super::island_dock::narrow(s)
         || s.chat_side_drag.is_some()
+        || early
     {
         return false;
     }
