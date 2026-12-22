@@ -1595,6 +1595,121 @@ fn the_toolbar_aligns_with_the_open_side_panel() {
     }
 }
 
+/// On a computer the toolbar says which of a Bot's conversations is open, as a phone's header does,
+/// unless the picker right below it already says so.
+#[test]
+fn the_toolbar_names_the_open_conversation_of_a_bot_that_has_several() {
+    const NAME: &str = "chat-conversation";
+    let open = |width: f32, threads: usize, members: Value| {
+        open_rt((width, 860.0), |s| {
+            fixtures::chat_dev_corner(s);
+            s.developer = false;
+            let bot = s.selected.clone().unwrap();
+            s.bots.iter_mut().find(|b| b["id"] == bot).unwrap()["members"] = members;
+            s.threads = vec![json!({"id":"saved","title":"本周计划"}); threads];
+        })
+    };
+    assert!(open(1280.0, 0, Value::Null).no(NAME));
+    assert!(open(1280.0, 1, json!(["fixture-work"])).no(NAME));
+    assert!(open(390.0, 1, Value::Null).no(NAME));
+    let mut rt = open(1280.0, 1, Value::Null);
+    let ring = rect(&rt, conversation::CONTEXT_MENU);
+    let name = rect(&rt, NAME);
+    assert!(rt.has_text("主对话") && name[0] + name[2] <= ring[0]);
+    for tab in ["chat-side-tab-context", "chat-side-toggle"] {
+        rt.tap_key(NAME);
+        assert_eq!(rt.state.chat_side_tab, crate::model::ChatSideTab::Overview);
+        assert!(rt.state.chat_side && rt.has(conversation::THREAD_MENU) && rt.no(NAME));
+        assert_eq!(rect(&rt, conversation::CONTEXT_MENU), ring);
+        rt.tap_key(tab);
+        assert!(rt.no(conversation::THREAD_MENU) && rt.has(NAME));
+    }
+}
+
+/// What is typed is read by whoever reads the conversation: one the team reads says so, and a
+/// member's own, an admin's extra one and those of a Bot nobody else has do not.
+#[test]
+fn only_a_conversation_the_team_reads_says_so_beside_its_name() {
+    let member = |private: bool| json!({"role":"member","department":"","private":private});
+    let admin = |department: Value| json!({"role":"admin","department":department,"private":true,"main_thread":"main-1"});
+    let own = Some("u-kim-alpha");
+    for (team, thread, own, read) in [
+        (Value::Null, None, None, false),
+        (member(true), Some(":shared"), own, true),
+        (member(true), None, own, false),
+        (member(true), Some("u-kim-alpha-2"), own, false),
+        (member(false), None, None, true),
+        (admin(json!("")), None, None, true),
+        (admin(json!("")), Some("main-1"), None, true),
+        (admin(json!("")), Some("u-kim-alpha"), None, false),
+        (admin(json!("")), Some("extra"), None, false),
+        (admin(Value::Null), None, None, false),
+    ] {
+        let mut rt = open_rt((1180.0, 800.0), |s| {
+            s.bots[0]["team"] = team.clone();
+            s.threads = vec![json!({"id":"extra","title":"本周计划"})];
+            s.thread = thread.map(str::to_owned);
+            s.private_thread = own.map(str::to_owned);
+        });
+        assert_eq!(rt.has_text("团队可见"), read, "{team} {thread:?}");
+        // The picker takes over from the toolbar.
+        rt.tap_key("chat-conversation");
+        assert!(rt.no("chat-conversation") && rt.has(conversation::THREAD_MENU));
+        assert_eq!(rt.has_text("团队可见"), read, "{team} {thread:?}");
+    }
+}
+
+/// The name takes the room the rest of the toolbar leaves it, then goes; the ring, the keys and
+/// the panel's edges stay where they are. That the team reads it is never cut: the chips go first.
+#[test]
+fn the_conversation_s_name_gives_way_before_anything_else_in_the_toolbar() {
+    const NAME: &str = "chat-conversation";
+    let open = |thread: Option<&str>, threads: usize, team: Value, side: f32| {
+        open_rt((1600.0, 900.0), |s| {
+            fixtures::chat_dev_corner(s);
+            let bot = s.selected.clone().unwrap();
+            s.bots.iter_mut().find(|b| b["id"] == bot).unwrap()["team"] = team;
+            let context = s.panel_cache[&crate::view::dev_context_path(&bot, None)].clone();
+            s.put(crate::view::dev_context_path(&bot, thread), context);
+            s.thread = thread.map(str::to_owned);
+            s.threads = vec![json!({"id":"saved","title":"本周计划".repeat(40)}); threads];
+            s.chat_side = side > 0.0;
+            s.chat_side_tab = crate::model::ChatSideTab::Context;
+            s.chat_side_width = side;
+        })
+    };
+    let plain = open(None, 0, Value::Null, 0.0);
+    let ring = rect(&plain, conversation::CONTEXT_MENU);
+    let rest = rect(&plain, "chat-tools")[2];
+    let beside = |thread: Option<&str>, team: Value, room: f32| {
+        let rt = open(thread, 1, team, rest + room);
+        let (tools, side) = (rect(&rt, "chat-tools"), rect(&rt, "chat-side"));
+        assert!((tools[0] - side[0]).abs() < 1.0, "{tools:?} over {side:?}");
+        assert!((tools[2] - side[2]).abs() < 1.0, "{tools:?} over {side:?}");
+        assert_eq!(rect(&rt, conversation::CONTEXT_MENU), ring);
+        rt
+    };
+    let named = |room: f32| {
+        let rt = beside(Some("saved"), Value::Null, room);
+        assert!(rt.has("dev-capsule-repo") && rt.has("dev-capsule-pull"));
+        rt.has(NAME).then(|| rect(&rt, NAME)[2])
+    };
+    assert_eq!(named(30.0), None);
+    let (cut, whole) = (named(120.0).unwrap(), named(320.0).unwrap());
+    assert!(cut > 60.0 && cut < 120.0, "{cut}");
+    assert_eq!(whole, 160.0 + 16.0);
+
+    let shared = json!({"role":"admin","department":""});
+    let (tight, wide) = (
+        beside(None, shared.clone(), 30.0),
+        beside(None, shared, 320.0),
+    );
+    tight.hidden(&["dev-capsule-repo", "dev-capsule-pull"]);
+    wide.shown(&["dev-capsule-repo", "dev-capsule-pull"]);
+    let hint = |rt: &Runtime<State>| el_text_rect(&rt.elements(), "团队可见")[2];
+    assert_eq!(hint(&tight), hint(&wide));
+}
+
 /// On Windows the toolbar sits under the caption keys, right-aligned as on
 /// a Mac, where the side panel starts.
 #[test]

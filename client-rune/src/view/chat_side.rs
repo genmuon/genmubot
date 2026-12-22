@@ -147,6 +147,11 @@ pub(super) fn fits_beside_chat(window: f32, dock: f32, side: f32) -> bool {
     window - dock - side - 30. >= super::island_dock::CHAT_WIDTH
 }
 
+/// Overview is open, whose picker names the conversation and counts what waits in the others.
+pub(super) fn on_overview(s: &State) -> bool {
+    s.chat_side && s.chat_side_tab == crate::model::ChatSideTab::Overview
+}
+
 pub(super) fn open(s: &mut State) {
     open_tab(s, s.chat_side_tab);
 }

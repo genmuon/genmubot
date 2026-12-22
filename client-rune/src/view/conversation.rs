@@ -76,6 +76,16 @@ fn toolbar(pills: Vec<El>, thread: Vec<El>, keys: Vec<El>, k: &Kit) -> Option<El
     Some(strip)
 }
 
+/// The width these take in the toolbar, each with the gap beside it.
+fn span(tools: &[El]) -> f32 {
+    let natural = |tool| {
+        rune::el::layout::intrinsic_width_with(tool, &mut |words, spans, face| {
+            rune::text::measure(words, spans, face, None).0
+        })
+    };
+    tools.iter().map(|tool| natural(tool) + 2.0).sum()
+}
+
 fn virtual_browser_pill(s: &State, k: &Kit, bot_id: &str, narrow: bool) -> Option<El> {
     if !s.virtual_browser_active() {
         return None;
@@ -235,7 +245,11 @@ fn chat_tools(
             s.motion.mark_mounted_anchor("chat-side-toggle");
         }
         // The drawer and Overview's picker show it themselves.
-        let picker = open && (list_only || s.chat_side_tab == crate::model::ChatSideTab::Overview);
+        let picker = if list_only {
+            open
+        } else {
+            super::chat_side::on_overview(s)
+        };
         if !picker && let Some(badge) = super::sidebar::approval_badge(pending, k) {
             keys.push(badge.key("thread-pending-badge"));
         }
@@ -300,7 +314,7 @@ fn chat_tools(
             .expanded(s.panel.as_deref() == Some(MORE_MENU)),
         );
     }
-    let (pills, ring) = if room {
+    let (mut pills, ring) = if room {
         (room_header_pills(s, k, bot, narrow, spare), None)
     } else {
         dev_context_pills(
@@ -313,7 +327,24 @@ fn chat_tools(
             spare >= PILLS_ROOM,
         )
     };
-    let tools = toolbar(pills, Vec::from_iter(ring), keys, k);
+    let mut thread = Vec::from_iter(ring);
+    if !narrow
+        && !room
+        && let Some(bot) = bot
+    {
+        // No wider than the panel under it, or than the chat while that is closed.
+        let limit = if s.chat_side {
+            spare.min(super::chat_side::width(s))
+        } else {
+            spare
+        };
+        // 16: the strip's padding, its gap and the hairline.
+        let left = limit - 16.0 - span(&thread) - span(&keys);
+        if let Some(name) = open_conversation(s, k, bot, &title, &mut pills, left) {
+            thread.insert(0, name);
+        }
+    }
+    let tools = toolbar(pills, thread, keys, k);
     if !narrow && !collaborating {
         return tools;
     }
