@@ -83,6 +83,8 @@ pub(crate) struct DockState {
     usage_wheel: f32,
     pub(crate) glance: glance::Glance,
     visits: HashMap<String, u32>,
+    /// The panes that just made room for another one, while their bookmarks light up.
+    gave_way: Option<(Vec<String>, std::time::Instant)>,
     pub(crate) windows: BTreeMap<String, windows::WidgetWindow>,
     restore_pending: bool,
     /// The native window to expand on the next UI update when navigation has no Tx.
@@ -831,6 +833,7 @@ pub(super) fn drop_unknown_replies(s: &mut State) {
 }
 
 fn reveal(s: &mut State, id: &str) {
+    let mut gone = shown_ids(s);
     let hidden = !is_shown(s, id);
     let dock = &mut s.island_dock;
     let space = dock.space.get();
@@ -844,6 +847,12 @@ fn reveal(s: &mut State, id: &str) {
         drop_unknown_replies(s);
     }
     s.island_dock.layout.show(id, space);
+    let shown = shown_ids(s);
+    gone.retain(|open| !shown.contains(open));
+    if !space.narrow && !gone.is_empty() {
+        let until = std::time::Instant::now() + Duration::from_secs(2);
+        s.island_dock.gave_way = Some((gone, until));
+    }
 }
 
 pub(crate) fn open_mail(s: &mut State, id: &str) {
@@ -2037,6 +2046,31 @@ fn usage_scroll(key: El) -> El {
     })
 }
 
+/// Light up the bookmark of a pane that made room for another, once, so that the eye finds it.
+fn gave_way(s: &State, k: &Kit, id: &str) -> Option<El> {
+    const FADE: &[rune::Beat] = &[rune::Beat::new(0.0), rune::Beat::new(0.9).opacity(0.0)];
+    let (panes, until) = s.island_dock.gave_way.as_ref()?;
+    // Past its time the light must not return when the rail is built again.
+    if s.motion.reduced_motion() || std::time::Instant::now() >= *until {
+        return None;
+    }
+    let slot = return_key(s, id);
+    panes
+        .iter()
+        .any(|pane| return_key(s, pane) == slot)
+        .then(|| {
+            el().key("gave-way")
+                .absolute(0.0, 0.0)
+                .size(RAIL, STEP)
+                .radius(crate::theme::radius::MD)
+                .fill(k.c.bg_accent.alpha(0.3))
+                .paint_order(-1)
+                .inert()
+                .a11y_hidden()
+                .sequence(rune::Sequence::new(FADE))
+        })
+}
+
 /// Built-in bookmarks retain drag and keyboard support beside the account shortcuts.
 pub(super) fn bookmark_button(s: &State, k: &Kit, key: El, id: &str) -> El {
     let open = id.to_owned();
@@ -2059,6 +2093,7 @@ pub(super) fn bookmark_button(s: &State, k: &Kit, key: El, id: &str) -> El {
     if narrow(s) {
         return key;
     }
+    key = key.children(gave_way(s, k, id));
     // The wrapper shares the button's hit area as its caption grows. Rune
     // cancels this dwell on exit, including a sweep across adjacent icons.
     let slot = |key| {
@@ -3758,6 +3793,52 @@ mod tests {
         }
         minimize(&mut s, "two");
         assert_eq!(columns(&s), vec![vec![BOT]]);
+    }
+
+    #[test]
+    fn a_pane_that_makes_room_for_another_lights_up_its_bookmark_once() {
+        for (size, open, gone) in [
+            // The second column holds a single pane.
+            ((1180.0, 500.0), ["one", "two"], "island-bookmark-one"),
+            // Stacked bookmarks share the one that shows.
+            ((1180.0, 500.0), ["post", "one"], "island-bookmark-pinned"),
+            // The widget covers the list.
+            ((880.0, 700.0), [BOT, "one"], "sidebar-restore"),
+        ] {
+            for reduced in [false, true] {
+                let mut s = workbench();
+                s.fixture = true;
+                s.islands
+                    .push(json!({"id":"post","name":"Post","kind":"mail"}));
+                glance::toggle_stack(&mut s, "post");
+                let mut rt = Runtime::new(s, crate::view::view, size, Env::new(false, 1.0));
+                rt.set_system_reduced_motion(reduced);
+                rt.frame(0.0);
+                let lit = |rt: &Runtime<State>| {
+                    let mut lit = rt.elements();
+                    lit.retain(|e| e.key.as_deref() == Some("gave-way"));
+                    assert!(lit.len() < 2);
+                    lit.pop().map(|e| {
+                        assert!(e.path.contains(gone), "{}", e.path);
+                        rt.presented("gave-way").unwrap().1
+                    })
+                };
+                rt.update(|s, _| show(s, open[0]));
+                rt.frame(0.0);
+                assert_eq!(lit(&rt), None);
+                rt.update(|s, _| show(s, open[1]));
+                rt.frame(0.0);
+                rt.frame(0.1);
+                assert_eq!(lit(&rt).is_some_and(|opacity| opacity > 0.5), !reduced);
+                rt.frame(0.9);
+                assert!(lit(&rt).is_none_or(|opacity| opacity == 0.0));
+                // A pane put away by hand needs no hint.
+                rt.update(|s, _| minimize(s, open[1]));
+                rt.frame(0.0);
+                rt.frame(0.1);
+                assert!(lit(&rt).is_none_or(|opacity| opacity == 0.0));
+            }
+        }
     }
 
     #[test]
