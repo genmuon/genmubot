@@ -1594,7 +1594,7 @@ pub(super) fn thread_drawer(s: &State, k: &Kit, list: El) -> El {
         )
         .child(round_icon_button(
             "chat-side-close",
-            tr("收起这段对话"),
+            tr("关闭"),
             &icons::X,
             32.0,
             k,
@@ -1643,22 +1643,16 @@ pub(super) fn panel(s: &State, k: &Kit, room: f32) -> El {
             }
         }
     };
-    let title_el = if title.is_empty() {
-        el().key("chat-side-title")
-            .min_w(0.0)
-            .grow(1.0)
-            .a11y_hidden()
-    } else {
-        text(title)
-            .key("chat-side-title")
-            .role("heading")
-            .font(font(k, 13.0, 600.0))
-            .color(k.c.text_base)
-            .max_lines(1)
-            .truncate()
-            .min_w(0.0)
-            .grow(1.0)
-    };
+    let headed = show_tabs || !title.is_empty();
+    let title_el = text(title)
+        .key("chat-side-title")
+        .role("heading")
+        .font(font(k, 13.0, 600.0))
+        .color(k.c.text_base)
+        .max_lines(1)
+        .truncate()
+        .min_w(0.0)
+        .grow(1.0);
     // The highlighted top-right toggle directly above the panel owns collapsing it on desktop.
     let header = row()
         .instant_changes()
@@ -1689,7 +1683,7 @@ pub(super) fn panel(s: &State, k: &Kit, room: f32) -> El {
         .min_h(0.0)
         .padding(PANEL_PAD)
         .gap(6.0)
-        .child(header);
+        .children(headed.then_some(header));
     let pulled = height(s, room);
     // A shell or a page takes the room the window has, unless the panel was pulled shorter.
     let fill = |inner: El| match pulled {

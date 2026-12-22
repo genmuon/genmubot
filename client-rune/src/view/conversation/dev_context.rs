@@ -547,14 +547,19 @@ pub(super) fn dev_context_pills(
         };
         s.motion.mark_mounted_anchor(CONTEXT_MENU);
         let mut chip = capsule_chip(k, CONTEXT_MENU, Some(used.clone()))
-            .help(format!(
-                "{used}\n{}",
-                tr(if side {
-                    "查看上下文详情"
-                } else {
-                    "压缩上下文"
-                })
-            ))
+            // The open tab says it all, and the tooltip would cover its title.
+            .help(if side && expanded {
+                String::new()
+            } else {
+                format!(
+                    "{used}\n{}",
+                    tr(if side {
+                        "查看上下文详情"
+                    } else {
+                        "压缩上下文"
+                    })
+                )
+            })
             .expanded(expanded)
             .on_press(move |s: &mut State| {
                 if side {

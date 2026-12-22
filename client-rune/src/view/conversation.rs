@@ -257,15 +257,19 @@ fn chat_tools(
             "近期交互"
         } else if list_only {
             "切换对话"
-        } else if open {
-            "收起这段对话"
         } else {
             "这段对话"
         });
+        // Under the pointer that opened it, a tooltip would cover the panel's title.
+        let help = if open {
+            String::new()
+        } else {
+            format!("{label} · {context} · {title}")
+        };
         keys.push(
             super::icon_key::round_icon_key(
                 "chat-side-toggle",
-                label.clone(),
+                label,
                 &icons::PANEL_RIGHT,
                 key_size,
                 k,
@@ -285,7 +289,7 @@ fn chat_tools(
             )
             .expanded(open)
             .a11y_value(format!("{context} · {title}"))
-            .help(format!("{label} · {context} · {title}")),
+            .help(help),
         );
     }
     if collaborating

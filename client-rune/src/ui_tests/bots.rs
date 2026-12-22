@@ -1579,6 +1579,41 @@ fn the_context_ring_stays_under_the_pointer_when_its_tab_opens() {
     }
 }
 
+/// A tooltip would cover the title of the panel its control just opened. The control keeps its
+/// name: whether the panel is open is said by its state.
+#[test]
+fn a_control_that_opens_the_side_panel_has_no_tooltip_while_it_shows() {
+    let mut rt = open_rt((1280.0, 860.0), fixtures::chat_dev_corner);
+    for key in ["chat-side-toggle", conversation::CONTEXT_MENU] {
+        let control = |rt: &Runtime<State>| {
+            let shown = rt.elements();
+            let control = shown.into_iter().find(|e| e.key.as_deref() == Some(key));
+            control.map(|e| (e.label, e.help)).unwrap()
+        };
+        let (name, help) = control(&rt);
+        assert!(help.is_some(), "{key}");
+        rt.tap_key(key);
+        assert!(rt.state.chat_side);
+        assert_eq!(control(&rt), (name.clone(), None), "{key}");
+        rt.tap_key(key);
+        assert!(!rt.state.chat_side);
+        assert_eq!(control(&rt), (name, help), "{key}");
+    }
+}
+
+/// The first row of the side panel holds its title and tabs. With neither, the Bot comes first.
+#[test]
+fn the_side_panel_draws_no_empty_row_above_the_bot() {
+    let top = |rt: &Runtime<State>| rect(rt, "bot-side-home")[1] - rect(rt, "chat-side")[1];
+    let mut plain = runtime(state(), (1180.0, 800.0));
+    plain.tap_key("chat-side-toggle");
+    plain.hidden(&["chat-side-title", "chat-side-tabs"]);
+    let mut tabbed = open_rt((1280.0, 860.0), fixtures::chat_dev_corner);
+    tabbed.tap_key("chat-side-toggle");
+    tabbed.shown(&["chat-side-title", "chat-side-tabs"]);
+    assert!(top(&plain) + 28.0 <= top(&tabbed));
+}
+
 /// With the side panel open, the corner island is as wide as the panel and
 /// their edges line up.
 #[test]
