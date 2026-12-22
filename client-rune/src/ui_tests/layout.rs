@@ -1551,6 +1551,25 @@ fn increased_contrast_leaves_no_control_ruled_in_the_accent_itself() {
     }
 }
 
+/// Both mix their own faint ink, which the palette cannot reach.
+#[test]
+fn increased_contrast_draws_empty_stars_and_the_scroll_thumb_in_full() {
+    let mut s = State::default();
+    fixtures::mail_inbox(&mut s);
+    let mut rt = runtime(s, (1180.0, 800.0));
+    rt.set_system_increased_contrast(true);
+    settle_rt(&mut rt);
+    let line = crate::theme::for_state(&rt.state).c.border_base;
+    let elements = rt.elements();
+    let part = |found: fn(&rune::ElementInfo) -> bool| elements.iter().find(|e| found(e)).unwrap();
+    let star = part(|e| e.path.contains("/mail-star-0/") && e.text_color.is_some());
+    assert_eq!(star.text_color, Some(line));
+    assert_eq!(
+        part(|e| e.path.ends_with("/scroll-bar/thumb-slot/thumb")).fill,
+        line
+    );
+}
+
 #[test]
 fn a_long_conversation_name_stays_inside_the_heading_and_picker() {
     let title = "公司资料挂载验收：请实际执行只读挂载并汇报结果";

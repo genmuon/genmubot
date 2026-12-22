@@ -3004,7 +3004,8 @@ fn star_button(s: &View<'_>, k: &Kit, key: String, id: String, flagged: bool, bl
     let glyph = if flagged {
         rune::icon(&super::icons::STAR, 14.0).color(star_color(k))
     } else {
-        rune::icon(&super::icons::STAR_EDGE, 14.0).color(k.c.text_muted.alpha(0.55))
+        let ink = crate::theme::control_line(k, k.c.text_muted.alpha(0.55));
+        rune::icon(&super::icons::STAR_EDGE, 14.0).color(ink)
     };
     let button = el()
         .key(key)

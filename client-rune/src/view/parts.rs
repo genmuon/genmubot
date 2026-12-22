@@ -813,8 +813,8 @@ pub fn bare_scrollbars_xy(k: &Kit, viewport: El) -> El {
 
 pub(super) fn bare_style(k: &Kit) -> rune_kit::ScrollBarStyle {
     rune_kit::ScrollBarStyle::from_kit(k)
-        .thumb(k.c.text_muted.alpha(0.28))
-        .thumb_hover(k.c.bg_accent)
+        .thumb(crate::theme::control_line(k, k.c.text_muted.alpha(0.28)))
+        .thumb_hover(crate::theme::accent_line(k, k.c.bg_accent))
         .width(4.0)
         .hover_width(4.0)
 }
