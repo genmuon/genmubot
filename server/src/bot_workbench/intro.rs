@@ -389,8 +389,11 @@ mod tests {
             ],
         )
         .unwrap();
-        c.execute("DELETE FROM events WHERE task_id=?1", [empty])
-            .unwrap();
+        c.execute(
+            "UPDATE events SET data='{}' WHERE task_id=?1 AND kind='output'",
+            [empty],
+        )
+        .unwrap();
         let input = source(&a, &c, "b", None, None).unwrap();
         assert_eq!(input.excerpts, ["Review the layout", "Translate the guide"]);
         assert!(!input.prompt().contains("Completed the requested review."));
