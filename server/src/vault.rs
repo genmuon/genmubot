@@ -195,10 +195,18 @@ pub fn vault_tokens<'a>(values: impl Iterator<Item = &'a str>) -> Vec<String> {
         add(&mut tokens, value);
         if value.starts_with('{') {
             if let Ok(fields) = serde_json::from_str::<Fields>(value) {
+                // Only mail files carry a protocol identifying their public
+                // connection settings. Custom fields remain private by default.
+                let mail = fields.get("protocol").and_then(|protocol| {
+                    Template::ALL
+                        .into_iter()
+                        .find(|t| t.protocol() == Some(protocol.as_str()))
+                });
                 for (key, field) in fields {
-                    // Staged JSON no longer has the template tag. A custom
-                    // field can have any name, including a familiar one.
-                    if key != "protocol" && key != "_genmubot" {
+                    let public_setting = mail.is_some_and(|t| {
+                        t.fields().iter().any(|(name, _)| *name == key) && !t.sensitive(&key)
+                    });
+                    if key != "protocol" && key != "_genmubot" && !public_setting {
                         add(&mut tokens, &field);
                         if let Ok(encoded) = serde_json::to_string(&field) {
                             if let Some(escaped) =
@@ -2330,6 +2338,22 @@ mod tests {
                 .is_err());
             assert!(vault.item(template, ID) == Some(&before));
         }
+    }
+
+    #[test]
+    fn mail_settings_stay_readable_while_extra_fields_are_redacted() {
+        let file = json!({"protocol":"imap","address":"owner@example.invalid",
+            "in_port":"993","password":"fixture-private","OpenID":"fixture-id"})
+        .to_string();
+        let tokens = vault_tokens(std::iter::once(file.as_str()));
+        assert_eq!(
+            tokens,
+            [file, "fixture-private".into(), "fixture-id".into()]
+        );
+        let custom = json!({"address":"fixture-hidden"}).to_string();
+        assert!(vault_tokens(std::iter::once(custom.as_str()))
+            .iter()
+            .any(|s| s == "fixture-hidden"));
     }
 
     #[test]
