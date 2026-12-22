@@ -235,7 +235,23 @@ impl Route {
             return false;
         }
         let sessions = match self {
-            Self::Cli => return !api_session,
+            Self::Cli => {
+                if api_session {
+                    return false;
+                }
+                if launch.provider == "antigravity" {
+                    if let Some(ScopedDesktopProfile::Machine { profile, .. }) =
+                        launch.scoped_desktop_profile
+                    {
+                        return profile
+                            .home
+                            .join(".gemini/antigravity-cli/brain")
+                            .join(id)
+                            .is_dir();
+                    }
+                }
+                return true;
+            }
             Self::Api(_) if !api_session => return false,
             // The sandbox mounts its own persistent directories on launch.
             Self::Api(_) | Self::Gemini if launch.run.is_some() => return true,

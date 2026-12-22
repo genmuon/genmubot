@@ -1782,8 +1782,10 @@ pub fn answer_in_chat(
         [] => Ok(ChatQuestion::None),
         [(id, task)] => {
             let secret: bool = c.query_row(
-                "SELECT json_type(request,'$.body.questions[0].secret') IS 'text'
-                 FROM connector_actions WHERE id=?1",
+                "SELECT EXISTS(
+                     SELECT 1 FROM json_each(request,'$.body.questions')
+                     WHERE json_type(value,'$.secret') IS 'text'
+                 ) FROM connector_actions WHERE id=?1",
                 [id],
                 |row| row.get(0),
             )?;
@@ -1977,9 +1979,12 @@ pub struct Change {
 pub struct Answer {
     payload_hash: String,
     text: String,
-    /// The value entered in a secure question. It only goes to the vault.
+    /// The value entered in a single-field secure question. It only goes to the vault.
     #[serde(default)]
     secret: Option<String>,
+    /// The values entered in a multi-field secure question, ordered like `questions`.
+    #[serde(default)]
+    secrets: Option<Vec<String>>,
     #[serde(default)]
     skip: bool,
 }

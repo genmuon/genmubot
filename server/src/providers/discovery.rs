@@ -289,12 +289,15 @@ pub async fn machine_subscription(a: &App, provider: &str) -> MachineSubscriptio
         }
         (signed_in && store.is_some(), store)
     } else if provider == "antigravity" {
-        (
+        let ready = if a.desktop_primary.is_some() {
+            !cached_antigravity_models(a).await.is_empty()
+        } else {
+            let _one = a.probes.antigravity.lock().await;
             !list_cli_models(machine_command(a, "agy"), 15, parse_antigravity)
                 .await
-                .is_empty(),
-            None,
-        )
+                .is_empty()
+        };
+        (ready, None)
     } else {
         let status = desktop_login(a, "claude").await;
         (status.status(provider, true) == Some(true), None)
@@ -828,6 +831,14 @@ pub async fn antigravity_models(a: &crate::App) -> Vec<Value> {
     list_cli_models(command, 15, parse_antigravity).await
 }
 
+pub(crate) async fn cached_antigravity_models(a: &crate::App) -> Vec<Value> {
+    let p = &*a.probes;
+    let modified = crate::cli_setup::antigravity_login_time(a);
+    p.heard.lock().unwrap().check_antigravity(modified);
+    let _one = p.antigravity.lock().await;
+    remembered(p, "antigravity", antigravity_models(a)).await
+}
+
 /// A CLI can print a partial list before it fails. Never advertise those models.
 async fn list_cli_models(
     mut command: Command,
@@ -1252,7 +1263,7 @@ pub async fn signed_in(a: &App, provider: &str) -> Option<bool> {
                 .map(|status| status.success())
         }
         // A fresh model list is a readiness signal only; API-key or ADC profiles need no OAuth.
-        "antigravity" => (!antigravity_models(a).await.is_empty()).then_some(true),
+        "antigravity" => (!cached_antigravity_models(a).await.is_empty()).then_some(true),
         #[cfg(windows)]
         "opencode" => Some(
             !remembered(p, "opencode", opencode_models(a))

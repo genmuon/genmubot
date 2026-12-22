@@ -940,6 +940,7 @@ pub enum Action {
         payload_hash: String,
         answer: String,
         secret: Option<String>,
+        secrets: Option<Vec<String>>,
         skip: bool,
         /// A secure reply is bound to the Bot shown on the card.
         bot: Option<String>,
@@ -1918,6 +1919,14 @@ pub(crate) fn max_message_entry_id(messages: &[Value]) -> Option<i64> {
     messages.iter().filter_map(last_message_entry_id).max()
 }
 
+pub(crate) fn secret_edit_key(id: &str, hash: &str, count: usize, index: usize) -> String {
+    if count <= 1 {
+        format!("secret-{id}-{hash}")
+    } else {
+        format!("secret-{id}-{hash}-{index}")
+    }
+}
+
 impl State {
     pub(crate) const MAX_LAST_READ_ENTRIES: usize = 256;
     pub(crate) const MAX_COLLAPSED_CODE: usize = 256;
@@ -2121,19 +2130,26 @@ impl State {
                 .iter()
                 .filter(|message| message["role"] == "question")
                 .map(|message| &message["action"])
-                .filter(|action| {
-                    action["status"] == "pending"
-                        && action["request"]["body"]["questions"]
-                            .as_array()
-                            .and_then(|questions| questions.first())
-                            .is_some_and(|question| question["secret"] == true)
-                })
-                .filter_map(|action| {
-                    Some(format!(
-                        "secret-{}-{}",
-                        action["id"].as_str()?,
-                        action["payload_hash"].as_str()?
-                    ))
+                .filter(|action| action["status"] == "pending")
+                .flat_map(|action| {
+                    let Some(id) = action["id"].as_str() else {
+                        return Vec::new();
+                    };
+                    let Some(hash) = action["payload_hash"].as_str() else {
+                        return Vec::new();
+                    };
+                    let count = action["request"]["body"]["questions"]
+                        .as_array()
+                        .map(|questions| {
+                            questions
+                                .iter()
+                                .filter(|question| question["secret"] == true)
+                                .count()
+                        })
+                        .unwrap_or(0);
+                    (0..count)
+                        .map(|index| secret_edit_key(id, hash, count, index))
+                        .collect()
                 })
                 .collect();
             self.edits

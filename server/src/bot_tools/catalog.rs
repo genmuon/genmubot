@@ -68,9 +68,9 @@ fn ask_user_tool() -> Value {
     });
     let ask_user = "向用户弹出选择或输入框提问（问题合并为一次调用，勿用纯文本提问或让用户贴密钥）。对没有批准卡片的发送、发布、删除或付款先用它确认；有批准卡的写操作直接提交，不要先用它再问一遍。";
     let secret_desc = if cfg!(windows) {
-        "密钥变量名（如 WEATHER_API_KEY，PowerShell 按环境变量读取）；单独提问且 options 传 []，值不进对话。"
+        "密钥变量名（如 WEATHER_API_KEY，PowerShell 按环境变量读取）；需多个密钥时放在同一次调用的 questions 中一并索取（勿与普通问题混用），options 传 []，值不进对话。"
     } else {
-        "密钥变量名（如 WEATHER_API_KEY）；单独提问且 options 传 []，值不进对话。"
+        "密钥变量名（如 WEATHER_API_KEY）；需多个密钥时放在同一次调用的 questions 中一并索取（勿与普通问题混用），options 传 []，值不进对话。"
     };
     question["secret"] = json!({"type":"string","description":secret_desc});
     question["command"] = json!({"type":"string","description":"需用户本机终端执行的命令；单独提问且 options 传 []，勿与 secret 同用。"});

@@ -696,6 +696,104 @@ fn question_snapshots_anchor_once_hide_post_question_prose_and_never_return_secr
 }
 
 #[test]
+fn pre_question_report_and_card_stay_visible_when_connector_action_races_ahead_of_stdout() {
+    let action = json!({
+        "id": "q-ads",
+        "task_id": "t",
+        "connector": "question",
+        "status": "pending",
+        "payload_hash": "ads-hash",
+        "request": {
+            "method": "ASK",
+            "path": "/",
+            "body": {
+                "questions": [{
+                    "question": "接下来优先推进哪项调整？",
+                    "options": ["调整 iOS tCPA", "清理观察组"],
+                    "multiple": false
+                }]
+            }
+        }
+    });
+    let report = "## 雪松 Google Ads 报告\n\n```genmubot-card\n{\"t\":\"card\",\"p\":{\"title\":\"雪松投放总览\"},\"c\":[]}\n```";
+    // Reproduces post-`drop_deltas` remote batch ordering: `connector_action(question)` received
+    // event id 2 over HTTP before `Retell::close()` flushed `agy-2` (id 3) and `agy-tool` (id 4).
+    let entries = vec![
+        assistant(1, "t", "我先查近两个月的系列投放表现。"),
+        event(
+            2,
+            "t",
+            "connector_action",
+            json!({"action_id": "q-ads", "connector": "question"}),
+        ),
+        event(
+            3,
+            "t",
+            "output",
+            json!({"type": "assistant", "message": {"id": "agy-2", "content": [{"type": "text", "text": report}]}}),
+        ),
+        event(
+            4,
+            "t",
+            "output",
+            json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "agy-tool-94", "name": "call_mcp_tool", "input": {"ServerName": "genmubot", "ToolName": "ask_user"}}]}}),
+        ),
+        event(
+            5,
+            "t",
+            "output",
+            json!({"type": "assistant", "message": {"id": "agy-3", "content": [{"type": "text", "text": "收到。"}]}}),
+        ),
+        action.clone(),
+    ];
+    let rows = dialogue(&entries);
+    let combined = serde_json::to_string(&rows).unwrap();
+    assert!(combined.contains("我先查近两个月的系列投放表现。"));
+    assert!(combined.contains("雪松 Google Ads 报告"));
+    assert!(combined.contains("genmubot-card"));
+    assert!(!combined.contains("收到。"));
+    assert!(rows.iter().any(|row| row["role"] == "question"));
+
+    // Claude / API-bridge single `assistant` frame carrying both text and `mcp__genmubot__ask_user`.
+    let claude_entries = vec![
+        event(
+            10,
+            "t2",
+            "connector_action",
+            json!({"action_id": "q-ads-2", "connector": "question"}),
+        ),
+        event(
+            11,
+            "t2",
+            "output",
+            json!({
+                "type": "assistant",
+                "message": {
+                    "id": "msg-1",
+                    "content": [
+                        {"type": "text", "text": "核心结论：总花费 $25,110。"},
+                        {"type": "tool_use", "id": "tu-1", "name": "mcp__genmubot__ask_user", "input": {}}
+                    ]
+                }
+            }),
+        ),
+        assistant(12, "t2", "选项已发给你"),
+        json!({
+            "id": "q-ads-2",
+            "task_id": "t2",
+            "connector": "question",
+            "status": "pending",
+            "payload_hash": "ads-hash-2",
+            "request": {"method": "ASK", "path": "/", "body": {"questions": [{"question": "下一步？", "options": ["A", "B"]}]}}
+        }),
+    ];
+    let claude_rows = dialogue(&claude_entries);
+    let claude_text = serde_json::to_string(&claude_rows).unwrap();
+    assert!(claude_text.contains("核心结论：总花费 $25,110。"));
+    assert!(!claude_text.contains("选项已发给你"));
+}
+
+#[test]
 fn terminal_handoff_question_preserves_command_and_cwd() {
     let action = json!({
         "id": "a-term",

@@ -213,6 +213,88 @@ pub fn last_reply(c: &Connection, task: &str, provider: &str) -> rusqlite::Resul
     }
     Ok(None)
 }
+
+fn is_ask_user_call(name: &str, input: &Value) -> bool {
+    name == "ask_user"
+        || name.ends_with("__ask_user")
+        || (name == "call_mcp_tool"
+            && input["ToolName"]
+                .as_str()
+                .is_some_and(|tool| tool == "ask_user" || tool.ends_with("__ask_user")))
+}
+
+/// Preserves pre-`ask_user` deliverables across engines whose final `result` event only contains a
+/// short closing line emitted after `ask_user` returned.
+fn handoff_reply(c: &Connection, task: &str, provider: &str) -> rusqlite::Result<Option<String>> {
+    let mut q = c.prepare_cached(
+        "SELECT data FROM events WHERE task_id=?1 AND kind='output'
+         AND json_extract(data,'$.type') IN ('assistant','item.started','item.updated','item.completed','fallback')
+         ORDER BY id ASC",
+    )?;
+    let mut rows = q.query([task])?;
+    let mut pre_ask = Vec::<String>::new();
+    let mut saw_ask = false;
+    while let Some(row) = rows.next()? {
+        let Ok(v) = serde_json::from_str::<Value>(row.get_ref(0)?.as_str()?) else {
+            continue;
+        };
+        match v["type"].as_str() {
+            Some("fallback") => {
+                pre_ask.clear();
+                saw_ask = false;
+            }
+            Some("assistant") if v["is_error"] != true && v["error"].is_null() => {
+                if let Some(blocks) = v.pointer("/message/content").and_then(Value::as_array) {
+                    if !saw_ask {
+                        let text = blocks
+                            .iter()
+                            .filter(|b| b["type"] == "text")
+                            .filter_map(|b| b["text"].as_str())
+                            .map(str::trim)
+                            .filter(|t| !t.is_empty())
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        if !text.is_empty() {
+                            pre_ask.push(text);
+                        }
+                    }
+                    if blocks.iter().any(|b| {
+                        b["type"] == "tool_use"
+                            && b["name"]
+                                .as_str()
+                                .is_some_and(|name| is_ask_user_call(name, &b["input"]))
+                    }) {
+                        saw_ask = true;
+                    }
+                }
+            }
+            Some("item.started" | "item.updated" | "item.completed") => {
+                let item = &v["item"];
+                if !saw_ask && v["type"] == "item.completed" && item["type"] == "agent_message" {
+                    if let Some(text) = item["text"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|t| !t.is_empty())
+                    {
+                        pre_ask.push(text.to_owned());
+                    }
+                }
+                if item["type"] == "mcp_tool_call"
+                    && item["tool"]
+                        .as_str()
+                        .is_some_and(|name| is_ask_user_call(name, &Value::Null))
+                {
+                    saw_ask = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    if saw_ask && !pre_ask.is_empty() {
+        return Ok(Some(pre_ask.join("\n\n")));
+    }
+    last_reply(c, task, provider)
+}
 /// Follow only the user's actual resends. A generated id, a fresh message
 /// with the same words or a different author/tab never inherits a receipt.
 pub(crate) fn retry_sources(c: &Connection, task: &str) -> rusqlite::Result<Vec<String>> {
@@ -767,7 +849,13 @@ fn handed_off(
         } else {
             Vec::new()
         };
-        let reply = last_reply(c, &id, row.get_ref(2)?.as_str()?)?.unwrap_or_default();
+        let provider = row.get_ref(2)?.as_str()?;
+        let reply = if compact {
+            last_reply(c, &id, provider)?
+        } else {
+            handoff_reply(c, &id, provider)?
+        }
+        .unwrap_or_default();
         if compact {
             if !reply.trim().is_empty() {
                 let left = HANDOFF_LIMIT.saturating_sub(used);

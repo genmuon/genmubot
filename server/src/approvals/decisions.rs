@@ -25,6 +25,27 @@ pub async fn answer(
 ) -> ApiResult {
     answer_as(a, id, answer, &HeaderMap::new()).await
 }
+/// Derives a valid deterministic UUID slot for each secret field in a multi-secret card while
+/// keeping slot 0 identical to `action_id` for single-secret backward compatibility.
+fn card_key_slot_id(action_id: &str, index: usize) -> Result<String, ApiError> {
+    if index == 0 {
+        return Ok(action_id.to_owned());
+    }
+    use sha2::{Digest, Sha256};
+    let base = uuid::Uuid::try_parse(action_id).map_err(|_| bad("保险箱项目编号无效"))?;
+    let mut hasher = Sha256::new();
+    hasher.update(b"genmubot-card-secret-slot:");
+    hasher.update(base.as_bytes());
+    hasher.update((index as u64).to_le_bytes());
+    let digest = hasher.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    Ok(uuid::Builder::from_random_bytes(bytes)
+        .into_uuid()
+        .simple()
+        .to_string())
+}
+
 /// Like a message, an answer can take over only a turn started by the asking turn's author.
 async fn answer_as(a: App, id: String, answer: Answer, headers: &HeaderMap) -> ApiResult {
     if answer.text.trim().is_empty() || answer.text.len() > 32000 || answer.text.contains('\0') {
@@ -34,7 +55,9 @@ async fn answer_as(a: App, id: String, answer: Answer, headers: &HeaderMap) -> A
     let workbench_guest = a.hooks.policy().workbench_guest(&a, headers);
     let personal_guest = workbench_guest == Some(true);
     let by = a.hooks.policy().author(&a, headers).map(|(user, _)| user);
-    if answer.secret.is_some() {
+    let has_secret_input =
+        answer.secret.is_some() || answer.secrets.as_ref().is_some_and(|s| !s.is_empty());
+    if has_secret_input {
         if shared && !a.hooks.policy().admin(headers) {
             return Err(team_card_admin());
         }
@@ -53,34 +76,62 @@ async fn answer_as(a: App, id: String, answer: Answer, headers: &HeaderMap) -> A
             return Err(bad("只有提问才能回答"));
         }
         let task = action["task_id"].as_str().unwrap();
-        let asked = &action["request"]["body"]["questions"][0]["secret"];
-        let (text, key) = match (asked.as_str(), answer.secret.as_deref(), answer.skip) {
-            (None, None, _) => {
-                if crate::chat_secrets::contains(answer.text.as_bytes()) {
-                    return Err(bad(crate::chat_secrets::REJECTED));
-                }
-                (answer.text, None)
+        let asked_secrets: Vec<&str> = action["request"]["body"]["questions"]
+            .as_array()
+            .map(|questions| {
+                questions
+                    .iter()
+                    .filter_map(|q| q["secret"].as_str().filter(|s| !s.is_empty()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let (text, keys): (String, Vec<(String, &str, &str)>) = if asked_secrets.is_empty() {
+            if has_secret_input {
+                return Err(bad("这个问题不需要密钥"));
             }
-            (None, Some(_), _) => return Err(bad("这个问题不需要密钥")),
-            (Some(_), None, true) => ("（用户跳过了密钥输入。）".into(), None),
-            (Some(name), Some(value), false) => {
+            if crate::chat_secrets::contains(answer.text.as_bytes()) {
+                return Err(bad(crate::chat_secrets::REJECTED));
+            }
+            (answer.text, Vec::new())
+        } else if answer.skip && !has_secret_input {
+            ("（用户跳过了密钥输入。）".into(), Vec::new())
+        } else if answer.skip {
+            return Err(bad("请在安全输入卡片里填写密钥或点跳过"));
+        } else {
+            let provided: Vec<&str> = match (&answer.secrets, answer.secret.as_deref()) {
+                (Some(list), None) => list.iter().map(String::as_str).collect(),
+                (None, Some(single)) if asked_secrets.len() == 1 => vec![single],
+                (Some(list), Some(single)) if list.is_empty() && asked_secrets.len() == 1 => {
+                    vec![single]
+                }
+                _ => return Err(bad("请在安全输入卡片里填写密钥或点跳过")),
+            };
+            if provided.len() != asked_secrets.len() {
+                return Err(bad("请在安全输入卡片里填写密钥或点跳过"));
+            }
+            let mut entries = Vec::with_capacity(asked_secrets.len());
+            let mut any_private_key = false;
+            for (index, (&name, &value)) in asked_secrets.iter().zip(provided.iter()).enumerate() {
                 if value.trim().is_empty()
                     || value.len() > crate::vault::VALUE_LIMIT
                     || value.contains('\0')
                 {
                     return Err(bad("请填写密钥（1–65536 字节）"));
                 }
-                let usage = if shared && crate::chat_secrets::private_key(value.as_bytes()) {
-                    "此私钥保留在团队保险箱，由管理员管理。用于 SSH 部署的密钥可在保险箱配置部署目标。"
-                } else {
-                    "获授权的任务可把 GENMUBOT_VAULT_DIR 下的同名只读文件交给需要认证的命令使用。请勿打印或复制密钥到对话。"
-                };
-                let said = format!("（密钥 {name} 已存入保险箱。{usage}）");
-                (said, Some((name, value)))
+                any_private_key |= crate::chat_secrets::private_key(value.as_bytes());
+                entries.push((card_key_slot_id(&id, index)?, name, value));
             }
-            (Some(_), _, _) => return Err(bad("请在安全输入卡片里填写密钥或点跳过")),
+            let usage = if shared && any_private_key {
+                "此私钥保留在团队保险箱，由管理员管理。用于 SSH 部署的密钥可在保险箱配置部署目标。"
+            } else {
+                "获授权的任务可把 GENMUBOT_VAULT_DIR 下的同名只读文件交给需要认证的命令使用。请勿打印或复制密钥到对话。"
+            };
+            let names = asked_secrets.join("、");
+            let said = format!("（密钥 {names} 已存入保险箱。{usage}）");
+            (said, entries)
         };
-        let team_author = if shared && key.is_some() {
+        let saving_keys = !keys.is_empty();
+        let team_author = if shared && saving_keys {
             let author = by.as_deref().ok_or_else(team_card_admin)?;
             if a.hooks.policy().author_of(&tx, task)?.as_deref() != Some(author) {
                 return Err(team_card_admin());
@@ -89,7 +140,7 @@ async fn answer_as(a: App, id: String, answer: Answer, headers: &HeaderMap) -> A
         } else {
             None
         };
-        if key.is_some()
+        if saving_keys
             && workbench_guest == Some(false)
             && !crate::vault::personal_task_authorized(&tx, task)?
         {
@@ -135,7 +186,7 @@ async fn answer_as(a: App, id: String, answer: Answer, headers: &HeaderMap) -> A
             "user",
             None,
         )?;
-        if key.is_some() {
+        if saving_keys {
             // Where the key went is for the bot; the owner sees the card answered.
             tx.execute(
                 "UPDATE bot_messages SET payload=json_set(payload,'$.hidden',1) WHERE id=?1",
@@ -159,31 +210,54 @@ async fn answer_as(a: App, id: String, answer: Answer, headers: &HeaderMap) -> A
             bot_workbench::noted(&tx, &next, &halted)?;
             bot_workbench::go_first(&tx, &halted, &next)?;
         }
-        // A failed card commit removes only the vault entry this answer inserted.
-        let mut personal = None;
-        let mut team_vault_saved = false;
-        if let Some((name, value)) = key {
+        // A failed multi-key save or DB commit removes only the vault entries this answer inserted.
+        let mut personal_owner = None;
+        let mut saved_personal = Vec::<String>::new();
+        let mut saved_team = Vec::<String>::new();
+        let rollback =
+            |personal_owner: Option<&str>, saved_personal: &[String], saved_team: &[String]| {
+                if let Some(owner) = personal_owner {
+                    for slot in saved_personal {
+                        let _ = crate::vault::remove_saved_key(&a, owner, &bot, slot);
+                    }
+                }
+                for slot in saved_team {
+                    let _ = a.hooks.vault().remove_saved_key_from_card(&a, &bot, slot);
+                }
+            };
+        if saving_keys {
             if let Some(author) = team_author {
-                if a.hooks
-                    .vault()
-                    .save_key_from_card(&a, &bot, author, &id, name, value)?
-                {
-                    team_vault_saved = true;
+                for (slot, name, value) in &keys {
+                    match a
+                        .hooks
+                        .vault()
+                        .save_key_from_card(&a, &bot, author, slot, name, value)
+                    {
+                        Ok(true) => saved_team.push(slot.clone()),
+                        Ok(false) => {}
+                        Err(err) => {
+                            rollback(None, &[], &saved_team);
+                            return Err(err);
+                        }
+                    }
                 }
             } else {
                 let owner = crate::vault::personal_owner(&a)?;
-                if crate::vault::save_key_for_bot(&a, &tx, &owner, &bot, &id, name, value)? {
-                    personal = Some(owner);
+                for (slot, name, value) in &keys {
+                    match crate::vault::save_key_for_bot(&a, &tx, &owner, &bot, slot, name, value) {
+                        Ok(true) => saved_personal.push(slot.clone()),
+                        Ok(false) => {}
+                        Err(err) => {
+                            rollback(Some(&owner), &saved_personal, &[]);
+                            return Err(err);
+                        }
+                    }
                 }
+                personal_owner = Some(owner);
             }
         }
         if let Err(error) = tx.commit() {
-            if let Some(owner) = personal {
-                crate::vault::remove_saved_key(&a, &owner, &bot, &id)?;
-            }
-            if team_vault_saved {
-                a.hooks.vault().remove_saved_key_from_card(&a, &bot, &id)?;
-            }
+            rollback(personal_owner.as_deref(), &saved_personal, &saved_team);
             return Err(error.into());
         }
         bot

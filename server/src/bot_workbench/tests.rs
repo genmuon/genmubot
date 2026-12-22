@@ -8241,3 +8241,71 @@ async fn delta_only_chat_poll_streams_fast_while_running_and_falls_back_on_compl
     assert_eq!(final_poll["tasks"][0]["id"], task_id);
     assert_eq!(final_poll["tasks"][0]["status"], "completed");
 }
+
+#[test]
+fn handoff_preserves_pre_ask_user_report_instead_of_post_tool_closing_filler() {
+    let (a, _dir) = crate::tests::with_bot();
+    let mut c = a.db();
+    let first = saved_task(
+        &a,
+        &mut c,
+        "r1",
+        "检查近两个月雪松的 google ads",
+        "completed",
+    );
+    event(&c, &first, "running", json!({"provider": "claude"})).unwrap();
+    event(
+        &c,
+        &first,
+        "output",
+        json!({
+            "type": "assistant",
+            "message": {
+                "id": "m-1",
+                "content": [{"type": "text", "text": "我先拉一下系列汇总数据。"}]
+            }
+        }),
+    )
+    .unwrap();
+    event(
+        &c,
+        &first,
+        "output",
+        json!({
+            "type": "assistant",
+            "message": {
+                "id": "m-2",
+                "content": [
+                    {"type": "text", "text": "## 雪松报告\n总花费 $25,110，新增安装 21,053。"},
+                    {"type": "tool_use", "id": "tu-ask", "name": "mcp__genmubot__ask_user", "input": {}}
+                ]
+            }
+        }),
+    )
+    .unwrap();
+    event(
+        &c,
+        &first,
+        "output",
+        json!({
+            "type": "assistant",
+            "message": {
+                "id": "m-3",
+                "content": [{"type": "text", "text": "收到。"}]
+            }
+        }),
+    )
+    .unwrap();
+    event(
+        &c,
+        &first,
+        "output",
+        json!({"type": "result", "subtype": "success", "result": "收到。"}),
+    )
+    .unwrap();
+
+    let follow_up = saved_task(&a, &mut c, "r2", "把报告贴出来", "queued");
+    let history = handoff(&c, "b", &follow_up).unwrap().unwrap();
+    assert!(history.contains("## 雪松报告\n总花费 $25,110，新增安装 21,053。"));
+    assert!(!history.contains("助手：收到。"));
+}

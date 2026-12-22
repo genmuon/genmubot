@@ -1976,11 +1976,15 @@ pub(crate) fn claim_and_plan_turn(
     }
     // Worker registration keeps the Bot busy. Only a worker holding the project
     // lock may consume the editable prompt and start the turn.
+    // `claude` and `codex` machine-scoped launches pass `--no-session-persistence` / `--ephemeral`,
+    // whereas `antigravity` natively persists its conversation brain under Seatbelt and supports
+    // `--conversation` resume for the owner's personal Bots (`team_author.is_none()`).
+    let ephemeral_host_cli = host_subscription && meta.provider != "antigravity";
     let saved = (|| -> rusqlite::Result<_> {
         let tx = c.unchecked_transaction()?;
         let plan = if resolved.is_err() {
             bot_workbench::RunPlan::default()
-        } else if host_subscription || team_author.is_some() {
+        } else if ephemeral_host_cli || team_author.is_some() {
             bot_workbench::plan_without_cli_session(&tx, bot, id)?
         } else {
             let plan = bot_workbench::plan_start(
@@ -2019,7 +2023,7 @@ pub(crate) fn claim_and_plan_turn(
         if plan_mode {
             running["mode"] = "plan".into();
         }
-        if host_subscription || team_author.is_some() {
+        if ephemeral_host_cli || team_author.is_some() {
             running["ephemeral_cli"] = true.into();
         }
         // Record the primary too: a personal Bot may move before its owner opens a failed turn.
