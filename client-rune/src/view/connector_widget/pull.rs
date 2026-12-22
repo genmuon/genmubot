@@ -1827,7 +1827,7 @@ fn inline_editor(s: &State, k: &Kit, pull: &Pull, pull_data: &Value, target: &In
         .px(10.0)
         .py(8.0)
         .gap(8.0)
-        .radius(crate::theme::radius::SM)
+        .radius(crate::theme::radius::MD)
         .border(1.0, k.c.border_base)
         .child(
             text(format!("{}:{} ({side_label})", target.path, target.line))
@@ -2102,13 +2102,12 @@ fn files_tab(s: &State, k: &Kit, pull: &Pull, pull_data: &Value, private: bool) 
             .py(4.0)
             .gap(8.0)
             .center_y()
-            .radius(crate::theme::radius::SM)
             .role("button")
             .label(display_path.clone())
             .expanded(expanded)
             .focusable(true)
             .hover(crate::theme::hover_fill(k))
-            .focus_halo(k, crate::theme::radius::SM)
+            .focus_halo(k, crate::theme::radius::MD)
             .child(disclosure_chevron(k, expanded))
             .child(
                 text(display_path)
@@ -2296,7 +2295,7 @@ fn checks_tab(_s: &State, k: &Kit, _pull: &Pull, pull_data: &Value) -> El {
             .py(4.0)
             .gap(8.0)
             .center_y()
-            .radius(crate::theme::radius::XS)
+            .radius(crate::theme::radius::MD)
             .child(rune::icon(glyph, 14.0).color(color))
             .child(
                 text(name.to_owned())
@@ -2315,7 +2314,7 @@ fn checks_tab(_s: &State, k: &Kit, _pull: &Pull, pull_data: &Value) -> El {
                 .focusable(true)
                 .cursor(rune::Cursor::Pointer)
                 .hover(crate::theme::hover_fill(k))
-                .focus_halo(k, crate::theme::radius::XS)
+                .focus_halo(k, crate::theme::radius::MD)
                 .child(rune::icon(&icons::HYPERLINK, 13.0).color(k.c.text_accent))
                 .on_press(move |s: &mut State| s.dispatch(Action::OpenUrl(url.clone())));
         }

@@ -903,7 +903,8 @@ fn waiting_section(s: &State, k: &Kit) -> Option<El> {
         .enumerate()
         .map(|(i, (index, what))| ask(s, k, i, index, what))
         .collect();
-    Some(section.child(super::panels::list(k, rows)))
+    let list = super::panels::list(k, rows).clip_rounded(crate::theme::radius::MD);
+    Some(section.child(list))
 }
 
 /// The files of this chat and the documents it links to.
@@ -1245,9 +1246,9 @@ fn context_body(s: &State, k: &Kit, meter: &super::conversation::DevContextMeter
                     .expanded(open)
                     .focusable(true)
                     .min_h(32.)
-                    .radius(crate::theme::radius::SM)
+                    .radius(crate::theme::radius::MD)
                     .hover(crate::theme::hover_fill(k))
-                    .focus_halo(k, crate::theme::radius::SM)
+                    .focus_halo(k, crate::theme::radius::MD)
                     .child(disclosure_chevron(k, open))
                     .on_press(move |s: &mut State| {
                         s.toggle_edit_flag(&toggle_key);
@@ -1993,7 +1994,7 @@ pub(super) fn panel(s: &State, k: &Kit, room: f32) -> El {
     if crate::capabilities::chat_side_resizable(s) {
         inner = inner.children(grips(s, k, room, zoom));
     }
-    crate::theme::surface(inner, s, k, 18).radius(crate::theme::radius::LG)
+    crate::theme::surface(inner, s, k, 18)
 }
 
 #[cfg(test)]

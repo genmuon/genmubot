@@ -2281,7 +2281,7 @@ fn a_catalog_change_cannot_move_setup_or_an_unsaved_key_to_another_provider() {
 
 #[test]
 fn api_key_card_is_a_peer_and_closes_when_switching_to_a_subscription() {
-    for width in [320.0, 920.0] {
+    for width in [320.0, 390.0, 1180.0] {
         let mut rt = state_runtime(
             State {
                 fixture: true,
@@ -2301,6 +2301,9 @@ fn api_key_card_is_a_peer_and_closes_when_switching_to_a_subscription() {
         let free = rect("onboarding-models-free");
         let own = rect("onboarding-models-own");
         let api = rect("onboarding-models-api");
+        assert_eq!(free[3], 40.0, "model row at {width}");
+        assert_eq!(own[1] - free[1] - free[3], 8.0, "row gap at {width}");
+        assert_eq!(rect("onboarding-servers")[3], 32.0, "back at {width}");
         let line = |text: &str| {
             let label = tr(text);
             elements
@@ -3151,6 +3154,69 @@ fn local_reconnect_after_language_selection_still_requires_model_setup() {
             call: Call::Providers
         })
     ));
+}
+
+#[test]
+fn fresh_local_setup_reaches_three_matching_model_rows_from_language() {
+    use crate::theme::radius;
+    for size in [(390., 844.), (1180., 780.)] {
+        let mut onboarding = Onboarding {
+            language_first: true,
+            ..Onboarding::desktop()
+        };
+        onboarding.session(
+            Some(8),
+            Ok(json!({"local_only":true, "configured":false, "signed_in":false})),
+            true,
+        );
+        let mut rt = state_runtime(
+            State {
+                onboarding,
+                ..State::default()
+            },
+            size,
+        );
+        press(&mut rt, "onboarding-language-continue");
+        let o = &mut rt.state.onboarding;
+        assert!(matches!(
+            o.take_request(),
+            Some(Request::Call {
+                call: Call::ConnectLocal,
+                ..
+            })
+        ));
+        o.reply(Kind::LocalReady, Ok(json!({"bots":[{"id":"main","main":true}],"platform":"macos","requires_full":false})));
+        assert!(matches!(
+            o.take_request(),
+            Some(Request::Call {
+                call: Call::Providers,
+                ..
+            })
+        ));
+        o.reply(
+            Kind::Providers,
+            Ok(json!({
+                "providers":[{"id":"opencode","enabled":true},{"id":"codex","enabled":true}],
+                "presets":[{"id":"openai","name":"OpenAI"}]
+            })),
+        );
+        redraw(&mut rt);
+        let rows = rt.elements();
+        for (key, expected) in [
+            ("onboarding-card", radius::XL),
+            ("onboarding-models-free", radius::MD),
+            ("onboarding-models-own", radius::MD),
+            ("onboarding-models-api", radius::MD),
+        ] {
+            let row = rows
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("missing {key}"));
+            assert_eq!(row.radius, expected, "{key} {size:?}");
+        }
+        assert!(rt.find("onboarding-customize").is_none());
+        assert!(rt.find("onboarding-skip-models").is_none());
+    }
 }
 
 #[test]
