@@ -993,6 +993,29 @@ fn a_space_typed_after_closing_something_with_the_mouse_presses_nothing() {
 }
 
 #[test]
+fn a_message_box_that_takes_the_place_of_a_pane_keeps_the_keyboard() {
+    for by_keyboard in [false, true] {
+        let mut rt = screen(fixtures::shelf, 600., 780.);
+        let bot = rt.state.selected.clone().unwrap();
+        rt.update(|s, _| {
+            s.deselect_bot();
+            show(s, GH);
+        });
+        settle(&mut rt);
+        rt.update(move |_, tx| tx.focus("island-minimize-fixture-github", by_keyboard));
+        settle(&mut rt);
+        rt.update(move |s, _| {
+            s.select_bot(bot);
+            s.composer.focused = true;
+        });
+        settle(&mut rt);
+        assert!(!is_shown(&rt.state, GH));
+        press_key(&mut rt, Key::Text("a".into()));
+        assert_eq!(rt.state.composer.text, "a", "{by_keyboard}");
+    }
+}
+
+#[test]
 fn a_single_held_preview_keeps_its_controls_and_right_edge_when_switching() {
     for (w, h) in [(1180., 780.), (320., 568.), (390., 844.)] {
         let mut rt = screen(fixtures::shelf_github, w, h);

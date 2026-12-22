@@ -527,8 +527,12 @@ pub(super) fn panels(s: &State, k: &Kit, narrow: bool, phone_size: [f32; 2]) -> 
 /// A pane that leaves the window with the focus inside hands it to its bookmark. `focus_return`
 /// would also take it from a pane that only moves to the other column.
 fn focus_left(s: &mut State, id: &str, tx: &mut rune::Tx) {
-    // A field that the same change gave the keyboard to keeps it.
-    if tx.text_focused() || columns(s).into_iter().flatten().any(|v| v == id) {
+    // A field that the same change gave the keyboard to keeps it. A message box that has just
+    // come into the window does not count as one yet.
+    if tx.text_focused()
+        || tx.focus_within("composer-input")
+        || columns(s).into_iter().flatten().any(|v| v == id)
+    {
         return;
     }
     if !tx.focus_visible() {
