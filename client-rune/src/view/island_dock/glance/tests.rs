@@ -940,6 +940,31 @@ fn a_preview_closes_beside_a_rail_that_scrolls() {
 }
 
 #[test]
+fn previews_go_on_when_what_was_held_open_is_gone() {
+    for stacked in [false, true] {
+        let mut rt = screen(fixtures::shelf, 1180., 780.);
+        rt.update(|s, _| {
+            if stacked {
+                stack_mail(s, &[Filter::Unread]);
+                press(s, MAIL);
+            } else {
+                enter(s, MAIL, true);
+            }
+        });
+        settle(&mut rt);
+        assert!(rt.find("widget-glance").is_some());
+        rt.update(|s, _| s.islands.retain(|item| item["id"] != MAIL));
+        settle(&mut rt);
+        let (x, y) = rt.find(PULLS).unwrap();
+        travel(&mut rt, x, y);
+        let name = format!("{PULLS}/face/caption/title");
+        assert!(rt.find(&name).is_some(), "stacked: {stacked}");
+        advance(&mut rt, 45);
+        assert_eq!(current(&rt.state), Some(GH), "stacked: {stacked}");
+    }
+}
+
+#[test]
 fn a_keyboard_user_can_expand_from_the_preview_title() {
     let mut rt = screen(fixtures::shelf_glance, 1180., 780.);
     rt.set_full_keyboard_access(true);

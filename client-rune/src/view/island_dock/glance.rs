@@ -210,12 +210,15 @@ fn current(s: &State) -> Option<&str> {
 }
 
 pub(in crate::view) fn shown(s: &State) -> bool {
-    s.island_dock.glance.stack.is_some() || current(s).is_some()
+    let list = s.island_dock.glance.stack.as_deref();
+    list.is_some_and(|kind| !links::members(s, kind).is_empty()) || current(s).is_some()
 }
 
-/// Something is open that closes when the pointer leaves it.
+/// Something is open that closes when the pointer leaves it. Every key of the rail asks, so
+/// this does not look whether a list has members.
 pub(super) fn passing(s: &State) -> bool {
-    !s.island_dock.glance.held && shown(s)
+    let g = &s.island_dock.glance;
+    !g.held && (g.stack.is_some() || current(s).is_some())
 }
 
 pub(in crate::view) fn kinds(s: &State) -> Vec<&'static str> {
@@ -542,7 +545,7 @@ pub(super) fn hold(s: &mut State, id: &str) {
 }
 
 pub(super) fn enter(s: &mut State, id: &str, held: bool) {
-    if (!held && s.island_dock.glance.held)
+    if (!held && s.island_dock.glance.held && shown(s))
         || !s.ready
         || !allowed(s, id)
         || s.island_dock.carry.as_ref().is_some_and(|c| c.moved)
