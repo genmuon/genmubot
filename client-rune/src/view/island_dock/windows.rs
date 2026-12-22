@@ -2271,13 +2271,15 @@ mod tests {
                 assert_eq!(w.find("new-bot").is_some(), id == BOT, "{id}");
                 assert_eq!(w.find(space::ADD).is_some(), id == space::BOOKMARK, "{id}");
                 press(w, &more);
-                for key in ["widget-dock", "widget-island"] {
+                // Space, Notion and a Bot's own widget have no status for an island.
+                let silent = matches!(id, space::BOOKMARK | "fixture-notion" | "fixture-widget");
+                for (key, rows) in [("widget-dock", 1), ("widget-island", usize::from(!silent))] {
                     assert_eq!(
                         w.elements()
                             .iter()
                             .filter(|el| el.key.as_deref() == Some(key))
                             .count(),
-                        1,
+                        rows,
                         "{id}: {key}"
                     );
                 }
@@ -2379,7 +2381,7 @@ mod tests {
                 assert_eq!(w.find(space::ADD).is_some(), folder == "mine");
                 assert!(w.find("space-recent").is_none());
                 press(w, "island-more-space");
-                assert!(w.find("widget-dock").is_some() && w.find("widget-island").is_some());
+                assert!(w.find("widget-dock").is_some());
                 press(w, "island-more-space");
                 if folder.is_empty() {
                     press(w, "space-item-recent");
@@ -3459,9 +3461,11 @@ mod tests {
                 let key = rt.shared_window_keys()[0].to_owned();
                 rt.with_window(&key, |w| {
                     if button == "widget-island" {
-                        press(w, "island-more-item");
+                        // A Bot's own widget has this form only from a saved state.
+                        w.update(|s, tx| change_mode(s, "item", mode, tx));
+                    } else {
+                        press(w, button);
                     }
-                    press(w, button);
                 })
                 .unwrap();
             }
@@ -3548,8 +3552,7 @@ mod tests {
         assert_eq!(rt.state.island_dock.windows["item"].mode, Mode::Full);
         let key = window_key(&rt.state, "item");
         rt.with_window(&key, |w| {
-            press(w, "island-more-item");
-            press(w, "widget-island");
+            w.update(|s, tx| change_mode(s, "item", Mode::Island, tx))
         })
         .unwrap();
         rt.frame(0.);

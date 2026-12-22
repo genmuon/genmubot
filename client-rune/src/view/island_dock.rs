@@ -1308,9 +1308,10 @@ pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
     let compact = from_header && !desktop && narrow(s);
     let mut window = super::menu::Menu::new(256.);
     if desktop {
-        window = window
-            .item_tx("widget-island", tr("灵动岛"), windows::show_island)
-            .item_tx("widget-dock", tr("放回侧边栏"), windows::dock_current);
+        if has_status(s, id) {
+            window = window.item_tx("widget-island", tr("灵动岛"), windows::show_island);
+        }
+        window = window.item_tx("widget-dock", tr("放回侧边栏"), windows::dock_current);
     } else if !narrow(s) && !detached(s, id) && windows::allowed(s, id) {
         let target = id.clone();
         let session = s.backend_session;
@@ -2610,6 +2611,16 @@ fn shelf_badge(s: &State, id: &str, k: &Kit, island_mode: bool) -> Option<El> {
             .then(|| super::badge::dot(tr("即将有日程"), k).key(format!("island-badge-{id}"))),
         _ => None,
     }
+}
+
+/// Whether a Dynamic Island can say more than the widget's name: a badge above, or the quota left.
+fn has_status(s: &State, id: &str) -> bool {
+    let kind = island(s, id).and_then(|item| item["kind"].as_str());
+    matches!(id, BOT | USAGE)
+        || matches!(
+            kind.map(super::connector_widget::app),
+            Some("mail" | "github" | "calendar")
+        )
 }
 
 fn edit(s: &mut State, id: &str, menu: Menu) {
