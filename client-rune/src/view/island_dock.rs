@@ -836,7 +836,6 @@ fn reveal(s: &mut State, id: &str) {
     let space = s.island_dock.space.get();
     if space.narrow {
         // Turning a page leaves the wide window alone: what it hides, and which pane is on top.
-        s.island_dock.visits.entry(id.to_owned()).or_insert(1);
         s.island_dock.layout.show(id, space);
         return;
     }
@@ -3796,13 +3795,18 @@ mod tests {
             show(&mut s, id);
             assert_eq!(columns(&s), vec![vec![id]]);
         }
-        // Turning pages in a narrower window leaves on top here what was on top.
-        measure(&s, 600.0, 700.0, 10.0, true);
-        for _ in 0..3 {
-            show(&mut s, BOT);
+        // Turning pages in a narrower window leaves on top here what was on top, also right
+        // after a start, when nothing has been opened yet.
+        let mut started = workbench();
+        started.island_dock.layout.columns = s.island_dock.layout.columns.clone();
+        for s in [&mut started, &mut s] {
+            measure(s, 600.0, 700.0, 10.0, true);
+            for _ in 0..3 {
+                show(s, BOT);
+            }
+            measure(s, 880.0, 700.0, 10.0, false);
+            assert_eq!(columns(s), vec![vec!["two"]]);
         }
-        measure(&s, 880.0, 700.0, 10.0, false);
-        assert_eq!(columns(&s), vec![vec!["two"]]);
         minimize(&mut s, "two");
         assert_eq!(columns(&s), vec![vec![BOT]]);
     }

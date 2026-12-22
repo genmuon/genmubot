@@ -150,8 +150,9 @@ impl Layout {
     }
 
     /// Keep geometry untouched when the window contracts. A narrow window shows its own page,
-    /// or else the last open pane that was opened on this device; never one that only another
-    /// device opened. Without room beside the chat, equal priorities keep the most recent pane.
+    /// or else the last open pane that was opened here while the window was wide; never one that
+    /// only another device opened. Without room beside the chat, equal priorities keep the most
+    /// recent pane.
     pub(super) fn shown(
         &self,
         space: Space,
