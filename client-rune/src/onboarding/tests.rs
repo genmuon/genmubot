@@ -861,13 +861,67 @@ fn main_bot_step_saves_name_and_role_and_grants_full_access_only_when_checked() 
 }
 
 #[test]
+fn subscription_marks_match_the_choices_and_keep_one_button() {
+    for width in [320.0, 920.0] {
+        let mut onboarding = Onboarding::fixture("models-choice");
+        if width == 320.0 {
+            onboarding.providers.retain(|item| item["id"] != "cursor");
+        }
+        let mut rt = state_runtime(
+            State {
+                fixture: true,
+                onboarding,
+                ..State::default()
+            },
+            (width, 740.0),
+        );
+        let elements = rt.elements();
+        let button = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("onboarding-models-own"))
+            .unwrap();
+        let label = button.label.as_deref().unwrap();
+        let mut right = button.rect[0];
+        for (id, name) in [
+            ("codex", "Codex"),
+            ("claude", "Claude Code"),
+            ("cursor", "Grok Build"),
+            ("antigravity", "Antigravity"),
+            ("opencode", "OpenCode"),
+        ] {
+            let expected = id != "opencode" && (id != "cursor" || width != 320.0);
+            let key = format!("onboarding-mark-{id}");
+            let mark = elements.iter().find(|e| e.key.as_deref() == Some(&key));
+            assert_eq!(mark.is_some(), expected, "{id} at {width}");
+            assert_eq!(label.contains(name), expected, "{label}");
+            if let Some(mark) = mark {
+                let [x, y, w, h] = mark.rect;
+                assert!(
+                    w > 0.0 && h > 0.0 && x >= right && x + w <= button.rect[0] + button.rect[2]
+                );
+                assert!(y >= button.rect[1] && y + h <= button.rect[1] + button.rect[3]);
+                right = x + w;
+            }
+        }
+        assert!(
+            !elements
+                .iter()
+                .any(|e| e.text.as_deref().is_some_and(|s| s.contains("Claude Code")))
+        );
+        press(&mut rt, "onboarding-mark-claude");
+        assert!(rt.find("onboarding-provider-claude").is_some());
+        assert!(rt.find("onboarding-provider-opencode").is_none());
+        assert!(rt.state.onboarding.take_request().is_none());
+    }
+}
+
+#[test]
 fn free_or_own_is_asked_first_and_only_free_installs_opencode() {
     let mut o = Onboarding::fixture("models-choice");
     o.session = Some(7);
-    o.picked.clear();
-    o.choose_own();
-    assert_eq!(o.own_models, Some(false));
-    assert!(!o.picked.iter().any(|id| id == "opencode"));
+    o.open_model_page(ModelPage::Subscription);
+    assert_eq!(o.model_page, ModelPage::Subscription);
+    assert_eq!(o.picked.as_deref(), Some("codex"));
     assert!(
         o.take_request().is_none(),
         "nothing installs until a model is chosen"
@@ -875,8 +929,10 @@ fn free_or_own_is_asked_first_and_only_free_installs_opencode() {
 
     let mut o = Onboarding::fixture("models-choice");
     o.session = Some(7);
-    o.choose_free();
-    assert_eq!(o.picked, ["opencode"]);
+    o.open_model_page(ModelPage::Free);
+    assert_eq!(o.picked.as_deref(), Some("opencode"));
+    assert!(o.take_request().is_none());
+    o.model_action();
     assert!(matches!(
         o.take_request(),
         Some(Request::Call { call: Call::Setup { provider, install: true }, .. })
@@ -885,48 +941,71 @@ fn free_or_own_is_asked_first_and_only_free_installs_opencode() {
 }
 
 #[test]
-fn setup_progress_counts_only_visible_choices_and_accepted_changes() {
+fn setup_progress_keeps_model_appearance_and_bot_through_back_and_retry() {
     use Phase::*;
     let mut o = Onboarding::fixture("models");
     o.session = Some(7);
-    o.customize = true;
-    assert!(o.setup_steps() == [Login, Servers, Models, Look, Bot]);
-    o.skip_models();
-    assert!(o.setup_steps() == [Login, Servers, Look, Bot]);
+    let steps = [Login, Servers, Models, Look, Bot];
+    assert!(o.setup_steps() == steps);
+    o.model_action();
+    assert!(o.phase == Look && o.setup_steps() == steps);
     let mut state = State {
         onboarding: o,
         ..Default::default()
     };
     back_to_models(&mut state);
     let o = &mut state.onboarding;
-    assert!(o.setup_steps() == [Login, Servers, Models, Look, Bot]);
-    o.take_request();
-    o.reply(Kind::Providers, Ok(json!({"providers": []})));
-    o.customize = false;
-    o.skip_models();
-    assert!(matches!(o.take_request(), Some(Request::Complete { .. })));
+    assert!(o.phase == Models && o.setup_steps() == steps);
+    assert_eq!(o.model_page, ModelPage::Choices);
+    assert!(matches!(
+        o.take_request(),
+        Some(Request::Call {
+            call: Call::Providers,
+            ..
+        })
+    ));
+    o.reply(Kind::Providers, Ok(json!({"providers":o.providers})));
+    assert!(o.phase == Models && o.take_request().is_none());
+    o.open_model_page(ModelPage::Subscription);
+    o.model_action();
+    assert!(o.phase == Look && o.take_request().is_none());
+    o.bot_step();
+    o.stage = BotStage::Details;
     let mut tx = rune::Tx::default();
-    o.finished(Err("retry".into()), &mut tx);
-    assert!(o.completed.is_none() && o.phase == Models);
-    o.models_done();
-    assert!(matches!(o.take_request(), Some(Request::Complete { .. })));
+    for attempt in 0..2 {
+        o.save_bot();
+        assert!(matches!(
+            o.take_request(),
+            Some(Request::Call {
+                call: Call::SaveBot { .. },
+                ..
+            })
+        ));
+        o.reply(Kind::SaveBot, Ok(json!({})));
+        assert!(matches!(
+            o.take_request(),
+            Some(Request::Complete { session: 7, bot, preserve_navigation: false }) if bot == "fixture-main"
+        ));
+        if attempt == 0 {
+            o.finished(Err("retry".into()), &mut tx);
+            assert!(o.completed.is_none() && o.phase == Bot && o.setup_steps() == steps);
+        }
+    }
     o.finished(Ok(()), &mut tx);
     assert!(!o.active() && o.account.is_none() && o.main.is_null());
     let result = o.completed.as_ref().unwrap();
-    assert!(result.progress == [Login, Servers, Models]);
+    assert!(result.progress == steps);
     let end = result.until;
     assert!(!o.tick(end - 0.1, &mut tx));
     assert!(o.tick(end, &mut tx) && o.completed.is_none());
 }
 
 #[test]
-fn setup_titles_sit_beside_the_avatar_above_the_counter() {
+fn setup_titles_share_their_row_with_the_avatar_and_form_progress() {
     for (w, font_size) in [(320.0, 14.0), (320.0, 18.0), (390.0, 14.0), (1180.0, 14.0)] {
         for (step, caption) in [
             ("servers", "选择服务器"),
             ("servers-offline", "选择服务器"),
-            ("models-choice", "连接模型"),
-            ("models", "连接模型"),
             ("look", "外观"),
             ("bot", "一起设置你的主 Bot 吧！"),
             ("bot-details", "主 Bot"),
@@ -942,22 +1021,78 @@ fn setup_titles_sit_beside_the_avatar_above_the_counter() {
                 rune::Env::new(false, 1.0),
             );
             redraw(&mut rt);
-            let caption = tr(caption);
-            let elements = rt.elements();
-            let mut titles = elements
-                .iter()
-                .filter(|e| e.text.as_deref() == Some(caption.as_str()));
-            let [x, y, tw, th] = titles.next().unwrap().rect;
-            assert!(titles.next().is_none(), "{step}: duplicate title");
-            let [px, py, pw, _] = rt.presented("setup-progress").unwrap().0;
-            assert!(y + th <= py + 0.5 && (x - px).abs() < 1.0, "{step}: {w}");
+            let [x, y, tw, th] = rt.presented("setup-form-title").unwrap().0;
+            let title = rt.element_details("setup-form-title").unwrap();
+            let short = match step {
+                "bot" => "主 Bot",
+                "servers" | "servers-offline" => "服务器",
+                _ => caption,
+            };
+            assert!(
+                [tr(caption), tr(short)]
+                    .iter()
+                    .any(|c| title.displayed_text() == Some(c.as_str())),
+                "{step}: {w}"
+            );
+            let [px, py, pw, ph] = rt.presented("setup-progress").unwrap().0;
+            assert!(
+                x + tw <= px + 0.5 && (y + th * 0.5 - py - ph * 0.5).abs() <= 1.0,
+                "{step}: {w}"
+            );
             let [ax, ay, aw, ah] = rt.presented("setup-avatar").unwrap().0;
             assert!(ax >= 0.0 && x >= ax + aw && y < ay + ah && y + th > ay);
             let [hx, _, hw, _] = rt.presented("setup-header").unwrap().0;
-            assert!(x + tw.max(pw) <= hx + hw + 0.5 && hx + hw <= w + 0.5);
+            assert!(px + pw <= hx + hw + 0.5 && hx + hw <= w + 0.5);
             if step.starts_with("servers") {
                 let [rx, _, rw, _] = rt.presented("onboarding-refresh").unwrap().0;
-                assert!(rx >= x + tw.max(pw) && rx + rw <= w);
+                assert!(rx >= px + pw && rx + rw <= w);
+            }
+        }
+    }
+}
+
+#[test]
+fn model_progress_shares_one_line_with_the_title_on_every_page() {
+    for (width, font_size) in [(320.0, 14.0), (320.0, 18.0), (390.0, 14.0), (1180.0, 14.0)] {
+        for local_only in [false, true] {
+            for (page, full, short) in [
+                (ModelPage::Choices, "连接模型", "模型"),
+                (ModelPage::Free, "使用免费模型", "免费"),
+                (ModelPage::Subscription, "使用我的 AI 订阅", "订阅"),
+                (ModelPage::Api, "使用 API Key", "API Key"),
+            ] {
+                let mut onboarding = Onboarding::fixture("models-choice");
+                onboarding.local_only = local_only;
+                onboarding.open_model_page(page);
+                let mut rt = state_runtime(
+                    State {
+                        onboarding,
+                        font_size,
+                        ..State::default()
+                    },
+                    (width, 844.0),
+                );
+                redraw(&mut rt);
+                let elems = rt.elements();
+                let title = elems.iter().find(|e| e.role == "heading").unwrap();
+                let caption = title.text.as_deref().unwrap();
+                assert!(caption == tr(full) || (width < 400.0 && caption == tr(short)));
+                let [x, y, w, h] = title.rect;
+                let [px, py, pw, ph] = rt.presented("setup-progress").unwrap().0;
+                let [hx, _, hw, _] = rt.presented("setup-header").unwrap().0;
+                let [ax, _, aw, _] = rt.presented("setup-avatar").unwrap().0;
+                assert!(
+                    x >= ax + aw && x + w <= px + 0.5 && px + pw <= hx + hw + 0.5,
+                    "{page:?} at {width}: {:?} vs {px} {pw}",
+                    title.rect
+                );
+                assert!(
+                    (y + h * 0.5 - py - ph * 0.5).abs() <= 1.0,
+                    "{page:?} at {width}"
+                );
+                let count = if local_only { "0/3" } else { "2/5" };
+                assert!(elems.iter().any(|e| e.text.as_deref() == Some(count)));
+                assert!(rt.presented("setup-models-active").is_some());
             }
         }
     }
@@ -968,7 +1103,6 @@ fn setup_docks_the_selected_model_on_the_way_to_appearance() {
     for (w, reduced) in [(390.0, false), (1180.0, false), (320.0, true)] {
         let mut onboarding = Onboarding::fixture("models");
         onboarding.session = Some(7);
-        onboarding.customize = true;
         let mut rt = state_runtime(
             State {
                 onboarding,
@@ -1001,35 +1135,32 @@ fn setup_docks_the_selected_model_on_the_way_to_appearance() {
 }
 
 #[test]
-fn ready_models_skip_optional_steps_but_never_file_consent() {
-    for (requires_full, granted, customize) in [
-        (false, false, false),
-        (true, true, false),
-        (true, false, false),
-        (true, false, true),
-    ] {
-        let mut flow = Onboarding::fixture("models");
-        flow.session = Some(7);
-        flow.requires_full = requires_full;
-        flow.main["access"] = json!(if granted { "full" } else { "workspace" });
-        flow.customize = customize;
-        flow.model_action();
-        if customize {
-            assert!(flow.phase == Phase::Look);
-            assert!(flow.take_request().is_none());
-        } else if requires_full && !granted {
-            assert!(flow.phase == Phase::Bot && flow.stage == BotStage::Details);
-            assert!(
-                flow.setup_steps() == [Phase::Login, Phase::Servers, Phase::Models, Phase::Bot]
-            );
-            assert!(!flow.allow_full && !flow.bot_ready());
+fn ready_models_require_appearance_and_bot_setup_before_completion() {
+    for (requires_full, granted) in [(false, false), (true, true), (true, false)] {
+        let mut onboarding = Onboarding::fixture("models");
+        onboarding.session = Some(7);
+        onboarding.requires_full = requires_full;
+        onboarding.main["access"] = json!(if granted { "full" } else { "workspace" });
+        let mut rt = state_runtime(
+            State {
+                onboarding,
+                ..Default::default()
+            },
+            (1180.0, 880.0),
+        );
+        press(&mut rt, "onboarding-model-action");
+        assert!(rt.state.onboarding.phase == Phase::Look);
+        assert!(rt.state.onboarding.take_request().is_none());
+        press(&mut rt, "onboarding-appearance-next");
+        let flow = &mut rt.state.onboarding;
+        assert!(flow.phase == Phase::Bot && flow.stage == BotStage::Hello);
+        assert!(flow.take_request().is_none());
+        assert!(!flow.allow_full);
+        assert_eq!(flow.needs_file_consent(), requires_full && !granted);
+        if flow.needs_file_consent() {
+            assert!(!flow.bot_ready());
             flow.save_bot();
             assert!(flow.take_request().is_none());
-        } else {
-            assert!(matches!(
-                flow.take_request(),
-                Some(Request::Complete { session: 7, bot, preserve_navigation: false }) if bot == "fixture-main"
-            ));
         }
     }
 }
@@ -1053,10 +1184,11 @@ fn signed_in_member_keeps_configured_team_workbench() {
 }
 
 #[test]
-fn successful_setup_waits_for_all_selected_clis_before_opening_chat() {
+fn successful_setup_requires_only_the_selected_cli_to_be_ready() {
     for (present, signed_in) in [(true, true), (true, false), (false, false)] {
         let mut flow = Onboarding::fixture("models");
         flow.session = Some(7);
+        flow.picked = Some("claude".into());
         flow.job = Some("job-a".into());
         flow.reply(
             Kind::Job {
@@ -1072,7 +1204,9 @@ fn successful_setup_waits_for_all_selected_clis_before_opening_chat() {
                 ..
             })
         ));
-        let mut providers = vec![flow.providers[0].clone()];
+        // A different ready CLI cannot complete this sign-in. An unavailable
+        // third CLI must not block the selected one.
+        let mut providers = vec![flow.providers[0].clone(), flow.providers[2].clone()];
         if present {
             providers.push(
                 json!({"id":"claude", "enabled":true, "installed":true, "signed_in":signed_in}),
@@ -1082,11 +1216,12 @@ fn successful_setup_waits_for_all_selected_clis_before_opening_chat() {
         if signed_in {
             assert!(matches!(
                 flow.take_request(),
-                Some(Request::Complete {
-                    preserve_navigation: false,
-                    ..
-                })
+                Some(Request::Call {
+                    call: Call::SetProvider { provider, vendor: None, .. }, ..
+                }) if provider == "claude"
             ));
+            flow.reply(Kind::SetProvider, Ok(json!({})));
+            assert!(flow.phase == Phase::Look && flow.take_request().is_none());
         } else {
             assert!(flow.phase == Phase::Models);
             assert!(flow.take_request().is_none());
@@ -1098,7 +1233,8 @@ fn successful_setup_waits_for_all_selected_clis_before_opening_chat() {
 fn the_free_model_goes_on_by_itself_once_it_is_installed() {
     let mut o = Onboarding::fixture("models-choice");
     o.session = Some(7);
-    o.choose_free();
+    o.open_model_page(ModelPage::Free);
+    o.model_action();
     o.take_request();
     o.job = Some("job-a".into());
     o.reply(
@@ -1124,18 +1260,13 @@ fn the_free_model_goes_on_by_itself_once_it_is_installed() {
         Some(Request::Call { call: Call::SetProvider { provider, .. }, .. }) if provider == "opencode"
     ));
     o.reply(Kind::SetProvider, Ok(json!({})));
-    assert!(matches!(
-        o.take_request(),
-        Some(Request::Complete {
-            preserve_navigation: false,
-            ..
-        })
-    ));
+    assert!(o.phase == Phase::Look && o.take_request().is_none());
 
     // A failed install, or one still not connected, waits for the owner.
     let mut o = Onboarding::fixture("models-choice");
     o.session = Some(7);
-    o.choose_free();
+    o.open_model_page(ModelPage::Free);
+    o.model_action();
     o.take_request();
     o.job = Some("job-b".into());
     o.reply(
@@ -1200,12 +1331,15 @@ fn model_setup_does_not_offer_the_obsolete_optional_share_flow() {
             phase: Phase::Models,
             session: Some(7),
             providers: vec![json!({"id":"claude","enabled":true,"installed":false})],
-            picked: vec!["claude".into()],
+            picked: Some("claude".into()),
             ..Onboarding::default()
         },
         ..State::default()
     };
     let mut runtime = state_runtime(state, (1180.0, 860.0));
+    assert!(runtime.find("onboarding-models-free").is_none());
+    assert!(runtime.find("onboarding-models-api").is_none());
+    press(&mut runtime, "onboarding-models-own");
     assert!(runtime.find("onboarding-model-action").is_some());
     assert!(runtime.find("onboarding-share").is_none());
     assert!(runtime.find("onboarding-share-start").is_none());
@@ -1229,7 +1363,7 @@ fn tutorial_uses_enabled_server_catalog_and_can_install_claude() {
         ]})),
     );
     assert_eq!(flow.providers.len(), 3);
-    flow.picked = vec!["claude".into()];
+    flow.picked = Some("claude".into());
     flow.model_action();
     assert!(
         matches!(flow.take_request(), Some(Request::Call { session: 7, call: Call::Setup { provider, install: true } }) if provider == "claude")
@@ -1257,11 +1391,8 @@ fn first_login_reuses_a_verified_cli_and_never_queues_install_or_login() {
     ]});
     let mut flow = setup("claude", false);
     flow.reply(Kind::Providers, Ok(ready.clone()));
-    assert_eq!(flow.picked, ["claude"]);
-    assert!(matches!(
-        flow.take_request(),
-        Some(Request::Complete { .. })
-    ));
+    assert_eq!(flow.picked.as_deref(), Some("claude"));
+    assert!(flow.phase == Phase::Look && flow.take_request().is_none());
 
     let mut flow = setup("cursor", true);
     flow.reply(Kind::Providers, Ok(ready.clone()));
@@ -1269,14 +1400,14 @@ fn first_login_reuses_a_verified_cli_and_never_queues_install_or_login() {
         call: Call::SetProvider { provider, vendor: None, .. }, ..
     }) if provider == "codex"));
     flow.reply(Kind::SetProvider, Ok(json!({})));
-    assert!(flow.phase == Phase::Bot && !flow.allow_full);
+    assert!(flow.phase == Phase::Look && flow.needs_file_consent() && !flow.allow_full);
     assert!(flow.take_request().is_none());
 
     let mut flow = setup("codex", false);
     let mut one = ready.clone();
     one["providers"][1]["signed_in"] = Value::Null;
     flow.reply(Kind::Providers, Ok(one));
-    assert_eq!(flow.picked, ["claude"]);
+    assert_eq!(flow.picked.as_deref(), Some("claude"));
     assert!(matches!(flow.take_request(), Some(Request::Call {
         call: Call::SetProvider { provider, .. }, ..
     }) if provider == "claude"));
@@ -1299,43 +1430,45 @@ fn first_login_reuses_a_verified_cli_and_never_queues_install_or_login() {
 }
 
 #[test]
-fn ticked_models_connect_one_by_one_and_the_first_runs_the_main_bot() {
-    let mut flow = Onboarding {
-        session: Some(7),
-        phase: Phase::Models,
-        main: json!({"id":"main","provider":"codex","vendor":null}),
-        ..Default::default()
-    };
-    let catalog = |claude: bool| {
-        json!({"providers":[
-            {"id":"codex","enabled":true,"installed":true,"signed_in":true},
-            {"id":"claude","enabled":true,"installed":claude,"signed_in":claude},
-            {"id":"cursor","enabled":true,"installed":true,"signed_in":false}
-        ]})
-    };
-    flow.reply(Kind::Providers, Ok(catalog(false)));
-    assert_eq!(flow.picked, ["codex"], "the main Bot's model starts ticked");
-    flow.toggle_model("codex".into());
-    assert_eq!(flow.picked, ["codex"], "the last tick stays");
-    flow.toggle_model("claude".into());
-    flow.toggle_model("cursor".into());
-    flow.model_action();
-    assert!(
-        matches!(flow.take_request(), Some(Request::Call { call: Call::Setup { provider, install: true }, .. }) if provider == "claude")
-    );
-    flow.reply(Kind::Providers, Ok(catalog(true)));
-    flow.model_action();
-    assert!(
-        matches!(flow.take_request(), Some(Request::Call { call: Call::Setup { provider, install: false }, .. }) if provider == "cursor")
-    );
-    flow.reply(Kind::Providers, Ok(catalog(true)));
-    flow.toggle_model("cursor".into());
-    flow.toggle_model("codex".into());
-    assert_eq!(flow.picked, ["claude"]);
-    flow.model_action();
-    assert!(
-        matches!(flow.take_request(), Some(Request::Call { call: Call::SetProvider { provider, .. }, .. }) if provider == "claude")
-    );
+fn selecting_a_cli_replaces_the_previous_choice_and_runs_only_that_cli() {
+    for size in [(390., 844.), (1180., 860.)] {
+        let mut onboarding = Onboarding::fixture("models");
+        onboarding.session = Some(7);
+        let mut rt = state_runtime(
+            State {
+                fixture: true,
+                onboarding,
+                ..State::default()
+            },
+            size,
+        );
+        let elements = rt.elements();
+        assert!(elements.iter().any(|e| e.role == "radiogroup"));
+        assert_eq!(
+            elements
+                .iter()
+                .filter(|e| e.role == "radio"
+                    && e.key
+                        .as_deref()
+                        .is_some_and(|key| key.starts_with("onboarding-provider-")))
+                .count(),
+            4
+        );
+        assert!(rt.find("onboarding-provider-opencode").is_none());
+        assert_eq!(rt.state.onboarding.picked.as_deref(), Some("codex"));
+        for id in ["antigravity", "cursor", "cursor"] {
+            press(&mut rt, &format!("onboarding-provider-{id}"));
+            assert_eq!(rt.state.onboarding.picked.as_deref(), Some(id));
+            assert!(rt.state.onboarding.take_request().is_none());
+        }
+        press(&mut rt, "onboarding-model-action");
+        assert!(matches!(
+            rt.state.onboarding.take_request(),
+            Some(Request::Call {
+                call: Call::Setup { provider, install: false }, ..
+            }) if provider == "cursor"
+        ));
+    }
 }
 
 #[test]
@@ -1873,7 +2006,7 @@ fn redraw(rt: &mut rune::Runtime<State>) {
 
 #[test]
 fn a_long_line_under_a_choice_wraps_instead_of_cutting_off() {
-    const BELOW: &str = "Codex, Claude Code, Grok Build or Antigravity, and one more";
+    const BELOW: &str = "Use this device as the primary server for all your Bots";
     let mut rt = rune::Runtime::new(
         State::default(),
         |_, _| {
@@ -1883,8 +2016,7 @@ fn a_long_line_under_a_choice_wraps_instead_of_cutting_off() {
                 "choice",
                 &crate::view::icons::MONITOR_BOLD,
                 "Name".into(),
-                None,
-                Some(BELOW.into()),
+                ChoiceDetail::note(BELOW.into()),
                 false,
                 |_| {},
             ))
@@ -2053,7 +2185,381 @@ fn a_known_personal_account_retries_the_directory_before_selecting_a_server() {
 }
 
 #[test]
-fn onboarding_api_key_quick_entry_saves_vendor_and_assigns_primary_bot_without_cli() {
+fn model_pages_only_offer_the_chosen_connection_and_return_to_one_parent() {
+    for (width, local) in [(320.0, true), (920.0, false)] {
+        let mut onboarding = Onboarding::fixture("models-choice");
+        onboarding.local_only = local;
+        onboarding.session = Some(7);
+        let mut rt = state_runtime(
+            State {
+                fixture: true,
+                onboarding,
+                ..State::default()
+            },
+            (width, 740.0),
+        );
+        let choices = [
+            "onboarding-models-free",
+            "onboarding-models-own",
+            "onboarding-models-api",
+        ];
+        for choice in choices {
+            assert!(rt.find("onboarding-customize").is_none());
+            assert!(rt.find("onboarding-skip-models").is_none());
+            assert_eq!(rt.find("onboarding-servers").is_some(), !local);
+            assert!(rt.find("onboarding-models-back").is_none());
+            press(&mut rt, choice);
+            assert!(
+                rt.state.onboarding.take_request().is_none(),
+                "opening {choice} must not start setup"
+            );
+            for key in choices.into_iter().chain([
+                "onboarding-customize",
+                "onboarding-skip-models",
+                "onboarding-servers",
+            ]) {
+                assert!(rt.find(key).is_none(), "unexpected {key} in {choice}");
+            }
+            let api = choice == "onboarding-models-api";
+            assert_eq!(
+                rt.find("onboarding-provider-opencode").is_some(),
+                choice == "onboarding-models-free"
+            );
+            for cli in ["codex", "claude", "cursor", "antigravity"] {
+                assert_eq!(
+                    rt.find(&format!("onboarding-provider-{cli}")).is_some(),
+                    choice == "onboarding-models-own"
+                );
+            }
+            assert_eq!(rt.find("onboarding-model-action").is_some(), !api);
+            assert_eq!(rt.find("onboarding-vendor-trigger").is_some(), api);
+            assert_eq!(rt.find("onboarding-vendor-key").is_some(), api);
+            assert_eq!(rt.find("onboarding-vendor-save").is_some(), api);
+            press(&mut rt, "onboarding-models-back");
+            assert_eq!(rt.state.onboarding.model_page, ModelPage::Choices);
+            assert!(rt.state.onboarding.take_request().is_none());
+        }
+    }
+}
+
+#[test]
+fn model_entry_points_match_every_combination_of_available_providers() {
+    for mask in 0..8 {
+        let mut onboarding = Onboarding::fixture("models-choice");
+        onboarding
+            .providers
+            .retain(|p| mask & if p["id"] == "opencode" { 1 } else { 2 } != 0);
+        if mask & 4 == 0 {
+            onboarding.presets.clear();
+        }
+        let rt = state_runtime(
+            State {
+                fixture: true,
+                onboarding,
+                ..State::default()
+            },
+            (390.0, 844.0),
+        );
+        for (bit, key) in [
+            (1, "onboarding-models-free"),
+            (2, "onboarding-models-own"),
+            (4, "onboarding-models-api"),
+        ] {
+            assert_eq!(rt.find(key).is_some(), mask & bit != 0, "{mask} {key}");
+        }
+        assert_eq!(rt.find("onboarding-model-refresh").is_some(), mask == 0);
+        assert!(rt.find("onboarding-customize").is_none());
+        assert!(rt.find("onboarding-skip-models").is_none());
+    }
+}
+
+#[test]
+fn a_catalog_change_cannot_move_setup_or_an_unsaved_key_to_another_provider() {
+    let mut o = Onboarding::fixture("models-choice");
+    o.session = Some(7);
+    o.open_model_page(ModelPage::Free);
+    o.setup_finished = true;
+    o.reply(
+        Kind::Providers,
+        Ok(json!({
+            "providers": [{"id":"codex","enabled":true,"installed":true,"signed_in":true}],
+            "presets": [{"id":"first"}, {"id":"second"}]
+        })),
+    );
+    assert_eq!(o.model_page, ModelPage::Choices);
+    assert!(o.picked.is_none() && o.take_request().is_none());
+    o.open_model_page(ModelPage::Api);
+    o.vendor_key = TextEdit::new("synthetic-draft").secure();
+    o.pick_vendor_preset(Some("second".into()));
+    assert!(o.vendor_key.text.is_empty());
+    o.vendor_key = TextEdit::new("synthetic-draft").secure();
+    o.reply(Kind::Providers, Ok(json!({"presets":[{"id":"first"}]})));
+    assert!(o.vendor_key.text.is_empty());
+    assert_eq!(o.model_page, ModelPage::Api);
+    o.reply(Kind::Providers, Ok(json!({"presets":[]})));
+    assert_eq!(o.model_page, ModelPage::Choices);
+    assert!(o.take_request().is_none());
+}
+
+#[test]
+fn api_key_card_is_a_peer_and_closes_when_switching_to_a_subscription() {
+    for width in [320.0, 920.0] {
+        let mut rt = state_runtime(
+            State {
+                fixture: true,
+                onboarding: Onboarding::fixture("models-choice"),
+                ..State::default()
+            },
+            (width, 740.0),
+        );
+        let elements = rt.elements();
+        let rect = |key: &str| {
+            elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap()
+                .rect
+        };
+        let free = rect("onboarding-models-free");
+        let own = rect("onboarding-models-own");
+        let api = rect("onboarding-models-api");
+        let line = |text: &str| {
+            let label = tr(text);
+            elements
+                .iter()
+                .find(|e| e.text.as_deref() == Some(&label))
+                .unwrap_or_else(|| panic!("missing {label} at {width}"))
+                .rect
+        };
+        for (title, detail) in [
+            (line("使用免费模型"), line("无需 AI 订阅")),
+            (line("使用我的 AI 订阅"), rect("onboarding-mark-codex")),
+            (line("使用 API Key"), line("无需安装 CLI")),
+        ] {
+            let center = |r: [f32; 4]| r[1] + r[3] / 2.0;
+            assert!(
+                (center(title) - center(detail)).abs() < 2.0,
+                "{title:?} {detail:?}"
+            );
+            assert!(title[0] + title[2] <= detail[0] + 0.5);
+        }
+        for pair in [free, own] {
+            assert_eq!([api[0], api[2], api[3]], [pair[0], pair[2], pair[3]]);
+        }
+        assert!(api[1] > own[1] && (api[1] - own[1] - (own[1] - free[1])).abs() < 1.0);
+        press(&mut rt, "onboarding-models-api");
+        assert!(rt.find("onboarding-vendor-key").is_some());
+        assert!(rt.state.onboarding.take_request().is_none());
+        rt.update(|s, _| {
+            s.onboarding.vendor_key = TextEdit::new("synthetic-draft").secure();
+            s.onboarding.vendor_error = Some("sample".into());
+        });
+        redraw(&mut rt);
+        press(&mut rt, "onboarding-models-back");
+        press(&mut rt, "onboarding-models-own");
+        assert!(rt.find("onboarding-provider-codex").is_some());
+        assert!(rt.find("onboarding-vendor-form").is_none());
+        assert!(rt.state.onboarding.vendor_key.text.is_empty());
+        assert!(rt.state.onboarding.vendor_error.is_none());
+        assert!(rt.state.onboarding.take_request().is_none());
+    }
+}
+
+#[test]
+fn onboarding_vendor_menu_is_anchored_and_only_a_different_pick_clears_the_draft() {
+    for (width, height) in [(320.0, 640.0), (920.0, 740.0), (1440.0, 840.0)] {
+        let mut rt = state_runtime(
+            State {
+                fixture: true,
+                onboarding: Onboarding::fixture("models-choice"),
+                ..State::default()
+            },
+            (width, height),
+        );
+        press(&mut rt, "onboarding-models-api");
+        assert!(rt.find("onboarding-vendor-active-mark-anthropic").is_some());
+        assert!(rt.find("onboarding-vendor-content").is_none());
+        assert!(rt.find("onboarding-vendor-preset-openai").is_none());
+        rt.update(|s, _| {
+            s.onboarding.vendor_key = TextEdit::new("synthetic-draft").secure();
+            s.onboarding.vendor_error = Some("sample".into());
+        });
+        redraw(&mut rt);
+        press(&mut rt, "onboarding-vendor-trigger");
+        let [x, y, w, h] = rt.presented("onboarding-vendor-trigger").unwrap().0;
+        let [mx, my, mw, mh] = rt.presented("onboarding-vendor-content").unwrap().0;
+        assert!((h - 32.0).abs() < 0.5, "{width}: trigger height {h}");
+        assert!((mw - w).abs() <= 1.0, "{width}: field is {w}, menu is {mw}");
+        assert!(mx >= 0.0 && mx + mw <= width + 0.5 && my >= 0.0 && my + mh <= height + 0.5);
+        assert!(
+            (mx - x).abs() <= 1.0 && (my - y - h - 4.0).abs() <= 1.0,
+            "{width}: trigger at ({x}, {y} + {h}), menu at ({mx}, {my})"
+        );
+        assert!(rt.find("onboarding-vendor-scrim").is_some());
+        for id in ["anthropic", "openai"] {
+            assert!(rt.find(&format!("onboarding-vendor-mark-{id}")).is_some());
+            let row = rt
+                .presented(&format!("onboarding-vendor-preset-{id}"))
+                .unwrap()
+                .0;
+            assert!((row[3] - 32.0).abs() < 0.5, "{width}: {id} row {row:?}");
+        }
+        rt.pointer_down(2.0, 2.0);
+        rt.pointer_up(2.0, 2.0);
+        redraw(&mut rt);
+        assert!(rt.find("onboarding-vendor-scrim").is_none());
+        assert!(rt.find("onboarding-vendor-active-mark-anthropic").is_some());
+        press(&mut rt, "onboarding-vendor-trigger");
+        press(&mut rt, "onboarding-vendor-preset-anthropic");
+        assert!(rt.find("onboarding-vendor-content").is_none());
+        assert_eq!(rt.state.onboarding.vendor_key.text, "synthetic-draft");
+        assert_eq!(rt.state.onboarding.vendor_error.as_deref(), Some("sample"));
+        press(&mut rt, "onboarding-vendor-trigger");
+        press(&mut rt, "onboarding-vendor-preset-openai");
+        assert!(rt.find("onboarding-vendor-content").is_none());
+        assert!(rt.find("onboarding-vendor-active-mark-openai").is_some());
+        assert_eq!(rt.state.onboarding.vendor_preset.as_deref(), Some("openai"));
+        assert!(rt.state.onboarding.vendor_key.text.is_empty());
+        assert!(rt.state.onboarding.vendor_error.is_none());
+        assert!(rt.state.onboarding.take_request().is_none());
+    }
+}
+
+#[test]
+fn custom_vendor_keeps_labels_and_places_errors_under_their_fields() {
+    for size in [(320.0, 640.0), (920.0, 740.0)] {
+        let mut onboarding = Onboarding::fixture("models-choice");
+        onboarding.open_model_page(ModelPage::Api);
+        onboarding.pick_vendor_preset(None);
+        onboarding.vendor_url = TextEdit::new("http://example.test/v1");
+        onboarding.vendor_key = TextEdit::new("synthetic-draft").secure();
+        let mut rt = state_runtime(
+            State {
+                fixture: true,
+                onboarding,
+                ..State::default()
+            },
+            size,
+        );
+        let label = |name: &str| {
+            let words = tr(name);
+            rt.elements()
+                .into_iter()
+                .rev()
+                .find(|e| e.text.as_deref() == Some(words.as_str()))
+                .unwrap_or_else(|| panic!("missing {name} label at {size:?}"))
+                .rect
+        };
+        let url = rt.presented("onboarding-vendor-url").unwrap().0;
+        let key = rt.presented("onboarding-vendor-key").unwrap().0;
+        let error = rt.presented("onboarding-vendor-error").unwrap().0;
+        for (label, input) in [(label("API 地址"), url), (label("API Key"), key)] {
+            assert!((input[3] - 32.0).abs() < 0.5);
+            assert!((input[1] - label[1] - label[3] - 4.0).abs() < 0.5);
+        }
+        assert!(error[1] >= url[1] + url[3] && error[1] + error[3] <= label("API Key")[1]);
+        assert!(!shown(&rt, "synthetic-draft"));
+        rt.update(|s, _| {
+            s.onboarding.vendor_url = TextEdit::new("https://example.test/v1");
+            s.onboarding.vendor_error = Some("API Key 无效".into());
+        });
+        redraw(&mut rt);
+        let key = rt.presented("onboarding-vendor-key").unwrap().0;
+        let error = rt.presented("onboarding-vendor-error").unwrap().0;
+        assert!(error[1] >= key[1] + key[3]);
+    }
+}
+
+#[test]
+fn custom_vendor_is_last_and_discards_the_endpoint_and_key_on_exit() {
+    let mut onboarding = Onboarding::fixture("models-choice");
+    let last = format!(
+        "onboarding-vendor-preset-{}",
+        onboarding.presets.last().unwrap()["id"].as_str().unwrap()
+    );
+    onboarding.session = Some(7);
+    let mut rt = state_runtime(
+        State {
+            onboarding,
+            ..State::default()
+        },
+        (320.0, 640.0),
+    );
+    press(&mut rt, "onboarding-models-api");
+    let preset = "onboarding-vendor-preset-anthropic";
+    let custom = "onboarding-vendor-preset-custom";
+    for exit in [preset, "onboarding-models-back"] {
+        assert!(rt.find("onboarding-vendor-url").is_none());
+        press(&mut rt, "onboarding-vendor-trigger");
+        let (x, y) = rt.find("onboarding-vendor-content").unwrap();
+        rt.wheel(x, y, -4000.0);
+        redraw(&mut rt);
+        assert!(rt.find(custom).unwrap().1 > rt.find(&last).unwrap().1);
+        press(&mut rt, custom);
+        assert!(rt.find("onboarding-vendor-active-mark-custom").is_some());
+        assert!(rt.find("onboarding-vendor-url").is_some());
+        assert!(rt.find("onboarding-vendor-key").is_some());
+        assert!(rt.find("onboarding-vendor-keys-page").is_none());
+        rt.update(|s, _| {
+            s.onboarding.vendor_url = TextEdit::new("https://example.test/v1");
+            s.onboarding.vendor_key = TextEdit::new("synthetic-draft").secure();
+        });
+        redraw(&mut rt);
+        if exit == preset {
+            press(&mut rt, "onboarding-vendor-trigger");
+            let (x, y) = rt.find("onboarding-vendor-content").unwrap();
+            rt.wheel(x, y, 4000.0);
+            redraw(&mut rt);
+        }
+        press(&mut rt, exit);
+        assert!(rt.state.onboarding.vendor_url.text.is_empty());
+        assert!(rt.state.onboarding.vendor_key.text.is_empty());
+        assert!(rt.state.onboarding.take_request().is_none());
+    }
+}
+
+#[test]
+fn custom_vendor_validates_the_endpoint_and_binds_the_returned_model() {
+    for (url, key, allowed) in [
+        ("http://example.test/v1", "synthetic-key", false),
+        ("https://example.test/v1", "", false),
+        ("https://example.test/v1", "synthetic-key", true),
+        ("http://127.0.0.1:11434/v1", "", true),
+    ] {
+        let mut o = Onboarding::fixture("models-choice");
+        o.session = Some(7);
+        o.open_model_page(ModelPage::Api);
+        o.pick_vendor_preset(None);
+        o.vendor_url = TextEdit::new(url);
+        o.vendor_key = TextEdit::new(key).secure();
+        o.submit_vendor_key();
+        if !allowed {
+            assert!(!o.busy && o.take_request().is_none(), "{url}");
+            continue;
+        }
+        assert!(matches!(
+            o.take_request(),
+            Some(Request::Call { session: 7, call: Call::SaveVendor { id: None, body } })
+                if body == json!({"base_url": url, "api_key": key})
+        ));
+        o.reply(
+            Kind::SaveVendor,
+            Ok(json!({
+                "id": "custom-7", "engine": "claude", "models": [{"id": "sample-model"}]
+            })),
+        );
+        assert!(matches!(
+            o.take_request(),
+            Some(Request::Call { session: 7, call: Call::SetProvider { bot, provider, vendor: Some(vendor), model: Some(model) } })
+                if bot == "fixture-main" && provider == "claude" && vendor == "custom-7" && model == "sample-model"
+        ));
+        o.reply(Kind::SetProvider, Ok(json!({})));
+        assert!(o.phase == Phase::Look && o.main["vendor"] == "custom-7");
+    }
+}
+
+#[test]
+fn onboarding_api_key_page_saves_vendor_and_assigns_primary_bot_without_cli() {
     let mut flow = Onboarding {
         session: Some(7),
         phase: Phase::Models,
@@ -2061,7 +2567,7 @@ fn onboarding_api_key_quick_entry_saves_vendor_and_assigns_primary_bot_without_c
         account: Some("owner".into()),
         ..Onboarding::default()
     };
-    // Only opencode-console present -> quick API key toggle stays hidden.
+    // Only opencode-console present -> API key entry stays hidden.
     flow.reply(
         Kind::Providers,
         Ok(json!({
@@ -2085,9 +2591,9 @@ fn onboarding_api_key_quick_entry_saves_vendor_and_assigns_primary_bot_without_c
     );
     assert!(rt_hidden.find("onboarding-models-free").is_some());
     assert!(rt_hidden.find("onboarding-models-own").is_some());
-    assert!(rt_hidden.find("onboarding-vendor-toggle").is_none());
+    assert!(rt_hidden.find("onboarding-models-api").is_none());
 
-    // With direct-API presets -> toggle renders and lets user save key & assign bot without CLI.
+    // Direct API presets allow saving a key and assigning the Bot without a CLI.
     let mut flow = rt_hidden.state.onboarding;
     flow.reply(
         Kind::Providers,
@@ -2114,21 +2620,22 @@ fn onboarding_api_key_quick_entry_saves_vendor_and_assigns_primary_bot_without_c
     );
     assert!(rt.find("onboarding-models-free").is_some());
     assert!(rt.find("onboarding-models-own").is_some());
-    assert!(rt.find("onboarding-vendor-toggle").is_some());
-    assert!(rt.find("onboarding-vendor-drawer").is_none());
+    assert!(rt.find("onboarding-models-api").is_some());
+    assert!(rt.find("onboarding-vendor-form").is_none());
 
-    press(&mut rt, "onboarding-vendor-toggle");
-    assert!(rt.find("onboarding-vendor-drawer").is_some());
+    press(&mut rt, "onboarding-models-api");
+    assert!(rt.find("onboarding-vendor-form").is_some());
+    assert!(rt.find("onboarding-vendor-key").is_some());
+    assert!(rt.find("onboarding-vendor-keys-page").is_some());
+    assert!(rt.find("onboarding-vendor-save").is_some());
+
+    press(&mut rt, "onboarding-vendor-trigger");
     assert!(rt.find("onboarding-vendor-preset-deepseek").is_some());
     assert!(rt.find("onboarding-vendor-preset-anthropic").is_some());
     assert!(
         rt.find("onboarding-vendor-preset-opencode-console")
             .is_none()
     );
-    assert!(rt.find("onboarding-vendor-key").is_some());
-    assert!(rt.find("onboarding-vendor-keys-page").is_some());
-    assert!(rt.find("onboarding-vendor-save").is_some());
-
     press(&mut rt, "onboarding-vendor-preset-anthropic");
     assert_eq!(
         rt.state.onboarding.vendor_preset.as_deref(),
@@ -2144,8 +2651,8 @@ fn onboarding_api_key_quick_entry_saves_vendor_and_assigns_primary_bot_without_c
         rt.state.onboarding.take_request(),
         Some(Request::Call {
             session: 7,
-            call: Call::SaveVendor { id, api_key }
-        }) if id == "anthropic" && api_key == "synthetic-ant-key"
+            call: Call::SaveVendor { id: Some(id), body }
+        }) if id == "anthropic" && body == json!({"api_key": "synthetic-ant-key"})
     ));
 
     // Probe error returned in payload displays inline right under the input and keeps user on Models.
@@ -2171,8 +2678,8 @@ fn onboarding_api_key_quick_entry_saves_vendor_and_assigns_primary_bot_without_c
         rt.state.onboarding.take_request(),
         Some(Request::Call {
             session: 7,
-            call: Call::SaveVendor { id, .. }
-        }) if id == "anthropic"
+            call: Call::SaveVendor { id: Some(id), body }
+        }) if id == "anthropic" && body == json!({"api_key": "synthetic-ant-key"})
     ));
     rt.state.onboarding.reply(
         Kind::SaveVendor,
@@ -2201,19 +2708,16 @@ fn onboarding_api_key_quick_entry_saves_vendor_and_assigns_primary_bot_without_c
             && model.as_deref() == Some("claude-sonnet-4-6")
     ));
 
-    // A saved vendor can open the workbench directly, without another write to the Bot.
     rt.state.onboarding.reply(Kind::SetProvider, Ok(json!({})));
     assert_eq!(rt.state.onboarding.main["provider"], "claude");
     assert_eq!(rt.state.onboarding.main["vendor"], "anthropic");
-    assert!(matches!(
-        rt.state.onboarding.take_request(),
-        Some(Request::Complete { session: 7, bot, preserve_navigation: false }) if bot == "main"
-    ));
+    assert!(rt.state.onboarding.phase == Phase::Look);
+    assert!(rt.state.onboarding.take_request().is_none());
     assert!(rt.state.onboarding.vendor_key.text.is_empty());
 }
 
 #[test]
-fn onboarding_vendor_drawer_excludes_vertex_guards_empty_models_and_clears_key_on_navigation() {
+fn onboarding_vendor_page_excludes_vertex_guards_empty_models_and_clears_key_on_navigation() {
     let mut flow = Onboarding {
         session: Some(9),
         phase: Phase::Models,
@@ -2236,7 +2740,7 @@ fn onboarding_vendor_drawer_excludes_vertex_guards_empty_models_and_clears_key_o
     );
     assert!(flow.presets.is_empty());
 
-    // With deepseek alongside vertex -> vertex is excluded from presets and chips.
+    // With DeepSeek alongside Vertex, only DeepSeek appears in the menu.
     flow.reply(
         Kind::Providers,
         Ok(json!({
@@ -2261,9 +2765,11 @@ fn onboarding_vendor_drawer_excludes_vertex_guards_empty_models_and_clears_key_o
         },
         (1180.0, 1100.0),
     );
-    press(&mut rt, "onboarding-vendor-toggle");
+    press(&mut rt, "onboarding-models-api");
+    press(&mut rt, "onboarding-vendor-trigger");
     assert!(rt.find("onboarding-vendor-preset-deepseek").is_some());
     assert!(rt.find("onboarding-vendor-preset-vertex").is_none());
+    press(&mut rt, "onboarding-vendor-preset-deepseek");
 
     // SaveVendor with empty models and error: null -> does NOT send SetProvider(model: None),
     // preserves vendor_key, clears busy, and shows inline vendor_error.
@@ -2277,8 +2783,8 @@ fn onboarding_vendor_drawer_excludes_vertex_guards_empty_models_and_clears_key_o
         rt.state.onboarding.take_request(),
         Some(Request::Call {
             session: 9,
-            call: Call::SaveVendor { id, .. }
-        }) if id == "deepseek"
+            call: Call::SaveVendor { id: Some(id), body }
+        }) if id == "deepseek" && body == json!({"api_key": "sk-empty-models"})
     ));
     rt.update(|s, _| {
         s.onboarding.reply(
@@ -2326,42 +2832,29 @@ fn onboarding_vendor_drawer_excludes_vertex_guards_empty_models_and_clears_key_o
     ));
     assert!(rt.state.onboarding.vendor_key.text.is_empty());
 
-    // Closing the drawer clears vendor_key and vendor_error.
+    // Returning from the API page clears vendor_key and vendor_error.
     rt.update(|s, _| {
         s.onboarding.busy = false;
-        s.onboarding.vendor_open = true;
         s.onboarding.vendor_key = TextEdit::new("sk-close").secure();
         s.onboarding.vendor_error = Some("API Key 无效".into());
     });
     rt.frame(0.0);
-    press(&mut rt, "onboarding-vendor-toggle");
-    assert!(!rt.state.onboarding.vendor_open);
-    assert!(rt.state.onboarding.vendor_key.text.is_empty());
-    assert!(rt.state.onboarding.vendor_error.is_none());
-
-    // Backing out of own_models clears vendor_key and vendor_error.
-    rt.update(|s, _| {
-        s.onboarding.choose_own();
-        s.onboarding.vendor_open = true;
-        s.onboarding.vendor_key = TextEdit::new("sk-back").secure();
-        s.onboarding.vendor_error = Some("API Key 无效".into());
-    });
-    redraw(&mut rt);
     press(&mut rt, "onboarding-models-back");
-    assert!(rt.state.onboarding.own_models.is_none());
+    assert_eq!(rt.state.onboarding.model_page, ModelPage::Choices);
     assert!(rt.state.onboarding.vendor_key.text.is_empty());
     assert!(rt.state.onboarding.vendor_error.is_none());
 
-    // Advancing via CLI (choose_free / model_action / bot_step) and show_servers clear the key.
+    // Switching pages, advancing via CLI and returning to server selection clear the key.
     let o = &mut rt.state.onboarding;
     o.vendor_key = TextEdit::new("sk-free").secure();
     o.vendor_error = Some("API Key 无效".into());
-    o.choose_free();
+    o.open_model_page(ModelPage::Free);
     assert!(o.vendor_key.text.is_empty() && o.vendor_error.is_none());
     o.take_request();
 
     o.busy = false;
-    o.picked = vec!["claude".into()];
+    o.open_model_page(ModelPage::Subscription);
+    o.picked = Some("claude".into());
     o.vendor_key = TextEdit::new("sk-action").secure();
     o.vendor_error = Some("API Key 无效".into());
     o.model_action();
@@ -2382,7 +2875,7 @@ fn onboarding_vendor_drawer_excludes_vertex_guards_empty_models_and_clears_key_o
 }
 
 #[test]
-fn onboarding_vendor_drawer_connects_keyless_local_models_and_hides_api_key_ui() {
+fn onboarding_vendor_page_connects_keyless_local_models_and_hides_api_key_ui() {
     let mut flow = Onboarding {
         session: Some(11),
         phase: Phase::Models,
@@ -2411,10 +2904,11 @@ fn onboarding_vendor_drawer_connects_keyless_local_models_and_hides_api_key_ui()
         },
         (1180.0, 1100.0),
     );
-    press(&mut rt, "onboarding-vendor-toggle");
+    press(&mut rt, "onboarding-models-api");
     assert!(rt.find("onboarding-vendor-key").is_some());
     assert!(rt.find("onboarding-vendor-keys-page").is_some());
 
+    press(&mut rt, "onboarding-vendor-trigger");
     press(&mut rt, "onboarding-vendor-preset-ollama");
     assert_eq!(rt.state.onboarding.vendor_preset.as_deref(), Some("ollama"));
     assert!(rt.find("onboarding-vendor-key").is_none());
@@ -2428,8 +2922,8 @@ fn onboarding_vendor_drawer_connects_keyless_local_models_and_hides_api_key_ui()
         rt.state.onboarding.take_request(),
         Some(Request::Call {
             session: 11,
-            call: Call::SaveVendor { id, api_key }
-        }) if id == "ollama" && api_key.is_empty()
+            call: Call::SaveVendor { id: Some(id), body }
+        }) if id == "ollama" && body == json!({"api_key": ""})
     ));
 
     // Probe error displays inline error and stays on Phase::Models.
@@ -2456,8 +2950,8 @@ fn onboarding_vendor_drawer_connects_keyless_local_models_and_hides_api_key_ui()
         rt.state.onboarding.take_request(),
         Some(Request::Call {
             session: 11,
-            call: Call::SaveVendor { id, api_key }
-        }) if id == "ollama" && api_key.is_empty()
+            call: Call::SaveVendor { id: Some(id), body }
+        }) if id == "ollama" && body == json!({"api_key": ""})
     ));
     rt.update(|s, _| {
         s.onboarding.reply(
@@ -2483,8 +2977,9 @@ fn onboarding_vendor_drawer_connects_keyless_local_models_and_hides_api_key_ui()
     );
     assert!(rt.find("onboarding-vendor-error").is_some());
 
-    press(&mut rt, "onboarding-customize");
+    assert!(rt.find("onboarding-customize").is_none());
     // Switching to LM Studio clears vendor_error, hides API Key UI, and connects with empty key.
+    press(&mut rt, "onboarding-vendor-trigger");
     press(&mut rt, "onboarding-vendor-preset-lmstudio");
     assert_eq!(
         rt.state.onboarding.vendor_preset.as_deref(),
@@ -2500,8 +2995,8 @@ fn onboarding_vendor_drawer_connects_keyless_local_models_and_hides_api_key_ui()
         rt.state.onboarding.take_request(),
         Some(Request::Call {
             session: 11,
-            call: Call::SaveVendor { id, api_key }
-        }) if id == "lmstudio" && api_key.is_empty()
+            call: Call::SaveVendor { id: Some(id), body }
+        }) if id == "lmstudio" && body == json!({"api_key": ""})
     ));
     rt.state.onboarding.reply(
         Kind::SaveVendor,
@@ -2537,6 +3032,51 @@ fn onboarding_vendor_drawer_connects_keyless_local_models_and_hides_api_key_ui()
 }
 
 #[test]
+fn choosing_a_primary_with_an_online_team_only_resumes_unfinished_setup() {
+    let data = json!({
+        "account": {"genmu_id": "owner"},
+        "primary": {"id":"this-device"},
+        "hosts": [{"id":"this-device", "online":true}],
+        "owned_teams":{"teams":[{"id":"studio", "host":{"id":"nas","online":true}}]}
+    });
+    for restore in [true, false] {
+        let mut o = Onboarding::desktop();
+        o.session(Some(9), Ok(data.clone()), restore);
+        assert!(matches!(
+            o.take_request(),
+            Some(Request::Call {
+                call: Call::Hosts,
+                ..
+            })
+        ));
+        o.reply(Kind::Hosts, Ok(data.clone()));
+        o.select(Some("this-device".into()));
+        assert!(matches!(
+            o.take_request(),
+            Some(Request::Call {
+                call: Call::Select(_),
+                ..
+            })
+        ));
+        o.reply(
+            Kind::Select,
+            Ok(json!({"bots":[{"id":"main", "main":true}]})),
+        );
+        match o.take_request() {
+            Some(Request::Complete {
+                preserve_navigation: true,
+                ..
+            }) => assert!(restore),
+            Some(Request::Call {
+                call: Call::Providers,
+                ..
+            }) => assert!(!restore),
+            _ => panic!("expected setup or a restored workbench"),
+        }
+    }
+}
+
+#[test]
 fn local_primary_restart_enters_models_instead_of_skipping_onboarding() {
     let mut onboarding = Onboarding::desktop();
     // After clicking "Use This Device" (`Call::Select(None)`), the server restarts and
@@ -2550,26 +3090,86 @@ fn local_primary_restart_enters_models_instead_of_skipping_onboarding() {
         })),
         false,
     );
+    // Returning to Servers and reselecting the same primary must not turn it
+    // into an already configured workbench.
+    for attempt in 0..2 {
+        if attempt == 1 {
+            onboarding.reply(Kind::Providers, Ok(json!({"providers": []})));
+            onboarding.show_servers();
+            assert!(matches!(
+                onboarding.take_request(),
+                Some(Request::Call {
+                    call: Call::Hosts,
+                    ..
+                })
+            ));
+            onboarding.reply(
+                Kind::Hosts,
+                Ok(json!({
+                    "primary": {"id": "local-pc"},
+                    "hosts": [{"id": "local-pc", "online": true}]
+                })),
+            );
+            assert!(onboarding.phase == Phase::Servers);
+            onboarding.select(Some("local-pc".into()));
+        }
+        assert!(matches!(
+            onboarding.take_request(),
+            Some(Request::Call { session: 9, call: Call::Select(Some(id)) }) if id == "local-pc"
+        ));
+        onboarding.reply(
+            Kind::Select,
+            Ok(json!({
+                "bots": [{"id": "main", "name": "genmubot", "main": true}],
+                "requires_full": false,
+                "platform": "macos"
+            })),
+        );
+        assert!(onboarding.phase == Phase::Models);
+        assert!(matches!(
+            onboarding.take_request(),
+            Some(Request::Call {
+                session: 9,
+                call: Call::Providers
+            })
+        ));
+    }
+}
+
+#[test]
+fn local_reconnect_after_language_selection_still_requires_model_setup() {
+    let mut o = Onboarding {
+        language_first: true,
+        ..Onboarding::desktop()
+    };
+    let local = json!({"local_only": true, "main_bot": "main"});
+    o.session(Some(7), Ok(local.clone()), true);
+    o.language_chosen();
     assert!(matches!(
-        onboarding.take_request(),
+        o.take_request(),
         Some(Request::Call {
-            session: 9,
-            call: Call::Select(Some(id))
-        }) if id == "local-pc"
+            session: 7,
+            call: Call::ConnectLocal
+        })
     ));
-    onboarding.reply(
-        Kind::Select,
-        Ok(json!({
-            "bots": [{"id": "main", "name": "genmubot", "main": true}],
-            "requires_full": false,
-            "platform": "macos"
-        })),
-    );
-    assert!(onboarding.phase == Phase::Models);
+    o.session(Some(8), Ok(local), true);
+    assert!(!o.language_first);
     assert!(matches!(
-        onboarding.take_request(),
+        o.take_request(),
         Some(Request::Call {
-            session: 9,
+            session: 8,
+            call: Call::ConnectLocal
+        })
+    ));
+    o.reply(
+        Kind::LocalReady,
+        Ok(json!({"bots": [{"id": "main", "main": true}]})),
+    );
+    assert!(o.phase == Phase::Models);
+    assert!(matches!(
+        o.take_request(),
+        Some(Request::Call {
+            session: 8,
             call: Call::Providers
         })
     ));
@@ -2623,19 +3223,57 @@ fn oss_first_run_shows_language_then_models_and_bot_without_genmu_login() {
     ));
     onboarding.reply(Kind::Providers, Ok(json!({"providers": [], "presets": []})));
 
-    // Skipping models on OSS still completes cleanly into the workbench.
-    assert!(onboarding.setup_steps() == [Phase::Models]);
-    onboarding.skip_models();
+    let steps = [Phase::Models, Phase::Look, Phase::Bot];
+    assert!(onboarding.setup_steps() == steps);
+    assert!(onboarding.phase == Phase::Models && onboarding.take_request().is_none());
+    let mut rt = state_runtime(
+        State {
+            onboarding,
+            ..Default::default()
+        },
+        (920.0, 840.0),
+    );
+    press(&mut rt, "onboarding-model-refresh");
+    let o = &mut rt.state.onboarding;
     assert!(matches!(
-        onboarding.take_request(),
-        Some(Request::Complete {
-            session: 8,
-            bot,
+        o.take_request(),
+        Some(Request::Call {
+            call: Call::Providers,
             ..
-        }) if bot == "main"
+        })
     ));
-    onboarding.finished(Ok(()), &mut rune::Tx::default());
-    assert!(onboarding.completed.is_none());
+    o.reply(
+        Kind::Providers,
+        Ok(json!({"providers":[{"id":"codex","enabled":true,"installed":true,"signed_in":true}]})),
+    );
+    assert!(matches!(
+        o.take_request(),
+        Some(Request::Call { call: Call::SetProvider { provider, .. }, .. }) if provider == "codex"
+    ));
+    o.reply(Kind::SetProvider, Ok(json!({})));
+    assert!(o.phase == Phase::Look && o.take_request().is_none());
+    redraw(&mut rt);
+    press(&mut rt, "onboarding-appearance-next");
+    let o = &mut rt.state.onboarding;
+    assert!(o.phase == Phase::Bot && o.take_request().is_none());
+    let mut tx = rune::Tx::default();
+    o.tick(10.0, &mut tx);
+    o.tick(10.0 + HELLO, &mut tx);
+    redraw(&mut rt);
+    press(&mut rt, "onboarding-look-done");
+    press(&mut rt, "onboarding-open");
+    let o = &mut rt.state.onboarding;
+    assert!(matches!(
+        o.take_request(),
+        Some(Request::Call { call: Call::SaveBot { bot, .. }, .. }) if bot == "main"
+    ));
+    o.reply(Kind::SaveBot, Ok(json!({})));
+    assert!(matches!(
+        o.take_request(),
+        Some(Request::Complete { session: 8, bot, preserve_navigation: false }) if bot == "main"
+    ));
+    o.finished(Ok(()), &mut tx);
+    assert!(o.completed.as_ref().unwrap().progress == steps);
 }
 
 #[test]
@@ -2658,7 +3296,7 @@ fn completing_first_run_bot_setup_carries_setup_preferences_and_coding_role_enab
         }) if bot == "main-bot"
     ));
 
-    // Cancelling free-model (OpenCode) setup returns to the simple 2-card choice screen.
+    // Cancelling OpenCode setup returns to the initial choices.
     let mut models = Onboarding::desktop();
     models.session = Some(10);
     models.providers = vec![
@@ -2666,10 +3304,12 @@ fn completing_first_run_bot_setup_carries_setup_preferences_and_coding_role_enab
         json!({"id": "codex", "name": "Codex", "installed": false}),
     ];
     models.phase = Phase::Models;
-    models.choose_free();
-    assert_eq!(models.own_models, Some(true));
+    models.open_model_page(ModelPage::Free);
+    models.model_action();
+    models.take_request();
+    assert_eq!(models.model_page, ModelPage::Free);
     models.reply(Kind::Cancel, Ok(json!({"ok": true})));
-    assert_eq!(models.own_models, None);
+    assert_eq!(models.model_page, ModelPage::Choices);
 }
 
 #[test]
@@ -2729,7 +3369,6 @@ fn first_screen_palette_survives_sign_in_and_is_never_repeated() {
             crate::theme::with_system(&rt.state, false).c.bg_accent,
             p.swatch(false)
         );
-        assert!(!rt.state.onboarding.customize);
         assert!(rt.find("onboarding-language-content").is_none());
     }
     press(&mut rt, "onboarding-language-continue");
@@ -2757,7 +3396,7 @@ fn first_screen_palette_survives_sign_in_and_is_never_repeated() {
 
 #[test]
 fn setup_swatches_stay_round_and_in_one_row_on_a_phone() {
-    for width in [320.0, 360.0, 390.0, 430.0] {
+    for width in [320.0, 360.0, 390.0, 430.0, 528.0, 740.0, 1180.0] {
         let mut rt = state_runtime(
             State {
                 fixture: true,
@@ -2786,6 +3425,17 @@ fn setup_swatches_stay_round_and_in_one_row_on_a_phone() {
                 })
                 .map(|e| e.rect)
                 .collect();
+            let [_, y, _, h] = rt.presented(&format!("swatch-row-{slot}")).unwrap().0;
+            let mid = |r: [f32; 4]| r[1] + r[3] * 0.5;
+            assert!(
+                (mid(dots[0]) - y - h * 0.5).abs() <= 1.0,
+                "{slot}/{width} must share the label row"
+            );
+            if slot == "flow-0" {
+                let slider = rt.presented("glass-tint").unwrap().0;
+                let row = rt.presented("appearance-glass-tint-row").unwrap().0;
+                assert!((mid(slider) - mid(row)).abs() <= 1.0, "opacity at {width}");
+            }
             assert_eq!(dots.len(), count, "{slot}/{width}");
             for [x, y, w, h] in &dots {
                 assert!(
@@ -2987,6 +3637,55 @@ mod localization_tests {
 
     #[test]
     #[ignore = "switches the whole process's language; run alone: cargo test --lib localization_tests -- --ignored --test-threads=1"]
+    fn narrow_appearance_rows_stay_inline_with_large_text() {
+        use genmubot_client_core::i18n::{LANGUAGES, set_language};
+        let mut wrapped = Vec::new();
+        for (lang, _) in LANGUAGES {
+            set_language(lang);
+            for (width, ui_size) in [(280.0, 100.0), (320.0 / 1.3 - 24.0, 130.0)] {
+                let mut rt = rune::Runtime::new(
+                    State {
+                        glass_mode: "flow".into(),
+                        font_size: 18.0,
+                        ui_size,
+                        ..Default::default()
+                    },
+                    |s, cx| {
+                        crate::view::panels::appearance::colour_controls(
+                            s,
+                            &crate::theme::for_state(s),
+                            Some(cx.window_size().0),
+                            true,
+                        )
+                    },
+                    (width, 780.0),
+                    rune::Env::new(false, 1.0),
+                );
+                rt.frame(0.0);
+                for (row, control) in [
+                    ("appearance-palette-row", "flow-palette"),
+                    ("appearance-glass-row", "glass-material"),
+                    ("appearance-theme-row", "appearance-theme"),
+                    ("swatch-row-flow-0", "swatch-flow-0-blank"),
+                    ("swatch-row-flow-1", "swatch-flow-1-blank"),
+                    ("appearance-glass-tint-row", "glass-tint"),
+                ] {
+                    let mid = |id: &str| {
+                        let [_, y, _, h] = rt.presented(id).unwrap().0;
+                        y + h * 0.5
+                    };
+                    if (mid(row) - mid(control)).abs() > 1.0 {
+                        wrapped.push((lang, ui_size, row));
+                    }
+                }
+            }
+        }
+        set_language("zh");
+        assert!(wrapped.is_empty(), "{wrapped:?}");
+    }
+
+    #[test]
+    #[ignore = "switches the whole process's language; run alone: cargo test --lib localization_tests -- --ignored --test-threads=1"]
     fn the_first_four_colours_fit_on_one_line_in_every_language() {
         use genmubot_client_core::i18n::{LANGUAGES, set_language};
         for (lang, _) in LANGUAGES {
@@ -3155,6 +3854,10 @@ mod localization_tests {
             ("models", |s| {
                 s.onboarding = Onboarding::fixture("models");
             }),
+            ("models-free", |s| {
+                s.onboarding = Onboarding::fixture("models-choice");
+                s.onboarding.open_model_page(ModelPage::Free);
+            }),
             ("models-vendor", |s| {
                 s.onboarding = Onboarding::fixture("models");
                 s.onboarding.presets = vec![
@@ -3162,7 +3865,7 @@ mod localization_tests {
                     json!({"id": "anthropic", "name": "Anthropic", "keys_page": "https://console.anthropic.com/settings/keys"}),
                     json!({"id": "deepseek", "name": "DeepSeek", "keys_page": "https://platform.deepseek.com/api_keys"}),
                 ];
-                s.onboarding.vendor_open = true;
+                s.onboarding.open_model_page(ModelPage::Api);
                 s.onboarding.vendor_preset = Some("openai".into());
             }),
             ("look-flow", |s| {
@@ -3194,11 +3897,25 @@ mod localization_tests {
         for &(viewport_name, vw, vh) in &[
             ("desktop", 1180.0_f32, 820.0_f32),
             ("narrow-desktop", 900.0, 720.0),
+            ("small-phone", 320.0, 640.0),
             ("mobile", 390.0, 844.0),
         ] {
             for lang in langs {
                 genmubot_client_core::i18n::set_language(lang);
                 for &(case_name, setup) in cases {
+                    if viewport_name == "small-phone"
+                        && !case_name.starts_with("models")
+                        && !matches!(
+                            case_name,
+                            "look-flow"
+                                | "bot-details"
+                                | "bot-hello"
+                                | "servers"
+                                | "servers-offline"
+                        )
+                    {
+                        continue;
+                    }
                     let mut state = State {
                         fixture: true,
                         language: lang.into(),
@@ -3217,6 +3934,72 @@ mod localization_tests {
                     rt.frame(0.0);
                     rt.frame(0.0);
                     let elems = rt.elements();
+                    if case_name == "look-flow" {
+                        for (row, control) in [
+                            ("appearance-glass-row", "glass-material"),
+                            ("appearance-theme-row", "appearance-theme"),
+                            ("swatch-row-flow-0", "swatch-flow-0-blank"),
+                            ("swatch-row-flow-1", "swatch-flow-1-blank"),
+                            ("appearance-glass-tint-row", "glass-tint"),
+                        ] {
+                            let mid = |key: &str| {
+                                let [_, y, _, h] = rt.presented(key).unwrap().0;
+                                y + h * 0.5
+                            };
+                            if (mid(row) - mid(control)).abs() > 1.0 {
+                                failures.push(format!("{viewport_name}/{lang}: wrapped {row}"));
+                            }
+                        }
+                    }
+                    if rt.presented("setup-header").is_some() {
+                        let title = elems
+                            .iter()
+                            .find(|e| e.key.as_deref() == Some("setup-form-title"))
+                            .unwrap();
+                        let [x, y, w, h] = title.rect;
+                        let [px, py, _, ph] = rt.presented("setup-progress").unwrap().0;
+                        let name = title.text.as_deref().unwrap();
+                        let detail = rt.element_details("setup-form-title").unwrap();
+                        if detail.displayed_text() != Some(name)
+                            || x + w > px + 0.5
+                            || (y + h * 0.5 - py - ph * 0.5).abs() > 1.0
+                        {
+                            failures.push(format!("{viewport_name}/{lang}/{case_name}: title {name} and count must fit one line"));
+                        }
+                    }
+                    if case_name == "models" {
+                        let k = crate::theme::for_state(&rt.state);
+                        for name in ["Codex", "Claude Code", "Grok Build", "Antigravity"] {
+                            let label = elems.iter().find(|e| e.text.as_deref() == Some(name));
+                            let font = crate::theme::font(&k, 15.0, 600.0);
+                            if label.is_none_or(|e| {
+                                rune::text::measure(name, &[], font, None).0 > e.rect[2] + 0.5
+                            }) {
+                                failures.push(format!("{viewport_name}/{lang}: truncated {name}"));
+                            }
+                        }
+                    }
+                    if viewport_name == "small-phone" && case_name == "models-choice" {
+                        let k = crate::theme::for_state(&rt.state);
+                        for (full, short) in [
+                            (tr("使用免费模型"), tr("免费")),
+                            (tr("使用我的 AI 订阅"), tr("订阅")),
+                            (tr("使用 API Key"), tr("API Key")),
+                        ] {
+                            let title = elems.iter().find(|e| {
+                                e.text.as_ref().is_some_and(|t| t == &full || t == &short)
+                            });
+                            let Some(title) = title else {
+                                failures.push(format!("{lang}: missing {full}"));
+                                continue;
+                            };
+                            let name = title.text.as_deref().unwrap();
+                            let font = crate::theme::font(&k, 14.0, 600.0);
+                            if rune::text::measure(name, &[], font, None).0 > title.rect[2] + 0.5 {
+                                failures.push(format!("{lang}: truncated {name}"));
+                            }
+                        }
+                    }
                     let card = elems
                         .iter()
                         .find(|e| e.key.as_deref() == Some("onboarding-card"))

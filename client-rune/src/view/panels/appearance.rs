@@ -1,10 +1,10 @@
 //! The appearance settings page and its swatch rows.
 use super::{
-    copy,
     general::{choice_on, choices},
     note, tr,
 };
 use crate::theme::FocusHalo as _;
+use crate::view::{icons, tabs};
 use crate::{model::State, theme::parse as hex};
 use rune::{Align, Color, Drag, El, Phase, Side, TextEdit, col, el, row};
 use rune_kit::{ControlSize, Kit, TextInput};
@@ -12,20 +12,33 @@ use rune_kit::{ControlSize, Kit, TextInput};
 fn group(k: &Kit) -> El {
     crate::theme::card(k)
 }
+const ROW_INSET: f32 = 10.0;
+const ROW_GAP: f32 = 12.0;
+
+fn control_width(k: &Kit, name: &str, width: Option<f32>) -> f32 {
+    (width.unwrap_or(f32::INFINITY) - 2.0 * ROW_INSET - ROW_GAP - label_width(k, name)).min(280.0)
+}
+
+fn label_width(k: &Kit, name: &str) -> f32 {
+    rune::text::measure(&tr(name), &[], super::general::label_font(k), None)
+        .0
+        .ceil()
+        + 2.0
+}
+
 fn setting_row(name: &str, trailing: El, k: &Kit) -> El {
     row()
         .w_full()
         .min_h(32.0)
-        .px(10.0)
+        .px(ROW_INSET)
         .py(3.0)
-        .gap(12.0)
+        .gap(ROW_GAP)
         .center_y()
-        .flex_wrap()
-        // A name keeps its one line; a row too narrow for both wraps its control under it.
         .child(
             super::general::label(name, k)
                 .grow(1.0)
-                .min_w(rune::text::measure(&tr(name), &[], super::general::label_font(k), None).0),
+                .min_w(label_width(k, name))
+                .max_lines(1),
         )
         .child(trailing)
 }
@@ -57,7 +70,7 @@ fn bar_buttons(s: &State, k: &Kit) -> El {
 }
 
 /// The same button colours on the welcome screen and in Flow settings.
-pub(crate) fn palette_bar(s: &State, k: &Kit, offer_follow: bool) -> El {
+pub(crate) fn palette_bar(s: &State, k: &Kit) -> El {
     let selected = crate::theme::button_palette(s).id;
     let follows = crate::theme::follows_glass(s);
     let mut bar = choices(k, "flow-palette", "按键颜色");
@@ -76,26 +89,130 @@ pub(crate) fn palette_bar(s: &State, k: &Kit, offer_follow: bool) -> El {
             },
         ));
     }
-    if !offer_follow {
-        return bar;
+    bar
+}
+
+fn palette_row(s: &State, k: &Kit, width: Option<f32>) -> El {
+    let count = crate::theme::FLOW_PALETTES.len();
+    let minimum = tabs::swatch_strip_width(count + 1);
+    let name = tr("跟随主题");
+    let room = control_width(k, "按键颜色", width);
+    let follows = crate::theme::follows_glass(s);
+    let toggle = |s: &mut State| {
+        if crate::theme::follows_glass(s) {
+            s.flow_palette = s.previous_button_palette.take().unwrap_or("theme").into();
+        } else {
+            s.previous_button_palette = Some(crate::theme::button_palette(s).id);
+            s.flow_palette = "theme".into();
+        }
+        s.onboarding.edited_look("flowPalette");
+    };
+    let follow = if room
+        >= tabs::swatch_strip_width(count) + tabs::text_width(k, [name.as_str()].into_iter())
+    {
+        choice_on(
+            k,
+            "flow-palette",
+            "palette-follow",
+            &name,
+            follows,
+            false,
+            toggle,
+        )
+    } else {
+        tabs::named(
+            s,
+            k,
+            "flow-palette",
+            "palette-follow",
+            &name,
+            &icons::HYPERLINK,
+            true,
+            follows,
+            false,
+            toggle,
+        )
+    };
+    let bar = palette_bar(s, k).child(follow);
+    if room >= minimum {
+        setting_row("按键颜色", bar, k)
+    } else {
+        let available = control_width(k, "颜色", width) + 18.0;
+        let bar = if available < minimum {
+            bar.w(available.max(48.0)).scroll_x()
+        } else {
+            bar
+        };
+        setting_row("颜色", bar, k).px(5.0).gap(4.0)
     }
-    bar.child(choice_on(
-        k,
-        "flow-palette",
-        "palette-follow",
-        &tr("跟随主题"),
-        follows,
-        false,
-        |s| {
-            if crate::theme::follows_glass(s) {
-                s.flow_palette = s.previous_button_palette.take().unwrap_or("theme").into();
+}
+
+fn mode_row(s: &State, k: &Kit, width: Option<f32>, material: bool) -> El {
+    let (title, strip, prefix, selected, options) = if material {
+        (
+            "主题",
+            "glass-material",
+            "glass-mode",
+            &s.glass_mode,
+            [
+                ("flow", tr("流光"), &icons::SPARKLES),
+                ("solid", tr("纯色"), &icons::SQUARE),
+                ("clay", tr("软陶"), &super::icons::BOXES),
+            ],
+        )
+    } else {
+        (
+            "明暗",
+            "appearance-theme",
+            "theme",
+            &s.theme_mode,
+            [
+                ("system", tr("系统"), &crate::view::action_card::MONITOR),
+                ("dark", tr("深色"), &icons::MOON),
+                ("light", tr("浅色"), &icons::SUN),
+            ],
+        )
+    };
+    let room = control_width(k, title, width);
+    let natural = tabs::text_width(k, options.iter().map(|(_, name, _)| name.as_str()));
+    let tight = room < tabs::swatch_strip_width(options.len());
+    let label = if tight && !material { "外观" } else { title };
+    let mut bar = choices(k, strip, title);
+    for (mode, name, icon) in options {
+        let key = format!("{prefix}-{mode}");
+        let choose = move |s: &mut State| {
+            if material {
+                close_colour_card(s);
+                s.glass_mode = mode.to_owned();
+                s.onboarding.edited_look("glassMode");
             } else {
-                s.previous_button_palette = Some(crate::theme::button_palette(s).id);
-                s.flow_palette = "theme".into();
+                s.theme_mode = mode.into();
+                s.onboarding.edited_look("themeMode");
+                if mode != "system" {
+                    s.dark = mode == "dark";
+                    s.onboarding.edited_look("theme");
+                }
             }
-            s.onboarding.edited_look("flowPalette");
-        },
-    ))
+        };
+        bar = bar.child(if natural <= room {
+            choice_on(k, strip, &key, &name, selected == mode, false, choose)
+        } else {
+            tabs::named(
+                s,
+                k,
+                strip,
+                &key,
+                &name,
+                icon,
+                true,
+                selected == mode,
+                false,
+                choose,
+            )
+        });
+    }
+    let row = setting_row(label, bar, k);
+    if tight { row.px(5.0).gap(4.0) } else { row }
 }
 
 /// Shared theme, dark/light mode, colour swatches, custom palette trigger and glass opacity card.
@@ -105,22 +222,6 @@ pub(crate) fn colour_controls(
     compact_width: Option<f32>,
     show_palette: bool,
 ) -> El {
-    let mut material = choices(k, "glass-material", "主题");
-    for (mode, name) in [("flow", "流光"), ("solid", "纯色"), ("clay", "软陶")] {
-        material = material.child(choice_on(
-            k,
-            "glass-material",
-            &format!("glass-mode-{mode}"),
-            &tr(name),
-            s.glass_mode == mode,
-            false,
-            move |s| {
-                close_colour_card(s);
-                s.glass_mode = mode.to_owned();
-                s.onboarding.edited_look("glassMode");
-            },
-        ));
-    }
     let hidden = (s.glass_mode == "flow" && crate::theme::system_opaque(s)).then(|| {
         note("受系统的对比度或透明度设置影响，不显示玻璃和聊天背景", k)
             .px(10.0)
@@ -129,47 +230,21 @@ pub(crate) fn colour_controls(
     });
     // The theme first; light or dark is a choice only the flowing theme has.
     let mut colours = group(k)
-        .child(setting_row("主题", material, k).key("appearance-glass-row"))
+        .child(mode_row(s, k, compact_width, true).key("appearance-glass-row"))
         .children(hidden)
         .child(divider(k).key("appearance-glass-div"));
     if s.glass_mode == "flow" {
-        let mut theme = choices(k, "appearance-theme", "明暗");
-        for (mode, name) in [("system", "系统"), ("dark", "深色"), ("light", "浅色")] {
-            theme = theme.child(choice_on(
-                k,
-                "appearance-theme",
-                &format!("theme-{mode}"),
-                &tr(name),
-                s.theme_mode == mode,
-                false,
-                move |s| {
-                    s.theme_mode = mode.into();
-                    s.onboarding.edited_look("themeMode");
-                    if mode != "system" {
-                        s.dark = mode == "dark";
-                        s.onboarding.edited_look("theme");
-                    }
-                },
-            ));
-        }
         colours = colours
-            .child(setting_row("明暗", theme, k).key("appearance-theme-row"))
+            .child(mode_row(s, k, compact_width, false).key("appearance-theme-row"))
             .child(divider(k).key("appearance-theme-div"));
     }
     match s.glass_mode.as_str() {
-        "solid" => {
-            colours = colours.child(swatches(s, k, "solid", compact_width));
-        }
-        "clay" => {
-            colours = colours.child(swatches(s, k, "clay", compact_width));
-        }
+        "solid" => colours = colours.child(swatches(s, k, "solid", compact_width)),
+        "clay" => colours = colours.child(swatches(s, k, "clay", compact_width)),
         _ => {
             if show_palette {
                 colours = colours
-                    .child(
-                        setting_row("按键颜色", palette_bar(s, k, true), k)
-                            .key("appearance-palette-row"),
-                    )
+                    .child(palette_row(s, k, compact_width).key("appearance-palette-row"))
                     .child(divider(k).key("appearance-palette-div"));
             }
             colours = colours
@@ -185,7 +260,7 @@ pub(crate) fn colour_controls(
                         s.glass_tint,
                         0.0..=100.0,
                         5.0,
-                        compact_width.is_some(),
+                        compact_width,
                         |s| &mut s.glass_tint,
                     )
                     .key("appearance-glass-tint-row"),
@@ -222,7 +297,7 @@ pub(super) fn appearance(s: &State, k: &Kit, compact_width: Option<f32>, bar: bo
                     s.font_size,
                     12.0..=18.0,
                     1.0,
-                    compact_width.is_some(),
+                    compact_width,
                     |s| &mut s.font_size,
                 ))
                 .child(divider(k))
@@ -233,7 +308,7 @@ pub(super) fn appearance(s: &State, k: &Kit, compact_width: Option<f32>, bar: bo
                     s.ui_size_held.unwrap_or(s.ui_size),
                     crate::model::UI_SIZE_MIN..=crate::model::UI_SIZE_MAX,
                     crate::model::UI_SIZE_STEP,
-                    compact_width.is_some(),
+                    compact_width,
                     |s| &mut s.ui_size,
                 )),
         ))
@@ -318,8 +393,6 @@ fn choose_swatch(s: &mut State, slot: &str, colour: &str) {
 }
 
 fn swatches(s: &State, k: &Kit, slot: &'static str, compact_width: Option<f32>) -> El {
-    const INSET: f32 = 10.0;
-    const GAP: f32 = 6.0;
     let kept = |hue: &str| crate::view::quota::owns(s, &format!("theme:{hue}"));
     let clay: Vec<_> = CLAY_PALETTE
         .iter()
@@ -346,18 +419,45 @@ fn swatches(s: &State, k: &Kit, slot: &'static str, compact_width: Option<f32>) 
     let disabled = slot == "flow-1" && s.glass_colors.is_empty();
     // Fit the blank, presets and picker on the same line, with square hit areas.
     let count = (palette.len() + usize::from(blank.is_some()) + usize::from(custom)) as f32;
-    let side = compact_width.map_or(20.0, |width| {
-        ((width - 2.0 * INSET - (count - 1.0) * GAP) / count)
-            .floor()
-            .clamp(20.0, 36.0)
-    });
+    let side = 20.0;
+    let mut room = control_width(k, name, compact_width);
+    // Keep both glass palettes aligned. Use numbered labels only where the full pair cannot fit.
+    let mut label = tr(name);
+    if slot.starts_with("flow-") {
+        room = room.min(control_width(
+            k,
+            if slot == "flow-0" {
+                "第二种颜色"
+            } else {
+                "玻璃颜色"
+            },
+            compact_width,
+        ));
+        if room < count * side + (count - 1.0) * 3.0 {
+            let first = format!("{} 1", tr("颜色"));
+            let second = format!("{} 2", tr("颜色"));
+            room = control_width(k, &first, compact_width).min(control_width(
+                k,
+                &second,
+                compact_width,
+            ));
+            label = if slot == "flow-0" { first } else { second };
+        }
+    }
+    let tight = room < count * side + (count - 1.0) * 4.0;
+    if tight {
+        room += 2.0 * (ROW_INSET - 4.0) + ROW_GAP - 4.0;
+    }
+    let gap = ((room - count * side) / (count - 1.0))
+        .floor()
+        .clamp(3.0, 6.0);
     let dot = || el().size(side, side).radius(side / 2.0);
     let mut choices = row()
         .key(format!("swatches-{slot}"))
         .role("group")
         .label(tr(name))
-        .gap(GAP)
-        .flex_wrap();
+        .gap(gap)
+        .center_y();
     if let Some(label) = blank {
         let mut swatch = dot()
             .key(format!("swatch-{slot}-blank"))
@@ -473,20 +573,19 @@ fn swatches(s: &State, k: &Kit, slot: &'static str, compact_width: Option<f32>) 
             disabled,
         ));
     }
-    if compact_width.is_some() {
-        col()
-            .key(format!("swatch-row-{slot}"))
-            .w_full()
-            .padding(INSET)
-            .gap(10.0)
-            .child(copy(tr(name), k).key(format!("swatch-label-{slot}")))
-            .child(choices)
+    let choices = if count * side + (count - 1.0) * gap > room {
+        // Leave the selection and focus rings inside the scroll clip.
+        choices
+            .shrink()
+            .min_w(0.0)
+            .w(room.max(48.0))
+            .padding(4.0)
+            .scroll_x()
     } else {
-        col()
-            .key(format!("swatch-row-{slot}"))
-            .w_full()
-            .child(setting_row(name, choices, k).key(format!("swatch-main-{slot}")))
-    }
+        choices
+    };
+    let row = setting_row(&label, choices, k).key(format!("swatch-row-{slot}"));
+    if tight { row.px(4.0).gap(4.0) } else { row }
 }
 
 /// Active ring, disabled dim, and subtle hover ring on circular colour swatches.
@@ -760,25 +859,39 @@ fn slider(
     value: f32,
     range: std::ops::RangeInclusive<f32>,
     step: f32,
-    compact: bool,
+    compact_width: Option<f32>,
     get: fn(&mut State) -> &mut f32,
 ) -> El {
     let (min, max) = range.into_inner();
-    // The control column is 280pt; the track takes what its labels leave.
-    let display = match key {
-        "ui-size" => format!("{value:.0}%"),
-        _ => format!("{value:.0}"),
-    };
-    let small = crate::theme::font(k, 12.0, 400.0);
-    let measure = |line: &str| rune::text::measure(&tr(line), &[], small, None).0;
-    // The value sits in a slot as wide as the widest value shown (130%), so a track keeps its
-    // length while its value changes and the two tracks line up.
-    let slot = measure("130%");
-    let column = if compact { 240.0 } else { 280.0 };
-    let width = if key == "glass-tint" {
-        (column - 20.0 - measure("透明") - measure("不透明")).max(96.0)
+    let display = if key == "font-size" {
+        format!("{value:.0}")
     } else {
-        (column - 10.0 - slot).max(96.0)
+        format!("{value:.0}%")
+    };
+    let opacity = |n: &str| genmubot_client_core::i18n::t("不透明度 {0}%", &[n]);
+    let small = crate::theme::font(k, 12.0, 400.0);
+    let measure = |line: &str| rune::text::measure(&tr(line), &[], small, None).0.ceil();
+    let slot = measure("130%");
+    let glass = key == "glass-tint";
+    let mut compact_label = None;
+    let column = control_width(k, name, compact_width);
+    let width = if glass {
+        let ends = 20.0 + measure("透明") + measure("不透明");
+        if column >= ends + 96.0 {
+            column - ends
+        } else {
+            // Reserve the widest percentage so the track stays put while dragging.
+            let room = control_width(k, &opacity("100"), compact_width);
+            if room >= 48.0 {
+                compact_label = Some(opacity(&format!("{value:.0}")));
+                room
+            } else {
+                compact_label = Some(display.clone());
+                control_width(k, "100%", compact_width).max(48.0)
+            }
+        }
+    } else {
+        (column - 10.0 - slot).max(48.0)
     };
     let control = crate::view::parts::Slider {
         key: key.to_owned(),
@@ -789,9 +902,7 @@ fn slider(
         step,
         width,
         value_text: match key {
-            "glass-tint" => {
-                genmubot_client_core::i18n::t("不透明度 {0}%", &[&format!("{value:.0}")])
-            }
+            "glass-tint" => opacity(&format!("{value:.0}")),
             "font-size" => genmubot_client_core::i18n::t("{0} 像素", &[&format!("{value:.0}")]),
             _ => format!("{value:.0}%"),
         },
@@ -816,7 +927,10 @@ fn slider(
         },
     );
     let trailing = row().gap(10.0).center_y();
-    let trailing = if key == "glass-tint" {
+    if let Some(label) = compact_label {
+        return setting_row(&label, control, k);
+    }
+    let trailing = if glass {
         trailing
             .child(note("透明", k))
             .child(control)
@@ -826,16 +940,7 @@ fn slider(
             .child(control)
             .child(row().w(slot).justify_end().child(note(&display, k)))
     };
-    if compact {
-        col()
-            .w_full()
-            .padding(10.0)
-            .gap(8.0)
-            .child(copy(tr(name), k))
-            .child(trailing)
-    } else {
-        setting_row(name, trailing, k)
-    }
+    setting_row(name, trailing, k)
 }
 
 #[cfg(test)]

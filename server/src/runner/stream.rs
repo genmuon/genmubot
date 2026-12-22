@@ -290,6 +290,7 @@ struct Retell {
     message: Option<String>,
     messages: usize,
     last: String,
+    asked_user: bool,
     error: Option<String>,
     stopped: bool,
     ended: bool,
@@ -375,12 +376,25 @@ impl Retell {
     fn delta(event: Value) -> Value {
         json!({"type":"stream_event","event":event})
     }
+    fn is_ask_user_tool(name: &Value, input: &Value) -> bool {
+        let Some(name) = name.as_str() else {
+            return false;
+        };
+        name == "ask_user"
+            || name.ends_with("__ask_user")
+            || (name == "call_mcp_tool"
+                && input["ToolName"]
+                    .as_str()
+                    .is_some_and(|tool| tool == "ask_user" || tool.ends_with("__ask_user")))
+    }
     fn close(&mut self) -> Vec<Value> {
         let Some(id) = self.message.take() else {
             return Vec::new();
         };
         let text = std::mem::take(&mut self.text);
-        self.last = text.clone();
+        if !text.trim().is_empty() && (!self.asked_user || self.last.trim().is_empty()) {
+            self.last = text.clone();
+        }
         vec![
             Self::delta(json!({"type":"content_block_stop","index":0})),
             Self::delta(json!({"type":"message_stop"})),
@@ -424,6 +438,7 @@ impl Retell {
             if kind == Some("user_input") {
                 self.agy_steps.clear();
                 self.agy_steps_incomplete = false;
+                self.asked_user = false;
             }
             // Google reports usage for checkpoints as well as model responses. Unmetered
             // tool updates need no entry, while a response missing counters is incomplete.
@@ -469,6 +484,9 @@ impl Retell {
                 if !self.tools.contains(&index) {
                     self.tools.push(index);
                     out = self.close();
+                    if Self::is_ask_user_tool(&step["tool_name"], &info["parameters"]) {
+                        self.asked_user = true;
+                    }
                     out.push(Self::tool(&id, &step["tool_name"], &info["parameters"]));
                 }
                 match step["state"].as_str() {
@@ -518,7 +536,9 @@ impl Retell {
             Some("text") => {
                 let text = part["text"].as_str().unwrap_or_default().to_owned();
                 if !text.trim().is_empty() {
-                    self.last = text.clone();
+                    if !self.asked_user || self.last.trim().is_empty() {
+                        self.last = text.clone();
+                    }
                     out.push(json!({"type":"assistant","message":{"id":part["id"],"content":[{"type":"text","text":text}]}}));
                 }
             }
@@ -526,6 +546,9 @@ impl Retell {
                 let state = &part["state"];
                 let failed = state["status"] == "error";
                 let call = part.get("callID").unwrap_or(&part["id"]);
+                if Self::is_ask_user_tool(&part["tool"], &state["input"]) {
+                    self.asked_user = true;
+                }
                 out.push(Self::tool(call, &part["tool"], &state["input"]));
                 let output = if failed {
                     &state["error"]

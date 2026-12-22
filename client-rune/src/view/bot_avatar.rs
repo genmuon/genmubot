@@ -507,7 +507,6 @@ fn rainbow_glow_svg() -> String {
 pub(crate) enum Choices<'a> {
     Full(&'a str),
     Appearance,
-    AngleOnly(&'a Value),
 }
 
 pub(crate) struct Dialog<'a> {
@@ -546,24 +545,6 @@ impl Dialog<'_> {
             SHEET_W.min(view[0] - 40.)
         };
         let (controls, height) = match choices {
-            Choices::AngleOnly(bot) => {
-                let mut preview = bot.clone();
-                preview["avatar_angle"] = look.angle.into();
-                (
-                    col()
-                        .w_full()
-                        .gap(10.0)
-                        .child(
-                            row()
-                                .w_full()
-                                .py(8.0)
-                                .center()
-                                .child(crate::art::picker_avatar(s, &preview, 56.0, k.dark, false)),
-                        )
-                        .child(angle_row(k, look, disabled, edit)),
-                    ANGLE_HEIGHT,
-                )
-            }
             Choices::Full(emoji) => (
                 controls(s, k, look, emoji, disabled, edit, use_robot),
                 dialog_height(look, width, FULL_HEIGHT),
@@ -841,7 +822,6 @@ const SHEET_GUTTERS: f32 = 24.0 + 2.0 * super::parts::SCROLL_ROOM;
 pub(crate) const SHEET_W: f32 = 7.0 * FACE + 6.0 * FACE_GAP + SHEET_GUTTERS + 0.5;
 
 pub(super) const MEME_HEIGHT: f32 = 220.0;
-pub(super) const ANGLE_HEIGHT: f32 = 222.0;
 pub(super) const FULL_HEIGHT: f32 = 550.0;
 
 pub(super) fn dialog_height(look: &Look, width: f32, full_height: f32) -> f32 {

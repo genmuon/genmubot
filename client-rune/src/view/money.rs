@@ -120,14 +120,6 @@ impl<'a> Currency<'a> {
         )
     }
 
-    pub(super) fn brief(&self, usd: f64) -> String {
-        if usd >= 100.0 || usd == 0.0 {
-            format!("{}{}", self.symbol(), compact(usd * self.usd_rate))
-        } else {
-            self.amount(usd, 2)
-        }
-    }
-
     pub(super) fn symbol(&self) -> &str {
         if self.code == "USD" { "$" } else { "¥" }
     }
