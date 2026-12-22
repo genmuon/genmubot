@@ -18,6 +18,19 @@ fn viewer_enhanced_js() -> String {
     packed!("viewer_enhanced.js")
 }
 
+// Both sandboxed viewers draw the same corners as the native controls around them.
+fn corner_vars() -> String {
+    use crate::theme::radius;
+    format!(
+        "--ui-radius-xs:{}px;--ui-radius-sm:{}px;--ui-radius-md:{}px;--ui-radius-lg:{}px;--ui-radius-pill:{}px;",
+        radius::XS,
+        radius::SM,
+        radius::MD,
+        radius::LG,
+        radius::PILL
+    )
+}
+
 fn viewer_css() -> String {
     packed!("viewer.css")
 }
@@ -164,13 +177,14 @@ pub fn page(name: &str, bytes: &[u8], options: Options) -> Result<SandboxedPage,
     );
     // The title and payload are text, never markup. The only executable source is bundled.
     let target_line_css = if target_line.is_some() {
-        ".ui-code-line.is-target-line,.ui-sheet-table tr.is-target-line,.ui-markdown .is-target-line{background:var(--ui-find-bg);box-shadow:inset 3px 0 0 var(--ui-accent-ink);border-radius:2px}"
+        ".ui-code-line.is-target-line,.ui-sheet-table tr.is-target-line,.ui-markdown .is-target-line{background:var(--ui-find-bg);box-shadow:inset 3px 0 0 var(--ui-accent-ink);border-radius:var(--ui-radius-xs)}"
     } else {
         ""
     };
+    let corners = corner_vars();
     let _ = write!(
         html,
-        "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta http-equiv=\"Content-Security-Policy\" content=\"{policy}\"><meta name=\"referrer\" content=\"no-referrer\"><style>:root{{{palette}--ui-radius-xs:4px;--ui-radius-sm:6px;--ui-radius-md:8px;--ui-radius-lg:12px;--ui-font-mono:ui-monospace,monospace;--gm-font-size-card-title:16px;--gm-font-size-control:13px;--gm-font-size-caption:12px;--ui-raise:0 1px 3px #0000000c;}}*{{box-sizing:border-box}}body{{margin:0;padding:20px 31px 32px;color:var(--ui-ink);background:transparent;font:{font_size}px/1.6 system-ui,'Noto Sans SC',sans-serif;overflow-wrap:anywhere}}button{{font:inherit;color:inherit;cursor:pointer;border:0;border-radius:6px;background:var(--gm-well-fill);padding:4px 8px}}.ui-tabs{{display:flex;gap:4px;overflow-x:auto;margin-bottom:8px}}.ui-tabs [aria-selected=true]{{box-shadow:inset 0 0 0 1px var(--ui-accent-ink)}}.ui-note{{color:var(--ui-ink-3);font-size:12px}}.ui-error{{color:var(--ui-error)}}video,audio{{max-width:100%}}{css}{target_line_css}</style></head><body><main id=\"document\" aria-live=\"polite\" data-state=\"loading\"></main><script id=\"payload\" type=\"application/json\">{meta_prefix},\"data\":\""
+        "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta http-equiv=\"Content-Security-Policy\" content=\"{policy}\"><meta name=\"referrer\" content=\"no-referrer\"><style>:root{{{palette}{corners}--ui-font-mono:ui-monospace,monospace;--gm-font-size-card-title:16px;--gm-font-size-control:13px;--gm-font-size-caption:12px;--ui-raise:0 1px 3px #0000000c;}}*{{box-sizing:border-box}}body{{margin:0;padding:20px 31px 32px;color:var(--ui-ink);background:transparent;font:{font_size}px/1.6 system-ui,'Noto Sans SC',sans-serif;overflow-wrap:anywhere}}button{{font:inherit;color:inherit;cursor:pointer;border:0;border-radius:var(--ui-radius-sm);background:var(--gm-well-fill);padding:4px 8px}}.ui-tabs{{display:flex;gap:4px;overflow-x:auto;margin-bottom:8px}}.ui-tabs [aria-selected=true]{{box-shadow:inset 0 0 0 1px var(--ui-accent-ink)}}.ui-note{{color:var(--ui-ink-3);font-size:12px}}.ui-error{{color:var(--ui-error)}}video,audio{{max-width:100%}}{css}{target_line_css}</style></head><body><main id=\"document\" aria-live=\"polite\" data-state=\"loading\"></main><script id=\"payload\" type=\"application/json\">{meta_prefix},\"data\":\""
     );
     STANDARD.encode_string(bytes, &mut html);
     html.push_str("\"}</script>");
@@ -941,9 +955,10 @@ fn build_code_preview(
     let mut html = String::with_capacity(
         2048 + policy.len() + palette.len() + css.len() + payload.len() + script.len(),
     );
+    let corners = corner_vars();
     let _ = write!(
         html,
-        "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta http-equiv=\"Content-Security-Policy\" content=\"{policy}\"><meta name=\"referrer\" content=\"no-referrer\"><style>:root{{{palette}}}*{{box-sizing:border-box}}body{{margin:0;color:var(--ui-ink);background:transparent;font:{font_size}px/1.6 system-ui,'Noto Sans SC',sans-serif}}{css}</style></head><body><main id=\"preview-root\" class=\"cp-shell\">{html_frame}</main><script id=\"preview-payload\" type=\"application/json\">{payload}</script><script nonce=\"{nonce}\">{script}</script></body></html>"
+        "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta http-equiv=\"Content-Security-Policy\" content=\"{policy}\"><meta name=\"referrer\" content=\"no-referrer\"><style>:root{{{palette}{corners}}}*{{box-sizing:border-box}}body{{margin:0;color:var(--ui-ink);background:transparent;font:{font_size}px/1.6 system-ui,'Noto Sans SC',sans-serif}}{css}</style></head><body><main id=\"preview-root\" class=\"cp-shell\">{html_frame}</main><script id=\"preview-payload\" type=\"application/json\">{payload}</script><script nonce=\"{nonce}\">{script}</script></body></html>"
     );
     Ok(SandboxedPage {
         headers: vec![

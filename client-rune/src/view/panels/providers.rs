@@ -1025,7 +1025,7 @@ fn list_row(
                 .color(k.c.text_faint)
                 .a11y_hidden(),
         );
-    crate::theme::focus_ring(k, line, crate::theme::radius::SM)
+    crate::theme::focus_ring(k, line, crate::theme::radius::MD)
 }
 
 /// The provider name is already in the navigation header. Give its actions a second

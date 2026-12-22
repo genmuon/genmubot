@@ -17,6 +17,11 @@ pub(super) use links::{bookmarks, group, link, over_rail, sort_groups, toggle_st
 pub(in crate::view) use panel::{drag_chip, in_chat, overlay};
 use rows::warm;
 
+/// Keep preview rows concentric with both the docked and detached panel.
+pub(super) fn row_inset(s: &State) -> f32 {
+    crate::theme::glass_radius(s) - crate::theme::radius::MD
+}
+
 pub(super) fn warm_edge(s: &mut State, id: &str) {
     warm(s, id);
 }
@@ -366,7 +371,7 @@ pub(super) fn flight(s: &State, id: &str, face: El, content: El, height: f32, pr
     face.child(
         el().w_full()
             .h_full()
-            .clip_rounded(crate::theme::radius::LG)
+            .clip_rounded(crate::theme::glass_radius(s))
             .child(canvas),
     )
     .matched(key)
