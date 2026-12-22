@@ -851,7 +851,6 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
         head,
         None,
         "sidebar-minimize",
-        |_| {},
     );
     let mut bot_panel = col().key("bot-panel").grow(1.0).min_h(0.0).child(head);
     if narrow

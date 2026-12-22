@@ -113,6 +113,8 @@ pub(crate) struct Glance {
     expanded: Option<Expanded>,
     stack: Option<String>,
     pub(in crate::view) dragging: Option<links::DragLink>,
+    /// Where and when the pointer last pressed a bookmark. While it stays, no preview follows.
+    pressed: Option<([f32; 2], f64)>,
 }
 
 struct Expanded {
@@ -472,6 +474,10 @@ pub(super) fn press(s: &mut State, id: &str) {
         s.island_dock.flyout = None;
         return;
     }
+    if windows::SUPPORTED && !narrow(s) && links::showing(s, id) {
+        let pane = links::target(s, id).to_owned();
+        return put_away(s, &pane);
+    }
     // The widget still grows from a preview that hovering had opened, but does
     // not leave it behind.
     let hovered = hovering(s, id);
@@ -479,6 +485,30 @@ pub(super) fn press(s: &mut State, id: &str) {
     if hovered && let Some(from) = &mut s.island_dock.glance.expanded {
         from.returns = false;
     }
+}
+
+/// The second press of a double-click. The first may have shifted the rail under the pointer,
+/// so it can land on another bookmark. A stack's own list opens and closes at any pace.
+pub(super) fn repeated(s: &mut State, id: &str, tx: &rune::Tx) -> bool {
+    let now = tx
+        .press_point()
+        .map(|p| ([p.window_x, p.window_y], tx.clock()));
+    let last = std::mem::replace(&mut s.island_dock.glance.pressed, now);
+    (group(s, id).is_none() || tx.press_clicks() < 2)
+        && now
+            .zip(last)
+            .is_some_and(|(([x, y], now), ([a, b], then))| {
+                now - then <= tx.double_click_interval() && (x - a).hypot(y - b) < STEP / 2.
+            })
+}
+
+/// Puts an open widget away, together with any preview. A mailbox at work stays.
+pub(super) fn put_away(s: &mut State, pane: &str) {
+    if s.mail.busy_for(pane) {
+        return;
+    }
+    s.island_dock.glance.change_view();
+    minimize(s, pane);
 }
 
 pub(super) fn hold(s: &mut State, id: &str) {
@@ -498,6 +528,16 @@ pub(super) fn enter(s: &mut State, id: &str, held: bool) {
     {
         return;
     }
+    let rect = s.island_dock.drag_rects.get(id);
+    let pressed = s.island_dock.glance.pressed;
+    if !held
+        && rect
+            .zip(pressed)
+            .is_some_and(|(r, (at, _))| gesture::contains(*r, at))
+    {
+        return;
+    }
+    s.island_dock.glance.pressed = None;
     if !held && let Some(kind) = group(s, id) {
         let g = &mut s.island_dock.glance;
         g.peek = None;
@@ -521,6 +561,7 @@ pub(super) fn enter(s: &mut State, id: &str, held: bool) {
 /// The pointer left the rail or the open card. On the rail it may be on its way
 /// into the card, so there only a rest on another key closes it.
 pub(super) fn leave(s: &mut State, tx: &rune::Tx) {
+    s.island_dock.glance.pressed = None;
     if passing(s)
         && !tx.is_hovered("widget-glance")
         && !tx.is_hovered("island-shelf")

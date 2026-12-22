@@ -414,7 +414,6 @@ fn pane(s: &State, k: &Kit, placement: Option<(&str, [f32; 2])>) -> El {
                 header,
                 read_only_refresh,
                 format!("island-minimize-{id}"),
-                |_| {},
             )
         }
         None => super::reader::head(

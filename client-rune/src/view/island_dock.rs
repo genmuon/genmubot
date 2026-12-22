@@ -677,8 +677,12 @@ pub(super) fn open_new_widget(s: &mut State) {
 
 pub(super) fn minimize(s: &mut State, id: &str) {
     windows::remove(s, id);
-    if s.mail.current.as_deref() == Some(id) {
-        s.mail.cancel_assistant();
+    if id == SPACE {
+        s.space.exit_selection();
+    } else if island(s, id).is_some_and(|item| item["kind"] == "mail") {
+        s.mail.activate(Some(id.to_owned()));
+        s.mail.ui.settings_page = false;
+        s.mail.hide();
     }
     s.island_dock.layout.remove(id);
     s.island_dock.feedback.remove(id);
@@ -1160,7 +1164,6 @@ fn header_menu_open_for(s: &State, id: &str) -> bool {
         || (id == SPACE && s.panel.as_deref() == Some(super::space::ADD))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn header_actions(
     s: &State,
     k: &Kit,
@@ -1169,7 +1172,6 @@ pub(super) fn header_actions(
     mut head: El,
     extra_chrome: Option<El>,
     minimize_key: impl Into<String>,
-    before_minimize: impl Fn(&mut State) + 'static,
 ) -> El {
     let desktop = detached(s, id);
     let size = key_size(s, id);
@@ -1218,7 +1220,6 @@ pub(super) fn header_actions(
                     if desktop {
                         windows::shrink(s, tx);
                     } else {
-                        before_minimize(s);
                         minimize(s, &target);
                     }
                 },
@@ -2045,11 +2046,13 @@ fn usage_scroll(key: El) -> El {
 /// Built-in bookmarks retain drag and keyboard support beside the account shortcuts.
 pub(super) fn bookmark_button(s: &State, k: &Kit, key: El, id: &str) -> El {
     let open = id.to_owned();
-    let mut key = key.on_press(move |s: &mut State, tx: &mut rune::Tx| {
-        if !gesture::ends_drag(s, &open, tx) {
-            glance::press(s, &open)
-        }
-    });
+    let mut key = key
+        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+            if !gesture::ends_drag(s, &open, tx) && !glance::repeated(s, &open, tx) {
+                glance::press(s, &open)
+            }
+        })
+        .press_on_return();
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     if id == USAGE {
         key = usage_scroll(key);

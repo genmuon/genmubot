@@ -460,7 +460,7 @@ impl SpaceState {
         self.deleting = None;
     }
 
-    fn exit_selection(&mut self) {
+    pub(super) fn exit_selection(&mut self) {
         self.selecting = false;
         self.selected_paths.clear();
         self.batch_moving = false;
@@ -2036,7 +2036,6 @@ pub(super) fn pane(s: &State, k: &Kit) -> El {
         header,
         None,
         "space-minimize",
-        |s| s.space.exit_selection(),
     );
     let mut body = col()
         .key("space-body")

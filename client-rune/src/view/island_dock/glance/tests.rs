@@ -249,8 +249,10 @@ fn minimizing_an_expanded_card_restores_only_its_own_preview() {
         click(&mut rt, "glance-expand-fixture-github");
         settle(&mut rt);
         assert!(!shown(&rt.state));
-        click(&mut rt, PULLS);
-        settle(&mut rt);
+        if narrow(&rt.state) {
+            click(&mut rt, PULLS);
+            settle(&mut rt);
+        }
         click(&mut rt, "island-minimize-fixture-github");
         settle(&mut rt);
         assert_eq!(current(&rt.state), Some(GH));
@@ -301,6 +303,120 @@ fn a_widget_opened_from_its_bookmark_does_not_leave_a_preview_when_minimized() {
             held || inside,
             "held {held}, inside {inside}"
         );
+    }
+}
+
+#[test]
+fn pressing_the_bookmark_of_an_open_widget_puts_it_away() {
+    let mut rt = screen(fixtures::shelf_github, 1180., 780.);
+    rt.set_full_keyboard_access(true);
+    rt.update(|s, _| {
+        s.owner_bar.extend([SPACE.to_owned(), USAGE.to_owned()]);
+        // It keeps the rail where it is when the other widget goes.
+        show(s, "fixture-calendar");
+        enter(s, GH, true);
+    });
+    settle(&mut rt);
+    // Its Minimize key would bring back the preview it was opened from.
+    click(&mut rt, "glance-expand-fixture-github");
+    settle(&mut rt);
+    let (x, y) = rt.find(PULLS).unwrap();
+    travel(&mut rt, x, y);
+    click(&mut rt, PULLS);
+    assert!(!is_shown(&rt.state, GH) && !shown(&rt.state));
+    rt.pointer_move(x + 1., y);
+    advance(&mut rt, 60);
+    assert!(!shown(&rt.state), "the pointer never left");
+    travel(&mut rt, 1000., 500.);
+    rest_on(&mut rt, PULLS);
+    assert_eq!(current(&rt.state), Some(GH));
+
+    for (key, id) in [(PULLS, GH), ("space-entry", SPACE), ("usage-entry", USAGE)] {
+        for open in [true, false] {
+            rt.update(|_, tx| tx.focus(key, true));
+            rt.key(KeyEvent {
+                key: Key::Enter,
+                mods: Default::default(),
+            });
+            settle(&mut rt);
+            assert_eq!(is_shown(&rt.state, id), open, "{key}");
+        }
+    }
+
+    // A mailbox at work stays, as its disabled Minimize key says.
+    click(&mut rt, INBOX);
+    settle(&mut rt);
+    advance(&mut rt, 60);
+    assert!(rt.state.mail.busy_for(MAIL));
+    rt.update(|s, _| enter(s, GH, true));
+    settle(&mut rt);
+    click(&mut rt, INBOX);
+    settle(&mut rt);
+    assert!(is_shown(&rt.state, MAIL));
+    assert_eq!(current(&rt.state), Some(GH));
+    advance(&mut rt, 60);
+    rt.update(|s, _| s.mail.actions.clear());
+    click(&mut rt, INBOX);
+    assert!(!is_shown(&rt.state, MAIL) && !shown(&rt.state));
+}
+
+#[test]
+fn a_fast_double_click_on_a_bookmark_counts_once() {
+    // In the smaller window a widget takes the place of the Bot list, whose bookmark then
+    // comes up and shifts the others under the pointer.
+    for (w, h) in [(1180., 780.), (800., 700.)] {
+        let mut rt = screen(fixtures::shelf, w, h);
+        for open in [true, false] {
+            let (x, y) = rt.find(PULLS).unwrap();
+            for _ in 0..2 {
+                rt.pointer_down(x, y);
+                rt.pointer_up(x, y);
+                rt.frame(0.1);
+            }
+            settle(&mut rt);
+            let panes = columns(&rt.state).concat();
+            assert_eq!(panes.contains(&GH), open, "{w}: {panes:?}");
+            assert!(!panes.contains(&MAIL), "{w}: {panes:?}");
+            assert!(rt.state.island_dock.window(GH).is_none());
+            advance(&mut rt, 60);
+        }
+    }
+}
+
+#[test]
+fn a_saved_bookmark_puts_its_widget_away_only_while_that_shows_it() {
+    for target in [
+        Destination::Mail {
+            pane: MAIL.into(),
+            folder: bench().mail.boxes[MAIL].folder.clone(),
+            filter: Filter::Unread,
+        },
+        Destination::Repository {
+            pane: GH.into(),
+            repo: "example/studio".into(),
+        },
+        Destination::Folder {
+            path: "mine/launch".into(),
+        },
+    ] {
+        let mut rt = screen(fixtures::shelf, 1180., 780.);
+        let own = target.pane().to_owned();
+        rt.update(|s, _| links::add(s, target));
+        settle(&mut rt);
+        let saved = rt.state.island_dock.glance.saved.links[0].id.clone();
+        for (press, open) in [
+            (&own, true),
+            (&saved, true),
+            (&saved, false),
+            (&saved, true),
+        ] {
+            rt.update(|s, _| s.mail.actions.clear());
+            click(&mut rt, &key(press));
+            settle(&mut rt);
+            advance(&mut rt, 60);
+            assert_eq!(is_shown(&rt.state, &own), open, "{press} of {own}");
+            assert_eq!(links::showing(&rt.state, &saved), open && *press == saved);
+        }
     }
 }
 
