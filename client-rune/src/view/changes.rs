@@ -1351,7 +1351,7 @@ pub(super) fn host<'a>(s: &'a State, task: &Value) -> Option<&'a Value> {
         .max_by_key(|m| m["activity"].is_object() || m["steps"].is_array())
 }
 
-fn has_results(m: &Value) -> bool {
+pub(super) fn has_results(m: &Value) -> bool {
     !m.list("files").is_empty()
         || ["delivered", "pulls", "checks"]
             .iter()
@@ -1486,6 +1486,156 @@ fn inline_pulls(s: &State, k: &Kit, key: &str, task: &str, m: &Value) -> Vec<El>
         }
     }
     items
+}
+
+/// Compact single-line result strip inside a reply bubble: summary pill that opens the
+/// side panel for full diffs/checks, failed check alert, inline verified PR/preview links,
+/// and (in developer mode) one-click revert/reapply without expanding diff blocks inline.
+pub(super) fn bubble_strip(s: &State, m: &Value, k: &Kit) -> Option<El> {
+    if !has_results(m) {
+        return None;
+    }
+    let task = m["task_id"].as_str().unwrap_or_default().to_owned();
+    let key = format!("bubble-changes-{task}");
+    let raw_files = m.list("files");
+    let file_count = m["file_count"].as_u64().unwrap_or(raw_files.len() as u64);
+    let shown_normal = (!s.developer).then(|| shown(s, m)).flatten();
+    let prefer_normal_files = !s.developer && shown_normal.is_none() && file_count > 0;
+    let summary_label = if s.developer {
+        title(m)
+    } else if shown_normal.is_some() {
+        tr("本轮结果")
+    } else {
+        genmubot_client_core::i18n::t("修改了 {0} 个文件", &[&file_count.to_string()])
+    };
+    let summary_total = if let Some(ref normal) = shown_normal {
+        total(k, normal)
+    } else {
+        total(k, m)
+    };
+    let icon = if file_count > 0 && (s.developer || prefer_normal_files) {
+        &icons::CODE
+    } else {
+        &icons::LIST_CHECKS
+    };
+    let open_task = task.clone();
+    let open_pill = row()
+        .key(format!("{key}-open"))
+        .role("button")
+        .label(summary_label.clone())
+        .focusable(true)
+        .h(24.0)
+        .px(8.0)
+        .gap(5.0)
+        .center_y()
+        .radius(crate::theme::radius::PILL)
+        .fill(k.c.text_base.alpha(0.06))
+        .hover(crate::theme::hover_fill(k))
+        .focus_halo(k, crate::theme::radius::PILL)
+        .child(rune::icon(icon, 13.0).color(k.c.text_weak).a11y_hidden())
+        .child(
+            text(summary_label)
+                .font(font(k, 12.0, 500.0))
+                .color(k.c.text_weak),
+        )
+        .child(summary_total)
+        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+            super::chat_side::open_turn_changes(s, &open_task, prefer_normal_files, tx);
+        });
+    let mut strip = row()
+        .key(key.clone())
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .center_y()
+        .flex_wrap()
+        .child(open_pill);
+    if let Some(failed) = failed_checks(&m["result"]) {
+        let fail_task = task.clone();
+        strip = strip.child(
+            row()
+                .key(format!("{key}-failure"))
+                .role("button")
+                .label(failed.clone())
+                .focusable(true)
+                .h(24.0)
+                .px(8.0)
+                .gap(4.0)
+                .center_y()
+                .radius(crate::theme::radius::PILL)
+                .fill(k.c.danger.bg)
+                .hover(crate::theme::hover_fill(k))
+                .focus_halo(k, crate::theme::radius::PILL)
+                .child(
+                    rune::icon(&icons::CIRCLE_ALERT, 13.0)
+                        .color(k.c.danger.fg)
+                        .a11y_hidden(),
+                )
+                .child(text(failed).font(font(k, 12.0, 500.0)).color(k.c.danger.fg))
+                .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                    super::chat_side::open_turn_changes(s, &fail_task, false, tx);
+                }),
+        );
+    }
+    strip = strip.children(inline_pulls(s, k, &key, &task, m));
+    let running = matches!(m["task_status"].as_str(), Some("queued" | "running"));
+    let can_mutate = s.developer && !raw_files.is_empty() && !running && m["view_only"] != true;
+    let off = !s.ready || s.busy;
+    if can_mutate {
+        let (all_reverted, reverted_set) = reverted_info(m);
+        let any_reverted = all_reverted || !reverted_set.is_empty();
+        let can_revert = has_revertable_files(m);
+        let confirm = format!("{key}-confirm");
+        if can_revert {
+            if open(s, &confirm) {
+                let go_task = task.clone();
+                let go_confirm = confirm.clone();
+                let cancel = toggle(confirm.clone());
+                strip = strip
+                    .child(button_off(
+                        format!("{key}-revert-go"),
+                        tr("确认撤回"),
+                        k,
+                        off,
+                        move |s: &mut State| {
+                            s.edits.remove(&go_confirm);
+                            s.queue_revert_turn(&go_task);
+                        },
+                    ))
+                    .child(ghost(format!("{key}-revert-cancel"), tr("取消"), k, cancel));
+            } else {
+                let ask = toggle(confirm.clone());
+                strip = strip.child(button_off(
+                    format!("{key}-revert"),
+                    tr("撤回这些改动"),
+                    k,
+                    off,
+                    ask,
+                ));
+            }
+        }
+        if any_reverted {
+            let reapply_task = task.clone();
+            let reapply_confirm = confirm;
+            strip = strip
+                .child(
+                    text(tr("已撤回"))
+                        .font(font(k, 12.0, 400.0))
+                        .color(k.c.text_muted),
+                )
+                .child(button_off(
+                    format!("{key}-reapply"),
+                    tr("重新应用"),
+                    k,
+                    off,
+                    move |s: &mut State| {
+                        s.edits.remove(&reapply_confirm);
+                        s.queue_reapply_turn(&reapply_task, Vec::new());
+                    },
+                ));
+        }
+    }
+    Some(strip)
 }
 
 /// Turn summary and its optional details. Keep the disclosure and totals visible
