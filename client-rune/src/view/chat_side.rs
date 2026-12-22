@@ -1347,6 +1347,7 @@ fn changes_body(s: &State, k: &Kit) -> El {
 
 fn tab_keys(
     k: &Kit,
+    typing: bool,
     active: crate::model::ChatSideTab,
     can_context: bool,
     show_dev_tabs: bool,
@@ -1367,6 +1368,8 @@ fn tab_keys(
             false,
             move |s| open_tab(s, tab),
         )
+        // Only the message box keeps the keyboard: a tab's own field leaves with its tab.
+        .preserve_focus_on_press(typing)
     };
     super::tabs::choices(k, STRIP, "工作台")
         .mr(BODY_PAD)
@@ -1666,6 +1669,7 @@ pub(super) fn panel(s: &State, k: &Kit, room: f32) -> El {
         .children(show_tabs.then(|| {
             tab_keys(
                 k,
+                super::conversation::typing(s, super::quota::PHONE),
                 active_tab,
                 meter.is_some(),
                 show_dev_tabs,

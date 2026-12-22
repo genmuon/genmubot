@@ -784,8 +784,15 @@ fn a_press_on_a_bookmark_or_a_key_leaves_the_keyboard_in_the_message_box() {
     rt.tap_key("chat-side-toggle");
     type_on(&mut rt, "four ");
     assert!(rt.state.chat_side);
-    assert_eq!(rt.state.composer.text, "one two three four ");
+    rt.tap_key("chat-side-tab-changes");
+    type_on(&mut rt, "five ");
+    assert_eq!(rt.state.composer.text, "one two three four five ");
     assert_eq!(rt.state.selected, bot);
+    // The terminal types into itself. Its field leaves with it, so the next tab has the focus.
+    rt.tap_key("chat-side-tab-terminal");
+    assert_eq!(focused(&rt).as_deref(), Some("terminal-keyboard"));
+    rt.tap_key("chat-side-tab-changes");
+    assert_eq!(focused(&rt).as_deref(), Some("chat-side-tab-changes"));
 }
 
 #[test]
