@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 pub mod bookmarks;
 mod execution;
 pub mod export;
+pub(crate) mod intro;
 pub mod mentions;
 mod messages;
 pub mod preview;
@@ -51,6 +52,7 @@ CREATE INDEX IF NOT EXISTS forgotten_by_bot ON forgotten_turns(bot_id);
 ")?;
     threads::init(c)?;
     bookmarks::init(c)?;
+    intro::init(c)?;
     receipts::init(c)?;
     crate::search::init(c)?;
     Ok(())

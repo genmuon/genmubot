@@ -248,9 +248,6 @@ pub(super) fn general(s: &State, k: &Kit) -> El {
             false,
             |s| {
                 s.developer = !s.developer;
-                if !s.developer {
-                    crate::view::bot_pulls::dismiss(s);
-                }
             },
         ),
         k,

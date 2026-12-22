@@ -482,6 +482,19 @@ pub(super) fn hold(s: &mut State, id: &str) {
     }
 }
 
+/// Use the title dwell for a single missing feed. A stack is a chooser, not a preview.
+pub(super) fn prefetch_connector(s: &mut State, id: &str) {
+    if s.ready
+        && !s.island_dock.glance.held
+        && s.chat_carry.is_none()
+        && allowed(s, id)
+        && group(s, id).is_none()
+        && let Some(kind) = island(s, links::target(s, id)).and_then(connector_widget::kind)
+    {
+        connector_widget::read_missing(s, connector_widget::paths(s, kind));
+    }
+}
+
 pub(super) fn enter(s: &mut State, id: &str, held: bool) {
     if (!held && s.island_dock.glance.held)
         || !s.ready
