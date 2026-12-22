@@ -1001,6 +1001,81 @@ fn the_waiting_list_holds_what_can_still_be_decided_and_the_row_that_leads_to_it
     assert_eq!(listed, expected);
 }
 #[tokio::test]
+async fn a_secure_card_keeps_all_named_fields_in_one_item_and_out_of_the_chat() {
+    let mut a = fixture();
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().canonicalize().unwrap();
+    sign_in_for_vault(&mut a, &root.join("private"));
+    // New cards must remain readable even when the old workspace is unavailable.
+    a.shutting_down.store(true, Ordering::SeqCst);
+    let action = ask(
+        &a,
+        &a.db(),
+        "b",
+        "t",
+        json!([{
+            "question":"API", "options":[], "secret":"SERVICE_ACCOUNT",
+            "secret_fields":["OpenID","AppKey","base_url","productCode"]
+        }]),
+    )
+    .unwrap();
+    let id = action["id"].as_str().unwrap().to_owned();
+    let values = json!({"OpenID":"fixture-id","AppKey":"fixture-private",
+        "base_url":"https://service.example.invalid","productCode":"fixture-product"});
+    let submit = |value: Value| {
+        let mut typed = reply(&action, "secret");
+        typed.0.secret = Some(value.to_string());
+        answer(State(a.clone()), Path(id.clone()), typed)
+    };
+    for malformed in [
+        json!("opaque"),
+        json!({"AppKey":"fixture-private"}),
+        {
+            let mut v = values.clone();
+            v["OpenID"] = json!("   ");
+            v
+        },
+        {
+            let mut v = values.clone();
+            v["extra"] = json!("fixture-extra");
+            v
+        },
+    ] {
+        assert!(submit(malformed).await.is_err());
+        assert!(messages(&a).is_empty());
+        assert!(crate::vault::bot_keys(&a, "b", "t").unwrap().is_empty());
+    }
+    let _ = submit(values.clone()).await.unwrap();
+    let _ = submit(values.clone()).await.unwrap();
+    let staged = crate::vault::bot_keys(&a, "b", "t").unwrap();
+    assert_eq!(staged.len(), 1);
+    assert_eq!(
+        serde_json::from_str::<Value>(&staged["SERVICE_ACCOUNT"]).unwrap(),
+        values
+    );
+    let Json(listing) = crate::vault::list(State(a.clone()), HeaderMap::new())
+        .await
+        .unwrap();
+    assert_eq!(listing["items"], json!([]));
+    let items = listing["bots"][0]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["template"], "custom");
+    let chat = messages(&a);
+    assert_eq!(chat.len(), 1);
+    let mask = crate::vault::vault_tokens(staged.values().map(String::as_str));
+    for field in values
+        .as_object()
+        .unwrap()
+        .values()
+        .map(|v| v.as_str().unwrap())
+    {
+        assert!(!listing.to_string().contains(field));
+        assert!(!chat[0].0.contains(field));
+        assert!(mask.iter().any(|v| v == field));
+    }
+}
+
+#[tokio::test]
 async fn a_key_the_owner_types_goes_only_to_the_current_bot_vault() {
     use tower::ServiceExt;
     let mut a = fixture();

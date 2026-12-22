@@ -2104,6 +2104,30 @@ impl State {
             ))
         }
     }
+    /// Editor key and field name in display order. A single opaque key has no field name.
+    pub(crate) fn secret_inputs(action: &Value) -> Vec<(String, String)> {
+        let question = &action["request"]["body"]["questions"][0];
+        let (Some(id), Some(hash)) = (
+            action.str_nonempty("id"),
+            action.str_nonempty("payload_hash"),
+        ) else {
+            return Vec::new();
+        };
+        if action["status"] != "pending" || question["secret"] != true {
+            return Vec::new();
+        }
+        let key = format!("secret-{id}-{hash}");
+        match question.get("secret_fields") {
+            None => vec![(key, String::new())],
+            Some(fields) => fields
+                .as_list()
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|name| (format!("{key}-{name}"), name.to_owned()))
+                .collect(),
+        }
+    }
+
     pub(crate) fn replace_messages(&mut self, mut messages: Vec<Value>) {
         if self.collaborating() {
             for message in &mut messages {
@@ -2118,21 +2142,8 @@ impl State {
             let pending: HashSet<String> = messages
                 .iter()
                 .filter(|message| message["role"] == "question")
-                .map(|message| &message["action"])
-                .filter(|action| {
-                    action["status"] == "pending"
-                        && action["request"]["body"]["questions"]
-                            .as_array()
-                            .and_then(|questions| questions.first())
-                            .is_some_and(|question| question["secret"] == true)
-                })
-                .filter_map(|action| {
-                    Some(format!(
-                        "secret-{}-{}",
-                        action["id"].as_str()?,
-                        action["payload_hash"].as_str()?
-                    ))
-                })
+                .flat_map(|message| Self::secret_inputs(&message["action"]))
+                .map(|(key, _)| key)
                 .collect();
             self.edits
                 .retain(|key, _| !key.starts_with("secret-") || pending.contains(key));

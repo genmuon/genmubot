@@ -73,6 +73,10 @@ fn ask_user_tool() -> Value {
         "密钥变量名（如 WEATHER_API_KEY）；单独提问且 options 传 []，值不进对话。"
     };
     question["secret"] = json!({"type":"string","description":secret_desc});
+    question["secret_fields"] = json!({
+        "type":"array","items":{"type":"string"},"minItems":1,"maxItems":crate::vault_templates::MAX_EXTRA_FIELDS,
+        "description":"组合凭据须同时给 secret。按接口顺序列出所有必填字段名，保留原拼写，不区分大小写查重。只传名称，不预填值。已有同名组合凭据只列缺项。"
+    });
     question["command"] = json!({"type":"string","description":"需用户本机终端执行的命令；单独提问且 options 传 []，勿与 secret 同用。"});
     question["cwd"] = json!({"type":"string","description":"command 的本机绝对目录"});
     tool(

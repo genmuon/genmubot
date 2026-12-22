@@ -832,14 +832,18 @@ fn safe_action(action: &Value, secrets: &[String]) -> Value {
                     &["question", "options", "multiple", "command", "cwd"],
                     secrets,
                 );
-                question_shown.insert(
-                    "secret".into(),
-                    json!(
-                        question["secret"]
-                            .as_str()
-                            .is_some_and(|name| !name.is_empty())
-                    ),
-                );
+                let secret = question.str_nonempty("secret").is_some();
+                let fields = question.get("secret_fields");
+                question_shown.insert("secret".into(), json!(secret || fields.is_some()));
+                if let Some(fields) = fields {
+                    // Never turn a malformed form into a plain answer or a single key.
+                    let mut names: Vec<String> =
+                        serde::Deserialize::deserialize(fields).unwrap_or_default();
+                    if !secret || !crate::vault_templates::valid_field_names(&names) {
+                        names.clear();
+                    }
+                    question_shown.insert("secret_fields".into(), json!(names));
+                }
                 Value::Object(question_shown)
             })
             .collect::<Vec<_>>();

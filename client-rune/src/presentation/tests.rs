@@ -696,6 +696,30 @@ fn question_snapshots_anchor_once_hide_post_question_prose_and_never_return_secr
 }
 
 #[test]
+fn secret_questions_expose_only_valid_field_names_in_request_order() {
+    let mut action = json!({"id":"q","task_id":"t","connector":"question","status":"pending",
+        "payload_hash":"hash","request":{"body":{"questions":[{"question":"test",
+        "secret":"PRIVATE_VAR","secret_fields":["openId","appKey","base_url","productCode"]}]}}});
+    let project = |action: &Value| {
+        waiting_questions(&json!([action]))[0]["request"]["body"]["questions"][0].clone()
+    };
+    assert_eq!(
+        project(&action),
+        json!({"question":"test","secret":true,
+            "secret_fields":["openId","appKey","base_url","productCode"]})
+    );
+    for invalid in [
+        json!(["duplicate", "DUPLICATE"]),
+        json!(["valid",{"value":"synthetic-test"}]),
+        json!(["a\nb"]),
+        json!((0..17).map(|n| format!("field{n}")).collect::<Vec<_>>()),
+    ] {
+        action["request"]["body"]["questions"][0]["secret_fields"] = invalid;
+        assert_eq!(project(&action)["secret_fields"], json!([]));
+    }
+}
+
+#[test]
 fn expired_questions_leave_no_bubbles_and_keep_other_card_outcomes() {
     let mut entries = vec![assistant(1, "t", "Before asking")];
     for (index, (id, connector, status)) in [

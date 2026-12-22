@@ -773,6 +773,80 @@ fn pasted_multiline_secret_answer_keeps_bytes_masked_and_can_retry() {
 }
 
 #[test]
+fn secret_fields_are_masked_required_and_cleared_together() {
+    let fields = ["openId", "appKey", "base_url", "productCode"];
+    let mut rt = open_rt((390.0, 840.0), |s| {
+        s.messages = vec![json!({"id":"entry","role":"question","action":{
+            "id":"q","payload_hash":"hash","status":"pending","bot_id":"alpha",
+            "request":{"body":{"questions":[{"question":"test","secret":true,"secret_fields":fields}]}}
+        }})];
+    });
+    let mut top = 0.0;
+    for name in fields {
+        let key = format!("secret-q-hash-{name}");
+        assert!(rt.has_text(name));
+        let y = rect(&rt, &key)[1];
+        assert!(y > top);
+        top = y;
+        rt.tap_key("secret-submit-q");
+        assert!(rt.state.actions.is_empty());
+        rt.tap_key(&format!("{key}/scroll/input"));
+        rt.paste(format!("synthetic-{name}"));
+        rt.frame(0.0);
+        assert!(rt.state.edits[&key].is_masked());
+    }
+    let refresh = |s: &mut State, status: &str| {
+        let mut messages = s.messages.clone();
+        messages[0]["action"]["status"] = json!(status);
+        s.replace_messages(messages);
+    };
+    rt.upd(|s| refresh(s, "pending"));
+    assert!(!rt.shows("synthetic-"));
+    assert!(!rt.state.composer.text.contains("synthetic-"));
+    assert!(!rt.state.messages[0].to_string().contains("synthetic-"));
+    assert!(rt.state.drafts.values().all(|v| !v.contains("synthetic-")));
+    rt.tap_key("secret-submit-q");
+    let Some(Action::Answer {
+        answer,
+        secret: Some(secret),
+        skip: false,
+        ..
+    }) = last_act(&rt)
+    else {
+        panic!("missing secret answer");
+    };
+    assert_eq!(answer, "secret");
+    assert_eq!(
+        serde_json::from_str::<Value>(secret).unwrap(),
+        json!({"openId":"synthetic-openId","appKey":"synthetic-appKey",
+            "base_url":"synthetic-base_url","productCode":"synthetic-productCode"})
+    );
+    rt.upd(|s| refresh(s, "answered"));
+    assert!(!rt.state.edits.keys().any(|k| k.starts_with("secret-q-")));
+
+    rt.upd(|s| {
+        s.actions.clear();
+        refresh(s, "pending");
+        for name in fields {
+            s.edits.insert(
+                format!("secret-q-hash-{name}"),
+                TextEdit::new("synthetic").secure(),
+            );
+        }
+    });
+    rt.tap_key("secret-skip-q");
+    assert!(matches!(
+        last_act(&rt),
+        Some(Action::Answer {
+            secret: None,
+            skip: true,
+            ..
+        })
+    ));
+    assert!(!rt.state.edits.keys().any(|k| k.starts_with("secret-q-")));
+}
+
+#[test]
 fn changed_question_payload_never_reuses_a_previous_secret_input() {
     let mut s = state();
     s.messages = vec![

@@ -128,6 +128,26 @@ fn provided_deployments<'de, D: serde::Deserializer<'de>>(
 
 type Fields = BTreeMap<String, String>;
 
+// Free fields belong to the same encrypted file as the built-in ones.
+fn valid_extras(template: Template, fields: &Fields) -> bool {
+    let extras: Vec<_> = fields
+        .keys()
+        .filter(|key| !template.fields().iter().any(|(name, _)| *key == name))
+        .cloned()
+        .collect();
+    if extras.is_empty() {
+        return template != Template::Custom;
+    }
+    template != Template::Apple
+        && vault_templates::valid_field_names(&extras)
+        && extras.iter().all(|key| {
+            !template
+                .fields()
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case(key))
+        })
+}
+
 // Keep the encrypted item schema readable by older servers. Only explicitly
 // tagged keys are templates, even if an ordinary secret happens to be JSON.
 fn decode_template(value: &str) -> Option<(Template, Fields)> {
@@ -137,9 +157,7 @@ fn decode_template(value: &str) -> Option<(Template, Fields)> {
     let mut fields: Fields = serde_json::from_str(value).ok()?;
     let template = Template::read(&fields.remove("_genmubot")?)?;
     if fields.remove("protocol").as_deref() != template.protocol()
-        || fields
-            .keys()
-            .any(|key| !template.fields().iter().any(|(name, _)| key == *name))
+        || !valid_extras(template, &fields)
         || template
             .fields()
             .iter()
@@ -178,10 +196,9 @@ pub fn vault_tokens<'a>(values: impl Iterator<Item = &'a str>) -> Vec<String> {
         if value.starts_with('{') {
             if let Ok(fields) = serde_json::from_str::<Fields>(value) {
                 for (key, field) in fields {
-                    if Template::ALL
-                        .iter()
-                        .any(|template| template.sensitive(&key))
-                    {
+                    // Staged JSON no longer has the template tag. A custom
+                    // field can have any name, including a familiar one.
+                    if key != "protocol" && key != "_genmubot" {
                         add(&mut tokens, &field);
                         if let Ok(encoded) = serde_json::to_string(&field) {
                             if let Some(escaped) =
@@ -203,16 +220,24 @@ pub fn vault_tokens<'a>(values: impl Iterator<Item = &'a str>) -> Vec<String> {
     tokens
 }
 
+fn scalar_key(template: Template, fields: &Fields) -> Option<&'static str> {
+    if fields.len() != 1 {
+        return None;
+    }
+    match template.fields() {
+        [(key, _)] => Some(*key),
+        _ if template == Template::Api => Some("api_key"),
+        _ => None,
+    }
+}
+
 /// A command receives the original scalar or a JSON credentials file, without vault metadata.
 pub fn staged_value(value: &str) -> String {
     let Some((template, mut fields)) = decode_template(value) else {
         return value.to_owned();
     };
-    if template == Template::Api && !fields.contains_key("base_url") {
-        return fields.remove("api_key").unwrap_or_default();
-    }
-    if let [(key, _)] = template.fields() {
-        return fields.remove(*key).unwrap_or_default();
+    if let Some(key) = scalar_key(template, &fields) {
+        return fields.remove(key).unwrap_or_default();
     }
     if let Some(protocol) = template.protocol() {
         fields.insert("protocol".into(), protocol.into());
@@ -301,6 +326,15 @@ impl Item {
         Ok((item, ssh_before))
     }
 
+    pub fn card_fields(title: &str, fields: Fields) -> Self {
+        Self {
+            template: Some(Template::Custom.id().into()),
+            fields: Some(fields),
+            value: None,
+            ..Self::secret(title, "")
+        }
+    }
+
     pub fn secret(title: &str, value: &str) -> Self {
         Self {
             kind: Kind::Key,
@@ -378,14 +412,28 @@ impl Item {
         let mut fields = match previous {
             Some((old, fields)) if old.id() == id => fields,
             None if saved.is_none() => Fields::new(),
+            None if template == Template::Custom => {
+                let old = saved
+                    .and_then(Self::ordinary_secret)
+                    .filter(|v| !crate::chat_secrets::private_key(v.as_bytes()))
+                    .ok_or_else(|| bad("不能更改保险箱项目的类型"))?;
+                if patch.get("value").is_some_and(|v| v.trim().is_empty()) {
+                    return Err(bad("保险箱项目字段格式无效"));
+                }
+                Fields::from([("value".into(), old.into())])
+            }
             _ => return Err(bad("不能更改保险箱项目的类型")),
         };
         // Continue following the address only when the login is still the default.
-        if patch.contains_key("address") && fields.get("user") == fields.get("address") {
+        if template.protocol().is_some()
+            && patch.contains_key("address")
+            && fields.get("user") == fields.get("address")
+        {
             fields.remove("user");
         }
         for (key, value) in patch {
-            if !template.fields().iter().any(|(name, _)| key == *name)
+            let extra = !template.fields().iter().any(|(name, _)| key == *name);
+            if (extra && !vault_templates::valid_field_name(&key))
                 || value.contains('\0')
                 || value.len() > VALUE_LIMIT
             {
@@ -393,11 +441,14 @@ impl Item {
             }
             if value.trim().is_empty() {
                 fields.remove(&key);
-            } else if template.sensitive(&key) {
+            } else if extra || template.sensitive(&key) {
                 fields.insert(key, value);
             } else {
                 fields.insert(key, value.trim().to_owned());
             }
+        }
+        if !valid_extras(template, &fields) {
+            return Err(bad("保险箱项目字段格式无效"));
         }
         for &(key, _) in template.fields() {
             if key == "out_port" && !fields.contains_key("out_host") {
@@ -422,7 +473,10 @@ impl Item {
             if !vault_templates::valid(key, value) {
                 return Err(bad("保险箱项目字段格式无效"));
             }
-            if template.sensitive(key)
+        }
+        for (key, value) in &fields {
+            let extra = !template.fields().iter().any(|(name, _)| key == name);
+            if (extra || template.sensitive(key))
                 && (self.title == *value || (value.len() >= 8 && self.title.contains(value)))
             {
                 return Err(bad("请勿将私密字段填在项目名称里"));
@@ -431,8 +485,20 @@ impl Item {
         if let Some(protocol) = template.protocol() {
             fields.insert("protocol".into(), protocol.into());
         }
-        fields.insert("_genmubot".into(), id);
-        self.value = Some(serde_json::to_string(&fields).map_err(|_| bad("保险箱项目格式无效"))?);
+        // Preserve the marker at byte zero even for names sorting before "_".
+        #[derive(Serialize)]
+        struct Tagged {
+            _genmubot: String,
+            #[serde(flatten)]
+            fields: Fields,
+        }
+        self.value = Some(
+            serde_json::to_string(&Tagged {
+                _genmubot: id,
+                fields,
+            })
+            .map_err(|_| bad("保险箱项目格式无效"))?,
+        );
         Ok(())
     }
 
@@ -741,6 +807,7 @@ fn query_card_candidates(
          FROM connector_actions action JOIN task_context context ON context.task_id=action.task_id
          WHERE action.connector=?1 AND action.status='answered'
            AND json_type(action.request,'$.body.questions[0].secret')='text'
+           AND json_type(action.request,'$.body.questions[0].secret_fields') IS NULL
            AND (?2 IS NULL OR action.bot_id=?2) ORDER BY action.rowid DESC",
     )?;
     let mut rows = query.query(rusqlite::params![crate::approvals::QUESTION, only_bot])?;
@@ -763,6 +830,19 @@ fn query_card_candidates(
         });
     }
     Ok(out)
+}
+
+/// Kept only across the approval commit, never serialized into the action.
+pub struct CardChange {
+    id: String,
+    previous: Option<Item>,
+    written: Item,
+}
+
+impl std::fmt::Debug for CardChange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CardChange").finish_non_exhaustive()
+    }
 }
 
 /// Open and modify the store while holding its vault lock (never holding `a.db()` across disk I/O
@@ -1167,19 +1247,88 @@ impl Vault {
         &mut self,
         owner: &str,
         raw_id: &str,
-        item: Item,
-        validate: impl FnOnce(&Item) -> Result<(), ApiError>,
-    ) -> Result<bool, ApiError> {
-        let id = id(raw_id)?;
-        let item = item.checked(None)?;
-        if let Some(saved) = self.items.get(owner).and_then(|items| items.get(&id)) {
-            if saved == &item {
-                return Ok(false);
+        mut item: Item,
+        validate: impl FnOnce(&Self, &str, &Item, Option<&Item>) -> Result<(), ApiError>,
+    ) -> Result<Option<CardChange>, ApiError> {
+        let mut id = id(raw_id)?;
+        item.check_bot_template()?;
+        if let Some(saved) = self.item(owner, &id) {
+            if saved == &item.checked(None)? {
+                return Ok(None);
             }
             return Err(crate::conflict("保险箱已有此项目"));
         }
-        self.put(owner, &id, item, |item, _| validate(item))?;
-        Ok(true)
+        // A follow-up card can supply missing fields, never replace an existing
+        // secret or reinterpret an older scalar, private key or SSH deployment.
+        if let Some(patch) = &item.fields {
+            if !vault_templates::valid_field_names(&patch.keys().cloned().collect::<Vec<_>>())
+                || patch.values().any(|v| v.trim().is_empty())
+            {
+                return Err(bad("保险箱项目字段格式无效"));
+            }
+            if let Some((existing, saved)) = self
+                .items
+                .get(owner)
+                .into_iter()
+                .flatten()
+                .find(|(_, value)| value.key_title() == Some(&item.title))
+            {
+                let (template, fields) = saved
+                    .template_fields()
+                    .ok_or_else(|| crate::conflict("这个 Bot 已有同名密钥"))?;
+                // Adding a field to a scalar changes the file format. Only a
+                // manual edit in the vault can opt an existing script into JSON.
+                if template == Template::Apple || scalar_key(template, &fields).is_some() {
+                    return Err(crate::conflict("这个 Bot 已有同名密钥"));
+                }
+                // A retry after a crash can find the patch under the original
+                // item's id before the approval transaction was committed.
+                if patch
+                    .iter()
+                    .all(|(key, value)| fields.get(key) == Some(value))
+                {
+                    return Ok(None);
+                }
+                if matches!(template, Template::Imap | Template::Pop3)
+                    && patch.contains_key("out_port")
+                    && !patch.contains_key("out_host")
+                    && !fields.contains_key("out_host")
+                {
+                    return Err(bad("保险箱项目字段格式无效"));
+                }
+                if patch.keys().any(|key| {
+                    fields
+                        .keys()
+                        .any(|existing| existing.eq_ignore_ascii_case(key))
+                }) {
+                    return Err(crate::conflict("保险箱已有此项目"));
+                }
+                id.clone_from(existing);
+                item.template = Some(template.id().into());
+            }
+        }
+        self.check_key_name(owner, &id, &item)?;
+        let previous = self.item(owner, &id);
+        let written = item.checked(previous)?;
+        validate(self, &id, &written, previous)?;
+        let previous = previous.cloned();
+        self.store(owner, &id, written.clone())?;
+        Ok(Some(CardChange {
+            id,
+            previous,
+            written,
+        }))
+    }
+
+    pub fn rollback_card(&mut self, owner: &str, change: CardChange) -> Result<(), ApiError> {
+        // A concurrent human edit must not be rolled back with a failed answer.
+        if self.item(owner, &change.id) != Some(&change.written) {
+            return Err(crate::conflict("后台已变化，请重新读取。"));
+        }
+        match change.previous {
+            Some(previous) => self.store(owner, &change.id, previous),
+            None => self.remove(owner, &change.id),
+        }
     }
 
     fn check_key_name(&self, scope: &str, id: &str, item: &Item) -> Result<(), ApiError> {
@@ -1374,9 +1523,8 @@ pub fn save_key_for_bot(
     owner: &str,
     bot: &str,
     raw_id: &str,
-    title: &str,
-    value: &str,
-) -> Result<bool, ApiError> {
+    item: Item,
+) -> Result<Option<CardChange>, ApiError> {
     if personal(a)? != owner || (!a.hooks.policy().in_team(a) && owner.starts_with("team:")) {
         return Err(ApiError(StatusCode::FORBIDDEN, "保险箱账号已切换".into()));
     }
@@ -1385,18 +1533,15 @@ pub fn save_key_for_bot(
     let _guard = vault_lock(&personal_path(&a.data_dir()));
     let mut vault = store(a)?;
     vault.consolidate_card_keys(a, c, owner, Some(bot))?;
-    let id = id(raw_id)?;
-    let item = Item::secret(title, value);
-    vault.check_key_name(&scope, &id, &item)?;
-    let inserted = vault.insert_card_key(&scope, &id, item, |_| Ok(()))?;
+    let inserted = vault.insert_card_key(&scope, raw_id, item, |_, _, _, _| Ok(()))?;
     drop(_guard);
     a.warm_pool.evict_all();
     Ok(inserted)
 }
 
-pub fn remove_saved_key(a: &App, owner: &str, bot: &str, raw_id: &str) -> Result<(), ApiError> {
+pub fn rollback_card(a: &App, owner: &str, bot: &str, change: CardChange) -> Result<(), ApiError> {
     let _guard = vault_lock(&personal_path(&a.data_dir()));
-    store(a)?.remove(&bot_scope(owner, bot), &id(raw_id)?)
+    store(a)?.rollback_card(&bot_scope(owner, bot), change)
 }
 
 pub fn personal_task_authorized(c: &rusqlite::Connection, task: &str) -> rusqlite::Result<bool> {
@@ -1954,7 +2099,15 @@ mod tests {
         let owner = personal(&a).unwrap();
         {
             let c = a.db();
-            save_key_for_bot(&a, &c, &owner, "alpha", card_id, "CARD_KEY", VALUE).unwrap();
+            save_key_for_bot(
+                &a,
+                &c,
+                &owner,
+                "alpha",
+                card_id,
+                Item::secret("CARD_KEY", VALUE),
+            )
+            .unwrap();
         }
         assert_eq!(a.warm_pool.len(), 0);
     }
@@ -2092,6 +2245,94 @@ mod tests {
     }
 
     #[test]
+    fn custom_fields_keep_scalars_and_support_partial_edits_without_implicit_conversion() {
+        let patch = |template: &str, fields: Value| {
+            let body = json!({"kind":"key","title":"SERVICE","template":template,"fields":fields});
+            Item::parse_ordinary(body.to_string().as_bytes()).unwrap()
+        };
+        let scalar = Item::secret("SERVICE", "fixture-existing")
+            .checked(None)
+            .unwrap();
+        let with_id = patch("custom", json!({"OpenID":"fixture-id"}))
+            .checked(Some(&scalar))
+            .unwrap();
+        assert!(patch("custom", json!({"value":"","OpenID":"fixture-id"}))
+            .checked(Some(&scalar))
+            .is_err());
+        let extended = patch("custom", json!({"productCode":"fixture-code"}))
+            .checked(Some(&with_id))
+            .unwrap();
+        let read = |item: &Item| {
+            serde_json::from_str::<Value>(&staged_value(item.ordinary_secret().unwrap())).unwrap()
+        };
+        assert_eq!(
+            read(&extended),
+            json!({"value":"fixture-existing","OpenID":"fixture-id","productCode":"fixture-code"})
+        );
+        let reduced = patch("custom", json!({"OpenID":""}))
+            .checked(Some(&extended))
+            .unwrap();
+        assert_eq!(
+            read(&reduced),
+            json!({"value":"fixture-existing","productCode":"fixture-code"})
+        );
+        for fields in [
+            json!({"OPENID":"duplicate"}),
+            json!({"protocol":"imap"}),
+            json!({"_genmubot":"token"}),
+        ] {
+            assert!(patch("custom", fields).checked(Some(&with_id)).is_err());
+        }
+        for (template, key) in [("api", "api_key"), ("token", "api_token")] {
+            let first = patch(template, json!({key:"fixture-token"}))
+                .checked(None)
+                .unwrap();
+            let more = patch(template, json!({"AppID":"fixture-app"}))
+                .checked(Some(&first))
+                .unwrap();
+            assert_eq!(
+                read(&more),
+                json!({key:"fixture-token","AppID":"fixture-app"})
+            );
+        }
+    }
+
+    #[test]
+    fn a_follow_up_card_never_discards_fields_or_changes_a_scalar_file_to_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut vault = Vault::open_personal(dir.path()).unwrap();
+        let patch = |name: &str, value: &str| {
+            Item::card_fields(
+                "SERVICE",
+                Fields::from([(name.to_owned(), value.to_owned())]),
+            )
+        };
+        for (template, fields, update) in [
+            (
+                "imap",
+                json!({"address":"owner@example.invalid","password":VALUE,"in_host":"imap.example.invalid"}),
+                patch("out_port", "587"),
+            ),
+            (
+                "api",
+                json!({"api_key":VALUE}),
+                patch("base_url", "https://example.invalid"),
+            ),
+            ("token", json!({"api_token":VALUE}), patch("AppID", "test")),
+        ] {
+            let body = json!({"kind":"key","title":"SERVICE","template":template,"fields":fields});
+            let item = Item::parse(body.to_string().as_bytes()).unwrap();
+            vault.put(template, ID, item, |_, _| Ok(())).unwrap();
+            let before = vault.item(template, ID).unwrap().clone();
+            let card = uuid::Uuid::new_v4().simple().to_string();
+            assert!(vault
+                .insert_card_key(template, &card, update, |_, _, _, _| Ok(()))
+                .is_err());
+            assert!(vault.item(template, ID) == Some(&before));
+        }
+    }
+
+    #[test]
     fn scalar_templates_stage_verbatim_and_plain_json_stays_opaque() {
         for (id, key) in [
             ("token", "api_token"),
@@ -2126,7 +2367,7 @@ mod tests {
             json!({"template":"pop3"}),
             json!({"template":"unknown"}),
             json!({"fields":null}),
-            json!({"fields":{"unknown":VALUE}}),
+            json!({"fields":{"_genmubot":VALUE}}),
             json!({"fields":{"in_port":"65536"}}),
             json!({"fields":{"password":""}}),
             json!({"fields":{"password":"x".repeat(VALUE_LIMIT)}}),
