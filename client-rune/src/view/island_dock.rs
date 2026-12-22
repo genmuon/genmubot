@@ -2067,10 +2067,9 @@ pub(super) fn bookmark_button(s: &State, k: &Kit, key: El, id: &str) -> El {
             .on_hover_change(move |s: &mut State, inside, tx| {
                 if inside
                     && !tx.pressing()
-                    && s.panel.is_none()
+                    && !super::popout::covers_main(s)
                     && s.island_dock.popup.is_none()
                     && s.island_dock.carry.is_none()
-                    && s.stage.open.is_none()
                     && s.island_dock.flyout.as_deref().is_some_and(|key| {
                         key.strip_prefix("island-bookmark-") == Some(id.as_str())
                             || (key == "space-entry" && id == SPACE)

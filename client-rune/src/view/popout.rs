@@ -518,6 +518,12 @@ pub(super) fn has_sheet(s: &State) -> bool {
     panel(s).is_some()
 }
 
+/// Whether a card or a menu is drawn over the workbench. A card in its own window is not.
+pub(super) fn covers_main(s: &State) -> bool {
+    (s.panel.is_some() && !(s.popouts.has_panel() && sheet_panel(s).is_some()))
+        || (s.stage.open.is_some() && !s.popouts.has_stage())
+}
+
 fn panel(s: &State) -> Option<&str> {
     prompt(s)
         .map(|dialog| dialog.name)

@@ -2513,6 +2513,52 @@ mod tests {
     }
 
     #[test]
+    fn a_card_in_its_own_window_does_not_hold_back_bookmark_previews() {
+        for market in [false, true] {
+            for own_window in [true, false] {
+                let mut rt = runtime();
+                rt.update(|s, tx| {
+                    crate::fixtures::shelf(s);
+                    if market {
+                        crate::view::stage::open(s, crate::view::stage::MARKET);
+                    } else {
+                        s.panel = Some("appearance".into());
+                    }
+                    if own_window {
+                        popout::poll(s, 0., tx);
+                    }
+                });
+                rt.frame(0.);
+                rt.settle_all();
+                rt.frame(0.);
+                let (x, y) = rt.find("island-bookmark-fixture-github").unwrap();
+                rt.pointer_move(x, y);
+                rt.frame(0.);
+                for _ in 0..60 {
+                    rt.frame(1. / 60.);
+                }
+                assert_eq!(
+                    rt.find("widget-glance").is_some(),
+                    own_window,
+                    "market: {market}"
+                );
+                assert_eq!(glance::shown(&rt.state), own_window, "market: {market}");
+                if own_window {
+                    let window = rt.state.popouts.top().unwrap().key().to_owned();
+                    rt.on_key = Some(crate::view::window_key);
+                    rt.key(rune::KeyEvent {
+                        key: rune::Key::Escape,
+                        mods: Default::default(),
+                    });
+                    rt.frame(0.);
+                    assert!(!glance::shown(&rt.state), "market: {market}");
+                    assert_eq!(rt.state.popouts.top().unwrap().key(), window);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn native_close_cannot_redock_a_widget_under_a_menu_or_a_rename_dialog() {
         let id = "fixture-github";
         let (mut rt, widget) = opened(crate::fixtures::github_widget, id);

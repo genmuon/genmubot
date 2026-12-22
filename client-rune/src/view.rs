@@ -501,7 +501,7 @@ pub fn window_key(s: &mut State, event: &rune::KeyEvent, tx: &mut rune::Tx) -> b
         .top()
         .is_some_and(|w| Some(w.key()) != tx.window_key())
     {
-        return false;
+        return !popout::covers_main(s) && island_dock::glance::escape(s);
     }
     if panels::appearance::has_open_colour_card(s) {
         panels::appearance::close_colour_card(s);
