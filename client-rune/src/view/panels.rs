@@ -74,6 +74,33 @@ pub(super) fn overlays(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
         s.hooks.navigation().account_reward_dialog(s, k, view)
     } else if s.panel.as_deref() == Some("new-bot") {
         let mut layer = Vec::new();
+        if super::select_open(s, PRESET) && !s.busy && !s.local_chats.locked() {
+            let choices = new_bot_templates(s);
+            let labels: Vec<_> = choices.iter().map(|(name, _, _)| name.clone()).collect();
+            let purpose = value(s, PURPOSE, "");
+            let current = choices.iter().position(|(_, _, text)| *text == purpose);
+            layer.extend(super::select_menu(
+                s,
+                k,
+                PRESET,
+                &tr("模板"),
+                &labels,
+                current,
+                HALF,
+                move |s, index, _| {
+                    if let Some((name, emoji, prompt)) = choices.get(index) {
+                        let prior = value(s, "new-bot-name", "");
+                        if prior.trim().is_empty()
+                            || choices.iter().any(|(label, _, _)| label == prior.trim())
+                        {
+                            s.edits.insert("new-bot-name".into(), TextEdit::new(name));
+                        }
+                        s.edits.insert(PURPOSE.into(), TextEdit::new(prompt));
+                        s.edits.insert(PRESET_EMOJI.into(), TextEdit::new(emoji));
+                    }
+                },
+            ));
+        }
         if team_bot(s) {
             if super::select_open(s, SCOPE) && !s.busy {
                 let choices = team_scope_choices(s);
@@ -1520,7 +1547,7 @@ fn new_bot(s: &State, k: &Kit) -> El {
     .focus_halo(k, crate::theme::radius::MD)
     .child(crate::art::avatar(
         s,
-        &s.new_bot_look.preview("🤖"),
+        &s.new_bot_look.preview(&value(s, PRESET_EMOJI, "🤖")),
         24.0,
         k.dark,
     ))
@@ -1534,60 +1561,33 @@ fn new_bot(s: &State, k: &Kit) -> El {
     .grow(1.0)
     .disabled(locked);
     let purpose = s.edits.get(PURPOSE).cloned().unwrap_or_default();
-    let presets = row()
-        .key("new-bot-presets")
-        .w_full()
-        .gap(6.0)
-        .flex_wrap()
-        .children(
-            NEW_BOT_PRESETS
-                .iter()
-                .enumerate()
-                .map(|(index, (title, prompt))| {
-                    let title = tr(title);
-                    let prompt = tr(prompt);
-                    let fill_title = title.clone();
-                    let fill_prompt = prompt.clone();
-                    row()
-                        .key(format!("new-bot-preset-{index}"))
-                        .role("button")
-                        .label(title.clone())
-                        .focusable(!locked)
-                        .disabled(locked)
-                        .min_h(24.0)
-                        .px(8.0)
-                        .py(2.0)
-                        .center()
-                        .radius(crate::theme::radius::PILL)
-                        .fill(crate::theme::well_fill(k))
-                        .hover(crate::theme::hover_fill(k))
-                        .press(k.c.pressed)
-                        .focus_halo(k, crate::theme::radius::PILL)
-                        .child(
-                            text(title)
-                                .font(crate::theme::font(k, 12.0, 500.0))
-                                .color(k.c.text_base),
-                        )
-                        .on_press(move |s: &mut State| {
-                            s.edits
-                                .insert(PURPOSE.to_owned(), TextEdit::new(&fill_prompt));
-                            let current_name = value(s, "new-bot-name", "");
-                            let trimmed = current_name.trim();
-                            let matches_preset = NEW_BOT_PRESETS
-                                .iter()
-                                .any(|(preset, _)| tr(preset) == trimmed);
-                            if trimmed.is_empty() || matches_preset {
-                                s.edits
-                                    .insert("new-bot-name".to_owned(), TextEdit::new(&fill_title));
-                            }
-                        })
-                }),
-        );
     let purpose_field = col()
         .w_full()
         .gap(4.0)
-        .child(field_label(k, "这个 Bot 要帮你做什么？"))
-        .child(presets)
+        .child(
+            row()
+                .w_full()
+                .gap(6.)
+                .center_y()
+                .child(
+                    field_label(k, "这个 Bot 要帮你做什么？")
+                        .min_w(0.)
+                        .grow(1.)
+                        .wrap_anywhere(),
+                )
+                .child(
+                    super::select_field(
+                        k,
+                        "new-bot-template-trigger",
+                        &tr("模板"),
+                        &tr("模板"),
+                        super::select_open(s, PRESET),
+                        locked,
+                        |s| super::toggle_select(s, PRESET),
+                    )
+                    .w(108.),
+                ),
+        )
         .child(
             rune_kit::TextArea::new(&purpose)
                 .label(tr("这个 Bot 要帮你做什么？"))
@@ -1745,7 +1745,7 @@ fn new_bot(s: &State, k: &Kit) -> El {
         |s| {
             let name = value(s, "new-bot-name", "").trim().to_owned();
             let purpose = value(s, PURPOSE, "").trim().to_owned();
-            let emoji = "🤖".to_owned();
+            let emoji = value(s, PRESET_EMOJI, "🤖");
             if team_bot(s) {
                 if !name.is_empty() {
                     let Some((department, _)) = selected_team_scope(s) else {
@@ -2038,8 +2038,12 @@ pub(super) fn new_bot_height(s: &State, k: &Kit, width: f32) -> f32 {
     } else {
         292.0
     };
-    // Starter preset chips above the purpose input: one row, and 30pt for each row they wrap to.
-    height += 36.0 + (preset_rows(k, width) - 1) as f32 * 30.0;
+    let prompt = tr("这个 Bot 要帮你做什么？");
+    let space = (width - 24. - super::parts::SCROLL_ROOM - 114.).max(1.);
+    height += rune::text::measure(&prompt, &[], crate::theme::font(k, 12., 500.), Some(space))
+        .1
+        .max(32.)
+        - 12.;
     if !team_bot(s) && new_bot_provider_choices(s).len() > 1 {
         height += 62.0;
     }
@@ -2076,23 +2080,16 @@ const TEAM_HINTS: [&str; 2] = [
     "创建后先在仅管理员可见的私密对话中调试",
 ];
 
-/// How many rows the preset chips wrap to in a new-bot dialog `width` wide.
-fn preset_rows(k: &Kit, width: f32) -> usize {
-    // The body sits between panel-body's 12pt sides and the scrollbar's room.
-    let room = width - 24.0 - super::parts::SCROLL_ROOM;
-    let face = crate::theme::font(k, 12.0, 500.0);
-    let (mut rows, mut line) = (1, 0.0);
-    for (title, _) in NEW_BOT_PRESETS {
-        // Each chip is its title padded 8pt a side; chips sit 6pt apart.
-        let chip = rune::text::measure(&tr(title), &[], face, None).0 + 16.0;
-        if line > 0.0 && line + 6.0 + chip > room {
-            rows += 1;
-            line = chip;
-        } else {
-            line += if line > 0.0 { 6.0 } else { 0.0 } + chip;
-        }
-    }
-    rows
+const PRESET: &str = "new-bot-template";
+const PRESET_EMOJI: &str = "new-bot-emoji";
+
+fn new_bot_templates(s: &State) -> Vec<(String, String, String)> {
+    let mut templates: Vec<_> = NEW_BOT_PRESETS
+        .iter()
+        .map(|(title, purpose)| (tr(title), "🤖".into(), tr(purpose)))
+        .collect();
+    templates.extend(super::market::sheet::bot_templates(s));
+    templates
 }
 
 pub const TEAM_BOT: &str = "new-bot-team";
@@ -2483,9 +2480,8 @@ mod tests {
         );
         rt.frame(0.0);
 
-        for i in 0..4 {
-            assert!(rt.find(&format!("new-bot-preset-{i}")).is_some());
-        }
+        assert!(rt.find("new-bot-template-trigger").is_some());
+        assert_eq!(new_bot_templates(&rt.state).len(), 10);
         assert!(rt.find("new-bot-provider-trigger").is_some());
         assert!(
             new_bot_provider_choices(&rt.state)
@@ -2493,13 +2489,22 @@ mod tests {
                 .all(|(id, _)| id != "gemini")
         );
 
+        let (name, emoji, purpose) = new_bot_templates(&rt.state)[4].clone();
+        tap(&mut rt, "new-bot-template-trigger");
+        tap(&mut rt, "option4");
+        assert_eq!(value(&rt.state, "new-bot-name", ""), name);
+        assert_eq!(value(&rt.state, PRESET_EMOJI, ""), emoji);
+        assert_eq!(value(&rt.state, PURPOSE, ""), purpose);
+
         // Clicking a preset fills both purpose and empty name.
-        tap(&mut rt, "new-bot-preset-1");
+        tap(&mut rt, "new-bot-template-trigger");
+        tap(&mut rt, "option1");
         assert_eq!(value(&rt.state, "new-bot-name", ""), "代码开发");
         assert!(!value(&rt.state, PURPOSE, "").is_empty());
 
         // Switching to another preset replaces an untouched preset name.
-        tap(&mut rt, "new-bot-preset-0");
+        tap(&mut rt, "new-bot-template-trigger");
+        tap(&mut rt, "option0");
         assert_eq!(
             value(&rt.state, "new-bot-name", ""),
             tr(NEW_BOT_PRESETS[0].0)
@@ -2510,7 +2515,8 @@ mod tests {
             .edits
             .insert("new-bot-name".into(), TextEdit::new("我的研究员"));
         rt.frame(0.0);
-        tap(&mut rt, "new-bot-preset-2");
+        tap(&mut rt, "new-bot-template-trigger");
+        tap(&mut rt, "option2");
         assert_eq!(value(&rt.state, "new-bot-name", ""), "我的研究员");
         assert!(value(&rt.state, PURPOSE, "").contains("文档"));
 
@@ -2741,21 +2747,17 @@ mod tests {
         s.edits.insert(TEAM_BOT.into(), TextEdit::new("on"));
         let k = crate::theme::for_state(&s);
         let (wide, narrow) = (crate::view::bot_avatar::SHEET_W, 200.0);
-        let chips = (preset_rows(&k, narrow) - preset_rows(&k, wide)) as f32 * 30.0;
-        assert!(new_bot_height(&s, &k, narrow) - new_bot_height(&s, &k, wide) > chips);
+        assert!(new_bot_height(&s, &k, narrow) > new_bot_height(&s, &k, wide));
     }
 
     #[test]
-    fn new_bot_height_makes_room_for_preset_chips_that_wrap() {
+    fn new_bot_templates_preserve_the_full_starter_and_use_one_control_at_any_width() {
         let s = State::default();
         let k = crate::theme::for_state(&s);
-        let wide = crate::view::bot_avatar::SHEET_W;
-        assert_eq!(preset_rows(&k, wide), 1);
-        let rows = preset_rows(&k, 200.0);
-        assert!(rows > 1);
-        assert_eq!(
-            new_bot_height(&s, &k, 200.0) - new_bot_height(&s, &k, wide),
-            (rows - 1) as f32 * 30.0
-        );
+        let templates = new_bot_templates(&s);
+        assert_eq!(templates[4].0, tr("每日简报助手"));
+        assert_eq!(templates[4].1, "📰");
+        assert!(!templates[4].2.is_empty());
+        assert!(new_bot_height(&s, &k, 200.) >= new_bot_height(&s, &k, 400.));
     }
 }

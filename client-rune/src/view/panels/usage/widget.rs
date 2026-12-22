@@ -126,7 +126,7 @@ fn computer_key(s: &State, k: &Kit, name: Option<String>, width: f32) -> Option<
     if !s.moves_bots() || s.online_desktops().is_empty() {
         return None;
     }
-    let name = name.unwrap_or_else(|| tr("主服务器"));
+    let name = name.unwrap_or_else(|| crate::view::primary_computer(s, "/computers"));
     Some(
         crate::theme::Button::new(name.clone())
             .control_size(ControlSize::Mini)

@@ -125,6 +125,64 @@ fn stack_mail(s: &mut State, filters: &[Filter]) {
 }
 
 #[test]
+fn collaboration_preview_opens_visible_rooms_in_list_order_and_keeps_bots_separate() {
+    let mut rt = screen(fixtures::shelf, 1180., 780.);
+    rt.update(|s, _| {
+        s.bots.splice(0..0, [
+            serde_json::json!({"id":"chat","name":"Chat","members":["fixture-bot-notes","fixture-bot-design"]}),
+            serde_json::json!({"id":"hidden","name":"Hidden","members":["a","b"],"hidden":true}),
+            serde_json::json!({"id":"deleted","name":"Deleted","members":["a","b"],"deleted":true}),
+            serde_json::json!({"id":"plan","name":"Plan","members":["fixture-bot-notes","fixture-bot-design"],
+                "room_mode":"commander","pinned":true,"coordination":{"phase":"running","title":"Draft"}}),
+        ]);
+    });
+    settle(&mut rt);
+    let rows = edge_rows(&rt.state, COLLAB);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].title, "Plan");
+    assert!(rows[0].detail.contains("Draft"));
+    assert_eq!(rows[1].title, "Chat");
+    assert!(
+        edge_rows(&rt.state, BOT)
+            .iter()
+            .all(|r| !matches!(r.title.as_str(), "Chat" | "Plan"))
+    );
+    let (x, y) = rt.find(&key(COLLAB)).unwrap();
+    travel(&mut rt, x, y);
+    advance(&mut rt, 75);
+    settle(&mut rt);
+    assert_eq!(current(&rt.state), Some(COLLAB));
+    let row = format!("glance-row-{COLLAB}-0");
+    let (x, y) = rt.find(&row).unwrap();
+    travel(&mut rt, x, y);
+    click(&mut rt, &row);
+    settle(&mut rt);
+    assert!(!shown(&rt.state));
+    assert_eq!(rt.state.selected.as_deref(), Some("plan"));
+    rt.update(|s, _| {
+        s.bots[0]["hidden"] = true.into();
+        rows[1].open(s, COLLAB);
+    });
+    assert_eq!(rt.state.selected.as_deref(), Some("plan"));
+}
+
+#[test]
+fn phone_widget_preview_reaches_a_discussion_without_other_widgets() {
+    let mut rt = screen(fixtures::chat, 390., 844.);
+    rt.update(|s, _| {
+        s.bots.push(serde_json::json!({"id":"chat","name":"Chat",
+            "members":["fixture-main", "fixture-work"]}));
+        phone(s);
+    });
+    settle(&mut rt);
+    assert_eq!(current(&rt.state), Some(COLLAB));
+    click(&mut rt, &format!("glance-row-{COLLAB}-0"));
+    settle(&mut rt);
+    assert!(!shown(&rt.state));
+    assert_eq!(rt.state.selected.as_deref(), Some("chat"));
+}
+
+#[test]
 fn a_stationary_pointer_opens_below_the_caption_without_covering_the_bot_list() {
     let mut rt = screen(fixtures::shelf, 1180., 780.);
     let base = rect(&rt, "composer");
@@ -939,7 +997,10 @@ fn a_preview_without_a_bookmark_in_sight_gives_the_keyboard_to_what_leads_there(
     });
     settle(&mut rt);
     assert!(rt.find(PULLS).is_none());
-    assert_eq!(focused(&rt).as_deref(), Some("island-bookmark-space"));
+    assert_eq!(
+        focused(&rt).as_deref(),
+        Some("island-bookmark-collaboration")
+    );
 }
 
 #[test]
@@ -1094,7 +1155,7 @@ fn a_pane_without_a_bookmark_in_sight_gives_the_keyboard_to_what_leads_there() {
                     sync(s);
                 })
             },
-            Some("island-bookmark-space"),
+            Some("island-bookmark-collaboration"),
         ),
         // The chat is left alone in the window.
         (
@@ -1139,7 +1200,10 @@ fn hiding_and_restoring_all_widgets_passes_the_keyboard_on() {
         assert_eq!(focused(&rt).as_deref(), Some("island-restore-all"));
         press_key(&mut rt, Key::Text(" ".into()));
         // The first bookmark on the rail.
-        assert_eq!(focused(&rt).as_deref(), Some("island-bookmark-space"));
+        assert_eq!(
+            focused(&rt).as_deref(),
+            Some("island-bookmark-collaboration")
+        );
     }
 
     // A message that somebody types goes on, also in a window that gets wide again.
@@ -1208,7 +1272,7 @@ fn a_bookmark_scrolled_out_of_sight_comes_back_with_the_keyboard() {
             // The first one takes over, far above the end of the rail.
             rt.update(|_, tx| tx.scroll_into_view(key("extra-19")));
             settle(&mut rt);
-            key(SPACE)
+            key(COLLAB)
         } else {
             key("extra-19")
         };
@@ -2092,6 +2156,14 @@ fn a_bookmark_says_its_name_its_count_and_whether_it_is_open() {
         rt.update(|s, _| {
             s.deselect_bot();
             s.bots[0]["pending_actions"] = 2.into();
+            s.bots.push(serde_json::json!({
+                "id": "group", "name": "Group", "members": ["a", "b"], "unread": true
+            }));
+            // On a phone this many leave only the icons of the two pages every workbench has.
+            for i in 0..3 {
+                s.islands
+                    .push(serde_json::json!({"id": format!("extra-{i}"), "name": "Extra"}));
+            }
             minimize(s, BOT);
             show(s, GH);
         });
@@ -2100,6 +2172,10 @@ fn a_bookmark_says_its_name_its_count_and_whether_it_is_open() {
             (PULLS, format!("GitHub, 有 PR 待审阅{open}")),
             (INBOX, format!("工作邮箱, 1 封未读邮件{closed}")),
             ("island-bookmark-space", format!("资料空间{closed}")),
+            (
+                "island-bookmark-collaboration",
+                format!("协作列表, 未读{closed}"),
+            ),
         ] {
             assert_eq!(spoken(&rt, key), words);
         }
@@ -2136,6 +2212,22 @@ fn a_bookmark_says_its_name_its_count_and_whether_it_is_open() {
         let keys: Vec<_> = same.map(|(_, n)| n.author_id()).collect();
         assert_eq!(keys, [Some(key)]);
     }
+}
+
+#[test]
+fn the_collaborations_can_be_moved_along_a_phones_bookmarks() {
+    let mut rt = screen(fixtures::shelf, 390., 844.);
+    rt.update(|s, _| s.deselect_bot());
+    settle(&mut rt);
+    click(&mut rt, "tab-widgets");
+    settle(&mut rt);
+    hold(&mut rt, "island-bookmark-collaboration");
+    click(&mut rt, "glance-actions-collaboration");
+    settle(&mut rt);
+    click(&mut rt, "island-later");
+    let order: Vec<_> = items(&rt.state).iter().map(|b| b.id.to_owned()).collect();
+    let place = |id| order.iter().position(|x| x == id);
+    assert!(place(SPACE) < place(COLLAB), "{order:?}");
 }
 
 #[test]
@@ -2648,6 +2740,27 @@ fn link_bookmarks_reorder_on_the_rail_and_pinned_reply_cards_preview_live_rows()
         crate::composition::MessageReply::from_value(&reply.value()).unwrap(),
         reply
     );
+}
+
+#[test]
+fn a_recent_card_can_tear_off_and_reopen_without_a_second_pin() {
+    let mut rt = screen(fixtures::recent_cards, 1440., 900.);
+    let handle = "chat-side-pin-20-0";
+    let (x, y) = rt.find(handle).unwrap();
+    rt.pointer_down(x, y);
+    travel(&mut rt, 1450., y);
+    rt.pointer_up(1450., y);
+    settle(&mut rt);
+    assert_eq!(rt.state.replies.pins.len(), 1);
+    let pin = rt.state.replies.pins[0].clone();
+    assert!(crate::view::island_dock::detached(
+        &rt.state,
+        pin["id"].as_str().unwrap()
+    ));
+    assert!(rt.state.replies.preview.is_none());
+    click(&mut rt, handle);
+    settle(&mut rt);
+    assert_eq!(rt.state.replies.pins, [pin]);
 }
 
 #[test]

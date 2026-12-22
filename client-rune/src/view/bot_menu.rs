@@ -286,7 +286,8 @@ pub fn menu(s: &State, k: &Kit) -> Option<Menu> {
             },
         )
         .disabled(disabled);
-    if !shared {
+    let is_room = bot["members"].is_array();
+    if !shared && !is_room {
         menu = aside_item(
             menu,
             s,
@@ -309,7 +310,6 @@ pub fn menu(s: &State, k: &Kit) -> Option<Menu> {
         })
         .disabled(disabled);
     let target = id.to_owned();
-    let is_room = bot["members"].is_array();
     {
         menu = menu
             .item(

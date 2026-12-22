@@ -543,6 +543,15 @@ pub fn chat_side(s: &mut State, tab: view::bot_details::Tab) {
             s.put(format!("/bots/{bot}/{key}"), json!({key:null}));
         }
     }
+    if tab == view::bot_details::Tab::Memory {
+        s.put(
+            view::market::sheet::bot_skills_path(&bot),
+            json!({"bots":[{"id":bot,"name":"Genmubot"}],"skills":[{
+                "bot":bot, "name":loc(s,"周报","Weekly report","週報"),
+                "stem":"weekly","path":format!("bots/{bot}/skills/weekly.md"),"enabled":true
+            }]}),
+        );
+    }
     if tab == view::bot_details::Tab::Channels {
         for key in ["telegram", "slack", "discord", "feishu"] {
             s.put(format!("/bots/{bot}/{key}"), json!({key:null}));
@@ -4211,6 +4220,20 @@ mod localization_tests {
                         if !key.starts_with("island-bookmark-") {
                             continue;
                         }
+                        // A crowded phone strip keeps both built-ins as labelled icons.
+                        use genmubot_client_core::i18n::t;
+                        let label = match key {
+                            "island-bookmark-collaboration" => {
+                                Some(t("打开挂件 {0}", &[&t("协作列表", &[])]))
+                            }
+                            "island-bookmark-space" => Some(t("打开资料空间", &[])),
+                            _ => None,
+                        };
+                        if let Some(label) = label {
+                            assert_eq!(el.label.as_deref(), Some(label.as_str()), "{lang} {key}");
+                            checked += 1;
+                            continue;
+                        }
                     } else {
                         let (x, y) = rt.find(key).unwrap();
                         rt.pointer_move(x, y);
@@ -4994,6 +5017,36 @@ mod localization_tests {
 
     #[test]
     #[ignore = "switches the whole process's language; run alone: cargo test --lib localization_tests -- --ignored --test-threads=1"]
+    fn collaboration_member_heading_stays_on_one_line_on_a_small_phone() {
+        let _guard = LanguageGuard;
+        for &(lang, _) in &genmubot_client_core::i18n::LANGUAGES {
+            genmubot_client_core::i18n::set_language(lang);
+            let mut s = State {
+                language: lang.into(),
+                ..State::default()
+            };
+            bot_list(&mut s);
+            s.panel = Some("room".into());
+            let mut rt = Runtime::new(s, window, (320., 680.), Env::new(false, 1.));
+            rt.frame(0.);
+            rt.settle_all();
+            rt.frame(0.);
+            let label = genmubot_client_core::i18n::t("群成员", &[]);
+            let el = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.path.contains("/room-dialog/") && e.text.as_deref() == Some(&label))
+                .unwrap_or_else(|| panic!("{lang}: missing {label}"));
+            assert!(
+                !el.text_cut && el.rect[3] < 28. && el.rect[0] + el.rect[2] < 320.,
+                "{lang}: {label} {:?}",
+                el.rect
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "changes the process language; run localization_tests serially"]
     fn a_narrow_room_shows_its_whole_english_speaking_mode() {
         let _guard = LanguageGuard;
         genmubot_client_core::i18n::set_language("en");

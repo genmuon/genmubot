@@ -146,6 +146,60 @@ fn propose(a: &App, turn: &str, proposal: &Value) {
 }
 
 #[tokio::test]
+async fn repeated_completion_wakes_the_next_speaker_only_once() {
+    let (a, _dir, _) = fixture().await;
+    let room = create_room(&a, MODE_ROUND_ROBIN).await;
+    let first = request(&a, &room, "Review these changes").await;
+    input(&a, &first);
+    for _ in 0..2 {
+        crate::settle_turn(
+            &a,
+            &first,
+            "b",
+            "codex",
+            Ok(()),
+            false,
+            tokio::spawn(async { Ok(()) }),
+        )
+        .await;
+        let next = queued(&a, &room, "a");
+        assert_eq!(active(&a.db(), &room).unwrap(), [next.as_str()]);
+        let queue: String = a
+            .db()
+            .query_row(
+                "SELECT queue FROM room_runs WHERE task_id=?1",
+                [&next],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(queue, "c,d");
+    }
+}
+
+#[tokio::test]
+async fn two_assignments_for_one_worker_run_in_order_and_report_once() {
+    let (a, _dir, room) = fixture().await;
+    let lead = request(&a, &room, "Export").await;
+    input(&a, &lead);
+    let steps = json!({"title":"Export","tasks":[
+        {"bot_id":"a","title":"API"},
+        {"bot_id":"a","title":"Docs"}
+    ]});
+    propose(&a, &lead, &steps);
+    let proposal = board(&a, &room);
+    let _ = action(&a, &room, &proposal, "start").await.unwrap();
+    for (who, title) in [("a", "API"), ("a", "Docs"), ("b", "Export")] {
+        let turn = queued(&a, &room, who);
+        assert_eq!(active(&a.db(), &room).unwrap(), [turn.as_str()]);
+        assert!(input(&a, &turn).contains(title));
+        finish(&a, &turn, "Ready");
+        assert!(pass(&a, &mut a.db(), &turn).is_empty());
+    }
+    assert_eq!(board(&a, &room)["phase"], "review");
+    assert!(active(&a.db(), &room).unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn only_the_commander_can_speak_and_only_the_user_can_start_and_approve() {
     let (a, _dir, room) = fixture().await;
     assert_eq!(board(&a, &room)["commander"], "b");
