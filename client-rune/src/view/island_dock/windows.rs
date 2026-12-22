@@ -837,7 +837,7 @@ fn placed(s: &mut State, p: WindowPlacement, tx: &mut Tx) -> bool {
     false
 }
 
-fn dock(s: &mut State, id: &str) {
+pub(super) fn dock(s: &mut State, id: &str) {
     if id == BOT {
         super::super::bot_pulls::dismiss(s);
     }
@@ -2636,6 +2636,23 @@ mod tests {
         rt.frame(0.);
         assert!(rt.find("workbench-menu").is_none());
         assert!(rt.state.island_dock.window(id).is_some());
+    }
+
+    #[test]
+    fn the_bookmark_of_a_desktop_widget_puts_it_back() {
+        let id = "fixture-github";
+        let (mut rt, _) = opened(crate::fixtures::github_widget, id);
+        rt.update(|s, tx| {
+            change_mode(s, id, Mode::Icon, tx);
+            super::super::open_menu(s, id, None);
+        });
+        rt.frame(0.);
+        assert!(rt.find("island-popout").is_none());
+        press(&mut rt, "widget-dock");
+        assert!(!detached(&rt.state, id));
+        assert!(is_shown(&rt.state, id));
+        assert!(rt.shared_window_keys().is_empty());
+        assert!(rt.find("workbench-menu").is_none());
     }
 
     #[test]

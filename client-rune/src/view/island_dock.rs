@@ -1325,6 +1325,12 @@ pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
                 windows::open(s, &target, tx);
             },
         );
+    } else if detached(s, id) {
+        let target = id.clone();
+        window = window.item("widget-dock", tr("放回侧边栏"), move |s| {
+            super::panels::close(s);
+            windows::dock(s, &target);
+        });
     }
     let layouts = |list: super::menu::Menu| {
         if narrow(s) || from_header {
