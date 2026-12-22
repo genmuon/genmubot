@@ -1049,7 +1049,7 @@ fn strip_css_comments(css: &str) -> String {
 }
 
 /// WebView document & code preview assets obey the same reduced-motion bottom line and radius
-/// scale (`0 / 2 / 4 / 6 / 8 / 12 / 16px` + `999px`) as native Rune views.
+/// scale (`0 / 4 / 6 / 8 / 12 / 16px` + `999px`) as native Rune views.
 #[test]
 fn document_assets_follow_motion_and_radius_scales() {
     let docs_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/documents");
@@ -1078,30 +1078,25 @@ fn document_assets_follow_motion_and_radius_scales() {
         "viewer_enhanced.js must route smooth scrolling through the reduced-motion helper"
     );
 
-    const ALLOWED_RADIUS_PX: &[&str] = &["0", "2", "4", "6", "8", "12", "16", "999"];
-    let radius_decl = regex::Regex::new(
-        r"(?i)(?:border(?:-(?:top|bottom)-(?:left|right))?-radius|--(?:cp|ui)-radius(?:-[a-z0-9-]+)?|--cp-pill)\s*:\s*([^;{}]+)",
-    )
-    .unwrap();
-    let px_val = regex::Regex::new(r"(?i)\b(\d+(?:\.\d+)?)px\b").unwrap();
+    let radius_decl =
+        regex::Regex::new(r"(?i)border(?:-(?:top|bottom)-(?:left|right))?-radius\s*:\s*([^;{}]+)")
+            .unwrap();
+    let token = regex::Regex::new(r"^(?:0|var\(--ui-radius-(?:xs|sm|md|lg|pill)\))$").unwrap();
     let mut bad = Vec::new();
     for (file, css) in [
-        ("viewer.css", &viewer_css),
-        ("code_preview.css", &code_preview_css),
+        ("viewer.css", viewer_css.as_str()),
+        ("documents.rs", include_str!("documents.rs")),
+        ("code_preview.css", code_preview_css.as_str()),
     ] {
         let cleaned = strip_css_comments(css);
         for decl in radius_decl.captures_iter(&cleaned) {
             let full = decl.get(0).unwrap();
-            let val = &decl[1];
-            for px in px_val.captures_iter(val) {
-                let value = &px[1];
-                if !ALLOWED_RADIUS_PX.contains(&value) {
-                    bad.push(format!(
-                        "{file}:{}: {}",
-                        line(&cleaned, full.start()),
-                        full.as_str().trim()
-                    ));
-                }
+            if !decl[1].split_whitespace().all(|part| token.is_match(part)) {
+                bad.push(format!(
+                    "{file}:{}: {}",
+                    line(&cleaned, full.start()),
+                    full.as_str().trim()
+                ));
             }
         }
     }
