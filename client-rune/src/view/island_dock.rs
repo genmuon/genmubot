@@ -1865,6 +1865,14 @@ fn returning(s: &State, id: &str, mark: El, open: bool) -> El {
         ))
 }
 
+fn preview_allowed(s: &State, tx: &rune::Tx) -> bool {
+    !tx.pressing()
+        && s.panel.is_none()
+        && s.island_dock.popup.is_none()
+        && s.island_dock.carry.is_none()
+        && s.stage.open.is_none()
+}
+
 /// Keep the hit target independent of the spring, including at the tip of a moving tab.
 pub(super) fn rail_key(
     s: &State,
@@ -2017,6 +2025,12 @@ pub(super) fn rail_key(
         .on_hover_change(move |s: &mut State, inside, tx| {
             if inside {
                 s.island_dock.flyout = Some(hover.clone());
+                if !narrow(s)
+                    && preview_allowed(s, tx)
+                    && let Some(id) = hover.strip_prefix("island-bookmark-")
+                {
+                    glance::prefetch_connector(s, id);
+                }
             } else if s.island_dock.flyout.as_ref() == Some(&hover) {
                 s.island_dock.flyout = None;
             }
@@ -2130,11 +2144,7 @@ pub(super) fn bookmark_button(s: &State, k: &Kit, key: El, id: &str) -> El {
         slot.hover_delays(TAB_DWELL + PREVIEW_DWELL, Duration::ZERO)
             .on_hover_change(move |s: &mut State, inside, tx| {
                 if inside
-                    && !tx.pressing()
-                    && s.panel.is_none()
-                    && s.island_dock.popup.is_none()
-                    && s.island_dock.carry.is_none()
-                    && s.stage.open.is_none()
+                    && preview_allowed(s, tx)
                     && s.island_dock.flyout.as_deref().is_some_and(|key| {
                         key.strip_prefix("island-bookmark-") == Some(id.as_str())
                             || (key == "space-entry" && id == SPACE)
