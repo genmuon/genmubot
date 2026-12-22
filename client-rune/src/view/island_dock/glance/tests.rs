@@ -930,12 +930,17 @@ fn a_preview_without_a_bookmark_in_sight_gives_the_keyboard_to_what_leads_there(
     assert!(rt.state.panel.is_none());
     assert_eq!(focused(&rt).as_deref(), Some("tab-widgets"));
 
+    // Another device deletes the widget.
     let mut rt = open(1180., BOT);
     rt.update(|_, tx| tx.focus("glance-close-fixture-github", true));
     settle(&mut rt);
-    rt.update(|s, _| collapse(s));
+    rt.update(|s, _| {
+        s.islands.retain(|item| item["id"] != GH);
+        sync(s);
+    });
     settle(&mut rt);
-    assert_eq!(focused(&rt).as_deref(), Some("island-restore-all"));
+    assert!(rt.find(PULLS).is_none());
+    assert_eq!(focused(&rt).as_deref(), Some("island-bookmark-space"));
 }
 
 #[test]
@@ -1049,12 +1054,24 @@ fn a_pane_that_closes_gives_the_keyboard_to_its_bookmark() {
 fn a_pane_without_a_bookmark_in_sight_gives_the_keyboard_to_what_leads_there() {
     type Change = fn(&mut Runtime<State>);
     let narrowed: Change = |rt| rt.set_viewport((600., 780.), 1.);
-    let cases: [(&str, &str, Change, Option<&str>); 3] = [
+    let cases: [(&str, &str, Change, Option<&str>); 4] = [
         (
             GH,
             "island-minimize-fixture-github",
             |rt| rt.update(|s, _| collapse(s)),
             Some("island-restore-all"),
+        ),
+        // The widget is deleted.
+        (
+            GH,
+            "island-minimize-fixture-github",
+            |rt| {
+                rt.update(|s, _| {
+                    s.islands.retain(|item| item["id"] != GH);
+                    sync(s);
+                })
+            },
+            Some("island-bookmark-space"),
         ),
         // The chat is left alone in the window.
         (

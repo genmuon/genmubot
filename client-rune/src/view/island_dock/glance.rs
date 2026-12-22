@@ -313,14 +313,18 @@ pub(super) fn bookmark_key(s: &State, id: &str) -> String {
     key(id)
 }
 
-/// The key that leads to the bookmarks where the window does not show them.
+/// What leads to the bookmarks where the window does not show them, else the rail itself.
 pub(super) fn way_in(s: &State) -> &'static str {
-    if !narrow(s) {
+    if narrow(s) {
+        if s.selected.is_some() {
+            "composer-plus"
+        } else {
+            "tab-widgets"
+        }
+    } else if s.island_dock.collapsed {
         "island-restore-all"
-    } else if s.selected.is_some() {
-        "composer-plus"
     } else {
-        "tab-widgets"
+        "island-shelf"
     }
 }
 

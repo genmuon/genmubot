@@ -542,13 +542,14 @@ fn focus_left(s: &mut State, id: &str, tx: &mut rune::Tx) {
         tx.blur();
         return;
     }
-    // A narrow chat shows the bookmarks only with a preview, the page of the Bots never.
+    // A narrow chat shows the bookmarks only with a preview, the page of the Bots never. A
+    // deleted widget takes its own along.
     let bare = if chat {
         !glance::shown(s)
     } else if narrow(s) {
         on_bots_tab(s)
     } else {
-        s.island_dock.collapsed
+        s.island_dock.collapsed || !visible_pane(s, id)
     };
     let key = if bare {
         glance::way_in(s).to_owned()
