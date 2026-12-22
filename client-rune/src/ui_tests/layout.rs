@@ -2812,6 +2812,41 @@ fn reply_card_cut_short_keeps_its_parts_and_says_so() {
 }
 
 #[test]
+fn reply_card_unpin_keeps_long_names_in_a_compact_confirmation() {
+    let name = "Quarterly advertising performance dashboard ".repeat(8);
+    for width in [1180., 390.] {
+        let mut s = state();
+        let bot = s.selected.clone().unwrap();
+        s.replies = crate::view::widget::Replies::restore(&json!({"pins":[
+            {"kind":"reply","id":"reply-total","name":name,"source":"[\"Budget\"]","chat_id":bot,"bot_id":bot}
+        ]}));
+        let mut rt = runtime(s, (width, 780.));
+        rt.upd(|s| crate::view::island_dock::show(s, "reply-total"));
+        rt.clicks(&["island-more-reply-total", "island-delete"]);
+        settle_rt(&mut rt);
+        let sheet = rect(&rt, "island-popup");
+        assert!(sheet[3] <= 180., "{sheet:?}");
+        let target = rect(&rt, "island-unpin-target");
+        let accept = rect(&rt, "island-delete-confirm");
+        assert!(target[1] + target[3] <= accept[1]);
+        assert!(accept[1] + accept[3] <= sheet[1] + sheet[3]);
+        assert!(rt.shows(&name));
+        rt.tap_key("island-popup-close");
+        settle_rt(&mut rt);
+        assert!(rt.has("island-more-reply-total"));
+        let messages = rt.state.messages.clone();
+        rt.clicks(&[
+            "island-more-reply-total",
+            "island-delete",
+            "island-delete-confirm",
+        ]);
+        settle_rt(&mut rt);
+        assert!(rt.no("island-more-reply-total"));
+        assert_eq!(rt.state.messages, messages);
+    }
+}
+
+#[test]
 fn reply_card_pane_shares_the_heading_but_keeps_its_source_and_subheadings() {
     let card = json!({"t":"card","p":{"title":"Budget","source":"Signed orders","hero":"120 USD"},
         "c":[{"t":"card","p":{"title":"Region"},"c":[{"t":"stat","p":{"label":"Tokyo","value":"102"}}]}]});

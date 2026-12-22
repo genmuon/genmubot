@@ -1963,6 +1963,30 @@ async fn a_public_catalogue_cannot_enable_a_keyless_remote_vendor() {
 }
 
 #[tokio::test]
+async fn fresh_codex_models_do_not_wait_for_a_quota_probe() {
+    use futures_util::FutureExt;
+
+    let mut a = crate::solo_app();
+    let dir = tempfile::tempdir().unwrap();
+    Arc::make_mut(&mut a.profile).codex = dir.path().to_owned();
+    let _quota = a.probes.codex.lock().await;
+    let models = vec![json!({"id":"fixture"})];
+    a.probes.remember_models("codex", models.clone());
+    assert_eq!(codex_models_now(&a).now_or_never(), Some(models.clone()));
+
+    a.probes
+        .heard
+        .lock()
+        .unwrap()
+        .models
+        .insert("codex", (Instant::now() - FRESH, models.clone()));
+    assert!(codex_models_now(&a).now_or_never().is_none());
+    a.probes.remember_models("codex", models);
+    a.probes.forget_cli("codex");
+    assert!(codex_models_now(&a).now_or_never().is_none());
+}
+
+#[tokio::test]
 async fn antigravity_login_cannot_outlive_its_models_probe() {
     let cache = Mutex::new(Heard::default());
     let old = vec![json!({"id":"signed-in"})];
