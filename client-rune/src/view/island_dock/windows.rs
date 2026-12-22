@@ -1224,11 +1224,14 @@ fn compact_view(s: &State, k: &Kit, id: &str, mode: Mode) -> El {
         .filter(|kind| !folded && matches!(*kind, "calendar" | "team-calendar"))
         .and_then(|kind| announced_meeting(s, kind, chrono::Utc::now()))
         .map(meeting_line);
-    let label = genmubot_client_core::i18n::t("打开挂件 {0}", &[name]);
+    let mut label = genmubot_client_core::i18n::t("打开挂件 {0}", &[name]);
+    if let Some(meeting) = &meeting {
+        label = format!("{label} · {meeting}");
+    }
     let face = row()
         .key("widget-face")
         .role("button")
-        .label(meeting.as_ref().unwrap_or(&label))
+        .label(label.clone())
         .focusable(true)
         .hover_group()
         .hover(crate::theme::hover_fill(k))
@@ -1262,8 +1265,11 @@ fn compact_view(s: &State, k: &Kit, id: &str, mode: Mode) -> El {
     };
     let face = if snapped(s, id).is_some() {
         super::edge_peek::bind(face, id)
-    } else {
+    } else if folded {
         face.help(label)
+    } else {
+        // The pill has the name in it, and a tooltip drawn inside the window would hide the count.
+        face
     };
     let face = crate::theme::focus_ring(k, face, ISLAND / 2.0);
     if folded {
@@ -1311,12 +1317,18 @@ fn compact_view(s: &State, k: &Kit, id: &str, mode: Mode) -> El {
     } else {
         meeting.unwrap_or_else(|| name.to_owned())
     };
+    // The name comes last. The two buttons cover the end of the pill while the pointer is on it.
     let face = face
         .w_full()
+        .children(
+            item.connector
+                .and_then(|kind| super::super::connector_widget::team_icon(kind, k))
+                .map(|icon| icon.mr(6.0)),
+        )
+        .children(shelf_badge(s, id, k, true).map(|badge| badge.mr(6.0)))
         .child(
             text(title.clone())
                 .key("widget-name")
-                .mr(6.0)
                 .font(font(k, 14.0, 600.0))
                 .color(k.c.text_base)
                 .grow(1.0)
@@ -1324,11 +1336,6 @@ fn compact_view(s: &State, k: &Kit, id: &str, mode: Mode) -> El {
                 .truncate()
                 .help_when_truncated(title),
         )
-        .children(
-            item.connector
-                .and_then(|kind| super::super::connector_widget::team_icon(kind, k)),
-        )
-        .children(shelf_badge(s, id, k, true))
         .pr(12.0);
     let actions = row()
         .key("widget-island-actions")
@@ -2873,15 +2880,44 @@ mod tests {
         let key = rt.shared_window_keys()[0].to_owned();
         rt.with_window(&key, |w| {
             w.frame(0.);
-            let label = w
-                .elements()
-                .into_iter()
-                .find(|e| e.key.as_deref() == Some("widget-name"))
-                .unwrap();
+            let elements = w.elements();
+            let part = |key: &str| {
+                let mut elements = elements.iter();
+                elements.find(|e| e.key.as_deref() == Some(key)).unwrap()
+            };
+            let label = part("widget-name");
             assert_eq!(label.text.as_deref(), Some(name));
-            let [x, _, width, _] = label.rect;
-            let badge = w.presented("island-badge-fixture-mail").unwrap().0;
-            assert!(x + width + 5.0 <= badge[0]);
+            // Only the cut name needs a tooltip. Windows and Linux draw one over the count.
+            assert_eq!(label.help.as_deref(), Some(name));
+            assert!(part("widget-face").help.is_none());
+            let badge = part("island-badge-fixture-mail").rect;
+            let buttons = part("widget-island-actions").rect;
+            assert!(badge[0] + badge[2] + 5.0 <= label.rect[0].min(buttons[0]));
+            press(w, "island-badge-fixture-mail");
+        })
+        .unwrap();
+        assert_eq!(
+            rt.state.island_dock.windows["fixture-mail"].mode,
+            Mode::Full
+        );
+    }
+
+    #[test]
+    fn a_bot_island_keeps_its_count_ahead_of_the_words() {
+        let (mut rt, _) = opened(
+            |s| s.bots = vec![json!({"id":"bot1","working":true,"pending_actions":2})],
+            BOT,
+        );
+        rt.update(|s, tx| change_mode(s, BOT, Mode::Island, tx));
+        rt.frame(0.);
+        let key = rt.shared_window_keys()[0].to_owned();
+        rt.with_window(&key, |w| {
+            w.frame(0.);
+            // In some languages the words alone reach the buttons.
+            let words = w.presented("bots-working").unwrap().0;
+            let mut elements = w.elements().into_iter();
+            let count = elements.find(|e| e.text.as_deref() == Some("2")).unwrap();
+            assert!(count.rect[0] + count.rect[2] <= words[0]);
         })
         .unwrap();
     }
@@ -3045,7 +3081,7 @@ mod tests {
                 };
                 let (name, face) = (part("widget-name"), part("widget-face"));
                 assert_eq!(name.text.as_deref(), Some(line.as_str()));
-                assert_eq!(face.label.as_deref(), Some(line.as_str()));
+                assert!(face.label.unwrap().ends_with(&line));
                 // The pill cuts a long title. Its tooltip has the rest.
                 assert!(name.rect[0] + name.rect[2] <= Mode::Island.size().0);
                 assert!(!line.contains(long) || name.help == Some(line));

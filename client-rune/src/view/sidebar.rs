@@ -2212,6 +2212,8 @@ pub(super) fn news_marks(s: &State, k: &Kit, island: bool) -> Option<El> {
             .center_y()
             .min_w(0.0)
             .gap(6.0)
+            .children(unread_dot(news.unread, k))
+            .children(approval_badge(news.pending, k))
             .children(working.then(|| {
                 text(tr("工作中"))
                     .key("bots-working")
@@ -2220,8 +2222,6 @@ pub(super) fn news_marks(s: &State, k: &Kit, island: bool) -> Option<El> {
                     .min_w(0.0)
                     .truncate()
             }))
-            .children(unread_dot(news.unread, k))
-            .children(approval_badge(news.pending, k))
     })
 }
 
