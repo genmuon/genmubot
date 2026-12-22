@@ -408,6 +408,10 @@ mod tests {
         let left = |id: &str| id != "three";
         assert_eq!(layout.shown(compact, left, |_| 1), vec![vec!["two"]]);
         assert!(layout.shown(compact, left, |_| 0).is_empty());
+        // Nor does one stay the page that was put away while the window was wide.
+        layout.show("two", desktop);
+        layout.remove("two");
+        assert_eq!(layout.shown(compact, |_| true, |_| 1), vec![vec!["one"]]);
     }
 
     #[test]
@@ -427,6 +431,9 @@ mod tests {
         assert!(layout.place("one", BOT, Placement::Top, space));
         assert!(layout.place("two", BOT, Placement::Right, space));
         assert_eq!(layout.columns, vec![vec!["one", BOT], vec!["two"]]);
+        // The pane dropped last is the one a narrow window keeps.
+        let compact = Space::new(600.0, 760.0, 10.0, true);
+        assert_eq!(layout.shown(compact, |_| true, |_| 0), vec![vec!["two"]]);
         layout.restore_sizes(&json!(334.0), &json!({"one":180,"two":240,"stale":400}));
         assert_eq!(layout.second, Some(334.0));
         assert!(!layout.heights.contains_key("stale"));

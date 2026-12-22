@@ -3819,11 +3819,17 @@ mod tests {
     fn a_pane_that_makes_room_for_another_lights_up_its_bookmark_once() {
         for (size, open, gone) in [
             // The second column holds a single pane.
-            ((1180.0, 500.0), ["one", "two"], "island-bookmark-one"),
+            ((1180.0, 500.0), &["one", "two"][..], "island-bookmark-one"),
+            // It holds two, and the newer one stays.
+            (
+                (1180.0, 650.0),
+                &["one", "post", "two"],
+                "island-bookmark-one",
+            ),
             // Stacked bookmarks share the one that shows.
-            ((1180.0, 500.0), ["post", "one"], "island-bookmark-pinned"),
+            ((1180.0, 500.0), &["post", "one"], "island-bookmark-pinned"),
             // The widget covers the list.
-            ((880.0, 700.0), [BOT, "one"], "sidebar-restore"),
+            ((880.0, 700.0), &[BOT, "one"], "sidebar-restore"),
         ] {
             for reduced in [false, true] {
                 let mut s = workbench();
@@ -3843,17 +3849,18 @@ mod tests {
                         rt.presented("gave-way").unwrap().1
                     })
                 };
-                rt.update(|s, _| show(s, open[0]));
+                let (last, before) = open.split_last().unwrap();
+                rt.update(|s, _| before.iter().for_each(|id| show(s, id)));
                 rt.frame(0.0);
                 assert_eq!(lit(&rt), None);
-                rt.update(|s, _| show(s, open[1]));
+                rt.update(|s, _| show(s, last));
                 rt.frame(0.0);
                 rt.frame(0.1);
                 assert_eq!(lit(&rt).is_some_and(|opacity| opacity > 0.5), !reduced);
                 rt.frame(0.9);
                 assert!(lit(&rt).is_none_or(|opacity| opacity == 0.0));
                 // A pane put away by hand needs no hint, nor does the one that had made room.
-                for id in [open[1], open[0]] {
+                for id in open.iter().rev() {
                     rt.update(|s, _| minimize(s, id));
                     rt.frame(0.0);
                     rt.frame(0.1);
@@ -3870,6 +3877,8 @@ mod tests {
         for id in ["one", "two", "one"] {
             show(&mut s, id);
         }
+        // Another device pinned a reply, which draws nothing here.
+        s.island_dock.layout.columns[1].push("reply-elsewhere".into());
         let open = s.island_dock.layout.columns.clone();
         measure(&s, 600.0, 760.0, 10.0, true);
         assert_eq!(columns(&s), vec![vec!["one"]]);
@@ -3890,7 +3899,10 @@ mod tests {
         assert_eq!(s.island_dock.layout.columns, open);
         measure(&s, 1180.0, 800.0, 10.0, false);
         sync(&mut s);
-        assert_eq!(s.island_dock.layout.columns, [vec![BOT], vec!["one"]]);
+        assert_eq!(
+            s.island_dock.layout.columns,
+            [vec![BOT], vec!["one", "reply-elsewhere"]]
+        );
         // What is hidden in the wide window stays hidden there.
         collapse(&mut s);
         measure(&s, 600.0, 760.0, 10.0, true);
