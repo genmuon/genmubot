@@ -2078,7 +2078,8 @@ impl State {
                 && !key.starts_with("diff-note-")
                 && !((key.starts_with("changes-")
                     || key.starts_with("side-changes-")
-                    || key.starts_with("normal-changes-"))
+                    || key.starts_with("normal-changes-")
+                    || key.starts_with("bubble-changes-"))
                     && key.ends_with("-confirm"))
         });
         self.search.clear_location();
