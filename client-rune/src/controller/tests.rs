@@ -2150,6 +2150,7 @@ fn a_restart_brings_the_chat_side_back_where_it_docks() {
         let mut prefs = Preferences::load(Some(home.path())).unwrap();
         let mut value = prefs.navigation(&scope);
         value["selected"] = json!("alpha");
+        value["developerMode"] = json!("on");
         let (state, receive, events) = connected();
         let mut rt = runtime(state, (width, 860.0));
         let connect = |rt: &mut rune::Runtime<State>, session| {
@@ -2196,10 +2197,7 @@ fn a_restart_brings_the_chat_side_back_where_it_docks() {
     });
     assert_eq!(start, (false, ChatSideTab::Overview, unset));
     assert_eq!(run(390.0, &|_| {}), (false, ChatSideTab::Overview, unset));
-    let start = run(1280.0, &|s| {
-        s.developer = true;
-        s.chat_side_tab = ChatSideTab::Terminal;
-    });
+    let start = run(1280.0, &|s| s.chat_side_tab = ChatSideTab::Terminal);
     assert_eq!(start, (true, ChatSideTab::Context, pulled));
     let start = run(1280.0, &|s| s.chat_side = false);
     assert_eq!(start, (true, ChatSideTab::Overview, pulled));
