@@ -644,6 +644,28 @@ fn a_fast_double_click_on_a_bookmark_counts_once() {
             advance(&mut rt, 60);
         }
     }
+    // Space and Usage open where the rail was, so the second press meets the page.
+    for (key, id) in [("island-bookmark-space", SPACE), ("usage-entry", USAGE)] {
+        let mut rt = screen(fixtures::shelf, 1180., 780.);
+        rt.poll = Some(crate::view::poll_motion);
+        let (x, y) = rt.find(key).unwrap();
+        for _ in 0..2 {
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.1);
+        }
+        settle(&mut rt);
+        assert!(is_shown(&rt.state, id));
+        assert_eq!(rt.state.space.folder(), "");
+        assert_eq!(rt.state.usage.days, 30);
+        // The page answers again once that press would be another click.
+        rt.frame(1.);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.);
+        let page = (rt.state.space.folder(), rt.state.usage.days);
+        assert_ne!(page, ("", 30), "{key}");
+    }
 }
 
 #[test]

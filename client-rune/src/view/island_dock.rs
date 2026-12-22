@@ -5865,13 +5865,17 @@ mod tests {
     fn the_chat_says_what_a_dropped_widget_becomes_or_shows_no_target() {
         let (quote, edit) = (tr("引用到对话"), tr("让 AI 改"));
         let author = "W".repeat(30);
-        for (id, covered, words) in [
-            ("one", false, Some(format!("{edit} · {author}"))),
-            ("one", true, None),
-            ("two", false, Some(edit.clone())),
-            ("pinned", false, None),
-            ("calendar", false, Some(quote.clone())),
-            ("notion", false, None),
+        for (id, covered, archived, words) in [
+            ("one", false, false, Some(format!("{edit} · {author}"))),
+            ("one", true, false, None),
+            ("two", false, false, Some(edit.clone())),
+            ("pinned", false, false, None),
+            ("calendar", false, false, Some(quote.clone())),
+            ("notion", false, false, None),
+            // The conversation in view takes nothing, that of another Bot does.
+            ("calendar", false, true, None),
+            ("two", false, true, None),
+            ("one", false, true, Some(format!("{edit} · {author}"))),
         ] {
             let mut s = workbench();
             s.fixture = true;
@@ -5880,6 +5884,10 @@ mod tests {
                 json!({"id":"author","name":author}),
             ];
             s.selected = Some("main".into());
+            if archived {
+                s.thread = Some("old".into());
+                s.threads = vec![json!({"id":"old","archived":true})];
+            }
             s.islands[0]["bot_id"] = "author".into();
             s.islands.extend(
                 ["calendar", "notion"].map(|kind| json!({"id":kind,"name":kind,"kind":kind})),
@@ -5912,7 +5920,7 @@ mod tests {
             assert_eq!(
                 label.as_ref().and_then(|e| e.text.clone()),
                 words,
-                "{id}, covered: {covered}"
+                "{id}, covered: {covered}, archived: {archived}"
             );
             assert_eq!(frame.is_some(), words.is_some());
             if let Some(([left, _, width, _], label)) = frame.zip(label) {
@@ -5924,7 +5932,7 @@ mod tests {
             assert_eq!(
                 rt.state.selected_references().reply.is_some(),
                 words.is_some(),
-                "{id}, covered: {covered}"
+                "{id}, covered: {covered}, archived: {archived}"
             );
         }
     }

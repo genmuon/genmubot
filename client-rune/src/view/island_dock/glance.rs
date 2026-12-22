@@ -123,6 +123,8 @@ pub(crate) struct Glance {
     /// Where and when the pointer last pressed a bookmark or let go of a pane. While it stays,
     /// no preview follows.
     pub(super) pressed: Option<([f32; 2], f64)>,
+    /// Where a bookmark was pressed, and until when another press there belongs to a double-click.
+    double: Option<([f32; 2], f64)>,
 }
 
 struct Expanded {
@@ -549,12 +551,40 @@ pub(super) fn press(s: &mut State, id: &str) {
 
 /// The second press of a double-click. The first may have shifted the rail under the pointer,
 /// so it can land on another bookmark. A stack's own list opens and closes at any pace.
-pub(super) fn repeated(s: &mut State, id: &str, tx: &rune::Tx) -> bool {
+pub(super) fn repeated(s: &mut State, id: &str, tx: &mut rune::Tx) -> bool {
     let again = second_press(s, tx);
     s.island_dock.glance.pressed = tx
         .press_point()
         .map(|p| ([p.window_x, p.window_y], tx.clock()));
+    if let Some((at, now)) = s.island_dock.glance.pressed {
+        let until = now + tx.double_click_interval();
+        s.island_dock.glance.double = Some((at, until));
+        tx.wake_at(until);
+    }
     (group(s, id).is_none() || tx.press_clicks() < 2) && again
+}
+
+/// Under the rail and over the page that a bookmark opens in its place: the second press of a
+/// double-click is not for that page.
+pub(in crate::view) fn double_click(s: &State, origin: [f32; 2], zoom: f32) -> Option<El> {
+    let ([x, y], _) = s.island_dock.glance.double?;
+    let size = STEP / zoom;
+    Some(
+        el().key("double-click")
+            .absolute(
+                (x - origin[0]) / zoom - size / 2.,
+                (y - origin[1]) / zoom - size / 2.,
+            )
+            .size(size, size)
+            .preserve_focus_on_press(true)
+            .a11y_hidden()
+            .on_press(|_: &mut State| {}),
+    )
+}
+
+pub(in crate::view) fn poll(s: &mut State, tx: &rune::Tx) -> bool {
+    let double = &mut s.island_dock.glance.double;
+    double.take_if(|(_, until)| *until <= tx.clock()).is_some()
 }
 
 /// The first press of this double-click was on a bookmark.

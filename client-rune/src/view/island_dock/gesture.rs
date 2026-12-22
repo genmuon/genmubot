@@ -162,15 +162,19 @@ fn target(s: &State, carry: &Carry, point: [f32; 2], lanes: &[Vec<Pane<'_>>]) ->
         return None;
     }
     let widget = island(s, from)?;
+    let archived = super::super::conversation::archived(s);
     if let Some(kind) = super::super::connector_widget::kind(widget) {
         let chat = s.selected.is_some() || s.bots.iter().any(|bot| bot["main"] == true);
         return (chat
+            && !archived
             && !super::super::connector_widget::read_only(widget)
             && super::super::connector_widget::quotable(s, kind))
         .then_some(Drop::Quote { marker });
     }
     let owner = edit_owner(s, from)?;
-    (carry.owner.as_deref() == Some(owner)).then_some(Drop::Edit { marker })
+    // Another Bot's own chat opens in place of the archived one.
+    (carry.owner.as_deref() == Some(owner) && !(archived && s.selected.as_deref() == Some(owner)))
+        .then_some(Drop::Edit { marker })
 }
 
 pub(super) fn bind(s: &State, element: El, id: &str, shelf: bool) -> El {

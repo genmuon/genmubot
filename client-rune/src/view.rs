@@ -158,6 +158,7 @@ fn drag_preview(s: &State, k: &Kit, key: &str, [x, y]: [f32; 2], face: El) -> [E
 
 pub fn poll_motion(state: &mut State, time: f64, tx: &mut rune::Tx) -> bool {
     motion::poll(state, time, tx)
+        | island_dock::glance::poll(state, tx)
         | conversation::poll_task_time(state, tx)
         | composer_drag_scroll::poll(state, time, tx)
 }
@@ -990,6 +991,11 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         };
         window = window.child(trigger.absolute(left, top));
     }
+    window = window.children(island_dock::glance::double_click(
+        s,
+        [canvas_left, canvas_top],
+        zoom,
+    ));
     if !narrow {
         let rail_right = dock_left + dock_width + island_dock::rail_width(s);
         // Bookmark captions can extend over the adjacent Company or Market card.
