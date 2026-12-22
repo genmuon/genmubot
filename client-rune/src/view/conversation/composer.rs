@@ -76,7 +76,7 @@ pub(in crate::view) fn send_menu(s: &State) -> menu::Menu {
 }
 
 pub(super) fn open_send_menu(s: &mut State, at: [f32; 2]) {
-    if s.ready && s.running && !s.collaborating() {
+    if s.ready && s.running && (!s.is_room_selected() || s.collaborating()) {
         open_panel(s, SEND_MENU, None);
         s.menu_at = Some(at);
     }
@@ -123,15 +123,9 @@ pub(super) fn background_runs(s: &State, k: &Kit) -> Option<El> {
     Some(list)
 }
 
-pub(super) fn queued_row_label(s: &State, message: &crate::model::QueuedMessage) -> String {
-    let attachments = s
-        .messages
-        .iter()
-        .find(|m| m["role"] == "user" && m["task_id"] == message.task)
-        .and_then(|m| m["attachments"].as_array());
+fn queued_row_label(text: &str, attachments: &[Value], has_attachments: bool) -> String {
     let names: Vec<String> = attachments
-        .into_iter()
-        .flatten()
+        .iter()
         .filter_map(|file| {
             let name = file["filename"]
                 .as_str()
@@ -148,22 +142,22 @@ pub(super) fn queued_row_label(s: &State, message: &crate::model::QueuedMessage)
         .collect();
     let attachment_label = if !names.is_empty() {
         Some(names.join(", "))
-    } else if let Some(count) = attachments.map(Vec::len).filter(|&n| n > 0) {
+    } else if !attachments.is_empty() {
         Some(genmubot_client_core::i18n::t(
             "附件 ({0})",
-            &[&count.to_string()],
+            &[&attachments.len().to_string()],
         ))
-    } else if message.has_attachments {
+    } else if has_attachments {
         Some(tr("附件"))
     } else {
         None
     };
-    let text_empty = message.text.trim().is_empty();
+    let text_empty = text.trim().is_empty();
     match (text_empty, attachment_label) {
         (true, Some(label)) => label,
         (true, None) => tr("附件"),
-        (false, Some(label)) => format!("{} · {label}", message.text),
-        (false, None) => message.text.clone(),
+        (false, Some(label)) => format!("{text} · {label}"),
+        (false, None) => text.to_owned(),
     }
 }
 
@@ -295,9 +289,10 @@ pub(super) fn save_queue_editor(s: &mut State) -> bool {
 }
 
 /// Whether the message box has the keyboard. A phone folds its keyboard for a press, and nothing
-/// but the message box brings it up again. An archived chat has no message box.
+/// but the message box brings it up again. An archived chat has no message box, nor has a group
+/// chat without a commander.
 pub(crate) fn typing(s: &State, phone: bool) -> bool {
-    !phone && s.composer.focused && !archived(s)
+    !phone && s.composer.focused && !archived(s) && (!s.is_room_selected() || s.collaborating())
 }
 
 /// A chat chosen from a list with a pointer takes the keyboard, so the next key goes into its
@@ -396,19 +391,61 @@ pub(super) fn latest_editable_turn(s: &State) -> Option<String> {
 
 pub(super) fn queued_messages(s: &State, k: &Kit, narrow: bool) -> Option<El> {
     let messages = s.queued_messages.as_deref().unwrap_or_default();
-    if messages.is_empty() && s.queue_editor.is_none() {
+    let pending = s.pending_send.as_ref().filter(|p| {
+        p.origin.defers()
+            && p.key == s.draft_key()
+            && Some(p.snapshot.scope.session) == s.backend_session.or(s.fixture.then_some(0))
+    });
+    let rows = messages.len() + usize::from(pending.is_some());
+    if rows == 0 && s.queue_editor.is_none() {
         return None;
     }
     let disabled = !s.ready || s.busy || s.chat_loading;
     let look = super::icon_key::Look::default().disabled(disabled);
-    let size = if narrow { 36.0 } else { 26.0 };
+    let size = if narrow { 36.0 } else { 28.0 };
     let row_height = if narrow { 40.0 } else { 32.0 };
-    let list_height = row_height * messages.len().min(3) as f32;
+    let list_height = row_height * rows.min(3) as f32;
+    let queue_row = |task: &str, label: String| {
+        row()
+            .key(format!("queued-{task}"))
+            .h(row_height)
+            .transition(rune::Transition::asymmetric(
+                rune::Transition::offset(0.0, 6.0).combined(rune::Transition::opacity()),
+                rune::Transition::offset(8.0, 0.0),
+            ))
+            .transition_motion(
+                rune::Curve::tween(0.14, rune::Easing::EASE_OUT),
+                rune::Curve::tween(0.10, rune::Easing::EASE_OUT),
+            )
+            .gap(8.0)
+            .center_y()
+            .child(
+                text(label)
+                    .font(font(k, 13.0, 400.0))
+                    .color(k.c.text_base)
+                    .max_lines(1)
+                    .grow(1.0)
+                    .min_w(0.0),
+            )
+            // The last rule separates the queue from the draft. Each rule moves with its row.
+            .child(
+                crate::theme::hairline(k)
+                    .key(format!("queue-rule-{task}"))
+                    .pin(Some(0.0), None, Some(0.0), Some(0.0))
+                    .a11y_hidden(),
+            )
+    };
     let mut list = col().w_full();
     for message in messages {
         let task = &message.task;
         let expected = &message.text;
-        let label = queued_row_label(s, message);
+        let attachments = s
+            .messages
+            .iter()
+            .find(|m| m["role"] == "user" && m["task_id"] == message.task)
+            .map(|m| m.list("attachments"))
+            .unwrap_or_default();
+        let label = queued_row_label(expected, attachments, message.has_attachments);
         let look = look.disabled(disabled || message.receiving);
         let label = if message.receiving {
             format!("{} · {label}", tr("正在发送"))
@@ -500,39 +537,32 @@ pub(super) fn queued_messages(s: &State, k: &Kit, narrow: bool) -> Option<El> {
             },
         );
         list = list.child(
-            row()
-                .key(format!("queued-{task}"))
-                .h(row_height)
-                .transition(rune::Transition::asymmetric(
-                    rune::Transition::offset(0.0, 6.0).combined(rune::Transition::opacity()),
-                    rune::Transition::offset(8.0, 0.0),
-                ))
-                .transition_motion(
-                    rune::Curve::tween(0.14, rune::Easing::EASE_OUT),
-                    rune::Curve::tween(0.10, rune::Easing::EASE_OUT),
-                )
-                .gap(6.0)
-                .center_y()
-                .child(
-                    text(label)
-                        .font(font(k, 13.0, 400.0))
-                        .color(k.c.text_base)
-                        .max_lines(1)
-                        .grow(1.0)
-                        .min_w(0.0),
-                )
-                .children(
-                    promote.map(|key| super::icon_key::keeps_typing(key, super::quota::PHONE)),
-                )
+            queue_row(task, label)
+                .children(promote.map(|button| {
+                    super::icon_key::keeps_typing(button.h(size), super::quota::PHONE)
+                }))
                 .child(edit)
-                .child(cancel)
-                // The last rule separates the queue from the draft. Each rule moves with its row.
-                .child(
-                    crate::theme::hairline(k)
-                        .key(format!("queue-rule-{task}"))
-                        .pin(Some(0.0), None, Some(0.0), Some(0.0))
-                        .a11y_hidden(),
-                ),
+                .child(cancel),
+        );
+    }
+    if let Some(pending) = pending {
+        let content = pending
+            .snapshot
+            .display_content
+            .as_deref()
+            .unwrap_or_else(|| crate::composition::trim_js(&pending.snapshot.original_text));
+        let label = queued_row_label(
+            content,
+            &pending.attachments,
+            !pending.attachment_ids.is_empty(),
+        );
+        list = list.child(
+            queue_row("pending-send", format!("{} · {label}", tr("正在发送"))).on_mount(
+                |_: &mut State, tx| {
+                    tx.scroll_to_bottom_instant("composer-queue-scroll");
+                    tx.live_only();
+                },
+            ),
         );
     }
     // A message sent while the Bot waits on an approval card queues instead of cutting it short.
@@ -559,13 +589,13 @@ pub(super) fn queued_messages(s: &State, k: &Kit, narrow: bool) -> Option<El> {
             .font(font(k, 12.0, 500.0))
             .color(k.c.text_muted)
         }))
-        .children((!messages.is_empty()).then(|| {
+        .children((rows > 0).then(|| {
             col()
                 .key("composer-queue-scroll")
                 .w_full()
                 .h(list_height)
                 .scroll(ScrollSpec {
-                    stick_bottom: false,
+                    stick_bottom: rows > 3,
                 })
                 .child(list)
         }));
@@ -654,7 +684,7 @@ pub(super) fn queued_messages(s: &State, k: &Kit, narrow: bool) -> Option<El> {
                 .child(rune::auto_grow(input, 1, 3))
                 .child(
                     row()
-                        .gap(6.0)
+                        .gap(8.0)
                         .child(el().grow(1.0))
                         .child(super::icon_key::keeps_typing(
                             crate::theme::Button::new(tr("取消"))
@@ -827,7 +857,6 @@ pub(super) fn composer(
     let room = bot.is_some_and(|bot| bot["members"].is_array());
     let plan_available = crate::capabilities::plan_mode(s) && !room && !archived(s);
     let plan_active = plan_available && s.is_plan_mode();
-    let collaborating = bot.is_some_and(|b| b["room_mode"] == super::room::COMMANDER);
     let lead = bot.and_then(|b| super::room::commander(s, b));
     let name = lead
         .or(bot)
@@ -838,12 +867,10 @@ pub(super) fn composer(
         || !s.selected_attachments().is_empty()
         || !s.selected_repositories().is_empty()
         || s.attachment_busy();
-    let disclose = narrow || width < 620.0 || (room && !collaborating);
+    let disclose = narrow || width < 620.0;
     let composer_panel = disclose
-        && (matches!(
-            s.panel.as_deref(),
-            Some("composer-model" | "composer-speed")
-        ) || s.panel.as_deref() == Some(super::bot_details::APPROVAL_MENU));
+        && (matches!(s.panel.as_deref(), Some("composer-model"))
+            || s.panel.as_deref() == Some(super::bot_details::APPROVAL_MENU));
     // The one-line layout leaves room for plain text and the toolbar.
     let only_words = !super::composer_attachments::has_content(s)
         && !s.attachment_busy()
@@ -852,8 +879,6 @@ pub(super) fn composer(
         && !plan_active
         && references.reply.is_none()
         && references.mentions.is_none()
-        && s.queued_messages.as_ref().is_none_or(Vec::is_empty)
-        && s.queue_editor.is_none()
         && !composer_panel;
     let empty = s.composer.text.is_empty() && s.composer.preedit().is_none();
     let idle = only_words && empty;
@@ -1356,12 +1381,13 @@ pub(super) fn composer(
     let stopping = s.running && s.may_stop() && !draft;
     let asking = !stopping && super::quick_action::asking(s);
     let allowed = if stopping { s.ready } else { active && !asking };
-    let follow = options && s.follow_up_target().is_some();
+    let defer = options && s.queue_during_run();
+    let follow = defer && s.follow_up_target().is_some();
     let (id, label, glyph, glyph_size) = if stopping {
         ("stop", "停止", &icons::SQUARE_BOLD, STOP_MARK)
     } else if follow {
         ("send", "补充当前任务", &icons::ARROW_UP_SEND, SEND_GLYPH)
-    } else if options && s.supplement_task.is_some() {
+    } else if defer {
         ("send", "排队发送", &icons::ARROW_UP_SEND, SEND_GLYPH)
     } else {
         ("send", "发送", &icons::ARROW_UP_SEND, SEND_GLYPH)
@@ -1369,7 +1395,7 @@ pub(super) fn composer(
     let queue_send = options.then(|| {
         let mode = if follow {
             tr("补充")
-        } else if s.supplement_task.is_some() {
+        } else if defer {
             tr("排队")
         } else {
             tr("发送")
@@ -1573,13 +1599,16 @@ pub(super) fn composer(
     {
         zone = zone.child(starters);
     }
+    // Queue rows sit above the editor. They change the surface shape, not the line layout.
+    let queue = queued_messages(s, k, narrow);
+    let single_row = compact && queue.is_none();
     let mut form = crate::theme::surface(
         col()
             .key("composer")
             .w_full()
             .min_w(0.0)
             .children(background_runs(s, k))
-            .children(queued_messages(s, k, narrow))
+            .children(queue)
             .children(plan_active.then(|| {
                 row()
                     .key("composer-plan-banner")
@@ -1670,7 +1699,7 @@ pub(super) fn composer(
         k,
         4,
     )
-    .radius(if compact {
+    .radius(if single_row {
         // Interpolate from the actual pill radius. The renderer clamps PILL
         // only after interpolation, which would round the entire expanded box.
         key.max(one_line) / 2.0 + INLINE_PAD

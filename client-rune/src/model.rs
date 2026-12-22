@@ -554,14 +554,6 @@ pub enum UsageUnit {
     Tokens,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum UsageBreakdown {
-    #[default]
-    Models,
-    Daily,
-    Bots,
-}
-
 pub struct UsageState {
     pub days: u32,
     pub report: Value,
@@ -572,11 +564,7 @@ pub struct UsageState {
     pub next_today: Option<Instant>,
     pub today_stopped: bool,
     pub unit: UsageUnit,
-    pub breakdown: UsageBreakdown,
     pub today_open: bool,
-    /// The page's token figures are unfolded.
-    pub tokens_open: bool,
-    pub active_bar: Option<usize>,
     pub peek: bool,
     /// The screen edge's usage card is open, so the page's data is read as if the panel were.
     pub edge: bool,
@@ -605,10 +593,7 @@ impl Default for UsageState {
             next_today: None,
             today_stopped: false,
             unit: UsageUnit::Auto,
-            breakdown: UsageBreakdown::Models,
             today_open: false,
-            tokens_open: false,
-            active_bar: None,
             peek: false,
             edge: false,
             wide: true,
@@ -635,7 +620,13 @@ pub enum SendOrigin {
     Widget,
 }
 
-#[derive(Debug, serde::Deserialize, PartialEq)]
+impl SendOrigin {
+    pub(crate) fn defers(&self) -> bool {
+        matches!(self, Self::QueuedComposer | Self::FollowUpComposer(_))
+    }
+}
+
+#[derive(Debug, serde::Deserialize, PartialEq, Hash)]
 pub(crate) struct QueuedMessage {
     pub task: String,
     pub text: String,
@@ -964,6 +955,7 @@ pub enum Action {
         payload_hash: String,
         answer: String,
         secret: Option<String>,
+        secrets: Option<Vec<String>>,
         skip: bool,
         /// A secure reply is bound to the Bot shown on the card.
         bot: Option<String>,
@@ -988,22 +980,13 @@ pub enum Action {
         members: Vec<String>,
         rename: bool,
         reseat: bool,
-        mode: String,
-        mode_changed: bool,
+        upgrade: bool,
     },
     Coordinate {
         room: String,
         plan_id: String,
         action: String,
         index: Option<usize>,
-    },
-    SetRoomMode {
-        id: String,
-        mode: String,
-    },
-    SummarizeRoom {
-        id: String,
-        target: String,
     },
     SaveBot {
         id: String,
@@ -1193,8 +1176,6 @@ impl Action {
                 | Self::UpgradeLocalChats(_)
                 | Self::SaveRoom { .. }
                 | Self::Coordinate { .. }
-                | Self::SetRoomMode { .. }
-                | Self::SummarizeRoom { .. }
                 | Self::SaveBot { .. }
                 | Self::ChooseModel { .. }
                 | Self::ChooseTabModel { .. }
@@ -1418,6 +1399,8 @@ pub struct State {
     /// The private tab a member may open with the selected team Bot, as its chat says.
     pub private_thread: Option<String>,
     pub selected: Option<String>,
+    /// Help is a detour. The originating conversation and draft live in thread_of and drafts.
+    pub(crate) help_return: Option<String>,
     pub selection_explicitly_cleared: bool,
     pub thread: Option<String>,
     pub(crate) thread_of: HashMap<String, String>,
@@ -1776,6 +1759,7 @@ impl Default for State {
             thread_tools: None,
             private_thread: None,
             selected: None,
+            help_return: None,
             selection_explicitly_cleared: false,
             thread: None,
             thread_of: HashMap::new(),
@@ -2141,6 +2125,40 @@ impl State {
             ))
         }
     }
+    /// Each question maps to one vault item, either a single value or its named fields.
+    pub(crate) fn secret_inputs(action: &Value) -> Vec<Vec<(String, String)>> {
+        let questions = action["request"]["body"].list("questions");
+        let (Some(id), Some(hash)) = (
+            action.str_nonempty("id"),
+            action.str_nonempty("payload_hash"),
+        ) else {
+            return Vec::new();
+        };
+        if action["status"] != "pending" || questions.iter().any(|q| q["secret"] != true) {
+            return Vec::new();
+        }
+        questions
+            .iter()
+            .enumerate()
+            .map(|(index, question)| {
+                let key = if questions.len() == 1 {
+                    format!("secret-{id}-{hash}")
+                } else {
+                    format!("secret-{id}-{hash}-{index}")
+                };
+                match question.get("secret_fields") {
+                    None => vec![(key, String::new())],
+                    Some(fields) => fields
+                        .as_list()
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(|name| (format!("{key}-{name}"), name.to_owned()))
+                        .collect(),
+                }
+            })
+            .collect()
+    }
+
     pub(crate) fn replace_messages(&mut self, mut messages: Vec<Value>) {
         if self.collaborating() {
             for message in &mut messages {
@@ -2155,21 +2173,9 @@ impl State {
             let pending: HashSet<String> = messages
                 .iter()
                 .filter(|message| message["role"] == "question")
-                .map(|message| &message["action"])
-                .filter(|action| {
-                    action["status"] == "pending"
-                        && action["request"]["body"]["questions"]
-                            .as_array()
-                            .and_then(|questions| questions.first())
-                            .is_some_and(|question| question["secret"] == true)
-                })
-                .filter_map(|action| {
-                    Some(format!(
-                        "secret-{}-{}",
-                        action["id"].as_str()?,
-                        action["payload_hash"].as_str()?
-                    ))
-                })
+                .flat_map(|message| Self::secret_inputs(&message["action"]))
+                .flatten()
+                .map(|(key, _)| key)
                 .collect();
             self.edits
                 .retain(|key, _| !key.starts_with("secret-") || pending.contains(key));
@@ -2320,20 +2326,13 @@ impl State {
     }
 
     fn conversation_bots<'a>(&'a self, bot: &'a str) -> impl Iterator<Item = &'a str> {
-        let members = self
+        let lead = self
             .bots
             .iter()
-            .find(|found| found["id"] == bot)
-            .map(|found| {
-                let members = found.list("members");
-                // Worker device changes must not block a message addressed solely to the lead.
-                if found["room_mode"] == COMMANDER {
-                    &members[..members.len().min(1)]
-                } else {
-                    members
-                }
-            });
-        std::iter::once(bot).chain(members.into_iter().flatten().filter_map(Value::as_str))
+            .find(|b| b["id"] == bot && b["room_mode"] == COMMANDER)
+            .and_then(|b| b.list("members").first())
+            .and_then(Value::as_str);
+        std::iter::once(bot).chain(lead)
     }
 
     pub(crate) fn computer_move_pending(&self, bot: &str) -> bool {
@@ -2421,15 +2420,21 @@ impl State {
         Some(task)
     }
 
-    pub fn queue_send(&mut self) {
-        let origin = if self.running
+    pub(crate) fn queue_during_run(&self) -> bool {
+        self.running
             && self.queued_messages.is_some()
-            && self.supplement_task.is_some()
             && !self.is_room_selected()
             && !self.composer.text.trim().eq_ignore_ascii_case("/compact")
-        {
-            // Older hosts interpret an ordinary send as Stop. Ask explicitly
-            // for their queue; never turn an answer to a card into a follow-up.
+            // A run can start before its delivery capabilities arrive. Queue safely
+            // during that interval, but leave a direct answer to a question alone.
+            && (self.supplement_task.is_some()
+                || !self.messages.iter().rev().any(|m| {
+                    m["role"] == "question" && m["action"]["status"] == "pending"
+                }))
+    }
+
+    pub fn queue_send(&mut self) {
+        let origin = if self.queue_during_run() {
             match self.follow_up_target() {
                 Some(task) => SendOrigin::FollowUpComposer(task.to_owned()),
                 None => SendOrigin::QueuedComposer,
@@ -2440,6 +2445,9 @@ impl State {
         self.send_with(origin);
     }
     pub(crate) fn send_with(&mut self, origin: SendOrigin) {
+        if self.is_room_selected() && !self.collaborating() {
+            return;
+        }
         if origin != SendOrigin::Widget && crate::composition::capture_vault_draft(self) {
             return;
         }
@@ -2706,10 +2714,8 @@ impl State {
     pub(crate) fn optimistic_send_message(&self) -> Option<Value> {
         let pending = self.pending_send.as_ref()?;
         if pending.key != self.draft_key()
-            || matches!(
-                pending.origin,
-                SendOrigin::Widget | SendOrigin::QueuedComposer
-            )
+            || pending.origin == SendOrigin::Widget
+            || pending.origin.defers()
         {
             return None;
         }
@@ -3359,6 +3365,23 @@ impl State {
         self.thread_tools = None;
     }
 
+    /// Help keeps its existing chat ID for history, but is never a workspace choice.
+    pub(crate) fn work_bots(&self) -> impl Iterator<Item = &Value> {
+        self.bots.iter().filter(|bot| bot["special"] != "cat")
+    }
+
+    pub(crate) fn leave_help(&mut self) {
+        if let Some(id) = self.help_return.take()
+            && self
+                .work_bots()
+                .any(|bot| bot["id"] == id && bot["hidden"] != true && bot["deleted"] != true)
+        {
+            self.select_bot(id);
+        } else {
+            self.deselect_bot();
+        }
+    }
+
     pub fn select_bot(&mut self, id: String) {
         if self.selected.as_deref() == Some(&id) {
             return;
@@ -3369,12 +3392,7 @@ impl State {
     fn dismiss_chat_menu(&mut self) {
         if matches!(
             self.panel.as_deref(),
-            Some(
-                crate::view::conversation::THREAD_MENU
-                    | crate::view::conversation::MORE_MENU
-                    | crate::view::conversation::ROOM_MODE_MENU
-                    | crate::view::conversation::ROOM_SUMMARIZE_MENU
-            )
+            Some(crate::view::conversation::THREAD_MENU | crate::view::conversation::MORE_MENU)
         ) {
             self.panel = None;
         }
@@ -3385,9 +3403,16 @@ impl State {
         self.cancel_edit_turn();
         self.record_last_read_entry();
         self.remember_thread();
-        let target_unread = self.bots.iter().any(|bot| {
-            bot["id"] == id
-                && (bot["unread"] == true || bot["unread_cursor"].as_i64().unwrap_or(0) > 0)
+        let target = self.bots.iter().find(|bot| bot["id"] == id);
+        if self.selected.as_ref() != Some(&id) {
+            self.help_return = if target.is_some_and(|bot| bot["special"] == "cat") {
+                self.selected.clone()
+            } else {
+                None
+            };
+        }
+        let target_unread = target.is_some_and(|bot| {
+            bot["unread"] == true || bot["unread_cursor"].as_i64().unwrap_or(0) > 0
         });
         self.selection_explicitly_cleared = false;
         self.drafts
@@ -3437,6 +3462,7 @@ impl State {
                 .insert(self.draft_key(), self.composer.text.clone());
         }
         self.selected = None;
+        self.help_return = None;
         crate::view::bot_details::sync_side_bot(self);
         self.selection_explicitly_cleared = true;
         self.thread = None;
@@ -3552,7 +3578,6 @@ impl State {
         self.usage.days = days;
         self.usage.report_stale = false;
         self.usage.next_scan = None;
-        self.usage.active_bar = None;
         if !self.fixture && self.backend_session.is_none() {
             return;
         }
@@ -4184,6 +4209,22 @@ impl State {
         }
         self.dispatch(Action::RemoveAttachment { scope, id });
     }
+}
+
+/// Allow HTTPS or loopback HTTP without credentials, a query or a fragment.
+pub(crate) fn api_address(value: &str) -> Option<(url::Url, bool)> {
+    let url = url::Url::parse(value.trim()).ok()?;
+    let local = match url.host()? {
+        url::Host::Domain(name) => matches!(name, "localhost" | "localhost."),
+        url::Host::Ipv4(ip) => ip.is_loopback(),
+        url::Host::Ipv6(ip) => std::net::IpAddr::V6(ip).to_canonical().is_loopback(),
+    };
+    ((url.scheme() == "https" || (url.scheme() == "http" && local))
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none())
+    .then_some((url, local))
 }
 
 /// `/providers` for `computer`'s CLIs; `None` is the primary's.

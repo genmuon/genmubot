@@ -16,37 +16,57 @@ fn levels(tasks: &[Value]) -> Vec<usize> {
     level
 }
 
-fn edge(a: [f32; 2], b: [f32; 2], vertical: bool, skip: bool, cell: f32) -> Path {
-    let ([x, y], [u, v]) = (a, b);
-    let mut path = Path::new().move_to(a);
-    if vertical {
-        let side = if u < x { -1.0 } else { 1.0 };
-        // Bend out before the two lines of text below each avatar.
-        let reach = cell.min(168.) * 0.6;
-        if (x - u).abs() < 1.0 {
-            path = path.cubic_to([x + reach, y], [u + reach, v], b);
-        } else {
-            path = path.cubic_to([x + side * reach, y], [u, v - 68.0], b);
-        }
-    } else if skip {
-        // A link spanning stages uses the gutter above the other nodes.
+fn arrow_tip(mut path: Path, tip: [f32; 2], angle: f32) -> Path {
+    for turn in [-0.58_f32, 0.58] {
+        let (sin, cos) = (angle + turn).sin_cos();
         path = path
-            .cubic_to([x + 45.0, y], [x + 45.0, 8.0], [x + 62.0, 8.0])
-            .line_to([u - 62.0, 8.0])
-            .cubic_to([u - 45.0, 8.0], [u - 45.0, v], b);
-    } else {
-        let m = (x + u) / 2.0;
-        path = path.cubic_to([m, y], [m, v], b);
-        let angle = (2.0 * (v - y)).atan2(u - x);
-        for turn in [-0.68_f32, 0.68] {
-            let (sin, cos) = (angle + turn).sin_cos();
-            let center = [m, (y + v) * 0.5];
-            path = path
-                .move_to(center)
-                .line_to([m - 5.0 * cos, center[1] - 5.0 * sin]);
-        }
+            .move_to(tip)
+            .line_to([tip[0] - 5.5 * cos, tip[1] - 5.5 * sin]);
     }
     path
+}
+
+fn edge(a: [f32; 2], b: [f32; 2], radius: f32, vertical: bool, skip: bool, cell: f32) -> Path {
+    let ([x, y], [u, v]) = (a, b);
+    if vertical {
+        // Exit cleanly below the two-line node caption and land on the target avatar's top rim.
+        let start = [x, (y + radius + 38.0).min(v - radius - 10.0)];
+        let end = [u, v - radius - 4.0];
+        let mut path = Path::new().move_to(start);
+        if skip {
+            let side = if u < x { -1.0 } else { 1.0 };
+            let reach = cell.min(168.0) * 0.56;
+            path = path.cubic_to(
+                [start[0] + side * reach, start[1] + 12.0],
+                [end[0] + side * reach, end[1] - 18.0],
+                end,
+            );
+            let tangent = (18.0_f32).atan2(-side * reach);
+            return arrow_tip(path, end, tangent);
+        }
+        let mid_y = (start[1] + end[1]) * 0.5;
+        path = path.cubic_to([start[0], mid_y], [end[0], mid_y], end);
+        return arrow_tip(path, end, std::f32::consts::FRAC_PI_2);
+    }
+    // Horizontal DAG: exit right rim of source avatar and land on left rim of target avatar.
+    let start = [x + radius + 4.0, y];
+    let end = [u - radius - 5.0, v];
+    let mut path = Path::new().move_to(start);
+    if skip {
+        // A link spanning stages uses the clear gutter above intermediate nodes.
+        path = path
+            .cubic_to(
+                [start[0] + 24.0, start[1]],
+                [start[0] + 24.0, 10.0],
+                [start[0] + 44.0, 10.0],
+            )
+            .line_to([(end[0] - 44.0).max(start[0] + 44.0), 10.0])
+            .cubic_to([end[0] - 24.0, 10.0], [end[0] - 24.0, end[1]], end);
+    } else {
+        let m = (start[0] + end[0]) * 0.5;
+        path = path.cubic_to([m, start[1]], [m, end[1]], end);
+    }
+    arrow_tip(path, end, 0.0)
 }
 
 pub(super) fn graph(s: &State, k: &Kit, p: &Value, width: f32) -> El {
@@ -59,13 +79,13 @@ pub(super) fn graph(s: &State, k: &Kit, p: &Value, width: f32) -> El {
     }
     let rows = *sizes.iter().max().unwrap_or(&1);
     let vertical = width < 520.0;
-    let diameter = if vertical { 40.0 } else { 52.0 };
-    let spacing = if vertical { 102.0 } else { 125.0 };
+    let diameter = if vertical { 40.0 } else { 48.0 };
+    let spacing = if vertical { 116.0 } else { 118.0 };
     let across = if vertical { rows } else { columns };
     let down = if vertical { columns } else { rows };
     let cell = (width / across as f32)
         .floor()
-        .max(if vertical { 106.0 } else { 136.0 });
+        .max(if vertical { 108.0 } else { 136.0 });
     let w = cell * across as f32;
     let h = spacing * down as f32;
     let mut slots = vec![0; columns];
@@ -75,15 +95,16 @@ pub(super) fn graph(s: &State, k: &Kit, p: &Value, width: f32) -> El {
             let pos = (slots[j] as f32 + 0.5) / sizes[j] as f32;
             slots[j] += 1;
             if vertical {
-                [w * pos, spacing * j as f32 + 29.0]
+                [w * pos, spacing * j as f32 + 28.0]
             } else {
                 [
                     cell * (j as f32 + 0.5),
-                    h * 0.5 + spacing * (pos - 0.5) * sizes[j] as f32 - 18.0,
+                    h * 0.5 + spacing * (pos - 0.5) * sizes[j] as f32 - 16.0,
                 ]
             }
         })
         .collect::<Vec<_>>();
+    let disc_r = diameter * 0.5;
     let mut shape = Shape::new();
     for (i, task) in tasks.iter().enumerate() {
         let parents = deps(task).filter(|&j| j < i).map(|j| j + 1);
@@ -91,6 +112,7 @@ pub(super) fn graph(s: &State, k: &Kit, p: &Value, width: f32) -> El {
             let path = edge(
                 points[from],
                 points[i + 1],
+                disc_r,
                 vertical,
                 stage[i + 1] > stage[from] + 1,
                 cell,
@@ -98,7 +120,7 @@ pub(super) fn graph(s: &State, k: &Kit, p: &Value, width: f32) -> El {
             let ink = match task["status"].as_str() {
                 Some("running") => k.c.bg_accent,
                 Some("completed") => k.c.success.fg,
-                _ => k.c.text_muted.alpha(0.52),
+                _ => k.c.text_muted.alpha(0.45),
             };
             shape = shape.stroke_path(&path, 1.5, LineCap::Round, ink)
         }
@@ -127,15 +149,16 @@ pub(super) fn graph(s: &State, k: &Kit, p: &Value, width: f32) -> El {
                 _ => theme::separator(k),
             };
             let label_width = if vertical {
-                cell.min(168.) * 0.76
+                cell.min(168.0) * 0.80
             } else {
-                cell - 8.0
+                cell - 12.0
             };
             let node = col()
                 .key(format!("coord-node-{i}"))
-                .absolute(x - cell * 0.5 + 3.0, y - diameter * 0.5)
-                .w(cell - 6.0)
-                .gap(2.0)
+                .absolute(x - cell * 0.5 + 4.0, y - diameter * 0.5 - 4.0)
+                .w(cell - 8.0)
+                .py(4.0)
+                .gap(3.0)
                 .items_center()
                 .child(
                     el().size(diameter, diameter)
@@ -150,15 +173,18 @@ pub(super) fn graph(s: &State, k: &Kit, p: &Value, width: f32) -> El {
                         .font(font(k, 13.0, 600.0))
                         .color(k.c.text_base)
                         .max_w(label_width)
-                        .max_lines(1),
+                        .max_lines(1)
+                        .truncate(),
                 )
                 .child(
                     caption(k, &assignment)
                         .max_w(label_width)
+                        .truncate()
                         .help_when_truncated(&assignment),
                 );
             if let Some(idx) = i.checked_sub(1) {
-                node.role("button")
+                keeps_typing(node, crate::view::quota::PHONE)
+                    .role("button")
                     .label(format!("{name} · {assignment}"))
                     .focusable(true)
                     .focus_halo(k, radius::MD)

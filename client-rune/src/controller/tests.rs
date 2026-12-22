@@ -324,9 +324,8 @@ fn queue_reflows_in_place_only_after_a_confirmed_change_in_this_chat() {
             rt.frame(0.0);
             assert_eq!(rt.state.composer.text, "Draft");
             assert!(rt.presented("queue-rule-four").is_none());
-            // A short draft returns to its one-line layout when the last row
-            // leaves, keeping the bottom edge against the same margin.
-            assert!(rt.presented("composer-input").unwrap().0[3] < input[3]);
+            // A short draft stays on the same line as the last queue row leaves.
+            assert_eq!(rt.presented("composer-input").unwrap().0, input);
             assert!((bottom(&rt) - base).abs() < 1.0);
         }
     }
@@ -666,13 +665,22 @@ fn a_chat_read_point_only_acknowledges_the_loaded_uncovered_conversation() {
     assert!(shown_chat(&state, true).is_none());
     state.panel = None;
     assert_eq!(shown_chat(&state, true).unwrap().1.cursor, 7);
+    // Open discussion collaborations open directly in conversation and acknowledge unread.
     state.bots.push(json!({"id":"b","members":["one","two"]}));
+    assert_eq!(shown_chat(&state, true).unwrap().1.cursor, 7);
+    // Active commander boards hold unread acknowledgement until the user opens records or acts.
+    state.bots[0]["room_mode"] = json!("commander");
+    state.bots[0]["coordination"] = json!({
+        "plan_id":"p1",
+        "phase":"review",
+        "commander":"one",
+        "tasks":[{"bot_id":"two","title":"Ship","status":"completed"}]
+    });
     assert!(shown_chat(&state, true).is_none());
     state.record_last_read_entry();
     assert!(!state.last_read_entries.contains_key("b"));
     crate::view::coordination::open_records(&mut state);
     assert_eq!(shown_chat(&state, true).unwrap().1.cursor, 7);
-    state.record_last_read_entry();
     assert_eq!(state.last_read_entries.get("b"), Some(&7));
     state.select_thread(Some("u-tanaka-b".into()));
     assert!(shown_chat(&state, true).is_none());
@@ -2769,135 +2777,141 @@ fn usage_polling_resumes_today_and_dropped_range_after_uncollapsing_and_clears_o
     assert!(state.usage_edge_computer.is_none());
 }
 
-#[test]
-fn a_run_end_raises_each_budget_alert_once_a_day() {
-    let (mut state, commands, _events) = connected();
-    let session = state.backend_session.unwrap();
-    state.bots = vec![json!({"id": "alpha", "name": "Alpha"})];
-    state.panel_cache.insert(
-        USAGE_BUDGET.into(),
-        json!({"daily_usd": 10.0, "alert": "none"}),
-    );
-    let mut tx = Tx::default();
-    let view = state.chat_view;
-    let run = |state: &mut State, tx: &mut Tx| {
-        for replying in [true, false] {
-            let chat = json!({"bot": {"id": "alpha"}, "entries": [], "replying": replying});
-            apply_fixture_chat(state, view, "alpha".into(), None, chat, tx);
-        }
-    };
-    let reply = |state: &mut State, budget: Value| {
-        apply_ev(state, panel_for(session, USAGE_BUDGET, Ok(budget)))
-    };
-    let warning = crate::theme::tr("已接近设定的花费预算");
-    let exceeded = crate::theme::tr("已超出设定的花费预算");
+mod localization_tests {
+    use super::*;
 
-    // The whole loop: a run end is read by the worker and its warning reaches the chat.
-    run(&mut state, &mut tx);
-    poll_once(&mut state);
-    let sent = commands
-        .try_iter()
-        .filter(|command| {
-            matches!(command, Command::Action(Action::Scoped { action, .. })
-                if matches!(action.as_ref(), Action::ReadPanel(path) if path == USAGE_BUDGET))
-        })
-        .count();
-    assert_eq!(sent, 1);
-    assert!(reply(
-        &mut state,
-        json!({"daily_usd": 10.0, "alert": "warning"})
-    ));
-    assert_eq!(state.notice.as_deref(), Some(warning.as_str()));
-
-    // Once the scan that read started has counted the run, a second read; the same alert is quiet.
-    state.notice = None;
-    let first = state.budget_reads.1.expect("the first read starts a scan");
-    let reads_at = |state: &mut State, seconds: u64, tx: &mut Tx| {
-        state.actions.clear();
-        poll_budget(state, first + Duration::from_secs(seconds), tx);
-        count_reads(state, USAGE_BUDGET)
-    };
-    assert_eq!(reads_at(&mut state, 4, &mut tx), 0);
-    assert_eq!(reads_at(&mut state, 5, &mut tx), 1);
-    reply(&mut state, json!({"daily_usd": 10.0, "alert": "warning"}));
-    assert_eq!(state.notice, None);
-    assert_eq!(reads_at(&mut state, 6, &mut tx), 0);
-
-    // Another run waits until the server would scan again, and the limit shows once more.
-    run(&mut state, &mut tx);
-    assert_eq!(reads_at(&mut state, 30, &mut tx), 0);
-    assert_eq!(reads_at(&mut state, 65, &mut tx), 1);
-    state.usage.report = json!({"days": 30, "totals": {}});
-    reply(&mut state, json!({"daily_usd": 10.0, "alert": "exceeded"}));
-    assert_eq!(state.notice.as_deref(), Some(exceeded.as_str()));
-    assert_eq!(state.usage.report["budget"]["alert"], "exceeded");
-    state.notice = None;
-    assert_eq!(reads_at(&mut state, 70, &mut tx), 1);
-    reply(&mut state, json!({"daily_usd": 10.0, "alert": "warning"}));
-    assert_eq!(state.notice, None);
-
-    // With no budget set, a run asks nothing more.
-    state.usage.report = Value::Null;
-    reply(
-        &mut state,
-        json!({"daily_usd": null, "monthly_usd": null, "alert": "none"}),
-    );
-    run(&mut state, &mut tx);
-    assert_eq!(reads_at(&mut state, 1_000, &mut tx), 0);
-    assert_eq!(state.budget_reads.0, 0);
-
-    // A guest or company seat has no budget card and never asks, even before one is known.
-    state.panel_cache.remove(USAGE_BUDGET);
-    state.boot["team"] = json!({"user": "guest-1", "guest": true});
-    run(&mut state, &mut tx);
-    assert_eq!(reads_at(&mut state, 2_000, &mut tx), 0);
-    state.boot["team"] = json!({"user": "member-1"});
-    run(&mut state, &mut tx);
-    assert_eq!(reads_at(&mut state, 3_000, &mut tx), 0);
-}
-
-#[test]
-fn a_budget_alert_becomes_the_notice_only_when_it_rises_that_day() {
-    // Every sequence of up to four replies over two days, the days in order.
-    const ALERTS: [&str; 3] = ["none", "warning", "exceeded"];
-    let words = [
-        None,
-        Some(crate::theme::tr("已接近设定的花费预算")),
-        Some(crate::theme::tr("已超出设定的花费预算")),
-    ];
-    let day = |n: u32| chrono::NaiveDate::from_ymd_opt(2026, 1, 1 + n).unwrap();
-    let mut state = State::default();
-    let mut checked = 0;
-    for len in 0..=4u32 {
-        for code in 0..6u32.pow(len) {
-            let replies: Vec<(u32, usize)> = (0..len)
-                .map(|i| code / 6u32.pow(i) % 6)
-                .map(|digit| (digit / 3, (digit % 3) as usize))
-                .collect();
-            if replies.windows(2).any(|pair| pair[0].0 > pair[1].0) {
-                continue;
+    #[test]
+    #[ignore = "compares notices across process-wide language changes; run with localization_tests -- --ignored --test-threads=1"]
+    fn a_run_end_raises_each_budget_alert_once_a_day() {
+        let (mut state, commands, _events) = connected();
+        let session = state.backend_session.unwrap();
+        state.bots = vec![json!({"id": "alpha", "name": "Alpha"})];
+        state.panel_cache.insert(
+            USAGE_BUDGET.into(),
+            json!({"daily_usd": 10.0, "alert": "none"}),
+        );
+        let mut tx = Tx::default();
+        let view = state.chat_view;
+        let run = |state: &mut State, tx: &mut Tx| {
+            for replying in [true, false] {
+                let chat = json!({"bot": {"id": "alpha"}, "entries": [], "replying": replying});
+                apply_fixture_chat(state, view, "alpha".into(), None, chat, tx);
             }
-            checked += 1;
-            state.budget_alert = None;
-            let mut shown: Option<(u32, usize)> = None;
-            for &(on, level) in &replies {
-                state.notice = None;
-                remind_budget(&mut state, &json!({"alert": ALERTS[level]}), day(on));
-                let below = shown.filter(|(seen, _)| *seen == on).map_or(0, |(_, l)| l);
-                let rises = level > below;
-                assert_eq!(
-                    state.notice,
-                    words[level].clone().filter(|_| rises),
-                    "{replies:?}"
-                );
-                if rises {
-                    shown = Some((on, level));
+        };
+        let reply = |state: &mut State, budget: Value| {
+            apply_ev(state, panel_for(session, USAGE_BUDGET, Ok(budget)))
+        };
+        let warning = crate::theme::tr("已接近设定的花费预算");
+        let exceeded = crate::theme::tr("已超出设定的花费预算");
+
+        // The whole loop: a run end is read by the worker and its warning reaches the chat.
+        run(&mut state, &mut tx);
+        poll_once(&mut state);
+        let sent = commands
+            .try_iter()
+            .filter(|command| {
+                matches!(command, Command::Action(Action::Scoped { action, .. })
+                    if matches!(action.as_ref(), Action::ReadPanel(path) if path == USAGE_BUDGET))
+            })
+            .count();
+        assert_eq!(sent, 1);
+        assert!(reply(
+            &mut state,
+            json!({"daily_usd": 10.0, "alert": "warning"})
+        ));
+        assert_eq!(state.notice.as_deref(), Some(warning.as_str()));
+
+        // Once the scan that read started has counted the run, a second read; the same alert is quiet.
+        state.notice = None;
+        let first = state.budget_reads.1.expect("the first read starts a scan");
+        let reads_at = |state: &mut State, seconds: u64, tx: &mut Tx| {
+            state.actions.clear();
+            poll_budget(state, first + Duration::from_secs(seconds), tx);
+            count_reads(state, USAGE_BUDGET)
+        };
+        assert_eq!(reads_at(&mut state, 4, &mut tx), 0);
+        assert_eq!(reads_at(&mut state, 5, &mut tx), 1);
+        reply(&mut state, json!({"daily_usd": 10.0, "alert": "warning"}));
+        assert_eq!(state.notice, None);
+        assert_eq!(reads_at(&mut state, 6, &mut tx), 0);
+
+        // Another run waits until the server would scan again, and the limit shows once more.
+        run(&mut state, &mut tx);
+        assert_eq!(reads_at(&mut state, 30, &mut tx), 0);
+        assert_eq!(reads_at(&mut state, 65, &mut tx), 1);
+        state.usage.report = json!({"days": 30, "totals": {}});
+        reply(&mut state, json!({"daily_usd": 10.0, "alert": "exceeded"}));
+        assert_eq!(state.notice.as_deref(), Some(exceeded.as_str()));
+        assert_eq!(state.usage.report["budget"]["alert"], "exceeded");
+        state.notice = None;
+        assert_eq!(reads_at(&mut state, 70, &mut tx), 1);
+        reply(&mut state, json!({"daily_usd": 10.0, "alert": "warning"}));
+        assert_eq!(state.notice, None);
+
+        // With no budget set, a run asks nothing more.
+        state.usage.report = Value::Null;
+        reply(
+            &mut state,
+            json!({"daily_usd": null, "monthly_usd": null, "alert": "none"}),
+        );
+        run(&mut state, &mut tx);
+        assert_eq!(reads_at(&mut state, 1_000, &mut tx), 0);
+        assert_eq!(state.budget_reads.0, 0);
+
+        // A guest or company seat has no budget card and never asks, even before one is known.
+        state.panel_cache.remove(USAGE_BUDGET);
+        state.boot["team"] = json!({"user": "guest-1", "guest": true});
+        run(&mut state, &mut tx);
+        assert_eq!(reads_at(&mut state, 2_000, &mut tx), 0);
+        state.boot["team"] = json!({"user": "member-1"});
+        run(&mut state, &mut tx);
+        assert_eq!(reads_at(&mut state, 3_000, &mut tx), 0);
+    }
+
+    #[test]
+    #[ignore = "compares notices across process-wide language changes; run with localization_tests -- --ignored --test-threads=1"]
+    fn a_budget_alert_becomes_the_notice_only_when_it_rises_that_day() {
+        // Every sequence of up to four replies over two days, the days in order.
+        const ALERTS: [&str; 3] = ["none", "warning", "exceeded"];
+        let words = [
+            None,
+            Some(crate::theme::tr("已接近设定的花费预算")),
+            Some(crate::theme::tr("已超出设定的花费预算")),
+        ];
+        let day = |n: u32| chrono::NaiveDate::from_ymd_opt(2026, 1, 1 + n).unwrap();
+        let mut state = State::default();
+        let mut checked = 0;
+        for len in 0..=4u32 {
+            for code in 0..6u32.pow(len) {
+                let replies: Vec<(u32, usize)> = (0..len)
+                    .map(|i| code / 6u32.pow(i) % 6)
+                    .map(|digit| (digit / 3, (digit % 3) as usize))
+                    .collect();
+                if replies.windows(2).any(|pair| pair[0].0 > pair[1].0) {
+                    continue;
+                }
+                checked += 1;
+                state.budget_alert = None;
+                let mut shown: Option<(u32, usize)> = None;
+                for &(on, level) in &replies {
+                    state.notice = None;
+                    remind_budget(&mut state, &json!({"alert": ALERTS[level]}), day(on));
+                    let below = shown.filter(|(seen, _)| *seen == on).map_or(0, |(_, l)| l);
+                    let rises = level > below;
+                    assert_eq!(
+                        state.notice,
+                        words[level].clone().filter(|_| rises),
+                        "{replies:?}"
+                    );
+                    if rises {
+                        shown = Some((on, level));
+                    }
                 }
             }
         }
+        // n replies: n + 1 ways to split them over the two days, three alerts each.
+        assert_eq!(checked, (0..=4).map(|n| (n + 1) * 3u32.pow(n)).sum::<u32>());
     }
-    // n replies: n + 1 ways to split them over the two days, three alerts each.
-    assert_eq!(checked, (0..=4).map(|n| (n + 1) * 3u32.pow(n)).sum::<u32>());
 }
 
 #[test]
@@ -4900,7 +4914,7 @@ fn room_mode_saved_and_partial_room_saved_preserve_existing_fields() {
             apply_room_saved(
                 s,
                 session + 1,
-                json!({"id": "room-1", "room_mode": "round_robin"}),
+                json!({"id": "room-1", "room_mode": "commander"}),
             )
         }))
     ));
@@ -4914,7 +4928,7 @@ fn room_mode_saved_and_partial_room_saved_preserve_existing_fields() {
             apply_room_saved(
                 s,
                 session,
-                json!({"id": "ghost-room", "room_mode": "round_robin"}),
+                json!({"id": "ghost-room", "room_mode": "commander"}),
             )
         }))
     ));
@@ -4930,14 +4944,14 @@ fn room_mode_saved_and_partial_room_saved_preserve_existing_fields() {
             apply_room_saved(
                 s,
                 session,
-                json!({"id": "room-1", "room_mode": "round_robin"}),
+                json!({"id": "room-1", "room_mode": "commander"}),
             )
         }))
     ));
     assert_eq!(state.panel, None);
     assert_eq!(state.bots[0]["name"], "设计讨论");
     assert_eq!(state.bots[0]["members"], json!(["alpha", "beta"]));
-    assert_eq!(state.bots[0]["room_mode"], "round_robin");
+    assert_eq!(state.bots[0]["room_mode"], "commander");
     assert_eq!(state.selected.as_deref(), Some("room-1"));
 
     // Newly created rooms must also be visible on return to the list.
@@ -4964,23 +4978,6 @@ fn room_mode_saved_and_partial_room_saved_preserve_existing_fields() {
     assert_eq!(state.selected.as_deref(), Some("room-2"));
     assert!(state.collaboration_filter.is_none());
     assert!(!state.folded_groups.contains("room-recent"));
-
-    // Quick header switch updates room_mode when session matches and ignores stale sessions.
-    assert!(!apply_ev(
-        &mut state,
-        Event::Ui(UiApply::state(move |s| {
-            apply_room_mode_saved(s, session + 1, "room-1".into(), "mentions_only".into())
-        }))
-    ));
-    assert_eq!(state.bots[0]["room_mode"], "round_robin");
-
-    assert!(apply_ev(
-        &mut state,
-        Event::Ui(UiApply::state(move |s| {
-            apply_room_mode_saved(s, session, "room-1".into(), "mentions_only".into())
-        }))
-    ));
-    assert_eq!(state.bots[0]["room_mode"], "mentions_only");
 }
 
 #[test]
@@ -4995,17 +4992,11 @@ fn switching_workbenches_clears_the_commander_room_filter() {
 }
 
 #[test]
-fn session_reset_clears_room_header_menus_and_busy_rejects_room_actions_with_error() {
+fn session_reset_clears_room_editor_and_busy_rejects_room_actions_with_error() {
     let (mut state, _commands, _events) = connected();
-    for menu in [
-        crate::view::conversation::ROOM_MODE_MENU,
-        crate::view::conversation::ROOM_SUMMARIZE_MENU,
-    ] {
-        state.panel = Some(menu.into());
-        assert!(apply_ev(&mut state, Event::SessionReset));
-        assert_eq!(state.panel, None);
-    }
-
+    state.panel = Some("room".into());
+    assert!(apply_ev(&mut state, Event::SessionReset));
+    assert_eq!(state.panel, None);
     // Verify busy rejection on a connected session surfaces state.error instead of dropping silently.
     let (mut state, commands, _events) = connected();
     state.ready = true;
@@ -5016,9 +5007,13 @@ fn session_reset_clears_room_header_menus_and_busy_rejects_room_actions_with_err
         .pending_operations
         .insert(99, PendingOperation::Blocking);
     state.error = None;
-    state.dispatch(Action::SetRoomMode {
-        id: "room-1".into(),
-        mode: "round_robin".into(),
+    state.dispatch(Action::SaveRoom {
+        id: Some("room-1".into()),
+        name: "Project".into(),
+        members: vec!["a".into(), "b".into()],
+        rename: false,
+        reseat: true,
+        upgrade: true,
     });
     poll_once(&mut state);
     assert_eq!(
@@ -5041,24 +5036,14 @@ fn session_reset_clears_room_header_menus_and_busy_rejects_room_actions_with_err
     );
     assert!(commands.try_recv().is_err());
 
-    state.error = None;
-    state.dispatch(Action::SummarizeRoom {
-        id: "room-1".into(),
-        target: "chat".into(),
-    });
-    poll_once(&mut state);
-    assert_eq!(
-        state.error.as_deref(),
-        Some("有其他操作正在进行，请稍后重试。")
-    );
-    assert!(commands.try_recv().is_err());
-
     state.ready = false;
     state.bridge.as_mut().unwrap().pending_operations.clear();
     state.error = None;
-    state.dispatch(Action::SummarizeRoom {
-        id: "room-1".into(),
-        target: "space".into(),
+    state.dispatch(Action::Coordinate {
+        room: "room-1".into(),
+        plan_id: "p1".into(),
+        action: "start".into(),
+        index: None,
     });
     poll_once(&mut state);
     assert_eq!(

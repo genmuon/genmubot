@@ -164,6 +164,9 @@ pub struct Probes {
     round: tokio::sync::Mutex<()>,
     /// Two Codex app servers starting at once on a fresh home fight over its state; one at a time.
     pub codex: tokio::sync::Mutex<()>,
+    /// Coalesce concurrent `agy models` readiness probes so a turn preflight and a status poll
+    /// share one fresh check instead of spawning duplicate `agy` processes.
+    pub antigravity: tokio::sync::Mutex<()>,
     copy_turns: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 impl Probes {
@@ -301,7 +304,7 @@ async fn ask(a: &App, id: &str) -> Found {
             (Some(account.0 == Some(true)), account.1, models)
         }
         "antigravity" => {
-            let models = remembered(p, "antigravity", antigravity_models(a)).await;
+            let models = cached_antigravity_models(a).await;
             (Some(!models.is_empty()), None, models)
         }
         "opencode" => {

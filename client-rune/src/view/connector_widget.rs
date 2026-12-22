@@ -198,8 +198,9 @@ impl WidgetState {
 /// Strictly scoped by personal vs. team connector so personal data never lands in a team chat.
 pub(super) fn preferred_bot(s: &State, kind: &str) -> Option<(String, Option<String>)> {
     let is_team = team(kind);
-    let matches_scope =
-        |bot: &Value| bot["team"].is_object() == is_team && !bot["members"].is_array();
+    let matches_scope = |bot: &Value| {
+        bot["special"] != "cat" && bot["team"].is_object() == is_team && !bot["members"].is_array()
+    };
     if let Some(selected) = s.selected.as_deref().filter(|id| !id.is_empty())
         && s.bots
             .iter()
@@ -1285,7 +1286,7 @@ fn stale_banner(s: &State, k: &Kit, kind: &'static str) -> Option<El> {
             .py(4.0)
             .center_y()
             .flex_wrap()
-            .radius(crate::theme::radius::SM)
+            .radius(crate::theme::radius::MD)
             .fill(crate::theme::tint(k))
             .role("status")
             .child(
@@ -1903,7 +1904,7 @@ fn dev_overview_strip(s: &State, k: &Kit, id: &str, kind: &'static str) -> Optio
             .a11y_hidden()
     };
 
-    // The title folds the card shut.
+    // Inset the 4pt highlights by 4pt inside the 8pt card. The folded card stays 40pt tall.
     let (folded, flip) = folding(s, id, "bot-status");
     let header = row()
         .key(format!("dev-overview-fold{tail}"))
@@ -1916,11 +1917,10 @@ fn dev_overview_strip(s: &State, k: &Kit, id: &str, kind: &'static str) -> Optio
         .cursor(rune::Cursor::Pointer)
         .w_full()
         .min_w(0.0)
-        .min_h(24.0)
-        .px(6.0)
+        .min_h(32.0)
+        .px(10.0)
         .gap(8.0)
         .center_y()
-        .radius(crate::theme::radius::XS)
         .child(
             text(tr("Bot 状态"))
                 .font(font(k, 12.0, 600.0))
@@ -1938,7 +1938,7 @@ fn dev_overview_strip(s: &State, k: &Kit, id: &str, kind: &'static str) -> Optio
         .w_full()
         .min_w(0.0)
         .gap(4.0)
-        .padding(8.0)
+        .padding(4.0)
         .radius(crate::theme::radius::MD)
         .fill(crate::theme::face_fill(k))
         .border(1.0, k.c.border_muted)
@@ -2017,10 +2017,9 @@ fn dev_overview_strip(s: &State, k: &Kit, id: &str, kind: &'static str) -> Optio
             .grow(1.0)
             .min_w(0.0)
             .min_h(24.0)
-            .px(6.0)
+            .px(10.0)
             .gap(6.0)
             .center_y()
-            .radius(crate::theme::radius::XS)
             .child(mark)
             .child(
                 text(name)

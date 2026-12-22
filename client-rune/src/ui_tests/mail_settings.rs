@@ -766,7 +766,7 @@ fn pasted_multiline_secret_answer_keeps_bytes_masked_and_can_retry() {
     rt.tap_key("secret-submit-q-1");
     assert_eq!(rt.state.edit(input).text, expected);
     assert!(
-        matches!(last_act(&rt), Some(Action::Answer {id,payload_hash,answer,secret:Some(secret),skip:false,bot:Some(bot)}) if id == "q-1" && payload_hash == "question-hash" && answer == "secret" && secret == expected && bot == "alpha")
+        matches!(last_act(&rt), Some(Action::Answer {id,payload_hash,answer,secret:Some(secret),secrets:None,skip:false,bot:Some(bot)}) if id == "q-1" && payload_hash == "question-hash" && answer == "secret" && secret == expected && bot == "alpha")
     );
     rt.update(|s, _| {
         s.actions.clear();
@@ -782,6 +782,80 @@ fn pasted_multiline_secret_answer_keeps_bytes_masked_and_can_retry() {
         s.replace_messages(messages);
     });
     assert!(!rt.state.edits.contains_key(input));
+}
+
+#[test]
+fn secret_fields_are_masked_required_and_cleared_together() {
+    let fields = ["openId", "appKey", "base_url", "productCode"];
+    let mut rt = open_rt((390.0, 840.0), |s| {
+        s.messages = vec![json!({"id":"entry","role":"question","action":{
+            "id":"q","payload_hash":"hash","status":"pending","bot_id":"alpha",
+            "request":{"body":{"questions":[{"question":"test","secret":true,"secret_fields":fields}]}}
+        }})];
+    });
+    let mut top = 0.0;
+    for name in fields {
+        let key = format!("secret-q-hash-{name}");
+        assert!(rt.has_text(name));
+        let y = rect(&rt, &key)[1];
+        assert!(y > top);
+        top = y;
+        rt.tap_key("secret-submit-q");
+        assert!(rt.state.actions.is_empty());
+        rt.tap_key(&format!("{key}/scroll/input"));
+        rt.paste(format!("synthetic-{name}"));
+        rt.frame(0.0);
+        assert!(rt.state.edits[&key].is_masked());
+    }
+    let refresh = |s: &mut State, status: &str| {
+        let mut messages = s.messages.clone();
+        messages[0]["action"]["status"] = json!(status);
+        s.replace_messages(messages);
+    };
+    rt.upd(|s| refresh(s, "pending"));
+    assert!(!rt.shows("synthetic-"));
+    assert!(!rt.state.composer.text.contains("synthetic-"));
+    assert!(!rt.state.messages[0].to_string().contains("synthetic-"));
+    assert!(rt.state.drafts.values().all(|v| !v.contains("synthetic-")));
+    rt.tap_key("secret-submit-q");
+    let Some(Action::Answer {
+        answer,
+        secret: Some(secret),
+        skip: false,
+        ..
+    }) = last_act(&rt)
+    else {
+        panic!("missing secret answer");
+    };
+    assert_eq!(answer, "secret");
+    assert_eq!(
+        serde_json::from_str::<Value>(secret).unwrap(),
+        json!({"openId":"synthetic-openId","appKey":"synthetic-appKey",
+            "base_url":"synthetic-base_url","productCode":"synthetic-productCode"})
+    );
+    rt.upd(|s| refresh(s, "answered"));
+    assert!(!rt.state.edits.keys().any(|k| k.starts_with("secret-q-")));
+
+    rt.upd(|s| {
+        s.actions.clear();
+        refresh(s, "pending");
+        for name in fields {
+            s.edits.insert(
+                format!("secret-q-hash-{name}"),
+                TextEdit::new("synthetic").secure(),
+            );
+        }
+    });
+    rt.tap_key("secret-skip-q");
+    assert!(matches!(
+        last_act(&rt),
+        Some(Action::Answer {
+            secret: None,
+            skip: true,
+            ..
+        })
+    ));
+    assert!(!rt.state.edits.keys().any(|k| k.starts_with("secret-q-")));
 }
 
 #[test]
@@ -826,8 +900,116 @@ fn skipping_a_secret_question_clears_input_and_sends_only_the_skip_answer() {
             .all(|edit| !edit.text.contains("synthetic-discarded-value"))
     );
     assert!(
-        matches!(rt.state.actions.as_slice(),[Action::Answer {id,payload_hash,answer,secret:None,skip:true,bot:Some(bot)}]
+        matches!(rt.state.actions.as_slice(),[Action::Answer {id,payload_hash,answer,secret:None,secrets:None,skip:true,bot:Some(bot)}]
         if id=="q-1" && payload_hash=="shown" && answer==&skip && bot=="alpha")
+    );
+}
+
+#[test]
+fn multi_secret_question_card_masks_all_inputs_preserves_across_refresh_and_submits_together() {
+    let mut s = state();
+    s.messages = vec![json!({
+        "id": "multi-secret-entry",
+        "role": "question",
+        "text": "Secure input",
+        "action": {
+            "id": "q-multi",
+            "bot_id": "alpha",
+            "payload_hash": "multi-hash",
+            "status": "pending",
+            "request": {
+                "body": {
+                    "questions": [
+                        {"question": "Enter the sample account ID", "secret": true},
+                        {"question": "Enter the sample API key", "secret": true}
+                    ]
+                }
+            }
+        }
+    })];
+    let mut rt = runtime(s, (1120.0, 780.0));
+    let key0 = "secret-q-multi-multi-hash-0";
+    let key1 = "secret-q-multi-multi-hash-1";
+    rt.state
+        .edits
+        .insert(key0.into(), TextEdit::new("synthetic-open-id").secure());
+    rt.frame(0.0);
+    // Partial input must not submit yet.
+    rt.tap_key("secret-submit-q-multi");
+    assert!(rt.state.actions.is_empty());
+
+    rt.state
+        .edits
+        .insert(key1.into(), TextEdit::new("synthetic-open-key").secure());
+    // Pending SSE message refresh preserves all multi-secret edit slots.
+    rt.update(|s, _| {
+        let messages = s.messages.clone();
+        s.replace_messages(messages);
+    });
+    assert_eq!(rt.state.edit(key0).text, "synthetic-open-id");
+    assert_eq!(rt.state.edit(key1).text, "synthetic-open-key");
+
+    rt.tap_key("secret-submit-q-multi");
+    assert!(matches!(
+        last_act(&rt),
+        Some(Action::Answer {
+            id,
+            payload_hash,
+            answer,
+            secret: None,
+            secrets: Some(secrets),
+            skip: false,
+            bot: Some(bot),
+        }) if id == "q-multi"
+            && payload_hash == "multi-hash"
+            && answer == "secret"
+            && secrets == &vec!["synthetic-open-id".to_string(), "synthetic-open-key".to_string()]
+            && bot == "alpha"
+    ));
+
+    rt.upd(|s| {
+        s.actions.clear();
+        let mut messages = s.messages.clone();
+        messages[0]["action"]["payload_hash"] = json!("combined");
+        messages[0]["action"]["request"]["body"]["questions"][1]["secret_fields"] =
+            json!(["key", "region"]);
+        s.replace_messages(messages);
+    });
+    assert!(!rt.state.edits.contains_key(key0));
+    assert!(!rt.state.edits.contains_key(key1));
+    rt.upd(|s| {
+        for (field, value) in [("0", "first"), ("1-key", "fixture"), ("1-region", "test")] {
+            s.edits.insert(
+                format!("secret-q-multi-combined-{field}"),
+                TextEdit::new(value).secure(),
+            );
+        }
+    });
+    rt.tap_key("secret-submit-q-multi");
+    let Some(Action::Answer {
+        secret: None,
+        secrets: Some(items),
+        ..
+    }) = last_act(&rt)
+    else {
+        panic!("missing combined answer");
+    };
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0], "first");
+    assert_eq!(
+        serde_json::from_str::<Value>(&items[1]).unwrap(),
+        json!({"key":"fixture","region":"test"})
+    );
+    rt.upd(|s| {
+        let mut messages = s.messages.clone();
+        messages[0]["action"]["status"] = json!("answered");
+        s.replace_messages(messages);
+    });
+    assert!(
+        !rt.state
+            .edits
+            .keys()
+            .any(|key| key.starts_with("secret-q-multi-"))
     );
 }
 
@@ -890,6 +1072,7 @@ fn terminal_handoff_card_copies_opens_terminal_attaches_output_and_skips() {
             payload_hash,
             answer,
             secret: None,
+            secrets: None,
             skip: false,
             bot: None,
         }) if id == "q-term"
@@ -905,6 +1088,7 @@ fn terminal_handoff_card_copies_opens_terminal_attaches_output_and_skips() {
             payload_hash,
             answer,
             secret: None,
+            secrets: None,
             skip: false,
             bot: None,
         }) if id == "q-term"

@@ -844,19 +844,28 @@ fn failed_check_names(pull_data: &Value) -> Vec<String> {
 }
 
 fn target_bot(s: &State, pull_data: &Value) -> Option<(String, Option<String>)> {
+    let is_help = |id: &str| {
+        s.bots
+            .iter()
+            .any(|b| b["id"] == id && b["special"] == "cat")
+    };
     if let Some(tracker) = super::tracked_bot(pull_data)
         && let Some(bot_id) = tracker.str_nonempty("bot_id")
+        && !is_help(bot_id)
     {
         let thread_id = tracker.str_nonempty("thread_id").map(str::to_owned);
         return Some((bot_id.to_owned(), thread_id));
     }
-    if let Some(selected) = s.selected.as_deref().filter(|id| !id.is_empty()) {
+    if let Some(selected) = s
+        .selected
+        .as_deref()
+        .filter(|id| !id.is_empty() && !is_help(id))
+    {
         return Some((selected.to_owned(), s.thread.clone()));
     }
-    s.bots
-        .iter()
+    s.work_bots()
         .find(|bot| bot["main"] == true)
-        .or_else(|| s.bots.first())
+        .or_else(|| s.work_bots().next())
         .and_then(|bot| bot["id"].as_str())
         .filter(|id| !id.is_empty())
         .map(|id| (id.to_owned(), None))
@@ -879,8 +888,7 @@ fn target_handoff_bot(
     {
         return Some((selected.to_owned(), s.thread.clone()));
     }
-    s.bots
-        .iter()
+    s.work_bots()
         .find(|bot| bot["main"] == true && !bot["team"].is_object() && !bot["members"].is_array())
         .and_then(|bot| bot["id"].as_str())
         .filter(|id| !id.is_empty())
@@ -937,8 +945,7 @@ fn handoff_to_bot(
 /// repository never lands in a team chat; never a room.
 fn handoff_bots<'a>(s: &'a State, pull: &Pull) -> Vec<(&'a str, &'a str)> {
     let team = super::team(pull.kind) && !is_read_only_team(s, pull);
-    s.bots
-        .iter()
+    s.work_bots()
         .filter(|bot| bot["team"].is_object() == team && !bot["members"].is_array())
         .filter_map(|bot| {
             let id = bot.str_nonempty("id")?;
@@ -1820,7 +1827,7 @@ fn inline_editor(s: &State, k: &Kit, pull: &Pull, pull_data: &Value, target: &In
         .px(10.0)
         .py(8.0)
         .gap(8.0)
-        .radius(crate::theme::radius::SM)
+        .radius(crate::theme::radius::MD)
         .border(1.0, k.c.border_base)
         .child(
             text(format!("{}:{} ({side_label})", target.path, target.line))
@@ -2095,13 +2102,12 @@ fn files_tab(s: &State, k: &Kit, pull: &Pull, pull_data: &Value, private: bool) 
             .py(4.0)
             .gap(8.0)
             .center_y()
-            .radius(crate::theme::radius::SM)
             .role("button")
             .label(display_path.clone())
             .expanded(expanded)
             .focusable(true)
             .hover(crate::theme::hover_fill(k))
-            .focus_halo(k, crate::theme::radius::SM)
+            .focus_halo(k, crate::theme::radius::MD)
             .child(disclosure_chevron(k, expanded))
             .child(
                 text(display_path)
@@ -2289,7 +2295,7 @@ fn checks_tab(_s: &State, k: &Kit, _pull: &Pull, pull_data: &Value) -> El {
             .py(4.0)
             .gap(8.0)
             .center_y()
-            .radius(crate::theme::radius::XS)
+            .radius(crate::theme::radius::MD)
             .child(rune::icon(glyph, 14.0).color(color))
             .child(
                 text(name.to_owned())
@@ -2308,7 +2314,7 @@ fn checks_tab(_s: &State, k: &Kit, _pull: &Pull, pull_data: &Value) -> El {
                 .focusable(true)
                 .cursor(rune::Cursor::Pointer)
                 .hover(crate::theme::hover_fill(k))
-                .focus_halo(k, crate::theme::radius::XS)
+                .focus_halo(k, crate::theme::radius::MD)
                 .child(rune::icon(&icons::HYPERLINK, 13.0).color(k.c.text_accent))
                 .on_press(move |s: &mut State| s.dispatch(Action::OpenUrl(url.clone())));
         }
@@ -2456,7 +2462,9 @@ mod tests {
     #[test]
     fn a_pr_goes_to_a_bot_of_its_own_widget_never_a_room() {
         let s = State {
+            selected: Some("help".into()),
             bots: vec![
+                json!({"id": "help", "special": "cat"}),
                 json!({"id": "own", "name": "Own"}),
                 json!({"id": "room", "name": "Room", "members": []}),
                 json!({"id": "staff", "name": "Staff", "team": {"role": "admin"}}),
@@ -2471,6 +2479,7 @@ mod tests {
             [("own", "Own"), ("nameless", "nameless")]
         );
         assert_eq!(handoff_bots(&s, &team), [("staff", "Staff")]);
+        assert_eq!(target_bot(&s, &Value::Null), Some(("own".into(), None)));
     }
 
     #[test]

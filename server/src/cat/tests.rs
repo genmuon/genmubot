@@ -82,7 +82,7 @@ async fn the_cat_finds_what_a_question_is_about() {
     for (language, topic, heading, detail) in [
         ("zh", "定时任务", "定时任务（按时自动做事）", "失败自动保护"),
         ("zh", "Bot不回复怎么办", "常见问题与排障速查", "额度用完"),
-        ("zh", "怎么隐藏小猫", "关于小猫自己", "叫回来"),
+        ("zh", "如何找到小猫", "关于小猫自己", "「问小猫」"),
         ("zh", "怎么换语言", "设置、外观、数据与更新", "语言"),
         (
             "zh",
@@ -95,15 +95,16 @@ async fn the_cat_finds_what_a_question_is_about() {
         ("zh-Hant", "遠端螢幕", "远程屏幕", "由我接管"),
         ("en", "remote screen", "远程屏幕", "Take control"),
         ("en", "developer mode", "开发者模式", "GitHub"),
-        ("zh", "群聊", "协作", "「对话记录」"),
-        ("en", "group chat", "协作", "@"),
+        ("zh", "以前的群聊", "协作", "「对话记录」"),
+        ("zh", "指挥官", "协作", "「确认开工」"),
+        ("en", "group chat", "协作", "「Chat history」"),
         (
             "en",
             "Create collaboration",
             "协作",
             "「Create collaboration」",
         ),
-        ("zh", "协作列表", "协作", "进入协作页面"),
+        ("zh", "协作列表", "协作", "直接打开对话"),
         ("zh", "创建协作", "协作", "「协作列表」"),
         ("en", "Collaborations", "协作", "「Chat history」"),
         (
@@ -356,30 +357,25 @@ fn every_control_the_guide_names_is_on_screen_in_every_language() {
     );
 }
 #[tokio::test]
-async fn the_first_look_finds_the_cat_saying_what_can_be_done() {
+async fn help_is_created_and_greets_once_only_when_requested() {
     let (a, _d) = fixture();
-    // Until the app says its language, a greeting could be in the wrong one.
-    welcome(&a).await.unwrap();
-    assert!(id(&a.db.lock().unwrap()).unwrap().is_none());
     settings::set_language(&a.db.lock().unwrap(), "ja").unwrap();
     let Json(listed) = bot_workbench::list(State(a.clone())).await.unwrap();
-    let cat = listed["bots"]
+    assert!(listed["bots"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|bot| bot["special"] == "cat")
-        .unwrap()
-        .clone();
-    assert_eq!(cat["name"], "ネコ");
-    assert_eq!(cat["unread"], true);
-    let id = cat["id"].as_str().unwrap().to_owned();
+        .all(|bot| bot["special"] != "cat"));
+    assert!(id(&a.db.lock().unwrap()).unwrap().is_none());
+    let (first, again) = tokio::join!(claimed(&a), claimed(&a));
+    assert_eq!(first["id"], again["id"]);
+    let id = first["id"].as_str().unwrap().to_owned();
     assert_eq!(
         bot_config::main_bot(&a.db.lock().unwrap())
             .unwrap()
             .as_deref(),
         Some("m")
     );
-    welcome(&a).await.unwrap();
     let everything = serde_json::from_value(json!({})).unwrap();
     let Json(chat) = bot_workbench::chat(State(a.clone()), Path(id), Query(everything))
         .await
@@ -394,15 +390,20 @@ async fn the_first_look_finds_the_cat_saying_what_can_be_done() {
     assert!(said.len() == 1 && said[0].contains("「新規」"), "{said:?}");
 }
 #[tokio::test]
-async fn nobody_is_greeted_before_there_is_a_main_bot() {
+async fn help_opened_before_the_first_bot_does_not_become_the_main_bot() {
     let c = Connection::open_in_memory().unwrap();
     init_db(&c).unwrap();
     settings::set_language(&c, "en").unwrap();
     let d = tempfile::tempdir().unwrap();
     let mut a = app(c);
     a.workspace_root = Arc::new(d.path().join("bot-workspaces"));
-    welcome(&a).await.unwrap();
-    assert!(id(&a.db.lock().unwrap()).unwrap().is_none());
+    a.catalog_override = Some(test_catalog(&["codex"]));
+    let cat = claimed(&a).await;
+    assert_eq!(cat["special"], "cat");
+    assert_eq!(cat["main"], false);
+    assert!(bot_config::main_bot(&a.db.lock().unwrap())
+        .unwrap()
+        .is_none());
 }
 #[tokio::test]
 async fn the_manual_comes_once_a_session_and_only_to_the_cat() {

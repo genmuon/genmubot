@@ -644,7 +644,7 @@ impl MoreMenuFlags {
 pub(super) fn more_menu_flags(s: &State, bot: Option<&Value>, narrow: bool) -> MoreMenuFlags {
     let room = bot.is_some_and(|b| b["members"].is_array());
     MoreMenuFlags {
-        managing: !s.chat_only(),
+        managing: !s.chat_only() && bot.is_none_or(|b| b["special"] != "cat"),
         new_thread: can_start_thread(s, bot),
         closing: !room && thread_closable(s, bot),
         readiness: has_readiness_sheet(s, bot, narrow),

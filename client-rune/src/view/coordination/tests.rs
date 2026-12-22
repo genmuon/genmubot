@@ -84,6 +84,18 @@ fn opening_from_the_collaboration_list_keeps_whole_lanes_in_view() {
                 .rect
         };
         let [left, _, w, _] = rect("coord-board");
+        if width > 760.
+            && let Some(shelf) = elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some("island-shelf"))
+        {
+            let shelf_right = shelf.rect[0] + shelf.rect[2];
+            let [title_x, ..] = rect("coord-title");
+            assert!(
+                title_x >= shelf_right + 8. && left >= shelf_right + 8.,
+                "{width}pt overlapped bookmark rail: shelf_right={shelf_right}, title_x={title_x}, board_left={left}"
+            );
+        }
         let mut count = 0;
         for i in 0..LANES.len() {
             let [x, _, lane_w, _] = rect(&format!("coord-lane-{i}"));
@@ -97,6 +109,36 @@ fn opening_from_the_collaboration_list_keeps_whole_lanes_in_view() {
         }
         assert_eq!(count, visible, "{width}pt");
     }
+
+    // Narrow viewports must dynamically re-scroll horizontally when the active lane advances.
+    let mut rt = open((390., 844.), "running");
+    rt.update(|s, _| {
+        let room = s.bots.last_mut().unwrap();
+        room["unread"] = json!(true);
+        room["coordination"]["phase"] = json!("review");
+        for t in room["coordination"]["tasks"].as_array_mut().unwrap() {
+            t["status"] = json!("completed");
+        }
+    });
+    settle(&mut rt);
+    let elements = rt.elements();
+    let board_rect = elements
+        .iter()
+        .find(|e| e.key.as_deref() == Some("coord-board"))
+        .unwrap()
+        .rect;
+    let lane3_rect = elements
+        .iter()
+        .find(|e| e.key.as_deref() == Some("coord-lane-3"))
+        .unwrap()
+        .rect;
+    assert!(
+        lane3_rect[0] >= board_rect[0] - 1.
+            && lane3_rect[0] + lane3_rect[2] <= board_rect[0] + board_rect[2] + 1.,
+        "review phase must bring lane 3 into view on 390pt: board={board_rect:?}, lane3={lane3_rect:?}"
+    );
+    press(&mut rt, "coord-approve");
+    assert_eq!(rt.state.bots.last().unwrap()["unread"], false);
 }
 
 #[test]
