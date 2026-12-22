@@ -296,9 +296,12 @@ pub(super) fn open_changes_turn(s: &mut State, task: &str, tx: &mut rune::Tx) {
     tx.scroll_key_to(key, 0.0);
 }
 
+/// A list's task, its steps and, in a group, the Bot whose it is.
+type Progress<'a> = (&'a str, std::borrow::Cow<'a, [Step]>, Option<&'a str>);
+
 /// The list the Bot is working through, else the last one this chat shows finished. A group has
-/// one for each busy Bot, and says whose each is.
-fn progress(s: &State) -> Vec<(&str, std::borrow::Cow<'_, [Step]>, Option<&str>)> {
+/// one for each busy Bot.
+fn progress(s: &State) -> Vec<Progress<'_>> {
     let room = s.is_room_selected();
     let mut seen = HashSet::new();
     let mut lists: Vec<_> = s
