@@ -231,7 +231,7 @@ pub(crate) fn cached_count(s: &State) -> usize {
     s.intros.read.len()
 }
 
-pub(super) fn peek(s: &State, k: &Kit) -> Option<El> {
+pub(super) fn peek(s: &State, k: &Kit, height: f32) -> Option<El> {
     if s.panel.is_some() || !s.ready {
         return None;
     }
@@ -257,6 +257,9 @@ pub(super) fn peek(s: &State, k: &Kit) -> Option<El> {
     {
         return None;
     }
+    const HEADER: f32 = 28.;
+    const PADDING: f32 = 8.;
+    const GAP: f32 = 2.;
     let jump = id.to_owned();
     let header = row()
         .key(format!("bot-intro-header-{id}"))
@@ -267,7 +270,7 @@ pub(super) fn peek(s: &State, k: &Kit) -> Option<El> {
         .hover(crate::theme::hover_fill(k))
         .cursor(rune::Cursor::Pointer)
         .w_full()
-        .min_h(28.0)
+        .min_h(HEADER)
         .px(6.0)
         .gap(8.0)
         .center_y()
@@ -286,13 +289,17 @@ pub(super) fn peek(s: &State, k: &Kit) -> Option<El> {
             super::sidebar::reveal_chat(s);
             s.select_bot(jump.clone());
         });
+    // The anchor fits physical window edges. Also constrain the card in the
+    // scaled canvas, leaving the Bot name visible when the body scrolls.
+    let max_height = (height - 16.).max(1.);
     let mut card = col()
         .w(288.)
+        .max_h(max_height)
         .min_w(0.)
         .min_h(0.)
         .shrink()
-        .padding(8.)
-        .gap(2.)
+        .padding(PADDING)
+        .gap(GAP)
         .child(header);
     if let Some(cached) = cached {
         let mut body = col()
@@ -301,6 +308,7 @@ pub(super) fn peek(s: &State, k: &Kit) -> Option<El> {
             .min_w(0.)
             .min_h(0.)
             .shrink()
+            .max_h((max_height - 2. * PADDING - HEADER - GAP).max(1.))
             .scroll(rune::ScrollSpec {
                 stick_bottom: false,
             })

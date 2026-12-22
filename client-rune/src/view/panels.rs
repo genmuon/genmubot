@@ -160,7 +160,7 @@ pub(super) fn overlays(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
             .into_iter()
             .chain(
                 (!super::island_dock::detached(s, super::island_dock::BOT))
-                    .then(|| super::bot_intro::peek(s, k))
+                    .then(|| super::bot_intro::peek(s, k, view[1]))
                     .flatten(),
             )
             .chain(

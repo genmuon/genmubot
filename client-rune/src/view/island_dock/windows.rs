@@ -1130,7 +1130,9 @@ fn view(s: &State, cx: &mut rune::Cx<State>) -> El {
     if id == BOT {
         canvas = canvas
             .child(super::super::sidebar(s, &k, false, size[0]))
-            .children(super::super::bot_intro::peek(s, &k).map(|p| p.anchored_in("bot-panel")));
+            .children(
+                super::super::bot_intro::peek(s, &k, size[1]).map(|p| p.anchored_in("bot-panel")),
+            );
         if s.bot_carried.is_some() {
             canvas = canvas.children(
                 super::super::mail::drag_chip(s, &k, size[0].min(220.))
@@ -2135,6 +2137,19 @@ mod tests {
                         "{zoom}% {key} {bounds:?}"
                     );
                 }
+                let (x, y) = w.find("bot-intro-body-fixture-work").unwrap();
+                w.pointer_move(x, y);
+                w.frame(0.);
+                w.wheel(x, y, -400.);
+                w.frame(0.);
+                w.settle_all();
+                w.frame(0.);
+                let ([_, y, _, h], _) = w.presented("bot-intro-work-2").unwrap();
+                let ([_, top, _, height], _) = w.presented("bot-intro-body-fixture-work").unwrap();
+                assert!(
+                    y >= top && y + h <= top + height + 0.5,
+                    "{zoom}% last row {y} + {h}, body {top} + {height}"
+                );
             })
             .unwrap();
             rt.frame(0.0);

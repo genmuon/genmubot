@@ -2180,7 +2180,7 @@ fn an_intro_can_refresh_in_place_but_cannot_follow_a_team_scope_change() {
             Ok(json!({"intro":"来自旧主对话"}))
         ));
     });
-    assert!(super::bot_intro::peek(&rt.state, &crate::theme::kit(false)).is_none());
+    assert!(super::bot_intro::peek(&rt.state, &crate::theme::kit(false), 800.).is_none());
     settle_rt(&mut rt);
     assert!(!rt.shows("整理多语言术语。") && !rt.shows("来自旧主对话"));
     assert!(!rt.shows("核对术语表") && rt.no("bot-intro-recent"));
