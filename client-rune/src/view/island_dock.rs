@@ -511,7 +511,7 @@ pub(super) fn panels(s: &State, k: &Kit, narrow: bool, phone_size: [f32; 2]) -> 
                 cell
             };
             let cell = cell.children(return_origin(s, id, false));
-            lane = lane.child(gesture::lift(s, id, cell));
+            lane = lane.child(gesture::lift(s, id, false, cell));
         }
         dock = dock.child(lane);
     }
@@ -2108,6 +2108,7 @@ pub(super) fn bookmark_button(s: &State, k: &Kit, key: El, id: &str) -> El {
         frame().child(gesture::lift(
             s,
             id,
+            true,
             tab.scale(1.06)
                 .rotate(-2f32.to_radians())
                 .shadow(10.0, 24.0, Color::BLACK.alpha(0.2)),

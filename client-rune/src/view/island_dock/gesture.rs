@@ -7,6 +7,8 @@ const NEEDS_BESIDE: f32 = 600.0;
 
 pub(super) struct Carry {
     id: String,
+    /// A saved bookmark or a stack is no pane of its own: it moves alone and stays on the rail.
+    stays: bool,
     preview: Option<windows::Preview>,
     pub(super) moved: bool,
     /// Where a shelf sort would put it: a 2pt accent line between two keys.
@@ -219,6 +221,8 @@ fn bind_source(
                 drag.set_data_xy([drag.start_x, drag.w]);
                 s.island_dock.carry = Some(Carry {
                     id: id.clone(),
+                    stays: glance::link(s, &id).is_some()
+                        || shelf && glance::group(s, &id).is_some(),
                     preview: None,
                     moved: false,
                     sort: None,
@@ -257,9 +261,7 @@ fn bind_source(
                 // A lifted bookmark leaves the row whose hover would have closed this.
                 glance::escape(s);
             }
-            // A saved bookmark or a stack is no pane of its own: it stays on the rail.
-            let stays = glance::link(s, &id).is_some() || shelf && glance::group(s, &id).is_some();
-            let can_detach = moved && !stays && windows::allowed(s, &id);
+            let can_detach = moved && !carry.stays && windows::allowed(s, &id);
             // A maximized window may fill the display. Accept the last few
             // points at the edge too, without previewing a conflicting dock drop.
             let [x, y] = drag.window_point();
@@ -287,7 +289,8 @@ fn bind_source(
                         Some([x, if after { y + h + 2.0 } else { y - 4.0 }, w, 2.0])
                     });
             // Measure once for both the drop target and the initial grab offset.
-            let lanes = if moved && !on_rail && !stays && (!detach || carry.preview.is_none()) {
+            let lanes = if moved && !on_rail && !carry.stays && (!detach || carry.preview.is_none())
+            {
                 positioned(s, &columns(s))
             } else {
                 Vec::new()
@@ -300,7 +303,7 @@ fn bind_source(
             // same drop on release. An open pane can cross the edge ahead of its pointer.
             let detach =
                 detach || (pane.is_none() && preview_point.is_some() && at_edge(28.0 * zoom));
-            let over = if moved && !on_rail && !detach && !stays {
+            let over = if moved && !on_rail && !detach && !carry.stays {
                 target(s, &carry, [x / zoom, y / zoom], &lanes)
             } else {
                 None
@@ -400,8 +403,9 @@ fn bind_source(
 }
 
 /// While carried, the piece rides on the pointer above everything else.
-pub(super) fn lift(s: &State, id: &str, element: El) -> El {
-    let Some(carry) = s.island_dock.carry.as_ref().filter(|carry| carry.id == id) else {
+pub(super) fn lift(s: &State, id: &str, shelf: bool, element: El) -> El {
+    let carry = s.island_dock.carry.as_ref();
+    let Some(carry) = carry.filter(|carry| carry.id == id && (shelf || !carry.stays)) else {
         return element;
     };
     // Bind once on press. Keep pointer capture on the original header even

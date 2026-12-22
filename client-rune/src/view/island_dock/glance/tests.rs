@@ -1398,17 +1398,26 @@ fn a_stack_offers_and_follows_only_what_applies_to_all_of_it() {
         assert!(rt.find("glance-chooser").is_some() && current(&rt.state).is_none());
     }
 
-    let (x, y) = rt.find(PULLS).unwrap();
-    rt.pointer_down(x, y);
-    for at in [900., 1179.] {
-        rt.pointer_move(at, 400.);
-        rt.frame(0.);
-        assert!(rt.find("dock-drop-indicator").is_none(), "{at}");
-        assert!(rt.shared_window_keys().is_empty(), "{at}");
+    // Closed, then open: the pane of its first member stays in place.
+    for open in [false, true] {
+        if open {
+            rt.update(|s, _| show(s, GH));
+            settle(&mut rt);
+        }
+        let pane = rt.presented("island-pane-fixture-github");
+        let (x, y) = rt.find(PULLS).unwrap();
+        rt.pointer_down(x, y);
+        for at in [900., 1179.] {
+            rt.pointer_move(at, 400.);
+            rt.frame(0.);
+            assert!(rt.find("dock-drop-indicator").is_none(), "{open} {at}");
+            assert!(rt.shared_window_keys().is_empty(), "{open} {at}");
+            assert_eq!(rt.presented("island-pane-fixture-github"), pane, "{at}");
+        }
+        rt.pointer_up(1179., 400.);
+        settle(&mut rt);
+        assert_eq!(columns(&rt.state).concat().contains(&GH), open);
     }
-    rt.pointer_up(1179., 400.);
-    settle(&mut rt);
-    assert!(!is_shown(&rt.state, GH));
 
     // A phone's preview of one member keeps that member's menu.
     let mut rt = screen(fixtures::shelf_glance, 390., 844.);
