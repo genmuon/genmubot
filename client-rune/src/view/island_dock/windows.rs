@@ -3360,8 +3360,9 @@ mod tests {
         };
         let end = |x: i32, w: u32| x + w as i32;
         // More room on the right, more on the left, and none beside a maximized window.
-        for (x, w) in [(-1420, 900), (-920, 900), (left, width)] {
+        for (x, w, zoom) in [(-1420, 900, 80.), (-920, 900, 100.), (left, width, 100.)] {
             let mut s = state();
+            s.ui_size = zoom;
             let mut placed: Vec<Frame> = Vec::new();
             for n in 0..8 {
                 let id = format!("widget-{n}");
@@ -3372,7 +3373,8 @@ mod tests {
                 assert!(fy >= top && end(fy, f.size.1) <= end(top, height));
                 if n < 5 {
                     assert!(w == width || fx >= end(x, w) || end(fx, f.size.0) <= x);
-                    assert!(placed.iter().all(|p| fy >= p.position.1 + 36));
+                    // Folded, a widget is this high at any zoom.
+                    assert!(placed.iter().all(|p| fy >= p.position.1 + ISLAND as i32));
                 }
                 assert!(placed.iter().all(|p| p.position != f.position));
                 placed.push(f);

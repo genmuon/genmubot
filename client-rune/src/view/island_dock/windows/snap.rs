@@ -400,7 +400,8 @@ pub(super) fn fit_beside(s: &mut State, id: &str, main: Option<WindowPlacement>)
     };
     let pixel = |n: f32| (f64::from(n) * main.scale).round() as i32;
     let end = |position: (i32, i32), size: (u32, u32)| position.0 + size.0 as i32;
-    let step = pixel(ISLAND * crate::theme::zoom(s));
+    // Titles follow the zoom, folded widgets do not.
+    let step = pixel(ISLAND * crate::theme::zoom(s).max(1.));
     let (left, top) = main.content_position;
     let right = end(main.content_position, main.content_size);
     // Equal room goes to the left. The chat is on the right.
