@@ -1961,6 +1961,8 @@ pub(super) fn rail_key(
             if inside {
                 glance::rest(s, &hover);
                 s.island_dock.flyout = Some(hover.clone());
+                // A name opens in full, also where the edge of the rail cut its bookmark off.
+                tx.scroll_into_view(format!("{hover}/face/caption/title"));
             } else if s.island_dock.flyout.as_ref() == Some(&hover) {
                 s.island_dock.flyout = None;
             }
@@ -2144,7 +2146,9 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
     let footer_height = (shortcuts.len() + 1) as f32 * STEP + 5.0 + 4.0;
     let natural_height = visible.len() as f32 * STEP + 4.0 + footer_height;
     let scrolling = !narrow && natural_height > height;
-    let scroll_all = scrolling && height < footer_height + 4.0 + STEP;
+    // Half a bookmark at the edge shows that there are more.
+    let rows = ((height - footer_height - 4.0) / STEP - 0.5).floor() + 0.5;
+    let scroll_all = scrolling && rows < 1.0;
     let mut list = if narrow {
         row().gap(4.0)
     } else {
@@ -2383,7 +2387,6 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
         list = list.children(footer.take());
         height.max(STEP)
     } else if scrolling {
-        let rows = ((height - footer_height - 4.0) / STEP).floor();
         rows * STEP + 4.0 + footer_height
     } else {
         natural_height
@@ -2419,7 +2422,11 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
         };
         // Keep the scrollbar's entire hit strip beyond the clickable row.
         use rune_kit::ScrollBar;
-        let bar = super::parts::bare_style(k).scroll_only();
+        let mut bar = super::parts::bare_style(k).scroll_only();
+        if expanded_tab(s).is_some() {
+            // Past an open name it would lie over the chat.
+            bar = bar.thumb(Color::TRANSPARENT);
+        }
         list = list
             .self_start()
             .pr(slack + bar.strip())
@@ -2428,6 +2435,10 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
             .scroll(ScrollSpec {
                 stick_bottom: false,
             })
+            .scroll_edge_fade(12.0)
+            // Room for the focus ring, but no more than a row has around its name: revealing
+            // the name must not bring the next bookmark under the pointer.
+            .scroll_margin((STEP - font(k, 12.0, 500.0).line_height) / 2.0)
             .scroll_bar_styled(bar);
     }
     col()
@@ -4639,6 +4650,83 @@ mod tests {
             rt.settle_all();
             rt.frame(0.);
             assert_eq!(positions(&rt), pinned);
+        }
+    }
+
+    #[test]
+    fn a_crowded_rail_shows_that_it_scrolls_and_opens_every_name_in_full() {
+        // The bookmark at a height of the window, and where it starts.
+        let at = |rt: &Runtime<State>, y: f32| {
+            rt.elements()
+                .into_iter()
+                .filter_map(|e| Some((e.key?, e.rect[1])))
+                .find(|(key, row)| {
+                    key.starts_with("island-bookmark-") && (*row..row + STEP).contains(&y)
+                })
+                .unwrap()
+        };
+        for (text, zoom) in [(14.0, 100.0), (18.0, 80.0)] {
+            let mut s = workbench();
+            (s.font_size, s.ui_size) = (text, zoom);
+            s.islands
+                .extend((0..36).map(|i| json!({"id":format!("extra-{i}"),"name":"Extra"})));
+            let mut rt = Runtime::new(
+                s,
+                |s, cx| {
+                    let k = crate::theme::with_system(s, cx.system_dark());
+                    col().child(shelf(s, &k, false, 500.0))
+                },
+                (640.0, 520.0),
+                Env::new(false, 1.0),
+            );
+            rt.set_full_keyboard_access(true);
+            rt.frame(0.0);
+            let [left, top, _, height] = rt.presented("island-bookmarks").unwrap().0;
+            let bottom = top + height;
+            let (_, row) = at(&rt, bottom);
+            assert_eq!(bottom - row, STEP / 2.0, "half a bookmark shows");
+            assert!(
+                rt.instances
+                    .iter()
+                    .any(|i| i.rect[1] > row && i.rect[1] < bottom && i.fade != [0; 4]),
+                "and fades out"
+            );
+            // The second round meets a bookmark cut off at the top.
+            for y in [bottom - 0.5, top + 0.5] {
+                let (key, _) = at(&rt, y);
+                dwell(&mut rt, left + 18.0, y);
+                rt.frame(0.1);
+                let [x, _, width, _] = rt.presented(key.as_str()).unwrap().0;
+                assert!(
+                    rt.instances.iter().all(|i| i.rect[0] < x + width),
+                    "the scroll bar lies over the chat"
+                );
+                rt.settle_all();
+                rt.frame(1.0);
+                assert_eq!(rt.state.island_dock.flyout.as_ref(), Some(&key));
+                let (now, row) = at(&rt, y);
+                assert_eq!(now, key, "the pointer stays on it");
+                assert!(
+                    row > top - 0.5 && row + STEP < bottom + 0.5,
+                    "{key} is cut off at {row}, between {top} and {bottom}"
+                );
+            }
+            if text > 14.0 {
+                continue;
+            }
+            for _ in 0..15 {
+                rt.key(rune::KeyEvent {
+                    key: rune::Key::Tab,
+                    mods: rune::Mods::default(),
+                });
+                rt.frame(0.0);
+                let button = rt.elements().into_iter().find(|e| e.focused).unwrap();
+                assert!(
+                    button.rect[1] + STEP + 5.0 <= bottom,
+                    "no room for the ring of {:?}",
+                    button.key
+                );
+            }
         }
     }
 
