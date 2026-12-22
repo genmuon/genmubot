@@ -2487,6 +2487,57 @@ fn the_sidebar_shows_its_tab_again_after_a_visit_to_a_chat_without_it() {
     }
 }
 
+/// The chosen tab can come into being while Overview, shown until then, is in use. What was begun
+/// there ends there, and the toolbar still leads to the tab at once.
+#[test]
+fn a_tab_that_comes_into_being_waits_for_what_was_begun_on_overview() {
+    use crate::model::ChatSideTab;
+    for (tab, body, key) in [
+        (
+            ChatSideTab::Context,
+            "chat-side-context",
+            conversation::CONTEXT_MENU,
+        ),
+        (
+            ChatSideTab::Browser,
+            "chat-side-browser-scroll",
+            "chat-virtual-browser-pill",
+        ),
+    ] {
+        for (begin, begun) in [
+            (conversation::THREAD_MENU, "thread-main"),
+            ("bot-name-edit", "bot-name-input"),
+            ("bot-avatar-edit", "bot-avatar-dialog"),
+        ] {
+            let mut rt = open_rt((1280., 860.), |s| {
+                s.threads = vec![json!({"id": "saved", "title": "本周计划"})];
+                s.chat_side = true;
+                s.chat_side_tab = tab;
+            });
+            rt.on_key = Some(window_key);
+            rt.tap_key(begin);
+            let width = rect(&rt, "chat-side")[2];
+            rt.upd(|s| {
+                s.virtual_browser = Some(json!({"active": true, "url": "https://example.com"}));
+                s.put(
+                    dev_context_path("alpha", None),
+                    json!({"context": {"used_tokens": 60_000, "max_tokens": 200_000}}),
+                );
+            });
+            settle_rt(&mut rt);
+            assert!(rt.has(begun) && rt.no(body), "{begin}");
+            assert_eq!(rect(&rt, "chat-side")[2], width, "{begin}");
+            if begin == "bot-name-edit" {
+                rt.tap_key(key);
+            } else {
+                key_press(&mut rt, Key::Escape);
+            }
+            settle_rt(&mut rt);
+            assert!(rt.no(begun) && rt.has(body), "{begin}");
+        }
+    }
+}
+
 #[test]
 fn sidebar_escape_steps_back_from_settings_page_and_dismisses_floating_overlay() {
     let mut wide = open_rt((1180.0, 800.0), |s| {

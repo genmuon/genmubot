@@ -43,11 +43,10 @@ fn width_bounds(s: &State) -> (f32, f32) {
 
 fn is_wide_tab(s: &State) -> bool {
     use crate::model::ChatSideTab;
-    match s.chat_side_tab {
-        ChatSideTab::Terminal => can_show_terminal(s),
-        ChatSideTab::Browser => s.virtual_browser_active(),
-        ChatSideTab::Overview | ChatSideTab::Context | ChatSideTab::Changes => false,
-    }
+    matches!(
+        s.chat_side_tab,
+        ChatSideTab::Terminal | ChatSideTab::Browser
+    ) && shown_tab(s) == s.chat_side_tab
 }
 
 pub(super) fn width(s: &State) -> f32 {
@@ -158,6 +157,13 @@ pub(super) fn fits_beside_chat(window: f32, dock: f32, side: f32) -> bool {
 /// The tab in sight: the one chosen last or, where the open chat does not have it, Overview.
 fn shown_tab(s: &State) -> crate::model::ChatSideTab {
     use crate::model::ChatSideTab;
+    // The chosen one can come into being while Overview is in use, as Context does with the first
+    // figures. It waits for what was begun there.
+    if s.panel.as_deref() == Some(super::conversation::THREAD_MENU)
+        || super::bot_details::edits_on_overview(s)
+    {
+        return ChatSideTab::Overview;
+    }
     let has = match s.chat_side_tab {
         ChatSideTab::Overview => true,
         ChatSideTab::Context => super::conversation::context_meter(s, selected_bot(s)).is_some(),
@@ -172,9 +178,13 @@ fn shown_tab(s: &State) -> crate::model::ChatSideTab {
     }
 }
 
+pub(super) fn shows(s: &State, tab: crate::model::ChatSideTab) -> bool {
+    s.chat_side && shown_tab(s) == tab
+}
+
 /// Overview is in sight, whose picker names the conversation and counts what waits in the others.
 pub(super) fn on_overview(s: &State) -> bool {
-    s.chat_side && shown_tab(s) == crate::model::ChatSideTab::Overview
+    shows(s, crate::model::ChatSideTab::Overview)
 }
 
 /// Opens on the tab in sight. The one chosen last stays chosen, for the chats that have it.

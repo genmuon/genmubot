@@ -538,7 +538,7 @@ pub(super) fn dev_context_pills(
         };
         let used = genmubot_client_core::i18n::t("上下文已用 {0}", &[&meter.label()]);
         let share = meter.pct.map_or(0.0, |pct| pct as f32 / 100.0);
-        let expanded = s.chat_side && s.chat_side_tab == crate::model::ChatSideTab::Context;
+        let expanded = super::chat_side::shows(s, crate::model::ChatSideTab::Context);
         let mut chip = capsule_chip(k, CONTEXT_MENU, Some(used.clone()))
             // The open tab says it all, and the tooltip would cover its title.
             .help(if expanded {
@@ -548,7 +548,7 @@ pub(super) fn dev_context_pills(
             })
             .expanded(expanded)
             .on_press(|s: &mut State| {
-                if s.chat_side && s.chat_side_tab == crate::model::ChatSideTab::Context {
+                if super::chat_side::shows(s, crate::model::ChatSideTab::Context) {
                     super::chat_side::close(s);
                 } else {
                     super::chat_side::open_tab(s, crate::model::ChatSideTab::Context);

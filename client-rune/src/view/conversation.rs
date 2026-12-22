@@ -118,7 +118,7 @@ fn virtual_browser_pill(s: &State, k: &Kit, bot_id: &str, narrow: bool) -> Optio
         },
     )
     .fill;
-    let open = !narrow && s.chat_side && s.chat_side_tab == crate::model::ChatSideTab::Browser;
+    let open = !narrow && super::chat_side::shows(s, crate::model::ChatSideTab::Browser);
     let bot_id = bot_id.to_owned();
     let mut pill = row()
         .key("chat-virtual-browser-pill")
@@ -169,7 +169,7 @@ fn virtual_browser_pill(s: &State, k: &Kit, bot_id: &str, narrow: bool) -> Optio
             let target =
                 super::chat_side::virtual_browser_bot_id(s).unwrap_or_else(|| bot_id.clone());
             super::panels::screen::open_virtual_browser_page(s, &target);
-        } else if s.chat_side && s.chat_side_tab == crate::model::ChatSideTab::Browser {
+        } else if super::chat_side::shows(s, crate::model::ChatSideTab::Browser) {
             super::chat_side::toggle(s);
         } else {
             super::chat_side::open_tab(s, crate::model::ChatSideTab::Browser);

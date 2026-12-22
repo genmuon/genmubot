@@ -299,6 +299,14 @@ fn reset_page(s: &mut State) {
     s.bot_details.next_poll = None;
     s.bot_details.library = Default::default();
 }
+
+/// The name or the face is being changed beside the chat, not in the settings card.
+pub(super) fn edits_on_overview(s: &State) -> bool {
+    (s.bot_details.renaming || s.bot_details.avatar_editing)
+        && s.panel.as_deref() != Some("bot-settings")
+        && s.bot_details.bot == s.selected
+}
+
 pub(super) fn leave_overview(s: &mut State) {
     if !super::island_dock::narrow(s)
         && s.panel.as_deref() != Some("bot-settings")
