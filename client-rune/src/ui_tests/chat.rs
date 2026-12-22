@@ -765,6 +765,11 @@ fn type_on(rt: &mut Runtime<State>, words: &str) {
     settle_rt(rt);
 }
 
+fn focused(rt: &Runtime<State>) -> Option<String> {
+    let focused = rt.elements().into_iter().find(|e| e.focused)?;
+    focused.key
+}
+
 #[test]
 fn a_press_on_a_bookmark_or_a_key_leaves_the_keyboard_in_the_message_box() {
     let mut rt = half_typed((1280.0, 860.0));
@@ -781,6 +786,48 @@ fn a_press_on_a_bookmark_or_a_key_leaves_the_keyboard_in_the_message_box() {
     assert!(rt.state.chat_side);
     assert_eq!(rt.state.composer.text, "one two three four ");
     assert_eq!(rt.state.selected, bot);
+}
+
+#[test]
+fn a_menu_opened_while_typing_takes_the_keys_and_then_gives_the_keyboard_back() {
+    for (size, opener, rows) in [
+        ((1280.0, 860.0), conversation::MORE_MENU, true),
+        ((390.0, 844.0), conversation::MORE_MENU, true),
+        ((1280.0, 860.0), "composer-model", false),
+        ((1280.0, 860.0), "composer-plus", true),
+        ((1280.0, 860.0), "island-add", false),
+        ((1280.0, 860.0), "island-bookmark-fixture-mail", true),
+    ] {
+        let mut rt = half_typed(size);
+        if opener.starts_with("island-bookmark-") {
+            right_click(&mut rt, opener);
+            settle_rt(&mut rt);
+        } else {
+            rt.tap_key(opener);
+        }
+        let first = focused(&rt);
+        type_on(&mut rt, "z");
+        assert_eq!(rt.state.composer.text, "one ", "{opener}");
+        if rows {
+            key_press(&mut rt, Key::Down);
+            assert_ne!(focused(&rt), first, "{opener}");
+        }
+        key_press(&mut rt, Key::Escape);
+        settle_rt(&mut rt);
+        type_on(&mut rt, "two ");
+        assert_eq!(rt.state.composer.text, "one two ", "{opener}");
+        assert!(rt.state.panel.is_none(), "{opener}");
+        // Opened with the keyboard, the same menu goes back to its own key.
+        if opener == conversation::MORE_MENU {
+            rt.update(|_, tx| tx.focus(opener, true));
+            rt.frame(0.0);
+            type_on(&mut rt, " ");
+            assert_eq!(rt.panel(), Some(opener));
+            key_press(&mut rt, Key::Escape);
+            settle_rt(&mut rt);
+            assert_eq!(focused(&rt).as_deref(), Some(opener));
+        }
+    }
 }
 
 #[test]

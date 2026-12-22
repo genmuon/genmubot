@@ -2509,6 +2509,9 @@ fn menu_layer(
     narrow: bool,
 ) -> Option<El> {
     let reduced = cx.is_reduced_motion();
+    // An open menu holds the keyboard, so only the first view of it can tell.
+    let typing = popout::owns_menu(s, None)
+        && (s.menu_over_draft.take() || conversation::typing(s, quota::PHONE));
     let nav = s.hooks.navigation();
     let ext_menu = crate::hooks::ExtensionMenuKind::ALL
         .into_iter()
@@ -2640,7 +2643,8 @@ fn menu_layer(
         ),
         _ => return None,
     };
-    // The control that opened it takes focus back when it closes.
+    // The control that opened it takes focus back when it closes, or the message being typed.
+    s.menu_over_draft.set(typing);
     let trigger = match panel {
         "composer-tools" | repositories::PICKER => Some("composer-plus".to_owned()),
         conversation::SEND_MENU => Some(
@@ -2796,7 +2800,7 @@ fn menu_layer(
                 reduced,
             ))
     };
-    if let Some(trigger) = trigger {
+    if let Some(trigger) = trigger.filter(|_| !typing) {
         surface = surface.focus_return(trigger);
     }
     if panel == conversation::THREAD_MENU

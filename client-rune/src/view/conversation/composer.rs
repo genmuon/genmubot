@@ -274,6 +274,12 @@ pub(super) fn save_queue_editor(s: &mut State) -> bool {
     true
 }
 
+/// Whether the message box has the keyboard. A phone folds its keyboard for a press, and nothing
+/// but the message box brings it up again.
+pub(in crate::view) fn typing(s: &State, phone: bool) -> bool {
+    !phone && s.composer.focused
+}
+
 pub(in crate::view) fn start_new_thread_shortcut(s: &mut State) -> bool {
     if !s.ready {
         return false;
