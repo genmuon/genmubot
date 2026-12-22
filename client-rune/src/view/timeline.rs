@@ -2560,10 +2560,7 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
                 }
             }
         } else if secret && pending {
-            let question = questions
-                .and_then(|questions| questions.first())
-                .and_then(|question| question["question"].as_str());
-            secret_card(s, k, action, question, &mut body, &mut footer);
+            secret_card(s, k, action, &mut body, &mut footer);
         } else if pending {
             let questions = questions.cloned().unwrap_or_default();
             let instant = questions.len() == 1 && questions[0]["multiple"] != true;
@@ -2645,6 +2642,7 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
                                     payload_hash: hash.clone(),
                                     answer: option.clone(),
                                     secret: None,
+                                    secrets: None,
                                     skip: false,
                                     bot: None,
                                 });
@@ -2746,6 +2744,7 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
                         payload_hash: skip_hash.clone(),
                         answer: tr("跳过"),
                         secret: None,
+                        secrets: None,
                         skip: false,
                         bot: None,
                     });
@@ -3012,6 +3011,7 @@ fn submit_answers(s: &mut State, id: &str, hash: &str, questions: &[Value]) {
         payload_hash: hash.to_owned(),
         answer,
         secret: None,
+        secrets: None,
         skip: false,
         bot: None,
     });
@@ -3119,6 +3119,7 @@ fn terminal_card(
                     payload_hash: skip_hash.clone(),
                     answer: tr("已跳过该终端命令。"),
                     secret: None,
+                    secrets: None,
                     skip: false,
                     bot: None,
                 });
@@ -3188,6 +3189,7 @@ fn terminal_card(
                     payload_hash: done_hash.clone(),
                     answer,
                     secret: None,
+                    secrets: None,
                     skip: false,
                     bot: None,
                 });
@@ -3197,14 +3199,7 @@ fn terminal_card(
     );
 }
 
-fn secret_card(
-    s: &State,
-    k: &Kit,
-    action: &Value,
-    question: Option<&str>,
-    body: &mut Vec<El>,
-    footer: &mut Vec<El>,
-) {
+fn secret_card(s: &State, k: &Kit, action: &Value, body: &mut Vec<El>, footer: &mut Vec<El>) {
     use super::vault::{Destination, chat_destination, key_input};
     let id = action["id"].as_str().unwrap_or_default().to_owned();
     let hash = action["payload_hash"]
@@ -3213,29 +3208,45 @@ fn secret_card(
         .to_owned();
     let bot = action["bot_id"].as_str().or(s.selected.as_deref());
     let fallback = tr("安全输入");
-    let question = question.unwrap_or(&fallback);
-    body.push(super::rich_links::prompt(
-        s,
-        k,
-        format!("secret-prompt-{id}"),
-        &format!("secret-{id}"),
-        question,
-        14.0,
-    ));
+    let questions = action["request"]["body"].list("questions");
+    let prompt = |index: usize, words: &str| {
+        let suffix = if questions.len() == 1 {
+            id.clone()
+        } else {
+            format!("{id}-{index}")
+        };
+        super::rich_links::prompt(
+            s,
+            k,
+            format!("secret-prompt-{suffix}"),
+            &format!("secret-{suffix}"),
+            words,
+            14.0,
+        )
+    };
     let Some((bot, destination)) = bot
         .filter(|bot| Some(*bot) == s.selected.as_deref())
         .and_then(|bot| chat_destination(s, bot).map(|destination| (bot.to_owned(), destination)))
     else {
+        for (index, question) in questions.iter().enumerate() {
+            body.push(prompt(
+                index,
+                question.str_nonempty("question").unwrap_or(&fallback),
+            ));
+        }
         body.push(super::notice::danger(k, tr("此对话无权填写密钥。")));
         return;
     };
     let inputs = std::rc::Rc::new(State::secret_inputs(action));
-    let complete = |s: &State, inputs: &[(String, String)]| {
+    let complete = |s: &State, inputs: &[Vec<(String, String)>]| {
         !inputs.is_empty()
-            && inputs.iter().all(|(key, _)| {
-                s.edits
-                    .get(key)
-                    .is_some_and(|edit| !edit.text.trim().is_empty())
+            && inputs.iter().all(|group| {
+                !group.is_empty()
+                    && group.iter().all(|(key, _)| {
+                        s.edits
+                            .get(key)
+                            .is_some_and(|edit| !edit.text.trim().is_empty())
+                    })
             })
     };
     let can_submit = s.ready && !s.busy && complete(s, &inputs);
@@ -3252,50 +3263,57 @@ fn secret_card(
         {
             return;
         }
-        // Keep the masked value while this exact question is pending. This allows a
-        // manual retry after failure. Navigation or a changed reply clears it.
-        let (first, name) = &submit_inputs[0];
-        let secret = if name.is_empty() {
-            s.edits[first].text.clone()
-        } else {
+        let mut values = submit_inputs.iter().map(|group| {
+            let (first, name) = &group[0];
+            if name.is_empty() {
+                return s.edits[first].text.clone();
+            }
             let mut bytes = Vec::new();
-            let fields = submit_inputs
-                .iter()
-                .map(|(key, name)| (name, &s.edits[key].text));
+            let fields = group.iter().map(|(key, name)| (name, &s.edits[key].text));
             serde::Serializer::collect_map(&mut serde_json::Serializer::new(&mut bytes), fields)
                 .expect("string fields serialize to JSON");
             String::from_utf8(bytes).expect("JSON is UTF-8")
+        });
+        let (secret, secrets) = if submit_inputs.len() == 1 {
+            (values.next(), None)
+        } else {
+            (None, Some(values.collect()))
         };
         s.dispatch(Action::Answer {
             id: submit_id.clone(),
             payload_hash: submit_hash.clone(),
             answer: "secret".into(),
-            secret: Some(secret),
+            secret,
+            secrets,
             skip: false,
             bot: Some(submit_bot.clone()),
         });
     };
-    for (key, name) in inputs.iter() {
-        let submit_input = submit.clone();
-        let (label, placeholder) = if name.is_empty() {
-            (question, fallback.as_str())
-        } else {
-            (name.as_str(), "")
-        };
-        let input = key_input(
-            s,
-            k,
-            key,
-            label,
-            placeholder,
-            !s.ready || s.busy,
-            move |s, _| submit_input(s),
-        );
-        body.push(if name.is_empty() {
-            input
-        } else {
-            super::field::field(k, name, false, input)
-        });
+    for (index, (group, question)) in inputs.iter().zip(questions).enumerate() {
+        let words = question.str_nonempty("question").unwrap_or(&fallback);
+        body.push(prompt(index, words));
+        for (key, name) in group {
+            let submit_input = submit.clone();
+            let (label, placeholder) = if name.is_empty() {
+                (words, fallback.as_str())
+            } else {
+                (name.as_str(), "")
+            };
+            let input = key_input(
+                s,
+                k,
+                key,
+                label,
+                placeholder,
+                !s.ready || s.busy,
+                move |s, _| submit_input(s),
+            );
+            body.push(if name.is_empty() {
+                input
+            } else {
+                super::field::field(k, name, false, input)
+            });
+        }
     }
     let skip_id = id.clone();
     footer.push(ghost_off(
@@ -3312,7 +3330,7 @@ fn secret_card(
             {
                 return;
             }
-            for (key, _) in inputs.iter() {
+            for (key, _) in inputs.iter().flatten() {
                 s.edits.remove(key);
             }
             s.dispatch(Action::Answer {
@@ -3320,6 +3338,7 @@ fn secret_card(
                 payload_hash: hash.clone(),
                 answer: tr("跳过"),
                 secret: None,
+                secrets: None,
                 skip: true,
                 bot: Some(bot.clone()),
             });

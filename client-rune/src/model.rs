@@ -946,6 +946,7 @@ pub enum Action {
         payload_hash: String,
         answer: String,
         secret: Option<String>,
+        secrets: Option<Vec<String>>,
         skip: bool,
         /// A secure reply is bound to the Bot shown on the card.
         bot: Option<String>,
@@ -2106,28 +2107,38 @@ impl State {
             ))
         }
     }
-    /// Editor key and field name in display order. A single opaque key has no field name.
-    pub(crate) fn secret_inputs(action: &Value) -> Vec<(String, String)> {
-        let question = &action["request"]["body"]["questions"][0];
+    /// Each question maps to one vault item, either a single value or its named fields.
+    pub(crate) fn secret_inputs(action: &Value) -> Vec<Vec<(String, String)>> {
+        let questions = action["request"]["body"].list("questions");
         let (Some(id), Some(hash)) = (
             action.str_nonempty("id"),
             action.str_nonempty("payload_hash"),
         ) else {
             return Vec::new();
         };
-        if action["status"] != "pending" || question["secret"] != true {
+        if action["status"] != "pending" || questions.iter().any(|q| q["secret"] != true) {
             return Vec::new();
         }
-        let key = format!("secret-{id}-{hash}");
-        match question.get("secret_fields") {
-            None => vec![(key, String::new())],
-            Some(fields) => fields
-                .as_list()
-                .iter()
-                .filter_map(Value::as_str)
-                .map(|name| (format!("{key}-{name}"), name.to_owned()))
-                .collect(),
-        }
+        questions
+            .iter()
+            .enumerate()
+            .map(|(index, question)| {
+                let key = if questions.len() == 1 {
+                    format!("secret-{id}-{hash}")
+                } else {
+                    format!("secret-{id}-{hash}-{index}")
+                };
+                match question.get("secret_fields") {
+                    None => vec![(key, String::new())],
+                    Some(fields) => fields
+                        .as_list()
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(|name| (format!("{key}-{name}"), name.to_owned()))
+                        .collect(),
+                }
+            })
+            .collect()
     }
 
     pub(crate) fn replace_messages(&mut self, mut messages: Vec<Value>) {
@@ -2145,6 +2156,7 @@ impl State {
                 .iter()
                 .filter(|message| message["role"] == "question")
                 .flat_map(|message| Self::secret_inputs(&message["action"]))
+                .flatten()
                 .map(|(key, _)| key)
                 .collect();
             self.edits

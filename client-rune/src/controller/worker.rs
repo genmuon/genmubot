@@ -5259,6 +5259,7 @@ fn mutate(
             payload_hash,
             answer,
             secret,
+            secrets,
             skip,
             bot: origin,
         } => {
@@ -5269,6 +5270,9 @@ fn mutate(
                 return Err(crate::composition::protected_chat_notice());
             }
             let mut body = json!({"payload_hash":payload_hash,"text":answer,"secret":secret});
+            if let Some(secrets) = secrets {
+                body["secrets"] = json!(secrets);
+            }
             if skip {
                 body["skip"] = true.into();
             }

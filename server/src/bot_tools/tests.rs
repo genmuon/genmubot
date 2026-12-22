@@ -642,6 +642,7 @@ async fn a_read_only_bot_can_ask_and_a_bad_question_is_refused() {
         json!({"questions":[{"question":" "}]}),
         json!({"questions":[{"question":"密钥","secret":"weather key"}]}),
         json!({"questions":[{"question":"密钥","secret":"KEY"}, {"question":"还有"}]}),
+        json!({"questions":[{"question":"ID","secret":"OPEN_KEY"}, {"question":"Key","secret":"open_key"}]}),
     ] {
         assert!(tools("ask_user".into(), bad).await.is_err());
     }
@@ -650,6 +651,24 @@ async fn a_read_only_bot_can_ask_and_a_bad_question_is_refused() {
     let after = approvals::in_thread(&a, &a.db.lock().unwrap(), "b", "").unwrap();
     assert_eq!(result.unwrap()["status"], "asked");
     assert_eq!(after[0]["request"]["body"]["questions"][0], key);
+
+    let open_id = json!({"question":"Enter the account ID","options":[],"multiple":false,"secret":"EXAMPLE_OPEN_ID"});
+    let open_key = json!({"question":"Enter the API key","options":[],"multiple":false,"secret":"EXAMPLE_OPEN_KEY"});
+    let multi = tools(
+        "ask_user".into(),
+        json!({ "questions": [open_id.clone(), open_key.clone()] }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(multi["status"], "asked");
+    let latest = approvals::in_thread(&a, &a.db.lock().unwrap(), "b", "").unwrap();
+    assert_eq!(
+        latest
+            .iter()
+            .find(|row| row["id"] == multi["action_id"])
+            .unwrap()["request"]["body"]["questions"],
+        json!([open_id, open_key])
+    );
 }
 
 #[tokio::test]

@@ -291,6 +291,7 @@ fn reply(action: &Value, text: &str) -> Json<Answer> {
         payload_hash: action["payload_hash"].as_str().unwrap().into(),
         text: text.into(),
         secret: None,
+        secrets: None,
         skip: false,
     })
 }
@@ -2365,4 +2366,167 @@ fn team_pending_scopes_questions_and_approvals_to_each_bot_and_reader() {
     assert!(team_pending_for(&c, &Tabs, "alice", HashMap::new())
         .unwrap()
         .is_empty());
+}
+
+#[tokio::test]
+async fn multi_secret_answer_saves_all_keys_atomically_and_rolls_back_on_conflict() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let project_path = project.path().canonicalize().unwrap();
+    let mut a = fixture();
+    sign_in_for_vault(&mut a, &dir.path().join("data"));
+    a.shutting_down.store(true, Ordering::SeqCst);
+    {
+        let c = a.db();
+        c.execute(
+            "UPDATE bots SET project=?1 WHERE id='b'",
+            [project_path.to_str().unwrap()],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT OR REPLACE INTO task_context VALUES('t','codex',?1,0)",
+            [project_path.to_str().unwrap()],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO bot_messages(id,bot_id,request_id,task_id,payload,origin,continuation,continuation_reason)
+             VALUES('m1','b','r1','t','{\"workbench_guest\":false}','user','fresh','')",
+            [],
+        )
+        .unwrap();
+    }
+    let card = ask(
+        &a,
+        &a.db(),
+        "b",
+        "t",
+        json!([
+            {"question": "Enter the account ID", "options": [], "secret": "EXAMPLE_OPEN_ID"},
+            {"question": "Enter the API key", "options": [], "secret": "EXAMPLE_OPEN_KEY"}
+        ]),
+    )
+    .unwrap();
+    let card_id = card["id"].as_str().unwrap().to_owned();
+    let hash = card["payload_hash"].as_str().unwrap().to_owned();
+
+    // Plain chat must not accidentally mark a multi-secret card answered.
+    assert!(matches!(
+        answer_in_chat(&a.db(), "b", "", None).unwrap(),
+        ChatQuestion::Ambiguous
+    ));
+
+    // Partial secret list is rejected.
+    assert_eq!(
+        answer(
+            State(a.clone()),
+            Path(card_id.clone()),
+            Json(Answer {
+                payload_hash: hash.clone(),
+                text: "secret".into(),
+                secret: None,
+                secrets: Some(vec!["only-one".into()]),
+                skip: false,
+            }),
+        )
+        .await
+        .unwrap_err()
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+
+    let answered = answer(
+        State(a.clone()),
+        Path(card_id),
+        Json(Answer {
+            payload_hash: hash,
+            text: "secret".into(),
+            secret: None,
+            secrets: Some(vec!["oid-123".into(), "okey-456".into()]),
+            skip: false,
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(answered["status"], "answered");
+    let keys = crate::vault::bot_keys(&a, "b", "t").unwrap();
+    assert_eq!(
+        keys.get("EXAMPLE_OPEN_ID").map(String::as_str),
+        Some("oid-123")
+    );
+    assert_eq!(
+        keys.get("EXAMPLE_OPEN_KEY").map(String::as_str),
+        Some("okey-456")
+    );
+    let (said, hidden): (String, i64) = a
+        .db()
+        .query_row(
+            "SELECT t.prompt, COALESCE(json_extract(m.payload,'$.hidden'),0)
+             FROM bot_messages m JOIN tasks t ON t.id=m.task_id
+             WHERE m.id<>'m1' ORDER BY m.rowid DESC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(hidden, 1);
+    assert!(said.contains("EXAMPLE_OPEN_ID、EXAMPLE_OPEN_KEY"));
+
+    let initial = ask(
+        &a,
+        &a.db(),
+        "b",
+        "t",
+        json!([{"question":"API", "options":[], "secret":"SERVICE", "secret_fields":["id", "token"]}]),
+    ).unwrap();
+    let original = json!({"id":"sample-id", "token":"sample-token"});
+    let mut typed = reply(&initial, "secret");
+    typed.0.secret = Some(original.to_string());
+    let _ = answer(
+        State(a.clone()),
+        Path(initial["id"].as_str().unwrap().into()),
+        typed,
+    )
+    .await
+    .unwrap();
+
+    let conflict_card = ask(
+        &a,
+        &a.db(),
+        "b",
+        "t",
+        json!([
+            {"question": "New key", "options": [], "secret": "NEW_SLOT_KEY"},
+            {"question": "New field", "options": [], "secret": "SERVICE", "secret_fields": ["region"]},
+            {"question": "Existing key", "options": [], "secret": "EXAMPLE_OPEN_KEY"}
+        ]),
+    )
+    .unwrap();
+    let err = answer(
+        State(a.clone()),
+        Path(conflict_card["id"].as_str().unwrap().into()),
+        Json(Answer {
+            payload_hash: conflict_card["payload_hash"].as_str().unwrap().into(),
+            text: "secret".into(),
+            secret: None,
+            secrets: Some(vec![
+                "new-val".into(),
+                json!({"region":"example"}).to_string(),
+                "dup-val".into(),
+            ]),
+            skip: false,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.0, StatusCode::CONFLICT);
+    let keys_after = crate::vault::bot_keys(&a, "b", "t").unwrap();
+    assert!(!keys_after.contains_key("NEW_SLOT_KEY"));
+    assert_eq!(
+        serde_json::from_str::<Value>(&keys_after["SERVICE"]).unwrap(),
+        original
+    );
+    assert_eq!(
+        keys_after.get("EXAMPLE_OPEN_KEY").map(String::as_str),
+        Some("okey-456")
+    );
 }
