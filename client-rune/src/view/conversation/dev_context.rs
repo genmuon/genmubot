@@ -395,10 +395,10 @@ pub(super) fn dev_context_pills(
     narrow: bool,
     settings_width: f32,
     chips: bool,
-) -> Vec<El> {
+) -> (Vec<El>, Option<El>) {
     let mut pills: Vec<El> = Vec::new();
     let Some(ctx) = dev_context(s, bot_id, bot, narrow) else {
-        return pills;
+        return (pills, None);
     };
     let chips = chips && s.developer;
     let success_dot = crate::theme::status(k.dark, crate::theme::Kind::Success).fill;
@@ -528,7 +528,7 @@ pub(super) fn dev_context_pills(
     }
 
     // The context ring: quiet while there is room, its share in words once it runs high.
-    if let Some(meter) = ctx.context {
+    let ring = ctx.context.map(|meter| {
         let tone = meter.tone();
         let ink = match tone {
             ContextTone::Normal => k.c.text_accent,
@@ -583,9 +583,9 @@ pub(super) fn dev_context_pills(
                     .a11y_hidden(),
             );
         }
-        pills.push(chip);
-    }
-    pills
+        chip
+    });
+    (pills, ring)
 }
 
 pub(in crate::view) fn context_menu(s: &State, k: &Kit) -> Option<menu::Menu> {

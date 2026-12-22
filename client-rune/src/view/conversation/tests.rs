@@ -324,10 +324,10 @@ fn dev_context_meter_formats_tokens_thresholds_and_dispatches_handoff() {
         s,
         |s, _| {
             let k = crate::theme::kit(false);
-            let pills = dev_context_pills(s, &k, "b1", s.bots.first(), false, 1000.0, true);
+            let (pills, ring) = dev_context_pills(s, &k, "b1", s.bots.first(), false, 1000.0, true);
             let menu = context_menu(s, &k).map(|m| m.build(&k));
             col()
-                .children(toolbar(pills, Vec::new(), &k))
+                .children(toolbar(pills, Vec::from_iter(ring), Vec::new(), &k))
                 .children(menu)
         },
         (720.0, 320.0),

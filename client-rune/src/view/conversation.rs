@@ -45,12 +45,14 @@ use dev_context::*;
 use room_bar::*;
 use thread_menus::*;
 
-/// Keep the actions in the window toolbar, without a separate glass surface.
-fn toolbar(pills: Vec<El>, keys: Vec<El>, k: &Kit) -> Option<El> {
-    if pills.is_empty() && keys.is_empty() {
+/// Keep the actions in the window toolbar, without a separate glass surface. What is about the
+/// open conversation, `thread`, stands beside the keys.
+fn toolbar(pills: Vec<El>, thread: Vec<El>, keys: Vec<El>, k: &Kit) -> Option<El> {
+    let chips = !pills.is_empty() || !thread.is_empty();
+    if !chips && keys.is_empty() {
         return None;
     }
-    let split = !pills.is_empty() && !keys.is_empty();
+    let split = chips && !keys.is_empty();
     let strip = row()
         .key("chat-tools")
         .min_w(0.0)
@@ -59,8 +61,10 @@ fn toolbar(pills: Vec<El>, keys: Vec<El>, k: &Kit) -> Option<El> {
         .gap(2.0)
         .center_y()
         .children(pills)
-        // Takes up whatever width the corner gives it (the side panel's), keeping the keys right.
+        // Takes up whatever width the corner gives it (the side panel's), keeping the rest right:
+        // the context ring and the keys stay under the pointer that opens the panel.
         .child(el().grow(1.0))
+        .children(thread)
         .children(split.then(|| {
             el().w(1.0)
                 .h(16.0)
@@ -230,7 +234,9 @@ fn chat_tools(
         if list_only {
             s.motion.mark_mounted_anchor("chat-side-toggle");
         }
-        if !open && let Some(badge) = super::sidebar::approval_badge(pending, k) {
+        // The drawer and Overview's picker show it themselves.
+        let picker = open && (list_only || s.chat_side_tab == crate::model::ChatSideTab::Overview);
+        if !picker && let Some(badge) = super::sidebar::approval_badge(pending, k) {
             keys.push(badge.key("thread-pending-badge"));
         }
         let label = tr(if list_only && !can_switch {
@@ -294,8 +300,8 @@ fn chat_tools(
             .expanded(s.panel.as_deref() == Some(MORE_MENU)),
         );
     }
-    let pills = if room {
-        room_header_pills(s, k, bot, narrow, spare)
+    let (pills, ring) = if room {
+        (room_header_pills(s, k, bot, narrow, spare), None)
     } else {
         dev_context_pills(
             s,
@@ -307,7 +313,7 @@ fn chat_tools(
             spare >= PILLS_ROOM,
         )
     };
-    let tools = toolbar(pills, keys, k);
+    let tools = toolbar(pills, Vec::from_iter(ring), keys, k);
     if !narrow && !collaborating {
         return tools;
     }

@@ -1552,6 +1552,33 @@ fn everyone_sees_the_context_ring_and_only_developers_the_repository() {
     assert!(chat_only.has("dev-capsule-handoff"));
 }
 
+/// A second press at the same spot closes what the first one opened, whatever else the toolbar
+/// holds and however wide the panel makes it.
+#[test]
+fn the_context_ring_stays_under_the_pointer_when_its_tab_opens() {
+    for (developer, waiting) in [(true, 0), (false, 0), (false, 2)] {
+        let mut rt = open_rt((1280.0, 860.0), |s| {
+            fixtures::chat_dev_corner(s);
+            s.developer = developer;
+            s.threads = vec![json!({"id":"saved","title":"本周计划","pending_approvals":waiting})];
+        });
+        assert_eq!(rt.has("thread-pending-badge"), waiting > 0);
+        let ring = rect(&rt, conversation::CONTEXT_MENU);
+        let (x, y) = rt.find(conversation::CONTEXT_MENU).unwrap();
+        tap(&mut rt, x, y);
+        settle_rt(&mut rt);
+        assert!(rt.state.chat_side, "{developer} {waiting}");
+        assert_eq!(
+            rect(&rt, conversation::CONTEXT_MENU),
+            ring,
+            "{developer} {waiting}"
+        );
+        tap(&mut rt, x, y);
+        settle_rt(&mut rt);
+        assert!(!rt.state.chat_side, "{developer} {waiting}");
+    }
+}
+
 /// With the side panel open, the corner island is as wide as the panel and
 /// their edges line up.
 #[test]
