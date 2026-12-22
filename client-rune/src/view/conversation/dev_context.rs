@@ -439,8 +439,14 @@ pub(super) fn dev_context_pills(
             about.push(tr(node));
         }
         let about = about.join(" · ");
+        let open = super::chat_side::shows(s, crate::model::ChatSideTab::Changes);
         let chip = capsule_chip(k, "dev-capsule-repo", Some(about.clone()))
-            .help(format!("{about}\n{}", tr("查看代码变更")))
+            // The tooltip would cover the tab it opened.
+            .help(if open {
+                String::new()
+            } else {
+                format!("{about}\n{}", tr("查看代码变更"))
+            })
             .preserve_focus_on_press(typing)
             .child(rune::icon(glyph, 14.0).color(k.c.text_weak).a11y_hidden())
             .child(

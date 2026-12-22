@@ -234,6 +234,23 @@ fn chat_tools(
     let help = bot.is_some_and(|b| b["special"] == "cat");
     let key_size = if narrow { 32.0 } else { 28.0 };
     let mut keys = Vec::new();
+    let (mut pills, ring) = if help || room {
+        if help && !narrow {
+            keys.push(help_back(k, key_size));
+        }
+        (Vec::new(), None)
+    } else {
+        dev_context_pills(
+            s,
+            k,
+            bot_id,
+            bot,
+            narrow,
+            settings_width,
+            spare >= PILLS_ROOM,
+        )
+    };
+    let mut thread = Vec::from_iter(ring);
     let name = bot.and_then(|b| b["name"].as_str()).unwrap_or("Bot");
     let (title, context, can_switch, pending) = heading(s, bot_id, bot, name);
     let collaborating = bot.is_some_and(|b| b["room_mode"] == super::room::COMMANDER);
@@ -263,7 +280,13 @@ fn chat_tools(
             super::chat_side::on_overview(s)
         };
         if !picker && let Some(badge) = super::sidebar::approval_badge(pending, k) {
-            keys.push(badge.key("thread-pending-badge"));
+            let badge = badge.key("thread-pending-badge");
+            if narrow || thread.is_empty() {
+                keys.push(badge);
+            } else {
+                // The ring stays under the pointer when a press on it brings the count back.
+                thread.insert(0, badge);
+            }
         }
         let label = tr(
             if !narrow || (!can_switch && super::chat_side::has_activity(s)) {
@@ -363,23 +386,6 @@ fn chat_tools(
             .expanded(s.panel.as_deref() == Some(MORE_MENU)),
         );
     }
-    let (mut pills, ring) = if help || room {
-        if help && !narrow {
-            keys.insert(0, help_back(k, key_size));
-        }
-        (Vec::new(), None)
-    } else {
-        dev_context_pills(
-            s,
-            k,
-            bot_id,
-            bot,
-            narrow,
-            settings_width,
-            spare >= PILLS_ROOM,
-        )
-    };
-    let mut thread = Vec::from_iter(ring);
     if !narrow
         && !room
         && let Some(bot) = bot

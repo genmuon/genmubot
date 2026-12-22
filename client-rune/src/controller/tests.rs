@@ -2325,6 +2325,42 @@ fn the_chat_side_of_one_account_does_not_reach_another() {
     }
 }
 
+/// The settings are read before the widgets are. The panel waits for those that take its room.
+#[test]
+fn the_chat_side_comes_back_only_where_it_fits_beside_the_widgets() {
+    use genmubot_client_core::Preferences;
+
+    let home = tempfile::tempdir().unwrap();
+    let mut value = Preferences::load(Some(home.path()))
+        .unwrap()
+        .navigation(&pref_scope("account-a", "primary-a"));
+    value["selected"] = json!("alpha");
+    value["dockColumns"] = json!([["bots"], ["cal"]]);
+    value["chatSide"] = json!({"open": true, "tab": "Overview", "size": [0.0, 0.0, 0.0]});
+    for (width, fits) in [(1180.0, false), (1600.0, true)] {
+        let (state, _receive, events) = connected();
+        let mut rt = runtime(state, (width, 860.0));
+        send_reconnect(&events, 1, "account-a", "primary-a", value.clone());
+        let polls = |rt: &mut rune::Runtime<State>| {
+            for _ in 0..3 {
+                rt_poll(rt);
+                rt.frame(0.0);
+            }
+        };
+        polls(&mut rt);
+        assert!(!rt.state.chat_side && rt.state.chat_side_saved.open);
+        send_ready(&events, "connected");
+        let bots = vec![json!({"id": "alpha", "name": "Alpha"})];
+        let cal = json!({"id": "cal", "name": "Calendar", "kind": "calendar"});
+        events.send(snap_ev(json!({}), bots, vec![cal])).unwrap();
+        polls(&mut rt);
+        settle(&mut rt);
+        assert!(rt.presented("island-pane-cal").is_some());
+        assert_eq!(rt.state.chat_side, fits, "{width}");
+        assert_eq!(rt.presented("chat-side").is_some(), fits, "{width}");
+    }
+}
+
 /// Opening the panel while the app is still reading its settings does not lose its pulled size.
 #[test]
 fn a_chat_side_opened_during_the_start_takes_its_saved_size() {
@@ -4645,7 +4681,8 @@ fn a_connection_asks_once_for_what_stands_beside_the_chat() {
             let mut asked = Vec::new();
             for answer in if page_first { [1, 0] } else { [0, 1] } {
                 steps[answer]();
-                for _ in 0..3 {
+                // The last one is for a sidebar that comes back once the widgets are known.
+                for _ in 0..4 {
                     rt_poll(&mut rt);
                     settle(&mut rt);
                 }
