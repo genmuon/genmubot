@@ -144,88 +144,16 @@ pub fn terminal_handoff(s: &mut State) {
     }));
 }
 
-/// Developer mode with the work bot's PRs read, for the hover card beside its avatar.
-pub fn pulls(s: &mut State) {
+/// A cached introduction beside the work Bot in either list layout.
+pub fn bot_intro(s: &mut State) {
     chat(s);
-    s.developer = true;
-    let at = |hours: i64| (chrono::Utc::now() - chrono::Duration::hours(hours)).to_rfc3339();
-    let pr = |n: u64, title: &str, branch: &str, add: u64, del: u64, hours: i64| {
-        json!({"repo":"org/genmubot","number":n,"title":title,"branch":branch,
-            "additions":add,"deletions":del,"updated_at":at(hours),"state":"open","checks":"passed"})
-    };
-    let mut rows = vec![
-        pr(
-            128,
-            loc(
-                s,
-                "统一圆角：五档加胶囊",
-                "Unify corner radius scale and pill tokens",
-                "角丸トークンを 5 段階＋ピル型に統一",
-            ),
-            "claude/radius",
-            235,
-            138,
-            0,
-        ),
-        pr(
-            127,
-            loc(
-                s,
-                "无界面主机也能被连上",
-                "Support connecting headless Linux hosts",
-                "ヘッドレス Linux ホストへの接続に対応",
-            ),
-            "claude/linux-host",
-            795,
-            17,
-            1,
-        ),
-        pr(
-            126,
-            loc(
-                s,
-                "玻璃换成 rune-fx 透镜",
-                "Replace glass backdrop with rune-fx lens",
-                "ガラス表現を rune-fx レンズに刷新",
-            ),
-            "claude/rune-fx-lens",
-            560,
-            1754,
-            5,
-        ),
-        pr(
-            124,
-            loc(
-                s,
-                "Windows 窗口圆角和彩色 emoji",
-                "Windows rounded corners and color emoji",
-                "Windows のウィンドウ角丸とカラー絵文字対応",
-            ),
-            "claude/windows-round-emoji",
-            26,
-            10,
-            30,
-        ),
-        pr(
-            119,
-            loc(
-                s,
-                "纯色、软陶外观对齐网页端",
-                "Align solid and clay themes with web",
-                "ソリッド・クレイ外観を Web 版と統一",
-            ),
-            "claude/clay",
-            88,
-            41,
-            70,
-        ),
-        json!({"repo":"org/genmubot","number":101,"url":"https://github.com/org/genmubot/pull/101"}),
-    ];
-    rows[1]["checks"] = "running".into();
-    rows[2]["state"] = "merged".into();
-    rows[3]["checks"] = "failed".into();
-    rows[4]["state"] = "closed".into();
-    view::bot_pulls::preload(s, "fixture-work", json!({"github":"ok","pulls":rows}));
+    let intro = loc(
+        s,
+        "负责检查广告投放效果，最近在核对各渠道的转化数据。",
+        "I review ad performance and compare conversions across channels.",
+        "広告の配信状況を確認し、最近は各チャネルのコンバージョンを比較しています。",
+    );
+    view::bot_intro::preload(s, "fixture-work", &intro);
 }
 
 /// A real picker with a resolved CLI preference, recently used API and CLI
@@ -4745,7 +4673,7 @@ mod localization_tests {
             ("groups", Box::new(groups)),
             ("questions", Box::new(questions)),
             ("terminal-handoff", Box::new(terminal_handoff)),
-            ("pulls", Box::new(pulls)),
+            ("bot-intro", Box::new(bot_intro)),
             ("models", Box::new(models)),
             (
                 "model-switch-saving",

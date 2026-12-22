@@ -143,7 +143,7 @@ pub fn open(s: &mut State, bot: &str, width: f32) {
     }
     let narrow = width <= 760.0 || super::island_dock::narrow(s);
     s.bot_details.narrow_open = narrow;
-    super::bot_pulls::dismiss(s);
+    super::bot_intro::dismiss(s);
     super::popout::show(s, "bot-settings");
     let special = s
         .bots
