@@ -1820,7 +1820,10 @@ pub(crate) const ISLAND: f32 = 44.0;
 /// Every root calls it before it builds a kit: a widget can be open without the main window.
 pub(crate) fn observe<S>(s: &crate::model::State, cx: &rune::Cx<S>) {
     s.increased_contrast.set(cx.system_increased_contrast());
-    s.reduced_transparency.set(cx.system_reduced_transparency());
+    // Android reports whether it can blur windows, which many phones cannot and battery saver
+    // turns off. Nobody asked for opaque surfaces there, so the chosen look stays.
+    s.reduced_transparency
+        .set(!cfg!(target_os = "android") && cx.system_reduced_transparency());
 }
 
 /// Either setting asks for opaque surfaces on a plain page, whatever look is chosen.
