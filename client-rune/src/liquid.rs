@@ -573,13 +573,11 @@ impl Compositor<State> for Liquid {
         }
         Backdrop::join_page(&mut instances, &stops);
         f.ui.prepare(device, queue, &mut f.rt.text.atlas, &instances, size);
-        let stable = Backdrop::prepare(&mut self.backdrop, f, &instances[..cut as usize], &paint);
-        let (reuse, mut capture) = match self.backdrop.as_mut() {
-            Some(b) if stable && b.pixels().is_some() => (b.pixels(), None),
-            Some(b) if stable => (None, Some(b)),
-            _ => (None, None),
-        };
-        let start = if reuse.is_some() { cut } else { 0 };
+        let ready_to_cache =
+            Backdrop::prepare(&mut self.backdrop, f, &instances[..cut as usize], &paint);
+        let background = self.backdrop.as_mut().filter(|_| ready_to_cache);
+        let reuse = background.as_ref().is_some_and(|b| b.pixels().is_some());
+        let start = if reuse { cut } else { 0 };
         let slots = &slots[slots.partition_point(|(at, _)| *at < start)..];
         let layers: Vec<_> = slots
             .iter()
@@ -645,12 +643,6 @@ impl Compositor<State> for Liquid {
                 return;
             }
             if let EffectPhase::Backdrop(enc) = &mut phase {
-                if !s.in_layer
-                    && s.index == cut
-                    && let Some(b) = capture.take()
-                {
-                    b.capture(device, enc, target);
-                }
                 if s.in_layer {
                     layered = Some(layered.map_or(s.index, |first| first.min(s.index)));
                 } else if let Some(like) = s.backdrop
@@ -744,15 +736,27 @@ impl Compositor<State> for Liquid {
                 EffectPhase::Draw(_) => {}
             }
         };
-        if let Some((kept, blitter)) = reuse {
+        if let Some(background) = background {
             f.ui.encode_layers_with_backdrop(f.encoder, &mut draw);
+            let (kept, blitter) = background.target(device, target.texture());
+            if !reuse {
+                let [r, g, b, a] = clear.map(f64::from);
+                f.ui.draw_target_range_with(
+                    f.encoder,
+                    kept,
+                    f.format,
+                    wgpu::LoadOp::Clear(wgpu::Color { r, g, b, a }),
+                    0..cut,
+                    &mut draw,
+                );
+            }
             backdrop::copy(blitter, f.encoder, kept, target);
             f.ui.draw_target_range_with(
                 f.encoder,
                 target,
                 f.format,
                 wgpu::LoadOp::Load,
-                start..instances.len() as u32,
+                cut..instances.len() as u32,
                 &mut draw,
             );
         } else {

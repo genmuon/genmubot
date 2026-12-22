@@ -41,6 +41,8 @@ fn history_scroll(size: (f32, f32)) {
     );
     let first = rt.state.chat_anchor.as_ref().unwrap().0.clone();
     let before = rt.stats.commits;
+    let refills = rt.stats.remounts;
+    let bounded = rt.stats.bounded_remounts;
     let frames = 48;
     let check_coverage = |rt: &Runtime<State>| {
         let covered: f32 = rt
@@ -61,6 +63,9 @@ fn history_scroll(size: (f32, f32)) {
         check_coverage(&rt);
     }
     let commits = rt.stats.commits - before;
+    let refills = rt.stats.remounts - refills;
+    assert!(refills > 0);
+    assert_eq!(rt.stats.bounded_remounts - bounded, refills);
     assert!(commits * 3 < frames, "{commits} commits in {frames} frames");
     let (last, _) = rt.state.chat_anchor.as_ref().unwrap();
     assert_ne!(last, &first);

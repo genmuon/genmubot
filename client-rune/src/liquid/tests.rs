@@ -303,11 +303,12 @@ fn scrolling_shares_only_covered_backdrops_and_keeps_modal_caching() {
     }
 
     let composer = effect(mark(4, Weight::Composer), BACKDROP_REACH);
-    let mut draw = [page, panel, composer, page];
-    let stops = [0, 1, 2, 3];
-    assert_eq!(Backdrop::cut(&mut draw[..3], &stops[..3], false), Some(2));
-    assert_eq!(Backdrop::cut(&mut draw[..3], &stops[..3], true), None);
-    assert_eq!(Backdrop::cut(&mut draw, &stops, true), Some(3));
+    let mut draw = [page, panel, shadow, composer, page];
+    let stops = [0, 1, 3, 4];
+    assert_eq!(Backdrop::cut(&mut draw[..4], &stops[..3], false), Some(3));
+    assert_eq!(Backdrop::cut(&mut draw[..4], &stops[..3], true), Some(2));
+    assert_eq!(Backdrop::cut(&mut draw, &stops, true), Some(4));
+    assert_eq!(Backdrop::cut(&mut [page, composer], &[0, 1], true), None);
 }
 
 #[test]
@@ -461,37 +462,151 @@ fn stationary_sheet_keeps_pixels_but_tracks_live_images_and_foreground() {
         rt.frame(0.);
         rt.settle_all();
         rt.frame(0.);
-        ui.upload_images(&gpu.device, &gpu.queue, &mut rt.images);
-        // A new drawable each frame catches accidental dependence on old surface pixels.
-        let target = Offscreen::with_format(&gpu.device, 160, 110, format);
-        let mut encoder = gpu.device.create_command_encoder(&Default::default());
-        liquid.render(&mut Frame {
-            device: &gpu.device,
-            queue: &gpu.queue,
-            encoder: &mut encoder,
-            target: &target.view,
-            format,
-            size: (160, 110),
-            dt: 0.,
-            update_ms: 0.,
-            rt: &mut rt,
-            ui: &mut ui,
-        });
-        target.copy(&mut encoder);
-        gpu.queue.submit([encoder.finish()]);
-        target.read(&gpu.device)
+        draw_frame(&gpu, &mut ui, liquid, &mut rt)
     };
     IMAGE.with(|p| p.set(16, 16, [255, 0, 0, 255].repeat(256)));
     let first = frame(&mut liquid, "");
     assert_eq!(first, frame(&mut liquid, ""));
-    assert!(liquid.backdrop.as_ref().unwrap().pixels().is_some());
+    let kept = liquid
+        .backdrop
+        .as_ref()
+        .unwrap()
+        .pixels()
+        .unwrap()
+        .0
+        .clone();
     let changed = frame(&mut liquid, "blue");
     assert_ne!(pixel(&changed, 160, 105, 95), pixel(&first, 160, 105, 95));
     assert_eq!(changed, frame(&mut Liquid::default(), "blue"));
     IMAGE.with(|p| p.set(16, 16, [0, 255, 0, 255].repeat(256)));
     let updated = frame(&mut liquid, "blue");
     assert_ne!(pixel(&updated, 160, 10, 10), pixel(&changed, 160, 10, 10));
+    assert!(liquid.backdrop.as_ref().unwrap().pixels().is_none());
     assert_eq!(updated, frame(&mut Liquid::default(), "blue"));
+    assert_eq!(updated, frame(&mut liquid, "blue"));
+    assert_eq!(&kept, liquid.backdrop.as_ref().unwrap().pixels().unwrap().0);
+    assert_eq!(updated, frame(&mut liquid, "blue"));
     frame(&mut liquid, "closed");
     assert!(liquid.backdrop.is_none());
+}
+
+fn draw_frame(
+    gpu: &Gpu,
+    ui: &mut Renderer,
+    liquid: &mut Liquid,
+    rt: &mut Runtime<State>,
+) -> Vec<u8> {
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let (w, h) = rt.viewport();
+    let size = (w as u32, h as u32);
+    ui.set_spatial_nodes(rt.spatial_nodes());
+    ui.upload_images(&gpu.device, &gpu.queue, &mut rt.images);
+    // A new drawable each frame catches accidental dependence on old surface pixels.
+    let target = Offscreen::with_format(&gpu.device, size.0, size.1, format);
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    liquid.render(&mut Frame {
+        device: &gpu.device,
+        queue: &gpu.queue,
+        encoder: &mut encoder,
+        target: &target.view,
+        format,
+        size,
+        dt: 0.,
+        update_ms: 0.,
+        rt,
+        ui,
+    });
+    target.copy(&mut encoder);
+    gpu.queue.submit([encoder.finish()]);
+    target.read(&gpu.device)
+}
+
+#[test]
+fn scrolling_reuses_only_the_pane_and_refreshes_live_light() {
+    let gpu = Gpu::headless();
+    let mut state = State {
+        fixture: true,
+        ..State::default()
+    };
+    crate::fixtures::animated_long_chat(&mut state);
+    state.glass_mode = "flow".into();
+    state.glass_colors = vec!["#c63535".into()];
+    state.chat_ui_fingerprint = Some((1, 1));
+    let mut rt = Runtime::new(
+        state,
+        crate::fixtures::window,
+        (1180., 800.),
+        Env::new(false, 1.),
+    );
+    let mut ui = Renderer::new(&gpu.device, wgpu::TextureFormat::Rgba8Unorm);
+    rt.track_marks = true;
+    rt.set_srgb_blend(true);
+    ui.set_srgb_blend(true);
+    rt.frame(0.);
+    rt.settle_all();
+    rt.frame(0.);
+    let (x, y) = rt.find("chat-scroll").unwrap();
+    // Settle the animated jump-to-latest button before comparing pane pixels.
+    for _ in 0..96 {
+        rt.wheel(x, y, 40.);
+        rt.frame(1. / 120.);
+    }
+    let mut liquid = Liquid::default();
+    let mut reference = Liquid::default();
+    let mut hits = 0;
+    let mut previous = None;
+    let mut first_corner = None;
+    for step in 0..6 {
+        // Advance the light while the same pane stays mounted.
+        let time = if step < 3 { 0. } else { 9. };
+        rt.update_if(|s, tx| crate::view::poll_motion(s, time, tx));
+        rt.wheel(x, y, 40.);
+        rt.frame(1. / 120.);
+        assert!(rt.core().scrolling());
+        let actual = draw_frame(&gpu, &mut ui, &mut liquid, &mut rt);
+        reference.backdrop = None;
+        let fresh = draw_frame(&gpu, &mut ui, &mut reference, &mut rt);
+        if actual != fresh {
+            // Only the translucent rail can round differently when the
+            // first blur pass moves. Require exact pixels outside it.
+            let [x, y, w, h] = rt
+                .instances
+                .iter()
+                .find(|i| is_slot(i) && surface_id(mark_of(i)) == BOOKMARK_RAIL)
+                .expect("expected a bookmark rail")
+                .rect;
+            for (n, (&a, &b)) in actual
+                .iter()
+                .zip(&fresh)
+                .enumerate()
+                .filter(|(_, (a, b))| a != b)
+            {
+                let px = (n / 4 % 1180) as f32;
+                let py = (n / 4 / 1180) as f32;
+                assert!(
+                    n % 4 != 3
+                        && a.abs_diff(b) == 1
+                        && (x.floor()..(x + w).ceil()).contains(&px)
+                        && (y.floor()..(y + h).ceil()).contains(&py),
+                    "step {step} pixel {px},{py}: {a} vs {b}"
+                );
+            }
+        }
+        if liquid
+            .backdrop
+            .as_ref()
+            .is_some_and(|b| b.pixels().is_some())
+        {
+            hits += 1;
+        }
+        assert!(previous.as_ref() != Some(&actual), "chat did not move");
+        let corner = pixel(&actual, 1180, 1, 1).to_vec();
+        if step == 0 {
+            first_corner = Some(corner);
+        } else if step >= 3 {
+            assert_ne!(first_corner, Some(corner));
+        }
+        previous = Some(actual);
+    }
+    assert!(hits >= 3, "only {hits} frames used the pane");
 }
