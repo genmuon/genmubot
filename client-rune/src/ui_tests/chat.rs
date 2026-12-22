@@ -786,13 +786,40 @@ fn a_press_on_a_bookmark_or_a_key_leaves_the_keyboard_in_the_message_box() {
     assert!(rt.state.chat_side);
     rt.tap_key("chat-side-tab-changes");
     type_on(&mut rt, "five ");
-    assert_eq!(rt.state.composer.text, "one two three four five ");
+    rt.tap_key("chat-side-toggle");
+    type_on(&mut rt, "six ");
+    assert!(!rt.state.chat_side);
+    rt.clicks(&["island-bookmark-space", "space-search", MESSAGE_BOX]);
+    key_press(&mut rt, Key::End);
+    rt.tap_key("space-search");
+    type_on(&mut rt, "seven ");
+    assert!(rt.no("space-search-input"));
+    let typed = "one two three four five six seven ";
+    assert_eq!(rt.state.composer.text, typed);
     assert_eq!(rt.state.selected, bot);
-    // The terminal types into itself. Its field leaves with it, so the next tab has the focus.
-    rt.tap_key("chat-side-tab-terminal");
-    assert_eq!(focused(&rt).as_deref(), Some("terminal-keyboard"));
-    rt.tap_key("chat-side-tab-changes");
-    assert_eq!(focused(&rt).as_deref(), Some("chat-side-tab-changes"));
+}
+
+#[test]
+fn a_key_takes_the_focus_from_another_field_only_if_it_takes_that_field_away() {
+    let searching = |rt: &Runtime<State>| {
+        let mut shown = rt.elements().into_iter();
+        shown.any(|e| e.focused && e.path.contains("/space-search-input/"))
+    };
+    let mut rt = half_typed((1280.0, 860.0));
+    rt.clicks(&["island-bookmark-space", "space-search"]);
+    assert!(searching(&rt));
+    rt.tap_key("chat-side-toggle");
+    assert!(searching(&rt) && rt.state.chat_side);
+    rt.tap_key("space-search");
+    assert_eq!(focused(&rt).as_deref(), Some("space-search"));
+    rt.tap_key("space-minimize");
+    // The terminal types into itself.
+    for key in ["chat-side-tab-changes", "chat-side-toggle"] {
+        rt.tap_key("chat-side-tab-terminal");
+        assert_eq!(focused(&rt).as_deref(), Some("terminal-keyboard"));
+        rt.tap_key(key);
+        assert_eq!(focused(&rt).as_deref(), Some(key));
+    }
 }
 
 #[test]

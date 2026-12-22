@@ -264,6 +264,8 @@ fn chat_tools(
                     }
                 },
             )
+            // Closing the panel takes its field away: then only the message box keeps the keyboard.
+            .preserve_focus_on_press(!super::quota::PHONE && (!open || s.composer.focused))
             .expanded(open)
             .a11y_value(format!("{context} · {title}"))
             .help(format!("{label} · {context} · {title}")),
