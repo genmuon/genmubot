@@ -789,6 +789,52 @@ fn a_press_on_a_bookmark_or_a_key_leaves_the_keyboard_in_the_message_box() {
 }
 
 #[test]
+fn an_action_under_a_message_leaves_the_keyboard_in_the_message_box() {
+    for size in [(1180.0, 800.0), (390.0, 844.0)] {
+        for (key, text) in [
+            ("message-copy-2", "one two "),
+            ("message-regenerate-2", "one two "),
+            ("message-edit-1", "question two "),
+            ("reaction-remove-2", "one two "),
+            ("message-bookmarked-2", "one two "),
+            ("retry-failed", "one two "),
+            ("retry-stopped", "one two "),
+        ] {
+            let mut rt = open_rt(size, |s| {
+                s.messages = vec![
+                    json!({"id":1,"entry":1,"role":"user","text":"question ","task_id":"t","task_status":"completed"}),
+                    json!({"id":2,"entry":2,"role":"assistant","text":"answer","task_id":"t","task_status":"completed"}),
+                ];
+                if let Some(end) = key.strip_prefix("retry-") {
+                    s.messages[1]["task_id"] = json!(end);
+                    s.messages[1]["retryable"] = json!(true);
+                    s.messages[1]["failed"] = json!(end == "failed");
+                }
+                let sent = crate::composition::SendSnapshot::retry(
+                    crate::composition::Scope::new(0, "alpha", None),
+                    &json!({"id":1,"kind":"user_message","content":"question "}),
+                );
+                s.retry_sources.insert("t".into(), sent.unwrap());
+                s.reactions = vec![json!({"entry":2,"who":"user","emoji":"+"})];
+                s.panel_cache.insert(
+                    crate::model::bookmarks_path("alpha"),
+                    json!({"bookmarks":[{"entry_id":2,"preview":"answer"}]}),
+                );
+            });
+            rt.tap_key(MESSAGE_BOX);
+            type_on(&mut rt, "one ");
+            // A message of one's own shows its keys while the pointer is over it.
+            hover(&mut rt, "message-bubble");
+            rt.tap_key(key);
+            let asked = rt.state.actions.len();
+            type_on(&mut rt, "two ");
+            assert_eq!(rt.state.composer.text, text, "{key} {size:?}");
+            assert_eq!(rt.state.actions.len(), asked, "{key} {size:?}");
+        }
+    }
+}
+
+#[test]
 fn a_menu_opened_while_typing_takes_the_keys_and_then_gives_the_keyboard_back() {
     for (size, opener, rows) in [
         ((1280.0, 860.0), conversation::MORE_MENU, true),
@@ -797,6 +843,7 @@ fn a_menu_opened_while_typing_takes_the_keys_and_then_gives_the_keyboard_back() 
         ((1280.0, 860.0), "composer-plus", true),
         ((1280.0, 860.0), "island-add", false),
         ((1280.0, 860.0), "island-bookmark-fixture-mail", true),
+        ((390.0, 844.0), "message-tools-2", true),
     ] {
         let mut rt = half_typed(size);
         if opener.starts_with("island-bookmark-") {

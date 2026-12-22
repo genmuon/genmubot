@@ -1085,7 +1085,7 @@ pub(super) fn message_row_indexed(
             // In a group it is a member's reply, not the owner's message, that is asked for again.
             let room = bot.is_some_and(|bot| bot["members"].is_array());
             let task_id = task.clone();
-            button_off(
+            let key = button_off(
                 format!("retry-{task}"),
                 if m["end_continue"] == true && !room {
                     tr("继续")
@@ -1101,7 +1101,8 @@ pub(super) fn message_row_indexed(
                         Action::Retry(task_id.clone())
                     })
                 },
-            )
+            );
+            super::icon_key::keeps_typing(key, super::quota::PHONE)
         });
         let setup_models = if user {
             None
@@ -1135,7 +1136,7 @@ pub(super) fn message_row_indexed(
     } else if m["retryable"] == true {
         // A reply someone stopped: Continue sends its message again, as a resend of this turn.
         let task = m["task_id"].as_str().unwrap_or("").to_owned();
-        content = content.child(
+        content = content.child(super::icon_key::keeps_typing(
             button_off(
                 format!("retry-{task}"),
                 tr("继续"),
@@ -1144,7 +1145,8 @@ pub(super) fn message_row_indexed(
                 move |s| s.dispatch(Action::Retry(task.clone())),
             )
             .self_start(),
-        );
+            super::quota::PHONE,
+        ));
     }
     if role == "assistant"
         && m["notice"] != true
@@ -1339,7 +1341,7 @@ pub(super) fn message_row_indexed(
                 .child(text(emoji).font(font(k, 14.0, 400.0)));
             if mine {
                 let emoji = emoji.to_owned();
-                pill = pill
+                pill = super::icon_key::keeps_typing(pill, super::quota::PHONE)
                     .key(format!("reaction-remove-{id}"))
                     .role("button")
                     .label(format!("{} {emoji}", tr("移除")))
@@ -1408,7 +1410,7 @@ pub(super) fn message_row_indexed(
                         .a11y_hidden(),
                 );
             if writable {
-                mark = mark
+                mark = super::icon_key::keeps_typing(mark, super::quota::PHONE)
                     .role("button")
                     .label(tr("取消收藏"))
                     .focusable(!off)
@@ -1946,7 +1948,7 @@ pub(in crate::view) fn file_card(s: &State, file: &Value, k: &Kit, most: f32) ->
 fn tool_key(key: String, label: &str, glyph: &'static rune::Icon, k: &Kit) -> El {
     let clay = crate::theme::is_clay(k);
     let anchor = key.clone();
-    row()
+    super::icon_key::keeps_typing(row(), super::quota::PHONE)
         .key(key)
         .role("button")
         .label(tr(label))
@@ -2123,7 +2125,9 @@ fn unread_divider(k: &Kit) -> El {
 }
 
 fn edit_turn(s: &mut State, task: &str) {
+    let typing = super::conversation::typing(s, super::quota::PHONE);
     s.begin_edit_turn(task);
+    s.composer.focused |= typing;
 }
 
 fn deletable(message: &Value) -> Option<(&str, Option<&str>)> {
