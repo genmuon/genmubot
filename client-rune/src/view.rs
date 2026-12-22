@@ -1220,6 +1220,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         );
     } else {
         window = window.children(layer);
+        if popout::card_apart(s) {
+            window = window.children(island_dock::popup(s, &k, width, height));
+        }
     }
     if let Some(notice) = s.edits.get(COMPANY_LINK_NOTICE) {
         window = window.child(
@@ -2387,6 +2390,7 @@ fn sheet_layers(
     window = window.children(update::news_layer(s, k, [width, height], reduced));
     window = window.children(layer);
     if s.panel.as_deref() != Some("emoji-picker")
+        && !popout::card_apart(s)
         && let Some(popup) = island_dock::popup(s, k, width, height)
     {
         window = window.child(popup);

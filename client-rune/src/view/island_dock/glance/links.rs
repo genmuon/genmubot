@@ -345,8 +345,6 @@ pub(in crate::view::island_dock) fn saved_name(s: &State, id: &str) -> Option<St
 }
 
 pub(super) fn ask_remove(s: &mut State, id: &str) {
-    // A card in its own window would otherwise get the question.
-    s.panel = None;
     if passing(s) {
         // Without the pointer nothing would close the list after the answer.
         s.island_dock.glance.dismiss();

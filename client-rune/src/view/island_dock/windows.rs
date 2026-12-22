@@ -2582,31 +2582,76 @@ mod tests {
     }
 
     #[test]
-    fn removing_a_saved_bookmark_asks_in_front_of_a_card_in_its_own_window() {
-        let mut rt = runtime();
-        rt.update(|s, tx| {
-            crate::fixtures::shelf(s);
-            let folder = s.mail.boxes["fixture-mail"].folder.clone();
-            s.island_dock.glance.restore(&json!({
-                "links": [{"id": "link-1", "target": {
-                    "kind": "mail", "pane": "fixture-mail", "folder": folder, "filter": "Unread",
-                }}],
-                "stacks": ["mail"],
-            }));
-            s.panel = Some("appearance".into());
-            popout::poll(s, 0., tx);
-        });
-        let settings = rt.state.popouts.panel().unwrap().key().to_owned();
-        press(&mut rt, "island-bookmark-fixture-mail");
-        press(&mut rt, "glance-unlink-link-1");
-        rt.update(|s, tx| _ = popout::poll(s, 0., tx));
-        rt.frame(0.);
-        let question = rt.state.popouts.panel().unwrap().key().to_owned();
-        assert_ne!(question, settings);
-        assert!(glance::link(&rt.state, "link-1").is_some());
-        rt.with_window(&question, |w| press(w, "island-delete-confirm"))
-            .unwrap();
-        assert!(glance::link(&rt.state, "link-1").is_none());
+    fn the_rail_asks_in_the_workbench_beside_a_card_in_its_own_window() {
+        fn right_click(rt: &mut rune::Runtime<State>, key: &str) {
+            rt.frame(0.);
+            rt.settle_all();
+            rt.frame(0.);
+            let (x, y) = rt.find(key).unwrap();
+            rt.secondary_down(x, y);
+            rt.secondary_up(x, y);
+        }
+        type Ask = fn(&mut rune::Runtime<State>);
+        let ask: [(_, Ask, _); 4] = [
+            (
+                "island-popup",
+                |rt| {
+                    press(rt, "island-bookmark-fixture-mail");
+                    press(rt, "glance-unlink-link-1");
+                },
+                "island-delete-confirm",
+            ),
+            ("island-popup", |rt| press(rt, "island-add"), "panel-close"),
+            (
+                "island-layout-popup",
+                |rt| right_click(rt, "island-add"),
+                "panel-close",
+            ),
+            (
+                "island-popup",
+                |rt| {
+                    right_click(rt, "island-bookmark-fixture-github");
+                    press(rt, "island-rename");
+                },
+                "island-popup-close",
+            ),
+        ];
+        for (dialog, ask, answer) in ask {
+            let mut rt = runtime();
+            rt.update(|s, tx| {
+                crate::fixtures::shelf(s);
+                let folder = s.mail.boxes["fixture-mail"].folder.clone();
+                s.island_dock.glance.restore(&json!({
+                    "links": [{"id": "link-1", "target": {
+                        "kind": "mail", "pane": "fixture-mail", "folder": folder, "filter": "Unread",
+                    }}],
+                    "stacks": ["mail"],
+                }));
+                let pull = json!({"repo": "example/studio", "number": 21});
+                crate::view::connector_widget::pull::open(s, "fixture-github", &pull);
+                let typed = rune::TextEdit::new("Typed in the card");
+                s.edits.insert("pull-review-body".into(), typed);
+                popout::poll(s, 0., tx);
+            });
+            let card = rt.state.popouts.panel().unwrap().key().to_owned();
+            ask(&mut rt);
+            rt.update(|s, tx| _ = popout::poll(s, 0., tx));
+            rt.frame(0.);
+            assert!(rt.presented(dialog).is_some(), "{answer}");
+            let inside = rt.with_window(&card, |w| {
+                w.frame(0.);
+                w.presented(dialog).is_some()
+            });
+            assert_eq!(inside, Some(false), "{answer}");
+            assert!(glance::link(&rt.state, "link-1").is_some());
+            press(&mut rt, answer);
+            rt.update(|s, tx| _ = popout::poll(s, 0., tx));
+            assert!(rt.state.island_dock.popup.is_none(), "{answer}");
+            let removed = glance::link(&rt.state, "link-1").is_none();
+            assert_eq!(removed, answer == "island-delete-confirm");
+            assert_eq!(rt.state.popouts.panel().unwrap().key(), card, "{answer}");
+            assert_eq!(rt.state.edits["pull-review-body"].text, "Typed in the card");
+        }
     }
 
     #[test]

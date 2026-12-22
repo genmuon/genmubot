@@ -365,8 +365,10 @@ pub(crate) fn enter(s: &mut State, key: Option<&str>) {
 
 fn menu_turn(s: &State, key: &str) -> bool {
     if s.popouts.menu_owner(key) {
-        // The menu is still open, or just closed. A real navigation wins.
-        return panel(s).is_none() && s.popouts.observed_stage == s.stage.open;
+        // The menu is still open, or just closed. A real navigation wins. What a menu of the
+        // rail asks leaves the card where it is.
+        let asks = key == "main" && s.panel.is_none() && island_dock::dialog_size(s).is_some();
+        return (asks || panel(s).is_none()) && s.popouts.observed_stage == s.stage.open;
     }
     let widget = Some(key).filter(|key| *key != "main");
     s.popouts.panel().is_some()
@@ -526,10 +528,15 @@ pub(super) fn has_sheet(s: &State) -> bool {
     panel(s).is_some()
 }
 
+/// Whether the open page is a card in its own window. A dialog of the rail is then drawn in the
+/// workbench, as taking the card's place would lose what was typed there.
+pub(super) fn card_apart(s: &State) -> bool {
+    s.popouts.has_panel() && sheet_panel(s).is_some()
+}
+
 /// Whether a card or a menu is drawn over the workbench. A card in its own window is not.
 pub(super) fn covers_main(s: &State) -> bool {
-    (s.panel.is_some() && !(s.popouts.has_panel() && sheet_panel(s).is_some()))
-        || (s.stage.open.is_some() && !s.popouts.has_stage())
+    (s.panel.is_some() && !card_apart(s)) || (s.stage.open.is_some() && !s.popouts.has_stage())
 }
 
 fn panel(s: &State) -> Option<&str> {
