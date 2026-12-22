@@ -477,6 +477,7 @@ fn content(s: &State, k: &Kit, max: f32, above: bool) -> Option<(El, f32)> {
     let g = &s.island_dock.glance;
     let mut pane = col()
         .key("widget-glance")
+        .focus_return(anchor_key(s)?)
         .w_full()
         .min_w(0.0)
         .min_h(0.0)
@@ -507,12 +508,18 @@ pub(in crate::view) fn in_chat(s: &State, k: &Kit, height: f32) -> (Option<El>, 
     if !narrow(s) || !visible(s) || !shown(s) {
         return (None, None);
     }
+    // The bookmarks go with the sheet. What is left is the menu that showed both.
+    let menu = "composer-plus";
     let strip = theme::surface(super::super::shelf(s, k, true, 36.0).px(4.0), s, k, 131)
         .radius(radius::LG)
-        .mb(PAD);
+        .mb(PAD)
+        .focus_return(menu);
     let sheet =
         content(s, k, (height * 0.44).min((height - 176.0).max(0.0)), false).map(|(pane, _)| {
-            pane.shrink()
+            // Expanding closes the conversation instead, and the pane's own target is there.
+            let back = el().key("glance-back").size(0.0, 0.0).a11y_hidden();
+            pane.child(back.focus_return(menu))
+                .shrink()
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })

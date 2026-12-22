@@ -49,6 +49,29 @@ fn expanded(rt: &Runtime<State>, key: &str) -> Option<bool> {
     bookmark.and_then(|e| e.expanded)
 }
 
+/// The element that has the keyboard, while it shows a focus ring.
+fn focused(rt: &Runtime<State>) -> Option<String> {
+    let mut all = rt.elements().into_iter();
+    all.find(|e| e.focused && e.focus_visible)?.key
+}
+
+fn press_key(rt: &mut Runtime<State>, key: Key) {
+    rt.key(KeyEvent {
+        key,
+        mods: Default::default(),
+    });
+    settle(rt);
+}
+
+/// Moves the keyboard to this control and presses it.
+fn press_focused(rt: &mut Runtime<State>, key: &str) {
+    let control = key.to_owned();
+    rt.update(move |_, tx| tx.focus(control, true));
+    settle(rt);
+    assert_eq!(focused(rt).as_deref(), Some(key));
+    press_key(rt, Key::Text(" ".into()));
+}
+
 fn click(rt: &mut Runtime<State>, key: &str) {
     let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
     rt.pointer_down(x, y);
@@ -722,6 +745,165 @@ fn space_and_escape_are_non_destructive() {
     });
     settle(&mut rt);
     assert!(!shown(&rt.state));
+}
+
+#[test]
+fn a_closing_preview_or_list_gives_the_keyboard_back_to_its_bookmark() {
+    // Beside the rail, on the page of a narrow window and over its conversation.
+    for (w, chat) in [(1180., true), (600., false), (600., true)] {
+        for (id, stacked, close) in [
+            (MAIL, false, ""),
+            (MAIL, false, "glance-close-fixture-mail"),
+            (MAIL, false, "glance-expand-fixture-mail"),
+            (MAIL, true, ""),
+            (MAIL, true, "glance-dismiss-stack"),
+            (SPACE, false, ""),
+        ] {
+            let mut rt = screen(fixtures::shelf, w, 780.);
+            rt.set_full_keyboard_access(true);
+            rt.update(|s, _| {
+                s.owner_bar.push(SPACE.into());
+                if !chat {
+                    s.deselect_bot();
+                    show(s, GH);
+                }
+                if stacked {
+                    stack_mail(s, &[Filter::Unread]);
+                    s.island_dock.glance.dismiss();
+                }
+                super::hold(s, id);
+            });
+            settle(&mut rt);
+            if close.is_empty() {
+                rt.update(|_, tx| tx.focus("widget-glance", true));
+                settle(&mut rt);
+                press_key(&mut rt, Key::Escape);
+            } else {
+                press_focused(&mut rt, close);
+            }
+            assert!(!shown(&rt.state), "{w} {close}");
+            let bookmark = match (narrow(&rt.state), id) {
+                // The row of bookmarks goes with the preview.
+                (true, _) if rt.state.selected.is_some() => "composer-plus",
+                (false, SPACE) => "space-entry",
+                (_, SPACE) => "island-bookmark-space",
+                _ => INBOX,
+            };
+            assert_eq!(focused(&rt).as_deref(), Some(bookmark), "{w} {close}");
+        }
+    }
+}
+
+#[test]
+fn a_pane_that_closes_gives_the_keyboard_to_its_bookmark() {
+    for (w, id, minimize, bookmark) in [
+        (1180., MAIL, "mail-minimize", INBOX),
+        (1180., GH, "island-minimize-fixture-github", PULLS),
+        // One bookmark stands for the whole stack.
+        (1180., "post", "mail-minimize", INBOX),
+        (1180., SPACE, "space-minimize", "space-entry"),
+        (1180., USAGE, "usage-minimize", "usage-entry"),
+        (1180., BOT, "sidebar-minimize", "sidebar-restore"),
+        // The Bot list comes next, on a page without bookmarks.
+        (600., GH, "island-minimize-fixture-github", "tab-widgets"),
+    ] {
+        let mut rt = screen(fixtures::shelf, w, 780.);
+        rt.set_full_keyboard_access(true);
+        rt.update(|s, _| {
+            s.deselect_bot();
+            s.owner_bar.push(SPACE.into());
+            s.islands
+                .push(serde_json::json!({"id":"post","name":"Post","kind":"mail"}));
+            toggle_stack(s, MAIL);
+            show(s, id);
+            s.mail.actions.clear();
+        });
+        settle(&mut rt);
+        press_focused(&mut rt, minimize);
+        assert!(!is_shown(&rt.state, id));
+        assert_eq!(focused(&rt).as_deref(), Some(bookmark), "{id} at {w}");
+    }
+}
+
+#[test]
+fn a_pane_that_moves_keeps_the_keyboard_until_it_leaves_the_window() {
+    type Change = fn(&mut State);
+    fn place(s: &mut State, side: layout::Placement) {
+        let space = s.island_dock.space.get();
+        assert!(s.island_dock.layout.place(MAIL, BOT, side, space));
+    }
+    let mut rt = screen(fixtures::shelf, 1280., 860.);
+    rt.set_full_keyboard_access(true);
+    rt.update(|s, tx| {
+        s.deselect_bot();
+        show(s, MAIL);
+        s.mail.actions.clear();
+        tx.focus("mail-folders-more-fixture-mail", true);
+    });
+    settle(&mut rt);
+    press_key(&mut rt, Key::Tab);
+    let search_has_it = |rt: &Runtime<State>| {
+        let mut all = rt.elements().into_iter();
+        let pane = "/island-pane-fixture-mail/";
+        all.any(|e| e.focused && e.path.contains(pane) && e.path.ends_with("/input"))
+    };
+    assert!(search_has_it(&rt));
+    let changes: [(&str, Change); 5] = [
+        ("first column", |s| place(s, layout::Placement::Top)),
+        ("second column", |s| place(s, layout::Placement::Right)),
+        ("first column closes", |s| minimize(s, BOT)),
+        ("second column opens", |s| show(s, GH)),
+        ("second column closes", |s| minimize(s, GH)),
+    ];
+    for (change, make) in changes {
+        rt.update(move |s, _| make(s));
+        settle(&mut rt);
+        assert!(search_has_it(&rt), "{change}");
+    }
+    // The last size has room for one pane only.
+    for size in [(600., 860.), (1280., 860.), (880., 700.)] {
+        rt.set_viewport(size, 1.);
+        settle(&mut rt);
+        assert!(search_has_it(&rt), "{size:?}");
+    }
+    rt.update(|s, _| show(s, GH));
+    settle(&mut rt);
+    assert!(!is_shown(&rt.state, MAIL));
+    assert_eq!(focused(&rt).as_deref(), Some(INBOX));
+}
+
+#[test]
+fn a_space_typed_after_closing_something_with_the_mouse_presses_nothing() {
+    const INPUT: &str = "composer-input/scroll/input";
+    for (w, id, close) in [
+        (1180., GH, "island-minimize-fixture-github"),
+        (1180., BOT, "sidebar-minimize"),
+        (1180., GH, "glance-close-fixture-github"),
+        (600., GH, "island-minimize-fixture-github"),
+    ] {
+        let mut rt = screen(fixtures::shelf, w, 780.);
+        rt.update(move |s, _| {
+            if close.starts_with("glance") {
+                return enter(s, id, true);
+            }
+            if narrow(s) {
+                s.deselect_bot();
+            }
+            show(s, id);
+        });
+        settle(&mut rt);
+        if rt.find(INPUT).is_some() {
+            click(&mut rt, INPUT);
+        }
+        let bot = rt.state.selected.clone();
+        click(&mut rt, close);
+        settle(&mut rt);
+        assert!(!is_shown(&rt.state, id) && !shown(&rt.state), "{close}");
+        press_key(&mut rt, Key::Text(" ".into()));
+        assert!(!is_shown(&rt.state, id) && !shown(&rt.state), "{close}");
+        assert_eq!(rt.state.selected, bot, "{close}");
+        assert!(rt.find("composer-reply").is_none(), "{close}");
+    }
 }
 
 #[test]
@@ -1510,6 +1692,23 @@ fn removing_a_bookmark_from_a_stack_asks_first() {
             assert_eq!(link(&rt.state, &id).is_some(), stays, "{answer}");
             assert_eq!(rt.find(&bin).is_some(), stays, "{answer}");
         }
+    }
+}
+
+#[test]
+fn the_question_from_a_stack_list_gives_the_keyboard_to_the_stack() {
+    for answer in ["island-popup-close", "island-delete-confirm"] {
+        let mut rt = screen(fixtures::shelf, 1180., 780.);
+        rt.set_full_keyboard_access(true);
+        rt.update(|s, _| {
+            stack_mail(s, &[Filter::Unread]);
+            super::hold(s, MAIL);
+        });
+        settle(&mut rt);
+        let id = group_ids(&rt.state, "mail").pop().unwrap();
+        press_focused(&mut rt, &format!("glance-unlink-{id}"));
+        press_focused(&mut rt, answer);
+        assert_eq!(focused(&rt).as_deref(), Some(INBOX), "{answer}");
     }
 }
 

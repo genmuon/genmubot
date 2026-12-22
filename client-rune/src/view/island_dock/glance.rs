@@ -289,21 +289,28 @@ pub(super) fn anchor_key(s: &State) -> Option<String> {
             .find(|b| links::family(s, b) == Some(kind))
             .map(|b| key(b.id));
     }
-    let id = current(s)?;
+    current(s).map(|id| bookmark_key(s, id))
+}
+
+/// The key of the bookmark that stands for `id`, the same one for a whole stack.
+pub(super) fn bookmark_key(s: &State, id: &str) -> String {
+    if id == BOT {
+        return "sidebar-restore".to_owned();
+    }
     if pinned_usage(s, id) {
-        return Some("usage-entry".to_owned());
+        return "usage-entry".to_owned();
     }
     if pinned_space(s, id) {
-        return Some("space-entry".to_owned());
+        return "space-entry".to_owned();
     }
     if let Some(kind) = group(s, id)
         && let Some(rep) = bookmarks(s)
             .into_iter()
             .find(|b| links::family(s, b) == Some(kind))
     {
-        return Some(key(rep.id));
+        return key(rep.id);
     }
-    Some(key(id))
+    key(id)
 }
 
 pub(super) fn hovering(s: &State, id: &str) -> bool {

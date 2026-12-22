@@ -493,10 +493,16 @@ pub(super) fn panels(s: &State, k: &Kit, narrow: bool, phone_size: [f32; 2]) -> 
                     crate::theme::surface(content, s, k, glass)
                 }
             };
+            let target = id.to_owned();
             let cell = col()
                 .key(format!("island-pane-{id}"))
                 .min_h(MIN_HEIGHT)
-                .hover_group();
+                .hover_group()
+                .on_focus_within_change(move |s: &mut State, inside, tx| {
+                    if !inside {
+                        focus_left(s, &target, tx);
+                    }
+                });
             let cell = if let Some(height) = pane_height {
                 cell.h(height).child(pane)
             } else {
@@ -516,6 +522,24 @@ pub(super) fn panels(s: &State, k: &Kit, narrow: bool, phone_size: [f32; 2]) -> 
         dock = dock.child(lane);
     }
     Some(dock)
+}
+
+/// A pane that leaves the window with the focus inside hands it to its bookmark. `focus_return`
+/// would also take it from a pane that only moves to the other column.
+fn focus_left(s: &mut State, id: &str, tx: &mut rune::Tx) {
+    // A field that the same change gave the keyboard to keeps it.
+    if tx.text_focused() || columns(s).into_iter().flatten().any(|v| v == id) {
+        return;
+    }
+    if !tx.focus_visible() {
+        // Nobody saw it. Left on a neighbour, it would turn the next space into a press.
+        tx.blur();
+    } else if narrow(s) && on_bots_tab(s) {
+        // The page of the Bots has no bookmarks.
+        tx.focus("tab-widgets", true);
+    } else {
+        tx.focus(glance::bookmark_key(s, id), true);
+    }
 }
 
 // A letter opened from the shelf can outlive its transient preview.
@@ -1286,10 +1310,7 @@ pub(super) fn menu_trigger(s: &State) -> Option<String> {
             from_header: true,
             ..
         }) => has_header_menu(s, id).then(|| more_anchor(id)),
-        Some(Popup::Bookmark { id, .. }) if pinned_space(s, id) => Some("space-entry".into()),
-        Some(Popup::Bookmark { id, .. }) if pinned_usage(s, id) => Some("usage-entry".into()),
-        Some(Popup::Bookmark { id, .. }) if id == BOT => Some("sidebar-restore".into()),
-        Some(Popup::Bookmark { id, .. }) => Some(format!("island-bookmark-{id}")),
+        Some(Popup::Bookmark { id, .. }) => Some(glance::bookmark_key(s, id)),
         _ => None,
     }
 }
@@ -2048,6 +2069,8 @@ fn usage_scroll(key: El) -> El {
 pub(super) fn bookmark_button(s: &State, k: &Kit, key: El, id: &str) -> El {
     let open = id.to_owned();
     let mut key = key
+        // A preview closed with the mouse would hand its bookmark a focus that nobody sees.
+        .keyboard_focus_only()
         .on_press(move |s: &mut State, tx: &mut rune::Tx| {
             if !gesture::ends_drag(s, &open, tx) && !glance::repeated(s, &open, tx) {
                 glance::press(s, &open)
