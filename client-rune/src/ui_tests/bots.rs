@@ -1680,6 +1680,21 @@ fn the_toolbar_names_the_open_conversation_of_a_bot_that_has_several() {
     key_press(&mut rt, Key::Text(" ".into()));
     assert!(rt.state.chat_side);
     assert_eq!(rt.state.composer.text, " ");
+    rt.tap_key("chat-side-toggle");
+    rt.upd(|s| {
+        s.queued_messages = Some(vec![crate::model::QueuedMessage {
+            task: "later".into(),
+            text: "later".into(),
+            held: false,
+            follow_up: None,
+            has_attachments: false,
+            receiving: false,
+        }]);
+    });
+    rt.clicks(&["queue-edit-later", NAME]);
+    key_press(&mut rt, Key::Text(" ".into()));
+    assert!(rt.state.chat_side);
+    assert_eq!(rt.state.queue_editor.as_ref().unwrap().text.text, "later ");
 }
 
 /// What is typed is read by whoever reads the conversation: one the team reads says so, and a
