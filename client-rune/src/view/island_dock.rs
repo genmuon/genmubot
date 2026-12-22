@@ -2189,6 +2189,13 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
                 sync(s);
             },
         )
+        .focus_return("island-shelf")
+        // The key that hid them all is hidden too. Nothing else would take the focus.
+        .on_mount(|_: &mut State, tx| {
+            if tx.focus_visible() && tx.focused().is_none() {
+                tx.focus("island-restore-all", true);
+            }
+        })
         .help(tr("恢复挂件"));
         return crate::theme::surface(restore, s, k, 200).radius(crate::theme::radius::MD);
     }

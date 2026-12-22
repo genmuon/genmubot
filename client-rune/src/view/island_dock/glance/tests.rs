@@ -1051,6 +1051,48 @@ fn a_pane_without_a_bookmark_in_sight_gives_the_keyboard_to_what_leads_there() {
 }
 
 #[test]
+fn hiding_and_restoring_all_widgets_passes_the_keyboard_on() {
+    // From the menu of a bookmark and from the window of the + key.
+    for from in [INBOX, "island-add"] {
+        let mut rt = screen(fixtures::shelf, 1180., 780.);
+        rt.set_full_keyboard_access(true);
+        rt.update(move |_, tx| tx.focus(from, true));
+        settle(&mut rt);
+        if from == INBOX {
+            rt.update(|s, _| open_menu(s, MAIL, None));
+            settle(&mut rt);
+        } else {
+            press_key(&mut rt, Key::Text(" ".into()));
+        }
+        press_focused(&mut rt, "island-collapse-all");
+        assert_eq!(focused(&rt).as_deref(), Some("island-restore-all"));
+        press_key(&mut rt, Key::Text(" ".into()));
+        // The first bookmark on the rail.
+        assert_eq!(focused(&rt).as_deref(), Some("island-bookmark-space"));
+    }
+
+    // A message that somebody types goes on.
+    let mut rt = screen(fixtures::shelf, 1180., 780.);
+    click(&mut rt, "composer-input/scroll/input");
+    rt.update(|s, _| open_menu(s, MAIL, None));
+    settle(&mut rt);
+    press_focused(&mut rt, "island-collapse-all");
+    press_key(&mut rt, Key::Text("a".into()));
+    assert_eq!(rt.state.composer.text, "a");
+
+    // The mouse leaves no unseen focus behind.
+    rt.update(|_, tx| tx.blur());
+    click(&mut rt, "island-restore-all");
+    settle(&mut rt);
+    assert!(rt.find(INBOX).is_some() && !rt.has_focus());
+    rt.update(|s, _| open_menu(s, MAIL, None));
+    settle(&mut rt);
+    click(&mut rt, "island-collapse-all");
+    settle(&mut rt);
+    assert!(rt.find("island-restore-all").is_some() && !rt.has_focus());
+}
+
+#[test]
 fn a_pane_opened_from_a_narrow_chat_gives_the_keyboard_to_its_bookmark_there() {
     let mut rt = screen(fixtures::shelf, 600., 780.);
     rt.set_full_keyboard_access(true);
