@@ -2958,7 +2958,7 @@ fn add_dialog(s: &State, k: &Kit, width: f32, height: f32, phone: bool) -> El {
                                 text(note)
                                     .font(font(k, 12.0, 400.0))
                                     .color(k.c.text_muted)
-                                    .truncate(),
+                                    .wrap_anywhere(),
                             ),
                     ),
             );
@@ -6072,21 +6072,26 @@ mod tests {
             {"id": "notion", "status": "connected"}
         ]});
         open_new_widget(&mut s);
-        // At 280 points no label fits beside its name, whatever the font.
-        fn phone(s: &State, _: &mut rune::Cx<State>) -> El {
-            add_dialog(s, &crate::theme::kit(false), 280.0, 700.0, true)
+        fn phone(s: &State, cx: &mut rune::Cx<State>) -> El {
+            let (width, height) = cx.window_size();
+            add_dialog(s, &crate::theme::kit(false), width, height, true)
         }
-        let mut rt = Runtime::new(s, phone, (280.0, 700.0), Env::new(false, 1.0));
-        rt.frame(0.0);
-        let [_, top, _, height] = rt.presented("island-connect-calendar").unwrap().0;
-        assert!(
-            rt.elements()
-                .iter()
-                .any(|e| e.path.contains("/island-connect-calendar/")
-                    && e.text.as_deref() == Some(tr("在电脑上连接").as_str())
-                    && e.rect[1] >= top
-                    && e.rect[1] + e.rect[3] <= top + height)
-        );
+        // Whatever the font, at 280 points no label fits beside its name, and at 150 the note is
+        // too long for a line: it takes more of them rather than lose its end.
+        let mut rt = Runtime::new(s, phone, (150.0, 700.0), Env::new(false, 1.0));
+        let note = |rt: &mut Runtime<State>| {
+            rt.frame(0.0);
+            let [_, top, _, height] = rt.presented("island-connect-calendar").unwrap().0;
+            let said = tr("在电脑上连接");
+            let mut texts = rt.elements().into_iter();
+            let note = texts.find(|e| e.text.as_deref() == Some(said.as_str()));
+            let [_, y, _, h] = note.unwrap().rect;
+            assert!(y >= top && y + h <= top + height);
+            h
+        };
+        let lines = note(&mut rt);
+        rt.set_viewport((280.0, 700.0), 1.0);
+        assert!(lines > note(&mut rt));
         let tap = |rt: &mut Runtime<State>, key: &str| {
             let [x, y, w, h] = rt.presented(key).unwrap().0;
             rt.pointer_down(x + w / 2.0, y + h / 2.0);
