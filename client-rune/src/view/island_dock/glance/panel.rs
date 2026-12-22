@@ -342,7 +342,7 @@ fn card(
 fn stack(s: &State, k: &Kit, kind: &str, max: f32, above: bool) -> Option<(El, f32)> {
     let members = links::members(s, kind);
     let first = members.first()?.id.to_owned();
-    let mut list = col().min_h(0.0).scroll(ScrollSpec {
+    let mut list = col().min_h(0.0).shrink().scroll(ScrollSpec {
         stick_bottom: false,
     });
     for (idx, b) in members.iter().enumerate() {
@@ -433,8 +433,9 @@ fn stack(s: &State, k: &Kit, kind: &str, max: f32, above: bool) -> Option<(El, f
         .key("glance-rows")
         .w_full()
         .min_h(0.)
+        .shrink()
         .padding(PAD)
-        .gap(4.0)
+        .gap(theme::RING)
         .child(theme::ring_room(list))
         .child(
             row()

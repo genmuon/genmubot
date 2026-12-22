@@ -2113,6 +2113,35 @@ fn phone_stacks_choose_the_right_filter_and_can_be_split_again() {
 }
 
 #[test]
+fn a_stack_that_does_not_fit_scrolls_and_keeps_its_buttons() {
+    for (w, h) in [(1180., 520.), (390., 640.)] {
+        let mut rt = screen(fixtures::shelf_glance, w, h);
+        rt.update(|s, _| {
+            // With Space at the foot of the rail, saved folders make a stack of their own.
+            s.owner_bar.push(SPACE.to_owned());
+            for i in 0..14 {
+                let path = format!("mine/folder-{i}");
+                links::add(s, Destination::Folder { path });
+            }
+            let first = s.island_dock.glance.saved.links[0].id.clone();
+            toggle_stack(s, &first);
+            s.island_dock.glance.stack = group(s, &first).map(str::to_owned);
+        });
+        settle(&mut rt);
+        let last = &rt.state.island_dock.glance.saved.links[13].id;
+        let last = format!("glance-member-{last}");
+        let row = last.clone();
+        rt.update(move |_, tx| tx.scroll_into_view(row));
+        settle(&mut rt);
+        let [_, top, _, height] = rect(&rt, "widget-glance");
+        let [_, split, _, tall] = rect(&rt, "glance-unstack");
+        let [_, y, _, row] = rect(&rt, &last);
+        assert!(top <= y && y + row <= split, "{w}: {y} above {split}");
+        assert!(split + tall <= top + height && top + height <= h, "{w}");
+    }
+}
+
+#[test]
 fn a_stack_offers_and_follows_only_what_applies_to_all_of_it() {
     let mut rt = screen(fixtures::shelf, 1180., 780.);
     rt.set_window_pixels(Some((0, 0)));
