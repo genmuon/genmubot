@@ -599,6 +599,48 @@ fn the_resting_slot_uses_the_final_column_position_and_reduced_motion_skips_the_
 }
 
 #[test]
+fn icons_stay_in_the_rail_while_the_bot_list_is_put_away_and_restored() {
+    let mut rt = screen(fixtures::shelf, 1180., 780.);
+    for key in ["sidebar-minimize", "sidebar-restore"] {
+        let [from, ..] = rect(&rt, "island-shelf");
+        click(&mut rt, key);
+        for frame in 0..40 {
+            advance(&mut rt, 1);
+            let [rail, ..] = rect(&rt, "island-shelf");
+            for id in [MAIL, GH] {
+                let [x, _, w, _] = rect(&rt, &format!("return-slot-{id}"));
+                assert!(
+                    (rail..rail + RAIL).contains(&(x + w / 2.)),
+                    "{key} {frame}: {id} at {x} beside the rail at {rail}"
+                );
+            }
+        }
+        settle(&mut rt);
+        assert_ne!(rect(&rt, "island-shelf")[0], from);
+    }
+}
+
+#[test]
+fn a_dropped_bookmark_glides_from_the_pointer_and_its_neighbours_make_room() {
+    let mut rt = screen(fixtures::shelf, 1180., 780.);
+    let icon = |rt: &Runtime<State>, id: &str| rect(rt, &format!("return-slot-{id}"))[1];
+    let (home, next) = (icon(&rt, MAIL), icon(&rt, GH));
+    let (x, y) = rt.find(INBOX).unwrap();
+    let travel = STEP * 1.4;
+    rt.pointer_down(x, y);
+    rt.frame(0.);
+    rt.pointer_move(x, y + travel);
+    rt.frame(0.);
+    rt.pointer_up(x, y + travel);
+    advance(&mut rt, 1);
+    assert!((icon(&rt, MAIL) - home - travel).abs() < 3.);
+    assert!((icon(&rt, GH) - next).abs() < 3.);
+    settle(&mut rt);
+    assert!((icon(&rt, MAIL) - next).abs() < 1.);
+    assert!((icon(&rt, GH) - home).abs() < 1.);
+}
+
+#[test]
 fn a_pane_and_its_preview_share_one_return_origin_even_when_stacked() {
     let mut rt = screen(fixtures::shelf, 1180., 780.);
     click(&mut rt, INBOX);

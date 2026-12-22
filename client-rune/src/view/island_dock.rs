@@ -2060,10 +2060,13 @@ pub(super) fn bookmark_button(s: &State, k: &Kit, key: El, id: &str) -> El {
     if narrow(s) {
         return key;
     }
+    // The Bot list's bookmark comes and goes above the others. Without a key they
+    // would trade places, and each icon would fly in from its neighbour's slot.
+    let frame = || row().key(format!("bookmark-slot-{id}")).self_start();
     // The wrapper shares the button's hit area as its caption grows. Rune
     // cancels this dwell on exit, including a sweep across adjacent icons.
     let slot = |key| {
-        let slot = row().self_start().child(key);
+        let slot = frame().child(key);
         if id == BOT {
             return slot;
         }
@@ -2086,31 +2089,21 @@ pub(super) fn bookmark_button(s: &State, k: &Kit, key: El, id: &str) -> El {
                 }
             })
     };
-    if id == BOT {
-        let tab = gesture::bind(s, key, id, true);
-        if !gesture::carried(s, id) {
-            return slot(tab);
-        }
-        let tab = tab.fill(crate::theme::sheet(s, k));
-        return gesture::lift(
-            s,
-            id,
-            tab.scale(1.06)
-                .rotate(-2f32.to_radians())
-                .shadow(10.0, 24.0, Color::BLACK.alpha(0.2)),
-        );
-    }
     let tab = gesture::bind(s, key, id, true);
     if !gesture::carried(s, id) {
         return slot(tab);
     }
     let tab = tab.fill(crate::theme::sheet(s, k));
-    gesture::lift(
-        s,
-        id,
-        tab.scale(1.06)
-            .rotate(-2f32.to_radians())
-            .shadow(10.0, 24.0, Color::BLACK.alpha(0.2)),
+    // One level deeper than at rest. On release the icon then counts as new in
+    // its slot and flies there from the pointer.
+    row().self_start().child(
+        frame().child(gesture::lift(
+            s,
+            id,
+            tab.scale(1.06)
+                .rotate(-2f32.to_radians())
+                .shadow(10.0, 24.0, Color::BLACK.alpha(0.2)),
+        )),
     )
 }
 
