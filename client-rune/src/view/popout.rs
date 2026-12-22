@@ -351,9 +351,15 @@ fn placed(s: &mut State, frame: rune::WindowPlacement, tx: &mut Tx) -> bool {
 pub(crate) fn enter(s: &mut State, key: Option<&str>) {
     if let Some((owner, menu)) = &mut s.popouts.widget_menu
         && Some(owner.as_str()) == key
-        && let Some(page) = &mut s.panel
     {
-        std::mem::swap(page, menu);
+        if let Some(page) = &mut s.panel {
+            std::mem::swap(page, menu);
+        } else {
+            // The card was done between two turns. Only the menu stays.
+            s.panel = Some(std::mem::take(menu));
+            s.popouts.widget_menu = None;
+            s.popouts.panel = None;
+        }
     }
 }
 
@@ -1438,6 +1444,28 @@ mod tests {
         rt.frame(0.);
         assert!(rt.find("repository-example/studio").is_some());
         assert_eq!(rt.state.popouts.top().unwrap().key(), window);
+    }
+
+    #[test]
+    fn a_card_that_is_done_goes_away_beside_an_open_menu() {
+        let mut rt = runtime(|s| {
+            fixtures::shelf(s);
+            s.panel = Some("new-bot".into());
+        });
+        assert_eq!(rt.shared_window_keys().len(), 1);
+        rt.update(|s, _| s.panel = Some(conversation::MORE_MENU.into()));
+        rt.frame(0.);
+        rt.update(|s, tx| {
+            leave(s, tx.window_key());
+            // The reply says that the Bot is there.
+            assert_eq!(s.panel.take().as_deref(), Some("new-bot"));
+            enter(s, tx.window_key());
+        });
+        rt.frame(0.);
+        assert!(rt.shared_window_keys().is_empty());
+        assert!(rt.find("workbench-menu").is_some());
+        escape(&mut rt);
+        assert!(rt.state.panel.is_none());
     }
 
     #[test]
