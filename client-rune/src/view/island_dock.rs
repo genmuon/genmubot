@@ -1230,8 +1230,7 @@ pub(super) fn header_actions(
             s.menu_at = Some([at.x, at.y]);
         });
     }
-    let show_minimize = desktop || id != BOT || !narrow(s);
-    if has_menu || show_minimize || extra_chrome.is_some() {
+    if has_menu || extra_chrome.is_some() {
         let keep_chrome = narrow(s) || header_menu_open_for(s, id);
         let mut chrome = row()
             .key(format!("island-chrome-{id}"))
@@ -1253,26 +1252,27 @@ pub(super) fn header_actions(
                 move |s| open_header_menu(s, &target),
             ));
         }
-        if show_minimize {
-            let target = id.to_owned();
-            chrome = chrome.child(super::icon_key::icon_key_tx(
-                minimize_key,
-                tr("最小化"),
-                &icons::MINIMIZE2,
-                size,
-                k,
-                super::icon_key::Look::default().disabled(!desktop && s.mail.busy_for(id)),
-                move |s, tx| {
-                    if desktop {
-                        windows::shrink(s, tx);
-                    } else {
-                        before_minimize(s);
-                        minimize(s, &target);
-                    }
-                },
-            ));
-        }
         head = head.child(chrome);
+    }
+    // The narrow Bot tab is a full page. Every collapsible pane keeps its minimize key visible.
+    if desktop || id != BOT || !narrow(s) {
+        let target = id.to_owned();
+        head = head.child(super::icon_key::icon_key_tx(
+            minimize_key,
+            tr("最小化"),
+            &icons::MINIMIZE2,
+            size,
+            k,
+            super::icon_key::Look::default().disabled(!desktop && s.mail.busy_for(id)),
+            move |s, tx| {
+                if desktop {
+                    windows::shrink(s, tx);
+                } else {
+                    before_minimize(s);
+                    minimize(s, &target);
+                }
+            },
+        ));
     }
     drag_header(s, head, id)
 }
