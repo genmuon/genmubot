@@ -1541,7 +1541,7 @@ pub struct State {
     pub(crate) chat_anchor: Option<(String, f32)>,
     pub(crate) chat_positions: HashMap<String, (String, f32)>,
     pub chat_side: bool,
-    /// Active tab in `chat_side` (Overview / Changes / Terminal in Developer Mode).
+    /// The tab chosen last in `chat_side`. A chat that does not have it shows Overview.
     pub chat_side_tab: ChatSideTab,
     /// Custom dragged width for compact `chat_side` tabs (`Overview` / `Context` / `Changes`; `0.0` uses `280pt`).
     pub chat_side_width: f32,

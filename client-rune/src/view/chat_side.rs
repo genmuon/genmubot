@@ -147,13 +147,33 @@ pub(super) fn fits_beside_chat(window: f32, dock: f32, side: f32) -> bool {
     window - dock - side - 30. >= super::island_dock::CHAT_WIDTH
 }
 
-/// Overview is open, whose picker names the conversation and counts what waits in the others.
-pub(super) fn on_overview(s: &State) -> bool {
-    s.chat_side && s.chat_side_tab == crate::model::ChatSideTab::Overview
+/// The tab in sight: the one chosen last or, where the open chat does not have it, Overview.
+fn shown_tab(s: &State) -> crate::model::ChatSideTab {
+    use crate::model::ChatSideTab;
+    let has = match s.chat_side_tab {
+        ChatSideTab::Overview => true,
+        ChatSideTab::Context => super::conversation::context_meter(s, selected_bot(s)).is_some(),
+        ChatSideTab::Changes => can_show_changes(s),
+        ChatSideTab::Terminal => can_show_terminal(s),
+        ChatSideTab::Browser => s.virtual_browser_active(),
+    };
+    if has {
+        s.chat_side_tab
+    } else {
+        ChatSideTab::Overview
+    }
 }
 
+/// Overview is in sight, whose picker names the conversation and counts what waits in the others.
+pub(super) fn on_overview(s: &State) -> bool {
+    s.chat_side && shown_tab(s) == crate::model::ChatSideTab::Overview
+}
+
+/// Opens on the tab in sight. The one chosen last stays chosen, for the chats that have it.
 pub(super) fn open(s: &mut State) {
-    open_tab(s, s.chat_side_tab);
+    let chosen = s.chat_side_tab;
+    open_tab(s, shown_tab(s));
+    s.chat_side_tab = chosen;
 }
 
 pub(super) fn open_tab(s: &mut State, tab: crate::model::ChatSideTab) {
@@ -1616,13 +1636,7 @@ pub(super) fn panel(s: &State, k: &Kit, room: f32) -> El {
     let can_browser = s.virtual_browser_active();
     let meter = super::conversation::context_meter(s, bot);
     let show_tabs = show_dev_tabs || can_browser || meter.is_some();
-    let active_tab = match s.chat_side_tab {
-        ChatSideTab::Context if meter.is_some() => ChatSideTab::Context,
-        ChatSideTab::Browser if can_browser => ChatSideTab::Browser,
-        ChatSideTab::Terminal if can_terminal => ChatSideTab::Terminal,
-        ChatSideTab::Changes if show_dev_tabs => ChatSideTab::Changes,
-        _ => ChatSideTab::Overview,
-    };
+    let active_tab = shown_tab(s);
     let title = match active_tab {
         ChatSideTab::Context => tr("上下文"),
         ChatSideTab::Changes => tr("代码"),
@@ -1742,18 +1756,6 @@ pub(super) fn panel(s: &State, k: &Kit, room: f32) -> El {
             .child(super::parts::scrollbar(k, scroll))
         }
     };
-    // When the new chat lacks the previous tool, its visible overview must also
-    // receive avatar, settings and background actions.
-    if active_tab != s.chat_side_tab {
-        let previous = s.chat_side_tab;
-        inner = inner.on_drawn_layout_tx(move |s: &mut State, _, tx| {
-            if s.chat_side && s.chat_side_tab == previous {
-                open_tab(s, ChatSideTab::Overview);
-            } else {
-                tx.live_only();
-            }
-        });
-    }
     inner = inner.on_layout(|s: &mut State, [.., h]| s.chat_side_drawn = h);
     if crate::capabilities::chat_side_resizable(s) {
         inner = inner.children(grips(s, k, room, zoom));

@@ -2302,6 +2302,58 @@ fn sidebar_fallback_after_switching_bots_still_accepts_settings() {
 }
 
 #[test]
+fn the_sidebar_shows_its_tab_again_after_a_visit_to_a_chat_without_it() {
+    let browser =
+        json!({"active": true, "surface_id": "virtual:alpha", "url": "https://example.com"});
+    let mut rt = open_rt((1440., 900.), |s| {
+        s.developer = true;
+        s.backend_session = Some(1);
+        s.bots
+            .push(json!({"id": "room", "name": "Room", "members": ["alpha", "beta"]}));
+        s.panel_cache.insert(
+            dev_context_path("alpha", None),
+            json!({"context": {"used_tokens": 60_000, "max_tokens": 200_000}}),
+        );
+        s.virtual_browser = Some(browser.clone());
+    });
+    let visit = |rt: &mut Runtime<State>, bot: &str| {
+        rt.update(|s, tx| {
+            s.select_bot(bot.into());
+            crate::controller::poll(s, 0., tx);
+            s.virtual_browser = (bot == "alpha").then(|| browser.clone());
+            crate::controller::poll(s, 0., tx);
+        });
+        settle_rt(rt);
+    };
+    rt.tap_key("chat-side-toggle");
+    for (tab, body) in [
+        ("chat-side-tab-context", "chat-side-context"),
+        ("chat-side-tab-changes", "chat-side-changes-empty"),
+        ("chat-side-tab-terminal", "chat-side-terminal-body"),
+        ("chat-side-tab-browser", "chat-side-browser-scroll"),
+    ] {
+        rt.tap_key(tab);
+        assert!(rt.has(body), "{tab}");
+        visit(&mut rt, "room");
+        assert!(rt.has("chat-side-body") && rt.no(body), "{tab} in the room");
+        rt.clicks(&["chat-side-toggle", "chat-side-toggle"]);
+        assert!(rt.has("chat-side-body") && rt.no(body), "{tab} reopened");
+        visit(&mut rt, "alpha");
+        assert!(rt.has(body), "{tab} after the room");
+    }
+    // A browser that ends takes its tab along: the next one does not push Overview away.
+    for next in [None, Some(browser.clone())] {
+        rt.update(|s, tx| {
+            s.virtual_browser = next;
+            crate::view::panels::screen::sync_virtual_browser_metadata(s);
+            crate::controller::poll(s, 0., tx);
+        });
+        settle_rt(&mut rt);
+        assert!(rt.has("chat-side-body") && rt.no("chat-side-browser-scroll"));
+    }
+}
+
+#[test]
 fn sidebar_escape_steps_back_from_settings_page_and_dismisses_floating_overlay() {
     let mut wide = open_rt((1180.0, 800.0), |s| {
         s.chat_side = true;

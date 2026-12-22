@@ -204,8 +204,7 @@ pub(crate) fn sync_side_bot(s: &mut State) -> bool {
 }
 
 fn side_target(s: &State) -> Option<&Value> {
-    if s.chat_side
-        && s.chat_side_tab == crate::model::ChatSideTab::Overview
+    if super::chat_side::on_overview(s)
         && !super::island_dock::narrow(s)
         && s.bot_details.bot == s.selected
     {
