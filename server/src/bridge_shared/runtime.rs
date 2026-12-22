@@ -143,6 +143,7 @@ fn domain_group_keywords(group: &'static str) -> &'static [&'static str] {
             "资料空间",
             "多维表格",
             "文档",
+            "协作",
             "群聊",
             "部署",
             "routine",

@@ -661,6 +661,14 @@ fn a_chat_read_point_only_acknowledges_the_loaded_uncovered_conversation() {
     assert!(shown_chat(&state, true).is_none());
     state.panel = None;
     assert_eq!(shown_chat(&state, true).unwrap().1.cursor, 7);
+    state.bots.push(json!({"id":"b","members":["one","two"]}));
+    assert!(shown_chat(&state, true).is_none());
+    state.record_last_read_entry();
+    assert!(!state.last_read_entries.contains_key("b"));
+    crate::view::coordination::open_records(&mut state);
+    assert_eq!(shown_chat(&state, true).unwrap().1.cursor, 7);
+    state.record_last_read_entry();
+    assert_eq!(state.last_read_entries.get("b"), Some(&7));
     state.select_thread(Some("u-tanaka-b".into()));
     assert!(shown_chat(&state, true).is_none());
 }

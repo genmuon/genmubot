@@ -64,7 +64,7 @@ pub(crate) const TEAM_SETTINGS: &str = "/team/project-updates/settings";
 const TEAM_FEED: &str = "/team/project-updates";
 const CALENDAR: &str = "/connector-widgets/calendar";
 const NOTION: &str = "/connector-widgets/notion";
-const FRESH_PARAM: &str = "&fresh=1";
+const FRESH_PARAM: &str = "&fresh=true";
 const LIMIT: usize = 8;
 /// The most PRs a repository shows: one page of GitHub's.
 const PULLS: u8 = 100;
@@ -132,8 +132,6 @@ pub(crate) struct WidgetState {
     /// The Notion search's words, and the ones last searched for, each scope's ([`slot`]).
     query: [rune::TextEdit; 2],
     searched: [Option<String>; 2],
-    /// Next Notion list fetch bypasses server cache (`&fresh=1`) after an explicit refresh press.
-    notion_fresh: [bool; 2],
     /// Live PR filter search box per scope (personal = 0, team = 1).
     pr_query: [rune::TextEdit; 2],
     pr_cards: [std::cell::RefCell<Option<PrCards>>; 2],
@@ -522,7 +520,7 @@ fn live_week(s: &State, kind: &str) -> Option<String> {
     .then(|| calendar_week_path(s, kind, 0))
 }
 
-fn paths(s: &State, kind: &str) -> Vec<String> {
+pub(super) fn paths(s: &State, kind: &str) -> Vec<String> {
     if kind == "team-github" {
         let mut paths = vec![TEAM_FEED.into()];
         // Only administrators have a picker. Start its directory with the feed so both
@@ -612,28 +610,10 @@ pub(crate) fn read(s: &mut State) {
         .chain(notion::reading(s))
         .collect();
     for path in wanted {
-        if s.panel_cache.contains_key(&path) {
+        if s.panel_cache.contains_key(&path) || !s.connector_widgets.reading.insert(path.clone()) {
             continue;
         }
-        let (idx, base) = route(&path);
-        let is_notion_list = base.starts_with("/connector-widgets/notion?q=");
-        let fresh_path = is_notion_list.then(|| format!("{path}{FRESH_PARAM}"));
-        if s.connector_widgets.reading.contains(&path)
-            || fresh_path
-                .as_ref()
-                .is_some_and(|fp| s.connector_widgets.reading.contains(fp))
-        {
-            continue;
-        }
-        let dispatch_path = if is_notion_list && s.connector_widgets.notion_fresh[idx] {
-            s.connector_widgets.notion_fresh[idx] = false;
-            fresh_path.unwrap_or(path)
-        } else {
-            path
-        };
-        if s.connector_widgets.reading.insert(dispatch_path.clone()) {
-            s.dispatch(Action::ReadPanel(dispatch_path));
-        }
+        s.dispatch(Action::ReadPanel(path));
     }
     for kind in kinds.into_iter().filter(|kind| app(kind) == "github") {
         sync_dev_overview(s, kind);
@@ -642,6 +622,11 @@ pub(crate) fn read(s: &mut State) {
 
 /// A reply, or a failure kept as one: a widget's read is not retried until the owner asks.
 pub(crate) fn answer(s: &mut State, path: String, reply: Result<Value, String>) {
+    // Refresh and polling share the same in-flight entry and cache key.
+    let path = match path.strip_suffix(FRESH_PARAM) {
+        Some(base) if route(base).1.starts_with("/connector-widgets/notion?q=") => base.to_owned(),
+        _ => path,
+    };
     // Not asked for since the backend last changed: a late reply from before.
     if !s.connector_widgets.reading.remove(&path) {
         return;
@@ -691,7 +676,7 @@ pub(crate) fn answer(s: &mut State, path: String, reply: Result<Value, String>) 
     if pull::preview_reads(&path) {
         return pull::preview_answered(s, path, reply);
     }
-    let cache_path = path.strip_suffix(FRESH_PARAM).unwrap_or(&path).to_owned();
+    let cache_path = path;
     let (slot, base) = route(&cache_path);
     let app_i = widget_app_index(&cache_path, base);
     if let Some(app_i) = app_i {
@@ -1002,8 +987,11 @@ pub(super) fn manual_refresh(s: &mut State, kind: &str) {
         read(s);
         return;
     }
-    if app(kind) == "notion" {
-        s.connector_widgets.notion_fresh[slot(kind)] = true;
+    if app(kind) == "notion" && s.ready && shown_kinds(s, crate::desktop::shown()).contains(&kind) {
+        let path = notion_path(s, kind);
+        if s.connector_widgets.reading.insert(path.clone()) {
+            s.dispatch(Action::ReadPanel(format!("{path}{FRESH_PARAM}")));
+        }
     }
     refresh(s, kind);
 }

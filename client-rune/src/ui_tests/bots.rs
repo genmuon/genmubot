@@ -717,6 +717,7 @@ fn a_group_reply_file_link_uses_its_speaker_through_the_context_menu() {
         "text": "[会议记录](notes/a.md)"
     })];
     let mut rt = runtime(s, (1180.0, 800.0));
+    rt.tap_key("coord-records");
     let opened_members_file = |rt: &Runtime<State>| {
         assert!(matches!(&rt.state.content,
             Some(Request::WorkspaceFile { bot, path, name })
@@ -785,6 +786,7 @@ fn a_bot_delivers_an_attachment_inside_its_recorded_model_reply() {
     s.replace_messages(reply_bubbles(rows, &[], &models));
     let mut rt = runtime(s, (1180.0, 860.0));
 
+    rt.tap_key("coord-records");
     let in_reply = |path: &str| {
         path.contains("message-reply:wiki-turn:0/") && path.contains("message-bubble/")
     };
@@ -1426,11 +1428,12 @@ fn the_latest_turn_can_be_edited_or_its_reply_regenerated() {
         last_act(&rt),
         Some(Action::Send { sent, snapshot, .. }) if sent == "修改后的问题" && snapshot.replaces.as_deref() == Some("t")
     ));
-    // Group chats never offer edit_turn on user messages.
+    // Collaborations never offer edit_turn on user messages.
     rt.upd(|s| {
         s.cancel_edit_turn();
         s.bots[0]["members"] = json!(["alpha"]);
     });
+    rt.tap_key("coord-records");
     hover(&mut rt, "message-bubble");
     assert!(rt.no("message-edit-1"));
 }
@@ -2378,6 +2381,7 @@ fn sidebar_shows_fixed_notes_only_on_their_settings_page() {
 #[test]
 fn sidebar_room_can_reopen_its_plan_without_bot_management_tools() {
     let mut rt = open_rt((1280., 800.), fixtures::working_room);
+    rt.tap_key("coord-records");
     rt.clicks(&["chat-side-toggle", "chat-side-toggle", "chat-side-toggle"]);
     rt.shown(&["chat-side-plan"]);
     rt.hidden(&[
@@ -2403,6 +2407,7 @@ fn sidebar_room_shows_each_busy_bot_s_list_under_its_name() {
             "text":"好了","steps":[["查一遍","completed",3,[]]]}),
         );
         s.chat_side = true;
+        crate::view::coordination::open_records(s);
     });
     let name = |rt: &Runtime<State>, id: &str| {
         let bot = rt.state.bots.iter().find(|b| b["id"] == id).unwrap();
@@ -2512,6 +2517,8 @@ fn the_sidebar_shows_its_tab_again_after_a_visit_to_a_chat_without_it() {
     let visit = |rt: &mut Runtime<State>, bot: &str| {
         rt.update(|s, tx| {
             s.select_bot(bot.into());
+            // A room has the sidebar beside its messages.
+            crate::view::coordination::open_records(s);
             crate::controller::poll(s, 0., tx);
             s.virtual_browser = (bot == "alpha").then(|| browser.clone());
             crate::controller::poll(s, 0., tx);

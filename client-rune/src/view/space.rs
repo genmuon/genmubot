@@ -3144,6 +3144,16 @@ pub(crate) fn scene_folder(s: &mut State, path: &str, items: Vec<Value>) {
     s.space.insert_listing(path.into(), Ok((items, false)));
 }
 
+pub(super) fn folder_status(s: &State, folder: &str) -> (bool, bool) {
+    let reading = s.space.pending.iter().any(|request| {
+        matches!(&request.op, Op::List(path) if path == folder || (folder.is_empty() && path == "company"))
+    });
+    (
+        reading,
+        s.space.listings.get(folder).is_some_and(Result::is_err),
+    )
+}
+
 pub(super) fn first_items(s: &State, folder: &str, limit: usize) -> Vec<Value> {
     let Some(Ok((items, _))) = s.space.listings.get(folder) else {
         return vec![];
