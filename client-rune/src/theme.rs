@@ -2862,7 +2862,7 @@ mod tests {
                             check("info", c.info.fg, bg, 4.5);
                         }
                     }
-                    // A key's soft shadow, a field's sunken edge and a switch are ruled as well.
+                    // A key's soft shadow and a field's sunken edge are ruled as well.
                     let edges = |k: &Kit| {
                         let raised = raise_layers(k).pop().unwrap();
                         [raised, well_shade(k)].map(|edge| edge.color == k.c.border_base)
@@ -2879,8 +2879,9 @@ mod tests {
 
     /// The accent may be any colour: indigo on the dark panel is 1.65:1.
     #[test]
-    fn increased_contrast_rules_focused_chosen_and_switched_on_controls_with_the_focus_line() {
+    fn increased_contrast_draws_a_full_line_around_controls_in_every_state() {
         const ROW: f32 = 60.0;
+        const KNOB: f32 = 18.0;
         fn view(s: &State, cx: &mut Cx<State>) -> El {
             observe(s, cx);
             let k = with_system(s, true);
@@ -2891,6 +2892,8 @@ mod tests {
                 Toggle::new(true).hide_label().build(&k),
                 crate::view::checkbox::mark(&k, true),
                 chosen(&k, plain()),
+                Toggle::new(false).hide_label().build(&k),
+                crate::view::checkbox::mark(&k, false),
             ];
             col().children(controls.map(|control| el().h(ROW).pt(10.0).child(control)))
         }
@@ -2899,20 +2902,24 @@ mod tests {
             ..State::default()
         };
         s.composer.focused = true;
-        let mut rt = Runtime::new(s, view, (200.0, 400.0), Env::new(true, 1.0));
+        let mut rt = Runtime::new(s, view, (200.0, 440.0), Env::new(true, 1.0));
         for on in [false, true] {
             rt.set_system_increased_contrast(on);
             rt.frame(0.0);
             rt.settle_all();
             rt.frame(0.0);
-            let line = with_system(&rt.state, true).c.border_focus.premul_srgb(1.0);
-            let ruled: std::collections::BTreeSet<_> = rt
-                .instances
-                .iter()
-                .filter(|i| i.border == line || i.fill == line)
-                .map(|i| (i.rect[1] / ROW) as usize)
-                .collect();
-            assert_eq!(ruled.len(), if on { 5 } else { 0 }, "{ruled:?}");
+            let c = with_system(&rt.state, true).c;
+            let mut lines = vec![c.border_focus; 5];
+            lines.extend([c.border_base, c.text_accent]);
+            for (row, line) in lines.into_iter().enumerate() {
+                let line = line.premul_srgb(1.0);
+                let ruled = rt.instances.iter().any(|i| {
+                    (i.rect[1] / ROW) as usize == row
+                        && i.rect[2] != KNOB
+                        && (i.border == line || i.fill == line)
+                });
+                assert_eq!(ruled, on, "control {row}");
+            }
         }
     }
 

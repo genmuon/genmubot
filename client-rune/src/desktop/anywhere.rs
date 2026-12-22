@@ -1398,6 +1398,18 @@ mod tests {
     }
 
     #[test]
+    fn the_ask_popup_follows_the_systems_transparency_setting() {
+        let mut popup = Popup::empty();
+        popup.open_card(1, "b".into(), "selection".into(), None);
+        let mut rt = rune::Runtime::new(popup, popup_view, CARD, rune::Env::new(false, 1.0));
+        for on in [true, false] {
+            rt.set_system_reduced_transparency(on);
+            rt.frame(0.0);
+            assert_eq!(crate::theme::system_opaque(&rt.state.view), on);
+        }
+    }
+
+    #[test]
     fn popup_receives_send_key_and_external_bar_dismiss_does_not_leave_app_out() {
         let mut app = App::new(crate::app_spec::workbench(|_, _, _| false));
         let main = app.handle();

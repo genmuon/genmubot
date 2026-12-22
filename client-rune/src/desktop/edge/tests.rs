@@ -674,6 +674,18 @@ fn the_card_takes_the_main_windows_look() {
 }
 
 #[test]
+fn the_docked_bar_follows_the_systems_transparency_setting() {
+    let app = App::new(crate::app_spec::workbench(|_, _, _| false));
+    let size = (LEFT + CARD, 900.0);
+    let mut rt = rune::Runtime::new(edge(&app, 100.0), view, size, rune::Env::new(false, 1.0));
+    for on in [true, false] {
+        rt.set_system_reduced_transparency(on);
+        rt.frame(0.0);
+        assert_eq!(crate::theme::system_opaque(&rt.state.view), on);
+    }
+}
+
+#[test]
 fn the_bar_stays_below_the_menu_bar() {
     assert_eq!(fit_with_limit(-50.0, Some(600.0)), TOP);
     assert_eq!(fit_with_limit(300.0, Some(600.0)), 300.0);
