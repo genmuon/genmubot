@@ -3078,23 +3078,26 @@ mod tests {
     }
 
     #[test]
-    fn a_bot_island_keeps_its_count_ahead_of_the_words() {
-        let (mut rt, _) = opened(
-            |s| s.bots = vec![json!({"id":"bot1","working":true,"pending_actions":2})],
-            BOT,
-        );
-        rt.update(|s, tx| change_mode(s, BOT, Mode::Island, tx));
-        rt.frame(0.);
-        let key = rt.shared_window_keys()[0].to_owned();
-        rt.with_window(&key, |w| {
-            w.frame(0.);
-            // In some languages the words alone reach the buttons.
-            let words = w.presented("bots-working").unwrap().0;
-            let mut elements = w.elements().into_iter();
-            let count = elements.find(|e| e.text.as_deref() == Some("2")).unwrap();
-            assert!(count.rect[0] + count.rect[2] <= words[0]);
-        })
-        .unwrap();
+    fn a_list_s_island_keeps_its_count_ahead_of_the_words() {
+        for (id, words, members) in [
+            (BOT, "bots-working", json!(null)),
+            (COLLAB, "rooms-working", json!(["a", "b"])),
+        ] {
+            let bot = json!({"id":"one","working":true,"pending_actions":2,"members":members});
+            let (mut rt, _) = opened(|s| s.bots = vec![bot], id);
+            rt.update(|s, tx| change_mode(s, id, Mode::Island, tx));
+            rt.frame(0.);
+            let key = rt.shared_window_keys()[0].to_owned();
+            rt.with_window(&key, |w| {
+                w.frame(0.);
+                // In some languages the words alone reach the buttons.
+                let words = w.presented(words).unwrap().0;
+                let mut elements = w.elements().into_iter();
+                let count = elements.find(|e| e.text.as_deref() == Some("2")).unwrap();
+                assert!(count.rect[0] + count.rect[2] <= words[0], "{id}");
+            })
+            .unwrap();
+        }
     }
 
     #[test]
