@@ -3158,7 +3158,12 @@ mod tests {
             ),
             // One gives way to the other without a change in the time that is shown.
             (vec![standup], format!("{} · Standup", tr("进行中"))),
-            (vec![event("", 3, 5)], soon("3")),
+            // An invitation brings whatever text its sender put in.
+            (
+                vec![event("Release\nreview ", 3, 5)],
+                format!("{} · Release review", soon("3")),
+            ),
+            (vec![event(" ", 4, 5)], soon("4")),
         ] {
             rt.update(|s, tx| {
                 s.put("/connector-widgets/calendar", json!({"events":events}));

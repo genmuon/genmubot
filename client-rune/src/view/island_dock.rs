@@ -2565,9 +2565,12 @@ fn meeting_line((minutes, event): (i64, &Value)) -> String {
     } else {
         genmubot_client_core::i18n::t("{0} 分钟后", &[&minutes.to_string()])
     };
-    match event.str_nonempty("title") {
-        Some(title) => format!("{time} · {title}"),
-        None => time,
+    let title = event["title"].as_str().unwrap_or_default();
+    let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    if title.is_empty() {
+        time
+    } else {
+        format!("{time} · {title}")
     }
 }
 
