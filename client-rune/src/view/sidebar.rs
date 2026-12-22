@@ -1552,7 +1552,7 @@ fn pinned_grid(s: &State, k: &Kit, width: f32, pinned: &[usize]) -> Option<El> {
                 .child(super::motion::pinned_avatar(
                     s,
                     &id,
-                    super::bot_pulls::watch(s, el().size(56.0, 56.0), &id)
+                    super::bot_intro::watch(s, el().size(56.0, 56.0), &id)
                         .child(face(s, bot, 56.0, k))
                         .children(avatar_badge(bot, 56.0, k))
                         .children(node_badge(s, bot, k))
@@ -1808,7 +1808,7 @@ fn working(s: &State, bot: &Value, size: f32, k: &Kit) -> Option<El> {
     })
 }
 
-fn busy(bot: &Value) -> bool {
+pub(super) fn busy(bot: &Value) -> bool {
     bot["working"]
         .as_bool()
         .unwrap_or(bot["can_change_provider"] == false)
@@ -2054,7 +2054,7 @@ fn bot_row(s: &State, bot: &Value, k: &Kit, draggable: bool) -> El {
     let selected = s.selected.as_deref() == Some(&id);
     let name = bot["name"].as_str().unwrap_or("Bot");
     let subtitle = bot_subtitle(bot);
-    let avatar = super::bot_pulls::watch(
+    let avatar = super::bot_intro::watch(
         s,
         el().size(AVATAR, AVATAR)
             .child(face(s, bot, AVATAR, k))

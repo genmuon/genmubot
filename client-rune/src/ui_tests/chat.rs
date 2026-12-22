@@ -1029,6 +1029,7 @@ fn an_action_on_a_message_leaves_the_keyboard_in_the_message_box() {
                 }
                 if key == "message-quiet-stop" {
                     s.messages.truncate(1);
+                    s.messages[0]["task_status"] = json!("running");
                     s.running = true;
                     s.thinking = vec![("t".into(), "alpha".into(), String::new())];
                     s.task_clock_ms = 3_600_000;
@@ -1322,7 +1323,7 @@ fn every_list_that_opens_another_chat_hands_the_keyboard_to_its_message_box() {
     for (keys, chat) in [
         (&["bot-hidden-hidden"][..], ("hidden", None)),
         (&["waiting-tray-item-ask"], ("alpha", Some("saved"))),
-        (&["bot-pulls-header-beta"], ("beta", None)),
+        (&["bot-intro-header-beta"], ("beta", None)),
         (
             &["island-bookmark-collaboration", "bot-room"],
             ("room", None),
@@ -1354,8 +1355,10 @@ fn every_list_that_opens_another_chat_hands_the_keyboard_to_its_message_box() {
                 json!({"bookmarks":[{"entry_id":99,"thread":"saved","preview":"Plan"}]}),
             );
         });
-        // A Bot's pull requests open beside its picture.
+        // A Bot's introduction opens beside its picture.
+        rt.upd(|s| crate::view::bot_intro::preload(s, "beta", "Plans the week"));
         hover(&mut rt, "bot-avatar-beta");
+        rt.frame(1.0);
         rt.clicks(keys);
         type_on(&mut rt, "one ");
         let open = (rt.state.selected.as_deref(), rt.state.thread.as_deref());

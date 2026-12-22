@@ -257,8 +257,38 @@ fn hostinger_operation(arguments: &serde_json::Map<String, Value>) -> Option<&st
         .filter(|name| !name.trim().is_empty())
 }
 
+/// MCP servers may keep sending events after the requested reply. Count all bytes,
+/// including unrelated events, but stop as soon as the matching response is complete.
+async fn mcp_event(mut response: reqwest::Response, id: &Value) -> Result<Option<Value>, String> {
+    let mut decoder = crate::bridge_shared::SseDecoder::default();
+    let mut remaining = MCP_LIMIT;
+    loop {
+        let chunk = response
+            .chunk()
+            .await
+            .map_err(|_| "MCP stream interrupted")?;
+        let events = if let Some(bytes) = &chunk {
+            let len = remaining.min(bytes.len());
+            remaining -= len;
+            decoder.push_chunk(&bytes[..len])?
+        } else {
+            decoder.finish()?
+        };
+        let reply = events
+            .iter()
+            .filter_map(|event| serde_json::from_str::<Value>(&event.data).ok())
+            .find(|msg| {
+                msg.get("id") == Some(id)
+                    && (msg.get("result").is_some() || msg.get("error").is_some())
+            });
+        if reply.is_some() || chunk.is_none() || remaining == 0 {
+            return Ok(reply);
+        }
+    }
+}
+
 impl Hub {
-    /// One message to the vendor's MCP server, over plain JSON or a one-shot event stream.
+    /// One message to the vendor's MCP server, over plain JSON or an event stream.
     async fn mcp_send(
         &self,
         test_mode: bool,
@@ -301,17 +331,15 @@ impl Hub {
         if !status.is_success() {
             return Err(format!("{} answered HTTP {}", c.name, status.as_u16()));
         }
-        let (bytes, _) = capped(response, MCP_LIMIT)
-            .await
-            .map_err(|_| format!("{} did not finish its answer", c.name))?;
-        let text = String::from_utf8_lossy(&bytes);
+        let incomplete = |_| format!("{} did not finish its answer", c.name);
         let reply = if events {
-            text.lines()
-                .filter_map(|line| line.strip_prefix("data:"))
-                .filter_map(|data| serde_json::from_str::<Value>(data.trim()).ok())
-                .find(|data| data["id"] == message["id"])
+            match message.get("id") {
+                Some(id) => mcp_event(response, id).await.map_err(incomplete)?,
+                None => None,
+            }
         } else {
-            serde_json::from_str(&text).ok()
+            let (bytes, _) = capped(response, MCP_LIMIT).await.map_err(incomplete)?;
+            serde_json::from_str(&String::from_utf8_lossy(&bytes)).ok()
         };
         Ok((reply.unwrap_or(Value::Null), session))
     }

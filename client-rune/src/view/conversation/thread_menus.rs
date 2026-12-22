@@ -265,23 +265,20 @@ pub(in crate::view) fn thread_menu(s: &State, k: &Kit, narrow: bool) -> Option<m
     let bot = s.bots.iter().find(|item| item["id"] == bot_id);
     let choices = conversation_choices(s, bot_id);
     let can_new = can_start_thread(s, bot);
-    // With the panel open beside the chat, what the conversation holds is in that.
-    let section = |build: fn(&State, &Kit) -> Option<(El, f32)>| {
-        (narrow || !s.chat_side).then(|| build(s, k)).flatten()
-    };
-    let raw = |list: menu::Menu, (el, height)| list.raw(el, super::chat_side::WIDTH, height);
-    let recent = section(super::chat_side::recent::section);
-    let files = section(super::chat_side::files_section);
-    let mut list = menu::Menu::new(340.0);
-    if let Some(waiting) = section(super::chat_side::waiting_section) {
-        list = raw(list, waiting).sep();
-    }
+    let recent = (narrow || !s.chat_side)
+        .then(|| super::chat_side::recent::section(s, k))
+        .flatten();
     if choices.len() < 2 && !can_new {
-        return Some(files.into_iter().fold(raw(list, recent?), raw));
+        let menu = menu::Menu::new(340.);
+        return match recent {
+            Some((cards, height)) => Some(menu.raw(cards, super::chat_side::WIDTH, height)),
+            None => super::chat_side::has_activity(s).then_some(menu),
+        };
     }
     let team = bot.is_some_and(|item| item["team"].is_object());
     let row_height = if narrow { menu::SHEET_ROW } else { menu::ROW };
     let key_size = if narrow { 36.0 } else { 24.0 };
+    let mut list = menu::Menu::new(340.0);
     for (index, (target, saved_thread)) in choices.into_iter().enumerate() {
         let title = choice_title(s, index, target, saved_thread);
         let pending = choice_pending_approvals(s, bot, index, target, saved_thread);
@@ -579,7 +576,10 @@ pub(in crate::view) fn thread_menu(s: &State, k: &Kit, narrow: bool) -> Option<m
             .icon(&icons::PLUS)
             .disabled(!s.ready || s.busy);
     }
-    Some(recent.into_iter().chain(files).fold(list, raw))
+    if let Some((cards, height)) = recent {
+        list = list.raw(cards, super::chat_side::WIDTH, height);
+    }
+    Some(list)
 }
 
 pub(super) fn thread_closable(s: &State, bot: Option<&Value>) -> bool {
