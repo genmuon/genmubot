@@ -201,6 +201,69 @@ pub(super) fn open_tab(s: &mut State, tab: crate::model::ChatSideTab) {
     }
 }
 
+pub(super) fn open_turn_changes(
+    s: &mut State,
+    task: &str,
+    prefer_normal_files: bool,
+    tx: &mut rune::Tx,
+) {
+    if !super::island_dock::narrow(s) && s.developer && can_show_changes(s) {
+        open_changes_turn(s, task, tx);
+        return;
+    }
+    open_activity_turn(s, task, prefer_normal_files, !prefer_normal_files, false);
+}
+
+pub(super) fn open_turn_activity(s: &mut State, task: &str) {
+    open_activity_turn(s, task, false, false, true);
+}
+
+fn open_activity_turn(
+    s: &mut State,
+    task: &str,
+    open_normal_files: bool,
+    open_changes_disclosure: bool,
+    open_steps: bool,
+) {
+    s.edits.remove("chat-side-plan-folded");
+    if !task.is_empty() {
+        let index = timeline::TimelineIndex::cached(s);
+        let tasks = task_rows(s, &index);
+        let limit = s.thinking.len().max(3);
+        if tasks
+            .iter()
+            .position(|m| m["task_id"].as_str() == Some(task))
+            .is_some_and(|pos| pos >= limit)
+        {
+            s.edits
+                .entry("chat-side-history-folded".to_owned())
+                .or_default();
+        }
+        if open_normal_files {
+            s.edits
+                .entry(format!("normal-changes-open-{task}"))
+                .or_default();
+        }
+        if open_changes_disclosure {
+            s.edits.entry(format!("changes-{task}")).or_default();
+        }
+        if open_steps {
+            let live = s.thinking.iter().any(|(id, ..)| id == task);
+            let key = if live {
+                format!("plan-{task}")
+            } else {
+                format!("plan-done-{task}")
+            };
+            s.edits.entry(key).or_default();
+        }
+    }
+    if super::island_dock::narrow(s) {
+        super::open_panel(s, super::conversation::THREAD_MENU, None);
+    } else {
+        open_tab(s, crate::model::ChatSideTab::Overview);
+    }
+}
+
 pub(super) fn open_changes_turn(s: &mut State, task: &str, tx: &mut rune::Tx) {
     open_tab(s, crate::model::ChatSideTab::Changes);
     let turn = super::changes::side_turns(s).find(|(m, _, _)| m["task_id"].as_str() == Some(task));
@@ -283,6 +346,7 @@ pub(super) fn activity(s: &State, k: &Kit) -> Option<El> {
         .child(head);
     // Keep old traces out of the render tree until requested. Do not cap concurrent tasks.
     let limit = s.thinking.len().max(3);
+    let history_expanded = s.edits.contains_key("chat-side-history-folded");
     let mut questions = std::collections::HashMap::new();
     if tasks.len() > 1 {
         for q in &s.messages {
@@ -293,17 +357,13 @@ pub(super) fn activity(s: &State, k: &Kit) -> Option<El> {
             }
         }
     }
-    let mut rows = Vec::new();
-    for (i, m) in tasks.iter().enumerate() {
-        if i == limit {
-            let (more, expanded) = fold(s, k, "chat-side-history", tr("查看全部"), el(), false);
-            body = body
-                .child(panels::list(k, std::mem::take(&mut rows)))
-                .child(more);
-            if !expanded {
-                return Some(body);
-            }
-        }
+    let mut recent = Vec::new();
+    let mut older = Vec::new();
+    let mut has_more = false;
+    for m in &tasks {
+        let Some(task_id) = m["task_id"].as_str() else {
+            continue;
+        };
         let summary = conversation::task_summary_indexed(s, m, k, index.changes(s, &m["task_id"]));
         let checklist = steps::Checklist::read(s, m).map(|list| {
             list.render(
@@ -319,14 +379,18 @@ pub(super) fn activity(s: &State, k: &Kit) -> Option<El> {
         if summary.is_none() && checklist.is_none() {
             continue;
         }
+        if !history_expanded && recent.len() == limit {
+            has_more = true;
+            break;
+        }
         let mut row = col()
-            .key(format!("chat-side-task-{}", m["task_id"].as_str()?))
+            .key(format!("chat-side-task-{task_id}"))
             .w_full()
             .min_w(0.)
             .px(8.)
             .py(5.)
             .gap(4.);
-        if let Some(&Some(question)) = questions.get(m["task_id"].as_str()?) {
+        if let Some(&Some(question)) = questions.get(task_id) {
             row = row.child(
                 text(question)
                     .font(font(k, 13., 500.))
@@ -335,16 +399,25 @@ pub(super) fn activity(s: &State, k: &Kit) -> Option<El> {
                     .truncate(),
             );
         }
-        rows.push(row.children(checklist).children(summary));
+        let item = row.children(checklist).children(summary);
+        if recent.len() < limit {
+            recent.push(item);
+        } else {
+            older.push(item);
+        }
     }
-    if rows.is_empty() && tasks.len() <= limit {
+    if recent.is_empty() {
         return None;
     }
-    Some(if rows.is_empty() {
-        body
-    } else {
-        body.child(panels::list(k, rows))
-    })
+    body = body.child(panels::list(k, recent));
+    if has_more || !older.is_empty() {
+        let (more, expanded) = fold(s, k, "chat-side-history", tr("查看全部"), el(), false);
+        body = body.child(more);
+        if expanded && !older.is_empty() {
+            body = body.child(panels::list(k, older));
+        }
+    }
+    Some(body)
 }
 
 /// The files of this chat, newest first, each once.

@@ -1576,3 +1576,55 @@ fn reaction_and_tools_triggers_stay_distinct_and_bookmark_badge_unbookmarks() {
         )
     }));
 }
+
+#[test]
+fn first_visible_bubble_gets_top_padding_after_hidden_process_rows() {
+    use serde_json::json;
+
+    let make_state = |with_plan: bool| {
+        let mut messages = Vec::new();
+        if with_plan {
+            messages.push(json!({"id": 1, "role": "plan", "task_id": "t0"}));
+        }
+        messages.push(json!({"id": 2, "entry": 2, "role": "user", "text": "Hello"}));
+        State {
+            ready: true,
+            bots: vec![json!({"id": "main", "name": "主助手"})],
+            selected: Some("main".into()),
+            messages,
+            ..State::default()
+        }
+    };
+    let mut rt = Runtime::new(
+        make_state(true),
+        |s, _| message_row(s, 1, &crate::theme::kit(false), 640.0),
+        (640.0, 300.0),
+        Env::new(false, 1.0),
+    );
+    rt.frame(0.0);
+    let padded_y = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some(MESSAGE_BUBBLE))
+        .expect("visible user bubble")
+        .rect[1];
+
+    let mut rt_direct = Runtime::new(
+        make_state(false),
+        |s, _| message_row(s, 0, &crate::theme::kit(false), 640.0),
+        (640.0, 300.0),
+        Env::new(false, 1.0),
+    );
+    rt_direct.frame(0.0);
+    let direct_y = rt_direct
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some(MESSAGE_BUBBLE))
+        .expect("direct first bubble")
+        .rect[1];
+
+    assert!(
+        padded_y >= 26.0 && (padded_y - direct_y).abs() < 0.5,
+        "first visible row after hidden plan row must keep pt(26.0): padded={padded_y}, direct={direct_y}"
+    );
+}

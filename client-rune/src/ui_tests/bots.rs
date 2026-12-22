@@ -831,10 +831,15 @@ fn only_in_chat_side(rt: &Runtime<State>, key: &str) {
     );
 }
 
-fn working_line(rt: &Runtime<State>, task: &str) {
+fn working_line_with_avatar(rt: &Runtime<State>, task: &str, expect_avatar: bool) {
     let row = format!("thinking-{task}/");
     let elements = rt.elements();
-    for key in ["thinking-avatar", "message-working"] {
+    let keys: &[&str] = if expect_avatar {
+        &["thinking-avatar", "message-working"]
+    } else {
+        &["message-working"]
+    };
+    for &key in keys {
         let mut matches = elements
             .iter()
             .filter(|e| !e.exiting && e.key.as_deref() == Some(key));
@@ -849,9 +854,18 @@ fn working_line(rt: &Runtime<State>, task: &str) {
         );
         assert!(matches.next().is_none(), "duplicate {key}");
     }
+    if !expect_avatar {
+        assert!(!elements.iter().any(|e| {
+            !e.exiting && e.path.contains(&row) && e.key.as_deref() == Some("thinking-avatar")
+        }));
+    }
     assert!(!elements.iter().any(|e| {
         e.path.contains(&row) && matches!(e.key.as_deref(), Some("message-head" | "message-model"))
     }));
+}
+
+fn working_line(rt: &Runtime<State>, task: &str) {
+    working_line_with_avatar(rt, task, true);
 }
 
 #[test]
@@ -938,7 +952,8 @@ fn a_reply_keeps_its_words_and_one_side_summary_across_model_fallback() {
         );
     }
     only_in_chat_side(&rt, "plan-t");
-    working_line(&rt, "t");
+    // The streaming bubble directly above already renders its Bot avatar.
+    working_line_with_avatar(&rt, "t", false);
 
     timeline.push(event(
         5,
@@ -951,7 +966,8 @@ fn a_reply_keeps_its_words_and_one_side_summary_across_model_fallback() {
     assert!(rt.shows("第一条进展") && rt.shows("第二条进展"));
     only_in_chat_side(&rt, "plan-t");
     only_in_chat_side(&rt, "plan-t-card");
-    working_line(&rt, "t");
+    // The reply bubble directly above stays marked streaming across fallback.
+    working_line_with_avatar(&rt, "t", false);
 
     timeline.push(words(7, "备用模型已完成"));
     update(&mut rt, &timeline, false);
@@ -1874,7 +1890,9 @@ fn normal_mode_file_changes_and_diffs_expand_only_in_the_side_panel() {
     ];
     let mut rt = runtime(s, (1280.0, 860.0));
     assert!(!rt.state.developer);
-    assert!(rt.no("normal-changes-t-norm") && !rt.shows("修改了 2 个文件"));
+    // Compact change pill is surfaced on the bubble while full file lists and diffs stay in chat-side.
+    assert!(rt.no("normal-changes-t-norm") && rt.has("bubble-changes-t-norm-open"));
+    assert!(!rt.shows("src/lib.rs") && !rt.shows("+pub mod fast_stream;"));
     rt.tap_key("chat-side-toggle");
     only_in_chat_side(&rt, "normal-changes-t-norm");
     assert!(rt.shows("修改了 2 个文件"));
@@ -1896,7 +1914,11 @@ fn normal_mode_file_changes_and_diffs_expand_only_in_the_side_panel() {
     rt.tap_key("normal-changes-t-norm");
     assert!(rt.no("normal-changes-card-t-norm"));
     rt.tap_key("chat-side-toggle");
-    assert!(rt.no("normal-changes-t-norm") && rt.shows("Updated library exports."));
+    assert!(
+        rt.no("normal-changes-t-norm")
+            && rt.has("bubble-changes-t-norm-open")
+            && rt.shows("Updated library exports.")
+    );
 }
 
 #[test]
@@ -2134,4 +2156,204 @@ fn sidebar_escape_steps_back_from_settings_page_and_dismisses_floating_overlay()
     key_press(&mut floating, Key::Escape);
     settle_rt(&mut floating);
     assert!(!floating.state.chat_side && floating.no("chat-side"));
+}
+
+#[test]
+fn multi_task_thinking_rows_use_unique_keys_show_speakers_and_surface_browser_link() {
+    let mut s = state();
+    s.bots.push(json!({
+        "id": "room-1",
+        "name": "Dev Room",
+        "members": ["alpha", "beta"],
+        "room_mode": "discussion"
+    }));
+    s.selected = Some("room-1".into());
+    crate::view::coordination::open_records(&mut s);
+    s.messages = vec![json!({
+        "id": 1, "entry": 1, "role": "user", "text": "Coordinate work",
+        "created_at": "2026-11-06T12:00:00Z"
+    })];
+    s.task_clock_ms = 20 * 60_000;
+    s.task_heard.insert("t1".into(), 0);
+    s.task_heard.insert("t2".into(), 0);
+    s.thinking = vec![
+        ("t1".into(), "alpha".into(), "web:reading".into()),
+        ("t2".into(), "beta".into(), String::new()),
+    ];
+    s.virtual_browser = Some(json!({
+        "active": true,
+        "surface_id": "virtual:alpha",
+        "url": "https://example.com"
+    }));
+    let mut rt = runtime(s, (1280.0, 860.0));
+    rt.shown(&[
+        "thinking-avatar-t1",
+        "thinking-avatar-t2",
+        "message-working-t1",
+        "message-working-t2",
+        "thinking-speaker-t1",
+        "thinking-speaker-t2",
+        "message-quiet-t1",
+        "message-quiet-t2",
+        "message-quiet-stop-t1",
+        "message-quiet-stop-t2",
+        "working-open-browser-t1",
+    ]);
+    assert!(rt.shows("小助手") && rt.shows("翻译"));
+    rt.tap_key("message-quiet-stop-t2");
+    assert!(rt.state.actions.iter().any(|a| {
+        let a = match a {
+            Action::Scoped { action, .. } => action.as_ref(),
+            other => other,
+        };
+        matches!(a, Action::Stop(task) if task == "t2")
+    }));
+
+    // In a 1-on-1 chat with Bot avatars disabled, still show the Bot name on the thinking row.
+    let mut no_avatar = state();
+    no_avatar.avatars_bot = false;
+    no_avatar.thinking = vec![("t3".into(), "alpha".into(), String::new())];
+    let rt_no_avatar = runtime(no_avatar, (1180.0, 800.0));
+    assert!(rt_no_avatar.no("thinking-avatar"));
+    assert!(rt_no_avatar.has("thinking-speaker-t3") && rt_no_avatar.shows("小助手"));
+}
+
+#[test]
+fn chat_side_activity_skips_empty_tasks_before_folding_and_renders_no_empty_card() {
+    let mut s = state();
+    s.developer = false;
+    s.chat_side = true;
+    // Three empty changes rows (no files, no results -> summary is None) plus two real tasks.
+    s.messages = vec![
+        json!({"id": 1, "role": "assistant", "text": "a", "task_id": "t-ok-1", "activity": {"elapsed_secs": 3, "finished": true}}),
+        json!({"id": 2, "role": "assistant", "text": "b", "task_id": "t-ok-2", "activity": {"elapsed_secs": 4, "finished": true}}),
+        json!({"id": 3, "role": "changes", "task_id": "t-empty-1", "files": [], "result": {}}),
+        json!({"id": 4, "role": "changes", "task_id": "t-empty-2", "files": [], "result": {}}),
+        json!({"id": 5, "role": "changes", "task_id": "t-empty-3", "files": [], "result": {}}),
+    ];
+    let mut rt = runtime(s, (1280.0, 860.0));
+    only_in_chat_side(&rt, "chat-side-task-t-ok-1");
+    only_in_chat_side(&rt, "chat-side-task-t-ok-2");
+    assert!(
+        rt.no("chat-side-history"),
+        "only 2 non-empty tasks exist, so no Show All fold or empty card should appear"
+    );
+
+    // Add two more real tasks (total 4 non-empty tasks): 3 show above the fold, 1 behind it.
+    rt.upd(|s| {
+        s.messages.insert(
+            0,
+            json!({"id": 10, "role": "assistant", "text": "c", "task_id": "t-ok-3", "activity": {"elapsed_secs": 5, "finished": true}}),
+        );
+        s.messages.insert(
+            0,
+            json!({"id": 11, "role": "assistant", "text": "d", "task_id": "t-ok-4", "activity": {"elapsed_secs": 6, "finished": true}}),
+        );
+    });
+    only_in_chat_side(&rt, "chat-side-history");
+    assert!(rt.has("chat-side-task-t-ok-2"));
+    assert!(rt.has("chat-side-task-t-ok-1"));
+    assert!(rt.has("chat-side-task-t-ok-3"));
+    assert!(rt.no("chat-side-task-t-ok-4"));
+    rt.tap_key("chat-side-history");
+    only_in_chat_side(&rt, "chat-side-task-t-ok-4");
+}
+
+#[test]
+fn virtual_list_excludes_hidden_process_rows_and_finished_tool_only_turns_stay_visible() {
+    // 1. Leading hidden process rows do not inflate the virtual list or push the first bubble down.
+    let mut s = state();
+    s.messages = (0..40)
+        .map(|n| json!({"id": n + 1, "role": "plan", "task_id": format!("p{n}")}))
+        .collect();
+    s.messages
+        .push(json!({"id": 100, "entry": 100, "role": "user", "text": "Hello visible"}));
+    let rt = runtime(s, (1280.0, 860.0));
+    assert!(rt.shows("Hello visible"));
+    let y = rt.find("message-bubble").expect("first visible bubble").1;
+    assert!(
+        y < 140.0,
+        "40 hidden plan rows must not push the first visible bubble down (got y={y})"
+    );
+
+    // 2. Finished tool-only assistant turn without prose text stays visible and opens activity.
+    let mut s2 = state();
+    s2.messages = vec![
+        json!({"id": 1, "entry": 1, "role": "user", "text": "Run check", "task_id": "t-tool"}),
+        json!({
+            "id": 2, "entry": 2, "role": "assistant", "text": "", "task_id": "t-tool",
+            "streaming": false,
+            "activity": {"elapsed_secs": 8, "finished": true},
+            "run_steps": [{"kind": "command", "text": "cargo check", "status": "done"}]
+        }),
+    ];
+    let mut rt2 = runtime(s2, (1280.0, 860.0));
+    rt2.shown(&["bubble-completed-t-tool", "bubble-activity-t-tool"]);
+    rt2.tap_key("bubble-activity-t-tool");
+    assert!(rt2.state.chat_side);
+    only_in_chat_side(&rt2, "plan-done-t-tool-card");
+
+    // 3. Standalone finished changes-only turn (no assistant row) renders a compact result bubble.
+    let mut s3 = state();
+    s3.developer = true;
+    s3.messages = vec![
+        json!({"id": 1, "entry": 1, "role": "user", "text": "Fix file", "task_id": "t-chg"}),
+        json!({
+            "id": 2, "role": "changes", "task_id": "t-chg",
+            "files": [{"path": "a.rs", "added": 2, "removed": 1, "diff": "-a\n+b\n+c\n"}]
+        }),
+    ];
+    let mut rt3 = runtime(s3, (1280.0, 860.0));
+    rt3.shown(&["bubble-changes-t-chg", "bubble-changes-t-chg-open"]);
+    assert!(!rt3.shows("+b"), "inline diffs stay in the side panel");
+    rt3.tap_key("bubble-changes-t-chg-open");
+    assert!(rt3.state.chat_side);
+    assert_eq!(rt3.state.chat_side_tab, crate::model::ChatSideTab::Changes);
+}
+
+#[test]
+fn bubble_changes_strip_surfaces_summary_failure_pr_and_revert_with_sidebar_closed() {
+    let mut s = state();
+    s.developer = true;
+    s.messages = vec![
+        json!({"id": 1, "entry": 1, "role": "assistant", "text": "Done", "task_id": "t1"}),
+        json!({
+            "id": 2, "role": "changes", "task_id": "t1",
+            "files": [{"path": "a.rs", "added": 3, "removed": 1, "diff": "-x\n+y\n"}],
+            "result": {
+                "pulls": [{"url": "https://github.com/genmu/client/pull/42", "verified": true}],
+                "checks": [{"command": "cargo test", "passed": false, "exit_code": 1}]
+            }
+        }),
+    ];
+    let mut rt = runtime(s, (1280.0, 860.0));
+    assert!(!rt.state.chat_side);
+    rt.shown(&[
+        "bubble-changes-t1",
+        "bubble-changes-t1-open",
+        "bubble-changes-t1-failure",
+        "bubble-changes-t1-view-pr-0",
+        "bubble-changes-t1-revert",
+    ]);
+    assert!(!rt.shows("+y"), "diff lines must not expand inside chat");
+
+    // Two-step revert right from the compact strip works without opening the sidebar first.
+    rt.tap_key("bubble-changes-t1-revert");
+    rt.shown(&[
+        "bubble-changes-t1-revert-go",
+        "bubble-changes-t1-revert-cancel",
+    ]);
+    rt.tap_key("bubble-changes-t1-revert-go");
+    assert!(rt.state.actions.iter().any(|a| {
+        let a = match a {
+            Action::Scoped { action, .. } => action.as_ref(),
+            other => other,
+        };
+        matches!(a, Action::RevertTurn(req) if req.task == "t1")
+    }));
+
+    // Opening the summary pill opens the docked Changes tab directly.
+    rt.tap_key("bubble-changes-t1-open");
+    assert!(rt.state.chat_side);
+    assert_eq!(rt.state.chat_side_tab, crate::model::ChatSideTab::Changes);
 }
