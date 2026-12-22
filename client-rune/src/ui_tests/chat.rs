@@ -823,6 +823,23 @@ fn a_key_takes_the_focus_from_another_field_only_if_it_takes_that_field_away() {
 }
 
 #[test]
+fn a_press_on_a_chip_beside_the_side_panel_key_leaves_the_keyboard_in_the_message_box() {
+    let mut rt = open_rt((1280.0, 860.0), fixtures::chat_dev_corner);
+    rt.tap_key(MESSAGE_BOX);
+    // The repository opens the panel, the context ring turns to its own tab and then closes it.
+    for (chip, open) in [
+        ("dev-capsule-repo", true),
+        (conversation::CONTEXT_MENU, true),
+        (conversation::CONTEXT_MENU, false),
+    ] {
+        rt.tap_key(chip);
+        type_on(&mut rt, "go ");
+        assert_eq!(rt.state.chat_side, open, "{chip}");
+    }
+    assert_eq!(rt.state.composer.text, "go go go ");
+}
+
+#[test]
 fn an_archived_conversation_has_no_message_box_to_leave_the_keyboard_in() {
     let mut rt = half_typed((1280.0, 860.0));
     rt.upd(|s| s.threads = vec![json!({"id":"old","title":"Old","archived":true})]);
