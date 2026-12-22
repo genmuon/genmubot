@@ -120,10 +120,10 @@ pub(crate) struct Glance {
 
 struct Expanded {
     source: String,
+    // Hover previews end on activation. Only an explicit preview has a return path.
+    held: bool,
     // On narrow windows opening a pane temporarily leaves the conversation.
     phone_bot: Option<String>,
-    // Minimizing leads back to the preview.
-    returns: bool,
 }
 
 impl Glance {
@@ -537,13 +537,7 @@ pub(super) fn press(s: &mut State, id: &str) {
         let pane = links::target(s, id).to_owned();
         return put_away(s, &pane);
     }
-    // The widget still grows from a preview that hovering had opened, but does
-    // not leave it behind.
-    let hovered = hovering(s, id);
     expand(s, id);
-    if hovered && let Some(from) = &mut s.island_dock.glance.expanded {
-        from.returns = false;
-    }
 }
 
 /// The second press of a double-click. The first may have shifted the rail under the pointer,
@@ -689,8 +683,8 @@ pub(super) fn expand(s: &mut State, id: &str) {
     } else if current(s) == Some(id) {
         Some(Expanded {
             source: id.to_owned(),
+            held: s.island_dock.glance.held,
             phone_bot: if narrow(s) { s.selected.clone() } else { None },
-            returns: true,
         })
     } else {
         None
@@ -721,13 +715,13 @@ pub(super) fn fold(s: &mut State, pane: &str) {
     }
     let Some(Expanded {
         source: id,
+        held: true,
         phone_bot,
-        returns,
     }) = s.island_dock.glance.expanded.take()
     else {
         return;
     };
-    if !returns || !s.ready || shown(s) || !allowed(s, &id) {
+    if !s.ready || shown(s) || !allowed(s, &id) {
         return;
     }
     if let Some(bot) = phone_bot {

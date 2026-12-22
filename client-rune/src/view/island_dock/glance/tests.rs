@@ -306,8 +306,8 @@ fn minimizing_an_expanded_card_restores_only_its_own_preview() {
 }
 
 #[test]
-fn a_widget_opened_from_its_bookmark_does_not_leave_a_preview_when_minimized() {
-    for (held, inside) in [(false, false), (true, false), (false, true)] {
+fn only_a_held_preview_returns_when_its_widget_is_minimized() {
+    for (held, inside) in [(false, false), (false, true), (true, false), (true, true)] {
         let mut rt = screen(fixtures::shelf, 1180., 780.);
         if held {
             rt.update(|s, _| enter(s, GH, true));
@@ -328,11 +328,7 @@ fn a_widget_opened_from_its_bookmark_does_not_leave_a_preview_when_minimized() {
         settle(&mut rt);
         click(&mut rt, "island-minimize-fixture-github");
         settle(&mut rt);
-        assert_eq!(
-            shown(&rt.state),
-            held || inside,
-            "held {held}, inside {inside}"
-        );
+        assert_eq!(shown(&rt.state), held, "held {held}, inside {inside}");
     }
 }
 
