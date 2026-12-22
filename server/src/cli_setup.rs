@@ -365,10 +365,8 @@ async fn signed_in_early<F: std::future::Future<Output = Option<bool>>>(
 }
 
 fn installed(a: &crate::App, provider: &str) -> bool {
-    runner::catalog(a).as_array().is_some_and(|list| {
-        list.iter()
-            .any(|p| p["id"] == provider && p["installed"] == true)
-    })
+    // An API-only engine such as Gemini has no executable to manage.
+    runner::known_cli(provider) && runner::cli_installed(a, provider)
 }
 #[cfg(not(windows))]
 fn shell_installer(mut command: Command, provider: &str) -> Result<Command, String> {
@@ -429,7 +427,7 @@ async fn steps(
         let available = if team_opencode {
             a.hooks.execution().team_opencode(a).is_some()
         } else {
-            runner::cli_installed(a, provider)
+            installed(a, provider)
         };
         if available {
             return Ok(());
@@ -598,34 +596,29 @@ mv -f -- "$binary" "$dir/opencode"
             .ok_or_else(|| "这次登录已经结束".to_owned())?;
         exchange(login, rx, Duration::from_secs(35)).await
     };
-    let early = if !reconfirm && matches!(provider, "claude" | "codex" | "cursor") {
+    let verify_account = matches!(provider, "claude" | "codex" | "cursor");
+    let early = if verify_account && !reconfirm {
         signed_in_early(login, signed_in, Duration::from_secs(2)).await
     } else {
         login.await.map(|()| false)
     }
     .map_err(|error| format!("登录没有完成：{error}"))?;
-    if early {
+    // Antigravity's command confirms the exchange. Its model discovery can use
+    // unrelated credentials and cannot serve as a login check.
+    if early || !verify_account {
         return Ok(());
     }
-    if provider == "antigravity" {
-        // `agy acp --login` exits after Google's authorization exchange. Model discovery
-        // can use other credentials and does not confirm the exchange.
-        return Ok(());
-    }
-    if matches!(provider, "claude" | "cursor" | "codex") {
-        a.cli.with(provider, job, |job| {
-            job.confirming = true;
-            job.stdin = None;
-        });
-        a.sync.bump_boot();
-        confirm_sign_in(
-            signed_in,
-            Duration::from_secs(35),
-            Duration::from_millis(400),
-        )
-        .await?;
-    }
-    Ok(())
+    a.cli.with(provider, job, |job| {
+        job.confirming = true;
+        job.stdin = None;
+    });
+    a.sync.bump_boot();
+    confirm_sign_in(
+        signed_in,
+        Duration::from_secs(35),
+        Duration::from_millis(400),
+    )
+    .await
 }
 async fn set_up(a: App, provider: String, job: String, install: bool, target: LoginTarget) {
     let machine = target == LoginTarget::Machine && runner::machine_provider(&provider);
@@ -775,7 +768,19 @@ pub fn start(a: &App, provider: &str, install: bool, target: LoginTarget) -> Api
     if !runner::enabled(provider) {
         return Err(bad(runner::UNAVAILABLE));
     }
-    let stage = if install || (cfg!(windows) && provider == "opencode") {
+    let windows_opencode = cfg!(windows) && provider == "opencode";
+    let supported = if install {
+        installer(provider).is_some()
+    } else {
+        windows_opencode || sign_in_command(provider).is_some()
+    };
+    if !supported {
+        return Err(bad("未知的引擎"));
+    }
+    if !install && !installed(a, provider) {
+        return Err(conflict("请先安装这个 CLI"));
+    }
+    let stage = if install || windows_opencode {
         "installing"
     } else {
         "signing_in"
@@ -801,25 +806,10 @@ pub fn start(a: &App, provider: &str, install: bool, target: LoginTarget) -> Api
 }
 
 pub fn install_now(a: &App, id: &str, target: LoginTarget) -> ApiResult {
-    if !runner::enabled(id) {
-        return Err(bad(runner::UNAVAILABLE));
-    }
-    if installer(id).is_none() {
-        return Err(bad("未知的引擎"));
-    }
     start(a, id, true, target)
 }
 
 pub fn sign_in_now(a: &App, id: &str, target: LoginTarget) -> ApiResult {
-    if !runner::enabled(id) {
-        return Err(bad(runner::UNAVAILABLE));
-    }
-    if sign_in_command(id).is_none() && !(cfg!(windows) && id == "opencode") {
-        return Err(bad("未知的引擎"));
-    }
-    if !installed(a, id) {
-        return Err(conflict("请先安装这个 CLI"));
-    }
     start(a, id, false, target)
 }
 #[derive(Deserialize)]
@@ -1801,6 +1791,27 @@ esac
                 assert_eq!(app.probes.login_unconfirmed(id), !accepted);
             }
             std::fs::remove_file("accepted").unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn setup_rejects_missing_or_unsupported_clis_before_starting_a_job() {
+        let (mut a, _dir) = crate::tests::with_bot();
+        a.catalog_override = Some(json!([{"id":"codex", "installed":false}]));
+        for target in [
+            LoginTarget::Local,
+            LoginTarget::Remote,
+            LoginTarget::Machine,
+        ] {
+            for provider in ["gemini", "unknown"] {
+                assert!(install_now(&a, provider, target).is_err());
+                assert!(sign_in_now(&a, provider, target).is_err());
+            }
+            assert_eq!(
+                sign_in_now(&a, "codex", target).unwrap_err().0,
+                StatusCode::CONFLICT
+            );
+            assert!(a.cli.snapshot().is_empty());
         }
     }
 

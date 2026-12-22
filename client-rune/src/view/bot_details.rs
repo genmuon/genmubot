@@ -18,11 +18,13 @@ use std::{
 
 #[path = "bot_details/access.rs"]
 mod access;
+pub(in crate::view) use access::{
+    change_connector, computer_ready, connector_grant, lacks_permission,
+};
 pub(super) use access::{
     composer_approval, composer_approval_menu, development_readiness, has_team_computer_grants,
     request_development_readiness, team_computer_grants,
 };
-pub(in crate::view) use access::{computer_ready, lacks_permission};
 #[path = "bot_details/background.rs"]
 pub(crate) mod background;
 #[path = "bot_details/channels.rs"]
@@ -446,7 +448,13 @@ pub(crate) fn select_tab(s: &mut State, tab: Tab) {
         }
         Tab::Routines => read_routines(s, &bot),
         Tab::Library => library::read(s, &bot),
-        Tab::Memory | Tab::Profile => {}
+        Tab::Memory => {
+            let path = super::market::sheet::bot_skills_path(&bot);
+            s.bot_details.errors.remove(&path);
+            s.edits.remove(super::market::sheet::BOT_SKILL_SEARCH);
+            s.dispatch(Action::ReadPanel(path));
+        }
+        Tab::Profile => {}
     }
 }
 pub(super) fn label(tab: Tab) -> &'static str {
@@ -1743,17 +1751,17 @@ pub fn poll(s: &mut State, tx: &mut Tx) -> bool {
     if s.fixture || !showing(s) || !s.ready {
         return changed;
     }
+    let cadence = match s.bot_details.tab {
+        Some(Tab::Access | Tab::Channels) => ACCESS_REFRESH,
+        Some(Tab::Routines) => Duration::from_secs(5),
+        _ => return changed,
+    };
     let now = Instant::now();
     let due = s.bot_details.next_poll.unwrap_or(now);
     if now < due {
         tx.wake_after(due - now);
         return changed;
     }
-    let cadence = if matches!(s.bot_details.tab, Some(Tab::Access | Tab::Channels)) {
-        ACCESS_REFRESH
-    } else {
-        Duration::from_secs(5)
-    };
     s.bot_details.next_poll = Some(now + cadence);
     tx.wake_after(cadence);
     let Some(bot) = s.bot_details.bot.clone() else {

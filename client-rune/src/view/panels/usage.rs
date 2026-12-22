@@ -711,7 +711,7 @@ fn computers(s: &State, k: &Kit) -> Option<El> {
         .map(|(i, computer)| {
             let mut name = match computer["name"].as_str() {
                 Some(name) => name.to_owned(),
-                None => tr("主服务器"),
+                None => crate::view::primary_computer(s, "/computers"),
             };
             if let Some(at) = computer["at"].as_i64().filter(|at| now - at > 300)
                 && let Some(at) = chrono::DateTime::from_timestamp(at, 0)

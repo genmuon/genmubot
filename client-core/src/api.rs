@@ -409,28 +409,31 @@ impl Api {
 
     fn decode_json_response(response: Raw, mutation: bool) -> Coded {
         let status = response.status;
-        let text = String::from_utf8(response.body).map_err(|_| Self::interrupted(mutation))?;
         let status_text = status.to_string();
         let success = (200..300).contains(&status);
+        let refusal = |said| Refusal {
+            said,
+            code: None,
+            status,
+        };
+        let text = String::from_utf8(response.body).map_err(|_| {
+            refusal(if success {
+                Self::interrupted(mutation)
+            } else {
+                t("请求失败 ({0})", &[&status_text])
+            })
+        })?;
         let mut body: Value = match serde_json::from_str(&text) {
             Ok(body) => body,
             Err(_) if status == 413 => {
-                return Err(t("文件太大，单个不能超过 25 MB。", &[]).into());
+                return Err(refusal(t("文件太大，单个不能超过 25 MB。", &[])));
             }
             Err(_) if !success && !text.trim().starts_with('<') && !text.trim().is_empty() => {
-                return Err(Refusal {
-                    said: text.trim().chars().take(200).collect(),
-                    code: None,
-                    status,
-                });
+                return Err(refusal(text.trim().chars().take(200).collect()));
             }
             Err(_) if success && text.trim().is_empty() => Value::Null,
             Err(_) => {
-                return Err(Refusal {
-                    said: t("服务未返回有效数据 ({0})", &[&status_text]),
-                    code: None,
-                    status,
-                });
+                return Err(refusal(t("服务未返回有效数据 ({0})", &[&status_text])));
             }
         };
         translate(&mut body);
@@ -718,6 +721,19 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         };
         (dir, server, session)
+    }
+
+    #[test]
+    fn malformed_refusals_keep_their_http_status() {
+        for (status, body) in [(403, vec![0xff]), (413, b"<html>".to_vec())] {
+            let response = Raw {
+                status,
+                headers: Vec::new(),
+                body,
+            };
+            let error = Api::decode_json_response(response, false).unwrap_err();
+            assert_eq!(error.status, status);
+        }
     }
 
     #[test]

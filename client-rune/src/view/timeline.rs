@@ -1719,6 +1719,8 @@ pub(super) fn reply_head(
     k: &Kit,
 ) -> El {
     let model = who.and_then(|b| super::panels::reply_model(s, b, run));
+    // Match both lines to the icon. A fractional line box can move the text
+    // by one device pixel when a virtual row is measured again.
     let identity = if stacked {
         col().gap(1.0)
     } else {
@@ -1728,7 +1730,7 @@ pub(super) fn reply_head(
     .shrink()
     .child(
         text(name)
-            .font(font(k, 12.0, 600.0))
+            .font(font(k, 12.0, 600.0).lh(line(k, HEAD_MARK)))
             .color(k.c.text_base)
             .max_lines(1)
             .shrink(),
@@ -1749,7 +1751,7 @@ pub(super) fn reply_head(
             )
             .child(
                 text(name)
-                    .font(font(k, 12.0, 400.0))
+                    .font(font(k, 12.0, 400.0).lh(line(k, HEAD_MARK)))
                     .color(k.c.text_muted)
                     .max_lines(1)
                     .shrink(),

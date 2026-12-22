@@ -8,6 +8,7 @@ fn compare_rune_offscreen() {
     let format = wgpu::TextureFormat::Rgba8Unorm;
     for (name, glass, scroll) in [
         ("flow-scroll", "flow", true),
+        ("flow-lit-scroll", "flow", true),
         ("solid-scroll", "solid", true),
         ("flow-input", "flow", false),
     ] {
@@ -15,8 +16,14 @@ fn compare_rune_offscreen() {
             fixture: true,
             ..State::default()
         };
+        let lit = name == "flow-lit-scroll";
         if scroll {
-            fixtures::long_chat(&mut state);
+            if lit {
+                fixtures::animated_long_chat(&mut state);
+                state.glass_colors = vec!["#c63535".into(), "#576ab1".into()];
+            } else {
+                fixtures::long_chat(&mut state);
+            }
             state.chat_ui_fingerprint = Some((1, 1));
         } else {
             fixtures::chat(&mut state);
@@ -64,6 +71,9 @@ fn compare_rune_offscreen() {
                         s.composer.text.pop();
                     }
                 });
+            }
+            if lit {
+                rt.update_if(|s, tx| crate::view::poll_motion(s, step as f64 / 120., tx));
             }
             rt.frame(1. / 120.);
             let cpu = start.elapsed().as_secs_f64() * 1e3;

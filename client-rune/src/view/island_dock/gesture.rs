@@ -52,7 +52,7 @@ fn stripe([x, y, w, h]: [f32; 4], side: Placement) -> [f32; 4] {
 }
 
 fn dockable(s: &State, id: &str) -> bool {
-    matches!(id, BOT | SPACE | USAGE) || island(s, id).is_some_and(super::dockable)
+    matches!(id, BOT | COLLAB | SPACE | USAGE) || island(s, id).is_some_and(super::dockable)
 }
 
 fn target(s: &State, from: &str, point: [f32; 2], lanes: &[Vec<Pane<'_>>]) -> Option<Drop> {

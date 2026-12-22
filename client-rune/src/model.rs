@@ -496,6 +496,21 @@ pub(crate) fn node_catalogue_needs_api_upgrade(data: &Value) -> bool {
     data["company"] != true && data["providers"].is_array() && data["node_vendors"] != true
 }
 
+pub(crate) fn valid_cli_code(code: &str) -> bool {
+    !code.trim().is_empty() && code.len() <= 2048 && !code.chars().any(char::is_control)
+}
+
+pub(crate) fn cli_job_active(job: &Value) -> bool {
+    matches!(
+        job["stage"].as_str(),
+        Some("installing" | "signing_in" | "upgrading")
+    )
+}
+
+pub(crate) fn waiting_for_cli_login(job: &Value) -> bool {
+    job["stage"] == "signing_in" && job["confirming"] != true
+}
+
 pub(crate) fn machine_cli_subscriptions(data: &Value) -> bool {
     data["isolated_primary"] == true && data["machine_cli_subscriptions"] == true
 }
@@ -1294,9 +1309,6 @@ pub struct State {
     pub(crate) menu_over: Option<String>,
     pub(crate) room: crate::view::room::RoomDraft,
     pub(crate) collaboration_ui: crate::view::coordination::Ui,
-    pub(crate) collaboration_list: bool,
-    /// The Bot that was open when group work was opened. `thread_of` has its thread.
-    pub(crate) before_collaboration: Option<String>,
     pub(crate) collaboration_filter: Option<TextEdit>,
     pub(crate) model_history: Vec<crate::composition::models::RecentModel>,
     pub(crate) model_menu: crate::view::panels::ModelMenuState,
@@ -1344,6 +1356,7 @@ pub struct State {
     pub(crate) update_notice: Option<UpdateNotice>,
     pub(crate) dismissed_update: Option<UpdateNotice>,
     pub(crate) hidden_bots_open: bool,
+    pub(crate) hidden_rooms_open: bool,
     /// How much of the update package has arrived, 0–100.
     pub(crate) update_percent: u8,
     pub(crate) update_command: Option<UpdateCommand>,
@@ -1678,8 +1691,6 @@ impl Default for State {
             menu_over: None,
             room: Default::default(),
             collaboration_ui: Default::default(),
-            collaboration_list: false,
-            before_collaboration: None,
             collaboration_filter: None,
             model_history: Vec::new(),
             model_menu: Default::default(),
@@ -1718,6 +1729,7 @@ impl Default for State {
             update_notice: None,
             dismissed_update: None,
             hidden_bots_open: false,
+            hidden_rooms_open: false,
             update_percent: 0,
             release_notes: None,
             update_command: None,
@@ -2753,13 +2765,11 @@ impl State {
         self.long_send.contains_key(&self.draft_key())
     }
     pub(crate) fn collaborating(&self) -> bool {
-        self.selected
-            .as_deref()
-            .map_or(self.collaboration_list, |id| {
-                self.bots
-                    .iter()
-                    .any(|bot| bot["id"] == id && bot["room_mode"] == COMMANDER)
-            })
+        self.selected.as_deref().is_some_and(|id| {
+            self.bots
+                .iter()
+                .any(|bot| bot["id"] == id && bot["room_mode"] == COMMANDER)
+        })
     }
 
     pub(crate) fn is_room_selected(&self) -> bool {
@@ -2930,9 +2940,6 @@ impl State {
                 self.thread_of.remove(bot);
             }
         }
-        if !self.collaborating() {
-            self.before_collaboration.clone_from(&self.selected);
-        }
     }
     pub fn mark_copied(&mut self, key: &str) {
         self.copied = Some((key.to_owned(), Instant::now() + Duration::from_secs(2)));
@@ -2955,20 +2962,32 @@ impl State {
         }
     }
 
-    /// The owner's other desktops that are online, as `/computers` last said: id and name.
-    pub(crate) fn online_desktops(&self) -> Vec<(String, String)> {
-        let listed = self.panel_cache.get("/computers");
-        let listed = listed.and_then(|c| c["computers"].as_array());
-        listed
-            .into_iter()
-            .flatten()
+    pub(crate) fn computers(&self, path: &str) -> Option<&[Value]> {
+        self.panel_cache.get(path)?["computers"]
+            .as_array()
+            .map(Vec::as_slice)
+    }
+
+    /// The primary is always first. Use the Bot's own list for shared workspaces.
+    pub(crate) fn work_computers(&self, path: &str) -> impl Iterator<Item = (&str, &str, bool)> {
+        self.computers(path)
+            .unwrap_or_default()
+            .iter()
             .skip(1)
-            .filter(|computer| work_computer_online(computer))
             .filter_map(|computer| {
-                let id = computer["id"].as_str()?.to_owned();
-                let name = computer["name"].as_str().unwrap_or(&id).to_owned();
-                Some((id, name))
+                let id = computer.str_nonempty("id")?;
+                Some((
+                    id,
+                    computer.str_nonempty("name").unwrap_or(id),
+                    work_computer_online(computer),
+                ))
             })
+    }
+
+    pub(crate) fn online_desktops(&self) -> Vec<(String, String)> {
+        self.work_computers("/computers")
+            .filter(|(_, _, online)| *online)
+            .map(|(id, name, _)| (id.to_owned(), name.to_owned()))
             .collect()
     }
 
@@ -3309,14 +3328,8 @@ impl State {
             .is_some_and(|vb| vb["active"] == true)
     }
 
-    pub(crate) fn reset_collaboration(&mut self) {
-        self.collaboration_ui = Default::default();
-        self.collaboration_list = false;
-        self.collaboration_filter = None;
-    }
-
     fn reset_active_chat(&mut self, clear_threads: bool) {
-        self.reset_collaboration();
+        self.collaboration_ui = Default::default();
         self.composer_drag_scroll.reset();
         self.clear_messages();
         self.reactions.clear();
@@ -3425,13 +3438,6 @@ impl State {
         self.running = false;
         self.begin_chat_view();
         self.dispatch(Action::DeselectBot);
-    }
-    /// Back from group work to the conversation it was opened from, if that is still there.
-    pub(crate) fn leave_collaboration(&mut self) {
-        match self.before_collaboration.take() {
-            Some(id) if self.bots.iter().any(|bot| bot["id"] == id) => self.select_bot(id),
-            _ => self.deselect_bot(),
-        }
     }
     /// Opens an unsent tab. A team member creates it inside their private scope.
     pub(crate) fn new_thread(&mut self) -> Result<(), &'static str> {
