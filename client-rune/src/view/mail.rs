@@ -4133,14 +4133,6 @@ pub(super) fn dismiss_confirm(state: &mut State) {
     }
 }
 
-/// How large the confirmation's own window opens. Deleting a mailbox says the most: the account,
-/// what stays, a letter not sent and what stopped it.
-pub(super) fn confirm_size(state: &State) -> [f32; 2] {
-    let deleting = confirmation(state, &MailUi::default())
-        .is_some_and(|s| matches!(s.mail.confirmation, Some(Confirmation::DeleteMailbox(_))));
-    [400.0, if deleting { 280.0 } else { 220.0 }]
-}
-
 /// The confirmation a mailbox is waiting on, as ConfirmDialog over the whole window.
 pub(super) fn confirm_layer(state: &State, k: &Kit, view: [f32; 2], reduced: bool) -> Vec<El> {
     let fallback = MailUi::default();

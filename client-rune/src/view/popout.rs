@@ -499,10 +499,7 @@ fn prompt(s: &State) -> Option<Prompt> {
     {
         (("space-delete", [400., 220.]), space::dismiss_delete)
     } else if s.mail.confirming() {
-        (
-            ("mail-confirm", mail::confirm_size(s)),
-            mail::dismiss_confirm,
-        )
+        (("mail-confirm", [400., 220.]), mail::dismiss_confirm)
     } else {
         (bot_details::side_dialog(s)?, bot_details::dismiss_dialog)
     };
@@ -1595,6 +1592,49 @@ mod tests {
             assert!(rt.shared_window_keys().is_empty(), "{element}");
             assert!(prompt(&rt.state).is_none());
         }
+    }
+
+    #[test]
+    fn a_question_grows_its_window_before_its_keys_leave_it() {
+        use crate::mail_operations::Confirmation;
+        let mut rt = runtime(|s| {
+            fixtures::mail_inbox(s);
+            s.ui_size = 80.;
+            mail::delete_mailbox(s, "fixture-mail");
+        });
+        let key = check(&mut rt, "mail-confirm-accept");
+        let grows = |w: &mut Runtime<State>| {
+            w.frame(0.);
+            w.frame(0.);
+            // A headless window leaves the size it asks for to whoever drives it.
+            let asked = w.host.window_frame.take().and_then(|frame| frame.size);
+            if let Some(size) = asked {
+                w.set_viewport(size, 1.);
+                w.frame(0.);
+                w.frame(0.);
+                assert!(w.host.window_frame.is_none(), "it asks once");
+            }
+            let bottom = |key: &str| {
+                let [_, y, _, h] = w.presented(key).unwrap().0;
+                y + h
+            };
+            assert!(bottom("mail-confirm-accept") < bottom("mail-confirmation"));
+            assert!(bottom("mail-confirm-cancel") < bottom("mail-confirmation"));
+            asked.is_some()
+        };
+        rt.with_window(&key, |w| {
+            assert!(!grows(w), "ordinary words fit");
+            // An address of many lines in any font, then what stopped it.
+            w.update(|s, _| {
+                if let Some(Confirmation::DeleteMailbox(scope)) = &mut s.mail.confirmation {
+                    scope.address = Some(format!("{}@example.invalid", "owner.".repeat(50)));
+                }
+            });
+            assert!(grows(w));
+            w.update(|s, _| s.mail.error = Some("邮箱账号已变化，请重新读取后操作。".into()));
+            assert!(grows(w));
+        })
+        .unwrap();
     }
 
     #[test]

@@ -135,15 +135,28 @@ impl<'a> Confirm<'a> {
     }
 
     fn prompt_or_shell(
-        self,
+        mut self,
         (s, k, details, clamp): (&State, &Kit, &str, bool),
         (shade_key, sheet_key, [bw, bh]): (Option<&'static str>, &'static str, [f32; 2]),
         cancel: impl Fn(&mut State) + 'static,
         accept: impl Fn(&mut State) + 'static,
     ) -> (El, Option<super::panels::ModalShell>) {
         let label = self.title.to_owned();
+        let own_window = super::popout::in_prompt(s);
+        if own_window {
+            // The window opens at one size. Large text, a long name or an error that comes later
+            // would push the keys out of it, so it grows with its words like the card in the app.
+            let need = height(s, k, &label, details, bw);
+            let zoom = crate::theme::zoom(s);
+            self.body = self.body.chain_on_layout_tx(move |_: &mut State, _, tx| {
+                if need > bh + 1.0 {
+                    tx.resize_window_instant((bw * zoom, need * zoom));
+                }
+                tx.live_only();
+            });
+        }
         let dialog = self.build(s, k, cancel, accept);
-        if super::popout::in_prompt(s) {
+        if own_window {
             return (
                 dialog
                     .key(sheet_key)
