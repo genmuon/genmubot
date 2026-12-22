@@ -866,6 +866,7 @@
     "只显示未读": "Yalnızca okunmamışlar",
     "只有 #42 一个 PR，已经合并了，没有要你处理的。": "Yalnızca #42 numaralı PR vardı ve zaten birleştirildi. Sizin yapmanız gereken bir işlem yok.",
     "只有团队管理员能批准导入 SSH 密钥。": "SSH anahtarı içe aktarmayı yalnızca bir ekip yöneticisi onaylayabilir.",
+    "只移除书签「{0}」，原来的内容不受影响。": "Yalnızca “{0}” yer imi kaldırılır. Asıl içerik olduğu gibi kalır.",
     "只能删自己的评论": "Yalnızca kendi yorumlarınızı silebilirsiniz",
     "只能发送本地文件": "Yalnızca yerel dosyalar gönderilebilir",
     "只能导入 UTF-8 编码的 CSV": "Yalnızca UTF-8 kodlamalı CSV dosyaları içe aktarılabilir",

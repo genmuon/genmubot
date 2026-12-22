@@ -374,9 +374,9 @@ fn stack(s: &State, k: &Kit, kind: &str, max: f32, above: bool) -> Option<(El, f
             control(
                 format!("glance-unlink-{id}"),
                 tr("移除书签"),
-                &icons::X,
+                &icons::TRASH_2,
                 k,
-                move |s| links::remove(s, &id),
+                move |s| links::ask_remove(s, &id),
             )
         });
         list = list.child(

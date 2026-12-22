@@ -866,6 +866,7 @@
     "只显示未读": "Nur ungelesene",
     "只有 #42 一个 PR，已经合并了，没有要你处理的。": "Es gab nur den Pull Request #42. Er wurde bereits zusammengeführt. Du musst nichts weiter tun.",
     "只有团队管理员能批准导入 SSH 密钥。": "Nur Team-Admins können den Import eines SSH-Schlüssels genehmigen.",
+    "只移除书签「{0}」，原来的内容不受影响。": "Nur das Lesezeichen „{0}“ wird entfernt. Der ursprüngliche Inhalt bleibt unverändert.",
     "只能删自己的评论": "Du kannst nur deine eigenen Kommentare löschen",
     "只能发送本地文件": "Nur lokale Dateien können gesendet werden",
     "只能导入 UTF-8 编码的 CSV": "Es lassen sich nur CSV-Dateien mit UTF-8-Kodierung importieren",

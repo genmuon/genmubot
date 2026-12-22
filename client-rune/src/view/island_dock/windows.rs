@@ -2559,6 +2559,34 @@ mod tests {
     }
 
     #[test]
+    fn removing_a_saved_bookmark_asks_in_front_of_a_card_in_its_own_window() {
+        let mut rt = runtime();
+        rt.update(|s, tx| {
+            crate::fixtures::shelf(s);
+            let folder = s.mail.boxes["fixture-mail"].folder.clone();
+            s.island_dock.glance.restore(&json!({
+                "links": [{"id": "link-1", "target": {
+                    "kind": "mail", "pane": "fixture-mail", "folder": folder, "filter": "Unread",
+                }}],
+                "stacks": ["mail"],
+            }));
+            s.panel = Some("appearance".into());
+            popout::poll(s, 0., tx);
+        });
+        let settings = rt.state.popouts.panel().unwrap().key().to_owned();
+        press(&mut rt, "island-bookmark-fixture-mail");
+        press(&mut rt, "glance-unlink-link-1");
+        rt.update(|s, tx| _ = popout::poll(s, 0., tx));
+        rt.frame(0.);
+        let question = rt.state.popouts.panel().unwrap().key().to_owned();
+        assert_ne!(question, settings);
+        assert!(glance::link(&rt.state, "link-1").is_some());
+        rt.with_window(&question, |w| press(w, "island-delete-confirm"))
+            .unwrap();
+        assert!(glance::link(&rt.state, "link-1").is_none());
+    }
+
+    #[test]
     fn native_close_cannot_redock_a_widget_under_a_menu_or_a_rename_dialog() {
         let id = "fixture-github";
         let (mut rt, widget) = opened(crate::fixtures::github_widget, id);

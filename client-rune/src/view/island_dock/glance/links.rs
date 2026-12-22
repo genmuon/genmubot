@@ -254,6 +254,7 @@ pub(in crate::view::island_dock) fn toggle_stack(s: &mut State, id: &str) {
         g.saved.stacks.insert(kind.into());
         if stay {
             g.stack = Some(kind.into());
+            g.held = true;
         }
     } else if stay {
         enter(s, id, true);
@@ -281,7 +282,27 @@ pub(super) fn add(s: &mut State, target: Destination) {
     changed(s);
 }
 
-pub(super) fn remove(s: &mut State, id: &str) {
+/// What a saved bookmark is called while its destination is there.
+pub(in crate::view::island_dock) fn saved_name(s: &State, id: &str) -> Option<String> {
+    link(s, id).and_then(|l| entry(s, &l.id)).map(|b| b.name)
+}
+
+pub(super) fn ask_remove(s: &mut State, id: &str) {
+    // A card in its own window would otherwise get the question.
+    s.panel = None;
+    if passing(s) {
+        // Without the pointer nothing would close the list after the answer.
+        s.island_dock.glance.dismiss();
+    }
+    s.island_dock.popup = Some(Popup::Bookmark {
+        id: id.to_owned(),
+        session: s.backend_session,
+        menu: Menu::Delete,
+        from_header: false,
+    });
+}
+
+pub(in crate::view::island_dock) fn remove(s: &mut State, id: &str) {
     let g = &mut s.island_dock.glance;
     g.saved.links.retain(|l| l.id != id);
     g.dismiss();

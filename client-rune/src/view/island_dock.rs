@@ -984,7 +984,7 @@ pub(crate) fn sync(s: &mut State) {
     s.island_dock.visits.retain(|id, _| exists(id));
     s.island_dock.drag_rects.retain(|id, _| exists(id));
     if matches!(&s.island_dock.popup, Some(Popup::Bookmark { id, menu, .. }) if
-        (!exists(id) && glance::link(s,id).is_none()) || (*menu != Menu::Actions && island(s, id).is_none_or(super::connector_widget::read_only)))
+        (!exists(id) && glance::link(s,id).is_none()) || (*menu != Menu::Actions && glance::saved_name(s, id).is_none() && island(s, id).is_none_or(super::connector_widget::read_only)))
     {
         if s.panel.as_deref() == Some(MENU) {
             s.panel = None;
@@ -3289,7 +3289,9 @@ pub(super) fn dialog_size(s: &State) -> Option<(&'static str, [f32; 2])> {
             ],
         ),
         Popup::Bookmark { id, menu, .. } => {
-            island(s, id)?;
+            if glance::saved_name(s, id).is_none() {
+                island(s, id)?;
+            }
             match menu {
                 Menu::Actions => return None,
                 Menu::Icon => ("widget-icon", [344., 480.]),
@@ -3320,9 +3322,16 @@ fn confirm(s: &State, k: &Kit, width: f32, height: f32, id: &str, menu: Menu, ti
     } else {
         "将从侧栏移除该挂件，不会影响已连接的外部数据，之后可重新添加。"
     });
+    let saved = glance::saved_name(s, id);
+    let details = saved.as_ref().map_or(details, |name| {
+        genmubot_client_core::i18n::t("只移除书签「{0}」，原来的内容不受影响。", &[name])
+    });
+    let saved = saved.is_some();
     let id = id.to_owned();
     let confirm_label = tr(if clearing {
         "清空"
+    } else if saved {
+        "移除"
     } else if reply {
         "取消固定"
     } else {
@@ -3350,6 +3359,9 @@ fn confirm(s: &State, k: &Kit, width: f32, height: f32, id: &str, menu: Menu, ti
         move |s| {
             if clearing {
                 clear(s, &id)
+            } else if saved {
+                close_popup(s);
+                glance::remove(s, &id);
             } else {
                 mutate(s, &id, Menu::Delete, Action::DeleteIsland(id.clone()));
             }
@@ -3371,8 +3383,11 @@ pub(super) fn popup(s: &State, k: &Kit, width: f32, height: f32) -> Option<El> {
         Popup::Add => return Some(add_dialog(s, k, width, height)),
         Popup::Layouts => return Some(layouts_dialog(s, k, width, height)),
         Popup::Bookmark { id, menu, .. } => {
-            let item = island(s, id)?;
             let menu = *menu;
+            if menu == Menu::Delete && glance::saved_name(s, id).is_some() {
+                return Some(confirm(s, k, width, height, id, menu, &tr("移除书签")));
+            }
+            let item = island(s, id)?;
             let id = id.clone();
             let title = super::connector_widget::name(item).unwrap_or_else(|| tr("挂件"));
             let name = title.as_str();

@@ -13,7 +13,9 @@ mod tests;
 pub(in crate::view) use links::{
     Destination, drop_folder, drop_repository, folder_menu, pin_button,
 };
-pub(super) use links::{bookmarks, group, link, over_rail, sort_groups, toggle_stack};
+pub(super) use links::{
+    bookmarks, group, link, over_rail, remove, saved_name, sort_groups, toggle_stack,
+};
 pub(in crate::view) use panel::{drag_chip, in_chat, overlay};
 use rows::warm;
 

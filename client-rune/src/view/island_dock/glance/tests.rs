@@ -933,6 +933,55 @@ fn phone_stacks_choose_the_right_filter_and_can_be_split_again() {
 }
 
 #[test]
+fn removing_a_bookmark_from_a_stack_asks_first() {
+    for (setup, w, h) in [
+        (fixtures::shelf as fn(&mut State), 1180., 780.),
+        (fixtures::shelf_glance, 390., 844.),
+    ] {
+        let mut rt = screen(setup, w, h);
+        rt.update(|s, _| stack_mail(s, &[Filter::Unread, Filter::Starred]));
+        settle(&mut rt);
+        if !shown(&rt.state) {
+            click(&mut rt, INBOX);
+            settle(&mut rt);
+        }
+        let id = group_ids(&rt.state, "mail").pop().unwrap();
+        let bin = format!("glance-unlink-{id}");
+        for (answer, stays) in [
+            ("island-popup-close", true),
+            ("island-delete-confirm", false),
+        ] {
+            click(&mut rt, &bin);
+            settle(&mut rt);
+            assert!(link(&rt.state, &id).is_some(), "removed before the answer");
+            click(&mut rt, answer);
+            settle(&mut rt);
+            assert!(rt.state.island_dock.popup.is_none());
+            assert_eq!(link(&rt.state, &id).is_some(), stays, "{answer}");
+            assert_eq!(rt.find(&bin).is_some(), stays, "{answer}");
+        }
+    }
+}
+
+#[test]
+fn a_list_opened_by_hover_does_not_come_back_after_the_question() {
+    let mut rt = screen(fixtures::shelf, 1180., 780.);
+    rt.update(|s, _| stack_mail(s, &[Filter::Unread]));
+    settle(&mut rt);
+    rest_on(&mut rt, INBOX);
+    let id = group_ids(&rt.state, "mail").pop().unwrap();
+    let bin = format!("glance-unlink-{id}");
+    let (x, y) = rt.find(&bin).unwrap();
+    travel(&mut rt, x, y);
+    click(&mut rt, &bin);
+    settle(&mut rt);
+    click(&mut rt, "island-popup-close");
+    settle(&mut rt);
+    assert!(link(&rt.state, &id).is_some());
+    assert!(!shown(&rt.state));
+}
+
+#[test]
 fn dragging_a_repository_bookmark_hits_only_the_drawn_rail_at_each_zoom() {
     for scale in [80., 100., 115.] {
         let mut rt = screen(fixtures::shelf, 1460., 880.);
