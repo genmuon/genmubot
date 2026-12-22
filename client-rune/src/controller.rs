@@ -26,6 +26,7 @@ use std::{
 
 mod lifecycle;
 mod provider_actions;
+pub(crate) use provider_actions::save_vendor;
 mod search;
 mod uploads;
 mod worker;

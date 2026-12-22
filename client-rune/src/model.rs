@@ -4160,6 +4160,22 @@ impl State {
     }
 }
 
+/// Allow HTTPS or loopback HTTP without credentials, a query or a fragment.
+pub(crate) fn api_address(value: &str) -> Option<(url::Url, bool)> {
+    let url = url::Url::parse(value.trim()).ok()?;
+    let local = match url.host()? {
+        url::Host::Domain(name) => matches!(name, "localhost" | "localhost."),
+        url::Host::Ipv4(ip) => ip.is_loopback(),
+        url::Host::Ipv6(ip) => std::net::IpAddr::V6(ip).to_canonical().is_loopback(),
+    };
+    ((url.scheme() == "https" || (url.scheme() == "http" && local))
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none())
+    .then_some((url, local))
+}
+
 /// `/providers` for `computer`'s CLIs; `None` is the primary's.
 pub fn providers_on(computer: Option<&str>) -> String {
     match computer {

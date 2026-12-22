@@ -119,7 +119,9 @@ pub struct Onboarding {
     pub(super) provider: Option<String>,
     /// The API-key vendor being assigned to the main Bot, when bypassing CLI login.
     pub(super) vendor: Option<String>,
+    /// On the API page, None means a custom endpoint.
     pub(super) vendor_preset: Option<String>,
+    pub(super) vendor_url: TextEdit,
     pub(super) vendor_key: TextEdit,
     pub(super) vendor_error: Option<String>,
     pub(super) job: Option<String>,
@@ -198,6 +200,7 @@ impl Onboarding {
     pub(crate) fn has_active_preedit(&self) -> bool {
         self.email.preedit().is_some()
             || self.code.preedit().is_some()
+            || self.vendor_url.preedit().is_some()
             || self.vendor_key.preedit().is_some()
             || self.cli_code.preedit().is_some()
             || self.bot_name.preedit().is_some()
@@ -889,6 +892,13 @@ impl Onboarding {
         self.clear_vendor_draft();
         self.error = None;
         self.model_page = page;
+        if page == ModelPage::Api && self.vendor_preset.is_none() {
+            self.vendor_preset = self
+                .presets
+                .first()
+                .and_then(|p| p["id"].as_str())
+                .map(str::to_owned);
+        }
         self.picked = match page {
             ModelPage::Free => Some("opencode".into()),
             ModelPage::Subscription => self.suggested_subscription(),
@@ -936,46 +946,51 @@ impl Onboarding {
         self.vendor_preset
             .as_deref()
             .and_then(|id| self.presets.iter().find(|preset| preset["id"] == id))
-            .or_else(|| self.presets.first())
     }
 
     fn clear_vendor_draft(&mut self) {
+        self.vendor_url = TextEdit::default();
         self.vendor_key = TextEdit::default().secure();
         self.vendor_error = None;
     }
 
-    pub(super) fn pick_vendor_preset(&mut self, id: String) {
-        if self
-            .selected_preset()
-            .is_none_or(|preset| preset["id"] != id)
-        {
+    pub(super) fn pick_vendor_preset(&mut self, id: Option<String>) {
+        if self.vendor_preset != id {
             self.clear_vendor_draft();
-            self.vendor_preset = Some(id);
+            self.vendor_preset = id;
+        }
+    }
+
+    pub(super) fn vendor_ready(&self) -> bool {
+        let has_key = !self.vendor_key.text.trim().is_empty();
+        match self.selected_preset() {
+            Some(preset) => has_key || crate::composition::models::is_key_optional_vendor(preset),
+            None => {
+                self.vendor_preset.is_none()
+                    && crate::model::api_address(&self.vendor_url.text)
+                        .is_some_and(|(_, local)| local || has_key)
+            }
         }
     }
 
     pub(super) fn submit_vendor_key(&mut self) {
-        if self.busy {
+        if self.busy || !self.vendor_ready() {
             return;
         }
-        let Some(preset) = self.selected_preset() else {
-            return;
+        let key = self.vendor_key.text.trim();
+        let body = match self.selected_preset() {
+            Some(preset) if crate::composition::models::is_key_optional_vendor(preset) => {
+                json!({"api_key":""})
+            }
+            Some(_) => json!({"api_key":key}),
+            None => json!({"base_url":self.vendor_url.text.trim(),"api_key":key}),
         };
-        let key_optional = crate::composition::models::is_key_optional_vendor(preset);
-        let Some(id) = preset["id"].as_str().map(str::to_owned) else {
-            return;
-        };
-        let api_key = if key_optional {
-            String::new()
-        } else {
-            self.vendor_key.text.trim().to_owned()
-        };
-        if !key_optional && api_key.is_empty() {
-            return;
-        }
         self.vendor_error = None;
         self.error = None;
-        self.call(Call::SaveVendor { id, api_key });
+        self.call(Call::SaveVendor {
+            id: self.vendor_preset.clone(),
+            body,
+        });
     }
 
     pub(super) fn submit_cli_code(&mut self) {
@@ -1456,16 +1471,13 @@ impl Onboarding {
                     })
                     .cloned()
                     .collect();
-                if !self
-                    .vendor_preset
-                    .as_deref()
-                    .is_some_and(|id| self.presets.iter().any(|item| item["id"] == id))
-                {
-                    self.clear_vendor_draft();
-                    self.vendor_preset = self
-                        .presets
-                        .first()
-                        .and_then(|item| item["id"].as_str().map(str::to_owned));
+                if self.vendor_preset.is_some() && self.selected_preset().is_none() {
+                    self.pick_vendor_preset(
+                        self.presets
+                            .first()
+                            .and_then(|p| p["id"].as_str())
+                            .map(str::to_owned),
+                    );
                 }
                 let providers = &self.providers;
                 // A new workbench can already have a usable CLI. Keep the main Bot's

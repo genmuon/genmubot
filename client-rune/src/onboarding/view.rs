@@ -947,24 +947,36 @@ fn vendor_form(s: &State, k: &Kit, width: f32, busy: bool, layer: &mut Vec<El>) 
 
     const SELECT: &str = "onboarding-vendor";
     let o = &s.onboarding;
-    let Some(active) = o.selected_preset() else {
-        return el();
-    };
-    let active_id = active["id"].as_str().unwrap_or_default();
-    let name = active["name"].as_str().unwrap_or(active_id);
+    let active = o.selected_preset();
+    let active_id = o.vendor_preset.as_deref().unwrap_or("custom");
+    let name = active.map_or_else(
+        || tr("自定义供应商"),
+        |p| p["name"].as_str().unwrap_or(active_id).to_owned(),
+    );
     let label = tr("模型供应商");
+    let custom_allowed = crate::capabilities::node_custom_vendors(s);
+    let mark = |id: &str| {
+        if id == "custom" {
+            icon(&view::icons::GLOBE, 16.0).color(k.c.text_base)
+        } else {
+            provider_mark(id, k)
+        }
+    };
     let open = !busy && view::select_open(s, SELECT);
     if open {
         let mut list = view::menu::Menu::new(width);
-        for preset in &o.presets {
-            let Some(id) = preset["id"].as_str() else {
-                continue;
-            };
-            let pick = id.to_owned();
+        let presets = o.presets.iter().filter_map(|preset| {
+            let id = preset["id"].as_str()?;
+            Some((Some(id), preset["name"].as_str().unwrap_or(id).to_owned()))
+        });
+        for (preset, title) in presets.chain(custom_allowed.then(|| (None, tr("自定义供应商"))))
+        {
+            let id = preset.unwrap_or("custom");
+            let pick = preset.map(str::to_owned);
             list = list
                 .item(
                     format!("onboarding-vendor-preset-{id}"),
-                    preset["name"].as_str().unwrap_or(id).to_owned(),
+                    title,
                     move |s: &mut State| {
                         s.edits.remove(view::SELECT_OPEN);
                         if !s.onboarding.busy {
@@ -973,11 +985,11 @@ fn vendor_form(s: &State, k: &Kit, width: f32, busy: bool, layer: &mut Vec<El>) 
                     },
                 )
                 .lead(
-                    provider_mark(id, k)
+                    mark(id)
                         .key(format!("onboarding-vendor-mark-{id}"))
                         .a11y_hidden(),
                 )
-                .checked(id == active_id);
+                .checked(preset == o.vendor_preset.as_deref());
         }
         layer.extend(view::hung_menu(s, k, SELECT, &label, list, width));
     }
@@ -992,12 +1004,12 @@ fn vendor_form(s: &State, k: &Kit, width: f32, busy: bool, layer: &mut Vec<El>) 
             .center_y()
             .gap(8.0)
             .child(
-                provider_mark(active_id, k)
+                mark(active_id)
                     .key(format!("onboarding-vendor-active-mark-{active_id}"))
                     .a11y_hidden(),
             )
             .child(
-                text(name.to_owned())
+                text(name)
                     .font(crate::theme::font(k, 15.0, 500.0))
                     .color(k.c.text_base)
                     .grow(1.0)
@@ -1009,10 +1021,10 @@ fn vendor_form(s: &State, k: &Kit, width: f32, busy: bool, layer: &mut Vec<El>) 
         |s| view::toggle_select(s, SELECT),
     )
     .h(48.0);
-    let key_optional = crate::composition::models::is_key_optional_vendor(active);
-    let ready = !busy && (key_optional || !o.vendor_key.text.trim().is_empty());
-    let keys_page = active["keys_page"]
-        .as_str()
+    let key_optional = active.is_some_and(crate::composition::models::is_key_optional_vendor);
+    let ready = !busy && (active.is_some() || custom_allowed) && o.vendor_ready();
+    let keys_page = active
+        .and_then(|preset| preset["keys_page"].as_str())
         .filter(|_| !key_optional)
         .filter(|raw| {
             url::Url::parse(raw).is_ok_and(|url| {
@@ -1025,6 +1037,17 @@ fn vendor_form(s: &State, k: &Kit, width: f32, busy: bool, layer: &mut Vec<El>) 
         .w_full()
         .gap(12.0)
         .child(field);
+    if active.is_none() {
+        form = form.child(input_with(
+            k,
+            "onboarding-vendor-url",
+            &tr("API 地址"),
+            &o.vendor_url,
+            |o| &mut o.vendor_url,
+            |field| field.on_change(|s: &mut State, _| s.onboarding.vendor_error = None),
+            when(ready, |s| s.onboarding.submit_vendor_key()),
+        ));
+    }
     if key_optional {
         let guidance = match active_id {
             "ollama" => {
@@ -1055,9 +1078,20 @@ fn vendor_form(s: &State, k: &Kit, width: f32, busy: bool, layer: &mut Vec<El>) 
             when(ready, |s| s.onboarding.submit_vendor_key()),
         ));
     }
-    if let Some(error) = &o.vendor_error {
+    let error = o
+        .vendor_error
+        .as_deref()
+        .map(genmubot_client_core::i18n::t_server)
+        .or_else(|| {
+            (active.is_none()
+                && !o.vendor_url.focused
+                && !o.vendor_url.text.trim().is_empty()
+                && crate::model::api_address(&o.vendor_url.text).is_none())
+            .then(|| tr("接口地址需以 https:// 开头，或使用本地 http://localhost"))
+        });
+    if let Some(error) = error {
         form = form.child(
-            text(genmubot_client_core::i18n::t_server(error))
+            text(error)
                 .key("onboarding-vendor-error")
                 .font(crate::theme::font(k, 13.0, 400.0))
                 .color(crate::theme::danger(k))

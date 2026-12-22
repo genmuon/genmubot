@@ -2268,7 +2268,7 @@ fn a_catalog_change_cannot_move_setup_or_an_unsaved_key_to_another_provider() {
     assert!(o.picked.is_none() && o.take_request().is_none());
     o.open_model_page(ModelPage::Api);
     o.vendor_key = TextEdit::new("synthetic-draft").secure();
-    o.pick_vendor_preset("second".into());
+    o.pick_vendor_preset(Some("second".into()));
     assert!(o.vendor_key.text.is_empty());
     o.vendor_key = TextEdit::new("synthetic-draft").secure();
     o.reply(Kind::Providers, Ok(json!({"presets":[{"id":"first"}]})));
@@ -2398,6 +2398,94 @@ fn onboarding_vendor_menu_is_anchored_and_only_a_different_pick_clears_the_draft
 }
 
 #[test]
+fn custom_vendor_is_last_and_discards_the_endpoint_and_key_on_exit() {
+    let mut onboarding = Onboarding::fixture("models-choice");
+    let last = format!(
+        "onboarding-vendor-preset-{}",
+        onboarding.presets.last().unwrap()["id"].as_str().unwrap()
+    );
+    onboarding.session = Some(7);
+    let mut rt = state_runtime(
+        State {
+            onboarding,
+            ..State::default()
+        },
+        (320.0, 640.0),
+    );
+    press(&mut rt, "onboarding-models-api");
+    let preset = "onboarding-vendor-preset-anthropic";
+    let custom = "onboarding-vendor-preset-custom";
+    for exit in [preset, "onboarding-models-back"] {
+        assert!(rt.find("onboarding-vendor-url").is_none());
+        press(&mut rt, "onboarding-vendor-trigger");
+        let (x, y) = rt.find("onboarding-vendor-content").unwrap();
+        rt.wheel(x, y, -4000.0);
+        redraw(&mut rt);
+        assert!(rt.find(custom).unwrap().1 > rt.find(&last).unwrap().1);
+        press(&mut rt, custom);
+        assert!(rt.find("onboarding-vendor-active-mark-custom").is_some());
+        assert!(rt.find("onboarding-vendor-url").is_some());
+        assert!(rt.find("onboarding-vendor-key").is_some());
+        assert!(rt.find("onboarding-vendor-keys-page").is_none());
+        rt.update(|s, _| {
+            s.onboarding.vendor_url = TextEdit::new("https://example.test/v1");
+            s.onboarding.vendor_key = TextEdit::new("synthetic-draft").secure();
+        });
+        redraw(&mut rt);
+        if exit == preset {
+            press(&mut rt, "onboarding-vendor-trigger");
+            let (x, y) = rt.find("onboarding-vendor-content").unwrap();
+            rt.wheel(x, y, 4000.0);
+            redraw(&mut rt);
+        }
+        press(&mut rt, exit);
+        assert!(rt.state.onboarding.vendor_url.text.is_empty());
+        assert!(rt.state.onboarding.vendor_key.text.is_empty());
+        assert!(rt.state.onboarding.take_request().is_none());
+    }
+}
+
+#[test]
+fn custom_vendor_validates_the_endpoint_and_binds_the_returned_model() {
+    for (url, key, allowed) in [
+        ("http://example.test/v1", "synthetic-key", false),
+        ("https://example.test/v1", "", false),
+        ("https://example.test/v1", "synthetic-key", true),
+        ("http://127.0.0.1:11434/v1", "", true),
+    ] {
+        let mut o = Onboarding::fixture("models-choice");
+        o.session = Some(7);
+        o.open_model_page(ModelPage::Api);
+        o.pick_vendor_preset(None);
+        o.vendor_url = TextEdit::new(url);
+        o.vendor_key = TextEdit::new(key).secure();
+        o.submit_vendor_key();
+        if !allowed {
+            assert!(!o.busy && o.take_request().is_none(), "{url}");
+            continue;
+        }
+        assert!(matches!(
+            o.take_request(),
+            Some(Request::Call { session: 7, call: Call::SaveVendor { id: None, body } })
+                if body == json!({"base_url": url, "api_key": key})
+        ));
+        o.reply(
+            Kind::SaveVendor,
+            Ok(json!({
+                "id": "custom-7", "engine": "claude", "models": [{"id": "sample-model"}]
+            })),
+        );
+        assert!(matches!(
+            o.take_request(),
+            Some(Request::Call { session: 7, call: Call::SetProvider { bot, provider, vendor: Some(vendor), model: Some(model) } })
+                if bot == "fixture-main" && provider == "claude" && vendor == "custom-7" && model == "sample-model"
+        ));
+        o.reply(Kind::SetProvider, Ok(json!({})));
+        assert!(o.phase == Phase::Look && o.main["vendor"] == "custom-7");
+    }
+}
+
+#[test]
 fn onboarding_api_key_page_saves_vendor_and_assigns_primary_bot_without_cli() {
     let mut flow = Onboarding {
         session: Some(7),
@@ -2490,8 +2578,8 @@ fn onboarding_api_key_page_saves_vendor_and_assigns_primary_bot_without_cli() {
         rt.state.onboarding.take_request(),
         Some(Request::Call {
             session: 7,
-            call: Call::SaveVendor { id, api_key }
-        }) if id == "anthropic" && api_key == "synthetic-ant-key"
+            call: Call::SaveVendor { id: Some(id), body }
+        }) if id == "anthropic" && body == json!({"api_key": "synthetic-ant-key"})
     ));
 
     // Probe error returned in payload displays inline right under the input and keeps user on Models.
@@ -2517,8 +2605,8 @@ fn onboarding_api_key_page_saves_vendor_and_assigns_primary_bot_without_cli() {
         rt.state.onboarding.take_request(),
         Some(Request::Call {
             session: 7,
-            call: Call::SaveVendor { id, .. }
-        }) if id == "anthropic"
+            call: Call::SaveVendor { id: Some(id), body }
+        }) if id == "anthropic" && body == json!({"api_key": "synthetic-ant-key"})
     ));
     rt.state.onboarding.reply(
         Kind::SaveVendor,
@@ -2622,8 +2710,8 @@ fn onboarding_vendor_page_excludes_vertex_guards_empty_models_and_clears_key_on_
         rt.state.onboarding.take_request(),
         Some(Request::Call {
             session: 9,
-            call: Call::SaveVendor { id, .. }
-        }) if id == "deepseek"
+            call: Call::SaveVendor { id: Some(id), body }
+        }) if id == "deepseek" && body == json!({"api_key": "sk-empty-models"})
     ));
     rt.update(|s, _| {
         s.onboarding.reply(
@@ -2761,8 +2849,8 @@ fn onboarding_vendor_page_connects_keyless_local_models_and_hides_api_key_ui() {
         rt.state.onboarding.take_request(),
         Some(Request::Call {
             session: 11,
-            call: Call::SaveVendor { id, api_key }
-        }) if id == "ollama" && api_key.is_empty()
+            call: Call::SaveVendor { id: Some(id), body }
+        }) if id == "ollama" && body == json!({"api_key": ""})
     ));
 
     // Probe error displays inline error and stays on Phase::Models.
@@ -2789,8 +2877,8 @@ fn onboarding_vendor_page_connects_keyless_local_models_and_hides_api_key_ui() {
         rt.state.onboarding.take_request(),
         Some(Request::Call {
             session: 11,
-            call: Call::SaveVendor { id, api_key }
-        }) if id == "ollama" && api_key.is_empty()
+            call: Call::SaveVendor { id: Some(id), body }
+        }) if id == "ollama" && body == json!({"api_key": ""})
     ));
     rt.update(|s, _| {
         s.onboarding.reply(
@@ -2834,8 +2922,8 @@ fn onboarding_vendor_page_connects_keyless_local_models_and_hides_api_key_ui() {
         rt.state.onboarding.take_request(),
         Some(Request::Call {
             session: 11,
-            call: Call::SaveVendor { id, api_key }
-        }) if id == "lmstudio" && api_key.is_empty()
+            call: Call::SaveVendor { id: Some(id), body }
+        }) if id == "lmstudio" && body == json!({"api_key": ""})
     ));
     rt.state.onboarding.reply(
         Kind::SaveVendor,
