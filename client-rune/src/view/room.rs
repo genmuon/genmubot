@@ -1,4 +1,4 @@
-//! The workbench's group creation and member editor.
+//! The workbench's collaboration creation and member editor.
 use super::*;
 use rune_kit::{ButtonVariant, TextInput};
 
@@ -174,6 +174,29 @@ pub(super) fn close(s: &mut State) {
     }
 }
 
+fn member_model_tag(s: &State, bot: &Value, k: &Kit, show: bool) -> Option<El> {
+    if !show {
+        return None;
+    }
+    let (source, model) = super::panels::reply_model(s, bot, None)?;
+    Some(
+        row()
+            .center_y()
+            .gap(4.0)
+            .max_w(136.0)
+            .min_w(0.0)
+            .child(super::panels::providers::provider_mark_at(&source, k, 14.0))
+            .child(
+                text(model)
+                    .font(font(k, 12.0, 400.0))
+                    .color(k.c.text_muted)
+                    .min_w(0.0)
+                    .max_lines(1)
+                    .truncate(),
+            ),
+    )
+}
+
 pub(super) fn panel(s: &State, k: &Kit) -> El {
     let room = &s.room;
     let editing = room.id.is_some();
@@ -181,12 +204,9 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
     let frozen = members_frozen(s);
     let full = room.members.len() >= MOST;
     let can_remove = room.members.len() > FEWEST;
+    let show_models = super::island_dock::window_width(s) >= 360.0;
     let mut list = Vec::new();
     let mut free = Vec::new();
-    let group = col()
-        .key("room-members")
-        .role("group")
-        .label(tr("协作成员"));
     let mut available = false;
     for bot in &s.bots {
         let Some(id) = bot["id"].as_str() else {
@@ -206,17 +226,23 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
                     .role("radio")
                     .checked(leader)
                     .label(name)
-                    .min_h(44.)
-                    .child(crate::art::avatar(s, bot, 30., k.dark))
+                    .min_h(36.0)
+                    .px(10.0)
+                    .gap(10.0)
+                    .child(crate::art::avatar(s, bot, 26.0, k.dark))
                     .child(
                         text(name)
-                            .font(font(k, 14., 500.))
+                            .font(font(k, 14.0, 500.0))
                             .color(k.c.text_base)
-                            .grow(1.)
-                            .min_w(0.)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .max_lines(1)
                             .truncate(),
                     )
-                    .children(leader.then(|| rune::icon(&icons::CHECK, 16.).color(k.c.text_accent)))
+                    .children(member_model_tag(s, bot, k, show_models))
+                    .children(
+                        leader.then(|| rune::icon(&icons::CHECK, 16.0).color(k.c.text_accent)),
+                    )
                     .disabled(s.busy)
                     .on_press(move |s: &mut State| {
                         if !s.busy
@@ -229,15 +255,96 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
             );
             continue;
         }
-        let control = if editing && leader {
+        if !editing {
+            let disabled = s.busy || (!selected && full);
+            list.push(
+                super::list_row::pressable(k, selected)
+                    .key(format!("room-member-{id}"))
+                    .role("checkbox")
+                    .checked(selected)
+                    .label(genmubot_client_core::i18n::t("选中 {0}", &[name]))
+                    .min_h(36.0)
+                    .px(10.0)
+                    .gap(10.0)
+                    .disabled(disabled)
+                    .child(crate::art::avatar(s, bot, 26.0, k.dark))
+                    .child(
+                        text(name)
+                            .font(font(k, 14.0, 500.0))
+                            .color(k.c.text_base)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .max_lines(1)
+                            .truncate(),
+                    )
+                    .children(member_model_tag(s, bot, k, show_models))
+                    .child(check_mark(k, selected))
+                    .on_press(move |s: &mut State| {
+                        if s.busy {
+                            return;
+                        }
+                        if let Some(at) = s.room.members.iter().position(|id| id == &member) {
+                            s.room.members.remove(at);
+                        } else if s.room.members.len() < MOST {
+                            s.room.members.push(member.clone());
+                        }
+                    }),
+            );
+            continue;
+        }
+        if !selected {
+            available = true;
+            if room.adding {
+                let disabled = s.busy || full;
+                free.push(
+                    super::list_row::pressable(k, false)
+                        .key(format!("room-member-{id}"))
+                        .role("button")
+                        .label(genmubot_client_core::i18n::t("选中 {0}", &[name]))
+                        .min_h(44.0)
+                        .px(10.0)
+                        .gap(10.0)
+                        .disabled(disabled)
+                        .child(crate::art::avatar(s, bot, 28.0, k.dark))
+                        .child(
+                            text(name)
+                                .font(font(k, 14.0, 500.0))
+                                .color(k.c.text_base)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .max_lines(1)
+                                .truncate(),
+                        )
+                        .children(member_model_tag(s, bot, k, show_models))
+                        .child(
+                            text(tr("添加"))
+                                .font(font(k, 13.0, 500.0))
+                                .color(k.c.text_accent),
+                        )
+                        .on_press(move |s: &mut State| {
+                            if !s.busy
+                                && s.room.members.len() < MOST
+                                && !s.room.members.contains(&member)
+                            {
+                                s.room.members.push(member.clone());
+                                if s.room.members.len() >= MOST {
+                                    s.room.adding = false;
+                                }
+                            }
+                        }),
+                );
+            }
+            continue;
+        }
+        let control = if leader {
             row()
                 .center_y()
-                .gap(6.0)
-                .child(
-                    text(tr("指挥官"))
-                        .font(font(k, 12., 500.))
-                        .color(k.c.text_accent),
-                )
+                .gap(8.0)
+                .child(super::badge::badge(
+                    tr("指挥官"),
+                    super::badge::Tone::Iris,
+                    k,
+                ))
                 .children((!frozen && room.members.len() >= FEWEST).then(|| {
                     button_off("room-choose-lead", tr("指定指挥官"), k, s.busy, |s| {
                         s.room.choosing_lead = true;
@@ -245,7 +352,7 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
                 }))
         } else if frozen {
             el()
-        } else if editing && selected {
+        } else {
             icon_button_off(
                 format!("room-remove-{id}"),
                 genmubot_client_core::i18n::t("将 {0} 移出协作", &[name]),
@@ -259,108 +366,102 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
                     }
                 },
             )
-        } else {
-            button_off(
-                format!("room-member-{id}"),
-                if editing { tr("添加") } else { String::new() },
-                k,
-                s.busy || (!selected && full),
-                move |s| {
-                    if let Some(at) = s.room.members.iter().position(|id| id == &member) {
-                        s.room.members.remove(at);
-                    } else if s.room.members.len() < MOST {
-                        s.room.members.push(member.clone());
-                        if s.room.members.len() >= MOST {
-                            s.room.adding = false;
-                        }
-                    }
-                },
-            )
-            .children((!editing).then(|| check_mark(k, selected)))
-            .role(if editing { "button" } else { "checkbox" })
-            .checked(selected)
-            .label(genmubot_client_core::i18n::t("选中 {0}", &[name]))
         };
-        let entry = row()
-            .center_y()
-            .gap(8.0)
-            .min_h(36.0)
-            .px(4.0)
-            .child(crate::art::avatar(s, bot, 24.0, k.dark))
-            .child(
-                text(name)
-                    .font(font(k, 13.0, 500.0))
-                    .color(k.c.text_base)
-                    .grow(1.0)
-                    .wrap_anywhere(),
-            )
-            .child(control);
-        if editing && !selected {
-            available = true;
-            if room.adding {
-                free.push(entry);
-            }
-        } else {
-            list.push(entry);
-        }
-    }
-    if editing && available && !full && !frozen {
         list.push(
-            button_off("room-add", tr("添加成员"), k, s.busy, |s| {
-                s.room.adding = !s.room.adding
-            })
-            .self_start(),
-        );
-        if room.adding {
-            list.extend(free);
-        }
-    }
-    let missing_name = editing && room.name.text.trim().is_empty();
-    let mut fields = col().gap(4.0);
-    if !choosing {
-        fields = fields
-            .child(
-                text(tr(if editing {
-                    "协作名称"
-                } else {
-                    "协作名称（选填）"
-                }))
-                .font(font(k, 13.0, 500.0))
-                .color(k.c.text_base),
-            )
-            .child(
-                crate::theme::well_state(
-                    k,
-                    TextInput::new(&room.name)
-                        .label(tr("协作名称"))
-                        .width(None)
-                        .disabled(s.busy)
-                        .invalid(missing_name)
-                        .on_edit(|s: &mut State| &mut s.room.name)
-                        .on_change(|s: &mut State, _| {
-                            let edit = &mut s.room.name;
-                            if let Some((end, _)) = edit.text.char_indices().nth(30) {
-                                edit.replace_text(edit.text[..end].to_owned());
-                            }
-                        })
-                        .on_submit(|s: &mut State, _| save(s))
-                        .plain()
-                        .build(k),
-                    crate::theme::Field::new(room.name.focused)
-                        .invalid(missing_name)
-                        .disabled(s.busy),
+            row()
+                .center_y()
+                .gap(10.0)
+                .min_h(36.0)
+                .px(10.0)
+                .child(crate::art::avatar(s, bot, 26.0, k.dark))
+                .child(
+                    text(name)
+                        .font(font(k, 14.0, 500.0))
+                        .color(k.c.text_base)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .max_lines(1)
+                        .truncate(),
                 )
-                .key("room-name"),
-            )
-            .children(missing_name.then(|| {
-                text(tr("请填写协作名称"))
-                    .key("room-name-hint")
-                    .font(font(k, 12.0, 400.0))
-                    .color(crate::theme::danger(k))
-                    .wrap_anywhere()
-            }))
-            .child(crate::theme::hairline(k));
+                .child(control),
+        );
+    }
+
+    let missing_name = editing && room.name.text.trim().is_empty();
+    let mut fields = col().gap(8.0);
+    if !choosing {
         fields = fields.child(
+            col()
+                .gap(6.0)
+                .child(
+                    text(tr(if editing {
+                        "协作名称"
+                    } else {
+                        "协作名称（选填）"
+                    }))
+                    .font(font(k, 13.0, 500.0))
+                    .color(k.c.text_base),
+                )
+                .child(
+                    crate::theme::well_state(
+                        k,
+                        TextInput::new(&room.name)
+                            .label(tr("协作名称"))
+                            .width(None)
+                            .disabled(s.busy)
+                            .invalid(missing_name)
+                            .on_edit(|s: &mut State| &mut s.room.name)
+                            .on_change(|s: &mut State, _| {
+                                let edit = &mut s.room.name;
+                                if let Some((end, _)) = edit.text.char_indices().nth(30) {
+                                    edit.replace_text(edit.text[..end].to_owned());
+                                }
+                            })
+                            .on_submit(|s: &mut State, _| save(s))
+                            .plain()
+                            .build(k),
+                        crate::theme::Field::new(room.name.focused)
+                            .invalid(missing_name)
+                            .disabled(s.busy),
+                    )
+                    .key("room-name"),
+                )
+                .children(missing_name.then(|| {
+                    text(tr("请填写协作名称"))
+                        .key("room-name-hint")
+                        .font(font(k, 12.0, 400.0))
+                        .color(crate::theme::danger(k))
+                        .wrap_anywhere()
+                })),
+        );
+        let mut header_end = row().center_y().gap(8.0).child(
+            text(if room.members.len() < FEWEST {
+                genmubot_client_core::i18n::t(
+                    "至少选择 {0} 位（最多 {1} 位）",
+                    &[&FEWEST.to_string(), &MOST.to_string()],
+                )
+            } else if editing && room.members.len() == FEWEST {
+                format!(
+                    "{} / {} · {}",
+                    room.members.len(),
+                    MOST,
+                    genmubot_client_core::i18n::t("至少保留 {0} 位", &[&FEWEST.to_string()])
+                )
+            } else {
+                format!("{} / {}", room.members.len(), MOST)
+            })
+            .font(font(k, 12.0, 400.0))
+            .color(k.c.text_muted)
+            .min_w(0.0)
+            .wrap_anywhere(),
+        );
+        if editing && available && !full && !frozen {
+            header_end =
+                header_end.child(button_off("room-add", tr("添加成员"), k, s.busy, |s| {
+                    s.room.adding = !s.room.adding
+                }));
+        }
+        let mut members_section = col().gap(6.0).child(
             row()
                 .w_full()
                 .center_y()
@@ -372,73 +473,80 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
                         .font(font(k, 13.0, 500.0))
                         .color(k.c.text_base),
                 )
-                .child(
-                    text(if room.members.len() < FEWEST {
-                        genmubot_client_core::i18n::t(
-                            "至少选择 {0} 位（最多 {1} 位）",
-                            &[&FEWEST.to_string(), &MOST.to_string()],
-                        )
-                    } else if editing && room.members.len() == FEWEST {
-                        format!(
-                            "{} / {} · {}",
-                            room.members.len(),
-                            MOST,
-                            genmubot_client_core::i18n::t(
-                                "至少保留 {0} 位",
-                                &[&FEWEST.to_string()],
-                            )
-                        )
-                    } else {
-                        format!("{} / {}", room.members.len(), MOST)
-                    })
-                    .font(font(k, 12.0, 400.0))
-                    .color(k.c.text_muted)
-                    .min_w(0.0)
-                    .wrap_anywhere(),
-                ),
+                .child(header_end),
         );
-    } else if !room.name.text.trim().is_empty() {
+        members_section = members_section.child(
+            crate::theme::card(k)
+                .key("room-members")
+                .role("group")
+                .label(tr("协作成员"))
+                .px(4.0)
+                .py(2.0)
+                .child(super::divided(k, list)),
+        );
+        if editing && available && !full && !frozen && room.adding && !free.is_empty() {
+            members_section = members_section.child(
+                crate::theme::card(k)
+                    .px(4.0)
+                    .py(2.0)
+                    .child(super::divided(k, free)),
+            );
+        }
+        fields = fields.child(members_section);
+    } else {
+        if !room.name.text.trim().is_empty() {
+            fields = fields.child(
+                text(room.name.text.trim())
+                    .font(font(k, 14.0, 500.0))
+                    .color(k.c.text_base)
+                    .wrap_anywhere(),
+            );
+        }
         fields = fields.child(
-            text(room.name.text.trim())
-                .font(font(k, 14., 500.))
-                .color(k.c.text_base)
-                .wrap_anywhere(),
+            crate::theme::card(k)
+                .key("room-members")
+                .role("radiogroup")
+                .label(tr("指定指挥官"))
+                .px(4.0)
+                .py(2.0)
+                .child(super::divided(k, list)),
         );
     }
-    fields = fields.child(group.child(super::divided(k, list).gap(0.5)));
     if let Some(room_id) = room.id.clone()
         && s.bots
             .iter()
             .any(|b| b["id"].as_str() == Some(room_id.as_str()) && b["hidden"] == true)
     {
-        fields = fields.child(crate::theme::hairline(k)).child(
-            row()
-                .w_full()
-                .center_y()
-                .flex_wrap()
-                .gap(8.0)
-                .child(
-                    text(tr("此协作已从列表隐藏"))
-                        .font(font(k, 12.0, 400.0))
-                        .color(k.c.text_muted)
-                        .min_w(0.0)
-                        .wrap_anywhere()
-                        .grow(1.0),
-                )
-                .child(button_off(
-                    "room-unhide",
-                    tr("放回侧边栏"),
-                    k,
-                    s.busy || !s.ready,
-                    move |s| {
-                        s.dispatch(Action::BotOperation(
-                            crate::bot_operations::BotAction::SetHidden {
-                                bot: room_id.clone(),
-                                hidden: false,
-                            },
-                        ));
-                    },
-                )),
+        fields = fields.child(
+            crate::theme::card(k).px(12.0).py(10.0).child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .flex_wrap()
+                    .gap(8.0)
+                    .child(
+                        text(tr("此协作已从列表隐藏"))
+                            .font(font(k, 12.0, 400.0))
+                            .color(k.c.text_muted)
+                            .min_w(0.0)
+                            .wrap_anywhere()
+                            .grow(1.0),
+                    )
+                    .child(button_off(
+                        "room-unhide",
+                        tr("放回侧边栏"),
+                        k,
+                        s.busy || !s.ready,
+                        move |s| {
+                            s.dispatch(Action::BotOperation(
+                                crate::bot_operations::BotAction::SetHidden {
+                                    bot: room_id.clone(),
+                                    hidden: false,
+                                },
+                            ));
+                        },
+                    )),
+            ),
         );
     }
     if let Some(error) = &s.error {
@@ -449,7 +557,7 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
         .h_full()
         .min_h(0.0)
         .padding(16.0)
-        .gap(10.0)
+        .gap(12.0)
         .child(
             row()
                 .w_full()

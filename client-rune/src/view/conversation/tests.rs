@@ -770,17 +770,14 @@ fn empty_bot_chat_starters_send_immediately_and_show_the_desktop_shortcut() {
 
 #[test]
 fn legacy_room_history_does_not_offer_sending_or_starters() {
-    let mut room_rt = render_empty_chat(State {
+    let room_rt = render_empty_chat(State {
         ready: true,
         backend_session: Some(1),
         bots: vec![json!({"id": "r1", "name": "项目群", "members": ["b1", "b2"]})],
         selected: Some("r1".into()),
         ..State::default()
     });
-    let (x, y) = room_rt.find("coord-records").unwrap();
-    room_rt.pointer_down(x, y);
-    room_rt.pointer_up(x, y);
-    room_rt.frame(0.0);
+    assert!(room_rt.find("chat-scroll").is_some());
     assert!(room_rt.find("empty-starter-0").is_none());
     assert!(room_rt.find("input").is_none());
     assert!(room_rt.find("room-upgrade").is_some());
