@@ -1,6 +1,9 @@
 //! UI interaction tests: chat timeline, sign-in, and connector pickers.
 use super::*;
 
+/// A scene, the control to press in it, and what the test needs beside them.
+type Scene<T> = (fn(&mut State), &'static str, T);
+
 #[test]
 fn chat_shows_a_loader_until_the_first_read_confirms_it_is_empty() {
     let mut rt = open_rt((1180.0, 800.0), |s| s.fixture = false);
@@ -1362,6 +1365,33 @@ fn an_action_on_a_message_leaves_the_keyboard_in_the_message_box() {
     }
 }
 
+/// The second press of a double-click meets a key that already waits for the answer.
+#[test]
+fn a_double_click_on_a_key_that_waits_leaves_the_keyboard_in_the_message_box() {
+    for size in [(1180.0, 800.0), (390.0, 844.0)] {
+        for key in ["approve-p", "reject-p", "queue-cancel-later"] {
+            let mut rt = open_rt(size, |s| {
+                s.messages = vec![request("p")];
+                s.queued_messages = Some(vec![later()]);
+            });
+            rt.tap_key(MESSAGE_BOX);
+            type_on(&mut rt, "one ");
+            let at = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+            rt.pointer_move(at.0, at.1);
+            rt.frame(0.0);
+            for _ in 0..2 {
+                rt.pointer_down(at.0, at.1);
+                rt.pointer_up(at.0, at.1);
+                rt.frame(0.0);
+                rt.upd(|s| s.busy = true);
+                rt.frame(0.0);
+            }
+            type_on(&mut rt, "two ");
+            assert_eq!(rt.state.composer.text, "one two ", "{key} {size:?}");
+        }
+    }
+}
+
 /// Everything around a chat that opens nothing: questions, the cards and results of a reply, the
 /// side panel, a group's plan, the Bot list, widgets and the edges of the panes.
 #[test]
@@ -1386,7 +1416,7 @@ fn no_press_around_a_chat_takes_the_keyboard_from_the_message_box() {
             }}),
         ];
     }
-    let scenes: [fn(&mut State); 11] = [
+    let scenes: [fn(&mut State); 28] = [
         fixtures::chat,
         fixtures::questions,
         fixtures::reply_cards,
@@ -1398,6 +1428,34 @@ fn no_press_around_a_chat_takes_the_keyboard_from_the_message_box() {
         |s| coordination::fixture::scene(s, true),
         |s| results(s, ChatSideTab::Overview, true),
         |s| results(s, ChatSideTab::Changes, true),
+        |s| {
+            fixtures::usage(s);
+            s.panel = None;
+            island_dock::show(s, island_dock::USAGE);
+        },
+        |s| fixtures::space(s, ""),
+        |s| fixtures::space(s, "mine"),
+        |s| fixtures::space(s, "deep"),
+        |s| fixtures::space(s, "trash"),
+        fixtures::github_bot_status,
+        fixtures::github_widget_new,
+        fixtures::calendar_widget,
+        fixtures::notion_widget,
+        |s| {
+            fixtures::calendar_widget(s);
+            let failed = json!({"error": "x", "status": 401});
+            s.put("/connector-widgets/calendar", failed);
+        },
+        fixtures::mail_grants,
+        fixtures::mail_outlook_wait,
+        |s| {
+            fixtures::mail_folders(s);
+            s.mail.mailbox_mut().unwrap().selecting = true;
+        },
+        fixtures::widgets,
+        fixtures::update_ready,
+        fixtures::old_data,
+        fixtures::chat_dev_corner,
     ];
     let mut pressed = std::collections::BTreeSet::new();
     for scene in scenes {
@@ -1431,6 +1489,15 @@ fn no_press_around_a_chat_takes_the_keyboard_from_the_message_box() {
             rt.tap_key(MESSAGE_BOX);
             settle_rt(&mut rt);
             let (x, y) = rt.find(&key).unwrap_or_else(|| panic!("missing {key}"));
+            // Something else is drawn over it.
+            if rt
+                .elements_at(x, y)
+                .iter()
+                .all(|e| e.key.as_deref() != Some(key.as_str()))
+            {
+                pressed.remove(&key);
+                continue;
+            }
             // A message shows its actions under the pointer.
             rt.pointer_move(x, y);
             rt.frame(0.0);
@@ -1443,7 +1510,7 @@ fn no_press_around_a_chat_takes_the_keyboard_from_the_message_box() {
             // Only what opened a menu, a window or another field has the keyboard now.
             let opened = rt.panel().is_some()
                 || rt.state.stage.open.is_some()
-                || ["island-popup", "bot-avatar-dialog"]
+                || ["island-popup", "bot-avatar-dialog", "space-delete"]
                     .iter()
                     .any(|key| rt.has(key));
             let now = focused(&rt);
@@ -1463,8 +1530,39 @@ fn no_press_around_a_chat_takes_the_keyboard_from_the_message_box() {
         "mail-folder-Sent",
         "bubble-changes-t1-revert",
         "side-changes-t1-a.rs",
+        "usage-budget-edit",
+        "space-select-toggle",
+        "space-restore-a1",
+        "dev-overview-fold",
+        "connector-retry-calendar",
+        "connector-reconnect-calendar",
+        "notice-ask-cat",
+        "mail-microsoft-cancel",
+        "mail-select-cancel",
+        "desktop-update-action",
     ] {
         assert!(pressed.contains(key), "{key} was not there to press");
+    }
+}
+
+#[test]
+fn choosing_files_in_the_space_leaves_the_keyboard_in_the_message_box() {
+    let mut rt = open_rt((1280.0, 860.0), |s| fixtures::space(s, "mine"));
+    rt.tap_key(MESSAGE_BOX);
+    let mut typed = String::new();
+    for key in [
+        "space-select-toggle",
+        "space-select-all",
+        "space-batch-move",
+        "space-batch-move-cancel",
+        "space-batch-delete",
+        "space-batch-delete-cancel",
+        "space-select-done",
+    ] {
+        rt.tap_key(key);
+        type_on(&mut rt, "on ");
+        typed += "on ";
+        assert_eq!(rt.state.composer.text, typed, "{key}");
     }
 }
 
@@ -1535,7 +1633,8 @@ fn a_key_that_goes_away_leaves_the_next_space_nothing_to_press() {
 }
 
 /// With the keyboard alone, the focus stays at the same request or goes to the message box, and
-/// not to a key that decides another request or withdraws the message.
+/// not to a key that decides another request, withdraws the message, sends the next starter or
+/// pauses the plan.
 #[test]
 fn a_key_that_goes_away_under_the_keyboard_decides_nothing_else() {
     for size in [(1180.0, 800.0), (390.0, 844.0)] {
@@ -1545,10 +1644,21 @@ fn a_key_that_goes_away_under_the_keyboard_decides_nothing_else() {
             (Some("edit-p"), "edit-cancel-p", "edit-p"),
             (Some("edit-q"), "edit-cancel-q", "edit-q"),
             (Some("queue-edit-later"), "queue-edit-dismiss", "input"),
+            (None, "empty-starter-0", "input"),
+            (None, "coord-records", "coord-back"),
+            (Some("coord-records"), "coord-back", "coord-flow"),
+            (None, "coord-flow", "coord-back"),
         ] {
+            let starter = key == "empty-starter-0";
             let mut rt = open_rt(size, |s| {
-                s.messages = vec![request("p"), request("q")];
-                s.queued_messages = Some(vec![later()]);
+                if key.starts_with("coord-") {
+                    coordination::fixture::scene(s, true);
+                } else if starter {
+                    s.messages.clear();
+                } else {
+                    s.messages = vec![request("p"), request("q")];
+                    s.queued_messages = Some(vec![later()]);
+                }
             });
             if let Some(first) = first {
                 rt.tap_key(first);
@@ -1556,9 +1666,11 @@ fn a_key_that_goes_away_under_the_keyboard_decides_nothing_else() {
             rt.update(|_, tx| tx.focus(key, true));
             settle_rt(&mut rt);
             assert_eq!(focused(&rt).as_deref(), Some(key), "{size:?}");
-            let asked = rt.state.actions.len();
+            // Only the starter asks for something, and once.
+            let asked = rt.state.actions.len() + usize::from(starter);
             type_on(&mut rt, " ");
             assert_eq!(focused(&rt).as_deref(), Some(then), "{key} {size:?}");
+            type_on(&mut rt, " ");
             assert_eq!(rt.state.actions.len(), asked, "{key} {size:?}");
         }
     }
@@ -1612,6 +1724,72 @@ fn a_menu_opened_while_typing_takes_the_keys_and_then_gives_the_keyboard_back() 
             key_press(&mut rt, Key::Escape);
             settle_rt(&mut rt);
             assert_eq!(focused(&rt).as_deref(), Some(opener));
+        }
+    }
+}
+
+/// So do the lists of the panes, given up or chosen from.
+#[test]
+fn a_list_opened_while_typing_gives_the_keyboard_back_to_the_message() {
+    let scenes: [Scene<Option<&str>>; 3] = [
+        (
+            |s| fixtures::chat_side(s, crate::view::bot_details::Tab::Profile),
+            conversation::THREAD_MENU,
+            // Another conversation has a draft of its own.
+            None,
+        ),
+        (
+            |s| fixtures::space(s, "deep"),
+            "space-crumbs",
+            Some("space-crumb-1"),
+        ),
+        (
+            |s| {
+                fixtures::widgets(s);
+                let card = r#"let pick = "day"; widget({ view: () => select({
+                    value: pick, options: ["day", "week"], change: (v) => { pick = v; } }) })"#;
+                crate::view::widget::fixture_load(s, "fixture-widget", card, json!({}));
+            },
+            "-trigger",
+            Some("option1"),
+        ),
+    ];
+    for (scene, opener, choice) in scenes {
+        let mut rt = open_rt((1440.0, 900.0), |s| {
+            scene(s);
+            s.panel = None;
+        });
+        rt.on_key = Some(window_key);
+        let named = |rt: &Runtime<State>, end: &str| {
+            let keys = rt.elements().into_iter().filter_map(|e| e.key);
+            let mut keys = keys.filter(|key| key == end || key.starts_with("widget-select:"));
+            keys.find(|key| key.ends_with(end))
+                .unwrap_or_else(|| panic!("missing {end}"))
+        };
+        rt.tap_key(MESSAGE_BOX);
+        type_on(&mut rt, "one ");
+        let opener = named(&rt, opener);
+        rt.tap_key(&opener);
+        type_on(&mut rt, "z");
+        assert_eq!(rt.state.composer.text, "one ", "{opener}");
+        key_press(&mut rt, Key::Escape);
+        settle_rt(&mut rt);
+        type_on(&mut rt, "two ");
+        assert_eq!(rt.state.composer.text, "one two ", "{opener}");
+        let Some(choice) = choice else { continue };
+        rt.tap_key(&opener);
+        let choice = named(&rt, choice);
+        rt.tap_key(&choice);
+        type_on(&mut rt, "three ");
+        assert_eq!(rt.state.composer.text, "one two three ", "{choice}");
+        // Opened with the keyboard, the same list goes back to its own key.
+        if rt.has(&opener) {
+            rt.update(|_, tx| tx.focus(opener.as_str(), true));
+            rt.frame(0.0);
+            type_on(&mut rt, " ");
+            key_press(&mut rt, Key::Escape);
+            settle_rt(&mut rt);
+            assert_eq!(focused(&rt).as_deref(), Some(opener.as_str()));
         }
     }
 }
@@ -1900,6 +2078,36 @@ fn every_list_that_opens_another_chat_hands_the_keyboard_to_its_message_box() {
     type_on(&mut rt, "one ");
     assert_eq!(rt.state.selected.as_deref(), Some("room"));
     assert_eq!(rt.state.composer.text, "one ");
+
+    // So are the Bots at work in the GitHub widget, the search, and a pull request's own Bot.
+    let search = |s: &mut State| {
+        s.open_search();
+        s.search.input = TextEdit::new("翻译");
+    };
+    let pull = |s: &mut State| {
+        fixtures::pull_card(s);
+        let path = "/project-updates/pull?repo=genmuon%2Fgenmubot&number=701";
+        let mut answer = s.panel_cache[path].clone();
+        answer["tracked_by"] = json!([{"bot_id":"beta","bot_name":"Beta","following":true}]);
+        s.panel_cache.insert(path.into(), answer);
+        s.bots.push(json!({"id":"beta","name":"Beta"}));
+    };
+    let scenes: [Scene<&str>; 3] = [
+        (
+            fixtures::github_bot_status,
+            "dev-overview-bot-fixture-review",
+            "fixture-review",
+        ),
+        (search, "search-bot-beta", "beta"),
+        (pull, "pull-jump-thread", "beta"),
+    ];
+    for (scene, key, chat) in scenes {
+        let mut rt = open_rt((1280.0, 860.0), scene);
+        rt.tap_key(key);
+        type_on(&mut rt, "one ");
+        assert_eq!(rt.state.selected.as_deref(), Some(chat), "{key}");
+        assert_eq!(rt.state.composer.text, "one ", "{key}");
+    }
 }
 
 #[test]

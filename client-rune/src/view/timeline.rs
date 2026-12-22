@@ -3047,7 +3047,6 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
         }
     }
     if question {
-        let typing = super::conversation::typing(s, super::quota::PHONE);
         let key = format!("action-{id}");
         return super::action_card::keep_focus(col(), &key, pending, k)
             .key(key)
@@ -3065,7 +3064,7 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
                     .children(
                         footer
                             .into_iter()
-                            .map(|key| key.preserve_focus_on_press(typing)),
+                            .map(|key| super::conversation::goes_on_typing(s, key)),
                     ),
             );
     }

@@ -175,8 +175,8 @@ pub fn named(
             choose,
         )
     });
-    let typing = super::conversation::typing(s, super::quota::PHONE);
-    let tab = super::icon_key::say_name(tab, name.to_owned()).preserve_focus_on_press(typing);
+    let tab = super::icon_key::say_name(tab, name.to_owned());
+    let tab = super::conversation::goes_on_typing(s, tab);
     if iconic {
         // Lift in place, leaving the label in the tooltip and the neighbours stationary.
         return if disabled {

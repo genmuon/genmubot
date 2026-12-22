@@ -971,12 +971,13 @@ pub(in crate::view) fn thread_picker(s: &State, k: &Kit, bot: &Value) -> Option<
         .w_full()
         .min_w(0.0)
         .help(context.clone());
-    Some(super::select_trigger(
+    let picker = super::select_trigger(
         k,
         field.label(tr("切换对话")).a11y_value(context),
         value,
         s.panel.as_deref() == Some(THREAD_MENU),
         false,
         |s| open_panel(s, THREAD_MENU, None),
-    ))
+    );
+    Some(goes_on_typing(s, picker))
 }

@@ -1744,7 +1744,10 @@ pub(crate) fn toggle_select(s: &mut State, key: &str) {
     if select_open(s, key) {
         s.edits.remove(SELECT_OPEN);
     } else {
-        s.edits.insert(SELECT_OPEN.into(), rune::TextEdit::new(key));
+        let mut open = rune::TextEdit::new(key);
+        // Opened over a half-typed message, which takes the keyboard back when the list closes.
+        open.focused = conversation::typing(s, quota::PHONE);
+        s.edits.insert(SELECT_OPEN.into(), open);
     }
 }
 
@@ -1790,12 +1793,11 @@ pub(crate) fn hung_menu(
     .label(label.to_owned())
     // Menu::size already caps long names. A wider field can still set its own minimum.
     .w(w.max(min_width));
-    [
-        rune_kit::scrim(format!("{key}-scrim"), close),
-        fit_select(surface, &anchor, h)
-            .focus_return(anchor)
-            .modal(true, close),
-    ]
+    let mut list = fit_select(surface, &anchor, h).modal(true, close);
+    if !s.edits.get(SELECT_OPEN).is_some_and(|open| open.focused) {
+        list = list.focus_return(anchor);
+    }
+    [rune_kit::scrim(format!("{key}-scrim"), close), list]
 }
 
 /// Select size="sm": a 32pt key whose width defaults to its longest choice.

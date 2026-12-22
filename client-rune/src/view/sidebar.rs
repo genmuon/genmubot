@@ -1538,8 +1538,10 @@ fn waiting_tray(s: &State, k: &Kit, indices: &[usize], rooms: bool) -> El {
                             .w_full()
                             .gap(6.0)
                             .justify_end()
-                            .child(super::panels::quiet_action(
+                            .child(super::panels::beside_chat(
+                                s,
                                 k,
+                                rune_kit::ButtonVariant::Ghost,
                                 "waiting-batch-cancel",
                                 "取消",
                                 disabled,
@@ -1548,8 +1550,10 @@ fn waiting_tray(s: &State, k: &Kit, indices: &[usize], rooms: bool) -> El {
                                 },
                             ))
                             .child(if approve {
-                                super::panels::small_primary(
+                                super::panels::beside_chat(
+                                    s,
                                     k,
+                                    rune_kit::ButtonVariant::Submit,
                                     "waiting-batch-confirm",
                                     "确认",
                                     disabled,
@@ -1567,8 +1571,10 @@ fn waiting_tray(s: &State, k: &Kit, indices: &[usize], rooms: bool) -> El {
                                     },
                                 )
                             } else {
-                                super::panels::small_action(
+                                super::panels::beside_chat(
+                                    s,
                                     k,
+                                    rune_kit::ButtonVariant::Neutral,
                                     "waiting-batch-confirm",
                                     "确认",
                                     disabled,
@@ -1597,8 +1603,10 @@ fn waiting_tray(s: &State, k: &Kit, indices: &[usize], rooms: bool) -> El {
                 .py(8.0)
                 .gap(6.0)
                 .justify_end()
-                .child(super::panels::small_action(
+                .child(super::panels::beside_chat(
+                    s,
                     k,
+                    rune_kit::ButtonVariant::Neutral,
                     "waiting-batch-reject",
                     "全部拒绝",
                     disabled,
@@ -1608,8 +1616,10 @@ fn waiting_tray(s: &State, k: &Kit, indices: &[usize], rooms: bool) -> El {
                 ));
             if decidable_approve_items.len() >= 2 {
                 let approve_items = decidable_approve_items;
-                actions_row = actions_row.child(super::panels::small_primary(
+                actions_row = actions_row.child(super::panels::beside_chat(
+                    s,
                     k,
+                    rune_kit::ButtonVariant::Submit,
                     "waiting-batch-approve",
                     "全部批准",
                     disabled,

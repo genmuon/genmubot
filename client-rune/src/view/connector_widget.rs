@@ -1227,11 +1227,25 @@ fn needs_reauth(value: &Value) -> bool {
     }
 }
 
+fn retry_button(s: &State, k: &Kit, key: &str, kind: &'static str) -> El {
+    super::panels::beside_chat(
+        s,
+        k,
+        rune_kit::ButtonVariant::Neutral,
+        &format!("{key}-{kind}"),
+        "重试",
+        !s.ready,
+        move |s| manual_refresh(s, kind),
+    )
+}
+
 fn reconnect_button(s: &State, k: &Kit, value: &Value, kind: &'static str) -> Option<El> {
     use super::panels::connections;
     (needs_reauth(value) && connections::can_reconnect(s, team(kind))).then(|| {
-        super::panels::small_primary(
+        super::panels::beside_chat(
+            s,
             k,
+            rune_kit::ButtonVariant::Submit,
             &format!("connector-reconnect-{kind}"),
             "重新连接",
             !s.ready || s.busy,
@@ -1246,15 +1260,12 @@ fn reply<'a>(s: &'a State, k: &Kit, path: &str, kind: &'static str) -> Result<&'
         None => Err(Box::new(super::loading(k).key("connector-reading"))),
         Some(value) => match value["error"].as_str() {
             Some(error) => {
-                let mut actions = row().w_full().gap(6.0).center_y().flex_wrap().child(
-                    super::panels::small_action(
-                        k,
-                        &format!("connector-retry-{kind}"),
-                        "重试",
-                        !s.ready,
-                        move |s| manual_refresh(s, kind),
-                    ),
-                );
+                let mut actions = row()
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
+                    .flex_wrap()
+                    .child(retry_button(s, k, "connector-retry", kind));
                 if let Some(action) = reconnect_button(s, k, value, kind) {
                     actions = actions.child(action);
                 }
@@ -1302,13 +1313,7 @@ fn stale_banner(s: &State, k: &Kit, kind: &'static str) -> Option<El> {
                     .grow(1.0)
                     .min_w(0.0),
             )
-            .child(super::panels::small_action(
-                k,
-                &format!("connector-stale-retry-{kind}"),
-                "重试",
-                !s.ready,
-                move |s| manual_refresh(s, kind),
-            ))
+            .child(retry_button(s, k, "connector-stale-retry", kind))
             .children(reconnect_button(s, k, error, kind)),
     )
 }
@@ -1791,7 +1796,7 @@ fn choose_repos(s: &State, k: &Kit, kind: &'static str) -> El {
         .variant(rune_kit::ButtonVariant::Neutral)
         .disabled(!s.ready)
         .on_press(move |s: &mut State| open_menu(s, kind))
-        .build(k)
+        .build_beside_chat(s, k)
         .key("choose-repositories")
         .help(tr("选择要关注的 GitHub 仓库"))
         .w_full()
@@ -1906,7 +1911,7 @@ fn dev_overview_strip(s: &State, k: &Kit, id: &str, kind: &'static str) -> Optio
 
     // Inset the 4pt highlights by 4pt inside the 8pt card. The folded card stays 40pt tall.
     let (folded, flip) = folding(s, id, "bot-status");
-    let header = row()
+    let header = conversation::goes_on_typing(s, row())
         .key(format!("dev-overview-fold{tail}"))
         .role("button")
         .label(tr("Bot 状态"))
@@ -2028,8 +2033,9 @@ fn dev_overview_strip(s: &State, k: &Kit, id: &str, kind: &'static str) -> Optio
                     .max_lines(1)
                     .truncate(),
             );
-        bot_btn = bot_btn.on_press(move |s: &mut State| {
+        bot_btn = bot_btn.on_press(move |s: &mut State, tx: &mut rune::Tx| {
             s.select_bot_and_thread(&jump_id, jump_thread.as_deref());
+            conversation::type_next(s, tx);
             if detached {
                 crate::desktop::return_to_window();
             }
@@ -2251,13 +2257,11 @@ fn github(s: &State, k: &Kit, id: &str, kind: &'static str, width: f32) -> (Opti
         if count == 0 {
             return (
                 None,
-                page.child(row().w_full().child(super::panels::small_action(
-                    k,
-                    &format!("connector-retry-{kind}"),
-                    "重试",
-                    !s.ready,
-                    move |s| manual_refresh(s, kind),
-                ))),
+                page.child(
+                    row()
+                        .w_full()
+                        .child(retry_button(s, k, "connector-retry", kind)),
+                ),
             );
         }
     }
@@ -2726,7 +2730,7 @@ fn calendar(s: &State, k: &Kit, id: &str, kind: &'static str) -> (Option<El>, El
                 s.connector_widgets.calendar_week[idx] = 0;
                 read(s);
             })
-            .build(k)
+            .build_beside_chat(s, k)
             .key(format!("calendar-today{tail}"))
             .help(tr("回到今天"))
             .grow(1.0)

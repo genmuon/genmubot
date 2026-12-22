@@ -586,6 +586,7 @@ fn board(s: &State, k: &Kit, p: &Value, width: f32, max_lane_h: f32) -> El {
                 .children(report.map(|(_, label)| {
                     action_card(k)
                         .key("coord-report")
+                        .focus_return("coord-back")
                         .label(tr(label))
                         .on_press(open_records)
                         .px(12.0)
@@ -619,6 +620,7 @@ fn updates(s: &State, k: &Kit, p: &Value, narrow: bool) -> El {
     card.child(
         keeps_typing(list_row::pressable(k, false), super::quota::PHONE)
             .key("coord-records")
+            .focus_return("coord-back")
             .w_full()
             .min_h(36.0)
             .px(12.0)
@@ -649,16 +651,14 @@ fn header(s: &State, k: &Kit, p: &Value, width: f32, count: &str, ratio: f32) ->
     let phase = p.str_nonempty("phase").unwrap_or_default();
     let mut tools = row().gap(8.0).center_y().flex_wrap().justify_end();
     if s.collaboration_ui.records || s.collaboration_ui.flow || selected(s, p).is_some() {
-        tools = tools.child(tool_button(
-            "coord-back",
-            tr("返回看板"),
-            k,
-            return_to_workspace,
-        ));
+        let back = tool_button("coord-back", tr("返回看板"), k, return_to_workspace);
+        tools = tools.child(back.focus_return("coord-flow"));
     } else {
-        tools = tools.child(tool_button("coord-flow", tr("分工图"), k, |s| {
+        let flow = tool_button("coord-flow", tr("分工图"), k, |s| {
             s.collaboration_ui.flow = true
-        }));
+        });
+        // One takes the place of the other, and so does its focus.
+        tools = tools.child(flow.focus_return("coord-back"));
     }
     tools = match phase {
         "running" if p.str_nonempty("report").is_none() => {

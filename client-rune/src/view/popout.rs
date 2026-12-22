@@ -527,6 +527,17 @@ pub(super) fn has_sheet(s: &State) -> bool {
     panel(s).is_some()
 }
 
+/// Whether the open page is a card in its own window. A dialog of the rail is then drawn in the
+/// workbench, as taking the card's place would lose what was typed there.
+pub(super) fn card_apart(s: &State) -> bool {
+    s.popouts.has_panel() && sheet_panel(s).is_some()
+}
+
+/// Whether a card or a menu is drawn over the workbench. A card in its own window is not.
+pub(super) fn covers_main(s: &State) -> bool {
+    (s.panel.is_some() && !card_apart(s)) || (s.stage.open.is_some() && !s.popouts.has_stage())
+}
+
 fn panel(s: &State) -> Option<&str> {
     prompt(s)
         .map(|dialog| dialog.name)
@@ -1428,6 +1439,37 @@ mod tests {
                 rt.frame(0.);
                 assert!(rt.shared_window_keys().is_empty(), "{reader}");
             }
+        }
+    }
+
+    /// The card is not over the chat, so the side panel that floats there closes first.
+    #[test]
+    fn escape_closes_the_side_panel_of_a_narrow_window_beside_a_card() {
+        for setup in [
+            fixtures::mail_letter as fn(&mut State),
+            fixtures::github_connector,
+        ] {
+            let mut rt = runtime(setup);
+            assert!(rt.state.popouts.top().is_some());
+            rt.on_key = Some(crate::view::window_key);
+            rt.set_viewport((800., 700.), 1.);
+            rt.update(|s, _| {
+                s.chat_side = true;
+                s.composer.focused = true;
+                s.queue_reply(1, crate::composition::ReplyFrom::Bot, "hello", None);
+            });
+            rt.settle_all();
+            rt.frame(0.);
+            assert!(rt.find("chat-side").is_some());
+            let quoted = |s: &State| s.selected_references().reply.is_some();
+            assert!(quoted(&rt.state));
+            escape(&mut rt);
+            rt.settle_all();
+            rt.frame(0.);
+            assert!(rt.find("chat-side").is_none() && quoted(&rt.state));
+            assert!(rt.state.popouts.top().is_some() && rt.state.composer.focused);
+            escape(&mut rt);
+            assert!(!quoted(&rt.state));
         }
     }
 

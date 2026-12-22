@@ -28,7 +28,7 @@ struct Cx<'a> {
 
 /// Pressing a control of a card leaves the keyboard in a message being typed.
 fn keeps_typing(cx: &Cx, key: El) -> El {
-    key.preserve_focus_on_press(typing(cx))
+    crate::view::conversation::goes_on_typing(cx.s, key)
 }
 
 fn typing(cx: &Cx) -> bool {
@@ -1606,7 +1606,8 @@ fn list_row(cx: &Cx, node: &Value, path: &str) -> El {
         Some(title) => col().w_full().child(title).child(line).pb(4.),
         None => line,
     };
-    let e = keeps_typing(cx, e);
+    // Also a row that is only carried into the chat.
+    let e = e.preserve_focus_on_press(typing(cx));
     let e = match (press, open) {
         (Some(h), _) => e.on_press(fire_on(cx, h, Value::Null)),
         (None, Some(url)) => {
@@ -2174,7 +2175,7 @@ fn select(cx: &Cx, node: &Value, key: &str) -> El {
         .unwrap_or_default();
     let mine = format!("{SELECT_PREFIX}{}\n{key}", cx.id);
     let open = super::super::select_open(cx.s, &mine);
-    row().w_full().child(super::super::select_field(
+    let field = super::super::select_field(
         cx.k,
         &format!("{mine}-trigger"),
         &shown,
@@ -2182,7 +2183,8 @@ fn select(cx: &Cx, node: &Value, key: &str) -> El {
         open,
         handler(node, "change").is_none(),
         move |s: &mut State| super::super::toggle_select(s, &mine),
-    ))
+    );
+    row().w_full().child(keeps_typing(cx, field))
 }
 
 /// The open widget select's list, mounted over the window as the app's other selects are.

@@ -37,7 +37,7 @@ fn btn(
         .variant(ButtonVariant::Neutral)
         .disabled(disabled)
         .on_press(view.action(action))
-        .build(k)
+        .build_beside_chat(view, k)
         .key(key)
 }
 fn action_result(s: &mut State, result: Result<(), String>) {
@@ -645,7 +645,7 @@ fn primary(
                 .child(text(words).font(style).color(color).max_lines(1))
         });
     }
-    button.build(k).key(key).grow(1.0)
+    button.build_beside_chat(view, k).key(key).grow(1.0)
 }
 
 /// TextLink, which a busy mailbox switches off.
@@ -659,6 +659,7 @@ fn text_link(
 ) -> El {
     let ink = k.c.text_accent;
     let link = super::link_capsule(k, key, &label, ink, None);
+    let link = super::conversation::goes_on_typing(view, link);
     if disabled {
         link.focusable(false)
             .disabled(true)
@@ -1152,8 +1153,10 @@ fn microsoft_wait(s: &View<'_>, wait: &MicrosoftWait, k: &Kit) -> El {
                     },
                 ))
                 // The server is not told: a sign-in nobody finishes expires there by itself.
-                .child(super::panels::quiet_action(
+                .child(super::panels::beside_chat(
+                    s,
                     k,
+                    ButtonVariant::Ghost,
                     "mail-microsoft-cancel",
                     "取消",
                     false,
@@ -1921,7 +1924,7 @@ fn foot_row(
                     )
                     .child(words.a11y_hidden())
             })
-            .build(k)
+            .build_beside_chat(s, k)
             .key(key)
             .motion(motion)
             .clip_rounded(crate::theme::radius::PILL);
@@ -2263,7 +2266,7 @@ fn folder_tab(
     pick: impl Fn(&mut State) + 'static,
 ) -> El {
     let disabled = view.mail.busy || !view.ready || view.mail.session.is_none();
-    super::tabs::compact(
+    let tab = super::tabs::compact(
         k,
         &format!(
             "mail-folders-{}",
@@ -2274,8 +2277,8 @@ fn folder_tab(
         selected,
         disabled,
         view.action(pick),
-    )
-    .preserve_focus_on_press(super::conversation::typing(view, super::quota::PHONE))
+    );
+    super::conversation::goes_on_typing(view, tab)
 }
 
 fn list_tools(s: &View<'_>, k: &Kit, pane_w: f32) -> El {
@@ -2499,8 +2502,10 @@ fn list_tools(s: &View<'_>, k: &Kit, pane_w: f32) -> El {
                         .grow(1.0)
                         .min_w(0.0),
                 )
-                .child(super::panels::quiet_action(
+                .child(super::panels::beside_chat(
+                    s,
                     k,
+                    ButtonVariant::Ghost,
                     "mail-select-cancel",
                     "取消",
                     false,
@@ -2529,7 +2534,7 @@ fn list_tools(s: &View<'_>, k: &Kit, pane_w: f32) -> El {
                                 flagged: None,
                             });
                         }))
-                        .build(k)
+                        .build_beside_chat(s, k)
                         .key("mail-mark-true"),
                 )
                 .child(btn(s, "mail-mark-false", "标为未读", none, k, |s| {

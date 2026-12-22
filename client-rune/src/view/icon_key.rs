@@ -218,7 +218,12 @@ pub(crate) fn icon_key_in<S: 'static>(
 /// Leaves the keyboard where it is when this key is pressed, so a half-typed message goes on.
 /// On a phone the press still folds the on-screen keyboard.
 pub(super) fn keeps_typing(key: El, phone: bool) -> El {
-    key.preserve_focus_on_press(!phone)
+    if phone {
+        return key;
+    }
+    // A key that is switched off takes a press only as `hit`. Without it the second press of a
+    // double-click lands on nothing, and that takes the focus away.
+    key.hit().preserve_focus_on_press(true)
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -1145,16 +1145,15 @@ fn tracking_bar(k: &Kit, pull_data: &Value) -> Option<El> {
             ),
     );
     if !bot_id.is_empty() {
-        bar = bar.child(super::super::panels::small_action(
-            k,
-            "pull-jump-thread",
-            "跳到对话",
-            false,
-            move |s| {
+        let jump = crate::theme::Button::new(tr("跳到对话"))
+            .variant(rune_kit::ButtonVariant::Neutral)
+            .control_size(rune_kit::ControlSize::Small)
+            .on_press_tx(move |s, tx| {
                 close_to_chat(s);
                 s.select_bot_and_thread(&bot_id, thread_id.as_deref());
-            },
-        ));
+                conversation::type_next(s, tx);
+            });
+        bar = bar.child(row().child(jump.build(k).key("pull-jump-thread")));
     }
     Some(sheet(k).child(bar))
 }

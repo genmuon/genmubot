@@ -892,7 +892,10 @@ fn bot_row(
         // An sm avatar is 24pt.
         .child(crate::art::avatar(s, bot, 24.0, k.dark))
         .child(description)
-        .on_press(press)
+        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+            press(s);
+            crate::view::conversation::type_next(s, tx);
+        })
 }
 
 fn widget_row(widget: ResolvedWidget, key: String, selected: bool, k: &Kit) -> El {

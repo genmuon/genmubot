@@ -22,7 +22,7 @@ mod composer;
 mod dev_context;
 mod thread_menus;
 
-pub(crate) use composer::{can_start_thread, close_queue_editor, typing};
+pub(crate) use composer::{can_start_thread, close_queue_editor, goes_on_typing, typing};
 pub(super) use composer::{close_over_chat, type_next};
 pub(super) use composer::{cycle_thread, send_menu, start_new_thread_shortcut, switch_visible_bot};
 pub(super) use dev_context::{
@@ -1138,8 +1138,11 @@ fn starter(
     if disabled {
         pill
     } else {
-        pill.on_press(move |s: &mut State| {
+        pill.on_press(move |s: &mut State, tx: &mut rune::Tx| {
             super::quick_action::start(s, &key, &prompt);
+            // The starters go away. Pressed with a key, this one would hand the focus to the next,
+            // and one more space would send that one too.
+            s.composer.focused |= !super::quota::PHONE && tx.press_point().is_none();
         })
     }
 }

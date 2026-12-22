@@ -235,8 +235,7 @@ pub(super) fn edit_queued(s: &mut State, task: &str, expected: &str) {
 /// Escape first closes what a press opened over the chat without taking the keyboard.
 pub(in crate::view) fn close_over_chat(s: &mut State) -> bool {
     !super::quota::PHONE
-        && s.panel.is_none()
-        && s.stage.open.is_none()
+        && !super::popout::covers_main(s)
         && (super::island_dock::glance::escape(s)
             || !super::island_dock::narrow(s)
                 && !s.collaborating()
@@ -297,6 +296,15 @@ pub(crate) fn typing(s: &State, phone: bool) -> bool {
         && (s.composer.focused || queued)
         && !archived(s)
         && (!s.is_room_selected() || s.collaborating())
+}
+
+/// Pressing this leaves the keyboard in a message being typed, and in no other field.
+pub(crate) fn goes_on_typing(s: &State, key: El) -> El {
+    if typing(s, super::quota::PHONE) {
+        super::icon_key::keeps_typing(key, super::quota::PHONE)
+    } else {
+        key
+    }
 }
 
 /// A chat chosen from a list with a pointer takes the keyboard, so the next key goes into its

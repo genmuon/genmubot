@@ -218,7 +218,7 @@ macro_rules! panel_buttons {
     ($($(#[$m:meta])* $name:ident($variant:ident, $size:ident, $def:literal);)*) => {$(
         $(#[$m])*
         pub fn $name(k: &Kit, key: &str, label: &str, disabled: bool, f: impl Fn(&mut State) + 'static) -> El {
-            plain(k, key, label, ButtonVariant::$variant, ControlSize::$size, disabled, f, $def)
+            plain(None, k, key, label, ButtonVariant::$variant, ControlSize::$size, disabled, f, $def)
         }
     )*};
 }
@@ -234,6 +234,30 @@ panel_buttons! {
     primary(Submit, Regular, false);
     /// `primary` that Return presses too, from any box of its form.
     submit(Submit, Regular, true);
+}
+
+/// A small key of the same looks on a page beside the chat: a message being typed keeps the
+/// keyboard.
+pub(in crate::view) fn beside_chat(
+    s: &State,
+    k: &Kit,
+    variant: ButtonVariant,
+    key: &str,
+    label: &str,
+    disabled: bool,
+    f: impl Fn(&mut State) + 'static,
+) -> El {
+    plain(
+        Some(s),
+        k,
+        key,
+        label,
+        variant,
+        ControlSize::Small,
+        disabled,
+        f,
+        false,
+    )
 }
 
 /// A page's action key, drawn as the stage's close key is: a glyph on a rounded square, its
@@ -402,6 +426,7 @@ pub fn search_well_with(
 
 #[allow(clippy::too_many_arguments)]
 fn plain(
+    beside: Option<&State>,
     k: &Kit,
     key: &str,
     label: &str,
@@ -415,9 +440,12 @@ fn plain(
         .variant(variant)
         .control_size(size)
         .disabled(disabled)
-        .on_press(f)
-        .build(k)
-        .key(key);
+        .on_press(f);
+    let key_el = match beside {
+        Some(s) => key_el.build_beside_chat(s, k),
+        None => key_el.build(k),
+    }
+    .key(key);
     // A row of its own, so a column does not stretch it.
     row().child(if default {
         key_el.default_button()
