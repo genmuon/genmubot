@@ -569,7 +569,7 @@ impl TeamReader<'_> {
                 return Some(reason);
             }
             (CardKind::Invitation, _) => {
-                return Some("只有工作台所属账号能逐次确认群聊邀请。");
+                return Some("只有工作台所属账号能逐次确认协作邀请。");
             }
             _ => {}
         }

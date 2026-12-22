@@ -68,6 +68,38 @@ fn commander_room_proposal_needs_confirmation_and_fits_the_composer() {
 }
 
 #[test]
+fn opening_from_the_collaboration_list_keeps_whole_lanes_in_view() {
+    for (width, visible) in [(1440., 5), (1180., 3), (390., 2), (320., 1)] {
+        let mut rt = open((width, 900.), "running");
+        if width > 760. {
+            press(&mut rt, "island-bookmark-collaboration");
+            press(&mut rt, "bot-fixture-room");
+        }
+        let elements = rt.elements();
+        let rect = |key: &str| {
+            elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap()
+                .rect
+        };
+        let [left, _, w, _] = rect("coord-board");
+        let mut count = 0;
+        for i in 0..LANES.len() {
+            let [x, _, lane_w, _] = rect(&format!("coord-lane-{i}"));
+            if x + lane_w > left + 1. && x < left + w - 1. {
+                assert!(
+                    x >= left - 1. && x + lane_w <= left + w + 1.,
+                    "{width}pt, lane {i}"
+                );
+                count += 1;
+            }
+        }
+        assert_eq!(count, visible, "{width}pt");
+    }
+}
+
+#[test]
 fn commander_room_details_never_change_the_room_or_contact_a_worker() {
     for phase in ["proposed", "running"] {
         let mut rt = open((1440., 900.), phase);

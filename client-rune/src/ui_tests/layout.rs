@@ -1797,6 +1797,8 @@ fn the_chat_side_lists_files_by_name_only_where_there_is_no_space_page() {
         s.bots[0]["special"] = Value::Null;
         s.bots[0]["members"] = json!(["beta"]);
     });
+    rt.hidden(&["chat-side-file-f1", "chat-side-toggle"]);
+    rt.tap_key("coord-records");
     assert!(rt.has("chat-side-file-f1") && rt.shows("立绘.png"));
 }
 

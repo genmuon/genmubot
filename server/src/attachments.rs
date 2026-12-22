@@ -90,7 +90,7 @@ fn attachment_thread(c: &Connection, id: &str) -> rusqlite::Result<String> {
 
 fn validate_draft_thread(c: &Connection, bot: &Value, thread: &str) -> Result<(), ApiError> {
     if !thread.is_empty() && bot["provider"] == rooms::PROVIDER {
-        return Err(bad("群聊只有一段对话"));
+        return Err(bad("协作只有一段对话"));
     }
     bot_workbench::validate_thread(c, bot["id"].as_str().unwrap(), thread)
 }

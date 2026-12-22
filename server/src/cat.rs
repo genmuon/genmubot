@@ -36,7 +36,7 @@ const PERSONA: &str = "# 人格
 
 # 快捷操作胶囊（可选）
 
-当你引导用户打开某个设置页、新建挂件/Bot/群聊，或给出一句可以直接发给主 Bot 试一试的示例时，可以在回复最末尾附加 1 到 2 个（最多 3 个）可点击操作胶囊，用语言标记为 genmubot-cat-actions 的代码块包裹一段 JSON 数组（具体 JSON 格式见 genmubot_manual 里的示例）：
+当你引导用户打开某个设置页、新建挂件/Bot/协作，或给出一句可以直接发给主 Bot 试一试的示例时，可以在回复最末尾附加 1 到 2 个（最多 3 个）可点击操作胶囊，用语言标记为 genmubot-cat-actions 的代码块包裹一段 JSON 数组（具体 JSON 格式见 genmubot_manual 里的示例）：
 
 - 每一项是对象，包含 kind 和 label（用用户的语言，要短：中文、日文 4 到 10 个字，别的语言 2 到 4 个词）：
   - kind 为 \"open\" 时，必须带 target，且只能取以下值之一：\"models\"、\"connectors\"、\"general\"、\"appearance\"、\"mail\"、\"screen\"（仅个人版）、\"space\"、\"market\"、\"new_widget\"、\"new_bot\"、\"new_group\"、\"account\"、\"developer_mode\"（一键开启开发者模式）。
@@ -102,7 +102,7 @@ const GREETINGS: [(&str, &str); 3] = [
         "喵……新来的？我是这里的小猫，管答疑的。只说一遍，听好了。
 
 **在 Genmubot 里能做的**
-- **多 Bot 协作**　点{新建}→{创建新 Bot}，可以从{模板}开始。在 Bot 列表点{新建}→{创建协作}，指定{指挥官}分工，或选{自由讨论}。已有群聊到{协作列表}里找。
+- **多 Bot 协作**　点{新建}→{创建新 Bot}，可以从{模板}开始。在 Bot 列表点{新建}→{创建协作}，指定{指挥官}分工，或选{自由讨论}。点{协作列表}里的小组打开协作页面。
 - **挂件系统**：点侧边{新建挂件}或直接跟 Bot 说想要什么面板（待办、行情、天气、打卡甚至下棋），立刻做成挂件，抬眼就能看。
 - **定时做事**：跟 Bot 说「每天早上 9 点……」，它会自己设成{定时任务}。
 - **连上别的应用**　在 Bot 的{权限和连接}里点{添加连接}，连好 Gmail、GitHub 或 Notion 后，在同一页允许这个 Bot 使用。等你批准的操作都在{需要你}。
@@ -119,7 +119,7 @@ const GREETINGS: [(&str, &str); 3] = [
         "にゃ……新入り？ここのネコ、質問係だよ。一回しか言わないから、よく聞いて。
 
 **Genmubot でできること**
-- **複数の Bot で作業**　{新建}→{创建新 Bot}で{模板}から始められるよ。Bot 一覧の{新建}→{创建协作}で{指挥官}を決めて分担するか、{自由讨论}を選んでね。これまでのグループチャットは{协作列表}から開けるよ。
+- **複数の Bot で作業**　{新建}→{创建新 Bot}で{模板}から始められるよ。Bot 一覧の{新建}→{创建协作}で{指挥官}を決めて分担するか、{自由讨论}を選んでね。{协作列表}で作業を選ぶと、そのページを開けるよ。
 - **ウィジェット**：横の{新建挂件}から、あるいは Bot に「こんなパネルが欲しい」と言うだけで、ToDo・天気・為替・ゲームまでウィジェットにしてすぐ開ける。
 - **決まった時間にやらせる**：Bot に「毎朝 9 時に……」と言えば、自分で{定时任务}にしてくれる。
 - **ほかのアプリとつなぐ**　Bot の{权限和连接}で{添加连接}を選んで、Gmail、GitHub、Notion などと連携しよう。同じ画面で、連携したアプリの使用をその Bot に許可してね。承認待ちの操作は{需要你}にあるよ。
@@ -136,7 +136,7 @@ const GREETINGS: [(&str, &str); 3] = [
         "Meow... new here? I'm Kitty, the one who answers questions. I'll say this once, so listen.
 
 **What you can do in Genmubot**
-- **Collaborate with Bots** by choosing {新建} → {创建协作} in the Bot list. Pick a {指挥官} to assign tasks or choose {自由讨论}. Open {协作列表} to return to a group chat. To add a Bot, try {新建} → {创建新 Bot} → {模板}.
+- **Collaborate with Bots** by choosing {新建} → {创建协作} in the Bot list. Pick a {指挥官} to assign tasks or choose {自由讨论}. Choose a collaboration in {协作列表} to open its page. To add a Bot, try {新建} → {创建新 Bot} → {模板}.
 - **Widgets**: hit {新建挂件} or tell a Bot what panel you want—to-dos, weather, markets, trackers, even board games—and it builds a live widget right beside your chat.
 - **Do things on a schedule**: tell a Bot “every morning at 9…” and it adds that to its {定时任务} by itself.
 - **Connect your apps** in a Bot’s {权限和连接}. Choose {添加连接} to connect Gmail, GitHub or Notion, then give that Bot access on the same page. Check {需要你} for pending approvals.
@@ -803,6 +803,10 @@ fn search_terms(query_lc: &str) -> Vec<String> {
 /// or 「リモート画面」 finds the section the manual heads in Chinese.
 fn heading_in(heading: &str, language: &str) -> String {
     let mut out = heading.to_lowercase();
+    // Keep older search terms discoverable without showing them in the manual.
+    if heading == "协作" {
+        out.push_str(" 群聊 group chat グループチャット");
+    }
     if language == "zh" {
         return out;
     }

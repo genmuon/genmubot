@@ -95,9 +95,17 @@ async fn the_cat_finds_what_a_question_is_about() {
         ("zh-Hant", "遠端螢幕", "远程屏幕", "由我接管"),
         ("en", "remote screen", "远程屏幕", "Take control"),
         ("en", "developer mode", "开发者模式", "GitHub"),
-        ("en", "group chat", "群聊", "@"),
-        ("zh", "协作列表", "群聊", "点群名"),
-        ("en", "Collaborations", "群聊", "「Create collaboration」"),
+        ("zh", "群聊", "协作", "「对话记录」"),
+        ("en", "group chat", "协作", "@"),
+        (
+            "en",
+            "Create collaboration",
+            "协作",
+            "「Create collaboration」",
+        ),
+        ("zh", "协作列表", "协作", "进入协作页面"),
+        ("zh", "创建协作", "协作", "「协作列表」"),
+        ("en", "Collaborations", "协作", "「Chat history」"),
         (
             "en",
             "widgets",
@@ -106,7 +114,8 @@ async fn the_cat_finds_what_a_question_is_about() {
         ),
         ("ja", "定期タスク", "定时任务（按时自动做事）", "定期タスク"),
         ("ja", "リモート画面", "远程屏幕", "リモート画面"),
-        ("ja", "グループチャット", "群聊", "「共同作業を作成」"),
+        ("ja", "グループチャット", "协作", "「共同作業を作成」"),
+        ("ja", "共同作業一覧", "协作", "「共同作業一覧」"),
         ("ja", "承認", "等你批准、提问与密钥安全", "承認"),
         ("ja", "ダークモード", "设置、外观、数据与更新", "ダーク"),
     ] {
@@ -149,7 +158,7 @@ async fn the_cat_finds_what_a_question_is_about() {
         let missing = lookup_manual(&a, &c, topic);
         assert_eq!(missing["found"], false, "{topic}");
         let topics = missing["available_topics"].as_array().unwrap();
-        assert!(topics.contains(&json!("群聊")));
+        assert!(topics.contains(&json!("协作")));
         assert!(!topics
             .iter()
             .any(|t| CORE_HEADINGS.contains(&t.as_str().unwrap())));
