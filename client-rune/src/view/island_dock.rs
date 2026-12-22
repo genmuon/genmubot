@@ -1961,7 +1961,7 @@ pub(super) fn rail_key(
         .hover_delays(dwell, TAB_DWELL)
         .on_hover_change(move |s: &mut State, inside, tx| {
             if inside {
-                glance::rest(s, &hover);
+                glance::rest(s, &hover, tx);
                 s.island_dock.flyout = Some(hover.clone());
                 // A name opens in full, also where the edge of the rail cut its bookmark off.
                 tx.scroll_into_view(format!("{hover}/face/caption/title"));

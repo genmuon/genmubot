@@ -369,6 +369,27 @@ fn pressing_the_bookmark_of_an_open_widget_puts_it_away() {
 }
 
 #[test]
+fn a_bookmark_previews_again_after_a_visit_to_its_neighbour() {
+    let mut rt = screen(fixtures::shelf, 1180., 780.);
+    rt.update(|s, _| {
+        // It keeps the rail where it is when the other widget goes.
+        show(s, "fixture-calendar");
+        show(s, GH);
+    });
+    settle(&mut rt);
+    rest_on(&mut rt, PULLS);
+    click(&mut rt, PULLS);
+    settle(&mut rt);
+    assert!(!is_shown(&rt.state, GH));
+    let (x, y) = rt.find("island-bookmark-fixture-notion").unwrap();
+    rt.pointer_move(x, y);
+    advance(&mut rt, 20);
+    assert!(!shown(&rt.state), "it only passed the neighbour");
+    rest_on(&mut rt, PULLS);
+    assert_eq!(current(&rt.state), Some(GH));
+}
+
+#[test]
 fn an_open_pane_dropped_on_the_rail_goes_away() {
     let carry = |rt: &mut Runtime<State>, id: &str, (x, y): (f32, f32)| {
         let [left, top, ..] = rect(rt, &format!("island-pane-{id}"));

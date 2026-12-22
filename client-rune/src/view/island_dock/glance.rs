@@ -593,10 +593,19 @@ pub(super) fn leave(s: &mut State, tx: &rune::Tx) {
     }
 }
 
-pub(super) fn rest(s: &mut State, key: &str) {
+pub(super) fn rest(s: &mut State, key: &str, tx: &mut rune::Tx) {
     if passing(s) && anchor_key(s).as_deref() != Some(key) {
         s.island_dock.glance.dismiss();
     }
+    tx.read_presented(key, |s: &mut State, drawn, _| {
+        // Unless the rail moved and brought this key under a still pointer.
+        let pressed = &mut s.island_dock.glance.pressed;
+        if let (Some((rect, _)), Some((at, _))) = (drawn, *pressed)
+            && !gesture::contains(rect, at)
+        {
+            *pressed = None;
+        }
+    });
 }
 
 fn key(id: &str) -> String {
