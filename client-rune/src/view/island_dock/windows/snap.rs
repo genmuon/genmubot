@@ -418,10 +418,13 @@ pub(super) fn fit_beside(s: &mut State, id: &str, main: Option<WindowPlacement>)
         .filter_map(WidgetWindow::placement)
         .collect::<Vec<_>>();
     // Every form keeps its top right corner, so the right edges tell who shares a column.
+    // Elsewhere a title is covered if less than a step of it shows on either side.
     let covers_a_title = |f: Frame| {
         others.iter().any(|p| {
             let below = p.position.1 - f.position.1;
-            (end(p.position, p.content_size) - end(f.position, f.size)).abs() < step
+            let left = f.position.0 - p.position.0;
+            let right = end(p.position, p.content_size) - end(f.position, f.size);
+            (right.abs() < step || left.max(right) < step)
                 && below > -step
                 && below < f.size.1 as i32
         })

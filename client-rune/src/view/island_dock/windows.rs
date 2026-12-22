@@ -3393,6 +3393,29 @@ mod tests {
     }
 
     #[test]
+    fn a_narrower_widget_does_not_vanish_behind_the_next_one() {
+        let main = WindowPlacement {
+            position: (20, 60),
+            content_position: (20, 60),
+            content_size: (900, 800),
+            scale: 1.,
+            work_area: Some(((0, 30), (1440, 870))),
+            ..Default::default()
+        };
+        for mode in [Mode::Full, Mode::Icon] {
+            let mut s = state();
+            snap::fit_beside(&mut s, "first", Some(main));
+            let first = s.island_dock.windows.get_mut("first").unwrap();
+            first.frame.as_mut().unwrap().size.0 = 300;
+            first.mode = mode;
+            let top = first.placement().unwrap().position.1;
+            snap::fit_beside(&mut s, "second", Some(main));
+            let second = s.island_dock.windows["second"].frame.unwrap();
+            assert!(second.position.1 >= top + ISLAND as i32);
+        }
+    }
+
+    #[test]
     fn zoom_shortcuts_follow_the_workbench_without_stealing_chat_keys() {
         use rune::{Key, KeyEvent, Mods};
         let (mut rt, key) = opened(|s| s.composer = TextEdit::new("next"), "item");
