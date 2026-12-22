@@ -512,6 +512,11 @@ fn checklist_tracks_real_replies_and_keeps_the_result_outside_its_history() {
         update(&mut rt, 0);
         settle(&mut rt);
         let id = "checklist-42-report";
+        assert!(rt.find(id).is_none());
+        let (x, y) = rt.find("chat-side-toggle").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        settle(&mut rt);
         let from = rt.presented(&format!("{id}-0-row")).unwrap().0;
         update(&mut rt, 1);
         let slot = format!("{id}-0-slot");

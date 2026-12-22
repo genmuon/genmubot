@@ -2070,6 +2070,8 @@ impl State {
         self.island_dock.glance.change_view();
         self.motion.landing.clear();
         self.edits.retain(|key, _| !key.starts_with("checklist-"));
+        self.edits.remove("chat-side-plan-folded");
+        self.edits.remove("chat-side-history-folded");
         self.chat_view = self.chat_view.wrapping_add(1);
         self.reset_chat_read();
         self.composer_hold_height = false;

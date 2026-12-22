@@ -1136,7 +1136,7 @@ fn a_long_line_of_code_scrolls_in_its_block_and_leaves_the_bubble_in_the_column(
 }
 
 #[test]
-fn the_thinking_row_gives_way_to_the_answer_being_written_above_it() {
+fn thinking_stays_outside_the_answer_while_streaming() {
     let shown = |streaming: bool| {
         let mut s = state();
         s.thinking = vec![("t1".into(), "fixture-main".into(), String::new())];
@@ -1145,13 +1145,19 @@ fn the_thinking_row_gives_way_to_the_answer_being_written_above_it() {
             "streaming": streaming, "created_at": "2026-11-06T12:00:00Z"
         })];
         let rt = runtime(s, (1120.0, 780.0));
-        // What it is doing is drawn as the shimmering line, in the head of the answer once
-        // that is being written; the row's label still says it.
         assert!(rt.has("shimmer"));
+        assert!(!has_key_in(&rt, "message-working", "message-bubble/"));
+        assert_eq!(
+            rt.elements()
+                .iter()
+                .filter(|e| e.key.as_deref() == Some("message-working"))
+                .count(),
+            1
+        );
         (rt.has("thinking-t1"), rt.has("thinking-avatar"))
     };
     assert_eq!(shown(false), (true, true));
-    assert_eq!(shown(true), (false, false));
+    assert_eq!(shown(true), (true, true));
 }
 
 #[test]

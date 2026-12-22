@@ -1133,21 +1133,31 @@ fn question_answer_budget_rejects_overflow_and_keeps_both_drafts() {
 #[test]
 fn picking_one_option_moves_to_the_next_question_and_answered_questions_stay_readable() {
     let mut s = state();
+    s.thinking = vec![
+        ("asking".into(), "alpha".into(), String::new()),
+        ("other".into(), "alpha".into(), String::new()),
+    ];
     let questions = json!([{"question":"想看什么比赛？","options":["足球","篮球"],"multiple":false},{"question":"关注哪些队？","options":["主队","全部"],"multiple":false}]);
     s.messages = vec![
-        json!({"id":"q-entry","role":"question","text":"","action":{"id":"q","payload_hash":"shown","status":"pending","request":{"body":{"questions":questions}}}}),
+        json!({"id":"q-entry","role":"question","text":"","action":{"id":"q","task_id":"asking","payload_hash":"shown","status":"pending","request":{"body":{"questions":questions}}}}),
     ];
     let mut rt = runtime(s, (1120.0, 780.0));
     // The Bot says it: in its own bubble beside its avatar, not a card of its own.
-    rt.shown(&["message-bot-avatar", "message-bubble"]);
+    rt.shown(&["message-bot-avatar", "message-bubble", "thinking-other"]);
+    assert!(rt.no("thinking-asking"));
     rt.tap_key("question-option-q-0-1");
     assert!(rt.has("question-choices-q-1"));
     rt.clicks(&["question-option-q-1-0", "answer-submit-q"]);
     assert!(
         matches!(last_act(&rt),Some(Action::Answer{answer,..}) if answer=="想看什么比赛？：篮球\n关注哪些队？：主队")
     );
-    rt.state.messages[0]["action"]["status"] = json!("answered");
-    rt.frame(0.0);
+    rt.upd(|s| {
+        let mut answered = s.messages[0].clone();
+        answered["action"]["status"] = json!("answered");
+        s.replace_messages(vec![answered]);
+    });
+    settle_rt(&mut rt);
+    rt.shown(&["thinking-asking", "thinking-other"]);
     assert!(rt.no("asked-q-0"));
     rt.tap_key("asked-q");
     assert!(rt.has("asked-q-1"));
@@ -1357,6 +1367,7 @@ fn a_turn_waiting_for_a_sandbox_says_how_many_are_ahead() {
     let mut s = state();
     s.thinking = vec![("task-1".into(), "alpha".into(), "queued:2".into())];
     let rt = runtime(s, (1180.0, 800.0));
+    assert!(has_key_in(&rt, "message-working", "thinking-task-1/"));
     assert!(
         rt.elements()
             .iter()
@@ -1382,8 +1393,22 @@ fn live_developer_steps_follow_the_latest_line_until_expanded_and_fold_when_done
         })];
         let mut rt = runtime(s, size);
         let step = |rt: &Runtime<State>, i: usize| rt.find(&format!("run-steps-task-1-{i}"));
+        rt.hidden(&[
+            "message-bubble",
+            "message-head",
+            "plan-task-1",
+            "run-steps-task-1-2",
+        ]);
+        assert!(has_key_in(&rt, "message-working", "thinking-task-1/"));
+        assert!(has_key_in(&rt, "thinking-avatar", "thinking-task-1/"));
+        let (face_x, face_y) = rt.find("thinking-avatar").unwrap();
+        let (line_x, line_y) = rt.find("message-working").unwrap();
+        assert!(line_x > face_x && (line_y - face_y).abs() < 1.0);
+        assert!(!rt.shows("github GET /repos/a/b"));
+        rt.tap_key("chat-side-toggle");
+        assert!(has_key_in(&rt, "plan-task-1", "chat-side/"));
+        assert!(has_key_in(&rt, "run-steps-task-1-2", "chat-side/"));
         assert!(rt.shows("正在处理 · 用时 1 分 12 秒 · 3 步 · 1 步失败"));
-        assert!(has_key_in(&rt, "message-working", "message-head/"));
         assert_eq!((0..3).filter(|&i| step(&rt, i).is_some()).count(), 1);
         assert!(step(&rt, 2).is_some() && rt.shows("调用 github GET /repos/a/b"));
         assert!(!rt.shows("cargo test") && !rt.shows("1 failed"));
@@ -1421,7 +1446,11 @@ fn live_developer_steps_follow_the_latest_line_until_expanded_and_fold_when_done
             s.thinking.clear();
             s.messages[0]["streaming"] = false.into();
             s.messages[0]["activity"] = json!({"elapsed_secs":72,"finished":true});
+            s.messages[0]["text"] = "Checks complete.".into();
         });
+        settle_rt(&mut rt);
+        rt.hidden(&["thinking-task-1", "plan-task-1"]);
+        assert!(has_key_in(&rt, "plan-done-task-1", "chat-side/"));
         assert!(rt.shows("用时 1 分 12 秒 · 5 步 · 2 步失败"));
         assert!(step(&rt, 0).is_none() && step(&rt, 4).is_none());
         rt.tap_key("plan-done-task-1");
@@ -1429,6 +1458,13 @@ fn live_developer_steps_follow_the_latest_line_until_expanded_and_fold_when_done
         assert!(rt.has("plan-done-task-1-card"));
         rt.tap_key("plan-done-task-1");
         assert!(step(&rt, 0).is_none() && step(&rt, 4).is_none());
+        rt.tap_key(if rt.state.chat_side {
+            "chat-side-toggle"
+        } else {
+            "chat-side-close"
+        });
+        assert!(rt.shows("Checks complete.") && !rt.shows("用时 1 分 12 秒"));
+        rt.hidden(&["plan-done-task-1", "message-working"]);
     }
 }
 
@@ -1436,19 +1472,27 @@ fn live_developer_steps_follow_the_latest_line_until_expanded_and_fold_when_done
 fn live_developer_steps_hide_the_preview_as_soon_as_activity_finishes() {
     let mut s = state();
     s.developer = true;
+    s.chat_side = true;
+    s.thinking = vec![("t".into(), "alpha".into(), String::new())];
     s.messages = vec![json!({
         "id":"reply","role":"assistant","task_id":"t","streaming":true,
         "text":"The reply remains visible.","activity":{"started_ms":1000},"run_steps":[]
     })];
     let mut rt = runtime(s, (1180.0, 800.0));
     assert!(rt.no("plan-t-card"));
+    assert!(rt.has("thinking-t"));
     rt.upd(|s| {
         s.messages[0]["run_steps"] =
             json!([{"kind":"read","text":"src/lib.rs","status":"running"}]);
     });
     assert!(rt.shows("读取 src/lib.rs"));
+    assert!(has_key_in(&rt, "run-steps-t-0", "chat-side/"));
     rt.upd(|s| s.messages[0]["activity"]["finished"] = true.into());
     settle_rt(&mut rt);
+    assert!(
+        rt.no("thinking-t"),
+        "the live task list can lag behind the reply"
+    );
     assert!(!rt.shows("读取 src/lib.rs"));
     assert!(rt.shows("The reply remains visible."));
     rt.tap_key("plan-done-t");
@@ -1463,6 +1507,8 @@ fn live_developer_steps_keep_one_row_for_long_runs_with_reduced_motion() {
     crate::fixtures::chat_gallery_page(&mut s, Some("12"));
     let mut rt = runtime(s, (375.0, 812.0));
     rt.set_system_reduced_motion(true);
+    rt.tap_key("chat-side-toggle");
+    assert!(has_key_in(&rt, "plan-t2-card", "chat-side/"));
     let height = rect(&rt, "plan-t2-card")[3];
     rt.upd(|s| {
         let steps = s.messages[1]["run_steps"].as_array_mut().unwrap();
@@ -1505,7 +1551,8 @@ fn live_developer_steps_keep_the_arrow_in_reach_when_opening_a_long_list() {
         );
         let mut rt = runtime(s, size);
         rt.set_system_reduced_motion(reduced);
-        settle_rt(&mut rt);
+        rt.tap_key("chat-side-toggle");
+        assert!(has_key_in(&rt, "plan-t2", "chat-side/"));
         let (x, y) = rt.find("plan-t2").unwrap();
         // tap_key calls settle_all, which forces the chat back to its end.
         // Advance ordinary frames to exercise the reader's actual scroll position.
@@ -1514,11 +1561,12 @@ fn live_developer_steps_keep_the_arrow_in_reach_when_opening_a_long_list() {
                 rt.frame(1.0 / 60.0);
             }
         };
-        let toggle = |rt: &mut Runtime<State>| {
+        let tap = |rt: &mut Runtime<State>, (x, y): (f32, f32)| {
             rt.pointer_down(x, y);
             rt.pointer_up(x, y);
             advance(rt);
         };
+        let toggle = |rt: &mut Runtime<State>| tap(rt, (x, y));
         toggle(&mut rt);
         assert!(rt.has("run-steps-t2-0"));
         assert!((rt.find("plan-t2").unwrap().1 - y).abs() < 1.0);
@@ -1540,15 +1588,27 @@ fn live_developer_steps_keep_the_arrow_in_reach_when_opening_a_long_list() {
             "the collapsed chat should follow new output"
         );
 
-        // Folding while reading further up must not send the reader to the end.
+        // The phone drawer covers the chat. Close it to scroll the conversation.
+        let drawer = rt.has("chat-side-close");
+        if drawer {
+            let close = rt.find("chat-side-close").unwrap();
+            tap(&mut rt, close);
+        }
         let (cx, cy) = rt.find("chat-scroll").unwrap();
         rt.wheel(cx, cy, 100_000.0);
         advance(&mut rt);
         assert!(rt.state.chat_away);
+        if drawer {
+            let open = rt.find("chat-side-toggle").unwrap();
+            tap(&mut rt, open);
+        }
+        // Reading and folding steps must leave the scroll position of the chat alone.
+        let reply_y = rect(&rt, "message-bubble")[1];
         toggle(&mut rt);
         assert!(rt.has("run-steps-t2-0"));
         toggle(&mut rt);
         assert!(rt.no("run-steps-t2-0") && rt.state.chat_away);
+        assert!((rect(&rt, "message-bubble")[1] - reply_y).abs() < 1.0);
         assert!((rt.find("plan-t2").unwrap().1 - y).abs() < 1.0);
     }
 }
@@ -1557,6 +1617,7 @@ fn live_developer_steps_keep_the_arrow_in_reach_when_opening_a_long_list() {
 fn non_developer_mode_folds_live_steps_and_humanizes_progress_with_dev_nudge() {
     let mut s = state();
     s.developer = false;
+    s.chat_side = true;
     s.task_clock_ms = 73_000;
     s.thinking = vec![("task-1".into(), "alpha".into(), String::new())];
     s.messages = vec![json!({
@@ -1570,6 +1631,7 @@ fn non_developer_mode_folds_live_steps_and_humanizes_progress_with_dev_nudge() {
     })];
     let mut rt = runtime(s, (1180.0, 800.0));
     // Live steps stay folded by default in non-developer mode and show a friendly activity summary.
+    assert!(has_key_in(&rt, "plan-task-1", "chat-side/"));
     assert!(rt.find("run-steps-task-1-0").is_none());
     assert!(rt.shows("正在处理 · 调用 github · 用时 1 分 12 秒 · 3 步 · 1 步失败"));
     assert!(!rt.shows("cargo test --all"));
@@ -1592,12 +1654,14 @@ fn non_developer_mode_folds_live_steps_and_humanizes_progress_with_dev_nudge() {
 }
 
 #[test]
-fn a_run_s_step_on_two_lines_stays_inside_its_bubble() {
+fn a_step_on_two_lines_stays_inside_its_card_in_the_sidebar() {
     for long in [
         "补齐更新速报并在 Mac 验收发布",
         "把上个月所有的账单按类别汇总进 Notion，再和十月、九月逐项对比，写清楚每一项多了还是少了",
     ] {
         let mut s = state();
+        s.developer = true;
+        s.chat_side = true;
         s.messages = vec![json!({
             "id":9,"role":"assistant","task_id":"t9","text":"已经完成",
             "activity":{"elapsed_secs":60,"finished":true},
@@ -1618,16 +1682,19 @@ fn a_run_s_step_on_two_lines_stays_inside_its_bubble() {
             "{long}: the step leaves its card"
         );
         assert!(
-            bottom("plan-done-t9-card") <= bottom("message-bubble") + 0.5,
-            "{long}: the card leaves the bubble"
+            bottom("plan-done-t9-card") <= bottom("chat-side-body") + 0.5,
+            "{long}: the card leaves the sidebar"
         );
+        assert!(has_key_in(&rt, "plan-done-t9-card", "chat-side-body/"));
+        assert!(!has_key_in(&rt, "plan-done-t9-card", "message-bubble/"));
     }
 }
 
 #[test]
-fn a_task_summary_stays_inside_the_reply_column() {
+fn a_task_summary_fits_the_sidebar_and_the_live_status_follows_the_reply() {
     let mut s = state();
     s.running = true;
+    s.chat_side = true;
     // Give the reply enough text to produce a wide bubble across font configurations.
     let reply = concat!(
         "I finished reviewing the repository and confirmed the test environment is ready. ",
@@ -1644,10 +1711,15 @@ fn a_task_summary_stays_inside_the_reply_column() {
         {"kind":"command","text":"确认发版环境","status":"running"}
     ]);
     let rt = runtime(s, (1280.0, 860.0));
-    let [_, _, bubble, _] = rect(&rt, "message-bubble");
-    let [_, _, plan, _] = rect(&rt, "plan-task-1");
-    assert!(bubble > 500.0, "the words fill a wide bubble: {bubble}");
-    assert!(plan <= bubble + 0.5, "{bubble} {plan}");
+    let [_, top, _, height] = rect(&rt, "message-bubble");
+    let [left, _, width, _] = rect(&rt, "chat-side-body");
+    let [x, _, plan, _] = rect(&rt, "plan-task-1");
+    assert!(x >= left - 0.5 && x + plan <= left + width + 0.5);
+    assert!(has_key_in(&rt, "plan-task-1", "chat-side-body/"));
+    assert!(!has_key_in(&rt, "plan-task-1", "chat-scroll/"));
+    assert!(rect(&rt, "thinking-task-1")[1] >= top + height - 0.5);
+    assert!(has_key_in(&rt, "message-working", "thinking-task-1/"));
+    assert!(!has_key_in(&rt, "message-working", "message-head/"));
 }
 
 #[test]
@@ -1669,9 +1741,10 @@ fn live_status_follows_growing_messages_without_covering_the_reply() {
         ]);
     });
     settle_rt(&mut rt);
-    assert!(rt.no("thinking-first") && rt.has("thinking-second"));
-    let status = rect(&rt, "thinking-second");
-    assert!(status[1] > before, "{before} -> {status:?}");
+    rt.shown(&["thinking-first", "thinking-second"]);
+    let status = rect(&rt, "thinking-first");
+    let second = rect(&rt, "thinking-second");
+    assert!(second[1] > before && status[1] + status[3] <= second[1] + 0.5);
     assert!(rt.has("message-bubble"));
     assert!(
         rt.elements()
@@ -1681,6 +1754,7 @@ fn live_status_follows_growing_messages_without_covering_the_reply() {
     );
     rt.upd(|s| {
         s.thinking.clear();
+        s.messages[1]["streaming"] = false.into();
         s.replace_messages(vec![
             s.messages[0].clone(),
             s.messages[1].clone(),
@@ -1688,7 +1762,7 @@ fn live_status_follows_growing_messages_without_covering_the_reply() {
         ]);
     });
     settle_rt(&mut rt);
-    assert!(rt.no("thinking-second"));
+    rt.hidden(&["thinking-first", "thinking-second"]);
     assert!(
         rt.elements()
             .iter()
@@ -2093,7 +2167,42 @@ fn developer_hover_reports_unavailable_from_graphql_responses() {
 }
 
 #[test]
-fn live_thinking_preview_and_expandable_thought_toggle_keep_reply_text_clean() {
+fn a_single_shared_thread_shows_members_the_process_without_bot_settings() {
+    let mut s = state();
+    s.developer = false;
+    s.bots[0]["team"] = json!({"role":"member","private":false});
+    s.messages = vec![
+        json!({"id":"reply-old","role":"assistant","task_id":"old","text":"Done.",
+            "activity":{"elapsed_secs":4,"finished":true},
+            "run_steps":[{"kind":"command","text":"cargo test --all","status":"done"}]}),
+        json!({"id":"reply-now","role":"assistant","task_id":"now","streaming":true,
+            "activity":{"started_ms":1000},
+            "run_steps":[{"kind":"read","text":"src/main.rs","status":"running"}]}),
+    ];
+    s.thinking = vec![("now".into(), "alpha".into(), String::new())];
+    let mut rt = runtime(s, (1120.0, 780.0));
+    rt.hidden(&["plan-now", "plan-done-old"]);
+    rt.tap_key("chat-side-toggle");
+    rt.hidden(&[
+        "thread-main",
+        "thread-private",
+        "thread-menu-new",
+        "bot-side-home",
+    ]);
+    for key in ["plan-now", "plan-done-old"] {
+        assert!(has_key_in(&rt, key, "chat-side/"));
+    }
+    assert!(rt.find("plan-now").unwrap().1 < rt.find("plan-done-old").unwrap().1);
+    rt.tap_key("plan-done-old");
+    assert!(has_key_in(&rt, "run-steps-old-0", "chat-side/"));
+    assert!(!rt.shows("cargo test --all"));
+    rt.tap_key("chat-side-close");
+    rt.hidden(&["run-steps-old-0", "plan-now", "plan-done-old"]);
+    assert!(rt.shows("Done.") && rt.has("thinking-now"));
+}
+
+#[test]
+fn live_and_completed_thoughts_expand_only_in_the_sidebar() {
     let mut s = state();
     s.developer = false;
     s.task_clock_ms = 12_000;
@@ -2108,10 +2217,30 @@ fn live_thinking_preview_and_expandable_thought_toggle_keep_reply_text_clean() {
         "activity": {"started_ms": 2_000}
     })];
     let mut rt = runtime(s, (1180.0, 800.0));
-    assert!(rt.has("working-thinking-preview-task-think"));
+    assert!(has_key_in(&rt, "message-working", "thinking-task-think/"));
+    rt.hidden(&[
+        "working-thinking-preview-task-think",
+        "thinking-toggle-task-think",
+        "message-bubble",
+    ]);
+    assert!(!rt.shows("Second verify token expiry window"));
+    rt.tap_key("chat-side-toggle");
+    assert!(has_key_in(
+        &rt,
+        "thinking-toggle-task-think",
+        "chat-side-body/"
+    ));
+    assert!(!rt.shows("Second verify token expiry window"));
+    rt.tap_key("thinking-toggle-task-think");
+    assert!(has_key_in(
+        &rt,
+        "thinking-card-task-think",
+        "chat-side-body/"
+    ));
     assert!(rt.shows("Second verify token expiry window"));
+    rt.clicks(&["thinking-toggle-task-think", "chat-side-toggle"]);
 
-    // Once reply text arrives and completes, main text stays clean while Thought pill toggles full reasoning.
+    // After completion, only the reply is visible until the sidebar is opened.
     rt.upd(|s| {
         s.thinking.clear();
         s.messages = vec![json!({
@@ -2124,13 +2253,34 @@ fn live_thinking_preview_and_expandable_thought_toggle_keep_reply_text_clean() {
             "activity": {"elapsed_secs": 10, "finished": true}
         })];
     });
+    settle_rt(&mut rt);
     assert!(rt.shows("Token validation is fixed."));
-    assert!(rt.has("thinking-toggle-task-think"));
+    rt.hidden(&[
+        "thinking-task-think",
+        "thinking-toggle-task-think",
+        "plan-done-task-think",
+    ]);
+    assert!(!rt.shows("First inspect auth middleware"));
+    rt.tap_key("chat-side-toggle");
+    assert!(has_key_in(
+        &rt,
+        "thinking-toggle-task-think",
+        "chat-side-body/"
+    ));
     assert!(rt.no("thinking-card-task-think"));
     assert!(!rt.shows("First inspect auth middleware"));
 
     rt.tap_key("thinking-toggle-task-think");
-    assert!(rt.has("thinking-card-task-think"));
+    assert!(has_key_in(
+        &rt,
+        "thinking-card-task-think",
+        "chat-side-body/"
+    ));
+    assert!(!has_key_in(
+        &rt,
+        "thinking-card-task-think",
+        "message-bubble/"
+    ));
     assert!(rt.shows("First inspect auth middleware"));
     assert!(rt.shows("Second verify token expiry window"));
 
