@@ -2178,14 +2178,19 @@ fn news(s: &State) -> News {
     news
 }
 
-pub(super) fn news_dot(s: &State, k: &Kit) -> Option<El> {
+/// What the Bot list has to say in words; what waits for the owner comes first.
+pub(super) fn news_words(s: &State) -> Option<String> {
     let news = news(s);
     if news.pending > 0 {
-        let label = genmubot_client_core::i18n::t("{0} 项等你处理", &[&news.pending.to_string()]);
-        Some(super::badge::dot(label, k))
+        let count = news.pending.to_string();
+        Some(genmubot_client_core::i18n::t("{0} 项等你处理", &[&count]))
     } else {
-        unread_dot(news.unread, k)
+        news.unread.then(|| tr("未读"))
     }
+}
+
+pub(super) fn news_dot(s: &State, k: &Kit) -> Option<El> {
+    news_words(s).map(|label| super::badge::dot(label, k))
 }
 
 pub(super) fn news_marks(s: &State, k: &Kit, island: bool) -> Option<El> {
@@ -2477,7 +2482,7 @@ pub(super) fn owner_keys(s: &State, k: &Kit) -> Vec<El> {
                 rail_glyph(k, icon, selected)
             };
             let key = rail_key(s, k, key, &name, mark, None, [])
-                .label(name.clone())
+                .label(name)
                 .disabled(off);
             if matches!(id, super::space::BOOKMARK | super::island_dock::USAGE) {
                 super::island_dock::bookmark_button(s, k, key, id)
@@ -2485,14 +2490,13 @@ pub(super) fn owner_keys(s: &State, k: &Kit) -> Vec<El> {
                 key.on_press(press)
             }
         } else {
-            let button = icon_button_off(key, name.clone(), icon, size, k, off, press);
+            let button = icon_button_off(key, name, icon, size, k, off, press);
             if selected {
                 crate::theme::chosen(k, button)
             } else {
                 button
             }
-        }
-        .label(name);
+        };
         if id == "usage" && !rail {
             button = button
                 .hover_delays(Duration::from_millis(250), panels::usage::PEEK_LEAVE)

@@ -30,17 +30,28 @@ fn reveal(s: &State, drop: bool, content: El) -> El {
     content.sequence(rune::Sequence::new(REVEAL))
 }
 
+/// A press here leaves the keyboard in the message box. On a phone it still folds the on-screen
+/// keyboard.
+const KEEPS_FOCUS: bool = !crate::view::quota::PHONE;
+
+/// The place of a control in the order of Tab. What hovering opened is for the pointer alone.
+fn tab_stop(s: &State) -> i32 {
+    if passing(s) { -1 } else { 0 }
+}
+
 fn header(s: &State, k: &Kit, b: &Bookmark<'_>) -> El {
     let id = b.id;
     let open = id.to_owned();
     let beside_rail = !narrow(s);
     let hover = hovering(s, id);
     let mut line = row()
+        .key("glance-head")
         .w_full()
         .min_w(0.0)
         .h(if beside_rail { STEP } else { HEAD })
         .center_y()
-        .pl(if beside_rail { LABEL_PAD } else { PAD })
+        // The title keeps 6 of it, so that its focus ring stands clear of the words.
+        .pl(if beside_rail { LABEL_PAD } else { PAD } - 6.0)
         .pr(PAD)
         .gap(if narrow(s) { 4.0 } else { 6.0 })
         .child(theme::focus_ring(
@@ -48,11 +59,15 @@ fn header(s: &State, k: &Kit, b: &Bookmark<'_>) -> El {
             row()
                 .key(format!("glance-open-{id}"))
                 .focusable(true)
+                .tab_index(tab_stop(s))
+                .preserve_focus_on_press(KEEPS_FOCUS)
                 .role("button")
                 .label(b.name.clone())
                 .center_y()
                 .gap(6.0)
-                .h(if beside_rail { STEP } else { 36. })
+                .radius(radius::MD)
+                .pl(6.0)
+                .h(if beside_rail { 28. } else { 36. })
                 .grow(1.0)
                 .min_w(0.0)
                 .hover_group()
@@ -131,6 +146,8 @@ fn line(s: &State, k: &Kit, id: &str, index: usize, entry: rows::Row) -> El {
         .role("button")
         .label(format!("{} · {}", entry.title, entry.detail))
         .focusable(true)
+        .tab_index(tab_stop(s))
+        .preserve_focus_on_press(KEEPS_FOCUS)
         .radius(radius::MD)
         .hover_group()
         .hover(theme::hover_fill(k))
@@ -206,6 +223,7 @@ fn line(s: &State, k: &Kit, id: &str, index: usize, entry: rows::Row) -> El {
             },
         )
         .help(help)
+        .tab_index(tab_stop(s))
     });
     if !narrow(s)
         && let Some(item) = entry.item.clone()
@@ -245,6 +263,7 @@ fn card(
     let beside_rail = !narrow(s);
     let hover = hovering(s, b.id);
     let mut body = col()
+        .key("glance-rows")
         .px(PAD)
         .pb(4.0)
         .w_full()
@@ -256,12 +275,11 @@ fn card(
     if entries.is_empty() {
         let id = b.id.to_owned();
         let label = tr("打开");
-        body = body.child(row().h(LINE).center().child(button(
-            format!("glance-more-{id}"),
-            label,
-            k,
-            move |s| expand(s, &id),
-        )));
+        let more = button(format!("glance-more-{id}"), label, k, move |s| {
+            expand(s, &id)
+        })
+        .preserve_focus_on_press(KEEPS_FOCUS);
+        body = body.child(row().h(LINE).center().child(more.tab_index(tab_stop(s))));
     }
     for (i, entry) in entries.into_iter().enumerate() {
         if i > 0 {
@@ -274,7 +292,9 @@ fn card(
     } else {
         crate::view::motion::page_enter(0.0, 12.0)
     };
+    // The keys keep the focus when the preview turns over.
     let list = col()
+        .key("glance-list")
         .min_h(0.)
         .grow(1.)
         .children((!above).then(|| theme::hairline(k)))
@@ -322,7 +342,7 @@ fn card(
 fn stack(s: &State, k: &Kit, kind: &str, max: f32, above: bool) -> Option<(El, f32)> {
     let members = links::members(s, kind);
     let first = members.first()?.id.to_owned();
-    let mut list = col().min_h(0.0).w_full().scroll(ScrollSpec {
+    let mut list = col().min_h(0.0).scroll(ScrollSpec {
         stick_bottom: false,
     });
     for (idx, b) in members.iter().enumerate() {
@@ -338,6 +358,8 @@ fn stack(s: &State, k: &Kit, kind: &str, max: f32, above: bool) -> Option<(El, f
                 .role("button")
                 .label(b.name.clone())
                 .focusable(true)
+                .tab_index(tab_stop(s))
+                .preserve_focus_on_press(KEEPS_FOCUS)
                 .h(44.0)
                 .gap(PAD)
                 .center_y()
@@ -378,6 +400,7 @@ fn stack(s: &State, k: &Kit, kind: &str, max: f32, above: bool) -> Option<(El, f
                 k,
                 move |s| links::ask_remove(s, &id),
             )
+            .tab_index(tab_stop(s))
         });
         list = list.child(
             row()
@@ -391,6 +414,8 @@ fn stack(s: &State, k: &Kit, kind: &str, max: f32, above: bool) -> Option<(El, f
     let split = button("glance-unstack", tr("拆分书签"), k, move |s| {
         toggle_stack(s, &first)
     })
+    .tab_index(tab_stop(s))
+    .preserve_focus_on_press(KEEPS_FOCUS)
     .min_w(0.)
     .shrink();
     let height = members.len() as f32 * 45.0 + 56.0;
@@ -402,13 +427,15 @@ fn stack(s: &State, k: &Kit, kind: &str, max: f32, above: bool) -> Option<(El, f
             k,
             |s| s.island_dock.glance.dismiss(),
         )
+        .tab_index(tab_stop(s))
     };
     let body = col()
+        .key("glance-rows")
         .w_full()
         .min_h(0.)
         .padding(PAD)
         .gap(4.0)
-        .child(list)
+        .child(theme::ring_room(list))
         .child(
             row()
                 .center_y()
@@ -448,6 +475,7 @@ fn stack(s: &State, k: &Kit, kind: &str, max: f32, above: bool) -> Option<(El, f
         )
         .child(reveal(s, hover, dismiss()));
     let list = col()
+        .key("glance-list")
         .grow(1.)
         .min_h(0.)
         .children((!above).then(|| theme::hairline(k)))
@@ -469,14 +497,34 @@ fn visible(s: &State) -> bool {
         && (!s.island_dock.collapsed || narrow(s))
 }
 
+/// What closes with the focus inside gives it to the key that leads to the bookmarks. After the
+/// mouse nobody sees it there, and the next space would press that key.
+fn drop_unseen(s: &mut State, inside: bool, tx: &mut rune::Tx) {
+    if !inside && !tx.focus_visible() && tx.focus_within(way_in(s)) {
+        tx.blur();
+    }
+}
+
 fn content(s: &State, k: &Kit, max: f32, above: bool) -> Option<(El, f32)> {
     let head = if !narrow(s) { STEP } else { HEAD };
     if max <= head {
         return None;
     }
     let g = &s.island_dock.glance;
+    let bookmark = anchor_key(s)?;
+    let back = bookmark.clone();
     let mut pane = col()
         .key("widget-glance")
+        .role("dialog")
+        .label(links::entry(s, first_id(s)?)?.name)
+        // The list or card inside names its bookmark first. That one can go with the preview.
+        .focus_return(way_in(s))
+        .on_focus_within_change(move |s: &mut State, inside, tx| {
+            if tx.focus_visible() && tx.focus_within(&back) {
+                tx.scroll_into_view(back.clone());
+            }
+            drop_unseen(s, inside, tx);
+        })
         .w_full()
         .min_w(0.0)
         .min_h(0.0)
@@ -488,14 +536,15 @@ fn content(s: &State, k: &Kit, max: f32, above: bool) -> Option<(El, f32)> {
         });
     let h = if let Some(kind) = &g.stack {
         let (chooser, height) = stack(s, k, kind, max, above)?;
-        pane = pane.child(chooser);
+        pane = pane.child(chooser.focus_return(bookmark));
         height
     } else {
         let front = current(s)?;
         let b = links::entry(s, front)?;
         let entries = rows::list(s, front, 3);
         let height = (head + (LINE + 1.0) * entries.len().max(1) as f32 + 6.0).min(max);
-        pane = pane.child(card(s, k, &b, above, entries, height));
+        let card = card(s, k, &b, above, entries, height);
+        pane = pane.child(card.focus_return(bookmark));
         height
     };
     Some((pane.h(h).transition(Transition::none()), h))
@@ -509,7 +558,9 @@ pub(in crate::view) fn in_chat(s: &State, k: &Kit, height: f32) -> (Option<El>, 
     }
     let strip = theme::surface(super::super::shelf(s, k, true, 36.0).px(4.0), s, k, 131)
         .radius(radius::LG)
-        .mb(PAD);
+        .mb(PAD)
+        .focus_return(way_in(s))
+        .on_focus_within_change(drop_unseen);
     let sheet =
         content(s, k, (height * 0.44).min((height - 176.0).max(0.0)), false).map(|(pane, _)| {
             pane.shrink()

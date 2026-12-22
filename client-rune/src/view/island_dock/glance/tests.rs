@@ -49,6 +49,29 @@ fn expanded(rt: &Runtime<State>, key: &str) -> Option<bool> {
     bookmark.and_then(|e| e.expanded)
 }
 
+/// The element that has the keyboard, while it shows a focus ring.
+fn focused(rt: &Runtime<State>) -> Option<String> {
+    let mut all = rt.elements().into_iter();
+    all.find(|e| e.focused && e.focus_visible)?.key
+}
+
+fn press_key(rt: &mut Runtime<State>, key: Key) {
+    rt.key(KeyEvent {
+        key,
+        mods: Default::default(),
+    });
+    settle(rt);
+}
+
+/// Moves the keyboard to this control and presses it.
+fn press_focused(rt: &mut Runtime<State>, key: &str) {
+    let control = key.to_owned();
+    rt.update(move |_, tx| tx.focus(control, true));
+    settle(rt);
+    assert_eq!(focused(rt).as_deref(), Some(key));
+    press_key(rt, Key::Text(" ".into()));
+}
+
 fn click(rt: &mut Runtime<State>, key: &str) {
     let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
     rt.pointer_down(x, y);
@@ -725,6 +748,529 @@ fn space_and_escape_are_non_destructive() {
     });
     settle(&mut rt);
     assert!(!shown(&rt.state));
+}
+
+#[test]
+fn space_moves_the_keyboard_into_the_preview_or_list_it_opens() {
+    // Beside the rail, on the page of a narrow window and over its conversation.
+    for (w, chat) in [(1180., true), (600., false), (600., true)] {
+        for (stacked, first) in [
+            (false, "glance-open-fixture-mail"),
+            (true, "glance-member-fixture-mail"),
+        ] {
+            let mut rt = screen(fixtures::shelf, w, 780.);
+            rt.set_full_keyboard_access(true);
+            rt.update(|s, _| {
+                if !chat {
+                    s.deselect_bot();
+                    show(s, GH);
+                }
+                if stacked {
+                    stack_mail(s, &[Filter::Unread]);
+                }
+                // The conversation shows its bookmarks only with a preview.
+                enter(s, GH, true);
+            });
+            settle(&mut rt);
+            // The second time it is open already.
+            for _ in 0..2 {
+                press_focused(&mut rt, INBOX);
+                // Held down, it goes no further than the first control.
+                rt.repeat_key(KeyEvent {
+                    key: Key::Text(" ".into()),
+                    mods: Default::default(),
+                });
+                settle(&mut rt);
+                assert_eq!(focused(&rt).as_deref(), Some(first), "{w}");
+                assert_eq!(rt.state.island_dock.glance.stack.is_some(), stacked);
+            }
+            let all = rt.elements();
+            let preview = all
+                .iter()
+                .find(|e| e.key.as_deref() == Some("widget-glance"));
+            let preview = preview.unwrap();
+            assert_eq!(preview.role, "dialog");
+            assert_eq!(preview.label.as_deref(), Some("工作邮箱"));
+            press_key(&mut rt, Key::Escape);
+            assert!(!shown(&rt.state));
+            let back = if chat && narrow(&rt.state) {
+                "composer-plus"
+            } else {
+                INBOX
+            };
+            assert_eq!(focused(&rt).as_deref(), Some(back), "{w}");
+        }
+    }
+}
+
+#[test]
+fn what_hovering_opens_leaves_the_keyboard_alone() {
+    for stacked in [false, true] {
+        let mut rt = screen(fixtures::shelf, 1180., 780.);
+        rt.set_full_keyboard_access(true);
+        if stacked {
+            rt.update(|s, _| stack_mail(s, &[Filter::Unread]));
+            settle(&mut rt);
+        }
+        rt.update(|_, tx| tx.focus(INBOX, true));
+        settle(&mut rt);
+        rest_on(&mut rt, INBOX);
+        assert!(passing(&rt.state));
+        assert_eq!(focused(&rt).as_deref(), Some(INBOX));
+        // The preview is the last thing in the window. Tab goes on with the first one.
+        rt.update(|_, tx| tx.focus("dock-resize-left", true));
+        settle(&mut rt);
+        press_key(&mut rt, Key::Tab);
+        assert!(passing(&rt.state));
+        assert_eq!(focused(&rt).as_deref(), Some("sidebar-search"));
+        // Nor does it take a key from someone who types.
+        travel(&mut rt, 700., 300.);
+        assert!(!shown(&rt.state));
+        click(&mut rt, "composer-input/scroll/input");
+        press_key(&mut rt, Key::Text("a".into()));
+        rest_on(&mut rt, INBOX);
+        assert!(passing(&rt.state));
+        press_key(&mut rt, Key::Text(" ".into()));
+        press_key(&mut rt, Key::Text("b".into()));
+        assert_eq!(rt.state.composer.text, "a b");
+        // Not even when the mouse opens the widget from there.
+        let open = ["glance-open-fixture-mail", "glance-member-fixture-mail"];
+        click(&mut rt, open[usize::from(stacked)]);
+        settle(&mut rt);
+        assert!(is_shown(&rt.state, MAIL));
+        press_key(&mut rt, Key::Text("c".into()));
+        assert_eq!(rt.state.composer.text, "a bc");
+    }
+}
+
+#[test]
+fn opening_a_list_over_a_narrow_chat_with_the_mouse_leaves_the_keyboard_in_the_draft() {
+    let mut rt = screen(fixtures::shelf, 600., 780.);
+    rt.update(|s, _| {
+        stack_mail(s, &[Filter::Unread]);
+        enter(s, GH, true);
+    });
+    settle(&mut rt);
+    click(&mut rt, "composer-input/scroll/input");
+    press_key(&mut rt, Key::Text("a".into()));
+    click(&mut rt, INBOX);
+    settle(&mut rt);
+    assert_eq!(rt.state.island_dock.glance.stack.as_deref(), Some("mail"));
+    press_key(&mut rt, Key::Text("b".into()));
+    assert_eq!(rt.state.composer.text, "ab");
+}
+
+#[test]
+fn a_closing_preview_or_list_gives_the_keyboard_back_to_its_bookmark() {
+    // Beside the rail, on the page of a narrow window and over its conversation.
+    for (w, chat) in [(1180., true), (600., false), (600., true)] {
+        for (id, stacked, close) in [
+            (MAIL, false, ""),
+            (MAIL, false, "glance-close-fixture-mail"),
+            (MAIL, false, "glance-expand-fixture-mail"),
+            (MAIL, true, ""),
+            (MAIL, true, "glance-dismiss-stack"),
+            (SPACE, false, ""),
+        ] {
+            let mut rt = screen(fixtures::shelf, w, 780.);
+            rt.set_full_keyboard_access(true);
+            rt.update(|s, _| {
+                s.owner_bar.push(SPACE.into());
+                if !chat {
+                    s.deselect_bot();
+                    show(s, GH);
+                }
+                if stacked {
+                    stack_mail(s, &[Filter::Unread]);
+                    s.island_dock.glance.dismiss();
+                }
+                super::hold(s, id);
+            });
+            settle(&mut rt);
+            if close.is_empty() {
+                rt.update(|_, tx| tx.focus("widget-glance", true));
+                settle(&mut rt);
+                press_key(&mut rt, Key::Escape);
+            } else {
+                press_focused(&mut rt, close);
+            }
+            assert!(!shown(&rt.state), "{w} {close}");
+            let bookmark = match (narrow(&rt.state), id) {
+                // The row of bookmarks goes with the preview.
+                (true, _) if rt.state.selected.is_some() => "composer-plus",
+                (false, SPACE) => "space-entry",
+                (_, SPACE) => "island-bookmark-space",
+                _ => INBOX,
+            };
+            assert_eq!(focused(&rt).as_deref(), Some(bookmark), "{w} {close}");
+        }
+    }
+}
+
+#[test]
+fn a_preview_without_a_bookmark_in_sight_gives_the_keyboard_to_what_leads_there() {
+    let open = |w: f32, page: &'static str| {
+        let mut rt = screen(fixtures::shelf, w, 780.);
+        rt.set_full_keyboard_access(true);
+        rt.update(move |s, _| {
+            s.deselect_bot();
+            show(s, page);
+            enter(s, GH, true);
+        });
+        settle(&mut rt);
+        rt
+    };
+    // The page of the Bots has no bookmarks.
+    let mut rt = open(600., BOT);
+    press_focused(&mut rt, "glance-close-fixture-github");
+    assert_eq!(focused(&rt).as_deref(), Some("tab-widgets"));
+
+    // An open card hides the row of bookmarks.
+    let mut rt = open(600., MAIL);
+    press_focused(&mut rt, "glance-row-fixture-github-0");
+    assert!(rt.state.panel.is_some());
+    press_key(&mut rt, Key::Escape);
+    assert!(rt.state.panel.is_none());
+    assert_eq!(focused(&rt).as_deref(), Some("tab-widgets"));
+
+    let mut rt = open(1180., BOT);
+    rt.update(|_, tx| tx.focus("glance-close-fixture-github", true));
+    settle(&mut rt);
+    rt.update(|s, _| collapse(s));
+    settle(&mut rt);
+    assert_eq!(focused(&rt).as_deref(), Some("island-restore-all"));
+}
+
+#[test]
+fn a_preview_closed_with_the_mouse_leaves_no_unseen_focus_behind() {
+    // The bookmarks go with it: from the page of the Bots, and with a list over a chat.
+    for (chat, from, close) in [
+        (
+            false,
+            "glance-open-fixture-mail",
+            "glance-close-fixture-mail",
+        ),
+        (true, "glance-member-fixture-mail", INBOX),
+        (true, INBOX, INBOX),
+    ] {
+        let mut rt = screen(fixtures::shelf, 600., 780.);
+        rt.set_full_keyboard_access(true);
+        rt.update(move |s, _| {
+            if chat {
+                stack_mail(s, &[Filter::Unread]);
+                s.island_dock.glance.dismiss();
+            } else {
+                s.deselect_bot();
+            }
+            super::hold(s, MAIL);
+        });
+        settle(&mut rt);
+        rt.update(move |_, tx| tx.focus(from, true));
+        settle(&mut rt);
+        assert_eq!(focused(&rt).as_deref(), Some(from));
+        click(&mut rt, close);
+        settle(&mut rt);
+        assert!(!shown(&rt.state) && !rt.has_focus(), "{from}");
+    }
+}
+
+#[test]
+fn splitting_a_stack_over_a_narrow_chat_gives_the_keyboard_to_its_bookmark() {
+    let mut rt = screen(fixtures::shelf, 600., 780.);
+    rt.set_full_keyboard_access(true);
+    rt.update(|s, _| stack_mail(s, &[Filter::Unread]));
+    settle(&mut rt);
+    press_focused(&mut rt, "glance-unstack");
+    // The preview of the first member takes the place of the list.
+    assert_eq!(current(&rt.state), Some(MAIL));
+    assert_eq!(focused(&rt).as_deref(), Some(INBOX));
+}
+
+#[test]
+fn a_preview_or_list_that_turns_over_keeps_the_keyboard() {
+    let (row, member) = ("glance-row-fixture-mail-0", "glance-member-fixture-mail");
+    for (control, first) in [
+        ("glance-open-fixture-mail", row),
+        (row, row),
+        (member, member),
+    ] {
+        let mut rt = screen(fixtures::shelf, 1180., 640.);
+        rt.set_full_keyboard_access(true);
+        rt.update(move |s, _| {
+            let extra = |n| serde_json::json!({"id": format!("extra-{n}"), "name": "Extra", "kind": "github"});
+            s.islands.splice(0..0, (0..12).map(extra));
+            if first == member {
+                stack_mail(s, &[Filter::Unread]);
+                s.island_dock.glance.dismiss();
+            }
+            super::hold(s, MAIL);
+        });
+        settle(&mut rt);
+        rt.update(move |_, tx| tx.focus(control, true));
+        settle(&mut rt);
+        assert!(rect(&rt, first)[1] > rect(&rt, INBOX)[1], "{control}");
+        // A lower window has room only above the bookmark.
+        rt.set_viewport((1180., 470.), 1.);
+        settle(&mut rt);
+        assert!(rect(&rt, first)[1] < rect(&rt, INBOX)[1], "{control}");
+        assert_eq!(focused(&rt).as_deref(), Some(control));
+    }
+}
+
+#[test]
+fn a_pane_that_closes_gives_the_keyboard_to_its_bookmark() {
+    for (w, id, minimize, bookmark) in [
+        (1180., MAIL, "mail-minimize", INBOX),
+        (1180., GH, "island-minimize-fixture-github", PULLS),
+        // One bookmark stands for the whole stack.
+        (1180., "post", "mail-minimize", INBOX),
+        (1180., SPACE, "space-minimize", "space-entry"),
+        (1180., USAGE, "usage-minimize", "usage-entry"),
+        (1180., BOT, "sidebar-minimize", "sidebar-restore"),
+        // The Bot list comes next, on a page without bookmarks.
+        (600., GH, "island-minimize-fixture-github", "tab-widgets"),
+    ] {
+        let mut rt = screen(fixtures::shelf, w, 780.);
+        rt.set_full_keyboard_access(true);
+        rt.update(|s, _| {
+            s.deselect_bot();
+            s.owner_bar.push(SPACE.into());
+            s.islands
+                .push(serde_json::json!({"id":"post","name":"Post","kind":"mail"}));
+            toggle_stack(s, MAIL);
+            show(s, id);
+            s.mail.actions.clear();
+        });
+        settle(&mut rt);
+        press_focused(&mut rt, minimize);
+        assert!(!is_shown(&rt.state, id));
+        assert_eq!(focused(&rt).as_deref(), Some(bookmark), "{id} at {w}");
+    }
+}
+
+#[test]
+fn a_pane_without_a_bookmark_in_sight_gives_the_keyboard_to_what_leads_there() {
+    type Change = fn(&mut Runtime<State>);
+    let narrowed: Change = |rt| rt.set_viewport((600., 780.), 1.);
+    let cases: [(&str, &str, Change, Option<&str>); 3] = [
+        (
+            GH,
+            "island-minimize-fixture-github",
+            |rt| rt.update(|s, _| collapse(s)),
+            Some("island-restore-all"),
+        ),
+        // The chat is left alone in the window.
+        (
+            GH,
+            "island-minimize-fixture-github",
+            narrowed,
+            Some("composer-plus"),
+        ),
+        (BOT, "bot-fixture-work", narrowed, None),
+    ];
+    for (id, control, change, next) in cases {
+        let mut rt = screen(fixtures::shelf, 1180., 780.);
+        rt.set_full_keyboard_access(true);
+        rt.update(move |s, tx| {
+            show(s, id);
+            tx.focus(control, true);
+        });
+        settle(&mut rt);
+        assert_eq!(focused(&rt).as_deref(), Some(control));
+        change(&mut rt);
+        settle(&mut rt);
+        assert!(rt.find(PULLS).is_none());
+        assert_eq!(focused(&rt).as_deref(), next, "{id}");
+    }
+}
+
+#[test]
+fn hiding_and_restoring_all_widgets_passes_the_keyboard_on() {
+    // From the menu of a bookmark and from the window of the + key.
+    for from in [INBOX, "island-add"] {
+        let mut rt = screen(fixtures::shelf, 1180., 780.);
+        rt.set_full_keyboard_access(true);
+        rt.update(move |_, tx| tx.focus(from, true));
+        settle(&mut rt);
+        if from == INBOX {
+            rt.update(|s, _| open_menu(s, MAIL, None));
+            settle(&mut rt);
+        } else {
+            press_key(&mut rt, Key::Text(" ".into()));
+        }
+        press_focused(&mut rt, "island-collapse-all");
+        assert_eq!(focused(&rt).as_deref(), Some("island-restore-all"));
+        press_key(&mut rt, Key::Text(" ".into()));
+        // The first bookmark on the rail.
+        assert_eq!(focused(&rt).as_deref(), Some("island-bookmark-space"));
+    }
+
+    // A message that somebody types goes on.
+    let mut rt = screen(fixtures::shelf, 1180., 780.);
+    click(&mut rt, "composer-input/scroll/input");
+    rt.update(|s, _| open_menu(s, MAIL, None));
+    settle(&mut rt);
+    press_focused(&mut rt, "island-collapse-all");
+    press_key(&mut rt, Key::Text("a".into()));
+    assert_eq!(rt.state.composer.text, "a");
+
+    // The mouse leaves no unseen focus behind.
+    rt.update(|_, tx| tx.blur());
+    click(&mut rt, "island-restore-all");
+    settle(&mut rt);
+    assert!(rt.find(INBOX).is_some() && !rt.has_focus());
+    rt.update(|s, _| open_menu(s, MAIL, None));
+    settle(&mut rt);
+    click(&mut rt, "island-collapse-all");
+    settle(&mut rt);
+    assert!(rt.find("island-restore-all").is_some() && !rt.has_focus());
+}
+
+#[test]
+fn a_pane_opened_from_a_narrow_chat_gives_the_keyboard_to_its_bookmark_there() {
+    let mut rt = screen(fixtures::shelf, 600., 780.);
+    rt.set_full_keyboard_access(true);
+    rt.update(|s, _| enter(s, GH, true));
+    settle(&mut rt);
+    press_focused(&mut rt, "glance-expand-fixture-github");
+    assert!(is_shown(&rt.state, GH));
+    press_focused(&mut rt, "island-minimize-fixture-github");
+    assert!(shown(&rt.state) && rt.state.selected.is_some());
+    assert_eq!(focused(&rt).as_deref(), Some(PULLS));
+}
+
+#[test]
+fn a_bookmark_scrolled_out_of_sight_comes_back_with_the_keyboard() {
+    for close in ["island-minimize-extra-19", "glance-close-extra-19"] {
+        let mut rt = screen(fixtures::shelf, 1180., 480.);
+        rt.set_full_keyboard_access(true);
+        rt.update(move |s, _| {
+            for i in 0..20 {
+                s.islands.push(serde_json::json!({
+                    "id": format!("extra-{i}"), "name": "Extra", "kind": "github"
+                }));
+            }
+            if close.starts_with("glance") {
+                super::hold(s, "extra-19");
+            } else {
+                show(s, "extra-19");
+            }
+        });
+        settle(&mut rt);
+        let bookmark = key("extra-19");
+        assert!(rect(&rt, &bookmark)[1] > 480.);
+        press_focused(&mut rt, close);
+        settle(&mut rt);
+        assert_eq!(focused(&rt), Some(bookmark.clone()));
+        let [_, y, _, h] = rect(&rt, &bookmark);
+        assert!(y > 0. && y + h < 480., "{close} {y}");
+    }
+}
+
+#[test]
+fn a_pane_that_moves_keeps_the_keyboard_until_it_leaves_the_window() {
+    type Change = fn(&mut State);
+    fn place(s: &mut State, side: layout::Placement) {
+        let space = s.island_dock.space.get();
+        assert!(s.island_dock.layout.place(MAIL, BOT, side, space));
+    }
+    let mut rt = screen(fixtures::shelf, 1280., 860.);
+    rt.set_full_keyboard_access(true);
+    rt.update(|s, tx| {
+        s.deselect_bot();
+        show(s, MAIL);
+        s.mail.actions.clear();
+        tx.focus("mail-folders-more-fixture-mail", true);
+    });
+    settle(&mut rt);
+    press_key(&mut rt, Key::Tab);
+    let search_has_it = |rt: &Runtime<State>| {
+        let mut all = rt.elements().into_iter();
+        let pane = "/island-pane-fixture-mail/";
+        all.any(|e| e.focused && e.path.contains(pane) && e.path.ends_with("/input"))
+    };
+    assert!(search_has_it(&rt));
+    let changes: [(&str, Change); 5] = [
+        ("first column", |s| place(s, layout::Placement::Top)),
+        ("second column", |s| place(s, layout::Placement::Right)),
+        ("first column closes", |s| minimize(s, BOT)),
+        ("second column opens", |s| show(s, GH)),
+        ("second column closes", |s| minimize(s, GH)),
+    ];
+    for (change, make) in changes {
+        rt.update(move |s, _| make(s));
+        settle(&mut rt);
+        assert!(search_has_it(&rt), "{change}");
+    }
+    // The last size has room for one pane only.
+    for size in [(600., 860.), (1280., 860.), (880., 700.)] {
+        rt.set_viewport(size, 1.);
+        settle(&mut rt);
+        assert!(search_has_it(&rt), "{size:?}");
+    }
+    rt.update(|s, _| show(s, GH));
+    settle(&mut rt);
+    assert!(!is_shown(&rt.state, MAIL));
+    assert_eq!(focused(&rt).as_deref(), Some(INBOX));
+}
+
+#[test]
+fn a_space_typed_after_closing_something_with_the_mouse_presses_nothing() {
+    const INPUT: &str = "composer-input/scroll/input";
+    for (w, id, close) in [
+        (1180., GH, "island-minimize-fixture-github"),
+        (1180., BOT, "sidebar-minimize"),
+        (1180., GH, "glance-close-fixture-github"),
+        (600., GH, "glance-close-fixture-github"),
+        (600., GH, "island-minimize-fixture-github"),
+    ] {
+        let mut rt = screen(fixtures::shelf, w, 780.);
+        rt.update(move |s, _| {
+            if close.starts_with("glance") {
+                return enter(s, id, true);
+            }
+            if narrow(s) {
+                s.deselect_bot();
+            }
+            show(s, id);
+        });
+        settle(&mut rt);
+        if rt.find(INPUT).is_some() {
+            click(&mut rt, INPUT);
+        }
+        let bot = rt.state.selected.clone();
+        click(&mut rt, close);
+        settle(&mut rt);
+        assert!(!is_shown(&rt.state, id) && !shown(&rt.state), "{close}");
+        press_key(&mut rt, Key::Text(" ".into()));
+        assert!(!is_shown(&rt.state, id) && !shown(&rt.state), "{close}");
+        assert_eq!(rt.state.selected, bot, "{close}");
+        assert!(rt.find("composer-reply").is_none(), "{close}");
+        assert!(rt.state.panel.is_none(), "{close}");
+    }
+}
+
+#[test]
+fn a_message_box_that_takes_the_place_of_a_pane_keeps_the_keyboard() {
+    for by_keyboard in [false, true] {
+        let mut rt = screen(fixtures::shelf, 600., 780.);
+        let bot = rt.state.selected.clone().unwrap();
+        rt.update(|s, _| {
+            s.deselect_bot();
+            show(s, GH);
+        });
+        settle(&mut rt);
+        rt.update(move |_, tx| tx.focus("island-minimize-fixture-github", by_keyboard));
+        settle(&mut rt);
+        rt.update(move |s, _| {
+            s.select_bot(bot);
+            s.composer.focused = true;
+        });
+        settle(&mut rt);
+        assert!(!is_shown(&rt.state, GH));
+        press_key(&mut rt, Key::Text("a".into()));
+        assert_eq!(rt.state.composer.text, "a", "{by_keyboard}");
+    }
 }
 
 #[test]
@@ -1418,6 +1964,115 @@ fn an_inbox_appears_once_in_its_stack_count_even_with_a_saved_filter() {
 }
 
 #[test]
+fn a_bookmark_that_makes_way_passes_the_keyboard_on() {
+    // Its page takes the place of the chat and has its own row of bookmarks.
+    let bookmark = "island-bookmark-extra-19";
+    for preview in [false, true] {
+        let mut rt = screen(fixtures::shelf, 600., 780.);
+        rt.set_full_keyboard_access(true);
+        rt.update(|s, _| {
+            for i in 0..20 {
+                s.islands.push(serde_json::json!({
+                    "id": format!("extra-{i}"), "name": "Extra", "kind": "github"
+                }));
+            }
+            enter(s, GH, true);
+        });
+        settle(&mut rt);
+        rt.update(move |_, tx| tx.focus(bookmark, true));
+        if preview {
+            press_key(&mut rt, Key::Text(" ".into()));
+            press_focused(&mut rt, "glance-expand-extra-19");
+        } else {
+            press_key(&mut rt, Key::Enter);
+        }
+        assert!(rt.state.selected.is_none() && is_shown(&rt.state, "extra-19"));
+        settle(&mut rt);
+        assert_eq!(focused(&rt).as_deref(), Some(bookmark));
+        let [x, _, w, _] = rect(&rt, bookmark);
+        assert!(x >= 0. && x + w <= 600., "{preview} {x} {w}");
+    }
+
+    // The list of the Bots takes its bookmark away. The key that brings it back is next.
+    let mut rt = screen(fixtures::shelf, 1180., 780.);
+    rt.set_full_keyboard_access(true);
+    press_focused(&mut rt, "sidebar-minimize");
+    assert_eq!(focused(&rt).as_deref(), Some("sidebar-restore"));
+    press_key(&mut rt, Key::Text(" ".into()));
+    assert_eq!(focused(&rt).as_deref(), Some("sidebar-minimize"));
+}
+
+#[test]
+fn a_bookmark_says_its_name_its_count_and_whether_it_is_open() {
+    fn spoken(rt: &Runtime<State>, key: &str) -> String {
+        let all = rt.accessibility_tree().nodes;
+        let mut found = all.iter().filter(|(_, n)| n.author_id() == Some(key));
+        let node = &found.next().unwrap_or_else(|| panic!("missing {key}")).1;
+        let state = match (node.is_expanded(), node.aria_current()) {
+            (Some(true), None) => Some("expanded"),
+            (Some(false), None) => Some("collapsed"),
+            (None, Some(_)) => Some("current"),
+            _ => None,
+        };
+        let parts = [node.label(), node.value(), node.description(), state];
+        parts.into_iter().flatten().collect::<Vec<_>>().join(", ")
+    }
+    // On a narrow page a press never puts the open widget away.
+    for (w, open, closed) in [
+        (1180., ", expanded", ", collapsed"),
+        (390., ", current", ""),
+    ] {
+        let mut rt = screen(fixtures::shelf, w, 844.);
+        rt.update(|s, _| {
+            s.deselect_bot();
+            s.bots[0]["pending_actions"] = 2.into();
+            minimize(s, BOT);
+            show(s, GH);
+        });
+        settle(&mut rt);
+        for (key, words) in [
+            (PULLS, format!("GitHub, 有 PR 待审阅{open}")),
+            (INBOX, format!("工作邮箱, 1 封未读邮件{closed}")),
+            ("island-bookmark-space", format!("资料空间{closed}")),
+        ] {
+            assert_eq!(spoken(&rt, key), words);
+        }
+        if !narrow(&rt.state) {
+            let bots = spoken(&rt, "sidebar-restore");
+            assert_eq!(bots, "Bot, 2 项等你处理, collapsed");
+        }
+        // The badge itself still speaks up when the count changes.
+        let all = rt.accessibility_tree().nodes;
+        let badge = Some("island-badge-fixture-mail");
+        let (_, badge) = all.iter().find(|(_, n)| n.author_id() == badge).unwrap();
+        assert_eq!(badge.live(), Some(rune::rune_a11y::Live::Polite));
+
+        // A press on a stack opens and closes its list at any width.
+        rt.update(|s, _| stack_mail(s, &[Filter::Unread]));
+        for state in ["collapsed", "expanded", "collapsed"] {
+            settle(&mut rt);
+            let stack = format!("工作邮箱, 1 封未读邮件 · 2 个书签, {state}");
+            assert_eq!(spoken(&rt, INBOX), stack);
+            click(&mut rt, INBOX);
+        }
+    }
+    // The keys at the foot of the rail say their name only once, too.
+    let mut rt = screen(fixtures::shelf, 1180., 780.);
+    rt.update(|s, _| s.owner_bar.push(SPACE.to_owned()));
+    settle(&mut rt);
+    let all = rt.accessibility_tree().nodes;
+    for key in ["space-entry", "usage-entry"] {
+        let (_, button) = all
+            .iter()
+            .find(|(_, n)| n.author_id() == Some(key))
+            .unwrap();
+        let same = all.iter().filter(|(_, n)| n.label() == button.label());
+        let keys: Vec<_> = same.map(|(_, n)| n.author_id()).collect();
+        assert_eq!(keys, [Some(key)]);
+    }
+}
+
+#[test]
 fn phone_stacks_choose_the_right_filter_and_can_be_split_again() {
     let mut rt = screen(fixtures::shelf_glance, 390., 844.);
     rt.update(|s, _| {
@@ -1578,6 +2233,23 @@ fn removing_a_bookmark_from_a_stack_asks_first() {
             assert_eq!(link(&rt.state, &id).is_some(), stays, "{answer}");
             assert_eq!(rt.find(&bin).is_some(), stays, "{answer}");
         }
+    }
+}
+
+#[test]
+fn the_question_from_a_stack_list_gives_the_keyboard_to_the_stack() {
+    for answer in ["island-popup-close", "island-delete-confirm"] {
+        let mut rt = screen(fixtures::shelf, 1180., 780.);
+        rt.set_full_keyboard_access(true);
+        rt.update(|s, _| {
+            stack_mail(s, &[Filter::Unread]);
+            super::hold(s, MAIL);
+        });
+        settle(&mut rt);
+        let id = group_ids(&rt.state, "mail").pop().unwrap();
+        press_focused(&mut rt, &format!("glance-unlink-{id}"));
+        press_focused(&mut rt, answer);
+        assert_eq!(focused(&rt).as_deref(), Some(INBOX), "{answer}");
     }
 }
 

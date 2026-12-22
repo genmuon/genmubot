@@ -493,10 +493,16 @@ pub(super) fn panels(s: &State, k: &Kit, narrow: bool, phone_size: [f32; 2]) -> 
                     crate::theme::surface(content, s, k, glass)
                 }
             };
+            let target = id.to_owned();
             let cell = col()
                 .key(format!("island-pane-{id}"))
                 .min_h(MIN_HEIGHT)
-                .hover_group();
+                .hover_group()
+                .on_focus_within_change(move |s: &mut State, inside, tx| {
+                    if !inside {
+                        focus_left(s, &target, tx);
+                    }
+                });
             let cell = if let Some(height) = pane_height {
                 cell.h(height).child(pane)
             } else {
@@ -516,6 +522,41 @@ pub(super) fn panels(s: &State, k: &Kit, narrow: bool, phone_size: [f32; 2]) -> 
         dock = dock.child(lane);
     }
     Some(dock)
+}
+
+/// A pane that leaves the window with the focus inside hands it to its bookmark. `focus_return`
+/// would also take it from a pane that only moves to the other column.
+fn focus_left(s: &mut State, id: &str, tx: &mut rune::Tx) {
+    // A field that the same change gave the keyboard to keeps it. A message box that has just
+    // come into the window does not count as one yet.
+    if tx.text_focused()
+        || tx.focus_within("composer-input")
+        || columns(s).into_iter().flatten().any(|v| v == id)
+    {
+        return;
+    }
+    let chat = narrow(s) && s.selected.is_some();
+    if !tx.focus_visible() || chat && id == BOT {
+        // Nobody saw it, or a chat took the place of the list. Left on a neighbour, it would
+        // turn the next space into a press.
+        tx.blur();
+        return;
+    }
+    // A narrow chat shows the bookmarks only with a preview, the page of the Bots never.
+    let bare = if chat {
+        !glance::shown(s)
+    } else if narrow(s) {
+        on_bots_tab(s)
+    } else {
+        s.island_dock.collapsed
+    };
+    let key = if bare {
+        glance::way_in(s).to_owned()
+    } else {
+        glance::bookmark_key(s, id)
+    };
+    tx.scroll_into_view(key.clone());
+    tx.focus(key, true);
 }
 
 // A letter opened from the shelf can outlive its transient preview.
@@ -1288,10 +1329,7 @@ pub(super) fn menu_trigger(s: &State) -> Option<String> {
             from_header: true,
             ..
         }) => has_header_menu(s, id).then(|| more_anchor(id)),
-        Some(Popup::Bookmark { id, .. }) if pinned_space(s, id) => Some("space-entry".into()),
-        Some(Popup::Bookmark { id, .. }) if pinned_usage(s, id) => Some("usage-entry".into()),
-        Some(Popup::Bookmark { id, .. }) if id == BOT => Some("sidebar-restore".into()),
-        Some(Popup::Bookmark { id, .. }) => Some(format!("island-bookmark-{id}")),
+        Some(Popup::Bookmark { id, .. }) => Some(glance::bookmark_key(s, id)),
         _ => None,
     }
 }
@@ -2018,7 +2056,12 @@ fn preview_gestures(key: El, id: &str, preview: fn(&mut State, &str)) -> El {
         if matches!(&event.key, rune::Key::Text(t) if t == " ")
             && event.mods == rune::Mods::default()
         {
+            // On the bookmark of an open list, `preview` alone would close it.
+            glance::escape(s);
             preview(s, &space);
+            if let Some(first) = glance::first_key(s) {
+                tx.focus(first, true);
+            }
             tx.animated();
             return true;
         }
@@ -2050,9 +2093,26 @@ fn usage_scroll(key: El) -> El {
 pub(super) fn bookmark_button(s: &State, k: &Kit, key: El, id: &str) -> El {
     let open = id.to_owned();
     let mut key = key
+        // A preview closed with the mouse would hand its bookmark a focus that nobody sees.
+        .keyboard_focus_only()
+        // A list opens over a chat without stopping the typing. A phone folds its keyboard.
+        .preserve_focus_on_press(!super::quota::PHONE)
         .on_press(move |s: &mut State, tx: &mut rune::Tx| {
-            if !gesture::ends_drag(s, &open, tx) && !glance::repeated(s, &open, tx) {
-                glance::press(s, &open)
+            if gesture::ends_drag(s, &open, tx) || glance::repeated(s, &open, tx) {
+                return;
+            }
+            let bookmark = glance::bookmark_key(s, &open);
+            let focused = tx.focus_visible() && tx.focus_within(&bookmark);
+            glance::press(s, &open);
+            if focused {
+                // A page has its own bookmarks. The list of the Bots takes its bookmark away.
+                let key = if open == BOT {
+                    "sidebar-minimize".to_owned()
+                } else {
+                    bookmark
+                };
+                tx.scroll_into_view(key.clone());
+                tx.focus(key, true);
             }
         })
         .press_on_return();
@@ -2067,11 +2127,22 @@ pub(super) fn bookmark_button(s: &State, k: &Kit, key: El, id: &str) -> El {
         let target = id.to_owned();
         key = key.on_secondary_press(move |s: &mut State, at, _| open_menu(s, &target, Some(at)));
     }
+    let shows = glance::opened(s, id);
+    key = if !windows::SUPPORTED {
+        // Phones do not say `expanded` next to a value.
+        key.a11y_selected(shows)
+    } else if !narrow(s) || glance::group(s, id).is_some() {
+        // Another press closes it again.
+        key.expanded(shows)
+    } else if shows {
+        // On Windows a reader cannot press a button that is `selected`.
+        key.current(rune::Current::True)
+    } else {
+        key
+    };
     if narrow(s) {
         return key;
     }
-    // Its spoken name is "Open widget" either way.
-    let key = key.expanded(glance::opened(s, id));
     // The Bot list's bookmark comes and goes above the others. Without a key they
     // would trade places, and each icon would fly in from its neighbour's slot.
     let frame = || row().key(format!("bookmark-slot-{id}")).self_start();
@@ -2133,6 +2204,13 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
                 sync(s);
             },
         )
+        .focus_return("island-shelf")
+        // The key that hid them all is hidden too. Nothing else would take the focus.
+        .on_mount(|_: &mut State, tx| {
+            if tx.focus_visible() && tx.focused().is_none() {
+                tx.focus("island-restore-all", true);
+            }
+        })
         .help(tr("恢复挂件"));
         return crate::theme::surface(restore, s, k, 200).radius(crate::theme::radius::MD);
     }
@@ -2171,11 +2249,6 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
         } else {
             format!("island-bookmark-{id}")
         };
-        let spoken = match item.id {
-            BOT => tr("打开 Bot 列表"),
-            SPACE => tr("打开资料空间"),
-            _ => genmubot_client_core::i18n::t("打开挂件 {0}", &[&item.name]),
-        };
         let team = item
             .connector
             .and_then(|kind| super::connector_widget::team_icon(kind, k));
@@ -2205,6 +2278,20 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
         let away = is_open(&id)
             || glance::fixed(s, &id)
             || members.iter().any(|v| is_open(v) || glance::fixed(s, v));
+        let value = [
+            if id == BOT {
+                // The frame around its two marks has no words of its own.
+                super::sidebar::news_words(s)
+            } else {
+                badge.as_ref().and_then(|b| b.label_ref()).map(Into::into)
+            },
+            grouped.map(|_| {
+                genmubot_client_core::i18n::t("{0} 个书签", &[&members.len().to_string()])
+            }),
+        ]
+        .into_iter()
+        .flatten()
+        .reduce(|badge, stack| format!("{badge} · {stack}"));
         let mut key = if narrow {
             // A horizontal scroller uses the unbounded text width for its hit area
             // even when max_w clips the label. Give both the same shaped width.
@@ -2272,7 +2359,10 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
                     .chain(badge),
             )
         }
-        .label(spoken);
+        .label(item.name.clone());
+        if let Some(value) = value {
+            key = key.a11y_value(value);
+        }
         if !narrow
             && linked
                 .is_some_and(|front| front == id || members.iter().any(|member| member == front))

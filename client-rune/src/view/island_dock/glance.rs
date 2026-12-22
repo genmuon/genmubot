@@ -292,21 +292,54 @@ pub(super) fn anchor_key(s: &State) -> Option<String> {
             .find(|b| links::family(s, b) == Some(kind))
             .map(|b| key(b.id));
     }
-    let id = current(s)?;
+    current(s).map(|id| bookmark_key(s, id))
+}
+
+/// The key of the bookmark that stands for `id`, the same one for a whole stack.
+pub(super) fn bookmark_key(s: &State, id: &str) -> String {
+    if id == BOT {
+        return "sidebar-restore".to_owned();
+    }
     if pinned_usage(s, id) {
-        return Some("usage-entry".to_owned());
+        return "usage-entry".to_owned();
     }
     if pinned_space(s, id) {
-        return Some("space-entry".to_owned());
+        return "space-entry".to_owned();
     }
     if let Some(kind) = group(s, id)
         && let Some(rep) = bookmarks(s)
             .into_iter()
             .find(|b| links::family(s, b) == Some(kind))
     {
-        return Some(key(rep.id));
+        return key(rep.id);
     }
-    Some(key(id))
+    key(id)
+}
+
+/// The key that leads to the bookmarks where the window does not show them.
+pub(super) fn way_in(s: &State) -> &'static str {
+    if !narrow(s) {
+        "island-restore-all"
+    } else if s.selected.is_some() {
+        "composer-plus"
+    } else {
+        "tab-widgets"
+    }
+}
+
+/// The widget of the open preview, or the first one of the open list.
+fn first_id(s: &State) -> Option<&str> {
+    match s.island_dock.glance.stack.as_deref() {
+        Some(kind) => links::members(s, kind).first().map(|b| b.id),
+        None => current(s),
+    }
+}
+
+/// Where Space puts the keyboard: never on the button that closes what it opened.
+pub(super) fn first_key(s: &State) -> Option<String> {
+    let list = s.island_dock.glance.stack.is_some();
+    let control = if list { "member" } else { "open" };
+    first_id(s).map(|id| format!("glance-{control}-{id}"))
 }
 
 pub(super) fn hovering(s: &State, id: &str) -> bool {
