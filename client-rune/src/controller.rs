@@ -3811,7 +3811,8 @@ fn poll_mail(state: &mut State, tx: &mut Tx) -> bool {
     for effect in std::mem::take(&mut state.mail.effects) {
         match effect {
             MailEffect::Islands(islands) => {
-                crate::view::connector_widget::replace_islands(state, islands)
+                crate::view::connector_widget::replace_islands(state, islands);
+                crate::view::island_dock::sync(state);
             }
             MailEffect::OpenMailbox(id) => crate::view::island_dock::open_mail(state, &id),
             MailEffect::Opened(island) => {

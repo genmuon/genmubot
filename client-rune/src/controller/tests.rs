@@ -3221,6 +3221,30 @@ fn unrelated_snapshots_respect_the_waiting_approval_retry_deadline() {
 }
 
 #[test]
+fn a_deleted_mailbox_closes_its_own_window_before_the_next_lists() {
+    let (state, _commands, events) = connected();
+    let size = (1180.0, 800.0);
+    let app = rune::AppSpec::new("Main", size, State::default, crate::view::view);
+    let mut rt = rune::App::new(app).headless_runtime(size, rune::Env::new(false, 1.0));
+    rt.state = state;
+    events.send(restored_preferences(0, json!({}))).unwrap();
+    let mailbox = json!({"id":"box","kind":"mail","name":"Mail"});
+    let bots = vec![json!({"id":"alpha","name":"Main","main":true})];
+    events
+        .send(snap_ev(json!({}), bots, vec![mailbox]))
+        .unwrap();
+    rt_poll(&mut rt);
+    rt.update(|s, tx| crate::view::island_dock::fixture_detach(s, "box", tx));
+    rt.frame(0.0);
+    assert_eq!(rt.shared_window_keys().len(), 1);
+    let deleted = crate::mail_operations::MailEffect::Islands(vec![]);
+    rt.state.mail.effects.push_back(deleted);
+    rt_poll(&mut rt);
+    rt.frame(0.0);
+    assert!(rt.shared_window_keys().is_empty());
+}
+
+#[test]
 fn a_panel_opened_outside_mail_cancels_queued_and_dispatched_assistant_intent() {
     let mut state = State {
         panel: Some("bot-menu".into()),
