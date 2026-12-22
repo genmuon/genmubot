@@ -2050,6 +2050,41 @@ fn the_chat_side_is_pulled_wider_and_shorter_like_a_widget_and_its_tabs_keep_the
     assert!(h < room, "the overview was as tall as it holds");
 }
 
+/// Where the pull takes the panel from beside the chat to over it, and back, its edge stays in
+/// hand: under the pointer, and in focus for the arrow keys.
+#[test]
+fn the_chat_side_s_edge_is_pulled_across_the_docking_limit_without_letting_go() {
+    let mut rt = open_rt((1180.0, 800.0), |_| {});
+    rt.tap_key("chat-side-toggle");
+    let measured = |rt: &Runtime<State>| {
+        let (chat, side) = (rect(rt, "chat-scroll"), rect(rt, "chat-side"));
+        (side[2], chat[0] + chat[2] <= side[0])
+    };
+    assert_eq!(measured(&rt), (280.0, true));
+    let (x, y) = rt.find("chat-side-resize").unwrap();
+    rt.pointer_down(x, y);
+    for (width, docked) in [(580.0, false), (300.0, true), (580.0, false)] {
+        rt.pointer_move(x + 280.0 - width, y);
+        rt.frame(0.0);
+        assert_eq!(measured(&rt), (width, docked));
+    }
+    rt.pointer_up(x - 300.0, y);
+    settle_rt(&mut rt);
+    assert_eq!(rt.state.chat_side_width, 580.0);
+    for (width, docked) in [(540.0, false), (500.0, true), (460.0, true)] {
+        key_mods(
+            &mut rt,
+            Key::Right,
+            Mods {
+                shift: true,
+                ..Default::default()
+            },
+        );
+        settle_rt(&mut rt);
+        assert_eq!(measured(&rt), (width, docked));
+    }
+}
+
 #[test]
 fn cancelling_a_chat_side_corner_drag_preserves_auto_sizing() {
     let mut rt = open_rt((1440.0, 900.0), |s| {

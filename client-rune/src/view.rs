@@ -942,16 +942,12 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .min_w(0.0)
                 .min_h(0.0),
         );
+        // The panel has one place in the window, docked or not, so its edge can be pulled across
+        // the limit without being taken away. Docked, the row only keeps its room free.
         if side {
-            body = body.child(
-                col()
-                    .instant_changes()
-                    .h_full()
-                    .min_h(0.0)
-                    .pt(side_top - 10.0)
-                    .child(chat_side::panel(s, &k, side_room)),
-            );
-        } else if side_open {
+            body = body.child(el().instant_changes().w(side_w).a11y_hidden());
+        }
+        if side_open {
             side_over = Some(
                 col()
                     .instant_changes()
