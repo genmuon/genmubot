@@ -3416,7 +3416,7 @@ fn failed_turn_cat_prompt(m: &Value) -> String {
 }
 
 fn ask_cat_failed_button(k: &Kit, key: String, prompt: String) -> El {
-    row()
+    super::icon_key::keeps_typing(row(), super::quota::PHONE)
         .key(key)
         .role("button")
         .label(tr("问小猫"))

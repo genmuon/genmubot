@@ -869,6 +869,7 @@ fn an_action_on_a_message_leaves_the_keyboard_in_the_message_box() {
             ("message-bookmarked-2", "one two "),
             ("retry-failed", "one two "),
             ("retry-stopped", "one two "),
+            ("ask-cat-error-failed", "one two "),
             ("code-copy-1", "one two "),
             ("code-wrap-1", "one two "),
             ("code-expand-1", "one two "),
@@ -878,7 +879,9 @@ fn an_action_on_a_message_leaves_the_keyboard_in_the_message_box() {
                     json!({"id":1,"entry":1,"role":"user","text":"question ","task_id":"t","task_status":"completed"}),
                     json!({"id":2,"entry":2,"role":"assistant","text":"answer","task_id":"t","task_status":"completed"}),
                 ];
-                if let Some(end) = key.strip_prefix("retry-") {
+                if key.starts_with("retry-") || key.starts_with("ask-cat-") {
+                    let (_, end) = key.rsplit_once('-').unwrap();
+                    s.bots_loaded = true;
                     s.messages[1]["task_id"] = json!(end);
                     s.messages[1]["retryable"] = json!(true);
                     s.messages[1]["failed"] = json!(end == "failed");
