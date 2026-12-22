@@ -2068,6 +2068,8 @@ pub(super) fn bookmark_button(s: &State, k: &Kit, key: El, id: &str) -> El {
     if narrow(s) {
         return key;
     }
+    // Its spoken name is "Open widget" either way.
+    let key = key.expanded(glance::opened(s, id));
     // The Bot list's bookmark comes and goes above the others. Without a key they
     // would trade places, and each icon would fly in from its neighbour's slot.
     let frame = || row().key(format!("bookmark-slot-{id}")).self_start();

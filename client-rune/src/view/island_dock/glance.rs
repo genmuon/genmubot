@@ -525,6 +525,14 @@ pub(super) fn put_away(s: &mut State, pane: &str) {
     minimize(s, pane);
 }
 
+/// What a press on this bookmark opens is open already.
+pub(super) fn opened(s: &State, id: &str) -> bool {
+    match group(s, id) {
+        Some(kind) => s.island_dock.glance.stack.as_deref() == Some(kind),
+        None => links::showing(s, id),
+    }
+}
+
 pub(super) fn hold(s: &mut State, id: &str) {
     if group(s, id).is_some() {
         press(s, id)

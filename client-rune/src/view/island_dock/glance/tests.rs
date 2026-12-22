@@ -42,6 +42,13 @@ fn rect(rt: &Runtime<State>, key: &str) -> [f32; 4] {
         .0
 }
 
+/// Whether a screen reader hears that what this bookmark opens is open.
+fn expanded(rt: &Runtime<State>, key: &str) -> Option<bool> {
+    let all = rt.elements();
+    let bookmark = all.iter().find(|e| e.key.as_deref() == Some(key));
+    bookmark.and_then(|e| e.expanded)
+}
+
 fn click(rt: &mut Runtime<State>, key: &str) {
     let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
     rt.pointer_down(x, y);
@@ -340,6 +347,7 @@ fn pressing_the_bookmark_of_an_open_widget_puts_it_away() {
             });
             settle(&mut rt);
             assert_eq!(is_shown(&rt.state, id), open, "{key}");
+            assert_eq!(expanded(&rt, key), Some(open), "{key}");
         }
     }
 
@@ -1396,6 +1404,7 @@ fn a_stack_offers_and_follows_only_what_applies_to_all_of_it() {
         click(&mut rt, "glance-preview");
         settle(&mut rt);
         assert!(rt.find("glance-chooser").is_some() && current(&rt.state).is_none());
+        assert_eq!(expanded(&rt, bookmark), Some(true));
     }
 
     // Closed, then open: the pane of its first member stays in place.
