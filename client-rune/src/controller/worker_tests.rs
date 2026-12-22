@@ -1161,6 +1161,17 @@ fn read_backoff_is_bounded_and_running_polls_stay_fast() {
 }
 
 #[test]
+fn provider_loading_does_not_wait_for_computers_or_sync_nodes() {
+    for path in [
+        "/computers",
+        crate::view::panels::providers::TEAM_SYNC_NODES,
+    ] {
+        assert!(async_panel_read(path), "{path}");
+        assert!(!plain_read(path), "{path}");
+    }
+}
+
+#[test]
 fn bot_catalogues_use_the_session_bound_background_reader() {
     for path in ["/skills", "/skills?bot=bot-1", "/team/templates"] {
         assert!(async_panel_read(path));

@@ -461,7 +461,7 @@ pub(super) fn tear_off(s: &mut State, id: &str, preview: Option<Preview>, tx: &m
         crate::view::panels::usage::open_widget(s);
     }
     if id == BOT {
-        super::super::bot_pulls::dismiss(s);
+        super::super::bot_intro::dismiss(s);
     }
     let entry = s.island_dock.windows.entry(id.to_owned()).or_default();
     let point = preview.as_ref().map(|p| p.point);
@@ -841,7 +841,7 @@ fn placed(s: &mut State, p: WindowPlacement, tx: &mut Tx) -> bool {
 
 fn dock(s: &mut State, id: &str) {
     if id == BOT {
-        super::super::bot_pulls::dismiss(s);
+        super::super::bot_intro::dismiss(s);
     }
     remove(s, id);
     if allowed(s, id) {
@@ -1104,7 +1104,9 @@ fn view(s: &State, cx: &mut rune::Cx<State>) -> El {
     if id == BOT {
         canvas = canvas
             .child(super::super::sidebar(s, &k, false, size[0]))
-            .children(super::super::bot_pulls::peek(s, &k).map(|p| p.anchored_in("bot-panel")));
+            .children(
+                super::super::bot_intro::peek(s, &k, size[1]).map(|p| p.anchored_in("bot-panel")),
+            );
         if s.bot_carried.is_some() {
             canvas = canvas.children(
                 super::super::mail::drag_chip(s, &k, size[0].min(220.))
@@ -2071,11 +2073,11 @@ mod tests {
     }
 
     #[test]
-    fn a_bot_pull_preview_fits_the_smallest_desktop_list_at_both_zooms() {
+    fn a_bot_intro_fits_the_smallest_desktop_list_at_both_zooms() {
         for zoom in [80.0, 130.0] {
             let mut rt = runtime();
             rt.update(|s, tx| {
-                crate::fixtures::pulls(s);
+                crate::fixtures::bot_intro(s);
                 s.bots.retain(|bot| bot["id"] == "fixture-work");
                 s.ui_size = zoom;
                 open(s, BOT, tx);
@@ -2091,14 +2093,17 @@ mod tests {
                 w.frame(0.0);
                 let (x, y) = w.find("bot-avatar-fixture-work").unwrap();
                 w.pointer_move(x, y);
-                w.frame(0.0);
+                for _ in 0..32 {
+                    w.frame(1.0 / 60.0);
+                }
                 w.settle_all();
                 w.frame(0.0);
                 let ([_, top, _, _], _) = w.presented("bot-panel").unwrap();
                 for key in [
-                    "bot-pulls-peek",
-                    "bot-pulls-header-fixture-work",
-                    "bot-pull-org/genmubot-128",
+                    "bot-intro-peek",
+                    "bot-intro-header-fixture-work",
+                    "bot-intro-body-fixture-work",
+                    "bot-intro-text",
                 ] {
                     let (bounds @ [x, y, width, height], _) = w.presented(key).unwrap();
                     assert!(
@@ -2106,10 +2111,23 @@ mod tests {
                         "{zoom}% {key} {bounds:?}"
                     );
                 }
+                let (x, y) = w.find("bot-intro-body-fixture-work").unwrap();
+                w.pointer_move(x, y);
+                w.frame(0.);
+                w.wheel(x, y, -400.);
+                w.frame(0.);
+                w.settle_all();
+                w.frame(0.);
+                let ([_, y, _, h], _) = w.presented("bot-intro-work-2").unwrap();
+                let ([_, top, _, height], _) = w.presented("bot-intro-body-fixture-work").unwrap();
+                assert!(
+                    y >= top && y + h <= top + height + 0.5,
+                    "{zoom}% last row {y} + {h}, body {top} + {height}"
+                );
             })
             .unwrap();
             rt.frame(0.0);
-            assert!(rt.find("bot-pulls-peek").is_none());
+            assert!(rt.find("bot-intro-peek").is_none());
         }
     }
 

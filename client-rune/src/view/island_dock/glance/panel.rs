@@ -260,11 +260,12 @@ fn empty_body(s: &State, k: &Kit, b: &Bookmark<'_>) -> El {
             paths
                 .iter()
                 .any(|path| s.connector_widgets.reading.contains(path)),
-            paths.iter().any(|path| {
-                s.panel_cache
-                    .get(path)
-                    .is_some_and(|v| v["error"].is_string())
-            }),
+            connector_widget::refresh_error(s, kind).is_some()
+                || paths.iter().any(|path| {
+                    s.panel_cache
+                        .get(path)
+                        .is_some_and(|v| v["error"].is_string())
+                }),
         )
     } else if b.mail {
         (

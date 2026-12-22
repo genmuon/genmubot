@@ -813,6 +813,7 @@ pub fn business_router(a: &App, extra: Router<App>) -> Router<App> {
         )
         .route("/api/bots/{id}/read", post(bot_workbench::receipts::read))
         .route("/api/bots/{id}/processes", get(processes::list))
+        .route("/api/bots/{id}/intro", post(bot_workbench::intro::generate))
         .route("/api/bots/{id}/pulls", get(bot_pulls::list))
         .route(
             "/api/bots/{id}/turns/{task}/github-ci",
