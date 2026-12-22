@@ -80,7 +80,7 @@ fn valid_mode(mode: &str) -> Result<&str, ApiError> {
     if VALID_MODES.contains(&mode) {
         Ok(mode)
     } else {
-        Err(bad("不支持的群聊发言模式"))
+        Err(bad("不支持的协作发言模式"))
     }
 }
 
@@ -144,14 +144,14 @@ pub fn room_of(c: &Connection, task: &str) -> Option<String> {
 fn valid(a: &crate::App, c: &Connection, ids: &[String]) -> Result<(), ApiError> {
     let unique = ids.iter().collect::<BTreeSet<_>>();
     if !(2..=6).contains(&ids.len()) || unique.len() != ids.len() {
-        return Err(bad("群聊需要 2 到 6 个不同的 Bot"));
+        return Err(bad("协作需要 2 到 6 个不同的 Bot"));
     }
     for id in ids {
         if bot_workbench::bot(a, c, id)?["provider"] == PROVIDER {
-            return Err(bad("群聊不能加进群聊"));
+            return Err(bad("协作不能嵌套"));
         }
         if special::is(c, id)? {
-            return Err(bad("特殊 Bot 不能进群"));
+            return Err(bad("特殊 Bot 不能加入协作"));
         }
     }
     Ok(())
@@ -181,7 +181,7 @@ fn inviting_room(
     task: &str,
 ) -> Result<InvitationRoom, ApiError> {
     if a.hooks.policy().shared(a) || a.hooks.policy().read_only(a) {
-        return Err(bad("当前工作台不能发起群聊邀请。"));
+        return Err(bad("当前工作台不能发起协作邀请。"));
     }
     let (room, title): (String, String) = c
         .query_row(
@@ -192,13 +192,13 @@ fn inviting_room(
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?
-        .ok_or_else(|| bad("只有群聊成员的有效任务才能邀请 Bot。"))?;
+        .ok_or_else(|| bad("只有协作成员的有效任务才能邀请 Bot。"))?;
     if mode(c, &room)? == MODE_COMMANDER {
-        return Err(conflict("请在协作群里管理成员"));
+        return Err(conflict("请在协作页面管理成员"));
     }
     let current = members(c, &room)?;
     if !current.iter().any(|(id, _)| id == bot) || fleet::stopped(c, task)? {
-        return Err(conflict("发起邀请的 Bot 已退出群聊或停止任务。"));
+        return Err(conflict("发起邀请的 Bot 已退出协作或停止任务。"));
     }
     Ok(InvitationRoom {
         id: room,
@@ -235,7 +235,7 @@ pub fn request_invite(a: &App, bot: &str, task: &str, name: &str) -> ApiResult {
         .any(|(_, member)| member.eq_ignore_ascii_case(name.trim()))
     {
         return Err(conflict(&format!(
-            "{} 已经在群里了，要它说话就 @它。",
+            "{} 已加入协作，要它说话就 @它。",
             name.trim()
         )));
     }
@@ -270,7 +270,7 @@ pub fn request_invite(a: &App, bot: &str, task: &str, name: &str) -> ApiResult {
         query: Default::default(),
         body: Some(json!({
             "room_id":room, "bot_id":id, "群聊":title, "受邀 Bot":name,
-            "邀请范围":"批准后，对方可以看到这段群聊的历史消息和已分享的附件。"
+            "邀请范围":"批准后，对方可以看到此协作的历史消息和已分享的附件。"
         })),
     };
     let existing: Option<String> = tx.query_row(
@@ -301,12 +301,12 @@ pub fn join_approved(
     request: &connectors::Request,
 ) -> Result<Value, ApiError> {
     if request.connector != INVITATION || request.method != "INVITE" || request.path != "/invite" {
-        return Err(bad("保存的群聊邀请无效。"));
+        return Err(bad("保存的协作邀请无效。"));
     }
     let body = request
         .body
         .as_ref()
-        .ok_or_else(|| bad("保存的群聊邀请无效。"))?;
+        .ok_or_else(|| bad("保存的协作邀请无效。"))?;
     let id = body["bot_id"]
         .as_str()
         .ok_or_else(|| bad("找不到受邀 Bot。"))?;
@@ -319,7 +319,7 @@ pub fn join_approved(
     } = inviting_room(a, &tx, bot, task)?;
     let name = invite_target(&tx, id)?.ok_or_else(|| conflict("受邀 Bot 已不可用。"))?;
     if body["room_id"] != room || body["群聊"] != title || body["受邀 Bot"] != name {
-        return Err(conflict("群聊或受邀 Bot 已变化，请重新邀请。"));
+        return Err(conflict("协作或受邀 Bot 已变化，请重新邀请。"));
     }
     let mut ids: Vec<String> = current.into_iter().map(|(id, _)| id).collect();
     ids.push(id.to_owned());
@@ -331,7 +331,7 @@ pub fn join_approved(
     tx.commit()?;
     a.sync.bump_bots();
     a.sync.bump_chat(&room);
-    Ok(json!({"status":200,"message":format!("{name} 已经进群。要它接话，请在回复里 @{name}。")}))
+    Ok(json!({"status":200,"message":format!("{name} 已加入协作。要它接话，请在回复里 @{name}。")}))
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -407,10 +407,10 @@ pub async fn set_mode(
         let c = a.db.lock().unwrap();
         let room = bot_workbench::bot(&a, &c, &id)?;
         if room["provider"] != PROVIDER {
-            return Err(bad("这不是群聊"));
+            return Err(bad("这不是协作"));
         }
         if mode == MODE_COMMANDER || room["room_mode"] == MODE_COMMANDER {
-            return Err(conflict("协作群不能切换发言模式"));
+            return Err(conflict("指挥官模式不能切换发言模式"));
         }
         c.execute(
             "INSERT INTO room_settings(room_id,mode) VALUES(?1,?2) ON CONFLICT(room_id) DO UPDATE SET mode=excluded.mode",
@@ -462,16 +462,16 @@ pub async fn summarize(
     a.hooks.policy().require_policy(&a)?;
     let target = r.target.as_deref().unwrap_or("chat");
     let prompt = match target {
-        "chat" => "（用户发起了「一键总结」，请忽略上面的简短口语限制，输出结构清晰的总结。）\n请总结本轮群聊的核心结论、共识、分歧与待办事项。",
-        "shared_memory" => "（用户发起了「一键总结并沉淀到共享记忆」，请忽略上面的简短口语限制。）\n请总结本轮群聊的核心结论与约定，并用 `memory_share` 沉淀到共享记忆，然后简短汇报沉淀了哪些条目。",
-        "space" => "（用户发起了「一键总结并保存到资料空间」，请忽略上面的简短口语限制。）\n请总结本轮群聊的核心结论、决策依据与行动清单，整理成 Markdown，调用 `space_write` 保存到相对路径 `群聊纪要/<文件名>.md`（不要加 `mine/` 前缀），然后在回复里附上链接 `[名字](<genmubot-space:mine/群聊纪要/...>)` 简短汇报。",
+        "chat" => "（用户发起了「一键总结」，请忽略上面的简短口语限制，输出结构清晰的总结。）\n请总结本轮协作的核心结论、共识、分歧与待办事项。",
+        "shared_memory" => "（用户发起了「一键总结并沉淀到共享记忆」，请忽略上面的简短口语限制。）\n请总结本轮协作的核心结论与约定，并用 `memory_share` 沉淀到共享记忆，然后简短汇报沉淀了哪些条目。",
+        "space" => "（用户发起了「一键总结并保存到资料空间」，请忽略上面的简短口语限制。）\n请总结本轮协作的核心结论、决策依据与行动清单，整理成 Markdown，调用 `space_write` 保存到相对路径 `协作纪要/<文件名>.md`（不要加 `mine/` 前缀），然后在回复里附上链接 `[名字](<genmubot-space:mine/协作纪要/...>)` 简短汇报。",
         _ => return Err(bad("不支持的总结目标")),
     };
     let chosen_bot = {
         let mut c = a.db.lock().unwrap();
         let room = bot_workbench::bot(&a, &c, &id)?;
         if room["provider"] != PROVIDER {
-            return Err(bad("这不是群聊"));
+            return Err(bad("这不是协作"));
         }
         if room["room_mode"] == MODE_COMMANDER {
             return Err(conflict("请直接让指挥官总结"));
@@ -480,7 +480,7 @@ pub async fn summarize(
         let chosen_bot = match r.bot_id.as_deref() {
             Some(bot_id) => {
                 if !current.iter().any(|(m, _)| m == bot_id) {
-                    return Err(bad("指定的 Bot 不在这个群聊里"));
+                    return Err(bad("指定的 Bot 不在此协作中"));
                 }
                 can_summarize(&a, &c, bot_id, target)?;
                 bot_id.to_owned()
@@ -493,7 +493,7 @@ pub async fn summarize(
                     if target == "space" && a.hooks.policy().read_only(&a) {
                         ApiError(StatusCode::FORBIDDEN, "公司已将你的 Bot 设为只读".into())
                     } else {
-                        conflict("群里暂时没有可发言的 Bot")
+                        conflict("此协作暂时没有可发言的 Bot")
                     }
                 })?,
         };
@@ -528,7 +528,7 @@ pub async fn set_members(
     let mut c = a.db.lock().unwrap();
     let tx = c.transaction()?;
     if !is_room(&tx, &id)? {
-        return Err(bad("这不是群聊"));
+        return Err(bad("这不是协作"));
     }
     valid(&a, &tx, &r.members)?;
     if mode(&tx, &id)? == MODE_COMMANDER {

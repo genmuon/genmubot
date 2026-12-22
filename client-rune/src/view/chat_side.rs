@@ -411,6 +411,9 @@ fn named(
 pub(super) fn jump_to_waiting(s: &mut State, tx: &mut rune::Tx, bot: &str, entry_id: i64) {
     super::stage::close(s);
     close_overlay(s);
+    if s.is_room_selected() {
+        super::coordination::open_records(s);
+    }
     if let Some(session) = s.backend_session.or(s.fixture.then_some(0)) {
         s.search.location = Some(crate::model::SearchLocation {
             scope: crate::composition::Scope::new(session, bot.to_owned(), s.thread.as_deref()),
@@ -461,7 +464,7 @@ pub(super) fn ask(s: &State, k: &Kit, i: usize, index: usize, what: String) -> E
             .on_press(move |s: &mut State, tx: &mut rune::Tx| {
                 super::stage::close(s);
                 close_overlay(s);
-                if s.collaborating() {
+                if s.is_room_selected() {
                     super::coordination::open_records(s);
                 }
                 let resolved = (!action_id.is_empty())
@@ -499,6 +502,9 @@ fn jump_to_entry(
     }
     super::stage::close(s);
     close_overlay(s);
+    if s.is_room_selected() {
+        super::coordination::open_records(s);
+    }
     let target_thread = s.normalize_bot_thread(&hit.bot_id, hit.thread.as_deref());
     if s.thread.as_deref() == target_thread
         && let Some(index) = s

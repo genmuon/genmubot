@@ -1107,7 +1107,7 @@ fn validate_bot(action: &BotAction, bot: &Value) -> Result<(), BotError> {
             channel: Channel::Telegram,
             ..
         } if room || bot["provider"] == "room" => {
-            return Err(BotError::validation("群不能连接 Telegram"));
+            return Err(BotError::validation("协作不能连接 Telegram"));
         }
         BotAction::Channel {
             operation: ChannelAction::Sync { look, .. },
@@ -1141,12 +1141,12 @@ fn validate_bot(action: &BotAction, bot: &Value) -> Result<(), BotError> {
         }
         BotAction::SetDailyTokens { .. } => {
             if room {
-                return Err(BotError::validation("群聊没有独立的每天用量设置。"));
+                return Err(BotError::validation("协作没有独立的每天用量设置。"));
             }
         }
         BotAction::SetBackups { backups, .. } => {
             if room {
-                return Err(BotError::validation("群聊没有独立的备用引擎。"));
+                return Err(BotError::validation("协作没有独立的备用引擎。"));
             }
             let current_vendor = bot["vendor"].as_str().filter(|v| !v.is_empty());
             let matches_primary = |entry: &str| {

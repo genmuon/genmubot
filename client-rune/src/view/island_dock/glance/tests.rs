@@ -107,6 +107,7 @@ fn collaboration_preview_opens_visible_rooms_in_list_order_and_keeps_bots_separa
     settle(&mut rt);
     assert!(!shown(&rt.state));
     assert_eq!(rt.state.selected.as_deref(), Some("plan"));
+    assert!(rt.find("coord-work").is_some() && rt.find("chat-scroll").is_none());
     rt.update(|s, _| {
         s.bots[0]["hidden"] = true.into();
         rows[1].open(s, COLLAB);
@@ -128,6 +129,7 @@ fn phone_widget_preview_reaches_a_discussion_without_other_widgets() {
     settle(&mut rt);
     assert!(!shown(&rt.state));
     assert_eq!(rt.state.selected.as_deref(), Some("chat"));
+    assert!(rt.find("coord-work").is_some() && rt.find("chat-scroll").is_none());
 }
 
 #[test]

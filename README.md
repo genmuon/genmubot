@@ -125,7 +125,7 @@ Writing code? Turn on **Developer mode** in *Settings → General* for the GitHu
 
 Genmubot follows an Open-Core model:
 
-- **Personal Edition (this repository, GNU AGPL-3.0)** — Complete local self-hosted workbench with **no local Bot, group, or widget quantity limits** and **no GenmuID required** for GitHub downloads or source builds.
+- **Personal Edition (this repository, GNU AGPL-3.0)** — Complete local self-hosted workbench with **no limit on local Bots, collaborations, or widgets** and **no GenmuID required** for GitHub downloads or source builds.
 - **Official Desktop Packages, Cloud Relay/Hosting & Enterprise Team Edition** — Signed macOS/Windows/Linux installers via GenmuID, optional Supporter plan, multi-device Cloud Relay & managed cloud hosting, and the proprietary Team/Enterprise Edition (multi-user RBAC, company shared spaces, approval workflows, Feishu channel, and ERP modules) are maintained separately to sustainably fund open-source development.
 
 See [docs/open-core-architecture.md](docs/open-core-architecture.md) for the exact module boundary.

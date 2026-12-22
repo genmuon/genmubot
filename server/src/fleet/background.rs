@@ -80,7 +80,7 @@ fn start_in(
         )
         .map_err(|e| e.to_string())?;
     if in_room {
-        return Err("群聊里不能交给后台，直接做或者告诉用户。".into());
+        return Err("协作里不能交给后台，直接做或者告诉用户。".into());
     }
     if let Some(reason) = over_cap(c, bot, a.hooks.policy().shared(a)) {
         return Err(reason);

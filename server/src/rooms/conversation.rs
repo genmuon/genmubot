@@ -210,15 +210,15 @@ pub fn brief(a: &App, c: &Connection, task: &str) -> rusqlite::Result<Option<Str
         .join("、");
     let mode_note = match room_mode.as_str() {
         MODE_MENTIONS_ONLY => {
-            "\n当前群聊为「仅 @ 发言」模式：只有被用户点名的成员才会发言，回复中不要依赖 @ 其他成员触发接力。"
+            "\n当前协作为「仅 @ 发言」模式：只有被用户点名的成员才会发言，回复中不要依赖 @ 其他成员触发接力。"
         }
         MODE_ROUND_ROBIN => {
-            "\n当前群聊为「依次发言」模式：成员按顺序各发言一轮，不需要通过 @ 触发额外接力。"
+            "\n当前协作为「依次发言」模式：成员按顺序各发言一轮，不需要通过 @ 触发额外接力。"
         }
         _ => "",
     };
     Ok(Some(format!(
-        "（你在群聊「{title}」里，群里还有用户和：{others}。下面是你上次发言之后的消息，大家轮流说，排在你前面的已经说完了。你的回复会直接发到群里。\n像真人在群里聊天：口语、简短，一般一两句；可以接别人的话、点名回应、赞同或反驳。不写标题、列表和总结，不客套，不复述别人说过的。\n别人已经说到了、你没有新东西，就只回 {silent}，什么都不会发出去。只想表示赞同或收到，就只回一个表情（比如 👍），它会贴在用户的消息上。\n要某个成员接手就在回复里写 @名字，对方会被叫醒；不需要时不要 @，也不要为了客气 @。需要群外的 Bot 时，用 room_invite 发确认卡，并自然告诉用户为什么推荐它。等用户批准、确认入群后再 @它。这里没有提问卡片：不要用 ask_user 或 request_user_input，要问用户就写在回复里。{mode_note}）\n\n{}",
+        "（你正在参加「{title}」，参与协作的还有用户和：{others}。下面是你上次发言之后的消息，大家轮流说，排在你前面的已经说完了。你的回复对所有参与者可见。\n像真人讨论一样：口语、简短，一般一两句；可以接别人的话、点名回应、赞同或反驳。不写标题、列表和总结，不客套，不复述别人说过的。\n别人已经说到了、你没有新东西，就只回 {silent}，什么都不会发出去。只想表示赞同或收到，就只回一个表情（比如 👍），它会贴在用户的消息上。\n要某个成员接手就在回复里写 @名字，对方会被叫醒；不需要时不要 @，也不要为了客气 @。需要邀请其他 Bot 时，用 room_invite 发确认卡，并自然告诉用户为什么推荐它。等用户批准、确认加入协作后再 @它。这里没有提问卡片：不要用 ask_user 或 request_user_input，要问用户就写在回复里。{mode_note}）\n\n{}",
         newest(said).join("\n\n"),
         silent = routines::SILENT,
     )))
@@ -484,7 +484,7 @@ pub fn supplement_target(
     let first = speaking(c, room, author)?.into_iter().next();
     Ok(first.map(|(_, task)| task))
 }
-const SUPPLEMENTED: &str = "（你刚才在群里说到一半，用户补充了一句，就是上面最后那条用户消息。把它当作补充或调整，接着把这一轮说完；已经发到群里的不用重说。）";
+const SUPPLEMENTED: &str = "（你刚才在协作中说到一半，用户补充了一句，就是上面最后那条用户消息。把它当作补充或调整，接着把这一轮说完；已经发出的内容不用重说。）";
 /// Steer now in a room: `said`, the user's line, is in the room already. Whoever is speaking
 /// takes its turn up again and reads the line with the rest: the same hop of the same round, and
 /// those waiting behind it still are. Nobody else is woken or cut short. Returns who goes on.
@@ -1448,10 +1448,12 @@ pub async fn retry(State(a): State<App>, Path((room, task)): Path<(String, Strin
             |r| r.get(0),
         )?;
         if spoke_since {
-            return Err(conflict("它之后已经在群里接着回复了"));
+            return Err(conflict("它之后已在协作中继续回复"));
         }
         if !wake(&a, &mut c, &room, &member, hops, false, "")? {
-            return Err(conflict("它现在接不了话：可能已经退群，或今天的额度用完了"));
+            return Err(conflict(
+                "它现在接不了话：可能已退出协作，或今天的额度用完了",
+            ));
         }
         member
     };

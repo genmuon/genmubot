@@ -166,7 +166,7 @@ pub async fn pick(
             return Err(unknown("找不到这个接口"));
         }
         if found.get("members").is_some() {
-            return Err(bad("群聊按每个成员自己的模型运行"));
+            return Err(bad("协作按每个成员自己的模型运行"));
         }
         (
             found["provider"].as_str().unwrap_or_default().to_owned(),
@@ -1339,9 +1339,9 @@ fn source_provider(
     let provider = bot_info["provider"].as_str().unwrap_or_default();
     if provider == rooms::PROVIDER {
         return Err(bad(if compact {
-            "群聊暂不支持压缩上下文"
+            "协作暂不支持压缩上下文"
         } else {
-            "群聊只有一段对话"
+            "协作只有一段对话"
         }));
     }
     validate(c, bot, source)?;

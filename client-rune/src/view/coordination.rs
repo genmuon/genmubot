@@ -1,4 +1,4 @@
-//! Commander rooms keep the conversation and composer. The board projects
+//! Collaborations open on their workspace. The board projects
 //! the same plan snapshot the server uses to schedule and confirm work.
 use super::*;
 use crate::theme::{self, Button, radius};
@@ -36,6 +36,10 @@ pub(crate) fn open_records(s: &mut State) {
     s.collaboration_ui.flow = false;
 }
 
+pub(super) fn showing_roster(s: &State) -> bool {
+    !viewing_history(s) && !proposed(s) && active(s).is_none()
+}
+
 fn active(s: &State) -> Option<&Value> {
     current(s).filter(|p| {
         matches!(
@@ -46,7 +50,18 @@ fn active(s: &State) -> Option<&Value> {
 }
 
 pub(super) fn viewing_history(s: &State) -> bool {
-    s.collaboration_ui.records || active(s).is_none()
+    s.collaboration_ui.records
+}
+
+pub(crate) fn workspace_visible(s: &State) -> bool {
+    !viewing_history(s) && s.is_room_selected()
+}
+
+pub(super) fn return_to_workspace(s: &mut State) {
+    if viewing_history(s) {
+        s.record_last_read_entry();
+    }
+    s.collaboration_ui = Ui::default();
 }
 
 fn member<'a>(s: &'a State, id: &Value) -> &'a Value {
@@ -542,11 +557,7 @@ fn header(s: &State, k: &Kit, p: &Value, width: f32, count: &str, ratio: f32) ->
     let phase = p.str_nonempty("phase").unwrap_or_default();
     let mut tools = row().gap(6.0).center_y().flex_wrap().justify_end();
     if s.collaboration_ui.records || s.collaboration_ui.flow || selected(s, p).is_some() {
-        tools = tools.child(button("coord-back", tr("返回看板"), k, |s| {
-            s.collaboration_ui.records = false;
-            s.collaboration_ui.flow = false;
-            s.collaboration_ui.detail = None;
-        }));
+        tools = tools.child(button("coord-back", tr("返回看板"), k, return_to_workspace));
     } else {
         tools = tools.child(button("coord-flow", tr("分工图"), k, |s| {
             s.collaboration_ui.flow = true
@@ -608,32 +619,260 @@ fn header(s: &State, k: &Kit, p: &Value, width: f32, count: &str, ratio: f32) ->
     }
 }
 
+fn roster(s: &State, k: &Kit, room: &Value, width: f32) -> El {
+    let name = room
+        .str_nonempty("name")
+        .map(str::to_owned)
+        .unwrap_or_else(|| tr("协作"));
+    let members = room.list("members");
+    let lead = room::commander(s, room);
+    let id = room["id"].as_str().unwrap_or_default().to_owned();
+    let heading = row()
+        .key("coord-identity")
+        .w_full()
+        .center_y()
+        .gap(10.)
+        .py(12.)
+        .child(crate::art::avatar(s, room, 44., k.dark))
+        .child(
+            col()
+                .min_w(0.)
+                .grow(1.)
+                .gap(3.)
+                .child(
+                    text(name)
+                        .key("coord-title")
+                        .role("heading")
+                        .font(font(k, 18., 600.))
+                        .color(k.c.text_base)
+                        .max_lines(1)
+                        .truncate(),
+                )
+                .child(caption(
+                    k,
+                    if room["room_mode"] == room::COMMANDER {
+                        tr("指挥官")
+                    } else {
+                        tr("自由讨论")
+                    },
+                )),
+        )
+        .child(icon_button_off(
+            "room-members-btn",
+            tr("成员和名称"),
+            &panels::icons::PENCIL,
+            28.,
+            k,
+            !s.ready || s.busy,
+            move |s| room::open(s, Some(&id)),
+        ));
+    let rows = members
+        .iter()
+        .filter_map(|id| {
+            let bot = member(s, id);
+            if bot.is_null() {
+                return None;
+            }
+            let is_lead = lead.is_some_and(|lead| lead["id"] == *id);
+            let mut line = row()
+                .role("listitem")
+                .w_full()
+                .min_h(48.)
+                .gap(8.)
+                .center_y()
+                .child(crate::art::avatar(s, bot, 30., k.dark))
+                .child(
+                    text(bot_name(bot))
+                        .font(font(k, 14., 500.))
+                        .color(k.c.text_base)
+                        .min_w(0.)
+                        .grow(1.)
+                        .max_lines(1)
+                        .truncate(),
+                );
+            if is_lead {
+                line = line.child(badge::badge(tr("指挥官"), badge::Tone::Iris, k));
+            }
+            if let Some((source, model)) = panels::reply_model(s, bot, None) {
+                let mark = panels::providers::provider_mark_at(&source, k, 15.);
+                line = line.child(if width < 300. && is_lead {
+                    mark.help(model)
+                } else {
+                    row()
+                        .center_y()
+                        .gap(5.)
+                        .max_w(width * 0.4)
+                        .min_w(0.)
+                        .child(mark)
+                        .child(caption(k, model).min_w(0.).truncate())
+                });
+            }
+            Some(line)
+        })
+        .collect();
+    theme::card(k)
+        .key("coord-members")
+        .label(tr("协作成员"))
+        .px(14.)
+        .child(heading)
+        .child(theme::hairline(k))
+        .child(divided(k, rows))
+}
+
+fn records_card(s: &State, k: &Kit, room: &Value) -> El {
+    let mut rows = vec![
+        row()
+            .center_y()
+            .gap(6.)
+            .min_h(40.)
+            .child(
+                text(tr("对话记录"))
+                    .font(font(k, 14., 600.))
+                    .color(k.c.text_base)
+                    .grow(1.)
+                    .min_w(0.),
+            )
+            .children(sidebar::approval_badge(
+                room["pending_actions"].as_u64().unwrap_or(0),
+                k,
+            ))
+            .child(
+                rune::icon(&icons::CHEVRON_RIGHT, 15.)
+                    .color(k.c.text_muted)
+                    .a11y_hidden(),
+            ),
+    ];
+    let recent: Vec<_> = s
+        .messages
+        .iter()
+        .rev()
+        .filter_map(|m| {
+            let author = match m["role"].as_str()? {
+                "user" => tr(s.other_author(m).unwrap_or("我")),
+                "assistant" | "file" => room::speaker(s, room, m)
+                    .map(bot_name)
+                    .unwrap_or("Bot")
+                    .to_owned(),
+                _ => return None,
+            };
+            let line = m
+                .str_nonempty("text")
+                .and_then(conversation::latest_thinking_preview)
+                .or_else(|| {
+                    let file = m.list("attachments").first().or_else(|| m.get("file"))?;
+                    Some(
+                        file.str_nonempty("filename")
+                            .or_else(|| file.str_nonempty("name"))
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| tr("附件")),
+                    )
+                })?;
+            let line = crate::presentation::redact_text(&line, &[]);
+            Some(
+                row()
+                    .center_y()
+                    .gap(10.)
+                    .min_h(38.)
+                    .child(
+                        text(author)
+                            .font(font(k, 13., 500.))
+                            .color(k.c.text_base)
+                            .max_w(96.)
+                            .max_lines(1)
+                            .truncate(),
+                    )
+                    .child(caption(k, line).grow(1.).min_w(0.).truncate()),
+            )
+        })
+        .take(3)
+        .collect();
+    if recent.is_empty() {
+        let line = room
+            .str_nonempty("last_message_preview")
+            .or_else(|| {
+                room.str_nonempty("last_preview")
+                    .filter(|_| room["team"]["private"] != true)
+            })
+            .map(|line| crate::presentation::redact_text(line, &[]))
+            .unwrap_or_else(|| {
+                tr(if s.chat_loading {
+                    "正在读取"
+                } else {
+                    "还没有消息"
+                })
+            });
+        rows.push(
+            row()
+                .min_h(38.)
+                .center_y()
+                .child(caption(k, line).min_w(0.).truncate()),
+        );
+    } else {
+        rows.extend(recent.into_iter().rev());
+    }
+    theme::card(k).child(
+        list_row::pressable(k, false)
+            .key("coord-records")
+            .label(tr("对话记录"))
+            .px(14.)
+            .on_press(open_records)
+            .child(divided(k, rows)),
+    )
+}
+
 pub(super) fn content(
+    room: &Value,
     s: &State,
     k: &Kit,
     history: El,
     available: f32,
     height: f32,
-    left: f32,
-    right: f32,
+    [left, right]: [f32; 2],
 ) -> El {
-    let Some(p) = active(s) else {
-        return history;
-    };
     let width = (available - left - right).max(1.0);
+    let page = col().key("coord-work").grow(1.).min_h(0.).min_w(0.).gap(8.);
+    let Some(p) = active(s) else {
+        if viewing_history(s) {
+            return page
+                .child(row().pl(left).pr(right).child(button(
+                    "coord-back",
+                    tr("返回协作"),
+                    k,
+                    return_to_workspace,
+                )))
+                .child(history);
+        }
+        let mut body = col()
+            .w_full()
+            .max_w(timeline::REPLY_WIDTH)
+            .self_center()
+            .gap(12.);
+        if proposed(s) {
+            body = body.child(proposal(s, k, width));
+        } else {
+            body = body.child(roster(s, k, room, width));
+        }
+        body = body.child(records_card(s, k, room));
+        return page.child(parts::bare_scrollbar(
+            k,
+            col()
+                .key("coord-overview")
+                .scroll(ScrollSpec::default())
+                .grow(1.)
+                .min_h(0.)
+                .pl(left)
+                .pr(right)
+                .py(8.)
+                .child(body),
+        ));
+    };
     let tasks = p.list("tasks");
     let n = tasks.iter().filter(|t| t["status"] == "completed").count();
     let count = reporting(p)
         .map(tr)
         .unwrap_or_else(|| t("{0}/{1} 完成", &[&n.to_string(), &tasks.len().to_string()]));
     let heading = header(s, k, p, width, &count, n as f32 / tasks.len() as f32);
-    let mut page = col()
-        .key("coord-work")
-        .grow(1.0)
-        .min_h(0.0)
-        .min_w(0.0)
-        .gap(8.0)
-        .child(col().pl(left).pr(right).child(heading));
+    let mut page = page.child(col().pl(left).pr(right).child(heading));
     if s.collaboration_ui.records {
         return page.child(history);
     }

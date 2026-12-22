@@ -214,7 +214,7 @@ fn chat_tools(
     let (title, context, can_switch, pending) = heading(s, bot_id, bot, name);
     let list_only = narrow || (!room && s.chat_only() && !team_developer && !s.chat_side);
     let collaborating = bot.is_some_and(|b| b["room_mode"] == super::room::COMMANDER);
-    let show_side = if collaborating {
+    let show_side = if collaborating || (room && !super::coordination::viewing_history(s)) {
         false
     } else if room {
         !narrow
@@ -270,6 +270,7 @@ fn chat_tools(
     }
     if room
         && !narrow
+        && !super::coordination::showing_roster(s)
         && let Some(room_bot) = bot
     {
         let room_id = bot_id.to_owned();
@@ -396,7 +397,7 @@ fn chat_tools(
         .child(round_icon_button(
             "back-bots",
             tr(if room {
-                "返回群聊列表"
+                "返回协作列表"
             } else {
                 "返回 Bot 列表"
             }),
@@ -486,6 +487,8 @@ pub(super) fn chat(
     let bot = s.bots.iter().find(|b| b["id"] == bot_id);
     let name = bot.and_then(|b| b["name"].as_str()).unwrap_or("Bot");
     let collaborating = bot.is_some_and(|b| b["room_mode"] == super::room::COMMANDER);
+    let room = bot.filter(|b| b["members"].is_array());
+    let history_visible = room.is_none() || super::coordination::viewing_history(s);
     let header = navigation_header(s, k, bot_id, bot, narrow, settings_width);
     // A minimized panel leaves just the rail. Only Hide All has a horizontal
     // shortcut row. If the details pane leaves too little room, stack above it.
@@ -581,7 +584,9 @@ pub(super) fn chat(
     }
     let proposal = collaborating && super::coordination::proposed(s);
     let optimistic_send = s.optimistic_send_message();
-    if !proposal && s.chat_loading && s.messages.is_empty() && optimistic_send.is_none() {
+    let empty_history =
+        history_visible && !proposal && s.messages.is_empty() && optimistic_send.is_none();
+    if empty_history && s.chat_loading {
         scroll = scroll.child(
             col().grow(1.0).min_h(240.0).center().child(
                 super::parts::spinner(k, 20.0)
@@ -590,7 +595,7 @@ pub(super) fn chat(
                     .label(tr("正在读取")),
             ),
         );
-    } else if !proposal && s.messages.is_empty() && optimistic_send.is_none() {
+    } else if empty_history {
         let is_cat = bot.is_some_and(|b| b["special"] == "cat");
         let is_room = bot.is_some_and(|b| b["members"].is_array());
         let mut empty = col()
@@ -659,7 +664,7 @@ pub(super) fn chat(
             }
         }
         scroll = scroll.child(empty);
-    } else {
+    } else if history_visible {
         // Use the same column and bubble insets as the virtual rows.
         s.widgets.reply_room.set(
             (content_width.min(CHAT_COLUMN) - pad_left - pad_right - gutter)
@@ -802,20 +807,20 @@ pub(super) fn chat(
         .grow(1.0)
         .min_h(0.0)
         .transition(rune::Transition::none())
-        .child(if collaborating {
+        .child(if let Some(room) = room {
             super::coordination::content(
+                room,
                 s,
                 k,
                 history,
                 content_width,
                 height - bottom,
-                pad_left,
-                pad_right,
+                [pad_left, pad_right],
             )
         } else {
             history
         });
-    if s.chat_away && (!collaborating || super::coordination::viewing_history(s)) {
+    if s.chat_away && history_visible {
         // Reading further up: one key back down to the newest message.
         let unread = s.last_read_entries.get(&s.draft_key()).is_some_and(|seen| {
             s.messages

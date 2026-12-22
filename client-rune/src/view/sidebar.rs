@@ -1350,6 +1350,9 @@ fn waiting_tray(s: &State, k: &Kit, indices: &[usize]) -> El {
                         super::chat_side::jump_to_waiting(s, tx, &home, entry_id);
                     } else {
                         s.select_bot_and_thread(&home, thread.as_deref());
+                        if s.is_room_selected() {
+                            super::coordination::open_records(s);
+                        }
                     }
                 }),
         );
@@ -1916,9 +1919,17 @@ fn reveal_from(s: &mut State, pane: &str) {
 }
 
 pub(super) fn open_row(s: &mut State, id: &str) {
-    let room = s.bots.iter().any(|b| b["id"] == id && listed_room(b));
+    let room = s
+        .bots
+        .iter()
+        .any(|b| b["id"] == id && b["members"].is_array());
     reveal_from(s, if room { COLLAB } else { BOT });
-    select_status_bot(s, id);
+    if room {
+        s.select_bot(id.to_owned());
+        super::coordination::return_to_workspace(s);
+    } else {
+        select_status_bot(s, id);
+    }
 }
 
 fn row_menu(s: &mut State, id: &str, at: rune::PointerPress) {
@@ -2175,8 +2186,7 @@ fn hidden_row(s: &State, bot: &Value, k: &Kit) -> El {
                     if open_id.is_empty() {
                         return;
                     }
-                    reveal_chat(s);
-                    s.select_bot(open_id.clone());
+                    open_row(s, &open_id);
                 }),
         )
         .child(restore_btn)
