@@ -87,6 +87,24 @@ impl ToolProvider for NoopToolProvider {}
 pub fn tool(name: &str, description: &str, input: Value) -> Value {
     json!({"name":name,"description":description,"inputSchema":input,"annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":true}})
 }
+
+/// Read-only context lookup tools available to a Commander room lead while planning or synthesizing.
+pub fn allowed_in_coordinated_plan(provider: &dyn ToolProvider, name: &str) -> bool {
+    matches!(
+        name,
+        "connector_list"
+            | "connector_request"
+            | "connector_tools"
+            | "connector_call"
+            | "chat_search"
+            | "space_list"
+            | "space_search"
+            | "space_read"
+            | "routine_list"
+            | "island_list"
+            | "island_read"
+    ) || (provider.handles_tool(name) && provider.allows_read_only(name))
+}
 /// Whether a bot with this connector list may reach `connector`. No list is every connector.
 /// Mail always passes here: each mailbox has its own grant, checked by `mail::gate`.
 pub fn permitted(
@@ -1113,10 +1131,17 @@ impl Scope {
             if !active {
                 return Err("This task is no longer running".into());
             }
-            if matches!(name, "bot_ask" | "ask_user" | rooms::INVITATION)
-                && rooms::is_coordinated_turn(&c, &self.task).map_err(|e| e.to_string())?
-            {
-                return Err("Return any blockers to the room lead.".into());
+            if rooms::is_coordinated_turn(&c, &self.task).map_err(|e| e.to_string())? {
+                if bot_workbench::turn_plan_mode(&c, &self.task)
+                    && !allowed_in_coordinated_plan(self.app.tool_provider.as_ref(), name)
+                {
+                    return Err(
+                        "The room lead may only use read-only lookup tools while planning.".into(),
+                    );
+                }
+                if matches!(name, "bot_ask" | "ask_user" | rooms::INVITATION) {
+                    return Err("Return any blockers to the room lead.".into());
+                }
             }
             if widget_tool(name) && !widgets_for_task(&c, &self.task) {
                 return Err(islands::WIDGETS_DISABLED.into());

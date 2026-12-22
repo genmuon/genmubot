@@ -723,7 +723,7 @@ fn compaction_bot_strictly_targets_scoped_bot_and_excludes_room_special_and_team
 
     // Room and special (`special`) target bots are excluded.
     for excluded in [
-        json!({"id": "b2", "name": "群聊", "provider": "room"}),
+        json!({"id": "b2", "name": "协作", "provider": "room"}),
         json!({"id": "b2", "name": "小猫", "special": "cat"}),
     ] {
         let s = State {

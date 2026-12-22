@@ -299,7 +299,7 @@ pub fn definitions_with_provider(
         })));
         list.push(tool(
             "room_invite",
-            "在个人群聊发邀请另一位 Bot 的确认卡（上限 6 个，批准后可 @它）。",
+            "在个人工作台邀请另一位 Bot 加入协作，发出确认卡（上限 6 个，批准后可 @它）。",
             json!({
                 "type":"object",
                 "required":["bot"],

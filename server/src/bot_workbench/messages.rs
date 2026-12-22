@@ -350,7 +350,7 @@ pub fn room_turn_told(
         NewMessage {
             bot,
             request_id: &Uuid::new_v4().to_string(),
-            content: "群聊消息",
+            content: "协作消息",
             prompt: Some(note),
             payload: if coordinated && !worker {
                 r#"{"mode":"plan"}"#
@@ -855,7 +855,7 @@ async fn send_as(
             return Err(bad("发送选项无效。"));
         }
         if room && !m.thread.is_empty() {
-            return Err(bad("群聊只有一段对话"));
+            return Err(bad("协作只有一段对话"));
         }
         super::validate_thread(&tx, &bot_id, &m.thread)?;
         if member {

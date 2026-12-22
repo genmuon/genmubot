@@ -653,7 +653,7 @@ pub(super) fn decider(
     } else if kind == CardKind::Invitation
         && (decision == TeamDecision::Standing || policy.guest(a, headers))
     {
-        Some("只有工作台所属账号能逐次确认群聊邀请。")
+        Some("只有工作台所属账号能逐次确认协作邀请。")
     } else {
         None
     };
