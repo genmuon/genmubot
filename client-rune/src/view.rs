@@ -987,7 +987,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         window = window.child(trigger.absolute(left, top));
     }
     if !narrow {
-        let rail_right = dock_left + dock_width + island_dock::RAIL;
+        let rail_right = dock_left + dock_width + island_dock::rail_width(s);
         // Bookmark captions can extend over the adjacent Company or Market card.
         if !s.popouts.has_stage()
             && let Some(card) = stage::card(s, &k, [width, height], zoom, rail_right)

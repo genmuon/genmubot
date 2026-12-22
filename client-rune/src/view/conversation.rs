@@ -509,7 +509,7 @@ pub(super) fn chat(
         let reserved = if shortcuts && !stack {
             island_dock::OWNER_WIDTH
         } else {
-            island_dock::RAIL
+            island_dock::rail_width(s)
         };
         let margin = (content_width - CHAT_COLUMN).max(0.0) * 0.5;
         pad_right + (reserved - margin).max(0.0)
