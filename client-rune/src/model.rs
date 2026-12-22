@@ -1295,6 +1295,8 @@ pub struct State {
     pub(crate) room: crate::view::room::RoomDraft,
     pub(crate) collaboration_ui: crate::view::coordination::Ui,
     pub(crate) collaboration_list: bool,
+    /// The Bot that was open when group work was opened. `thread_of` has its thread.
+    pub(crate) before_collaboration: Option<String>,
     pub(crate) collaboration_filter: Option<TextEdit>,
     pub(crate) model_history: Vec<crate::composition::models::RecentModel>,
     pub(crate) model_menu: crate::view::panels::ModelMenuState,
@@ -1677,6 +1679,7 @@ impl Default for State {
             room: Default::default(),
             collaboration_ui: Default::default(),
             collaboration_list: false,
+            before_collaboration: None,
             collaboration_filter: None,
             model_history: Vec::new(),
             model_menu: Default::default(),
@@ -2927,6 +2930,9 @@ impl State {
                 self.thread_of.remove(bot);
             }
         }
+        if !self.collaborating() {
+            self.before_collaboration.clone_from(&self.selected);
+        }
     }
     pub fn mark_copied(&mut self, key: &str) {
         self.copied = Some((key.to_owned(), Instant::now() + Duration::from_secs(2)));
@@ -3419,6 +3425,13 @@ impl State {
         self.running = false;
         self.begin_chat_view();
         self.dispatch(Action::DeselectBot);
+    }
+    /// Back from group work to the conversation it was opened from, if that is still there.
+    pub(crate) fn leave_collaboration(&mut self) {
+        match self.before_collaboration.take() {
+            Some(id) if self.bots.iter().any(|bot| bot["id"] == id) => self.select_bot(id),
+            _ => self.deselect_bot(),
+        }
     }
     /// Opens an unsent tab. A team member creates it inside their private scope.
     pub(crate) fn new_thread(&mut self) -> Result<(), &'static str> {
