@@ -1735,6 +1735,26 @@ fn linked_tab(k: &Kit) -> El {
         .matched_motion(TAB_GLIDE)
 }
 
+fn open_tab(k: &Kit) -> El {
+    el().key("open-pane")
+        .absolute(0.0, 6.0)
+        .size(3.0, 20.0)
+        .radius(crate::theme::radius::PILL)
+        .fill(k.c.bg_accent)
+        .inert()
+}
+
+/// A pinned shortcut shows its open pane as a bookmark does. `rail_key` already joins the one
+/// whose preview was expanded.
+pub(super) fn mark_open(s: &State, k: &Kit, key: El, id: &str) -> El {
+    let open = columns(s).iter().any(|column| column.contains(&id)) || glance::active(s, id);
+    if open && glance::linked(s) != Some(id) {
+        key.child(open_tab(k))
+    } else {
+        key
+    }
+}
+
 fn tab_close() -> Spring {
     Spring::from_motion(0.21, 0.08)
 }
@@ -2280,14 +2300,7 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
             if narrow {
                 key = key.fill(k.c.bg_accent.alpha(0.12));
             } else {
-                key = key.child(
-                    el().key("open-pane")
-                        .absolute(0.0, 6.0)
-                        .size(3.0, 20.0)
-                        .radius(crate::theme::radius::PILL)
-                        .fill(k.c.bg_accent)
-                        .inert(),
-                );
+                key = key.child(open_tab(k));
             }
         }
         if grouped.is_some() {
@@ -4568,6 +4581,47 @@ mod tests {
         rt.frame(0.);
         assert_eq!(rt.find("island-bookmark-space"), Some(original));
         assert!(rt.find("space-entry").is_none());
+    }
+
+    #[test]
+    fn pinned_space_and_usage_show_that_they_are_open_like_a_bookmark() {
+        let mut s = workbench();
+        s.fixture = true;
+        s.owner_bar.push(SPACE.into());
+        let mut rt = Runtime::new(s, crate::view::view, (1400., 800.), Env::new(false, 1.));
+        rt.frame(0.);
+        for (id, key) in [
+            ("one", "island-bookmark-one"),
+            (SPACE, "space-entry"),
+            (USAGE, "usage-entry"),
+        ] {
+            let mark = format!("{key}/open-pane");
+            assert!(rt.find(&mark).is_none());
+            let (x, y) = rt.find(key).unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.);
+            rt.settle_all();
+            rt.frame(0.);
+            assert!(is_shown(&rt.state, id));
+            let [left, top, _, _] = rt.presented(key).unwrap().0;
+            let [x, y, w, h] = rt.presented(&mark).unwrap_or_else(|| panic!("{mark}")).0;
+            assert_eq!([x - left, y - top, w, h], [0., 6., 3., 20.], "{key}");
+            // Opened from its preview, the key is joined to the panel instead.
+            rt.update(|s, _| {
+                minimize(s, id);
+                glance::enter(s, id, true);
+                glance::expand(s, id);
+            });
+            rt.frame(0.);
+            assert!(rt.find(&format!("{key}/linked-tab")).is_some(), "{key}");
+            assert!(rt.find(&mark).is_none(), "{key}");
+            rt.update(|s, _| {
+                minimize(s, id);
+                s.island_dock.glance = Default::default();
+            });
+            rt.frame(0.);
+        }
     }
 
     #[test]

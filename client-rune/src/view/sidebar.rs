@@ -2486,6 +2486,7 @@ pub(super) fn owner_keys(s: &State, k: &Kit) -> Vec<El> {
                 .label(name.clone())
                 .disabled(off);
             if matches!(id, super::space::BOOKMARK | super::island_dock::USAGE) {
+                let key = super::island_dock::mark_open(s, k, key, id);
                 super::island_dock::bookmark_button(s, k, key, id)
             } else {
                 key.on_press(press)
