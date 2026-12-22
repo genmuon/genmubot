@@ -1818,8 +1818,8 @@ fn deleting_a_mailbox_signs_out_only_the_account_it_was_asked_about() {
             asked.address = None;
         }
         let t = Fake::new();
-        t.reply("GET", "/mail/mail-1/status", account);
         t.reply("GET", "/islands", listed.clone());
+        t.reply("GET", "/mail/mail-1/status", account);
         if signed_in {
             t.reply("POST", "/mail/mail-1/logout", json!({"islands":[]}));
         }
@@ -1831,8 +1831,15 @@ fn deleting_a_mailbox_signs_out_only_the_account_it_was_asked_about() {
     let mut account = status();
     account["address"] = json!("new@example.invalid");
     let t = Fake::new();
+    t.reply("GET", "/islands", listed);
     t.reply("GET", "/mail/mail-1/status", account);
     assert!(execute(&t, MailAction::DeleteMailbox(scope())).is_err());
+
+    // The answer to the first try was lost, or another device was faster: it is gone.
+    let t = Fake::new();
+    t.reply("GET", "/islands", json!({"islands":[{"id":"other"}]}));
+    let done = execute(&t, MailAction::DeleteMailbox(scope()));
+    assert!(matches!(done, Ok(Outcome::LoggedOut(left)) if left == [json!({"id":"other"})]));
 }
 
 #[test]
