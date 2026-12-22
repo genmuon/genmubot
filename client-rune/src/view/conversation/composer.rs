@@ -919,6 +919,16 @@ pub(super) fn composer(
                     return true;
                 }
             }
+            // Escape first closes what a press opened over the chat without taking the keyboard.
+            if event.key == rune::Key::Escape
+                && !super::quota::PHONE
+                && s.panel.is_none()
+                && s.stage.open.is_none()
+                && (super::island_dock::glance::escape(s)
+                    || !narrow && !collaborating && super::chat_side::escape_overlay(s))
+            {
+                return true;
+            }
             // Escape lets go of the message being answered, or cancels editing the latest turn.
             if event.key == rune::Key::Escape {
                 if s.selected_references().reply.is_some() {

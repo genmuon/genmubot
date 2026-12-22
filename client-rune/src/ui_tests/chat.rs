@@ -831,6 +831,36 @@ fn a_menu_opened_while_typing_takes_the_keys_and_then_gives_the_keyboard_back() 
 }
 
 #[test]
+fn escape_closes_what_a_press_opened_over_the_chat_before_it_touches_the_message() {
+    let quote = |s: &mut State| {
+        s.queue_reply(1, crate::composition::ReplyFrom::Bot, "hello", None);
+    };
+    let quoted = |s: &State| s.selected_references().reply.is_some();
+    let mut rt = half_typed((800.0, 700.0));
+    rt.upd(quote);
+    rt.tap_key("chat-side-toggle");
+    assert!(rt.has("chat-side"));
+    key_press(&mut rt, Key::Escape);
+    settle_rt(&mut rt);
+    assert!(rt.no("chat-side") && quoted(&rt.state));
+    rt.upd(|s| island_dock::glance::fixture(s, "fixture-github", false));
+    assert!(island_dock::glance::shown(&rt.state));
+    key_press(&mut rt, Key::Escape);
+    assert!(!island_dock::glance::shown(&rt.state) && quoted(&rt.state));
+    type_on(&mut rt, "two ");
+    assert_eq!(rt.state.composer.text, "one two ");
+    key_press(&mut rt, Key::Escape);
+    assert!(!quoted(&rt.state));
+
+    // The side panel a narrow window leaves out does not swallow the key.
+    let mut rt = half_typed((390.0, 844.0));
+    rt.upd(|s| s.chat_side = true);
+    rt.upd(quote);
+    key_press(&mut rt, Key::Escape);
+    assert!(!quoted(&rt.state));
+}
+
+#[test]
 fn an_app_the_company_has_not_opened_says_so_and_does_not_connect() {
     let mut s = state();
     fixtures::github_connector(&mut s);
