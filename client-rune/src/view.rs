@@ -12,8 +12,8 @@ pub mod action_card;
 pub mod badge;
 pub mod bot_avatar;
 pub mod bot_details;
+pub mod bot_intro;
 pub mod bot_menu;
-pub mod bot_pulls;
 mod card_window;
 mod cat_actions;
 pub(crate) mod changes;
@@ -827,8 +827,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         motion::clear_pins(s);
     }
     let dock_box = island_dock::geometry(s);
-    let collaboration_page =
-        s.is_room_selected() && (s.collaborating() || !coordination::viewing_history(s));
+    let collaboration_page = coordination::workspace_visible(s);
     let dock_width = if narrow { 0.0 } else { island_dock::width(s) };
     let dock_left = if dock_width > 0.0 {
         dock_box.left
@@ -2662,18 +2661,28 @@ fn menu_layer(
             || popout::menu_pane(s).is_some_and(|id| !island_dock::is_shown(s, id)));
     let list = list.sheet(sheet);
     let size = list.size(k);
-    let scrolled = |list: menu::Menu| {
+    let activity = (thread_drawer && s.thread_tools.is_none())
+        .then(|| chat_side::activity(s, k))
+        .flatten();
+    let with_activity = activity.is_some();
+    let scrolled = |list: menu::Menu, activity: Option<El>| {
+        let viewport = col().w_full().min_h(0.0);
+        let viewport = if activity.is_some() {
+            viewport.shrink()
+        } else {
+            viewport.h_full()
+        };
         parts::bare_scrollbar(
             k,
-            col()
-                .w_full()
-                .h_full()
+            viewport
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })
-                .child(list.build(k)),
+                .child(list.build(k))
+                .children(activity.map(|section| section.px(10.0).pb(10.0))),
         )
     };
+    let content = scrolled(list, activity);
     let sheet_motion = || {
         motion::overlay_transition(
             rune::Transition::offset(0.0, 24.0).combined(rune::Transition::opacity()),
@@ -2686,22 +2695,24 @@ fn menu_layer(
             panels::close(s);
         }
     };
-    let content = scrolled(list);
     let content = if thread_drawer {
         chat_side::thread_drawer(s, k, content)
     } else {
         content
     };
-    let mut surface = crate::theme::surface(
-        clip_inside(content, [crate::theme::corner(s, 10); 4]),
-        s,
-        k,
-        10,
-    )
-    .key("workbench-menu")
-    .role("menu")
-    .label(tr(label))
-    .w(size[0]);
+    let corners = [crate::theme::corner(s, 10); 4];
+    let content = if with_activity {
+        col()
+            .min_h(0.0)
+            .child(content.w_full().shrink().clip_corners(corners))
+    } else {
+        clip_inside(content, corners)
+    };
+    let mut surface = crate::theme::surface(content, s, k, 10)
+        .key("workbench-menu")
+        .role("menu")
+        .label(tr(label))
+        .w(size[0]);
     // Resolve the button in the window and frame that draw it, including a moving or
     // scrolling panel. Only a true pointer menu has window coordinates to convert.
     let named = anchor.as_deref().filter(|_| !thread_drawer && !sheet);
@@ -2711,15 +2722,18 @@ fn menu_layer(
             .as_deref()
             .and_then(|key| cx.window_layout(key))
             .map_or(8.0, |[_, y, _, h]| y + h + 6.0);
-        let h = (size[1] + chat_side::THREAD_HEADER).min((view[1] - top - 8.0).max(0.0));
-        surface
-            .absolute(view[0] - w - 8.0, top)
-            .size(w, h)
-            .transition(motion::overlay_transition(
-                rune::Transition::offset(24.0, 0.0).combined(rune::Transition::opacity()),
-                true,
-                reduced,
-            ))
+        let room = (view[1] - top - 8.0).max(0.0);
+        let drawer = surface.absolute(view[0] - w - 8.0, top).w(w);
+        let drawer = if with_activity {
+            drawer.max_h(room)
+        } else {
+            drawer.h((size[1] + chat_side::THREAD_HEADER).min(room))
+        };
+        drawer.transition(motion::overlay_transition(
+            rune::Transition::offset(24.0, 0.0).combined(rune::Transition::opacity()),
+            true,
+            reduced,
+        ))
     } else if sheet {
         let [x, y, w, h] = menu::sheet_frame(size, view);
         surface.absolute(x, y).size(w, h).transition(sheet_motion())
@@ -2831,7 +2845,7 @@ fn menu_layer(
         let sub = groups.size(k);
         let (key, title) = bot_menu::aside_row(s);
         let submenu = crate::theme::surface(
-            clip_inside(scrolled(groups), [crate::theme::corner(s, 12); 4]),
+            clip_inside(scrolled(groups, None), [crate::theme::corner(s, 12); 4]),
             s,
             k,
             12,
@@ -2880,7 +2894,7 @@ pub(crate) fn clip_inside(content: El, corners: [f32; 4]) -> El {
 }
 
 fn open_panel(s: &mut State, panel: &str, path: Option<&str>) {
-    bot_pulls::dismiss(s);
+    bot_intro::dismiss(s);
     s.mail.cancel_assistant();
     s.edits.remove(sidebar::SIGN_OUT_CONFIRM);
     s.with_hooks(|h, s| {

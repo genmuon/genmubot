@@ -1098,34 +1098,49 @@ fn system_origin_turns_show_snippets_and_jumped_latest_turn_stays_open_on_new_tu
     let s = State {
         developer: true,
         ready: true,
+        chat_side: true,
         selected: Some("bot".into()),
         bots: vec![json!({"id": "bot"})],
         messages: vec![
             json!({"role": "system", "origin": "routine", "task_id": "r-1", "text": "Nightly audit check"}),
-            json!({"role": "changes", "task_id": "r-1", "files": [{"path": "src/lib.rs", "added": 2, "removed": 1, "diff": "@@ -1 +1,2 @@\n-old\n+new\n+line"}]}),
+            json!({"role": "changes", "task_id": "r-1",
+                "files": [{"path": "src/lib.rs", "added": 15, "removed": 1, "diff": "@@ -1 +1,2 @@\n-old\n+new\n+line"}],
+                "result": {"checks": [{"command": "cargo test", "passed": false}]}
+            }),
         ],
         ..State::default()
     };
     super::island_dock::measure(&s, 1280.0, 800.0, 0.0, false);
     let mut rt = Runtime::new(
         s,
-        |s, _| {
-            let k = crate::theme::kit(false);
-            let (head, _) = line(s, &s.messages[1], &k);
-            row()
-                .child(col().w(520.0).child(head))
-                .children(s.chat_side.then(|| super::chat_side::panel(s, &k, 480.0)))
-        },
-        (960.0, 480.0),
+        |s, _| super::chat_side::panel(s, &crate::theme::kit(false), 720.0),
+        (280.0, 720.0),
         Env::new(false, 1.0),
     );
     rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    // The overview leaves 240pt for the summary, including totals and a failed check.
+    let elements = rt.elements();
+    let rect = |key: &str| {
+        elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing {key}"))
+            .rect
+    };
+    let task = rect("chat-side-task-r-1");
+    let failed = rect("changes-r-1-failure");
+    assert!(failed[0] >= task[0] && failed[0] + failed[2] <= task[0] + task[2]);
+    assert!(rt.find("changes-r-1-check-0").is_none());
     let (sx, sy) = rt.find("changes-r-1-side").unwrap();
     rt.pointer_down(sx, sy);
     rt.pointer_up(sx, sy);
     rt.frame(0.0);
     rt.settle_all();
     rt.frame(0.0);
+    assert_eq!(rt.state.chat_side_tab, crate::model::ChatSideTab::Changes);
+    assert!(rt.find("side-changes-r-1-check-0").is_some());
     assert!(
         rt.elements()
             .iter()
