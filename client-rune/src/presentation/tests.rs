@@ -696,6 +696,168 @@ fn question_snapshots_anchor_once_hide_post_question_prose_and_never_return_secr
 }
 
 #[test]
+fn secret_questions_expose_only_valid_field_names_in_request_order() {
+    let mut action = json!({"id":"q","task_id":"t","connector":"question","status":"pending",
+        "payload_hash":"hash","request":{"body":{"questions":[{"question":"test",
+        "secret":"PRIVATE_VAR","secret_fields":["openId","appKey","base_url","productCode"]}]}}});
+    let project = |action: &Value| {
+        waiting_questions(&json!([action]))[0]["request"]["body"]["questions"][0].clone()
+    };
+    assert_eq!(
+        project(&action),
+        json!({"question":"test","secret":true,
+            "secret_fields":["openId","appKey","base_url","productCode"]})
+    );
+    for invalid in [
+        json!(["duplicate", "DUPLICATE"]),
+        json!(["valid",{"value":"synthetic-test"}]),
+        json!(["a\nb"]),
+        json!((0..17).map(|n| format!("field{n}")).collect::<Vec<_>>()),
+    ] {
+        action["request"]["body"]["questions"][0]["secret_fields"] = invalid;
+        assert_eq!(project(&action)["secret_fields"], json!([]));
+    }
+}
+
+#[test]
+fn expired_questions_leave_no_bubbles_and_keep_other_card_outcomes() {
+    let mut entries = vec![assistant(1, "t", "Before asking")];
+    for (index, (id, connector, status)) in [
+        ("old", "question", "pending"),
+        ("other", "question", "expired"),
+        ("mail", "gmail", "expired"),
+        ("reply", "question", "answered"),
+        ("new", "question", "pending"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        entries.push(event(
+            index as i64 + 2,
+            "t",
+            "connector_action",
+            json!({"action_id":id,"connector":connector}),
+        ));
+        entries.push(
+            json!({"id":id, "task_id":"t", "connector":connector, "status":status,
+            "payload_hash":"hash", "request":{"body":{"questions":[{"question":"Pick one"}]}}}),
+        );
+        if id == "old" {
+            entries.push(assistant(9, "t", "I will wait for you"));
+        }
+    }
+    let mut expired = entries[2].clone();
+    expired["status"] = json!("expired");
+    entries.push(expired);
+    let rows = dialogue(&entries);
+    let cards = rows
+        .iter()
+        .filter_map(|row| row["action"]["id"].as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(cards, ["mail", "reply", "new"]);
+    assert!(rows.iter().any(|row| row["text"] == "Before asking"));
+    assert!(!rows.iter().any(|row| row["text"] == "I will wait for you"));
+}
+
+#[test]
+fn pre_question_report_and_card_stay_visible_when_connector_action_races_ahead_of_stdout() {
+    let action = json!({
+        "id": "q-ads",
+        "task_id": "t",
+        "connector": "question",
+        "status": "pending",
+        "payload_hash": "ads-hash",
+        "request": {
+            "method": "ASK",
+            "path": "/",
+            "body": {
+                "questions": [{
+                    "question": "What should we adjust next?",
+                    "options": ["Adjust the budget", "Review the control group"],
+                    "multiple": false
+                }]
+            }
+        }
+    });
+    let report = "## Sample report\n\n```genmubot-card\n{\"t\":\"card\",\"p\":{\"title\":\"Sample campaign summary\"},\"c\":[]}\n```";
+    // Reproduces post-`drop_deltas` remote batch ordering: `connector_action(question)` received
+    // event id 2 over HTTP before `Retell::close()` flushed `agy-2` (id 3) and `agy-tool` (id 4).
+    let entries = vec![
+        assistant(1, "t", "I will review recent campaign results."),
+        event(
+            2,
+            "t",
+            "connector_action",
+            json!({"action_id": "q-ads", "connector": "question"}),
+        ),
+        event(
+            3,
+            "t",
+            "output",
+            json!({"type": "assistant", "message": {"id": "agy-2", "content": [{"type": "text", "text": report}]}}),
+        ),
+        event(
+            4,
+            "t",
+            "output",
+            json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "agy-tool-94", "name": "call_mcp_tool", "input": {"ServerName": "genmubot", "ToolName": "ask_user"}}]}}),
+        ),
+        event(
+            5,
+            "t",
+            "output",
+            json!({"type": "assistant", "message": {"id": "agy-3", "content": [{"type": "text", "text": "Understood."}]}}),
+        ),
+        action.clone(),
+    ];
+    let rows = dialogue(&entries);
+    let combined = serde_json::to_string(&rows).unwrap();
+    assert!(combined.contains("I will review recent campaign results."));
+    assert!(combined.contains("Sample report"));
+    assert!(combined.contains("genmubot-card"));
+    assert!(!combined.contains("Understood."));
+    assert!(rows.iter().any(|row| row["role"] == "question"));
+
+    // Claude / API-bridge single `assistant` frame carrying both text and `mcp__genmubot__ask_user`.
+    let claude_entries = vec![
+        event(
+            10,
+            "t2",
+            "connector_action",
+            json!({"action_id": "q-ads-2", "connector": "question"}),
+        ),
+        event(
+            11,
+            "t2",
+            "output",
+            json!({
+                "type": "assistant",
+                "message": {
+                    "id": "msg-1",
+                    "content": [
+                        {"type": "text", "text": "Total spend was $1,234."},
+                        {"type": "tool_use", "id": "tu-1", "name": "mcp__genmubot__ask_user", "input": {}}
+                    ]
+                }
+            }),
+        ),
+        assistant(12, "t2", "I sent the options."),
+        json!({
+            "id": "q-ads-2",
+            "task_id": "t2",
+            "connector": "question",
+            "status": "pending",
+            "payload_hash": "ads-hash-2",
+            "request": {"method": "ASK", "path": "/", "body": {"questions": [{"question": "What next?", "options": ["A", "B"]}]}}
+        }),
+    ];
+    let claude_rows = dialogue(&claude_entries);
+    let claude_text = serde_json::to_string(&claude_rows).unwrap();
+    assert!(claude_text.contains("Total spend was $1,234."));
+    assert!(!claude_text.contains("I sent the options."));
+}
+
+#[test]
 fn terminal_handoff_question_preserves_command_and_cwd() {
     let action = json!({
         "id": "a-term",

@@ -297,14 +297,14 @@ fn dispatch(a: &App, c: &Connection, room: &str, p: &mut Plan) -> Result<Vec<Str
             }
             continue;
         }
-        let task = queue_turn(a, c, room, &t.bot_id, 0, "", "")?;
+        let task = queue_turn(a, c, room, &t.bot_id, "")?;
         wake.push(t.bot_id.clone());
         p.tasks[i].task_id = task;
         p.tasks[i].status = "running".into();
     }
     if p.report.is_empty() && p.tasks.iter().all(|t| t.status == "completed") {
         if present(&p.commander) {
-            p.report = queue_turn(a, c, room, &p.commander, 0, "", "")?;
+            p.report = queue_turn(a, c, room, &p.commander, "")?;
             // Summarize from the approved handoffs without replaying the planning session.
             c.execute(
                 "UPDATE thread_tasks SET thread_id=?2 WHERE task_id=?1",
@@ -402,6 +402,7 @@ pub async fn coordinate(
         }
         let wake = dispatch(&a, &tx, &room, &mut p)?;
         save(&tx, &room, &p)?;
+        bot_workbench::acknowledge_all(&a, &tx, &room)?;
         tx.commit()?;
         (wake, json!(p))
     };
