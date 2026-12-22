@@ -919,8 +919,8 @@ fn subscription_marks_match_the_choices_and_keep_one_button() {
 fn free_or_own_is_asked_first_and_only_free_installs_opencode() {
     let mut o = Onboarding::fixture("models-choice");
     o.session = Some(7);
-    o.choose_own();
-    assert_eq!(o.own_models, Some(false));
+    o.open_model_page(ModelPage::Subscription);
+    assert_eq!(o.model_page, ModelPage::Subscription);
     assert_eq!(o.picked.as_deref(), Some("codex"));
     assert!(
         o.take_request().is_none(),
@@ -929,8 +929,10 @@ fn free_or_own_is_asked_first_and_only_free_installs_opencode() {
 
     let mut o = Onboarding::fixture("models-choice");
     o.session = Some(7);
-    o.choose_free();
+    o.open_model_page(ModelPage::Free);
     assert_eq!(o.picked.as_deref(), Some("opencode"));
+    assert!(o.take_request().is_none());
+    o.model_action();
     assert!(matches!(
         o.take_request(),
         Some(Request::Call { call: Call::Setup { provider, install: true }, .. })
@@ -954,6 +956,7 @@ fn setup_progress_counts_only_visible_choices_and_accepted_changes() {
     back_to_models(&mut state);
     let o = &mut state.onboarding;
     assert!(o.setup_steps() == [Login, Servers, Models, Look, Bot]);
+    assert_eq!(o.model_page, ModelPage::Choices);
     o.take_request();
     o.reply(Kind::Providers, Ok(json!({"providers": []})));
     o.customize = false;
@@ -980,7 +983,7 @@ fn setup_titles_sit_beside_the_avatar_above_the_counter() {
             ("servers", "选择服务器"),
             ("servers-offline", "选择服务器"),
             ("models-choice", "连接模型"),
-            ("models", "连接模型"),
+            ("models", "使用我的 AI 订阅"),
             ("look", "外观"),
             ("bot", "一起设置你的主 Bot 吧！"),
             ("bot-details", "主 Bot"),
@@ -1162,7 +1165,8 @@ fn successful_setup_requires_only_the_selected_cli_to_be_ready() {
 fn the_free_model_goes_on_by_itself_once_it_is_installed() {
     let mut o = Onboarding::fixture("models-choice");
     o.session = Some(7);
-    o.choose_free();
+    o.open_model_page(ModelPage::Free);
+    o.model_action();
     o.take_request();
     o.job = Some("job-a".into());
     o.reply(
@@ -1199,7 +1203,8 @@ fn the_free_model_goes_on_by_itself_once_it_is_installed() {
     // A failed install, or one still not connected, waits for the owner.
     let mut o = Onboarding::fixture("models-choice");
     o.session = Some(7);
-    o.choose_free();
+    o.open_model_page(ModelPage::Free);
+    o.model_action();
     o.take_request();
     o.job = Some("job-b".into());
     o.reply(
@@ -1270,6 +1275,9 @@ fn model_setup_does_not_offer_the_obsolete_optional_share_flow() {
         ..State::default()
     };
     let mut runtime = state_runtime(state, (1180.0, 860.0));
+    assert!(runtime.find("onboarding-models-free").is_none());
+    assert!(runtime.find("onboarding-models-api").is_none());
+    press(&mut runtime, "onboarding-models-own");
     assert!(runtime.find("onboarding-model-action").is_some());
     assert!(runtime.find("onboarding-share").is_none());
     assert!(runtime.find("onboarding-share-start").is_none());
@@ -2096,6 +2104,122 @@ fn a_known_personal_account_retries_the_directory_before_selecting_a_server() {
 }
 
 #[test]
+fn model_pages_only_offer_the_chosen_connection_and_return_to_one_parent() {
+    for (width, local) in [(320.0, true), (920.0, false)] {
+        let mut onboarding = Onboarding::fixture("models-choice");
+        onboarding.local_only = local;
+        onboarding.session = Some(7);
+        let mut rt = state_runtime(
+            State {
+                fixture: true,
+                onboarding,
+                ..State::default()
+            },
+            (width, 740.0),
+        );
+        press(&mut rt, "onboarding-customize");
+        let choices = [
+            "onboarding-models-free",
+            "onboarding-models-own",
+            "onboarding-models-api",
+        ];
+        for choice in choices {
+            assert!(rt.find("onboarding-customize").is_some());
+            assert!(rt.find("onboarding-skip-models").is_some());
+            assert!(rt.find("onboarding-models-back").is_none());
+            press(&mut rt, choice);
+            assert!(
+                rt.state.onboarding.take_request().is_none(),
+                "opening {choice} must not start setup"
+            );
+            for key in choices.into_iter().chain([
+                "onboarding-customize",
+                "onboarding-skip-models",
+                "onboarding-servers",
+            ]) {
+                assert!(rt.find(key).is_none(), "unexpected {key} in {choice}");
+            }
+            let api = choice == "onboarding-models-api";
+            assert_eq!(
+                rt.find("onboarding-provider-opencode").is_some(),
+                choice == "onboarding-models-free"
+            );
+            for cli in ["codex", "claude", "cursor", "antigravity"] {
+                assert_eq!(
+                    rt.find(&format!("onboarding-provider-{cli}")).is_some(),
+                    choice == "onboarding-models-own"
+                );
+            }
+            assert_eq!(rt.find("onboarding-model-action").is_some(), !api);
+            assert_eq!(rt.find("onboarding-vendor-key").is_some(), api);
+            assert_eq!(rt.find("onboarding-vendor-save").is_some(), api);
+            press(&mut rt, "onboarding-models-back");
+            assert!(rt.state.onboarding.customize);
+            assert!(rt.state.onboarding.take_request().is_none());
+        }
+    }
+}
+
+#[test]
+fn model_entry_points_match_every_combination_of_available_providers() {
+    for mask in 0..8 {
+        let mut onboarding = Onboarding::fixture("models-choice");
+        onboarding
+            .providers
+            .retain(|p| mask & if p["id"] == "opencode" { 1 } else { 2 } != 0);
+        if mask & 4 == 0 {
+            onboarding.presets.clear();
+        }
+        let rt = state_runtime(
+            State {
+                fixture: true,
+                onboarding,
+                ..State::default()
+            },
+            (390.0, 844.0),
+        );
+        for (bit, key) in [
+            (1, "onboarding-models-free"),
+            (2, "onboarding-models-own"),
+            (4, "onboarding-models-api"),
+        ] {
+            assert_eq!(rt.find(key).is_some(), mask & bit != 0, "{mask} {key}");
+        }
+        assert_eq!(rt.find("onboarding-model-refresh").is_some(), mask == 0);
+        assert!(rt.find("onboarding-customize").is_some());
+        assert!(rt.find("onboarding-skip-models").is_some());
+    }
+}
+
+#[test]
+fn a_catalog_change_cannot_move_setup_or_an_unsaved_key_to_another_provider() {
+    let mut o = Onboarding::fixture("models-choice");
+    o.session = Some(7);
+    o.open_model_page(ModelPage::Free);
+    o.setup_finished = true;
+    o.reply(
+        Kind::Providers,
+        Ok(json!({
+            "providers": [{"id":"codex","enabled":true,"installed":true,"signed_in":true}],
+            "presets": [{"id":"first"}, {"id":"second"}]
+        })),
+    );
+    assert_eq!(o.model_page, ModelPage::Choices);
+    assert!(o.picked.is_none() && o.take_request().is_none());
+    o.open_model_page(ModelPage::Api);
+    o.vendor_key = TextEdit::new("synthetic-draft").secure();
+    o.pick_vendor_preset("second".into());
+    assert!(o.vendor_key.text.is_empty());
+    o.vendor_key = TextEdit::new("synthetic-draft").secure();
+    o.reply(Kind::Providers, Ok(json!({"presets":[{"id":"first"}]})));
+    assert!(o.vendor_key.text.is_empty());
+    assert_eq!(o.model_page, ModelPage::Api);
+    o.reply(Kind::Providers, Ok(json!({"presets":[]})));
+    assert_eq!(o.model_page, ModelPage::Choices);
+    assert!(o.take_request().is_none());
+}
+
+#[test]
 fn api_key_card_is_a_peer_and_closes_when_switching_to_a_subscription() {
     for width in [320.0, 920.0] {
         let mut rt = state_runtime(
@@ -2116,7 +2240,7 @@ fn api_key_card_is_a_peer_and_closes_when_switching_to_a_subscription() {
         };
         let free = rect("onboarding-models-free");
         let own = rect("onboarding-models-own");
-        let api = rect("onboarding-vendor-toggle");
+        let api = rect("onboarding-models-api");
         let line = |text: &str| {
             let label = tr(text);
             elements
@@ -2141,7 +2265,7 @@ fn api_key_card_is_a_peer_and_closes_when_switching_to_a_subscription() {
             assert_eq!([api[0], api[2], api[3]], [pair[0], pair[2], pair[3]]);
         }
         assert!(api[1] > own[1] && (api[1] - own[1] - (own[1] - free[1])).abs() < 1.0);
-        press(&mut rt, "onboarding-vendor-toggle");
+        press(&mut rt, "onboarding-models-api");
         assert!(rt.find("onboarding-vendor-key").is_some());
         assert!(rt.state.onboarding.take_request().is_none());
         rt.update(|s, _| {
@@ -2149,9 +2273,10 @@ fn api_key_card_is_a_peer_and_closes_when_switching_to_a_subscription() {
             s.onboarding.vendor_error = Some("sample".into());
         });
         redraw(&mut rt);
+        press(&mut rt, "onboarding-models-back");
         press(&mut rt, "onboarding-models-own");
         assert!(rt.find("onboarding-provider-codex").is_some());
-        assert!(rt.find("onboarding-vendor-drawer").is_none());
+        assert!(rt.find("onboarding-vendor-form").is_none());
         assert!(rt.state.onboarding.vendor_key.text.is_empty());
         assert!(rt.state.onboarding.vendor_error.is_none());
         assert!(rt.state.onboarding.take_request().is_none());
@@ -2159,7 +2284,7 @@ fn api_key_card_is_a_peer_and_closes_when_switching_to_a_subscription() {
 }
 
 #[test]
-fn onboarding_api_key_quick_entry_saves_vendor_and_assigns_primary_bot_without_cli() {
+fn onboarding_api_key_page_saves_vendor_and_assigns_primary_bot_without_cli() {
     let mut flow = Onboarding {
         session: Some(7),
         phase: Phase::Models,
@@ -2167,7 +2292,7 @@ fn onboarding_api_key_quick_entry_saves_vendor_and_assigns_primary_bot_without_c
         account: Some("owner".into()),
         ..Onboarding::default()
     };
-    // Only opencode-console present -> quick API key toggle stays hidden.
+    // Only opencode-console present -> API key entry stays hidden.
     flow.reply(
         Kind::Providers,
         Ok(json!({
@@ -2191,9 +2316,9 @@ fn onboarding_api_key_quick_entry_saves_vendor_and_assigns_primary_bot_without_c
     );
     assert!(rt_hidden.find("onboarding-models-free").is_some());
     assert!(rt_hidden.find("onboarding-models-own").is_some());
-    assert!(rt_hidden.find("onboarding-vendor-toggle").is_none());
+    assert!(rt_hidden.find("onboarding-models-api").is_none());
 
-    // With direct-API presets -> toggle renders and lets user save key & assign bot without CLI.
+    // Direct API presets allow saving a key and assigning the Bot without a CLI.
     let mut flow = rt_hidden.state.onboarding;
     flow.reply(
         Kind::Providers,
@@ -2220,11 +2345,11 @@ fn onboarding_api_key_quick_entry_saves_vendor_and_assigns_primary_bot_without_c
     );
     assert!(rt.find("onboarding-models-free").is_some());
     assert!(rt.find("onboarding-models-own").is_some());
-    assert!(rt.find("onboarding-vendor-toggle").is_some());
-    assert!(rt.find("onboarding-vendor-drawer").is_none());
+    assert!(rt.find("onboarding-models-api").is_some());
+    assert!(rt.find("onboarding-vendor-form").is_none());
 
-    press(&mut rt, "onboarding-vendor-toggle");
-    assert!(rt.find("onboarding-vendor-drawer").is_some());
+    press(&mut rt, "onboarding-models-api");
+    assert!(rt.find("onboarding-vendor-form").is_some());
     assert!(rt.find("onboarding-vendor-preset-deepseek").is_some());
     assert!(rt.find("onboarding-vendor-preset-anthropic").is_some());
     assert!(
@@ -2319,7 +2444,7 @@ fn onboarding_api_key_quick_entry_saves_vendor_and_assigns_primary_bot_without_c
 }
 
 #[test]
-fn onboarding_vendor_drawer_excludes_vertex_guards_empty_models_and_clears_key_on_navigation() {
+fn onboarding_vendor_page_excludes_vertex_guards_empty_models_and_clears_key_on_navigation() {
     let mut flow = Onboarding {
         session: Some(9),
         phase: Phase::Models,
@@ -2367,7 +2492,7 @@ fn onboarding_vendor_drawer_excludes_vertex_guards_empty_models_and_clears_key_o
         },
         (1180.0, 1100.0),
     );
-    press(&mut rt, "onboarding-vendor-toggle");
+    press(&mut rt, "onboarding-models-api");
     assert!(rt.find("onboarding-vendor-preset-deepseek").is_some());
     assert!(rt.find("onboarding-vendor-preset-vertex").is_none());
 
@@ -2432,41 +2557,28 @@ fn onboarding_vendor_drawer_excludes_vertex_guards_empty_models_and_clears_key_o
     ));
     assert!(rt.state.onboarding.vendor_key.text.is_empty());
 
-    // Closing the drawer clears vendor_key and vendor_error.
+    // Returning from the API page clears vendor_key and vendor_error.
     rt.update(|s, _| {
         s.onboarding.busy = false;
-        s.onboarding.vendor_open = true;
         s.onboarding.vendor_key = TextEdit::new("sk-close").secure();
         s.onboarding.vendor_error = Some("API Key 无效".into());
     });
     rt.frame(0.0);
-    press(&mut rt, "onboarding-vendor-toggle");
-    assert!(!rt.state.onboarding.vendor_open);
-    assert!(rt.state.onboarding.vendor_key.text.is_empty());
-    assert!(rt.state.onboarding.vendor_error.is_none());
-
-    // Backing out of own_models clears vendor_key and vendor_error.
-    rt.update(|s, _| {
-        s.onboarding.choose_own();
-        s.onboarding.vendor_open = true;
-        s.onboarding.vendor_key = TextEdit::new("sk-back").secure();
-        s.onboarding.vendor_error = Some("API Key 无效".into());
-    });
-    redraw(&mut rt);
     press(&mut rt, "onboarding-models-back");
-    assert!(rt.state.onboarding.own_models.is_none());
+    assert_eq!(rt.state.onboarding.model_page, ModelPage::Choices);
     assert!(rt.state.onboarding.vendor_key.text.is_empty());
     assert!(rt.state.onboarding.vendor_error.is_none());
 
-    // Advancing via CLI (choose_free / model_action / bot_step) and show_servers clear the key.
+    // Switching pages, advancing via CLI and returning to server selection clear the key.
     let o = &mut rt.state.onboarding;
     o.vendor_key = TextEdit::new("sk-free").secure();
     o.vendor_error = Some("API Key 无效".into());
-    o.choose_free();
+    o.open_model_page(ModelPage::Free);
     assert!(o.vendor_key.text.is_empty() && o.vendor_error.is_none());
     o.take_request();
 
     o.busy = false;
+    o.open_model_page(ModelPage::Subscription);
     o.picked = Some("claude".into());
     o.vendor_key = TextEdit::new("sk-action").secure();
     o.vendor_error = Some("API Key 无效".into());
@@ -2488,7 +2600,7 @@ fn onboarding_vendor_drawer_excludes_vertex_guards_empty_models_and_clears_key_o
 }
 
 #[test]
-fn onboarding_vendor_drawer_connects_keyless_local_models_and_hides_api_key_ui() {
+fn onboarding_vendor_page_connects_keyless_local_models_and_hides_api_key_ui() {
     let mut flow = Onboarding {
         session: Some(11),
         phase: Phase::Models,
@@ -2517,7 +2629,8 @@ fn onboarding_vendor_drawer_connects_keyless_local_models_and_hides_api_key_ui()
         },
         (1180.0, 1100.0),
     );
-    press(&mut rt, "onboarding-vendor-toggle");
+    press(&mut rt, "onboarding-customize");
+    press(&mut rt, "onboarding-models-api");
     assert!(rt.find("onboarding-vendor-key").is_some());
     assert!(rt.find("onboarding-vendor-keys-page").is_some());
 
@@ -2589,7 +2702,7 @@ fn onboarding_vendor_drawer_connects_keyless_local_models_and_hides_api_key_ui()
     );
     assert!(rt.find("onboarding-vendor-error").is_some());
 
-    press(&mut rt, "onboarding-customize");
+    assert!(rt.find("onboarding-customize").is_none());
     // Switching to LM Studio clears vendor_error, hides API Key UI, and connects with empty key.
     press(&mut rt, "onboarding-vendor-preset-lmstudio");
     assert_eq!(
@@ -2764,7 +2877,7 @@ fn completing_first_run_bot_setup_carries_setup_preferences_and_coding_role_enab
         }) if bot == "main-bot"
     ));
 
-    // Cancelling free-model (OpenCode) setup returns to the simple 2-card choice screen.
+    // Cancelling OpenCode setup returns to the initial choices.
     let mut models = Onboarding::desktop();
     models.session = Some(10);
     models.providers = vec![
@@ -2772,10 +2885,12 @@ fn completing_first_run_bot_setup_carries_setup_preferences_and_coding_role_enab
         json!({"id": "codex", "name": "Codex", "installed": false}),
     ];
     models.phase = Phase::Models;
-    models.choose_free();
-    assert_eq!(models.own_models, Some(true));
+    models.open_model_page(ModelPage::Free);
+    models.model_action();
+    models.take_request();
+    assert_eq!(models.model_page, ModelPage::Free);
     models.reply(Kind::Cancel, Ok(json!({"ok": true})));
-    assert_eq!(models.own_models, None);
+    assert_eq!(models.model_page, ModelPage::Choices);
 }
 
 #[test]
@@ -3261,6 +3376,10 @@ mod localization_tests {
             ("models", |s| {
                 s.onboarding = Onboarding::fixture("models");
             }),
+            ("models-free", |s| {
+                s.onboarding = Onboarding::fixture("models-choice");
+                s.onboarding.open_model_page(ModelPage::Free);
+            }),
             ("models-vendor", |s| {
                 s.onboarding = Onboarding::fixture("models");
                 s.onboarding.presets = vec![
@@ -3268,7 +3387,7 @@ mod localization_tests {
                     json!({"id": "anthropic", "name": "Anthropic", "keys_page": "https://console.anthropic.com/settings/keys"}),
                     json!({"id": "deepseek", "name": "DeepSeek", "keys_page": "https://platform.deepseek.com/api_keys"}),
                 ];
-                s.onboarding.vendor_open = true;
+                s.onboarding.open_model_page(ModelPage::Api);
                 s.onboarding.vendor_preset = Some("openai".into());
             }),
             ("look-flow", |s| {
@@ -3306,7 +3425,7 @@ mod localization_tests {
             for lang in langs {
                 genmubot_client_core::i18n::set_language(lang);
                 for &(case_name, setup) in cases {
-                    if viewport_name == "small-phone" && case_name != "models-choice" {
+                    if viewport_name == "small-phone" && !case_name.starts_with("models") {
                         continue;
                     }
                     let mut state = State {
@@ -3327,7 +3446,19 @@ mod localization_tests {
                     rt.frame(0.0);
                     rt.frame(0.0);
                     let elems = rt.elements();
-                    if viewport_name == "small-phone" {
+                    if case_name == "models" {
+                        let k = crate::theme::for_state(&rt.state);
+                        for name in ["Codex", "Claude Code", "Grok Build", "Antigravity"] {
+                            let label = elems.iter().find(|e| e.text.as_deref() == Some(name));
+                            let font = crate::theme::font(&k, 15.0, 600.0);
+                            if label.is_none_or(|e| {
+                                rune::text::measure(name, &[], font, None).0 > e.rect[2] + 0.5
+                            }) {
+                                failures.push(format!("{viewport_name}/{lang}: truncated {name}"));
+                            }
+                        }
+                    }
+                    if viewport_name == "small-phone" && case_name == "models-choice" {
                         let k = crate::theme::for_state(&rt.state);
                         for (full, short) in [
                             (tr("使用免费模型"), tr("免费")),

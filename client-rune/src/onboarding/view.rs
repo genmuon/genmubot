@@ -1,8 +1,8 @@
 use super::protocol::{Call, Request};
 use super::providers;
 use super::state::{
-    BotStage, NAMES, Onboarding, PRIVACY_URL, Phase, TERMS_URL, auth_url, color, connected_cli,
-    random_index, valid_code, valid_email,
+    BotStage, ModelPage, NAMES, Onboarding, PRIVACY_URL, Phase, TERMS_URL, auth_url, color,
+    connected_cli, random_index, valid_code, valid_email,
 };
 use crate::model::State;
 use crate::theme::FocusHalo as _;
@@ -754,7 +754,6 @@ pub(super) fn choice(
 pub(super) struct ChoiceDetail {
     below: Option<String>,
     trailing: Option<(String, El)>,
-    expanded: Option<bool>,
     compact: bool,
 }
 
@@ -779,7 +778,7 @@ fn model_card_width(k: &Kit, o: &Onboarding, compact: bool) -> f32 {
     };
     let title = |name| measure(name, if compact { 14.0 } else { 15.0 }, 600.0);
     let row = |name, hint| title(name) + measure(hint, 12.0, 500.0);
-    let count = o.model_choices(true).count();
+    let count = o.subscriptions().count();
     let (size, gap) = mark_spacing(compact);
     let logos = count as f32 * size + count.saturating_sub(1) as f32 * gap;
     let content = row("使用免费模型", "无需 AI 订阅")
@@ -812,7 +811,7 @@ fn subscription_marks(k: &Kit, o: &Onboarding, compact: bool) -> ChoiceDetail {
     let mut names = Vec::new();
     let (size, gap) = mark_spacing(compact);
     let mut marks = row().gap(gap).center_y().a11y_hidden();
-    for item in o.model_choices(true) {
+    for item in o.subscriptions() {
         let Some(id) = item["id"].as_str() else {
             continue;
         };
@@ -840,7 +839,6 @@ pub(super) fn choice_card(
     let ChoiceDetail {
         below,
         trailing,
-        expanded,
         compact,
     } = detail;
     let label = trailing
@@ -853,12 +851,7 @@ pub(super) fn choice_card(
     let title = crate::theme::font(k, if compact { 14.0 } else { 15.0 }, 600.0);
     let note = crate::theme::font(k, 12.0, 500.0);
     let tile = if compact { 28.0 } else { 36.0 };
-    let arrow = if expanded == Some(true) {
-        &crate::view::icons::CHEVRON_DOWN
-    } else {
-        &crate::view::icons::CHEVRON_RIGHT
-    };
-    let card = crate::theme::Button::new(label)
+    crate::theme::Button::new(label)
         .variant(ButtonVariant::GhostMuted)
         .control_size(ControlSize::Large)
         .disabled(disabled)
@@ -894,7 +887,11 @@ pub(super) fn choice_card(
                         })),
                 )
                 .children(trailing.map(|(_, element)| element))
-                .child(icon(arrow, 16.0).color(muted).a11y_hidden())
+                .child(
+                    icon(&crate::view::icons::CHEVRON_RIGHT, 16.0)
+                        .color(muted)
+                        .a11y_hidden(),
+                )
         })
         .on_press(press)
         .build(k)
@@ -904,44 +901,10 @@ pub(super) fn choice_card(
         .px(if compact { 8.0 } else { 12.0 })
         // A two-line note under the name still clears the edges.
         .py(6.0)
-        .radius(crate::theme::radius::LG);
-    match expanded {
-        Some(open) => card.expanded(open),
-        None => card,
-    }
+        .radius(crate::theme::radius::LG)
 }
 
-/// Connect directly without installing a CLI.
-fn vendor_quick_entry(
-    k: &Kit,
-    o: &Onboarding,
-    busy: bool,
-    compact: bool,
-    short: bool,
-) -> Option<El> {
-    if o.presets.is_empty() {
-        return None;
-    }
-    let toggle = choice_card(
-        k,
-        "onboarding-vendor-toggle",
-        &crate::view::icons::VAULT_KEY,
-        if short {
-            tr("API Key")
-        } else {
-            tr("使用 API Key")
-        },
-        ChoiceDetail {
-            expanded: Some(o.vendor_open),
-            ..model_hint(k, tr("无需安装 CLI"), compact)
-        },
-        busy,
-        |s| s.onboarding.toggle_vendor_entry(),
-    );
-    let mut section = col().w_full().gap(10.0).child(toggle);
-    if !o.vendor_open {
-        return Some(section);
-    }
+fn vendor_form(k: &Kit, o: &Onboarding, busy: bool) -> El {
     let active_id = o
         .selected_preset()
         .and_then(|preset| preset["id"].as_str())
@@ -1016,15 +979,10 @@ fn vendor_quick_entry(
             })
         })
         .map(str::to_owned);
-    let mut drawer = col()
-        .key("onboarding-vendor-drawer")
+    let mut form = col()
+        .key("onboarding-vendor-form")
         .w_full()
-        .gap(4.5)
-        .px(12.0)
-        .py(12.0)
-        .radius(crate::theme::radius::LG)
-        .fill(k.c.text_base.alpha(0.03))
-        .border(1.0, k.c.text_base.alpha(0.08))
+        .gap(12.0)
         .child(chips);
     if key_optional {
         let guidance = match active_id {
@@ -1037,7 +995,7 @@ fn vendor_quick_entry(
             _ => "",
         };
         if !guidance.is_empty() {
-            drawer = drawer.child(
+            form = form.child(
                 text(tr(guidance))
                     .key("onboarding-vendor-local-guidance")
                     .font(crate::theme::font(k, 13.0, 400.0))
@@ -1046,7 +1004,7 @@ fn vendor_quick_entry(
             );
         }
     } else {
-        drawer = drawer.child(crate::theme::hairline(k)).child(input_with(
+        form = form.child(input_with(
             k,
             "onboarding-vendor-key",
             &tr("粘贴 API Key"),
@@ -1057,7 +1015,7 @@ fn vendor_quick_entry(
         ));
     }
     if let Some(error) = &o.vendor_error {
-        drawer = drawer.child(
+        form = form.child(
             text(genmubot_client_core::i18n::t_server(error))
                 .key("onboarding-vendor-error")
                 .font(crate::theme::font(k, 13.0, 400.0))
@@ -1066,7 +1024,7 @@ fn vendor_quick_entry(
         );
     }
     if let Some(url) = keys_page {
-        drawer = drawer.child(row().w_full().child(external(
+        form = form.child(row().w_full().child(external(
             k,
             "onboarding-vendor-keys-page",
             &tr("获取 API Key"),
@@ -1078,22 +1036,21 @@ fn vendor_quick_entry(
     } else {
         tr("保存并开始使用")
     };
-    drawer = drawer.child(crate::theme::hairline(k)).child(primary(
+    form.child(primary(
         k,
         "onboarding-vendor-save",
         &save_caption,
         !ready,
         |s| s.onboarding.submit_vendor_key(),
-    ));
-    section = section.child(drawer);
-    Some(section)
+    ))
 }
 
 /// Choose the CLI for the main Bot.
-pub(super) fn model_row(
+fn model_row(
     k: &Kit,
     item: &Value,
     platform: &str,
+    width: f32,
     selected: bool,
     busy: bool,
 ) -> Option<El> {
@@ -1111,13 +1068,51 @@ pub(super) fn model_row(
         tr("已连接")
     };
     let connected = connected_cli(item);
-    let row = crate::view::list_row::pressable(k, selected)
+    let title_font = crate::theme::font(k, 15.0, 600.0);
+    let status_font = crate::theme::font(k, 12.0, 500.0);
+    // Reserve room for the check even on unselected CLIs so selection never moves a row.
+    let fixed = 2.0 * 12.0 + 32.0 + 2.0 * 12.0 + if id == "opencode" { 0.0 } else { 28.0 };
+    let stack = fixed
+        + rune::text::measure(&name, &[], title_font, None).0
+        + rune::text::measure(&state, &[], status_font, None).0
+        > width;
+    let title = text(name.clone())
+        .font(title_font)
+        .color(k.c.text_base)
+        .min_w(0.0)
+        .wrap_anywhere();
+    let status = text(state).font(status_font).color(if connected {
+        k.c.success.fg
+    } else {
+        k.c.text_muted
+    });
+    let labels = if stack {
+        col().gap(2.0).child(title).child(status)
+    } else {
+        row()
+            .gap(12.0)
+            .center_y()
+            .child(title.grow(1.0))
+            .child(status)
+    };
+    let row = if id == "opencode" {
+        row().w_full().center_y()
+    } else {
+        let pick = id.clone();
+        crate::view::list_row::pressable(k, selected)
+            .role("radio")
+            .label(&name)
+            .checked(selected)
+            .focusable(!busy)
+            .disabled(busy)
+            .on_press(move |s: &mut State| {
+                if !s.onboarding.busy {
+                    s.onboarding.picked = Some(pick.clone());
+                }
+            })
+    };
+    let row = row
         .key(format!("onboarding-provider-{id}"))
-        .role("radio")
-        .label(&name)
-        .checked(selected)
-        .focusable(!busy)
-        .disabled(busy)
         .min_h(52.0)
         .px(12.0)
         .gap(12.0)
@@ -1129,30 +1124,11 @@ pub(super) fn model_row(
                 .child(crate::view::panels::provider_mark(&id, k))
                 .a11y_hidden(),
         )
-        .child(
-            text(name)
-                .font(crate::theme::font(k, 15.0, 600.0))
-                .color(k.c.text_base)
-                .grow(1.0)
-                .min_w(0.0)
-                .max_lines(1)
-                .truncate(),
-        )
-        .child(
-            text(state)
-                .font(crate::theme::font(k, 12.0, 500.0))
-                .color(if connected {
-                    k.c.success.fg
-                } else {
-                    k.c.text_muted
-                }),
-        )
-        .children(selected.then(|| icon(&crate::view::icons::CHECK, 16.0).color(k.c.text_accent)))
-        .on_press(move |s: &mut State| {
-            if !s.onboarding.busy {
-                s.onboarding.picked = Some(id.clone());
-            }
-        });
+        .child(labels.grow(1.0).min_w(0.0))
+        .children(
+            (selected && id != "opencode")
+                .then(|| icon(&crate::view::icons::CHECK, 16.0).color(k.c.text_accent)),
+        );
     Some(row)
 }
 
@@ -1302,6 +1278,7 @@ pub(super) fn back_to_models(s: &mut State) {
     if !o.busy {
         o.look.cancel_edit();
         o.phase = Phase::Models;
+        o.open_model_page(ModelPage::Choices);
         o.skipped_models = false;
         o.call(Call::Providers);
     }
@@ -1409,20 +1386,28 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32
         Phase::Team => tr("团队登录"),
         Phase::Servers if o.workbenches() => tr("工作台"),
         Phase::Servers => tr("选择服务器"),
-        Phase::Models => tr("连接模型"),
+        Phase::Models => match o.model_page {
+            ModelPage::Choices => tr("连接模型"),
+            ModelPage::Free => tr("使用免费模型"),
+            ModelPage::Subscription => tr("使用我的 AI 订阅"),
+            ModelPage::Api => tr("使用 API Key"),
+        },
         Phase::Look => tr("外观"),
         Phase::Bot => tr("设置你的主 Bot"),
         Phase::Inactive => String::new(),
     };
-    let model_width = if o.phase == Phase::Models {
+    let model_width = if o.phase == Phase::Models && o.model_page == ModelPage::Choices {
         model_card_width(k, o, false)
     } else {
         0.0
     };
-    let compact_models = model_width > window_width - 2.0 * CARD_MARGIN;
+    let compact_models =
+        o.phase == Phase::Models && model_width.max(400.0) > window_width - 2.0 * CARD_MARGIN;
     let margin = if compact_models { 8.0 } else { CARD_MARGIN };
     let available = window_width - 2.0 * margin;
-    let short_models = compact_models && model_card_width(k, o, true) > available;
+    let short_models = compact_models
+        && o.model_page == ModelPage::Choices
+        && model_card_width(k, o, true) > available;
     let standard_width = (window_width * 0.34).clamp(400.0, 460.0).max(model_width);
     let look_width = (window_width * 0.44).clamp(440.0, 540.0);
     // Leave space for the swatches even on a narrow phone.
@@ -1514,13 +1499,14 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32
             )
         }
     };
-    let customize = || {
-        Checkbox::new(o.customize)
-            .label(tr("自定义外观和主 Bot"))
-            .disabled(busy)
-            .on_toggle(|s: &mut State| s.onboarding.customize = !s.onboarding.customize)
-            .build(k)
-            .key("onboarding-customize")
+    let model_back = || {
+        actions([button(
+            k,
+            "onboarding-models-back",
+            &tr("返回"),
+            busy,
+            |s| s.onboarding.open_model_page(ModelPage::Choices),
+        )])
     };
     match o.phase {
         Phase::Starting => {
@@ -2007,7 +1993,7 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32
                 },
             )]));
         }
-        Phase::Models if o.own_models.is_none() && o.offers_free() => {
+        Phase::Models if o.model_page == ModelPage::Choices => {
             let mut footer = vec![back()];
             if !o.local_only {
                 footer.push(button(
@@ -2018,8 +2004,8 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32
                     |s| s.onboarding.skip_models(),
                 ));
             }
-            card = card
-                .child(choice_card(
+            if o.offers_free() {
+                card = card.child(choice_card(
                     k,
                     "onboarding-models-free",
                     &crate::view::icons::GIFT,
@@ -2030,9 +2016,11 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32
                     },
                     model_hint(k, tr("无需 AI 订阅"), compact_models),
                     busy,
-                    |s| s.onboarding.choose_free(),
-                ))
-                .child(choice_card(
+                    |s| s.onboarding.open_model_page(ModelPage::Free),
+                ));
+            }
+            if o.subscriptions().next().is_some() {
+                card = card.child(choice_card(
                     k,
                     "onboarding-models-own",
                     &crate::view::icons::CARD,
@@ -2043,25 +2031,72 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32
                     },
                     subscription_marks(k, o, compact_models),
                     busy,
-                    |s| s.onboarding.choose_own(),
-                ))
-                .children(vendor_quick_entry(k, o, busy, compact_models, short_models))
-                .child(customize())
+                    |s| s.onboarding.open_model_page(ModelPage::Subscription),
+                ));
+            }
+            if !o.presets.is_empty() {
+                card = card.child(choice_card(
+                    k,
+                    "onboarding-models-api",
+                    &crate::view::icons::VAULT_KEY,
+                    if short_models {
+                        tr("API Key")
+                    } else {
+                        tr("使用 API Key")
+                    },
+                    model_hint(k, tr("无需安装 CLI"), compact_models),
+                    busy,
+                    |s| s.onboarding.open_model_page(ModelPage::Api),
+                ));
+            }
+            if o.providers.is_empty() && o.presets.is_empty() && !busy {
+                card = card.child(primary(
+                    k,
+                    "onboarding-model-refresh",
+                    &tr("重新检查"),
+                    false,
+                    |s| s.onboarding.call(Call::Providers),
+                ));
+            }
+            card = card
+                .child(
+                    Checkbox::new(o.customize)
+                        .label(tr("自定义外观和主 Bot"))
+                        .disabled(busy)
+                        .on_toggle(|s: &mut State| s.onboarding.customize = !s.onboarding.customize)
+                        .build(k)
+                        .key("onboarding-customize"),
+                )
                 .child(actions(footer));
         }
+        Phase::Models if o.model_page == ModelPage::Api => {
+            card = card.child(vendor_form(k, o, busy)).child(model_back());
+        }
         Phase::Models => {
-            let mut rows = Vec::new();
-            // Chosen to use their own subscription, the owner is not shown the free one.
-            let own = o.own_models == Some(false);
-            for item in o.model_choices(own) {
-                let selected = item["id"].as_str() == o.picked.as_deref();
-                rows.extend(model_row(k, item, &o.platform, selected, busy));
+            if o.model_page == ModelPage::Subscription {
+                let rows = o
+                    .subscriptions()
+                    .filter_map(|item| {
+                        let selected = item["id"].as_str() == o.picked.as_deref();
+                        model_row(k, item, &o.platform, inner(standard_width), selected, busy)
+                    })
+                    .collect();
+                card = card.child(
+                    crate::view::divided(k, rows)
+                        .gap(0.5)
+                        .role("radiogroup")
+                        .label(tr("模型")),
+                );
+            } else if let Some(free) = o.selected_cli() {
+                card = card.children(model_row(
+                    k,
+                    free,
+                    &o.platform,
+                    inner(standard_width),
+                    false,
+                    busy,
+                ));
             }
-            let form = crate::view::divided(k, rows)
-                .gap(0.5)
-                .role("radiogroup")
-                .label(tr("模型"));
-            card = card.child(form).child(customize());
             if let Some(provider) = o.selected_cli() {
                 let installed = provider["installed"] == true;
                 let connected = connected_cli(provider);
@@ -2080,36 +2115,8 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32
                 card = card.child(primary(k, "onboarding-model-action", &action, busy, |s| {
                     s.onboarding.model_action()
                 }));
-            } else {
-                card = card.child(primary(
-                    k,
-                    "onboarding-model-refresh",
-                    &tr("重新检查"),
-                    busy,
-                    |s| s.onboarding.call(Call::Providers),
-                ));
             }
-            card = card.children(vendor_quick_entry(k, o, busy, compact_models, short_models));
-            // Back to free or own, where that was asked.
-            let first = if o.offers_free() {
-                button(k, "onboarding-models-back", &tr("返回"), busy, |s| {
-                    s.onboarding.own_models = None;
-                    s.onboarding.close_vendor_entry();
-                })
-            } else {
-                back()
-            };
-            let mut footer = vec![first];
-            if !o.local_only {
-                footer.push(button(
-                    k,
-                    "onboarding-skip-models",
-                    &tr("稍后配置"),
-                    busy,
-                    |s| s.onboarding.skip_models(),
-                ));
-            }
-            card = card.child(actions(footer));
+            card = card.child(model_back());
         }
         Phase::Look => {
             let compact_width = (window_width < 560.0).then(|| inner(look_width));

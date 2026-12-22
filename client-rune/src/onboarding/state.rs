@@ -24,6 +24,15 @@ pub(super) enum Phase {
     Bot,
 }
 
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ModelPage {
+    #[default]
+    Choices,
+    Free,
+    Subscription,
+    Api,
+}
+
 /// The Main Bot step plays as three shots: a greeting, the look, then the details.
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 pub(super) enum BotStage {
@@ -106,21 +115,14 @@ pub struct Onboarding {
     pub(super) providers: Vec<Value>,
     /// Direct-API vendor presets from `/providers`, excluding `opencode-console` and `vertex`.
     pub(super) presets: Vec<Value>,
-    /// The CLI choice survives a separate API key setup attempt.
+    pub(super) model_page: ModelPage,
     pub(super) picked: Option<String>,
-    /// Free models (OpenCode) or the owner's own AI subscription; `None` until chosen.
-    pub(super) own_models: Option<bool>,
     /// The model being installed or signed in, or set on the main Bot.
     pub(super) provider: Option<String>,
     /// The API-key vendor being assigned to the main Bot, when bypassing CLI login.
     pub(super) vendor: Option<String>,
-    /// Whether the quick API Key entry drawer is expanded on the models step.
-    pub(super) vendor_open: bool,
-    /// Selected direct-API preset id in the quick API Key drawer.
     pub(super) vendor_preset: Option<String>,
-    /// Secret API Key input in the quick API Key drawer.
     pub(super) vendor_key: TextEdit,
-    /// Inline error shown directly under the quick API Key input.
     pub(super) vendor_error: Option<String>,
     pub(super) job: Option<String>,
     pub(super) job_status: Value,
@@ -271,8 +273,11 @@ impl Onboarding {
             .collect();
         o.picked = Some("codex".into());
         o.provider = Some("codex".into());
-        o.own_models = (step != "models-choice").then_some(false);
+        if step == "models" {
+            o.model_page = ModelPage::Subscription;
+        }
         if step == "models-choice" {
+            o.picked = None;
             o.presets = crate::fixtures::providers().list("presets").to_vec();
         }
         if step == "verify" {
@@ -505,7 +510,7 @@ impl Onboarding {
     pub(super) fn show_servers_page(&mut self) {
         self.phase = Phase::Servers;
         self.showed_servers = true;
-        self.close_vendor_entry();
+        self.clear_vendor_draft();
     }
 
     pub(super) fn show_servers_after_team_failure(&mut self) {
@@ -864,14 +869,14 @@ impl Onboarding {
         self.providers.iter().find(|item| item["id"] == id)
     }
 
-    pub(super) fn model_choices(&self, subscriptions_only: bool) -> impl Iterator<Item = &Value> {
+    pub(super) fn subscriptions(&self) -> impl Iterator<Item = &Value> {
         self.providers
             .iter()
-            .filter(move |item| !subscriptions_only || item["id"] != "opencode")
+            .filter(|item| item["id"] != "opencode")
     }
 
     fn suggested_subscription(&self) -> Option<String> {
-        self.model_choices(true)
+        self.subscriptions()
             .min_by_key(|item| (!connected_cli(item), item["id"] != self.main["provider"]))
             .and_then(|item| item["id"].as_str().map(str::to_owned))
     }
@@ -881,17 +886,16 @@ impl Onboarding {
         self.providers.iter().any(|item| item["id"] == "opencode")
     }
 
-    pub(super) fn choose_free(&mut self) {
-        self.close_vendor_entry();
-        self.own_models = Some(true);
-        self.picked = Some("opencode".into());
-        self.model_action();
-    }
-
-    pub(super) fn choose_own(&mut self) {
-        self.close_vendor_entry();
-        self.own_models = Some(false);
-        self.picked = self.suggested_subscription();
+    /// Navigation never starts an installation or submits a key.
+    pub(super) fn open_model_page(&mut self, page: ModelPage) {
+        self.clear_vendor_draft();
+        self.error = None;
+        self.model_page = page;
+        self.picked = match page {
+            ModelPage::Free => Some("opencode".into()),
+            ModelPage::Subscription => self.suggested_subscription(),
+            ModelPage::Choices | ModelPage::Api => None,
+        };
     }
 
     pub(super) fn model_action(&mut self) {
@@ -906,7 +910,7 @@ impl Onboarding {
         let model = (self.platform == "windows" && provider == "opencode")
             .then(|| item["models"][0]["id"].as_str().map(str::to_owned))
             .flatten();
-        self.close_vendor_entry();
+        self.clear_vendor_draft();
         self.provider = Some(provider.clone());
         self.vendor = None;
         if connected {
@@ -937,36 +941,19 @@ impl Onboarding {
             .or_else(|| self.presets.first())
     }
 
-    pub(super) fn close_vendor_entry(&mut self) {
-        self.vendor_open = false;
-        self.clear_vendor_draft();
-    }
-
     fn clear_vendor_draft(&mut self) {
         self.vendor_key = TextEdit::default().secure();
         self.vendor_error = None;
     }
 
-    pub(super) fn toggle_vendor_entry(&mut self) {
-        self.vendor_open = !self.vendor_open;
-        if self.vendor_open {
-            if self.selected_preset().is_some() && self.vendor_preset.is_none() {
-                self.vendor_preset = self
-                    .presets
-                    .first()
-                    .and_then(|preset| preset["id"].as_str().map(str::to_owned));
-            }
-            let current = self.vendor_key.text.clone();
-            self.vendor_key = TextEdit::new(current).secure();
-            self.vendor_error = None;
-        } else {
-            self.clear_vendor_draft();
-        }
-    }
-
     pub(super) fn pick_vendor_preset(&mut self, id: String) {
-        self.vendor_preset = Some(id);
-        self.vendor_error = None;
+        if self
+            .selected_preset()
+            .is_none_or(|preset| preset["id"] != id)
+        {
+            self.clear_vendor_draft();
+            self.vendor_preset = Some(id);
+        }
     }
 
     pub(super) fn submit_vendor_key(&mut self) {
@@ -1047,7 +1034,7 @@ impl Onboarding {
             self.bot_step();
             self.stage = BotStage::Details;
         } else {
-            self.close_vendor_entry();
+            self.clear_vendor_draft();
             self.finish_new_setup();
         }
     }
@@ -1090,7 +1077,7 @@ impl Onboarding {
             self.bot_step();
             self.stage = BotStage::Details;
         } else {
-            self.close_vendor_entry();
+            self.clear_vendor_draft();
             self.finish_new_setup();
         }
     }
@@ -1098,14 +1085,14 @@ impl Onboarding {
     pub(super) fn look_step(&mut self) {
         self.phase = Phase::Look;
         self.customize = true;
-        self.close_vendor_entry();
+        self.clear_vendor_draft();
         self.code_recipient = None;
         self.error = None;
     }
 
     pub(super) fn bot_step(&mut self) {
         self.phase = Phase::Bot;
-        self.close_vendor_entry();
+        self.clear_vendor_draft();
         self.code_recipient = None;
         self.look = crate::view::bot_avatar::Look::from_bot(&self.main);
         self.bot_name = TextEdit::new(self.main["name"].as_str().unwrap_or("Genmubot"));
@@ -1461,11 +1448,9 @@ impl Onboarding {
                 self.customize = false;
                 self.provider = None;
                 self.vendor = None;
-                self.own_models = None;
-                self.picked = None;
+                self.open_model_page(ModelPage::Choices);
                 self.providers.clear();
                 self.presets.clear();
-                self.close_vendor_entry();
                 self.vendor_preset = None;
                 self.job = None;
                 self.allow_full = false;
@@ -1479,8 +1464,7 @@ impl Onboarding {
                 let first = self.account.is_some()
                     && self.providers.is_empty()
                     && self.picked.is_none()
-                    && self.own_models.is_none()
-                    && !self.vendor_open
+                    && self.model_page == ModelPage::Choices
                     && self.main["vendor"].is_null();
                 self.providers = value
                     .list("providers")
@@ -1503,6 +1487,7 @@ impl Onboarding {
                     .as_deref()
                     .is_some_and(|id| self.presets.iter().any(|item| item["id"] == id))
                 {
+                    self.clear_vendor_draft();
                     self.vendor_preset = self
                         .presets
                         .first()
@@ -1527,10 +1512,21 @@ impl Onboarding {
                     return;
                 }
                 let finished = std::mem::take(&mut self.setup_finished);
-                match self.selected_cli() {
-                    Some(item) if finished && connected_cli(item) => self.model_action(),
-                    None => self.picked = self.suggested_subscription(),
-                    _ => {}
+                // A refresh must never redirect a pending CLI setup to a different provider.
+                if finished && self.selected_cli().is_some_and(connected_cli) {
+                    self.model_action();
+                    return;
+                }
+                if self.model_page == ModelPage::Subscription && self.selected_cli().is_none() {
+                    self.picked = self.suggested_subscription();
+                }
+                let available = match self.model_page {
+                    ModelPage::Choices => true,
+                    ModelPage::Api => !self.presets.is_empty(),
+                    ModelPage::Free | ModelPage::Subscription => self.selected_cli().is_some(),
+                };
+                if !available {
+                    self.open_model_page(ModelPage::Choices);
                 }
             }
             Kind::SaveVendor => {
@@ -1643,8 +1639,8 @@ impl Onboarding {
                 self.cli_submission = None;
                 self.poll_at = None;
                 // Cancelling free setup returns to the initial model choice.
-                if self.own_models == Some(true) && self.offers_free() {
-                    self.own_models = None;
+                if self.model_page == ModelPage::Free {
+                    self.open_model_page(ModelPage::Choices);
                 }
                 self.call(Call::Providers);
             }
