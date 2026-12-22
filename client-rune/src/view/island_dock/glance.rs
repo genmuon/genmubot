@@ -206,6 +206,11 @@ pub(in crate::view) fn shown(s: &State) -> bool {
     s.island_dock.glance.stack.is_some() || current(s).is_some()
 }
 
+/// Something is open that closes when the pointer leaves it.
+pub(super) fn passing(s: &State) -> bool {
+    !s.island_dock.glance.held && shown(s)
+}
+
 pub(in crate::view) fn kinds(s: &State) -> Vec<&'static str> {
     let mut kinds = current(s)
         .into_iter()
@@ -500,14 +505,20 @@ pub(super) fn enter(s: &mut State, id: &str, held: bool) {
     warm(s, id);
 }
 
+/// The pointer left the rail or the open card. On the rail it may be on its way
+/// into the card, so there only a rest on another key closes it.
 pub(super) fn leave(s: &mut State, tx: &rune::Tx) {
-    let g = &s.island_dock.glance;
-    if !g.held
-        && shown(s)
+    if passing(s)
         && !tx.is_hovered("widget-glance")
-        && !anchor_key(s).is_some_and(|k| tx.is_hovered(&k))
+        && !tx.is_hovered("island-shelf")
         && s.chat_carry.is_none()
     {
+        s.island_dock.glance.dismiss();
+    }
+}
+
+pub(super) fn rest(s: &mut State, key: &str) {
+    if passing(s) && anchor_key(s).as_deref() != Some(key) {
         s.island_dock.glance.dismiss();
     }
 }

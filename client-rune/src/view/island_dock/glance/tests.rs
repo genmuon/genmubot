@@ -434,6 +434,48 @@ fn hovering_a_stacked_bookmark_opens_and_dismisses_the_chooser_unless_clicked() 
 }
 
 #[test]
+fn a_straight_move_into_an_open_list_may_brush_the_next_bookmark() {
+    let mut rt = screen(fixtures::shelf, 1180., 780.);
+    rt.update(|s, _| stack_mail(s, &[Filter::Unread, Filter::Read, Filter::Starred]));
+    settle(&mut rt);
+    rest_on(&mut rt, INBOX);
+    let last = group_ids(&rt.state, "mail").pop().unwrap();
+    let (x, y) = rt.find(INBOX).unwrap();
+    let (to_x, to_y) = rt.find(&format!("glance-member-{last}")).unwrap();
+    let [left, top, width, height] = rect(&rt, PULLS);
+    // 150 points a second.
+    let steps = ((to_x - x).hypot(to_y - y) / 2.5).ceil();
+    let mut brushed = Duration::ZERO;
+    for step in 1..=steps as usize {
+        let part = step as f32 / steps;
+        let (px, py) = (x + (to_x - x) * part, y + (to_y - y) * part);
+        if (left..left + width).contains(&px) && (top..top + height).contains(&py) {
+            brushed += Duration::from_secs_f32(1. / 60.);
+        }
+        rt.pointer_move(px, py);
+        advance(&mut rt, 1);
+        assert!(shown(&rt.state), "{px} {py}");
+    }
+    assert!(brushed > TAB_DWELL, "{brushed:?}");
+    advance(&mut rt, 30);
+    assert_eq!(rt.state.island_dock.glance.stack.as_deref(), Some("mail"));
+
+    // Resting on the next bookmark switches to it.
+    rest_on(&mut rt, INBOX);
+    rt.pointer_move(left + 12., top + height / 2.);
+    advance(&mut rt, 24);
+    assert!(!shown(&rt.state));
+    assert_eq!(rt.state.island_dock.flyout.as_deref(), Some(PULLS));
+    advance(&mut rt, 30);
+    assert_eq!(current(&rt.state), Some(GH));
+
+    // A pointer that goes to the conversation closes it without that patience.
+    rt.pointer_move(940., 420.);
+    advance(&mut rt, 10);
+    assert!(!shown(&rt.state));
+}
+
+#[test]
 fn a_keyboard_user_can_expand_from_the_preview_title() {
     let mut rt = screen(fixtures::shelf_glance, 1180., 780.);
     rt.set_full_keyboard_access(true);

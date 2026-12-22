@@ -36,6 +36,8 @@ const STEP: f32 = 32.0;
 const COLUMN: f32 = RAIL / 2.0;
 pub(crate) const TAB_DWELL: Duration = Duration::from_millis(135);
 pub(crate) const PREVIEW_DWELL: Duration = Duration::from_millis(600);
+/// A straight way from a bookmark into its open list brushes the next ones.
+const PASS_DWELL: Duration = Duration::from_millis(300);
 const LABEL_PAD: f32 = 10.0;
 // Leave room for the longest built-in title at 18 pt text and 80% interface size.
 pub(super) const MAX_LABEL: f32 = 216.0;
@@ -1942,6 +1944,11 @@ pub(super) fn rail_key(
         );
     let hover = key.to_owned();
     let focus = key.to_owned();
+    let dwell = if glance::passing(s) {
+        PASS_DWELL
+    } else {
+        TAB_DWELL
+    };
     let button = row()
         .key(key.to_owned())
         .role("button")
@@ -1949,15 +1956,13 @@ pub(super) fn rail_key(
         .help_when_descendant_truncated("face/caption/title", name, None)
         .hover_group()
         // Match leave and enter so adjacent tabs can hand off the same glass.
-        .hover_delays(TAB_DWELL, TAB_DWELL)
+        .hover_delays(dwell, TAB_DWELL)
         .on_hover_change(move |s: &mut State, inside, tx| {
             if inside {
+                glance::rest(s, &hover);
                 s.island_dock.flyout = Some(hover.clone());
             } else if s.island_dock.flyout.as_ref() == Some(&hover) {
                 s.island_dock.flyout = None;
-            }
-            if !inside {
-                glance::leave(s, tx);
             }
             tx.animated();
         })
@@ -2436,6 +2441,15 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
         .label(tr("挂件"))
         .size(RAIL, h)
         .frame_motion(glance::FLOW)
+        .hover_delays(Duration::ZERO, TAB_DWELL)
+        .on_hover_change(|s: &mut State, inside, tx| {
+            if inside {
+                tx.live_only();
+            } else {
+                glance::leave(s, tx);
+                tx.animated();
+            }
+        })
         .child(glass)
         .child(list)
         .children(footer)
