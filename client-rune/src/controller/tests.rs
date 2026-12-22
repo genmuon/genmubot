@@ -191,6 +191,8 @@ fn queue_edits_survive_an_in_flight_claim_without_overwriting_an_unrelated_draft
     let mut body = body;
     body["entries"][0]["content"] = "my revised message".into();
     rt.state.queue_editor = Some(edit());
+    rt.state.queue_editor.as_mut().unwrap().text.focused = true;
+    rt.state.composer.focused = false;
     apply_fixture_chat(
         &mut rt.state,
         0,
@@ -199,7 +201,7 @@ fn queue_edits_survive_an_in_flight_claim_without_overwriting_an_unrelated_draft
         body,
         &mut Tx::default(),
     );
-    assert!(rt.state.queue_editor.is_none());
+    assert!(rt.state.queue_editor.is_none() && rt.state.composer.focused);
 }
 
 #[test]

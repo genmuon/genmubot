@@ -946,6 +946,64 @@ fn an_action_on_a_message_leaves_the_keyboard_in_the_message_box() {
     }
 }
 
+/// These keys go away once they are pressed. The focus does not pass to what is left beside them,
+/// such as the next starter or Withdraw, for the next space to press.
+#[test]
+fn a_key_that_goes_away_leaves_the_next_space_nothing_to_press() {
+    for size in [(1180.0, 800.0), (390.0, 844.0)] {
+        for steps in [
+            vec!["empty-starter-0"],
+            vec!["edit-p"],
+            vec!["edit-p", "edit-cancel-p"],
+            vec!["queue-edit-later", "queue-edit-dismiss"],
+            vec!["queue-edit-later", "queued-input"],
+        ] {
+            let queue = steps[0] == "queue-edit-later";
+            let mut rt = open_rt(size, |s| {
+                s.messages.clear();
+                if steps[0] == "edit-p" {
+                    let action = json!({"id":"p","bot_id":"alpha","connector":"github",
+                        "payload_hash":"p","status":"pending","request":{"method":"POST",
+                        "path":"/repos/o/r/pulls","body":{"title":"Fix","draft":false}}});
+                    s.messages = vec![json!({"id":1,"role":"approval","text":"","action":action})];
+                }
+                if queue {
+                    s.queued_messages = Some(vec![crate::model::QueuedMessage {
+                        task: "later".into(),
+                        text: "later".into(),
+                        held: false,
+                        follow_up: None,
+                        has_attachments: false,
+                        receiving: false,
+                    }]);
+                }
+            });
+            let press = |rt: &mut Runtime<State>| {
+                for key in &steps {
+                    rt.tap_key(key);
+                }
+                if steps[1..] == ["queued-input"] {
+                    key_press(rt, Key::Escape);
+                    settle_rt(rt);
+                }
+            };
+            press(&mut rt);
+            assert_eq!(focused(&rt).is_some(), queue, "{steps:?} {size:?}");
+            if steps == ["edit-p"] {
+                rt.tap_key("edit-cancel-p");
+            }
+            rt.upd(|s| s.quick_actions.clear());
+            rt.tap_key(MESSAGE_BOX);
+            type_on(&mut rt, "one ");
+            press(&mut rt);
+            let asked = rt.state.actions.len();
+            type_on(&mut rt, "two ");
+            assert_eq!(rt.state.composer.text, "one two ", "{steps:?} {size:?}");
+            assert_eq!(rt.state.actions.len(), asked, "{steps:?} {size:?}");
+        }
+    }
+}
+
 #[test]
 fn a_menu_opened_while_typing_takes_the_keys_and_then_gives_the_keyboard_back() {
     for (size, opener, rows) in [

@@ -5330,7 +5330,7 @@ pub(crate) fn apply_prepared_chat(
             }
         }
     }) {
-        state.queue_editor = None;
+        crate::view::conversation::close_queue_editor(state);
     }
     // Compare messages from the tail so streaming updates detect the modified last message
     // in O(1) instead of deep-comparing hundreds of settled historical messages first.

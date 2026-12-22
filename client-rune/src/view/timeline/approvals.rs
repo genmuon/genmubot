@@ -1,4 +1,5 @@
 //! Approval details from the redacted chat projection.
+use super::super::{icon_key::keeps_typing, quota::PHONE};
 use super::*;
 use crate::mail_operations::{Folder, Mailbox, Scope, role_name};
 use genmubot_client_core::i18n::{t, t_server};
@@ -1102,7 +1103,7 @@ pub(super) fn buttons(
     } else if can_edit(s, action) {
         // Every other write changes in place on the card, then runs as changed.
         let (start, action) = (editing_key(id), action.clone());
-        choices.push(
+        choices.push(keeps_typing(
             crate::theme::Button::new(tr("修改"))
                 .variant(ButtonVariant::Neutral)
                 .disabled(disabled)
@@ -1116,7 +1117,8 @@ pub(super) fn buttons(
                 })
                 .build_wrapped(k)
                 .key(format!("edit-{id}")),
-        );
+            PHONE,
+        ));
     }
     let custom_card = s.hooks.decorators().approval_card(action);
     choices.push(decision(
@@ -1167,12 +1169,15 @@ fn edit_buttons(
     let ready = changes(s, action, id).is_some();
     let action = action.clone();
     vec![
-        crate::theme::Button::new(tr("取消"))
-            .variant(ButtonVariant::Ghost)
-            .disabled(disabled)
-            .on_press(cancel)
-            .build_wrapped(k)
-            .key(format!("edit-cancel-{id}")),
+        keeps_typing(
+            crate::theme::Button::new(tr("取消"))
+                .variant(ButtonVariant::Ghost)
+                .disabled(disabled)
+                .on_press(cancel)
+                .build_wrapped(k)
+                .key(format!("edit-cancel-{id}")),
+            PHONE,
+        ),
         crate::theme::Button::new(tr("保存并批准"))
             .variant(ButtonVariant::Submit)
             .disabled(disabled || is_expired(&action) || !ready)

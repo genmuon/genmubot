@@ -28,7 +28,7 @@ mod room_bar;
 mod thread_menus;
 
 pub(super) use composer::type_next;
-pub(crate) use composer::{can_start_thread, typing};
+pub(crate) use composer::{can_start_thread, close_queue_editor, typing};
 pub(super) use composer::{cycle_thread, send_menu, start_new_thread_shortcut, switch_visible_bot};
 pub(crate) use dev_context::dev_context_path;
 pub(super) use dev_context::{
@@ -929,7 +929,7 @@ fn starter(
     } else {
         font(k, 12.0, 500.0)
     };
-    let mut pill = pill
+    let mut pill = super::icon_key::keeps_typing(pill, super::quota::PHONE)
         .key(key.clone())
         .role("button")
         .label(if loading {

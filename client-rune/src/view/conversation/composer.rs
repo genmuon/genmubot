@@ -237,6 +237,14 @@ pub(super) fn edit_queued(s: &mut State, task: &str, expected: &str) {
     });
 }
 
+/// Whoever typed in the editor of a queued message goes on in the message box, not on the key that
+/// withdraws the message.
+pub(crate) fn close_queue_editor(s: &mut State) -> Option<crate::model::QueueEditor> {
+    let edit = s.queue_editor.take()?;
+    s.composer.focused |= edit.text.focused && !super::quota::PHONE;
+    Some(edit)
+}
+
 pub(super) fn save_queue_editor(s: &mut State) -> bool {
     if !s.ready || s.busy || s.chat_loading {
         return false;
@@ -596,7 +604,7 @@ pub(super) fn queued_messages(s: &State, k: &Kit, narrow: bool) -> Option<El> {
                     return false;
                 }
                 if event.key == rune::Key::Escape {
-                    s.queue_editor = None;
+                    close_queue_editor(s);
                     return true;
                 }
                 if event.key == rune::Key::Enter {
@@ -629,15 +637,18 @@ pub(super) fn queued_messages(s: &State, k: &Kit, narrow: bool) -> Option<El> {
                     row()
                         .gap(6.0)
                         .child(el().grow(1.0))
-                        .child(
+                        .child(super::icon_key::keeps_typing(
                             crate::theme::Button::new(tr("取消"))
                                 .variant(rune_kit::ButtonVariant::Ghost)
                                 .control_size(rune_kit::ControlSize::Small)
-                                .on_press(|s| s.queue_editor = None)
+                                .on_press(|s| {
+                                    close_queue_editor(s);
+                                })
                                 .build(k)
                                 .key("queue-edit-dismiss"),
-                        )
-                        .child(
+                            super::quota::PHONE,
+                        ))
+                        .child(super::icon_key::keeps_typing(
                             crate::theme::Button::new(if changed {
                                 tr("加入草稿")
                             } else {
@@ -648,7 +659,7 @@ pub(super) fn queued_messages(s: &State, k: &Kit, narrow: bool) -> Option<El> {
                             .disabled(disabled || !valid)
                             .on_press(move |s| {
                                 if changed {
-                                    if let Some(edit) = s.queue_editor.take() {
+                                    if let Some(edit) = close_queue_editor(s) {
                                         let end = s.composer.text.len();
                                         s.composer.anchor = end;
                                         s.composer.focus = end;
@@ -662,7 +673,8 @@ pub(super) fn queued_messages(s: &State, k: &Kit, narrow: bool) -> Option<El> {
                             })
                             .build(k)
                             .key("queue-edit-save"),
-                        ),
+                            super::quota::PHONE,
+                        )),
                 ),
         );
     }
