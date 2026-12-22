@@ -203,6 +203,8 @@ pub(super) fn open_tab(s: &mut State, tab: crate::model::ChatSideTab) {
     };
     if effective == crate::model::ChatSideTab::Overview {
         s.replies.recent_read = None;
+        // A list that is here or on its way is in the cache and not asked for again.
+        s.replies.bookmarks_read = None;
         sync_bookmarks(s);
     }
 }
@@ -2311,6 +2313,31 @@ mod tests {
         // Invalidating shortcuts or switching chat views allows a fresh read.
         bot_state.invalidate_chat_shortcuts("b1");
         assert!(sync_bookmarks(&mut bot_state));
+    }
+
+    #[test]
+    fn opening_the_panel_asks_again_only_for_bookmarks_that_failed_to_load() {
+        let mut s = State {
+            ready: true,
+            bots: vec![json!({"id": "b1", "name": "Coder"})],
+            selected: Some("b1".into()),
+            ..State::default()
+        };
+        let path = crate::model::bookmarks_path("b1");
+        let reopen = |s: &mut State| {
+            close(s);
+            s.actions.clear();
+            open(s);
+            let asked = |action: &&Action| matches!(action, Action::ReadPanel(p) if *p == path);
+            s.actions.iter().filter(asked).count()
+        };
+        assert_eq!(reopen(&mut s), 1);
+        assert_eq!(reopen(&mut s), 0, "on its way");
+        crate::controller::apply_panel(&mut s, path.clone(), Err("unavailable".into()));
+        assert_eq!(reopen(&mut s), 1, "failed");
+        let list = json!({"bookmarks": []});
+        crate::controller::apply_panel(&mut s, path.clone(), Ok(list));
+        assert_eq!(reopen(&mut s), 0, "loaded");
     }
 
     #[test]
