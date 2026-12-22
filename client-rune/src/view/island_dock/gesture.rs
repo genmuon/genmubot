@@ -435,7 +435,7 @@ pub(super) fn indicator(s: &State, k: &Kit) -> Option<El> {
         indicator
             .fill(k.c.bg_accent.alpha(0.06))
             // Dragged over: a 2pt accent outline.
-            .border(2.0, k.c.bg_accent)
+            .border(2.0, crate::theme::accent_line(k, k.c.bg_accent))
     } else {
         indicator.fill(k.c.bg_accent)
     })

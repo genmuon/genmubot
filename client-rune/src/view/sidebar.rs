@@ -1055,7 +1055,7 @@ fn guest_banner(s: &State, k: &Kit) -> Option<El> {
             .gap(8.0)
             .radius(crate::theme::radius::MD)
             .fill(crate::theme::well_fill(k))
-            .border(1.0, k.c.bg_accent.alpha(0.35))
+            .border(1.0, crate::theme::accent_line(k, k.c.bg_accent.alpha(0.35)))
             .child(
                 text(genmubot_client_core::i18n::t("{0}的工作台", &[&name]))
                     .font(font(k, 13.0, 600.0))
@@ -1119,7 +1119,7 @@ fn contact_row(s: &State, k: &Kit, narrow: bool, width: f32, contact: &Contact) 
                 .gap(2.0)
                 .radius(crate::theme::radius::MD)
                 .fill(k.c.bg_accent.alpha(if folded { 0.14 } else { 0.10 }))
-                .border(1.0, k.c.bg_accent.alpha(0.42));
+                .border(1.0, crate::theme::accent_line(k, k.c.bg_accent.alpha(0.42)));
             let heading = &rows[0];
             card =
                 card.child(contact_row(s, k, narrow, width, heading).key(contact_key(s, heading)));

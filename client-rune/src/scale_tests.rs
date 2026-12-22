@@ -570,6 +570,29 @@ fn the_accent_fill_is_never_ink() {
     );
 }
 
+/// The accent may be any colour, so with increased contrast a line in it gives way to one that
+/// reaches 3:1 (`theme::accent_line`, `theme::control_line`). Known limit: as above, only a
+/// `bg_accent` written inside the call is seen.
+#[test]
+fn a_line_in_the_accent_gives_way_to_increased_contrast() {
+    let call = regex::Regex::new(r"\.(border|outline)\(").unwrap();
+    let mut off = Vec::new();
+    for (name, text) in views() {
+        let code = mask_rust_literals(&text);
+        for m in call.find_iter(&code) {
+            let open = m.end() - 1;
+            let Some(close) = matching_close(&code, open) else {
+                continue;
+            };
+            let arg = &code[open + 1..close];
+            if arg.contains("bg_accent") && !arg.contains("_line(k, ") {
+                off.push(format!("{name}:{}", code[..m.start()].lines().count()));
+            }
+        }
+    }
+    assert!(off.is_empty(), "lines in the accent:\n{}", off.join("\n"));
+}
+
 /// Every row a page or entry is reached by turns its glyph to the Bold Duotone drawing under
 /// the pointer and when chosen (`icons::hover_glyph`), so each glyph the settings rail and the
 /// entries use has one in `icons::bold`; and no view picks the bold drawing by hand.

@@ -1358,7 +1358,7 @@ fn app_card(item: &Value, key: String, k: &Kit) -> El {
         .child(
             el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                 .radius(crate::theme::radius::MD)
-                .border(1.0, k.c.bg_accent.alpha(0.4))
+                .border(1.0, crate::theme::accent_line(k, k.c.bg_accent.alpha(0.4)))
                 .group_opacity(0.0, 1.0)
                 .a11y_hidden(),
         )
