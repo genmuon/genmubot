@@ -1122,7 +1122,8 @@ pub(super) fn buttons(
                     s.edits.insert(start.clone(), rune::TextEdit::default());
                 })
                 .build_wrapped(k)
-                .key(format!("edit-{id}")),
+                .key(format!("edit-{id}"))
+                .focus_return(format!("edit-cancel-{id}")),
             PHONE,
         ));
     }
@@ -1163,8 +1164,14 @@ fn edit_buttons(
 ) -> Vec<El> {
     let prefix = editing_key(id);
     let close = move |s: &mut State| {
-        s.edits
-            .retain(|key, _| key != &prefix && !key.starts_with(&format!("{prefix}/")));
+        let mut typed = false;
+        s.edits.retain(|key, edit| {
+            let form = key == &prefix || key.starts_with(&format!("{prefix}/"));
+            typed |= form && edit.focused;
+            !form
+        });
+        // Whoever typed in the form goes on in the message box, as after a queued message.
+        s.composer.focused |= typed && !PHONE;
     };
     let cancel = close.clone();
     let (bot, approval, payload_hash) = (

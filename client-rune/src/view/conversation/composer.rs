@@ -635,8 +635,13 @@ pub(super) fn queued_messages(s: &State, k: &Kit, narrow: bool) -> Option<El> {
                 }
                 false
             });
+        let mut editor = col();
+        if !super::quota::PHONE {
+            // Its keys go away with it, and the next one withdraws the message.
+            editor = editor.focus_return("composer-input");
+        }
         queue = queue.child(
-            col()
+            editor
                 .gap(6.0)
                 .padding(8.0)
                 .radius(crate::theme::radius::MD)

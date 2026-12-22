@@ -954,7 +954,11 @@ fn a_request_that_goes_away_leaves_the_next_space_no_other_to_decide() {
                 messages[0]["action"]["status"] = json!("done");
                 rt.upd(|s| s.replace_messages(messages));
             }
-            let next = if cancel { "edit-one" } else { "composer-plus" };
+            let next = match key {
+                TITLE if cancel => "input",
+                _ if cancel => "edit-one",
+                _ => "composer-plus",
+            };
             assert_eq!(focused(&rt).as_deref(), Some(next), "{key} {size:?}");
             type_on(&mut rt, " ");
             assert!(rt.state.actions.is_empty(), "{key} {size:?}");
@@ -1084,6 +1088,8 @@ fn a_key_that_goes_away_leaves_the_next_space_nothing_to_press() {
             vec!["edit-p"],
             vec!["edit-p", "edit-cancel-p"],
             vec!["edit-p", "edit-approve-p"],
+            vec!["edit-p", "approval-field-/body/title", "edit-cancel-p"],
+            vec!["edit-p", "approval-field-/body/title", "edit-approve-p"],
             vec!["queue-edit-later", "queue-edit-dismiss"],
             vec!["queue-edit-later", "queued-input"],
         ] {
@@ -1114,7 +1120,8 @@ fn a_key_that_goes_away_leaves_the_next_space_nothing_to_press() {
                 }
             };
             press(&mut rt);
-            assert_eq!(focused(&rt).is_some(), queue, "{steps:?} {size:?}");
+            let typed = queue || steps.len() == 3;
+            assert_eq!(focused(&rt).is_some(), typed, "{steps:?} {size:?}");
             if steps == ["edit-p"] {
                 rt.tap_key("edit-cancel-p");
             }
@@ -1126,6 +1133,43 @@ fn a_key_that_goes_away_leaves_the_next_space_nothing_to_press() {
             type_on(&mut rt, "two ");
             assert_eq!(rt.state.composer.text, "one two ", "{steps:?} {size:?}");
             assert_eq!(rt.state.actions.len(), asked, "{steps:?} {size:?}");
+        }
+    }
+}
+
+/// With the keyboard alone, the focus stays at the same request or goes to the message box, and
+/// not to a key that decides another request or withdraws the message.
+#[test]
+fn a_key_that_goes_away_under_the_keyboard_decides_nothing_else() {
+    for size in [(1180.0, 800.0), (390.0, 844.0)] {
+        for (first, key, then) in [
+            (None, "edit-p", "edit-cancel-p"),
+            (None, "edit-q", "edit-cancel-q"),
+            (Some("edit-p"), "edit-cancel-p", "edit-p"),
+            (Some("edit-q"), "edit-cancel-q", "edit-q"),
+            (Some("queue-edit-later"), "queue-edit-dismiss", "input"),
+        ] {
+            let mut rt = open_rt(size, |s| {
+                s.messages = vec![request("p"), request("q")];
+                s.queued_messages = Some(vec![crate::model::QueuedMessage {
+                    task: "later".into(),
+                    text: "later".into(),
+                    held: false,
+                    follow_up: None,
+                    has_attachments: false,
+                    receiving: false,
+                }]);
+            });
+            if let Some(first) = first {
+                rt.tap_key(first);
+            }
+            rt.update(|_, tx| tx.focus(key, true));
+            settle_rt(&mut rt);
+            assert_eq!(focused(&rt).as_deref(), Some(key), "{size:?}");
+            let asked = rt.state.actions.len();
+            type_on(&mut rt, " ");
+            assert_eq!(focused(&rt).as_deref(), Some(then), "{key} {size:?}");
+            assert_eq!(rt.state.actions.len(), asked, "{key} {size:?}");
         }
     }
 }
