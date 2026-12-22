@@ -26,6 +26,15 @@ struct Cx<'a> {
     room: f32,
 }
 
+/// Pressing a control of a card leaves the keyboard in a message being typed.
+fn keeps_typing(cx: &Cx, key: El) -> El {
+    key.preserve_focus_on_press(typing(cx))
+}
+
+fn typing(cx: &Cx) -> bool {
+    crate::view::conversation::typing(cx.s, crate::view::quota::PHONE)
+}
+
 /// What each of `n` equal shares of `room` gets, with a gap between them.
 fn each_of(cx: &Cx, n: usize) -> f32 {
     let n = n.max(1) as f32;
@@ -423,7 +432,7 @@ fn part(cx: &Cx, node: &Value, path: &str) -> El {
             // The words start at the card's edge, as a check's do; the tint runs past them.
             let title = super::super::list_row::states(
                 k,
-                row()
+                keeps_typing(cx, row())
                     .role("button")
                     .focusable(true)
                     .self_stretch()
@@ -657,7 +666,8 @@ fn part(cx: &Cx, node: &Value, path: &str) -> El {
         "link" => {
             let url = str_of(node, "url").unwrap_or_default().to_owned();
             let id = cx.id.to_owned();
-            text(str_of(node, "label").unwrap_or(&url).to_owned())
+            let link = text(str_of(node, "label").unwrap_or(&url).to_owned());
+            keeps_typing(cx, link)
                 .role("link")
                 .focusable(true)
                 .focus_ring(1.5, 1.0, k.c.border_focus)
@@ -857,7 +867,9 @@ fn action_group(cx: &Cx, node: &Value, path: &str, tail: Option<(String, &Value)
                     .min_w(0.0)
                     .wrap_anywhere()
             }));
-        let active = |cell: El| super::super::list_row::states(k, cell.focusable(true), false);
+        let active = |cell: El| {
+            super::super::list_row::states(k, keeps_typing(cx, cell).focusable(true), false)
+        };
         group = group.child(if link {
             let url = str_of(item, "url").unwrap_or_default().to_owned();
             let id = cx.id.to_owned();
@@ -987,7 +999,7 @@ fn card(cx: &Cx, node: &Value, path: &str, title: Option<&str>) -> El {
                 let (toggled, flip) = crate::view::connector_widget::folding(cx.s, cx.id, fold);
                 let folded = initial_folded ^ toggled;
                 shut = folded;
-                row()
+                keeps_typing(cx, row())
                     .key(format!("widget-fold-{path}"))
                     .role("button")
                     .label(title.to_owned())
@@ -1076,7 +1088,7 @@ fn card(cx: &Cx, node: &Value, path: &str, title: Option<&str>) -> El {
     }
     let press = handler(node, "press");
     if press.is_some() {
-        body = body
+        body = keeps_typing(cx, body)
             .role("button")
             .focusable(true)
             .focus_halo(k, crate::theme::radius::MD)
@@ -1402,7 +1414,7 @@ fn check(cx: &Cx, node: &Value, worded: bool) -> El {
         e = e.size(32., 32.).center();
     }
     match field_event(cx, node, "change") {
-        Some(f) => super::super::list_row::states(k, e.focusable(true), false)
+        Some(f) => super::super::list_row::states(k, keeps_typing(cx, e).focusable(true), false)
             .on_press(move |s: &mut State| f(s, Value::Bool(!on))),
         None => e,
     }
@@ -1590,6 +1602,7 @@ fn list_row(cx: &Cx, node: &Value, path: &str) -> El {
         Some(title) => col().w_full().child(title).child(line).pb(4.),
         None => line,
     };
+    let e = keeps_typing(cx, e);
     let e = match (press, open) {
         (Some(h), _) => e.on_press(fire_on(cx, h, Value::Null)),
         (None, Some(url)) => {
@@ -1897,8 +1910,12 @@ fn stat(cx: &Cx, node: &Value) -> El {
         // list_row::states lifts a selected row onto another face; the accent already marks it.
         Some(h) => carry_card(
             cx,
-            super::super::list_row::states(k, e.role("button").focusable(true), false)
-                .on_press(fire_on(cx, h, Value::Null)),
+            super::super::list_row::states(
+                k,
+                keeps_typing(cx, e).role("button").focusable(true),
+                false,
+            )
+            .on_press(fire_on(cx, h, Value::Null)),
             node,
             false,
         ),
@@ -1910,7 +1927,8 @@ fn button(cx: &Cx, node: &Value) -> El {
     use rune_kit::ButtonVariant as V;
     let p = props(node);
     if let Some((root, owner)) = cx.reply {
-        return answers::button(cx.s, cx.k, (cx.id, cx.pane), root, owner, p);
+        let button = answers::button(cx.s, cx.k, (cx.id, cx.pane), root, owner, p);
+        return keeps_typing(cx, button);
     }
     let variant = if p["tone"] == "danger" {
         V::Danger
@@ -1941,7 +1959,7 @@ fn button(cx: &Cx, node: &Value) -> El {
         Some(h) if !disabled => b = b.on_press(fire_on(cx, h, Value::Null)),
         _ => b = b.disabled(true),
     }
-    b.build(cx.k)
+    keeps_typing(cx, b.build(cx.k))
 }
 
 fn edit_key(cx: &Cx, key: &str) -> String {
@@ -2411,7 +2429,9 @@ fn tabs(cx: &Cx, node: &Value, key: &str) -> El {
     let need = super::super::tabs::text_width(cx.k, choices.iter().map(|(_, s)| s.as_str()));
     let field = if cx.reply.is_some() && need > cx.room {
         use super::super::choice_group::{Choice, ChoiceGroup};
-        let mut group = ChoiceGroup::new(&strip_id, name).disabled(disabled);
+        let mut group = ChoiceGroup::new(&strip_id, name)
+            .keeps_focus(typing(cx))
+            .disabled(disabled);
         for (i, (value, label)) in choices.into_iter().enumerate() {
             group = group.choice(Choice::new(
                 format!("{key}-{i}"),
@@ -2424,7 +2444,7 @@ fn tabs(cx: &Cx, node: &Value, key: &str) -> El {
     } else {
         let mut strip = super::super::tabs::choices(cx.k, &strip_id, &name);
         for (i, (value, label)) in choices.into_iter().enumerate() {
-            strip = strip.child(super::super::tabs::choice_on(
+            let tab = super::super::tabs::choice_on(
                 cx.k,
                 &strip_id,
                 &format!("{key}-{i}"),
@@ -2432,7 +2452,8 @@ fn tabs(cx: &Cx, node: &Value, key: &str) -> El {
                 value == current,
                 disabled,
                 choose(value),
-            ));
+            );
+            strip = strip.child(keeps_typing(cx, tab));
         }
         if cx.reply.is_none() {
             return row().w_full().child(strip.shrink().min_w(0.0).scroll_x());

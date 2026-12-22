@@ -2873,6 +2873,7 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
         }
     }
     if question {
+        let typing = super::conversation::typing(s, super::quota::PHONE);
         return col()
             .key(format!("action-{id}"))
             .w_full()
@@ -2887,7 +2888,11 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
                     .center_y()
                     .justify_end()
                     .flex_wrap()
-                    .children(footer),
+                    .children(
+                        footer
+                            .into_iter()
+                            .map(|key| key.preserve_focus_on_press(typing)),
+                    ),
             );
     }
     let card = ActionCard {

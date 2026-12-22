@@ -1226,7 +1226,7 @@ fn contact_row(s: &State, k: &Kit, narrow: bool, width: f32, contact: &Contact) 
             } else {
                 crate::theme::radius::MD
             };
-            heading
+            super::icon_key::keeps_typing(heading, super::quota::PHONE)
                 .pr(HEADING_END)
                 .hover(crate::theme::hover_fill(k))
                 .role("button")
@@ -1360,7 +1360,7 @@ fn waiting_tray(s: &State, k: &Kit, indices: &[usize], rooms: bool) -> El {
     } else {
         genmubot_client_core::i18n::t("待审批 ({0})", &[&count.to_string()])
     };
-    let header = row()
+    let header = super::icon_key::keeps_typing(row(), super::quota::PHONE)
         .key(toggle_key)
         .role("button")
         .label(title.clone())
@@ -2221,7 +2221,7 @@ fn hidden_group_row(s: &State, count: usize, rooms: bool, k: &Kit) -> El {
     } else {
         s.hidden_bots_open
     };
-    row()
+    super::icon_key::keeps_typing(row(), super::quota::PHONE)
         .key(if rooms {
             "rooms-hidden-toggle"
         } else {

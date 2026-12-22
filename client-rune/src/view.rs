@@ -2015,7 +2015,7 @@ pub fn quiet_disclosure(
     title: String,
     open: bool,
 ) -> El {
-    row()
+    icon_key::keeps_typing(row(), quota::PHONE)
         .key(key)
         .role("button")
         .label(title.clone())

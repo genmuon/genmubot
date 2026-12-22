@@ -1235,6 +1235,79 @@ fn an_action_on_a_message_leaves_the_keyboard_in_the_message_box() {
 
 /// These keys go away once they are pressed. The focus does not pass to what is left beside them,
 /// such as the next starter or Withdraw, for the next space to press.
+/// Everything around a chat that opens nothing: questions, the cards of a reply, the side panel's
+/// rows and headings, the keys of a group plan, the Bot list and the edges of the panes.
+#[test]
+fn no_press_around_a_chat_takes_the_keyboard_from_the_message_box() {
+    let scenes: [fn(&mut State); 6] = [
+        fixtures::chat,
+        fixtures::questions,
+        fixtures::reply_cards,
+        fixtures::reply_form,
+        fixtures::recent_cards,
+        |s| coordination::fixture::scene(s, true),
+    ];
+    let mut pressed = std::collections::BTreeSet::new();
+    for scene in scenes {
+        let open = || {
+            let mut s = State {
+                fixture: true,
+                ..State::default()
+            };
+            scene(&mut s);
+            let mut rt = runtime(s, (1440.0, 900.0));
+            settle_rt(&mut rt);
+            rt
+        };
+        let mut rt = open();
+        let keys: Vec<_> = rt
+            .elements()
+            .into_iter()
+            // A slider takes the arrow keys.
+            .filter(|e| e.focusable && !e.disabled && e.role != "slider")
+            .filter_map(|e| e.key)
+            .collect();
+        for key in keys {
+            if !pressed.insert(key.clone()) {
+                continue;
+            }
+            if rt.no(&key) {
+                rt = open();
+            }
+            rt.tap_key(MESSAGE_BOX);
+            settle_rt(&mut rt);
+            let (x, y) = rt.find(&key).unwrap_or_else(|| panic!("missing {key}"));
+            // A message shows its actions under the pointer.
+            rt.pointer_move(x, y);
+            rt.frame(0.0);
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            settle_rt(&mut rt);
+            if rt.state.composer.focused {
+                continue;
+            }
+            // Only what opened a menu, a window or another field has the keyboard now.
+            let opened = rt.panel().is_some()
+                || rt.state.stage.open.is_some()
+                || ["island-popup", "bot-avatar-dialog"]
+                    .iter()
+                    .any(|key| rt.has(key));
+            let now = focused(&rt);
+            assert!(opened || now.as_deref() == Some("input"), "{key} {now:?}");
+            rt = open();
+        }
+    }
+    for key in [
+        "question-skip-q-pick",
+        "chat-side-recent",
+        "coord-flow",
+        "group-none",
+        "dock-resize-right",
+    ] {
+        assert!(pressed.contains(key), "{key} was not there to press");
+    }
+}
+
 #[test]
 fn a_key_that_goes_away_leaves_the_next_space_nothing_to_press() {
     for size in [(1180.0, 800.0), (390.0, 844.0)] {

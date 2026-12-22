@@ -127,7 +127,7 @@ pub(in crate::view) fn section(s: &State, k: &Kit) -> Option<(El, f32)> {
                 .child(title.min_w(0.).grow(1.))
                 .children(time)
         };
-        let button = row()
+        let button = crate::view::icon_key::keeps_typing(row(), crate::view::quota::PHONE)
             .w_full()
             .min_w(0.)
             .px(10.)
