@@ -299,6 +299,11 @@ impl SpaceState {
         self.trail.last().map_or("", |(path, _)| path)
     }
 
+    /// The pane lists this folder, with no search, trash or recent changes over it.
+    pub(crate) fn lists(&self, path: &str) -> bool {
+        self.folder() == path && self.inside().is_none() && self.search.is_none()
+    }
+
     // A file is in its card, so the pane keeps the actions of its folder.
     fn inside(&self) -> Option<&Value> {
         self.shown.as_ref().filter(|item| !carded(item))

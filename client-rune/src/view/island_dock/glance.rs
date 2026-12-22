@@ -505,6 +505,9 @@ pub(super) fn enter(s: &mut State, id: &str, held: bool) {
         g.held = false;
         return;
     }
+    if !held && links::showing(s, id) {
+        return;
+    }
     let g = &mut s.island_dock.glance;
     g.stack = None;
     g.peek = Some(id.to_owned());

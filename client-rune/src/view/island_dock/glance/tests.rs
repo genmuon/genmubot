@@ -352,6 +352,64 @@ fn a_mouse_that_waits_on_a_bookmark_still_sorts_or_clicks() {
 }
 
 #[test]
+fn hovering_does_not_repeat_what_the_open_pane_shows() {
+    type Change = fn(&mut State);
+    let cases: [(Destination, Change); 3] = [
+        (
+            Destination::Mail {
+                pane: MAIL.into(),
+                folder: bench().mail.boxes[MAIL].folder.clone(),
+                filter: Filter::Unread,
+            },
+            |s| s.mail.boxes.get_mut(MAIL).unwrap().query = "invoice".into(),
+        ),
+        (
+            Destination::Repository {
+                pane: GH.into(),
+                repo: "example/studio".into(),
+            },
+            |s| s.connector_widgets.pr_filter[0] = connector_widget::PrFilter::Merged,
+        ),
+        (
+            Destination::Folder {
+                path: "mine/launch".into(),
+            },
+            |s| space::go(s, &serde_json::json!({"kind": "trash", "path": "trash"})),
+        ),
+    ];
+    for (target, show_other) in cases {
+        let mut rt = screen(fixtures::shelf, 1180., 780.);
+        let own = target.pane().to_owned();
+        rt.update(|s, _| links::add(s, target));
+        settle(&mut rt);
+        let saved = rt.state.island_dock.glance.saved.links[0].id.clone();
+        let hover = |rt: &mut Runtime<State>, id: &str| {
+            travel(rt, 1000., 500.);
+            rest_on(rt, &key(id));
+            let name = rt.find(&format!("{}/face/caption/title", key(id)));
+            assert!(name.is_some() || shown(&rt.state));
+            current(&rt.state).map(str::to_owned)
+        };
+        assert_eq!(hover(&mut rt, &own).as_ref(), Some(&own));
+        click(&mut rt, &key(&own));
+        settle(&mut rt);
+        assert_eq!(hover(&mut rt, &own), None, "{own}");
+        assert_eq!(hover(&mut rt, &saved).as_ref(), Some(&saved));
+        click(&mut rt, &key(&saved));
+        settle(&mut rt);
+        assert_eq!(hover(&mut rt, &saved), None, "{saved} in {own}");
+        hold(&mut rt, &key(&saved));
+        assert_eq!(current(&rt.state), Some(saved.as_str()));
+        rt.update(|s, _| {
+            escape(s);
+            show_other(s);
+        });
+        settle(&mut rt);
+        assert_eq!(hover(&mut rt, &saved).as_ref(), Some(&saved), "{own}");
+    }
+}
+
+#[test]
 fn legacy_pin_preferences_do_not_bring_back_an_old_preview() {
     let mut s = bench();
     let bot = s.selected.clone().unwrap();

@@ -76,6 +76,23 @@ impl Destination {
         }
     }
 
+    /// Its pane, if open, lists exactly this.
+    fn listed(&self, s: &State) -> bool {
+        match self {
+            Self::Folder { path } => s.space.lists(path),
+            Self::Repository { pane, repo } => connector_widget::lists_project(s, pane, repo),
+            Self::Mail {
+                pane,
+                folder,
+                filter,
+            } => {
+                s.mail.boxes.get(pane).is_some_and(|b| {
+                    b.folder == *folder && b.filter == *filter && b.query.is_empty()
+                })
+            }
+        }
+    }
+
     fn name(&self, s: &State) -> String {
         match self {
             Self::Folder { path } => space::trail_of(s, path)
@@ -141,6 +158,13 @@ pub(in crate::view::island_dock) fn link<'a>(s: &'a State, id: &str) -> Option<&
 
 pub(super) fn target<'a>(s: &'a State, id: &'a str) -> &'a str {
     link(s, id).map_or(id, |l| l.target.pane())
+}
+
+/// An open pane already shows what this bookmark opens.
+pub(super) fn showing(s: &State, id: &str) -> bool {
+    let pane = target(s, id);
+    columns(s).into_iter().flatten().any(|shown| shown == pane)
+        && link(s, id).is_none_or(|l| l.target.listed(s))
 }
 
 pub(super) fn entry<'a>(s: &'a State, id: &str) -> Option<Bookmark<'a>> {

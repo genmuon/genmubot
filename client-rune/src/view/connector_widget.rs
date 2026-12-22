@@ -1349,6 +1349,18 @@ pub(super) fn focus_project(s: &mut State, id: &str, repo: String) {
     }
 }
 
+/// The widget is narrowed to this repository, as [`focus_project`] leaves it.
+pub(super) fn lists_project(s: &State, id: &str, repo: &str) -> bool {
+    super::island_dock::island(s, id)
+        .and_then(kind)
+        .map(slot)
+        .is_some_and(|idx| {
+            let widgets = &s.connector_widgets;
+            widgets.pr_filter[idx] == PrFilter::All
+                && widgets.pr_query[idx].text.trim().eq_ignore_ascii_case(repo)
+        })
+}
+
 /// Every card the widget shows now, for carrying the whole widget into the chat.
 pub(super) fn cards(s: &State, kind: &str) -> Vec<Value> {
     let mut cards = Vec::new();
