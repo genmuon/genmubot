@@ -142,7 +142,7 @@ pub fn open(s: &mut State, bot: &str, width: f32) {
     }
     let narrow = width <= 760.0 || super::island_dock::narrow(s);
     s.bot_details.narrow_open = narrow;
-    super::bot_pulls::dismiss(s);
+    super::bot_intro::dismiss(s);
     super::popout::show(s, "bot-settings");
     let special = s
         .bots
@@ -1220,10 +1220,10 @@ fn side_identity(s: &State, k: &Kit, bot: &Value) -> El {
             });
         face = crate::theme::focus_ring(k, face, radius::PILL);
     }
-    let mut card = col().w(0.).min_w(0.).grow(1.).gap(3.0);
-    if side_renaming {
+    let card = if side_renaming {
         let (input, save, cancel, name_error) = rename_controls(s, k, &id, disabled, true);
-        card = card
+        col()
+            .gap(3.0)
             .child(input.w_full())
             .children(name_error.map(|err| super::field::field_error(k, tr(err))))
             .child(
@@ -1235,11 +1235,11 @@ fn side_identity(s: &State, k: &Kit, bot: &Value) -> El {
                     .child(save),
             )
             // The panel scrolls, and would cut the field's focus ring at its sides.
-            .px(crate::theme::RING);
+            .px(crate::theme::RING)
     } else {
+        let main = bot["main"] == true;
         let mut title = row()
             .key(name_key)
-            .w_full()
             .help(name.clone())
             .min_w(0.)
             .px(8.0)
@@ -1250,9 +1250,9 @@ fn side_identity(s: &State, k: &Kit, bot: &Value) -> El {
                     .font(font(k, 15.0, 600.0))
                     .color(k.c.text_base)
                     .min_w(0.)
-                    .grow(1.)
+                    .shrink()
                     .wrap_anywhere()
-                    .max_lines(2)
+                    .max_lines(if main { 1 } else { 2 })
                     .truncate(),
             );
         if !disabled {
@@ -1271,16 +1271,15 @@ fn side_identity(s: &State, k: &Kit, bot: &Value) -> El {
                 });
             title = crate::theme::focus_ring(k, title, radius::MD);
         }
-        card = card.child(title);
-    }
-    if bot["main"] == true {
-        card = card.child(
-            super::badge::badge(tr("主 Bot"), super::badge::Tone::Iris, k)
-                .key("bot-side-main-tag")
-                .self_start()
-                .ml(8.0),
-        );
-    }
+        if main {
+            row().center_y().child(title.shrink()).child(
+                super::badge::badge(tr("主 Bot"), super::badge::Tone::Iris, k)
+                    .key("bot-side-main-tag"),
+            )
+        } else {
+            title
+        }
+    };
     let gear = (!side_renaming).then(|| {
         let gear_bot = id;
         super::round_icon_button(
@@ -1304,7 +1303,7 @@ fn side_identity(s: &State, k: &Kit, bot: &Value) -> El {
         .center_y()
         .gap(4.)
         .child(face)
-        .child(card)
+        .child(card.w(0.).min_w(0.).grow(1.))
         .children(gear)
 }
 

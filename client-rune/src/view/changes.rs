@@ -365,7 +365,6 @@ fn file(
     } else {
         None
     };
-    let sidebar = card.starts_with("side-changes-");
     let name = text(path)
         .font(super::code_block::mono(k))
         .color(if is_reverted {
@@ -374,20 +373,18 @@ fn file(
             k.c.text_base
         })
         .grow(1.0)
-        .min_w(0.0);
+        .min_w(0.0)
+        .truncate_head();
     let mut head = row()
         .key(key.clone())
         .grow(1.0)
         .min_w(0.0)
         .min_h(24.0)
-        .gap(if sidebar { 4.0 } else { 8.0 })
+        .gap(4.0)
         .center_y()
-        .radius(crate::theme::radius::XS);
-    head = if sidebar {
-        head.help(path.to_owned()).child(name.truncate_head())
-    } else {
-        head.child(name.wrap_anywhere())
-    };
+        .radius(crate::theme::radius::XS)
+        .help(path.to_owned())
+        .child(name);
     if is_reverted {
         head = head.child(
             text(tr("已撤回"))
@@ -452,7 +449,7 @@ fn title(m: &Value) -> String {
     if files == 0 {
         tr("本轮结果")
     } else {
-        genmubot_client_core::i18n::t("运行期间改了 {0} 个文件", &[&files.to_string()])
+        genmubot_client_core::i18n::t("改了 {0} 个文件", &[&files.to_string()])
     }
 }
 
@@ -1340,7 +1337,8 @@ pub(super) fn shown<'a>(s: &State, m: &'a Value) -> Option<std::borrow::Cow<'a, 
     })
 }
 
-/// The row of the run's reply (or of its steps, with no reply) that carries its changes.
+/// Reference scan for the indexed task owner.
+#[cfg(test)]
 pub(super) fn host<'a>(s: &'a State, task: &Value) -> Option<&'a Value> {
     let task = task.as_nonempty_str()?;
     s.messages
@@ -1490,8 +1488,8 @@ fn inline_pulls(s: &State, k: &Kit, key: &str, task: &str, m: &Value) -> Vec<El>
     items
 }
 
-/// What a turn changed, as other agents' apps note it: on the line with the run's time, or alone
-/// when it has none. The second part is the files, unfolded under that line.
+/// Turn summary and its optional details. Keep the disclosure and totals visible
+/// even when a failed check needs a second line in the narrow overview.
 pub(super) fn line(s: &State, m: &Value, k: &Kit) -> (El, Option<El>) {
     let task = m["task_id"].as_str().unwrap_or_default().to_owned();
     let key = format!("changes-{task}");
@@ -1501,31 +1499,52 @@ pub(super) fn line(s: &State, m: &Value, k: &Kit) -> (El, Option<El>) {
     let label = failed
         .as_ref()
         .map_or_else(|| title.clone(), |failed| format!("{title} · {failed}"));
-    let mut head = row()
+    let summary = row()
+        .w_full()
+        .min_w(0.0)
+        .min_h(24.0)
+        .gap(6.0)
+        .center_y()
+        .child(
+            text(title)
+                .font(font(k, 12.0, 400.0))
+                .color(k.c.text_muted)
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap_anywhere(),
+        )
+        .child(total(k, m))
+        .child(disclosure_chevron(k, opened));
+    let mut head = col()
         .key(key.clone())
         .role("button")
         .label(label)
         .expanded(opened)
         .focusable(true)
-        .min_h(24.0)
+        .w_full()
         .min_w(0.0)
-        .flex_wrap()
-        .px(6.0)
-        .gap(6.0)
-        .center_y()
+        .gap(2.0)
         .radius(crate::theme::radius::XS)
         .hover(crate::theme::hover_fill(k))
         .focus_halo(k, crate::theme::radius::XS)
-        .child(text(title).font(font(k, 12.0, 400.0)).color(k.c.text_muted))
-        .child(total(k, m));
+        .child(summary);
     if let Some(failed) = failed {
         head = head.child(
             row()
                 .key(format!("{key}-failure"))
+                .w_full()
+                .min_w(0.0)
                 .gap(3.0)
                 .center_y()
                 .child(rune::icon(&icons::CIRCLE_ALERT, 13.0).color(k.c.danger.fg))
-                .child(text(failed).font(font(k, 12.0, 500.0)).color(k.c.danger.fg)),
+                .child(
+                    text(failed)
+                        .font(font(k, 12.0, 500.0))
+                        .color(k.c.danger.fg)
+                        .min_w(0.0)
+                        .shrink()
+                        .wrap_anywhere(),
+                ),
         );
     }
     let (all_reverted, reverted_set) = reverted_info(m);
@@ -1544,18 +1563,16 @@ pub(super) fn line(s: &State, m: &Value, k: &Kit) -> (El, Option<El>) {
         .and_then(|item| item["url"].as_str())
         .map(str::to_owned);
     let inline = (!opened).then(|| inline_pulls(s, k, &key, &task, m));
-    head = head
-        .child(disclosure_chevron(k, opened))
-        .on_press(move |s: &mut State| {
-            toggle(press.clone())(s);
-            if !opened
-                && let Some(path) = current_check
-                    .as_deref()
-                    .and_then(|url| ci_path(s, &task, url))
-            {
-                request_ci(s, &path);
-            }
-        });
+    head = head.on_press(move |s: &mut State| {
+        toggle(press.clone())(s);
+        if !opened
+            && let Some(path) = current_check
+                .as_deref()
+                .and_then(|url| ci_path(s, &task, url))
+        {
+            request_ci(s, &path);
+        }
+    });
     let side_btn =
         (super::chat_side::can_show_changes(s) && !super::island_dock::narrow(s) && has_results(m))
             .then(|| {
@@ -1563,17 +1580,19 @@ pub(super) fn line(s: &State, m: &Value, k: &Kit) -> (El, Option<El>) {
                 row()
                     .key(format!("{key}-side"))
                     .role("button")
-                    .label(tr("在侧栏查看"))
+                    .label(tr("查看代码变更"))
                     .focusable(true)
                     .h(24.0)
                     .px(8.0)
+                    .gap(4.0)
                     .center_y()
                     .radius(crate::theme::radius::PILL)
                     .fill(k.c.text_base.alpha(0.06))
                     .hover(crate::theme::hover_fill(k))
                     .focus_halo(k, crate::theme::radius::PILL)
+                    .child(rune::icon(&icons::CODE, 13.0).color(k.c.text_weak))
                     .child(
-                        text(tr("在侧栏查看"))
+                        text(tr("代码"))
                             .font(font(k, 12.0, 500.0))
                             .color(k.c.text_weak),
                     )
@@ -1583,6 +1602,7 @@ pub(super) fn line(s: &State, m: &Value, k: &Kit) -> (El, Option<El>) {
             });
     let header = row()
         .key(format!("{key}-wrap"))
+        .w_full()
         .gap(6.0)
         .center_y()
         .flex_wrap()
@@ -1590,7 +1610,7 @@ pub(super) fn line(s: &State, m: &Value, k: &Kit) -> (El, Option<El>) {
         .child(head)
         .children(inline.into_iter().flatten())
         .children(side_btn);
-    let files = opened.then(|| list(s, m, k).pl(12.0));
+    let files = opened.then(|| list(s, m, k));
     (header, files)
 }
 

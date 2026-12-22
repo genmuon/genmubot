@@ -344,23 +344,6 @@ impl AsyncJob {
         }
     }
 
-    fn streaming(
-        session: u32,
-        run: impl FnOnce(Result<genmubot_client_core::Api, String>, &dyn Fn(UiApply)) -> UiApply
-        + Send
-        + 'static,
-    ) -> Self {
-        Self {
-            session,
-            #[cfg(test)]
-            background: None,
-            #[cfg(test)]
-            chat_models: None,
-            run: Box::new(run),
-            on_fail: None,
-        }
-    }
-
     fn with_fail(mut self, f: impl FnOnce(&mut State, &str) -> bool + Send + 'static) -> Self {
         self.on_fail = Some(Box::new(f));
         self
@@ -489,17 +472,17 @@ impl AsyncJob {
                     crate::view::panels::connections::repositories_read(s, read, reply)
                 })
             })),
-            Action::ReadBotPulls(read) => Ok(Self::streaming(session, move |api, emit| {
-                let reply = api.and_then(|client| {
-                    crate::view::bot_pulls::fetch(&client, &read, |links| {
-                        let partial = read.clone();
-                        emit(UiApply::state(move |s| {
-                            crate::view::bot_pulls::apply(s, partial, Ok(links))
-                        }));
-                    })
-                });
-                UiApply::state(move |s| crate::view::bot_pulls::apply(s, read, reply))
-            })),
+            Action::ReadBotIntro(read) => {
+                let failed = read.clone();
+                Ok(Self::new(read.session, move |api| {
+                    let result =
+                        api.and_then(|client| crate::view::bot_intro::fetch(&client, &read));
+                    UiApply::state(move |s| crate::view::bot_intro::apply(s, read, result))
+                })
+                .with_fail(move |s, _| {
+                    crate::view::bot_intro::apply(s, failed, Err(String::new()))
+                }))
+            }
             Action::Screen(request) => Ok(Self::new(session, move |api| {
                 let reply = api.and_then(|c| crate::view::panels::screen::fetch(&c, &request));
                 UiApply::state(move |s| crate::view::panels::screen::apply(s, request, reply))
@@ -2537,7 +2520,7 @@ fn poll_updates(state: &mut State, now: f64, tx: &mut Tx) -> bool {
         | crate::view::panels::screen::poll(state, tx)
         | crate::view::bot_details::poll(state, tx)
         | crate::view::bot_avatar::poll(state, now, tx)
-        | crate::view::bot_pulls::poll(state)
+        | crate::view::bot_intro::poll(state)
         | crate::art::poll(state, now, tx)
         | state.onboarding.tick(now, tx);
     if !crate::usage::can_track_ui(state) {
@@ -4521,7 +4504,7 @@ fn apply_session_reset(state: &mut State) -> bool {
     state.local_chats.disconnected();
     crate::view::emoji_picker::close(state);
     crate::view::repositories::reset(state);
-    crate::view::bot_pulls::reset(state);
+    crate::view::bot_intro::reset(state);
     crate::view::panels::screen::reset(state);
     if let Some(vb) = state.virtual_browser.as_mut() {
         vb["held"] = Value::Bool(false);
@@ -6226,14 +6209,19 @@ pub(crate) fn apply_room_saved(state: &mut State, session: u32, room: Value) -> 
     }
     let mut changed = present;
     if state.panel.as_deref() == Some("room") {
-        if present && state.room.is_new() {
+        let is_new = state.room.is_new();
+        if present && is_new {
             state.collaboration_filter = None;
             state.folded_groups.remove("room-recent");
         }
         state.room = Default::default();
         state.panel = None;
-        if present && state.selected.as_deref() != Some(&id) {
-            state.select_bot(id);
+        if present {
+            if is_new {
+                crate::view::sidebar::open_row(state, &id);
+            } else if state.selected.as_deref() != Some(&id) {
+                state.select_bot(id);
+            }
         }
         changed = true;
     }
@@ -6768,7 +6756,7 @@ fn reset_business_state(state: &mut State) {
     presentation::clear_gmail_preview_cache();
     crate::view::clear_render_caches();
     state.artwork.borrow_mut().clear();
-    crate::view::bot_pulls::reset(state);
+    crate::view::bot_intro::reset(state);
     state.message_menu = None;
     state.context_menu = None;
     state.text_menu = None;
@@ -6896,7 +6884,7 @@ pub(crate) fn apply_shared_preferences(state: &mut State, value: &Value) {
     if let Some(value) = value.get("developerMode") {
         state.developer = value == "on";
         if !state.developer {
-            crate::view::bot_pulls::dismiss(state);
+            crate::view::bot_intro::dismiss(state);
         }
     }
     if let Some(value) = value.get("glassMode") {

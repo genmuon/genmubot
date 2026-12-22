@@ -924,10 +924,16 @@ pub(super) fn show_bots(s: &mut State) {
     show(s, BOT)
 }
 
-/// Prefer an existing widget on the phone. A new workbench starts with Collaborations.
+/// Prefer an existing widget on the phone, unless Collaborations has unread or pending news.
 pub(super) fn show_widgets(s: &mut State) {
     if !on_bots_tab(s) {
         return;
+    }
+    if super::sidebar::collaboration_has_news(s) {
+        show(s, COLLAB);
+        if !on_bots_tab(s) {
+            return;
+        }
     }
     let widgets = items(s)
         .into_iter()
@@ -1230,8 +1236,7 @@ pub(super) fn header_actions(
             s.menu_at = Some([at.x, at.y]);
         });
     }
-    let show_minimize = desktop || id != BOT || !narrow(s);
-    if has_menu || show_minimize || extra_chrome.is_some() {
+    if has_menu || extra_chrome.is_some() {
         let keep_chrome = narrow(s) || header_menu_open_for(s, id);
         let mut chrome = row()
             .key(format!("island-chrome-{id}"))
@@ -1253,26 +1258,27 @@ pub(super) fn header_actions(
                 move |s| open_header_menu(s, &target),
             ));
         }
-        if show_minimize {
-            let target = id.to_owned();
-            chrome = chrome.child(super::icon_key::icon_key_tx(
-                minimize_key,
-                tr("最小化"),
-                &icons::MINIMIZE2,
-                size,
-                k,
-                super::icon_key::Look::default().disabled(!desktop && s.mail.busy_for(id)),
-                move |s, tx| {
-                    if desktop {
-                        windows::shrink(s, tx);
-                    } else {
-                        before_minimize(s);
-                        minimize(s, &target);
-                    }
-                },
-            ));
-        }
         head = head.child(chrome);
+    }
+    // The narrow Bot tab is a full page. Every collapsible pane keeps its minimize key visible.
+    if desktop || id != BOT || !narrow(s) {
+        let target = id.to_owned();
+        head = head.child(super::icon_key::icon_key_tx(
+            minimize_key,
+            tr("最小化"),
+            &icons::MINIMIZE2,
+            size,
+            k,
+            super::icon_key::Look::default().disabled(!desktop && s.mail.busy_for(id)),
+            move |s, tx| {
+                if desktop {
+                    windows::shrink(s, tx);
+                } else {
+                    before_minimize(s);
+                    minimize(s, &target);
+                }
+            },
+        ));
     }
     drag_header(s, head, id)
 }
@@ -1551,7 +1557,7 @@ pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
             }
         }),
     );
-    if !mail {
+    if !mail && !reply {
         list = list.danger();
     }
     list = list.disabled(blocked || mail && s.mail.busy);
@@ -1865,6 +1871,14 @@ fn returning(s: &State, id: &str, mark: El, open: bool) -> El {
         ))
 }
 
+fn preview_allowed(s: &State, tx: &rune::Tx) -> bool {
+    !tx.pressing()
+        && s.panel.is_none()
+        && s.island_dock.popup.is_none()
+        && s.island_dock.carry.is_none()
+        && s.stage.open.is_none()
+}
+
 /// Keep the hit target independent of the spring, including at the tip of a moving tab.
 pub(super) fn rail_key(
     s: &State,
@@ -2017,6 +2031,12 @@ pub(super) fn rail_key(
         .on_hover_change(move |s: &mut State, inside, tx| {
             if inside {
                 s.island_dock.flyout = Some(hover.clone());
+                if !narrow(s)
+                    && preview_allowed(s, tx)
+                    && let Some(id) = hover.strip_prefix("island-bookmark-")
+                {
+                    glance::prefetch_connector(s, id);
+                }
             } else if s.island_dock.flyout.as_ref() == Some(&hover) {
                 s.island_dock.flyout = None;
             }
@@ -2130,11 +2150,7 @@ pub(super) fn bookmark_button(s: &State, k: &Kit, key: El, id: &str) -> El {
         slot.hover_delays(TAB_DWELL + PREVIEW_DWELL, Duration::ZERO)
             .on_hover_change(move |s: &mut State, inside, tx| {
                 if inside
-                    && !tx.pressing()
-                    && s.panel.is_none()
-                    && s.island_dock.popup.is_none()
-                    && s.island_dock.carry.is_none()
-                    && s.stage.open.is_none()
+                    && preview_allowed(s, tx)
                     && s.island_dock.flyout.as_deref().is_some_and(|key| {
                         key.strip_prefix("island-bookmark-") == Some(id.as_str())
                             || (key == "space-entry" && id == SPACE)
@@ -2641,8 +2657,7 @@ fn shelf_badge(s: &State, id: &str, k: &Kit, island_mode: bool) -> Option<El> {
         return super::sidebar::news_marks(s, k, island_mode);
     }
     if id == COLLAB {
-        return super::sidebar::collaboration_dot(s, k)
-            .map(|dot| dot.key("island-badge-collaboration"));
+        return super::sidebar::collaboration_marks(s, k, island_mode);
     }
     let kind = island(s, id).and_then(|item| item["kind"].as_str())?;
     match kind {
@@ -3339,6 +3354,9 @@ fn layouts_dialog(s: &State, k: &Kit, width: f32, height: f32) -> El {
     )
 }
 
+// Two title lines at most in the target row, with the regular confirmation footer.
+const UNPIN_SIZE: [f32; 2] = [360., 164.];
+
 pub(super) fn dialog_size(s: &State) -> Option<(&'static str, [f32; 2])> {
     Some(match s.island_dock.popup.as_ref()? {
         Popup::Add => (
@@ -3359,12 +3377,13 @@ pub(super) fn dialog_size(s: &State) -> Option<(&'static str, [f32; 2])> {
             ],
         ),
         Popup::Bookmark { id, menu, .. } => {
-            island(s, id)?;
+            let item = island(s, id)?;
             match menu {
                 Menu::Actions => return None,
                 Menu::Icon => ("widget-icon", [344., 480.]),
                 Menu::Ask => ("widget-ask", [360., 220.]),
                 Menu::Rename => ("widget-rename", [360., 150.]),
+                Menu::Delete if item["kind"] == "reply" => ("widget-unpin", UNPIN_SIZE),
                 Menu::Clear | Menu::Delete => ("widget-confirm", [400., 220.]),
             }
         }
@@ -3380,24 +3399,15 @@ pub(super) fn dismiss(s: &mut State) {
 fn confirm(s: &State, k: &Kit, width: f32, height: f32, id: &str, menu: Menu, title: &str) -> El {
     let clearing = menu == Menu::Clear;
     let page = island(s, id).is_some_and(|item| item["kind"].is_null());
-    let reply = island(s, id).is_some_and(|item| item["kind"] == "reply");
     let details = tr(if clearing {
         "页面保留，里面存的内容会清掉，无法恢复。"
-    } else if reply {
-        "将从侧栏移除这张卡片，聊天里的原回复不受影响。"
     } else if page {
         "将从侧栏移除该挂件并清除其本地数据，无法恢复。"
     } else {
         "将从侧栏移除该挂件，不会影响已连接的外部数据，之后可重新添加。"
     });
     let id = id.to_owned();
-    let confirm_label = tr(if clearing {
-        "清空"
-    } else if reply {
-        "取消固定"
-    } else {
-        "删除"
-    });
+    let confirm_label = tr(if clearing { "清空" } else { "删除" });
     let confirm_key = if clearing {
         "island-clear-confirm"
     } else {
@@ -3432,6 +3442,37 @@ fn confirm(s: &State, k: &Kit, width: f32, height: f32, id: &str, menu: Menu, ti
     )
 }
 
+/// Only the local pin goes away. Keep its name out of the prompt title and
+/// reserve destructive styling for operations that delete data.
+fn unpin(s: &State, k: &Kit, view: [f32; 2], id: String, name: &str) -> El {
+    let target = panels::settings_line()
+        .h(44.)
+        .gap(8.)
+        .child(rune::icon(&icons::PIN, 16.).color(k.c.text_muted))
+        .child(
+            text(name)
+                .key("name")
+                .font(font(k, 13., 500.))
+                .color(k.c.text_base)
+                .grow(1.)
+                .min_w(0.)
+                .wrap_anywhere()
+                .max_lines(2),
+        )
+        .help_when_descendant_truncated("name", name, None);
+    let body = panels::list(k, vec![target]).key("island-unpin-target");
+    let dialog = super::confirm_dialog::Confirm::body(
+        (&tr("取消固定"), body, &tr("确认")),
+        ("island-popup-close", "island-delete-confirm"),
+        (false, s.busy, !s.ready),
+    )
+    .alert(s, k, close_popup, move |s| {
+        mutate(s, &id, Menu::Delete, Action::DeleteIsland(id.clone()));
+    })
+    .key("island-popup");
+    panels::stacked_w(s, k, dialog, UNPIN_SIZE[0], UNPIN_SIZE[1], view, dismiss)
+}
+
 pub(super) fn popup(s: &State, k: &Kit, width: f32, height: f32) -> Option<El> {
     let popup = s.island_dock.popup.as_ref()?;
     let mut page = col().gap(10.0).padding(16.0);
@@ -3450,7 +3491,7 @@ pub(super) fn popup(s: &State, k: &Kit, width: f32, height: f32) -> Option<El> {
             let confirm_title = if menu == Menu::Clear {
                 genmubot_client_core::i18n::t("清空「{0}」？", &[name])
             } else if menu == Menu::Delete && item["kind"] == "reply" {
-                genmubot_client_core::i18n::t("取消固定「{0}」？", &[name])
+                return Some(unpin(s, k, [width, height], id, name));
             } else if menu == Menu::Delete {
                 genmubot_client_core::i18n::t("删除「{0}」挂件？", &[name])
             } else {

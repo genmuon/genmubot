@@ -289,12 +289,15 @@ pub async fn machine_subscription(a: &App, provider: &str) -> MachineSubscriptio
         }
         (signed_in && store.is_some(), store)
     } else if provider == "antigravity" {
-        (
+        let ready = if a.desktop_primary.is_some() {
+            !cached_antigravity_models(a).await.is_empty()
+        } else {
+            let _one = a.probes.antigravity.lock().await;
             !list_cli_models(machine_command(a, "agy"), 15, parse_antigravity)
                 .await
-                .is_empty(),
-            None,
-        )
+                .is_empty()
+        };
+        (ready, None)
     } else {
         let status = desktop_login(a, "claude").await;
         (status.status(provider, true) == Some(true), None)
@@ -650,6 +653,16 @@ pub(super) async fn remembered(
 ) -> Vec<Value> {
     remembered_in(&p.heard, provider, load).await
 }
+fn fresh_models(heard: &Heard, provider: &str) -> Option<Vec<Value>> {
+    // With IDE-only sign-in there is no CLI file to signal logout.
+    let ttl = if provider == "antigravity" && heard.antigravity_login.is_none() {
+        RECHECK
+    } else {
+        FRESH
+    };
+    let (at, models) = heard.models.get(provider)?;
+    (at.elapsed() < ttl).then(|| models.clone())
+}
 pub(super) async fn remembered_in(
     cache: &Mutex<Heard>,
     provider: &'static str,
@@ -657,18 +670,8 @@ pub(super) async fn remembered_in(
 ) -> Vec<Value> {
     let era = {
         let heard = cache.lock().unwrap();
-        // With IDE-only sign-in there is no CLI file to signal logout.
-        let ttl = if provider == "antigravity" && heard.antigravity_login.is_none() {
-            RECHECK
-        } else {
-            FRESH
-        };
-        if let Some((_, models)) = heard
-            .models
-            .get(provider)
-            .filter(|(at, _)| at.elapsed() < ttl)
-        {
-            return models.clone();
+        if let Some(models) = fresh_models(&heard, provider) {
+            return models;
         }
         heard.era
     };
@@ -826,6 +829,14 @@ pub async fn antigravity_models(a: &crate::App) -> Vec<Value> {
         cli(a, "agy")
     };
     list_cli_models(command, 15, parse_antigravity).await
+}
+
+pub(crate) async fn cached_antigravity_models(a: &crate::App) -> Vec<Value> {
+    let p = &*a.probes;
+    let modified = crate::cli_setup::antigravity_login_time(a);
+    p.heard.lock().unwrap().check_antigravity(modified);
+    let _one = p.antigravity.lock().await;
+    remembered(p, "antigravity", antigravity_models(a)).await
 }
 
 /// A CLI can print a partial list before it fails. Never advertise those models.
@@ -1153,6 +1164,10 @@ pub(super) async fn codex_models_now(a: &App) -> Vec<Value> {
     if !models.is_empty() {
         return models;
     }
+    // Avoid waiting behind a quota probe. remembered checks again after taking the lock.
+    if let Some(models) = fresh_models(&p.heard.lock().unwrap(), "codex") {
+        return models;
+    }
     // Known limit: a failed ask (offline) is not remembered, so each listing tries again, up to 15s.
     let _one = p.codex.lock().await;
     remembered(p, "codex", async {
@@ -1252,7 +1267,7 @@ pub async fn signed_in(a: &App, provider: &str) -> Option<bool> {
                 .map(|status| status.success())
         }
         // A fresh model list is a readiness signal only; API-key or ADC profiles need no OAuth.
-        "antigravity" => (!antigravity_models(a).await.is_empty()).then_some(true),
+        "antigravity" => (!cached_antigravity_models(a).await.is_empty()).then_some(true),
         #[cfg(windows)]
         "opencode" => Some(
             !remembered(p, "opencode", opencode_models(a))

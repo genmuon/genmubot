@@ -383,13 +383,49 @@ pub(super) fn rail_has_badge(s: &State, show_bots: bool) -> bool {
         })
 }
 
-pub(super) fn collaboration_dot(s: &State, k: &Kit) -> Option<El> {
-    let mut rooms = News::default();
+fn collaboration_news(s: &State) -> News {
+    let mut rooms = News {
+        working: collaboration_live_work(s),
+        ..Default::default()
+    };
     for bot in s.bots.iter().filter(|b| listed_room(b)) {
         rooms.unread |= bot["unread"] == true;
         rooms.pending += pending_count(bot);
     }
-    attention_dot(rooms, k)
+    rooms
+}
+
+pub(super) fn collaboration_has_news(s: &State) -> bool {
+    let rooms = collaboration_news(s);
+    rooms.unread || rooms.pending > 0
+}
+
+pub(super) fn collaboration_dot(s: &State, k: &Kit) -> Option<El> {
+    attention_dot(collaboration_news(s), k)
+}
+
+pub(super) fn collaboration_marks(s: &State, k: &Kit, island: bool) -> Option<El> {
+    if !island {
+        return collaboration_dot(s, k).map(|dot| dot.key("island-badge-collaboration"));
+    }
+    let rooms = collaboration_news(s);
+    (rooms.working || rooms.unread || rooms.pending > 0).then(|| {
+        row()
+            .key("island-badge-collaboration")
+            .center_y()
+            .min_w(0.0)
+            .gap(6.0)
+            .children(rooms.working.then(|| {
+                text(tr("工作中"))
+                    .key("rooms-working")
+                    .font(font(k, 12.0, 500.0))
+                    .color(k.c.text_muted)
+                    .min_w(0.0)
+                    .truncate()
+            }))
+            .children(unread_dot(rooms.unread, k))
+            .children(approval_badge(rooms.pending, k))
+    })
 }
 
 pub(super) fn rooms(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
@@ -457,6 +493,34 @@ pub(super) fn rooms(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
         .mb(6.)
     });
     let mut rows = Vec::new();
+    if query.is_empty() && !s.waiting.is_empty() {
+        let mut cards = Vec::new();
+        let mut tray_items = Vec::new();
+        for (i, action) in s.waiting.iter().enumerate() {
+            if !action_pending(action) {
+                continue;
+            }
+            let home = waiting_home(action);
+            if !s.bots.iter().any(|b| b["id"] == home && listed_room(b)) {
+                continue;
+            }
+            if narrow && action["connector"] != "question" {
+                cards.push(i);
+            } else {
+                tray_items.push(i);
+            }
+        }
+        if !cards.is_empty() || !tray_items.is_empty() {
+            rows.push(Contact::Heading("room-waiting".into(), tr("需要你")));
+            if !tray_items.is_empty() {
+                rows.push(Contact::WaitingTray {
+                    indices: tray_items,
+                    rooms: true,
+                });
+            }
+            rows.extend(cards.into_iter().map(|n| Contact::Card(n, false)));
+        }
+    }
     for (id, label, pinned) in [
         ("room-pinned", "置顶", true),
         ("room-recent", "最近", false),
@@ -587,11 +651,15 @@ enum Contact {
     /// A waiting approval (its place in `State::waiting`) and whether its Bot's row is above it.
     Card(usize, bool),
     /// Links to conversations with pending questions or approvals.
-    WaitingTray(Vec<usize>),
+    WaitingTray {
+        indices: Vec<usize>,
+        rooms: bool,
+    },
 }
 
 /// The group key for the collapsible inbox in the Bot list.
 const WAITING_TRAY_GROUP: &str = "waiting-approvals-tray";
+const ROOMS_WAITING_TRAY_GROUP: &str = "rooms-waiting-approvals-tray";
 
 fn waiting_home(action: &Value) -> &str {
     action
@@ -662,6 +730,10 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
         if !action_pending(action) {
             continue;
         }
+        let home_bot = bot_by_id.get(home(i)).copied();
+        if home_bot.is_some_and(|b| b["members"].is_array()) {
+            continue;
+        }
         let action_bot = action["bot_id"]
             .as_str()
             .and_then(|id| bot_by_id.get(id).copied());
@@ -671,7 +743,7 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
         if (narrow || outside) && action["connector"] != "question" {
             cards.push(i);
         } else if !outside
-            && let Some(home_bot) = bot_by_id.get(home(i)).copied()
+            && let Some(home_bot) = home_bot
             && home_bot["hidden"] != true
             && home_bot["deleted"] != true
         {
@@ -681,7 +753,10 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
     if !waiting.is_empty() || !cards.is_empty() || !tray_items.is_empty() {
         contacts_rows.push(Contact::Heading("waiting".into(), tr("需要你")));
         if !tray_items.is_empty() {
-            contacts_rows.push(Contact::WaitingTray(tray_items));
+            contacts_rows.push(Contact::WaitingTray {
+                indices: tray_items,
+                rooms: false,
+            });
         }
         if cards.is_empty() {
             contacts_rows.extend(waiting.iter().copied().map(Contact::Bot));
@@ -1023,7 +1098,12 @@ fn contact_key(s: &State, contact: &Contact) -> String {
         Contact::Card(n, _) => {
             format!("waiting-row-{}", s.waiting[*n]["id"].as_str().unwrap_or(""))
         }
-        Contact::WaitingTray(_) => WAITING_TRAY_GROUP.into(),
+        Contact::WaitingTray { rooms, .. } => if *rooms {
+            ROOMS_WAITING_TRAY_GROUP
+        } else {
+            WAITING_TRAY_GROUP
+        }
+        .into(),
     }
 }
 
@@ -1068,7 +1148,7 @@ fn contact_row(s: &State, k: &Kit, narrow: bool, width: f32, contact: &Contact) 
                 .pb(6.0)
                 .child(super::timeline::waiting_card(s, action, from, k))
         }
-        Contact::WaitingTray(indices) => waiting_tray(s, k, indices),
+        Contact::WaitingTray { indices, rooms } => waiting_tray(s, k, indices, *rooms),
         Contact::HiddenGroup { count, rooms } => hidden_group_row(s, *count, *rooms, k),
         Contact::Hidden(index) => hidden_row(s, &s.bots[*index], k),
         // SectionHeading: the shared 12/500 heading with its hairline.
@@ -1243,8 +1323,24 @@ pub(crate) fn batch_approve_eligible(action: &Value) -> bool {
     }
 }
 
-fn waiting_tray(s: &State, k: &Kit, indices: &[usize]) -> El {
-    let open = !s.folded_groups.contains(WAITING_TRAY_GROUP);
+fn waiting_tray(s: &State, k: &Kit, indices: &[usize], rooms: bool) -> El {
+    let group_key = if rooms {
+        ROOMS_WAITING_TRAY_GROUP
+    } else {
+        WAITING_TRAY_GROUP
+    };
+    let toggle_key = if rooms {
+        "rooms-waiting-tray-toggle"
+    } else {
+        "waiting-tray-toggle"
+    };
+    let item_prefix = if rooms {
+        "rooms-waiting-tray-item"
+    } else {
+        "waiting-tray-item"
+    };
+    let pane = if rooms { COLLAB } else { BOT };
+    let open = !s.folded_groups.contains(group_key);
     let count = indices.len();
     let title = if indices.iter().any(|&i| {
         s.waiting
@@ -1256,7 +1352,7 @@ fn waiting_tray(s: &State, k: &Kit, indices: &[usize]) -> El {
         genmubot_client_core::i18n::t("待审批 ({0})", &[&count.to_string()])
     };
     let header = row()
-        .key("waiting-tray-toggle")
+        .key(toggle_key)
         .role("button")
         .label(title.clone())
         .expanded(open)
@@ -1276,10 +1372,12 @@ fn waiting_tray(s: &State, k: &Kit, indices: &[usize]) -> El {
                 .grow(1.0),
         )
         .child(super::disclosure_chevron(k, open))
-        .on_press(|s: &mut State| {
-            if !s.folded_groups.remove(WAITING_TRAY_GROUP) {
-                s.folded_groups.insert(WAITING_TRAY_GROUP.into());
-                s.waiting_batch_confirm = None;
+        .on_press(move |s: &mut State| {
+            if !s.folded_groups.remove(group_key) {
+                s.folded_groups.insert(group_key.into());
+                if !rooms {
+                    s.waiting_batch_confirm = None;
+                }
             }
         });
     let mut card = crate::theme::card(k)
@@ -1329,7 +1427,7 @@ fn waiting_tray(s: &State, k: &Kit, indices: &[usize]) -> El {
         let a11y_label = format!("{bot_name}: {summary}");
         card = card.child(crate::theme::hairline(k)).child(
             col()
-                .key(format!("waiting-tray-item-{id}"))
+                .key(format!("{item_prefix}-{id}"))
                 .role("button")
                 .label(a11y_label)
                 .focusable(true)
@@ -1354,7 +1452,7 @@ fn waiting_tray(s: &State, k: &Kit, indices: &[usize]) -> El {
                         .max_lines(1),
                 )
                 .on_press(move |s: &mut State, tx: &mut rune::Tx| {
-                    reveal_chat(s);
+                    reveal_from(s, pane);
                     // A click in the chat already open should scroll to the actual question
                     // or approval, even when the reader is looking at older messages.
                     let target_thread = s.normalize_bot_thread(&home, thread.as_deref());
@@ -1545,7 +1643,7 @@ fn pinned_grid(s: &State, k: &Kit, width: f32, pinned: &[usize]) -> Option<El> {
                 .child(super::motion::pinned_avatar(
                     s,
                     &id,
-                    super::bot_pulls::watch(s, el().size(56.0, 56.0), &id)
+                    super::bot_intro::watch(s, el().size(56.0, 56.0), &id)
                         .child(face(s, bot, 56.0, k))
                         .children(avatar_badge(bot, 56.0, k))
                         .children(node_badge(s, bot, k))
@@ -1793,7 +1891,7 @@ fn working(s: &State, bot: &Value, size: f32, k: &Kit) -> Option<El> {
     })
 }
 
-fn busy(bot: &Value) -> bool {
+pub(super) fn busy(bot: &Value) -> bool {
     bot["working"]
         .as_bool()
         .unwrap_or(bot["can_change_provider"] == false)
@@ -1929,15 +2027,18 @@ fn reveal_from(s: &mut State, pane: &str) {
     s.panel = None;
 }
 
-pub(super) fn open_row(s: &mut State, id: &str) {
+pub(crate) fn open_row(s: &mut State, id: &str) {
     let room = s
         .bots
         .iter()
         .any(|b| b["id"] == id && b["members"].is_array());
     reveal_from(s, if room { COLLAB } else { BOT });
     if room {
-        s.select_bot(id.to_owned());
-        super::coordination::return_to_workspace(s);
+        if s.selected.as_deref() != Some(id) {
+            s.select_bot(id.to_owned());
+        } else {
+            super::coordination::return_to_workspace(s);
+        }
     } else {
         select_status_bot(s, id);
     }
@@ -2034,7 +2135,7 @@ fn bot_row(s: &State, bot: &Value, k: &Kit, draggable: bool) -> El {
     let selected = s.selected.as_deref() == Some(&id);
     let name = bot["name"].as_str().unwrap_or("Bot");
     let subtitle = bot_subtitle(bot);
-    let avatar = super::bot_pulls::watch(
+    let avatar = super::bot_intro::watch(
         s,
         el().size(AVATAR, AVATAR)
             .child(face(s, bot, AVATAR, k))
@@ -2230,6 +2331,14 @@ struct News {
     working: bool,
 }
 
+fn waiting_belongs_to_room(s: &State, action: &Value) -> bool {
+    let home = waiting_home(action);
+    !home.is_empty()
+        && s.bots
+            .iter()
+            .any(|b| b["id"] == home && b["members"].is_array())
+}
+
 // The workbench may report a shared Bot as busy for somebody else's thread.
 pub(super) fn live_work(s: &State) -> bool {
     (s.running
@@ -2248,13 +2357,32 @@ pub(super) fn live_work(s: &State) -> bool {
 
 pub(super) fn live_attention(s: &State) -> bool {
     live_work(s)
-        || s.waiting.iter().any(|w| w["can_decide"] != false)
+        || s.waiting
+            .iter()
+            .any(|w| w["can_decide"] != false && !waiting_belongs_to_room(s, w))
         || s.work_bots().any(|b| {
             b["team"].is_null()
                 && !b["members"].is_array()
                 && b["deleted"] != true
                 && b["hidden"] != true
                 && pending_count(b) > 0
+        })
+}
+
+pub(super) fn collaboration_live_work(s: &State) -> bool {
+    (s.running && s.is_room_selected())
+        || s.bots
+            .iter()
+            .any(|b| listed_room(b) && b["working"] == true)
+}
+
+pub(super) fn collaboration_live_attention(s: &State) -> bool {
+    collaboration_live_work(s)
+        || s.waiting
+            .iter()
+            .any(|w| w["can_decide"] != false && waiting_belongs_to_room(s, w))
+        || s.bots.iter().any(|b| {
+            listed_room(b) && matches!(bot_status(b), Some(BotStatus::Working | BotStatus::Waiting))
         })
 }
 

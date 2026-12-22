@@ -810,7 +810,7 @@ pub enum Action {
     ReadRepositories(crate::view::repositories::Read),
     /// GitHub repositories granted to the connector in the open tab.
     ReadConnectorRepositories(crate::view::panels::connections::RepositoryRead),
-    ReadBotPulls(crate::view::bot_pulls::Read),
+    ReadBotIntro(crate::view::bot_intro::Read),
     Screen(crate::view::panels::screen::Request),
     Connector(crate::view::panels::connections::Request),
     ConnectorWait(crate::view::panels::connections::Request),
@@ -946,6 +946,7 @@ pub enum Action {
         payload_hash: String,
         answer: String,
         secret: Option<String>,
+        secrets: Option<Vec<String>>,
         skip: bool,
         /// A secure reply is bound to the Bot shown on the card.
         bot: Option<String>,
@@ -1435,7 +1436,7 @@ pub struct State {
     pub(crate) connector_widgets: crate::view::connector_widget::WidgetState,
     pub(crate) dev_overview: [crate::view::connector_widget::DevOverviewCache; 2],
     pub(crate) changes: crate::view::changes::ChangesState,
-    pub(crate) pulls: crate::view::bot_pulls::Pulls,
+    pub(crate) intros: crate::view::bot_intro::Intros,
     pub(crate) preview_polls: crate::view::changes::PreviewPolls,
     pub(crate) screen: crate::view::panels::screen::Screen,
     pub(crate) connections: crate::view::panels::connections::ConnectionState,
@@ -1774,7 +1775,7 @@ impl Default for State {
             connector_widgets: Default::default(),
             dev_overview: Default::default(),
             changes: Default::default(),
-            pulls: Default::default(),
+            intros: Default::default(),
             preview_polls: Default::default(),
             screen: Default::default(),
             connections: Default::default(),
@@ -2053,6 +2054,8 @@ impl State {
         self.island_dock.glance.change_view();
         self.motion.landing.clear();
         self.edits.retain(|key, _| !key.starts_with("checklist-"));
+        self.edits.remove("chat-side-plan-folded");
+        self.edits.remove("chat-side-history-folded");
         self.chat_view = self.chat_view.wrapping_add(1);
         self.reset_chat_read();
         self.composer_hold_height = false;
@@ -2104,28 +2107,38 @@ impl State {
             ))
         }
     }
-    /// Editor key and field name in display order. A single opaque key has no field name.
-    pub(crate) fn secret_inputs(action: &Value) -> Vec<(String, String)> {
-        let question = &action["request"]["body"]["questions"][0];
+    /// Each question maps to one vault item, either a single value or its named fields.
+    pub(crate) fn secret_inputs(action: &Value) -> Vec<Vec<(String, String)>> {
+        let questions = action["request"]["body"].list("questions");
         let (Some(id), Some(hash)) = (
             action.str_nonempty("id"),
             action.str_nonempty("payload_hash"),
         ) else {
             return Vec::new();
         };
-        if action["status"] != "pending" || question["secret"] != true {
+        if action["status"] != "pending" || questions.iter().any(|q| q["secret"] != true) {
             return Vec::new();
         }
-        let key = format!("secret-{id}-{hash}");
-        match question.get("secret_fields") {
-            None => vec![(key, String::new())],
-            Some(fields) => fields
-                .as_list()
-                .iter()
-                .filter_map(Value::as_str)
-                .map(|name| (format!("{key}-{name}"), name.to_owned()))
-                .collect(),
-        }
+        questions
+            .iter()
+            .enumerate()
+            .map(|(index, question)| {
+                let key = if questions.len() == 1 {
+                    format!("secret-{id}-{hash}")
+                } else {
+                    format!("secret-{id}-{hash}-{index}")
+                };
+                match question.get("secret_fields") {
+                    None => vec![(key, String::new())],
+                    Some(fields) => fields
+                        .as_list()
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(|name| (format!("{key}-{name}"), name.to_owned()))
+                        .collect(),
+                }
+            })
+            .collect()
     }
 
     pub(crate) fn replace_messages(&mut self, mut messages: Vec<Value>) {
@@ -2143,6 +2156,7 @@ impl State {
                 .iter()
                 .filter(|message| message["role"] == "question")
                 .flat_map(|message| Self::secret_inputs(&message["action"]))
+                .flatten()
                 .map(|(key, _)| key)
                 .collect();
             self.edits
@@ -3150,7 +3164,10 @@ impl State {
             )
             || (!refresh
                 && (self.panel_cache.contains_key(&path)
-                    || self.chat_model_reads.contains_key(&path)))
+                    || self.chat_model_reads.contains_key(&path)
+                    // The settings read fills this same cache and follows CLI job changes.
+                    || (crate::view::panels::active_page(self) == Some("providers")
+                        && path == self.providers_page())))
         {
             return;
         }

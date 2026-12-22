@@ -122,6 +122,8 @@ pub(crate) struct Glance {
 
 struct Expanded {
     source: String,
+    // Hover previews end on activation. Only an explicit preview has a return path.
+    held: bool,
     // On narrow windows opening a pane temporarily leaves the conversation.
     phone_bot: Option<String>,
 }
@@ -481,6 +483,19 @@ pub(super) fn hold(s: &mut State, id: &str) {
     }
 }
 
+/// Use the title dwell for a single missing feed. A stack is a chooser, not a preview.
+pub(super) fn prefetch_connector(s: &mut State, id: &str) {
+    if s.ready
+        && !s.island_dock.glance.held
+        && s.chat_carry.is_none()
+        && allowed(s, id)
+        && group(s, id).is_none()
+        && let Some(kind) = island(s, links::target(s, id)).and_then(connector_widget::kind)
+    {
+        connector_widget::read_missing(s, connector_widget::paths(s, kind));
+    }
+}
+
 pub(super) fn enter(s: &mut State, id: &str, held: bool) {
     if (!held && s.island_dock.glance.held)
         || !s.ready
@@ -552,13 +567,14 @@ pub(super) fn expand(s: &mut State, id: &str) {
     } else if current(s) == Some(id) {
         Some(Expanded {
             source: id.to_owned(),
+            held: s.island_dock.glance.held,
             phone_bot: if narrow(s) { s.selected.clone() } else { None },
         })
     } else {
         None
     };
-    let g = &mut s.island_dock.glance;
-    g.dismiss();
+    s.island_dock.flyout = None;
+    s.island_dock.glance.dismiss();
     if let Some(dest) = target {
         dest.open(s)
     } else if id == SPACE {
@@ -576,6 +592,7 @@ pub(super) fn fold(s: &mut State, pane: &str) {
     }
     let Some(Expanded {
         source: id,
+        held: true,
         phone_bot,
     }) = s.island_dock.glance.expanded.take()
     else {

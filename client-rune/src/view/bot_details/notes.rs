@@ -48,7 +48,7 @@ pub(super) fn view(s: &State, k: &Kit, bot: &Value) -> El {
             .self_start(),
         )
     } else {
-        crate::view::market::sheet::bot_skills(s, k, id, &path)
+        crate::view::market::sheet::bot_skills(s, k, bot, &path)
     };
     sheet.child(skills)
 }

@@ -5259,6 +5259,7 @@ fn mutate(
             payload_hash,
             answer,
             secret,
+            secrets,
             skip,
             bot: origin,
         } => {
@@ -5269,6 +5270,9 @@ fn mutate(
                 return Err(crate::composition::protected_chat_notice());
             }
             let mut body = json!({"payload_hash":payload_hash,"text":answer,"secret":secret});
+            if let Some(secrets) = secrets {
+                body["secrets"] = json!(secrets);
+            }
             if skip {
                 body["skip"] = true.into();
             }
@@ -5792,7 +5796,7 @@ fn async_panel_read(path: &str) -> bool {
             path,
             crate::view::market::sheet::PATH | crate::view::market::sheet::TEMPLATES_PATH
         )
-        || crate::model::team_connectors_read(path)
+        || super::uploads::catalogue_read(path)
         || crate::hooks::default_hooks()
             .runtime()
             .panel_route(path)
@@ -5863,8 +5867,6 @@ fn plain_read(path: &str) -> bool {
             crate::model::USAGE_BUDGET,
             "/settings",
             "/providers",
-            "/computers",
-            crate::view::panels::providers::TEAM_SYNC_NODES,
             "/connectors",
             crate::view::panels::connections::TEAM,
             crate::view::vault::PERSONAL_PATH,

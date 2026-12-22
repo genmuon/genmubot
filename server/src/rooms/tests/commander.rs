@@ -244,6 +244,15 @@ async fn only_the_commander_can_speak_and_only_the_user_can_start_and_approve() 
     let done = action(&a, &room, &proposal, "approve").await.unwrap().0;
     assert_eq!(done["phase"], "done");
     assert!(active(&a.db(), &room).unwrap().is_empty());
+    let still_unread: bool = a
+        .db()
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM personal_unread_entries WHERE bot_id=?1)",
+            params![room],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(!still_unread);
 
     let replies = |id: &str| -> i64 {
         a.db()

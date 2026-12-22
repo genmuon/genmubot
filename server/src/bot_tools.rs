@@ -1318,8 +1318,22 @@ impl Scope {
                     );
                 }
                 let asks_for_key = questions.iter().any(|q| q.secret.is_some());
-                if questions.len() > 1 && asks_for_key {
-                    return Err("Ask for a secret on its own, as the only question".into());
+                if asks_for_key {
+                    if questions.iter().any(|q| q.secret.is_none()) {
+                        return Err(
+                            "Do not mix secret questions with ordinary questions in one ask_user call"
+                                .into(),
+                        );
+                    }
+                    if questions.len() > 10 {
+                        return Err("Ask for at most 10 secrets at once".into());
+                    }
+                    let mut seen_names = std::collections::BTreeSet::new();
+                    for secret_name in questions.iter().filter_map(|q| q.secret.as_deref()) {
+                        if !seen_names.insert(secret_name.to_ascii_uppercase()) {
+                            return Err(format!("Duplicate secret variable name: {secret_name}"));
+                        }
+                    }
                 }
                 if questions.iter().any(|q| {
                     q.secret_fields.as_ref().is_some_and(|fields| {
@@ -1398,7 +1412,7 @@ impl Scope {
                 Ok(json!({
                     "status":"asked",
                     "action_id":action["id"],
-                    "message":"问题已经显示给用户。不要再发任何文字，直接结束这一轮；用户的回答会作为新消息发给你。"
+                    "message":"问题已经显示给用户。不要复述问题或选项，若必须输出文本只回「收到。」并立即结束这一轮；用户的回答会作为新消息发给你。"
                 }))
             }
             approvals::permission::TOOL => {
