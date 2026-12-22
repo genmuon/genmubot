@@ -329,7 +329,10 @@ fn pressing_the_bookmark_of_an_open_widget_puts_it_away() {
     settle(&mut rt);
     let (x, y) = rt.find(PULLS).unwrap();
     travel(&mut rt, x, y);
-    click(&mut rt, PULLS);
+    // On the icon, not on the name that has opened beside it.
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.);
     assert!(!is_shown(&rt.state, GH) && !shown(&rt.state));
     rt.pointer_move(x + 1., y);
     advance(&mut rt, 60);
@@ -902,6 +905,12 @@ fn a_straight_move_into_an_open_list_may_brush_the_next_bookmark() {
     assert!(brushed > TAB_DWELL, "{brushed:?}");
     advance(&mut rt, 30);
     assert_eq!(rt.state.island_dock.glance.stack.as_deref(), Some("mail"));
+    // The way back does not close it either.
+    rt.pointer_move(x, y);
+    for frame in 0..30 {
+        advance(&mut rt, 1);
+        assert!(shown(&rt.state), "{frame}");
+    }
 
     // Resting on the next bookmark switches to it.
     rest_on(&mut rt, INBOX);
@@ -1495,7 +1504,12 @@ fn a_stack_offers_and_follows_only_what_applies_to_all_of_it() {
         assert_eq!(columns(&rt.state).concat().contains(&GH), open);
     }
 
-    // A phone's preview of one member keeps that member's menu.
+    // The pane of one member keeps that member's menu, and so does its preview on a phone.
+    let [x, y, ..] = rect(&rt, "island-pane-fixture-github");
+    rt.secondary_down(x + 40., y + 18.);
+    rt.secondary_up(x + 40., y + 18.);
+    settle(&mut rt);
+    assert!(rt.find("island-rename").is_some());
     let mut rt = screen(fixtures::shelf_glance, 390., 844.);
     rt.update(|s, _| {
         stack_mail(s, &[Filter::Unread]);
@@ -1527,6 +1541,8 @@ fn removing_a_bookmark_from_a_stack_asks_first() {
             ("island-delete-confirm", false),
         ] {
             click(&mut rt, &bin);
+            // A refresh of the widgets leaves the question open.
+            rt.update(|s, _| sync(s));
             settle(&mut rt);
             assert!(link(&rt.state, &id).is_some(), "removed before the answer");
             click(&mut rt, answer);
@@ -1541,17 +1557,23 @@ fn removing_a_bookmark_from_a_stack_asks_first() {
 #[test]
 fn a_list_opened_by_hover_does_not_come_back_after_the_question() {
     let mut rt = screen(fixtures::shelf, 1180., 780.);
+    rt.set_full_keyboard_access(true);
+    rt.window_focus(true);
     rt.update(|s, _| stack_mail(s, &[Filter::Unread]));
     settle(&mut rt);
     rest_on(&mut rt, INBOX);
     let id = group_ids(&rt.state, "mail").pop().unwrap();
-    let bin = format!("glance-unlink-{id}");
-    let (x, y) = rt.find(&bin).unwrap();
-    travel(&mut rt, x, y);
-    click(&mut rt, &bin);
+    // By keyboard, as a pointer on its way to the answer would close the list anyway.
+    rt.update(|_, tx| tx.focus(format!("glance-unlink-{id}"), true));
     settle(&mut rt);
-    click(&mut rt, "island-popup-close");
-    settle(&mut rt);
+    for (key, asked) in [(Key::Text(" ".into()), true), (Key::Escape, false)] {
+        rt.key(KeyEvent {
+            key,
+            mods: Default::default(),
+        });
+        settle(&mut rt);
+        assert_eq!(rt.state.island_dock.popup.is_some(), asked);
+    }
     assert!(link(&rt.state, &id).is_some());
     assert!(!shown(&rt.state));
 }
