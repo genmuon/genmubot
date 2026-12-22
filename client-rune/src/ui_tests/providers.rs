@@ -2074,15 +2074,19 @@ fn avatar_intros_follow_completed_work_without_fetching_pulls() {
             ));
         });
         assert!(rt.shows("翻译游戏文案。") && rt.has("bot-intro-text"));
+        settle_rt(&mut rt);
         let line_height = rect(&rt, "bot-intro-text")[3];
         rt.upd(|s| {
             super::bot_intro::preload(
                 s,
                 "beta",
-                "负责检查广告投放效果，最近在核对各渠道的转化数据。",
+                "负责检查广告投放效果，比较各平台的推广成本和投放趋势，最近在核对各渠道的转化数据。",
             );
         });
-        assert!(rect(&rt, "bot-intro-text")[3] > line_height);
+        settle_rt(&mut rt);
+        let wrapped = rect(&rt, "bot-intro-text");
+        assert!(rt.shows("最近在核对各渠道的转化数据。"));
+        assert!(wrapped[3] > line_height, "{wrapped:?} vs {line_height}");
         rt.upd(|s| super::bot_intro::preload(s, "beta", "翻译游戏文案。"));
         hover(&mut rt, "bot-alpha");
         rest_on_avatar(&mut rt);
@@ -2154,6 +2158,8 @@ fn an_intro_can_refresh_in_place_but_cannot_follow_a_team_scope_change() {
             Ok(json!({"intro":"来自旧主对话"}))
         ));
     });
+    assert!(super::bot_intro::peek(&rt.state, &crate::theme::kit(false)).is_none());
+    settle_rt(&mut rt);
     assert!(!rt.shows("整理多语言术语。") && !rt.shows("来自旧主对话"));
 }
 
