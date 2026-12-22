@@ -2010,9 +2010,9 @@ pub(super) fn pane(s: &State, k: &Kit) -> El {
                 k,
                 toggle_search,
             )
-            // Closing the search takes its field away: then only the message box keeps the keyboard.
+            // Closing the search takes its field away, and the key takes the focus from it.
             .preserve_focus_on_press(
-                !super::quota::PHONE && (space.search.is_none() || s.composer.focused),
+                !super::quota::PHONE && space.search.as_ref().is_none_or(|edit| !edit.focused),
             )
         }))
         .children(writable.then(|| {
