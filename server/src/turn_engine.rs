@@ -2956,26 +2956,24 @@ pub async fn settle_turn(
     let _ = memory::record_turn_receipt_async(a, bot, &thread, id).await;
     let mut c = a.db.lock().unwrap();
     let _ = memory::settle(&c, bot, &thread);
-    let status = match finish_task_with_fallback(a, &c, id, result, allow_compact_fallback) {
-        Ok(status) => status,
+    let reported = match finish_task_with_fallback(a, &c, id, result, allow_compact_fallback) {
+        Ok(Some((_, recipient))) => recipient,
+        // Only the call that completed the task can advance the room's queue.
+        Ok(None) => return,
         Err(error) => {
             drop(c);
             pause_for_storage_failure(a, &error);
             return;
         }
     };
-    let mut reported = None;
-    if let Some((_, recipient)) = status {
-        reported = recipient;
-        if a.hooks.telemetry().enabled(a) {
-            record_turn_telemetry(a, &c, id, provider);
-        }
-        if !routines::settle(&c, id, provider) {
-            rooms::react(&c, id, provider);
-        }
-        if let Err(e) = bot_workbench::drop_deltas(&c, Some(id)) {
-            eprintln!("could not trim the finished run: {e}");
-        }
+    if a.hooks.telemetry().enabled(a) {
+        record_turn_telemetry(a, &c, id, provider);
+    }
+    if !routines::settle(&c, id, provider) {
+        rooms::react(&c, id, provider);
+    }
+    if let Err(e) = bot_workbench::drop_deltas(&c, Some(id)) {
+        eprintln!("could not trim the finished run: {e}");
     }
     let next = rooms::pass(a, &mut c, id);
     drop(c);

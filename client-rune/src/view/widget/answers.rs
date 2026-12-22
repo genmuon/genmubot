@@ -110,16 +110,20 @@ impl Replies {
 
     /// The IDs of the pins this device just lost access to.
     pub(in crate::view) fn retain_access(&mut self, bots: &[Value]) -> Vec<String> {
-        let (kept, lost): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pins)
-            .into_iter()
-            .partition(|pin| can_access(bots, pin));
-        self.pins = kept;
+        let mut lost = Vec::new();
+        self.pins.retain(|pin| {
+            if can_access(bots, pin) {
+                return true;
+            }
+            if let Some(id) = pin["id"].as_str() {
+                lost.push(id.to_owned());
+            }
+            false
+        });
         if !lost.is_empty() {
             self.revision = self.revision.wrapping_add(1);
         }
-        lost.iter()
-            .filter_map(|pin| pin["id"].as_str().map(str::to_owned))
-            .collect()
+        lost
     }
 }
 
@@ -509,6 +513,20 @@ fn linked(s: &State, id: &str, owner: &str) -> bool {
 }
 
 pub(super) fn handle(s: &State, k: &Kit, id: &str, source: &str, root: &Value, owner: &str) -> El {
+    pin_handle(s, k, id, source, root, owner, None)
+}
+
+// Both entry points use the original reply identity. Dragging or reopening a recent
+// card must never create a second snapshot, timer or desktop window.
+fn pin_handle(
+    s: &State,
+    k: &Kit,
+    id: &str,
+    source: &str,
+    root: &Value,
+    owner: &str,
+    recent: Option<(i64, usize)>,
+) -> El {
     let live = live_id(s, root, owner);
     let target = live.unwrap_or(id);
     let pinned = s.replies.pins.iter().any(|p| p["id"] == id);
@@ -536,10 +554,13 @@ pub(super) fn handle(s: &State, k: &Kit, id: &str, source: &str, root: &Value, o
         &icons::PIN
     };
     let button = crate::view::icon_key::icon_key_tx(
-        format!("answer-pin-{id}"),
+        recent.map_or_else(
+            || format!("answer-pin-{id}"),
+            |(entry, ordinal)| format!("chat-side-pin-{entry}-{ordinal}"),
+        ),
         label,
         glyph,
-        28.,
+        if recent.is_some() { 24. } else { 28. },
         k,
         if pinned {
             crate::view::icon_key::Look::accent()
@@ -555,7 +576,13 @@ pub(super) fn handle(s: &State, k: &Kit, id: &str, source: &str, root: &Value, o
                 return;
             }
             if pin.as_deref().is_none_or(|p| pin_card(s, p)) {
-                island_dock::show(s, &open);
+                if recent.is_some() {
+                    if s.panel.as_deref() == Some(crate::view::conversation::THREAD_MENU) {
+                        crate::view::panels::close(s);
+                    }
+                    crate::view::chat_side::close_overlay(s);
+                }
+                island_dock::show_related(s, &open, tx);
             }
         },
     );
@@ -575,7 +602,7 @@ pub(in crate::view) fn recent_pin_key(
     let index = s
         .messages
         .iter()
-        .position(|m| crate::presentation::has_entry(m, entry_id))?;
+        .rposition(|m| crate::presentation::has_entry(m, entry_id))?;
     let (part, msg_key) = crate::view::timeline::card_part_and_key(s, index, entry_id)?;
     if part["streaming"] == true {
         return None;
@@ -587,57 +614,14 @@ pub(in crate::view) fn recent_pin_key(
         .or_else(|| s.messages[index]["speaker_id"].as_str());
     let owner = author(&s.bots, chat, speaker)?;
     let id = genmubot_client_core::preferences::reply_card_id(&s.draft_key(), &msg_key, ordinal);
-    let live = live_id(s, &root, owner);
-    let target = live.unwrap_or(&id).to_owned();
-    let pinned = s.replies.pins.iter().any(|p| p["id"] == id);
-    let new = (live.is_none() && !pinned).then(|| {
-        let name = reply::card_name(&root);
-        json!({
-            "kind": "reply",
-            "id": id,
-            "name": if name.is_empty() { tr("挂件") } else { name },
-            "source": source,
-            "bot_id": owner,
-            "chat_id": chat,
-        })
-    });
-    let session = s.backend_session;
-    let view = s.chat_view;
-    let label = if live.is_some() {
-        tr("打开实时挂件")
-    } else if pinned {
-        tr("打开挂件")
-    } else {
-        tr("固定到侧边栏")
-    };
-    let glyph = if live.is_some() {
-        &icons::REFRESH
-    } else {
-        &icons::PIN
-    };
-    Some(crate::view::icon_key::icon_key(
-        format!("chat-side-pin-{entry_id}-{ordinal}"),
-        label,
-        glyph,
-        24.,
+    Some(pin_handle(
+        s,
         k,
-        if pinned {
-            crate::view::icon_key::Look::accent()
-        } else {
-            Default::default()
-        },
-        move |s| {
-            if session != s.backend_session || view != s.chat_view || !s.ready {
-                return;
-            }
-            if new.as_ref().is_none_or(|p| pin_card(s, p)) {
-                if s.panel.as_deref() == Some(crate::view::conversation::THREAD_MENU) {
-                    crate::view::panels::close(s);
-                }
-                crate::view::chat_side::close_overlay(s);
-                island_dock::show(s, &target);
-            }
-        },
+        &id,
+        &source,
+        &root,
+        owner,
+        Some((entry_id, ordinal)),
     ))
 }
 

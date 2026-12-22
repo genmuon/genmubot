@@ -549,6 +549,23 @@ pub fn open_link(s: &mut State, url: &str) {
 const COMPANY_LINK: &str = "genmubot-company:";
 const COMPANY_LINK_NOTICE: &str = "company-link-notice";
 
+fn primary_computer(s: &State, path: &str) -> String {
+    s.computers(path)
+        .and_then(<[_]>::first)
+        .and_then(|c| c.str_nonempty("name"))
+        .filter(|name| !matches!(*name, "这台 Mac" | "主服务器"))
+        .map_or_else(|| tr("当前工作台"), str::to_owned)
+}
+
+/// A computer's name as its select and list write it: an offline one says so.
+fn computer_name(name: &str, online: bool) -> String {
+    if online {
+        name.to_owned()
+    } else {
+        format!("{name} · {}", tr("离线"))
+    }
+}
+
 pub fn active_company(s: &State) -> Option<&str> {
     s.team()?.str_nonempty("company")
 }

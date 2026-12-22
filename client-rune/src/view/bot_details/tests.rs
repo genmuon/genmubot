@@ -35,6 +35,50 @@ fn state() -> State {
 }
 
 #[test]
+fn memory_skills_are_read_and_imported_only_for_the_bot_being_edited() {
+    use crate::view::market::sheet;
+    for width in [390., 850.] {
+        let mut s = state();
+        select_tab(&mut s, Tab::Memory);
+        let path = sheet::bot_skills_path("bot");
+        assert!(
+            s.actions
+                .iter()
+                .any(|a| matches!(a, Action::ReadPanel(key) if key == &path))
+        );
+        // A legacy full-catalogue response must never offer the selected chat as a target.
+        s.panel_cache.insert(
+            path.clone(),
+            json!({
+                "bots":[{"id":"bot","name":"Current"},{"id":"other","name":"Other"}],
+                "skills":[{"bot":"bot","path":"bots/bot/skills/email.md","name":"Email"},
+                          {"bot":"other","path":"bots/other/skills/email.md","name":"Other"}]
+            }),
+        );
+        let mut rt = Runtime::new(s, view, (width, 800.), Env::new(false, 1.));
+        rt.frame(0.);
+        assert!(rt.find("skill-open-bots/bot/skills/email.md").is_some());
+        assert!(rt.find("skill-open-bots/other/skills/email.md").is_none());
+        let url = "https://github.com/example/example/blob/main/SKILL.md";
+        rt.update(|s, _| {
+            s.edits
+                .insert(sheet::BOT_SKILL_SEARCH.into(), rune::TextEdit::new(url));
+            s.actions.clear();
+        });
+        rt.frame(0.);
+        assert!(rt.find("skill-add-other").is_none());
+        tap(&mut rt, "skill-add-bot");
+        assert!(
+            matches!(rt.state.actions.as_slice(), [Action::Team { path, change: crate::model::TeamChange::Post(body), .. }]
+            if path == "/skills/github" && body["bot"] == "bot" && body["url"] == url)
+        );
+        sheet::answered(&mut rt.state, "/skills/added");
+        assert!(!rt.state.edits.contains_key(sheet::BOT_SKILL_SEARCH));
+        assert!(matches!(rt.state.actions.last(), Some(Action::ReadPanel(key)) if key == &path));
+    }
+}
+
+#[test]
 fn changing_shared_bot_settings_keeps_the_readers_list_state() {
     let mut s = state();
     s.bots[0]["team"] = json!({"role":"admin"});
@@ -90,10 +134,79 @@ fn bot_connections_explain_when_the_project_cannot_show_a_secret_card() {
     rt.frame(0.0);
     assert!(rt.find("bot-project-tools-unavailable").is_some());
     assert!(rt.find("bot-open-connections").is_some());
+    assert!(rt.find("bot-open-secret").is_none());
     rt.update(|s, _| s.bots[0]["project_tools_unavailable"] = json!(false));
     rt.frame(0.0);
     assert!(rt.find("bot-project-tools-unavailable").is_none());
 }
+
+#[test]
+fn bot_secrets_open_in_the_bot_vault_without_a_connector_write() {
+    use crate::model::TeamChange;
+    use crate::view::{panels, vault};
+    for width in [390.0, 820.0] {
+        let mut s = state();
+        s.bot_details.tab = Some(Tab::Access);
+        let mut rt = Runtime::new(
+            s,
+            |s, cx| panels::panel(s, &crate::theme::kit(false), cx.window_size().0),
+            (width, 1560.0),
+            Env::new(false, 1.0),
+        );
+        tap(&mut rt, "bot-open-secret");
+        assert_eq!(rt.state.panel.as_deref(), Some(vault::PERSONAL_PAGE));
+        assert!(rt.state.actions.iter().all(|action| !action.is_mutation()));
+        rt.update(|s, _| {
+            let list = json!({"items":[], "bots":[
+                {"id":"other","name":"Support","items":[]},
+                {"id":"bot","name":"Reports","items":[]}
+            ]});
+            assert!(vault::answered(s, vault::PERSONAL_PATH, Ok(list)));
+            s.edits
+                .insert("company-vault-name".into(), TextEdit::new("REPORTS_KEY"));
+            vault::seed_chat_value(s, "synthetic-secret".into());
+            s.actions.clear();
+        });
+        rt.frame(0.0);
+        assert!(rt.state.edits["company-vault-value"].is_secure());
+        assert!(rt.elements().iter().all(|el| {
+            el.text
+                .as_deref()
+                .is_none_or(|text| !text.contains("synthetic-secret"))
+        }));
+        tap(&mut rt, "company-vault-save");
+        assert!(
+            matches!(rt.state.actions.as_slice(), [Action::Team { path, change: TeamChange::Put(body), .. }]
+            if path.starts_with("/vault/bots/bot/items/") && body == &json!({"kind":"key","title":"REPORTS_KEY","value":"synthetic-secret"}))
+        );
+        assert!(vault::answered(
+            &mut rt.state,
+            "/vault-saved",
+            Ok(json!({"ok":true}))
+        ));
+        assert!(!rt.state.edits.contains_key("company-vault-value"));
+    }
+}
+
+#[test]
+fn bot_add_and_reconnect_open_the_catalog_or_the_exact_credential_editor() {
+    for (key, detail) in [
+        ("bot-open-connections", false),
+        ("bot-reconnect-gmail", true),
+    ] {
+        let mut s = state();
+        s.bot_details.tab = Some(Tab::Access);
+        let mut rt = Runtime::new(s, view, (390.0, 1560.0), Env::new(false, 1.0));
+        tap(&mut rt, key);
+        assert!(crate::view::market::sheet::shown(&rt.state));
+        assert_eq!(
+            crate::view::panels::connections::has_detail(&rt.state),
+            detail
+        );
+        assert!(rt.state.actions.iter().all(|action| !action.is_mutation()));
+    }
+}
+
 #[test]
 fn a_team_workbench_has_no_computer_use() {
     let mut s = state();
@@ -887,6 +1000,26 @@ fn widgets_are_independently_switchable_for_personal_and_team_bots() {
 }
 
 #[test]
+fn stale_connector_clicks_cannot_change_scope_or_restore_revoked_permissions() {
+    let mut s = state();
+    s.bots[0]["connectors"] = json!([]);
+    access::change_connector(&mut s, "bot", false, "github", true);
+    access::change_connector(&mut s, "bot", true, "github", false);
+    s.boot["connectors"][0]["policy"] = json!("closed");
+    access::change_connector(&mut s, "bot", false, "github", false);
+    assert!(s.actions.is_empty());
+
+    s.bots[0]["team"] = json!({"role":"member"});
+    let path = crate::model::team_connectors_for(&s.bots[0]).unwrap();
+    s.panel_cache.insert(
+        path,
+        json!({"connectors":[{"id":"github","status":"connected"}]}),
+    );
+    access::change_connector(&mut s, "bot", true, "github", false);
+    assert!(s.actions.is_empty());
+}
+
+#[test]
 fn shared_custom_connector_grants_remain_explicit_and_default_to_off() {
     const CUSTOM: &str = "custom-0123456789ab";
     let mut s = state();
@@ -902,13 +1035,13 @@ fn shared_custom_connector_grants_remain_explicit_and_default_to_off() {
     select_tab(&mut s, Tab::Access);
     let mut rt = Runtime::new(s, view, (820.0, 1300.0), Env::new(false, 1.0));
     rt.frame(0.0);
-    assert_eq!(
-        choose_connector(&mut rt, CUSTOM),
-        Some(vec!["github".into(), CUSTOM.into()])
-    );
+    assert_eq!(choose_connector(&mut rt, CUSTOM), Some(vec![CUSTOM.into()]));
     rt.update(|s, _| s.bots[0]["connectors"] = json!(["github", CUSTOM]));
     rt.frame(0.0);
-    assert_eq!(choose_connector(&mut rt, CUSTOM), None);
+    assert_eq!(
+        choose_connector(&mut rt, CUSTOM),
+        Some(vec!["github".into()])
+    );
 }
 
 #[test]
@@ -916,6 +1049,7 @@ fn shared_bot_access_only_lists_its_own_workbench_connectors() {
     let mut s = state();
     s.boot["team"] = json!({"user":"owner","admin":true});
     s.bots[0]["team"] = json!({"role":"admin"});
+    s.bots[0]["connectors"] = json!(["notion"]);
     select_tab(&mut s, Tab::Access);
     let path = crate::model::team_connectors_for(&s.bots[0]).unwrap();
     assert!(
@@ -1018,8 +1152,8 @@ fn ordinary_access_controls_preserve_disconnected_apps_and_offer_antigravity_cap
     assert!(rt.find("bot-connector-notion").is_some());
     assert_eq!(
         choose_connector(&mut rt, "notion"),
-        None,
-        "reconnected Notion was still off and selecting every known connector restores the default"
+        Some(vec!["github".into(), "gmail".into(), "notion".into()]),
+        "an explicit list never includes future connections"
     );
 }
 #[test]
@@ -1806,11 +1940,7 @@ fn bot_backups_offer_mixed_cli_and_vendor_candidates_excluding_primary_and_error
             .find(|element| element.key.as_deref() == Some("bot-backup-hint"))
             .and_then(|element| element.text)
     };
-    // With no backup picked the hint must not claim that switching already happens.
-    assert_eq!(
-        hint(&rt).as_deref(),
-        Some("选好备用引擎后，额度用完或服务临时异常时会自动切换。")
-    );
+    assert!(hint(&rt).is_none());
 
     tap(&mut rt, "bot-backup-0-trigger");
     let option_texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
@@ -2593,6 +2723,19 @@ fn team_connectors_show_one_loading_state_and_count_only_effective_mail_access()
             .filter(|text| loading.contains(text))
             .count(),
         1
+    );
+    rt.update(|s, _| {
+        s.panel_cache.insert(
+            path.clone(),
+            json!({"connectors":[{"id":"github","name":"GitHub","status":"connected"}]}),
+        );
+    });
+    rt.frame(0.);
+    assert!(
+        rt.elements()
+            .into_iter()
+            .filter_map(|e| e.text)
+            .all(|text| !loading.contains(&text))
     );
     rt.update(|s, _| {
         s.panel_cache.insert(path, json!({"connectors":[]}));

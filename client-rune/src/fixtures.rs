@@ -543,6 +543,15 @@ pub fn chat_side(s: &mut State, tab: view::bot_details::Tab) {
             s.put(format!("/bots/{bot}/{key}"), json!({key:null}));
         }
     }
+    if tab == view::bot_details::Tab::Memory {
+        s.put(
+            view::market::sheet::bot_skills_path(&bot),
+            json!({"bots":[{"id":bot,"name":"Genmubot"}],"skills":[{
+                "bot":bot, "name":loc(s,"周报","Weekly report","週報"),
+                "stem":"weekly","path":format!("bots/{bot}/skills/weekly.md"),"enabled":true
+            }]}),
+        );
+    }
     if tab == view::bot_details::Tab::Channels {
         for key in ["telegram", "slack", "discord", "feishu"] {
             s.put(format!("/bots/{bot}/{key}"), json!({key:null}));

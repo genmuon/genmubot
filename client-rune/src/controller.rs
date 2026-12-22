@@ -4011,11 +4011,7 @@ fn retain_login_input(edits: &mut HashMap<String, TextEdit>, before: &Value, aft
         data["cli_jobs"]
             .as_array()?
             .iter()
-            .find(|job| {
-                job["provider"] == provider
-                    && job["stage"] == "signing_in"
-                    && job["confirming"] != true
-            })?
+            .find(|job| job["provider"] == provider && crate::model::waiting_for_cli_login(job))?
             .str_nonempty("id")
     }
     edits.retain(|key, _| {
@@ -4688,7 +4684,6 @@ fn apply_snapshot(
         });
     }
     let team_changed = state.boot["team"] != boot["team"];
-    let cli_jobs_changed = state.boot["cli_jobs"] != boot["cli_jobs"];
     state.boot = boot;
     pictured(state);
     if state.team().is_none() {
@@ -4754,10 +4749,8 @@ fn apply_snapshot(
                 state.providers_computers_checked = Some(Instant::now());
             }
             if state.providers_computer.is_none() {
-                // `poll_providers` already refreshes local `/providers` every 3s; only
-                // refresh from a snapshot on first open (before `providers_due` arms) or
-                // when `cli_jobs` changed, pushing `providers_due` forward to avoid a duplicate.
-                if state.providers_due.is_none() || cli_jobs_changed {
+                // The worker already refreshes this list on CLI stage and confirmation changes.
+                if state.providers_due.is_none() {
                     state.providers_due = Some(Instant::now() + Duration::from_secs(3));
                     Some(state.providers_page())
                 } else {
@@ -5646,6 +5639,7 @@ pub fn apply_panel(state: &mut State, path: String, value: Result<Value, String>
         && (state.bot_details.reading.remove(&path)
             || (value.is_ok() && state.bot_details.errors.contains_key(&path)));
     if scope_read
+        || path.starts_with("/skills?bot=")
         || crate::model::team_connectors_read(&path)
         || crate::model::team_deployment_read(&path)
         || crate::model::development_readiness_read(&path)

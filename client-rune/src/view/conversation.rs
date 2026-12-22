@@ -392,8 +392,8 @@ pub(super) fn chat(
                     "collab-create",
                     tr("新建群聊"),
                     k,
-                    !super::room::can_collaborate(s) || !s.ready || s.busy,
-                    super::room::create_collaboration,
+                    !super::room::can_create(s) || !s.ready || s.busy,
+                    |s| super::room::open(s, None),
                 ));
         }
         let mut welcome = col()

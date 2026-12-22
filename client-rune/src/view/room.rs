@@ -1,4 +1,5 @@
 //! The workbench's group creation and member editor.
+use super::choice_group::{Choice, ChoiceGroup};
 use super::*;
 use rune_kit::{ButtonVariant, TextInput};
 
@@ -91,15 +92,12 @@ fn eligible(bot: &Value, mode: &str, existing: bool) -> bool {
             || (bot["id"].is_string()
                 && !bot["members"].is_array()
                 && bot["hidden"] != true
+                && bot["deleted"] != true
                 && bot["special"].is_null()))
 }
 
 pub(super) fn can_create(s: &State) -> bool {
     enough_members(s, DEFAULT_MODE)
-}
-
-pub(super) fn can_collaborate(s: &State) -> bool {
-    enough_members(s, COMMANDER)
 }
 
 fn enough_members(s: &State, mode: &str) -> bool {
@@ -132,15 +130,12 @@ pub(super) fn open(s: &mut State, id: Option<&str>) {
         let mode = normalize_mode(bot["room_mode"].as_str()).to_owned();
         room.original_mode = mode.clone();
         room.mode = mode;
+    } else if enough_members(s, COMMANDER) {
+        room.mode = COMMANDER.into();
     }
     s.room = room;
     s.error = None;
     open_panel(s, "room", None);
-}
-
-pub(super) fn create_collaboration(s: &mut State) {
-    open(s, None);
-    s.room.mode = COMMANDER.into();
 }
 
 pub(super) fn commander<'a>(s: &'a State, room: &Value) -> Option<&'a Value> {
@@ -160,10 +155,8 @@ pub(super) fn title(s: &State) -> &'static str {
         "指定指挥官"
     } else if s.room.id.is_some() {
         "成员和名称"
-    } else if s.room.mode == COMMANDER {
-        "新建群聊"
     } else {
-        "拉群"
+        "新建群聊"
     }
 }
 
@@ -360,6 +353,35 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
     let missing_name = editing && room.name.text.trim().is_empty();
     let mut fields = col().gap(4.0);
     if !choosing {
+        if !editing {
+            fields = fields.child(
+                ChoiceGroup::new("room-kind", tr("群聊"))
+                    .columns()
+                    .disabled(s.busy)
+                    .choice(
+                        Choice::new("room-commander", tr("指挥官"), commanding, |s| {
+                            s.room.members.retain(|id| {
+                                s.bots
+                                    .iter()
+                                    .any(|b| b["id"] == *id && eligible(b, COMMANDER, false))
+                            });
+                            s.room.mode = COMMANDER.into();
+                        })
+                        .disabled(!enough_members(s, COMMANDER)),
+                    )
+                    .choice(Choice::new(
+                        "room-discussion",
+                        tr("自由讨论"),
+                        !commanding,
+                        |s| {
+                            if s.room.mode == COMMANDER {
+                                s.room.mode = DEFAULT_MODE.into();
+                            }
+                        },
+                    ))
+                    .build(k),
+            );
+        }
         fields = fields
             .child(
                 text(tr(if editing {
