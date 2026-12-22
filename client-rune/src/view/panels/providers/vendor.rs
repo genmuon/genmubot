@@ -693,7 +693,11 @@ fn sync_targets(s: &State) -> impl Iterator<Item = (&str, &Value, bool)> {
                 && node["personal_provider_sync"] == true
         });
     let member_matches = members.clone();
-    let own = other_computers(s)
+    let own = s
+        .computers("/computers")
+        .unwrap_or_default()
+        .iter()
+        .skip(1)
         .filter(|node| s.moves_bots() && work_computer_online(node))
         .filter(move |node| {
             !member_matches

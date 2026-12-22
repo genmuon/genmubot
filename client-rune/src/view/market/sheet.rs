@@ -23,6 +23,7 @@ const ADDED: &str = "/skills/added";
 const SHARED_SAVED: &str = "/skills/shared-saved";
 /// Skill enable/disable, delete, or promote-to-shared inline reply sentinel.
 const SKILL_CHANGED: &str = "/skills/changed";
+pub(in crate::view) const BOT_SKILL_SEARCH: &str = "bot-skill-search";
 const SKILL_SEARCH: &str = "skill-search";
 const SHARED_SKILL_DRAFT: &str = "shared-skill-draft";
 const SHARED_SKILL_NAME: &str = "shared-skill-name";
@@ -119,16 +120,35 @@ pub(crate) fn step_back(s: &mut State) -> bool {
     }
 }
 
+fn editing_bot_skills(s: &State) -> bool {
+    crate::view::bot_details::showing(s)
+        && s.bot_details.tab == Some(crate::view::bot_details::Tab::Memory)
+}
+
 /// Which failed reads the card says out, above its page.
 pub(crate) fn reads(s: &State, path: &str) -> bool {
-    shown(s) && (path.starts_with(PATH) || path == connections::TEAM || path == TEMPLATES_PATH)
+    (shown(s) && (path.starts_with(PATH) || path == connections::TEAM || path == TEMPLATES_PATH))
+        || (matches!(path, ADDED | SKILL_CHANGED) && editing_bot_skills(s))
 }
 
 /// A skill added from GitHub, shared skill saved/toggled, or a saved team template: clear form and reload.
 pub(crate) fn answered(s: &mut State, path: &str) {
-    if path == ADDED {
-        s.edits.remove(SKILL_SEARCH);
-        s.dispatch(Action::ReadPanel(PATH.into()));
+    if matches!(path, ADDED | SKILL_CHANGED) {
+        let active = editing_bot_skills(s);
+        if path == ADDED {
+            s.edits.remove(if active {
+                BOT_SKILL_SEARCH
+            } else {
+                SKILL_SEARCH
+            });
+        } else {
+            s.edits.remove(SHARED_SKILL_DELETE);
+        }
+        if active && let Some(id) = s.bot_details.bot.as_deref() {
+            s.dispatch(Action::ReadPanel(bot_skills_path(id)));
+        } else if shown(s) && current(s) == SKILLS {
+            s.dispatch(Action::ReadPanel(PATH.into()));
+        }
     } else if path == SHARED_SAVED {
         for key in [
             SHARED_SKILL_DRAFT,
@@ -138,9 +158,6 @@ pub(crate) fn answered(s: &mut State, path: &str) {
         ] {
             s.edits.remove(key);
         }
-        s.dispatch(Action::ReadPanel(PATH.into()));
-    } else if path == SKILL_CHANGED {
-        s.edits.remove(SHARED_SKILL_DELETE);
         s.dispatch(Action::ReadPanel(PATH.into()));
     } else if path == TEMPLATE_SAVED {
         for key in [
@@ -263,7 +280,7 @@ pub(crate) fn page(s: &State, k: &Kit, narrow: bool) -> El {
         _ => (
             None,
             None,
-            Some(skill_tools(s, k)),
+            Some(skill_tools(s, k, SKILL_SEARCH)),
             skills(s, k, wide).instant_changes(),
             None,
         ),
@@ -455,6 +472,35 @@ const STARTER_TEMPLATES: &[(&str, &str, &str, &str, &str)] = &[
     ),
 ];
 
+/// Name, icon and editable purpose. The team and personal catalogs never mix.
+pub(in crate::view) fn bot_templates(s: &State) -> Vec<(String, String, String)> {
+    if assistants(s) {
+        STARTER_TEMPLATES
+            .iter()
+            .map(|(_, emoji, name, _, purpose)| (tr(name), emoji.to_string(), tr(purpose)))
+            .collect()
+    } else {
+        s.panel_cache
+            .get(TEMPLATES_PATH)
+            .into_iter()
+            .flat_map(|page| array(page, "templates"))
+            .map(template_fields)
+            .collect()
+    }
+}
+
+fn template_fields(item: &Value) -> (String, String, String) {
+    let emoji = item.str_nonempty("emoji").unwrap_or("🤖");
+    let purpose = item
+        .str_nonempty("soul")
+        .unwrap_or_else(|| str_at(item, "summary"));
+    (
+        str_at(item, "name").to_owned(),
+        emoji.to_owned(),
+        purpose.to_owned(),
+    )
+}
+
 fn starter_templates(s: &State, k: &Kit, wide: bool) -> El {
     let mut out = col().key("starter-template-list").w_full().gap(10.0);
     let per = if wide { 2 } else { 1 };
@@ -565,21 +611,15 @@ fn github_link(s: &State) -> Option<&str> {
     Some(skill_query(s)).filter(|query| query.starts_with("https://github.com/"))
 }
 
-fn skill_tools(s: &State, k: &Kit) -> El {
+fn skill_tools(s: &State, k: &Kit, key: &str) -> El {
     row()
         .w_full()
         .center_y()
         .child(
-            super::super::panels::search_well(
-                s,
-                k,
-                SKILL_SEARCH,
-                "搜索，或粘贴 GitHub 链接",
-                Vec::new(),
-            )
-            .w(300.0)
-            .min_w(0.0)
-            .shrink(),
+            super::super::panels::search_well(s, k, key, "搜索，或粘贴 GitHub 链接", Vec::new())
+                .w(300.0)
+                .min_w(0.0)
+                .shrink(),
         )
         .child(el().grow(1.0))
 }
@@ -591,7 +631,7 @@ fn skills(s: &State, k: &Kit, wide: bool) -> El {
         return crate::view::reading(s, k);
     };
     if let Some(url) = github_link(s) {
-        return add_card(s, k, listed, url);
+        return add_card(s, k, listed, url, None);
     }
     let query = skill_query(s).to_lowercase();
     let shared_all = array(listed, "shared_skills");
@@ -607,12 +647,7 @@ fn skills(s: &State, k: &Kit, wide: bool) -> El {
     let all = array(listed, "skills");
     let found: Vec<&Value> = all
         .iter()
-        .filter(|skill| {
-            query.is_empty()
-                || ["name", "description"]
-                    .iter()
-                    .any(|field| str_at(skill, field).to_lowercase().contains(&query))
-        })
+        .filter(|skill| matches_skill(skill, &query))
         .collect();
     let mut out = col()
         .key("skill-list")
@@ -642,21 +677,9 @@ fn skills(s: &State, k: &Kit, wide: bool) -> El {
         }
         return out;
     }
-    let mut bots: Vec<&str> = Vec::new();
-    for skill in &found {
-        let bot = str_at(skill, "bot");
-        if !bots.contains(&bot) {
-            bots.push(bot);
-        }
-    }
-    for bot in bots {
-        let mine: Vec<&Value> = found
-            .iter()
-            .copied()
-            .filter(|skill| str_at(skill, "bot") == bot)
-            .collect();
+    // The server returns each workspace contiguously. Preserve the server order.
+    for mine in found.chunk_by(|a, b| a["bot"] == b["bot"]) {
         let name = str_at(mine[0], "bot_name").to_owned();
-        let per = if wide { 2 } else { 1 };
         out = out.child(
             col()
                 .w_full()
@@ -679,24 +702,80 @@ fn skills(s: &State, k: &Kit, wide: bool) -> El {
                                 .color(k.c.text_muted),
                         ),
                 )
-                .child(super::super::panels::list(
-                    k,
-                    mine.chunks(per)
-                        .map(|chunk| {
-                            let mut line = row()
-                                .w_full()
-                                .gap(4.0)
-                                .children(chunk.iter().map(|skill| skill_row(s, skill, k)));
-                            if chunk.len() < per {
-                                line = line.child(el().grow(1.0).w(0.0).min_w(0.0).px(8.0));
-                            }
-                            line.px(8.0).py(2.5)
-                        })
-                        .collect(),
-                )),
+                .child(skill_rows(s, k, mine, wide, true)),
         );
     }
     out
+}
+
+fn skill_rows(s: &State, k: &Kit, mine: &[&Value], wide: bool, can_share: bool) -> El {
+    let per = if wide { 2 } else { 1 };
+    super::super::panels::list(
+        k,
+        mine.chunks(per)
+            .map(|chunk| {
+                let mut line = row()
+                    .w_full()
+                    .gap(4.0)
+                    .children(chunk.iter().map(|skill| skill_row(s, skill, k, can_share)));
+                if chunk.len() < per {
+                    line = line.child(el().grow(1.0).w(0.0).min_w(0.0).px(8.0));
+                }
+                line.px(8.0).py(2.5)
+            })
+            .collect(),
+    )
+}
+
+pub(crate) fn bot_skills_path(bot: &str) -> String {
+    format!("{PATH}?bot={}", crate::model::segment(bot))
+}
+
+pub(in crate::view) fn bot_skills(s: &State, k: &Kit, bot: &Value, path: &str) -> El {
+    let id = str_at(bot, "id");
+    let Some(listed) = s.panel_cache.get(path) else {
+        return crate::view::reading(s, k);
+    };
+    // Older servers may send the full list. Never offer another Bot as a target here.
+    let all = array(listed, "skills");
+    if !array(listed, "bots").iter().any(|b| b["id"] == id) {
+        return el();
+    }
+    let query = s.edits.get(BOT_SKILL_SEARCH).map_or("", |e| e.text.trim());
+    let items = if query.starts_with("https://github.com/") {
+        add_card(s, k, listed, query, Some(id))
+    } else {
+        let q = query.to_lowercase();
+        let found: Vec<_> = all
+            .iter()
+            .filter(|skill| skill["bot"] == id && matches_skill(skill, &q))
+            .collect();
+        if found.is_empty() {
+            super::super::empty_note(
+                k,
+                if q.is_empty() {
+                    "还没有技能"
+                } else {
+                    "没有找到"
+                },
+            )
+        } else {
+            skill_rows(s, k, &found, false, !bot["team"].is_object())
+        }
+    };
+    col()
+        .w_full()
+        .gap(6.0)
+        .child(super::super::panels::heading_with(k, "技能", None))
+        .child(skill_tools(s, k, BOT_SKILL_SEARCH))
+        .child(items)
+}
+
+fn matches_skill(skill: &Value, query: &str) -> bool {
+    query.is_empty()
+        || ["name", "description"]
+            .iter()
+            .any(|field| str_at(skill, field).to_lowercase().contains(query))
 }
 
 fn shared_skills_section(
@@ -1067,7 +1146,7 @@ fn skill_stem(skill: &Value, path: &str) -> String {
     file.strip_suffix(".md").unwrap_or(file).to_owned()
 }
 
-fn skill_row(s: &State, skill: &Value, k: &Kit) -> El {
+fn skill_row(s: &State, skill: &Value, k: &Kit, can_share: bool) -> El {
     let bot = str_at(skill, "bot").to_owned();
     let path = str_at(skill, "path").to_owned();
     let stem = skill_stem(skill, &path);
@@ -1097,21 +1176,14 @@ fn skill_row(s: &State, skill: &Value, k: &Kit) -> El {
         .child(icon_box)
         .child(body)
         .on_press(move |s: &mut State| {
-            super::super::stage::close(s);
+            if shown(s) {
+                super::super::stage::close(s);
+            }
             crate::view::space::show(s, &open_path);
         });
-    let (share_bot, share_stem) = (bot.clone(), stem.clone());
-    let (toggle_bot, toggle_stem) = (bot, stem);
-    row()
-        .key(format!("skill-{path}"))
-        .min_h(46.0)
-        .min_w(0.0)
-        .grow(1.0)
-        .w(0.0)
-        .gap(6.0)
-        .center_y()
-        .child(open)
-        .child(super::super::panels::small_action(
+    let share = can_share.then(|| {
+        let (share_bot, share_stem) = (bot.clone(), stem.clone());
+        super::super::panels::small_action(
             k,
             &format!("skill-share-{path}"),
             "设为共享",
@@ -1128,7 +1200,19 @@ fn skill_row(s: &State, skill: &Value, k: &Kit) -> El {
                     reply: TeamReply::Inline(SKILL_CHANGED.into()),
                 });
             },
-        ))
+        )
+    });
+    let (toggle_bot, toggle_stem) = (bot, stem);
+    row()
+        .key(format!("skill-{path}"))
+        .min_h(46.0)
+        .min_w(0.0)
+        .grow(1.0)
+        .w(0.0)
+        .gap(6.0)
+        .center_y()
+        .child(open)
+        .children(share)
         .child(skill_toggle(
             k,
             format!("skill-toggle-{path}"),
@@ -1153,10 +1237,13 @@ fn skill_row(s: &State, skill: &Value, k: &Kit) -> El {
 }
 
 /// A pasted GitHub link: one key per Bot that can take the skill.
-fn add_card(s: &State, k: &Kit, listed: &Value, url: &str) -> El {
-    let bots = array(listed, "bots");
+fn add_card(s: &State, k: &Kit, listed: &Value, url: &str, only: Option<&str>) -> El {
+    let bots = array(listed, "bots")
+        .iter()
+        .filter(|bot| only.is_none_or(|id| bot["id"] == id))
+        .collect::<Vec<_>>();
     let mut keys = row().w_full().gap(6.0).flex_wrap();
-    for bot in bots {
+    for bot in &bots {
         let id = str_at(bot, "id").to_owned();
         let url = url.to_owned();
         keys = keys.child(super::super::panels::small_action(
@@ -1382,24 +1469,10 @@ const TEAM_TEMPLATE_DELETE: &str = "team-template-delete-confirm";
 
 fn template_card(s: &State, k: &Kit, item: &Value, admin: bool) -> El {
     let id = str_at(item, "id").to_owned();
-    let name = str_at(item, "name").to_owned();
-    let emoji = {
-        let raw = str_at(item, "emoji");
-        if raw.is_empty() {
-            "🤖".to_owned()
-        } else {
-            raw.to_owned()
-        }
-    };
+    let (name, emoji, install_purpose) = template_fields(item);
     let summary = str_at(item, "summary").to_owned();
-    let soul = str_at(item, "soul").to_owned();
     let install_name = name.clone();
     let install_emoji = emoji.clone();
-    let install_purpose = if soul.is_empty() {
-        summary.clone()
-    } else {
-        soul
-    };
     let confirming = admin
         && !id.is_empty()
         && s.edits
