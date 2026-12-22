@@ -454,6 +454,10 @@ pub(super) fn tear_off(s: &mut State, id: &str, preview: Option<Preview>, tx: &m
     if id == BOT {
         super::super::bot_pulls::dismiss(s);
     }
+    // On Linux the system places windows.
+    if preview.is_none() && !cfg!(target_os = "linux") {
+        snap::fit_beside(s, id, crate::desktop::main_placement());
+    }
     let entry = s.island_dock.windows.entry(id.to_owned()).or_default();
     let point = preview.as_ref().map(|p| p.point);
     if let Some(preview) = preview {
@@ -3145,6 +3149,51 @@ mod tests {
                 120 + full.content_size.0 as i32
             );
         }
+    }
+
+    #[test]
+    fn a_widget_opened_without_a_drag_sits_beside_the_workbench_below_the_last_title() {
+        let ((left, top), (width, height)) = ((-1440, 30), (1440, 870));
+        let main = |x, w| WindowPlacement {
+            position: (x, 60),
+            content_position: (x, 60),
+            content_size: (w, 800),
+            scale: 1.,
+            work_area: Some(((left, top), (width, height))),
+            ..Default::default()
+        };
+        let end = |x: i32, w: u32| x + w as i32;
+        // More room on the right, more on the left, and none beside a maximized window.
+        for (x, w) in [(-1420, 900), (-920, 900), (left, width)] {
+            let mut s = state();
+            let mut placed: Vec<Frame> = Vec::new();
+            for n in 0..8 {
+                let id = format!("widget-{n}");
+                snap::fit_beside(&mut s, &id, Some(main(x, w)));
+                let f = s.island_dock.windows[&id].frame.unwrap();
+                let (fx, fy) = f.position;
+                assert!(fx >= left && end(fx, f.size.0) <= end(left, width));
+                assert!(fy >= top && end(fy, f.size.1) <= end(top, height));
+                if n < 5 {
+                    assert!(w == width || fx >= end(x, w) || end(fx, f.size.0) <= x);
+                    assert!(placed.iter().all(|p| fy >= p.position.1 + 36));
+                }
+                assert!(placed.iter().all(|p| p.position != f.position));
+                placed.push(f);
+            }
+        }
+        // Opening it keeps the place, wherever the workbench is by now.
+        let mut place = (0, 0);
+        let (rt, _) = opened(
+            |s| {
+                snap::fit_beside(s, "item", Some(main(-1420, 900)));
+                place = s.island_dock.windows["item"].frame.unwrap().position;
+                snap::fit_beside(s, "item", Some(main(-920, 900)));
+            },
+            "item",
+        );
+        let shown = rt.state.island_dock.windows["item"].placement().unwrap();
+        assert!(place.0 >= -520 && shown.position == place);
     }
 
     #[test]
