@@ -108,7 +108,7 @@ pub(super) fn background_runs(s: &State, k: &Kit) -> Option<El> {
                     .grow(1.0)
                     .min_w(0.0),
                 )
-                .child(
+                .child(super::icon_key::keeps_typing(
                     crate::theme::Button::new(tr("停止"))
                         .variant(rune_kit::ButtonVariant::Ghost)
                         .control_size(rune_kit::ControlSize::Small)
@@ -116,7 +116,8 @@ pub(super) fn background_runs(s: &State, k: &Kit) -> Option<El> {
                         .on_press(move |s| s.dispatch(Action::Stop(task.clone())))
                         .build(k)
                         .key(format!("background-stop-{}", run.task_id)),
-                ),
+                    super::quota::PHONE,
+                )),
         );
     }
     Some(list)
@@ -235,6 +236,17 @@ pub(super) fn edit_queued(s: &mut State, task: &str, expected: &str) {
         expected: expected.to_owned(),
         text,
     });
+}
+
+/// Escape first closes what a press opened over the chat without taking the keyboard.
+fn close_over_chat(s: &mut State) -> bool {
+    !super::quota::PHONE
+        && s.panel.is_none()
+        && s.stage.open.is_none()
+        && (super::island_dock::glance::escape(s)
+            || !super::island_dock::narrow(s)
+                && !s.collaborating()
+                && super::chat_side::escape_overlay(s))
 }
 
 /// Whoever typed in the editor of a queued message goes on in the message box, not on the key that
@@ -604,7 +616,9 @@ pub(super) fn queued_messages(s: &State, k: &Kit, narrow: bool) -> Option<El> {
                     return false;
                 }
                 if event.key == rune::Key::Escape {
-                    close_queue_editor(s);
+                    if !close_over_chat(s) {
+                        close_queue_editor(s);
+                    }
                     return true;
                 }
                 if event.key == rune::Key::Enter {
@@ -944,14 +958,7 @@ pub(super) fn composer(
                     return true;
                 }
             }
-            // Escape first closes what a press opened over the chat without taking the keyboard.
-            if event.key == rune::Key::Escape
-                && !super::quota::PHONE
-                && s.panel.is_none()
-                && s.stage.open.is_none()
-                && (super::island_dock::glance::escape(s)
-                    || !narrow && !collaborating && super::chat_side::escape_overlay(s))
-            {
+            if event.key == rune::Key::Escape && close_over_chat(s) {
                 return true;
             }
             // Escape lets go of the message being answered, or cancels editing the latest turn.
@@ -1599,16 +1606,19 @@ pub(super) fn composer(
                         .truncate(),
                     )
                     .child(
-                        link_capsule(
-                            k,
-                            "composer-plan-exit",
-                            &tr(if s.developer {
-                                "切回执行"
-                            } else {
-                                "开始执行"
-                            }),
-                            k.c.text_muted,
-                            None,
+                        super::icon_key::keeps_typing(
+                            link_capsule(
+                                k,
+                                "composer-plan-exit",
+                                &tr(if s.developer {
+                                    "切回执行"
+                                } else {
+                                    "开始执行"
+                                }),
+                                k.c.text_muted,
+                                None,
+                            ),
+                            super::quota::PHONE,
                         )
                         .on_press(|s: &mut State| s.set_plan_mode(false)),
                     )

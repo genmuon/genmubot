@@ -2093,7 +2093,9 @@ fn pr_search_box(s: &State, k: &Kit, kind: &'static str) -> El {
             "清除搜索",
             false,
             move |s| {
+                let focused = s.connector_widgets.pr_query[idx].focused;
                 s.connector_widgets.pr_query[idx] = rune::TextEdit::new("");
+                s.connector_widgets.pr_query[idx].focused = focused;
             },
         ))
     };
@@ -2917,7 +2919,9 @@ fn notion(s: &State, k: &Kit, id: &str, kind: &'static str) -> (Option<El>, El) 
             "清除搜索",
             false,
             move |s| {
+                let focused = s.connector_widgets.query[slot].focused;
                 s.connector_widgets.query[slot] = rune::TextEdit::new("");
+                s.connector_widgets.query[slot].focused = focused;
                 s.connector_widgets.searched[slot] = None;
                 read(s);
             },

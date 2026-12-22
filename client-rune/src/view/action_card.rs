@@ -81,6 +81,15 @@ pub(crate) struct ActionCard {
     pub footer: Vec<El>,
 }
 
+/// Takes no room in a card that waits for an answer. Once the answer is there, also from another
+/// device, the focus in the card does not pass to the keys of the next one.
+pub(crate) fn unanswered() -> El {
+    el().key("unanswered")
+        .absolute(0.0, 0.0)
+        .size(0.0, 0.0)
+        .focus_return("composer-plus")
+}
+
 impl ActionCard {
     pub(crate) fn build(self, k: &Kit) -> El {
         let mut copy = col().grow(1.0).min_w(0.0).child(self.title);
@@ -104,6 +113,7 @@ impl ActionCard {
                     .child(copy),
             );
         if self.pending {
+            card = card.child(unanswered());
             // The solid look's accent is its ink, which as a ring is a heavy dark frame.
             let ring = if crate::theme::is_solid(k) {
                 k.c.bg_accent.alpha(0.16)

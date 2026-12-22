@@ -609,6 +609,18 @@ fn a_phone_decides_a_waiting_approval_on_the_bot_list() {
         matches!(last_act(&rt), Some(Action::Approve {id,payload_hash,allow:false,..}) if id == "two" && payload_hash == "hash-two")
     );
     assert_eq!(rt.state.selected, None, "a decision does not open the chat");
+
+    // Decided on another device, a card passes the focus to no key of the next one.
+    for key in ["reject-one", "approve-one"] {
+        let mut s = phone();
+        s.waiting[0]["home"] = json!("alpha");
+        let mut rt = runtime(s, (390.0, 900.0));
+        rt.update(|_, tx| tx.focus(key, true));
+        rt.frame(0.0);
+        rt.upd(|s| s.waiting.retain(|action| action["id"] != "one"));
+        key_press(&mut rt, Key::Text(" ".into()));
+        assert!(rt.state.actions.is_empty(), "{key}");
+    }
 }
 
 #[test]

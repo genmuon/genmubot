@@ -2696,6 +2696,7 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
                 let mut options =
                     ChoiceGroup::new(format!("question-choices-{id}-{index}"), prompt)
                         .multiple(multiple)
+                        .keeps_focus(super::conversation::typing(s, super::quota::PHONE))
                         .disabled(!s.ready || s.busy);
                 let mut has_options = false;
                 for (option_index, option) in q
@@ -2949,6 +2950,7 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
             .w_full()
             .min_w(0.0)
             .gap(if terminal_card_view { 10.0 } else { 8.0 })
+            .children(pending.then(super::action_card::unanswered))
             .children(body)
             .child(
                 row()
@@ -3007,6 +3009,8 @@ pub(super) fn waiting_card(s: &State, action: &Value, from: Option<&str>, k: &Ki
         footer,
     }
     .build(k)
+    // This page has no message box to go to.
+    .focus_return("tab-bots")
 }
 
 fn answer_parts(s: &State, id: &str, hash: &str, questions: &[Value]) -> Vec<String> {

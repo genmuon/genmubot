@@ -860,6 +860,119 @@ fn an_archived_conversation_has_no_message_box_to_leave_the_keyboard_in() {
     }
 }
 
+/// A request that waits for a decision.
+fn request(id: &str) -> Value {
+    let action = json!({"id":id,"bot_id":"alpha","connector":"github","payload_hash":id,
+        "status":"pending","request":{"method":"POST","path":"/repos/o/r/pulls",
+        "body":{"title":"Fix","draft":false}}});
+    json!({"id":id,"role":"approval","text":"","action":action})
+}
+
+#[test]
+fn a_key_around_the_message_box_leaves_the_keyboard_in_it() {
+    for size in [(1180.0, 800.0), (390.0, 844.0)] {
+        for key in [
+            "mention-clear-plugin-slack",
+            "composer-plan-exit",
+            "background-stop-one",
+        ] {
+            let mut rt = open_rt(size, |s| {
+                s.background = ["one", "two"]
+                    .map(|id| crate::model::BackgroundRun {
+                        task_id: id.into(),
+                        title: id.into(),
+                    })
+                    .into();
+                s.set_mentions(Some(crate::composition::Mentions {
+                    plugins: Some(vec!["slack".into(), "github".into()]),
+                    ..Default::default()
+                }));
+                s.set_plan_mode(true);
+            });
+            rt.tap_key(MESSAGE_BOX);
+            type_on(&mut rt, "one ");
+            rt.tap_key(key);
+            // The stopped run goes away.
+            rt.upd(|s| {
+                s.background
+                    .retain(|run| s.actions.is_empty() || run.task_id != "one")
+            });
+            let left = |s: &State| (s.actions.len(), s.selected_references().mentions);
+            let before = left(&rt.state);
+            type_on(&mut rt, "two ");
+            assert_eq!(rt.state.composer.text, "one two ", "{key} {size:?}");
+            assert_eq!(left(&rt.state), before, "{key} {size:?}");
+        }
+    }
+}
+
+/// Another device decides the request that has the focus, or its editor closes. The next request
+/// is right below it.
+#[test]
+fn a_request_that_goes_away_leaves_the_next_space_no_other_to_decide() {
+    const TITLE: &str = "approval-field-/body/title";
+    let question = |options: Value| {
+        let asked = json!([{"question":"Which one?","options":options}]);
+        json!({"id":"one","role":"question","text":"","action":{"id":"one","payload_hash":"one",
+            "status":"pending","request":{"body":{"questions":asked}}}})
+    };
+    for size in [(1180.0, 800.0), (390.0, 844.0)] {
+        for (first, editing, key, cancel) in [
+            (request("one"), false, "reject-one", false),
+            (request("one"), false, "approve-one", false),
+            (request("one"), false, "edit-one", false),
+            (request("one"), true, TITLE, false),
+            (request("one"), true, TITLE, true),
+            (request("one"), true, "edit-approve-one", false),
+            (request("one"), true, "edit-cancel-one", true),
+            (
+                question(json!(["One"])),
+                false,
+                "question-option-one-0-0",
+                false,
+            ),
+            (question(json!([])), false, "question-answer-one-0", false),
+        ] {
+            let mut rt = open_rt(size, |s| s.messages = vec![first, request("two")]);
+            if editing {
+                rt.tap_key("edit-one");
+            }
+            rt.update(|_, tx| tx.focus(key, true));
+            rt.frame(0.0);
+            assert!(focused(&rt).is_some(), "{key}");
+            if cancel {
+                rt.tap_key("edit-cancel-one");
+            } else {
+                let mut messages = rt.state.messages.clone();
+                messages[0]["action"]["status"] = json!("done");
+                rt.upd(|s| s.replace_messages(messages));
+            }
+            let next = if cancel { "edit-one" } else { "composer-plus" };
+            assert_eq!(focused(&rt).as_deref(), Some(next), "{key} {size:?}");
+            type_on(&mut rt, " ");
+            assert!(rt.state.actions.is_empty(), "{key} {size:?}");
+        }
+    }
+}
+
+#[test]
+fn clearing_a_search_goes_on_typing_in_its_field() {
+    for (widget, field) in [
+        ("fixture-github", "github-pr-search"),
+        ("fixture-notion", "notion-search"),
+    ] {
+        let mut rt = open_rt((1280.0, 860.0), fixtures::shelf);
+        let clear = format!("{field}-clear");
+        rt.tap_key(&format!("island-bookmark-{widget}"));
+        rt.tap_key(&format!("{field}/value/input"));
+        type_on(&mut rt, "one");
+        rt.tap_key(&clear);
+        assert!(rt.no(&clear), "{field}");
+        type_on(&mut rt, "two");
+        assert!(rt.has(&clear), "{field}");
+    }
+}
+
 #[test]
 fn an_action_on_a_message_leaves_the_keyboard_in_the_message_box() {
     for size in [(1180.0, 800.0), (390.0, 844.0)] {
@@ -873,6 +986,9 @@ fn an_action_on_a_message_leaves_the_keyboard_in_the_message_box() {
             ("retry-stopped", "one two "),
             ("ask-cat-error-failed", "one two "),
             ("question-ask-0-copy-link-0", "one two "),
+            ("question-option-ask-0-0", "one two "),
+            ("approve-p", "one two "),
+            ("reject-p", "one two "),
             ("message-quiet-stop", "one two "),
             ("queue-resume-later", "one two "),
             ("code-copy-1", "one two "),
@@ -896,6 +1012,9 @@ fn an_action_on_a_message_leaves_the_keyboard_in_the_message_box() {
                         json!([{"question":"Open https://example.com/page","options":["Done"]}]);
                     s.messages[1] = json!({"id":2,"role":"question","text":"","action":{"id":"ask",
                         "payload_hash":"p","status":"pending","request":{"body":{"questions":questions}}}});
+                }
+                if key.ends_with("-p") {
+                    s.messages[1] = request("p");
                 }
                 if key == "message-quiet-stop" {
                     s.messages.truncate(1);
@@ -957,6 +1076,7 @@ fn a_key_that_goes_away_leaves_the_next_space_nothing_to_press() {
             vec!["empty-starter-0"],
             vec!["edit-p"],
             vec!["edit-p", "edit-cancel-p"],
+            vec!["edit-p", "edit-approve-p"],
             vec!["queue-edit-later", "queue-edit-dismiss"],
             vec!["queue-edit-later", "queued-input"],
         ] {
@@ -964,10 +1084,7 @@ fn a_key_that_goes_away_leaves_the_next_space_nothing_to_press() {
             let mut rt = open_rt(size, |s| {
                 s.messages.clear();
                 if steps[0] == "edit-p" {
-                    let action = json!({"id":"p","bot_id":"alpha","connector":"github",
-                        "payload_hash":"p","status":"pending","request":{"method":"POST",
-                        "path":"/repos/o/r/pulls","body":{"title":"Fix","draft":false}}});
-                    s.messages = vec![json!({"id":1,"role":"approval","text":"","action":action})];
+                    s.messages = vec![request("p")];
                 }
                 if queue {
                     s.queued_messages = Some(vec![crate::model::QueuedMessage {
@@ -1070,6 +1187,27 @@ fn escape_closes_what_a_press_opened_over_the_chat_before_it_touches_the_message
     assert_eq!(rt.state.composer.text, "one two ");
     key_press(&mut rt, Key::Escape);
     assert!(!quoted(&rt.state));
+
+    // The editor of a queued message waits as well.
+    let mut rt = half_typed((800.0, 700.0));
+    rt.upd(|s| {
+        s.queued_messages = Some(vec![crate::model::QueuedMessage {
+            task: "later".into(),
+            text: "later".into(),
+            held: false,
+            follow_up: None,
+            has_attachments: false,
+            receiving: false,
+        }]);
+    });
+    rt.clicks(&["queue-edit-later", "chat-side-toggle"]);
+    for (key, open) in [("chat-side", true), ("queued-input", false)] {
+        assert_eq!((rt.has(key), rt.state.queue_editor.is_some()), (true, true));
+        key_press(&mut rt, Key::Escape);
+        settle_rt(&mut rt);
+        assert!(rt.no(key));
+        assert_eq!(rt.state.queue_editor.is_some(), open);
+    }
 
     // The side panel a narrow window leaves out does not swallow the key.
     let mut rt = half_typed((390.0, 844.0));

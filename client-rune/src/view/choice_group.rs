@@ -48,6 +48,7 @@ pub struct ChoiceGroup {
     columns: bool,
     fit_row: bool,
     disabled: bool,
+    keeps_focus: bool,
     choices: Vec<Choice>,
 }
 
@@ -60,6 +61,7 @@ impl ChoiceGroup {
             columns: false,
             fit_row: false,
             disabled: false,
+            keeps_focus: false,
             choices: Vec::new(),
         }
     }
@@ -82,6 +84,11 @@ impl ChoiceGroup {
     }
     pub fn disabled(mut self, off: bool) -> Self {
         self.disabled = off;
+        self
+    }
+    /// Whether a press leaves the focus where it is, in a message being typed.
+    pub fn keeps_focus(mut self, on: bool) -> Self {
+        self.keeps_focus = on;
         self
     }
     pub fn choice(mut self, choice: Choice) -> Self {
@@ -140,6 +147,7 @@ impl ChoiceGroup {
                 .label(choice.label)
                 .checked(selected)
                 .focusable(!disabled)
+                .preserve_focus_on_press(self.keeps_focus)
                 .focus_selected(selected)
                 .disabled(disabled)
                 .min_w(if fit_row { 44.0 } else { 0.0 })

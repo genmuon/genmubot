@@ -559,6 +559,7 @@ fn editor(s: &State, action: &Value, k: &Kit) -> El {
         .min_w(0.)
         .gap(8.)
         .key("approval-editor")
+        .focus_return(format!("edit-{id}"))
         .children((!shown.is_empty()).then(|| facts(shown, k)))
         .children((!fields.is_empty()).then(|| panels::list(k, fields)))
 }
@@ -1175,37 +1176,43 @@ fn edit_buttons(
                 .disabled(disabled)
                 .on_press(cancel)
                 .build_wrapped(k)
-                .key(format!("edit-cancel-{id}")),
+                .key(format!("edit-cancel-{id}"))
+                .focus_return(format!("edit-{id}")),
             PHONE,
         ),
-        crate::theme::Button::new(tr("保存并批准"))
-            .variant(ButtonVariant::Submit)
-            .disabled(disabled || is_expired(&action) || !ready)
-            .on_press(move |s: &mut State| {
-                let Some(changes) = changes(s, &action, &approval).filter(|_| s.ready && !s.busy)
-                else {
-                    return;
-                };
-                // Nothing changed is a plain yes, so nothing records an edit that was not made.
-                s.dispatch(if changes.is_empty() {
-                    Action::Approve {
-                        bot: bot.clone(),
-                        id: approval.clone(),
-                        payload_hash: payload_hash.clone(),
-                        allow: true,
-                    }
-                } else {
-                    Action::ApproveEdited {
-                        bot: bot.clone(),
-                        id: approval.clone(),
-                        payload_hash: payload_hash.clone(),
-                        changes: Value::Array(changes),
-                    }
-                });
-                close(s);
-            })
-            .build_wrapped(k)
-            .key(format!("edit-approve-{id}")),
+        keeps_typing(
+            crate::theme::Button::new(tr("保存并批准"))
+                .variant(ButtonVariant::Submit)
+                .disabled(disabled || is_expired(&action) || !ready)
+                .on_press(move |s: &mut State| {
+                    let Some(changes) =
+                        changes(s, &action, &approval).filter(|_| s.ready && !s.busy)
+                    else {
+                        return;
+                    };
+                    // Nothing changed is a plain yes, so nothing records an edit that was not made.
+                    s.dispatch(if changes.is_empty() {
+                        Action::Approve {
+                            bot: bot.clone(),
+                            id: approval.clone(),
+                            payload_hash: payload_hash.clone(),
+                            allow: true,
+                        }
+                    } else {
+                        Action::ApproveEdited {
+                            bot: bot.clone(),
+                            id: approval.clone(),
+                            payload_hash: payload_hash.clone(),
+                            changes: Value::Array(changes),
+                        }
+                    });
+                    close(s);
+                })
+                .build_wrapped(k)
+                .key(format!("edit-approve-{id}"))
+                .focus_return(format!("edit-{id}")),
+            PHONE,
+        ),
     ]
 }
 
@@ -1217,16 +1224,19 @@ fn decision(
     action: Action,
     k: &Kit,
 ) -> El {
-    crate::theme::Button::new(label)
-        .variant(variant)
-        .disabled(disabled)
-        .on_press(move |s: &mut State| {
-            if s.ready && !s.busy {
-                s.dispatch(action.clone());
-            }
-        })
-        .build_wrapped(k)
-        .key(key)
+    keeps_typing(
+        crate::theme::Button::new(label)
+            .variant(variant)
+            .disabled(disabled)
+            .on_press(move |s: &mut State| {
+                if s.ready && !s.busy {
+                    s.dispatch(action.clone());
+                }
+            })
+            .build_wrapped(k)
+            .key(key),
+        PHONE,
+    )
 }
 
 pub(super) fn rule_preview(s: &State, action: &Value, k: &Kit) -> Option<El> {
