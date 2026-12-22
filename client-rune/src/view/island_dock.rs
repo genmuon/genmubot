@@ -2446,7 +2446,9 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
             // Room for the focus ring, but no more than a row has around its name: revealing
             // the name must not bring the next bookmark under the pointer.
             .scroll_margin((STEP - font(k, 12.0, 500.0).line_height) / 2.0)
-            .scroll_bar_styled(bar);
+            .scroll_bar_styled(bar)
+            // The room for names and the bar is not the rail: a preview closes there.
+            .hover_passes_below();
     }
     col()
         .key("island-shelf")

@@ -898,6 +898,27 @@ fn a_straight_move_into_an_open_list_may_brush_the_next_bookmark() {
 }
 
 #[test]
+fn a_preview_closes_beside_a_rail_that_scrolls() {
+    let mut rt = screen(fixtures::shelf, 1180., 420.);
+    rt.update(|s, _| {
+        s.islands.extend(
+            (0..14).map(
+                |n| serde_json::json!({"id": format!("w{n}"), "name": "Extra", "version": "1"}),
+            ),
+        );
+    });
+    settle(&mut rt);
+    let [left, top, width, _] = rect(&rt, "island-shelf");
+    for beside in [6., 24.] {
+        rest_on(&mut rt, INBOX);
+        assert_eq!(current(&rt.state), Some(MAIL));
+        rt.pointer_move(left + width + beside, top + 8.);
+        advance(&mut rt, 10);
+        assert!(!shown(&rt.state), "{beside}");
+    }
+}
+
+#[test]
 fn a_keyboard_user_can_expand_from_the_preview_title() {
     let mut rt = screen(fixtures::shelf_glance, 1180., 780.);
     rt.set_full_keyboard_access(true);
