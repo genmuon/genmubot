@@ -2162,7 +2162,10 @@ fn sheet_rect(
             &tr(conversation::CLOSE_THREAD_TITLE),
             &conversation::close_thread_details(s),
             w,
-        ) + if s.error.is_some() { 46.0 } else { 0.0 })
+        ) + s
+            .error
+            .as_deref()
+            .map_or(0.0, |error| confirm_dialog::error_height(k, error, w)))
         .min(height - 16.0);
         (w, h, (width - w) * 0.5, (height - h) * 0.5)
     } else if panel == "message-tools" {

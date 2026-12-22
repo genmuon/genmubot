@@ -890,6 +890,20 @@ fn escape(s: &mut State, tx: &mut Tx) {
     }
 }
 
+/// A question's window opens at one size. Large text, a long name or an error that comes later
+/// would push the keys out of it, so it grows with its words like the card in the app.
+pub(super) fn grow_to(s: &State, body: El, [w, h]: [f32; 2], need: f32) -> El {
+    let zoom = crate::theme::zoom(s);
+    // As tall as the words need, so its layout changes when they do.
+    let ruler = el().key("grows").absolute(0., 0.).size(0., need);
+    body.child(ruler.on_layout_tx(move |_: &mut State, _, tx| {
+        if need > h + 1.0 {
+            tx.resize_window_instant((w * zoom, need * zoom));
+        }
+        tx.live_only();
+    }))
+}
+
 fn view(s: &State, cx: &mut Cx<State>) -> El {
     let key = cx.window_key();
     let Some(host) = s.popouts.by_key(key) else {
@@ -919,7 +933,13 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     } else if standalone_prompt {
         el().absolute(0., 0.)
     } else {
-        super::sheet_body(s, &k, page, w, w, false)
+        let body = super::sheet_body(s, &k, page, w, w, false);
+        if matches!(page, "bot-menu" | conversation::CLOSE_THREAD_PANEL) {
+            let (_, need, ..) = super::sheet_rect(s, &k, page, [1180., 800.], false);
+            grow_to(s, body, size, need)
+        } else {
+            body
+        }
     };
     let body = if s.popouts.child(key).is_some() {
         body.inert()
@@ -1603,45 +1623,110 @@ mod tests {
 
     #[test]
     fn a_question_grows_its_window_before_its_keys_leave_it() {
+        use super::super::{bot_details, bot_menu};
         use crate::mail_operations::Confirmation;
-        let mut rt = runtime(|s| {
-            fixtures::mail_inbox(s);
+        use serde_json::json;
+        const WORDS: &str =
+            "The account has changed, so nothing was deleted. Read it again first. ";
+        fn mailbox(s: &mut State) {
             s.ui_size = 80.;
+            fixtures::mail_inbox(s);
             mail::delete_mailbox(s, "fixture-mail");
-        });
-        let key = check(&mut rt, "mail-confirm-accept");
-        let grows = |w: &mut Runtime<State>| {
-            w.frame(0.);
-            w.frame(0.);
-            // A headless window leaves the size it asks for to whoever drives it.
-            let asked = w.host.window_frame.take().and_then(|frame| frame.size);
-            if let Some(size) = asked {
-                w.set_viewport(size, 1.);
+        }
+        fn bots(s: &mut State) {
+            s.ui_size = 80.;
+            s.bots = vec![
+                json!({"id":"one","name":"One"}),
+                json!({"id":"two","name":"Two"}),
+            ];
+            s.select_bot("one".into());
+        }
+        fn delete_bot(s: &mut State) {
+            bots(s);
+            bot_menu::open(s, "two");
+            s.bot_menu.deleting = true;
+        }
+        fn close_chat(s: &mut State) {
+            bots(s);
+            s.threads = vec![json!({"id":"saved","title":"Saved"})];
+            s.thread = Some("saved".into());
+            s.closing_thread = s.composition_scope();
+            s.panel = Some(conversation::CLOSE_THREAD_PANEL.into());
+        }
+        fn beside_the_chat(s: &mut State) {
+            bots(s);
+            s.chat_side = true;
+            s.bot_details.bot = Some("one".into());
+            s.bot_details.confirm = Some(bot_details::Confirmation::FullAccess);
+        }
+        type Set = fn(&mut State);
+        let longer: [(Set, [&str; 2], &[Set]); 4] = [
+            (
+                mailbox,
+                ["mail-confirm-cancel", "mail-confirm-accept"],
+                &[
+                    // An address of many lines in any font, then what stopped it.
+                    |s| {
+                        if let Some(Confirmation::DeleteMailbox(scope)) = &mut s.mail.confirmation {
+                            scope.address =
+                                Some(format!("{}@example.invalid", "owner.".repeat(50)));
+                        }
+                    },
+                    |s| s.mail.error = Some("邮箱账号已变化，请重新读取后操作。".into()),
+                ],
+            ),
+            (
+                delete_bot,
+                ["bot-delete-cancel", "bot-delete-confirm"],
+                &[|s| s.bot_menu.error = Some(WORDS.repeat(4))],
+            ),
+            (
+                close_chat,
+                ["thread-close-cancel", "thread-close-confirm"],
+                &[|s| s.error = Some(WORDS.repeat(4))],
+            ),
+            (
+                beside_the_chat,
+                ["bot-confirm-cancel", "bot-confirm-accept"],
+                &[|s| {
+                    let name = "studio.".repeat(60);
+                    let ask = bot_details::Confirmation::MoveComputer(None, name, true);
+                    s.bot_details.confirm = Some(ask);
+                }],
+            ),
+        ];
+        for (setup, keys, longer) in longer {
+            let mut rt = runtime(setup);
+            let key = check(&mut rt, keys[1]);
+            let grows = |w: &mut Runtime<State>| {
                 w.frame(0.);
                 w.frame(0.);
-                assert!(w.host.window_frame.is_none(), "it asks once");
-            }
-            let bottom = |key: &str| {
-                let [_, y, _, h] = w.presented(key).unwrap().0;
-                y + h
-            };
-            assert!(bottom("mail-confirm-accept") < bottom("mail-confirmation"));
-            assert!(bottom("mail-confirm-cancel") < bottom("mail-confirmation"));
-            asked.is_some()
-        };
-        rt.with_window(&key, |w| {
-            assert!(!grows(w), "ordinary words fit");
-            // An address of many lines in any font, then what stopped it.
-            w.update(|s, _| {
-                if let Some(Confirmation::DeleteMailbox(scope)) = &mut s.mail.confirmation {
-                    scope.address = Some(format!("{}@example.invalid", "owner.".repeat(50)));
+                // A headless window leaves the size it asks for to whoever drives it.
+                let asked = w.host.window_frame.take().and_then(|frame| frame.size);
+                if let Some(size) = asked {
+                    w.set_viewport(size, 1.);
+                    w.frame(0.);
+                    w.frame(0.);
+                    assert!(w.host.window_frame.is_none(), "it asks once");
                 }
-            });
-            assert!(grows(w));
-            w.update(|s, _| s.mail.error = Some("邮箱账号已变化，请重新读取后操作。".into()));
-            assert!(grows(w));
-        })
-        .unwrap();
+                let bottom = |key: &str| {
+                    let [_, y, _, h] = w.presented(key).unwrap().0;
+                    y + h
+                };
+                for key in keys {
+                    assert!(bottom(key) < bottom("card-window"), "{key}");
+                }
+                asked.is_some()
+            };
+            rt.with_window(&key, |w| {
+                assert!(!grows(w), "ordinary words fit: {keys:?}");
+                for longer in longer {
+                    w.update(|s, _| longer(s));
+                    assert!(grows(w), "{keys:?}");
+                }
+            })
+            .unwrap();
+        }
     }
 
     #[test]

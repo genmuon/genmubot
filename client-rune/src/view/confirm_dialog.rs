@@ -135,30 +135,18 @@ impl<'a> Confirm<'a> {
     }
 
     fn prompt_or_shell(
-        mut self,
+        self,
         (s, k, details, clamp): (&State, &Kit, &str, bool),
         (shade_key, sheet_key, [bw, bh]): (Option<&'static str>, &'static str, [f32; 2]),
         cancel: impl Fn(&mut State) + 'static,
         accept: impl Fn(&mut State) + 'static,
     ) -> (El, Option<super::panels::ModalShell>) {
         let label = self.title.to_owned();
-        let own_window = super::popout::in_prompt(s);
-        if own_window {
-            // The window opens at one size. Large text, a long name or an error that comes later
-            // would push the keys out of it, so it grows with its words like the card in the app.
-            let need = height(s, k, &label, details, bw);
-            let zoom = crate::theme::zoom(s);
-            self.body = self.body.chain_on_layout_tx(move |_: &mut State, _, tx| {
-                if need > bh + 1.0 {
-                    tx.resize_window_instant((bw * zoom, need * zoom));
-                }
-                tx.live_only();
-            });
-        }
         let dialog = self.build(s, k, cancel, accept);
-        if own_window {
+        if super::popout::in_prompt(s) {
+            let need = height(s, k, &label, details, bw);
             return (
-                dialog
+                super::popout::grow_to(s, dialog, [bw, bh], need)
                     .key(sheet_key)
                     .role("alertdialog")
                     .label(label)
@@ -238,6 +226,14 @@ pub fn consequence(k: &Kit, words: impl rune::el::IntoTextStr) -> El {
 
 fn ink_2(k: &Kit) -> rune::TextStyle {
     font(k, 13.0, 400.0).lh(crate::theme::line(k, 19.5))
+}
+
+/// The room an error takes under the consequence, with the gap above it.
+pub fn error_height(k: &Kit, error: &str, width: f32) -> f32 {
+    let words = genmubot_client_core::i18n::t_server(error);
+    let room = (width - 152.0).max(80.0);
+    let (_, h) = rune::text::measure(&words, &[], font(k, 12.0, 400.0), Some(room));
+    (h + 16.0).max(36.0) + 10.0
 }
 
 /// How tall the card stands at `width` with this title and consequence, measured as they wrap:
