@@ -6668,13 +6668,12 @@ fn apply_preferences(state: &mut State, session: u32, value: Value) -> bool {
         state.clear_messages();
         state.threads.clear();
     }
-    state.composer = TextEdit::new(
-        state
-            .drafts
-            .get(&state.draft_key())
-            .cloned()
-            .unwrap_or_default(),
-    );
+    let draft = state.drafts.get(&state.draft_key());
+    let draft = draft.map_or("", String::as_str);
+    // After a reconnect the draft goes on as it stands, with its caret and the keyboard.
+    if state.composer.text != draft {
+        state.composer = TextEdit::new(draft);
+    }
     true
 }
 

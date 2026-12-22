@@ -1021,6 +1021,17 @@ fn a_key_of_a_groups_plan_leaves_the_keyboard_in_the_message_box() {
     }
 }
 
+fn later() -> crate::model::QueuedMessage {
+    crate::model::QueuedMessage {
+        task: "later".into(),
+        text: "later".into(),
+        held: false,
+        follow_up: None,
+        has_attachments: false,
+        receiving: false,
+    }
+}
+
 /// A request that waits for a decision.
 fn request(id: &str) -> Value {
     let action = json!({"id":id,"bot_id":"alpha","connector":"github","payload_hash":id,
@@ -1136,6 +1147,72 @@ fn a_request_that_goes_away_leaves_the_next_space_no_other_to_decide() {
             assert!(rt.state.actions.is_empty(), "{key} {size:?}");
         }
     }
+}
+
+/// A message withdrawn or a turn deleted on another device takes the focused control with it. Its
+/// neighbour can be the key that allows a request, rejects it, or answers a question.
+#[test]
+fn what_goes_away_beside_a_request_leaves_the_next_space_nothing_to_decide() {
+    let message = json!({"id":"one","entry":1,"role":"user","task_id":"run","task_status":"done",
+        "text":"Hi"});
+    let question = json!({"id":"two","role":"question","text":"","action":{"id":"two",
+        "payload_hash":"two","status":"pending",
+        "request":{"body":{"questions":[{"question":"Which one?","options":["One"]}]}}}});
+    for size in [(1180.0, 800.0), (390.0, 844.0)] {
+        for (gone, key) in [
+            (&message, "message-tools-1"),
+            (&message, "message-reply-1"),
+            (&request("one"), "reject-one"),
+            (&request("one"), "edit-one"),
+            (&request("one"), "approval-field-/body/title"),
+            (&request("one"), "edit-approve-one"),
+        ] {
+            for left in [&request("two"), &question] {
+                for messages in [[gone, left], [left, gone]] {
+                    let mut rt = open_rt(size, |s| s.messages = messages.map(Clone::clone).into());
+                    if rt.no(key) {
+                        rt.tap_key("edit-one");
+                    }
+                    rt.update(|_, tx| tx.focus(key, true));
+                    rt.frame(0.0);
+                    assert!(focused(&rt).is_some(), "{key} {size:?}");
+                    rt.upd(|s| s.replace_messages(vec![left.clone()]));
+                    settle_rt(&mut rt);
+                    type_on(&mut rt, " ");
+                    let decided =
+                        |a: &Action| matches!(a, Action::Approve { .. } | Action::Answer { .. });
+                    assert!(
+                        !rt.state.actions.iter().any(decided),
+                        "{key} {size:?} {:?}",
+                        focused(&rt)
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_request_in_the_bot_list_gone_leaves_the_next_space_none_to_decide() {
+    let asks = |ids: &[&str]| {
+        let mut asks: Vec<Value> = ids.iter().map(|id| request(id)["action"].clone()).collect();
+        asks.iter_mut().for_each(|a| {
+            a["home"] = "alpha".into();
+            a["author"] = json!({"user":"another-member"});
+        });
+        asks
+    };
+    let mut rt = open_rt((1180.0, 800.0), |s| {
+        s.bots[0]["team"] = json!({"role":"chat","private":true});
+        s.waiting = asks(&["one", "two"]);
+    });
+    rt.update(|_, tx| tx.focus("reject-one", true));
+    rt.frame(0.0);
+    assert_eq!(focused(&rt).as_deref(), Some("reject-one"));
+    rt.upd(|s| s.waiting = asks(&["two"]));
+    settle_rt(&mut rt);
+    type_on(&mut rt, " ");
+    assert!(!has_action(&rt, |a| matches!(a, Action::Approve { .. })));
 }
 
 #[test]
@@ -1394,14 +1471,7 @@ fn no_press_around_a_chat_takes_the_keyboard_from_the_message_box() {
 #[test]
 fn the_editor_of_a_queued_message_goes_on_after_that_message_is_sent() {
     let mut rt = open_rt((1180.0, 800.0), |s| {
-        s.queued_messages = Some(vec![crate::model::QueuedMessage {
-            task: "later".into(),
-            text: "later".into(),
-            held: false,
-            follow_up: None,
-            has_attachments: false,
-            receiving: false,
-        }]);
+        s.queued_messages = Some(vec![later()]);
     });
     rt.tap_key("queue-edit-later");
     type_on(&mut rt, " one");
@@ -1434,14 +1504,7 @@ fn a_key_that_goes_away_leaves_the_next_space_nothing_to_press() {
                     s.messages = vec![request("p")];
                 }
                 if queue {
-                    s.queued_messages = Some(vec![crate::model::QueuedMessage {
-                        task: "later".into(),
-                        text: "later".into(),
-                        held: false,
-                        follow_up: None,
-                        has_attachments: false,
-                        receiving: false,
-                    }]);
+                    s.queued_messages = Some(vec![later()]);
                 }
             });
             let press = |rt: &mut Runtime<State>| {
@@ -1485,14 +1548,7 @@ fn a_key_that_goes_away_under_the_keyboard_decides_nothing_else() {
         ] {
             let mut rt = open_rt(size, |s| {
                 s.messages = vec![request("p"), request("q")];
-                s.queued_messages = Some(vec![crate::model::QueuedMessage {
-                    task: "later".into(),
-                    text: "later".into(),
-                    held: false,
-                    follow_up: None,
-                    has_attachments: false,
-                    receiving: false,
-                }]);
+                s.queued_messages = Some(vec![later()]);
             });
             if let Some(first) = first {
                 rt.tap_key(first);
@@ -1560,6 +1616,55 @@ fn a_menu_opened_while_typing_takes_the_keys_and_then_gives_the_keyboard_back() 
     }
 }
 
+/// The next space opens the menu again when the focus went back to its key.
+#[test]
+fn a_menu_opened_while_a_queued_message_is_edited_gives_the_keyboard_back_to_its_text() {
+    for (size, openers) in [
+        ((1280.0, 860.0), &["composer-model", "composer-plus"][..]),
+        ((390.0, 844.0), &["composer-plus"]),
+    ] {
+        for opener in openers.iter().chain(&[conversation::MORE_MENU]) {
+            let mut rt = open_rt(size, |s| s.queued_messages = Some(vec![later()]));
+            rt.on_key = Some(window_key);
+            rt.clicks(&["queue-edit-later", opener]);
+            assert!(rt.state.panel.is_some(), "{opener} {size:?}");
+            key_press(&mut rt, Key::Escape);
+            settle_rt(&mut rt);
+            type_on(&mut rt, " two");
+            assert!(rt.state.panel.is_none(), "{opener} {size:?}");
+            let edit = rt.state.queue_editor.as_ref().unwrap();
+            assert_eq!(edit.text.text, "later two", "{opener} {size:?}");
+        }
+    }
+}
+
+/// The side panel folds away in a narrow window, and the next focus stop is Send.
+#[test]
+fn a_window_made_narrow_hands_the_focus_to_the_key_of_the_side_panel() {
+    for (from, to) in [(1180.0, 740.0), (780.0, 720.0)] {
+        for key in ["bot-avatar-edit", "bot-side-settings"] {
+            let mut rt = open_rt((from, 760.0), |_| {});
+            rt.tap_key("chat-side-toggle");
+            rt.upd(|s| s.composer = TextEdit::new("half"));
+            rt.update(|_, tx| tx.focus(key, true));
+            rt.frame(0.0);
+            assert_eq!(focused(&rt).as_deref(), Some(key));
+            rt.clear();
+            rt.set_viewport((to, 760.0), 1.0);
+            settle_rt(&mut rt);
+            assert_eq!(focused(&rt).as_deref(), Some("chat-side-toggle"), "{to}");
+            type_on(&mut rt, " ");
+            assert!(
+                !rt.state
+                    .actions
+                    .iter()
+                    .any(|a| matches!(a, Action::Send { .. }))
+            );
+            assert_eq!(rt.state.composer.text, "half");
+        }
+    }
+}
+
 #[test]
 fn escape_closes_what_a_press_opened_over_the_chat_before_it_touches_the_message() {
     let quote = |s: &mut State| {
@@ -1585,14 +1690,7 @@ fn escape_closes_what_a_press_opened_over_the_chat_before_it_touches_the_message
     // The editor of a queued message waits as well.
     let mut rt = half_typed((800.0, 700.0));
     rt.upd(|s| {
-        s.queued_messages = Some(vec![crate::model::QueuedMessage {
-            task: "later".into(),
-            text: "later".into(),
-            held: false,
-            follow_up: None,
-            has_attachments: false,
-            receiving: false,
-        }]);
+        s.queued_messages = Some(vec![later()]);
     });
     rt.clicks(&["queue-edit-later", "chat-side-toggle"]);
     for (key, open) in [("chat-side", true), ("queued-input", false)] {
@@ -1682,6 +1780,64 @@ fn choosing_a_bot_or_a_conversation_goes_on_typing_in_its_message_box() {
     type_on(&mut rt, " ");
     assert_eq!(rt.state.selected.as_deref(), Some("beta"));
     assert_eq!(focused(&rt).as_deref(), Some("bot-beta"));
+}
+
+/// Whatever field of this chat had the keyboard, it is gone with the chat. A field beside the chat
+/// stays, and so does the keyboard in it.
+#[test]
+fn a_shortcut_to_another_chat_goes_on_typing_in_its_message_box() {
+    let question = json!({"id":"one","role":"question","text":"","action":{"id":"one",
+        "payload_hash":"one","status":"pending",
+        "request":{"body":{"questions":[{"question":"Which one?"}]}}}});
+    for size in [(1180.0, 800.0), (820.0, 700.0)] {
+        for (key, chat) in [('2', ("beta", None)), (']', ("alpha", Some("saved")))] {
+            for keys in [
+                &[MESSAGE_BOX][..],
+                &["queue-edit-later"],
+                &["question-answer-one-0"],
+                &["chat-side-toggle", "bot-name-edit"],
+            ] {
+                let mut rt = open_rt(size, |s| {
+                    s.messages = vec![question.clone()];
+                    s.threads = vec![json!({"id":"saved","title":"Plan"})];
+                    s.queued_messages = Some(vec![later()]);
+                });
+                rt.on_key = Some(window_key);
+                rt.clicks(keys);
+                let mods = Mods {
+                    cmd: true,
+                    ..Mods::default()
+                };
+                key_mods(&mut rt, Key::Command(key), mods);
+                type_on(&mut rt, "two ");
+                let open = (rt.state.selected.as_deref(), rt.state.thread.as_deref());
+                assert_eq!(open, (Some(chat.0), chat.1), "{keys:?} {key}");
+                assert_eq!(rt.state.composer.text, "two ", "{keys:?} {key} {size:?}");
+            }
+        }
+    }
+
+    let mut rt = open_rt((1280.0, 860.0), fixtures::shelf);
+    rt.on_key = Some(window_key);
+    let search = "github-pr-search";
+    rt.clicks(&[
+        "island-bookmark-fixture-github",
+        &format!("{search}/value/input"),
+    ]);
+    let bot = rt.state.selected.clone();
+    key_mods(
+        &mut rt,
+        Key::Command('2'),
+        Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    );
+    type_on(&mut rt, "two");
+    assert_ne!(rt.state.selected, bot);
+    // Something is in the search, so it can be cleared.
+    assert!(rt.has(&format!("{search}-clear")));
+    assert!(rt.state.composer.text.is_empty());
 }
 
 #[test]

@@ -288,11 +288,15 @@ pub(super) fn save_queue_editor(s: &mut State) -> bool {
     true
 }
 
-/// Whether the message box has the keyboard. A phone folds its keyboard for a press, and nothing
-/// but the message box brings it up again. An archived chat has no message box, nor has a group
-/// chat without a commander.
+/// Whether the message box has the keyboard, or the queued message being edited above it. A phone
+/// folds its keyboard for a press, and nothing but the message box brings it up again. An archived
+/// chat has no message box, nor has a group chat without a commander.
 pub(crate) fn typing(s: &State, phone: bool) -> bool {
-    !phone && s.composer.focused && !archived(s) && (!s.is_room_selected() || s.collaborating())
+    let queued = s.queue_editor.as_ref().is_some_and(|q| q.text.focused);
+    !phone
+        && (s.composer.focused || queued)
+        && !archived(s)
+        && (!s.is_room_selected() || s.collaborating())
 }
 
 /// A chat chosen from a list with a pointer takes the keyboard, so the next key goes into its
@@ -937,7 +941,8 @@ pub(super) fn composer(
         .color(k.c.text_base)
         .placeholder(placeholder, k.c.text_faint)
         .caret(k.c.text_base, k.selection())
-        .disabled(!enabled)
+        // Without a connection the words stay here: only sending waits for it.
+        .disabled(s.selected.is_none() || s.snapshot_preview || s.long_send_active())
         .on_edit(|s: &mut State| &mut s.composer)
         .on_input_change(|s: &mut State, _| {
             s.composer_drag_scroll.note_key_or_edit();

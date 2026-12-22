@@ -478,19 +478,22 @@ pub fn window_key(s: &mut State, event: &rune::KeyEvent, tx: &mut rune::Tx) -> b
                     return true;
                 }
             }
-            Some('[') if s.panel.is_none() && !has_blocking_overlay(s) => {
-                if conversation::cycle_thread(s, -1) {
-                    return true;
-                }
-            }
-            Some(']') if s.panel.is_none() && !has_blocking_overlay(s) => {
-                if conversation::cycle_thread(s, 1) {
-                    return true;
-                }
-            }
-            Some(digit @ '1'..='9') if s.panel.is_none() && !has_blocking_overlay(s) => {
-                let index = (digit as u8 - b'1') as usize;
-                if conversation::switch_visible_bot(s, index) {
+            Some(key @ ('[' | ']' | '1'..='9'))
+                if s.panel.is_none() && !has_blocking_overlay(s) =>
+            {
+                let chat = s.draft_key();
+                let switched = match key {
+                    '[' => conversation::cycle_thread(s, -1),
+                    ']' => conversation::cycle_thread(s, 1),
+                    digit => conversation::switch_visible_bot(s, (digit as u8 - b'1') as usize),
+                };
+                // The field being typed in went away with its chat.
+                let typing = tx.text_focused()
+                    && ["chat-surface", "chat-side"]
+                        .iter()
+                        .any(|at| tx.focus_within(at));
+                s.composer.focused |= typing && !quota::PHONE && s.draft_key() != chat;
+                if switched {
                     return true;
                 }
             }
@@ -677,6 +680,7 @@ fn track_window_pointer(s: &mut State, point: rune::PointerEvent, tx: &mut rune:
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     lens::begin(s, cx.window_key());
     panels::begin_reply_models();
+    sidebar::guard_decisions(s, cx);
     #[cfg(all(target_os = "macos", not(test)))]
     crate::desktop::follow_theme(&s.theme_mode);
     let k = crate::theme::with_system(s, cx.system_dark());

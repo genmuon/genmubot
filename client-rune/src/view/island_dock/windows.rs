@@ -1100,6 +1100,7 @@ fn view(s: &State, cx: &mut rune::Cx<State>) -> El {
     }
     let k = crate::theme::with_system(s, cx.system_dark());
     super::super::lens::begin(s, cx.window_key());
+    super::super::sidebar::guard_decisions(s, cx);
     let window = col()
         .key("widget-window")
         .w_full()

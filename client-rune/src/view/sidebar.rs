@@ -683,6 +683,18 @@ pub(super) fn needs_decision(action: &Value) -> bool {
         && !super::timeline::approvals::is_expired(action)
 }
 
+/// The focus of a control that goes away passes to its neighbour. While something waits for a
+/// decision, that can be the key that gives it, and the next space would press it: here the focus
+/// ends instead, and goes on only where a control says so itself.
+pub(super) fn guard_decisions(s: &State, cx: &mut Cx<State>) {
+    let asks = |m: &Value| {
+        matches!(m["role"].as_str(), Some("approval" | "question")) && needs_decision(&m["action"])
+    };
+    if s.waiting.iter().any(needs_decision) || s.messages.iter().any(asks) {
+        cx.no_focus_rescue();
+    }
+}
+
 fn action_pending(action: &Value) -> bool {
     needs_decision(action)
         && action["id"].as_str().is_some_and(|id| !id.is_empty())

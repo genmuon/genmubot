@@ -1999,6 +1999,8 @@ pub(super) fn panel(s: &State, k: &Kit, room: f32) -> El {
     let zoom = crate::theme::zoom(s);
     let mut inner = col()
         .key("chat-side")
+        // Not to Send, where the focus stops next in a window made too narrow for the panel.
+        .focus_return("chat-side-toggle")
         .instant_changes()
         .role("complementary")
         .label(tr("这段对话"))
