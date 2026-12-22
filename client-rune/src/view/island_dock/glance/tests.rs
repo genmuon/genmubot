@@ -1903,6 +1903,45 @@ fn an_inbox_appears_once_in_its_stack_count_even_with_a_saved_filter() {
 }
 
 #[test]
+fn a_bookmark_that_makes_way_passes_the_keyboard_on() {
+    // Its page takes the place of the chat and has its own row of bookmarks.
+    let bookmark = "island-bookmark-extra-19";
+    for preview in [false, true] {
+        let mut rt = screen(fixtures::shelf, 600., 780.);
+        rt.set_full_keyboard_access(true);
+        rt.update(|s, _| {
+            for i in 0..20 {
+                s.islands.push(serde_json::json!({
+                    "id": format!("extra-{i}"), "name": "Extra", "kind": "github"
+                }));
+            }
+            enter(s, GH, true);
+        });
+        settle(&mut rt);
+        rt.update(move |_, tx| tx.focus(bookmark, true));
+        if preview {
+            press_key(&mut rt, Key::Text(" ".into()));
+            press_focused(&mut rt, "glance-expand-extra-19");
+        } else {
+            press_key(&mut rt, Key::Enter);
+        }
+        assert!(rt.state.selected.is_none() && is_shown(&rt.state, "extra-19"));
+        settle(&mut rt);
+        assert_eq!(focused(&rt).as_deref(), Some(bookmark));
+        let [x, _, w, _] = rect(&rt, bookmark);
+        assert!(x >= 0. && x + w <= 600., "{preview} {x} {w}");
+    }
+
+    // The list of the Bots takes its bookmark away. The key that brings it back is next.
+    let mut rt = screen(fixtures::shelf, 1180., 780.);
+    rt.set_full_keyboard_access(true);
+    press_focused(&mut rt, "sidebar-minimize");
+    assert_eq!(focused(&rt).as_deref(), Some("sidebar-restore"));
+    press_key(&mut rt, Key::Text(" ".into()));
+    assert_eq!(focused(&rt).as_deref(), Some("sidebar-minimize"));
+}
+
+#[test]
 fn a_bookmark_says_its_name_its_count_and_whether_it_is_open() {
     fn spoken(rt: &Runtime<State>, key: &str) -> String {
         let all = rt.accessibility_tree().nodes;

@@ -2096,8 +2096,21 @@ pub(super) fn bookmark_button(s: &State, k: &Kit, key: El, id: &str) -> El {
         // A list opens over a chat without stopping the typing. A phone folds its keyboard.
         .preserve_focus_on_press(!super::quota::PHONE)
         .on_press(move |s: &mut State, tx: &mut rune::Tx| {
-            if !gesture::ends_drag(s, &open, tx) && !glance::repeated(s, &open, tx) {
-                glance::press(s, &open)
+            if gesture::ends_drag(s, &open, tx) || glance::repeated(s, &open, tx) {
+                return;
+            }
+            let bookmark = glance::bookmark_key(s, &open);
+            let focused = tx.focus_visible() && tx.focus_within(&bookmark);
+            glance::press(s, &open);
+            if focused {
+                // A page has its own bookmarks. The list of the Bots takes its bookmark away.
+                let key = if open == BOT {
+                    "sidebar-minimize".to_owned()
+                } else {
+                    bookmark
+                };
+                tx.scroll_into_view(key.clone());
+                tx.focus(key, true);
             }
         })
         .press_on_return();
