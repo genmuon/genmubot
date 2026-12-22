@@ -688,7 +688,7 @@ fn memory_receipt_pills_hide_bot_pills_for_special_bots_and_reject_bad_skill_nam
         ready: true,
         bots_loaded: true,
         bots: vec![
-            json!({"id": "room1", "name": "群聊", "provider": "room", "members": ["cat"]}),
+            json!({"id": "room1", "name": "协作", "provider": "room", "members": ["cat"]}),
             json!({"id": "cat", "name": "小猫", "special": "cat"}),
         ],
         selected: Some("room1".into()),
@@ -879,7 +879,7 @@ fn message_context_menu_offers_fork_only_for_completed_bot_turns_with_task_id() 
         backend_session: Some(1),
         bots: vec![
             json!({"id": "b1", "name": "助手"}),
-            json!({"id": "r1", "name": "群聊", "members": ["b1"]}),
+            json!({"id": "r1", "name": "协作", "members": ["b1"]}),
         ],
         selected: Some("b1".into()),
         thread: Some("t-source".into()),
@@ -958,7 +958,7 @@ fn message_context_menu_offers_fork_only_for_completed_bot_turns_with_task_id() 
     rt.frame(0.0);
     assert!(rt.find("message-fork").is_none());
 
-    // Group chat / room omits fork item even when message has task_id.
+    // A collaboration omits fork item even when message has task_id.
     rt.update(|s, _| {
         s.selected = Some("r1".into());
         s.thread = None;

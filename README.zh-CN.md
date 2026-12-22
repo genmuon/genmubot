@@ -123,7 +123,7 @@ Genmubot 把你已有的 AI 订阅或 API Key（**Claude Code**、**Codex**、**
 
 ## 开源与商业版本（Open-Core）
 
-- **个人开源版（本仓库，GNU AGPL-3.0）**：完整本地自托管工作台，**无本地 Bot / 群聊 / 挂件数量限制**，GitHub 下载版和源码编译版均**无需登录 GenmuID**。
+- **个人开源版（本仓库，GNU AGPL-3.0）**：完整本地自托管工作台，**无本地 Bot / 协作 / 挂件数量限制**，GitHub 下载版和源码编译版均**无需登录 GenmuID**。
 - **官方安装包、云中继/云托管与商业团队版**：官网提供签名安装包（登录 GenmuID 使用，含自愿支持者计划）、多端跨公网云中继与托管服务器，以及闭源商业团队版（多部门 RBAC 权限、公司公共空间、审批流、飞书频道、ERP 模块），用于持续反哺开源研发。
 
 详见 [docs/open-core-architecture.md](docs/open-core-architecture.md)。
