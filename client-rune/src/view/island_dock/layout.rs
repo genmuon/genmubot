@@ -206,6 +206,15 @@ impl Layout {
         if space.beside == 0 || self.columns.is_empty() {
             self.heights.clear();
             self.columns = vec![vec![id.into()]];
+        } else if id == BOT {
+            // The Bot list opens on the left, where it is never the one to make room.
+            let mut beside = self.columns.concat();
+            let extra = beside.len().saturating_sub(space.beside);
+            if self.columns.len() > 1 || extra > 0 {
+                self.heights.clear();
+            }
+            beside.drain(..extra);
+            self.columns = vec![vec![id.into()], beside];
         } else {
             if self.columns.len() == 1 {
                 self.columns.push(Vec::new());
@@ -352,6 +361,29 @@ mod tests {
         assert_eq!(layout.columns, vec![vec![BOT], vec!["three"]]);
         layout.remove(BOT);
         assert_eq!(layout.columns, vec![vec!["three"]]);
+    }
+
+    #[test]
+    fn the_bot_list_returns_to_the_left_with_the_open_panes_beside_it() {
+        let space = Space::new(1180.0, 650.0, 10.0, false);
+        assert_eq!(space.beside, 2);
+        let mut layout = Layout::default();
+        layout.show("one", space);
+        layout.show("two", space);
+        let sizes = HashMap::from([("one".into(), 180.0), ("two".into(), 240.0)]);
+        layout.heights = sizes.clone();
+        let open = layout.columns.clone();
+        layout.remove(BOT);
+        layout.show(BOT, space);
+        assert_eq!(layout.columns, open);
+        assert_eq!(layout.heights, sizes);
+        // A widget opened meanwhile started a second column: the two now share one.
+        layout.remove(BOT);
+        layout.show("three", space);
+        assert_eq!(layout.columns, vec![vec!["one", "two"], vec!["three"]]);
+        layout.show(BOT, space);
+        assert_eq!(layout.columns, vec![vec![BOT], vec!["two", "three"]]);
+        assert!(layout.heights.is_empty());
     }
 
     #[test]
