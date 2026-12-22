@@ -853,7 +853,16 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .pl(if list_only { 0.0 } else { dock_left })
         .pr(if list_only { 0.0 } else { 10.0 })
         .pt(if list_only { 0.0 } else { 10.0 })
-        .pb(10.0);
+        .pb(10.0)
+        // For any other field than the message box, whose own lists close first.
+        .on_key_preview(|s: &mut State, event, tx| {
+            event.key == rune::Key::Escape
+                && tx.text_focused()
+                && !s.composer.focused
+                && !has_active_preedit(s)
+                && !has_modal_overlay(s)
+                && conversation::close_over_chat(s)
+        });
     let widget_top = narrow_shelf_top + 36.0;
     let phone_size = [
         if list_only {

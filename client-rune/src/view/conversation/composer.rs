@@ -233,7 +233,7 @@ pub(super) fn edit_queued(s: &mut State, task: &str, expected: &str) {
 }
 
 /// Escape first closes what a press opened over the chat without taking the keyboard.
-fn close_over_chat(s: &mut State) -> bool {
+pub(in crate::view) fn close_over_chat(s: &mut State) -> bool {
     !super::quota::PHONE
         && s.panel.is_none()
         && s.stage.open.is_none()
@@ -646,9 +646,7 @@ pub(super) fn queued_messages(s: &State, k: &Kit, narrow: bool) -> Option<El> {
                     return false;
                 }
                 if event.key == rune::Key::Escape {
-                    if !close_over_chat(s) {
-                        close_queue_editor(s);
-                    }
+                    close_queue_editor(s);
                     return true;
                 }
                 if event.key == rune::Key::Enter {
@@ -665,7 +663,8 @@ pub(super) fn queued_messages(s: &State, k: &Kit, narrow: bool) -> Option<El> {
                 }
                 false
             });
-        let mut editor = col();
+        // The list above it comes and goes.
+        let mut editor = col().key("queue-editor");
         if !super::quota::PHONE {
             // Its keys go away with it, and the next one withdraws the message.
             editor = editor.focus_return("composer-input");

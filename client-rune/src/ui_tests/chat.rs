@@ -1111,12 +1111,46 @@ fn a_request_that_goes_away_leaves_the_next_space_no_other_to_decide() {
             let next = match key {
                 TITLE if cancel => "input",
                 _ if cancel => "edit-one",
-                _ => "composer-plus",
+                _ => "action-one",
             };
             assert_eq!(focused(&rt).as_deref(), Some(next), "{key} {size:?}");
             type_on(&mut rt, " ");
             assert!(rt.state.actions.is_empty(), "{key} {size:?}");
         }
+    }
+}
+
+#[test]
+fn a_card_scrolled_out_of_view_keeps_what_is_typed_in_it() {
+    let question = json!({"id":"one","role":"question","text":"","action":{"id":"one",
+        "payload_hash":"one","status":"pending",
+        "request":{"body":{"questions":[{"question":"Which one?"}]}}}});
+    for (card, field, edit) in [
+        (
+            request("one"),
+            "approval-field-/body/title",
+            "approval-edit-one/body/title",
+        ),
+        (question, "question-answer-one-0", "answer-one-one-0"),
+    ] {
+        let mut rt = open_rt((1180.0, 800.0), |s| {
+            let line = |n: i64| json!({"id":n,"role":"assistant","text":"line\n\n".repeat(20)});
+            s.messages = (1..9).map(line).chain([card]).collect();
+        });
+        if rt.has("edit-one") {
+            rt.tap_key("edit-one");
+        }
+        rt.tap_key(field);
+        let [x, y, ..] = rt.presented("chat-scroll").unwrap().0;
+        for _ in 0..4 {
+            rt.wheel(x + 40.0, y + 40.0, 900.0);
+            rt.frame(0.1);
+        }
+        assert!(rt.no(field));
+        for c in "two ".chars() {
+            key_press(&mut rt, Key::Text(c.to_string()));
+        }
+        assert!(rt.state.edit(edit).text.ends_with("two "), "{field}");
     }
 }
 
@@ -1339,6 +1373,27 @@ fn no_press_around_a_chat_takes_the_keyboard_from_the_message_box() {
     }
 }
 
+#[test]
+fn the_editor_of_a_queued_message_goes_on_after_that_message_is_sent() {
+    let mut rt = open_rt((1180.0, 800.0), |s| {
+        s.queued_messages = Some(vec![crate::model::QueuedMessage {
+            task: "later".into(),
+            text: "later".into(),
+            held: false,
+            follow_up: None,
+            has_attachments: false,
+            receiving: false,
+        }]);
+    });
+    rt.tap_key("queue-edit-later");
+    type_on(&mut rt, " one");
+    rt.upd(|s| s.queued_messages = Some(Vec::new()));
+    settle_rt(&mut rt);
+    type_on(&mut rt, " two");
+    let editor = rt.state.queue_editor.as_ref().unwrap();
+    assert_eq!(editor.text.text, "later one two");
+}
+
 /// These keys go away once they are pressed. The focus does not pass to what is left beside them,
 /// such as the next starter or Withdraw, for the next space to press.
 #[test]
@@ -1528,6 +1583,39 @@ fn escape_closes_what_a_press_opened_over_the_chat_before_it_touches_the_message
         settle_rt(&mut rt);
         assert!(rt.no(key));
         assert_eq!(rt.state.queue_editor.is_some(), open);
+    }
+
+    // So does the search of a widget. A field in the side panel hears the key first.
+    for (steps, first, then) in [
+        (
+            [
+                "island-bookmark-fixture-notion",
+                "notion-search/value/input",
+                "chat-side-toggle",
+            ],
+            "chat-side",
+            "notion-search-clear",
+        ),
+        (
+            ["chat-side-toggle", "bot-name-edit", "bot-name-input"],
+            "bot-name-input",
+            "chat-side",
+        ),
+    ] {
+        let mut rt = open_rt((800.0, 860.0), fixtures::shelf);
+        rt.on_key = Some(window_key);
+        for key in steps {
+            rt.tap_key(key);
+            if key.ends_with("/input") {
+                type_on(&mut rt, "one");
+            }
+        }
+        for key in [first, then] {
+            assert!(rt.has(key) && rt.has(then), "{key}");
+            key_press(&mut rt, Key::Escape);
+            settle_rt(&mut rt);
+            assert!(rt.no(key), "{key}");
+        }
     }
 
     // The side panel a narrow window leaves out does not swallow the key.

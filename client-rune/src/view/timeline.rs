@@ -2775,10 +2775,18 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
                 } else {
                     prompt_view
                 };
-                let mut field = col()
-                    .min_w(s.widgets.reply_room.get().clamp(0., 320.))
-                    .gap(6.0)
-                    .child(heading);
+                let answer = format!("question-reply-{id}");
+                if count > 1 && !super::quota::PHONE {
+                    // Takes no room. The focus moves on with the question, not to the key that
+                    // skips them all.
+                    body.push(
+                        el().key(format!("question-turn-{id}-{index}"))
+                            .absolute(0.0, 0.0)
+                            .size(0.0, 0.0)
+                            .focus_return(answer.clone()),
+                    );
+                }
+                let mut field = col().key(answer).gap(6.0);
                 let mut options =
                     ChoiceGroup::new(format!("question-choices-{id}-{index}"), prompt)
                         .multiple(multiple)
@@ -2898,7 +2906,13 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
                         .key(format!("question-answer-{id}-{index}")),
                     );
                 }
-                body.push(field);
+                body.push(
+                    col()
+                        .min_w(s.widgets.reply_room.get().clamp(0., 320.))
+                        .gap(6.0)
+                        .child(heading)
+                        .child(field),
+                );
             }
             let skip_id = id.clone();
             let skip_hash = payload_hash.clone();
@@ -3034,12 +3048,12 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
     }
     if question {
         let typing = super::conversation::typing(s, super::quota::PHONE);
-        return col()
-            .key(format!("action-{id}"))
+        let key = format!("action-{id}");
+        return super::action_card::keep_focus(col(), &key, pending, k)
+            .key(key)
             .w_full()
             .min_w(0.0)
             .gap(if terminal_card_view { 10.0 } else { 8.0 })
-            .children(pending.then(super::action_card::unanswered))
             .children(body)
             .child(
                 row()
