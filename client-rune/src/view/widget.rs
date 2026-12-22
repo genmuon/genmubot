@@ -588,6 +588,14 @@ pub(super) fn parts(s: &State, k: &Kit, id: &str, node: &Value) -> El {
     nodes::tree(s, k, id, node)
 }
 
+pub(super) fn preview_status(s: &State, id: &str) -> (bool, bool) {
+    let Some(live) = s.widgets.live.get(id) else {
+        return (false, false);
+    };
+    let reading = live.loading || live.reloading_data.is_some() || !live.fetching.is_empty();
+    (reading, live.error.is_some())
+}
+
 /// A card as the chat quotes it.
 pub(super) fn displayed<'a>(s: &'a State, id: &str) -> Option<&'a Value> {
     s.widgets

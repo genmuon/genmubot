@@ -183,10 +183,6 @@ impl<'a> Checklist<'a> {
         })
     }
 
-    pub(super) fn avatar(&self, k: &Kit, avatar: El, size: f32) -> El {
-        face(k, avatar, size + 8.0, self.done, self.rows.len())
-    }
-
     fn token(&self, k: &Kit, id: &str, i: usize, docked: bool) -> El {
         let (_, status, _, tools) = &self.rows[i];
         let active = self.active && status == "in_progress";
@@ -353,8 +349,7 @@ impl<'a> Checklist<'a> {
         line
     }
 
-    // The header shares the existing name, avatar, and model. The result,
-    // approvals and retry controls are never inside the disclosure.
+    // Keep the task heading and its progress together in the compact sidebar.
     pub(super) fn render(&self, s: &State, k: &Kit, head: El) -> El {
         let id = format!("checklist-{}-{}", s.chat_view, self.task);
         let history = s.edits.contains_key(&id);
@@ -365,7 +360,7 @@ impl<'a> Checklist<'a> {
             .filter(|_| self.complete)
             .map(|&(i, _)| i);
         let show_slots = (self.live && self.done < self.rows.len()) || landing.is_some();
-        let capacity = if island_dock::narrow(s) { 4 } else { 6 };
+        let capacity = 4;
         let control = self.control(
             k,
             &id,
@@ -383,6 +378,7 @@ impl<'a> Checklist<'a> {
             .child(control);
         let group = col()
             .key(format!("{id}-group"))
+            .animated_changes()
             .transition(Transition::none())
             .w_full()
             .min_w(0.0)

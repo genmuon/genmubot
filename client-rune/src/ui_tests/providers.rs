@@ -421,6 +421,26 @@ fn the_computer_select_reports_work_connections_even_without_a_computer_helper()
 }
 
 #[test]
+fn provider_loading_reopens_the_selected_computer_from_settings() {
+    let mut s = provider_state();
+    s.put("/computers", json!({"computers":[{"id":"primary","name":"Main"},{"id":"studio","name":"Studio","online":true}]}));
+    let mut rt = runtime(s, (1180.0, 800.0));
+    pick_computer(&mut rt, "studio");
+    rt.tap_key("settings-appearance");
+    rt.clear();
+    rt.tap_key("settings-providers");
+    assert_eq!(rt.state.providers_page(), "/providers?computer=studio");
+    assert!(rt.read("/providers?computer=studio"));
+    assert!(!rt.read("/providers"));
+    assert!(rt.no("provider-toggle-codex"));
+    rt.upd(|s| s.error = Some("offline".into()));
+    assert!(rt.has("providers-retry"));
+    rt.clear();
+    rt.tap_key("providers-retry");
+    assert!(rt.state.error.is_none() && rt.read("/providers?computer=studio"));
+}
+
+#[test]
 fn a_computer_still_loading_shows_none_of_another_s_providers() {
     let mut s = provider_state();
     s.put("/computers", json!({"computers":[{"id":"mac","name":"这台 Mac"},{"id":"mac-0123456789ab","name":"Studio","online":true}]}));
@@ -1113,21 +1133,31 @@ fn question_answer_budget_rejects_overflow_and_keeps_both_drafts() {
 #[test]
 fn picking_one_option_moves_to_the_next_question_and_answered_questions_stay_readable() {
     let mut s = state();
+    s.thinking = vec![
+        ("asking".into(), "alpha".into(), String::new()),
+        ("other".into(), "alpha".into(), String::new()),
+    ];
     let questions = json!([{"question":"想看什么比赛？","options":["足球","篮球"],"multiple":false},{"question":"关注哪些队？","options":["主队","全部"],"multiple":false}]);
     s.messages = vec![
-        json!({"id":"q-entry","role":"question","text":"","action":{"id":"q","payload_hash":"shown","status":"pending","request":{"body":{"questions":questions}}}}),
+        json!({"id":"q-entry","role":"question","text":"","action":{"id":"q","task_id":"asking","payload_hash":"shown","status":"pending","request":{"body":{"questions":questions}}}}),
     ];
     let mut rt = runtime(s, (1120.0, 780.0));
     // The Bot says it: in its own bubble beside its avatar, not a card of its own.
-    rt.shown(&["message-bot-avatar", "message-bubble"]);
+    rt.shown(&["message-bot-avatar", "message-bubble", "thinking-other"]);
+    assert!(rt.no("thinking-asking"));
     rt.tap_key("question-option-q-0-1");
     assert!(rt.has("question-choices-q-1"));
     rt.clicks(&["question-option-q-1-0", "answer-submit-q"]);
     assert!(
         matches!(last_act(&rt),Some(Action::Answer{answer,..}) if answer=="想看什么比赛？：篮球\n关注哪些队？：主队")
     );
-    rt.state.messages[0]["action"]["status"] = json!("answered");
-    rt.frame(0.0);
+    rt.upd(|s| {
+        let mut answered = s.messages[0].clone();
+        answered["action"]["status"] = json!("answered");
+        s.replace_messages(vec![answered]);
+    });
+    settle_rt(&mut rt);
+    rt.shown(&["thinking-asking", "thinking-other"]);
     assert!(rt.no("asked-q-0"));
     rt.tap_key("asked-q");
     assert!(rt.has("asked-q-1"));
@@ -1337,6 +1367,7 @@ fn a_turn_waiting_for_a_sandbox_says_how_many_are_ahead() {
     let mut s = state();
     s.thinking = vec![("task-1".into(), "alpha".into(), "queued:2".into())];
     let rt = runtime(s, (1180.0, 800.0));
+    assert!(has_key_in(&rt, "message-working", "thinking-task-1/"));
     assert!(
         rt.elements()
             .iter()
@@ -1362,8 +1393,22 @@ fn live_developer_steps_follow_the_latest_line_until_expanded_and_fold_when_done
         })];
         let mut rt = runtime(s, size);
         let step = |rt: &Runtime<State>, i: usize| rt.find(&format!("run-steps-task-1-{i}"));
+        rt.hidden(&[
+            "message-bubble",
+            "message-head",
+            "plan-task-1",
+            "run-steps-task-1-2",
+        ]);
+        assert!(has_key_in(&rt, "message-working", "thinking-task-1/"));
+        assert!(has_key_in(&rt, "thinking-avatar", "thinking-task-1/"));
+        let (face_x, face_y) = rt.find("thinking-avatar").unwrap();
+        let (line_x, line_y) = rt.find("message-working").unwrap();
+        assert!(line_x > face_x && (line_y - face_y).abs() < 1.0);
+        assert!(!rt.shows("github GET /repos/a/b"));
+        rt.tap_key("chat-side-toggle");
+        assert!(has_key_in(&rt, "plan-task-1", "chat-side/"));
+        assert!(has_key_in(&rt, "run-steps-task-1-2", "chat-side/"));
         assert!(rt.shows("正在处理 · 用时 1 分 12 秒 · 3 步 · 1 步失败"));
-        assert!(has_key_in(&rt, "message-working", "message-head/"));
         assert_eq!((0..3).filter(|&i| step(&rt, i).is_some()).count(), 1);
         assert!(step(&rt, 2).is_some() && rt.shows("调用 github GET /repos/a/b"));
         assert!(!rt.shows("cargo test") && !rt.shows("1 failed"));
@@ -1401,7 +1446,11 @@ fn live_developer_steps_follow_the_latest_line_until_expanded_and_fold_when_done
             s.thinking.clear();
             s.messages[0]["streaming"] = false.into();
             s.messages[0]["activity"] = json!({"elapsed_secs":72,"finished":true});
+            s.messages[0]["text"] = "Checks complete.".into();
         });
+        settle_rt(&mut rt);
+        rt.hidden(&["thinking-task-1", "plan-task-1"]);
+        assert!(has_key_in(&rt, "plan-done-task-1", "chat-side/"));
         assert!(rt.shows("用时 1 分 12 秒 · 5 步 · 2 步失败"));
         assert!(step(&rt, 0).is_none() && step(&rt, 4).is_none());
         rt.tap_key("plan-done-task-1");
@@ -1409,6 +1458,13 @@ fn live_developer_steps_follow_the_latest_line_until_expanded_and_fold_when_done
         assert!(rt.has("plan-done-task-1-card"));
         rt.tap_key("plan-done-task-1");
         assert!(step(&rt, 0).is_none() && step(&rt, 4).is_none());
+        rt.tap_key(if rt.state.chat_side {
+            "chat-side-toggle"
+        } else {
+            "chat-side-close"
+        });
+        assert!(rt.shows("Checks complete.") && !rt.shows("用时 1 分 12 秒"));
+        rt.hidden(&["plan-done-task-1", "message-working"]);
     }
 }
 
@@ -1416,19 +1472,27 @@ fn live_developer_steps_follow_the_latest_line_until_expanded_and_fold_when_done
 fn live_developer_steps_hide_the_preview_as_soon_as_activity_finishes() {
     let mut s = state();
     s.developer = true;
+    s.chat_side = true;
+    s.thinking = vec![("t".into(), "alpha".into(), String::new())];
     s.messages = vec![json!({
         "id":"reply","role":"assistant","task_id":"t","streaming":true,
         "text":"The reply remains visible.","activity":{"started_ms":1000},"run_steps":[]
     })];
     let mut rt = runtime(s, (1180.0, 800.0));
     assert!(rt.no("plan-t-card"));
+    assert!(rt.has("thinking-t"));
     rt.upd(|s| {
         s.messages[0]["run_steps"] =
             json!([{"kind":"read","text":"src/lib.rs","status":"running"}]);
     });
     assert!(rt.shows("读取 src/lib.rs"));
+    assert!(has_key_in(&rt, "run-steps-t-0", "chat-side/"));
     rt.upd(|s| s.messages[0]["activity"]["finished"] = true.into());
     settle_rt(&mut rt);
+    assert!(
+        rt.no("thinking-t"),
+        "the live task list can lag behind the reply"
+    );
     assert!(!rt.shows("读取 src/lib.rs"));
     assert!(rt.shows("The reply remains visible."));
     rt.tap_key("plan-done-t");
@@ -1443,6 +1507,8 @@ fn live_developer_steps_keep_one_row_for_long_runs_with_reduced_motion() {
     crate::fixtures::chat_gallery_page(&mut s, Some("12"));
     let mut rt = runtime(s, (375.0, 812.0));
     rt.set_system_reduced_motion(true);
+    rt.tap_key("chat-side-toggle");
+    assert!(has_key_in(&rt, "plan-t2-card", "chat-side/"));
     let height = rect(&rt, "plan-t2-card")[3];
     rt.upd(|s| {
         let steps = s.messages[1]["run_steps"].as_array_mut().unwrap();
@@ -1485,7 +1551,8 @@ fn live_developer_steps_keep_the_arrow_in_reach_when_opening_a_long_list() {
         );
         let mut rt = runtime(s, size);
         rt.set_system_reduced_motion(reduced);
-        settle_rt(&mut rt);
+        rt.tap_key("chat-side-toggle");
+        assert!(has_key_in(&rt, "plan-t2", "chat-side/"));
         let (x, y) = rt.find("plan-t2").unwrap();
         // tap_key calls settle_all, which forces the chat back to its end.
         // Advance ordinary frames to exercise the reader's actual scroll position.
@@ -1494,11 +1561,12 @@ fn live_developer_steps_keep_the_arrow_in_reach_when_opening_a_long_list() {
                 rt.frame(1.0 / 60.0);
             }
         };
-        let toggle = |rt: &mut Runtime<State>| {
+        let tap = |rt: &mut Runtime<State>, (x, y): (f32, f32)| {
             rt.pointer_down(x, y);
             rt.pointer_up(x, y);
             advance(rt);
         };
+        let toggle = |rt: &mut Runtime<State>| tap(rt, (x, y));
         toggle(&mut rt);
         assert!(rt.has("run-steps-t2-0"));
         assert!((rt.find("plan-t2").unwrap().1 - y).abs() < 1.0);
@@ -1520,15 +1588,27 @@ fn live_developer_steps_keep_the_arrow_in_reach_when_opening_a_long_list() {
             "the collapsed chat should follow new output"
         );
 
-        // Folding while reading further up must not send the reader to the end.
+        // The phone drawer covers the chat. Close it to scroll the conversation.
+        let drawer = rt.has("chat-side-close");
+        if drawer {
+            let close = rt.find("chat-side-close").unwrap();
+            tap(&mut rt, close);
+        }
         let (cx, cy) = rt.find("chat-scroll").unwrap();
         rt.wheel(cx, cy, 100_000.0);
         advance(&mut rt);
         assert!(rt.state.chat_away);
+        if drawer {
+            let open = rt.find("chat-side-toggle").unwrap();
+            tap(&mut rt, open);
+        }
+        // Reading and folding steps must leave the scroll position of the chat alone.
+        let reply_y = rect(&rt, "message-bubble")[1];
         toggle(&mut rt);
         assert!(rt.has("run-steps-t2-0"));
         toggle(&mut rt);
         assert!(rt.no("run-steps-t2-0") && rt.state.chat_away);
+        assert!((rect(&rt, "message-bubble")[1] - reply_y).abs() < 1.0);
         assert!((rt.find("plan-t2").unwrap().1 - y).abs() < 1.0);
     }
 }
@@ -1537,6 +1617,7 @@ fn live_developer_steps_keep_the_arrow_in_reach_when_opening_a_long_list() {
 fn non_developer_mode_folds_live_steps_and_humanizes_progress_with_dev_nudge() {
     let mut s = state();
     s.developer = false;
+    s.chat_side = true;
     s.task_clock_ms = 73_000;
     s.thinking = vec![("task-1".into(), "alpha".into(), String::new())];
     s.messages = vec![json!({
@@ -1550,6 +1631,7 @@ fn non_developer_mode_folds_live_steps_and_humanizes_progress_with_dev_nudge() {
     })];
     let mut rt = runtime(s, (1180.0, 800.0));
     // Live steps stay folded by default in non-developer mode and show a friendly activity summary.
+    assert!(has_key_in(&rt, "plan-task-1", "chat-side/"));
     assert!(rt.find("run-steps-task-1-0").is_none());
     assert!(rt.shows("正在处理 · 调用 github · 用时 1 分 12 秒 · 3 步 · 1 步失败"));
     assert!(!rt.shows("cargo test --all"));
@@ -1572,12 +1654,14 @@ fn non_developer_mode_folds_live_steps_and_humanizes_progress_with_dev_nudge() {
 }
 
 #[test]
-fn a_run_s_step_on_two_lines_stays_inside_its_bubble() {
+fn a_step_on_two_lines_stays_inside_its_card_in_the_sidebar() {
     for long in [
         "补齐更新速报并在 Mac 验收发布",
         "把上个月所有的账单按类别汇总进 Notion，再和十月、九月逐项对比，写清楚每一项多了还是少了",
     ] {
         let mut s = state();
+        s.developer = true;
+        s.chat_side = true;
         s.messages = vec![json!({
             "id":9,"role":"assistant","task_id":"t9","text":"已经完成",
             "activity":{"elapsed_secs":60,"finished":true},
@@ -1598,16 +1682,19 @@ fn a_run_s_step_on_two_lines_stays_inside_its_bubble() {
             "{long}: the step leaves its card"
         );
         assert!(
-            bottom("plan-done-t9-card") <= bottom("message-bubble") + 0.5,
-            "{long}: the card leaves the bubble"
+            bottom("plan-done-t9-card") <= bottom("chat-side-body") + 0.5,
+            "{long}: the card leaves the sidebar"
         );
+        assert!(has_key_in(&rt, "plan-done-t9-card", "chat-side-body/"));
+        assert!(!has_key_in(&rt, "plan-done-t9-card", "message-bubble/"));
     }
 }
 
 #[test]
-fn a_task_summary_stays_inside_the_reply_column() {
+fn a_task_summary_fits_the_sidebar_and_the_live_status_follows_the_reply() {
     let mut s = state();
     s.running = true;
+    s.chat_side = true;
     // Give the reply enough text to produce a wide bubble across font configurations.
     let reply = concat!(
         "I finished reviewing the repository and confirmed the test environment is ready. ",
@@ -1624,10 +1711,15 @@ fn a_task_summary_stays_inside_the_reply_column() {
         {"kind":"command","text":"确认发版环境","status":"running"}
     ]);
     let rt = runtime(s, (1280.0, 860.0));
-    let [_, _, bubble, _] = rect(&rt, "message-bubble");
-    let [_, _, plan, _] = rect(&rt, "plan-task-1");
-    assert!(bubble > 500.0, "the words fill a wide bubble: {bubble}");
-    assert!(plan <= bubble + 0.5, "{bubble} {plan}");
+    let [_, top, _, height] = rect(&rt, "message-bubble");
+    let [left, _, width, _] = rect(&rt, "chat-side-body");
+    let [x, _, plan, _] = rect(&rt, "plan-task-1");
+    assert!(x >= left - 0.5 && x + plan <= left + width + 0.5);
+    assert!(has_key_in(&rt, "plan-task-1", "chat-side-body/"));
+    assert!(!has_key_in(&rt, "plan-task-1", "chat-scroll/"));
+    assert!(rect(&rt, "thinking-task-1")[1] >= top + height - 0.5);
+    assert!(has_key_in(&rt, "message-working", "thinking-task-1/"));
+    assert!(!has_key_in(&rt, "message-working", "message-head/"));
 }
 
 #[test]
@@ -1649,9 +1741,10 @@ fn live_status_follows_growing_messages_without_covering_the_reply() {
         ]);
     });
     settle_rt(&mut rt);
-    assert!(rt.no("thinking-first") && rt.has("thinking-second"));
-    let status = rect(&rt, "thinking-second");
-    assert!(status[1] > before, "{before} -> {status:?}");
+    rt.shown(&["thinking-first", "thinking-second"]);
+    let status = rect(&rt, "thinking-first");
+    let second = rect(&rt, "thinking-second");
+    assert!(second[1] > before && status[1] + status[3] <= second[1] + 0.5);
     assert!(rt.has("message-bubble"));
     assert!(
         rt.elements()
@@ -1661,6 +1754,7 @@ fn live_status_follows_growing_messages_without_covering_the_reply() {
     );
     rt.upd(|s| {
         s.thinking.clear();
+        s.messages[1]["streaming"] = false.into();
         s.replace_messages(vec![
             s.messages[0].clone(),
             s.messages[1].clone(),
@@ -1668,7 +1762,7 @@ fn live_status_follows_growing_messages_without_covering_the_reply() {
         ]);
     });
     settle_rt(&mut rt);
-    assert!(rt.no("thinking-second"));
+    rt.hidden(&["thinking-first", "thinking-second"]);
     assert!(
         rt.elements()
             .iter()
@@ -1951,130 +2045,222 @@ fn an_open_menu_takes_focus_and_arrow_keys_move_and_wrap_through_its_rows() {
     assert_eq!(focused(&rt).as_deref(), Some("bot-alpha"));
 }
 
-#[test]
-fn developer_hover_on_an_avatar_shows_that_bots_pulls() {
-    let ordinary = runtime(state(), (1180.0, 800.0));
-    assert!(ordinary.no("bot-avatar-beta"));
-    let mut rt = open_rt((1180.0, 800.0), |s| s.developer = true);
-    hover(&mut rt, "bot-avatar-beta");
-    let Some(Action::ReadBotPulls(read)) = last_act(&rt).cloned() else {
-        panic!("expected a PR read");
-    };
-    assert!(rt.has("bot-pulls-peek"));
-    let links = json!({"github":"pending","pulls":[
-        {"repo":"org/app","number":7,"url":"https://github.com/org/app/pull/7"},
-        {"repo":"org/app","number":5,"url":"https://github.com/org/app/pull/5"}
-    ]});
-    rt.upd(|s| {
-        assert!(super::bot_pulls::apply(s, read.clone(), Ok(links)));
-    });
-    assert!(
-        rt.has("bot-pull-org/app-7"),
-        "show links before GitHub answers"
-    );
-    let reads = rt.state.actions.len();
-    hover(&mut rt, "bot-alpha");
-    hover(&mut rt, "bot-avatar-beta");
-    assert_eq!(
-        rt.state.actions.len(),
-        reads,
-        "a status read is already pending"
-    );
-    rt.upd(|s| {
-        assert!(super::bot_pulls::apply(
-            s,
-            read,
-            Ok(json!({"github":"ok","pulls":[
-                {"repo":"org/app","number":7,"url":"https://github.com/org/app/pull/7",
-                 "title":"修好登录","state":"open","checks":"failed","branch":"claude/login",
-                 "additions":12,"deletions":3,"updated_at":"2026-11-08T00:00:00Z"},
-                {"repo":"org/app","number":5,"url":"https://github.com/org/app/pull/5"}
-            ]}))
-        ));
-    });
-    rt.shown(&["bot-pull-org/app-7", "bot-pull-org/app-5"]);
-    // Hovering again within a minute reuses the answer.
-    let reads = rt.state.actions.len();
-    hover(&mut rt, "bot-alpha");
-    assert!(rt.no("bot-pulls-peek"));
-    hover(&mut rt, "bot-avatar-beta");
-    assert_eq!(rt.state.actions.len(), reads);
-    assert!(rt.has("bot-pull-org/app-7"));
+fn rest_on_avatar(rt: &mut Runtime<State>) {
+    for _ in 0..32 {
+        rt.frame(1.0 / 60.0);
+    }
+    settle_rt(rt);
 }
 
 #[test]
-fn developer_hover_keeps_pr_links_if_the_status_read_fails() {
-    let mut rt = open_rt((1180.0, 800.0), |s| s.developer = true);
-    hover(&mut rt, "bot-avatar-beta");
-    let Some(Action::ReadBotPulls(read)) = last_act(&rt).cloned() else {
-        panic!("expected a PR read");
-    };
-    rt.upd(|s| {
-        super::bot_pulls::apply(
-            s,
-            read.clone(),
-            Ok(json!({"github":"pending","pulls":[{"repo":"org/app","number":7}]})),
-        );
-        assert!(super::bot_pulls::apply(s, read, Err("offline".into())));
-    });
-    assert!(rt.has("bot-pull-org/app-7"));
-    let note = tr("无法获取 GitHub 实时状态");
-    assert!(rt.has_text(note.as_str()));
-}
-
-#[test]
-fn developer_hover_reports_unavailable_from_graphql_responses() {
-    // The connector test checks the real endpoint against these same responses.
-    let cases: Value = serde_json::from_str(include_str!(
-        "../../../tests/fixtures/bot-pulls-graphql.json"
-    ))
-    .unwrap();
-    for case in cases.as_array().unwrap() {
-        let response = &case["response"];
-        let mut rt = open_rt((1180.0, 800.0), |s| s.developer = true);
+fn avatar_intros_follow_completed_work_without_fetching_pulls() {
+    for developer in [false, true] {
+        let mut s = state();
+        s.developer = developer;
+        let mut rt = runtime(s, (1180.0, 800.0));
         hover(&mut rt, "bot-avatar-beta");
-        let Some(Action::ReadBotPulls(read)) = last_act(&rt).cloned() else {
-            panic!("expected a PR read");
+        assert!(rt.no("bot-intro-peek"));
+        assert!(!super::bot_intro::poll(&mut rt.state));
+        rest_on_avatar(&mut rt);
+        let Some(Action::ReadBotIntro(read)) = last_act(&rt).cloned() else {
+            panic!("expected a profile read");
+        };
+        assert!(rt.has("bot-intro-peek") && !rt.shows("PR"));
+        assert!(!super::bot_intro::poll(&mut rt.state));
+        rt.upd(|s| {
+            assert!(super::bot_intro::apply(
+                s,
+                read,
+                Ok(json!({"intro":"翻译游戏文案。"}))
+            ));
+        });
+        assert!(rt.shows("翻译游戏文案。") && rt.has("bot-intro-text"));
+        assert!(rt.has("bot-intro-summary") && rt.no("bot-intro-recent"));
+        settle_rt(&mut rt);
+        let line_height = rect(&rt, "bot-intro-text")[3];
+        rt.upd(|s| {
+            super::bot_intro::preload(
+                s,
+                "beta",
+                "负责检查广告投放效果，比较各平台的推广成本和投放趋势，最近在核对各渠道的转化数据。",
+            );
+        });
+        settle_rt(&mut rt);
+        let wrapped = rect(&rt, "bot-intro-text");
+        assert!(rt.shows("最近在核对各渠道的转化数据。"));
+        assert!(wrapped[3] > line_height, "{wrapped:?} vs {line_height}");
+        rt.upd(|s| super::bot_intro::preload(s, "beta", "翻译游戏文案。"));
+        hover(&mut rt, "bot-alpha");
+        rest_on_avatar(&mut rt);
+        assert!(rt.no("bot-intro-peek"));
+        hover(&mut rt, "bot-avatar-beta");
+        rest_on_avatar(&mut rt);
+        assert!(!super::bot_intro::poll(&mut rt.state));
+        rt.upd(|s| {
+            s.bots[1]["working"] = json!(true);
+            s.bots[1]["last_message_preview"] = json!("翻译中");
+            super::bot_intro::poll(s);
+        });
+        assert!(rt.shows("翻译游戏文案。"));
+        rt.upd(|s| {
+            s.bots[1]["working"] = json!(false);
+            s.bots[1]["last_message_preview"] = json!("术语表已更新");
+            assert!(super::bot_intro::poll(s));
+        });
+        let Some(Action::ReadBotIntro(read)) = last_act(&rt).cloned() else {
+            panic!("expected a new profile after a reply");
         };
         rt.upd(|s| {
-            assert!(super::bot_pulls::apply(s, read, Ok(response.clone())));
+            assert!(super::bot_intro::apply(
+                s,
+                read,
+                Ok(json!({"intro":"维护游戏翻译和术语表。", "recent":[
+                    "校对游戏术语", "翻译活动文案", "整理角色台词", "过期记录"
+                ]}))
+            ));
         });
-        let visible = rt
-            .elements()
-            .into_iter()
-            .filter_map(|e| e.text)
-            .collect::<Vec<_>>();
-        assert!(rt.has("bot-pulls-peek"));
-        assert_eq!(
-            visible.contains(&tr("无法获取 GitHub 实时状态")),
-            response["github"] == "unavailable",
-            "{}",
-            case["name"]
-        );
-        for pull in response["pulls"].as_array().unwrap() {
-            let key = format!(
-                "bot-pull-{}-{}",
-                pull["repo"].as_str().unwrap(),
-                pull["number"]
-            );
-            assert!(rt.has(&key));
-            let title = pull["title"]
-                .as_str()
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("#{}", pull["number"]));
-            assert!(visible.contains(&title));
+        assert!(rt.shows("维护游戏翻译和术语表。") && !rt.shows("翻译游戏文案。"));
+        settle_rt(&mut rt);
+        assert!(rt.has("bot-intro-recent") && !rt.shows("过期记录"));
+        let [left, top, width, height] = rect(&rt, "bot-intro-summary");
+        let [x, y, w, h] = rect(&rt, "bot-intro-text");
+        assert!(x > left && y > top && x + w < left + width && y + h < top + height);
+        let [list_x, list_y, list_w, list_h] = rect(&rt, "bot-intro-recent");
+        assert_eq!((list_x, list_w), (left, width));
+        assert!(list_y > top + height);
+        let mut bottom = list_y;
+        for (i, title) in ["校对游戏术语", "翻译活动文案", "整理角色台词"]
+            .iter()
+            .enumerate()
+        {
+            assert!(rt.shows(title));
+            let [x, y, w, h] = rect(&rt, &format!("bot-intro-work-{i}"));
+            assert!(x > list_x && x + w < list_x + list_w);
+            assert!(y > bottom && h > 0. && y + h < list_y + list_h);
+            bottom = y + h;
         }
-        if case["name"] == "partial-data" {
-            assert!(visible.contains(&tr("检查通过")));
+        let (x, y) = rt.find("bot-intro-header-beta").unwrap();
+        rt.pointer_move(x, y);
+        rest_on_avatar(&mut rt);
+        assert!(rt.shows("维护游戏翻译和术语表。"));
+        let (x, y) = rt.find("bot-avatar-beta").unwrap();
+        rt.pointer_move(x, y);
+        for _ in 0..16 {
+            rt.frame(1.0 / 60.0);
+            assert!(rt.has("bot-intro-peek"));
         }
-        if case["name"] == "healthy" {
-            assert!(visible.contains(&tr("已合并")));
-        }
+        rt.tap_key("bot-intro-header-beta");
+        assert_eq!(rt.state.selected.as_deref(), Some("beta"));
+        assert!(rt.no("bot-intro-peek"));
     }
 }
 
 #[test]
-fn live_thinking_preview_and_expandable_thought_toggle_keep_reply_text_clean() {
+fn an_intro_can_refresh_in_place_but_cannot_follow_a_team_scope_change() {
+    let mut s = state();
+    s.bots[1]["team"] = json!({"role":"member","main_thread":"main-1"});
+    s.bots[1]["last_message_at"] = json!("2026-11-06T12:00:00Z");
+    super::bot_intro::preload_profile(
+        &mut s,
+        "beta",
+        &json!({
+            "intro":"整理多语言术语。", "recent":["核对术语表"]
+        }),
+    );
+    let mut rt = runtime(s, (1180.0, 800.0));
+    hover(&mut rt, "bot-avatar-beta");
+    rest_on_avatar(&mut rt);
+    assert!(rt.shows("整理多语言术语。"));
+    assert!(rt.shows("核对术语表") && rt.no("bot-intro-work-1"));
+    rt.upd(|s| {
+        s.bots[1]["last_message_at"] = json!("2026-11-06T12:04:00Z");
+        super::bot_intro::poll(s);
+    });
+    assert!(rt.shows("整理多语言术语。"));
+    let Some(Action::ReadBotIntro(read)) = last_act(&rt).cloned() else {
+        panic!("expected a refresh")
+    };
+    rt.upd(|s| {
+        s.bots[1]["team"]["main_thread"] = json!("main-2");
+        assert!(!super::bot_intro::apply(
+            s,
+            read,
+            Ok(json!({"intro":"来自旧主对话"}))
+        ));
+    });
+    assert!(super::bot_intro::peek(&rt.state, &crate::theme::kit(false), 800.).is_none());
+    settle_rt(&mut rt);
+    assert!(!rt.shows("整理多语言术语。") && !rt.shows("来自旧主对话"));
+    assert!(!rt.shows("核对术语表") && rt.no("bot-intro-recent"));
+}
+
+#[test]
+fn avatar_intros_ignore_departed_or_changed_bots_and_old_sessions() {
+    let mut rt = runtime(state(), (1180.0, 800.0));
+    hover(&mut rt, "bot-avatar-beta");
+    hover(&mut rt, "bot-alpha");
+    rest_on_avatar(&mut rt);
+    assert!(!matches!(last_act(&rt), Some(Action::ReadBotIntro(_))));
+    for change in 0..3 {
+        let mut rt = runtime(state(), (1180.0, 800.0));
+        hover(&mut rt, "bot-avatar-beta");
+        rest_on_avatar(&mut rt);
+        let Some(Action::ReadBotIntro(read)) = last_act(&rt).cloned() else {
+            panic!("expected a profile read");
+        };
+        rt.upd(|s| {
+            match change {
+                0 => s.bots[1]["last_message_preview"] = json!("新消息"),
+                1 => s.backend_session = Some(5),
+                _ => s.bots.truncate(1),
+            }
+            assert!(!super::bot_intro::apply(
+                s,
+                read,
+                Ok(json!({"intro":"过期简介"}))
+            ));
+        });
+        assert!(!rt.shows("过期简介"));
+    }
+}
+
+#[test]
+fn a_single_shared_thread_shows_members_the_process_without_bot_settings() {
+    let mut s = state();
+    s.developer = false;
+    s.bots[0]["team"] = json!({"role":"member","private":false});
+    s.messages = vec![
+        json!({"id":"reply-old","role":"assistant","task_id":"old","text":"Done.",
+            "activity":{"elapsed_secs":4,"finished":true},
+            "run_steps":[{"kind":"command","text":"cargo test --all","status":"done"}]}),
+        json!({"id":"reply-now","role":"assistant","task_id":"now","streaming":true,
+            "activity":{"started_ms":1000},
+            "run_steps":[{"kind":"read","text":"src/main.rs","status":"running"}]}),
+    ];
+    s.thinking = vec![("now".into(), "alpha".into(), String::new())];
+    let mut rt = runtime(s, (1120.0, 780.0));
+    rt.hidden(&["plan-now", "plan-done-old"]);
+    rt.tap_key("chat-side-toggle");
+    rt.hidden(&[
+        "thread-main",
+        "thread-private",
+        "thread-menu-new",
+        "bot-side-home",
+    ]);
+    for key in ["plan-now", "plan-done-old"] {
+        assert!(has_key_in(&rt, key, "chat-side/"));
+    }
+    assert!(rt.find("plan-now").unwrap().1 < rt.find("plan-done-old").unwrap().1);
+    rt.tap_key("plan-done-old");
+    assert!(has_key_in(&rt, "run-steps-old-0", "chat-side/"));
+    assert!(!rt.shows("cargo test --all"));
+    rt.tap_key("chat-side-close");
+    rt.hidden(&["run-steps-old-0", "plan-now", "plan-done-old"]);
+    assert!(rt.shows("Done.") && rt.has("thinking-now"));
+}
+
+#[test]
+fn live_and_completed_thoughts_expand_only_in_the_sidebar() {
     let mut s = state();
     s.developer = false;
     s.task_clock_ms = 12_000;
@@ -2089,10 +2275,30 @@ fn live_thinking_preview_and_expandable_thought_toggle_keep_reply_text_clean() {
         "activity": {"started_ms": 2_000}
     })];
     let mut rt = runtime(s, (1180.0, 800.0));
-    assert!(rt.has("working-thinking-preview-task-think"));
+    assert!(has_key_in(&rt, "message-working", "thinking-task-think/"));
+    rt.hidden(&[
+        "working-thinking-preview-task-think",
+        "thinking-toggle-task-think",
+        "message-bubble",
+    ]);
+    assert!(!rt.shows("Second verify token expiry window"));
+    rt.tap_key("chat-side-toggle");
+    assert!(has_key_in(
+        &rt,
+        "thinking-toggle-task-think",
+        "chat-side-body/"
+    ));
+    assert!(!rt.shows("Second verify token expiry window"));
+    rt.tap_key("thinking-toggle-task-think");
+    assert!(has_key_in(
+        &rt,
+        "thinking-card-task-think",
+        "chat-side-body/"
+    ));
     assert!(rt.shows("Second verify token expiry window"));
+    rt.clicks(&["thinking-toggle-task-think", "chat-side-toggle"]);
 
-    // Once reply text arrives and completes, main text stays clean while Thought pill toggles full reasoning.
+    // After completion, only the reply is visible until the sidebar is opened.
     rt.upd(|s| {
         s.thinking.clear();
         s.messages = vec![json!({
@@ -2105,13 +2311,34 @@ fn live_thinking_preview_and_expandable_thought_toggle_keep_reply_text_clean() {
             "activity": {"elapsed_secs": 10, "finished": true}
         })];
     });
+    settle_rt(&mut rt);
     assert!(rt.shows("Token validation is fixed."));
-    assert!(rt.has("thinking-toggle-task-think"));
+    rt.hidden(&[
+        "thinking-task-think",
+        "thinking-toggle-task-think",
+        "plan-done-task-think",
+    ]);
+    assert!(!rt.shows("First inspect auth middleware"));
+    rt.tap_key("chat-side-toggle");
+    assert!(has_key_in(
+        &rt,
+        "thinking-toggle-task-think",
+        "chat-side-body/"
+    ));
     assert!(rt.no("thinking-card-task-think"));
     assert!(!rt.shows("First inspect auth middleware"));
 
     rt.tap_key("thinking-toggle-task-think");
-    assert!(rt.has("thinking-card-task-think"));
+    assert!(has_key_in(
+        &rt,
+        "thinking-card-task-think",
+        "chat-side-body/"
+    ));
+    assert!(!has_key_in(
+        &rt,
+        "thinking-card-task-think",
+        "message-bubble/"
+    ));
     assert!(rt.shows("First inspect auth middleware"));
     assert!(rt.shows("Second verify token expiry window"));
 

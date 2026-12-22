@@ -208,12 +208,15 @@ fn chat_tools(
     let (title, context, can_switch, pending) = heading(s, bot_id, bot, name);
     let list_only = narrow || (!room && s.chat_only() && !team_developer && !s.chat_side);
     let collaborating = bot.is_some_and(|b| b["room_mode"] == super::room::COMMANDER);
-    let show_side = if collaborating || (room && !super::coordination::viewing_history(s)) {
+    let show_side = if room && !super::coordination::viewing_history(s) {
         false
     } else if room {
-        !narrow
+        !narrow || super::chat_side::has_activity(s)
     } else {
-        can_switch || !list_only || super::chat_side::recent::has_cards(s, bot_id)
+        can_switch
+            || !list_only
+            || super::chat_side::recent::has_cards(s, bot_id)
+            || super::chat_side::has_activity(s)
     };
     if show_side {
         let open = if list_only {
@@ -227,15 +230,19 @@ fn chat_tools(
         if !open && let Some(badge) = super::sidebar::approval_badge(pending, k) {
             keys.push(badge.key("thread-pending-badge"));
         }
-        let label = tr(if list_only && !can_switch {
-            "近期交互"
-        } else if list_only {
-            "切换对话"
-        } else if open {
-            "收起这段对话"
-        } else {
-            "这段对话"
-        });
+        let label = tr(
+            if list_only && !can_switch && super::chat_side::has_activity(s) {
+                "这段对话"
+            } else if list_only && !can_switch {
+                "近期交互"
+            } else if list_only {
+                "切换对话"
+            } else if open {
+                "收起这段对话"
+            } else {
+                "这段对话"
+            },
+        );
         keys.push(
             super::icon_key::round_icon_key(
                 "chat-side-toggle",
@@ -600,8 +607,11 @@ pub(super) fn chat(
     }
     let proposal = collaborating && super::coordination::proposed(s);
     let optimistic_send = s.optimistic_send_message();
-    let empty_history =
-        history_visible && !proposal && s.messages.is_empty() && optimistic_send.is_none();
+    let empty_history = history_visible
+        && !proposal
+        && s.messages.is_empty()
+        && s.thinking.is_empty()
+        && optimistic_send.is_none();
     if empty_history && s.chat_loading {
         scroll = scroll.child(
             col().grow(1.0).min_h(240.0).center().child(
@@ -1200,62 +1210,81 @@ pub(crate) fn latest_thinking_preview(raw: &str) -> Option<String> {
     })
 }
 
-/// The dots and what a run is doing, for the head of its Bot's bubble; the cat dozes ("z z z")
-/// instead of dots.
-pub(super) fn working(s: &State, k: &Kit, task: &str) -> Option<El> {
-    let (who, raw_step) = worker(s, task)?;
-    let queued = raw_step.starts_with("queued:");
-    let browsing = raw_step == "web" || raw_step.starts_with("web:");
+/// A pending question or approval takes the place of its task's animation.
+/// A final activity event can arrive before the live task list catches up.
+#[derive(PartialEq)]
+enum WorkState {
+    Active,
+    Waiting,
+    Done,
+}
+
+fn work_state(s: &State, task: &str) -> WorkState {
+    let mut ended = false;
+    let mut delegated = false;
+    for m in s.messages.iter().rev() {
+        let same_task = m["task_id"] == task;
+        if matches!(m["role"].as_str(), Some("approval" | "question"))
+            && m["action"]["status"] == "pending"
+            && (same_task || m["action"]["task_id"] == task)
+        {
+            return WorkState::Waiting;
+        }
+        if !same_task {
+            continue;
+        }
+        let activity = &m["activity"];
+        // A model fallback also carries an end_note while its replacement is streaming.
+        if activity["finished"] == true
+            || m["failed"] == true
+            || (m["streaming"] != true && m.str_nonempty("end_note").is_some())
+        {
+            return WorkState::Done;
+        }
+        if activity["waiting_since_ms"].is_number()
+            || activity
+                .list("bots")
+                .iter()
+                .any(|b| b["status"] == "waiting")
+        {
+            return WorkState::Waiting;
+        }
+        // A completed parent can still have a delegated Bot working.
+        delegated |= activity["finished"] == false
+            && activity
+                .list("bots")
+                .iter()
+                .any(|b| b["status"] == "delegated");
+        ended |= matches!(
+            m["task_status"].as_str(),
+            Some("completed" | "failed" | "stopped" | "interrupted")
+        );
+        if m["role"] == "user" {
+            break;
+        }
+    }
+    if ended && !delegated {
+        WorkState::Done
+    } else {
+        WorkState::Active
+    }
+}
+
+/// Keep the activity on the chat background, independent of reply text and model changes.
+fn thinking_row(s: &State, k: &Kit, task: &str, who: &Value, raw_step: &str) -> El {
     let step = working_line(who, task, raw_step);
     let reduced = s.motion.reduced_motion();
     let cat = who["avatar_shape"] == "shape_13";
-    let open_browser = browsing
-        .then(|| {
-            super::run_steps::open_virtual_browser_link(
-                s,
-                k,
-                format!("working-open-browser-{task}"),
-            )
-        })
-        .flatten();
-    let in_reply = writing(s, task);
-    let active_msg = s.messages.iter().rev().find(|m| {
-        m["task_id"].as_str() == Some(task)
-            && matches!(m["role"].as_str(), Some("assistant" | "plan"))
+    let face = s.avatars_bot.then(|| {
+        crate::art::thinking_avatar(
+            s,
+            who,
+            task,
+            crate::theme::line(k, super::timeline::HEAD_FACE),
+            k.dark,
+        )
+        .key("thinking-avatar")
     });
-    let reply_text_empty = active_msg
-        .and_then(|m| m["text"].as_str())
-        .is_none_or(|t| t.trim().is_empty());
-    let live_thinking = (!queued && (reply_text_empty || raw_step.is_empty()))
-        .then(|| {
-            active_msg
-                .and_then(|m| m["thinking"].as_str())
-                .and_then(latest_thinking_preview)
-        })
-        .flatten()
-        .map(|preview| {
-            text(preview)
-                .key(format!("working-thinking-preview-{task}"))
-                .font(font(k, 12.0, 400.0))
-                .color(k.c.text_muted)
-                .max_lines(1)
-                .min_w(0.0)
-                .shrink()
-                .truncate()
-        });
-    let elapsed = (!queued && !in_reply)
-        .then(|| thinking_elapsed(s, task))
-        .flatten()
-        .map(|secs| {
-            text(genmubot_client_core::i18n::t(
-                "用时 {0}",
-                &[&duration(secs)],
-            ))
-            .key(format!("thinking-elapsed-{task}"))
-            .font(crate::theme::tnum(font(k, 12.0, 400.0)))
-            .color(k.c.text_muted)
-            .max_lines(1)
-        });
     let line = row()
         .key("message-working")
         .role("status")
@@ -1263,76 +1292,51 @@ pub(super) fn working(s: &State, k: &Kit, task: &str) -> Option<El> {
         .gap(9.0)
         .center_y()
         .min_w(0.0)
+        .children(face)
         .child(super::parts::thinking_dots(k, cat, reduced))
-        .child(super::parts::shimmer(k, &step, reduced).shrink())
-        .children(live_thinking)
-        .children(elapsed)
-        .children(open_browser);
-    // Nothing is stopped for being quiet (a long job can be); the owner is told, Stop at hand.
-    // Known limit: the primary's clock against this one; a skew of minutes shifts the note.
+        .child(super::parts::shimmer(k, &step, reduced).shrink());
+    let status = col()
+        .key(format!("thinking-{task}"))
+        .gap(4.0)
+        .min_w(0.0)
+        .px(10.0)
+        .child(line);
+    // A long job can be quiet. Offer Stop without interrupting it.
     let Some(minutes) = s
         .task_heard
         .get(task)
         .map(|heard| (s.task_clock_ms - heard) / 60_000)
-        .filter(|minutes| *minutes >= QUIET_MINUTES && !queued)
-        .filter(|_| {
-            // A run waiting on the owner's answer is quiet for them, not stuck.
-            !s.messages.iter().any(|m| {
-                (m["task_id"] == task || m["action"]["task_id"] == task)
-                    && matches!(m["role"].as_str(), Some("approval" | "question"))
-                    && m["action"]["status"] == "pending"
-            })
-        })
+        .filter(|minutes| *minutes >= QUIET_MINUTES && !raw_step.starts_with("queued:"))
     else {
-        // A running checklist already names the work. Preserve queue position,
-        // the browser link and the stalled-task controls when applicable.
-        if !queued
-            && !browsing
-            && in_reply
-            && s.plans
-                .get(task)
-                .is_some_and(|steps| steps.iter().any(|step| step.1 != "completed"))
-        {
-            return None;
-        }
-        return Some(line);
+        return status;
     };
+    let can_stop = !s.chat_only() || !super::timeline::TimelineIndex::has_other_author(s, task);
     let task = task.to_owned();
-    let stop = (s.ready && s.may_stop()).then(|| {
+    let stop = (s.ready && can_stop).then(|| {
         link_capsule(k, "message-quiet-stop", &tr("停止"), k.c.text_accent, None)
             .on_press(move |s: &mut State| s.dispatch(Action::Stop(task.clone())))
     });
-    Some(
-        col().gap(4.0).min_w(0.0).child(line).child(
-            row()
-                .key("message-quiet")
-                .gap(6.0)
-                .center_y()
-                .flex_wrap()
-                .child(
-                    text(genmubot_client_core::i18n::t(
-                        "已经 {0} 分钟没有新动静，可能卡住了",
-                        &[&minutes.to_string()],
-                    ))
-                    .font(font(k, 12.0, 400.0))
-                    .color(k.c.text_muted)
-                    .wrap(),
-                )
-                .children(stop),
-        ),
+    status.child(
+        row()
+            .key("message-quiet")
+            .gap(6.0)
+            .center_y()
+            .flex_wrap()
+            .child(
+                text(genmubot_client_core::i18n::t(
+                    "已经 {0} 分钟没有新动静，可能卡住了",
+                    &[&minutes.to_string()],
+                ))
+                .font(font(k, 12.0, 400.0))
+                .color(k.c.text_muted)
+                .wrap(),
+            )
+            .children(stop),
     )
 }
 
 /// How long a run may say nothing before the owner hears it may be stuck.
 const QUIET_MINUTES: i64 = 10;
-
-/// Whether the run already has a bubble for its live status and plan.
-fn writing(s: &State, task: &str) -> bool {
-    s.messages
-        .iter()
-        .rev()
-        .any(|m| m["role"] == "assistant" && m["streaming"] == true && m["task_id"] == task)
-}
 
 fn thinking_rows(s: &State, k: &Kit) -> El {
     let mut rows = col().key("thinking").gap(16.0).min_w(0.0);
@@ -1344,79 +1348,15 @@ fn thinking_rows(s: &State, k: &Kit) -> El {
             .iter()
             .find(|b| b["id"].as_str() == s.selected.as_deref())
     {
-        let face = s.avatars_bot.then(|| {
-            crate::art::thinking_avatar(
-                s,
-                who,
-                "pending-send",
-                crate::theme::line(k, super::timeline::HEAD_FACE),
-                k.dark,
-            )
-            .key("thinking-avatar")
-        });
-        let reduced = s.motion.reduced_motion();
-        let cat = who["avatar_shape"] == "shape_13";
-        let step = super::progress::line(Some(who), "pending-send", "");
-        let mut status = Some(
-            row()
-                .key("message-working")
-                .role("status")
-                .label(step.clone())
-                .gap(9.0)
-                .center_y()
-                .min_w(0.0)
-                .child(super::parts::thinking_dots(k, cat, reduced))
-                .child(super::parts::shimmer(k, &step, reduced).shrink()),
-        );
-        let narrow = super::island_dock::narrow(s);
-        let head = super::timeline::reply_head(
-            s,
-            (Some(who), who["name"].as_str().unwrap_or("Bot")),
-            face,
-            false,
-            if narrow { None } else { status.take() },
-            None,
-            k,
-        );
-        return rows.child(
-            col()
-                .key("thinking-pending-send")
-                .gap(8.0)
-                .min_w(0.0)
-                .child(head)
-                .children(status),
-        );
+        return rows.child(thinking_row(s, k, "pending-send", who, ""));
     }
-    for (task, ..) in &s.thinking {
-        if writing(s, task) {
-            continue;
+    for (i, (task, ..)) in s.thinking.iter().enumerate() {
+        if !s.thinking[..i].iter().any(|(id, ..)| id == task)
+            && work_state(s, task) == WorkState::Active
+            && let Some((who, step)) = worker(s, task)
+        {
+            rows = rows.child(thinking_row(s, k, task, who, step));
         }
-        let mut said = col().key(format!("thinking-{task}")).gap(8.0).min_w(0.0);
-        if let Some((who, _)) = worker(s, task) {
-            let face = s.avatars_bot.then(|| {
-                crate::art::thinking_avatar(
-                    s,
-                    who,
-                    task,
-                    crate::theme::line(k, super::timeline::HEAD_FACE),
-                    k.dark,
-                )
-                .key("thinking-avatar")
-            });
-            let narrow = super::island_dock::narrow(s);
-            let mut status = working(s, k, task);
-            let head = super::timeline::reply_head(
-                s,
-                (Some(who), who["name"].as_str().unwrap_or("Bot")),
-                face,
-                false,
-                if narrow { None } else { status.take() },
-                None,
-                k,
-            );
-            said = said.child(head).children(status);
-        }
-        rows = rows.child(said);
     }
     rows
 }
@@ -1461,101 +1401,6 @@ pub(super) fn poll_task_time(s: &mut State, tx: &mut rune::Tx) -> bool {
     true
 }
 
-/// The steps down a thread: finished ones ticked and dimmed with the time they took, the one
-/// the Bot is on turning, the rest waiting as empty rings. A step that used a connected app
-/// wears that app's logo in the ring's place, the tick or the turning in its corner.
-pub(super) fn trail(k: &Kit, key: &str, plan: &[crate::presentation::Step], live: bool) -> El {
-    let done = plan.iter().filter(|step| step.1 == "completed").count();
-    let mut list = col()
-        .role("list")
-        .label(format!("{} {done}/{}", tr("任务清单"), plan.len()))
-        .w_full();
-    for (i, (step, status, secs, tools)) in plan.iter().enumerate() {
-        let (done, doing) = (status == "completed", live && status == "in_progress");
-        let last = i + 1 == plan.len();
-        let mark = match tools
-            .iter()
-            .find(|kind| !crate::presentation::BUILT_IN.contains(&kind.as_str()))
-        {
-            Some(app) => app_mark(k, app, done, doing),
-            None if doing => super::parts::spinner(k, 14.0),
-            None if done => rune::icon(&icons::CHECK, 16.0)
-                .color(k.c.text_muted)
-                .a11y_hidden(),
-            None => super::check_mark(k, false),
-        };
-        let mut lead = col()
-            .w(16.0)
-            .items_center()
-            .child(el().size(16.0, 18.0).center().child(mark));
-        if !last {
-            lead = lead.child(
-                el().w(2.0)
-                    .grow(1.0)
-                    .min_h(6.0)
-                    .my(1.0)
-                    .radius(crate::theme::radius::PILL)
-                    .fill(k.c.border_base)
-                    .a11y_hidden(),
-            );
-        }
-        let mut line = rune::row()
-            .key(format!("{key}-{i}"))
-            .role("listitem")
-            .gap(8.0)
-            .items_stretch()
-            .child(lead)
-            .child(
-                text(step)
-                    .font(font(k, 13.0, if doing { 500.0 } else { 400.0 }))
-                    .color(if done { k.c.text_muted } else { k.c.text_base })
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .wrap_anywhere()
-                    .pb(if last { 0.0 } else { 8.0 }),
-            );
-        if done && *secs > 0 {
-            line = line.child(
-                text(took(*secs))
-                    .font(font(k, 12.0, 400.0))
-                    .color(k.c.text_muted)
-                    .pt(1.0),
-            );
-        }
-        list = list.child(line);
-    }
-    list
-}
-
-/// A connected app's logo in a step's ring's place: ticked in its corner once the step is
-/// done, turning there while the Bot is on it.
-fn app_mark(k: &Kit, app: &str, done: bool, doing: bool) -> El {
-    let mut mark = el()
-        .size(16.0, 16.0)
-        .a11y_hidden()
-        .child(super::panels::connections::brands::mark_sized(app, 16.0, k));
-    // The corner sits on a disc of the card's face, so it reads over any logo.
-    let corner = |inner: El| {
-        el().size(10.0, 10.0)
-            .absolute(9.0, 9.0)
-            .radius(crate::theme::radius::PILL)
-            .fill(crate::theme::face_fill(k))
-            .center()
-            .child(inner)
-    };
-    if done {
-        // Smaller than any icon on the scale, so the tick is two strokes of its own.
-        let (ink, cap) = (k.c.text_muted, rune::LineCap::Round);
-        let tick = rune::Shape::new()
-            .line([2.1, 4.2], [3.5, 5.6], 1.2, cap, ink)
-            .line([3.5, 5.6], [6.0, 2.7], 1.2, cap, ink);
-        mark = mark.child(corner(rune::canvas(tick).size(8.0, 8.0)));
-    } else if doing {
-        mark = mark.child(corner(super::parts::spinner(k, 8.0)));
-    }
-    mark
-}
-
 pub(super) fn took(secs: u64) -> String {
     use genmubot_client_core::i18n::t;
     if secs < 60 {
@@ -1589,41 +1434,37 @@ pub(super) fn task_summary_indexed(
     s: &State,
     m: &Value,
     k: &Kit,
-    index: Option<&super::timeline::TimelineIndex>,
+    raw_changes: Option<&Value>,
 ) -> Option<El> {
     use genmubot_client_core::i18n::t;
     let task = m.str_nonempty("task_id")?;
-    let live = m["streaming"] == true;
+    let step = s
+        .thinking
+        .iter()
+        .find(|(id, ..)| id == task)
+        .map(|(_, _, step)| step.as_str());
+    let state = if m["streaming"] == true || step.is_some() {
+        work_state(s, task)
+    } else {
+        WorkState::Done
+    };
     let steps = m["run_steps"]
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or_default();
     let activity = &m["activity"];
-    let running = live && activity["finished"] != true;
+    let running = state != WorkState::Done;
     let elapsed = activity["elapsed_secs"].as_u64().or_else(|| {
-        running
-            .then(|| active_seconds(activity, s.task_clock_ms))
+        (running && !step.is_some_and(|raw| raw.starts_with("queued:")))
+            .then(|| {
+                active_seconds(activity, s.task_clock_ms).or_else(|| thinking_elapsed(s, task))
+            })
             .flatten()
     });
-    let waiting = activity["bots"]
-        .as_array()
-        .is_some_and(|bots| bots.iter().any(|bot| bot["status"] == "waiting"));
-    // What the run changed, on this line when this is the row that carries it.
-    let result_host = match index {
-        Some(idx) => idx.host(s, &m["task_id"]),
-        None => super::changes::host(s, &m["task_id"]),
-    }
-    .filter(|host| std::ptr::eq(*host, m))
-    .is_some();
-    let raw_changes = result_host
-        .then(|| match index {
-            Some(idx) => idx.changes(s, &m["task_id"]),
-            None => s
-                .messages
-                .iter()
-                .find(|row| row["role"] == "changes" && row["task_id"] == m["task_id"]),
-        })
-        .flatten();
+    let waiting = state == WorkState::Waiting
+        || activity["bots"]
+            .as_array()
+            .is_some_and(|bots| bots.iter().any(|bot| bot["status"] == "waiting"));
     let hidden_file_count = (!s.developer)
         .then(|| {
             raw_changes
@@ -1646,7 +1487,9 @@ pub(super) fn task_summary_indexed(
     let mut fields = Vec::new();
     if waiting || activity["waiting_since_ms"].is_number() {
         fields.push(tr("等待用户处理"));
-    } else if running && (activity["started_ms"].is_number() || !steps.is_empty()) {
+    } else if running && let Some(ahead) = step.and_then(|v| v.strip_prefix("queued:")) {
+        fields.push(t("排队中（前面 {0} 个）", &[ahead]));
+    } else if running {
         fields.push(tr("正在处理"));
         if !s.developer
             && !open
@@ -1662,7 +1505,7 @@ pub(super) fn task_summary_indexed(
         }
     }
     if !steps.is_empty() {
-        let completed = !live && !waiting && m["failed"] != true && m["end_note"].is_null();
+        let completed = !running && !waiting && m["failed"] != true && m["end_note"].is_null();
         fields.push(super::run_steps::count(steps, completed));
     }
     if fields.is_empty() && changes.is_none() && hidden_file_count.is_none() && thinking.is_none() {
@@ -1722,7 +1565,7 @@ pub(super) fn task_summary_indexed(
             text(title.clone())
                 .font(crate::theme::tnum(font(k, 12.0, 400.0)))
                 .color(k.c.text_weak)
-                .max_lines(1)
+                .wrap_anywhere()
                 .min_w(0.0)
                 .shrink(),
         );
@@ -1768,7 +1611,9 @@ pub(super) fn task_summary_indexed(
             .child(el().w(1.0).fill(k.c.border_base).a11y_hidden())
             .child(body.py(4.0))
     });
-    let summary_browser = (!open && steps.iter().any(|step| step["kind"] == "web"))
+    let browsing = running && step.is_some_and(|raw| raw == "web" || raw.starts_with("web:"));
+    let web_step = steps.iter().any(|step| step["kind"] == "web");
+    let summary_browser = (if web_step { !open } else { browsing })
         .then(|| super::run_steps::open_virtual_browser_link(s, k, format!("{key}-open-browser")))
         .flatten();
     let normal_changes_flag = format!("normal-changes-open-{task}");
@@ -1807,7 +1652,7 @@ pub(super) fn task_summary_indexed(
             })
     });
     let normal_changes_files = (normal_changes_open)
-        .then(|| raw_changes.map(|row| super::changes::normal_files_list(s, row, k).pl(12.0)))
+        .then(|| raw_changes.map(|row| super::changes::normal_files_list(s, row, k)))
         .flatten();
     Some(
         col()
