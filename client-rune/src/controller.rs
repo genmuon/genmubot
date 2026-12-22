@@ -3131,9 +3131,12 @@ fn poll_updates(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                 changed = true;
             }
             Action::NewThread => {
+                // Whoever has the keyboard in the message box goes on in the new conversation.
+                let typing = crate::view::conversation::typing(state, crate::view::quota::PHONE);
                 if let Err(error) = state.new_thread() {
                     state.error = Some(error.into());
                 }
+                state.composer.focused |= typing;
                 changed = true;
             }
             Action::Send {

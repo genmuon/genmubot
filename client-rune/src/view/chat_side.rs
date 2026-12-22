@@ -511,6 +511,7 @@ fn jump_to_entry(
         tx.scroll_center_in_instant("chat-scroll", key);
     } else {
         s.follow_entry(hit, card);
+        super::conversation::type_next(s, tx);
     }
 }
 

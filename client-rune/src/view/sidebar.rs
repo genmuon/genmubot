@@ -349,7 +349,7 @@ pub(super) fn add_menu(s: &State) -> super::menu::Menu {
         super::room::open(s, None)
     })
     .disabled(!super::room::can_create(s))
-    .item("bot-collaboration", tr("协作"), |s| {
+    .item_tx("bot-collaboration", tr("协作"), |s, tx| {
         super::panels::close(s);
         reveal_chat(s);
         if !island_dock::narrow(s)
@@ -360,6 +360,7 @@ pub(super) fn add_menu(s: &State) -> super::menu::Menu {
                 .and_then(|b| b["id"].as_str())
         {
             s.select_bot(id.to_owned());
+            super::conversation::type_next(s, tx);
         } else {
             s.deselect_bot();
             s.collaboration_list = true;
@@ -1312,6 +1313,7 @@ fn waiting_tray(s: &State, k: &Kit, indices: &[usize]) -> El {
                     } else {
                         s.select_bot_and_thread(&home, thread.as_deref());
                     }
+                    super::conversation::type_next(s, tx);
                 }),
         );
     }
@@ -1509,7 +1511,7 @@ fn pinned_grid(s: &State, k: &Kit, width: f32, pinned: &[usize]) -> Option<El> {
                         )
                         .children(unread_dot(bot["unread"] == true, k)),
                 )
-                .on_press(move |s: &mut State| open_row(s, &id))
+                .on_press(move |s: &mut State, tx: &mut rune::Tx| open_row(s, tx, &id))
                 .on_secondary_press(move |s: &mut State, p, _| row_menu(s, &menu_id, p));
             // A chosen tile stands on `theme::chosen` like a chosen list row, which also marks
             // it in solid mode, where the accent ink is the text ink.
@@ -1866,9 +1868,10 @@ pub(super) fn reveal_chat(s: &mut State) {
     s.panel = None;
 }
 
-fn open_row(s: &mut State, id: &str) {
+fn open_row(s: &mut State, tx: &rune::Tx, id: &str) {
     reveal_chat(s);
     select_status_bot(s, id);
+    super::conversation::type_next(s, tx);
 }
 
 fn row_menu(s: &mut State, id: &str, at: rune::PointerPress) {
@@ -2003,7 +2006,7 @@ fn bot_row(s: &State, bot: &Value, k: &Kit, draggable: bool) -> El {
                         .max_lines(1),
                 ),
         )
-        .on_press(move |s: &mut State| open_row(s, &id))
+        .on_press(move |s: &mut State, tx: &mut rune::Tx| open_row(s, tx, &id))
         .on_secondary_press(move |s: &mut State, p, _| row_menu(s, &menu_id, p))
         .children(unread_dot(bot["unread"] == true, k))
         .children(pending_badge(bot, k));
@@ -2106,12 +2109,13 @@ fn hidden_row(s: &State, bot: &Value, k: &Kit) -> El {
                         .grow(1.0)
                         .min_w(0.0),
                 )
-                .on_press(move |s: &mut State| {
+                .on_press(move |s: &mut State, tx: &mut rune::Tx| {
                     if open_id.is_empty() {
                         return;
                     }
                     reveal_chat(s);
                     s.select_bot(open_id.clone());
+                    super::conversation::type_next(s, tx);
                 }),
         )
         .child(restore_btn)
@@ -2550,7 +2554,10 @@ pub(super) fn ask_cat(s: &mut State, question: Option<String>) {
     let question = question.map(|q| crate::presentation::redact_text(&q, &[]));
     match visible_cat(s) {
         Some(id) => {
+            // Its key leaves the keyboard in the message box, which is the cat's from here on.
+            let typing = super::conversation::typing(s, super::quota::PHONE);
             s.select_bot(id.clone());
+            s.composer.focused |= typing;
             if let Some(question) = question
                 && s.selected.as_ref() == Some(&id)
             {

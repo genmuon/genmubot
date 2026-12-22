@@ -276,8 +276,19 @@ pub(super) fn save_queue_editor(s: &mut State) -> bool {
 
 /// Whether the message box has the keyboard. A phone folds its keyboard for a press, and nothing
 /// but the message box brings it up again.
-pub(in crate::view) fn typing(s: &State, phone: bool) -> bool {
+pub(crate) fn typing(s: &State, phone: bool) -> bool {
     !phone && s.composer.focused
+}
+
+/// A chat chosen from a list with a pointer takes the keyboard, so the next key goes into its
+/// draft.
+pub(in crate::view) fn type_next(s: &mut State, tx: &rune::Tx) {
+    s.composer.focused |= by_pointer(tx, super::quota::PHONE);
+}
+
+/// A chat chosen with a key leaves the focus in its list, and a phone keeps its keyboard folded.
+pub(super) fn by_pointer(tx: &rune::Tx, phone: bool) -> bool {
+    !phone && tx.press_point().is_some()
 }
 
 pub(in crate::view) fn start_new_thread_shortcut(s: &mut State) -> bool {

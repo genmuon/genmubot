@@ -861,6 +861,116 @@ fn escape_closes_what_a_press_opened_over_the_chat_before_it_touches_the_message
 }
 
 #[test]
+fn choosing_a_bot_or_a_conversation_goes_on_typing_in_its_message_box() {
+    let saved = |s: &mut State| s.threads = vec![json!({"id":"saved","title":"Plan"})];
+    let mut rt = open_rt((1180.0, 800.0), |s| {
+        s.drafts.insert("beta".into(), "half ".into());
+        saved(s);
+    });
+    rt.tap_key("bot-beta");
+    type_on(&mut rt, "two ");
+    assert_eq!(rt.state.composer.text, "half two ");
+    rt.tap_key("bot-alpha");
+    type_on(&mut rt, "three ");
+    assert_eq!(rt.state.composer.text, "three ");
+    rt.upd(saved);
+    rt.clicks(&[
+        "chat-side-toggle",
+        conversation::THREAD_MENU,
+        "thread-saved",
+    ]);
+    type_on(&mut rt, "four ");
+    assert_eq!(rt.state.thread.as_deref(), Some("saved"));
+    assert_eq!(rt.state.composer.text, "four ");
+    assert_eq!(rt.state.drafts["beta"], "half two ");
+    assert_eq!(rt.state.drafts["alpha"], "three ");
+
+    // The Bot list of a narrow window is a page of its own.
+    let mut rt = open_rt((390.0, 844.0), |_| {});
+    rt.clicks(&["back-bots", "bot-beta"]);
+    type_on(&mut rt, "two ");
+    assert_eq!(rt.state.composer.text, "two ");
+
+    // Chosen with the keyboard, the focus stays in the list.
+    let mut rt = open_rt((1180.0, 800.0), |_| {});
+    rt.update(|_, tx| tx.focus("bot-beta", true));
+    rt.frame(0.0);
+    type_on(&mut rt, " ");
+    assert_eq!(rt.state.selected.as_deref(), Some("beta"));
+    assert_eq!(focused(&rt).as_deref(), Some("bot-beta"));
+}
+
+#[test]
+fn every_list_that_opens_another_chat_hands_the_keyboard_to_its_message_box() {
+    for (keys, chat) in [
+        (&["bot-hidden-hidden"][..], ("hidden", None)),
+        (&["waiting-tray-item-ask"], ("alpha", Some("saved"))),
+        (&["bot-pulls-header-beta"], ("beta", None)),
+        (&["new-bot", "bot-collaboration"], ("room", None)),
+        (
+            &["chat-side-toggle", "chat-side-bookmark-99"],
+            ("alpha", Some("saved")),
+        ),
+        // The cat's key is no list. It keeps the keyboard in the message box, now the cat's.
+        (&[MESSAGE_BOX, "ask-cat"], ("cat", None)),
+    ] {
+        let mut rt = open_rt((1180.0, 800.0), |s| {
+            s.developer = true;
+            s.bots_loaded = true;
+            s.hidden_bots_open = true;
+            s.owner_bar.push("cat".into());
+            s.bots.extend([
+                json!({"id":"hidden","name":"Hidden","hidden":true}),
+                json!({"id":"cat","name":"Cat","special":"cat"}),
+                json!({"id":"room","name":"Room","members":[],"room_mode":"commander"}),
+            ]);
+            s.waiting = crate::presentation::waiting(&json!([{
+                "id":"ask","payload_hash":"hash","bot_id":"alpha","home":"alpha","thread":"saved",
+                "connector":"permission","status":"pending",
+                "request":{"method":"TOOL","path":"/Bash","body":{"rule":"Bash(ls)","input":{}}}
+            }]));
+            s.panel_cache.insert(
+                crate::model::bookmarks_path("alpha"),
+                json!({"bookmarks":[{"entry_id":99,"thread":"saved","preview":"Plan"}]}),
+            );
+        });
+        // A Bot's pull requests open beside its picture.
+        hover(&mut rt, "bot-avatar-beta");
+        rt.clicks(keys);
+        type_on(&mut rt, "one ");
+        let open = (rt.state.selected.as_deref(), rt.state.thread.as_deref());
+        assert_eq!(open, (Some(chat.0), chat.1), "{keys:?}");
+        assert_eq!(rt.state.composer.text, "one ", "{keys:?}");
+    }
+}
+
+#[test]
+fn a_new_conversation_goes_on_typing_in_its_message_box() {
+    for keys in [
+        &[conversation::MORE_MENU, "thread-new"][..],
+        &[
+            "chat-side-toggle",
+            conversation::THREAD_MENU,
+            "thread-menu-new",
+        ],
+    ] {
+        let (connected, _worker) = crate::controller::test_support::connected();
+        let mut rt = open_rt((1180.0, 800.0), |s| {
+            s.fixture = false;
+            s.settled = true;
+            s.backend_session = connected.backend_session;
+            s.bridge = connected.bridge;
+        });
+        rt.clicks(keys);
+        rt.update(|s, tx| _ = crate::controller::poll(s, 0.0, tx));
+        settle_rt(&mut rt);
+        type_on(&mut rt, "one ");
+        assert!(rt.state.thread.is_some());
+        assert_eq!(rt.state.composer.text, "one ", "{keys:?}");
+    }
+}
+
+#[test]
 fn an_app_the_company_has_not_opened_says_so_and_does_not_connect() {
     let mut s = state();
     fixtures::github_connector(&mut s);

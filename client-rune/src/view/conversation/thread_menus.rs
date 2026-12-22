@@ -251,12 +251,13 @@ pub(super) fn save_thread_rename(s: &mut State, bot: &str, thread: &str) {
     });
 }
 
-pub(super) fn choose_thread(s: &mut State, target: &Option<String>) {
+pub(super) fn choose_thread(s: &mut State, tx: &rune::Tx, target: &Option<String>) {
     super::panels::close(s);
     super::chat_side::close_overlay(s);
     if s.thread != *target {
         s.select_thread(target.clone());
     }
+    type_next(s, tx);
 }
 
 pub(in crate::view) fn thread_menu(s: &State, k: &Kit, narrow: bool) -> Option<menu::Menu> {
@@ -522,8 +523,8 @@ pub(in crate::view) fn thread_menu(s: &State, k: &Kit, narrow: bool) -> Option<m
             .grow(1.0)
             .w(0.0)
             .min_w(0.0)
-            .on_press(move |s: &mut State| {
-                choose_thread(s, &target_select);
+            .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                choose_thread(s, tx, &target_select);
             });
             let mut entry = row().w_full().gap(2.0).center_y().child(line);
             if let Some(tid) = target.as_deref() {
@@ -551,8 +552,8 @@ pub(in crate::view) fn thread_menu(s: &State, k: &Kit, narrow: bool) -> Option<m
             list = list.raw(entry, width, row_height);
         } else {
             list = list
-                .item(key, title, move |s: &mut State| {
-                    choose_thread(s, &target);
+                .item_tx(key, title, move |s: &mut State, tx| {
+                    choose_thread(s, tx, &target);
                 })
                 .checked(active);
             if index != 0 && team {
@@ -563,9 +564,10 @@ pub(in crate::view) fn thread_menu(s: &State, k: &Kit, narrow: bool) -> Option<m
     if can_new {
         list = list
             .sep()
-            .item("thread-menu-new", tr("新对话"), |s: &mut State| {
+            .item_tx("thread-menu-new", tr("新对话"), |s: &mut State, tx| {
                 super::panels::close(s);
                 super::chat_side::close_overlay(s);
+                type_next(s, tx);
                 s.dispatch(Action::NewThread);
             })
             .icon(&icons::PLUS)
@@ -697,9 +699,10 @@ pub(in crate::view) fn more_menu(
     }
     if new_thread {
         list = list
-            .item("thread-new", tr("新对话"), |s: &mut State| {
+            .item_tx("thread-new", tr("新对话"), |s: &mut State, tx| {
                 super::panels::close(s);
                 if s.ready && !s.busy {
+                    type_next(s, tx);
                     s.dispatch(Action::NewThread);
                 }
             })

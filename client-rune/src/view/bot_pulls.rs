@@ -351,10 +351,11 @@ pub(super) fn peek(s: &State, k: &Kit) -> Option<El> {
                 .color(k.c.text_muted)
                 .max_lines(1),
         )
-        .on_press(move |s: &mut State| {
+        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
             dismiss(s);
             super::sidebar::reveal_chat(s);
             s.select_bot(jump_bot.clone());
+            super::conversation::type_next(s, tx);
         });
     // Keep the avatar reachable and let Rune fit the preview alongside it,
     // including in a narrow desktop window at the user's chosen zoom.

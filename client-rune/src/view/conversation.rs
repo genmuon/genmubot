@@ -27,10 +27,9 @@ mod dev_context;
 mod room_bar;
 mod thread_menus;
 
-pub(crate) use composer::can_start_thread;
-pub(super) use composer::{
-    cycle_thread, send_menu, start_new_thread_shortcut, switch_visible_bot, typing,
-};
+pub(super) use composer::type_next;
+pub(crate) use composer::{can_start_thread, typing};
+pub(super) use composer::{cycle_thread, send_menu, start_new_thread_shortcut, switch_visible_bot};
 pub(crate) use dev_context::dev_context_path;
 pub(super) use dev_context::{
     ContextCategoryKey, ContextTone, DevContextMeter, context_eligible, context_menu,
