@@ -492,7 +492,10 @@ mod tests {
 
     #[test]
     fn provider_loading_shares_device_reads_only_within_one_session() {
-        let mut uploads = Uploads::new();
+        let mut uploads = Uploads {
+            pool: WorkerPool::with_limit("provider-read-test-", 1),
+            ..Uploads::new()
+        };
         for session in [7, 7, 8] {
             for path in [
                 "/computers",
@@ -502,7 +505,11 @@ mod tests {
             }
         }
         assert_eq!(uploads.catalogues.len(), 4);
-        uploads.pool.wait_idle(Duration::from_secs(3));
+        // The pool counts running jobs separately from queued jobs. On this
+        // single worker a final marker also waits for every queued read.
+        let (done, receiver) = mpsc::channel();
+        uploads.pool.spawn(move || done.send(()).unwrap());
+        receiver.recv_timeout(Duration::from_secs(3)).unwrap();
         let mut replies = 0;
         uploads.drain(|_| replies += 1);
         assert_eq!(replies, 4);
