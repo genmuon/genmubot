@@ -4495,6 +4495,78 @@ fn an_opened_conversation_asks_once_for_what_stands_beside_it() {
     assert_eq!(asked_beside_the_chat(&rt.state), alpha, "reopened");
 }
 
+/// A connection answers with the chat's page and the Bot list in either order. Only both say what
+/// may be asked for, and it is asked for once.
+#[test]
+fn a_connection_asks_once_for_what_stands_beside_the_chat() {
+    use genmubot_client_core::Preferences;
+
+    let home = tempfile::tempdir().unwrap();
+    let scope = pref_scope("account-a", "primary-a");
+    let mut value = Preferences::load(Some(home.path()))
+        .unwrap()
+        .navigation(&scope);
+    value["selected"] = json!("alpha");
+    value["chatSide"] = json!({"open": true, "tab": "Overview", "size": [0.0, 0.0, 0.0]});
+    let bots = || vec![json!({"id": "alpha", "name": "Alpha"})];
+    for (restored, page_first) in [(false, false), (false, true), (true, false), (true, true)] {
+        let (mut state, receive, events) = connected();
+        if restored {
+            state.bots = bots();
+            state.replace_messages(vec![json!({"id": "10", "role": "user", "text": "Q"})]);
+            state.snapshot_preview = true;
+            state.snapshot_scope = Some(scope.clone());
+        }
+        let mut rt = runtime(state, (1280.0, 860.0));
+        for session in [1, 2] {
+            send_reconnect(&events, session, "account-a", "primary-a", value.clone());
+            rt_poll(&mut rt);
+            let view = rt.state.chat_view;
+            let steps: [&dyn Fn(); 2] = [
+                &|| {
+                    send_ready(&events, "connected");
+                    events.send(snap_ev(json!({}), bots(), vec![])).unwrap();
+                },
+                &|| {
+                    let page = json!({
+                        "bot": {"id": "alpha"},
+                        "entries": [
+                            {"id": 10, "kind": "user_message", "task_id": "t1", "payload": {"content": "Q"}}
+                        ],
+                        "tasks": [{"id": "t1", "status": "completed"}],
+                    });
+                    events
+                        .send(Event::ChatPrepared {
+                            view,
+                            bot: "alpha".into(),
+                            thread: None,
+                            prepared: prepared_fixture(page),
+                        })
+                        .unwrap();
+                },
+            ];
+            let mut asked = Vec::new();
+            for answer in if page_first { [1, 0] } else { [0, 1] } {
+                steps[answer]();
+                for _ in 0..3 {
+                    rt_poll(&mut rt);
+                    settle(&mut rt);
+                }
+                asked.extend(receive.try_iter().filter_map(|command| match command {
+                    Command::Action(Action::Scoped { action, .. }) => match *action {
+                        Action::ReadPanel(path) => path.strip_prefix("/bots/").map(str::to_owned),
+                        _ => None,
+                    },
+                    _ => None,
+                }));
+            }
+            asked.sort_unstable();
+            let once = ["alpha/bookmarks", "alpha/dev-context", "alpha/recent-cards"];
+            assert_eq!(asked, once, "{restored} {page_first} {session}");
+        }
+    }
+}
+
 #[test]
 fn chat_virtual_browser_populates_state_and_clears_on_bot_switch() {
     let (mut state, _commands, _events) = connected();

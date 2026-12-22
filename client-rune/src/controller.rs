@@ -4814,6 +4814,10 @@ fn apply_snapshot(
         state.deselect_bot();
         return true;
     }
+    // The chat's page may have come first, and asks for nothing without the Bot list.
+    if !state.chat_loading {
+        crate::view::sync_side_reads(state);
+    }
     changed
 }
 
