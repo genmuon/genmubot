@@ -29,11 +29,11 @@ mod thread_menus;
 
 pub(crate) use composer::can_start_thread;
 pub(super) use composer::{cycle_thread, send_menu, start_new_thread_shortcut, switch_visible_bot};
-pub(crate) use dev_context::dev_context_path;
 pub(super) use dev_context::{
     ContextCategoryKey, ContextTone, DevContextMeter, context_eligible, context_meter,
-    format_context_tokens, sync_dev_context,
+    format_context_tokens,
 };
+pub(crate) use dev_context::{dev_context_path, sync_dev_context};
 pub(super) use room_bar::{room_mode_menu, room_summarize_menu};
 pub(super) use thread_menus::{
     archived, choice_title, close_thread_details, close_thread_panel, conversation_choices,
@@ -195,21 +195,29 @@ fn navigation_header(
     }
     header
         .children(virtual_browser_pill(s, k, bot_id, narrow))
-        .on_drawn_layout_tx(move |s: &mut State, _, tx| {
-            // A member with only the shared chat has no selector until a card exists.
-            let compact = s.panel.as_deref() == Some(THREAD_MENU)
-                || (narrow
-                    && s.chat_only()
-                    && s.private_thread.is_none()
-                    && s.threads.is_empty()
-                    && !s.messages.is_empty());
-            let changed = sync_dev_context(s)
-                | super::chat_side::sync_bookmarks(s)
-                | (compact && super::chat_side::recent::sync(s));
-            if !changed {
+        .on_drawn_layout_tx(|s: &mut State, _, tx| {
+            if !sync_side_reads(s) {
                 tx.live_only();
             }
         })
+}
+
+/// Asks for what stands beside the messages and is out of date: the context figures, the saved
+/// messages and, where they are in sight, the recent cards.
+pub(crate) fn sync_side_reads(s: &mut State) -> bool {
+    let cards = s.panel.as_deref() == Some(THREAD_MENU)
+        || if super::island_dock::narrow(s) {
+            // A member with only the shared chat has no selector until a card exists.
+            s.chat_only()
+                && s.private_thread.is_none()
+                && s.threads.is_empty()
+                && !s.messages.is_empty()
+        } else {
+            super::chat_side::on_overview(s)
+        };
+    sync_dev_context(s)
+        | super::chat_side::sync_bookmarks(s)
+        | (cards && super::chat_side::recent::sync(s))
 }
 
 fn chat_tools(
@@ -281,6 +289,7 @@ fn chat_tools(
                     if narrow {
                         s.replies.recent_read = None;
                         open_panel(s, THREAD_MENU, None);
+                        sync_side_reads(s);
                     } else {
                         super::chat_side::toggle(s);
                     }

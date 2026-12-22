@@ -2849,13 +2849,12 @@ impl State {
         }
     }
 
+    /// A page that did not change is not delivered, so the open conversation's figures are read
+    /// again at once. Every other conversation reads its own when it is opened.
     pub(crate) fn invalidate_dev_context(&mut self, bot: &str) {
-        let base = crate::view::dev_context_path(bot, None);
-        let prefix = format!("{base}?thread=");
-        self.panel_cache
-            .retain(|key, _| key != &base && !key.starts_with(&prefix));
         if self.selected.as_deref() == Some(bot) {
             self.replies.dev_context_read = None;
+            crate::view::sync_dev_context(self);
         }
     }
 

@@ -1457,7 +1457,7 @@ impl MutationJob {
                                         s.panel_cache.remove(crate::view::panels::storage::BACKUPS);
                                     let keep_settings = s.panel_cache.remove("/settings");
                                     s.panel_cache.clear();
-                                    s.replies.recent_read = None;
+                                    s.replies.read_again();
                                     if let Some(v) = keep_backups {
                                         s.panel_cache.insert(
                                             crate::view::panels::storage::BACKUPS.into(),
@@ -5428,10 +5428,8 @@ pub(crate) fn apply_prepared_chat(
                 state.last_seen_compact.remove(&ctx_path);
             }
         }
-        state.panel_cache.remove(&ctx_path);
         state.replies.dev_context_read = None;
     } else if was_running && !state.running {
-        state.panel_cache.remove(&ctx_path);
         state.replies.dev_context_read = None;
     }
     // A finished run may have spent past the budget (`poll_budget`).
@@ -5447,6 +5445,7 @@ pub(crate) fn apply_prepared_chat(
             .get(&loc.entry_id)
             .map(|task| json!({ "id": loc.entry_id, "task_id": task }))
     });
+    crate::view::sync_side_reads(state);
     changed | search::after_chat(state, search_entry.as_slice(), tx)
 }
 

@@ -526,10 +526,8 @@ pub(super) fn sync_bookmarks(s: &mut State) -> bool {
     let Some(bot_id) = s.selected.as_deref() else {
         return false;
     };
-    if s.bots
-        .iter()
-        .any(|b| b["id"].as_str() == Some(bot_id) && b["members"].is_array())
-    {
+    // One that is not listed yet may be a room, which has none.
+    if selected_bot(s).is_none_or(|b| b["members"].is_array()) {
         return false;
     }
     let path = crate::model::bookmarks_path(bot_id);

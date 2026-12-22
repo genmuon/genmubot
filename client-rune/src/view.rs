@@ -81,7 +81,9 @@ pub(crate) use update::release_lead_end;
 pub(crate) use update::{Release, release_history, startup};
 pub mod widget;
 use conversation::chat;
-pub(crate) use conversation::{CLOSE_THREAD_PANEL, dev_context_path};
+pub(crate) use conversation::{
+    CLOSE_THREAD_PANEL, dev_context_path, sync_dev_context, sync_side_reads,
+};
 use sidebar::{owner_bar, sidebar, tab_bar};
 pub(crate) use timeline::message_search_target;
 

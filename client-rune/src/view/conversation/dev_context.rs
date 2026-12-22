@@ -306,7 +306,7 @@ pub(super) fn dev_capsule_visible(s: &State, bot: Option<&Value>, narrow: bool) 
             .is_some()
 }
 
-pub(in crate::view) fn sync_dev_context(s: &mut State) -> bool {
+pub(crate) fn sync_dev_context(s: &mut State) -> bool {
     if !s.ready || s.fixture {
         return false;
     }
@@ -321,11 +321,12 @@ pub(in crate::view) fn sync_dev_context(s: &mut State) -> bool {
     }
     let path = dev_context_path(bot_id, s.thread.as_deref());
     let stamp = (s.chat_view, s.backend_session);
-    if s.panel_cache.contains_key(&path) || s.replies.dev_context_read == Some(stamp) {
+    if s.replies.dev_context_read == Some(stamp) {
         return false;
     }
     s.replies.dev_context_read = Some(stamp);
-    s.panel_cache.insert(path.clone(), Value::Null);
+    // Old figures stay in sight until the answer.
+    s.panel_cache.entry(path.clone()).or_default();
     s.dispatch(Action::ReadPanel(path));
     true
 }

@@ -1787,6 +1787,20 @@ fn recent_cards_share_the_phone_and_member_drawer_and_dismiss_it_on_jump() {
 }
 
 #[test]
+fn the_phone_s_drawer_asks_for_recent_cards_each_time_it_opens() {
+    let mut rt = open_rt((390., 844.), |s| {
+        s.fixture = false;
+        s.threads = vec![json!({"id":"saved","title":"本周计划"})];
+    });
+    for _ in 0..2 {
+        rt.clear();
+        rt.tap_key("chat-side-toggle");
+        assert_eq!(reads(&rt), [crate::model::recent_cards_path("alpha")]);
+        rt.tap_key("chat-side-close");
+    }
+}
+
+#[test]
 fn thread_selection_only_belongs_to_the_current_bots_right_panel() {
     let check = |rt: &Runtime<State>| {
         let elements = rt.elements();

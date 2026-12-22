@@ -2312,6 +2312,12 @@ fn model_switch_gates_send_on_the_real_http_path(
                     (operation, reply.map(|_| ()))
                 }
                 Command::Preferences { .. } => continue,
+                // Another model has another context: its figures are read again.
+                Command::Action(Action::Scoped { action, .. })
+                    if matches!(*action, Action::ReadPanel(_)) =>
+                {
+                    continue;
+                }
                 _ => panic!("unexpected command in model/send fixture"),
             };
             events.send(Event::Finished { operation, reply }).unwrap();

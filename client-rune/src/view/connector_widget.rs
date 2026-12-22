@@ -580,6 +580,7 @@ pub(crate) fn trim_for_background(s: &mut State) {
         .flat_map(|kind| paths(s, kind))
         .collect();
     s.panel_cache.trim_for_background(&keep);
+    s.replies.read_again();
     for (idx, kind) in ["github", "team-github"].into_iter().enumerate() {
         if !s.panel_cache.contains_key(&at(kind, REPOS)) {
             s.connector_widgets.repo_names[idx].take();
