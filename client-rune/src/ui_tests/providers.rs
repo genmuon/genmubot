@@ -2044,6 +2044,13 @@ fn an_open_menu_takes_focus_and_arrow_keys_move_and_wrap_through_its_rows() {
     assert_eq!(focused(&rt).as_deref(), Some("bot-alpha"));
 }
 
+fn rest_on_avatar(rt: &mut Runtime<State>) {
+    for _ in 0..32 {
+        rt.frame(1.0 / 60.0);
+    }
+    settle_rt(rt);
+}
+
 #[test]
 fn avatar_intros_follow_completed_work_without_fetching_pulls() {
     for developer in [false, true] {
@@ -2053,7 +2060,7 @@ fn avatar_intros_follow_completed_work_without_fetching_pulls() {
         hover(&mut rt, "bot-avatar-beta");
         assert!(rt.no("bot-intro-peek"));
         assert!(!super::bot_intro::poll(&mut rt.state));
-        rt.upd(super::bot_intro::dwell);
+        rest_on_avatar(&mut rt);
         let Some(Action::ReadBotIntro(read)) = last_act(&rt).cloned() else {
             panic!("expected a profile read");
         };
@@ -2067,14 +2074,26 @@ fn avatar_intros_follow_completed_work_without_fetching_pulls() {
             ));
         });
         assert!(rt.shows("翻译游戏文案。") && rt.has("bot-intro-text"));
+        let line_height = rect(&rt, "bot-intro-text")[3];
+        rt.upd(|s| {
+            super::bot_intro::preload(
+                s,
+                "beta",
+                "负责检查广告投放效果，最近在核对各渠道的转化数据。",
+            );
+        });
+        assert!(rect(&rt, "bot-intro-text")[3] > line_height);
+        rt.upd(|s| super::bot_intro::preload(s, "beta", "翻译游戏文案。"));
         hover(&mut rt, "bot-alpha");
+        rest_on_avatar(&mut rt);
         assert!(rt.no("bot-intro-peek"));
         hover(&mut rt, "bot-avatar-beta");
+        rest_on_avatar(&mut rt);
         assert!(!super::bot_intro::poll(&mut rt.state));
         rt.upd(|s| {
             s.bots[1]["working"] = json!(true);
             s.bots[1]["last_message_preview"] = json!("翻译中");
-            super::bot_intro::dwell(s);
+            super::bot_intro::poll(s);
         });
         assert!(rt.shows("翻译游戏文案。"));
         rt.upd(|s| {
@@ -2093,6 +2112,16 @@ fn avatar_intros_follow_completed_work_without_fetching_pulls() {
             ));
         });
         assert!(rt.shows("维护游戏翻译和术语表。") && !rt.shows("翻译游戏文案。"));
+        let (x, y) = rt.find("bot-intro-header-beta").unwrap();
+        rt.pointer_move(x, y);
+        rest_on_avatar(&mut rt);
+        assert!(rt.shows("维护游戏翻译和术语表。"));
+        let (x, y) = rt.find("bot-avatar-beta").unwrap();
+        rt.pointer_move(x, y);
+        for _ in 0..16 {
+            rt.frame(1.0 / 60.0);
+            assert!(rt.has("bot-intro-peek"));
+        }
         rt.tap_key("bot-intro-header-beta");
         assert_eq!(rt.state.selected.as_deref(), Some("beta"));
         assert!(rt.no("bot-intro-peek"));
@@ -2107,10 +2136,11 @@ fn an_intro_can_refresh_in_place_but_cannot_follow_a_team_scope_change() {
     super::bot_intro::preload(&mut s, "beta", "整理多语言术语。");
     let mut rt = runtime(s, (1180.0, 800.0));
     hover(&mut rt, "bot-avatar-beta");
+    rest_on_avatar(&mut rt);
     assert!(rt.shows("整理多语言术语。"));
     rt.upd(|s| {
         s.bots[1]["last_message_at"] = json!("2026-11-06T12:04:00Z");
-        super::bot_intro::dwell(s);
+        super::bot_intro::poll(s);
     });
     assert!(rt.shows("整理多语言术语。"));
     let Some(Action::ReadBotIntro(read)) = last_act(&rt).cloned() else {
@@ -2132,12 +2162,12 @@ fn avatar_intros_ignore_departed_or_changed_bots_and_old_sessions() {
     let mut rt = runtime(state(), (1180.0, 800.0));
     hover(&mut rt, "bot-avatar-beta");
     hover(&mut rt, "bot-alpha");
-    rt.upd(super::bot_intro::dwell);
+    rest_on_avatar(&mut rt);
     assert!(!matches!(last_act(&rt), Some(Action::ReadBotIntro(_))));
     for change in 0..3 {
         let mut rt = runtime(state(), (1180.0, 800.0));
         hover(&mut rt, "bot-avatar-beta");
-        rt.upd(super::bot_intro::dwell);
+        rest_on_avatar(&mut rt);
         let Some(Action::ReadBotIntro(read)) = last_act(&rt).cloned() else {
             panic!("expected a profile read");
         };

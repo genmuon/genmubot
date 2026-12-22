@@ -153,7 +153,7 @@ pub fn bot_intro(s: &mut State) {
         "I review ad performance and compare conversions across channels.",
         "広告の配信状況を確認し、最近は各チャネルのコンバージョンを比較しています。",
     );
-    view::bot_intro::preload(s, "fixture-work", &intro);
+    view::bot_intro::preload(s, "fixture-work", intro);
 }
 
 /// A real picker with a resolved CLI preference, recently used API and CLI

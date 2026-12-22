@@ -2117,7 +2117,9 @@ mod tests {
                 w.frame(0.0);
                 let (x, y) = w.find("bot-avatar-fixture-work").unwrap();
                 w.pointer_move(x, y);
-                w.frame(0.0);
+                for _ in 0..32 {
+                    w.frame(1.0 / 60.0);
+                }
                 w.settle_all();
                 w.frame(0.0);
                 let ([_, top, _, _], _) = w.presented("bot-panel").unwrap();

@@ -12,6 +12,7 @@ use crate::model::{Action, State};
 use crate::theme::{FocusHalo, font, tr};
 
 const DWELL: Duration = Duration::from_millis(450);
+const LEAVE: Duration = Duration::from_millis(120);
 const FRESH: Duration = Duration::from_secs(90);
 const LIMIT: usize = 32;
 
@@ -34,7 +35,6 @@ pub(crate) struct Intros {
     hover: Option<String>,
     avatar_hovered: bool,
     card_hovered: bool,
-    since: Option<Instant>,
     pending: HashMap<String, Read>,
     read: HashMap<String, Cached>,
 }
@@ -72,22 +72,27 @@ fn version(s: &State, bot: &Value) -> Version {
     }
 }
 
-pub(super) fn watch(el: El, id: &str) -> El {
+pub(super) fn watch(s: &State, el: El, id: &str) -> El {
     if id.is_empty() || id.len() > 64 || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
     {
         return el;
     }
+    let dwell = if s.intros.hover.as_deref() == Some(id) {
+        Duration::ZERO
+    } else {
+        DWELL
+    };
     let id = id.to_owned();
     el.key(format!("bot-avatar-{id}"))
+        .hover_delays(dwell, LEAVE)
         .on_hover_change(move |s: &mut State, inside, tx| {
             if inside {
                 if s.intros.hover.as_ref() != Some(&id) {
                     s.intros.card_hovered = false;
-                    s.intros.since = Some(Instant::now());
                     s.intros.hover = Some(id.clone());
                 }
                 s.intros.avatar_hovered = true;
-                tx.wake_after(DWELL);
+                poll(s);
             } else if s.intros.hover.as_ref() == Some(&id) {
                 s.intros.avatar_hovered = false;
                 if !s.intros.card_hovered {
@@ -100,7 +105,6 @@ pub(super) fn watch(el: El, id: &str) -> El {
 
 pub(crate) fn dismiss(s: &mut State) {
     s.intros.hover = None;
-    s.intros.since = None;
     s.intros.avatar_hovered = false;
     s.intros.card_hovered = false;
 }
@@ -116,10 +120,7 @@ pub(crate) fn poll(s: &mut State) -> bool {
     let Some(session) = s.backend_session.or(s.fixture.then_some(0)) else {
         return false;
     };
-    if !s.ready
-        || s.intros.pending.contains_key(id)
-        || s.intros.since.is_none_or(|t| t.elapsed() < DWELL)
-    {
+    if !s.ready || s.intros.pending.contains_key(id) {
         return false;
     }
     let version = version(s, b);
@@ -195,12 +196,6 @@ fn cache(s: &mut State, id: String, version: Version, intro: String) {
     {
         cache.remove(&oldest);
     }
-}
-
-#[cfg(test)]
-pub(crate) fn dwell(s: &mut State) {
-    s.intros.since = Some(Instant::now() - DWELL);
-    poll(s);
 }
 
 pub(crate) fn reset(s: &mut State) {
@@ -292,8 +287,7 @@ pub(super) fn peek(s: &State, k: &Kit) -> Option<El> {
                 .font(font(k, 13., 400.))
                 .color(k.c.text_weak)
                 .wrap_anywhere()
-                .max_lines(4)
-                .truncate(),
+                .max_lines(6),
         );
     } else {
         card = card.child(super::loading(k));
@@ -303,6 +297,7 @@ pub(super) fn peek(s: &State, k: &Kit) -> Option<El> {
     Some(
         row()
             .key("bot-intro-peek")
+            .hover_delays(Duration::ZERO, LEAVE)
             .pl(6.)
             .child(crate::theme::surface(card, s, k, 9).role("dialog"))
             .on_hover_change(move |s: &mut State, inside, tx| {
