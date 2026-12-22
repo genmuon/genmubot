@@ -203,13 +203,15 @@ impl Layout {
         if space.narrow || self.columns.iter().flatten().any(|open| open == id) {
             return;
         }
-        if space.beside == 0 || self.columns.is_empty() {
+        // Without room beside the first column one pane still opens, in front of it.
+        let fits = space.beside.max(1);
+        if self.columns.is_empty() {
             self.heights.clear();
             self.columns = vec![vec![id.into()]];
         } else if id == BOT {
             // The Bot list opens on the left, where it is never the one to make room.
             let mut beside = self.columns.concat();
-            let extra = beside.len().saturating_sub(space.beside);
+            let extra = beside.len().saturating_sub(fits);
             if self.columns.len() > 1 || extra > 0 {
                 self.heights.clear();
             }
@@ -224,7 +226,7 @@ impl Layout {
                 self.heights.remove(old);
             }
             second.push(id.into());
-            let extra = second.len().saturating_sub(space.beside);
+            let extra = second.len().saturating_sub(fits);
             second.drain(..extra);
         }
     }

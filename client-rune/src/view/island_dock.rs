@@ -842,8 +842,9 @@ fn reveal(s: &mut State, id: &str) {
     let present = dock.layout.columns.iter().flatten().any(|open| open == id);
     let highest = dock.visits.values().copied().max().unwrap_or_default();
     let visits = dock.visits.entry(id.to_owned()).or_default();
-    let raise = hidden && present && !space.narrow;
-    *visits = if raise { highest } else { *visits }.saturating_add(1);
+    // Where panes hide one another, the one drawn is the one with the most visits.
+    let covered = hidden && !space.narrow && (present || space.beside == 0);
+    *visits = if covered { highest } else { *visits }.saturating_add(1);
     if !present && !space.narrow {
         drop_unknown_replies(s);
     }
@@ -1070,10 +1071,11 @@ pub(crate) fn saved(before: &[Value], after: &[Value]) -> Option<String> {
     saved.next().is_none().then_some(one)
 }
 
-/// Opens what a Bot just saved beside the chat, not over it on a narrow window and not while
-/// the owner is busy with the dock.
+/// Opens what a Bot just saved beside the chat and the first pane. Where it would have to cover
+/// one of them, or while the owner is busy with the dock, it stays a bookmark.
 pub(crate) fn open_saved(s: &mut State, id: &str) {
-    if !s.island_dock.collapsed && !narrow(s) && !covers_content(s) && !is_shown(s, id) {
+    let room = s.island_dock.space.get().beside > 0;
+    if room && !s.island_dock.collapsed && !covers_content(s) && !is_shown(s, id) {
         show(s, id);
     }
 }
@@ -3721,6 +3723,25 @@ mod tests {
         assert_eq!(columns(&s), vec![vec![BOT], vec!["one", "two"]]);
         reset(&mut s);
         assert!(s.island_dock.visits.is_empty());
+    }
+
+    #[test]
+    fn a_window_with_room_for_one_pane_returns_to_the_bot_list_behind_a_widget() {
+        let mut s = workbench();
+        measure(&s, 880.0, 700.0, 10.0, false);
+        // The list has been opened more often than either widget.
+        for _ in 0..3 {
+            show(&mut s, BOT);
+        }
+        // Nothing fits beside the list, so what a Bot saves waits behind its bookmark.
+        open_saved(&mut s, "one");
+        assert_eq!(columns(&s), vec![vec![BOT]]);
+        for id in ["one", "two"] {
+            show(&mut s, id);
+            assert_eq!(columns(&s), vec![vec![id]]);
+        }
+        minimize(&mut s, "two");
+        assert_eq!(columns(&s), vec![vec![BOT]]);
     }
 
     #[test]
