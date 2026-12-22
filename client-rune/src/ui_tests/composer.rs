@@ -270,6 +270,57 @@ fn commander_room_has_one_recipient_and_no_round_robin_or_peer_model_switches() 
 }
 
 #[test]
+fn leaving_commander_rooms_reopens_the_conversation_they_were_opened_from() {
+    let started = |mut s: State, size| {
+        s.selected = Some("beta".into());
+        s.thread = Some("plan".into());
+        s.threads = vec![json!({"id":"plan","title":"计划"})];
+        runtime(s, size)
+    };
+    let open = |rt: &Runtime<State>| (rt.state.selected.clone(), rt.state.thread.clone());
+    let before = (Some("beta".to_owned()), Some("plan".to_owned()));
+    let wide = (1180., 800.);
+
+    let mut rt = started(commander_room(), wide);
+    rt.clicks(&["new-bot", "bot-collaboration"]);
+    assert_eq!(open(&rt).0.as_deref(), Some("team"));
+    // Going on to another room does not change where the way back leads.
+    let room = commander_room().bots.pop().unwrap();
+    rt.upd(|s| {
+        s.bots.push(room.clone());
+        s.bots[3]["id"] = json!("team-2");
+        s.select_bot("team-2".into());
+    });
+    rt.tap_key("rooms-close");
+    assert_eq!(open(&rt), before);
+
+    // The first room is made from the empty list.
+    let mut rt = started(state(), wide);
+    rt.clicks(&["new-bot", "bot-collaboration"]);
+    assert!(rt.has("collab-create"));
+    rt.upd(|s| {
+        s.bots.push(room);
+        s.select_bot("team".into());
+    });
+    rt.tap_key("rooms-close");
+    assert_eq!(open(&rt), before);
+
+    // A Bot that is gone since, and a phone, go back to the list.
+    let mut rt = started(commander_room(), wide);
+    rt.upd(|s| {
+        s.select_bot("team".into());
+        s.bots.retain(|bot| bot["id"] != "beta");
+    });
+    rt.tap_key("rooms-close");
+    assert_eq!(open(&rt), (None, None));
+    let mut rt = started(commander_room(), (390., 844.));
+    rt.upd(|s| s.select_bot("team".into()));
+    rt.clicks(&["back-bots", "rooms-close"]);
+    assert_eq!(open(&rt), (None, None));
+    assert!(rt.has("new-bot"));
+}
+
+#[test]
 fn commander_room_projects_live_and_finished_plans_only_from_assistant_messages() {
     let mut s = commander_room();
     let draft = "安排如下。\n```genmubot-plan\n{";
@@ -615,9 +666,10 @@ fn a_chat_only_team_bot_with_no_other_threads_needs_no_selector() {
     s.bots[0]["team"] = json!({"department": "", "private": false, "role": "member"});
     s.selected = s.bots[0]["id"].as_str().map(str::to_owned);
     s.messages.clear();
-    let rt = runtime(s, (1120.0, 780.0));
+    let mut rt = runtime(s, (1120.0, 780.0));
     assert!(rt.no(conversation::MORE_MENU));
-    assert!(rt.no(conversation::THREAD_MENU) && rt.no("chat-side-toggle"));
+    rt.tap_key("chat-side-toggle");
+    assert!(rt.has("chat-side") && rt.no(conversation::THREAD_MENU));
     assert_eq!(rt.state.error, None);
     assert_eq!(rt.state.bot_details.bot, None);
     assert_eq!(rt.state.panel, None);

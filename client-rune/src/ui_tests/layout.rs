@@ -1135,6 +1135,79 @@ fn a_long_line_of_code_scrolls_in_its_block_and_leaves_the_bubble_in_the_column(
     );
 }
 
+/// Words with nowhere to break are not cut at the bubble's edge: the table scrolls to its last
+/// letters and copies as one table, and the wheel and a finger over it still scroll the chat.
+#[test]
+fn a_table_wider_than_its_bubble_scrolls_in_it_and_leaves_the_chat_its_own_scrolling() {
+    use rune::TouchPhase::{Ended, Moved, Started};
+    let [first, last] = ["a", "z"].map(|letter| letter.repeat(90));
+    for role in ["assistant", "user"] {
+        let mut s = state();
+        s.messages = (1..=30)
+            .map(|id| json!({"id": id, "entry": id, "role": role, "text": "Short."}))
+            .collect();
+        s.messages[29]["text"] = json!(format!("| {first} | {last} |\n|---|---|\n| 1 | 2 |"));
+        let mut rt = runtime(s, (1120.0, 780.0));
+        let cell = |rt: &Runtime<State>, said: &str| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.text.as_deref() == Some(said))
+                .unwrap()
+                .rect
+        };
+        let bubble = rt
+            .elements()
+            .iter()
+            .rfind(|e| e.key.as_deref() == Some("message-bubble"))
+            .unwrap()
+            .rect;
+        let end = bubble[0] + bubble[2];
+        let (x, y) = (bubble[0] + 40.0, cell(&rt, &first)[1] + 8.0);
+        let far = cell(&rt, &last);
+        assert!(far[0] + far[2] > end, "{role}: {far:?} in {bubble:?}");
+        rt.wheel_xy(x, y, -5000.0, 0.0);
+        rt.frame(0.0);
+        let near = cell(&rt, &last);
+        assert!(near[0] + near[2] <= end, "{role}: {near:?} in {bubble:?}");
+        assert_eq!(near[2], far[2], "{role}");
+
+        // From behind the heading to the end of the last row.
+        let last_row = cell(&rt, "2");
+        let ends = [near, last_row].map(|r| (r[0] + r[2] - 1.0, r[1] + 8.0));
+        rt.pointer_down(ends[0].0, ends[0].1);
+        rt.pointer_move(ends[1].0, ends[1].1);
+        rt.pointer_up(ends[1].0, ends[1].1);
+        assert_eq!(rt.selected_text().as_deref(), Some("1\t2"), "{role}");
+
+        let at = |rt: &Runtime<State>| {
+            let (_, chat) = rt.scroll_offset_f64("chat-scroll").unwrap();
+            (cell(rt, &last)[0], chat)
+        };
+        let before = at(&rt);
+        rt.wheel(x, y, 10.0);
+        rt.frame(0.0);
+        let wheeled = at(&rt);
+        assert!(wheeled.0 == before.0 && wheeled.1 < before.1, "{role}");
+        let mut pan = |id: u64, [dx, dy]: [f32; 2]| {
+            let (x, y) = (x, cell(&rt, &last)[1] + 8.0);
+            let start = id as f64;
+            rt.touch(id, Started, x, y, start);
+            for step in [0.5, 1.0] {
+                rt.touch(id, Moved, x + dx * step, y + dy * step, start + 0.1);
+                rt.frame(0.0);
+            }
+            let moved = at(&rt);
+            rt.touch(id, Ended, x + dx, y + dy, start + 0.5);
+            rt.frame(0.0);
+            moved
+        };
+        let across = pan(1, [2.0, 40.0]);
+        assert!(across.0 == before.0 && across.1 < wheeled.1, "{role}");
+        let along = pan(2, [40.0, 2.0]);
+        assert!(along.0 > before.0 && along.1 == across.1, "{role}");
+    }
+}
+
 #[test]
 fn the_thinking_row_gives_way_to_the_answer_being_written_above_it() {
     let shown = |streaming: bool| {
@@ -1975,6 +2048,41 @@ fn the_chat_side_is_pulled_wider_and_shorter_like_a_widget_and_its_tabs_keep_the
     assert_eq!(rt.state.chat_side_height, 0.0);
     assert_eq!(rect(&rt, "chat-side")[3], room);
     assert!(h < room, "the overview was as tall as it holds");
+}
+
+/// Where the pull takes the panel from beside the chat to over it, and back, its edge stays in
+/// hand: under the pointer, and in focus for the arrow keys.
+#[test]
+fn the_chat_side_s_edge_is_pulled_across_the_docking_limit_without_letting_go() {
+    let mut rt = open_rt((1180.0, 800.0), |_| {});
+    rt.tap_key("chat-side-toggle");
+    let measured = |rt: &Runtime<State>| {
+        let (chat, side) = (rect(rt, "chat-scroll"), rect(rt, "chat-side"));
+        (side[2], chat[0] + chat[2] <= side[0])
+    };
+    assert_eq!(measured(&rt), (280.0, true));
+    let (x, y) = rt.find("chat-side-resize").unwrap();
+    rt.pointer_down(x, y);
+    for (width, docked) in [(580.0, false), (300.0, true), (580.0, false)] {
+        rt.pointer_move(x + 280.0 - width, y);
+        rt.frame(0.0);
+        assert_eq!(measured(&rt), (width, docked));
+    }
+    rt.pointer_up(x - 300.0, y);
+    settle_rt(&mut rt);
+    assert_eq!(rt.state.chat_side_width, 580.0);
+    for (width, docked) in [(540.0, false), (500.0, true), (460.0, true)] {
+        key_mods(
+            &mut rt,
+            Key::Right,
+            Mods {
+                shift: true,
+                ..Default::default()
+            },
+        );
+        settle_rt(&mut rt);
+        assert_eq!(measured(&rt), (width, docked));
+    }
 }
 
 #[test]

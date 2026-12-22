@@ -43,11 +43,10 @@ fn width_bounds(s: &State) -> (f32, f32) {
 
 fn is_wide_tab(s: &State) -> bool {
     use crate::model::ChatSideTab;
-    match s.chat_side_tab {
-        ChatSideTab::Terminal => can_show_terminal(s),
-        ChatSideTab::Browser => s.virtual_browser_active(),
-        ChatSideTab::Overview | ChatSideTab::Context | ChatSideTab::Changes => false,
-    }
+    matches!(
+        s.chat_side_tab,
+        ChatSideTab::Terminal | ChatSideTab::Browser
+    ) && shown_tab(s) == s.chat_side_tab
 }
 
 pub(super) fn width(s: &State) -> f32 {
@@ -112,8 +111,16 @@ pub(super) fn toggle(s: &mut State) {
 
 /// Keep a docked panel visible, but get a floating panel out of the way of the result.
 pub(super) fn close_overlay(s: &mut State) {
+    close_drawer(s);
     if s.chat_side && is_overlay_sheet(s) {
         close(s);
+    }
+}
+
+/// The phone's drawer makes way for what was chosen in it.
+fn close_drawer(s: &mut State) {
+    if s.panel.as_deref() == Some(super::conversation::THREAD_MENU) {
+        super::panels::close(s);
     }
 }
 
@@ -144,11 +151,94 @@ fn is_overlay_sheet(s: &State) -> bool {
 }
 
 pub(super) fn fits_beside_chat(window: f32, dock: f32, side: f32) -> bool {
-    window - dock - side - 30. >= super::MIN_CHAT_WIDTH
+    window - dock - side - 30. >= super::island_dock::CHAT_WIDTH
 }
 
+/// The tab in sight: the one chosen last or, where the open chat does not have it, Overview.
+fn shown_tab(s: &State) -> crate::model::ChatSideTab {
+    use crate::model::ChatSideTab;
+    // The chosen one can come into being while Overview is in use, as Context does with the first
+    // figures. It waits for what was begun there.
+    if s.panel.as_deref() == Some(super::conversation::THREAD_MENU)
+        || super::bot_details::edits_on_overview(s)
+    {
+        return ChatSideTab::Overview;
+    }
+    let has = match s.chat_side_tab {
+        ChatSideTab::Overview => true,
+        ChatSideTab::Context => super::conversation::context_meter(s, selected_bot(s)).is_some(),
+        ChatSideTab::Changes => can_show_changes(s),
+        ChatSideTab::Terminal => can_show_terminal(s),
+        ChatSideTab::Browser => s.virtual_browser_active(),
+    };
+    if has {
+        s.chat_side_tab
+    } else {
+        ChatSideTab::Overview
+    }
+}
+
+pub(super) fn shows(s: &State, tab: crate::model::ChatSideTab) -> bool {
+    s.chat_side && shown_tab(s) == tab
+}
+
+/// Overview is in sight, whose picker names the conversation and counts what waits in the others.
+pub(super) fn on_overview(s: &State) -> bool {
+    shows(s, crate::model::ChatSideTab::Overview)
+}
+
+/// Opens on the tab in sight. The one chosen last stays chosen, for the chats that have it.
 pub(super) fn open(s: &mut State) {
-    open_tab(s, s.chat_side_tab);
+    let chosen = s.chat_side_tab;
+    open_tab(s, shown_tab(s));
+    s.chat_side_tab = chosen;
+}
+
+/// Follows how the panel stands for the next start, once it has brought back how the last one
+/// left it. A narrow window has no panel: it neither restores nor changes what is saved.
+pub(crate) fn remember(s: &mut State) -> bool {
+    use crate::model::ChatSideTab;
+    if super::island_dock::window_width(s) <= 0.0
+        || super::island_dock::narrow(s)
+        || s.chat_side_drag.is_some()
+    {
+        return false;
+    }
+    let restored = std::mem::take(&mut s.chat_side_restore);
+    // One opened or pulled before the settings were read stays so.
+    if restored {
+        let saved = s.chat_side_saved;
+        let sizes = [
+            &mut s.chat_side_width,
+            &mut s.chat_side_wide_width,
+            &mut s.chat_side_height,
+        ];
+        for (size, saved) in sizes.into_iter().zip(saved.size) {
+            if *size == 0.0 {
+                *size = saved;
+            }
+        }
+        if !s.chat_side {
+            s.chat_side_tab = match saved.tab {
+                // No shell and no browser starts by itself.
+                ChatSideTab::Terminal | ChatSideTab::Browser => ChatSideTab::Overview,
+                tab => tab,
+            };
+            if saved.open && !is_overlay_sheet(s) {
+                open(s);
+            }
+        }
+    }
+    s.chat_side_saved = crate::model::ChatSideSaved {
+        open: s.chat_side,
+        tab: s.chat_side_tab,
+        size: [
+            s.chat_side_width,
+            s.chat_side_wide_width,
+            s.chat_side_height,
+        ],
+    };
+    restored
 }
 
 pub(super) fn open_tab(s: &mut State, tab: crate::model::ChatSideTab) {
@@ -198,6 +288,8 @@ pub(super) fn open_tab(s: &mut State, tab: crate::model::ChatSideTab) {
     };
     if effective == crate::model::ChatSideTab::Overview {
         s.replies.recent_read = None;
+        // A list that is here or on its way is in the cache and not asked for again.
+        s.replies.bookmarks_read = None;
         sync_bookmarks(s);
     }
 }
@@ -222,24 +314,41 @@ pub(super) fn open_changes_turn(s: &mut State, task: &str, tx: &mut rune::Tx) {
     tx.scroll_key_to(key, 0.0);
 }
 
-/// The list the Bot is working through, else the last one this chat shows finished.
-fn progress(s: &State) -> Option<(&str, std::borrow::Cow<'_, [Step]>)> {
-    s.thinking
+/// A list's task, its steps and, in a group, the Bot whose it is.
+type Progress<'a> = (&'a str, std::borrow::Cow<'a, [Step]>, Option<&'a str>);
+
+/// The list the Bot is working through, else the last one this chat shows finished. A group has
+/// one for each busy Bot.
+fn progress(s: &State) -> Vec<Progress<'_>> {
+    let room = s.is_room_selected();
+    let mut seen = HashSet::new();
+    let mut lists: Vec<_> = s
+        .thinking
         .iter()
-        .find_map(|(task, _, _)| {
-            Some((
-                task.as_str(),
-                std::borrow::Cow::Borrowed(s.plans.get(task)?.as_slice()),
-            ))
+        .filter_map(|(task, bot, _)| {
+            let steps = std::borrow::Cow::Borrowed(s.plans.get(task)?.as_slice());
+            let member = room.then_some(bot.as_str());
+            seen.insert(member)
+                .then_some((task.as_str(), steps, member))
         })
-        .or_else(|| {
-            let m = s.messages.iter().rev().find(|m| {
-                matches!(m["role"].as_str(), Some("plan" | "assistant"))
-                    && m["steps"].as_array().is_some_and(|steps| !steps.is_empty())
-            })?;
-            let steps = <Vec<Step> as serde::Deserialize>::deserialize(&m["steps"]).ok()?;
-            Some((m["task_id"].as_str()?, std::borrow::Cow::Owned(steps)))
-        })
+        .collect();
+    let finished = || {
+        let m = s.messages.iter().rev().find(|m| {
+            matches!(m["role"].as_str(), Some("plan" | "assistant"))
+                && m["steps"].as_array().is_some_and(|steps| !steps.is_empty())
+        })?;
+        let steps = <Vec<Step> as serde::Deserialize>::deserialize(&m["steps"]).ok()?;
+        let member = m["speaker"].as_str().filter(|_| room);
+        Some((
+            m["task_id"].as_str()?,
+            std::borrow::Cow::Owned(steps),
+            member,
+        ))
+    };
+    if lists.is_empty() {
+        lists.extend(finished());
+    }
+    lists
 }
 
 /// The files of this chat, newest first, each once.
@@ -356,6 +465,7 @@ pub(super) fn attachment(s: &State, k: &Kit, file: &Value, key: &str) -> El {
         if !s.ready || id.is_empty() || bot.is_empty() {
             return;
         }
+        close_drawer(s);
         if open {
             super::content::open_file(s, bot.clone(), id.clone(), name.clone());
         } else {
@@ -494,9 +604,6 @@ fn jump_to_entry(
     if !s.ready || s.busy || s.selected.as_deref() != Some(hit.bot_id.as_str()) {
         return;
     }
-    if s.panel.as_deref() == Some(super::conversation::THREAD_MENU) {
-        super::panels::close(s);
-    }
     super::stage::close(s);
     close_overlay(s);
     let target_thread = s.normalize_bot_thread(&hit.bot_id, hit.thread.as_deref());
@@ -522,10 +629,8 @@ pub(super) fn sync_bookmarks(s: &mut State) -> bool {
     let Some(bot_id) = s.selected.as_deref() else {
         return false;
     };
-    if s.bots
-        .iter()
-        .any(|b| b["id"].as_str() == Some(bot_id) && b["members"].is_array())
-    {
+    // One that is not listed yet may be a room, which has none.
+    if selected_bot(s).is_none_or(|b| b["members"].is_array()) {
         return false;
     }
     let path = crate::model::bookmarks_path(bot_id);
@@ -654,6 +759,56 @@ fn section_heading(s: &State, k: &Kit, key: &str, title: &str, len: usize) -> (E
     fold(s, k, key, tr(title), count, true)
 }
 
+/// As tall as `fold` draws a heading.
+const HEAD: f32 = 24.0;
+
+/// What waits on the person, and how tall that stands: the phone's drawer sizes itself from it.
+pub(super) fn waiting_section(s: &State, k: &Kit) -> Option<(El, f32)> {
+    let waiting = waiting_entries(s);
+    if waiting.is_empty() {
+        return None;
+    }
+    let (head, open) = section_heading(s, k, "chat-side-waiting", "等你处理", waiting.len());
+    let section = col().gap(4.0).child(head);
+    if !open {
+        return Some((section, HEAD));
+    }
+    // The gap, then each row with the hairline between two; a question keeps its line breaks.
+    let row = |(_, what): &(usize, String)| {
+        let words = rune::text::measure(what, &[], font(k, 13.0, 400.0), None).1;
+        (words + 8.0).max(32.0) + 1.0
+    };
+    let height = HEAD + 3.0 + waiting.iter().map(row).sum::<f32>();
+    let rows = waiting
+        .into_iter()
+        .enumerate()
+        .map(|(i, (index, what))| ask(s, k, i, index, what))
+        .collect();
+    Some((section.child(super::panels::list(k, rows)), height))
+}
+
+/// The files of this chat and the documents it links to, and how tall they stand.
+pub(super) fn files_section(s: &State, k: &Kit) -> Option<(El, f32)> {
+    let (files, documents) = (files(s), documents(s));
+    let total = files.len() + documents.len();
+    if total == 0 {
+        return None;
+    }
+    let (head, open) = section_heading(s, k, "chat-side-files", "文件", total);
+    let mut section = col().gap(4.0).child(head);
+    if !open {
+        return Some((section, HEAD));
+    }
+    for item in files {
+        section = section.child(attachment(s, k, item, "chat-side-file"));
+    }
+    for path in documents {
+        section = section.child(document(k, path));
+    }
+    // Each row after a gap.
+    Some((section, HEAD + total as f32 * 32.0))
+}
+
 /// The pages of the Bot's settings, then what the conversation holds.
 fn overview(s: &State, k: &Kit, bot: Option<&Value>) -> El {
     let mut body = col().key("chat-side-body").gap(4.0).min_h(0.0);
@@ -690,27 +845,27 @@ fn overview(s: &State, k: &Kit, bot: Option<&Value>) -> El {
     } else {
         body = body.instant_changes();
     }
-    let waiting = waiting_entries(s);
-    if !waiting.is_empty() {
+    if let Some((waiting, _)) = waiting_section(s, k) {
         has_sections = true;
-        let (head, open) = section_heading(s, k, "chat-side-waiting", "等你处理", waiting.len());
-        body = body.child(head);
-        if open {
-            let rows = waiting
-                .into_iter()
-                .enumerate()
-                .map(|(i, (index, what))| ask(s, k, i, index, what))
-                .collect();
-            body = body.child(super::panels::list(k, rows));
-        }
+        body = body.child(waiting);
     }
-    if let Some((task, steps)) = progress(s) {
+    for (i, (task, steps, member)) in progress(s).into_iter().enumerate() {
         has_sections = true;
         let done = steps.iter().filter(|step| step.1 == "completed").count();
         let count = text(format!("{done}/{}", steps.len()))
             .font(crate::theme::tnum(font(k, 12.0, 500.0)))
             .color(k.c.text_weak);
-        let (head, open) = fold(s, k, "chat-side-plan", tr("任务清单"), count, true);
+        let name = member
+            .and_then(|id| s.bots.iter().find(|b| b["id"] == id))
+            .and_then(|b| b["name"].as_str());
+        let title = name.map_or_else(|| tr("任务清单"), str::to_owned);
+        // Folded by its Bot, not by its place: the list above it may end first.
+        let key = member.map(|id| format!("chat-side-plan-{id}"));
+        let key = key.as_deref().unwrap_or("chat-side-plan");
+        let (mut head, open) = fold(s, k, key, title, count, true);
+        if i == 0 {
+            head = head.key("chat-side-plan");
+        }
         body = body.child(head);
         if open {
             body = body.child(super::conversation::trail(
@@ -736,20 +891,9 @@ fn overview(s: &State, k: &Kit, bot: Option<&Value>) -> El {
         has_sections = true;
         body = body.child(bookmarks);
     }
-    let (files, documents) = (files(s), documents(s));
-    let total_files = files.len() + documents.len();
-    if total_files > 0 {
+    if let Some((files, _)) = files_section(s, k) {
         has_sections = true;
-        let (head, open) = section_heading(s, k, "chat-side-files", "文件", total_files);
-        body = body.child(head);
-        if open {
-            for item in files {
-                body = body.child(attachment(s, k, item, "chat-side-file"));
-            }
-            for path in documents {
-                body = body.child(document(k, path));
-            }
-        }
+        body = body.child(files);
     }
     if !has_sections {
         body = body.child(super::empty_note(k, "暂无记录").key("chat-side-empty"));
@@ -761,9 +905,9 @@ fn overview(s: &State, k: &Kit, bot: Option<&Value>) -> El {
 fn fold(s: &State, k: &Kit, key: &str, title: String, extra: El, default_open: bool) -> (El, bool) {
     let folded = format!("{key}-folded");
     let open = default_open != s.edits.contains_key(&folded);
-    let head = super::panels::heading_with(
+    let head = super::panels::heading_text(
         k,
-        &title,
+        title.clone(),
         Some(
             row()
                 .gap(6.0)
@@ -1567,8 +1711,7 @@ fn grips(s: &State, k: &Kit, room: f32, zoom: f32) -> [El; 3] {
     [grip([-1, 0]), grip([0, 1]), grip([-1, 1])]
 }
 
-/// On narrow screens and for members without Bot settings, recent cards
-/// follow the conversation choices in the same scroll area.
+/// On narrow screens, recent cards follow the conversation choices in the same scroll area.
 pub(super) const THREAD_HEADER: f32 = 44.0;
 
 pub(super) fn thread_drawer(s: &State, k: &Kit, list: El) -> El {
@@ -1593,7 +1736,7 @@ pub(super) fn thread_drawer(s: &State, k: &Kit, list: El) -> El {
         )
         .child(round_icon_button(
             "chat-side-close",
-            tr("收起这段对话"),
+            tr("关闭"),
             &icons::X,
             32.0,
             k,
@@ -1616,13 +1759,7 @@ pub(super) fn panel(s: &State, k: &Kit, room: f32) -> El {
     let can_browser = s.virtual_browser_active();
     let meter = super::conversation::context_meter(s, bot);
     let show_tabs = show_dev_tabs || can_browser || meter.is_some();
-    let active_tab = match s.chat_side_tab {
-        ChatSideTab::Context if meter.is_some() => ChatSideTab::Context,
-        ChatSideTab::Browser if can_browser => ChatSideTab::Browser,
-        ChatSideTab::Terminal if can_terminal => ChatSideTab::Terminal,
-        ChatSideTab::Changes if show_dev_tabs => ChatSideTab::Changes,
-        _ => ChatSideTab::Overview,
-    };
+    let active_tab = shown_tab(s);
     let title = match active_tab {
         ChatSideTab::Context => tr("上下文"),
         ChatSideTab::Changes => tr("代码"),
@@ -1642,22 +1779,16 @@ pub(super) fn panel(s: &State, k: &Kit, room: f32) -> El {
             }
         }
     };
-    let title_el = if title.is_empty() {
-        el().key("chat-side-title")
-            .min_w(0.0)
-            .grow(1.0)
-            .a11y_hidden()
-    } else {
-        text(title)
-            .key("chat-side-title")
-            .role("heading")
-            .font(font(k, 13.0, 600.0))
-            .color(k.c.text_base)
-            .max_lines(1)
-            .truncate()
-            .min_w(0.0)
-            .grow(1.0)
-    };
+    let headed = show_tabs || !title.is_empty();
+    let title_el = text(title)
+        .key("chat-side-title")
+        .role("heading")
+        .font(font(k, 13.0, 600.0))
+        .color(k.c.text_base)
+        .max_lines(1)
+        .truncate()
+        .min_w(0.0)
+        .grow(1.0);
     // The highlighted top-right toggle directly above the panel owns collapsing it on desktop.
     let header = row()
         .instant_changes()
@@ -1689,7 +1820,7 @@ pub(super) fn panel(s: &State, k: &Kit, room: f32) -> El {
         .min_h(0.0)
         .padding(PANEL_PAD)
         .gap(6.0)
-        .child(header);
+        .children(headed.then_some(header));
     let pulled = height(s, room);
     // A shell or a page takes the room the window has, unless the panel was pulled shorter.
     let fill = |inner: El| match pulled {
@@ -1749,18 +1880,6 @@ pub(super) fn panel(s: &State, k: &Kit, room: f32) -> El {
             .child(super::parts::scrollbar(k, scroll))
         }
     };
-    // When the new chat lacks the previous tool, its visible overview must also
-    // receive avatar, settings and background actions.
-    if active_tab != s.chat_side_tab {
-        let previous = s.chat_side_tab;
-        inner = inner.on_drawn_layout_tx(move |s: &mut State, _, tx| {
-            if s.chat_side && s.chat_side_tab == previous {
-                open_tab(s, ChatSideTab::Overview);
-            } else {
-                tx.live_only();
-            }
-        });
-    }
     inner = inner.on_layout(|s: &mut State, [.., h]| s.chat_side_drawn = h);
     if crate::capabilities::chat_side_resizable(s) {
         inner = inner.children(grips(s, k, room, zoom));
@@ -1793,8 +1912,8 @@ mod tests {
             documents(&s),
             ["mine/Quarterly Report (Q3).md", "mine/周报/第47周.md"]
         );
-        let (task, steps) = progress(&s).unwrap();
-        assert_eq!((task, steps.len()), ("t1", 2));
+        let (task, steps, _) = &progress(&s)[0];
+        assert_eq!((*task, steps.len()), ("t1", 2));
         // Only what still waits, by what it is.
         let asked = waiting(&s);
         assert_eq!(asked.len(), 1);
@@ -1812,14 +1931,14 @@ mod tests {
         assert_eq!(waiting(&s).len(), 3);
         assert_eq!(waiting(&s)[0], tr("安全输入"));
         s.messages.push(json!({"role":"assistant","task_id":"grouped","steps":[["Edit","completed",4,["edit"]]]}));
-        assert_eq!(progress(&s).unwrap().0, "grouped");
+        assert_eq!(progress(&s)[0].0, "grouped");
         // A list being worked on comes before the one finished.
         s.thinking = vec![("t2".into(), String::new(), String::new())];
         s.plans.insert(
             "t2".into(),
             vec![("读".into(), "in_progress".into(), 0, vec![])],
         );
-        assert_eq!(progress(&s).unwrap().0, "t2");
+        assert_eq!(progress(&s)[0].0, "t2");
     }
 
     #[test]
@@ -2320,6 +2439,31 @@ mod tests {
         // Invalidating shortcuts or switching chat views allows a fresh read.
         bot_state.invalidate_chat_shortcuts("b1");
         assert!(sync_bookmarks(&mut bot_state));
+    }
+
+    #[test]
+    fn opening_the_panel_asks_again_only_for_bookmarks_that_failed_to_load() {
+        let mut s = State {
+            ready: true,
+            bots: vec![json!({"id": "b1", "name": "Coder"})],
+            selected: Some("b1".into()),
+            ..State::default()
+        };
+        let path = crate::model::bookmarks_path("b1");
+        let reopen = |s: &mut State| {
+            close(s);
+            s.actions.clear();
+            open(s);
+            let asked = |action: &&Action| matches!(action, Action::ReadPanel(p) if *p == path);
+            s.actions.iter().filter(asked).count()
+        };
+        assert_eq!(reopen(&mut s), 1);
+        assert_eq!(reopen(&mut s), 0, "on its way");
+        crate::controller::apply_panel(&mut s, path.clone(), Err("unavailable".into()));
+        assert_eq!(reopen(&mut s), 1, "failed");
+        let list = json!({"bookmarks": []});
+        crate::controller::apply_panel(&mut s, path.clone(), Ok(list));
+        assert_eq!(reopen(&mut s), 0, "loaded");
     }
 
     #[test]

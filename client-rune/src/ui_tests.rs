@@ -411,8 +411,7 @@ fn reads(rt: &Runtime<State>) -> Vec<String> {
 /// counts actions sees only its own.
 fn context_already_read(s: &mut State) {
     if let Some(bot) = s.selected.clone() {
-        s.panel_cache
-            .insert(dev_context_path(&bot, s.thread.as_deref()), Value::Null);
+        s.replies.dev_context_read = Some((s.chat_view, s.backend_session));
         s.panel_cache
             .insert(crate::model::bookmarks_path(&bot), Value::Null);
     }

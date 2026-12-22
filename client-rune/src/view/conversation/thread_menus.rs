@@ -265,17 +265,23 @@ pub(in crate::view) fn thread_menu(s: &State, k: &Kit, narrow: bool) -> Option<m
     let bot = s.bots.iter().find(|item| item["id"] == bot_id);
     let choices = conversation_choices(s, bot_id);
     let can_new = can_start_thread(s, bot);
-    let recent = (narrow || !s.chat_side)
-        .then(|| super::chat_side::recent::section(s, k))
-        .flatten();
+    // With the panel open beside the chat, what the conversation holds is in that.
+    let section = |build: fn(&State, &Kit) -> Option<(El, f32)>| {
+        (narrow || !s.chat_side).then(|| build(s, k)).flatten()
+    };
+    let raw = |list: menu::Menu, (el, height)| list.raw(el, super::chat_side::WIDTH, height);
+    let recent = section(super::chat_side::recent::section);
+    let files = section(super::chat_side::files_section);
+    let mut list = menu::Menu::new(340.0);
+    if let Some(waiting) = section(super::chat_side::waiting_section) {
+        list = raw(list, waiting).sep();
+    }
     if choices.len() < 2 && !can_new {
-        let (cards, height) = recent?;
-        return Some(menu::Menu::new(340.).raw(cards, super::chat_side::WIDTH, height));
+        return Some(files.into_iter().fold(raw(list, recent?), raw));
     }
     let team = bot.is_some_and(|item| item["team"].is_object());
     let row_height = if narrow { menu::SHEET_ROW } else { menu::ROW };
     let key_size = if narrow { 36.0 } else { 24.0 };
-    let mut list = menu::Menu::new(340.0);
     for (index, (target, saved_thread)) in choices.into_iter().enumerate() {
         let title = choice_title(s, index, target, saved_thread);
         let pending = choice_pending_approvals(s, bot, index, target, saved_thread);
@@ -573,10 +579,7 @@ pub(in crate::view) fn thread_menu(s: &State, k: &Kit, narrow: bool) -> Option<m
             .icon(&icons::PLUS)
             .disabled(!s.ready || s.busy);
     }
-    if let Some((cards, height)) = recent {
-        list = list.raw(cards, super::chat_side::WIDTH, height);
-    }
-    Some(list)
+    Some(recent.into_iter().chain(files).fold(list, raw))
 }
 
 pub(super) fn thread_closable(s: &State, bot: Option<&Value>) -> bool {
@@ -858,6 +861,79 @@ pub(super) fn heading(
     (title, subtitle, picker, pending)
 }
 
+/// Says beside the open conversation's name that the team reads it: the one a shared Bot has for
+/// everybody, not a member's own nor an admin's extra one.
+fn team_hint(s: &State, k: &Kit, bot: &Value) -> Option<El> {
+    let team = &bot["team"];
+    let member = crate::model::chat_only(bot);
+    // Until a team Bot is shared, only admins have it.
+    if !team.is_object() || (!member && team["department"].is_null()) {
+        return None;
+    }
+    let shared = match s.thread.as_deref() {
+        Some(id) => id == crate::composition::SHARED_CHAT_THREAD || team["main_thread"] == id,
+        // A member's first conversation is their own where the Bot allows private ones.
+        None => !member || (team["private"] != true && s.private_thread.is_none()),
+    };
+    shared.then(|| {
+        text(tr("团队可见"))
+            .font(font(k, 12.0, 400.0))
+            .color(k.c.text_muted)
+            .max_lines(1)
+    })
+}
+
+/// Which of the Bot's conversations is open, beside the context ring. Its name takes what the
+/// `chips` leave of `left` and goes where that is too little. That the team reads it is never
+/// cut, so the chips make way for it. Overview's picker says both itself.
+pub(super) fn open_conversation(
+    s: &State,
+    k: &Kit,
+    bot: &Value,
+    title: &str,
+    chips: &mut Vec<El>,
+    left: f32,
+) -> Option<El> {
+    if super::chat_side::on_overview(s) || conversation_choices(s, bot["id"].as_str()?).len() < 2 {
+        return None;
+    }
+    let hint = team_hint(s, k, bot);
+    // Less the button's own padding and gap.
+    let left = left - 23.0 - span(hint.as_slice());
+    if hint.is_some() {
+        fit(chips, left);
+    }
+    let left = (left - span(chips)).min(160.0);
+    let face = font(k, 12.0, 500.0);
+    // A letter or two would say nothing.
+    let named = left >= rune::text::measure(title, &[], face, None).0.min(48.0);
+    if !named && hint.is_none() {
+        return None;
+    }
+    let label = match hint {
+        Some(_) => format!("{title} · {}", tr("团队可见")),
+        None => title.to_owned(),
+    };
+    Some(
+        capsule_chip(k, "chat-conversation", Some(label))
+            .help(format!("{title}\n{}", tr("切换对话")))
+            // The picker takes its place, so the message box keeps the keyboard.
+            .preserve_focus_on_press(!super::quota::PHONE && s.composer.focused)
+            .children(named.then(|| {
+                text(title.to_owned())
+                    .font(face)
+                    .color(k.c.text_base)
+                    .max_lines(1)
+                    .max_w(left)
+                    .truncate()
+            }))
+            .children(hint)
+            .on_press(|s: &mut State| {
+                super::chat_side::open_tab(s, crate::model::ChatSideTab::Overview);
+            }),
+    )
+}
+
 /// The selector belongs to the selected Bot's overview, immediately below its identity.
 pub(in crate::view) fn thread_picker(s: &State, k: &Kit, bot: &Value) -> Option<El> {
     let id = bot["id"]
@@ -868,7 +944,11 @@ pub(in crate::view) fn thread_picker(s: &State, k: &Kit, bot: &Value) -> Option<
     if !picker {
         return None;
     }
-    let context = format!("{title} · {subtitle}");
+    let hint = team_hint(s, k, bot);
+    let context = match hint {
+        Some(_) => format!("{title} · {} · {subtitle}", tr("团队可见")),
+        None => format!("{title} · {subtitle}"),
+    };
     let value = row()
         .gap(6.0)
         .center_y()
@@ -881,6 +961,7 @@ pub(in crate::view) fn thread_picker(s: &State, k: &Kit, bot: &Value) -> Option<
                 .min_w(0.0)
                 .truncate(),
         )
+        .children(hint)
         .children(
             super::sidebar::approval_badge(pending, k)
                 .map(|badge| badge.key("thread-pending-badge")),

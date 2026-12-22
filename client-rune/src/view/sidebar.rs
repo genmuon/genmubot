@@ -384,7 +384,14 @@ pub(super) fn rooms(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
             &icons::ARROW_LEFT,
             key,
             k,
-            State::deselect_bot,
+            move |s| {
+                // On a phone the list of Bots is a page of its own.
+                if narrow {
+                    s.deselect_bot();
+                } else {
+                    s.leave_collaboration();
+                }
+            },
         ))
         .child(
             text(tr("群聊"))

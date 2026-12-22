@@ -12,7 +12,7 @@ pub(super) const SEND_MODE: &str = "composer-queue-send";
 pub(super) const SEND_MENU: &str = "composer-send-options";
 pub(crate) const THREAD_MENU: &str = "chat-thread-picker";
 pub(crate) const MORE_MENU: &str = "chat-more";
-/// The context ring in the toolbar, and the menu it opens.
+/// The context ring in the toolbar.
 pub(crate) const CONTEXT_MENU: &str = "dev-capsule-context";
 pub(super) const ROOM_MODE_PILL: &str = "room-mode-pill";
 pub(crate) const ROOM_MODE_MENU: &str = "room-mode-menu";
@@ -30,11 +30,11 @@ mod thread_menus;
 pub(super) use composer::type_next;
 pub(crate) use composer::{can_start_thread, close_queue_editor, typing};
 pub(super) use composer::{cycle_thread, send_menu, start_new_thread_shortcut, switch_visible_bot};
-pub(crate) use dev_context::dev_context_path;
 pub(super) use dev_context::{
-    ContextCategoryKey, ContextTone, DevContextMeter, context_eligible, context_menu,
-    context_meter, format_context_tokens, sync_dev_context,
+    ContextCategoryKey, ContextTone, DevContextMeter, context_eligible, context_meter,
+    format_context_tokens,
 };
+pub(crate) use dev_context::{dev_context_path, sync_dev_context};
 pub(super) use room_bar::{room_mode_menu, room_summarize_menu};
 pub(super) use thread_menus::{
     archived, choice_title, close_thread_details, close_thread_panel, conversation_choices,
@@ -46,12 +46,14 @@ use dev_context::*;
 use room_bar::*;
 use thread_menus::*;
 
-/// Keep the actions in the window toolbar, without a separate glass surface.
-fn toolbar(pills: Vec<El>, keys: Vec<El>, k: &Kit) -> Option<El> {
-    if pills.is_empty() && keys.is_empty() {
+/// Keep the actions in the window toolbar, without a separate glass surface. What is about the
+/// open conversation, `thread`, stands beside the keys.
+fn toolbar(pills: Vec<El>, thread: Vec<El>, keys: Vec<El>, k: &Kit) -> Option<El> {
+    let chips = !pills.is_empty() || !thread.is_empty();
+    if !chips && keys.is_empty() {
         return None;
     }
-    let split = !pills.is_empty() && !keys.is_empty();
+    let split = chips && !keys.is_empty();
     let strip = row()
         .key("chat-tools")
         .min_w(0.0)
@@ -60,8 +62,10 @@ fn toolbar(pills: Vec<El>, keys: Vec<El>, k: &Kit) -> Option<El> {
         .gap(2.0)
         .center_y()
         .children(pills)
-        // Takes up whatever width the corner gives it (the side panel's), keeping the keys right.
+        // Takes up whatever width the corner gives it (the side panel's), keeping the rest right:
+        // the context ring and the keys stay under the pointer that opens the panel.
         .child(el().grow(1.0))
+        .children(thread)
         .children(split.then(|| {
             el().w(1.0)
                 .h(16.0)
@@ -71,6 +75,23 @@ fn toolbar(pills: Vec<El>, keys: Vec<El>, k: &Kit) -> Option<El> {
         }))
         .children(keys);
     Some(strip)
+}
+
+/// The width these take in the toolbar, each with the gap beside it.
+fn span(tools: &[El]) -> f32 {
+    let natural = |tool| {
+        rune::el::layout::intrinsic_width_with(tool, &mut |words, spans, face| {
+            rune::text::measure(words, spans, face, None).0
+        })
+    };
+    tools.iter().map(|tool| natural(tool) + 2.0).sum()
+}
+
+/// Takes chips away, the repository first, until the rest fit into `left`.
+fn fit(chips: &mut Vec<El>, left: f32) {
+    while !chips.is_empty() && left < span(chips) {
+        chips.remove(0);
+    }
 }
 
 fn virtual_browser_pill(s: &State, k: &Kit, bot_id: &str, narrow: bool) -> Option<El> {
@@ -98,7 +119,7 @@ fn virtual_browser_pill(s: &State, k: &Kit, bot_id: &str, narrow: bool) -> Optio
         },
     )
     .fill;
-    let open = !narrow && s.chat_side && s.chat_side_tab == crate::model::ChatSideTab::Browser;
+    let open = !narrow && super::chat_side::shows(s, crate::model::ChatSideTab::Browser);
     let bot_id = bot_id.to_owned();
     let mut pill = row()
         .key("chat-virtual-browser-pill")
@@ -149,7 +170,7 @@ fn virtual_browser_pill(s: &State, k: &Kit, bot_id: &str, narrow: bool) -> Optio
             let target =
                 super::chat_side::virtual_browser_bot_id(s).unwrap_or_else(|| bot_id.clone());
             super::panels::screen::open_virtual_browser_page(s, &target);
-        } else if s.chat_side && s.chat_side_tab == crate::model::ChatSideTab::Browser {
+        } else if super::chat_side::shows(s, crate::model::ChatSideTab::Browser) {
             super::chat_side::toggle(s);
         } else {
             super::chat_side::open_tab(s, crate::model::ChatSideTab::Browser);
@@ -183,19 +204,28 @@ fn navigation_header(
     header
         .children(virtual_browser_pill(s, k, bot_id, narrow))
         .on_drawn_layout_tx(|s: &mut State, _, tx| {
-            // A member with only the shared chat has no selector until a card exists.
-            let compact = s.panel.as_deref() == Some(THREAD_MENU)
-                || (s.chat_only()
-                    && s.private_thread.is_none()
-                    && s.threads.is_empty()
-                    && !s.messages.is_empty());
-            let changed = sync_dev_context(s)
-                | super::chat_side::sync_bookmarks(s)
-                | (compact && super::chat_side::recent::sync(s));
-            if !changed {
+            if !sync_side_reads(s) {
                 tx.live_only();
             }
         })
+}
+
+/// Asks for what stands beside the messages and is out of date: the context figures, the saved
+/// messages and, where they are in sight, the recent cards.
+pub(crate) fn sync_side_reads(s: &mut State) -> bool {
+    let cards = s.panel.as_deref() == Some(THREAD_MENU)
+        || if super::island_dock::narrow(s) {
+            // A member with only the shared chat has no selector until a card exists.
+            s.chat_only()
+                && s.private_thread.is_none()
+                && s.threads.is_empty()
+                && !s.messages.is_empty()
+        } else {
+            super::chat_side::on_overview(s)
+        };
+    sync_dev_context(s)
+        | super::chat_side::sync_bookmarks(s)
+        | (cards && super::chat_side::recent::sync(s))
 }
 
 fn chat_tools(
@@ -210,43 +240,51 @@ fn chat_tools(
     let room = bot.is_some_and(|b| b["members"].is_array());
     let key_size = if narrow { 32.0 } else { 28.0 };
     let mut keys = Vec::new();
-    let team_developer = s.developer && bot.is_some_and(|bot| bot["team"].is_object());
     let name = bot.and_then(|b| b["name"].as_str()).unwrap_or("Bot");
     let (title, context, can_switch, pending) = heading(s, bot_id, bot, name);
-    let list_only = narrow || (!room && s.chat_only() && !team_developer && !s.chat_side);
     let collaborating = bot.is_some_and(|b| b["room_mode"] == super::room::COMMANDER);
     let show_side = if collaborating {
         false
     } else if room {
         !narrow
     } else {
-        can_switch || !list_only || super::chat_side::recent::has_cards(s, bot_id)
+        can_switch || !narrow || super::chat_side::recent::has_cards(s, bot_id)
     };
     if show_side {
-        let open = if list_only {
+        let open = if narrow {
             s.panel.as_deref() == Some(THREAD_MENU)
         } else {
             s.chat_side
         };
-        if list_only {
+        if narrow {
             s.motion.mark_mounted_anchor("chat-side-toggle");
         }
-        if !open && let Some(badge) = super::sidebar::approval_badge(pending, k) {
+        // The drawer and Overview's picker show it themselves.
+        let picker = if narrow {
+            open
+        } else {
+            super::chat_side::on_overview(s)
+        };
+        if !picker && let Some(badge) = super::sidebar::approval_badge(pending, k) {
             keys.push(badge.key("thread-pending-badge"));
         }
-        let label = tr(if list_only && !can_switch {
+        let label = tr(if narrow && !can_switch {
             "近期交互"
-        } else if list_only {
+        } else if narrow {
             "切换对话"
-        } else if open {
-            "收起这段对话"
         } else {
             "这段对话"
         });
+        // Under the pointer that opened it, a tooltip would cover the panel's title.
+        let help = if open {
+            String::new()
+        } else {
+            format!("{label} · {context} · {title}")
+        };
         keys.push(
             super::icon_key::round_icon_key(
                 "chat-side-toggle",
-                label.clone(),
+                label,
                 &icons::PANEL_RIGHT,
                 key_size,
                 k,
@@ -256,9 +294,10 @@ fn chat_tools(
                     super::icon_key::Look::default()
                 },
                 move |s| {
-                    if list_only {
+                    if narrow {
                         s.replies.recent_read = None;
                         open_panel(s, THREAD_MENU, None);
+                        sync_side_reads(s);
                     } else {
                         super::chat_side::toggle(s);
                     }
@@ -270,7 +309,7 @@ fn chat_tools(
             )
             .expanded(open)
             .a11y_value(format!("{context} · {title}"))
-            .help(format!("{label} · {context} · {title}")),
+            .help(help),
         );
     }
     if collaborating
@@ -299,8 +338,8 @@ fn chat_tools(
             .expanded(s.panel.as_deref() == Some(MORE_MENU)),
         );
     }
-    let pills = if room {
-        room_header_pills(s, k, bot, narrow, spare)
+    let (mut pills, ring) = if room {
+        (room_header_pills(s, k, bot, narrow, spare), None)
     } else {
         dev_context_pills(
             s,
@@ -312,7 +351,25 @@ fn chat_tools(
             spare >= PILLS_ROOM,
         )
     };
-    let tools = toolbar(pills, keys, k);
+    let mut thread = Vec::from_iter(ring);
+    if !narrow
+        && !room
+        && let Some(bot) = bot
+    {
+        // No wider than the panel under it, or than the chat while that is closed.
+        let limit = if s.chat_side {
+            spare.min(super::chat_side::width(s))
+        } else {
+            spare
+        };
+        // 16: the strip's padding, its gap and the hairline.
+        let left = limit - 16.0 - span(&thread) - span(&keys);
+        fit(&mut pills, left);
+        if let Some(name) = open_conversation(s, k, bot, &title, &mut pills, left) {
+            thread.insert(0, name);
+        }
+    }
+    let tools = toolbar(pills, thread, keys, k);
     if !narrow && !collaborating {
         return tools;
     }

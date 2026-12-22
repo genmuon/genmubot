@@ -399,6 +399,25 @@ fn send_ready(events: &mpsc::Sender<Event>, message: &str) {
         .unwrap();
 }
 
+/// The account `name` connects with the saved settings `value` and one Bot, "alpha".
+fn sign_in(
+    rt: &mut rune::Runtime<State>,
+    events: &mpsc::Sender<Event>,
+    session: u32,
+    name: &str,
+    value: &Value,
+) {
+    let [owner, primary] = ["account", "primary"].map(|part| format!("{part}-{name}"));
+    send_reconnect(events, session, &owner, &primary, value.clone());
+    send_ready(events, "connected");
+    let bots = vec![json!({"id": "alpha", "name": "Alpha"})];
+    events.send(snap_ev(json!({}), bots, vec![])).unwrap();
+    for _ in 0..3 {
+        rt_poll(rt);
+        rt.frame(0.0);
+    }
+}
+
 fn set_edit(state: &mut State, key: &str, value: &str) {
     state.edits.insert(key.into(), TextEdit::new(value));
 }
@@ -2136,6 +2155,141 @@ fn team_reconnect_keeps_live_edits_until_server_or_workbench_changes() {
 
     connect(&mut rt, 5, &own, "nas-b");
     assert_eq!(rt.state.repositories.chosen, ["personal/own"]);
+}
+
+/// The chat's side panel stands after a restart as a wide window left it, but opens only where it
+/// docks, and no shell starts by itself. A narrow window leaves what was saved alone.
+#[test]
+fn a_restart_brings_the_chat_side_back_where_it_docks() {
+    use crate::model::ChatSideTab;
+    use genmubot_client_core::Preferences;
+
+    let scope = pref_scope("account-a", "primary-a");
+    let home = tempfile::tempdir().unwrap();
+    // One run of the app `width` wide: how the panel stands at its start, before `change`.
+    let run = |width: f32, change: &dyn Fn(&mut State)| {
+        let mut prefs = Preferences::load(Some(home.path())).unwrap();
+        let mut value = prefs.navigation(&scope);
+        value["selected"] = json!("alpha");
+        value["developerMode"] = json!("on");
+        let (state, receive, events) = connected();
+        let mut rt = runtime(state, (width, 860.0));
+        sign_in(&mut rt, &events, 1, "a", &value);
+        let s = &rt.state;
+        let sizes = [
+            s.chat_side_width,
+            s.chat_side_wide_width,
+            s.chat_side_height,
+        ];
+        let start = (s.chat_side, s.chat_side_tab, sizes);
+        rt.update(|s, _| change(s));
+        // A reconnect reads the same file again, and the panel stays as it is.
+        sign_in(&mut rt, &events, 2, "a", &value);
+        let left = receive.try_iter().filter_map(|command| match command {
+            Command::Preferences { value, .. } => Some(value),
+            _ => None,
+        });
+        prefs.save_snapshot(&scope, &left.last().unwrap()).unwrap();
+        start
+    };
+    let (unset, pulled) = ([0.0; 3], [320.0, 500.0, 400.0]);
+    let start = run(1280.0, &|s| {
+        (s.chat_side, s.chat_side_tab) = (true, ChatSideTab::Context);
+        [
+            s.chat_side_width,
+            s.chat_side_wide_width,
+            s.chat_side_height,
+        ] = pulled;
+    });
+    assert_eq!(start, (false, ChatSideTab::Overview, unset));
+    assert_eq!(run(390.0, &|_| {}), (false, ChatSideTab::Overview, unset));
+    let start = run(1280.0, &|s| s.chat_side_tab = ChatSideTab::Terminal);
+    assert_eq!(start, (true, ChatSideTab::Context, pulled));
+    let start = run(1280.0, &|s| s.chat_side = false);
+    assert_eq!(start, (true, ChatSideTab::Overview, pulled));
+    let start = run(1280.0, &|s| s.chat_side = true);
+    assert_eq!(start, (false, ChatSideTab::Overview, pulled));
+    // Here it would cover the chat.
+    assert_eq!(run(900.0, &|_| {}), (false, ChatSideTab::Overview, pulled));
+}
+
+/// Another account's window starts as that account left it, and what this one left stays its own.
+#[test]
+fn the_chat_side_of_one_account_does_not_reach_another() {
+    use crate::model::ChatSideTab;
+    use genmubot_client_core::Preferences;
+
+    let home = tempfile::tempdir().unwrap();
+    let prefs = Preferences::load(Some(home.path())).unwrap();
+    let account = |name: &str, side: Value| {
+        let mut value = prefs.navigation(&pref_scope(&format!("account-{name}"), ""));
+        value["selected"] = json!("alpha");
+        value["developerMode"] = json!("on");
+        value["chatSide"] = side;
+        value
+    };
+    let shut = json!({"open": false, "tab": "Overview", "size": [0.0, 0.0, 0.0]});
+    let open = json!({"open": true, "tab": "Context", "size": [300.0, 0.0, 0.0]});
+    for (theirs, stands) in [
+        (Value::Null, (false, ChatSideTab::Overview, 0.0)),
+        (shut, (false, ChatSideTab::Overview, 0.0)),
+        (open.clone(), (true, ChatSideTab::Context, 300.0)),
+    ] {
+        let (state, receive, events) = connected();
+        let mut rt = runtime(state, (1280.0, 860.0));
+        sign_in(&mut rt, &events, 1, "a", &account("a", open.clone()));
+        rt.update(|s, _| {
+            s.chat_side_tab = ChatSideTab::Changes;
+            s.chat_side_width = 420.0;
+        });
+        rt_poll(&mut rt);
+        receive.try_iter().for_each(drop);
+        sign_in(&mut rt, &events, 2, "b", &account("b", theirs.clone()));
+        let s = &rt.state;
+        let shown = (s.chat_side, s.chat_side_tab, s.chat_side_width);
+        assert_eq!(shown, stands, "{theirs}");
+        for command in receive.try_iter() {
+            if let Command::Preferences { value, .. } = command {
+                assert_eq!(value["chatSide"]["size"][0], stands.2, "{theirs}");
+            }
+        }
+    }
+}
+
+/// Opening the panel while the app is still reading its settings does not lose its pulled size.
+#[test]
+fn a_chat_side_opened_during_the_start_takes_its_saved_size() {
+    use crate::model::ChatSideTab;
+    use genmubot_client_core::Preferences;
+
+    let home = tempfile::tempdir().unwrap();
+    let scope = pref_scope("account-a", "primary-a");
+    let mut value = Preferences::load(Some(home.path()))
+        .unwrap()
+        .navigation(&scope);
+    value["selected"] = json!("alpha");
+    value["chatSide"] = json!({"open": false, "tab": "Changes", "size": [320.0, 500.0, 400.0]});
+    let (mut state, _receive, events) = connected();
+    state.snapshot_preview = true;
+    state.snapshot_scope = Some(scope);
+    state.bots = vec![json!({"id": "alpha", "name": "Alpha"})];
+    let mut rt = runtime(state, (1280.0, 860.0));
+    settle(&mut rt);
+    let (x, y) = rt.find("chat-side-toggle").unwrap();
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    // Pulled lower before the settings came: this one stays.
+    rt.update(|s, _| s.chat_side_height = 250.0);
+    sign_in(&mut rt, &events, 1, "a", &value);
+    let s = &rt.state;
+    assert!(s.chat_side && s.chat_side_tab == ChatSideTab::Overview);
+    let sizes = [
+        s.chat_side_width,
+        s.chat_side_wide_width,
+        s.chat_side_height,
+    ];
+    assert_eq!(sizes, [320.0, 500.0, 250.0]);
+    assert_eq!(saved(s)["chatSide"]["size"], json!(sizes));
 }
 
 #[test]
@@ -3956,7 +4110,7 @@ fn thread_fork_switches_to_new_thread_and_posts_to_fork_endpoint() {
 }
 
 #[test]
-fn in_place_thread_compact_stays_on_same_thread_clears_dev_context_and_posts_compact_endpoint() {
+fn in_place_thread_compact_stays_on_same_thread_rereads_dev_context_and_posts_compact_endpoint() {
     use crate::composition::Scope;
 
     let scope = Scope::new(0, "alpha", Some("t-origin"));
@@ -4051,8 +4205,13 @@ fn in_place_thread_compact_stays_on_same_thread_clears_dev_context_and_posts_com
         Some(crate::theme::tr("正在压缩上下文…").as_str())
     );
 
-    // Background / fast-fallback completion (without polling running=true first) invalidates ctx_path
-    // once the completed compact message arrives in apply_prepared_chat.
+    // Background / fast-fallback completion (without polling running=true first) reads ctx_path
+    // again once the completed compact message arrives in apply_prepared_chat.
+    let asked = |state: &State| {
+        let asked = asked_beside_the_chat(state);
+        asked.iter().filter(|p| p.contains("/dev-context?")).count()
+    };
+    assert_eq!(asked(&state), 0);
     let mut tx = Tx::default();
     let view = state.chat_view;
     let applied = apply_fixture_chat(
@@ -4088,9 +4247,14 @@ fn in_place_thread_compact_stays_on_same_thread_clears_dev_context_and_posts_com
         &mut tx,
     );
     assert!(applied);
-    assert!(
-        !state.panel_cache.contains_key(&ctx_path),
-        "completed compact message must invalidate stale dev-context meter even when was_running was false"
+    assert_eq!(
+        asked(&state),
+        1,
+        "completed compact message must read a stale dev-context meter again even when was_running was false"
+    );
+    assert_eq!(
+        state.panel_cache[&ctx_path]["context"]["used_tokens"], 160000,
+        "the old meter stays until the answer"
     );
     assert_eq!(
         state.last_seen_compact.get(&ctx_path).map(String::as_str),
@@ -4135,7 +4299,8 @@ fn in_place_thread_compact_stays_on_same_thread_clears_dev_context_and_posts_com
         }),
         &mut tx,
     );
-    assert!(state.panel_cache.contains_key(&ctx_path));
+    assert_eq!(state.panel_cache[&ctx_path]["context"]["used_tokens"], 1200);
+    assert_eq!(asked(&state), 1);
 
     // Error recovery: rejected /threads/compact clears handoff_in_flight and surfaces state.error.
     let err_scope = Scope::new(state.backend_session.unwrap(), "alpha", Some("t-origin"));
@@ -4159,6 +4324,249 @@ fn in_place_thread_compact_stays_on_same_thread_clears_dev_context_and_posts_com
     state.messages.clear();
     state.threads = vec![json!({"id": "t-origin", "archived": true})];
     assert!(!state.queue_handoff_thread());
+}
+
+/// What the open chat asked for since `actions` was last cleared, without the leading `/bots/`.
+fn asked_beside_the_chat(s: &State) -> Vec<&str> {
+    let mut paths: Vec<_> = s
+        .actions
+        .iter()
+        .filter_map(|action| match action {
+            Action::Scoped { action, .. } => match action.as_ref() {
+                Action::ReadPanel(path) => path.strip_prefix("/bots/"),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    paths.sort_unstable();
+    paths
+}
+
+/// A reply, a compaction, another model or a deleted turn makes the context figures old, not
+/// unknown: the ring and its open tab stay until the answer to the one read each asks for.
+#[test]
+fn the_context_figures_stay_in_sight_until_the_next_read_answers() {
+    let path = crate::view::dev_context_path("alpha", None);
+    let mut rt = rune::Runtime::new(
+        State {
+            ready: true,
+            backend_session: Some(7),
+            bots: vec![json!({"id": "alpha", "name": "Alpha", "model": "small"})],
+            selected: Some("alpha".into()),
+            chat_side: true,
+            ..State::default()
+        },
+        crate::view::view,
+        (1280., 860.),
+        rune::Env::new(false, 1.),
+    );
+    let page = |s: &mut State, tx: &mut Tx, status: &str, compacted: bool| {
+        let mut entries = vec![
+            json!({"id": 10, "kind": "user_message", "task_id": "t1", "payload": {"content": "Q"}}),
+        ];
+        let mut tasks = vec![json!({"id": "t1", "status": status})];
+        if compacted {
+            entries.push(json!({
+                "id": 20, "kind": "user_message", "task_id": "t2", "origin": "compact", "content": "压缩上下文"
+            }));
+            tasks.push(json!({"id": "t2", "status": "completed"}));
+        }
+        let body = json!({"bot": {"id": "alpha"}, "entries": entries, "tasks": tasks});
+        apply_fixture_chat(s, s.chat_view, "alpha".into(), None, body, tx);
+    };
+    let mut step = |what: &str, reads: usize, shown: bool, change: &dyn Fn(&mut State, &mut Tx)| {
+        rt.state.actions.clear();
+        rt.update(change);
+        for _ in 0..3 {
+            rt.settle_all();
+            rt.frame(0.0);
+        }
+        let asked = asked_beside_the_chat(&rt.state);
+        let asked = asked.iter().filter(|p| p.ends_with("/dev-context")).count();
+        assert_eq!(asked, reads, "{what}");
+        for key in [crate::view::conversation::CONTEXT_MENU, "chat-side-context"] {
+            assert_eq!(rt.find(key).is_some(), shown, "{key} after {what}");
+        }
+    };
+    let answer = |s: &mut State, reply: Result<Value, String>| {
+        apply_panel(s, path.clone(), reply);
+    };
+    step("opening", 1, false, &|s, tx| page(s, tx, "running", false));
+    step("the figures", 0, true, &|s, _| {
+        s.chat_side_tab = crate::model::ChatSideTab::Context;
+        answer(
+            s,
+            Ok(json!({"context": {"used_tokens": 60_000, "max_tokens": 200_000}})),
+        )
+    });
+    step("a reply", 1, true, &|s, tx| page(s, tx, "completed", false));
+    step("no news", 0, true, &|s, tx| page(s, tx, "completed", false));
+    step("a compaction", 1, true, &|s, tx| {
+        page(s, tx, "completed", true)
+    });
+    step("another model", 1, true, &|s, _| {
+        let saved = json!({"id": "alpha", "model": "large"});
+        assert!(apply_bot_saved(s, 7, "alpha".into(), saved, false));
+    });
+    step("a deleted turn", 1, true, &|s, _| {
+        let scope = crate::composition::Scope::new(7, "alpha", None);
+        assert!(apply_turn_forgot(s, scope, "t1".into()));
+    });
+    step("a failed read", 0, false, &|s, _| {
+        answer(s, Err("offline".into()))
+    });
+    step("the next page", 0, false, &|s, tx| {
+        page(s, tx, "completed", true)
+    });
+}
+
+/// The header is drawn once and does not notice that another conversation is open, so the page of
+/// that one asks for what stands beside it: figures, saved messages and recent cards.
+#[test]
+fn an_opened_conversation_asks_once_for_what_stands_beside_it() {
+    let mut rt = rune::Runtime::new(
+        State {
+            bots: ["alpha", "beta"]
+                .map(|id| json!({"id": id, "name": id}))
+                .into(),
+            selected: Some("alpha".into()),
+            chat_side: true,
+            settled: true,
+            ..State::default()
+        },
+        crate::view::view,
+        (1280., 860.),
+        rune::Env::new(false, 1.),
+    );
+    // A restored conversation is drawn before the app is ready.
+    for _ in 0..3 {
+        rt.settle_all();
+        rt.frame(0.0);
+    }
+    assert!(rt.presented("chat-header").is_some());
+    let mut step = |bot: &str, status: &str, asked: &[&str]| {
+        rt.update(|s, tx| {
+            s.ready = true;
+            s.backend_session = Some(7);
+            s.select_bot(bot.into());
+            s.actions.clear();
+            let body = json!({
+                "bot": {"id": bot},
+                "entries": [
+                    {"id": 10, "kind": "user_message", "task_id": "t1", "payload": {"content": "Q"}}
+                ],
+                "tasks": [{"id": "t1", "status": status}],
+            });
+            apply_fixture_chat(s, s.chat_view, bot.into(), None, body, tx);
+        });
+        for _ in 0..3 {
+            rt.settle_all();
+            rt.frame(0.0);
+        }
+        assert_eq!(asked_beside_the_chat(&rt.state), asked, "{bot} {status}");
+    };
+    let alpha = ["alpha/bookmarks", "alpha/dev-context", "alpha/recent-cards"];
+    step("alpha", "completed", &alpha);
+    step(
+        "beta",
+        "running",
+        &["beta/bookmarks", "beta/dev-context", "beta/recent-cards"],
+    );
+    step(
+        "beta",
+        "completed",
+        &["beta/dev-context", "beta/recent-cards"],
+    );
+    step("beta", "completed", &[]);
+    step("alpha", "completed", &alpha[1..]);
+
+    // A window closed to the Dock or tray keeps none of it.
+    crate::view::connector_widget::trim_for_background(&mut rt.state);
+    rt.state.actions.clear();
+    let mut rt = rune::Runtime::new(
+        rt.state,
+        crate::view::view,
+        (1280., 860.),
+        rune::Env::new(false, 1.),
+    );
+    for _ in 0..3 {
+        rt.settle_all();
+        rt.frame(0.0);
+    }
+    assert_eq!(asked_beside_the_chat(&rt.state), alpha, "reopened");
+}
+
+/// A connection answers with the chat's page and the Bot list in either order. Only both say what
+/// may be asked for, and it is asked for once.
+#[test]
+fn a_connection_asks_once_for_what_stands_beside_the_chat() {
+    use genmubot_client_core::Preferences;
+
+    let home = tempfile::tempdir().unwrap();
+    let scope = pref_scope("account-a", "primary-a");
+    let mut value = Preferences::load(Some(home.path()))
+        .unwrap()
+        .navigation(&scope);
+    value["selected"] = json!("alpha");
+    value["chatSide"] = json!({"open": true, "tab": "Overview", "size": [0.0, 0.0, 0.0]});
+    let bots = || vec![json!({"id": "alpha", "name": "Alpha"})];
+    for (restored, page_first) in [(false, false), (false, true), (true, false), (true, true)] {
+        let (mut state, receive, events) = connected();
+        if restored {
+            state.bots = bots();
+            state.replace_messages(vec![json!({"id": "10", "role": "user", "text": "Q"})]);
+            state.snapshot_preview = true;
+            state.snapshot_scope = Some(scope.clone());
+        }
+        let mut rt = runtime(state, (1280.0, 860.0));
+        for session in [1, 2] {
+            send_reconnect(&events, session, "account-a", "primary-a", value.clone());
+            rt_poll(&mut rt);
+            let view = rt.state.chat_view;
+            let steps: [&dyn Fn(); 2] = [
+                &|| {
+                    send_ready(&events, "connected");
+                    events.send(snap_ev(json!({}), bots(), vec![])).unwrap();
+                },
+                &|| {
+                    let page = json!({
+                        "bot": {"id": "alpha"},
+                        "entries": [
+                            {"id": 10, "kind": "user_message", "task_id": "t1", "payload": {"content": "Q"}}
+                        ],
+                        "tasks": [{"id": "t1", "status": "completed"}],
+                    });
+                    events
+                        .send(Event::ChatPrepared {
+                            view,
+                            bot: "alpha".into(),
+                            thread: None,
+                            prepared: prepared_fixture(page),
+                        })
+                        .unwrap();
+                },
+            ];
+            let mut asked = Vec::new();
+            for answer in if page_first { [1, 0] } else { [0, 1] } {
+                steps[answer]();
+                for _ in 0..3 {
+                    rt_poll(&mut rt);
+                    settle(&mut rt);
+                }
+                asked.extend(receive.try_iter().filter_map(|command| match command {
+                    Command::Action(Action::Scoped { action, .. }) => match *action {
+                        Action::ReadPanel(path) => path.strip_prefix("/bots/").map(str::to_owned),
+                        _ => None,
+                    },
+                    _ => None,
+                }));
+            }
+            asked.sort_unstable();
+            let once = ["alpha/bookmarks", "alpha/dev-context", "alpha/recent-cards"];
+            assert_eq!(asked, once, "{restored} {page_first} {session}");
+        }
+    }
 }
 
 #[test]

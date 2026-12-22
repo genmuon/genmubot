@@ -17,6 +17,7 @@ const NAVIGATION_KEYS: &[&str] = &[
     "modelHistory",
     "foldedGroups",
     "dockLayouts",
+    "chatSide",
     "shelfPreferences",
     "desktopWidgets",
     "replyCards",
@@ -646,7 +647,7 @@ mod tests {
             .is_err());
         profile.save_snapshot(&scope, &navigation).unwrap();
         assert!(profile.navigation(&scope).get("composerHeight").is_none());
-        assert_eq!(NAVIGATION_KEYS.len(), 15);
+        assert_eq!(NAVIGATION_KEYS.len(), 16);
     }
 
     #[test]

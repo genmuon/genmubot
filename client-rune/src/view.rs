@@ -23,6 +23,7 @@ pub(crate) use changes::{github_ci_read, github_preview_answered};
 pub use popout::file_dialog;
 pub(crate) mod chat_drop;
 mod chat_side;
+pub(crate) use chat_side::remember as remember_chat_side;
 pub mod checkbox;
 pub mod choice_group;
 mod code_block;
@@ -81,7 +82,9 @@ pub(crate) use update::release_lead_end;
 pub(crate) use update::{Release, release_history, startup};
 pub mod widget;
 use conversation::chat;
-pub(crate) use conversation::{CLOSE_THREAD_PANEL, dev_context_path};
+pub(crate) use conversation::{
+    CLOSE_THREAD_PANEL, dev_context_path, sync_dev_context, sync_side_reads,
+};
 use sidebar::{owner_bar, sidebar, tab_bar};
 pub(crate) use timeline::message_search_target;
 
@@ -914,7 +917,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         let mut clear = 0.0_f32;
         let (top, right) = (corner_top(caption_height, zoom), CORNER_RIGHT);
         let room = width - sidebar_width - right - 20.0;
-        // Beside the chat while that leaves the chat 420pt, over its right edge in less.
+        // Beside the chat while that leaves it as wide as the panes on the left do, over its
+        // right edge in less.
         let side_open = !narrow && !collaborating && s.chat_side && s.selected.is_some();
         let side_w = chat_side::width(s);
         if !narrow
@@ -941,16 +945,12 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .min_w(0.0)
                 .min_h(0.0),
         );
+        // The panel has one place in the window, docked or not, so its edge can be pulled across
+        // the limit without being taken away. Docked, the row only keeps its room free.
         if side {
-            body = body.child(
-                col()
-                    .instant_changes()
-                    .h_full()
-                    .min_h(0.0)
-                    .pt(side_top - 10.0)
-                    .child(chat_side::panel(s, &k, side_room)),
-            );
-        } else if side_open {
+            body = body.child(el().instant_changes().w(side_w).a11y_hidden());
+        }
+        if side_open {
             side_over = Some(
                 col()
                     .instant_changes()
@@ -2589,11 +2589,6 @@ fn menu_layer(
             Some(panel.to_owned()),
             "更多操作",
         ),
-        conversation::CONTEXT_MENU => (
-            conversation::context_menu(s, k)?,
-            Some(panel.to_owned()),
-            "压缩上下文",
-        ),
         conversation::ROOM_MODE_MENU => (
             conversation::room_mode_menu(s)?,
             Some(conversation::ROOM_MODE_PILL.to_owned()),
@@ -2749,7 +2744,6 @@ fn menu_layer(
                     | "composer-speed"
                     | bot_details::APPROVAL_MENU
                     | conversation::MORE_MENU
-                    | conversation::CONTEXT_MENU
                     | conversation::ROOM_MODE_MENU
                     | conversation::ROOM_SUMMARIZE_MENU
             );
