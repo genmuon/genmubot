@@ -13,7 +13,6 @@ mod flow;
 pub(crate) struct Ui {
     records: bool,
     flow: bool,
-    compact: bool,
     detail: Option<(String, usize)>,
 }
 
@@ -104,6 +103,17 @@ fn byline(k: &Kit, s: &State, bot: &Value) -> El {
 }
 
 fn control(s: &State, k: &Kit, p: &Value, action: &'static str, index: Option<usize>) -> El {
+    control_with_key(s, k, p, format!("coord-{action}"), action, index)
+}
+
+fn control_with_key(
+    s: &State,
+    k: &Kit,
+    p: &Value,
+    key: String,
+    action: &'static str,
+    index: Option<usize>,
+) -> El {
     let (label, primary) = match action {
         "start" => (tr("确认开工"), true),
         "pause" => (tr("暂停"), false),
@@ -140,7 +150,7 @@ fn control(s: &State, k: &Kit, p: &Value, action: &'static str, index: Option<us
             }
         })
         .build_wrapped(k)
-        .key(format!("coord-{action}"))
+        .key(key)
 }
 
 fn adjust(k: &Kit, proposed: bool) -> El {
@@ -217,14 +227,32 @@ fn detail(k: &Kit, s: &State, p: &Value, i: usize) -> El {
     }
     for field in ["instruction", "summary"] {
         if let Some(body) = task.str_nonempty(field).filter(|b| *b != title(task)) {
+            let is_failure = field == "summary"
+                && matches!(task["status"].as_str(), Some("failed" | "cancelled"));
             card = card.child(theme::hairline(k)).child(
                 text(body)
                     .font(font(k, 14.0, 400.0))
-                    .color(k.c.text_base)
+                    .color(if is_failure {
+                        theme::danger(k)
+                    } else {
+                        k.c.text_base
+                    })
                     .wrap_anywhere()
                     .selectable(true),
             );
         }
+    }
+    if matches!(p["phase"].as_str(), Some("failed" | "running" | "paused"))
+        && matches!(task["status"].as_str(), Some("failed" | "cancelled"))
+    {
+        card = card.child(row().w_full().justify_end().child(control_with_key(
+            s,
+            k,
+            p,
+            "coord-detail-retry".into(),
+            "retry",
+            Some(i),
+        )));
     }
     card
 }
@@ -338,9 +366,33 @@ fn task_card(s: &State, k: &Kit, task: &Value, i: usize, lane: usize) -> El {
         )
         .child(byline(k, s, member(s, &task["bot_id"])));
     if lane == 3 {
-        card.child(caption(k, status(task)).color(theme::danger(k)))
+        let mut card = card.child(caption(k, status(task)).color(theme::danger(k)));
+        if let Some(summary) = task.str_nonempty("summary").filter(|b| *b != title(task)) {
+            card = card.child(
+                text(summary)
+                    .font(font(k, 12.0, 400.0))
+                    .color(k.c.text_muted)
+                    .max_lines(2)
+                    .wrap_anywhere(),
+            );
+        }
+        card
     } else {
-        card.children(active_step(s, task).map(|step| caption(k, step).color(k.c.text_accent)))
+        card.children(
+            active_step(s, task)
+                .map(|step| caption(k, step).color(k.c.text_accent))
+                .or_else(|| {
+                    task.str_nonempty("summary")
+                        .filter(|b| *b != title(task))
+                        .map(|summary| {
+                            text(summary)
+                                .font(font(k, 12.0, 400.0))
+                                .color(k.c.text_muted)
+                                .max_lines(2)
+                                .wrap_anywhere()
+                        })
+                }),
+        )
     }
 }
 
@@ -454,105 +506,6 @@ fn board(s: &State, k: &Kit, p: &Value, width: f32) -> El {
     }))
 }
 
-fn preview(s: &State, k: &Kit, plan: &Value, width: f32, count: &str) -> El {
-    let tasks = plan.list("tasks");
-    let mut owners = vec![&plan["commander"]];
-    for task in tasks {
-        if !owners.contains(&&task["bot_id"]) {
-            owners.push(&task["bot_id"]);
-        }
-    }
-    let cell = (((width + 8.0) / owners.len() as f32) - 8.0)
-        .floor()
-        .max(148.0);
-    row()
-        .key("coord-previews")
-        .gap(8.0)
-        .w_full()
-        .scroll_x()
-        .py(3.0)
-        .children(owners.into_iter().enumerate().map(|(j, id)| {
-            let bot = member(s, id);
-            let active = tasks
-                .iter()
-                .enumerate()
-                .filter(|(_, t)| t["bot_id"] == *id)
-                .max_by_key(|(i, t)| match t["status"].as_str() {
-                    Some("failed" | "cancelled") => (4, *i),
-                    Some("running") => (3, *i),
-                    Some("completed") => (2, *i),
-                    _ => (1, usize::MAX - i),
-                });
-            let (heading, body, ink) = if let Some((i, t)) = active {
-                let lane = lane(tasks, i);
-                let summary = t
-                    .str_nonempty("summary")
-                    .or_else(|| active_step(s, t))
-                    .or_else(|| t.str_nonempty("instruction"))
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| {
-                        if lane == 2 {
-                            tr(LANES[lane])
-                        } else {
-                            status(t)
-                        }
-                    });
-                (
-                    title(t),
-                    summary,
-                    if lane == 1 {
-                        k.c.text_accent
-                    } else {
-                        tone(k, lane)
-                    },
-                )
-            } else {
-                (title(plan), count.to_owned(), k.c.text_accent)
-            };
-            let index = active.map(|(i, _)| i);
-            let mut card = action_card(k)
-                .key(format!("coord-preview-{j}"))
-                .w(cell)
-                .min_w(cell)
-                .min_h(120.0)
-                .label(bot_name(bot))
-                .on_press(move |s: &mut State| {
-                    if let Some(i) = index {
-                        inspect(s, i)
-                    } else {
-                        s.collaboration_ui.flow = true
-                    }
-                })
-                .px(9.0)
-                .py(8.0)
-                .gap(6.0)
-                .child(byline(k, s, bot))
-                .child(
-                    col()
-                        .w_full()
-                        .grow(1.0)
-                        .radius(radius::SM)
-                        .px(7.0)
-                        .py(5.0)
-                        .fill(theme::well_fill(k))
-                        .child(caption(k, heading).color(k.c.text_base))
-                        .child(
-                            text(body)
-                                .font(font(k, 12.0, 400.0))
-                                .color(ink)
-                                .max_lines(2)
-                                .wrap_anywhere(),
-                        ),
-                );
-            if bot.is_object()
-                && let Some((_, name)) = panels::reply_model(s, bot, None)
-            {
-                card = card.child(caption(k, name));
-            }
-            card
-        }))
-}
-
 fn updates(s: &State, k: &Kit, p: &Value) -> El {
     let commander = member(s, &p["commander"]);
     let line = s.messages.iter().rev().find_map(|m| {
@@ -608,18 +561,17 @@ fn header(s: &State, k: &Kit, p: &Value, width: f32, count: &str, ratio: f32) ->
             .child(adjust(k, false))
             .child(control(s, k, p, "approve", None)),
         "failed" => {
-            let index = selected(s, p)
-                .filter(|&i| {
-                    matches!(
-                        p["tasks"][i]["status"].as_str(),
-                        Some("failed" | "cancelled")
-                    )
+            let failed_indices: Vec<usize> = p
+                .list("tasks")
+                .iter()
+                .enumerate()
+                .filter_map(|(i, t)| {
+                    matches!(t["status"].as_str(), Some("failed" | "cancelled")).then_some(i)
                 })
-                .or_else(|| {
-                    p.list("tasks")
-                        .iter()
-                        .position(|t| matches!(t["status"].as_str(), Some("failed" | "cancelled")))
-                });
+                .collect();
+            let index = selected(s, p)
+                .filter(|i| failed_indices.contains(i))
+                .or_else(|| (failed_indices.len() == 1).then(|| failed_indices[0]));
             tools
                 .child(adjust(k, false))
                 .child(control(s, k, p, "retry", index))
@@ -721,23 +673,6 @@ pub(super) fn content(
         ));
     } else {
         body = body.child(board(s, k, p, width));
-        let open = !s.collaboration_ui.compact;
-        let tray = list_row::pressable(k, false)
-            .key("coord-tray")
-            .h(28.0)
-            .label(tr("工作画面"))
-            .child(
-                text(tr("工作画面"))
-                    .font(font(k, 13.0, 600.0))
-                    .color(k.c.text_base),
-            )
-            .child(disclosure_chevron(k, open))
-            .on_press(|s: &mut State| s.collaboration_ui.compact = !s.collaboration_ui.compact);
-        let tray = col()
-            .gap(2.0)
-            .child(tray)
-            .children(open.then(|| preview(s, k, p, width, &count)));
-        body = body.child(tray);
     }
     if height < 570.0 {
         body = body.scroll(ScrollSpec::default());

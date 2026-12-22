@@ -659,16 +659,34 @@ fn overview(s: &State, k: &Kit, bot: Option<&Value>) -> El {
     let mut has_sections = false;
     // A group's settings are its own card, and whoever only chats with a team Bot has none.
     let settings = bot.filter(|bot| super::bot_details::has_side_settings(bot));
-    if let Some(members) = bot.and_then(|b| b["members"].as_array()) {
-        let mut avatars = row().w_full().px(6.).gap(5.).flex_wrap();
+    if let Some((room_id, members)) =
+        bot.and_then(|b| Some((b["id"].as_str()?.to_owned(), b["members"].as_array()?)))
+    {
+        let mut avatars = super::list_row::pressable(k, false)
+            .key("chat-side-members")
+            .label(tr("成员和名称"))
+            .min_h(36.0)
+            .gap(5.0)
+            .disabled(s.busy || !s.ready)
+            .on_press(move |s: &mut State| {
+                if s.ready && !s.busy {
+                    super::room::open(s, Some(&room_id));
+                }
+            });
+        let mut icons_row = row().gap(5.0).flex_wrap().grow(1.0).min_w(0.0).center_y();
         for id in members {
             if let Some(member) = s.bots.iter().find(|b| b["id"] == *id) {
-                avatars = avatars.child(
-                    crate::art::avatar(s, member, 28., k.dark)
+                icons_row = icons_row.child(
+                    crate::art::avatar(s, member, 26., k.dark)
                         .help(member["name"].as_str().unwrap_or("Bot").to_owned()),
                 );
             }
         }
+        avatars = avatars.child(icons_row).child(
+            rune::icon(&icons::CHEVRON_RIGHT, 14.0)
+                .color(k.c.text_muted)
+                .a11y_hidden(),
+        );
         body = body.child(avatars);
     } else if settings.is_none()
         && let Some(picker) = bot.and_then(|b| super::conversation::thread_picker(s, k, b))

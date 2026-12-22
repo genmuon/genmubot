@@ -173,7 +173,7 @@ fn navigation_header(
         .items_center()
         .gap(6.0)
         .pb(8.0);
-    if narrow || bot.is_some_and(|b| b["room_mode"] == super::room::COMMANDER) {
+    if narrow {
         // Keep a readable title beside Back. A wider phone or narrow desktop
         // can still fit the room's speaking mode instead of its icon.
         let spare = (settings_width / crate::theme::zoom(s) - 200.0).max(0.0);
@@ -268,17 +268,43 @@ fn chat_tools(
             .help(format!("{label} · {context} · {title}")),
         );
     }
-    if collaborating
+    if room
         && !narrow
-        && let Some(room) = bot
+        && let Some(room_bot) = bot
     {
-        keys.extend(room.list("members").iter().filter_map(|id| {
+        let room_id = bot_id.to_owned();
+        let show_title = collaborating || spare >= 460.0;
+        let mut chip = capsule_chip(
+            k,
+            "room-members-btn",
+            Some(format!("{name} · {}", tr("成员和名称"))),
+        )
+        .gap(5.0)
+        .help(format!("{name} · {}", tr("成员和名称")))
+        .disabled(s.busy || !s.ready);
+        if s.busy || !s.ready {
+            chip = chip
+                .focusable(false)
+                .hover(Color::TRANSPARENT)
+                .press(Color::TRANSPARENT);
+        } else {
+            chip = chip.on_press(move |s: &mut State| super::room::open(s, Some(&room_id)));
+        }
+        chip = chip.children(room_bot.list("members").iter().filter_map(|id| {
             let member = s.bots.iter().find(|b| b["id"] == *id)?;
-            Some(
-                crate::art::avatar(s, member, 24., k.dark)
-                    .help(member["name"].as_str().unwrap_or("Bot").to_owned()),
-            )
+            Some(crate::art::avatar(s, member, 20., k.dark))
         }));
+        if show_title {
+            chip = chip.child(
+                text(name)
+                    .font(font(k, 12.0, 500.0))
+                    .color(k.c.text_base)
+                    .max_lines(1)
+                    .max_w(140.0)
+                    .truncate(),
+            );
+        }
+        keys.push(chip);
     }
     if more_menu_flags(s, bot, narrow).any() {
         s.motion.mark_mounted_anchor(MORE_MENU);
@@ -308,17 +334,57 @@ fn chat_tools(
         )
     };
     let tools = toolbar(pills, keys, k);
-    if !narrow && !collaborating {
+    if !narrow {
         return tools;
     }
-    let caption = if collaborating && !narrow {
-        format!("{}  ›  {name}", tr("协作"))
-    } else if collaborating {
+    let caption = if room || title == name {
         name.to_owned()
-    } else if title == name {
-        title.clone()
     } else {
         format!("{name} · {title}")
+    };
+    let heading_el = if room {
+        let room_id = bot_id.to_owned();
+        row()
+            .key("chat-heading-btn")
+            .role("button")
+            .label(format!("{caption} · {}", tr("成员和名称")))
+            .help(format!("{caption} · {}", tr("成员和名称")))
+            .focusable(s.ready && !s.busy)
+            .focus_halo(k, crate::theme::radius::SM)
+            .radius(crate::theme::radius::SM)
+            .px(4.0)
+            .min_h(28.0)
+            .center_y()
+            .min_w(0.0)
+            .grow(1.0)
+            .hover(if s.ready && !s.busy {
+                crate::theme::hover_fill(k)
+            } else {
+                Color::TRANSPARENT
+            })
+            .on_press(move |s: &mut State| {
+                if s.ready && !s.busy {
+                    super::room::open(s, Some(&room_id));
+                }
+            })
+            .child(
+                text(caption)
+                    .key("chat-heading")
+                    .font(font(k, 14.0, 600.0))
+                    .color(k.c.text_base)
+                    .min_w(0.0)
+                    .truncate(),
+            )
+    } else {
+        text(caption)
+            .key("chat-heading")
+            .role("heading")
+            .help(format!("{title} · {context}"))
+            .font(font(k, 14.0, 600.0))
+            .color(k.c.text_base)
+            .min_w(0.0)
+            .grow(1.0)
+            .truncate()
     };
     let controls = row()
         .key("chat-navigation")
@@ -326,37 +392,25 @@ fn chat_tools(
         .min_h(36.0)
         .gap(4.0)
         .center_y()
-        .px(if narrow { 0. } else { 20. })
-        .children(narrow.then(|| {
-            round_icon_button(
-                "back-bots",
-                tr(if room {
-                    "返回群聊列表"
-                } else {
-                    "返回 Bot 列表"
-                }),
-                &icons::ARROW_LEFT,
-                36.0,
-                k,
-                move |s| {
-                    s.deselect_bot();
-                    if room {
-                        island_dock::show(s, island_dock::COLLAB);
-                    }
-                },
-            )
-        }))
-        .child(
-            text(caption)
-                .key("chat-heading")
-                .role("heading")
-                .help(format!("{title} · {context}"))
-                .font(font(k, 14.0, 600.0))
-                .color(k.c.text_base)
-                .min_w(0.0)
-                .grow(1.0)
-                .truncate(),
-        )
+        .px(0.)
+        .child(round_icon_button(
+            "back-bots",
+            tr(if room {
+                "返回群聊列表"
+            } else {
+                "返回 Bot 列表"
+            }),
+            &icons::ARROW_LEFT,
+            36.0,
+            k,
+            move |s| {
+                s.deselect_bot();
+                if room {
+                    island_dock::show(s, island_dock::COLLAB);
+                }
+            },
+        ))
+        .child(heading_el)
         .children(tools);
     Some(controls)
 }
@@ -797,11 +851,7 @@ pub(super) fn chat(
                 ),
         );
     }
-    let (bookmarks, previews) = if collaborating {
-        (None, None)
-    } else {
-        island_dock::glance::in_chat(s, k, height - bottom)
-    };
+    let (bookmarks, previews) = island_dock::glance::in_chat(s, k, height - bottom);
     surface = surface.child(
         col()
             .key("chat-stage")
