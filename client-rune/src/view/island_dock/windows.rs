@@ -2238,6 +2238,47 @@ mod tests {
         }
     }
 
+    fn painted_face(w: &rune::Runtime<State>, key: &str) -> Option<(f32, f32, [f32; 4])> {
+        let [x, y, width, height] = w
+            .presented(key)
+            .unwrap_or_else(|| panic!("missing {key}"))
+            .0;
+        w.instances
+            .iter()
+            .find(|i| {
+                i.params[1] != rune::render::KIND_GLYPH
+                    && i.rect
+                        .iter()
+                        .zip([x, y, width, height])
+                        .all(|(a, b)| (a - b).abs() < 0.5)
+            })
+            .map(|face| (width, height, face.radii))
+    }
+
+    #[test]
+    fn bot_minimize_stays_painted_when_leaving_the_sidebar_and_after_restore() {
+        let mut rt = runtime();
+        let check = |rt: &mut rune::Runtime<State>, x, y| {
+            rt.pointer_move(x, y);
+            rt.frame(0.);
+            rt.settle_all();
+            rt.frame(0.);
+            let face = painted_face(rt, "sidebar-minimize").expect("visible minimize");
+            assert_eq!(Some(face), painted_face(rt, "new-bot"));
+            // A restored pane can move to the next column. Its controls stay together.
+            let [add, top, width, _] = rt.presented("new-bot").unwrap().0;
+            let [left, y, ..] = rt.presented("sidebar-minimize").unwrap().0;
+            assert_eq!((left, y), (add + width + 2., top));
+        };
+        check(&mut rt, 900., 350.);
+        check(&mut rt, 60., 60.);
+        check(&mut rt, 900., 350.);
+        press(&mut rt, "sidebar-minimize");
+        assert!(rt.find("sidebar-minimize").is_none());
+        press(&mut rt, "sidebar-restore");
+        check(&mut rt, 900., 350.);
+    }
+
     #[test]
     fn detached_header_actions_match_their_siblings_in_size_and_corner_radius() {
         use crate::{fixtures, view::space};
@@ -2297,33 +2338,15 @@ mod tests {
                 w.frame(0.);
                 w.settle_all();
                 w.frame(0.);
-                let painted_face = |w: &rune::Runtime<State>, key: &str| {
-                    let [x, y, width, height] = w
-                        .presented(key)
-                        .unwrap_or_else(|| panic!("missing {key}"))
-                        .0;
-                    w.instances
-                        .iter()
-                        .find(|i| {
-                            i.params[1] != rune::render::KIND_GLYPH
-                                && i.rect
-                                    .iter()
-                                    .zip([x, y, width, height])
-                                    .all(|(a, b)| (a - b).abs() < 0.5)
-                        })
-                        .map(|face| (width, height, face.radii))
-                };
                 let more = format!("island-more-{id}");
                 let expected = (28., 28., [crate::theme::radius::MD; 4]);
                 assert!(w.find(&format!("island-dock-{id}")).is_none());
                 assert!(w.find(&format!("island-chrome-{id}")).is_some());
-                // At rest, primary creation/search actions stay painted while window chrome is hidden.
                 for &primary in primaries {
                     assert_eq!(painted_face(w, primary), Some(expected), "{id} {primary}");
                 }
-                for chrome in [more.as_str(), minimize] {
-                    assert_eq!(painted_face(w, chrome), None, "{id} {chrome} at rest");
-                }
+                assert_eq!(painted_face(w, minimize), Some(expected), "{id} at rest");
+                assert_eq!(painted_face(w, &more), None, "{id} menu at rest");
                 w.pointer_move(60., 60.);
                 w.frame(0.);
                 w.settle_all();
@@ -2954,6 +2977,8 @@ mod tests {
         .unwrap();
         rt.frame(0.0);
         assert!(rt.find("bot-add-new").is_none());
+        assert!(!popout::has_sheet(&rt.state));
+        assert!(rt.find("settings-modal").is_none());
         rt.state.panel = None;
         rt.with_window(&key, |w| press(w, "sidebar-search"))
             .unwrap();

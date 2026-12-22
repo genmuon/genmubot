@@ -37,8 +37,11 @@ fn state() -> State {
 #[test]
 fn memory_skills_are_read_and_imported_only_for_the_bot_being_edited() {
     use crate::view::market::sheet;
-    for width in [390., 850.] {
+    for (width, team) in [(390., false), (850., false), (390., true), (850., true)] {
         let mut s = state();
+        if team {
+            s.bots[0]["team"] = json!({"role":"admin"});
+        }
         select_tab(&mut s, Tab::Memory);
         let path = sheet::bot_skills_path("bot");
         assert!(
@@ -59,6 +62,11 @@ fn memory_skills_are_read_and_imported_only_for_the_bot_being_edited() {
         rt.frame(0.);
         assert!(rt.find("skill-open-bots/bot/skills/email.md").is_some());
         assert!(rt.find("skill-open-bots/other/skills/email.md").is_none());
+        assert!(rt.find("skill-toggle-bots/bot/skills/email.md").is_some());
+        assert_eq!(
+            rt.find("skill-share-bots/bot/skills/email.md").is_some(),
+            !team
+        );
         let url = "https://github.com/example/example/blob/main/SKILL.md";
         rt.update(|s, _| {
             s.edits

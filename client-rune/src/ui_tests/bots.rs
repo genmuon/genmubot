@@ -208,6 +208,26 @@ fn a_team_bot_checks_development_on_demand_and_hides_a_report_for_the_old_node()
 }
 
 #[test]
+fn bot_add_opens_only_a_menu_until_a_creation_action_is_chosen() {
+    for size in [(1180., 800.), (390., 844.)] {
+        let mut s = state();
+        s.selected = None;
+        let mut rt = runtime(s, size);
+        rt.tap_key("new-bot");
+        rt.shown(&["bot-add-new", "bot-add-room"]);
+        rt.hidden(&["settings-modal", "modal-shade", "settings-sheet"]);
+        assert!(!super::popout::has_sheet(&rt.state));
+
+        key_press(&mut rt, Key::Escape);
+        assert_eq!(rt.panel(), None);
+        rt.clicks(&["new-bot", "bot-add-new"]);
+        assert_eq!(rt.panel(), Some("new-bot"));
+        rt.shown(&["field-new-bot-name", "new-bot-cancel"]);
+        assert!(rt.no("bot-add-new"));
+    }
+}
+
+#[test]
 fn a_bot_s_settings_open_beside_its_chat_and_as_a_sheet_on_a_phone() {
     let mut rt = runtime(state(), (1180.0, 800.0));
     rt.tap_key("chat-side-toggle");
