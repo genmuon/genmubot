@@ -1530,7 +1530,7 @@ pub(super) fn optimistic_user_row(s: &State, m: &Value, k: &Kit) -> El {
 fn memory_receipt_pills(m: &Value, index: usize, bot: Option<&Value>, k: &Kit) -> Option<El> {
     let receipt = m.get("memory_receipt").filter(|v| v.is_object())?;
     // Use the same resolved speaker as the message header. A room is never a file owner.
-    let bot = bot.filter(|bot| super::bot_details::has_side_settings(bot))?;
+    let bot = bot.filter(|bot| super::bot_details::can_manage_chat(bot))?;
     let memory_updated = receipt["memory_updated"] == true;
     let shared_updated = receipt["shared_updated"] == true;
     let skills: Vec<&str> = receipt
@@ -3229,47 +3229,74 @@ fn secret_card(
         body.push(super::notice::danger(k, tr("此对话无权填写密钥。")));
         return;
     };
-    let key = format!("secret-{id}-{hash}");
-    let can_submit = s.ready && !s.busy && !s.edit(&key).text.trim().is_empty();
+    let inputs = std::rc::Rc::new(State::secret_inputs(action));
+    let complete = |s: &State, inputs: &[(String, String)]| {
+        !inputs.is_empty()
+            && inputs.iter().all(|(key, _)| {
+                s.edits
+                    .get(key)
+                    .is_some_and(|edit| !edit.text.trim().is_empty())
+            })
+    };
+    let can_submit = s.ready && !s.busy && complete(s, &inputs);
     let chat_view = s.chat_view;
-    let (submit_key, submit_id, submit_hash, submit_bot) =
-        (key.clone(), id.clone(), hash.clone(), bot.clone());
+    let (submit_inputs, submit_id, submit_hash, submit_bot) =
+        (inputs.clone(), id.clone(), hash.clone(), bot.clone());
     let submit = move |s: &mut State| {
         if !s.ready
             || s.busy
             || s.chat_view != chat_view
             || s.selected.as_deref() != Some(submit_bot.as_str())
             || chat_destination(s, &submit_bot) != Some(destination)
+            || !complete(s, &submit_inputs)
         {
             return;
         }
         // Keep the masked value while this exact question is pending. This allows a
         // manual retry after failure. Navigation or a changed reply clears it.
-        if let Some(edit) = s
-            .edits
-            .get(&submit_key)
-            .filter(|edit| !edit.text.trim().is_empty())
-        {
-            s.dispatch(Action::Answer {
-                id: submit_id.clone(),
-                payload_hash: submit_hash.clone(),
-                answer: "secret".into(),
-                secret: Some(edit.text.clone()),
-                skip: false,
-                bot: Some(submit_bot.clone()),
-            });
-        }
+        let (first, name) = &submit_inputs[0];
+        let secret = if name.is_empty() {
+            s.edits[first].text.clone()
+        } else {
+            let mut bytes = Vec::new();
+            let fields = submit_inputs
+                .iter()
+                .map(|(key, name)| (name, &s.edits[key].text));
+            serde::Serializer::collect_map(&mut serde_json::Serializer::new(&mut bytes), fields)
+                .expect("string fields serialize to JSON");
+            String::from_utf8(bytes).expect("JSON is UTF-8")
+        };
+        s.dispatch(Action::Answer {
+            id: submit_id.clone(),
+            payload_hash: submit_hash.clone(),
+            answer: "secret".into(),
+            secret: Some(secret),
+            skip: false,
+            bot: Some(submit_bot.clone()),
+        });
     };
-    let submit_input = submit.clone();
-    body.push(key_input(
-        s,
-        k,
-        &key,
-        question,
-        &fallback,
-        !s.ready || s.busy,
-        move |s, _| submit_input(s),
-    ));
+    for (key, name) in inputs.iter() {
+        let submit_input = submit.clone();
+        let (label, placeholder) = if name.is_empty() {
+            (question, fallback.as_str())
+        } else {
+            (name.as_str(), "")
+        };
+        let input = key_input(
+            s,
+            k,
+            key,
+            label,
+            placeholder,
+            !s.ready || s.busy,
+            move |s, _| submit_input(s),
+        );
+        body.push(if name.is_empty() {
+            input
+        } else {
+            super::field::field(k, name, false, input)
+        });
+    }
     let skip_id = id.clone();
     footer.push(ghost_off(
         format!("secret-skip-{id}"),
@@ -3285,7 +3312,9 @@ fn secret_card(
             {
                 return;
             }
-            s.edits.remove(&key);
+            for (key, _) in inputs.iter() {
+                s.edits.remove(key);
+            }
             s.dispatch(Action::Answer {
                 id: skip_id.clone(),
                 payload_hash: hash.clone(),

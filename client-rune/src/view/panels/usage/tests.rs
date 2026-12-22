@@ -1,254 +1,51 @@
 use super::*;
+use chrono::Local;
 use rune::{Env, Runtime};
 use serde_json::json;
 
 #[test]
-fn usage_groups_long_calendar_ranges_from_today_and_keeps_provider_order() {
-    let today = NaiveDate::from_ymd_opt(2026, 11, 6).unwrap();
-    let (rows, weekly) = columns(
-        &json!({"days": 0, "priced": true, "daily": [
-            {"day": "2026-08-31", "provider": "codex", "tokens": 12345, "cost": 2.0},
-            {"day": "2026-11-03", "provider": "claude", "tokens": 8, "cost": 1.25},
-            {"day": "2026-11-06", "provider": "codex", "tokens": 9, "cost": null},
-            {"day": "2026-11-06", "provider": "codex", "tokens": 3, "cost": 3.0},
-            {"day": "2026-11-07", "provider": "codex", "tokens": 3, "cost": 99.0}
-        ]}),
-        today,
-    );
-    assert!(weekly);
-    assert_eq!(rows.first().unwrap().values, [2.0, 0.0, 0.0, 0.0, 0.0]);
-    assert_eq!(rows.last().unwrap().title, "10/31 – 11/6");
-    assert_eq!(rows.last().unwrap().values, [3.0, 1.25, 0.0, 0.0, 0.0]);
-    assert_eq!(ceiling(4.25), 6.0);
-
-    let (rows, weekly) = columns(
-        &json!({"days": 7, "priced": false, "daily": [
-            {"day": "2026-11-06", "provider": "claude", "tokens": 800, "cost": 88.0}
-        ]}),
-        today,
-    );
-    assert!(!weekly);
-    assert_eq!(rows.len(), 7);
-    assert_eq!(rows[0].title, "10/31");
-    assert_eq!(rows[6].values, [0.0, 800.0, 0.0, 0.0, 0.0]);
-}
-
-#[test]
-fn the_daily_breakdown_keeps_days_apart_in_long_ranges() {
-    let today = NaiveDate::from_ymd_opt(2026, 11, 6).unwrap();
-    let mut report = json!({"days": 0, "daily": [
-        {"day": "2025-08-31", "provider": "codex", "tokens": 100, "cost": 2.0},
-        {"day": "2026-11-02", "provider": "codex", "tokens": 0, "cost": 0.0},
-        {"day": "2026-11-03", "provider": "claude", "tokens": 31, "cost": 1.25},
-        {"day": "2026-11-03", "provider": "codex", "tokens": 30, "cost": 0.25},
-        {"day": "2026-11-04", "provider": "codex", "tokens": 40, "cost": 0.5},
-        {"day": "2026-11-04", "provider": "claude", "tokens": 41, "cost": null},
-        {"day": "2026-11-05", "provider": "claude", "tokens": 51, "cost": null},
-        {"day": "2026-11-05", "provider": "codex", "tokens": 50, "cost": 0.0},
-        {"day": "2026-11-06", "provider": "codex", "tokens": 60, "cost": null},
-        {"day": "2026-11-07", "provider": "codex", "tokens": 70, "cost": 99.0}
-    ]});
-    let days = daily(&report, true, today);
-    assert_eq!(
-        days,
-        [
-            (
-                "11/6".to_owned(),
-                [None, Some(0.0), Some(0.0), Some(0.0), Some(0.0)],
-                None
-            ),
-            (
-                "11/5".to_owned(),
-                [Some(0.0), None, Some(0.0), Some(0.0), Some(0.0)],
-                Some(0.0)
-            ),
-            (
-                "11/4".to_owned(),
-                [Some(0.5), None, Some(0.0), Some(0.0), Some(0.0)],
-                Some(0.5)
-            ),
-            (
-                "11/3".to_owned(),
-                [Some(0.25), Some(1.25), Some(0.0), Some(0.0), Some(0.0)],
-                Some(1.5)
-            ),
-            (
-                "11/2".to_owned(),
-                [Some(0.0), Some(0.0), Some(0.0), Some(0.0), Some(0.0)],
-                Some(0.0)
-            ),
-            (
-                "2025/8/31".to_owned(),
-                [Some(2.0), Some(0.0), Some(0.0), Some(0.0), Some(0.0)],
-                Some(2.0)
-            ),
-        ]
-    );
-    report["days"] = json!(7);
-    assert_eq!(daily(&report, true, today), days[..5]);
-    assert_eq!(
-        daily(&report, false, today),
-        [
-            (
-                "11/6".to_owned(),
-                [Some(60.0), Some(0.0), Some(0.0), Some(0.0), Some(0.0)],
-                Some(60.0)
-            ),
-            (
-                "11/5".to_owned(),
-                [Some(50.0), Some(51.0), Some(0.0), Some(0.0), Some(0.0)],
-                Some(101.0)
-            ),
-            (
-                "11/4".to_owned(),
-                [Some(40.0), Some(41.0), Some(0.0), Some(0.0), Some(0.0)],
-                Some(81.0)
-            ),
-            (
-                "11/3".to_owned(),
-                [Some(30.0), Some(31.0), Some(0.0), Some(0.0), Some(0.0)],
-                Some(61.0)
-            ),
-        ]
-    );
-}
-
-#[test]
-fn opencode_joins_the_chart_and_table_once_it_has_records() {
-    let today = NaiveDate::from_ymd_opt(2026, 11, 6).unwrap();
-    let report = json!({"days": 7, "priced": true, "daily": [
-        {"day": "2026-11-06", "provider": "opencode", "tokens": 9, "cost": null},
-        {"day": "2026-11-06", "provider": "codex", "tokens": 3, "cost": 1.0}
-    ]});
-    assert_eq!(shown(&report), [0, 1, 2]);
-    assert_eq!(shown(&json!({"daily": []})), [0, 1]);
-    assert_eq!(
-        daily(&report, true, today),
-        [(
-            "11/6".to_owned(),
-            [Some(1.0), Some(0.0), None, Some(0.0), Some(0.0)],
-            Some(1.0)
-        )]
-    );
-    assert_eq!(
-        columns(&report, today).0[6].values,
-        [1.0, 0.0, 0.0, 0.0, 0.0]
-    );
-}
-
-#[test]
-fn gemini_priced_usage_stays_in_cost_mode_without_forcing_token_fallback() {
-    let today = Local::now().date_naive();
-    let day = today.to_string();
-    let mut state = State {
-        fixture: true,
-        ready: true,
-        ..State::default()
-    };
-    state.usage.report = json!({
-        "days": 7,
-        "priced": true,
-        "totals": {"requests": 3, "runs": 2, "tokens": 4200, "cost": 1.85},
-        "daily": [
-            {"day": day, "provider": "gemini", "tokens": 4200, "cost": 1.85}
-        ],
-        "models": [
-            {"provider": "gemini", "model": "gemini-2.5-pro", "requests": 3, "runs": 2, "tokens": 4200, "cost": 1.85}
-        ]
-    });
-    assert!(chart_is_priced(&state.usage.report));
-    assert!(effective_priced(UsageUnit::Auto, &state.usage.report));
-    assert_eq!(shown(&state.usage.report), [0, 1, 4]);
-    assert_eq!(
-        columns(&state.usage.report, today).0[6].values,
-        [0.0, 0.0, 0.0, 0.0, 1.85]
-    );
-    assert_eq!(
-        daily(&state.usage.report, true, today),
-        [(
-            format!("{}/{}", today.month(), today.day()),
-            [Some(0.0), Some(0.0), Some(0.0), Some(0.0), Some(1.85)],
-            Some(1.85)
-        )]
-    );
-
-    let mut rt = Runtime::new(
-        state,
-        |s, _| {
-            let k = crate::theme::kit(false);
-            col()
-                .w_full()
-                .children(ranges(s, &k, 680.0))
-                .child(panel(s, &k, 680.0))
-        },
-        (720.0, 900.0),
-        Env::new(false, 1.0),
-    );
-    rt.frame(0.0);
-    assert!(rt.find("usage-provider-gemini").is_some());
-    let gemini_texts: Vec<String> = rt
-        .elements()
-        .into_iter()
-        .filter(|e| !e.exiting && e.path.contains("/usage-provider-gemini/"))
-        .filter_map(|e| e.text)
-        .collect();
-    assert!(
-        gemini_texts.iter().any(|t| t == "Gemini"),
-        "{gemini_texts:?}"
-    );
-    assert!(
-        gemini_texts.iter().any(|t| t == "$1.85"),
-        "{gemini_texts:?}"
-    );
-    assert!(
-        !gemini_texts.iter().any(|t| t.contains("Token")),
-        "{gemini_texts:?}"
-    );
-}
-
-#[test]
-fn provider_overview_distinguishes_unknown_cost_from_zero() {
+fn a_single_api_vendor_is_counted_once_and_unknown_subscription_prices_stay_unknown() {
     let mut state = State::default();
     state.usage.report = json!({
-        "priced": true,
-        "totals": {"cost": 2.0, "requests": 3, "tokens": 400},
-        "models": [
-            {"provider": "codex", "model": "priced", "cost": 2.0, "requests": 1, "tokens": 100},
-            {"provider": "claude", "model": "unknown", "cost": null, "requests": 2, "tokens": 300}
+        "days":7, "priced":true,
+        "totals":{"cost":1.85,"requests":3,"tokens":400},
+        "api":{"cost":1.85,"requests":1,"tokens":100},
+        "vendors":[{"vendor":"google","name":"Google","cost":1.85,"tokens":100}],
+        "daily":[{"provider":"gemini","cost":1.85,"tokens":100}],
+        "models":[
+            {"provider":"gemini","api":true,"cost":1.85,"tokens":100},
+            {"provider":"claude","api":false,"cost":null,"tokens":300}
         ]
     });
+    assert!(effective_priced(UsageUnit::Auto, &state.usage.report));
     let mut rt = Runtime::new(
         state,
-        |state, _| {
-            overview(
-                state,
-                true,
-                &Currency::new(state),
-                &crate::theme::kit(false),
-                400.0,
-            )
-        },
-        (400.0, 300.0),
+        |s, _| records(s, &crate::theme::kit(false), 400.0),
+        (400.0, 500.0),
         Env::new(false, 1.0),
     );
-    let provider_text = |rt: &Runtime<State>, provider: &str| {
-        let path = format!("/usage-provider-{provider}/");
+    rt.frame(0.);
+    let values = |rt: &Runtime<State>| {
         rt.elements()
             .into_iter()
-            .filter(|e| !e.exiting && e.path.contains(&path))
+            .filter(|e| !e.exiting)
             .filter_map(|e| e.text)
             .collect::<Vec<_>>()
     };
-    rt.frame(0.0);
-    let codex = provider_text(&rt, "codex");
-    assert!(codex.iter().any(|line| line == "$2.00"), "{codex:?}");
-    let claude = provider_text(&rt, "claude");
-    assert!(claude.iter().any(|line| line == "—"), "{claude:?}");
+    let texts = values(&rt);
+    assert_eq!(texts.iter().filter(|v| *v == "$1.85").count(), 1);
+    assert!(texts.contains(&tr("API 实际花费")));
+    assert!(texts.contains(&tr("订阅折算")));
+    assert!(texts.contains(&"—".into()));
+    assert!(!texts.contains(&"$0.00".into()));
+    assert!(texts.contains(&tr("未计价 Token")));
+    assert!(texts.contains(&"300".into()));
+    assert!(rt.find("usage-vendors").is_none());
 
-    rt.update(|state, _| state.usage.report["models"][1]["cost"] = json!(0.0));
-    rt.frame(0.0);
-    let claude = provider_text(&rt, "claude");
-    assert!(claude.iter().any(|line| line == "$0.00"), "{claude:?}");
+    rt.update(|s, _| s.usage.report["models"][1]["cost"] = json!(0.0));
+    rt.frame(0.);
+    assert!(values(&rt).contains(&"$0.00".into()));
+    assert!(rt.find("usage-unpriced").is_none());
 }
 
 #[test]
@@ -291,7 +88,12 @@ fn what_was_paid_by_the_call_stands_apart_from_a_subscriptions_conversion() {
     rt.frame(0.0);
     assert!(texts(&rt, "usage-api").iter().any(|t| t == "$2.00"));
     assert!(texts(&rt, "usage-plan").iter().any(|t| t == "$3.00"));
-    assert!(rt.find("usage-split").is_some());
+    assert!(
+        !rt.elements()
+            .iter()
+            .any(|e| !e.exiting && e.text.as_deref() == Some("$5.00"))
+    );
+    assert!(rt.find("usage-split").is_none());
     rt.update(|state, _| state.usage.report["api"]["cost"] = Value::Null);
     rt.frame(0.0);
     assert!(texts(&rt, "usage-api").iter().any(|t| t == "—"));
@@ -322,9 +124,7 @@ fn what_was_paid_by_the_call_is_told_apart_by_vendor() {
         state,
         |state, _| {
             let (currency, k) = (Currency::new(state), crate::theme::kit(false));
-            col()
-                .child(overview(state, true, &currency, &k, 400.0))
-                .child(breakdown(state, true, &currency, &k))
+            overview(state, true, &currency, &k, 400.0)
         },
         (600.0, 600.0),
         Env::new(false, 1.0),
@@ -348,15 +148,11 @@ fn what_was_paid_by_the_call_is_told_apart_by_vendor() {
     );
     // No price at all is a dash, never a free $0.
     assert_eq!(texts("usage-vendor-2")[..2], [unknown.as_str(), "—"]);
-    let model = |i: usize| texts(&format!("usage-model-{i}"));
-    assert!(model(0).contains(&"deepseek-v4 · DeepSeek".to_owned()));
-    assert!(model(1).contains(&format!("glm-9 · {deleted}")));
-    assert!(model(2).contains(&format!("kimi-k3 · {unknown}")));
-    assert!(model(3).contains(&"claude-opus".to_owned()));
+    assert!(rt.find("usage-model-0").is_none());
 }
 
 #[test]
-fn gemini_api_spend_with_runs_and_zero_requests_shows_split_and_vendors() {
+fn gemini_api_spend_with_runs_and_zero_requests_shows_vendors_without_subscription() {
     let mut state = State::default();
     state.usage.report = json!({
         "priced": true,
@@ -390,15 +186,15 @@ fn gemini_api_spend_with_runs_and_zero_requests_shows_split_and_vendors() {
             .collect::<Vec<_>>()
     };
     assert!(texts("usage-api").iter().any(|t| t == "$3.25"));
-    assert!(texts("usage-plan").iter().any(|t| t == "$0.00"));
-    assert!(rt.find("usage-split").is_some());
+    assert!(rt.find("usage-plan").is_none());
+    assert!(rt.find("usage-split").is_none());
     assert!(rt.find("usage-vendors").is_some());
     assert_eq!(texts("usage-vendor-0"), ["Google", "$2.00"]);
     assert_eq!(texts("usage-vendor-1"), ["Google Vertex AI", "$1.25"]);
 }
 
 #[test]
-fn api_bridge_runs_only_spend_for_claude_and_codex_shows_split_and_vendors() {
+fn api_bridge_runs_only_spend_for_claude_and_codex_shows_vendors_without_subscription() {
     let mut state = State::default();
     state.usage.report = json!({
         "priced": true,
@@ -432,16 +228,13 @@ fn api_bridge_runs_only_spend_for_claude_and_codex_shows_split_and_vendors() {
             .collect::<Vec<_>>()
     };
     assert!(texts("usage-api").iter().any(|t| t == "$4.50"));
-    assert!(texts("usage-plan").iter().any(|t| t == "$0.00"));
-    assert!(rt.find("usage-split").is_some());
-    assert!(rt.find("usage-split-api").is_some());
+    assert!(rt.find("usage-plan").is_none());
+    assert!(rt.find("usage-split").is_none());
     assert!(rt.find("usage-vendors").is_some());
     assert_eq!(texts("usage-vendor-0"), ["Anthropic", "$3.00"]);
     assert_eq!(texts("usage-vendor-1"), ["OpenAI", "$1.50"]);
-    assert!(rt.find("usage-provider-claude").is_some());
-    assert!(rt.find("usage-provider-codex").is_some());
-    assert!(texts("usage-provider-claude").iter().any(|t| t == "$3.00"));
-    assert!(texts("usage-provider-codex").iter().any(|t| t == "$1.50"));
+    assert!(rt.find("usage-provider-claude").is_none());
+    assert!(rt.find("usage-provider-codex").is_none());
 }
 
 #[test]
@@ -474,20 +267,65 @@ fn usage_statement_keeps_unknown_amounts_distinct_from_zero_and_tokens() {
             .collect::<Vec<_>>()
     };
     rt.frame(0.);
-    assert!(cell(&rt, "usage-total").contains(&"—".into()));
+    assert!(cell(&rt, "usage-api").contains(&"—".into()));
     rt.update(|s, _| s.usage.report["api"]["cost"] = json!(0.0));
     rt.frame(0.);
     assert!(cell(&rt, "usage-api").contains(&"$0.00".into()));
     assert!(cell(&rt, "usage-plan").contains(&"—".into()));
     rt.update(|s, _| s.usage.unit = UsageUnit::Tokens);
     rt.frame(0.);
-    assert_eq!(cell(&rt, "usage-api"), ["API", "150"]);
-    assert_eq!(cell(&rt, "usage-plan"), [tr("订阅"), "250".into()]);
+    assert!(cell(&rt, "usage-api").is_empty());
+    assert!(cell(&rt, "usage-plan").is_empty());
     assert!(cell(&rt, "usage-total").contains(&"400".into()));
 }
 
 #[test]
-fn usage_statement_aligns_counts_and_amounts_across_widget_and_sheet_widths() {
+fn usage_keeps_only_populated_tables_and_a_single_budget_action_row() {
+    for width in [240., 320., 390., 880.] {
+        let mut s = State::default();
+        crate::fixtures::usage(&mut s);
+        s.usage.report["per_bot"] = json!([]);
+        let mut rt = Runtime::new(
+            s,
+            |s, cx| panel(s, &crate::theme::kit(false), cx.window_size().0),
+            (width, 1600.),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.);
+        rt.settle_all();
+        rt.frame(0.);
+        assert!(rt.find("usage-bots").is_none());
+        assert!(rt.find("usage-budget-empty").is_none());
+        let rect = |key: &str| rt.presented(key).unwrap().0;
+        let [x, y, w, h] = rect("usage-budget");
+        let [bx, by, bw, bh] = rect("usage-budget-edit");
+        assert!(
+            h <= 40. && (y + h / 2. - by - bh / 2.).abs() < 0.5,
+            "{width}: {y} {h}, {by} {bh}"
+        );
+        assert!((x + w - bx - bw - 10.).abs() < 0.5);
+        assert!(
+            rt.elements().iter().all(|e| {
+                !e.path.contains("/usage-budget/") || e.rect[3] != 1. || e.rect[2] <= 1.
+            }),
+            "unexpected heading rule at {width}"
+        );
+        tap(&mut rt, "usage-budget-edit");
+        assert!(rt.find("usage-budget-form").is_some());
+        for field in [BUDGET_DAILY_KEY, BUDGET_MONTHLY_KEY, BUDGET_WARN_KEY] {
+            let [fx, _, fw, _] = rt.presented(&format!("field-{field}")).unwrap().0;
+            assert!(
+                fw >= 96. && (x + w - fx - fw - 10.).abs() < 0.5,
+                "{field} at {width}: {fx} {fw}"
+            );
+        }
+        tap(&mut rt, "usage-budget-cancel");
+        assert!(rt.find("usage-budget-edit").is_some());
+    }
+}
+
+#[test]
+fn usage_statement_aligns_labels_and_amounts_across_widget_and_sheet_widths() {
     for width in [174., 240., 316., 448., 880.] {
         let mut s = State::default();
         crate::fixtures::usage(&mut s);
@@ -509,28 +347,31 @@ fn usage_statement_aligns_counts_and_amounts_across_widget_and_sheet_widths() {
         rt.settle_all();
         rt.frame(0.);
         let rect = |key: &str| rt.presented(key).unwrap().0;
-        let [cx, _, cw, _] = rect("usage-total-count");
+        let mut bottom = 0.;
         for key in [
-            "usage-provider-codex",
-            "usage-provider-claude",
-            "usage-provider-opencode",
+            "usage-api",
+            "usage-plan",
             "usage-total",
+            "usage-unpriced",
+            "usage-requests",
         ] {
-            let [x, y, w, h] = rect(&format!("{key}-count"));
+            let [_, top, _, h] = rect(key);
+            let [x, y, w, height] = rect(&format!("{key}-label"));
             let [vx, vy, vw, vh] = rect(&format!("{key}-value"));
-            assert!((vx + vw - width).abs() <= 0.5, "{key} at {width}");
-            assert!(x + w <= vx + 0.5, "{key} at {width}");
-            if width >= 316. {
-                assert!((x + w - cx - cw).abs() <= 0.5);
-                assert!((y + h / 2. - vy - vh / 2.).abs() <= 0.5);
-            }
+            assert!(
+                (x - 10.).abs() < 0.5 && (vx + vw + 10. - width).abs() < 0.5,
+                "{key} at {width}: {x} {vx} {vw}"
+            );
+            assert!(
+                x + w <= vx + 0.5 && top >= bottom && h >= 32.,
+                "{key} at {width}"
+            );
+            assert!(
+                (y + height / 2. - vy - vh / 2.).abs() < 0.5,
+                "{key} at {width}"
+            );
+            bottom = top + h;
         }
-        let [x, y, w, h] = rect("usage-unpriced-note");
-        let [count, top, _, height] = rect("usage-total-count");
-        assert!(
-            x + w <= width + 0.5 && (x + w <= count || y >= top + height - 0.5),
-            "{width} {x} {y} {w} {h}"
-        );
         let report = &rt.state.usage.report;
         for field in ["requests", "tokens"] {
             assert_eq!(
@@ -546,76 +387,11 @@ fn usage_statement_aligns_counts_and_amounts_across_widget_and_sheet_widths() {
 }
 
 #[test]
-fn chart_legend_follows_visible_series_without_hiding_unpriced_providers() {
-    let mut s = State::default();
-    crate::fixtures::usage(&mut s);
-    let mut rt = Runtime::new(
-        s,
-        |s, _| records(s, &crate::theme::kit(false), 480.),
-        (480., 1200.),
-        Env::new(false, 1.),
-    );
-    let in_legend = |rt: &Runtime<State>| {
-        rt.elements().iter().any(|e| {
-            !e.exiting
-                && e.path.contains("/usage-chart-legend/")
-                && e.text.as_deref() == Some("OpenCode")
-        })
-    };
-    rt.frame(0.);
-    assert!(rt.find("usage-provider-opencode").is_some());
-    assert!(!in_legend(&rt));
-    rt.update(|s, _| s.usage.unit = UsageUnit::Tokens);
-    rt.frame(0.);
-    assert!(in_legend(&rt));
-}
-
-#[test]
-fn small_costs_fill_the_usage_split_in_proportion() {
-    let mut state = State::default();
-    state.usage.report = json!({
-        "priced": true,
-        "totals": {"cost": 0.0004, "requests": 3},
-        "api": {"cost": 0.0001, "requests": 1}
-    });
-    let mut rt = Runtime::new(
-        state,
-        |state, _| {
-            overview(
-                state,
-                true,
-                &Currency::new(state),
-                &crate::theme::kit(false),
-                400.0,
-            )
-        },
-        (400.0, 300.0),
-        Env::new(false, 1.0),
-    );
-    rt.frame(0.0);
-    let width = |key| rt.presented(key).unwrap().0[2];
-    let available = width("usage-split") - 2.0;
-    let paid = width("usage-split-api");
-    let plan = width("usage-split-plan");
-    assert!(available > 0.0);
-    assert!(
-        (paid + plan - available).abs() < 0.5,
-        "available {available}, parts {paid} and {plan}"
-    );
-    assert!(
-        (paid / (paid + plan) - 0.25).abs() < 0.01,
-        "expected one quarter for API cost, parts {paid} and {plan}"
-    );
-}
-
-#[test]
 fn long_words_stay_inside_their_own_column() {
     let lines = vec![Line {
         key: "long".into(),
-        rank: Some(1),
-        provider: Some("claude".into()),
         cells: vec![
-            "claude-opus-5-5-with-a-very-long-name · API".into(),
+            "sample-bot-with-a-very-long-name".into(),
             "一个很长很长很长很长很长很长很长很长很长很长很长的状态".into(),
             "28".into(),
             "1.1M".into(),
@@ -629,14 +405,12 @@ fn long_words_stay_inside_their_own_column() {
                 .iter()
                 .map(|line| Line {
                     key: line.key.clone(),
-                    rank: line.rank,
-                    provider: line.provider.clone(),
                     cells: line.cells.clone(),
                     bar: line.bar,
                 })
                 .collect();
             table(
-                &["模型", "状态", "运行", "Token"],
+                &["Bot", "状态", "运行", "Token"],
                 lines,
                 &crate::theme::kit(false),
             )
@@ -652,7 +426,7 @@ fn long_words_stay_inside_their_own_column() {
         .map(|e| e.rect)
         .collect();
     words.sort_by(|a, b| a[0].total_cmp(&b[0]));
-    assert_eq!(words.len(), 5, "{words:?}");
+    assert_eq!(words.len(), 4, "{words:?}");
     for pair in words.windows(2) {
         assert!(pair[0][0] + pair[0][2] <= pair[1][0] + 0.5, "{words:?}");
     }
@@ -699,13 +473,17 @@ fn a_members_usage_from_saved_turns_labels_the_count_as_runs() {
     for _ in 0..4 {
         rt.frame(0.0);
     }
-    assert!(rt.find("usage-models").is_some());
+    assert!(rt.find("usage-bots").is_none());
     assert!(rt.find("usage-departments").is_none());
-    assert!(
-        rt.elements()
-            .iter()
-            .any(|e| e.text.as_deref() == Some(t("{0} 次运行", &["2"]).as_str()))
-    );
+    assert!(rt.find("usage-requests").is_none());
+    assert!(rt.find("usage-runs").is_some());
+    for expected in [tr("运行次数"), "2".into()] {
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.path.contains("usage-runs") && e.text.as_ref() == Some(&expected))
+        );
+    }
 }
 
 #[test]
@@ -800,39 +578,6 @@ fn enabling_the_edge_strip_replaces_the_in_workbench_usage_pane() {
     rt.frame(0.);
     assert!(rt.find("usage-entry").is_some());
     assert!(rt.find("usage-widget").is_none());
-}
-
-#[test]
-fn the_narrowest_usage_column_keeps_the_chart_tip_inside_the_plot() {
-    let mut s = State {
-        fixture: true,
-        ..State::default()
-    };
-    crate::fixtures::usage(&mut s);
-    s.panel = None;
-    s.usage.active_bar = Some(29);
-    let mut rt = Runtime::new(
-        s,
-        |s, _| widget(s, &crate::theme::kit(false), [230., 320.]),
-        (230., 320.),
-        Env::new(false, 1.),
-    );
-    rt.frame(0.);
-    rt.update_if(|_, tx| {
-        tx.scroll_into_view("usage-plot");
-        false
-    });
-    rt.frame(0.);
-    rt.settle_all();
-    rt.frame(0.);
-    let plot @ [x, _, width, _] = rt.presented("usage-plot").unwrap().0;
-    let tip @ [left, _, w, _] = rt.presented("usage-chart-tip").unwrap().0;
-    assert!(
-        left >= x - 0.5 && left + w <= x + width + 0.5,
-        "plot {plot:?}, tip {tip:?}, right edges {} vs {}",
-        x + width,
-        left + w
-    );
 }
 
 #[test]
@@ -964,29 +709,21 @@ fn antigravity_usage_shows_in_the_sidebar_and_keeps_unknown_bot_usage_unknown() 
             });
         });
     rt.frame(0.0);
-    assert!(rt.find("usage-provider-antigravity").is_some());
+    assert!(rt.find("usage-total").is_some());
     assert!(rt.find("usage-today-agy").is_some());
     assert!(rt.find("usage-today-old").is_some());
     assert!(
         rt.elements()
             .iter()
-            .any(|e| e.text.as_deref() == Some("282 Token"))
+            .any(|e| e.text.as_deref() == Some("282"))
     );
     assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("—")));
-    assert!(!chart_is_priced(&rt.state.usage.report));
-    assert_eq!(
-        columns(&rt.state.usage.report, date)
-            .0
-            .last()
-            .unwrap()
-            .values[3],
-        282.0
-    );
+    assert!(!effective_priced(UsageUnit::Auto, &rt.state.usage.report));
 }
 
 #[test]
 fn today_moves_each_face_to_its_own_row_and_keeps_incomplete_totals_open() {
-    for width in [320.0, 390.0, 860.0] {
+    for width in [240.0, 320.0, 390.0, 860.0] {
         for reduced in [false, true] {
             let mut state = State {
                 fixture: true,
@@ -996,7 +733,7 @@ fn today_moves_each_face_to_its_own_row_and_keeps_incomplete_totals_open() {
             state.panel_cache.insert(
                 USAGE_TODAY.into(),
                 json!({"bots":[
-                    {"id":"a","name":"Alpha","tokens":1200,"runs":2},
+                    {"id":"a","name":"Alpha","tokens":1200,"cap":2500000,"runs":2},
                     {"id":"b","name":"Beta","tokens":300,"runs":1},
                     {"id":"c","name":"Charlie","tokens":0,"runs":0}
                 ]}),
@@ -1021,6 +758,20 @@ fn today_moves_each_face_to_its_own_row_and_keeps_incomplete_totals_open() {
             rt.settle_all();
             rt.frame(0.0);
             let end = rt.presented("usage-today-avatar-b").unwrap().0;
+            let [x, y, w, h] = rt
+                .elements()
+                .iter()
+                .find(|e| e.text.as_deref() == Some("1.2K / 2.5M"))
+                .unwrap()
+                .rect;
+            let [_, top, _, height] = rt.presented("usage-today-a").unwrap().0;
+            assert!(
+                y >= top && y + h <= top + height + 0.5 && (x + w + 10. - width).abs() < 0.5,
+                "{width}: {x} {y} {w} {h}"
+            );
+            if width <= 320. {
+                assert!(h > 24., "limit clipped at {width}: {w} × {h}");
+            }
             assert!(end[1] > start[1]);
             if reduced {
                 assert_eq!(during, end);
@@ -1066,7 +817,7 @@ fn opening_today_at_the_bottom_reveals_the_rows_without_another_swipe() {
         for key in [
             "usage-today-toggle",
             "usage-today-review",
-            "usage-today-idle",
+            "usage-today-editor",
         ] {
             let [x, y, w, h] = rt.presented(key).unwrap().0;
             assert!(
@@ -1083,7 +834,7 @@ fn opening_today_at_the_bottom_reveals_the_rows_without_another_swipe() {
 }
 
 #[test]
-fn the_usage_rail_opens_a_live_widget_with_ranges_today_limits_and_chart() {
+fn the_usage_rail_opens_one_live_report_with_limits_ranges_and_bots() {
     let day = Local::now().date_naive().to_string();
     let mut state = State {
         fixture: true,
@@ -1121,41 +872,27 @@ fn the_usage_rail_opens_a_live_widget_with_ranges_today_limits_and_chart() {
                 "totals": {"requests": 1, "tokens": 2500, "input": 1000, "cached": 500},
                 "daily": [{"day": day, "provider": "codex", "tokens": 2500}],
                 "models": [{"provider": "codex", "model": "fixture-model", "requests": 1, "tokens": 2500, "cost": null}],
+                "per_bot": [{"bot_id":"alpha","bot_name":"合成助手","runs":1,"tokens":2500}],
                 "computers": [{"id": null, "totals": {"tokens": 2000}},
                     {"id": "mac-1", "name": "Studio", "at": 0, "totals": {"tokens": 500}}]});
             state.usage.pending = false;
         });
     rt.frame(0.0);
     assert!(rt.find("usage-today-alpha").is_some());
-    assert!(rt.find("usage-computer-0").is_some());
-    assert!(rt.find("usage-computer-1").is_some());
     assert!(rt.find("usage-limit-codex-0").is_some());
-    assert!(rt.find("usage-models").is_some());
-    assert!(rt.find("usage-provider-codex").is_some());
-    assert!(rt.find("usage-provider-claude").is_none());
-    // The breakdown ranks the models, and by day lists each day that recorded something.
-    assert!(rt.find("usage-model-0").is_some());
-    rt.update_if(|_, tx| {
-        tx.scroll_into_view("usage-by-day");
-        false
-    });
-    rt.frame(0.0);
-    tap(&mut rt, "usage-by-day");
-    assert_eq!(rt.state.usage.breakdown, UsageBreakdown::Daily);
-    assert!(rt.find("usage-model-0").is_none());
-    let today = Local::now().date_naive();
-    assert!(
-        rt.find(&format!("usage-date-{}/{}", today.month(), today.day()))
-            .is_some()
-    );
-    rt.update_if(|_, tx| {
-        tx.scroll_into_view("usage-bar-29");
-        false
-    });
-    rt.frame(0.0);
-    tap(&mut rt, "usage-bar-29");
-    assert_eq!(rt.state.usage.active_bar, Some(29));
-    assert!(rt.find("usage-chart-tip").is_some());
+    assert!(rt.find("usage-overview").is_some());
+    assert!(rt.find("usage-bot-0").is_some());
+    for key in [
+        "usage-chart",
+        "usage-model-0",
+        "usage-by-day",
+        "usage-by-bot",
+        "usage-provider-codex",
+        "usage-computer-0",
+        "usage-more-toggle",
+    ] {
+        assert!(rt.find(key).is_none(), "{key}");
+    }
 
     rt.update(|state, _| state.usage.report["scanning"] = json!(true));
     rt.frame(0.0);
@@ -1166,7 +903,7 @@ fn the_usage_rail_opens_a_live_widget_with_ranges_today_limits_and_chart() {
     });
     rt.frame(0.0);
     assert!(rt.find("usage-scanning").is_none());
-    assert!(rt.find("usage-models").is_some());
+    assert!(rt.find("usage-bots").is_some());
     tap(&mut rt, "usage-error-retry");
     assert!(rt.state.usage.error.is_none());
     assert!(
@@ -1285,18 +1022,23 @@ fn unit_toggle_switches_cost_and_tokens_consistently_and_discloses_unpriced_toke
     rt.frame(0.0);
     // Auto with antigravity defaults to Token mode, hiding the priced unpriced-token note.
     assert!(rt.find("usage-unit").is_some());
-    assert!(rt.find("usage-unpriced-note").is_none());
+    assert!(rt.find("usage-unpriced").is_none());
     assert!(
         rt.elements()
             .iter()
             .any(|e| e.text.as_deref() == Some("3.5K"))
     );
 
-    // Switching to Cost updates headline, chart, and discloses unpriced tokens.
+    // Switching to Cost discloses unpriced tokens.
     tap(&mut rt, "usage-unit-cost");
     assert_eq!(rt.state.usage.unit, UsageUnit::Cost);
-    assert!(rt.find("usage-unpriced-note").is_some());
-    let expected_note = t("另含 {0} 未计价 Token", &["2.5K"]);
+    assert!(rt.find("usage-unpriced").is_some());
+    let expected_note = tr("未计价 Token");
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.path.contains("usage-unpriced") && e.text.as_deref() == Some("2.5K"))
+    );
     assert!(
         rt.elements()
             .iter()
@@ -1308,10 +1050,10 @@ fn unit_toggle_switches_cost_and_tokens_consistently_and_discloses_unpriced_toke
             .any(|e| e.text.as_deref() == Some(expected_note.as_str()))
     );
 
-    // Switching explicitly to Tokens flips headline & chart back and hides the cost note.
+    // Switching back to Tokens hides the cost note.
     tap(&mut rt, "usage-unit-tokens");
     assert_eq!(rt.state.usage.unit, UsageUnit::Tokens);
-    assert!(rt.find("usage-unpriced-note").is_none());
+    assert!(rt.find("usage-unpriced").is_none());
 
     // When the report is unpriced, the Cost/Token toggle is hidden.
     rt.update(|s, _| s.usage.report["priced"] = json!(false));
@@ -1321,7 +1063,7 @@ fn unit_toggle_switches_cost_and_tokens_consistently_and_discloses_unpriced_toke
 }
 
 #[test]
-fn per_bot_breakdown_tab_renders_bot_rows_and_empty_state() {
+fn per_bot_usage_shows_measured_runs_and_tokens_without_mixed_costs() {
     let mut state = State {
         fixture: true,
         ready: true,
@@ -1340,32 +1082,39 @@ fn per_bot_breakdown_tab_renders_bot_rows_and_empty_state() {
         state,
         |s, _| {
             let k = crate::theme::kit(false);
-            breakdown(s, true, &Currency::new(s), &k)
+            col().w_full().children(bot_usage::<State>(s, &k))
         },
         (600.0, 500.0),
         Env::new(false, 1.0),
     );
     rt.frame(0.0);
-    tap(&mut rt, "usage-by-bot");
-    assert_eq!(rt.state.usage.breakdown, UsageBreakdown::Bots);
     assert!(rt.find("usage-bot-0").is_some());
     assert!(rt.find("usage-bot-1").is_some());
-    let expected_runs = t("{0} 次", &["5"]);
-    let expected_unpriced = t("{0} Token 未计价", &["1.2K"]);
+    // Every column rule continues from the header through both data rows.
+    let mut rules: Vec<_> = rt
+        .elements()
+        .iter()
+        .filter(|e| e.path.contains("/usage-bots/") && e.rect[2] == 1. && e.rect[3] >= 28.)
+        .map(|e| e.rect[0])
+        .collect();
+    rules.sort_by(f32::total_cmp);
+    assert_eq!(rules.len(), 6, "{rules:?}");
+    assert!(
+        (rules[0] - rules[2]).abs() < 0.5
+            && (rules[3] - rules[5]).abs() < 0.5
+            && rules[2] < rules[3],
+        "{rules:?}"
+    );
     let all_text: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
-    assert!(all_text.contains(&"研究员".to_owned()), "{all_text:?}");
-    assert!(all_text.contains(&expected_runs), "{all_text:?}");
-    assert!(all_text.contains(&"$1.50".to_owned()), "{all_text:?}");
-    assert!(all_text.contains(&expected_unpriced), "{all_text:?}");
+    for expected in ["研究员", "免费助手", "5", "2", "4K", "1.2K"] {
+        assert!(all_text.contains(&expected.to_owned()), "{all_text:?}");
+    }
+    assert!(!all_text.contains(&"$1.50".to_owned()), "{all_text:?}");
 
     rt.update(|s, _| s.usage.report["per_bot"] = json!([]));
     rt.frame(0.0);
-    assert!(rt.find("usage-bots-empty").is_some());
-    assert!(
-        rt.elements()
-            .iter()
-            .any(|e| e.text.as_deref() == Some(tr("这段时间还没有 Bot 运行记录。").as_str()))
-    );
+    assert!(rt.find("usage-bots").is_none());
+    assert!(rt.find("usage-bot-0").is_none());
 }
 
 #[test]
@@ -1392,7 +1141,7 @@ fn budget_card_renders_alerts_progress_and_inline_editor() {
     });
     let mut rt = Runtime::new(
         state,
-        |s, _| budget_card(s, &crate::theme::kit(false), 600.0),
+        |s, _| budget_card(s, &crate::theme::kit(false)),
         (600.0, 500.0),
         Env::new(false, 1.0),
     );
@@ -1550,7 +1299,7 @@ fn budget_card_localizes_cny_and_jpy_prefill_validates_usd_bounds_and_dispatches
     });
     let mut rt = Runtime::new(
         cny_state,
-        |s, _| budget_card(s, &crate::theme::kit(false), 600.0),
+        |s, _| budget_card(s, &crate::theme::kit(false)),
         (600.0, 500.0),
         Env::new(false, 1.0),
     );
@@ -1630,7 +1379,7 @@ fn budget_card_localizes_cny_and_jpy_prefill_validates_usd_bounds_and_dispatches
     });
     let mut jpy_rt = Runtime::new(
         jpy_state,
-        |s, _| budget_card(s, &crate::theme::kit(false), 600.0),
+        |s, _| budget_card(s, &crate::theme::kit(false)),
         (600.0, 500.0),
         Env::new(false, 1.0),
     );

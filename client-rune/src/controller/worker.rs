@@ -341,6 +341,8 @@ fn delta_key(entry: &Value) -> Option<(&str, i64, &str)> {
 }
 
 impl Chat {
+    const DELIVERY_FIELDS: [&str; 3] = ["queued", "supplement_task", "follow_up"];
+
     fn can_poll_delta_only(&self, bot: &str, thread: Option<&str>, room: bool) -> bool {
         !room
             && self.cursor > 0
@@ -366,7 +368,7 @@ impl Chat {
         snapshot: &crate::composition::SendSnapshot,
         receipt: &SendReceipt,
     ) -> bool {
-        if matches!(origin, SendOrigin::Widget | SendOrigin::QueuedComposer) {
+        if *origin == SendOrigin::Widget {
             return false;
         }
         let mut changed = false;
@@ -374,6 +376,45 @@ impl Chat {
             entry["task_id"].as_str() == Some(receipt.task_id.as_str())
                 && entry["kind"] == "user_message"
         });
+        // The server does not write the chat entry until the engine claims the
+        // message. A receipt can arrive on either side of that poll.
+        if self
+            .body
+            .list("queued")
+            .iter()
+            .any(|row| row["task"] == receipt.task_id)
+        {
+            return false;
+        }
+        if origin.defers() || receipt.message.as_ref().is_some_and(|m| m["queue"] == true) {
+            if has_user_entry {
+                return false;
+            }
+            let status = receipt
+                .task
+                .as_ref()
+                .and_then(|task| task["status"].as_str());
+            if status.is_none_or(|status| status == "queued") {
+                let text = snapshot
+                    .display_content
+                    .as_deref()
+                    .unwrap_or_else(|| crate::composition::trim_js(&snapshot.original_text));
+                let mut row = json!({
+                    "task":receipt.task_id, "text":text,
+                    "has_attachments":!snapshot.attachment_ids.is_empty(),
+                });
+                if let SendOrigin::FollowUpComposer(parent) = origin {
+                    row["follow_up"] = json!(parent);
+                }
+                if let Some(queue) = self.body["queued"].as_array_mut() {
+                    queue.push(row);
+                } else {
+                    self.body["queued"] = json!([row]);
+                }
+                self.live_etag = None;
+                return true;
+            }
+        }
         if !has_user_entry {
             let content = crate::composition::trim_js(&snapshot.original_text);
             let created_at = receipt
@@ -504,6 +545,11 @@ impl Chat {
                 && result.list("forgotten").is_empty()
                 && result["next_cursor"].as_i64().unwrap_or(self.cursor) == self.cursor
                 && result["has_more"] == self.body["has_more"]
+                && Self::DELIVERY_FIELDS.iter().all(|key| {
+                    result
+                        .get(*key)
+                        .is_none_or(|value| self.body.get(*key) == Some(value))
+                })
                 && result
                     .get("memory_receipts")
                     .and_then(Value::as_object)
@@ -562,19 +608,50 @@ impl Chat {
             _ => Vec::new(),
         };
         let had_incoming = !incoming.is_empty();
-        if !before && (self.cursor == 0 || had_incoming) {
+        if !before {
             let full_page = self.cursor == 0;
-            let confirmed_user_tasks: HashSet<&str> = incoming
+            let mut confirmed: HashSet<&str> = incoming
                 .iter()
                 .filter(|e| e["kind"] == "user_message")
                 .filter_map(|e| e["task_id"].as_str())
                 .collect();
-            if full_page || !confirmed_user_tasks.is_empty() {
+            // A prompt or withdrawal retires its queue row even on older deltas
+            // that omit the queue. A page boundary alone cannot retire it.
+            if let Some(old) = self.body.get_mut("queued").and_then(Value::as_array_mut) {
+                let forgotten = metadata.get("forgotten").and_then(Value::as_array);
+                old.retain(|row| {
+                    !confirmed.contains(row["task"].as_str().unwrap_or(""))
+                        && !forgotten.is_some_and(|ids| ids.contains(&row["task"]))
+                });
+                if metadata.get("has_more") == Some(&Value::Bool(true))
+                    && let Some(queue) = metadata.get_mut("queued").and_then(Value::as_array_mut)
+                {
+                    old.retain(|row| !queue.iter().any(|new| new["task"] == row["task"]));
+                    for row in old.iter_mut() {
+                        row["receiving"] = true.into();
+                        row["held"] = false.into();
+                    }
+                    old.append(queue);
+                    *queue = std::mem::take(old);
+                }
+            }
+            // The server can defer an ordinary send after the client has already
+            // shown a provisional prompt and, for a recovered receipt, a running task.
+            if let Some(queue) = metadata.get("queued").and_then(Value::as_array)
+                && self.body.get("queued").and_then(Value::as_array) != Some(queue)
+            {
+                for id in queue.iter().filter_map(|row| row["task"].as_str()) {
+                    confirmed.insert(id);
+                    if self.tasks.remove(id).is_some() {
+                        self.task_order.retain(|task| task != id);
+                    }
+                }
+            }
+            if full_page || !confirmed.is_empty() {
                 self.entries.retain(|entry| {
                     entry["provisional"] != true
                         || (!full_page
-                            && !confirmed_user_tasks
-                                .contains(entry["task_id"].as_str().unwrap_or("")))
+                            && !confirmed.contains(entry["task_id"].as_str().unwrap_or("")))
                 });
             }
         }
@@ -707,11 +784,14 @@ impl Chat {
                 self.body["memory_receipts"] = receipts;
             }
         } else if is_delta_only {
-            if let Some(next_cursor) = metadata.remove("next_cursor") {
-                self.body["next_cursor"] = next_cursor;
-            }
-            if let Some(has_more) = metadata.remove("has_more") {
-                self.body["has_more"] = has_more;
+            // Older hosts omit delivery fields. An explicit [] or null clears them.
+            for key in Self::DELIVERY_FIELDS
+                .into_iter()
+                .chain(["next_cursor", "has_more"])
+            {
+                if let Some(value) = metadata.remove(key) {
+                    self.body[key] = value;
+                }
             }
             if let Some(Value::Object(receipts)) = metadata.remove("memory_receipts") {
                 if !self.body["memory_receipts"].is_object() {
@@ -906,6 +986,7 @@ impl PartialEq<&str> for SendReceipt {
 }
 
 struct SendPoll {
+    request_id: Option<String>,
     scope: Scope,
     origin: SendOrigin,
     snapshot: Option<crate::composition::SendSnapshot>,
@@ -984,6 +1065,27 @@ fn send_message(api: &Api, request: HttpAction) -> Result<SendReceipt, String> {
     Err(error)
 }
 
+// Sync and the POST can cross. Match the exact request, never the text of
+// another identical message, so a missing POST response cannot undo delivery.
+fn synced_send(page: &Value, request_id: &str) -> Option<SendReceipt> {
+    let task = page
+        .list("queued")
+        .iter()
+        .find(|row| row["request_id"] == request_id)
+        .and_then(|row| row.str_nonempty("task"))
+        .or_else(|| {
+            page.list("entries")
+                .iter()
+                .find(|row| row["kind"] == "user_message" && row["request_id"] == request_id)
+                .and_then(|row| row.str_nonempty("task_id"))
+        })?;
+    Some(SendReceipt {
+        task_id: task.into(),
+        message: None,
+        task: None,
+    })
+}
+
 impl SendPoll {
     #[allow(clippy::too_many_arguments)]
     fn start(
@@ -998,6 +1100,11 @@ impl SendPoll {
         wake: Weak<mpsc::Sender<Command>>,
     ) -> Self {
         let scope = request.scope.clone();
+        let request_id = request
+            .body
+            .as_ref()
+            .and_then(|v| v.str_nonempty("request_id"))
+            .map(str::to_owned);
         let api = api.clone();
         let (send, reply) = mpsc::channel();
         pool.spawn(move || {
@@ -1005,6 +1112,7 @@ impl SendPoll {
             wake_worker(&wake);
         });
         Self {
+            request_id,
             scope,
             origin,
             snapshot,
@@ -2084,6 +2192,10 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
         let Some(reply) = self.sending.as_ref().and_then(SendPoll::reply) else {
             return;
         };
+        self.complete_send(reply);
+    }
+
+    fn complete_send(&mut self, reply: Result<SendReceipt, String>) {
         let send = self.sending.take().unwrap();
         if mutation_api(&self.api, send.scope.session).is_ok() {
             let active_conversation = self.selected.as_deref()
@@ -2516,7 +2628,9 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
                     return LoopStep::SkipPoll;
                 }
                 self.emit(Event::Onboarding(SetupResponse::Session(
-                    session, result, restore,
+                    session,
+                    result,
+                    restore && !self.pending_local_setup,
                 )));
                 LoopStep::Poll
             }
@@ -3781,6 +3895,18 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
                                 self.chat_failures = 0;
                             }
                             Ok(ConditionalGet::Modified { value: page, etag }) => {
+                                let synced = self
+                                    .sending
+                                    .as_ref()
+                                    .filter(|send| {
+                                        send.origin != SendOrigin::Widget
+                                            && send.scope.conversation.bot == bot
+                                            && send.scope.conversation.thread
+                                                == self.thread.as_deref().unwrap_or_default()
+                                    })
+                                    .and_then(|send| {
+                                        synced_send(&page, send.request_id.as_deref()?)
+                                    });
                                 match self.chat.accept(page, false) {
                                     Ok(changed) => {
                                         let next_path = self.chat.live_path(
@@ -3800,6 +3926,9 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
                                                 &self.thread,
                                                 self.selected_is_room,
                                             ));
+                                        }
+                                        if let Some(receipt) = synced {
+                                            self.complete_send(Ok(receipt));
                                         }
                                         self.chat_failures = 0;
                                     }
@@ -4832,21 +4961,30 @@ fn restored_navigation(
     if preserve && saved["selectionCleared"] == true {
         return (None, None);
     }
+    let listed = bots["bots"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let available = |id: &str| {
+        listed
+            .iter()
+            .any(|bot| bot["id"] == id && bot["special"] != "cat")
+    };
     let selected = preserve
         .then(|| saved["selected"].as_str())
         .flatten()
-        .filter(|selected| {
-            bots["bots"]
-                .as_array()
-                .is_some_and(|bots| bots.iter().any(|bot| bot["id"] == *selected))
-        })
+        .filter(|id| available(id))
         .or_else(|| {
-            if !main.is_empty() {
+            if !main.is_empty()
+                && !listed
+                    .iter()
+                    .any(|bot| bot["id"] == main && bot["special"] == "cat")
+            {
                 Some(main)
             } else {
-                bots["bots"]
-                    .as_array()
-                    .and_then(|list| list.first())
+                listed
+                    .iter()
+                    .find(|bot| bot["special"] != "cat")
                     .and_then(|bot| bot["id"].as_str())
             }
         })
@@ -5201,14 +5339,13 @@ fn mutate(
             members,
             rename,
             reseat,
-            mode,
-            mode_changed,
+            upgrade,
         } => {
             let Some(id) = id else {
                 return api
                     .post(
                         "/rooms",
-                        json!({"name": name, "members": members, "mode": mode}),
+                        json!({"name": name, "members": members, "mode": crate::model::COMMANDER}),
                     )
                     .map_err(|error| {
                         genmubot_client_core::i18n::t(
@@ -5219,10 +5356,11 @@ fn mutate(
             };
             let encoded = encode(&id);
             let mut result = if reseat {
-                api.post(
-                    &format!("/rooms/{encoded}/members"),
-                    json!({"members": members}),
-                )?
+                let mut body = json!({"members":members});
+                if upgrade {
+                    body["commander"] = json!(members.first());
+                }
+                api.post(&format!("/rooms/{encoded}/members"), body)?
             } else {
                 Value::Null
             };
@@ -5240,26 +5378,6 @@ fn mutate(
                         }
                     })?;
             }
-            if mode_changed {
-                let mode_reply = api
-                    .patch(&format!("/rooms/{encoded}/mode"), json!({"mode": mode}))
-                    .map_err(|error| {
-                        if reseat || rename {
-                            genmubot_client_core::i18n::t(
-                                "协作信息已保存，发言模式保存失败。{0}",
-                                &[&error],
-                            )
-                        } else {
-                            error
-                        }
-                    })?;
-                let saved_mode = mode_reply["room_mode"].as_str().unwrap_or(&mode).to_owned();
-                if result.is_object() {
-                    result["room_mode"] = json!(saved_mode);
-                } else {
-                    result = json!({"id": id, "room_mode": saved_mode});
-                }
-            }
             Ok(result)
         }
         Action::Coordinate {
@@ -5274,14 +5392,6 @@ fn mutate(
             }
             api.post(&format!("/rooms/{}/coordination", encode(&room)), body)
         }
-        Action::SetRoomMode { id, mode } => api.patch(
-            &format!("/rooms/{}/mode", encode(&id)),
-            json!({"mode": mode}),
-        ),
-        Action::SummarizeRoom { id, target } => api.post(
-            &format!("/rooms/{}/summarize", encode(&id)),
-            json!({"target": target}),
-        ),
         Action::SaveBot { id, body } => api.patch(&format!("/bots/{}", encode(&id)), body),
         Action::ChooseModel { id, body } => choose_model(api, &id, body),
         Action::ChooseTabModel { id, thread, body } => api.patch(
@@ -6367,6 +6477,138 @@ mod etag_tests {
                 Some(r#"W/"after-5""#.into())
             )
         );
+    }
+
+    #[test]
+    fn queued_and_consumed_sends_can_be_confirmed_before_the_post_returns() {
+        let page = json!({
+            "queued":[{"task":"q","request_id":"one","text":"again"}],
+            "entries":[{"kind":"user_message","task_id":"f","request_id":"two","content":"again"},
+                       {"kind":"task_event","task_id":"other","request_id":"three"}]
+        });
+        assert_eq!(synced_send(&page, "one").unwrap(), "q");
+        assert_eq!(synced_send(&page, "two").unwrap(), "f");
+        assert!(synced_send(&page, "three").is_none());
+        assert!(synced_send(&page, "again").is_none());
+    }
+
+    #[test]
+    fn deferred_receipts_stay_in_the_queue_until_the_chat_has_the_message() {
+        for origin in [
+            SendOrigin::Composer,
+            SendOrigin::QueuedComposer,
+            SendOrigin::FollowUpComposer("active".into()),
+        ] {
+            let mut chat = Chat::default();
+            chat.merge(
+                json!({"queued":[],"next_cursor":5,"has_more":false,"entries":[],
+                "tasks":[{"id":"active","bot_id":"alpha","status":"running"}]}),
+                false,
+            )
+            .unwrap();
+            let snapshot = crate::composition::SendSnapshot::capture(
+                crate::composition::Scope::new(1, "alpha", None),
+                "and test it",
+                &[],
+                Default::default(),
+                Default::default(),
+            )
+            .unwrap();
+            let receipt = SendReceipt {
+                task_id: "next".into(),
+                message: (origin == SendOrigin::Composer).then(|| json!({"queue":true})),
+                task: None,
+            };
+            let hydrate = |chat: &mut Chat| {
+                chat.hydrate_sent(
+                    &snapshot.scope.conversation,
+                    false,
+                    &origin,
+                    &snapshot,
+                    &receipt,
+                )
+            };
+            assert!(hydrate(&mut chat));
+            assert!(!hydrate(&mut chat));
+            let view = chat.prepare("alpha", None, false);
+            assert!(!view.messages.iter().any(|m| m["task_id"] == "next"));
+            let queue = view.queued.unwrap();
+            assert_eq!(queue.len(), 1);
+            assert_eq!(queue[0].text, "and test it");
+            assert_eq!(
+                queue[0].follow_up.is_some(),
+                matches!(origin, SendOrigin::FollowUpComposer(_))
+            );
+            let mut delta =
+                json!({"delta_only":true,"next_cursor":5,"has_more":false,"entries":[]});
+            assert!(!chat.accept(delta.clone(), false).unwrap());
+            delta["queued"] = json!([{"task":"next","text":"and test it","has_attachments":false,"receiving":true}]);
+            delta["supplement_task"] = json!("active");
+            delta["follow_up"] = json!(true);
+            assert!(chat.accept(delta.clone(), false).unwrap());
+            let view = chat.prepare("alpha", None, false);
+            assert!(view.queued.unwrap()[0].receiving);
+            assert_eq!(view.supplement.as_deref(), Some("active"));
+            assert_eq!(view.follow_up, Some(true));
+            assert!(!chat.accept(delta.clone(), false).unwrap());
+            delta["entries"] =
+                json!([{"task_id":"next","kind":"user_message","content":"and test it","id":6}]);
+            delta["next_cursor"] = json!(6);
+            delta["queued"] = json!([]);
+            assert!(chat.accept(delta, false).unwrap());
+            assert!(!hydrate(&mut chat));
+            let view = chat.prepare("alpha", None, false);
+            assert!(view.queued.unwrap().is_empty());
+            assert_eq!(
+                view.messages
+                    .iter()
+                    .filter(|m| m["role"] == "user" && m["text"] == "and test it")
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn a_server_queue_replaces_a_provisional_bubble_until_its_prompt_page_arrives() {
+        let mut chat = Chat::default();
+        chat.merge(
+            json!({"queued":[],"next_cursor":5,"has_more":false,
+                "entries":[{"kind":"user_message","task_id":"a","provisional":true}],
+                "tasks":[{"id":"a","bot_id":"alpha","status":"running"}]}),
+            false,
+        )
+        .unwrap();
+        let queue = json!([{"task":"a","text":"same","has_attachments":false},
+                           {"task":"b","text":"same","has_attachments":false}]);
+        chat.accept(
+            json!({"delta_only":true,"next_cursor":5,"has_more":false,"queued":queue}),
+            false,
+        )
+        .unwrap();
+        assert!(chat.entries.is_empty());
+        assert!(!chat.prepare("alpha", None, false).running);
+        chat.accept(
+            json!({"next_cursor":6,"has_more":true,"queued":[],"forgotten":["b"]}),
+            false,
+        )
+        .unwrap();
+        let waiting = chat.prepare("alpha", None, false).queued.unwrap();
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(waiting[0].task, "a");
+        assert!(waiting[0].receiving);
+
+        // Older hosts do not send queue metadata with the prompt.
+        chat.accept(
+            json!({"delta_only":true,"next_cursor":7,"has_more":false,
+                "entries":[{"id":7,"kind":"user_message","task_id":"a","content":"same"}]}),
+            false,
+        )
+        .unwrap();
+        let view = chat.prepare("alpha", None, false);
+        assert!(view.queued.unwrap().is_empty());
+        assert_eq!(view.messages.len(), 1);
+        assert_eq!(view.messages[0]["text"], "same");
     }
 
     #[test]

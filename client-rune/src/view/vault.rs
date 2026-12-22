@@ -1,9 +1,10 @@
 //! Personal, shared team, and Bot vaults share metadata and secure detail handling.
 use crate::model::JsonExt;
-use crate::vault_templates::{self, Template};
+use crate::vault_templates::{self, MAX_EXTRA_FIELDS, Template};
 use rune::{El, Icon, TextEdit, col, row, text};
 use rune_kit::{ButtonVariant, ControlSize, Kit, TextInput};
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 
 use crate::model::{Action, State, TeamChange, segment};
 use crate::theme::{self, font, tr};
@@ -142,6 +143,7 @@ impl Kind {
                 Template::Database => "数据库",
                 Template::Apple => "App Store Connect",
                 Template::Service => "服务账号令牌",
+                Template::Custom => "自定义",
             },
             Self::Login => "登录信息",
             Self::Card => "银行卡",
@@ -164,6 +166,7 @@ impl Kind {
                 Template::Database => &panels::icons::SERVER,
                 Template::Apple => &icons::STORE,
                 Template::Service => &panels::icons::BOT,
+                Template::Custom => &icons::SLIDERS_HORIZONTAL,
             },
             Self::Login => &icons::HYPERLINK,
             Self::Card => &icons::CARD,
@@ -577,6 +580,9 @@ fn start_form(s: &mut State, scope: Scope<'_>, item: Item<'_>, existing: bool) {
     if let Some(key) = item.public_key {
         set_text(s, SSH_PUBLIC_KEY, key);
     } else if let Kind::Credential(t) = item.kind {
+        if !existing && t == Template::Custom {
+            add_extra(s);
+        }
         for &(key, _) in t.fields() {
             let initial = if existing { "" } else { t.default_value(key) };
             let mut edit = TextEdit::new(initial);
@@ -819,6 +825,21 @@ impl Draft {
             && s.edits.get(EDIT).is_some_and(|edit| edit.text == self.id)
     }
 
+    fn needs_fields(&self, s: &State) -> bool {
+        self.existing
+            && !self.legacy
+            && matches!(self.kind, Kind::Credential(_))
+            && !s.edits.contains_key(LOADED_DONE)
+    }
+
+    fn template(&self, s: &State) -> Option<Template> {
+        match self.kind {
+            Kind::Credential(t) => Some(t),
+            Kind::Key if !self.legacy && extra_rows(s).next().is_some() => Some(Template::Custom),
+            _ => None,
+        }
+    }
+
     fn credential_editable(&self, s: &State, scope: Scope<'_>) -> bool {
         self.ssh_available(s, scope)
             || !matches!(scope, Scope::Bot(_))
@@ -829,6 +850,7 @@ impl Draft {
         crate::capabilities::ssh_deployment(s)
             && matches!(scope, Scope::Bot(_))
             && matches!(self.kind, Kind::Key | Kind::Ssh)
+            && self.template(s).is_none()
     }
 }
 
@@ -892,6 +914,8 @@ pub(crate) fn detail_answered(
     {
         return false;
     }
+    // A later reveal reads the stored values without resetting unsaved edits.
+    let prefill = !s.edits.contains_key(LOADED_DONE) && scope.can_manage(s);
     s.edits.remove(PREFILL_TICKET);
     if is_view {
         hide_details(s);
@@ -908,7 +932,11 @@ pub(crate) fn detail_answered(
                 return true;
             };
             let item = if matches!(draft.kind, Kind::Credential(_)) {
-                let Some(fields) = item.get_mut("fields").filter(|v| v.is_object()) else {
+                let Some(fields) = item.get_mut("fields").filter(|v| {
+                    v.as_object().is_some_and(|fields| {
+                        !fields.is_empty() && fields.values().all(Value::is_string)
+                    })
+                }) else {
                     if is_view {
                         s.error = Some(tr("无法读取项目"));
                     }
@@ -919,6 +947,35 @@ pub(crate) fn detail_answered(
                 item
             };
             if let Kind::Credential(t) = draft.kind {
+                if t != Template::Apple {
+                    for (i, (name, value)) in item
+                        .as_object()
+                        .unwrap()
+                        .iter()
+                        .filter(|(key, _)| {
+                            !t.fields().iter().any(|(field, _)| key.as_str() == *field)
+                        })
+                        .take(MAX_EXTRA_FIELDS)
+                        .enumerate()
+                    {
+                        let Some(value) = value.as_str() else {
+                            continue;
+                        };
+                        if prefill {
+                            set_extra(s, i, name, value);
+                            set_text(s, &extra_key(i, "saved-name"), name);
+                            s.edits
+                                .insert(extra_key(i, "saved-value"), TextEdit::new(value).secure());
+                        }
+                        if is_view {
+                            set_text(s, &format!("{VIEW_FIELD}extra-{i}-name"), name);
+                            s.edits.insert(
+                                format!("{VIEW_FIELD}extra-{i}"),
+                                TextEdit::new(value).secure(),
+                            );
+                        }
+                    }
+                }
                 s.edits.retain(|key, _| !key.starts_with(LOADED_FIELD));
                 set_text(s, LOADED_DONE, "1");
                 for &(key, _) in t.fields() {
@@ -987,7 +1044,7 @@ fn valid_team_key(name: &str) -> bool {
 }
 
 fn save(s: &mut State, scope: Scope<'_>, draft: &Draft) {
-    if !scope.may_manage(s) || !draft.is_open(s, scope) {
+    if !scope.may_manage(s) || !draft.is_open(s, scope) || draft.needs_fields(s) {
         return;
     }
     let title = value(s, NAME, "");
@@ -1045,10 +1102,13 @@ fn save(s: &mut State, scope: Scope<'_>, draft: &Draft) {
     } else {
         json!({"kind":draft.kind.wire_kind(),"title":title})
     };
-    if let Kind::Credential(t) = draft.kind {
+    if let Some(t) = draft.template(s) {
         if template_error(s, t, draft.existing).is_some() {
             return;
         }
+        let Ok(extra) = extra_changes(s, t) else {
+            return;
+        };
         let removing_out_host = s.edits.contains_key(&removal_key("out_host"))
             || (draft.existing
                 && s.edits.contains_key(&loaded_key("out_host"))
@@ -1080,6 +1140,11 @@ fn save(s: &mut State, scope: Scope<'_>, draft: &Draft) {
                         None => None,
                     }
                 })
+                .chain(
+                    extra
+                        .into_iter()
+                        .map(|(name, val)| (name.to_owned(), json!(val))),
+                )
                 .collect(),
         );
     } else if !draft.legacy && credential_editable {
@@ -1156,7 +1221,8 @@ pub(crate) fn key_input(
         k,
         col()
             .w_full()
-            .padding(8.0)
+            .px(8.0)
+            .py(7.0)
             .child(rune::auto_grow(field, 1, 8)),
         theme::Field::new(edit.focused).disabled(disabled),
     )
@@ -1208,6 +1274,179 @@ fn secret_input(
     crate::view::field::field(k, label, false, input.key(key))
 }
 
+// Index the controls independently of the names, which can change while editing.
+fn extra_key(row: usize, part: &str) -> String {
+    format!("{PRIVATE_FIELD}extra-{row}-{part}")
+}
+
+fn extra_rows(s: &State) -> impl Iterator<Item = usize> + '_ {
+    (0..MAX_EXTRA_FIELDS).filter(|&i| s.edits.contains_key(&extra_key(i, "name")))
+}
+
+fn scalar_field(s: &State) -> bool {
+    s.edits.get(KIND).is_some_and(|kind| kind.text == "key")
+        && (s.edits.contains_key(EXISTING) || entered(s, "value").is_some())
+}
+
+fn set_extra(s: &mut State, i: usize, name: &str, value: &str) {
+    set_text(s, &extra_key(i, "name"), name);
+    s.edits
+        .insert(extra_key(i, "value"), TextEdit::new(value).secure());
+}
+
+fn add_extra(s: &mut State) {
+    if extra_rows(s).count() + usize::from(scalar_field(s)) >= MAX_EXTRA_FIELDS {
+        return;
+    }
+    if let Some(i) = (0..MAX_EXTRA_FIELDS).find(|&i| !s.edits.contains_key(&extra_key(i, "name"))) {
+        set_extra(s, i, "", "");
+    }
+}
+
+fn extra_changes(s: &State, t: Template) -> Result<BTreeMap<&str, &str>, &'static str> {
+    let mut saved = BTreeMap::new();
+    let mut current = BTreeMap::<&str, &str>::new();
+    let scalar = scalar_field(s);
+    let read = |i, part| {
+        s.edits
+            .get(&extra_key(i, part))
+            .map(|edit| edit.text.as_str())
+    };
+    for i in 0..MAX_EXTRA_FIELDS {
+        let original = read(i, "saved-name");
+        if let Some(name) = original {
+            saved.insert(name, read(i, "saved-value").unwrap_or_default());
+        }
+        let Some(name) = read(i, "name") else {
+            continue;
+        };
+        let value = read(i, "value").unwrap_or_default();
+        // Clearing a masked input keeps the saved value. Only removing the
+        // whole row should send a deletion to the server.
+        let value = if original == Some(name) && value.is_empty() {
+            saved[name]
+        } else {
+            value
+        };
+        if name.is_empty() || value.trim().is_empty() {
+            return Err("");
+        }
+        if !vault_templates::valid_field_name(name) || value.contains('\0') || t == Template::Apple
+        {
+            return Err("保险箱项目字段格式无效");
+        }
+        if (scalar && name.eq_ignore_ascii_case("value"))
+            || t.fields()
+                .iter()
+                .any(|(key, _)| name.eq_ignore_ascii_case(key))
+            || current.keys().any(|key| name.eq_ignore_ascii_case(key))
+        {
+            return Err("已经有同名的了");
+        }
+        current.insert(name, value);
+    }
+    if current.len() + usize::from(scalar) > MAX_EXTRA_FIELDS {
+        return Err("保险箱项目字段格式无效");
+    }
+    if t == Template::Custom && current.is_empty() && !scalar {
+        return Err("");
+    }
+    // Send only edits. A rename removes the old spelling, preserving the supplied case.
+    for (name, value) in saved {
+        match current.get(name) {
+            Some(&now) if now == value => {
+                current.remove(name);
+            }
+            None => {
+                current.insert(name, "");
+            }
+            _ => {}
+        }
+    }
+    if scalar && let Some(value) = entered(s, "value") {
+        current.insert("value", value);
+    }
+    Ok(current)
+}
+
+fn extra_fields(
+    s: &State,
+    k: &Kit,
+    disabled: bool,
+    can_submit: bool,
+    submit: impl Fn(&mut State) + Clone + 'static,
+) -> El {
+    let mut body = col().w_full().gap(9.0);
+    for i in extra_rows(s) {
+        let name = panels::input_well(s, k, &extra_key(i, "name"), "字段名称", "", |input| {
+            input
+                .disabled(disabled)
+                .on_submit(panels::on_submit(can_submit, submit.clone()))
+        });
+        let saved = s.edits.get(&extra_key(i, "saved-name"));
+        let placeholder =
+            if saved.is_some_and(|old| old.text == s.edits[&extra_key(i, "name")].text) {
+                tr("留空保留原值")
+            } else {
+                String::new()
+            };
+        let secret = key_input(
+            s,
+            k,
+            &extra_key(i, "value"),
+            &tr("密钥"),
+            &placeholder,
+            disabled,
+            panels::on_submit(can_submit, submit.clone()),
+        );
+        let remove = super::icon_button_off(
+            format!("vault-extra-remove-{i}"),
+            tr("移除"),
+            &icons::MINUS,
+            32.0,
+            k,
+            disabled,
+            move |s| {
+                s.edits.remove(&extra_key(i, "name"));
+                s.edits.remove(&extra_key(i, "value"));
+            },
+        );
+        // Wrap the pair as a unit in a narrow panel, keeping the remove key beside its value.
+        let value = row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(secret.w(0.0).min_w(0.0).grow(1.0))
+            .child(remove);
+        let field = |label, control, width| {
+            super::field::field(k, tr(label), false, control)
+                .min_w(0.0)
+                .grow(1.0)
+                .flex_basis(width)
+        };
+        body = body.child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .flex_wrap()
+                .key(format!("vault-extra-{i}"))
+                .child(field("字段名称", name, 192.0))
+                .child(field("密钥", value, 232.0)),
+        );
+    }
+    let full = extra_rows(s).count() + usize::from(scalar_field(s)) >= MAX_EXTRA_FIELDS;
+    body.child(
+        small_action(
+            k,
+            "vault-add-field",
+            "添加字段",
+            disabled || full,
+            add_extra,
+        )
+        .self_start(),
+    )
+}
+
 fn template_error(s: &State, t: Template, existing: bool) -> Option<&'static str> {
     let mut incomplete = false;
     for &(key, _) in t.fields() {
@@ -1236,7 +1475,9 @@ fn template_error(s: &State, t: Template, existing: bool) -> Option<&'static str
             incomplete = true;
         }
     }
-    incomplete.then_some("")
+    incomplete
+        .then_some("")
+        .or_else(|| extra_changes(s, t).err())
 }
 
 fn switch_mail_template(s: &mut State, from: Template, to: Template) {
@@ -1409,6 +1650,45 @@ fn form(s: &State, k: &Kit, scope: Scope<'_>, rows: &[Item<'_>], draft: Draft) -
     let generate_pending = s.edits.contains_key(SSH_GENERATE_PENDING);
     let public_key = s.edits.get(SSH_PUBLIC_KEY);
     let disabled = !scope.may_manage(s) || generate_pending;
+    let cancel_button = theme::Button::new(tr("取消"))
+        .control_size(ControlSize::Small)
+        .variant(ButtonVariant::Ghost)
+        .disabled(s.busy || generate_pending)
+        .on_press(close_form)
+        .build(k)
+        .key("company-vault-cancel");
+    if draft.needs_fields(s) {
+        // Only show an editor once the masked fields have been read. A retry must
+        // use the same scoped prefill path, never the explicit reveal action.
+        let mut content = theme::card(k)
+            .key("vault-prefill")
+            .w_full()
+            .max_w(660.0)
+            .padding(16.0)
+            .gap(8.0)
+            .child(
+                text(title.to_owned())
+                    .font(font(k, 15.0, 600.0))
+                    .color(k.c.text_base)
+                    .truncate(),
+            );
+        let mut actions = row().w_full().gap(8.0).justify_end().child(cancel_button);
+        if s.edits.contains_key(PREFILL_TICKET) {
+            content = content.child(reading(s, k));
+        } else {
+            let target = scope.owned();
+            content = content
+                .child(super::field::field_error(k, tr("无法读取项目")).key("vault-read-error"));
+            actions = actions.child(small_primary(
+                k,
+                "vault-retry",
+                "重试",
+                disabled,
+                move |s| request_prefill(s, target.borrowed(), &draft),
+            ));
+        }
+        return content.child(actions);
+    }
     let name_needed = draft.kind.is_key() && scope.bot().is_some();
     let duplicate = name_needed
         && rows.iter().any(|item| {
@@ -1424,10 +1704,9 @@ fn form(s: &State, k: &Kit, scope: Scope<'_>, rows: &[Item<'_>], draft: Draft) -
     let converting = draft.existing && !ssh_rows.is_empty() && !s.edits.contains_key(SSH_ORIGINAL);
     let missing_card_number =
         !generating && draft.kind == Kind::Card && !draft.existing && entered(s, "value").is_none();
+    let template = draft.template(s);
     let missing_value = !generating
-        && ((draft.legacy
-            || (!draft.existing && !matches!(draft.kind, Kind::Credential(_)))
-            || converting)
+        && ((draft.legacy || (!draft.existing && template.is_none()) || converting)
             && !draft
                 .kind
                 .private_fields()
@@ -1441,10 +1720,7 @@ fn form(s: &State, k: &Kit, scope: Scope<'_>, rows: &[Item<'_>], draft: Draft) -
                 || entered(s, "value").is_some())
     });
     let credential_editable = draft.credential_editable(s, scope);
-    let problem = match draft.kind {
-        Kind::Credential(t) => template_error(s, t, draft.existing),
-        _ => None,
-    };
+    let problem = template.and_then(|t| template_error(s, t, draft.existing));
     let save_disabled = disabled
         || problem.is_some()
         || title.is_empty()
@@ -1629,9 +1905,6 @@ fn form(s: &State, k: &Kit, scope: Scope<'_>, rows: &[Item<'_>], draft: Draft) -
             !save_disabled,
             submit.clone(),
         ));
-        if let Some(msg) = problem.filter(|msg| !msg.is_empty()) {
-            body = body.child(crate::view::field::field_error(k, tr(msg)));
-        }
     } else if !single_key_secret && !generating && public_key.is_none() && credential_editable {
         for (key, label) in draft.kind.private_fields() {
             body = body.child(crate::theme::hairline(k)).child(secret_input(
@@ -1653,6 +1926,22 @@ fn form(s: &State, k: &Kit, scope: Scope<'_>, rows: &[Item<'_>], draft: Draft) -
                     .wrap_anywhere(),
             );
         }
+    }
+    let extras = match draft.kind {
+        Kind::Key => {
+            !draft.legacy
+                && public_key.is_none()
+                && ssh_rows.is_empty()
+                && !s.edits.contains_key(SSH_ORIGINAL)
+        }
+        Kind::Credential(t) => t != Template::Apple,
+        _ => false,
+    };
+    if extras && !visible {
+        body = body.child(extra_fields(s, k, disabled, !save_disabled, submit.clone()));
+    }
+    if !visible && let Some(msg) = problem.filter(|msg| !msg.is_empty()) {
+        body = body.child(crate::view::field::field_error(k, tr(msg)));
     }
     if let Some(key) = public_key {
         body = body.child(crate::theme::hairline(k)).child(
@@ -1702,13 +1991,6 @@ fn form(s: &State, k: &Kit, scope: Scope<'_>, rows: &[Item<'_>], draft: Draft) -
             );
         }
     }
-    let cancel_button = theme::Button::new(tr("取消"))
-        .control_size(ControlSize::Small)
-        .variant(ButtonVariant::Ghost)
-        .disabled(s.busy || generate_pending)
-        .on_press(close_form)
-        .build(k)
-        .key("company-vault-cancel");
     let save_button = (!(details && visible)).then(|| {
         small_primary(
             k,
@@ -1740,6 +2022,10 @@ fn detail_fields(s: &State, k: &Kit, kind: Kind) -> El {
     let rows = kind
         .private_fields()
         .filter_map(|(key, label)| detail_line(s, k, key, label))
+        .chain((0..MAX_EXTRA_FIELDS).filter_map(|i| {
+            let name = s.edits.get(&format!("{VIEW_FIELD}extra-{i}-name"))?;
+            detail_line(s, k, &format!("extra-{i}"), &name.text)
+        }))
         .collect();
     super::divided(k, rows)
         .gap(3.5)
@@ -1757,10 +2043,11 @@ fn shared_details(s: &State, k: &Kit, draft: Draft) -> El {
         .on_press(close_form)
         .build(k)
         .key("company-vault-cancel");
-    let mut right = row().center_y().gap(6.0);
+    let mut right = row().center_y().gap(8.0);
     if !visible && !pending {
+        // Opening a shared item already requested its details.
         right = right.child(
-            theme::Button::new(tr("查看"))
+            theme::Button::new(tr("重试"))
                 .control_size(ControlSize::Small)
                 .variant(ButtonVariant::Ghost)
                 .disabled(!Scope::Shared.may_view(s))
@@ -1774,7 +2061,7 @@ fn shared_details(s: &State, k: &Kit, draft: Draft) -> El {
             k,
             "vault-edit-shared",
             "编辑",
-            !Scope::Shared.may_manage(s),
+            !Scope::Shared.may_manage(s) || (matches!(kind, Kind::Credential(_)) && !visible),
             |s| {
                 if Scope::Shared.may_manage(s) {
                     hide_details(s);
@@ -2286,8 +2573,10 @@ fn detail_line(s: &State, k: &Kit, field: &str, label: &str) -> Option<El> {
         "in_port" => format!("{} · {}", tr("收信服务器"), tr(label)),
         "out_port" => format!("{} · {}", tr("发信服务器"), tr(label)),
         "private_key" => format!("{} (.p8)", tr("私钥")),
+        _ if field.starts_with("extra-") => label.to_owned(),
         _ => tr(label),
     };
+    let label = text(label).wrap_anywhere();
     let copy = theme::Button::new(tr("复制"))
         .variant(ButtonVariant::Ghost)
         .control_size(ControlSize::Small)
@@ -2308,7 +2597,7 @@ fn detail_line(s: &State, k: &Kit, field: &str, label: &str) -> Option<El> {
                     .gap(2.0)
                     .min_w(0.0)
                     .grow(1.0)
-                    .child(text(label).font(font(k, 12.0, 500.0)).color(k.c.text_muted))
+                    .child(label.font(font(k, 12.0, 500.0)).color(k.c.text_muted))
                     .child(
                         text(&value.text)
                             .secure()
@@ -2455,6 +2744,7 @@ pub fn menu(s: &State, name: &str) -> Option<(crate::view::menu::Menu, &'static 
         let scope = scope.owned();
         let base_kinds: &[Kind] = if bot { &[Kind::Key] } else { &Kind::BASIC };
         let templates: &[Template] = &[
+            Template::Custom,
             Template::Imap,
             Template::Api,
             Template::OAuth,
@@ -2935,6 +3225,13 @@ mod oss_tests {
             let Kind::Credential(t) = kind else { continue };
             new_item(&mut state, Scope::Personal, kind);
             assert!(template_error(&state, t, false).is_some());
+            if t == Template::Custom {
+                for (part, value) in [("name", "AppID"), ("value", "fixture")] {
+                    let edit = state.edits.get_mut(&extra_key(0, part)).unwrap();
+                    assert_eq!(edit.is_secure(), part == "value");
+                    edit.text = value.into();
+                }
+            }
             for &(key, _) in t.fields() {
                 let edit = state.edits.get_mut(&input_key(key)).unwrap();
                 assert_eq!(edit.is_secure(), t.sensitive(key), "{key}");
@@ -2957,6 +3254,318 @@ mod oss_tests {
             Kind::for_item(&json!({"kind":"key","ssh":[]})),
             Some(Kind::Ssh)
         );
+    }
+
+    fn personal_editor() -> State {
+        let mut s = State {
+            fixture: true,
+            ready: true,
+            panel: Some(PERSONAL_PAGE.into()),
+            ..State::default()
+        };
+        set_text(&mut s, "settings-mobile-reading", "1");
+        s
+    }
+
+    fn saved_body(s: &mut State) -> Value {
+        let draft = Draft::read(s, Scope::Personal).unwrap();
+        save(s, Scope::Personal, &draft);
+        let Some(Action::Team {
+            change: TeamChange::Put(body),
+            ..
+        }) = s.actions.pop()
+        else {
+            panic!("expected a vault item write")
+        };
+        body
+    }
+
+    #[test]
+    fn failed_prefill_retries_without_revealing_or_writing_an_empty_item() {
+        use crate::view::market::tests::tap;
+        use rune::{Env, Runtime};
+
+        let mut s = personal_editor();
+        let item = json!({"kind":"key","template":"custom","id":"sdk","title":"Sample",
+            "fields":{"clientId":"example"}});
+        open_item(&mut s, Scope::Personal, Item::read(&item).unwrap());
+        let Some(Action::ReadVaultItem { path, ticket }) = s.actions.pop() else {
+            panic!()
+        };
+        let mut rt = Runtime::new(
+            s,
+            |s, _| {
+                form(
+                    s,
+                    &crate::theme::kit(false),
+                    Scope::Personal,
+                    &[],
+                    Draft::read(s, Scope::Personal).unwrap(),
+                )
+            },
+            (360.0, 640.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        assert!(rt.find("company-reading").is_some());
+        for failure in [
+            None,
+            Some(Err("offline".into())),
+            Some(Ok(
+                json!({"item":{"id":"sdk","kind":"key","template":"custom"}}),
+            )),
+            Some(Ok(
+                json!({"item":{"id":"sdk","kind":"key","template":"custom","fields":{}}}),
+            )),
+        ] {
+            rt.update(|s, tx| {
+                let current = s.edits[PREFILL_TICKET].text.clone();
+                if let Some(result) = failure {
+                    assert!(detail_answered(s, &path, &current, result));
+                } else {
+                    // A fixture sends a dropped command through the real offline rollback.
+                    s.dispatch(Action::ReadVaultItem {
+                        path: path.clone(),
+                        ticket: current,
+                    });
+                    crate::controller::poll(s, 0., tx);
+                }
+                let draft = Draft::read(s, Scope::Personal).unwrap();
+                save(s, Scope::Personal, &draft);
+                assert!(s.actions.is_empty());
+            });
+            rt.frame(0.0);
+            assert!(rt.find("vault-read-error").is_some());
+            assert!(rt.find("company-vault-save").is_none());
+            assert!(rt.find("vault-view").is_none());
+            tap(&mut rt, "vault-retry");
+            rt.update(|s, _| {
+                let Some(Action::ReadVaultItem {
+                    path: target,
+                    ticket: fresh,
+                }) = s.actions.pop()
+                else {
+                    panic!()
+                };
+                assert_eq!(target, path);
+                assert_ne!(fresh, ticket);
+                assert!(!detail_answered(
+                    s,
+                    &path,
+                    &ticket,
+                    Ok(json!({"item":item}))
+                ));
+                assert_eq!(fresh, s.edits[PREFILL_TICKET].text);
+            });
+        }
+        rt.update(|s, _| {
+            let current = s.edits[PREFILL_TICKET].text.clone();
+            assert!(detail_answered(
+                s,
+                &path,
+                &current,
+                Ok(json!({"item":item}))
+            ));
+            assert!(!s.edits.contains_key(VIEWED));
+            assert!(!s.edits.contains_key(VIEW_TICKET));
+            assert_eq!(extra_rows(s).count(), 1);
+            s.edit_mut(&extra_key(0, "value")).text.clear();
+        });
+        rt.frame(0.0);
+        assert!(rt.find("company-vault-save").is_some());
+        assert!(rt.find("vault-retry").is_none());
+        fn retains_value(node: &rune::rune_json::Value) -> bool {
+            node["placeholder"] == tr("留空保留原值").as_str()
+                || node["children"]
+                    .as_array()
+                    .is_some_and(|children| children.iter().any(retains_value))
+        }
+        assert!(retains_value(&rt.accessibility_json()));
+    }
+
+    #[test]
+    fn vault_field_pairs_wrap_by_available_width_and_align_at_control_height() {
+        use rune::{Env, Runtime};
+        for width in [256., 320., 608.] {
+            let mut s = personal_editor();
+            new_item(&mut s, Scope::Personal, Kind::Credential(Template::Custom));
+            set_extra(&mut s, 0, "productCode", "fixture");
+            let mut rt = Runtime::new(
+                s,
+                |s, _| extra_fields(s, &crate::theme::kit(false), false, true, |_| {}),
+                (width, 400.0),
+                Env::new(false, 1.0),
+            );
+            rt.frame(0.0);
+            let all = rt.elements();
+            let rect = |key: &str| {
+                all.iter()
+                    .find(|el| el.key.as_deref() == Some(key))
+                    .unwrap()
+                    .rect
+            };
+            let name = rect(&format!("field-{}", extra_key(0, "name")));
+            let secret = rect(&extra_key(0, "value"));
+            let remove = rect("vault-extra-remove-0");
+            for [x, _, w, h] in [name, secret, remove] {
+                assert_eq!(h, 32.);
+                assert!(x >= 0. && x + w <= width + 0.5);
+            }
+            assert!((secret[1] - remove[1]).abs() < 0.5);
+            if width < 400. {
+                assert!(
+                    name[2] >= width - 1. && secret[1] >= name[1] + name[3],
+                    "{width} {name:?} {secret:?}"
+                );
+            } else {
+                assert!((name[1] - secret[1]).abs() < 0.5);
+            }
+        }
+    }
+
+    #[test]
+    fn custom_items_reveal_saved_fields_and_patch_only_changed_values() {
+        let mut s = personal_editor();
+        let item = json!({"kind":"key","template":"custom","id":"sdk","title":"Fixture API",
+            "fields":{"openid":"open", "AppID":"123", "AppKey":"fixture"}});
+        open_item(&mut s, Scope::Personal, Item::read(&item).unwrap());
+        let Some(Action::ReadVaultItem { path, ticket }) = s.actions.pop() else {
+            panic!()
+        };
+        let response = json!({"item": item});
+        assert!(detail_answered(
+            &mut s,
+            &path,
+            &ticket,
+            Ok(response.clone())
+        ));
+        assert_eq!(extra_rows(&s).count(), 3);
+        assert!(extra_changes(&s, Template::Custom).unwrap().is_empty());
+        let index = |field| {
+            extra_rows(&s)
+                .find(|&i| s.edits[&extra_key(i, "name")].text == field)
+                .unwrap()
+        };
+        let app = index("AppKey");
+        let open = index("openid");
+        assert!(!s.edits[&extra_key(app, "name")].is_secure());
+        assert!(s.edits[&extra_key(app, "value")].is_secure());
+        assert!(s.edits[&extra_key(app, "saved-value")].is_secure());
+        s.edit_mut(&extra_key(app, "value")).text = "new".into();
+        set_text(&mut s, VIEW_TICKET, "view");
+        assert!(detail_answered(&mut s, &path, "view", Ok(response)));
+        assert_eq!(s.edits[&format!("{VIEW_FIELD}extra-{app}")].text, "fixture");
+        hide_details(&mut s);
+        assert_eq!(saved_body(&mut s)["fields"], json!({"AppKey":"new"}));
+        s.edit_mut(&extra_key(open, "value")).text.clear();
+        assert_eq!(saved_body(&mut s)["fields"], json!({"AppKey":"new"}));
+        s.edits.remove(&extra_key(open, "name"));
+        s.edits.remove(&extra_key(open, "value"));
+        assert_eq!(
+            saved_body(&mut s)["fields"],
+            json!({"AppKey":"new", "openid":""})
+        );
+        close_form(&mut s);
+        assert!(
+            !s.edits
+                .keys()
+                .any(|key| key.starts_with(PRIVATE_FIELD) || key.starts_with(VIEW_FIELD))
+        );
+    }
+
+    #[test]
+    fn adding_fields_preserves_the_scalar_and_respects_template_names_and_limits() {
+        let mut s = personal_editor();
+        new_item(&mut s, Scope::Personal, Kind::Key);
+        set_text(&mut s, NAME, "Key");
+        s.edit_mut(SECRET).text = "fixture".into();
+        add_extra(&mut s);
+        let name = extra_key(0, "name");
+        let val = extra_key(0, "value");
+        s.edit_mut(&name).text = "AppID".into();
+        assert!(extra_changes(&s, Template::Custom).is_err());
+        s.edit_mut(&val).text = "id".into();
+        let body = saved_body(&mut s);
+        assert_eq!(body["template"], "custom");
+        assert_eq!(body["fields"], json!({"value":"fixture","AppID":"id"}));
+        set_text(&mut s, EXISTING, "1");
+        s.edit_mut(SECRET).text.clear();
+        assert_eq!(saved_body(&mut s)["fields"], json!({"AppID":"id"}));
+        s.edit_mut(&name).text = "VaLuE".into();
+        assert!(extra_changes(&s, Template::Custom).is_err());
+        for _ in 0..MAX_EXTRA_FIELDS {
+            add_extra(&mut s);
+        }
+        assert_eq!(extra_rows(&s).count(), MAX_EXTRA_FIELDS - 1);
+
+        new_item(&mut s, Scope::Personal, Kind::Credential(Template::Token));
+        set_text(&mut s, NAME, "Token");
+        s.edit_mut(&input_key("api_token")).text = "test".into();
+        add_extra(&mut s);
+        s.edit_mut(&val).text = "id".into();
+        for invalid in ["API_TOKEN", "private_key", "bad/name"] {
+            s.edit_mut(&name).text = invalid.into();
+            assert!(template_error(&s, Template::Token, false).is_some());
+        }
+        s.edit_mut(&name).text = "AppID".into();
+        assert_eq!(
+            saved_body(&mut s)["fields"],
+            json!({"api_token":"test","AppID":"id"})
+        );
+        add_extra(&mut s);
+        s.edit_mut(&extra_key(1, "name")).text = "appid".into();
+        s.edit_mut(&extra_key(1, "value")).text = "other".into();
+        assert!(template_error(&s, Template::Token, false).is_some());
+    }
+
+    #[test]
+    fn vault_card_can_add_and_remove_fields_without_clearing_the_first_row() {
+        use crate::view::market::tests::tap;
+        use rune::{Env, Runtime};
+
+        let mut s = personal_editor();
+        new_item(&mut s, Scope::Personal, Kind::Credential(Template::Custom));
+        s.edit_mut(&extra_key(0, "name")).text = "openId".into();
+        s.edit_mut(&extra_key(0, "value")).text = "fixture".into();
+        let mut rt = Runtime::new(
+            s,
+            |s, _| {
+                form(
+                    s,
+                    &crate::theme::kit(false),
+                    Scope::Personal,
+                    &[],
+                    Draft::read(s, Scope::Personal).unwrap(),
+                )
+            },
+            (360.0, 640.0),
+            Env::new(false, 1.0),
+        );
+        tap(&mut rt, "vault-add-field");
+        rt.update(|s, _| {
+            s.edit_mut(&extra_key(1, "name")).text = "appKey".into();
+            s.edit_mut(&extra_key(1, "value")).text = "second-fixture".into();
+        });
+        rt.frame(0.0);
+        let elements = rt.elements();
+        for (i, expected) in ["openId", "appKey"].into_iter().enumerate() {
+            assert!(!rt.state.edits[&extra_key(i, "name")].is_secure());
+            assert!(rt.state.edits[&extra_key(i, "value")].is_secure());
+            assert!(
+                elements
+                    .iter()
+                    .any(|el| el.text.as_deref() == Some(expected)),
+                "{expected}"
+            );
+        }
+        assert!(elements.iter().all(|el| {
+            el.text
+                .as_deref()
+                .is_none_or(|text| !text.contains("fixture"))
+        }));
+        tap(&mut rt, "vault-extra-remove-1");
+        assert_eq!(extra_rows(&rt.state).count(), 1);
+        assert_eq!(rt.state.edits[&extra_key(0, "value")].text, "fixture");
     }
 
     #[test]

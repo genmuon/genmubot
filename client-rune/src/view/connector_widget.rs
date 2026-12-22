@@ -198,8 +198,9 @@ impl WidgetState {
 /// Strictly scoped by personal vs. team connector so personal data never lands in a team chat.
 pub(super) fn preferred_bot(s: &State, kind: &str) -> Option<(String, Option<String>)> {
     let is_team = team(kind);
-    let matches_scope =
-        |bot: &Value| bot["team"].is_object() == is_team && !bot["members"].is_array();
+    let matches_scope = |bot: &Value| {
+        bot["special"] != "cat" && bot["team"].is_object() == is_team && !bot["members"].is_array()
+    };
     if let Some(selected) = s.selected.as_deref().filter(|id| !id.is_empty())
         && s.bots
             .iter()

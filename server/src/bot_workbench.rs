@@ -235,10 +235,6 @@ pub async fn list(State(a): State<App>) -> ApiResult {
     list_for(a, None, None).await
 }
 async fn list_for(a: App, reader: Option<String>, reader_admin: Option<bool>) -> ApiResult {
-    // The first look finds the cat among them. The list is still owed if it can't come.
-    if let Err(error) = cat::welcome(&a).await {
-        eprintln!("The cat could not come: {}", error.1);
-    }
     if let Err(error) = bot_config::welcome_main(&a).await {
         eprintln!("The main bot could not greet: {}", error.1);
     }
@@ -408,7 +404,7 @@ pub struct ChatQuery {
     /// Which tab; none is the bot's first conversation.
     #[serde(default)]
     thread: String,
-    /// Fast incremental streaming poll: returns only delta entries/tasks while a turn is running.
+    /// Fast streaming poll: incremental entries/tasks and current message delivery state.
     #[serde(default)]
     pub delta_only: bool,
 }
@@ -442,7 +438,18 @@ pub async fn chat_route(
     chat_for(a, id, q, reader, private, shared_widget).await
 }
 
-fn chat_entries(mut rows: rusqlite::Rows<'_>) -> rusqlite::Result<(Vec<Value>, bool)> {
+// Let an author's own sync acknowledge a desktop send before the POST returns.
+// Never forward IDs belonging to external channels or other members.
+fn attach_send_id(row: &mut Value, request: &str) {
+    if request.starts_with("desktop-") {
+        row["request_id"] = request.into();
+    }
+}
+
+fn chat_entries(
+    mut rows: rusqlite::Rows<'_>,
+    viewer: Option<&str>,
+) -> rusqlite::Result<(Vec<Value>, bool)> {
     // Adjacent events share the parent message. Keep only that one payload, even
     // on pages that interleave several runs or contain a large attachment brief.
     let mut previous_task = None;
@@ -509,7 +516,11 @@ fn chat_entries(mut rows: rusqlite::Rows<'_>) -> rusqlite::Result<(Vec<Value>, b
             if payload.get("retry_mentions").is_some() {
                 entry["widgets_removed"] = true.into();
             }
-            if let Some(user) = r.get_ref(14)?.as_str_or_null()? {
+            let author = r.get_ref(14)?.as_str_or_null()?;
+            if author == viewer {
+                attach_send_id(&mut entry, r.get_ref(16)?.as_str()?);
+            }
+            if let Some(user) = author {
                 entry["author"] = json!({"user": user, "name": r.get_ref(15)?.as_str_or_null()?});
             }
         }
@@ -534,7 +545,10 @@ async fn chat_for(
         ));
     }
     let history = q.history_only && q.before.is_some();
-    let c = a.read_db();
+    // Read entries and outstanding deliveries from the same snapshot, even if a
+    // checkpoint consumes the queue between the two queries.
+    let connection = a.read_db();
+    let c = connection.unchecked_transaction()?;
     let viewer = reader.map(|reader| reader.user);
     let main = a.hooks.policy().central_main_thread(&a, &id)?;
     let approval_event = |event: &Value| {
@@ -615,7 +629,7 @@ async fn chat_for(
                     (Vec::new(), false)
                 } else {
                     let mut query = c.prepare_cached(&format!(
-                        "SELECT ce.id,ce.task_id,ce.kind,ce.content,ce.created_at,e.id,e.kind,e.data,e.created_at,bm.id,bm.continuation,bm.continuation_reason,bm.origin,bm.payload,bm.author,bm.author_name
+                        "SELECT ce.id,ce.task_id,ce.kind,ce.content,ce.created_at,e.id,e.kind,e.data,e.created_at,bm.id,bm.continuation,bm.continuation_reason,bm.origin,bm.payload,bm.author,bm.author_name,bm.request_id
                          FROM {source}
                          LEFT JOIN events e ON e.id=ce.event_id JOIN bot_messages bm ON bm.task_id=ce.task_id
                          WHERE ce.bot_id=?1 AND ce.id>?2 AND ce.id<?3 AND {}=?4
@@ -625,7 +639,7 @@ async fn chat_for(
                         threads::entry_tab("tt.thread_id", "ce.bot_id")
                     ))?;
                     let rows = query.query(params![id, q.after, i64::MAX, q.thread, PAGE + 1])?;
-                    chat_entries(rows)?
+                    chat_entries(rows, viewer)?
                 };
                 let has_approval_entry = entries.iter().any(|e| approval_event(&e["event"]));
                 if !has_approval_entry {
@@ -706,7 +720,7 @@ async fn chat_for(
                             attach_memory_receipts(&c, &mut entries, &receipts)?;
                             receipts.into_iter().collect()
                         };
-                        return Ok(Json(json!({
+                        let mut out = json!({
                             "delta_only": true,
                             "entries": entries,
                             "tasks": tasks,
@@ -715,7 +729,9 @@ async fn chat_for(
                             "older": false,
                             "next_cursor": next_cursor,
                             "has_more": more,
-                        })));
+                        });
+                        attach_queue(&mut out, &c, &id, &q.thread, viewer, room)?;
+                        return Ok(Json(out));
                     }
                 }
             }
@@ -862,7 +878,7 @@ async fn chat_for(
     {
         (Vec::new(), false)
     } else {
-        let mut query=c.prepare_cached(&format!("SELECT ce.id,ce.task_id,ce.kind,ce.content,ce.created_at,e.id,e.kind,e.data,e.created_at,bm.id,bm.continuation,bm.continuation_reason,bm.origin,bm.payload,bm.author,bm.author_name
+        let mut query=c.prepare_cached(&format!("SELECT ce.id,ce.task_id,ce.kind,ce.content,ce.created_at,e.id,e.kind,e.data,e.created_at,bm.id,bm.continuation,bm.continuation_reason,bm.origin,bm.payload,bm.author,bm.author_name,bm.request_id
         FROM {source}
         LEFT JOIN events e ON e.id=ce.event_id JOIN bot_messages bm ON bm.task_id=ce.task_id
         WHERE ce.bot_id=?1 AND ce.id>?2 AND ce.id<?3 AND {}=?4
@@ -870,7 +886,7 @@ async fn chat_for(
         AND (e.kind IS NOT 'output' OR json_extract(e.data,'$.type') IS NOT 'system' OR json_extract(e.data,'$.subtype') IS NOT 'thinking_tokens')
         ORDER BY ce.id {order} LIMIT ?5",threads::entry_tab("tt.thread_id","ce.bot_id")))?;
         let rows = query.query(params![id, after, before, q.thread, PAGE + 1])?;
-        chat_entries(rows)?
+        chat_entries(rows, viewer)?
     };
     if back {
         entries.reverse();
@@ -996,12 +1012,25 @@ async fn chat_for(
     )?;
     out["next_cursor"] = next_cursor.into();
     out["has_more"] = (!back && more).into();
-    out["queued"] = Value::Array(messages::queued_in(&c, &id, &q.thread, viewer)?);
+    attach_queue(&mut out, &c, &id, &q.thread, viewer, room)?;
     out["background"] = Value::Array(fleet::background::going(&c, &id, &q.thread, viewer)?);
+    Ok(Json(out))
+}
+
+/// Queue changes do not advance the chat cursor until a message is claimed.
+fn attach_queue(
+    out: &mut Value,
+    c: &Connection,
+    bot: &str,
+    thread: &str,
+    viewer: Option<&str>,
+    room: bool,
+) -> rusqlite::Result<()> {
+    out["queued"] = Value::Array(messages::queued_in(c, bot, thread, viewer)?);
     let target = if room {
-        rooms::supplement_target(&c, &id, viewer)?
+        rooms::supplement_target(c, bot, viewer)?
     } else {
-        messages::supplement_target(&c, &id, &q.thread, viewer)?
+        messages::supplement_target(c, bot, thread, viewer)?
     };
     // The running engine, not the selected vendor or a locally installed CLI,
     // knows whether it can checkpoint. Read just its first output by task cursor.
@@ -1014,7 +1043,7 @@ async fn chat_for(
     };
     out["follow_up"] = step_follow_up.into();
     out["supplement_task"] = json!(target);
-    Ok(Json(out))
+    Ok(())
 }
 
 #[derive(Deserialize)]

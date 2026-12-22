@@ -415,8 +415,10 @@ async fn only_a_question_takes_an_answer() {
 fn asking_again_replaces_the_card_and_a_reply_closes_it() {
     let a = fixture();
     let first = asked(&a);
-    let second = asked(&a);
     let c = a.db.lock().unwrap();
+    let mut questions = first["request"]["body"]["questions"].clone();
+    questions[0]["options"] = json!(["NBA", "英超"]);
+    let second = ask(&a, &c, "b", "t", questions).unwrap();
     assert_eq!(
         get(&a, &c, first["id"].as_str().unwrap()).unwrap()["status"],
         "expired"
@@ -428,6 +430,81 @@ fn asking_again_replaces_the_card_and_a_reply_closes_it() {
         "answered"
     );
     assert_eq!(pending_count(&c, "b").unwrap(), 0);
+}
+#[test]
+fn retrying_a_pending_question_keeps_its_card_and_deadline() {
+    let a = fixture();
+    let first = asked(&a);
+    let c = a.db.lock().unwrap();
+    let id = first["id"].as_str().unwrap();
+    // Make a renewed deadline detectable even when both calls run in the same second.
+    let until = crate::time_util::now() + 3600;
+    c.execute(
+        "UPDATE connector_actions SET expires_at=?1 WHERE id=?2",
+        params![until, id],
+    )
+    .unwrap();
+    let retry = ask(
+        &a,
+        &c,
+        "b",
+        "t",
+        first["request"]["body"]["questions"].clone(),
+    )
+    .unwrap();
+    assert_eq!(retry["id"], id);
+    assert_eq!(retry["expires_at"], until);
+    assert_eq!(get(&a, &c, id).unwrap()["expires_at"], until);
+    assert_eq!(pending_count(&c, "b").unwrap(), 1);
+    let events: (i64, i64) = c
+        .query_row(
+            "SELECT count(*) FILTER (WHERE kind='connector_action'),
+                count(*) FILTER (WHERE kind='connector_action_finished')
+         FROM events WHERE task_id='t'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(events, (1, 0));
+}
+#[test]
+fn identical_questions_do_not_reuse_timed_out_answered_or_other_tasks_cards() {
+    let a = fixture();
+    let first = asked(&a);
+    let c = a.db.lock().unwrap();
+    let repeat = |task: &str| {
+        ask(
+            &a,
+            &c,
+            "b",
+            task,
+            first["request"]["body"]["questions"].clone(),
+        )
+        .unwrap()
+    };
+    c.execute(
+        "UPDATE connector_actions SET expires_at=0 WHERE id=?1",
+        [first["id"].as_str().unwrap()],
+    )
+    .unwrap();
+    let fresh = repeat("t");
+    assert_ne!(fresh["id"], first["id"]);
+    answer_in_chat(&c, "b", "", None).unwrap();
+    assert_eq!(
+        get(&a, &c, fresh["id"].as_str().unwrap()).unwrap()["status"],
+        "answered"
+    );
+    let again = repeat("t");
+    assert_ne!(again["id"], fresh["id"]);
+    assert_eq!(again["status"], "pending");
+    c.execute(
+        "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('next','b','p','running','n')",
+        [],
+    ).unwrap();
+    let next = repeat("next");
+    assert_ne!(next["id"], again["id"]);
+    assert_eq!(next["task_id"], "next");
+    assert_eq!(pending_count(&c, "b").unwrap(), 1);
 }
 #[tokio::test]
 async fn rejection_is_final_noted_in_chat_and_starts_nothing() {
@@ -923,6 +1000,81 @@ fn the_waiting_list_holds_what_can_still_be_decided_and_the_row_that_leads_to_it
     expected.sort_by_key(order);
     assert_eq!(listed, expected);
 }
+#[tokio::test]
+async fn a_secure_card_keeps_all_named_fields_in_one_item_and_out_of_the_chat() {
+    let mut a = fixture();
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().canonicalize().unwrap();
+    sign_in_for_vault(&mut a, &root.join("private"));
+    // New cards must remain readable even when the old workspace is unavailable.
+    a.shutting_down.store(true, Ordering::SeqCst);
+    let action = ask(
+        &a,
+        &a.db(),
+        "b",
+        "t",
+        json!([{
+            "question":"API", "options":[], "secret":"SERVICE_ACCOUNT",
+            "secret_fields":["OpenID","AppKey","base_url","productCode"]
+        }]),
+    )
+    .unwrap();
+    let id = action["id"].as_str().unwrap().to_owned();
+    let values = json!({"OpenID":"fixture-id","AppKey":"fixture-private",
+        "base_url":"https://service.example.invalid","productCode":"fixture-product"});
+    let submit = |value: Value| {
+        let mut typed = reply(&action, "secret");
+        typed.0.secret = Some(value.to_string());
+        answer(State(a.clone()), Path(id.clone()), typed)
+    };
+    for malformed in [
+        json!("opaque"),
+        json!({"AppKey":"fixture-private"}),
+        {
+            let mut v = values.clone();
+            v["OpenID"] = json!("   ");
+            v
+        },
+        {
+            let mut v = values.clone();
+            v["extra"] = json!("fixture-extra");
+            v
+        },
+    ] {
+        assert!(submit(malformed).await.is_err());
+        assert!(messages(&a).is_empty());
+        assert!(crate::vault::bot_keys(&a, "b", "t").unwrap().is_empty());
+    }
+    let _ = submit(values.clone()).await.unwrap();
+    let _ = submit(values.clone()).await.unwrap();
+    let staged = crate::vault::bot_keys(&a, "b", "t").unwrap();
+    assert_eq!(staged.len(), 1);
+    assert_eq!(
+        serde_json::from_str::<Value>(&staged["SERVICE_ACCOUNT"]).unwrap(),
+        values
+    );
+    let Json(listing) = crate::vault::list(State(a.clone()), HeaderMap::new())
+        .await
+        .unwrap();
+    assert_eq!(listing["items"], json!([]));
+    let items = listing["bots"][0]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["template"], "custom");
+    let chat = messages(&a);
+    assert_eq!(chat.len(), 1);
+    let mask = crate::vault::vault_tokens(staged.values().map(String::as_str));
+    for field in values
+        .as_object()
+        .unwrap()
+        .values()
+        .map(|v| v.as_str().unwrap())
+    {
+        assert!(!listing.to_string().contains(field));
+        assert!(!chat[0].0.contains(field));
+        assert!(mask.iter().any(|v| v == field));
+    }
+}
+
 #[tokio::test]
 async fn a_key_the_owner_types_goes_only_to_the_current_bot_vault() {
     use tower::ServiceExt;

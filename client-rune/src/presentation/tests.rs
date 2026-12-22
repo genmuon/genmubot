@@ -696,6 +696,70 @@ fn question_snapshots_anchor_once_hide_post_question_prose_and_never_return_secr
 }
 
 #[test]
+fn secret_questions_expose_only_valid_field_names_in_request_order() {
+    let mut action = json!({"id":"q","task_id":"t","connector":"question","status":"pending",
+        "payload_hash":"hash","request":{"body":{"questions":[{"question":"test",
+        "secret":"PRIVATE_VAR","secret_fields":["openId","appKey","base_url","productCode"]}]}}});
+    let project = |action: &Value| {
+        waiting_questions(&json!([action]))[0]["request"]["body"]["questions"][0].clone()
+    };
+    assert_eq!(
+        project(&action),
+        json!({"question":"test","secret":true,
+            "secret_fields":["openId","appKey","base_url","productCode"]})
+    );
+    for invalid in [
+        json!(["duplicate", "DUPLICATE"]),
+        json!(["valid",{"value":"synthetic-test"}]),
+        json!(["a\nb"]),
+        json!((0..17).map(|n| format!("field{n}")).collect::<Vec<_>>()),
+    ] {
+        action["request"]["body"]["questions"][0]["secret_fields"] = invalid;
+        assert_eq!(project(&action)["secret_fields"], json!([]));
+    }
+}
+
+#[test]
+fn expired_questions_leave_no_bubbles_and_keep_other_card_outcomes() {
+    let mut entries = vec![assistant(1, "t", "Before asking")];
+    for (index, (id, connector, status)) in [
+        ("old", "question", "pending"),
+        ("other", "question", "expired"),
+        ("mail", "gmail", "expired"),
+        ("reply", "question", "answered"),
+        ("new", "question", "pending"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        entries.push(event(
+            index as i64 + 2,
+            "t",
+            "connector_action",
+            json!({"action_id":id,"connector":connector}),
+        ));
+        entries.push(
+            json!({"id":id, "task_id":"t", "connector":connector, "status":status,
+            "payload_hash":"hash", "request":{"body":{"questions":[{"question":"Pick one"}]}}}),
+        );
+        if id == "old" {
+            entries.push(assistant(9, "t", "I will wait for you"));
+        }
+    }
+    let mut expired = entries[2].clone();
+    expired["status"] = json!("expired");
+    entries.push(expired);
+    let rows = dialogue(&entries);
+    let cards = rows
+        .iter()
+        .filter_map(|row| row["action"]["id"].as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(cards, ["mail", "reply", "new"]);
+    assert!(rows.iter().any(|row| row["text"] == "Before asking"));
+    assert!(!rows.iter().any(|row| row["text"] == "I will wait for you"));
+}
+
+#[test]
 fn terminal_handoff_question_preserves_command_and_cwd() {
     let action = json!({
         "id": "a-term",

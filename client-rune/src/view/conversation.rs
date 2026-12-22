@@ -14,17 +14,12 @@ pub(crate) const THREAD_MENU: &str = "chat-thread-picker";
 pub(crate) const MORE_MENU: &str = "chat-more";
 /// The context ring in the toolbar, and the menu it opens.
 pub(crate) const CONTEXT_MENU: &str = "dev-capsule-context";
-pub(super) const ROOM_MODE_PILL: &str = "room-mode-pill";
-pub(crate) const ROOM_MODE_MENU: &str = "room-mode-menu";
-pub(super) const ROOM_SUMMARIZE_BTN: &str = "room-summarize-btn";
-pub(crate) const ROOM_SUMMARIZE_MENU: &str = "room-summarize-menu";
 pub(super) const READINESS_PANEL: &str = "chat-development-readiness";
 pub(super) const COMPUTER_GRANTS_PANEL: &str = "chat-computer-grants";
 pub(super) const COMPUTER_GRANTS_TITLE: &str = "我的电脑授权";
 
 mod composer;
 mod dev_context;
-mod room_bar;
 mod thread_menus;
 
 pub(crate) use composer::can_start_thread;
@@ -34,7 +29,6 @@ pub(super) use dev_context::{
     ContextCategoryKey, ContextTone, DevContextMeter, context_eligible, context_menu,
     context_meter, format_context_tokens, sync_dev_context,
 };
-pub(super) use room_bar::{room_mode_menu, room_summarize_menu};
 pub(super) use thread_menus::{
     archived, choice_title, close_thread_details, close_thread_panel, conversation_choices,
     more_menu, thread_menu, thread_picker,
@@ -42,7 +36,6 @@ pub(super) use thread_menus::{
 
 use composer::*;
 use dev_context::*;
-use room_bar::*;
 use thread_menus::*;
 
 /// Keep the actions in the window toolbar, without a separate glass surface.
@@ -207,6 +200,7 @@ fn chat_tools(
     spare: f32,
 ) -> Option<El> {
     let room = bot.is_some_and(|b| b["members"].is_array());
+    let help = bot.is_some_and(|b| b["special"] == "cat");
     let key_size = if narrow { 32.0 } else { 28.0 };
     let mut keys = Vec::new();
     let team_developer = s.developer && bot.is_some_and(|bot| bot["team"].is_object());
@@ -328,8 +322,13 @@ fn chat_tools(
             .expanded(s.panel.as_deref() == Some(MORE_MENU)),
         );
     }
-    let pills = if room {
-        room_header_pills(s, k, bot, narrow, spare)
+    let pills = if help {
+        if !narrow {
+            keys.insert(0, help_back(k, key_size));
+        }
+        Vec::new()
+    } else if room {
+        Vec::new()
     } else {
         dev_context_pills(
             s,
@@ -345,7 +344,9 @@ fn chat_tools(
     if !narrow {
         return tools;
     }
-    let caption = if room || title == name {
+    let caption = if help {
+        tr("问小猫")
+    } else if room || title == name {
         name.to_owned()
     } else {
         format!("{name} · {title}")
@@ -401,26 +402,41 @@ fn chat_tools(
         .gap(4.0)
         .center_y()
         .px(0.)
-        .child(round_icon_button(
-            "back-bots",
-            tr(if room {
-                "返回协作列表"
-            } else {
-                "返回 Bot 列表"
-            }),
-            &icons::ARROW_LEFT,
-            36.0,
-            k,
-            move |s| {
-                s.deselect_bot();
-                if room {
-                    island_dock::show(s, island_dock::COLLAB);
-                }
-            },
-        ))
+        .child(if help {
+            help_back(k, 36.0)
+        } else {
+            round_icon_button(
+                "back-bots",
+                tr(if room {
+                    "返回协作列表"
+                } else {
+                    "返回 Bot 列表"
+                }),
+                &icons::ARROW_LEFT,
+                36.0,
+                k,
+                move |s| {
+                    s.deselect_bot();
+                    if room {
+                        island_dock::show(s, island_dock::COLLAB);
+                    }
+                },
+            )
+        })
         .child(heading_el)
         .children(tools);
     Some(controls)
+}
+
+fn help_back(k: &Kit, size: f32) -> El {
+    round_icon_button(
+        "help-back",
+        tr("返回"),
+        &icons::ARROW_LEFT,
+        size,
+        k,
+        State::leave_help,
+    )
 }
 
 /// The right-hand toolbar is independent of the Bot list and its placement.
@@ -630,17 +646,8 @@ pub(super) fn chat(
                 .font(font(k, 20.0, 600.0))
                 .color(k.c.text_base),
             );
-        if !collaborating && s.ready && !is_cat && !archived(s) {
-            const ROOM_STARTERS: [&str; 3] = [
-                "大家先各自说说看法",
-                "分工梳理这件事的方案",
-                "帮大家梳理一下这个议题的思路",
-            ];
-            let prompts: &[&str] = if is_room {
-                &ROOM_STARTERS
-            } else {
-                &BOT_STARTERS
-            };
+        if !is_room && s.ready && !is_cat && !archived(s) {
+            let prompts = &BOT_STARTERS;
             let chips = row()
                 .key("chat-empty-starters")
                 .center_y()
@@ -791,7 +798,22 @@ pub(super) fn chat(
                 )),
         );
     }
-    let composer = composer(s, k, narrow, available, height - bottom, pad_left);
+    let composer = if let Some(legacy) = room.filter(|_| !collaborating) {
+        let id = legacy["id"].as_str().unwrap_or_default().to_owned();
+        row().w_full().justify_center().py(12.).children(
+            (!crate::model::chat_only(legacy) && !archived(s)).then(|| {
+                button_off(
+                    "room-upgrade",
+                    tr("指定指挥官"),
+                    k,
+                    s.busy || !s.ready,
+                    move |s| super::room::open(s, Some(&id)),
+                )
+            }),
+        )
+    } else {
+        composer(s, k, narrow, available, height - bottom, pad_left)
+    };
     // Each Bot gets its own scroll viewport; the composer stays mounted across switches.
     let key = s.draft_key();
     let viewport = super::parts::bare_scrollbar(k, scroll);
@@ -997,11 +1019,6 @@ fn starter(
                 .a11y_hidden()
                 .opacity(if loading { 0.0 } else { 1.0 })
         }));
-    // In a room the chip only fills the draft (below); say so on hover.
-    // Known limit: hover only, so touch screens never show it; a tap still fills the draft.
-    if s.is_room_selected() {
-        pill = pill.help(tr("点一下放进输入框，补上话题再发"));
-    }
     let title = text(prompt.clone()).font(style).color(k.c.text_base);
     let title = if empty {
         title
@@ -1026,14 +1043,7 @@ fn starter(
         pill
     } else {
         pill.on_press(move |s: &mut State| {
-            // A room starter names no topic, and a room message without an @mention wakes
-            // every member: it waits in the draft for the topic.
-            if s.is_room_selected() {
-                s.ask_in_composer(&prompt);
-                s.composer.focused = true;
-            } else {
-                super::quick_action::start(s, &key, &prompt);
-            }
+            super::quick_action::start(s, &key, &prompt);
         })
     }
 }
