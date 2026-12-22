@@ -529,7 +529,7 @@ pub(super) fn choices(
                         .shrink(),
                 )
                 .child(crate::view::menu_chevron(open, 14.0).color(k.c.text_faint));
-            let header = crate::theme::focus_ring(k, header, crate::theme::radius::SM);
+            let header = crate::theme::focus_ring(k, header, crate::theme::radius::MD);
             let mut section = col().w_full().child(header);
             if open {
                 let mut chips = row()
@@ -607,7 +607,7 @@ fn model_row(s: &State, k: &Kit, p: &Value, vendor: bool, model: &(String, Strin
         .px(6.0)
         .gap(8.0)
         .center_y()
-        .radius(crate::theme::radius::SM)
+        .radius(crate::theme::radius::MD)
         .hover(crate::theme::hover_fill(k))
         // A row is one line tall: a long name is cut, not run into the next.
         .child(label(name, k).max_lines(1).grow(1.0).min_w(0.0));

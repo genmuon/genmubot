@@ -92,6 +92,11 @@ impl ChoiceGroup {
         let columns = self.columns;
         let fit_row = self.fit_row;
         let capsule = columns || fit_row;
+        let option_corner = if capsule {
+            crate::theme::radius::PILL
+        } else {
+            crate::theme::radius::SM
+        };
         let track = if fit_row {
             row().shrink().min_w(0.0).scroll_x()
         } else if columns {
@@ -107,7 +112,7 @@ impl ChoiceGroup {
             .gap(if capsule { 2.0 } else { 0.5 })
             .padding(2.0)
             .radius(if capsule {
-                crate::theme::radius::XL
+                crate::theme::radius::PILL
             } else {
                 crate::theme::radius::MD
             })
@@ -153,19 +158,7 @@ impl ChoiceGroup {
                 })
                 .py(4.0)
                 .justify_center()
-                .radius(if capsule {
-                    crate::theme::radius::LG
-                } else {
-                    crate::theme::radius::SM
-                })
-                .focus_halo(
-                    k,
-                    if capsule {
-                        crate::theme::radius::LG
-                    } else {
-                        crate::theme::radius::SM
-                    },
-                )
+                .focus_halo(k, option_corner)
                 .child({
                     // An empty checkbox makes multiple selection discoverable before the first tap.
                     row()
@@ -186,15 +179,10 @@ impl ChoiceGroup {
             if selected && self.multiple {
                 option = crate::theme::chosen(k, option);
             } else if selected && !lifted {
-                let radius = if capsule {
-                    crate::theme::radius::LG
-                } else {
-                    crate::theme::radius::SM
-                };
                 option = option.paint_order(-1).child(super::motion::selection(
                     crate::theme::chosen(k, el()),
                     &self.key,
-                    radius,
+                    option_corner,
                 ));
             } else if !selected && !disabled && !lifted {
                 option = option
@@ -232,6 +220,24 @@ mod tests {
             .choice(Choice::new("group-a", "A", true, |_| {}))
             .choice(Choice::new("group-b", "B", false, |_| {}))
             .build(&crate::theme::kit(false))
+    }
+
+    #[test]
+    fn choice_shape_matches_its_track_in_both_directions() {
+        use crate::theme::radius::{MD, PILL, SM};
+        for (group, outer, inner) in [
+            (ChoiceGroup::new("list", "list"), MD, SM),
+            (ChoiceGroup::new("row", "row").fit_row(), PILL, PILL),
+            (ChoiceGroup::new("grid", "grid").columns(), PILL, PILL),
+        ] {
+            let track = group
+                .choice(Choice::new("a", "A", true, |_| {}))
+                .build(&crate::theme::kit(false));
+            assert_eq!(track.vis.radii(), [outer; 4]);
+            let item = &track.children[0];
+            assert_eq!(item.vis.radii(), [inner; 4]);
+            assert_eq!(item.children.last().unwrap().vis.radii(), [inner; 4]);
+        }
     }
 
     #[test]
