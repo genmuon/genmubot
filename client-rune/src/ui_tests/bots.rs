@@ -1662,16 +1662,16 @@ fn the_toolbar_names_the_open_conversation_of_a_bot_that_has_several() {
 fn only_a_conversation_the_team_reads_says_so_beside_its_name() {
     let member = |private: bool| json!({"role":"member","department":"","private":private});
     let admin = |department: Value| json!({"role":"admin","department":department,"private":true,"main_thread":"main-1"});
-    let own = Some("u-kim-alpha");
+    let own = Some("u-test-alpha");
     for (team, thread, own, read) in [
         (Value::Null, None, None, false),
         (member(true), Some(":shared"), own, true),
         (member(true), None, own, false),
-        (member(true), Some("u-kim-alpha-2"), own, false),
+        (member(true), Some("u-test-alpha-2"), own, false),
         (member(false), None, None, true),
         (admin(json!("")), None, None, true),
         (admin(json!("")), Some("main-1"), None, true),
-        (admin(json!("")), Some("u-kim-alpha"), None, false),
+        (admin(json!("")), Some("u-test-alpha"), None, false),
         (admin(json!("")), Some("extra"), None, false),
         (admin(Value::Null), None, None, false),
     ] {
@@ -1937,7 +1937,7 @@ fn a_member_s_side_panel_has_the_chat_s_contents_and_none_of_the_bot_s_settings(
             s.fixture = false;
             s.developer = developer;
             s.bots[0]["team"] = json!({"role":"member","department":"","private":true});
-            s.private_thread = Some("u-sato-alpha".into());
+            s.private_thread = Some("u-test-alpha".into());
             s.messages = vec![
                 json!({"id":"1","entry":1,"role":"user","text":"整理报价","attachments":[{"id":"a","filename":"报价.pdf"}]}),
                 json!({"id":"2","entry":2,"role":"plan","task_id":"t1","steps":[["整理","completed",3,[]]]}),
