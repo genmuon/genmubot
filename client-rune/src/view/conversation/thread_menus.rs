@@ -897,8 +897,8 @@ pub(super) fn open_conversation(
     let hint = team_hint(s, k, bot);
     // Less the button's own padding and gap.
     let left = left - 23.0 - span(hint.as_slice());
-    if hint.is_some() && left < span(chips) {
-        chips.clear();
+    if hint.is_some() {
+        fit(chips, left);
     }
     let left = (left - span(chips)).min(160.0);
     let face = font(k, 12.0, 500.0);

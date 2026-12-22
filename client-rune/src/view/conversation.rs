@@ -86,6 +86,13 @@ fn span(tools: &[El]) -> f32 {
     tools.iter().map(|tool| natural(tool) + 2.0).sum()
 }
 
+/// Takes chips away, the repository first, until the rest fit into `left`.
+fn fit(chips: &mut Vec<El>, left: f32) {
+    while !chips.is_empty() && left < span(chips) {
+        chips.remove(0);
+    }
+}
+
 fn virtual_browser_pill(s: &State, k: &Kit, bot_id: &str, narrow: bool) -> Option<El> {
     if !s.virtual_browser_active() {
         return None;
@@ -352,6 +359,7 @@ fn chat_tools(
         };
         // 16: the strip's padding, its gap and the hairline.
         let left = limit - 16.0 - span(&thread) - span(&keys);
+        fit(&mut pills, left);
         if let Some(name) = open_conversation(s, k, bot, &title, &mut pills, left) {
             thread.insert(0, name);
         }

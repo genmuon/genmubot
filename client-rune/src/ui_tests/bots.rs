@@ -1625,6 +1625,26 @@ fn the_toolbar_aligns_with_the_open_side_panel() {
     }
 }
 
+/// Whatever the ring, the badge and the keys leave no room for goes, the repository first.
+#[test]
+fn the_toolbar_never_reaches_past_the_open_side_panel() {
+    let mut rt = open_rt((1440.0, 900.0), |s| {
+        fixtures::chat_dev_corner(s);
+        let path = crate::view::dev_context_path(s.selected.as_deref().unwrap(), None);
+        let mut context = s.panel_cache[&path].clone();
+        context["repo"] = json!("team/a-repository-with-a-long-name");
+        context["context"]["used_tokens"] = json!(199_999);
+        s.put(path, context);
+        s.threads = vec![json!({"id":"saved","title":"本周计划","pending_approvals":3})];
+    });
+    rt.shown(&["dev-capsule-repo", "dev-capsule-pull"]);
+    rt.tap_key(conversation::CONTEXT_MENU);
+    let (tools, side) = (rect(&rt, "chat-tools"), rect(&rt, "chat-side"));
+    assert!((tools[0] - side[0]).abs() < 1.0, "{tools:?} over {side:?}");
+    rt.shown(&["dev-capsule-pull", "thread-pending-badge"]);
+    rt.hidden(&["dev-capsule-repo"]);
+}
+
 /// On a computer the toolbar says which of a Bot's conversations is open, as a phone's header does,
 /// unless the picker right below it already says so.
 #[test]
@@ -1734,7 +1754,7 @@ fn the_conversation_s_name_gives_way_before_anything_else_in_the_toolbar() {
         beside(None, shared.clone(), 30.0),
         beside(None, shared, 320.0),
     );
-    tight.hidden(&["dev-capsule-repo", "dev-capsule-pull"]);
+    tight.hidden(&["dev-capsule-repo"]);
     wide.shown(&["dev-capsule-repo", "dev-capsule-pull"]);
     let hint = |rt: &Runtime<State>| el_text_rect(&rt.elements(), "团队可见")[2];
     assert_eq!(hint(&tight), hint(&wide));
