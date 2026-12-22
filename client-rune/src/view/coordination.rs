@@ -433,17 +433,21 @@ fn board(s: &State, k: &Kit, p: &Value, width: f32) -> El {
         _ => None,
     };
     let waiting = chat_side::waiting_entries(s);
-    let col_w = ((width - 32.0) / 5.0).floor().max(150.0);
+    // Fit complete lanes even when the collaboration list occupies a second dock column.
+    const GAP: f32 = 8.;
+    const MIN_LANE: f32 = 136.;
+    let visible = (((width + GAP) / (MIN_LANE + GAP)) as usize).clamp(1, LANES.len());
+    let col_w = ((width + GAP) / visible as f32 - GAP).max(1.);
     let mut lanes = row()
         .key("coord-board")
         .grow(1.0)
         .min_h(140.0)
         .w_full()
-        .gap(8.0)
+        .gap(GAP)
         .scroll_x()
         .items_stretch()
         .label(tr("任务看板"));
-    if width < 782.0 {
+    if visible < LANES.len() {
         let first =
             if matches!(report, Some((3, _))) || !groups[3].is_empty() || !waiting.is_empty() {
                 3
@@ -452,8 +456,9 @@ fn board(s: &State, k: &Kit, p: &Value, width: f32) -> El {
             } else {
                 1
             };
+        let first = first.min(LANES.len() - visible);
         lanes = lanes.on_mount(move |_: &mut State, tx| {
-            tx.scroll_to_x("coord-board", (col_w + 8.0) * first as f32);
+            tx.scroll_to_x("coord-board", (col_w + GAP) * first as f32);
         });
     }
     lanes.children(groups.iter().enumerate().map(|(j, items)| {
