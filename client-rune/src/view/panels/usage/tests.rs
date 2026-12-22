@@ -38,13 +38,14 @@ fn a_single_api_vendor_is_counted_once_and_unknown_subscription_prices_stay_unkn
     assert!(texts.contains(&tr("订阅折算")));
     assert!(texts.contains(&"—".into()));
     assert!(!texts.contains(&"$0.00".into()));
-    assert!(texts.contains(&t("另含 {0} 未计价 Token", &["300"])));
+    assert!(texts.contains(&tr("未计价 Token")));
+    assert!(texts.contains(&"300".into()));
     assert!(rt.find("usage-vendors").is_none());
 
     rt.update(|s, _| s.usage.report["models"][1]["cost"] = json!(0.0));
     rt.frame(0.);
     assert!(values(&rt).contains(&"$0.00".into()));
-    assert!(rt.find("usage-unpriced-note").is_none());
+    assert!(rt.find("usage-unpriced").is_none());
 }
 
 #[test]
@@ -279,6 +280,51 @@ fn usage_statement_keeps_unknown_amounts_distinct_from_zero_and_tokens() {
 }
 
 #[test]
+fn usage_keeps_only_populated_tables_and_a_single_budget_action_row() {
+    for width in [240., 320., 390., 880.] {
+        let mut s = State::default();
+        crate::fixtures::usage(&mut s);
+        s.usage.report["per_bot"] = json!([]);
+        let mut rt = Runtime::new(
+            s,
+            |s, cx| panel(s, &crate::theme::kit(false), cx.window_size().0),
+            (width, 1600.),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.);
+        rt.settle_all();
+        rt.frame(0.);
+        assert!(rt.find("usage-bots").is_none());
+        assert!(rt.find("usage-budget-empty").is_none());
+        let rect = |key: &str| rt.presented(key).unwrap().0;
+        let [x, y, w, h] = rect("usage-budget");
+        let [bx, by, bw, bh] = rect("usage-budget-edit");
+        assert!(
+            h <= 40. && (y + h / 2. - by - bh / 2.).abs() < 0.5,
+            "{width}: {y} {h}, {by} {bh}"
+        );
+        assert!((x + w - bx - bw - 10.).abs() < 0.5);
+        assert!(
+            rt.elements().iter().all(|e| {
+                !e.path.contains("/usage-budget/") || e.rect[3] != 1. || e.rect[2] <= 1.
+            }),
+            "unexpected heading rule at {width}"
+        );
+        tap(&mut rt, "usage-budget-edit");
+        assert!(rt.find("usage-budget-form").is_some());
+        for field in [BUDGET_DAILY_KEY, BUDGET_MONTHLY_KEY, BUDGET_WARN_KEY] {
+            let [fx, _, fw, _] = rt.presented(&format!("field-{field}")).unwrap().0;
+            assert!(
+                fw >= 96. && (x + w - fx - fw - 10.).abs() < 0.5,
+                "{field} at {width}: {fx} {fw}"
+            );
+        }
+        tap(&mut rt, "usage-budget-cancel");
+        assert!(rt.find("usage-budget-edit").is_some());
+    }
+}
+
+#[test]
 fn usage_statement_aligns_labels_and_amounts_across_widget_and_sheet_widths() {
     for width in [174., 240., 316., 448., 880.] {
         let mut s = State::default();
@@ -301,18 +347,31 @@ fn usage_statement_aligns_labels_and_amounts_across_widget_and_sheet_widths() {
         rt.settle_all();
         rt.frame(0.);
         let rect = |key: &str| rt.presented(key).unwrap().0;
-        for key in ["usage-api", "usage-plan", "usage-total"] {
-            let [x, _, w, _] = rect(&format!("{key}-label"));
-            let [vx, _, vw, _] = rect(&format!("{key}-value"));
-            assert!((vx + vw - width).abs() <= 0.5, "{key} at {width}");
-            assert!(x >= -0.5 && x + w <= vx + 0.5, "{key} at {width}");
+        let mut bottom = 0.;
+        for key in [
+            "usage-api",
+            "usage-plan",
+            "usage-total",
+            "usage-unpriced",
+            "usage-requests",
+        ] {
+            let [_, top, _, h] = rect(key);
+            let [x, y, w, height] = rect(&format!("{key}-label"));
+            let [vx, vy, vw, vh] = rect(&format!("{key}-value"));
+            assert!(
+                (x - 10.).abs() < 0.5 && (vx + vw + 10. - width).abs() < 0.5,
+                "{key} at {width}: {x} {vx} {vw}"
+            );
+            assert!(
+                x + w <= vx + 0.5 && top >= bottom && h >= 32.,
+                "{key} at {width}"
+            );
+            assert!(
+                (y + height / 2. - vy - vh / 2.).abs() < 0.5,
+                "{key} at {width}"
+            );
+            bottom = top + h;
         }
-        let [x, y, w, h] = rect("usage-unpriced-note");
-        let [_, top, _, _] = rect("usage-total");
-        assert!(
-            x + w <= width + 0.5 && y + h <= top + 0.5,
-            "{width} {x} {y} {w} {h}"
-        );
         let report = &rt.state.usage.report;
         for field in ["requests", "tokens"] {
             assert_eq!(
@@ -414,13 +473,17 @@ fn a_members_usage_from_saved_turns_labels_the_count_as_runs() {
     for _ in 0..4 {
         rt.frame(0.0);
     }
-    assert!(rt.find("usage-bots").is_some());
+    assert!(rt.find("usage-bots").is_none());
     assert!(rt.find("usage-departments").is_none());
-    assert!(
-        rt.elements()
-            .iter()
-            .any(|e| e.text.as_deref() == Some(t("{0} 次运行", &["2"]).as_str()))
-    );
+    assert!(rt.find("usage-requests").is_none());
+    assert!(rt.find("usage-runs").is_some());
+    for expected in [tr("运行次数"), "2".into()] {
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.path.contains("usage-runs") && e.text.as_ref() == Some(&expected))
+        );
+    }
 }
 
 #[test]
@@ -660,7 +723,7 @@ fn antigravity_usage_shows_in_the_sidebar_and_keeps_unknown_bot_usage_unknown() 
 
 #[test]
 fn today_moves_each_face_to_its_own_row_and_keeps_incomplete_totals_open() {
-    for width in [320.0, 390.0, 860.0] {
+    for width in [240.0, 320.0, 390.0, 860.0] {
         for reduced in [false, true] {
             let mut state = State {
                 fixture: true,
@@ -670,7 +733,7 @@ fn today_moves_each_face_to_its_own_row_and_keeps_incomplete_totals_open() {
             state.panel_cache.insert(
                 USAGE_TODAY.into(),
                 json!({"bots":[
-                    {"id":"a","name":"Alpha","tokens":1200,"runs":2},
+                    {"id":"a","name":"Alpha","tokens":1200,"cap":2500000,"runs":2},
                     {"id":"b","name":"Beta","tokens":300,"runs":1},
                     {"id":"c","name":"Charlie","tokens":0,"runs":0}
                 ]}),
@@ -695,6 +758,20 @@ fn today_moves_each_face_to_its_own_row_and_keeps_incomplete_totals_open() {
             rt.settle_all();
             rt.frame(0.0);
             let end = rt.presented("usage-today-avatar-b").unwrap().0;
+            let [x, y, w, h] = rt
+                .elements()
+                .iter()
+                .find(|e| e.text.as_deref() == Some("1.2K / 2.5M"))
+                .unwrap()
+                .rect;
+            let [_, top, _, height] = rt.presented("usage-today-a").unwrap().0;
+            assert!(
+                y >= top && y + h <= top + height + 0.5 && (x + w + 10. - width).abs() < 0.5,
+                "{width}: {x} {y} {w} {h}"
+            );
+            if width <= 320. {
+                assert!(h > 24., "limit clipped at {width}: {w} × {h}");
+            }
             assert!(end[1] > start[1]);
             if reduced {
                 assert_eq!(during, end);
@@ -945,7 +1022,7 @@ fn unit_toggle_switches_cost_and_tokens_consistently_and_discloses_unpriced_toke
     rt.frame(0.0);
     // Auto with antigravity defaults to Token mode, hiding the priced unpriced-token note.
     assert!(rt.find("usage-unit").is_some());
-    assert!(rt.find("usage-unpriced-note").is_none());
+    assert!(rt.find("usage-unpriced").is_none());
     assert!(
         rt.elements()
             .iter()
@@ -955,8 +1032,13 @@ fn unit_toggle_switches_cost_and_tokens_consistently_and_discloses_unpriced_toke
     // Switching to Cost discloses unpriced tokens.
     tap(&mut rt, "usage-unit-cost");
     assert_eq!(rt.state.usage.unit, UsageUnit::Cost);
-    assert!(rt.find("usage-unpriced-note").is_some());
-    let expected_note = t("另含 {0} 未计价 Token", &["2.5K"]);
+    assert!(rt.find("usage-unpriced").is_some());
+    let expected_note = tr("未计价 Token");
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.path.contains("usage-unpriced") && e.text.as_deref() == Some("2.5K"))
+    );
     assert!(
         rt.elements()
             .iter()
@@ -971,7 +1053,7 @@ fn unit_toggle_switches_cost_and_tokens_consistently_and_discloses_unpriced_toke
     // Switching back to Tokens hides the cost note.
     tap(&mut rt, "usage-unit-tokens");
     assert_eq!(rt.state.usage.unit, UsageUnit::Tokens);
-    assert!(rt.find("usage-unpriced-note").is_none());
+    assert!(rt.find("usage-unpriced").is_none());
 
     // When the report is unpriced, the Cost/Token toggle is hidden.
     rt.update(|s, _| s.usage.report["priced"] = json!(false));
@@ -1000,7 +1082,7 @@ fn per_bot_usage_shows_measured_runs_and_tokens_without_mixed_costs() {
         state,
         |s, _| {
             let k = crate::theme::kit(false);
-            bot_usage::<State>(s, &k)
+            col().w_full().children(bot_usage::<State>(s, &k))
         },
         (600.0, 500.0),
         Env::new(false, 1.0),
@@ -1008,6 +1090,21 @@ fn per_bot_usage_shows_measured_runs_and_tokens_without_mixed_costs() {
     rt.frame(0.0);
     assert!(rt.find("usage-bot-0").is_some());
     assert!(rt.find("usage-bot-1").is_some());
+    // Every column rule continues from the header through both data rows.
+    let mut rules: Vec<_> = rt
+        .elements()
+        .iter()
+        .filter(|e| e.path.contains("/usage-bots/") && e.rect[2] == 1. && e.rect[3] >= 28.)
+        .map(|e| e.rect[0])
+        .collect();
+    rules.sort_by(f32::total_cmp);
+    assert_eq!(rules.len(), 6, "{rules:?}");
+    assert!(
+        (rules[0] - rules[2]).abs() < 0.5
+            && (rules[3] - rules[5]).abs() < 0.5
+            && rules[2] < rules[3],
+        "{rules:?}"
+    );
     let all_text: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
     for expected in ["研究员", "免费助手", "5", "2", "4K", "1.2K"] {
         assert!(all_text.contains(&expected.to_owned()), "{all_text:?}");
@@ -1016,12 +1113,8 @@ fn per_bot_usage_shows_measured_runs_and_tokens_without_mixed_costs() {
 
     rt.update(|s, _| s.usage.report["per_bot"] = json!([]));
     rt.frame(0.0);
-    assert!(rt.find("usage-bots-empty").is_some());
-    assert!(
-        rt.elements()
-            .iter()
-            .any(|e| e.text.as_deref() == Some(tr("这段时间还没有 Bot 运行记录。").as_str()))
-    );
+    assert!(rt.find("usage-bots").is_none());
+    assert!(rt.find("usage-bot-0").is_none());
 }
 
 #[test]
@@ -1048,7 +1141,7 @@ fn budget_card_renders_alerts_progress_and_inline_editor() {
     });
     let mut rt = Runtime::new(
         state,
-        |s, _| budget_card(s, &crate::theme::kit(false), 600.0),
+        |s, _| budget_card(s, &crate::theme::kit(false)),
         (600.0, 500.0),
         Env::new(false, 1.0),
     );
@@ -1206,7 +1299,7 @@ fn budget_card_localizes_cny_and_jpy_prefill_validates_usd_bounds_and_dispatches
     });
     let mut rt = Runtime::new(
         cny_state,
-        |s, _| budget_card(s, &crate::theme::kit(false), 600.0),
+        |s, _| budget_card(s, &crate::theme::kit(false)),
         (600.0, 500.0),
         Env::new(false, 1.0),
     );
@@ -1286,7 +1379,7 @@ fn budget_card_localizes_cny_and_jpy_prefill_validates_usd_bounds_and_dispatches
     });
     let mut jpy_rt = Runtime::new(
         jpy_state,
-        |s, _| budget_card(s, &crate::theme::kit(false), 600.0),
+        |s, _| budget_card(s, &crate::theme::kit(false)),
         (600.0, 500.0),
         Env::new(false, 1.0),
     );
