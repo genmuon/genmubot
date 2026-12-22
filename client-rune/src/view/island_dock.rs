@@ -1673,17 +1673,19 @@ fn desktop_mark(
     s: &State,
     k: &Kit,
     item: &Bookmark<'_>,
+    size: f32,
     initial: Option<String>,
 ) -> (El, Option<El>) {
-    let icon = || bookmark_mark(s, k, item, 15.0).font(crate::theme::ui(15.0, 400.0));
+    let icon = || bookmark_mark(s, k, item, size).font(crate::theme::ui(size, 400.0));
     let Some(letter) = initial else {
         return (icon(), None);
     };
     let placeholder = item.emoji.is_empty() && !item.mail && item.connector.is_none();
+    let unit = size / 15.0;
     let (side, size, weight) = if placeholder {
-        (16.0, 11.0, 600.0)
+        (16.0 * unit, 11.0 * unit, 600.0)
     } else {
-        (12.0, 9.5, 650.0)
+        (12.0 * unit, 9.5 * unit, 650.0)
     };
     let size = match letter.chars().count() {
         1 => size,
@@ -2252,7 +2254,7 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
                     b
                 }
             });
-            let (mark, corner) = desktop_mark(s, k, item, initials.remove(item.id));
+            let (mark, corner) = desktop_mark(s, k, item, 15.0, initials.remove(item.id));
             rail_key(
                 s,
                 k,

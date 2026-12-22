@@ -1228,6 +1228,11 @@ fn compact_view(s: &State, k: &Kit, id: &str, mode: Mode) -> El {
     if let Some(meeting) = &meeting {
         label = format!("{label} · {meeting}");
     }
+    // The bookmarks in a stack are icons of their own here. The pill has the name beside its icon.
+    let bookmarks: Vec<_> = glance::sort_groups(s).into_iter().flatten().collect();
+    let mut initials = bookmark_initials(&bookmarks);
+    let initial = initials.remove(id).filter(|_| folded);
+    let (mark, cue) = desktop_mark(s, k, &item, 22.0, initial);
     let face = row()
         .key("widget-face")
         .role("button")
@@ -1244,7 +1249,8 @@ fn compact_view(s: &State, k: &Kit, id: &str, mode: Mode) -> El {
         .child(
             el().size(ISLAND, ISLAND)
                 .center()
-                .child(bookmark_mark(s, k, &item, 22.0)),
+                .child(mark)
+                .children(cue.map(|cue| cue.absolute(ISLAND / 2.0, ISLAND / 2.0))),
         )
         .on_press(move |s: &mut State, tx: &mut Tx| {
             if let Some(id) = current(s, tx.window_key()).cloned()
@@ -2937,6 +2943,59 @@ mod tests {
             assert!(count.rect[0] + count.rect[2] <= words[0]);
         })
         .unwrap();
+    }
+
+    #[test]
+    fn desktop_icons_carry_the_cue_of_their_bookmark() {
+        let mut rt = runtime();
+        let marks = [
+            ("design", Some("D")),
+            ("sales", Some("S")),
+            ("one", Some("1")),
+            ("two", Some("2")),
+            ("hub", None),
+        ];
+        rt.update(|s, tx| {
+            s.developer = true;
+            s.islands = vec![
+                json!({"id":"design","kind":"mail","name":"design@example.com"}),
+                json!({"id":"sales","kind":"mail","name":"sales@example.com"}),
+                json!({"id":"one","name":"Notes","version":"v1"}),
+                json!({"id":"two","name":"Notes","version":"v1"}),
+                json!({"id":"hub","kind":"github","name":"GitHub"}),
+            ];
+            for (id, _) in marks {
+                open(s, id, tx);
+                change_mode(s, id, Mode::Icon, tx);
+            }
+        });
+        let cue = |rt: &rune::Runtime<State>, at: &str| {
+            let mut elements = rt.elements().into_iter();
+            elements.find(|e| e.path.contains(at)).and_then(|e| e.text)
+        };
+        for stacked in [false, true] {
+            if stacked {
+                // One bookmark stands for both mailboxes. Their icons are still two.
+                rt.update(|s, _| glance::toggle_stack(s, "design"));
+            }
+            rt.frame(0.);
+            for (id, mark) in marks {
+                if !stacked {
+                    let at = format!("island-bookmark-{id}/face/glyph/initial/");
+                    assert_eq!(cue(&rt, &at).as_deref(), mark, "{id} on the rail");
+                }
+                let key = rt.state.island_dock.window(id).unwrap().key().to_owned();
+                rt.with_window(&key, |w| {
+                    w.frame(0.);
+                    assert_eq!(cue(w, "/initial/").as_deref(), mark, "{id}");
+                    if let Some(([x, y, side, _], _)) = w.presented("initial") {
+                        let far = |at: f32| at + side * 0.5 - ISLAND * 0.5;
+                        assert!(far(x).hypot(far(y)) + side * 0.5 <= ISLAND * 0.5);
+                    }
+                })
+                .unwrap();
+            }
+        }
     }
 
     #[test]
