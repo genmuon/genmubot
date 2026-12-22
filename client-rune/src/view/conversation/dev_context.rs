@@ -447,7 +447,6 @@ pub(super) fn dev_context_pills(
             } else {
                 format!("{about}\n{}", tr("查看代码变更"))
             })
-            .preserve_focus_on_press(typing)
             .child(rune::icon(glyph, 14.0).color(k.c.text_weak).a11y_hidden())
             .child(
                 text(shown)
@@ -457,6 +456,7 @@ pub(super) fn dev_context_pills(
                     .max_w(120.0)
                     .truncate(),
             );
+        let chip = chip.preserve_focus_on_press(typing);
         pills.push(chip.on_press(|s: &mut State| {
             super::chat_side::open_tab(s, crate::model::ChatSideTab::Changes);
         }));

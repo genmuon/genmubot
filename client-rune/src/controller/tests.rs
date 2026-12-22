@@ -2011,6 +2011,54 @@ fn connector_widget_reply_from_previous_session_cannot_consume_current_read() {
     }
 }
 
+/// Words typed while the server is away or starts again stay, with the caret and the keyboard.
+#[test]
+fn a_lost_connection_leaves_the_keyboard_in_the_message_box() {
+    let home = tempfile::tempdir().unwrap();
+    let prefs = genmubot_client_core::Preferences::load(Some(home.path())).unwrap();
+    let mut value = prefs.navigation(&pref_scope("account-a", "primary-a"));
+    value["selected"] = json!("alpha");
+    let (state, receive, events) = connected();
+    let mut rt = runtime(state, (1280.0, 860.0));
+    sign_in(&mut rt, &events, 1, "a", &value);
+    let lost = |events: &mpsc::Sender<Event>| {
+        let message = "offline".into();
+        events
+            .send(Event::Status {
+                ready: false,
+                message,
+            })
+            .unwrap();
+    };
+    let type_on = |rt: &mut rune::Runtime<State>, words: &str| {
+        rt_poll(rt);
+        rt.frame(0.0);
+        for c in words.chars() {
+            rt.key(rune::KeyEvent {
+                key: rune::Key::Text(c.to_string()),
+                mods: Default::default(),
+            });
+            rt.frame(0.0);
+        }
+    };
+    rt.update(|s, _| s.composer.focused = true);
+    type_on(&mut rt, "one ");
+    lost(&events);
+    type_on(&mut rt, "two ");
+    send_ready(&events, "connected");
+    type_on(&mut rt, "three ");
+    events.send(Event::SessionReset).unwrap();
+    lost(&events);
+    type_on(&mut rt, "four ");
+    rt.state.composer.set_selection(4, 4);
+    sign_in(&mut rt, &events, 2, "a", &value);
+    type_on(&mut rt, "and ");
+    assert_eq!(rt.state.composer.text, "one and two three four ");
+    assert!(rt.state.panel.is_none());
+    let sent = |command| matches!(command, Command::Send { .. });
+    assert!(!receive.try_iter().any(sent));
+}
+
 #[test]
 fn same_scope_reconnect_keeps_live_mail_chat_and_settings_edits() {
     let (mut state, receive, events) = connected();
@@ -2232,54 +2280,6 @@ fn a_restart_brings_the_chat_side_back_where_it_docks() {
     assert_eq!(start, (false, ChatSideTab::Overview, pulled));
     // Here it would cover the chat.
     assert_eq!(run(900.0, &|_| {}), (false, ChatSideTab::Overview, pulled));
-}
-
-/// Words typed while the server is away or starts again stay, with the caret and the keyboard.
-#[test]
-fn a_lost_connection_leaves_the_keyboard_in_the_message_box() {
-    let home = tempfile::tempdir().unwrap();
-    let prefs = genmubot_client_core::Preferences::load(Some(home.path())).unwrap();
-    let mut value = prefs.navigation(&pref_scope("account-a", "primary-a"));
-    value["selected"] = json!("alpha");
-    let (state, receive, events) = connected();
-    let mut rt = runtime(state, (1280.0, 860.0));
-    sign_in(&mut rt, &events, 1, "a", &value);
-    let lost = |events: &mpsc::Sender<Event>| {
-        let message = "offline".into();
-        events
-            .send(Event::Status {
-                ready: false,
-                message,
-            })
-            .unwrap();
-    };
-    let type_on = |rt: &mut rune::Runtime<State>, words: &str| {
-        rt_poll(rt);
-        rt.frame(0.0);
-        for c in words.chars() {
-            rt.key(rune::KeyEvent {
-                key: rune::Key::Text(c.to_string()),
-                mods: Default::default(),
-            });
-            rt.frame(0.0);
-        }
-    };
-    rt.update(|s, _| s.composer.focused = true);
-    type_on(&mut rt, "one ");
-    lost(&events);
-    type_on(&mut rt, "two ");
-    send_ready(&events, "connected");
-    type_on(&mut rt, "three ");
-    events.send(Event::SessionReset).unwrap();
-    lost(&events);
-    type_on(&mut rt, "four ");
-    rt.state.composer.set_selection(4, 4);
-    sign_in(&mut rt, &events, 2, "a", &value);
-    type_on(&mut rt, "and ");
-    assert_eq!(rt.state.composer.text, "one and two three four ");
-    assert!(rt.state.panel.is_none());
-    let sent = |command| matches!(command, Command::Send { .. });
-    assert!(!receive.try_iter().any(sent));
 }
 
 /// Another account's window starts as that account left it, and what this one left stays its own.
