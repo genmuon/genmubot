@@ -72,6 +72,28 @@ fn advance(rt: &mut Runtime<State>, frames: usize) {
     }
 }
 
+fn rest_on(rt: &mut Runtime<State>, key: &str) {
+    let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+    travel(rt, x, y);
+    advance(rt, 45);
+    settle(rt);
+}
+
+fn stack_mail(s: &mut State, filters: &[Filter]) {
+    let folder = s.mail.boxes[MAIL].folder.clone();
+    for filter in filters {
+        links::add(
+            s,
+            Destination::Mail {
+                pane: MAIL.into(),
+                folder: folder.clone(),
+                filter: *filter,
+            },
+        );
+    }
+    toggle_stack(s, MAIL);
+}
+
 #[test]
 fn a_stationary_pointer_opens_below_the_caption_without_covering_the_bot_list() {
     let mut rt = screen(fixtures::shelf, 1180., 780.);
@@ -672,6 +694,39 @@ fn dragging_a_row_uses_the_same_draft_target_and_never_follows_a_chat_switch() {
         assert!(rt.state.chat_carry.is_none());
         assert!(!shown(&rt.state));
         assert_eq!(rt.state.selected_references().reply.is_some(), !change);
+    }
+}
+
+#[test]
+fn dragging_a_bookmark_closes_the_preview_or_list_it_had_opened() {
+    for stacked in [false, true] {
+        for cancel in [false, true] {
+            let mut rt = screen(fixtures::shelf, 1180., 780.);
+            if stacked {
+                rt.update(|s, _| stack_mail(s, &[Filter::Unread]));
+                settle(&mut rt);
+            }
+            rest_on(&mut rt, INBOX);
+            assert!(shown(&rt.state));
+            let (x, y) = rt.find(INBOX).unwrap();
+            let (cx, cy) = rt.find("composer").unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_move(x + 12., y);
+            rt.frame(0.);
+            assert!(!shown(&rt.state), "stacked: {stacked}");
+            rt.pointer_move(cx, cy);
+            rt.frame(0.);
+            if cancel {
+                rt.key(KeyEvent {
+                    key: Key::Escape,
+                    mods: Default::default(),
+                });
+            }
+            rt.pointer_up(cx, cy);
+            settle(&mut rt);
+            assert!(rt.state.island_dock.carry.is_none());
+            assert!(!shown(&rt.state), "stacked: {stacked}, cancel: {cancel}");
+        }
     }
 }
 

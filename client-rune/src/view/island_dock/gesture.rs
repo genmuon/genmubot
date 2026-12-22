@@ -226,6 +226,10 @@ fn bind_source(
             {
                 s.replies.preview = Some(pin.clone());
             }
+            if shelf && moved && !carry.moved {
+                // A lifted bookmark leaves the row whose hover would have closed this.
+                glance::escape(s);
+            }
             let can_detach = moved && windows::allowed(s, &id);
             // A maximized window may fill the display. Accept the last few
             // points at the edge too, without previewing a conflicting dock drop.
