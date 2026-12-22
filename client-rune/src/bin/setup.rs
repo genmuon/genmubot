@@ -7,6 +7,7 @@
 #![cfg_attr(all(target_os = "windows", not(test)), windows_subsystem = "windows")]
 
 use genmubot_client_core::i18n::{self, t};
+use genmubot_rune::theme::radius;
 use rune::{
     App, AppHandle, AppSpec, Chrome, Color, Cx, El, Icon, TextStyle, Tx, col, el, icon, row, text,
 };
@@ -534,7 +535,7 @@ fn button(p: &Palette, key: &str, label: String, primary: bool) -> El {
         .min_w(120.0)
         .px(18.0)
         .center()
-        .radius(18.0)
+        .radius(radius::PILL)
         .fill(fill)
         .hover(mix(fill, Color::WHITE, 0.08))
         .press_scale(0.96)
@@ -548,7 +549,7 @@ fn checkbox(
     label: String,
     flip: impl Fn(&mut State) + 'static,
 ) -> El {
-    let tick = el().size(18.0, 18.0).radius(5.0).center();
+    let tick = el().size(18.0, 18.0).radius(radius::XS).center();
     let tick = if on {
         tick.fill(p.accent)
             .child(icon(&CHECK, 12.0).color(Color::WHITE))
@@ -565,7 +566,7 @@ fn checkbox(
         .gap(8.0)
         .px(8.0)
         .py(4.0)
-        .radius(6.0)
+        .radius(radius::MD)
         .center_y()
         .child(tick)
         .child(text(label).font(TextStyle::new(13.0, 400.0)).color(p.ink))
@@ -578,9 +579,14 @@ fn progress(p: &Palette, s: &State) -> El {
     let done = 0.9 * (1.0 - (-elapsed / 4.0).exp());
     el().key("progress")
         .size(240.0, 6.0)
-        .radius(3.0)
+        .radius(radius::PILL)
         .fill(p.track)
-        .child(el().w(240.0 * done).h(6.0).radius(3.0).fill(p.accent))
+        .child(
+            el().w(240.0 * done)
+                .h(6.0)
+                .radius(radius::PILL)
+                .fill(p.accent),
+        )
 }
 
 fn message(p: &Palette, line: String) -> El {
@@ -707,7 +713,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .label(t("关闭窗口", &[]))
         .focusable(true)
         .size(32.0, 32.0)
-        .radius(16.0)
+        .radius(radius::MD)
         .center()
         .hover(p.ink.alpha(0.07))
         .child(icon(&CLOSE, 14.0).color(p.muted))
