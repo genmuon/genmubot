@@ -37,7 +37,7 @@ fn face(k: &Kit, checked: bool, mixed: bool) -> El {
         } else {
             &super::icons::MINUS
         };
-        mark.fill(accent).child(
+        crate::theme::accent_edge(k, mark.fill(accent)).child(
             rune::icon(glyph, TICK)
                 .color(k.c.submit_fg)
                 .animated_changes()

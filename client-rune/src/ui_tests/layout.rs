@@ -1514,6 +1514,43 @@ fn the_systems_contrast_and_transparency_settings_replace_the_glass_while_they_a
     }
 }
 
+/// The accent may be any colour: indigo on the dark panel is 1.65:1.
+#[test]
+fn increased_contrast_leaves_no_control_ruled_in_the_accent_itself() {
+    type Scene = fn(&mut State);
+    let scenes: [(&str, Scene); 4] = [
+        ("a table's chosen cell", |s| {
+            fixtures::space_card_table(s, false);
+            s.grid.at = Some(("r3".into(), "f3".into()));
+        }),
+        ("a sheet's chosen cell", crate::view::space::sheet::scene),
+        ("a chosen avatar", fixtures::setup_bot_look),
+        ("a letter being written", |s| {
+            fixtures::mail_compose(s);
+            s.mail.compose_mut().unwrap().text.focused = true;
+        }),
+    ];
+    for (name, scene) in scenes {
+        let mut s = State::default();
+        scene(&mut s);
+        s.theme_mode = "dark".into();
+        s.glass_colors = vec!["#3a4fd1".into()];
+        let mut rt = runtime(s, (1180.0, 800.0));
+        let k = crate::theme::for_state(&rt.state);
+        let accent = k.c.bg_accent.premul_srgb(1.0);
+        for on in [false, true] {
+            rt.set_system_increased_contrast(on);
+            settle_rt(&mut rt);
+            // The corner lights are faint rings in the accent, and not controls.
+            let ruled = rt.instances.iter().any(|i| {
+                let alpha = i.border[3];
+                alpha > 0.3 && (0..3).all(|c| (i.border[c] - accent[c] * alpha).abs() < 0.001)
+            });
+            assert_eq!(ruled, !on, "{name}");
+        }
+    }
+}
+
 #[test]
 fn a_long_conversation_name_stays_inside_the_heading_and_picker() {
     let title = "公司资料挂载验收：请实际执行只读挂载并汇报结果";

@@ -748,10 +748,11 @@ impl Textarea {
 /// handle is pointed at, held or focused from the keyboard. `axis_x` is a left–right pull.
 pub(crate) fn resize_bar(k: &Kit, axis_x: bool, held: bool) -> El {
     let (w, h) = if axis_x { (4.0, 40.0) } else { (40.0, 4.0) };
+    let line = crate::theme::accent_line(k, k.c.bg_accent);
     let bar = el()
         .size(w, h)
         .radius(crate::theme::radius::PILL)
-        .fill(k.c.bg_accent)
+        .fill(line)
         .a11y_hidden();
     let bar = if held {
         bar
@@ -763,7 +764,7 @@ pub(crate) fn resize_bar(k: &Kit, axis_x: bool, held: bool) -> El {
         el().size(w, h)
             .absolute(0.0, 0.0)
             .radius(crate::theme::radius::PILL)
-            .focus_ring(2.0, -2.0, k.c.bg_accent)
+            .focus_ring(2.0, -2.0, line)
             .a11y_hidden(),
     )
 }

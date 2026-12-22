@@ -983,7 +983,7 @@ fn tile(
         .focus_halo(k, crate::theme::radius::MD);
     if selected {
         // aria-pressed: a 2pt accent outline 1pt out.
-        button = button.outline(2.0, 1.0, k.c.bg_accent);
+        button = button.outline(2.0, 1.0, crate::theme::accent_line(k, k.c.bg_accent));
     }
     if disabled {
         button = button.opacity(0.45);

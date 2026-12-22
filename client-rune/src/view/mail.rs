@@ -1599,7 +1599,8 @@ fn compose(s: &View<'_>, k: &Kit, body: El) -> El {
     }
     editor = editor.child(super::parts::scrollbar(k, document));
     if d.text.focused && !blocked && !keep_formatting {
-        editor = editor.outline(1.0, 0.0, k.c.bg_accent.alpha(0.55));
+        let line = crate::theme::accent_line(k, k.c.bg_accent.alpha(0.55));
+        editor = editor.outline(1.0, 0.0, line);
     }
     if !d.files.is_empty() {
         let rows = d

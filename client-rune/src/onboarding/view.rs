@@ -865,7 +865,7 @@ pub(super) fn vendor_quick_entry(k: &Kit, o: &Onboarding, busy: bool) -> Option<
             .border(
                 1.0,
                 if selected {
-                    k.c.bg_accent
+                    crate::theme::accent_line(k, k.c.bg_accent)
                 } else {
                     crate::theme::control_line(k, k.c.text_base.alpha(0.10))
                 },

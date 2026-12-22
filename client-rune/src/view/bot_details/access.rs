@@ -1023,7 +1023,7 @@ fn ssh_grant_chip(
     let (fill, ring, ink) = if on {
         (
             crate::theme::accent_wash(k, crate::theme::face_fill(k)),
-            k.c.bg_accent.alpha(0.32),
+            crate::theme::accent_line(k, k.c.bg_accent.alpha(0.32)),
             k.c.text_accent,
         )
     } else {

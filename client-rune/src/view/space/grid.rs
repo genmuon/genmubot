@@ -1098,7 +1098,7 @@ fn cell(s: &State, data: &Rows, entryid: &str, field: &Field) -> El {
         let ink = if invalid {
             crate::theme::danger(k)
         } else {
-            k.c.bg_accent
+            crate::theme::accent_line(k, k.c.bg_accent)
         };
         let (keep, tab) = (path.clone(), path.clone());
         let input = TextInput::new(edit)
@@ -1239,7 +1239,7 @@ fn cell(s: &State, data: &Rows, entryid: &str, field: &Field) -> El {
         cell = cell.child(tags.a11y_hidden());
     }
     if here {
-        cell = cell.outline(1.5, -1.5, k.c.bg_accent);
+        cell = cell.outline(1.5, -1.5, crate::theme::accent_line(k, k.c.bg_accent));
     }
     cell
 }

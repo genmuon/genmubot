@@ -297,6 +297,14 @@ fn contrast_edge(k: &Kit, color: Color) -> Option<rune::Shadow> {
     })
 }
 
+/// A switch or a tick box filled with the accent, which may be any colour: with increased contrast
+/// it gets the edge a chosen row has.
+pub(crate) fn accent_edge(k: &Kit, e: El) -> El {
+    contrast_edge(k, k.c.border_active)
+        .into_iter()
+        .fold(e, El::box_shadow)
+}
+
 /// `chosen`'s fill, for a chosen thing that draws its own edge.
 pub fn chosen_fill(k: &Kit) -> Color {
     if is_solid(k) || is_clay(k) {
@@ -497,7 +505,8 @@ pub fn well_state(k: &Kit, field: El, state: Field) -> El {
     let (ring, halo) = if state.invalid {
         (danger, danger.alpha(0.12))
     } else {
-        (k.c.bg_accent, k.c.bg_accent.alpha(0.14))
+        let ring = accent_line(k, k.c.bg_accent);
+        (ring, ring.alpha(0.14))
     };
     if state.focused {
         field
@@ -673,13 +682,14 @@ impl Toggle {
     pub fn build(self, k: &Kit) -> El {
         let accent = k.c.bg_accent;
         let track = if self.on {
-            el().fill(accent).box_shadow(rune::Shadow {
+            let track = el().fill(accent).box_shadow(rune::Shadow {
                 y: 1.0,
                 blur: 2.0,
                 color: mix_oklab(accent, Color::BLACK, 0.4),
                 inset: true,
                 ..Default::default()
-            })
+            });
+            accent_edge(k, track)
         } else {
             let ink = if k.dark { Color::BLACK } else { c("#241e5a") };
             let fill = if k.dark {
@@ -1052,6 +1062,15 @@ pub(crate) fn control_line(k: &Kit, own: Color) -> Color {
     }
 }
 
+/// The same for a line in the accent, around a focused or chosen control.
+pub(crate) fn accent_line(k: &Kit, own: Color) -> Color {
+    if k.is_increased_contrast() {
+        k.c.border_focus
+    } else {
+        own
+    }
+}
+
 /// A 1pt separator line between rows.
 pub fn hairline(k: &Kit) -> El {
     rune::row().w_full().h(1.0).fill(separator(k))
@@ -1162,11 +1181,13 @@ fn increase_contrast(k: &mut Kit, sheet: Color) {
         status.fg = text(status.fg, 0.0);
         status.icon = status.fg;
     }
-    let line = mix_for_contrast(ground, ink, 0.0, 3.05, washed, washed);
-    k.c.border_base = line;
-    k.c.border_muted = line;
-    k.c.border_weak = line;
-    k.c.border_strong = line;
+    let line = |color| mix_for_contrast(color, ink, 0.0, 3.05, washed, washed);
+    k.c.border_focus = line(k.c.border_focus);
+    k.c.border_active = k.c.border_focus;
+    k.c.border_base = line(ground);
+    k.c.border_muted = k.c.border_base;
+    k.c.border_weak = k.c.border_base;
+    k.c.border_strong = k.c.border_base;
 }
 
 fn contrasting_ink(surface: Color) -> Color {
@@ -2015,7 +2036,7 @@ pub fn surface(e: El, s: &crate::model::State, k: &Kit, id: u32) -> El {
     let e = if id == 4 && s.composer.focused {
         e.box_shadow(rune::Shadow {
             spread: 1.0,
-            color: k.c.bg_accent.alpha(0.35),
+            color: accent_line(k, k.c.bg_accent.alpha(0.35)),
             ..Default::default()
         })
     } else {
@@ -2812,11 +2833,13 @@ mod tests {
                             let ratio = contrast(over(bg, fg), bg);
                             assert!(ratio >= floor, "{mode} {colour} dark={dark} {name} {ratio}");
                         };
-                        check("chosen rim", c.border_active, ground, 3.0);
-                        for bg in [ground, over(ground, hover_fill(&k))] {
+                        for wash in [Color::TRANSPARENT, hover_fill(&k), chosen_fill(&k)] {
+                            let bg = over(ground, wash);
                             check("line", separator(&k), bg, 3.0);
                             check("border", c.border_base, bg, 3.0);
                             check("strong border", c.border_strong, bg, 3.0);
+                            check("focus ring", c.border_focus, bg, 3.0);
+                            check("chosen rim", c.border_active, bg, 3.0);
                             if ground == well && contrast(c.text_base, bg) < 4.55 {
                                 continue; // The ink itself gives out there.
                             }
@@ -2841,6 +2864,45 @@ mod tests {
                     assert_eq!(format!("{:?}", off.c), format!("{:?}", plain.c));
                 }
             }
+        }
+    }
+
+    /// The accent may be any colour: indigo on the dark panel is 1.65:1.
+    #[test]
+    fn increased_contrast_rules_focused_chosen_and_switched_on_controls_with_the_focus_line() {
+        const ROW: f32 = 60.0;
+        fn view(s: &State, cx: &mut Cx<State>) -> El {
+            observe(s, cx);
+            let k = with_system(s, true);
+            let plain = || el().size(80.0, 30.0);
+            let controls = [
+                well(&k, plain(), true),
+                surface(plain(), s, &k, 4),
+                Toggle::new(true).hide_label().build(&k),
+                crate::view::checkbox::mark(&k, true),
+                chosen(&k, plain()),
+            ];
+            col().children(controls.map(|control| el().h(ROW).pt(10.0).child(control)))
+        }
+        let mut s = State {
+            glass_colors: vec![INDIGO_600.into()],
+            ..State::default()
+        };
+        s.composer.focused = true;
+        let mut rt = Runtime::new(s, view, (200.0, 400.0), Env::new(true, 1.0));
+        for on in [false, true] {
+            rt.set_system_increased_contrast(on);
+            rt.frame(0.0);
+            rt.settle_all();
+            rt.frame(0.0);
+            let line = with_system(&rt.state, true).c.border_focus.premul_srgb(1.0);
+            let ruled: std::collections::BTreeSet<_> = rt
+                .instances
+                .iter()
+                .filter(|i| i.border == line || i.fill == line)
+                .map(|i| (i.rect[1] / ROW) as usize)
+                .collect();
+            assert_eq!(ruled.len(), if on { 5 } else { 0 }, "{ruled:?}");
         }
     }
 

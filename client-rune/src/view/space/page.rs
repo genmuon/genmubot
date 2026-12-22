@@ -2191,7 +2191,7 @@ pub(crate) fn view(s: &State, k: &Kit, path: &str) -> El {
         let bar = if let Some(peer) = here.first() {
             peer.2
         } else if is_editing {
-            k.c.bg_accent
+            crate::theme::accent_line(k, k.c.bg_accent)
         } else {
             Color::TRANSPARENT
         };
