@@ -830,6 +830,13 @@ fn what_hovering_opens_leaves_the_keyboard_alone() {
         press_key(&mut rt, Key::Text(" ".into()));
         press_key(&mut rt, Key::Text("b".into()));
         assert_eq!(rt.state.composer.text, "a b");
+        // Not even when the mouse opens the widget from there.
+        let open = ["glance-open-fixture-mail", "glance-member-fixture-mail"];
+        click(&mut rt, open[usize::from(stacked)]);
+        settle(&mut rt);
+        assert!(is_shown(&rt.state, MAIL));
+        press_key(&mut rt, Key::Text("c".into()));
+        assert_eq!(rt.state.composer.text, "a bc");
     }
 }
 

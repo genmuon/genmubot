@@ -30,6 +30,10 @@ fn reveal(s: &State, drop: bool, content: El) -> El {
     content.sequence(rune::Sequence::new(REVEAL))
 }
 
+/// A press here leaves the keyboard in the message box. On a phone it still folds the on-screen
+/// keyboard.
+const KEEPS_FOCUS: bool = !crate::view::quota::PHONE;
+
 /// The place of a control in the order of Tab. What hovering opened is for the pointer alone.
 fn tab_stop(s: &State) -> i32 {
     if passing(s) { -1 } else { 0 }
@@ -55,6 +59,7 @@ fn header(s: &State, k: &Kit, b: &Bookmark<'_>) -> El {
                 .key(format!("glance-open-{id}"))
                 .focusable(true)
                 .tab_index(tab_stop(s))
+                .preserve_focus_on_press(KEEPS_FOCUS)
                 .role("button")
                 .label(b.name.clone())
                 .center_y()
@@ -141,6 +146,7 @@ fn line(s: &State, k: &Kit, id: &str, index: usize, entry: rows::Row) -> El {
         .label(format!("{} · {}", entry.title, entry.detail))
         .focusable(true)
         .tab_index(tab_stop(s))
+        .preserve_focus_on_press(KEEPS_FOCUS)
         .radius(radius::MD)
         .hover_group()
         .hover(theme::hover_fill(k))
@@ -269,7 +275,8 @@ fn card(
         let label = tr("打开");
         let more = button(format!("glance-more-{id}"), label, k, move |s| {
             expand(s, &id)
-        });
+        })
+        .preserve_focus_on_press(KEEPS_FOCUS);
         body = body.child(row().h(LINE).center().child(more.tab_index(tab_stop(s))));
     }
     for (i, entry) in entries.into_iter().enumerate() {
@@ -348,6 +355,7 @@ fn stack(s: &State, k: &Kit, kind: &str, max: f32, above: bool) -> Option<(El, f
                 .label(b.name.clone())
                 .focusable(true)
                 .tab_index(tab_stop(s))
+                .preserve_focus_on_press(KEEPS_FOCUS)
                 .h(44.0)
                 .gap(PAD)
                 .center_y()
@@ -403,6 +411,7 @@ fn stack(s: &State, k: &Kit, kind: &str, max: f32, above: bool) -> Option<(El, f
         toggle_stack(s, &first)
     })
     .tab_index(tab_stop(s))
+    .preserve_focus_on_press(KEEPS_FOCUS)
     .min_w(0.)
     .shrink();
     let height = members.len() as f32 * 45.0 + 56.0;
