@@ -251,11 +251,12 @@ fn apply_owned(state: &mut MailState, scope: Option<&Scope>, kind: Kind, outcome
             if let Some(scope) = scope.filter(|s| matching(state, s)) {
                 let b = state.boxes.get_mut(&scope.island).unwrap();
                 let signed_in = status.address.is_some();
+                let unread = b.status.is_none();
                 // A question about deleting it learns the account here, or that it signed out
                 // before deleting failed. It never turns to another account.
                 let deleting =
                     matches!(state.ui.confirmation, Some(Confirmation::DeleteMailbox(_)))
-                        && (b.status.is_none() || !signed_in);
+                        && (unread || !signed_in);
                 let changed_account = b
                     .status
                     .as_ref()
@@ -273,8 +274,9 @@ fn apply_owned(state: &mut MailState, scope: Option<&Scope>, kind: Kind, outcome
                 }
                 let open = matches!(kind, Kind::Assistant) && !changed_account && signed_in;
                 put_status(b, status);
-                if deleting {
-                    // Its letters are still to be read when it is opened.
+                if unread && matches!(kind, Kind::Read) && !state.ui.settings_page {
+                    // Such a question asked, even if it was left since: the letters are still to
+                    // be read when the mailbox is opened.
                     b.needs_refresh = signed_in;
                 }
                 if changed_account {
@@ -1630,6 +1632,9 @@ mod tests {
             }),
         );
         state.ui.confirmation = state.scope().map(Confirmation::DeleteMailbox);
+        let unread = reply(&state, Kind::Read, Err("读不到".into()));
+        complete(&mut state, unread);
+        assert!(state.actions.is_empty(), "a failed read is not repeated");
         state.confirm().unwrap();
         state.confirm().unwrap();
         assert_eq!(state.actions.len(), 1, "a second click sends nothing");
@@ -1692,6 +1697,27 @@ mod tests {
         let empty = reply(&state, Kind::Read, empty);
         complete(&mut state, empty);
         assert!(state.confirming() && !state.boxes["mail-1"].needs_refresh);
+
+        // Left before the answer, the question does not come back, and the letters of a mailbox
+        // that was not known are still to be read. What Settings or the chat reads is not that.
+        for (before, kind, settings, unread) in [
+            (None, Kind::Read, false, true),
+            (Some(known.clone()), Kind::Read, false, false),
+            (None, Kind::Read, true, false),
+            (None, Kind::Approval, false, false),
+        ] {
+            let mailbox = Mailbox {
+                status: before,
+                ..Mailbox::default()
+            };
+            state.boxes.insert("mail-1".into(), mailbox);
+            state.ui.confirmation = None;
+            state.ui.settings_page = settings;
+            let late = reply(&state, kind, Ok(Outcome::Status(known.clone())));
+            complete(&mut state, late);
+            assert!(!state.confirming());
+            assert_eq!(state.boxes["mail-1"].needs_refresh, unread);
+        }
     }
 
     #[test]

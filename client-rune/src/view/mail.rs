@@ -4119,9 +4119,15 @@ fn confirmation<'a>(state: &'a State, fallback: &'a MailUi) -> Option<View<'a>> 
     Some(View::new(state, Some(id), settings, fallback))
 }
 
+/// Nobody has read this mailbox yet, so a question about it waits for nothing but that read. It
+/// can take long behind another mailbox, and holds back only the key that acts, not the way out.
+fn first_read(s: &View<'_>) -> bool {
+    s.mail.busy && s.mail.mailbox().is_none_or(|b| b.status.is_none())
+}
+
 pub(super) fn dismiss_confirm(state: &mut State) {
     if let Some(view) = confirmation(state, &MailUi::default())
-        && !view.mail.busy
+        && (!view.mail.busy || first_read(&view))
     {
         view.action(|s| s.mail.confirmation = None)(state);
     }
@@ -4226,10 +4232,15 @@ pub(super) fn confirm_layer(state: &State, k: &Kit, view: [f32; 2], reduced: boo
                 .role("alert"),
         );
     }
+    let first_read = first_read(&s);
     super::confirm_dialog::Confirm::body(
         (&title, body, &tr(action)),
         ("mail-confirm-cancel", "mail-confirm-accept"),
-        (danger, s.mail.busy, !s.ready || s.mail.session.is_none()),
+        (
+            danger,
+            s.mail.busy && !first_read,
+            first_read || !s.ready || s.mail.session.is_none(),
+        ),
     )
     .layer(
         (state, k, &details),
