@@ -789,7 +789,7 @@ fn a_press_on_a_bookmark_or_a_key_leaves_the_keyboard_in_the_message_box() {
 }
 
 #[test]
-fn an_action_under_a_message_leaves_the_keyboard_in_the_message_box() {
+fn an_action_on_a_message_leaves_the_keyboard_in_the_message_box() {
     for size in [(1180.0, 800.0), (390.0, 844.0)] {
         for (key, text) in [
             ("message-copy-2", "one two "),
@@ -799,6 +799,9 @@ fn an_action_under_a_message_leaves_the_keyboard_in_the_message_box() {
             ("message-bookmarked-2", "one two "),
             ("retry-failed", "one two "),
             ("retry-stopped", "one two "),
+            ("code-copy-1", "one two "),
+            ("code-wrap-1", "one two "),
+            ("code-expand-1", "one two "),
         ] {
             let mut rt = open_rt(size, |s| {
                 s.messages = vec![
@@ -809,6 +812,10 @@ fn an_action_under_a_message_leaves_the_keyboard_in_the_message_box() {
                     s.messages[1]["task_id"] = json!(end);
                     s.messages[1]["retryable"] = json!(true);
                     s.messages[1]["failed"] = json!(end == "failed");
+                }
+                if key.starts_with("code-") {
+                    let lines = "echo\n".repeat(30);
+                    s.messages[1]["text"] = json!(format!("answer\n\n```sh\n{lines}```"));
                 }
                 let sent = crate::composition::SendSnapshot::retry(
                     crate::composition::Scope::new(0, "alpha", None),
