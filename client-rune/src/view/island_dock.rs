@@ -157,11 +157,6 @@ pub(super) fn island<'a>(s: &'a State, id: &str) -> Option<&'a Value> {
         .or_else(|| s.replies.pin(id))
 }
 
-/// The Bot market is the personal account's; a team workbench has none.
-fn market(s: &State) -> bool {
-    s.team().is_none()
-}
-
 fn bookmark<'a>(s: &State, item: &'a Value) -> Option<Bookmark<'a>> {
     let id = item["id"].as_str()?;
     if id.is_empty()
@@ -882,7 +877,7 @@ pub(super) fn show_bots(s: &mut State) {
     show(s, BOT)
 }
 
-/// The phone's widget tab: the owner's first widget, or the market while there is none.
+/// The phone's widget tab: the owner's first widget, or the offer of one while there is none.
 pub(super) fn show_widgets(s: &mut State) {
     if !on_bots_tab(s) {
         return;
@@ -898,11 +893,8 @@ pub(super) fn show_widgets(s: &mut State) {
             return;
         }
     }
-    if market(s) {
-        super::market::sheet::open(s, super::market::sheet::ASSISTANTS);
-    } else {
-        show(s, SPACE);
-    }
+    show(s, SPACE);
+    open_new_widget(s);
 }
 
 pub(crate) fn show(s: &mut State, id: &str) {
@@ -3635,6 +3627,30 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.find("island-template-5").is_some());
         assert!(!rt.state.island_dock.input.focused);
+    }
+
+    #[test]
+    fn a_phone_without_widgets_offers_a_new_one_on_the_widgets_tab() {
+        use crate::view::market::tests::tap;
+        for boot in [json!({}), json!({"team":{"company":"northwind"}})] {
+            let s = State {
+                fixture: true,
+                ready: true,
+                boot,
+                ..State::default()
+            };
+            let mut rt = Runtime::new(s, crate::view::view, (390.0, 844.0), Env::new(false, 1.0));
+            rt.frame(0.0);
+            tap(&mut rt, "tab-widgets");
+            assert!(rt.find("island-template-0").is_some());
+            tap(&mut rt, "panel-close");
+            // The page behind the dialog has the plus. The tab does not ask again.
+            for _ in 0..2 {
+                assert!(rt.find("island-template-0").is_none());
+                assert!(is_shown(&rt.state, SPACE) && rt.find("island-add").is_some());
+                tap(&mut rt, "tab-widgets");
+            }
+        }
     }
 
     #[test]
