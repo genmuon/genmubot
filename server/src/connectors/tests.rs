@@ -1072,6 +1072,133 @@ fn rpc(id: u8, result: Value) -> String {
     json!({"jsonrpc":"2.0","id":id,"result":result}).to_string()
 }
 const MCP_HELLO: (&str, &str) = ("200 OK\r\nMcp-Session-Id: s1", "");
+
+#[tokio::test]
+async fn notion_sidebar_caches_missing_optional_tools_but_not_failed_calls() {
+    use crate::connector_widgets::{cached_notion, notion};
+    use axum::extract::{Query, State};
+
+    for failed in [
+        Some("notion-get-teams"),
+        Some("notion-get-sidebar-tabs"),
+        None,
+    ] {
+        let a = crate::solo_app();
+        signed_in(&a.connectors, "notion");
+        let mut tools = vec![json!({"name":"notion-list-private-pages"})];
+        if let Some(name) = failed {
+            tools.push(json!({"name":name}));
+        }
+        let mut answers = listing(json!(tools));
+        if failed.is_some() {
+            answers.extend([
+                (MCP_HELLO.0, rpc(1, json!({}))),
+                ("202 Accepted", String::new()),
+                ("503 Unavailable", String::new()),
+            ]);
+        }
+        let page = json!({"results":[{"title":"Doc","url":"https://app.notion.com/p/1"}]});
+        answers.extend([
+            (MCP_HELLO.0, rpc(1, json!({}))),
+            ("202 Accepted", String::new()),
+            (
+                "200 OK",
+                rpc(2, json!({"content":[{"text":page.to_string()}]})),
+            ),
+        ]);
+        mock(&a.connectors, answers).await;
+        let read = || {
+            notion(
+                State(a.clone()),
+                Query(serde_json::from_value(json!({})).unwrap()),
+            )
+        };
+        let first = read().await.unwrap().0;
+        assert_eq!(first["sections"][0]["pages"][0]["title"], "Doc");
+        if failed.is_some() {
+            assert!(cached_notion(&a).is_none());
+        } else {
+            // The upstream has no more answers. Reopening must hit the sidebar cache.
+            assert_eq!(cached_notion(&a).as_ref(), Some(&first));
+            assert_eq!(read().await.unwrap().0, first);
+        }
+    }
+}
+
+#[tokio::test]
+async fn notion_sse_returns_the_matching_reply_without_waiting_for_eof() {
+    use axum::{body::Body, response::IntoResponse, Json, Router};
+    use futures_util::{stream, StreamExt};
+
+    let upstream = Router::new().fallback(|Json(msg): Json<Value>| async move {
+        match msg["method"].as_str().unwrap() {
+            "initialize" => Json(json!({"id":1,"result":{}})).into_response(),
+            "notifications/initialized" => axum::http::StatusCode::ACCEPTED.into_response(),
+            "tools/call" => {
+                let body = format!(
+                    "data: {}\n\ndata: {}\r\n\r\n",
+                    rpc(99, json!({"text":"wrong"})),
+                    rpc(2, json!({"text":"文档 secret-value"})),
+                );
+                let split = body.find('文').unwrap() + 1;
+                let chunks = body.as_bytes().split_at(split);
+                let chunks = stream::iter([chunks.0.to_vec(), chunks.1.to_vec()])
+                    .map(Ok::<_, std::convert::Infallible>)
+                    .chain(stream::pending());
+                (
+                    [("content-type", "text/event-stream")],
+                    Body::from_stream(chunks),
+                )
+                    .into_response()
+            }
+            _ => panic!("unexpected MCP method"),
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let a = crate::solo_app();
+    signed_in(&a.connectors, "notion");
+    a.connectors
+        .oauth_test_base(format!("http://{}", listener.local_addr().unwrap()));
+    let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let read = req(
+        "notion",
+        "TOOL",
+        "/notion-search",
+        Some(json!({"query":"x"})),
+    );
+    let reply =
+        tokio::time::timeout(Duration::from_secs(2), a.connectors.call_tool(&a, &read)).await;
+    server.abort();
+    assert_eq!(reply.unwrap().unwrap()["text"], "文档 [REDACTED]");
+}
+
+#[tokio::test]
+async fn notion_sse_cannot_return_an_event_past_the_byte_limit() {
+    let a = crate::solo_app();
+    signed_in(&a.connectors, "notion");
+    let body = format!(
+        ":{}\n\ndata: {}\n\n",
+        " ".repeat(requests::MCP_LIMIT),
+        rpc(2, json!({"text":"too late"}))
+    );
+    mock(
+        &a.connectors,
+        vec![
+            (MCP_HELLO.0, rpc(1, json!({}))),
+            ("202 Accepted", String::new()),
+            ("200 OK\r\nContent-Type: text/event-stream", body),
+        ],
+    )
+    .await;
+    let read = req(
+        "notion",
+        "TOOL",
+        "/notion-search",
+        Some(json!({"query":"x"})),
+    );
+    assert!(a.connectors.call_tool(&a, &read).await.is_err());
+}
+
 #[tokio::test]
 async fn meta_ads_checks_an_account_read_with_the_saved_token_and_classifies_ad_writes() {
     let a = crate::solo_app();

@@ -835,27 +835,72 @@ fn a_bot_delivers_an_attachment_inside_its_recorded_model_reply() {
     );
 }
 
+fn only_in_chat_side(rt: &Runtime<State>, key: &str) {
+    let paths = rt
+        .elements()
+        .into_iter()
+        .filter(|e| !e.exiting && e.key.as_deref() == Some(key))
+        .map(|e| e.path)
+        .collect::<Vec<_>>();
+    assert_eq!(paths.len(), 1, "{key}: {paths:?}");
+    let path = &paths[0];
+    assert!(
+        (path.contains("chat-side/") || path.contains("chat-side-body/"))
+            && !path.contains("message-bubble/"),
+        "{key}: {path}"
+    );
+}
+
+fn working_line(rt: &Runtime<State>, task: &str) {
+    let row = format!("thinking-{task}/");
+    let elements = rt.elements();
+    for key in ["thinking-avatar", "message-working"] {
+        let mut matches = elements
+            .iter()
+            .filter(|e| !e.exiting && e.key.as_deref() == Some(key));
+        let element = matches.next().unwrap_or_else(|| panic!("missing {key}"));
+        let path = &element.path;
+        assert!(
+            path.contains(&row)
+                && !path.contains("message-bubble/")
+                && !path.contains("message-head/")
+                && !path.contains("chat-side/"),
+            "{key}: {path}"
+        );
+        assert!(matches.next().is_none(), "duplicate {key}");
+    }
+    assert!(!elements.iter().any(|e| {
+        e.path.contains(&row) && matches!(e.key.as_deref(), Some("message-head" | "message-model"))
+    }));
+}
+
 #[test]
-fn a_note_after_a_live_reply_leaves_its_task_list_inside_the_reply() {
+fn a_note_after_a_live_reply_keeps_work_separate_from_the_message() {
     let mut s = state();
     s.developer = true;
-    s.thinking = vec![("t1".into(), "fixture-main".into(), String::new())];
+    s.running = true;
+    s.thinking = vec![("t1".into(), "alpha".into(), String::new())];
     s.messages = vec![
         json!({"id":7,"entry":7,"role":"assistant","text":"写到一半","task_id":"t1",
                "streaming":true,"created_at":"2026-11-06T12:00:00Z",
+               "steps":[["检查配置","in_progress",0,["read"]]],
                "run_steps":[{"kind":"read","text":"查","status":"running"}]}),
         json!({"id":8,"role":"system","origin":"report","from":"前端","text":"做完了",
                "created_at":"2026-11-06T12:01:00Z"}),
     ];
-    let rt = runtime(s, (1120.0, 780.0));
-    let [_, plan_y, _, plan_h] = rect(&rt, "plan-t1-card");
-    let [_, row_y, _, row_h] = rect(&rt, "message-bubble");
-    assert!(plan_y >= row_y && plan_y + plan_h <= row_y + row_h + 0.5);
-    assert!(rt.no("thinking-t1"));
+    let mut rt = runtime(s, (1280.0, 900.0));
+    assert!(rt.shows("写到一半") && !rt.shows("检查配置"));
+    rt.hidden(&["plan-t1", "run-steps-t1-0", "checklist-0-t1"]);
+    working_line(&rt, "t1");
+    rt.tap_key("chat-side-toggle");
+    for key in ["plan-t1-card", "run-steps-t1-0", "checklist-0-t1-item-0"] {
+        only_in_chat_side(&rt, key);
+    }
+    working_line(&rt, "t1");
 }
 
 #[test]
-fn a_reply_bubble_updates_its_words_and_only_the_current_model_shows_the_steps() {
+fn a_reply_keeps_its_words_and_one_side_summary_across_model_fallback() {
     use crate::presentation::{dialogue_with_models, reply_bubbles};
 
     let prompt = json!({"id":1,"kind":"user_message","task_id":"t","content":"查一下"});
@@ -880,6 +925,7 @@ fn a_reply_bubble_updates_its_words_and_only_the_current_model_shows_the_steps()
     ];
     let mut s = state();
     s.developer = true;
+    s.chat_side = true;
     let mut rt = runtime(s, (1180.0, 880.0));
     let update = |rt: &mut Runtime<State>, entries: &[Value], live| {
         rt.update(|s, _| {
@@ -895,20 +941,9 @@ fn a_reply_bubble_updates_its_words_and_only_the_current_model_shows_the_steps()
     };
     let first = "message-reply:t:0/";
     let second = "message-reply:t:1/";
-    let plan_path = |rt: &Runtime<State>, key: &str| {
-        let plans = rt
-            .elements()
-            .into_iter()
-            .filter(|e| e.key.as_deref() == Some(key))
-            .map(|e| e.path)
-            .collect::<Vec<_>>();
-        assert_eq!(plans.len(), 1, "{plans:?}");
-        assert!(plans[0].contains("message-bubble/"), "{plans:?}");
-        plans.into_iter().next().unwrap()
-    };
     update(&mut rt, &timeline, true);
-    assert!(plan_path(&rt, "plan-t").contains(first));
-    assert!(rt.no("thinking-t"));
+    only_in_chat_side(&rt, "plan-t");
+    working_line(&rt, "t");
 
     timeline.extend([words(3, "第一条进展"), words(4, "第二条进展")]);
     update(&mut rt, &timeline, true);
@@ -922,7 +957,8 @@ fn a_reply_bubble_updates_its_words_and_only_the_current_model_shows_the_steps()
             "{words}"
         );
     }
-    assert!(plan_path(&rt, "plan-t").contains(first));
+    only_in_chat_side(&rt, "plan-t");
+    working_line(&rt, "t");
 
     timeline.push(event(
         5,
@@ -933,17 +969,28 @@ fn a_reply_bubble_updates_its_words_and_only_the_current_model_shows_the_steps()
     ));
     update(&mut rt, &timeline, true);
     assert!(rt.shows("第一条进展") && rt.shows("第二条进展"));
-    assert!(plan_path(&rt, "plan-t").contains(second));
-    assert!(rt.no("thinking-t"));
-    assert!(plan_path(&rt, "plan-t-card").contains(second));
+    only_in_chat_side(&rt, "plan-t");
+    only_in_chat_side(&rt, "plan-t-card");
+    working_line(&rt, "t");
 
     timeline.push(words(7, "备用模型已完成"));
     update(&mut rt, &timeline, false);
-    // Finished, the steps fold to their line until opened.
-    assert!(plan_path(&rt, "plan-done-t").contains(second));
-    assert!(rt.no("plan-done-t-card"));
+    assert!(rt.elements().iter().any(|e| {
+        e.text.as_deref() == Some("备用模型已完成")
+            && e.path.contains(second)
+            && e.path.contains("message-bubble/")
+    }));
+    // The finished run stays folded in the side panel.
+    only_in_chat_side(&rt, "plan-done-t");
+    rt.hidden(&[
+        "thinking-t",
+        "message-working",
+        "plan-t",
+        "plan-done-t-card",
+    ]);
     rt.tap_key("plan-done-t");
-    assert!(plan_path(&rt, "plan-done-t-card").contains(second));
+    only_in_chat_side(&rt, "plan-done-t-card");
+    only_in_chat_side(&rt, "run-steps-t-0");
     rt.tap_key("plan-done-t");
     assert!(rt.no("plan-done-t-card") && rt.shows("备用模型已完成"));
 }
@@ -1035,7 +1082,7 @@ fn a_long_code_block_keeps_its_fold_choice_while_its_reply_streams_and_ends() {
 }
 
 #[test]
-fn a_run_s_changes_share_the_line_with_its_time_and_open_their_code_under_it() {
+fn a_run_s_changes_and_duration_share_a_side_summary_with_the_diff() {
     let mut s = state();
     s.developer = true;
     s.messages = vec![
@@ -1046,25 +1093,24 @@ fn a_run_s_changes_share_the_line_with_its_time_and_open_their_code_under_it() {
              "diff":"@@ -10,3 +10,4 @@\n keep\n-x\n+y\n+z\n tail\n"}]}),
     ];
     let mut rt = runtime(s, (1280.0, 860.0));
-    let [_, top, _, height] = rect(&rt, "plan-done-t1");
-    let [_, y, _, h] = rect(&rt, "changes-t1");
-    assert!((top + height / 2.0 - y - h / 2.0).abs() < 1.0);
-    let shown = rt
-        .elements()
-        .into_iter()
-        .filter(|e| e.key.as_deref() == Some("changes-t1"))
-        .count();
-    assert_eq!(shown, 1, "no second line under the reply");
+    rt.hidden(&["plan-done-t1", "changes-t1"]);
+    assert!(rt.shows("改好了") && !rt.shows("用时"));
+    rt.tap_key("chat-side-toggle");
+    for key in ["plan-done-t1", "changes-t1"] {
+        only_in_chat_side(&rt, key);
+        assert!(has_key_in(&rt, key, "plan-done-t1-summary/"));
+    }
+    assert!(rt.shows("用时 1 分 12 秒"));
     rt.tap_key("changes-t1");
-    // In place, not beside the chat; the only file shows its code at once.
-    assert!(!rt.state.chat_side && rt.has("changes-t1-a.txt"));
+    // A single changed file opens directly to its diff.
+    only_in_chat_side(&rt, "changes-t1-a.txt");
     // The gutter numbers each side from the hunk's header: -x was old line 11, +y new line 11.
     let numbers = |rt: &Runtime<State>, line: &str| {
         let y = el_text_rect(&rt.elements(), line)[1];
         let mut found: Vec<(f32, String)> = rt
             .elements()
             .into_iter()
-            .filter(|e| (e.rect[1] - y).abs() < 1.0)
+            .filter(|e| e.path.contains("chat-side/") && (e.rect[1] - y).abs() < 1.0)
             .filter_map(|e| Some((e.rect[0], e.text?)))
             .filter(|(_, t)| t.chars().all(|c| c.is_ascii_digit()))
             .collect();
@@ -1081,22 +1127,21 @@ fn a_run_s_changes_share_the_line_with_its_time_and_open_their_code_under_it() {
     rt.tap_key("changes-t1");
     assert!(rt.no("changes-t1-a.txt"));
 
-    // Outside developer mode no files or code: only changed files leave the time line alone,
-    // and what the run delivered shows as Run results.
+    // Normal mode keeps file diffs separate from delivered results.
     rt.upd(|s| s.developer = false);
     assert!(rt.has("plan-done-t1") && rt.no("changes-t1"));
     rt.upd(|s| {
         s.messages[1]["result"] =
             json!({"delivered":[{"id":"sent-report","bot_id":"alpha","filename":"report.txt"}]});
     });
-    assert!(rt.shows("本轮结果") && !rt.shows("运行期间改了"));
+    assert!(rt.shows("本轮结果") && !rt.has_text("改了 1 个文件"));
     rt.tap_key("changes-t1");
-    assert!(rt.has("changes-t1-delivered-sent-report"));
+    only_in_chat_side(&rt, "changes-t1-delivered-sent-report");
     assert!(rt.no("changes-t1-a.txt") && !rt.shows("+y"));
 }
 
 #[test]
-fn a_run_s_changes_are_a_line_under_its_reply_that_opens_them_in_place() {
+fn a_run_s_changes_checks_and_deliveries_open_in_the_desktop_and_phone_side_panel() {
     let made = || {
         let mut s = state();
         s.developer = true;
@@ -1115,15 +1160,20 @@ fn a_run_s_changes_are_a_line_under_its_reply_that_opens_them_in_place() {
     };
     for size in [(1280.0, 860.0), (390.0, 780.0)] {
         let mut rt = runtime(made(), size);
-        assert!(
-            rt.no("changes-t1-revert"),
-            "nothing but the line in the chat"
-        );
-        assert!(rt.has("changes-t1-failure") && rt.no("changes-t1-check-0"));
+        rt.hidden(&["changes-t1", "changes-t1-failure", "changes-t1-revert"]);
+        assert!(rt.shows("改好了"));
+        rt.tap_key("chat-side-toggle");
+        only_in_chat_side(&rt, "changes-t1-failure");
+        rt.hidden(&["changes-t1-revert", "changes-t1-check-0"]);
         rt.tap_key("changes-t1");
-        assert!(!rt.state.chat_side);
-        assert!(rt.has("changes-t1-a.txt") && rt.has("changes-t1-revert"));
-        assert!(rt.has("changes-t1-check-0") && rt.shows("cargo test"));
+        for key in [
+            "changes-t1-a.txt",
+            "changes-t1-revert",
+            "changes-t1-check-0",
+        ] {
+            only_in_chat_side(&rt, key);
+        }
+        assert!(rt.shows("cargo test"));
         // Two files: each opens its own code.
         assert!(!rt.shows("+y") && !rt.shows("+z"));
         rt.tap_key("changes-t1-b.txt");
@@ -1135,7 +1185,11 @@ fn a_run_s_changes_are_a_line_under_its_reply_that_opens_them_in_place() {
         );
     }
     let mut rt = runtime(made(), (1280.0, 860.0));
-    rt.clicks(&["changes-t1", "changes-t1-pull-genmu/client-25"]);
+    rt.clicks(&[
+        "chat-side-toggle",
+        "changes-t1",
+        "changes-t1-pull-genmu/client-25",
+    ]);
     assert_eq!(rt.panel(), Some("pull-card"));
 
     // The task list beside the chat folds.
@@ -1144,15 +1198,17 @@ fn a_run_s_changes_are_a_line_under_its_reply_that_opens_them_in_place() {
     s.messages
         .push(json!({"role":"plan","task_id":"t1","steps":[["查","completed",3,[]]]}));
     let mut rt = runtime(s, (1280.0, 860.0));
+    only_in_chat_side(&rt, "checklist-0-t1");
     rt.tap_key("chat-side-plan");
-    assert!(rt.has("chat-side-plan") && rt.no("chat-side-plan-t1-0"));
+    assert!(rt.has("chat-side-plan") && rt.no("checklist-0-t1"));
     rt.tap_key("chat-side-plan");
-    assert!(rt.has("chat-side-plan-t1-0"));
+    rt.tap_key("checklist-0-t1");
+    only_in_chat_side(&rt, "checklist-0-t1-item-0");
 
     let mut s = made();
     s.messages[1].as_object_mut().unwrap().remove("files");
     let mut rt = runtime(s, (390.0, 780.0));
-    rt.tap_key("changes-t1");
+    rt.clicks(&["chat-side-toggle", "changes-t1"]);
     assert!(rt.has("changes-t1-check-0") && rt.no("changes-t1-revert"));
 }
 
@@ -1349,10 +1405,7 @@ fn a_run_quiet_for_ten_minutes_says_it_may_be_stuck_with_stop_at_hand() {
             "action": {"id": "act-1", "task_id": "task-1", "status": "pending", "connector": "permission"}
         }));
     });
-    assert!(
-        rt.no("message-quiet"),
-        "synthetic pending approval card should suppress stuck notice"
-    );
+    rt.hidden(&["message-quiet", "thinking-task-1", "message-working"]);
     rt.upd(|s| {
         s.messages.pop();
     });
@@ -1804,7 +1857,7 @@ fn a_handed_workbench_names_whose_it_is_and_leads_back_from_the_bot_list() {
 }
 
 #[test]
-fn normal_mode_file_changes_pill_toggles_changed_files_and_diff_inline() {
+fn normal_mode_file_changes_and_diffs_expand_only_in_the_side_panel() {
     let mut s = state();
     s.developer = false;
     s.messages = vec![
@@ -1841,15 +1894,17 @@ fn normal_mode_file_changes_pill_toggles_changed_files_and_diff_inline() {
     ];
     let mut rt = runtime(s, (1280.0, 860.0));
     assert!(!rt.state.developer);
-    assert!(rt.has("normal-changes-t-norm"));
+    assert!(rt.no("normal-changes-t-norm") && !rt.shows("修改了 2 个文件"));
+    rt.tap_key("chat-side-toggle");
+    only_in_chat_side(&rt, "normal-changes-t-norm");
     assert!(rt.shows("修改了 2 个文件"));
     assert!(rt.no("normal-changes-card-t-norm"));
 
     // Clicking the summary pill in normal mode expands the file list without turning on developer mode.
     rt.tap_key("normal-changes-t-norm");
     assert!(!rt.state.developer);
-    assert!(rt.has("normal-changes-card-t-norm"));
-    assert!(rt.has("normal-changes-t-norm-src/lib.rs"));
+    only_in_chat_side(&rt, "normal-changes-card-t-norm");
+    only_in_chat_side(&rt, "normal-changes-t-norm-src/lib.rs");
     assert!(rt.shows("src/lib.rs"));
     assert!(!rt.shows("+pub mod fast_stream;"));
 
@@ -1860,6 +1915,8 @@ fn normal_mode_file_changes_pill_toggles_changed_files_and_diff_inline() {
     // Clicking the summary pill again collapses the changed-files list.
     rt.tap_key("normal-changes-t-norm");
     assert!(rt.no("normal-changes-card-t-norm"));
+    rt.tap_key("chat-side-toggle");
+    assert!(rt.no("normal-changes-t-norm") && rt.shows("Updated library exports."));
 }
 
 #[test]
@@ -1922,8 +1979,7 @@ fn optimistic_send_renders_outgoing_user_bubble_and_working_row_on_frame_zero() 
     assert!(rt.shows("Instant frame zero prompt"));
     assert!(rt.has("pending-send-status"));
     assert!(rt.shows("发送中…"));
-    assert!(rt.has("thinking-pending-send"));
-    assert!(rt.has("message-working"));
+    working_line(&rt, "pending-send");
 }
 
 #[test]
@@ -1987,7 +2043,7 @@ fn sidebar_room_can_reopen_its_plan_without_bot_management_tools() {
     let mut rt = open_rt((1280., 800.), fixtures::working_room);
     rt.tap_key("coord-records");
     rt.clicks(&["chat-side-toggle", "chat-side-toggle", "chat-side-toggle"]);
-    rt.shown(&["chat-side-plan"]);
+    only_in_chat_side(&rt, "chat-side-plan");
     rt.hidden(&[
         "chat-side-close",
         "bot-side-settings",
@@ -2032,6 +2088,32 @@ fn sidebar_bookmarks_do_not_reload_a_visible_turn_or_duplicate_an_entry() {
     assert!(rt.state.search.location.is_none() && !rt.state.chat_loading);
     rt.tap_key("chat-side-bookmarks");
     assert!(rt.no("chat-side-bookmark-40"));
+}
+
+#[test]
+fn sidebar_keeps_the_main_bot_badge_next_to_the_name() {
+    for (width, name) in [
+        (1180., "Genmubot"),
+        (800., "客户服务与技术支持CustomerSupportBot"),
+    ] {
+        let mut rt = open_rt((width, 740.), |s| {
+            s.chat_side = true;
+            s.bots[0]["main"] = json!(true);
+            s.bots[0]["name"] = json!(name);
+        });
+        let title = rect(&rt, "bot-name-edit");
+        let tag = rect(&rt, "bot-side-main-tag");
+        let gear = rect(&rt, "bot-side-settings");
+        let mid = |r: [f32; 4]| r[1] + r[3] / 2.;
+        assert!((mid(title) - mid(tag)).abs() <= 1. && (mid(tag) - mid(gear)).abs() <= 1.);
+        assert!((0.0..=8.0).contains(&(tag[0] - title[0] - title[2])));
+        assert!(title[2] > 0. && tag[0] + tag[2] <= gear[0]);
+        if name == "Genmubot" {
+            assert!(tag[0] + tag[2] + 12. < gear[0], "badge follows short names");
+        }
+        rt.tap_key("bot-name-edit");
+        assert!(rt.has("bot-name-input"));
+    }
 }
 
 #[test]
