@@ -2993,6 +2993,8 @@ fn primary_preference_poll_updates_untouched_fields_without_replacing_local_edit
     state.thread = Some("thread-1".into());
     state.thread_of.insert("alpha".into(), "thread-1".into());
     state.repositories.chosen = vec!["personal/previous".into()];
+    // The words are the whole process's, and the tests beside this one measure Chinese ones.
+    state.language = "ja".into();
     let expected = saved(&state);
     state.font_size = 18.0; // A change made after the worker captured its UI baseline.
     state.repositories.chosen = vec!["personal/local".into()];
@@ -3001,7 +3003,7 @@ fn primary_preference_poll_updates_untouched_fields_without_replacing_local_edit
             session: 0,
             expected,
             value: json!({
-                "fontSize":16,"language":"ja","notify":"on","composerHeight":180,
+                "fontSize":16,"language":"zh","notify":"on","composerHeight":180,
                 "projectUpdateRepos":["personal/remote"],"teamProjectUpdateRepos":["team/remote"]
             }),
         })
@@ -3009,7 +3011,7 @@ fn primary_preference_poll_updates_untouched_fields_without_replacing_local_edit
     poll_once(&mut state);
     assert_eq!(state.font_size, 18.0);
     assert_eq!(state.composer_height, Some(180.0));
-    assert_eq!(state.language, "ja");
+    assert_eq!(state.language, "zh");
     assert!(state.notify);
     assert_eq!(state.composer.text, "unsent local draft");
     assert_eq!(state.thread.as_deref(), Some("thread-1"));
@@ -3019,7 +3021,7 @@ fn primary_preference_poll_updates_untouched_fields_without_replacing_local_edit
     };
     assert_eq!(session, 0);
     assert_eq!(value["fontSize"], 18.0);
-    assert_eq!(value["language"], "ja");
+    assert_eq!(value["language"], "zh");
     assert_eq!(value["drafts"]["alpha#thread-1"], "unsent local draft");
     assert_eq!(value["projectUpdateRepos"], json!(["personal/local"]));
     assert!(value.get("teamProjectUpdateRepos").is_none());
