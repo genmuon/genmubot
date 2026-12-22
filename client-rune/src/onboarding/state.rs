@@ -51,7 +51,6 @@ pub(super) const OFFLINE_POLL: Duration = Duration::from_secs(5);
 pub struct Onboarding {
     pub(super) phase: Phase,
     pub(super) showed_servers: bool,
-    pub(super) skipped_models: bool,
     pub(super) completing_setup: bool,
     pub(super) completed: Option<CompletedSetup>,
     pub(super) session: Option<u32>,
@@ -87,14 +86,13 @@ pub struct Onboarding {
     /// Pure local open-source build without GenmuID sign-in or server picker.
     pub(super) local_only: bool,
     /// This device just activated itself as a brand-new local primary and restarted, so
-    /// reconnecting to it must continue into `Phase::Models` and `Phase::Bot`.
+    /// reselecting it still requires the model, appearance, and main Bot steps.
     pub(super) local_setup: bool,
     /// Waiting on the server list of an account with no primary and no teams: an empty one
     /// skips the server step.
     pub(super) first_server: bool,
     /// Only advance after the refreshed catalogue confirms the selected CLI is ready.
     pub(super) setup_finished: bool,
-    pub(super) customize: bool,
     /// A move of the primary to this computer: what the backend last said.
     pub(super) moving: Value,
     /// The owner chose to replace the offline primary: the ways to do it are open.
@@ -257,7 +255,6 @@ impl Onboarding {
             account: Some("fixture-owner".into()),
             platform: "macos".into(),
             showed_servers: true,
-            customize: step == "look" || step.starts_with("bot"),
             main: json!({"id":"fixture-main","name":"Genmubot","provider":"codex","main":true}),
             ..Self::default()
         };
@@ -557,10 +554,7 @@ impl Onboarding {
                         }),
                     ));
                 }
-                let mut progress = self.setup_steps();
-                if self.skipped_models {
-                    progress.retain(|step| *step != Phase::Models);
-                }
+                let progress = self.setup_steps();
                 let completed = (self.completing_setup && !progress.is_empty()).then(|| {
                     let until = tx.clock() + 0.82;
                     tx.wake_at(until);
@@ -629,8 +623,11 @@ impl Onboarding {
                         self.phase = Phase::Login;
                         return;
                     }
+                    if self.first_run {
+                        self.language_chosen();
+                        return;
+                    }
                     self.quiet = true;
-                    self.language_first = false;
                     if let Some(session) = session {
                         self.queue(Request::Complete {
                             session,
@@ -643,6 +640,8 @@ impl Onboarding {
                 let relogin_email = self.relogin_email.take();
                 self.account = data["account"]["genmu_id"].as_str().map(str::to_owned);
                 self.primary = data["primary"]["id"].as_str().map(str::to_owned);
+                // Keep setup pending even if an online team opens the server picker first.
+                self.local_setup = self.primary.is_some() && !restore;
                 self.owned_teams = data.get("owned_teams").cloned().unwrap_or(Value::Null);
                 if self.account.is_some() {
                     let (active_teams, online_teams) = owned_team_counts(&self.owned_teams);
@@ -668,7 +667,6 @@ impl Onboarding {
                     } else if let Some(primary) = data["primary"]["id"].as_str() {
                         self.phase = Phase::Servers;
                         self.restore = restore;
-                        self.local_setup = !restore;
                         self.quiet = restore;
                         self.select(Some(primary.to_owned()));
                     } else if PHONE {
@@ -1026,21 +1024,7 @@ impl Onboarding {
         self.requires_full && self.main["access"] != "full"
     }
 
-    pub(super) fn skip_models(&mut self) {
-        self.skipped_models = true;
-        if self.customize {
-            self.look_step();
-        } else if self.needs_file_consent() {
-            self.bot_step();
-            self.stage = BotStage::Details;
-        } else {
-            self.clear_vendor_draft();
-            self.finish_new_setup();
-        }
-    }
-
     pub(super) fn models_done(&mut self) {
-        self.skipped_models = false;
         let auto_detected = std::mem::take(&mut self.telemetry_auto_model);
         let (provider_kind, provider_id) = if self.vendor.is_some() {
             ("api", "api_vendor")
@@ -1070,21 +1054,11 @@ impl Onboarding {
                 "auto_detected": auto_detected,
             }),
         ));
-        if self.customize {
-            self.look_step();
-        } else if self.needs_file_consent() {
-            // Skip decoration, never the explicit Windows file-access choice.
-            self.bot_step();
-            self.stage = BotStage::Details;
-        } else {
-            self.clear_vendor_draft();
-            self.finish_new_setup();
-        }
+        self.look_step();
     }
 
     pub(super) fn look_step(&mut self) {
         self.phase = Phase::Look;
-        self.customize = true;
         self.clear_vendor_draft();
         self.code_recipient = None;
         self.error = None;
@@ -1333,7 +1307,10 @@ impl Onboarding {
                 if let Some(directory) = value.get("owned_teams") {
                     self.owned_teams = directory.clone();
                 }
-                self.primary = value["primary"]["id"].as_str().map(str::to_owned);
+                let primary = value["primary"]["id"].as_str().map(str::to_owned);
+                // Going back and choosing the same new primary must resume setup.
+                self.local_setup &= primary == self.primary;
+                self.primary = primary;
                 self.supports_offline_replace = value["supports_offline_replace"] == true;
                 if std::mem::take(&mut self.first_server) {
                     let teams = self.owned_teams["teams"]
@@ -1363,7 +1340,7 @@ impl Onboarding {
                         && (back || self.host.as_ref() != Some(id))
                 }) {
                     if back {
-                        self.restore = true;
+                        self.restore = !self.local_setup;
                         self.error = None;
                     }
                     self.select(Some(id));
@@ -1391,12 +1368,11 @@ impl Onboarding {
                 if value["restart_required"] == true {
                     return;
                 }
-                let local_setup = std::mem::take(&mut self.local_setup);
                 // A primary chosen before is set up already (another device of the same
                 // GenmuID did it); this one only joins it, its models and main Bot included.
                 // Exception: this device just activated itself as a brand-new local primary
                 // (`Select(None)` -> `restart_required`), or is running first-run OSS setup.
-                let joined = !local_setup
+                let joined = !self.local_setup
                     && !matches!(kind, Kind::LocalReady)
                     && self.primary.is_some()
                     && (self.primary == self.host || self.workbenches());
@@ -1443,9 +1419,7 @@ impl Onboarding {
                 self.requires_full = value["requires_full"] == true;
                 self.platform = value["platform"].as_str().unwrap_or("").into();
                 self.phase = Phase::Models;
-                self.skipped_models = false;
                 self.setup_finished = false;
-                self.customize = false;
                 self.provider = None;
                 self.vendor = None;
                 self.open_model_page(ModelPage::Choices);

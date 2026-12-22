@@ -105,17 +105,9 @@ impl Onboarding {
         if self.phase == Phase::Servers || self.showed_servers && !self.local_only {
             path.push(Phase::Servers);
         }
-        let joining = self.phase == Phase::Servers && self.primary.is_some();
-        if self.phase == Phase::Models || !self.skipped_models && !joining {
-            path.push(Phase::Models);
-        }
-        if self.phase != Phase::Servers {
-            if self.customize || self.phase == Phase::Look {
-                path.push(Phase::Look);
-            }
-            if self.customize || self.phase == Phase::Bot || self.needs_file_consent() {
-                path.push(Phase::Bot);
-            }
+        let joining = self.phase == Phase::Servers && self.primary.is_some() && !self.local_setup;
+        if !joining {
+            path.extend([Phase::Models, Phase::Look, Phase::Bot]);
         }
         path
     }
@@ -131,10 +123,14 @@ impl Onboarding {
 
 pub(super) fn setup_counter(k: &Kit, path: &[Phase], done: usize) -> El {
     use crate::view::{icons, panels::icons as panel};
-    let slots = path.iter().enumerate().map(|(i, phase)| {
-        if i > done {
-            return steps::dot(k, false);
-        }
+    // The active marker and the last completed step share the line with the title.
+    let shown = match path.get(done) {
+        Some(Phase::Look | Phase::Bot) => done.saturating_sub(1)..done + 1,
+        Some(_) => done..done + 1,
+        None => 0..path.len(),
+    };
+    let slots = shown.map(|i| {
+        let phase = &path[i];
         let (id, glyph) = match phase {
             Phase::Servers => ("server", &panel::SERVER),
             Phase::Models => ("models", &panel::BOXES),
@@ -164,7 +160,7 @@ pub(super) fn setup_counter(k: &Kit, path: &[Phase], done: usize) -> El {
         .label(format!("{done}/{}", path.len()))
 }
 
-pub(super) fn header(s: &State, k: &Kit, heading: El) -> El {
+fn header(s: &State, k: &Kit, heading: &str, width: f32) -> El {
     let o = &s.onboarding;
     let path = o.setup_steps();
     let done = path.iter().position(|phase| *phase == o.phase).unwrap_or(0);
@@ -196,20 +192,23 @@ pub(super) fn header(s: &State, k: &Kit, heading: El) -> El {
     } else {
         face.opacity(0.55 + 0.45 * done as f32 / path.len() as f32)
     };
+    let mut heading = form_title(o, k, heading, width);
+    if o.phase == Phase::Bot && !editable {
+        heading = el()
+            .key("onboarding-hello")
+            .focusable(o.stage == BotStage::Hello)
+            .focus_ring(1.5, 1.0, k.c.border_focus)
+            .on_press(|s: &mut State| s.onboarding.stage = BotStage::Look)
+            .child(heading);
+    }
     row()
         .key("setup-header")
         .w_full()
         .gap(12.0)
         .center_y()
         .child(steps::face(k, face, 48.0, done, path.len()).key("setup-avatar"))
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(4.0)
-                .child(heading)
-                .child(setup_counter(k, &path, done).self_start()),
-        )
+        .child(heading.grow(1.0).min_w(0.0))
+        .child(setup_counter(k, &path, done))
 }
 
 pub(crate) fn completion(s: &State, k: &Kit) -> Option<El> {
@@ -233,12 +232,51 @@ pub(crate) fn completion(s: &State, k: &Kit) -> Option<El> {
     )
 }
 
-pub(super) fn title(k: &Kit, value: &str) -> El {
-    text(value.to_owned())
+fn form_title(o: &Onboarding, k: &Kit, heading: &str, width: f32) -> El {
+    // Avatar, gaps, progress slots and count stay fixed as the title adapts.
+    let slots = if matches!(o.phase, Phase::Look | Phase::Bot) {
+        49.0
+    } else {
+        26.0
+    };
+    let room = width - 48.0 - 24.0 - slots - crate::theme::line(k, 24.0);
+    let measure = |s: &str| {
+        rune::text::measure(s, &[], crate::theme::font(k, 20.0, 600.0), None)
+            .0
+            .ceil()
+    };
+    let mut visible = heading.to_owned();
+    let mut size = measure(heading);
+    if size > room {
+        let short = match o.phase {
+            Phase::Servers if !o.workbenches() => "服务器",
+            Phase::Models => match o.model_page {
+                ModelPage::Choices => "模型",
+                ModelPage::Free => "免费",
+                ModelPage::Subscription => "订阅",
+                ModelPage::Api => "API Key",
+            },
+            Phase::Bot => "主 Bot",
+            _ => heading,
+        };
+        visible = tr(short);
+        size = measure(&visible);
+    }
+    let mut label = text(visible)
         .font(crate::theme::font(k, 20.0, 600.0).lh(crate::theme::line(k, 26.0)))
         .color(k.c.text_base)
-        .role("heading")
-        .wrap_anywhere()
+        .role("heading");
+    if size > room {
+        label = label.font(crate::theme::font(
+            k,
+            (20.0 * room / size).floor().max(12.0),
+            600.0,
+        ));
+    }
+    label
+        .key("setup-form-title")
+        .max_lines(1)
+        .label(heading.to_owned())
 }
 
 /// The ring round the account's mark while the browser has the owner, and the disc inside it.
@@ -254,7 +292,7 @@ pub(super) fn label(k: &Kit, value: &str) -> El {
 
 pub(super) const CARD_MARGIN: f32 = 16.0;
 pub(super) const CARD_PADDING: f32 = 28.0;
-const MODEL_COMPACT_PADDING: f32 = 12.0;
+const COMPACT_PADDING: f32 = 12.0;
 pub(super) const INPUT_INSET: f32 = 12.0;
 
 /// The Genmu Account Centre field: a 48pt white well with a hairline edge that turns ink
@@ -539,7 +577,7 @@ pub(super) fn language_card(s: &State, k: &Kit, width: f32, layer: &mut Vec<El>)
                                 .min_w(0.0)
                                 .max_lines(1),
                         )
-                        .child(crate::view::panels::appearance::palette_bar(s, k, false)),
+                        .child(crate::view::panels::appearance::palette_bar(s, k)),
                 ),
         )
         .child(primary(
@@ -786,7 +824,7 @@ fn model_card_width(k: &Kit, o: &Onboarding, compact: bool) -> f32 {
         .max(row("使用 API Key", "无需安装 CLI"));
     // Outer padding, row insets, leading tile, three gaps and the disclosure arrow.
     let edges = if compact {
-        2.0 * MODEL_COMPACT_PADDING + 16.0 + 28.0 + 3.0 * 6.0
+        2.0 * COMPACT_PADDING + 16.0 + 28.0 + 3.0 * 6.0
     } else {
         2.0 * CARD_PADDING + 24.0 + 36.0 + 3.0 * 12.0
     };
@@ -1034,7 +1072,7 @@ fn vendor_form(k: &Kit, o: &Onboarding, busy: bool) -> El {
     let save_caption = if key_optional {
         tr("连接本地模型")
     } else {
-        tr("保存并开始使用")
+        tr("继续")
     };
     form.child(primary(
         k,
@@ -1144,21 +1182,17 @@ pub(super) fn arrive(element: El, delay: f32) -> El {
 }
 
 /// The greeting behind the avatar dialog, then the Main Bot form.
-pub(super) fn bot_view(s: &State, k: &Kit, frame: El, notes: Vec<El>) -> El {
+pub(super) fn bot_view(s: &State, k: &Kit, frame: El, notes: Vec<El>, width: f32) -> El {
     let o = &s.onboarding;
     let busy = o.busy;
     let save_bot = when(!busy && o.bot_ready(), |s| s.onboarding.save_bot());
     if o.stage != BotStage::Details {
-        let hello = title(k, &tr("一起设置你的主 Bot 吧！"))
-            .key("onboarding-hello")
-            .focusable(o.stage == BotStage::Hello)
-            .focus_ring(1.5, 1.0, k.c.border_focus)
-            .on_press(|s: &mut State| s.onboarding.stage = BotStage::Look);
+        let hello = header(s, k, &tr("一起设置你的主 Bot 吧！"), width);
         return col()
             .w_full()
             .center()
             .min_h(320.0)
-            .child(arrive(header(s, k, hello).max_w(300.0), 0.0));
+            .child(arrive(hello.max_w(width), 0.0));
     }
     let identity = row()
         .w_full()
@@ -1211,7 +1245,7 @@ pub(super) fn bot_view(s: &State, k: &Kit, frame: El, notes: Vec<El>) -> El {
         .role("group")
         .label(tr("主 Bot"))
         .key("onboarding-bot-form")
-        .child(header(s, k, title(k, &tr("主 Bot"))).padding(12.0))
+        .child(header(s, k, &tr("主 Bot"), width - 24.0).padding(12.0))
         .child(crate::theme::hairline(k))
         .child(identity)
         .child(crate::theme::hairline(k))
@@ -1241,7 +1275,7 @@ pub(super) fn bot_view(s: &State, k: &Kit, frame: El, notes: Vec<El>) -> El {
         }
         form = form.child(crate::theme::hairline(k)).child(consent);
     }
-    let mut card = col()
+    let card = col()
         .w_full()
         .gap(16.0)
         .key("onboarding-shot-details")
@@ -1256,9 +1290,6 @@ pub(super) fn bot_view(s: &State, k: &Kit, frame: El, notes: Vec<El>) -> El {
             ),
             0.10,
         ));
-    if o.needs_file_consent() && !o.customize {
-        card = card.child(models_back(k, busy));
-    }
     frame.child(card).children(notes)
 }
 
@@ -1279,7 +1310,6 @@ pub(super) fn back_to_models(s: &mut State) {
         o.look.cancel_edit();
         o.phase = Phase::Models;
         o.open_model_page(ModelPage::Choices);
-        o.skipped_models = false;
         o.call(Call::Providers);
     }
 }
@@ -1403,7 +1433,13 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32
     };
     let compact_models =
         o.phase == Phase::Models && model_width.max(400.0) > window_width - 2.0 * CARD_MARGIN;
-    let margin = if compact_models { 8.0 } else { CARD_MARGIN };
+    let compact_form = matches!(o.phase, Phase::Servers | Phase::Look | Phase::Bot)
+        && window_width - 2.0 * CARD_MARGIN < 440.0;
+    let margin = if compact_models || compact_form {
+        8.0
+    } else {
+        CARD_MARGIN
+    };
     let available = window_width - 2.0 * margin;
     let short_models = compact_models
         && o.model_page == ModelPage::Choices
@@ -1411,9 +1447,9 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32
     let standard_width = (window_width * 0.34).clamp(400.0, 460.0).max(model_width);
     let look_width = (window_width * 0.44).clamp(440.0, 540.0);
     // Leave space for the swatches even on a narrow phone.
-    let padding = if compact_models {
-        MODEL_COMPACT_PADDING
-    } else if window_width < 360.0 && (o.language_first || o.phase == Phase::Look) {
+    let padding = if compact_models || compact_form {
+        COMPACT_PADDING
+    } else if window_width < 360.0 && o.language_first {
         CARD_MARGIN
     } else {
         CARD_PADDING
@@ -1460,8 +1496,14 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32
             card.child(sub_heading(k, heading.clone()).wrap_anywhere())
         }
     } else {
-        let heading = header(s, k, title(k, &heading));
-        let heading = if o.phase == Phase::Servers && !o.server_lookup_failed {
+        let refresh = o.phase == Phase::Servers && !o.server_lookup_failed;
+        let width = inner(if o.phase == Phase::Look {
+            look_width
+        } else {
+            standard_width
+        });
+        let heading = header(s, k, &heading, width - if refresh { 40.0 } else { 0.0 });
+        let heading = if refresh {
             heading.child(
                 crate::view::icon_key::icon_key_in(
                     "onboarding-refresh",
@@ -1483,21 +1525,6 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32
             heading
         };
         base().child(heading)
-    };
-    let back = || {
-        if o.local_only {
-            button(k, "onboarding-skip-models", &tr("跳过"), busy, |s| {
-                s.onboarding.skip_models();
-            })
-        } else {
-            button(
-                k,
-                "onboarding-servers",
-                &tr("返回服务器选择"),
-                busy,
-                |s| s.onboarding.show_servers(),
-            )
-        }
     };
     let model_back = || {
         actions([button(
@@ -1994,16 +2021,6 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32
             )]));
         }
         Phase::Models if o.model_page == ModelPage::Choices => {
-            let mut footer = vec![back()];
-            if !o.local_only {
-                footer.push(button(
-                    k,
-                    "onboarding-skip-models",
-                    &tr("稍后配置"),
-                    busy,
-                    |s| s.onboarding.skip_models(),
-                ));
-            }
             if o.offers_free() {
                 card = card.child(choice_card(
                     k,
@@ -2058,16 +2075,15 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32
                     |s| s.onboarding.call(Call::Providers),
                 ));
             }
-            card = card
-                .child(
-                    Checkbox::new(o.customize)
-                        .label(tr("自定义外观和主 Bot"))
-                        .disabled(busy)
-                        .on_toggle(|s: &mut State| s.onboarding.customize = !s.onboarding.customize)
-                        .build(k)
-                        .key("onboarding-customize"),
-                )
-                .child(actions(footer));
+            if !o.local_only {
+                card = card.child(actions([button(
+                    k,
+                    "onboarding-servers",
+                    &tr("返回服务器选择"),
+                    busy,
+                    |s| s.onboarding.show_servers(),
+                )]));
+            }
         }
         Phase::Models if o.model_page == ModelPage::Api => {
             card = card.child(vendor_form(k, o, busy)).child(model_back());
@@ -2101,9 +2117,7 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32
                 let installed = provider["installed"] == true;
                 let connected = connected_cli(provider);
                 let name = provider["name"].as_str().unwrap_or("");
-                let action = if connected && !o.customize && !o.needs_file_consent() {
-                    tr("完成")
-                } else if connected {
+                let action = if connected {
                     tr("继续")
                 } else if !installed {
                     genmubot_client_core::i18n::t("安装并连接 {0}", &[name])
@@ -2119,12 +2133,11 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32
             card = card.child(model_back());
         }
         Phase::Look => {
-            let compact_width = (window_width < 560.0).then(|| inner(look_width));
             card = card
                 .child(crate::view::panels::appearance::colour_controls(
                     s,
                     k,
-                    compact_width,
+                    Some(inner(look_width)),
                     false,
                 ))
                 // Like every other step: the main action first, the way back under it.
@@ -2223,7 +2236,7 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32
     } else if quiet && let Some(result) = completion(s, k) {
         result
     } else if o.phase == Phase::Bot {
-        bot_view(s, k, card, notes)
+        bot_view(s, k, card, notes, inner(standard_width))
     } else {
         card.children(notes)
     };

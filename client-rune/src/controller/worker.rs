@@ -2516,7 +2516,9 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
                     return LoopStep::SkipPoll;
                 }
                 self.emit(Event::Onboarding(SetupResponse::Session(
-                    session, result, restore,
+                    session,
+                    result,
+                    restore && !self.pending_local_setup,
                 )));
                 LoopStep::Poll
             }

@@ -941,49 +941,71 @@ fn free_or_own_is_asked_first_and_only_free_installs_opencode() {
 }
 
 #[test]
-fn setup_progress_counts_only_visible_choices_and_accepted_changes() {
+fn setup_progress_keeps_model_appearance_and_bot_through_back_and_retry() {
     use Phase::*;
     let mut o = Onboarding::fixture("models");
     o.session = Some(7);
-    o.customize = true;
-    assert!(o.setup_steps() == [Login, Servers, Models, Look, Bot]);
-    o.skip_models();
-    assert!(o.setup_steps() == [Login, Servers, Look, Bot]);
+    let steps = [Login, Servers, Models, Look, Bot];
+    assert!(o.setup_steps() == steps);
+    o.model_action();
+    assert!(o.phase == Look && o.setup_steps() == steps);
     let mut state = State {
         onboarding: o,
         ..Default::default()
     };
     back_to_models(&mut state);
     let o = &mut state.onboarding;
-    assert!(o.setup_steps() == [Login, Servers, Models, Look, Bot]);
+    assert!(o.phase == Models && o.setup_steps() == steps);
     assert_eq!(o.model_page, ModelPage::Choices);
-    o.take_request();
-    o.reply(Kind::Providers, Ok(json!({"providers": []})));
-    o.customize = false;
-    o.skip_models();
-    assert!(matches!(o.take_request(), Some(Request::Complete { .. })));
+    assert!(matches!(
+        o.take_request(),
+        Some(Request::Call {
+            call: Call::Providers,
+            ..
+        })
+    ));
+    o.reply(Kind::Providers, Ok(json!({"providers":o.providers})));
+    assert!(o.phase == Models && o.take_request().is_none());
+    o.open_model_page(ModelPage::Subscription);
+    o.model_action();
+    assert!(o.phase == Look && o.take_request().is_none());
+    o.bot_step();
+    o.stage = BotStage::Details;
     let mut tx = rune::Tx::default();
-    o.finished(Err("retry".into()), &mut tx);
-    assert!(o.completed.is_none() && o.phase == Models);
-    o.models_done();
-    assert!(matches!(o.take_request(), Some(Request::Complete { .. })));
+    for attempt in 0..2 {
+        o.save_bot();
+        assert!(matches!(
+            o.take_request(),
+            Some(Request::Call {
+                call: Call::SaveBot { .. },
+                ..
+            })
+        ));
+        o.reply(Kind::SaveBot, Ok(json!({})));
+        assert!(matches!(
+            o.take_request(),
+            Some(Request::Complete { session: 7, bot, preserve_navigation: false }) if bot == "fixture-main"
+        ));
+        if attempt == 0 {
+            o.finished(Err("retry".into()), &mut tx);
+            assert!(o.completed.is_none() && o.phase == Bot && o.setup_steps() == steps);
+        }
+    }
     o.finished(Ok(()), &mut tx);
     assert!(!o.active() && o.account.is_none() && o.main.is_null());
     let result = o.completed.as_ref().unwrap();
-    assert!(result.progress == [Login, Servers, Models]);
+    assert!(result.progress == steps);
     let end = result.until;
     assert!(!o.tick(end - 0.1, &mut tx));
     assert!(o.tick(end, &mut tx) && o.completed.is_none());
 }
 
 #[test]
-fn setup_titles_sit_beside_the_avatar_above_the_counter() {
+fn setup_titles_share_their_row_with_the_avatar_and_form_progress() {
     for (w, font_size) in [(320.0, 14.0), (320.0, 18.0), (390.0, 14.0), (1180.0, 14.0)] {
         for (step, caption) in [
             ("servers", "选择服务器"),
             ("servers-offline", "选择服务器"),
-            ("models-choice", "连接模型"),
-            ("models", "使用我的 AI 订阅"),
             ("look", "外观"),
             ("bot", "一起设置你的主 Bot 吧！"),
             ("bot-details", "主 Bot"),
@@ -999,22 +1021,78 @@ fn setup_titles_sit_beside_the_avatar_above_the_counter() {
                 rune::Env::new(false, 1.0),
             );
             redraw(&mut rt);
-            let caption = tr(caption);
-            let elements = rt.elements();
-            let mut titles = elements
-                .iter()
-                .filter(|e| e.text.as_deref() == Some(caption.as_str()));
-            let [x, y, tw, th] = titles.next().unwrap().rect;
-            assert!(titles.next().is_none(), "{step}: duplicate title");
-            let [px, py, pw, _] = rt.presented("setup-progress").unwrap().0;
-            assert!(y + th <= py + 0.5 && (x - px).abs() < 1.0, "{step}: {w}");
+            let [x, y, tw, th] = rt.presented("setup-form-title").unwrap().0;
+            let title = rt.element_details("setup-form-title").unwrap();
+            let short = match step {
+                "bot" => "主 Bot",
+                "servers" | "servers-offline" => "服务器",
+                _ => caption,
+            };
+            assert!(
+                [tr(caption), tr(short)]
+                    .iter()
+                    .any(|c| title.displayed_text() == Some(c.as_str())),
+                "{step}: {w}"
+            );
+            let [px, py, pw, ph] = rt.presented("setup-progress").unwrap().0;
+            assert!(
+                x + tw <= px + 0.5 && (y + th * 0.5 - py - ph * 0.5).abs() <= 1.0,
+                "{step}: {w}"
+            );
             let [ax, ay, aw, ah] = rt.presented("setup-avatar").unwrap().0;
             assert!(ax >= 0.0 && x >= ax + aw && y < ay + ah && y + th > ay);
             let [hx, _, hw, _] = rt.presented("setup-header").unwrap().0;
-            assert!(x + tw.max(pw) <= hx + hw + 0.5 && hx + hw <= w + 0.5);
+            assert!(px + pw <= hx + hw + 0.5 && hx + hw <= w + 0.5);
             if step.starts_with("servers") {
                 let [rx, _, rw, _] = rt.presented("onboarding-refresh").unwrap().0;
-                assert!(rx >= x + tw.max(pw) && rx + rw <= w);
+                assert!(rx >= px + pw && rx + rw <= w);
+            }
+        }
+    }
+}
+
+#[test]
+fn model_progress_shares_one_line_with_the_title_on_every_page() {
+    for (width, font_size) in [(320.0, 14.0), (320.0, 18.0), (390.0, 14.0), (1180.0, 14.0)] {
+        for local_only in [false, true] {
+            for (page, full, short) in [
+                (ModelPage::Choices, "连接模型", "模型"),
+                (ModelPage::Free, "使用免费模型", "免费"),
+                (ModelPage::Subscription, "使用我的 AI 订阅", "订阅"),
+                (ModelPage::Api, "使用 API Key", "API Key"),
+            ] {
+                let mut onboarding = Onboarding::fixture("models-choice");
+                onboarding.local_only = local_only;
+                onboarding.open_model_page(page);
+                let mut rt = state_runtime(
+                    State {
+                        onboarding,
+                        font_size,
+                        ..State::default()
+                    },
+                    (width, 844.0),
+                );
+                redraw(&mut rt);
+                let elems = rt.elements();
+                let title = elems.iter().find(|e| e.role == "heading").unwrap();
+                let caption = title.text.as_deref().unwrap();
+                assert!(caption == tr(full) || (width < 400.0 && caption == tr(short)));
+                let [x, y, w, h] = title.rect;
+                let [px, py, pw, ph] = rt.presented("setup-progress").unwrap().0;
+                let [hx, _, hw, _] = rt.presented("setup-header").unwrap().0;
+                let [ax, _, aw, _] = rt.presented("setup-avatar").unwrap().0;
+                assert!(
+                    x >= ax + aw && x + w <= px + 0.5 && px + pw <= hx + hw + 0.5,
+                    "{page:?} at {width}: {:?} vs {px} {pw}",
+                    title.rect
+                );
+                assert!(
+                    (y + h * 0.5 - py - ph * 0.5).abs() <= 1.0,
+                    "{page:?} at {width}"
+                );
+                let count = if local_only { "0/3" } else { "2/5" };
+                assert!(elems.iter().any(|e| e.text.as_deref() == Some(count)));
+                assert!(rt.presented("setup-models-active").is_some());
             }
         }
     }
@@ -1025,7 +1103,6 @@ fn setup_docks_the_selected_model_on_the_way_to_appearance() {
     for (w, reduced) in [(390.0, false), (1180.0, false), (320.0, true)] {
         let mut onboarding = Onboarding::fixture("models");
         onboarding.session = Some(7);
-        onboarding.customize = true;
         let mut rt = state_runtime(
             State {
                 onboarding,
@@ -1058,35 +1135,32 @@ fn setup_docks_the_selected_model_on_the_way_to_appearance() {
 }
 
 #[test]
-fn ready_models_skip_optional_steps_but_never_file_consent() {
-    for (requires_full, granted, customize) in [
-        (false, false, false),
-        (true, true, false),
-        (true, false, false),
-        (true, false, true),
-    ] {
-        let mut flow = Onboarding::fixture("models");
-        flow.session = Some(7);
-        flow.requires_full = requires_full;
-        flow.main["access"] = json!(if granted { "full" } else { "workspace" });
-        flow.customize = customize;
-        flow.model_action();
-        if customize {
-            assert!(flow.phase == Phase::Look);
-            assert!(flow.take_request().is_none());
-        } else if requires_full && !granted {
-            assert!(flow.phase == Phase::Bot && flow.stage == BotStage::Details);
-            assert!(
-                flow.setup_steps() == [Phase::Login, Phase::Servers, Phase::Models, Phase::Bot]
-            );
-            assert!(!flow.allow_full && !flow.bot_ready());
+fn ready_models_require_appearance_and_bot_setup_before_completion() {
+    for (requires_full, granted) in [(false, false), (true, true), (true, false)] {
+        let mut onboarding = Onboarding::fixture("models");
+        onboarding.session = Some(7);
+        onboarding.requires_full = requires_full;
+        onboarding.main["access"] = json!(if granted { "full" } else { "workspace" });
+        let mut rt = state_runtime(
+            State {
+                onboarding,
+                ..Default::default()
+            },
+            (1180.0, 880.0),
+        );
+        press(&mut rt, "onboarding-model-action");
+        assert!(rt.state.onboarding.phase == Phase::Look);
+        assert!(rt.state.onboarding.take_request().is_none());
+        press(&mut rt, "onboarding-appearance-next");
+        let flow = &mut rt.state.onboarding;
+        assert!(flow.phase == Phase::Bot && flow.stage == BotStage::Hello);
+        assert!(flow.take_request().is_none());
+        assert!(!flow.allow_full);
+        assert_eq!(flow.needs_file_consent(), requires_full && !granted);
+        if flow.needs_file_consent() {
+            assert!(!flow.bot_ready());
             flow.save_bot();
             assert!(flow.take_request().is_none());
-        } else {
-            assert!(matches!(
-                flow.take_request(),
-                Some(Request::Complete { session: 7, bot, preserve_navigation: false }) if bot == "fixture-main"
-            ));
         }
     }
 }
@@ -1147,13 +1221,7 @@ fn successful_setup_requires_only_the_selected_cli_to_be_ready() {
                 }) if provider == "claude"
             ));
             flow.reply(Kind::SetProvider, Ok(json!({})));
-            assert!(matches!(
-                flow.take_request(),
-                Some(Request::Complete {
-                    preserve_navigation: false,
-                    ..
-                })
-            ));
+            assert!(flow.phase == Phase::Look && flow.take_request().is_none());
         } else {
             assert!(flow.phase == Phase::Models);
             assert!(flow.take_request().is_none());
@@ -1192,13 +1260,7 @@ fn the_free_model_goes_on_by_itself_once_it_is_installed() {
         Some(Request::Call { call: Call::SetProvider { provider, .. }, .. }) if provider == "opencode"
     ));
     o.reply(Kind::SetProvider, Ok(json!({})));
-    assert!(matches!(
-        o.take_request(),
-        Some(Request::Complete {
-            preserve_navigation: false,
-            ..
-        })
-    ));
+    assert!(o.phase == Phase::Look && o.take_request().is_none());
 
     // A failed install, or one still not connected, waits for the owner.
     let mut o = Onboarding::fixture("models-choice");
@@ -1330,10 +1392,7 @@ fn first_login_reuses_a_verified_cli_and_never_queues_install_or_login() {
     let mut flow = setup("claude", false);
     flow.reply(Kind::Providers, Ok(ready.clone()));
     assert_eq!(flow.picked.as_deref(), Some("claude"));
-    assert!(matches!(
-        flow.take_request(),
-        Some(Request::Complete { .. })
-    ));
+    assert!(flow.phase == Phase::Look && flow.take_request().is_none());
 
     let mut flow = setup("cursor", true);
     flow.reply(Kind::Providers, Ok(ready.clone()));
@@ -1341,7 +1400,7 @@ fn first_login_reuses_a_verified_cli_and_never_queues_install_or_login() {
         call: Call::SetProvider { provider, vendor: None, .. }, ..
     }) if provider == "codex"));
     flow.reply(Kind::SetProvider, Ok(json!({})));
-    assert!(flow.phase == Phase::Bot && !flow.allow_full);
+    assert!(flow.phase == Phase::Look && flow.needs_file_consent() && !flow.allow_full);
     assert!(flow.take_request().is_none());
 
     let mut flow = setup("codex", false);
@@ -2117,15 +2176,15 @@ fn model_pages_only_offer_the_chosen_connection_and_return_to_one_parent() {
             },
             (width, 740.0),
         );
-        press(&mut rt, "onboarding-customize");
         let choices = [
             "onboarding-models-free",
             "onboarding-models-own",
             "onboarding-models-api",
         ];
         for choice in choices {
-            assert!(rt.find("onboarding-customize").is_some());
-            assert!(rt.find("onboarding-skip-models").is_some());
+            assert!(rt.find("onboarding-customize").is_none());
+            assert!(rt.find("onboarding-skip-models").is_none());
+            assert_eq!(rt.find("onboarding-servers").is_some(), !local);
             assert!(rt.find("onboarding-models-back").is_none());
             press(&mut rt, choice);
             assert!(
@@ -2154,7 +2213,7 @@ fn model_pages_only_offer_the_chosen_connection_and_return_to_one_parent() {
             assert_eq!(rt.find("onboarding-vendor-key").is_some(), api);
             assert_eq!(rt.find("onboarding-vendor-save").is_some(), api);
             press(&mut rt, "onboarding-models-back");
-            assert!(rt.state.onboarding.customize);
+            assert_eq!(rt.state.onboarding.model_page, ModelPage::Choices);
             assert!(rt.state.onboarding.take_request().is_none());
         }
     }
@@ -2186,8 +2245,8 @@ fn model_entry_points_match_every_combination_of_available_providers() {
             assert_eq!(rt.find(key).is_some(), mask & bit != 0, "{mask} {key}");
         }
         assert_eq!(rt.find("onboarding-model-refresh").is_some(), mask == 0);
-        assert!(rt.find("onboarding-customize").is_some());
-        assert!(rt.find("onboarding-skip-models").is_some());
+        assert!(rt.find("onboarding-customize").is_none());
+        assert!(rt.find("onboarding-skip-models").is_none());
     }
 }
 
@@ -2432,14 +2491,11 @@ fn onboarding_api_key_page_saves_vendor_and_assigns_primary_bot_without_cli() {
             && model.as_deref() == Some("claude-sonnet-4-6")
     ));
 
-    // A saved vendor can open the workbench directly, without another write to the Bot.
     rt.state.onboarding.reply(Kind::SetProvider, Ok(json!({})));
     assert_eq!(rt.state.onboarding.main["provider"], "claude");
     assert_eq!(rt.state.onboarding.main["vendor"], "anthropic");
-    assert!(matches!(
-        rt.state.onboarding.take_request(),
-        Some(Request::Complete { session: 7, bot, preserve_navigation: false }) if bot == "main"
-    ));
+    assert!(rt.state.onboarding.phase == Phase::Look);
+    assert!(rt.state.onboarding.take_request().is_none());
     assert!(rt.state.onboarding.vendor_key.text.is_empty());
 }
 
@@ -2629,7 +2685,6 @@ fn onboarding_vendor_page_connects_keyless_local_models_and_hides_api_key_ui() {
         },
         (1180.0, 1100.0),
     );
-    press(&mut rt, "onboarding-customize");
     press(&mut rt, "onboarding-models-api");
     assert!(rt.find("onboarding-vendor-key").is_some());
     assert!(rt.find("onboarding-vendor-keys-page").is_some());
@@ -2756,6 +2811,51 @@ fn onboarding_vendor_page_connects_keyless_local_models_and_hides_api_key_ui() {
 }
 
 #[test]
+fn choosing_a_primary_with_an_online_team_only_resumes_unfinished_setup() {
+    let data = json!({
+        "account": {"genmu_id": "owner"},
+        "primary": {"id":"this-device"},
+        "hosts": [{"id":"this-device", "online":true}],
+        "owned_teams":{"teams":[{"id":"studio", "host":{"id":"nas","online":true}}]}
+    });
+    for restore in [true, false] {
+        let mut o = Onboarding::desktop();
+        o.session(Some(9), Ok(data.clone()), restore);
+        assert!(matches!(
+            o.take_request(),
+            Some(Request::Call {
+                call: Call::Hosts,
+                ..
+            })
+        ));
+        o.reply(Kind::Hosts, Ok(data.clone()));
+        o.select(Some("this-device".into()));
+        assert!(matches!(
+            o.take_request(),
+            Some(Request::Call {
+                call: Call::Select(_),
+                ..
+            })
+        ));
+        o.reply(
+            Kind::Select,
+            Ok(json!({"bots":[{"id":"main", "main":true}]})),
+        );
+        match o.take_request() {
+            Some(Request::Complete {
+                preserve_navigation: true,
+                ..
+            }) => assert!(restore),
+            Some(Request::Call {
+                call: Call::Providers,
+                ..
+            }) => assert!(!restore),
+            _ => panic!("expected setup or a restored workbench"),
+        }
+    }
+}
+
+#[test]
 fn local_primary_restart_enters_models_instead_of_skipping_onboarding() {
     let mut onboarding = Onboarding::desktop();
     // After clicking "Use This Device" (`Call::Select(None)`), the server restarts and
@@ -2769,26 +2869,86 @@ fn local_primary_restart_enters_models_instead_of_skipping_onboarding() {
         })),
         false,
     );
+    // Returning to Servers and reselecting the same primary must not turn it
+    // into an already configured workbench.
+    for attempt in 0..2 {
+        if attempt == 1 {
+            onboarding.reply(Kind::Providers, Ok(json!({"providers": []})));
+            onboarding.show_servers();
+            assert!(matches!(
+                onboarding.take_request(),
+                Some(Request::Call {
+                    call: Call::Hosts,
+                    ..
+                })
+            ));
+            onboarding.reply(
+                Kind::Hosts,
+                Ok(json!({
+                    "primary": {"id": "local-pc"},
+                    "hosts": [{"id": "local-pc", "online": true}]
+                })),
+            );
+            assert!(onboarding.phase == Phase::Servers);
+            onboarding.select(Some("local-pc".into()));
+        }
+        assert!(matches!(
+            onboarding.take_request(),
+            Some(Request::Call { session: 9, call: Call::Select(Some(id)) }) if id == "local-pc"
+        ));
+        onboarding.reply(
+            Kind::Select,
+            Ok(json!({
+                "bots": [{"id": "main", "name": "genmubot", "main": true}],
+                "requires_full": false,
+                "platform": "macos"
+            })),
+        );
+        assert!(onboarding.phase == Phase::Models);
+        assert!(matches!(
+            onboarding.take_request(),
+            Some(Request::Call {
+                session: 9,
+                call: Call::Providers
+            })
+        ));
+    }
+}
+
+#[test]
+fn local_reconnect_after_language_selection_still_requires_model_setup() {
+    let mut o = Onboarding {
+        language_first: true,
+        ..Onboarding::desktop()
+    };
+    let local = json!({"local_only": true, "main_bot": "main"});
+    o.session(Some(7), Ok(local.clone()), true);
+    o.language_chosen();
     assert!(matches!(
-        onboarding.take_request(),
+        o.take_request(),
         Some(Request::Call {
-            session: 9,
-            call: Call::Select(Some(id))
-        }) if id == "local-pc"
+            session: 7,
+            call: Call::ConnectLocal
+        })
     ));
-    onboarding.reply(
-        Kind::Select,
-        Ok(json!({
-            "bots": [{"id": "main", "name": "genmubot", "main": true}],
-            "requires_full": false,
-            "platform": "macos"
-        })),
-    );
-    assert!(onboarding.phase == Phase::Models);
+    o.session(Some(8), Ok(local), true);
+    assert!(!o.language_first);
     assert!(matches!(
-        onboarding.take_request(),
+        o.take_request(),
         Some(Request::Call {
-            session: 9,
+            session: 8,
+            call: Call::ConnectLocal
+        })
+    ));
+    o.reply(
+        Kind::LocalReady,
+        Ok(json!({"bots": [{"id": "main", "main": true}]})),
+    );
+    assert!(o.phase == Phase::Models);
+    assert!(matches!(
+        o.take_request(),
+        Some(Request::Call {
+            session: 8,
             call: Call::Providers
         })
     ));
@@ -2842,19 +3002,57 @@ fn oss_first_run_shows_language_then_models_and_bot_without_genmu_login() {
     ));
     onboarding.reply(Kind::Providers, Ok(json!({"providers": [], "presets": []})));
 
-    // Skipping models on OSS still completes cleanly into the workbench.
-    assert!(onboarding.setup_steps() == [Phase::Models]);
-    onboarding.skip_models();
+    let steps = [Phase::Models, Phase::Look, Phase::Bot];
+    assert!(onboarding.setup_steps() == steps);
+    assert!(onboarding.phase == Phase::Models && onboarding.take_request().is_none());
+    let mut rt = state_runtime(
+        State {
+            onboarding,
+            ..Default::default()
+        },
+        (920.0, 840.0),
+    );
+    press(&mut rt, "onboarding-model-refresh");
+    let o = &mut rt.state.onboarding;
     assert!(matches!(
-        onboarding.take_request(),
-        Some(Request::Complete {
-            session: 8,
-            bot,
+        o.take_request(),
+        Some(Request::Call {
+            call: Call::Providers,
             ..
-        }) if bot == "main"
+        })
     ));
-    onboarding.finished(Ok(()), &mut rune::Tx::default());
-    assert!(onboarding.completed.is_none());
+    o.reply(
+        Kind::Providers,
+        Ok(json!({"providers":[{"id":"codex","enabled":true,"installed":true,"signed_in":true}]})),
+    );
+    assert!(matches!(
+        o.take_request(),
+        Some(Request::Call { call: Call::SetProvider { provider, .. }, .. }) if provider == "codex"
+    ));
+    o.reply(Kind::SetProvider, Ok(json!({})));
+    assert!(o.phase == Phase::Look && o.take_request().is_none());
+    redraw(&mut rt);
+    press(&mut rt, "onboarding-appearance-next");
+    let o = &mut rt.state.onboarding;
+    assert!(o.phase == Phase::Bot && o.take_request().is_none());
+    let mut tx = rune::Tx::default();
+    o.tick(10.0, &mut tx);
+    o.tick(10.0 + HELLO, &mut tx);
+    redraw(&mut rt);
+    press(&mut rt, "onboarding-look-done");
+    press(&mut rt, "onboarding-open");
+    let o = &mut rt.state.onboarding;
+    assert!(matches!(
+        o.take_request(),
+        Some(Request::Call { call: Call::SaveBot { bot, .. }, .. }) if bot == "main"
+    ));
+    o.reply(Kind::SaveBot, Ok(json!({})));
+    assert!(matches!(
+        o.take_request(),
+        Some(Request::Complete { session: 8, bot, preserve_navigation: false }) if bot == "main"
+    ));
+    o.finished(Ok(()), &mut tx);
+    assert!(o.completed.as_ref().unwrap().progress == steps);
 }
 
 #[test]
@@ -2950,7 +3148,6 @@ fn first_screen_palette_survives_sign_in_and_is_never_repeated() {
             crate::theme::with_system(&rt.state, false).c.bg_accent,
             p.swatch(false)
         );
-        assert!(!rt.state.onboarding.customize);
         assert!(rt.find("onboarding-language-content").is_none());
     }
     press(&mut rt, "onboarding-language-continue");
@@ -2978,7 +3175,7 @@ fn first_screen_palette_survives_sign_in_and_is_never_repeated() {
 
 #[test]
 fn setup_swatches_stay_round_and_in_one_row_on_a_phone() {
-    for width in [320.0, 360.0, 390.0, 430.0] {
+    for width in [320.0, 360.0, 390.0, 430.0, 528.0, 740.0, 1180.0] {
         let mut rt = state_runtime(
             State {
                 fixture: true,
@@ -3007,6 +3204,17 @@ fn setup_swatches_stay_round_and_in_one_row_on_a_phone() {
                 })
                 .map(|e| e.rect)
                 .collect();
+            let [_, y, _, h] = rt.presented(&format!("swatch-row-{slot}")).unwrap().0;
+            let mid = |r: [f32; 4]| r[1] + r[3] * 0.5;
+            assert!(
+                (mid(dots[0]) - y - h * 0.5).abs() <= 1.0,
+                "{slot}/{width} must share the label row"
+            );
+            if slot == "flow-0" {
+                let slider = rt.presented("glass-tint").unwrap().0;
+                let row = rt.presented("appearance-glass-tint-row").unwrap().0;
+                assert!((mid(slider) - mid(row)).abs() <= 1.0, "opacity at {width}");
+            }
             assert_eq!(dots.len(), count, "{slot}/{width}");
             for [x, y, w, h] in &dots {
                 assert!(
@@ -3205,6 +3413,55 @@ fn onboarding_appearance_step_changes_theme_colors_picker_and_glass_before_bot()
 
 mod localization_tests {
     use super::*;
+
+    #[test]
+    #[ignore = "switches the whole process's language; run alone: cargo test --lib localization_tests -- --ignored --test-threads=1"]
+    fn narrow_appearance_rows_stay_inline_with_large_text() {
+        use genmubot_client_core::i18n::{LANGUAGES, set_language};
+        let mut wrapped = Vec::new();
+        for (lang, _) in LANGUAGES {
+            set_language(lang);
+            for (width, ui_size) in [(280.0, 100.0), (320.0 / 1.3 - 24.0, 130.0)] {
+                let mut rt = rune::Runtime::new(
+                    State {
+                        glass_mode: "flow".into(),
+                        font_size: 18.0,
+                        ui_size,
+                        ..Default::default()
+                    },
+                    |s, cx| {
+                        crate::view::panels::appearance::colour_controls(
+                            s,
+                            &crate::theme::for_state(s),
+                            Some(cx.window_size().0),
+                            true,
+                        )
+                    },
+                    (width, 780.0),
+                    rune::Env::new(false, 1.0),
+                );
+                rt.frame(0.0);
+                for (row, control) in [
+                    ("appearance-palette-row", "flow-palette"),
+                    ("appearance-glass-row", "glass-material"),
+                    ("appearance-theme-row", "appearance-theme"),
+                    ("swatch-row-flow-0", "swatch-flow-0-blank"),
+                    ("swatch-row-flow-1", "swatch-flow-1-blank"),
+                    ("appearance-glass-tint-row", "glass-tint"),
+                ] {
+                    let mid = |id: &str| {
+                        let [_, y, _, h] = rt.presented(id).unwrap().0;
+                        y + h * 0.5
+                    };
+                    if (mid(row) - mid(control)).abs() > 1.0 {
+                        wrapped.push((lang, ui_size, row));
+                    }
+                }
+            }
+        }
+        set_language("zh");
+        assert!(wrapped.is_empty(), "{wrapped:?}");
+    }
 
     #[test]
     #[ignore = "switches the whole process's language; run alone: cargo test --lib localization_tests -- --ignored --test-threads=1"]
@@ -3425,7 +3682,17 @@ mod localization_tests {
             for lang in langs {
                 genmubot_client_core::i18n::set_language(lang);
                 for &(case_name, setup) in cases {
-                    if viewport_name == "small-phone" && !case_name.starts_with("models") {
+                    if viewport_name == "small-phone"
+                        && !case_name.starts_with("models")
+                        && !matches!(
+                            case_name,
+                            "look-flow"
+                                | "bot-details"
+                                | "bot-hello"
+                                | "servers"
+                                | "servers-offline"
+                        )
+                    {
                         continue;
                     }
                     let mut state = State {
@@ -3446,6 +3713,39 @@ mod localization_tests {
                     rt.frame(0.0);
                     rt.frame(0.0);
                     let elems = rt.elements();
+                    if case_name == "look-flow" {
+                        for (row, control) in [
+                            ("appearance-glass-row", "glass-material"),
+                            ("appearance-theme-row", "appearance-theme"),
+                            ("swatch-row-flow-0", "swatch-flow-0-blank"),
+                            ("swatch-row-flow-1", "swatch-flow-1-blank"),
+                            ("appearance-glass-tint-row", "glass-tint"),
+                        ] {
+                            let mid = |key: &str| {
+                                let [_, y, _, h] = rt.presented(key).unwrap().0;
+                                y + h * 0.5
+                            };
+                            if (mid(row) - mid(control)).abs() > 1.0 {
+                                failures.push(format!("{viewport_name}/{lang}: wrapped {row}"));
+                            }
+                        }
+                    }
+                    if rt.presented("setup-header").is_some() {
+                        let title = elems
+                            .iter()
+                            .find(|e| e.key.as_deref() == Some("setup-form-title"))
+                            .unwrap();
+                        let [x, y, w, h] = title.rect;
+                        let [px, py, _, ph] = rt.presented("setup-progress").unwrap().0;
+                        let name = title.text.as_deref().unwrap();
+                        let detail = rt.element_details("setup-form-title").unwrap();
+                        if detail.displayed_text() != Some(name)
+                            || x + w > px + 0.5
+                            || (y + h * 0.5 - py - ph * 0.5).abs() > 1.0
+                        {
+                            failures.push(format!("{viewport_name}/{lang}/{case_name}: title {name} and count must fit one line"));
+                        }
+                    }
                     if case_name == "models" {
                         let k = crate::theme::for_state(&rt.state);
                         for name in ["Codex", "Claude Code", "Grok Build", "Antigravity"] {

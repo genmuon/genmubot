@@ -46,7 +46,7 @@ Quit other editions first. The default profile (`~/.genmubot-rune`) and port (44
 ## Quick Start
 
 1. **Open Genmubot Personal.** It starts its own local server. No sign-up.
-2. **Connect one model provider.** Genmubot can use a CLI you’re already signed in to. If prompted, pick one CLI, enter an API key, or choose OpenCode’s free models. You can add more providers later in *Settings → Model providers*.
+2. **Connect one model provider.** Genmubot can use a CLI you’re already signed in to. If prompted, pick one CLI, enter an API key, or choose OpenCode’s free models. Confirm the appearance and set up your main Bot. You can add more providers later in *Settings → Model providers*.
 3. **Talk to your main Bot** (the one with the star). Try: *"Make me a daily to-do widget with checkboxes and due dates."*
 4. **Add more Bots** with *New → Create new Bot*, one per job. To bring your context along, choose *Migrate from another AI*.
 5. **Work with several Bots.** Choose *New → Create collaboration*, select 2–6 Bots and choose a lead. Send the lead your request, review the task flow and select *Confirm and start*.
