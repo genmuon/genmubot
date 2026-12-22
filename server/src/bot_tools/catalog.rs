@@ -2,7 +2,7 @@
 use super::*;
 
 // Returned on demand by `island_guide`, avoiding unconditional prompt bloat on unrelated turns.
-const ISLAND_GUIDE: &str = r#"新建或修改挂件。挂件显示在应用左上角，用户点开后变成侧边栏。用户说挂件、灵动岛、看板、小组件时用它，保存后立刻出现。
+const ISLAND_GUIDE: &str = r#"新建或修改挂件。每个挂件在书签栏里有一个书签（手机上在「挂件」页），用户点开后显示在对话旁边。用户说挂件、灵动岛、看板、小组件时用它，保存后立刻出现。
 
 对话里的 genmubot-card 回复卡可单独使用。只输出 JSON，不要调用 island_save 来保存普通回答。先写简短的文字结论，正文不重复数据。用 {"t":"card","p":{"title":"标题","source":"来源"},"c":[...]}，子零件也按 t、p、c 的顺序写，字符串直接显示。每个交互控件给唯一 p.key（字母数字、减号或下划线），切换、输入、勾选只在这台设备上生效。
 - 比较用 columns、pairs、line、bars。slider 的 p 含 label/min/max/step/value；input 用 label/value/kind(text、number 或 multiline)；toggle（开关）、check（清单项，勾选后划掉）、details 用 label 和布尔 value，details 展开才显示 c；filter 用 items 字符串数组和选中的 value。其他零件用 p.when={"field":"范围","eq":"本周"} 随选择显示，开关不写 eq 表示打开时显示。steps 用 items 字符串数组和从 0 起的 current。diff 的 p.patch 是简短的统一差异文本。
