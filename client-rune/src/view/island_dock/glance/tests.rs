@@ -274,6 +274,37 @@ fn minimizing_an_expanded_card_restores_only_its_own_preview() {
 }
 
 #[test]
+fn a_widget_opened_from_its_bookmark_does_not_leave_a_preview_when_minimized() {
+    for (held, inside) in [(false, false), (true, false), (false, true)] {
+        let mut rt = screen(fixtures::shelf, 1180., 780.);
+        if held {
+            rt.update(|s, _| enter(s, GH, true));
+            settle(&mut rt);
+        } else {
+            rest_on(&mut rt, PULLS);
+        }
+        assert_eq!(current(&rt.state), Some(GH));
+        click(
+            &mut rt,
+            if inside {
+                "glance-open-fixture-github"
+            } else {
+                PULLS
+            },
+        );
+        assert!(expanding(&rt.state, GH), "it grows from the preview");
+        settle(&mut rt);
+        click(&mut rt, "island-minimize-fixture-github");
+        settle(&mut rt);
+        assert_eq!(
+            shown(&rt.state),
+            held || inside,
+            "held {held}, inside {inside}"
+        );
+    }
+}
+
+#[test]
 fn a_hold_replaces_the_only_preview_without_moving_the_conversation() {
     let mut rt = screen(fixtures::shelf, 1180., 780.);
     let chat = rect(&rt, "chat-surface");

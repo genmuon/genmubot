@@ -119,6 +119,8 @@ struct Expanded {
     source: String,
     // On narrow windows opening a pane temporarily leaves the conversation.
     phone_bot: Option<String>,
+    // Minimizing leads back to the preview.
+    returns: bool,
 }
 
 impl Glance {
@@ -470,7 +472,13 @@ pub(super) fn press(s: &mut State, id: &str) {
         s.island_dock.flyout = None;
         return;
     }
+    // The widget still grows from a preview that hovering had opened, but does
+    // not leave it behind.
+    let hovered = hovering(s, id);
     expand(s, id);
+    if hovered && let Some(from) = &mut s.island_dock.glance.expanded {
+        from.returns = false;
+    }
 }
 
 pub(super) fn hold(s: &mut State, id: &str) {
@@ -557,6 +565,7 @@ pub(super) fn expand(s: &mut State, id: &str) {
         Some(Expanded {
             source: id.to_owned(),
             phone_bot: if narrow(s) { s.selected.clone() } else { None },
+            returns: true,
         })
     } else {
         None
@@ -581,11 +590,12 @@ pub(super) fn fold(s: &mut State, pane: &str) {
     let Some(Expanded {
         source: id,
         phone_bot,
+        returns,
     }) = s.island_dock.glance.expanded.take()
     else {
         return;
     };
-    if !s.ready || shown(s) || !allowed(s, &id) {
+    if !returns || !s.ready || shown(s) || !allowed(s, &id) {
         return;
     }
     if let Some(bot) = phone_bot {
