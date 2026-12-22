@@ -2559,6 +2559,58 @@ mod tests {
     }
 
     #[test]
+    fn previews_go_on_after_a_reply_ended_a_bookmarks_menu() {
+        use crate::view::island_dock as dock;
+        let ends: [fn(&mut State); 4] = [
+            // A page that was asked for before takes its place, such as a new one in Space.
+            |s| popout::show(s, "new-bot"),
+            // The widget was deleted on another device.
+            |s| {
+                s.islands.retain(|item| item["id"] != "fixture-mail");
+                dock::sync(s);
+            },
+            // A mailbox opens once it is signed in.
+            |s| dock::open_mail(s, "fixture-mail"),
+            // The connection was lost.
+            dock::reset,
+        ];
+        for (case, end) in ends.into_iter().enumerate() {
+            for card in [None, Some("appearance".to_owned())] {
+                let mut rt = runtime();
+                rt.update(|s, tx| {
+                    crate::fixtures::shelf(s);
+                    s.panel = card.clone();
+                    popout::poll(s, 0., tx);
+                });
+                rt.frame(0.);
+                rt.settle_all();
+                rt.frame(0.);
+                let (x, y) = rt.find("island-bookmark-fixture-mail").unwrap();
+                rt.secondary_down(x, y);
+                rt.secondary_up(x, y);
+                rt.frame(0.);
+                assert!(rt.find("workbench-menu").is_some());
+                rt.update(|s, tx| {
+                    // Replies arrive between turns, with the card's page back in place.
+                    popout::leave(s, tx.window_key());
+                    end(s);
+                    popout::poll(s, 0., tx);
+                    popout::enter(s, tx.window_key());
+                });
+                rt.frame(0.);
+                assert!(rt.find("workbench-menu").is_none(), "{case}, {card:?}");
+                assert!(!covers_content(&rt.state), "{case}, {card:?}");
+                let (x, y) = rt.find("island-bookmark-fixture-github").unwrap();
+                rt.pointer_move(x, y);
+                for _ in 0..60 {
+                    rt.frame(1. / 60.);
+                }
+                assert!(rt.find("widget-glance").is_some(), "{case}, {card:?}");
+            }
+        }
+    }
+
+    #[test]
     fn a_card_in_its_own_window_does_not_keep_a_widget_out_of_the_chat() {
         let mut rt = runtime();
         rt.update(|s, tx| {

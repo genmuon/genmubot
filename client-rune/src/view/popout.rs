@@ -419,6 +419,18 @@ pub(crate) fn menu_open(s: &State, menu: &str) -> bool {
     s.panel.as_deref() == Some(menu) || aside.is_some_and(|(_, name)| name == menu)
 }
 
+/// Ends this menu if it is open, also while the card beside it has the shared slot.
+pub(crate) fn end_menu(s: &mut State, menu: &str) {
+    if menu_open(s, menu) {
+        if s.panel.as_deref() == Some(menu) {
+            s.panel = None;
+        } else {
+            s.popouts.widget_menu = None;
+        }
+        s.menu_at = None;
+    }
+}
+
 pub(super) fn menu_pane(s: &State) -> Option<&str> {
     match s.panel.as_deref() {
         Some(island_dock::MENU) => island_dock::menu_widget(s),

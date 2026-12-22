@@ -69,8 +69,7 @@ fn poll(state: &mut State, time: f64, tx: &mut Tx) -> bool {
         .motion
         .note_business_poll(time, rune::commit_generation());
     // This work serves the open card, also while a menu stands over the workbench beside it.
-    // Known limit: whatever closes a menu by its name here does not reach that menu. It goes
-    // when another one opens or its window loses the focus.
+    // What ends such a menu here goes through `popout::end_menu`.
     view::popout::leave(state, tx.window_key());
     let data = controller::poll(state, time, tx);
     let cards = view::popout::poll(state, time, tx);

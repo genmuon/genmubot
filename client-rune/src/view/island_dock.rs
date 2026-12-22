@@ -689,8 +689,14 @@ pub(super) fn minimize(s: &mut State, id: &str) {
     glance::fold(s, id);
 }
 
+/// Whether a menu or a dialog of the rail is open. A page that a reply opens can take the menu's
+/// place, and `popup` then keeps what the menu was about.
+fn popup_open(s: &State) -> bool {
+    super::popout::menu_open(s, MENU) || dialog_size(s).is_some()
+}
+
 pub(crate) fn covers_content(s: &State) -> bool {
-    s.island_dock.popup.is_some()
+    popup_open(s)
         || s.island_dock.pulling.is_some()
         || s.island_dock.carry.is_some()
         // The sheet asking about a link stands over the whole window.
@@ -990,10 +996,6 @@ pub(crate) fn sync(s: &mut State) {
     if matches!(&s.island_dock.popup, Some(Popup::Bookmark { id, menu, .. }) if
         (!exists(id) && glance::link(s,id).is_none()) || (*menu != Menu::Actions && glance::saved_name(s, id).is_none() && island(s, id).is_none_or(super::connector_widget::read_only)))
     {
-        if s.panel.as_deref() == Some(MENU) {
-            s.panel = None;
-            s.menu_at = None;
-        }
         close_popup(s);
     }
     // A connector's widget opens once the list has it, as a new mailbox does.
@@ -2086,7 +2088,7 @@ pub(super) fn bookmark_button(s: &State, k: &Kit, key: El, id: &str) -> El {
                 if inside
                     && !tx.pressing()
                     && !super::popout::covers_main(s)
-                    && s.island_dock.popup.is_none()
+                    && !popup_open(s)
                     && s.island_dock.carry.is_none()
                     && s.island_dock.flyout.as_deref().is_some_and(|key| {
                         key.strip_prefix("island-bookmark-") == Some(id.as_str())
@@ -2644,6 +2646,7 @@ fn edit(s: &mut State, id: &str, menu: Menu) {
 }
 
 pub fn close_popup(s: &mut State) {
+    super::popout::end_menu(s, MENU);
     s.island_dock.popup = None;
     s.island_dock.pending_prompt = None;
     s.island_dock.server_error = false;

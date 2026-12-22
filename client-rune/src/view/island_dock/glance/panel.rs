@@ -465,7 +465,7 @@ fn stack(s: &State, k: &Kit, kind: &str, max: f32, above: bool) -> Option<(El, f
 fn visible(s: &State) -> bool {
     s.ready
         && !crate::view::popout::covers_main(s)
-        && s.island_dock.popup.is_none()
+        && !popup_open(s)
         && (!s.island_dock.collapsed || narrow(s))
 }
 

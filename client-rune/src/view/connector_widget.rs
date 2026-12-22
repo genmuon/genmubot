@@ -808,9 +808,7 @@ pub(crate) fn replace_islands(s: &mut State, islands: Vec<Value>) {
         close_team_pull(s);
         s.connector_widgets.pr_cards[slot("team-github")].take();
         s.connector_widgets.repo_names[slot("team-github")].take();
-        if s.panel.as_deref() == Some(TEAM_MENU) {
-            s.panel = None;
-        }
+        super::popout::end_menu(s, TEAM_MENU);
         discard_paths(s, |key| key.starts_with(TEAM_FEED));
         s.connector_widgets.read_at[APP_GITHUB][1] = None;
         s.connector_widgets.synced_at[APP_GITHUB][1] = None;

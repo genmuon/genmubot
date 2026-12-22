@@ -556,10 +556,7 @@ pub fn close(s: &mut State) {
         Some("message-tools") => s.message_menu = None,
         Some(super::conversation::SEND_MENU) => s.menu_at = None,
         Some(super::conversation::THREAD_MENU) => s.thread_tools = None,
-        Some(super::island_dock::MENU) => {
-            s.menu_at = None;
-            super::island_dock::close_popup(s);
-        }
+        Some(super::island_dock::MENU) => return super::island_dock::close_popup(s),
         Some(super::connector_widget::pull::BOT_MENU) => {
             return super::connector_widget::pull::close_bot_menu(s);
         }
