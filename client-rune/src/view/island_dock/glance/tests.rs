@@ -1625,6 +1625,62 @@ fn an_inbox_appears_once_in_its_stack_count_even_with_a_saved_filter() {
 }
 
 #[test]
+fn a_bookmark_says_its_name_its_count_and_whether_it_is_open() {
+    fn spoken(rt: &Runtime<State>, key: &str) -> String {
+        let all = rt.accessibility_tree().nodes;
+        let mut found = all.iter().filter(|(_, n)| n.author_id() == Some(key));
+        let node = &found.next().unwrap_or_else(|| panic!("missing {key}")).1;
+        let state = match (node.is_expanded(), node.aria_current()) {
+            (Some(true), None) => Some("expanded"),
+            (Some(false), None) => Some("collapsed"),
+            (None, Some(_)) => Some("current"),
+            _ => None,
+        };
+        let parts = [node.label(), node.value(), node.description(), state];
+        parts.into_iter().flatten().collect::<Vec<_>>().join(", ")
+    }
+    // On a narrow page a press never puts the open widget away.
+    for (w, open, closed) in [
+        (1180., ", expanded", ", collapsed"),
+        (390., ", current", ""),
+    ] {
+        let mut rt = screen(fixtures::shelf, w, 844.);
+        rt.update(|s, _| {
+            s.deselect_bot();
+            s.bots[0]["pending_actions"] = 2.into();
+            minimize(s, BOT);
+            show(s, GH);
+        });
+        settle(&mut rt);
+        for (key, words) in [
+            (PULLS, format!("GitHub, 有 PR 待审阅{open}")),
+            (INBOX, format!("工作邮箱, 1 封未读邮件{closed}")),
+            ("island-bookmark-space", format!("资料空间{closed}")),
+        ] {
+            assert_eq!(spoken(&rt, key), words);
+        }
+        if !narrow(&rt.state) {
+            let bots = spoken(&rt, "sidebar-restore");
+            assert_eq!(bots, "Bot, 2 项等你处理, collapsed");
+        }
+        // The badge itself still speaks up when the count changes.
+        let all = rt.accessibility_tree().nodes;
+        let badge = Some("island-badge-fixture-mail");
+        let (_, badge) = all.iter().find(|(_, n)| n.author_id() == badge).unwrap();
+        assert_eq!(badge.live(), Some(rune::rune_a11y::Live::Polite));
+
+        // A press on a stack opens and closes its list at any width.
+        rt.update(|s, _| stack_mail(s, &[Filter::Unread]));
+        for state in ["collapsed", "expanded", "collapsed"] {
+            settle(&mut rt);
+            let stack = format!("工作邮箱, 1 封未读邮件 · 2 个书签, {state}");
+            assert_eq!(spoken(&rt, INBOX), stack);
+            click(&mut rt, INBOX);
+        }
+    }
+}
+
+#[test]
 fn phone_stacks_choose_the_right_filter_and_can_be_split_again() {
     let mut rt = screen(fixtures::shelf_glance, 390., 844.);
     rt.update(|s, _| {

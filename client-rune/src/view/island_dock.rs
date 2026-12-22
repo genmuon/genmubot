@@ -2093,11 +2093,22 @@ pub(super) fn bookmark_button(s: &State, k: &Kit, key: El, id: &str) -> El {
         let target = id.to_owned();
         key = key.on_secondary_press(move |s: &mut State, at, _| open_menu(s, &target, Some(at)));
     }
+    let shows = glance::opened(s, id);
+    key = if !windows::SUPPORTED {
+        // Phones do not say `expanded` next to a value.
+        key.a11y_selected(shows)
+    } else if !narrow(s) || glance::group(s, id).is_some() {
+        // Another press closes it again.
+        key.expanded(shows)
+    } else if shows {
+        // On Windows a reader cannot press a button that is `selected`.
+        key.current(rune::Current::True)
+    } else {
+        key
+    };
     if narrow(s) {
         return key;
     }
-    // Its spoken name is "Open widget" either way.
-    let key = key.expanded(glance::opened(s, id));
     // The Bot list's bookmark comes and goes above the others. Without a key they
     // would trade places, and each icon would fly in from its neighbour's slot.
     let frame = || row().key(format!("bookmark-slot-{id}")).self_start();
@@ -2197,11 +2208,6 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
         } else {
             format!("island-bookmark-{id}")
         };
-        let spoken = match item.id {
-            BOT => tr("打开 Bot 列表"),
-            SPACE => tr("打开资料空间"),
-            _ => genmubot_client_core::i18n::t("打开挂件 {0}", &[&item.name]),
-        };
         let team = item
             .connector
             .and_then(|kind| super::connector_widget::team_icon(kind, k));
@@ -2231,6 +2237,20 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
         let away = is_open(&id)
             || glance::fixed(s, &id)
             || members.iter().any(|v| is_open(v) || glance::fixed(s, v));
+        let value = [
+            if id == BOT {
+                // The frame around its two marks has no words of its own.
+                super::sidebar::news_words(s)
+            } else {
+                badge.as_ref().and_then(|b| b.label_ref()).map(Into::into)
+            },
+            grouped.map(|_| {
+                genmubot_client_core::i18n::t("{0} 个书签", &[&members.len().to_string()])
+            }),
+        ]
+        .into_iter()
+        .flatten()
+        .reduce(|badge, stack| format!("{badge} · {stack}"));
         let mut key = if narrow {
             // A horizontal scroller uses the unbounded text width for its hit area
             // even when max_w clips the label. Give both the same shaped width.
@@ -2298,7 +2318,10 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
                     .chain(badge),
             )
         }
-        .label(spoken);
+        .label(item.name.clone());
+        if let Some(value) = value {
+            key = key.a11y_value(value);
+        }
         if !narrow
             && linked
                 .is_some_and(|front| front == id || members.iter().any(|member| member == front))
