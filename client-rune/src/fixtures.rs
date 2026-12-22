@@ -4187,6 +4187,20 @@ mod localization_tests {
                         if !key.starts_with("island-bookmark-") {
                             continue;
                         }
+                        // A crowded phone strip keeps both built-ins as labelled icons.
+                        use genmubot_client_core::i18n::t;
+                        let label = match key {
+                            "island-bookmark-collaboration" => {
+                                Some(t("打开挂件 {0}", &[&t("协作列表", &[])]))
+                            }
+                            "island-bookmark-space" => Some(t("打开资料空间", &[])),
+                            _ => None,
+                        };
+                        if let Some(label) = label {
+                            assert_eq!(el.label.as_deref(), Some(label.as_str()), "{lang} {key}");
+                            checked += 1;
+                            continue;
+                        }
                     } else {
                         let (x, y) = rt.find(key).unwrap();
                         rt.pointer_move(x, y);
