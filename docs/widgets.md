@@ -42,7 +42,7 @@ widget({
 
 - The whole program is one script that calls `widget({...})` once to register itself. Module-level variables are runtime state (games, timers) and are gone when the panel closes; use `keep()` for anything that should stay.
 - The runtime is QuickJS, with no `fetch`, DOM, `Intl` or `localStorage`. Each call (render, event, timer) gets at most 50ms, memory is 16MB, and code is at most 256KB.
-- The shared parts live in `widget/`: `widget/prelude.js` holds the global functions and checks that every host loads first (including the common board primitive `board()`), and `widget/src/lib.rs` is the Rust host (Rune, server). The website playground (`web/src/site/demo/widgetWorker.ts`) runs the same `prelude.js` and the example board-game pack `examples/widgets/board-games.js` directly in a Web Worker, without timers, data sources or `keep()`. Rules are written only once, in `prelude.js`; hosts don't repeat them.
+- The shared parts live in `widget/`: `widget/prelude.js` holds the global functions and checks that every host loads first (including the common board primitive `board()`), and `widget/src/lib.rs` is the Rust host (Rune, server). The website playground runs the same `prelude.js` and the example board-game pack `examples/widgets/board-games.js` directly in a Web Worker, without timers, data sources or `keep()`. Rules are written only once, in `prelude.js`; hosts don't repeat them.
 
 ## What view gets
 
@@ -54,44 +54,45 @@ In `view(ctx)` and in every event handler:
 | `errors[name]` | One sentence when this data source failed |
 | `kept` | The value saved with `keep()`, `null` if nothing was saved |
 | `width` | Width of the panel's content area (points) |
-| `locale` | `zh`, `ja`, `en` |
+| `locale` | The app's language: `zh`, `zh-Hant`, `en`, `ja`, `ko`, `id`, `de`, `es`, `fr`, `it`, `nl`, `pl`, `pt`, `ru` or `tr` |
 | `currency` | The app's currency setting: `JPY`, `USD`, `CNY` |
+| `island_id`, `bot_id` | The IDs of this widget and of the Bot that made it |
 | `dark` | Whether the panel is currently dark. Theme color names follow it on their own; you only need it when writing `#rrggbb` in `draw` |
 
 ## Parts
 
 A row of badges uses colored dots and labels. Adjacent buttons in a `columns` or `spread` group share an action bar. An immediately following link can join that bar. Mixed rows with fields or images keep their original layout.
 
-`view` returns one part or an array of parts (wrapped in a `stack`). Strings and numbers are treated as `text`; `null`, `false` and `""` are skipped, so you can write `cond && part`. Parts have no color, font size or spacing parameters.
+`view` returns one part or an array of parts (wrapped in a `stack`). Give the items of a list that changes a `key`, so each keeps its open or typed state. Strings and numbers are treated as `text`; `null`, `false` and `""` are skipped, so you can write `cond && part`. Parts have no color, font size or spacing parameters.
 
 A node's JSON is `{"t": type, "p": {props}, "c": [children]}`; an event prop is `{"$h": index}` in the JSON and is valid only until the next render.
 
 | Part | Call | Props | What it draws (the old ui-* look it replaces) |
 |---|---|---|---|
-| card | `card({cover, source, logo, icon, title, hero, press}, ...children)` | cover is a cover image URL (flush with the card's top and sides, always cropped to 16:9), source the source line, logo a small image next to the source, icon an icon next to the source (names under icon), title a one-sentence conclusion, hero a big number, press makes the whole card clickable | A card: cover image → source line (small text) → conclusion → hero → child parts. The card and each row inside it can be dragged into the chat |
+| card | `card({cover, source, logo, icon, title, hero, press, fold, folded, key}, ...children)` | cover is a cover image URL (flush with the card's top and sides, always cropped to 16:9), source the source line, logo a small image next to the source, icon an icon next to the source (names under icon), title a one-sentence conclusion, hero a big number, press makes the whole card clickable, fold: true lets the title fold and unfold the card, folded: true starts it folded | A card: cover image → source line (small text) → conclusion → hero → child parts. The card and each row inside it can be dragged into the chat |
 | text | `text(value, {tone, size, clamp, align})` | tone: muted, strong, or success, warning, danger, iris (colors with a meaning, such as up/down or over budget); size: small, body, stat, hero; clamp number of lines; align: start, center, end | A run of text in four sizes |
-| rows | `rows(...row)` | | A list with separators when every child is a `row` |
-| row | `row({title, meta, tag, tone, value, image, round, logo, icon, press, open}, ...trailing)` | meta secondary info, tag a small pill before meta (such as a PR's state), tone its color (success, warning, danger, iris), value a number on the right, image the URL of a 40pt thumbnail at the start of the row (cropped square, or round if round is true, for avatars), logo a 20pt small image at the start, icon an icon at the start, open a URL opened on click; trailing: at most two text, badge, icon, button, toggle or check, placed after value | One list row. A trailing toggle or check draws only the switch or checkmark; title names it |
+| rows | `rows({lined}, ...row)` or `rows(...row)` | lined turns the separators on or off | A list, with separators by default when every child is a `row` |
+| row | `row({title, meta, tag, tone, notes, value, image, round, logo, icon, press, open, key}, ...trailing)` | meta secondary info, tag a small pill before meta (such as a PR's state), tone its color (success, warning, danger, iris), notes up to eight short remarks under the row, each text or `{text, tone}`, value a number on the right, image the URL of a 40pt thumbnail at the start of the row (cropped square, or round if round is true, for avatars), logo a 20pt small image at the start, icon an icon at the start, open a URL opened on click; trailing: at most two text, badge, icon, button, toggle or check, placed after value | One list row. A trailing toggle or check draws only the switch or checkmark; title names it |
 | pairs | `pairs([[name, value], ...])` or `pairs([[name, value, color], ...])` | color: accent, success, warning, danger; draws a dot before the name, for use as a chart legend | Two columns of names and values (formerly dl); when a row doesn't fit, the value wraps below the name, right-aligned |
 | steps | `steps([names...], current index)` | | Step progress: a row of dots joined by a line, finished ones checked, names under the dots |
 | badge | `badge(text, tone)` | tone: success, warning, danger, iris | Status text |
-| icon | `icon(name, {tone, size})` | tone: muted, or success, warning, danger, iris; size: small, large, body size if omitted. The name must be one of: search, plus, check, x, sparkles, star, smile, thumbs-up, thumbs-down, gift, trophy, zap, snowflake, paw, user, bot, calendar, calendar-clock, chart, trending-up, dashboard, grid, list-checks, sliders, mail, inbox, send, reply, archive, trash, file, file-text, folder, paperclip, copy, pencil, newspaper, download, upload, refresh, repeat, store, credit-card, boxes, palette, shield-check, globe, terminal, alert, alert-circle, arrow-left, arrow-up, chevron-left, chevron-right, chevron-down | A line icon bundled with the client (Solar icon set, attribution in `web/public/ICONS.txt`), no network. Draw any other shape with `draw` |
+| icon | `icon(name, {tone, size})` | tone: muted, or success, warning, danger, iris; size: small, large, body size if omitted. The name must be one of: search, plus, check, x, sparkles, star, smile, thumbs-up, thumbs-down, gift, trophy, zap, snowflake, paw, user, bot, calendar, calendar-clock, chart, trending-up, dashboard, grid, list-checks, sliders, mail, inbox, send, reply, archive, trash, file, file-text, folder, paperclip, copy, pencil, newspaper, download, upload, refresh, repeat, store, credit-card, boxes, palette, shield-check, globe, terminal, alert, alert-circle, arrow-left, arrow-up, chevron-left, chevron-right, chevron-down, clock, play, pause, bell, flame, heart, sun, moon, bookmark, filter, link, volume | A line icon bundled with the client (mostly the Solar icon set, attribution in `client-rune/credits.json`), no network. Draw any other shape with `draw` |
 | stat | `stat({label, value, press, selected})` | | A small number card (formerly ui-stat) |
 | stack | `stack(...children)` | | Vertical stack |
 | columns | `columns(...children)` | | Horizontal row: buttons and fixed-width images (size logo, small, medium) keep their own width, the other parts split the rest evenly; draw and full-width images keep their aspect ratio. Image on the left, text on the right is `columns(image(url, {size: "medium"}), stack(...))` |
 | spread | `spread(...children)` | | Horizontal row, justified to both ends; parts that do not fit wrap onto the next line |
 | grid | `grid({min}, ...children)` | min minimum width of a cell | Responsive grid: equal-width cells, as many columns as fit; cells in an incomplete last row don't stretch and stay aligned with the rows above |
 | spacer | `spacer()` | | Fills the remaining space |
-| button | `button(text, handler, {variant, tone})` | variant: primary, secondary; tone: danger | A button, secondary and small by default |
-| input | `input({value, placeholder, kind, change, submit})` | kind: text, number, password, date, time, multiline | A text box; change fires on every keystroke, submit on Return. multiline is several lines: three at first, growing to eight as you write; Return inserts a newline and Cmd/Ctrl+Return submits |
-| select | `select({value, options, change})` | options: `["a"]` or `[{value, label}]` | Dropdown |
-| toggle | `toggle({label, value, change})` | | Switch |
-| check | `check({label, value, change})` | | Checklist row: a checkmark and text; checked items fade and are struck through |
-| slider | `slider({value, min, max, step, change})` | | Slider |
-| tabs | `tabs({value, options, change})` | options as in select | A row of segmented tabs, the selected one darker; change receives the selected value |
-| bars | `bars([numbers...], [labels...])` | With as many labels as numbers, each label sits under its bar; otherwise they are spread evenly from left to right | Bar chart with rounded bars, starting at 0 (negative values go down), the last bar darker |
-| line | `line([numbers...], [labels...])` or `line([[numbers...], [numbers...]], [labels...])` | Labels are spread evenly from left to right; at most four lines | Line chart, vertical range from the minimum to the maximum. A single line has a light fill below it; several lines share one vertical range and use accent, success, warning and danger in turn; write the legend with colored pairs |
-| ring | `ring({value, max, label, tone})` | tone as in badge, the accent color if omitted | Circular progress |
+| button | `button(text, handler, {variant, tone, icon, disabled, key})` | variant: primary, secondary; tone: danger; icon a name under icon; disabled: true greys it out | A button, secondary and small by default |
+| input | `input({value, placeholder, kind, change, submit, key})` | kind: text, number, password, date, time, multiline | A text box; change fires on every keystroke, submit on Return. multiline is several lines: three at first, growing to eight as you write; Return inserts a newline and Cmd/Ctrl+Return submits |
+| select | `select({value, options, change, key})` | options: `["a"]` or `[{value, label}]` | Dropdown |
+| toggle | `toggle({label, value, change, key})` | | Switch |
+| check | `check({label, value, change, key})` | | Checklist row: a checkmark and text; checked items fade and are struck through |
+| slider | `slider({label, value, min, max, step, change, key})` | label is shown beside it | Slider |
+| tabs | `tabs({value, options, change, key})` | options as in select | A row of segmented tabs, the selected one darker; change receives the selected value |
+| bars | `bars([numbers...], [labels...], {height})` | height in points, from 48 to 220. With as many labels as numbers, each label sits under its bar; otherwise they are spread evenly from left to right | Bar chart with rounded bars, starting at 0 (negative values go down), the last bar darker |
+| line | `line([numbers...], [labels...], {height})` or `line([[numbers...], [numbers...]], [labels...], {height})` | height in points, from 48 to 220. Labels are spread evenly from left to right; at most four lines | Line chart, vertical range from the minimum to the maximum. A single line has a light fill below it; several lines share one vertical range and use accent, success, warning and danger in turn; write the legend with colored pairs |
+| ring | `ring({value, max, label, tone, center, size})` | tone as in badge, the accent color if omitted; center the text in the middle, the percentage if omitted; size in points, from 44 to 128 | Circular progress |
 | progress | `progress({value, max, label, tone})` | as in ring | Horizontal progress bar, label above, percentage on the right |
 | draw | `draw({width, height, shapes, press, move, key})` | The coordinate system is width × height and stretches with the panel; press receives `{x, y}` on a tap; move receives `{x, y, phase}` on press, drag and release (phase: down, move, up) and can't be used together with press (to tell a tap apart, check whether a move came before up); key receives `{key}` for key presses after the canvas is clicked (left, right, up, down, enter, space or a single lowercase character) | A free canvas, see below |
 | image | `image(url, {alt, size, ratio, round, caption, dark})` | size: logo (20pt small image next to a name, white background, not cropped), small (48pt wide), medium (96pt wide), full (fills the width, the default); ratio: square, wide (16:9), tall (3:4), cropped to that ratio; if omitted, full-width images keep their own ratio and fixed-width images are square; round crops to a circle; caption a line of small text below the image; dark puts a light image on a dark background | An image. When putting several images in a grid, give them the same ratio so they line up |
@@ -247,6 +248,7 @@ Connector sources and `request()` are both checked against the current connector
 - Before actually drawing or opening a URL, the Web and Rune hosts check it again against the source declarations saved by the backend, the original code and what the host actually fetched; `private`, `seen` or rewritten data reported by the VM can't widen what is allowed. Valid URLs returned verbatim by a source can still be used.
 - The following need the owner's approval once. A new version keeps the approval unless the Bot changed `needs`, `sources` or `schedule`:
   - anything in `needs`;
+  - reading Genmubot's own data;
   - reading private data and a public address together.
 
 ## Host protocol
