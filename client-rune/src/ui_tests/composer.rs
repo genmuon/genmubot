@@ -174,7 +174,7 @@ fn creating_a_room_requires_two_eligible_bots_and_preserves_their_order() {
         json!({"id":"room","name":"已有群","members":["alpha","beta"]}),
     ]);
     let mut rt = runtime(s, (1180.0, 800.0));
-    rt.clicks(&["new-bot", "bot-add-room"]);
+    rt.clicks(&["new-bot", "bot-add-room", "room-discussion"]);
     rt.hidden(&[
         "room-member-hidden",
         "room-member-special",
@@ -184,41 +184,75 @@ fn creating_a_room_requires_two_eligible_bots_and_preserves_their_order() {
     assert!(rt.state.actions.is_empty());
     rt.clicks(&["room-member-alpha", "room-save"]);
     assert!(
-        matches!(last_act(&rt), Some(Action::SaveRoom {id: None, name, members, ..})
-        if name.is_empty() && members == &["beta", "alpha"])
+        matches!(last_act(&rt), Some(Action::SaveRoom {id: None, name, members, mode, ..})
+        if mode == "auto" && name.is_empty() && members == &["beta", "alpha"])
     );
 }
 
 #[test]
-fn commander_room_creation_sets_the_lead_without_affecting_ordinary_room_modes() {
-    let mut rt = runtime(state(), (1180.0, 800.0));
-    rt.clicks(&["new-bot", "bot-collaboration"]);
-    assert!(rt.has("room-list") && rt.has("collab-create"));
-    rt.clicks(&[
-        "rooms-new",
-        "room-member-alpha",
-        "room-member-beta",
-        "room-save",
-    ]);
-    assert!(rt.no("room-mode-auto") && rt.has("room-lead-beta"));
-    rt.clicks(&["room-lead-beta", "room-save"]);
-    assert!(
-        matches!(last_act(&rt), Some(Action::SaveRoom { id: None, members, mode, .. })
-        if mode == "commander" && members == &["beta", "alpha"])
-    );
+fn a_group_without_enough_available_bots_keeps_the_create_bot_shortcut() {
+    let mut s = state();
+    s.selected = None;
+    s.bots[1]["deleted"] = json!(true);
+    let mut rt = runtime(s, (390., 844.));
+    rt.clicks(&["new-bot", "bot-add-room"]);
+    assert!(rt.has("room-list") && rt.no("room-dialog"));
+    rt.tap_key("rooms-create-bot");
+    assert_eq!(rt.panel(), Some("new-bot"));
+}
+
+#[test]
+fn one_group_entry_defaults_to_a_commander_at_both_widths() {
+    for size in [(1180., 800.), (390., 844.)] {
+        let mut s = state();
+        s.selected = None;
+        let mut rt = runtime(s, size);
+        rt.tap_key("new-bot");
+        assert!(rt.no("bot-collaboration"));
+        rt.tap_key("bot-add-room");
+        assert!(rt.has("room-commander") && rt.has("room-discussion"));
+        assert!(rt.no("room-mode-auto"));
+        rt.clicks(&["room-member-alpha", "room-member-beta", "room-save"]);
+        assert!(rt.state.actions.is_empty() && rt.has("room-lead-beta"));
+        rt.clicks(&["room-lead-beta", "room-save"]);
+        assert!(
+            matches!(last_act(&rt), Some(Action::SaveRoom { id: None, members, mode, .. })
+            if mode == "commander" && members == &["beta", "alpha"])
+        );
+    }
 }
 
 #[test]
 fn commander_room_picker_excludes_remote_company_bots_only_for_collaboration() {
     let mut s = state();
     s.bots[1]["team"] = json!({"role":"admin"});
-    assert!(crate::view::room::can_create(&s));
-    assert!(!crate::view::room::can_collaborate(&s));
-    s.bots.push(json!({"id":"gamma","name":"本地"}));
-    assert!(crate::view::room::can_collaborate(&s));
     let mut rt = runtime(s, (1180., 800.));
-    rt.clicks(&["new-bot", "bot-collaboration", "rooms-new"]);
+    rt.clicks(&["new-bot", "bot-add-room"]);
+    assert!(rt.has("room-mode-auto") && rt.has("room-member-beta"));
+    rt.clicks(&["room-member-beta", "room-member-alpha", "room-save"]);
+    assert!(
+        matches!(last_act(&rt), Some(Action::SaveRoom { members, mode, .. })
+        if mode == "auto" && members == &["beta", "alpha"])
+    );
+
+    let mut s = state();
+    s.bots[1]["team"] = json!({"role":"admin"});
+    s.bots.push(json!({"id":"gamma","name":"Local"}));
+    let mut rt = runtime(s, (1180., 800.));
+    rt.clicks(&["new-bot", "bot-add-room"]);
     assert!(rt.has("room-member-gamma") && rt.no("room-member-beta"));
+    rt.clicks(&[
+        "room-member-gamma",
+        "room-discussion",
+        "room-member-beta",
+        "room-commander",
+    ]);
+    assert!(rt.no("room-member-beta"));
+    rt.clicks(&["room-member-alpha", "room-save", "room-save"]);
+    assert!(
+        matches!(last_act(&rt), Some(Action::SaveRoom { members, mode, .. })
+        if mode == "commander" && members == &["gamma", "alpha"])
+    );
 
     let mut s = commander_room();
     s.bots
@@ -257,16 +291,49 @@ fn commander_room_has_one_recipient_and_no_round_robin_or_peer_model_switches() 
         "chat-side-toggle",
     ]);
     click_chat_action(&mut rt, "bot-settings");
-    rt.hidden(&["room-remove-alpha", "room-remove-beta", "room-mode-auto"]);
+    rt.hidden(&[
+        "room-remove-alpha",
+        "room-remove-beta",
+        "room-mode-auto",
+        "room-discussion",
+    ]);
     rt.clicks(&["room-close", "rooms-close"]);
     assert!(rt.no("room-list") && rt.has("new-bot"));
 
-    let mut rt = runtime(commander_room(), (390., 844.));
+    rt.tap_key("bot-team");
+    assert!(rt.has("room-list") && rt.has("commander-recipient"));
+
+    let mut s = commander_room();
+    s.selected = None;
+    let mut rt = runtime(s, (390., 844.));
+    rt.tap_key("bot-team");
     assert!(rt.has("commander-recipient") && rt.no("room-list"));
     rt.tap_key("back-bots");
     assert!(rt.has("room-list") && rt.no("commander-recipient"));
-    rt.tap_key("rooms-close");
+    rt.tap_key("rooms-new");
+    assert!(rt.has("room-discussion") && rt.no("room-mode-auto"));
+    rt.clicks(&["room-close", "rooms-close"]);
     assert!(rt.no("room-list") && rt.has("new-bot"));
+}
+
+#[test]
+fn existing_discussions_open_from_the_bot_list_without_a_commander_room() {
+    for size in [(1180., 800.), (390., 844.)] {
+        let mut s = state();
+        s.selected = None;
+        s.bots
+            .push(json!({"id":"project","name":"Project","members":["alpha","beta"]}));
+        let mut rt = runtime(s, size);
+        rt.tap_key("bot-project");
+        assert_eq!(rt.state.selected.as_deref(), Some("project"));
+        rt.hidden(&["room-list", "commander-recipient"]);
+        if size.0 < 760. {
+            rt.tap_key("back-bots");
+            assert!(rt.has("bot-project") && rt.has("new-bot"));
+        } else {
+            assert!(rt.has("room-mode-pill") && rt.has("room-summarize-btn"));
+        }
+    }
 }
 
 #[test]
@@ -318,7 +385,7 @@ fn the_room_title_edits_members_without_replacing_the_room_name() {
 fn room_dialog_selects_and_saves_speaking_mode_on_create_and_edit() {
     // Creating a room with a chosen speaking mode dispatches SaveRoom with mode & mode_changed.
     let mut rt = runtime(state(), (1180.0, 800.0));
-    rt.clicks(&["new-bot", "bot-add-room"]);
+    rt.clicks(&["new-bot", "bot-add-room", "room-discussion"]);
     assert!(
         rt.has("room-mode-auto")
             && rt.has("room-mode-mentions_only")
@@ -362,6 +429,7 @@ fn room_dialog_selects_and_saves_speaking_mode_on_create_and_edit() {
     s.selected = Some("room".into());
     let mut rt = runtime(s, (1120.0, 780.0));
     click_chat_action(&mut rt, "bot-settings");
+    assert!(rt.no("room-commander"));
     assert!(has_key_text(
         &rt,
         "room-mode-hint",

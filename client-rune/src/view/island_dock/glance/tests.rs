@@ -1024,6 +1024,27 @@ fn link_bookmarks_reorder_on_the_rail_and_pinned_reply_cards_preview_live_rows()
 }
 
 #[test]
+fn a_recent_card_can_tear_off_and_reopen_without_a_second_pin() {
+    let mut rt = screen(fixtures::recent_cards, 1440., 900.);
+    let handle = "chat-side-pin-20-0";
+    let (x, y) = rt.find(handle).unwrap();
+    rt.pointer_down(x, y);
+    travel(&mut rt, 1450., y);
+    rt.pointer_up(1450., y);
+    settle(&mut rt);
+    assert_eq!(rt.state.replies.pins.len(), 1);
+    let pin = rt.state.replies.pins[0].clone();
+    assert!(crate::view::island_dock::detached(
+        &rt.state,
+        pin["id"].as_str().unwrap()
+    ));
+    assert!(rt.state.replies.preview.is_none());
+    click(&mut rt, handle);
+    settle(&mut rt);
+    assert_eq!(rt.state.replies.pins, [pin]);
+}
+
+#[test]
 fn pinning_a_recent_card_from_the_member_drawer_dismisses_the_menu() {
     let mut rt = screen(
         |s| {

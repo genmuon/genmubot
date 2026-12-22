@@ -7,6 +7,11 @@ use std::rc::Rc;
 pub fn open_new_bot(s: &mut State) {
     s.error = None;
     open_panel(s, "new-bot", None);
+    if s.team().is_some() {
+        s.dispatch(Action::ReadPanel(
+            super::market::sheet::TEMPLATES_PATH.into(),
+        ));
+    }
     // NewBotDialog's name field takes the keys as the dialog opens.
     let mut name = rune::TextEdit::new("");
     name.focused = true;
@@ -344,23 +349,13 @@ pub(super) fn add_menu(s: &State) -> super::menu::Menu {
             s.with_hooks(|h, s| h.navigation().open_new_team_bot(s));
         });
     }
-    menu.item("bot-add-room", tr("拉群"), |s| {
+    menu.item("bot-add-room", tr("新建群聊"), |s| {
         super::panels::close(s);
-        super::room::open(s, None)
-    })
-    .disabled(!super::room::can_create(s))
-    .item("bot-collaboration", tr("协作"), |s| {
-        super::panels::close(s);
-        reveal_chat(s);
-        if !island_dock::narrow(s)
-            && let Some(id) = s
-                .bots
-                .iter()
-                .find(|b| listed_room(b))
-                .and_then(|b| b["id"].as_str())
-        {
-            s.select_bot(id.to_owned());
+        if super::room::can_create(s) {
+            super::room::open(s, None);
         } else {
+            // Keep the empty group's shortcut to create another Bot.
+            reveal_chat(s);
             s.deselect_bot();
             s.collaboration_list = true;
         }
@@ -374,7 +369,7 @@ fn listed_room(bot: &Value) -> bool {
 
 /// Use the Bot list's rows, context menus and virtual scroll area in the collaboration workspace.
 pub(super) fn rooms(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
-    let can_create = super::room::can_collaborate(s);
+    let can_create = super::room::can_create(s);
     let key = if narrow { 32. } else { 28. };
     let header = island_dock::header("rooms-header")
         .child(icon_button(
@@ -409,7 +404,7 @@ pub(super) fn rooms(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
             key,
             k,
             !s.ready || s.busy || !can_create,
-            super::room::create_collaboration,
+            |s| super::room::open(s, None),
         ));
     let query = s
         .collaboration_filter
@@ -487,7 +482,7 @@ pub(super) fn rooms(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
                 tr("新建群聊"),
                 k,
                 s.busy || !s.ready,
-                super::room::create_collaboration,
+                |s| super::room::open(s, None),
             ))
         } else {
             empty

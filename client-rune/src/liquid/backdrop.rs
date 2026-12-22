@@ -44,13 +44,42 @@ pub(super) struct Backdrop {
     inputs: Inputs,
     prefix: Vec<Instance>,
     pixels: Option<wgpu::TextureView>,
+    valid: bool,
     blitter: Option<BackdropBlit>,
 }
 
 impl Backdrop {
-    // Prefer the shaded background under a modal. Otherwise keep the page
-    // behind the composer while the user types. Neither cut splits a layer.
-    pub(super) fn cut(instances: &mut [Instance]) -> Option<u32> {
+    // The page probe and first lens write into the same Rune backdrop. A single
+    // full copy at the lens gives identical pixels if the only intervening paint
+    // is already inside the lens's copy window. Keep separate passes for layers.
+    pub(super) fn join_page(instances: &mut [Instance], stops: &[u32]) {
+        let &[page, lens, ..] = stops else { return };
+        let (page, lens) = (page as usize, lens as usize);
+        let slot = &instances[lens];
+        let reach = slot.params[0] - 1.0;
+        if mark_of(&instances[page]) != PAGE
+            || instances[page].params[0] != 1.0
+            || !is_slot(slot)
+            || reach <= 0.0
+            || instances[..page].iter().any(|i| i.params[1] == KIND_LAYER)
+        {
+            return;
+        }
+        let [x, y, w, h] = slot.rect;
+        if instances[page + 1..lens].iter().all(|i| {
+            i.params[1] == rune::render::KIND_SHADOW
+                && i.quad_bounds().is_some_and(|[l, t, r, b]| {
+                    l >= x - reach && t >= y - reach && r <= x + w + reach && b <= y + h + reach
+                })
+        }) {
+            instances[page].params[0] = 0.0;
+            instances[lens].params[0] = 1.0;
+        }
+    }
+
+    // Prefer the shaded background under a modal. Keep the page behind the
+    // composer while typing, or just the first pane while scrolling.
+    pub(super) fn cut(instances: &mut [Instance], stops: &[u32], scrolling: bool) -> Option<u32> {
         let mut depth = 0;
         let mut page = None;
         let mut composer = None;
@@ -76,6 +105,18 @@ impl Backdrop {
             instances[first].params[0] = 0.0;
             return Some(last as u32);
         }
+        if scrolling {
+            // The Bot pane lens precedes both its live rows and the moving chat.
+            // Keep only the wallpaper, shadows and lens, never the text under the composer.
+            let &[first, lens, ..] = stops else {
+                return None;
+            };
+            let panel = &instances[lens as usize];
+            return (page == Some(first as usize)
+                && is_slot(panel)
+                && surface_id(mark_of(panel)) == 1)
+                .then_some(lens + 1);
+        }
         composer.map(|n| n as u32)
     }
 
@@ -85,14 +126,27 @@ impl Backdrop {
         prefix: &[Instance],
         paint: &Paint,
     ) -> bool {
+        if prefix.is_empty() {
+            // Motion invalidates the contents, not the allocation. Never replay a
+            // snapshot across a scroll, even if the old prefix returns unchanged.
+            if let Some(previous) = saved
+                && f.rt.core().scrolling()
+                && previous.inputs.size == f.size
+                && previous.inputs.format == f.format
+            {
+                previous.prefix.clear();
+                previous.valid = false;
+            } else {
+                *saved = None;
+            }
+            return false;
+        }
         let tex = f.target.texture();
         let Some(resources) = f.ui.prefix_resources(prefix.len() as u32).filter(|_| {
-            !prefix.is_empty()
-                && matches!(
-                    f.format,
-                    TextureFormat::Bgra8Unorm | TextureFormat::Rgba8Unorm
-                )
-                && tex.format() == f.format
+            matches!(
+                f.format,
+                TextureFormat::Bgra8Unorm | TextureFormat::Rgba8Unorm
+            ) && tex.format() == f.format
                 && (tex.width(), tex.height()) == f.size
                 && f.rt.surfaces.is_empty()
         }) else {
@@ -116,57 +170,65 @@ impl Backdrop {
             {
                 return true;
             }
-            previous.pixels = None;
+            previous.valid = false;
+            if previous.inputs.size != inputs.size || previous.inputs.format != inputs.format {
+                previous.pixels = None;
+            }
             if previous.inputs.format != inputs.format {
                 previous.blitter = None;
             }
             previous.inputs = inputs;
             previous.prefix.clear();
             previous.prefix.extend_from_slice(prefix);
-        } else {
-            *saved = Some(Self {
-                inputs,
-                prefix: prefix.to_vec(),
-                pixels: None,
-                blitter: None,
-            });
+            // A lighting tick changes the pane once every several scroll frames.
+            // Refresh an existing target on that tick to avoid drawing it again
+            // on the very next frame. Moving modal contents still have to settle.
+            return previous.pixels.is_some()
+                && f.rt.core().scrolling()
+                && prefix.last().is_some_and(is_slot);
         }
+        *saved = Some(Self {
+            inputs,
+            prefix: prefix.to_vec(),
+            pixels: None,
+            valid: false,
+            blitter: None,
+        });
         false
     }
 
-    // Only allocate after the prefix has repeated. A scrolling background
-    // therefore never needs an extra full-window texture or copy.
-    pub(super) fn capture(
+    // Render a repeated prefix directly into its retained target. Repaint it in
+    // place after an input change, including transitions between scrolling and typing.
+    pub(super) fn target(
         &mut self,
         device: &wgpu::Device,
-        enc: &mut wgpu::CommandEncoder,
-        target: &wgpu::TextureView,
-    ) {
-        let from = target.texture();
-        let kept = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("stationary background"),
-            size: from.size(),
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: from.format(),
-            usage: Usage::TEXTURE_BINDING | Usage::COPY_DST | Usage::RENDER_ATTACHMENT,
-            view_formats: &[],
-        });
-        let view = kept.create_view(&Default::default());
+        from: &wgpu::Texture,
+    ) -> (&wgpu::TextureView, &BackdropBlit) {
         let blitter = self
             .blitter
             .get_or_insert_with(|| BackdropBlit::new(device, from.format()));
-        if from.usage().contains(Usage::TEXTURE_BINDING) {
-            // Keep the copy on Metal's render path, as Rune does for its backdrop.
-            copy(blitter, enc, target, &view);
-        } else {
-            enc.copy_texture_to_texture(from.as_image_copy(), kept.as_image_copy(), from.size());
-        }
-        self.pixels = Some(view);
+        let view = self.pixels.get_or_insert_with(|| {
+            device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some("stationary background"),
+                    size: from.size(),
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: from.format(),
+                    usage: Usage::TEXTURE_BINDING | Usage::COPY_SRC | Usage::RENDER_ATTACHMENT,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default())
+        });
+        self.valid = true;
+        (view, blitter)
     }
 
     pub(super) fn pixels(&self) -> Option<(&wgpu::TextureView, &BackdropBlit)> {
-        self.pixels.as_ref().zip(self.blitter.as_ref())
+        self.pixels
+            .as_ref()
+            .zip(self.blitter.as_ref())
+            .filter(|_| self.valid)
     }
 }

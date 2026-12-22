@@ -392,8 +392,8 @@ pub(super) fn chat(
                     "collab-create",
                     tr("新建群聊"),
                     k,
-                    !super::room::can_collaborate(s) || !s.ready || s.busy,
-                    super::room::create_collaboration,
+                    !super::room::can_create(s) || !s.ready || s.busy,
+                    |s| super::room::open(s, None),
                 ));
         }
         let mut welcome = col()
@@ -637,11 +637,10 @@ pub(super) fn chat(
         let proposal_width = content_width.min(CHAT_COLUMN) - pad_left - pad_right;
         let mut messages = super::virtual_column();
         if s.chat_away {
-            // Keep the initial bottom-pinned mount budgeted. While reading history,
-            // leave room for the refill trigger before the visible edge. Rune
-            // reserves 5% of the viewport between the two thresholds.
+            // Retain the same rows on either side. Let eager refill use most
+            // of that buffer before rebuilding the window during a scroll.
             messages = messages
-                .virtual_overscan(0.14, 0.08)
+                .virtual_overscan(0.14, 0.01)
                 .virtual_fill(rune::VirtualFill::Eager);
         }
         scroll = scroll.child(

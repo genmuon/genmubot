@@ -338,36 +338,29 @@ pub(super) fn wake(
     member: &str,
     hops: i64,
     interrupt: bool,
-) -> Result<Option<String>, ApiError> {
+    queue: &str,
+) -> Result<bool, ApiError> {
     let tx = c.transaction()?;
     if !members(&tx, room)?.iter().any(|(id, _)| id == member) {
-        return Ok(None);
+        return Ok(false);
     }
-    let active = |status: &str| -> rusqlite::Result<bool> {
-        tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM room_runs r
-             JOIN tasks t ON t.id=r.task_id JOIN bot_messages m ON m.task_id=t.id
-             WHERE r.room_id=?1 AND t.bot_id=?2 AND t.status=?3)",
-            params![room, member, status],
-            |r| r.get(0),
-        )
-    };
     // One waiting turn is enough: its brief is written when it starts.
-    if active("queued")? {
-        return Ok(None);
-    }
-    // Only what it is doing in this room: its own chats run in other tabs.
-    if interrupt && active("running")? {
-        bot_workbench::steer_as(a, &tx, member, &thread(room), "", None)?;
-    }
-    let message = bot_workbench::room_turn(a, &tx, member, room, hops)?;
-    let task: String = tx.query_row(
-        "SELECT task_id FROM bot_messages WHERE id=?1",
-        [message],
+    let queued: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM room_runs r
+         JOIN tasks t ON t.id=r.task_id JOIN bot_messages m ON m.task_id=t.id
+         WHERE r.room_id=?1 AND t.bot_id=?2 AND t.status='queued')",
+        params![room, member],
         |r| r.get(0),
     )?;
+    if queued {
+        return Ok(false);
+    }
+    if interrupt {
+        quiet_down(a, &tx, room, member)?;
+    }
+    queue_turn(a, &tx, room, member, hops, "", queue)?;
     tx.commit()?;
-    Ok(Some(task))
+    Ok(true)
 }
 /// The first of `order` who can speak now does, and the rest wait for it to finish.
 pub(super) fn turn(
@@ -376,18 +369,12 @@ pub(super) fn turn(
     room: &str,
     order: &[String],
     hops: i64,
-    interrupt: bool,
 ) -> Option<String> {
     for (at, member) in order.iter().enumerate() {
-        match wake(a, c, room, member, hops, interrupt) {
-            Ok(Some(task)) => {
-                let _ = c.execute(
-                    "UPDATE room_runs SET queue=?2 WHERE task_id=?1",
-                    params![task, order[at + 1..].join(",")],
-                );
-                return Some(member.clone());
-            }
-            Ok(None) => {}
+        let queue = order[at + 1..].join(",");
+        match wake(a, c, room, member, hops, false, &queue) {
+            Ok(true) => return Some(member.clone()),
+            Ok(false) => {}
             Err(e) => eprintln!("room wake failed: {}", e.1),
         }
     }
@@ -421,12 +408,10 @@ pub fn heard(a: App, room: String, task: String, text: String, reply: Option<i64
                     eprintln!("room interrupt failed: {}", e.1);
                 }
             }
-            turn(&a, &mut c, &room, &chosen, 0, false)
-                .into_iter()
-                .collect()
+            turn(&a, &mut c, &room, &chosen, 0).into_iter().collect()
         } else {
             for member in &chosen {
-                if let Err(e) = wake(&a, &mut c, &room, member, 0, true) {
+                if let Err(e) = wake(&a, &mut c, &room, member, 0, true, "") {
                     eprintln!("room wake failed: {}", e.1);
                 }
             }
@@ -519,16 +504,7 @@ pub fn supplement(
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         bot_workbench::steer_as(a, c, &member, &thread(room), "", author)?;
-        let message = bot_workbench::room_turn_told(a, c, &member, room, hops, SUPPLEMENTED)?;
-        let turn: String = c.query_row(
-            "SELECT task_id FROM bot_messages WHERE id=?1",
-            [message],
-            |r| r.get(0),
-        )?;
-        c.execute(
-            "UPDATE room_runs SET queue=?2 WHERE task_id=?1",
-            params![turn, queue],
-        )?;
+        let turn = queue_turn(a, c, room, &member, hops, SUPPLEMENTED, &queue)?;
         bot_workbench::go_first(c, &task, &turn)?;
         woken.push(member);
     }
@@ -1436,7 +1412,7 @@ pub fn pass(a: &App, c: &mut Connection, task: &str) -> Vec<String> {
         return next;
     }
     handoffs(c, task)
-        .and_then(|(room, order, hops)| turn(a, c, &room, &order, hops, false))
+        .and_then(|(room, order, hops)| turn(a, c, &room, &order, hops))
         .into_iter()
         .collect()
 }
@@ -1474,7 +1450,7 @@ pub async fn retry(State(a): State<App>, Path((room, task)): Path<(String, Strin
         if spoke_since {
             return Err(conflict("它之后已经在群里接着回复了"));
         }
-        if wake(&a, &mut c, &room, &member, hops, false)?.is_none() {
+        if !wake(&a, &mut c, &room, &member, hops, false, "")? {
             return Err(conflict("它现在接不了话：可能已经退群，或今天的额度用完了"));
         }
         member

@@ -3696,7 +3696,7 @@ fn open_providers_page_does_not_double_poll_on_snapshots() {
         "snapshots must not double-poll /providers while poll_providers timer is armed"
     );
 
-    // A snapshot where cli_jobs actually changes refreshes /providers immediately.
+    // The worker handles a stage change before emitting the snapshot. Do not read it twice.
     apply_ev(
         &mut state,
         snap_ev(
@@ -3705,7 +3705,7 @@ fn open_providers_page_does_not_double_poll_on_snapshots() {
             vec![],
         ),
     );
-    assert_eq!(count_reads(&state, "/providers"), 1);
+    assert_eq!(count_reads(&state, "/providers"), 0);
 }
 
 #[test]

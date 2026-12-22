@@ -496,6 +496,21 @@ pub(crate) fn node_catalogue_needs_api_upgrade(data: &Value) -> bool {
     data["company"] != true && data["providers"].is_array() && data["node_vendors"] != true
 }
 
+pub(crate) fn valid_cli_code(code: &str) -> bool {
+    !code.trim().is_empty() && code.len() <= 2048 && !code.chars().any(char::is_control)
+}
+
+pub(crate) fn cli_job_active(job: &Value) -> bool {
+    matches!(
+        job["stage"].as_str(),
+        Some("installing" | "signing_in" | "upgrading")
+    )
+}
+
+pub(crate) fn waiting_for_cli_login(job: &Value) -> bool {
+    job["stage"] == "signing_in" && job["confirming"] != true
+}
+
 pub(crate) fn machine_cli_subscriptions(data: &Value) -> bool {
     data["isolated_primary"] == true && data["machine_cli_subscriptions"] == true
 }
@@ -2935,20 +2950,32 @@ impl State {
         }
     }
 
-    /// The owner's other desktops that are online, as `/computers` last said: id and name.
-    pub(crate) fn online_desktops(&self) -> Vec<(String, String)> {
-        let listed = self.panel_cache.get("/computers");
-        let listed = listed.and_then(|c| c["computers"].as_array());
-        listed
-            .into_iter()
-            .flatten()
+    pub(crate) fn computers(&self, path: &str) -> Option<&[Value]> {
+        self.panel_cache.get(path)?["computers"]
+            .as_array()
+            .map(Vec::as_slice)
+    }
+
+    /// The primary is always first. Use the Bot's own list for shared workspaces.
+    pub(crate) fn work_computers(&self, path: &str) -> impl Iterator<Item = (&str, &str, bool)> {
+        self.computers(path)
+            .unwrap_or_default()
+            .iter()
             .skip(1)
-            .filter(|computer| work_computer_online(computer))
             .filter_map(|computer| {
-                let id = computer["id"].as_str()?.to_owned();
-                let name = computer["name"].as_str().unwrap_or(&id).to_owned();
-                Some((id, name))
+                let id = computer.str_nonempty("id")?;
+                Some((
+                    id,
+                    computer.str_nonempty("name").unwrap_or(id),
+                    work_computer_online(computer),
+                ))
             })
+    }
+
+    pub(crate) fn online_desktops(&self) -> Vec<(String, String)> {
+        self.work_computers("/computers")
+            .filter(|(_, _, online)| *online)
+            .map(|(id, name, _)| (id.to_owned(), name.to_owned()))
             .collect()
     }
 
