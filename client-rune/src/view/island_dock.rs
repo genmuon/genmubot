@@ -3856,7 +3856,8 @@ mod tests {
                 rt.update(|s, _| show(s, last));
                 rt.frame(0.0);
                 rt.frame(0.1);
-                assert_eq!(lit(&rt).is_some_and(|opacity| opacity > 0.5), !reduced);
+                let bright = lit(&rt).map(|opacity| opacity > 0.5);
+                assert_eq!(bright, (!reduced).then_some(true));
                 rt.frame(0.9);
                 assert!(lit(&rt).is_none_or(|opacity| opacity == 0.0));
                 // A pane put away by hand needs no hint, nor does the one that had made room.
@@ -3894,7 +3895,11 @@ mod tests {
         measure(&s, 600.0, 760.0, 10.0, true);
         show(&mut s, "two");
         s.islands.retain(|item| item["id"] != "two");
+        // The same reply was pinned here too, and its Bot is gone.
+        s.bots_loaded = true;
+        s.replies.pins = vec![json!({"id":"reply-elsewhere"})];
         sync(&mut s);
+        assert!(s.replies.pins.is_empty());
         assert_eq!(columns(&s), vec![vec!["one"]]);
         assert_eq!(s.island_dock.layout.columns, open);
         measure(&s, 1180.0, 800.0, 10.0, false);
