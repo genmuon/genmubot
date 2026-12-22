@@ -1214,6 +1214,11 @@ pub(crate) fn dialogue_with_models_and_tasks(
             .unwrap_or(at);
         if let Some(id) = web_rules::action_id(entry) {
             if let Some(action) = snapshots.get(&id).filter(|_| placed.insert(id.clone())) {
+                // Keep the ask event for turn timing and duplicate text suppression.
+                // Superseded and timed-out prompts no longer need a chat bubble.
+                if action["connector"] == "question" && action["status"] == "expired" {
+                    continue;
+                }
                 rows.push((position, 0, card(entry, action, &secrets)));
             }
             continue;
