@@ -1929,6 +1929,28 @@ fn team_runtime(onboarding: Onboarding) -> rune::Runtime<State> {
 }
 
 #[test]
+fn increased_contrast_draws_the_full_line_around_sign_in_boxes_and_buttons() {
+    let state = State {
+        fixture: true,
+        onboarding: Onboarding::fixture("login"),
+        ..State::default()
+    };
+    let env = rune::Env::new(false, 1.0);
+    let mut rt = rune::Runtime::new(state, crate::view::view, (1180.0, 860.0), env);
+    for on in [false, true, false] {
+        rt.set_system_increased_contrast(on);
+        redraw(&mut rt);
+        let line = crate::theme::for_state(&rt.state).c.border_base;
+        for key in ["onboarding-email", "onboarding-google"] {
+            let elements = rt.elements();
+            let control = elements.iter().find(|e| e.key.as_deref() == Some(key));
+            let edge = control.unwrap().border_color.unwrap();
+            assert_eq!(edge == line, on, "{key} {edge:?} {line:?}");
+        }
+    }
+}
+
+#[test]
 fn enter_in_a_sign_in_box_presses_the_steps_button_only_when_it_could_be_pressed() {
     let enter = |rt: &mut rune::Runtime<State>| {
         rt.key(rune::KeyEvent {

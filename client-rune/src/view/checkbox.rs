@@ -44,9 +44,10 @@ fn face(k: &Kit, checked: bool, mixed: bool) -> El {
                 .transition(crate::view::motion::mark_enter()),
         )
     } else {
+        let ring = if k.is_increased_contrast() { 1.0 } else { 0.7 };
         mark.fill(accent.alpha(0.1)).box_shadow(rune::Shadow {
             spread: 1.0,
-            color: k.c.text_accent.alpha(0.7),
+            color: k.c.text_accent.alpha(ring),
             inset: true,
             ..Default::default()
         })

@@ -244,6 +244,9 @@ pub fn lifted_fill(k: &Kit) -> Color {
 pub fn hover_fill(k: &Kit) -> Color {
     if k.dark && !is_clay(k) && !is_solid(k) {
         lifted_fill(k)
+    } else if is_solid(k) && k.is_increased_contrast() {
+        // The ink's own wash takes it under 4.5:1 on a mid-tone paper; this one turns away there.
+        k.c.hover
     } else {
         k.c.text_base.alpha(0.07)
     }
@@ -274,14 +277,24 @@ pub fn chosen(k: &Kit, e: El) -> El {
     } else {
         k.c.bg_accent.alpha(0.4)
     };
-    e.fill(chosen_fill(k))
-        .hover(chosen_fill(k))
-        .box_shadow(rune::Shadow {
+    e.fill(chosen_fill(k)).hover(chosen_fill(k)).box_shadow(
+        contrast_edge(k, k.c.border_active).unwrap_or(rune::Shadow {
             spread: 0.5,
             color: rim,
             inset: true,
             ..Default::default()
-        })
+        }),
+    )
+}
+
+/// With increased contrast a control's edge is a full line at 3:1, drawn inside, so nothing moves.
+fn contrast_edge(k: &Kit, color: Color) -> Option<rune::Shadow> {
+    k.is_increased_contrast().then(|| rune::Shadow {
+        spread: 1.0,
+        color,
+        inset: true,
+        ..Default::default()
+    })
 }
 
 /// `chosen`'s fill, for a chosen thing that draws its own edge.
@@ -323,6 +336,9 @@ pub fn face_fill(k: &Kit) -> Color {
         Color::WHITE
     } else if is_solid(k) {
         solid_tone(k.c.page).card
+    } else if k.is_increased_contrast() {
+        // `on_face` dims a see-through key's edge with it.
+        neutral_25(k)
     } else {
         neutral_25(k).alpha(if k.dark { 0.9 } else { 0.486 })
     }
@@ -516,7 +532,7 @@ pub fn escape_clears(edit: &mut rune::TextEdit, event: &rune::KeyEvent) -> bool 
 
 /// --gm-danger: crimson's words.
 pub fn danger(k: &Kit) -> Color {
-    status(k.dark, Kind::Danger).text
+    k.c.danger.fg
 }
 
 /// A pass-through layer over its parent's whole box: no input, nothing for assistive technology.
@@ -560,14 +576,13 @@ fn raise_layers(k: &Kit) -> Vec<rune::Shadow> {
         color,
         inset,
     };
-    if is_solid(k) {
+    let mut layers = if is_solid(k) {
         // tokens.css [data-solid] --ui-raise.
-        return vec![
+        vec![
             sh(0.0, 0.5, 0.0, 0.0, Color::WHITE.alpha(0.14), true),
             sh(0.0, 1.0, 2.0, 0.0, Color::BLACK.alpha(0.16), false),
-        ];
-    }
-    if k.dark {
+        ]
+    } else if k.dark {
         vec![
             sh(0.0, 1.0, 0.0, 0.0, Color::WHITE.alpha(0.14), true),
             sh(0.0, -1.0, 0.0, 0.0, Color::BLACK.alpha(0.3), true),
@@ -581,7 +596,9 @@ fn raise_layers(k: &Kit) -> Vec<rune::Shadow> {
             sh(0.0, 1.0, 1.0, 0.0, ink.alpha(0.08), false),
             sh(0.0, 3.0, 6.0, -2.0, ink.alpha(0.18), false),
         ]
-    }
+    };
+    layers.extend(contrast_edge(k, k.c.border_base));
+    layers
 }
 
 /// --gm-neutral-25: the lightest neutral, a key's face.
@@ -606,13 +623,13 @@ pub fn well_shade(k: &Kit) -> rune::Shadow {
     } else {
         c("#241e5a").alpha(0.1)
     };
-    rune::Shadow {
+    contrast_edge(k, k.c.border_base).unwrap_or(rune::Shadow {
         y: 0.5,
         blur: 1.5,
         color,
         inset: true,
         ..Default::default()
-    }
+    })
 }
 
 /// Switch.css: a 32 × 18 sunken track; on, it fills with the accent and the knob moves 14pt.
@@ -681,12 +698,12 @@ impl Toggle {
                     inset: true,
                     ..Default::default()
                 })
-                .box_shadow(rune::Shadow {
+                .box_shadow(contrast_edge(k, k.c.border_base).unwrap_or(rune::Shadow {
                     spread: 0.5,
                     color: ink.alpha(0.06),
                     inset: true,
                     ..Default::default()
-                })
+                }))
         };
         // Switch.css: the knob slides 14pt on --ui-motion-control; the track's colour changes on
         // --ui-motion-fast.
@@ -1014,12 +1031,25 @@ pub fn card(k: &Kit) -> El {
 
 /// --gm-separator: the ink at 10%.
 pub fn separator(k: &Kit) -> Color {
+    if k.is_increased_contrast() {
+        return k.c.border_base;
+    }
     if is_solid(k) {
         // Mid-tone solid papers swallow 10%; 16%–18% reads cleanly on both sheet and card
         // without drawing harsh black gridlines.
         return k.c.text_base.alpha(if k.dark { 0.18 } else { 0.16 });
     }
     base_ink(k.dark).alpha(0.1)
+}
+
+/// The outline of a control that mixes its own, or with increased contrast the line that
+/// reaches 3:1.
+pub(crate) fn control_line(k: &Kit, own: Color) -> Color {
+    if k.is_increased_contrast() {
+        k.c.border_base
+    } else {
+        own
+    }
 }
 
 /// A 1pt separator line between rows.
@@ -1095,6 +1125,48 @@ fn follow_glass(k: &mut Kit, colour: Color, background: Color) {
     k.c.submit_highlight = mix_oklab(colour, Color::WHITE, 0.28).alpha(k.c.submit_highlight.a);
     k.c.hover = colour.alpha(0.09);
     k.c.pressed = colour.alpha(0.15);
+}
+
+/// The system's "Increase contrast": text at 4.5:1 and lines at 3:1 on every surface of the look,
+/// a hovered or chosen row too. The look keeps its ink, accent and surfaces.
+/// Known limit: on a mid-tone solid paper text on the ink's own wash (a ghost key, a well) stays at
+/// 3.7:1 or more, as neither black nor white reaches 4.5:1 there.
+fn increase_contrast(k: &mut Kit, sheet: Color) {
+    let ink = k.c.text_base;
+    // What reads on the hardest of these reads better on the others.
+    let hardest = |grounds: &[Color]| {
+        let worst = |a: &&Color, b: &&Color| contrast(ink, **a).total_cmp(&contrast(ink, **b));
+        *grounds.iter().min_by(worst).unwrap()
+    };
+    let over = |ground: Color, wash: Color| mix_srgb(ground, wash.alpha(1.0), wash.a);
+    let faces = [face_fill(k), raised_fill(k)].map(|face| face.alpha(1.0));
+    let ground = hardest(&[k.c.page, sheet, k.c.layer_02, faces[0], faces[1]]);
+    let ground = hardest(&[ground, over(ground, well_fill(k))]);
+    *k = k.increased_contrast();
+    let washed =
+        hardest(&[hover_fill(k), ghost_hover(k), chosen_fill(k)].map(|wash| over(ground, wash)));
+    let text = |color, step| mix_for_contrast(color, ink, step, 4.55, washed, washed);
+    k.c.text_weak = text(k.c.text_weak, 0.5);
+    k.c.text_muted = text(k.c.text_muted, 0.0);
+    k.c.text_faint = k.c.text_muted;
+    k.c.icon_muted = k.c.text_muted;
+    k.c.icon_faint = k.c.text_muted;
+    k.c.text_accent = text(k.c.text_accent, 0.0);
+    k.c.icon_accent = k.c.text_accent;
+    for status in [
+        &mut k.c.success,
+        &mut k.c.warning,
+        &mut k.c.danger,
+        &mut k.c.info,
+    ] {
+        status.fg = text(status.fg, 0.0);
+        status.icon = status.fg;
+    }
+    let line = mix_for_contrast(ground, ink, 0.0, 3.05, washed, washed);
+    k.c.border_base = line;
+    k.c.border_muted = line;
+    k.c.border_weak = line;
+    k.c.border_strong = line;
 }
 
 fn contrasting_ink(surface: Color) -> Color {
@@ -1457,7 +1529,8 @@ impl ThemeFingerprint {
 
 const THEME_CACHE_CAP: usize = 4;
 
-type ThemeCacheKey = (bool, bool, ThemeFingerprint);
+/// Dark, zoomed, increased contrast, and the chosen look.
+type ThemeCacheKey = (bool, bool, bool, ThemeFingerprint);
 
 thread_local! {
     static THEME_CACHE: std::cell::RefCell<Vec<(ThemeCacheKey, Kit)>> =
@@ -1496,12 +1569,16 @@ fn with_system_scaled(s: &crate::model::State, system_dark: bool, zoomed: bool) 
         "light" => false,
         _ => system_dark,
     };
+    let contrast = s.increased_contrast.get();
     THEME_CACHE.with(|cache| {
         let mut entries = cache.borrow_mut();
         if let Some(pos) = entries
             .iter()
-            .position(|((cached_dark, cached_zoomed, fp), _)| {
-                *cached_dark == dark && *cached_zoomed == zoomed && fp.matches_kit(s)
+            .position(|((cached_dark, cached_zoomed, more, fp), _)| {
+                *cached_dark == dark
+                    && *cached_zoomed == zoomed
+                    && *more == contrast
+                    && fp.matches_kit(s)
             })
         {
             if pos != 0 {
@@ -1513,7 +1590,8 @@ fn with_system_scaled(s: &crate::model::State, system_dark: bool, zoomed: bool) 
         drop(entries);
         let built = with_system_uncached(s, dark, zoomed);
         let mut entries = cache.borrow_mut();
-        entries.insert(0, ((dark, zoomed, ThemeFingerprint::of(s)), built.clone()));
+        let key = (dark, zoomed, contrast, ThemeFingerprint::of(s));
+        entries.insert(0, (key, built.clone()));
         entries.truncate(THEME_CACHE_CAP);
         built
     })
@@ -1640,6 +1718,10 @@ fn with_system_uncached(s: &crate::model::State, dark: bool, zoomed: bool) -> Ki
         k.c.text_faint = k.c.text_muted;
         k.c.icon_muted = k.c.text_muted;
         k.c.icon_faint = k.c.text_faint;
+    }
+    if s.increased_contrast.get() {
+        let sheet = sheet(s, &k);
+        increase_contrast(&mut k, sheet);
     }
     let scale = if zoomed {
         (s.font_size / 14.0) / zoom(s)
@@ -1936,13 +2018,15 @@ pub fn surface(e: El, s: &crate::model::State, k: &Kit, id: u32) -> El {
     } else {
         e
     };
+    let ruled = k.is_increased_contrast();
     let (face, needs_rim) = match (s.glass_mode.as_str(), kind) {
         ("clay", _) => (
             e.radius(corner(s, id))
                 .fill(Color::WHITE)
+                .border(if ruled { 0.5 } else { 0.0 }, k.c.border_base)
                 .shadow(10.0, 28.0, c("#45423f").alpha(0.07))
                 .shadow(2.0, 0.0, c("#45423f").alpha(0.06)),
-            true,
+            !ruled,
         ),
         (_, Some(Material::Frosted(weight, bezel))) if uses_glass(s) => {
             (glass_face(e, s, k, id, weight, bezel), true)
@@ -2659,6 +2743,132 @@ mod tests {
                         check("selection", c.text_accent, selected, 4.5);
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn increased_contrast_keeps_text_at_4_5_and_lines_at_3_on_every_surface_and_hovered_row() {
+        let flow = [
+            "",
+            INDIGO_600,
+            SKY_500,
+            SAGE_500,
+            AMBER_400,
+            CORAL_500,
+            CRIMSON_600,
+            "#f0ff96",
+            "#777777",
+            "#000000",
+            "#ffffff",
+        ];
+        let solid = [
+            "#ffffff", "#f3f1ec", "#dad6cd", "#1f1e1c", "#000000", "#10175f", "#1a2817", "#3d3652",
+            "#757575", "#808080", "#ff0000",
+        ];
+        let clay = ["sky", "sakura", "mint", "milk", "wisteria"];
+        for (mode, colours) in [("flow", &flow[..]), ("solid", &solid), ("clay", &clay)] {
+            for &colour in colours {
+                for dark in [false, true] {
+                    let mut s = State {
+                        glass_mode: mode.into(),
+                        ..State::default()
+                    };
+                    match mode {
+                        "solid" => s.glass_solid = colour.into(),
+                        "clay" => s.glass_clay = colour.into(),
+                        _ if colour.is_empty() => {}
+                        _ => s.glass_colors = vec![colour.into()],
+                    }
+                    let plain = with_system(&s, dark);
+                    s.increased_contrast.set(true);
+                    let k = with_system(&s, dark);
+                    let c = &k.c;
+                    assert_eq!(
+                        (c.page, c.text_base, c.bg_accent, k.dark),
+                        (
+                            plain.c.page,
+                            plain.c.text_base,
+                            plain.c.bg_accent,
+                            plain.dark
+                        ),
+                        "the look itself stays"
+                    );
+                    let over = |bg: Color, wash: Color| mix_srgb(bg, wash.alpha(1.0), wash.a);
+                    let panel = sheet(&s, &k);
+                    let well = over(panel, well_fill(&k));
+                    for ground in [
+                        c.page,
+                        panel,
+                        well,
+                        c.layer_02,
+                        over(panel, face_fill(&k)),
+                        over(c.page, raised_fill(&k)),
+                    ] {
+                        let check = |name, fg, bg, floor| {
+                            let ratio = contrast(over(bg, fg), bg);
+                            assert!(ratio >= floor, "{mode} {colour} dark={dark} {name} {ratio}");
+                        };
+                        check("chosen rim", c.border_active, ground, 3.0);
+                        for bg in [ground, over(ground, hover_fill(&k))] {
+                            check("line", separator(&k), bg, 3.0);
+                            check("border", c.border_base, bg, 3.0);
+                            check("strong border", c.border_strong, bg, 3.0);
+                            if ground == well && contrast(c.text_base, bg) < 4.55 {
+                                continue; // The ink itself gives out there.
+                            }
+                            check("muted", c.text_muted, bg, 4.5);
+                            check("secondary", c.text_weak, bg, 4.5);
+                            check("label", c.text_accent, bg, 4.5);
+                            check("danger", danger(&k), bg, 4.5);
+                            check("warning", c.warning.fg, bg, 4.5);
+                            check("success", c.success.fg, bg, 4.5);
+                            check("info", c.info.fg, bg, 4.5);
+                        }
+                    }
+                    // A key's soft shadow, a field's sunken edge and a switch are ruled as well.
+                    let edges = |k: &Kit| {
+                        let raised = raise_layers(k).pop().unwrap();
+                        [raised, well_shade(k)].map(|edge| edge.color == k.c.border_base)
+                    };
+                    assert_eq!((edges(&plain), edges(&k)), ([false; 2], [true; 2]));
+                    assert_eq!(face_fill(&k).a, 1.0, "a see-through key would dim its edge");
+                    s.increased_contrast.set(false);
+                    let off = with_system(&s, dark);
+                    assert_eq!(format!("{:?}", off.c), format!("{:?}", plain.c));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn increased_contrast_outlines_every_surface_once_in_every_look() {
+        const IDS: [u32; 5] = [1, 4, 10, 64, 199];
+        fn view(s: &State, _: &mut Cx<State>) -> El {
+            let k = with_system(s, false);
+            col().children(
+                IDS.map(|id| {
+                    surface(el().size(120.0, 40.0), s, &k, id).key(format!("surface-{id}"))
+                }),
+            )
+        }
+        for mode in ["flow", "solid", "clay"] {
+            let s = State {
+                glass_mode: mode.into(),
+                ..State::default()
+            };
+            s.increased_contrast.set(true);
+            let line = with_system(&s, false).c.border_base;
+            let mut rt = Runtime::new(s, view, (200.0, 300.0), Env::new(false, 1.0));
+            rt.frame(0.0);
+            for id in IDS {
+                let lines: Vec<_> = rt
+                    .elements()
+                    .iter()
+                    .filter(|e| e.path.split('/').any(|key| key == format!("surface-{id}")))
+                    .filter_map(|e| e.border_color)
+                    .collect();
+                assert_eq!(lines, [line], "{mode} surface {id}");
             }
         }
     }
