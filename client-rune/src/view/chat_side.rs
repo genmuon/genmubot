@@ -288,24 +288,38 @@ pub(super) fn open_changes_turn(s: &mut State, task: &str, tx: &mut rune::Tx) {
     tx.scroll_key_to(key, 0.0);
 }
 
-/// The list the Bot is working through, else the last one this chat shows finished.
-fn progress(s: &State) -> Option<(&str, std::borrow::Cow<'_, [Step]>)> {
-    s.thinking
+/// The list the Bot is working through, else the last one this chat shows finished. A group has
+/// one for each busy Bot, and says whose each is.
+fn progress(s: &State) -> Vec<(&str, std::borrow::Cow<'_, [Step]>, Option<&str>)> {
+    let room = s.is_room_selected();
+    let mut seen = HashSet::new();
+    let mut lists: Vec<_> = s
+        .thinking
         .iter()
-        .find_map(|(task, _, _)| {
-            Some((
-                task.as_str(),
-                std::borrow::Cow::Borrowed(s.plans.get(task)?.as_slice()),
-            ))
+        .filter_map(|(task, bot, _)| {
+            let steps = std::borrow::Cow::Borrowed(s.plans.get(task)?.as_slice());
+            let member = room.then_some(bot.as_str());
+            seen.insert(member)
+                .then_some((task.as_str(), steps, member))
         })
-        .or_else(|| {
-            let m = s.messages.iter().rev().find(|m| {
-                matches!(m["role"].as_str(), Some("plan" | "assistant"))
-                    && m["steps"].as_array().is_some_and(|steps| !steps.is_empty())
-            })?;
-            let steps = <Vec<Step> as serde::Deserialize>::deserialize(&m["steps"]).ok()?;
-            Some((m["task_id"].as_str()?, std::borrow::Cow::Owned(steps)))
-        })
+        .collect();
+    let finished = || {
+        let m = s.messages.iter().rev().find(|m| {
+            matches!(m["role"].as_str(), Some("plan" | "assistant"))
+                && m["steps"].as_array().is_some_and(|steps| !steps.is_empty())
+        })?;
+        let steps = <Vec<Step> as serde::Deserialize>::deserialize(&m["steps"]).ok()?;
+        let member = m["speaker"].as_str().filter(|_| room);
+        Some((
+            m["task_id"].as_str()?,
+            std::borrow::Cow::Owned(steps),
+            member,
+        ))
+    };
+    if lists.is_empty() {
+        lists.extend(finished());
+    }
+    lists
 }
 
 /// The files of this chat, newest first, each once.
@@ -767,13 +781,23 @@ fn overview(s: &State, k: &Kit, bot: Option<&Value>) -> El {
             body = body.child(super::panels::list(k, rows));
         }
     }
-    if let Some((task, steps)) = progress(s) {
+    for (i, (task, steps, member)) in progress(s).into_iter().enumerate() {
         has_sections = true;
         let done = steps.iter().filter(|step| step.1 == "completed").count();
         let count = text(format!("{done}/{}", steps.len()))
             .font(crate::theme::tnum(font(k, 12.0, 500.0)))
             .color(k.c.text_weak);
-        let (head, open) = fold(s, k, "chat-side-plan", tr("任务清单"), count, true);
+        let name = member
+            .and_then(|id| s.bots.iter().find(|b| b["id"] == id))
+            .and_then(|b| b["name"].as_str());
+        let title = name.map_or_else(|| tr("任务清单"), str::to_owned);
+        // Folded by its Bot, not by its place: the list above it may end first.
+        let key = member.map(|id| format!("chat-side-plan-{id}"));
+        let key = key.as_deref().unwrap_or("chat-side-plan");
+        let (mut head, open) = fold(s, k, key, title, count, true);
+        if i == 0 {
+            head = head.key("chat-side-plan");
+        }
         body = body.child(head);
         if open {
             body = body.child(super::conversation::trail(
@@ -824,9 +848,9 @@ fn overview(s: &State, k: &Kit, bot: Option<&Value>) -> El {
 fn fold(s: &State, k: &Kit, key: &str, title: String, extra: El, default_open: bool) -> (El, bool) {
     let folded = format!("{key}-folded");
     let open = default_open != s.edits.contains_key(&folded);
-    let head = super::panels::heading_with(
+    let head = super::panels::heading_text(
         k,
-        &title,
+        title.clone(),
         Some(
             row()
                 .gap(6.0)
@@ -1827,8 +1851,8 @@ mod tests {
             documents(&s),
             ["mine/Quarterly Report (Q3).md", "mine/周报/第47周.md"]
         );
-        let (task, steps) = progress(&s).unwrap();
-        assert_eq!((task, steps.len()), ("t1", 2));
+        let (task, steps, _) = &progress(&s)[0];
+        assert_eq!((*task, steps.len()), ("t1", 2));
         // Only what still waits, by what it is.
         let asked = waiting(&s);
         assert_eq!(asked.len(), 1);
@@ -1846,14 +1870,14 @@ mod tests {
         assert_eq!(waiting(&s).len(), 3);
         assert_eq!(waiting(&s)[0], tr("安全输入"));
         s.messages.push(json!({"role":"assistant","task_id":"grouped","steps":[["Edit","completed",4,["edit"]]]}));
-        assert_eq!(progress(&s).unwrap().0, "grouped");
+        assert_eq!(progress(&s)[0].0, "grouped");
         // A list being worked on comes before the one finished.
         s.thinking = vec![("t2".into(), String::new(), String::new())];
         s.plans.insert(
             "t2".into(),
             vec![("读".into(), "in_progress".into(), 0, vec![])],
         );
-        assert_eq!(progress(&s).unwrap().0, "t2");
+        assert_eq!(progress(&s)[0].0, "t2");
     }
 
     #[test]

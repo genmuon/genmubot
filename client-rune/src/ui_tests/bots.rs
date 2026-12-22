@@ -2250,6 +2250,59 @@ fn sidebar_room_can_reopen_its_plan_without_bot_management_tools() {
 }
 
 #[test]
+fn sidebar_room_shows_each_busy_bot_s_list_under_its_name() {
+    let step = |status: &str| ("读一遍".to_owned(), status.to_owned(), 0, vec![]);
+    let mut rt = open_rt((1280., 1000.), |s| {
+        fixtures::working_room(s);
+        s.plans.insert(
+            "task-cat".into(),
+            vec![step("completed"), step("in_progress")],
+        );
+        s.messages.push(
+            json!({"role":"assistant","task_id":"done","speaker":"fixture-frog",
+            "text":"好了","steps":[["查一遍","completed",3,[]]]}),
+        );
+        s.chat_side = true;
+    });
+    let name = |rt: &Runtime<State>, id: &str| {
+        let bot = rt.state.bots.iter().find(|b| b["id"] == id).unwrap();
+        bot["name"].as_str().map(str::to_owned)
+    };
+    let title = |rt: &Runtime<State>, key: &str| {
+        let head = rt.elements().into_iter();
+        head.filter(|e| !e.exiting)
+            .find(|e| e.key.as_deref() == Some(key))
+            .and_then(|e| e.label)
+    };
+    assert_eq!(title(&rt, "chat-side-plan"), name(&rt, "fixture-wizard"));
+    assert_eq!(
+        title(&rt, "chat-side-plan-fixture-cat"),
+        name(&rt, "fixture-cat")
+    );
+    rt.shown(&["chat-side-plan-task-wizard-0", "chat-side-plan-task-cat-0"]);
+    rt.tap_key("chat-side-plan");
+    rt.hidden(&["chat-side-plan-task-wizard-0"]);
+    rt.shown(&["chat-side-plan-task-cat-0"]);
+
+    // The first Bot is done: the other's list stays as it was, open and under its own name.
+    rt.upd(|s| {
+        s.thinking.retain(|(task, ..)| task != "task-wizard");
+        s.plans.remove("task-wizard");
+    });
+    assert_eq!(title(&rt, "chat-side-plan"), name(&rt, "fixture-cat"));
+    rt.shown(&["chat-side-plan-task-cat-0"]);
+    rt.hidden(&["chat-side-plan-fixture-cat"]);
+
+    // Nobody is busy: the last finished list says whose it was.
+    rt.upd(|s| {
+        s.thinking.clear();
+        s.plans.clear();
+    });
+    assert_eq!(title(&rt, "chat-side-plan"), name(&rt, "fixture-frog"));
+    rt.shown(&["chat-side-plan-done-0"]);
+}
+
+#[test]
 fn sidebar_questions_open_in_place_and_only_show_the_latest_pending_decision() {
     let mut rt = open_rt((1280., 900.), |s| {
         fixtures::questions(s);
