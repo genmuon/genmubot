@@ -88,7 +88,8 @@ pub(crate) struct DockState {
     visits: HashMap<String, u32>,
     /// The panes that just made room for another one, while their bookmarks light up.
     gave_way: Option<(Vec<String>, std::time::Instant)>,
-    /// Widgets a Bot saved, new or with changed code, that have not been on screen since.
+    /// Widgets that have not been on screen since a Bot saved them, new or with changed code, or
+    /// since they came while the owner was busy with the dock.
     /// Known limit: in memory only, so a restart forgets them.
     pub(crate) fresh: HashSet<String>,
     pub(crate) windows: BTreeMap<String, windows::WidgetWindow>,
@@ -1118,7 +1119,8 @@ pub(crate) fn sync(s: &mut State) {
     {
         close_popup(s);
     }
-    // A connector's widget opens once the list has it, as a new mailbox does.
+    // A connector's widget opens once the list has it, as a new mailbox does. While the owner is
+    // busy with the dock it stays a bookmark: opening it would close a dialog with its words.
     if let Some(kind) = s.connector_widgets.adding.clone()
         && let Some(id) = s
             .islands
@@ -1128,7 +1130,11 @@ pub(crate) fn sync(s: &mut State) {
             .map(str::to_owned)
     {
         s.connector_widgets.adding = None;
-        show(s, &id);
+        if covers_content(s) {
+            s.island_dock.fresh.insert(id);
+        } else {
+            show(s, &id);
+        }
     }
     super::connector_widget::read(s);
     if s.ready && s.mail.session.is_some() && s.panel.as_deref() != Some("mail") {
@@ -6631,6 +6637,38 @@ mod tests {
             rt.frame(0.0);
             assert!(badge(&rt, "tides").is_none());
             assert_ne!(spoken_value(&rt, "island-bookmark-tides"), mark.label);
+        }
+    }
+
+    #[test]
+    fn an_added_widget_that_comes_late_leaves_an_open_dialog_and_its_words() {
+        for busy in [false, true] {
+            let mut s = workbench();
+            s.connector_widgets.adding = Some("notion".into());
+            let mut rt = Runtime::new(s, crate::view::view, (1180.0, 800.0), Env::new(false, 1.0));
+            rt.frame(0.0);
+            if busy {
+                let (x, y) = rt.find("island-add").unwrap();
+                rt.pointer_down(x, y);
+                rt.pointer_up(x, y);
+                rt.frame(0.0);
+                rt.ime(rune::Ime::Commit("My next flights".into()));
+                rt.frame(0.0);
+            }
+            rt.update(|s, _| {
+                s.islands
+                    .push(json!({"id":"pages","kind":"notion","name":"Notion"}));
+                sync(s);
+            });
+            rt.frame(0.0);
+            assert_eq!(rt.state.connector_widgets.adding, None);
+            assert_eq!(is_shown(&rt.state, "pages"), !busy);
+            assert_eq!(rt.find("island-badge-pages").is_some(), busy);
+            let typed = rt.elements().into_iter().any(|e| {
+                e.path.ends_with("island-ask-input/value/input")
+                    && e.text.as_deref() == Some("My next flights")
+            });
+            assert_eq!(typed, busy);
         }
     }
 
