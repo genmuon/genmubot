@@ -201,6 +201,11 @@ pub(in crate::view) fn escape(s: &mut State) -> bool {
     true
 }
 
+/// Closes what a press opened, not what only follows the pointer.
+pub(in crate::view) fn let_go(s: &mut State) -> bool {
+    s.island_dock.glance.held && escape(s)
+}
+
 fn current(s: &State) -> Option<&str> {
     s.island_dock
         .glance

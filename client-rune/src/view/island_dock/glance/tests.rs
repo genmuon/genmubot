@@ -2183,6 +2183,54 @@ fn phone_stacks_choose_the_right_filter_and_can_be_split_again() {
 }
 
 #[test]
+fn escape_closes_an_open_list_before_a_field_drops_its_words() {
+    fn setup(s: &mut State) {
+        fixtures::shelf(s);
+        stack_mail(s, &[Filter::Unread]);
+        s.island_dock.glance.dismiss();
+        s.queued_messages = Some(vec![crate::model::QueuedMessage {
+            task: "later".into(),
+            text: "Later".into(),
+            held: false,
+            follow_up: None,
+            has_attachments: false,
+            receiving: false,
+        }]);
+    }
+    let words = |rt: &Runtime<State>| rt.elements().into_iter().find(|e| e.focused)?.text;
+    // A queued message, the name of a Bot and the search of a widget.
+    for keys in [
+        &["queue-edit-later"][..],
+        &["chat-side-toggle", "bot-name-edit"],
+        &[
+            "island-bookmark-fixture-notion",
+            "notion-search/value/input",
+        ],
+    ] {
+        let mut rt = screen(setup, 1280., 860.);
+        for key in keys {
+            click(&mut rt, key);
+            settle(&mut rt);
+        }
+        press_key(&mut rt, Key::Text("abc".into()));
+        let typed = words(&rt);
+        assert!(
+            typed.as_ref().is_some_and(|w| w.ends_with("abc")),
+            "{keys:?}"
+        );
+        click(&mut rt, INBOX);
+        settle(&mut rt);
+        assert!(shown(&rt.state), "{keys:?}");
+        press_key(&mut rt, Key::Escape);
+        assert!(!shown(&rt.state), "{keys:?}");
+        assert_eq!(words(&rt), typed, "{keys:?}");
+        // The next one is the field's own again.
+        press_key(&mut rt, Key::Escape);
+        assert_ne!(words(&rt), typed, "{keys:?}");
+    }
+}
+
+#[test]
 fn a_stack_that_does_not_fit_scrolls_and_keeps_its_buttons() {
     for (w, h) in [(1180., 520.), (390., 640.)] {
         let mut rt = screen(fixtures::shelf_glance, w, h);

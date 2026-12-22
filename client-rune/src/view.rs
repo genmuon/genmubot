@@ -966,7 +966,12 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .size(width, height)
         .origin(0.0, 0.0)
         .scale(zoom)
-        .min_w(0.0);
+        .min_w(0.0)
+        // A press on a bookmark leaves the keyboard in the field that is typed into. Escape
+        // closes what it opened before that field hears the key and drops the words.
+        .on_key_preview(|s: &mut State, event, _| {
+            event.key == rune::Key::Escape && island_dock::glance::let_go(s)
+        });
     // A phone's backdrop runs under the system bars too; see the end of this function.
     if caption_height == 0.0 && !cfg!(any(target_os = "android", target_os = "ios")) {
         window = crate::theme::desktop_canvas(window, s, &k, [width, height]);
