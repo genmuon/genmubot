@@ -676,11 +676,11 @@ pub(super) fn minimize(s: &mut State, id: &str) {
         s.mail.cancel_assistant();
     }
     let space = s.island_dock.space.get();
-    if space.narrow {
+    if !space.narrow {
+        s.island_dock.layout.remove(id);
+    } else if is_shown(s, id) {
         // Only this window turns away. Another device may have the pane open.
         s.island_dock.layout.show(BOT, space);
-    } else {
-        s.island_dock.layout.remove(id);
     }
     s.island_dock.feedback.remove(id);
     glance::fold(s, id);
@@ -3861,6 +3861,9 @@ mod tests {
         }
         let open = s.island_dock.layout.columns.clone();
         measure(&s, 600.0, 760.0, 10.0, true);
+        assert_eq!(columns(&s), vec![vec!["one"]]);
+        // A document in a window of its own steps aside for a chat; it is not the page here.
+        minimize(&mut s, SPACE);
         assert_eq!(columns(&s), vec![vec!["one"]]);
         minimize(&mut s, "one");
         assert_eq!(columns(&s), vec![vec![BOT]]);
