@@ -144,88 +144,36 @@ pub fn terminal_handoff(s: &mut State) {
     }));
 }
 
-/// Developer mode with the work bot's PRs read, for the hover card beside its avatar.
-pub fn pulls(s: &mut State) {
+/// A cached introduction beside the work Bot in either list layout.
+pub fn bot_intro(s: &mut State) {
     chat(s);
-    s.developer = true;
-    let at = |hours: i64| (chrono::Utc::now() - chrono::Duration::hours(hours)).to_rfc3339();
-    let pr = |n: u64, title: &str, branch: &str, add: u64, del: u64, hours: i64| {
-        json!({"repo":"org/genmubot","number":n,"title":title,"branch":branch,
-            "additions":add,"deletions":del,"updated_at":at(hours),"state":"open","checks":"passed"})
-    };
-    let mut rows = vec![
-        pr(
-            128,
-            loc(
-                s,
-                "统一圆角：五档加胶囊",
-                "Unify corner radius scale and pill tokens",
-                "角丸トークンを 5 段階＋ピル型に統一",
-            ),
-            "claude/radius",
-            235,
-            138,
-            0,
+    let intro = loc(
+        s,
+        "负责检查广告投放效果，最近在核对各渠道的转化数据。",
+        "I review ad performance and compare conversions across channels.",
+        "広告の配信状況を確認し、最近は各チャネルのコンバージョンを比較しています。",
+    );
+    let recent = [
+        loc(
+            s,
+            "核对各渠道转化数据",
+            "Checked conversions by channel",
+            "各チャネルのコンバージョンを照合",
         ),
-        pr(
-            127,
-            loc(
-                s,
-                "无界面主机也能被连上",
-                "Support connecting headless Linux hosts",
-                "ヘッドレス Linux ホストへの接続に対応",
-            ),
-            "claude/linux-host",
-            795,
-            17,
-            1,
+        loc(
+            s,
+            "整理本周广告投放报告",
+            "Prepared the weekly ad report",
+            "今週の広告レポートを作成",
         ),
-        pr(
-            126,
-            loc(
-                s,
-                "玻璃换成 rune-fx 透镜",
-                "Replace glass backdrop with rune-fx lens",
-                "ガラス表現を rune-fx レンズに刷新",
-            ),
-            "claude/rune-fx-lens",
-            560,
-            1754,
-            5,
+        loc(
+            s,
+            "对比不同素材的点击率",
+            "Compared creative click rates",
+            "広告素材別のクリック率を比較",
         ),
-        pr(
-            124,
-            loc(
-                s,
-                "Windows 窗口圆角和彩色 emoji",
-                "Windows rounded corners and color emoji",
-                "Windows のウィンドウ角丸とカラー絵文字対応",
-            ),
-            "claude/windows-round-emoji",
-            26,
-            10,
-            30,
-        ),
-        pr(
-            119,
-            loc(
-                s,
-                "纯色、软陶外观对齐网页端",
-                "Align solid and clay themes with web",
-                "ソリッド・クレイ外観を Web 版と統一",
-            ),
-            "claude/clay",
-            88,
-            41,
-            70,
-        ),
-        json!({"repo":"org/genmubot","number":101,"url":"https://github.com/org/genmubot/pull/101"}),
     ];
-    rows[1]["checks"] = "running".into();
-    rows[2]["state"] = "merged".into();
-    rows[3]["checks"] = "failed".into();
-    rows[4]["state"] = "closed".into();
-    view::bot_pulls::preload(s, "fixture-work", json!({"github":"ok","pulls":rows}));
+    view::bot_intro::preload_profile(s, "fixture-work", &json!({"intro":intro,"recent":recent}));
 }
 
 /// A real picker with a resolved CLI preference, recently used API and CLI
@@ -2297,6 +2245,10 @@ fn sample_usage(s: &mut State) {
         "totals":{"requests":450,"tokens":6_370_000,"input":3_640_000,"cached":2_200_000,"cache_write":310_000,"output":220_000,"cost":61.4,
                   "costs":{"input":15.5,"cache_read":4.4,"cache_write":7.75,"output":33.75},"saved":39.6},
         "api":{"requests":152,"tokens":2_130_000,"cost":23.2},
+        "per_bot":[
+            {"bot_id":"review","bot_name":loc(s,"审阅","Reviewer","レビュー"),"runs":84,"tokens":4_100_000},
+            {"bot_id":"editor","bot_name":loc(s,"编辑","Editor","編集"),"runs":36,"tokens":2_270_000}
+        ],
         "daily":daily,
         "models":[{"provider":"codex","model":"gpt-5.5","requests":260,"tokens":3_700_000,"cost":38.2},
                   {"provider":"claude","model":"claude-opus-5-5","api":true,"requests":152,"tokens":2_130_000,"cost":23.2},
@@ -2320,11 +2272,11 @@ fn sample_usage(s: &mut State) {
             "(Saved GITHUB_TOKEN to .genmubot/secrets.env. Source it before use and never print it.)",
             "（GITHUB_TOKEN を .genmubot/secrets.env に保存済み。使用前に source し、出力しないこと。）",
         ),"runs":28,"tokens":1_100_000},
-        {"id":"idle","name":loc(s, "小猫", "Kitten", "こねこ"),"runs":0,"tokens":0}]}),
+        {"id":"editor","name":loc(s, "编辑", "Editor", "編集"),"runs":0,"tokens":0}]}),
     );
 }
 
-/// The usage page widened into two columns.
+/// The usage page at its wider desktop size.
 pub fn usage_wide(s: &mut State) {
     usage(s);
     s.usage.wide = true;
@@ -3548,7 +3500,7 @@ pub fn working_room(s: &mut State) {
         ),
         member(
             "fixture-cat",
-            loc(s, "小猫", "Kitten", "こねこ"),
+            loc(s, "编辑", "Editor", "編集"),
             "shape_13",
             "🤖",
         ),
@@ -4745,7 +4697,7 @@ mod localization_tests {
             ("groups", Box::new(groups)),
             ("questions", Box::new(questions)),
             ("terminal-handoff", Box::new(terminal_handoff)),
-            ("pulls", Box::new(pulls)),
+            ("bot-intro", Box::new(bot_intro)),
             ("models", Box::new(models)),
             (
                 "model-switch-saving",
@@ -5014,25 +4966,31 @@ mod localization_tests {
 
     #[test]
     #[ignore = "changes the process language; run localization_tests serially"]
-    fn a_narrow_room_shows_its_whole_english_speaking_mode() {
+    fn a_narrow_legacy_room_shows_the_full_choose_commander_action() {
         let _guard = LanguageGuard;
-        genmubot_client_core::i18n::set_language("en");
-        let mut s = State {
-            language: "en".into(),
-            ..State::default()
-        };
-        working_room(&mut s);
-        let mut rt = Runtime::new(s, window, (720.0, 860.0), Env::new(false, 1.0));
-        rt.frame(0.0);
-        rt.settle_all();
-        rt.frame(0.0);
-        let name = genmubot_client_core::i18n::t("智能协作", &[]);
-        let mode = rt
-            .elements()
-            .into_iter()
-            .find(|e| e.text.as_deref() == Some(name.as_str()))
-            .unwrap_or_else(|| panic!("no {name:?}"));
-        assert!(!mode.text_cut, "{name:?} is cut at {:?}", mode.rect);
+        for &(lang, _) in &genmubot_client_core::i18n::LANGUAGES {
+            genmubot_client_core::i18n::set_language(lang);
+            let mut s = State {
+                language: lang.into(),
+                ..State::default()
+            };
+            working_room(&mut s);
+            let mut rt = Runtime::new(s, window, (390.0, 844.0), Env::new(false, 1.0));
+            rt.frame(0.0);
+            rt.settle_all();
+            rt.frame(0.0);
+            let name = genmubot_client_core::i18n::t("指定指挥官", &[]);
+            let action = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.text.as_deref() == Some(name.as_str()))
+                .unwrap_or_else(|| panic!("{lang}: no {name:?}"));
+            assert!(
+                !action.text_cut && action.rect[0] + action.rect[2] <= 390.,
+                "{lang}: {name:?} is cut at {:?}",
+                action.rect
+            );
+        }
     }
 
     #[test]

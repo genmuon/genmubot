@@ -473,7 +473,9 @@ pub fn well_state(k: &Kit, field: El, state: Field) -> El {
     }
     let danger = danger(k);
     let field = if state.invalid {
-        field.fill(mix_srgb(well_fill(k), k.c.danger.bg, 0.36))
+        // A well is translucent. Mix the error tint over the opaque sheet
+        // so that premultiplied channels do not turn a light field charcoal.
+        field.fill(mix_srgb(sheet_base(k.dark), k.c.danger.bg, 0.36))
     } else {
         field.fill(well_fill(k))
     }
@@ -531,7 +533,8 @@ fn halo_layer(radius: f32) -> El {
 /// for keyboard focus. Rune draws one ring per element, so the halo is the ring of a
 /// pass-through child, which shows while its control has focus. `radius` is the control's corner.
 pub fn focus_ring(k: &Kit, e: El, radius: f32) -> El {
-    e.focus_ring(1.5, 0.0, k.c.border_focus)
+    e.radius(radius)
+        .focus_ring(1.5, 0.0, k.c.border_focus)
         .child(halo_layer(radius).focus_ring(3.5, 1.5, k.c.border_focus.alpha(0.14)))
 }
 
@@ -725,7 +728,14 @@ impl Toggle {
             .disabled(self.disabled)
             .gap(8.0)
             .center_y()
-            .focus_halo(k, radius::SM);
+            .focus_halo(
+                k,
+                if self.show_label {
+                    radius::MD
+                } else {
+                    radius::PILL
+                },
+            );
         if self.show_label {
             root = root.child(
                 rune::text(self.label)
@@ -830,6 +840,11 @@ impl Button {
     }
 
     pub fn build(self, k: &Kit) -> El {
+        self.build_with_corner(k, radius::PILL)
+    }
+
+    // Full-width option rows share the button behaviour, including keyboard focus.
+    pub(crate) fn build_with_corner(self, k: &Kit, corner: f32) -> El {
         use rune_kit::{ButtonVariant as V, ControlSize as Z};
         let ink = k.c.text_base;
         // flow.css: the last step that cannot be undone is one solid red in every theme.
@@ -895,9 +910,8 @@ impl Button {
             .px(px)
             .gap(if h < 30.0 { 4.0 } else { 6.0 })
             .center()
-            .radius(h / 2.0)
             .fill(fill)
-            .focus_halo(k, h / 2.0);
+            .focus_halo(k, corner);
         if !self.disabled
             && let Some(highlight) = highlight
         {
@@ -1883,8 +1897,7 @@ pub fn sheet(s: &crate::model::State, k: &Kit) -> Color {
 
 /// A solid surface: the sheet, so a panel keeps its colour, corner and depth without the lens.
 fn solid_face(e: El, s: &crate::model::State, k: &Kit) -> El {
-    e.radius(radius::LG)
-        .fill(sheet(s, k))
+    e.fill(sheet(s, k))
         .border(0.5, k.c.border_base)
         .box_shadow(rune::Shadow {
             y: 24.0,
@@ -1904,6 +1917,8 @@ fn solid_face(e: El, s: &crate::model::State, k: &Kit) -> El {
 pub fn surface(e: El, s: &crate::model::State, k: &Kit, id: u32) -> El {
     let kind = material(id);
     debug_assert!(kind.is_some(), "surface {id} has no material");
+    let round = corner(s, id);
+    let e = e.radius(round);
     let e = if id == 4 && s.composer.focused {
         e.box_shadow(rune::Shadow {
             spread: 1.0,
@@ -1915,8 +1930,7 @@ pub fn surface(e: El, s: &crate::model::State, k: &Kit, id: u32) -> El {
     };
     let (face, needs_rim) = match (s.glass_mode.as_str(), kind) {
         ("clay", _) => (
-            e.radius(corner(s, id))
-                .fill(Color::WHITE)
+            e.fill(Color::WHITE)
                 .shadow(10.0, 28.0, c("#45423f").alpha(0.07))
                 .shadow(2.0, 0.0, c("#45423f").alpha(0.06)),
             true,
@@ -1940,11 +1954,6 @@ pub fn surface(e: El, s: &crate::model::State, k: &Kit, id: u32) -> El {
     // Glass keeps its lens in its own border field and clay draws no border of its own, so they
     // need the overlay hairline; solid surfaces already draw a 0.5pt border in `solid_face`.
     if matches!(id, 9 | 10 | 12 | 16 | 17 | 128 | 129 | 132) || id >= MESSAGE_TOOLS {
-        let round = if id >= MESSAGE_TOOLS {
-            radius::PILL
-        } else {
-            corner(s, id)
-        };
         let face = face.box_shadow(rune::Shadow {
             y: 6.0,
             blur: 18.0,
@@ -1972,10 +1981,12 @@ pub fn surface(e: El, s: &crate::model::State, k: &Kit, id: u32) -> El {
 /// A surface's corner: a menu's or popover's stays 12 in clay too, so its 8-point rows, 4 in,
 /// run concentric with it.
 pub fn corner(s: &crate::model::State, id: u32) -> f32 {
-    if matches!(id, 10 | 12 | 16 | 17 | 128 | 129 | 132) {
-        radius::LG
-    } else {
-        glass_radius(s)
+    match id {
+        3 | 8 | 19 | MESSAGE_TOOLS.. => radius::PILL,
+        4 | 21 => radius::XL,
+        10 | 12 | 16 | 17 | 129 | 131 => radius::LG,
+        200 => radius::MD,
+        _ => glass_radius(s),
     }
 }
 
@@ -1988,8 +1999,7 @@ fn glass_face(
     bezel: f32,
 ) -> El {
     let tint = (s.glass_tint / 100.0).clamp(0.0, 1.0);
-    let mut glass = crate::liquid::slot(e.radius(crate::theme::radius::LG), id, weight, tint)
-        .effect_data([-1.0, bezel, 0.0, tint]);
+    let mut glass = crate::liquid::slot(e, id, weight, tint).effect_data([-1.0, bezel, 0.0, tint]);
     // The rail's rim and shadow follow the joined outline in the lens itself.
     if id == crate::liquid::BOOKMARK_RAIL {
         return glass;
@@ -2192,6 +2202,51 @@ mod tests {
             ..State::default()
         };
         assert_eq!(corner(&clay, 5), radius::XL);
+    }
+
+    #[test]
+    fn each_surface_paints_the_same_corners_as_its_clip_and_rim() {
+        for mode in ["flow", "solid", "clay"] {
+            let s = State {
+                glass_mode: mode.into(),
+                ..State::default()
+            };
+            let k = with_system(&s, false);
+            let panel = if mode == "clay" {
+                radius::XL
+            } else {
+                radius::LG
+            };
+            for (ids, expected) in [
+                (
+                    &[1, 2, 5, 7, 9, 11, 13, 15, 18, 64, 127, 128, 132, 199][..],
+                    panel,
+                ),
+                (&[10, 12, 16, 17, 131], radius::LG),
+                (&[4, 21], radius::XL),
+                (&[3, 8, 19, MESSAGE_TOOLS], radius::PILL),
+                (&[200], radius::MD),
+            ] {
+                for &id in ids {
+                    let face = surface(el(), &s, &k, id);
+                    assert_eq!(face.vis.radii(), [expected; 4], "{mode} surface {id}");
+                    assert_eq!(corner(&s, id), expected, "{mode} clip {id}");
+                    for rim in &face.children {
+                        assert_eq!(rim.vis.radii(), [expected; 4], "{mode} rim {id}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn controls_and_focus_halos_have_the_same_shape() {
+        let k = kit(false);
+        for r in [radius::XS, radius::SM, radius::MD, radius::PILL] {
+            let button = focus_ring(&k, el().hover(hover_fill(&k)), r);
+            assert_eq!(button.vis.radii(), [r; 4]);
+            assert_eq!(button.children[0].vis.radii(), [r; 4]);
+        }
     }
 
     /// The page has no light of its own: no wash until the owner chooses a colour, so the
@@ -2575,6 +2630,32 @@ mod tests {
                 .unwrap();
             assert!(contrast(thumb.border_color.unwrap_or(thumb.fill), track.fill) >= 3.);
             assert_eq!(thumb.border_color.is_some(), i < 2);
+        }
+    }
+
+    #[test]
+    fn invalid_field_ink_meets_contrast_on_both_sheets() {
+        for dark in [false, true] {
+            let mut rt = Runtime::new(
+                dark,
+                |dark, _| {
+                    well_state(
+                        &kit(*dark),
+                        col().key("field"),
+                        Field::new(false).invalid(true),
+                    )
+                },
+                (200., 32.),
+                Env::new(dark, 1.0),
+            );
+            rt.frame(0.);
+            let field = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("field"))
+                .unwrap();
+            let ratio = contrast(kit(dark).c.danger.fg, field.fill);
+            assert!(ratio >= 4.5, "dark={dark}, contrast={ratio}");
         }
     }
 

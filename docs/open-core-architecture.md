@@ -30,7 +30,7 @@ Everything an individual power user needs to self-host Genmubot with **no local 
 
 ## Privacy Defaults & Optional Official Relays
 
-- **Telemetry off by default**: In open-source builds, automatic crash reporting and anonymous usage stats are **disabled by default** (opt-in from *Settings → General*). Problem reports drafted by the built-in Cat assistant (`report_problem`) are never sent without explicit owner approval on the confirmation card.
+- **Telemetry off by default**: In open-source builds, automatic crash reporting and anonymous usage stats are **disabled by default** (opt-in from *Settings → General*). Ask Kitty drafts problem reports (`report_problem`) on demand. The owner must confirm each report before it is sent.
 - **Optional relays & self-hosted overrides**: OAuth client secrets cannot be embedded in open-source client binaries, so one-click GitHub OAuth and Telegram bot claiming default to optional official relays. You can point all three endpoints to your own relay servers via environment variables:
   - `GENMUBOT_GITHUB_RELAY` (default: `https://github.genmubot.com`)
   - `GENMUBOT_TELEGRAM_RELAY` (default: `https://telegram.genmubot.com`)

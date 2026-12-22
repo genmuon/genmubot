@@ -12,8 +12,8 @@ pub mod action_card;
 pub mod badge;
 pub mod bot_avatar;
 pub mod bot_details;
+pub mod bot_intro;
 pub mod bot_menu;
-pub mod bot_pulls;
 mod card_window;
 mod cat_actions;
 pub(crate) mod changes;
@@ -37,7 +37,7 @@ pub(crate) mod coordination;
 pub mod copy_field;
 pub(crate) mod diff;
 pub(crate) mod emoji_picker;
-mod field;
+pub(crate) mod field;
 pub mod icon_key;
 pub mod icons;
 pub mod island_dock;
@@ -1638,7 +1638,7 @@ pub fn select_field(
     )
 }
 
-fn select_trigger(
+pub(crate) fn select_trigger(
     k: &Kit,
     field: El,
     value: El,
@@ -1704,10 +1704,11 @@ pub fn select_menu(
     min_width: f32,
     choose: impl Fn(&mut State, usize, &mut rune::Tx) + Clone + 'static,
 ) -> [El; 2] {
+    const MAX_WIDTH: f32 = 368.0;
     let list = options
         .iter()
         .enumerate()
-        .fold(menu::Menu::new(368.0), |list, (i, option)| {
+        .fold(menu::Menu::new(MAX_WIDTH), |list, (i, option)| {
             let choose = choose.clone();
             list.item_tx(format!("option{i}"), option.clone(), move |s, tx| {
                 s.edits.remove(SELECT_OPEN);
@@ -1715,7 +1716,7 @@ pub fn select_menu(
             })
             .checked(current == Some(i))
         });
-    hung_menu(s, k, key, label, list, min_width)
+    hung_menu(s, k, key, label, list, min_width.min(MAX_WIDTH))
 }
 
 /// Whether the list hung under `{key}-trigger` is open: one is at a time.
@@ -1774,8 +1775,8 @@ pub(crate) fn hung_menu(
     .key(format!("{key}-content"))
     .role("menu")
     .label(label.to_owned())
-    // As wide as its trigger, at most Menu's cap: a long name is cut, not the window.
-    .w(w.max(min_width).min(368.0));
+    // Menu::size already caps long names. A wider field can still set its own minimum.
+    .w(w.max(min_width));
     [
         rune_kit::scrim(format!("{key}-scrim"), close),
         fit_select(surface, &anchor, h)
@@ -2552,11 +2553,6 @@ fn menu_layer(
             Some(panel.to_owned()),
             "批准方式",
         ),
-        "composer-speed" => (
-            panels::composer_speed_menu(s),
-            Some(panel.to_owned()),
-            "速度",
-        ),
         conversation::THREAD_MENU => (
             conversation::thread_menu(s, k, narrow)?,
             Some(
@@ -2578,16 +2574,6 @@ fn menu_layer(
             conversation::context_menu(s, k)?,
             Some(panel.to_owned()),
             "压缩上下文",
-        ),
-        conversation::ROOM_MODE_MENU => (
-            conversation::room_mode_menu(s)?,
-            Some(conversation::ROOM_MODE_PILL.to_owned()),
-            "发言模式",
-        ),
-        conversation::ROOM_SUMMARIZE_MENU => (
-            conversation::room_summarize_menu(s, k)?,
-            Some(conversation::ROOM_SUMMARIZE_BTN.to_owned()),
-            "总结沉淀",
         ),
         conversation::SEND_MENU => (
             conversation::send_menu(s),
@@ -2653,8 +2639,6 @@ fn menu_layer(
             bot_details::APPROVAL_MENU
                 | conversation::THREAD_MENU
                 | conversation::MORE_MENU
-                | conversation::ROOM_MODE_MENU
-                | conversation::ROOM_SUMMARIZE_MENU
                 | repositories::PICKER
         ) || anchor.is_none()
             || popout::menu_pane(s).is_some_and(|id| !island_dock::is_shown(s, id)));
@@ -2745,12 +2729,9 @@ fn menu_layer(
             || matches!(
                 panel,
                 "composer-model"
-                    | "composer-speed"
                     | bot_details::APPROVAL_MENU
                     | conversation::MORE_MENU
                     | conversation::CONTEXT_MENU
-                    | conversation::ROOM_MODE_MENU
-                    | conversation::ROOM_SUMMARIZE_MENU
             );
         let align = if end {
             rune::Align::End
@@ -2893,7 +2874,7 @@ pub(crate) fn clip_inside(content: El, corners: [f32; 4]) -> El {
 }
 
 fn open_panel(s: &mut State, panel: &str, path: Option<&str>) {
-    bot_pulls::dismiss(s);
+    bot_intro::dismiss(s);
     s.mail.cancel_assistant();
     s.edits.remove(sidebar::SIGN_OUT_CONFIRM);
     s.with_hooks(|h, s| {

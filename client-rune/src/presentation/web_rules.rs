@@ -410,6 +410,40 @@ fn only_emoji(text: &str) -> bool {
             .all(|ch| pictographic(ch) || matches!(ch as u32, 0x1f3fb..=0x1f3ff | 0x200d | 0xfe0f))
 }
 
+fn is_ask_user_name(name: &str) -> bool {
+    name == "ask_user" || name.ends_with("__ask_user")
+}
+
+fn asks_user_tool(entry: &Value) -> bool {
+    let Some(value) = output(entry) else {
+        return false;
+    };
+    if value["type"] == "assistant"
+        && !has_error(&value)
+        && let Some(message) = envelope(&value["message"])
+    {
+        return message.list("content").iter().any(|block| {
+            let Some(block) = envelope(block) else {
+                return false;
+            };
+            if block["type"] != "tool_use" {
+                return false;
+            }
+            let name = string(&block, "name");
+            is_ask_user_name(name)
+                || (name == "call_mcp_tool"
+                    && envelope(&block["input"])
+                        .is_some_and(|input| is_ask_user_name(string(&input, "ToolName"))))
+        });
+    }
+    matches!(
+        string(&value, "type"),
+        "item.started" | "item.updated" | "item.completed"
+    ) && envelope(&value["item"]).is_some_and(|item| {
+        item["type"] == "mcp_tool_call" && is_ask_user_name(string(&item, "tool"))
+    })
+}
+
 pub fn visible(
     presented: &[(Value, RunModel<'_>)],
     entries: &[Value],
@@ -420,6 +454,24 @@ pub fn visible(
         .filter(|entry| matches!(string(entry, "origin"), "quiet" | "room"))
         .map(|entry| string(entry, "task_id"))
         .collect::<HashSet<_>>();
+    // Anchor post-question suppression on the actual `ask_user` tool call in the output stream
+    // when present. Out-of-band `connector_action` DB events are written synchronously during MCP
+    // execution and can receive lower event IDs than pre-tool assistant text/cards once streaming
+    // deltas are dropped after turn completion.
+    let mut entry_pos = HashMap::<(&str, String), usize>::new();
+    let mut tool_ask_pos = HashMap::<&str, usize>::new();
+    for (pos, entry) in entries.iter().enumerate() {
+        let task = string(entry, "task_id");
+        if task.is_empty() {
+            continue;
+        }
+        entry_pos
+            .entry((task, entry["id"].to_string()))
+            .or_insert(pos);
+        if asks_user_tool(entry) {
+            tool_ask_pos.entry(task).or_insert(pos);
+        }
+    }
     let mut asked = HashSet::new();
     presented
         .iter()
@@ -427,7 +479,9 @@ pub fn visible(
         .filter_map(|(index, (entry, _))| {
             let task = string(entry, "task_id");
             if action_id(entry).is_some() {
-                if entry["event"]["data"]["connector"] == "question" {
+                if entry["event"]["data"]["connector"] == "question"
+                    && !tool_ask_pos.contains_key(task)
+                {
                     asked.insert(task.to_owned());
                 }
                 return Some(index);
@@ -458,10 +512,17 @@ pub fn visible(
             if entry["origin"] == "room" && only_emoji(said) {
                 return None;
             }
+            let after_ask = if let Some(&cutoff) = tool_ask_pos.get(task) {
+                entry_pos
+                    .get(&(task, entry["id"].to_string()))
+                    .is_some_and(|&pos| pos > cutoff)
+            } else {
+                asked.contains(task)
+            };
             (user
                 || matches!(kind(entry), "bot_file" | "runner_notice" | "file_changes")
                 || compaction(entry)
-                || (text.is_some() && !asked.contains(task)))
+                || (text.is_some() && (!after_ask || said.contains("```genmubot-card"))))
             .then_some(index)
         })
         .collect()

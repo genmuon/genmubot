@@ -488,7 +488,6 @@ struct Scope<'a> {
     bot: Option<&'a str>,
     task: Option<&'a str>,
     thread: Option<&'a str>,
-    unspecial: bool,
 }
 
 /// The `chat_search` tool: what the owner said before with any of their Bots, in any tab or
@@ -517,7 +516,6 @@ pub fn recall(
         bot: alone.then_some(bot),
         task: Some(task),
         thread: thread.as_deref(),
-        unspecial: true,
     };
     let hits = scan(c, q, &scope, &RECALLED).map_err(failed)?;
     let hits: Vec<Value> = hits
@@ -534,10 +532,8 @@ pub fn recall(
 }
 
 fn collect_hits(
-    c: &Connection,
     mut rows: rusqlite::Rows<'_>,
     q: &str,
-    scope: &Scope,
     window: &Window,
     hits: &mut Vec<Value>,
     seen: &mut HashSet<i64>,
@@ -551,9 +547,6 @@ fn collect_hits(
             continue;
         }
         let bot: String = r.get(1)?;
-        if scope.unspecial && scope.bot != Some(&bot) && crate::special::is(c, &bot)? {
-            continue;
-        }
         let event: Option<String> = r.get(5)?;
         let text = match (&event, r.get::<_, Option<String>>(6)?) {
             (Some(kind), Some(data)) if kind == "output" => spoken(&data),
@@ -590,11 +583,14 @@ fn scan_with_sync(
 ) -> rusqlite::Result<Vec<Value>> {
     let content = "COALESCE(json_extract(bm.payload,'$.display_content'),ce.content)";
     let thread = crate::bot_workbench::thread_sql("ce.task_id");
-    // A nullable OR would scan every bot on the LIKE path instead of seeking bot_chat_cursor.
-    let bot_filter = if scope.bot.is_some() {
-        "AND ce.bot_id=?3"
+    // Keep scoped reads (including Help's own history) on bot_chat_cursor. In global
+    // searches exclude Help once in SQL, before either search path fills its page.
+    let excluded;
+    let (bot_filter, target) = if let Some(bot) = scope.bot {
+        ("AND ce.bot_id=?3", Some(bot))
     } else {
-        ""
+        excluded = crate::cat::id(c)?;
+        ("AND ce.bot_id IS NOT ?3", excluded.as_deref())
     };
     let mut hits = Vec::new();
     let mut seen = HashSet::new();
@@ -646,12 +642,12 @@ fn scan_with_sync(
         let rows = query.query(rusqlite::params![
             term,
             output,
-            scope.bot,
+            target,
             scope.task,
             scope.thread,
             crate::rooms::PROVIDER,
         ])?;
-        collect_hits(c, rows, q, scope, window, hits, &mut seen)
+        collect_hits(rows, q, window, hits, &mut seen)
     };
     if let Some(expr) = fts_ready.then(|| fts_query(q)).flatten() {
         search(Some(expr), &mut hits)?;
@@ -1260,6 +1256,30 @@ mod tests {
         assert_eq!(hits[2]["from"], "user");
         assert_eq!(hits[1]["from"], "bot");
         assert!(hits.iter().all(|h| h["bot_id"] == "b"));
+    }
+
+    #[test]
+    fn global_search_skips_help_without_losing_its_history() {
+        let c = fixture();
+        crate::settings::set(&c, "cat_bot", "b").unwrap();
+        assert!(sync_index_step(&c, SYNC_BATCH_SIZE).unwrap());
+        let help = Scope {
+            bot: Some("b"),
+            ..Scope::default()
+        };
+        for indexed in [false, true] {
+            assert!(
+                scan_with_sync(&c, "天气", &Scope::default(), &LISTED, indexed)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(
+                scan_with_sync(&c, "天气", &help, &LISTED, indexed)
+                    .unwrap()
+                    .len(),
+                3
+            );
+        }
     }
 
     #[test]

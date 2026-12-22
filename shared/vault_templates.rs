@@ -12,10 +12,11 @@ pub enum Template {
     Database,
     Apple,
     Service,
+    Custom,
 }
 
 impl Template {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Imap,
         Self::Pop3,
         Self::Smtp,
@@ -26,6 +27,7 @@ impl Template {
         Self::Database,
         Self::Apple,
         Self::Service,
+        Self::Custom,
     ];
 
     pub fn read(id: &str) -> Option<Self> {
@@ -44,6 +46,7 @@ impl Template {
             Self::Database => "database",
             Self::Apple => "apple",
             Self::Service => "service",
+            Self::Custom => "custom",
         }
     }
 
@@ -89,6 +92,7 @@ impl Template {
                 ("private_key", ".p8"),
             ],
             Self::Service => &[("service_account_token", "服务账号令牌")],
+            Self::Custom => &[],
         }
     }
 
@@ -130,6 +134,37 @@ impl Template {
                     | "service_account_token"
             )
     }
+}
+
+pub const MAX_EXTRA_FIELDS: usize = 16;
+
+pub fn valid_field_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name.trim() == name
+        && name
+            .chars()
+            .all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | ' '))
+        && ![
+            "_genmubot",
+            "protocol",
+            "private_key",
+            "__proto__",
+            "constructor",
+            "prototype",
+        ]
+        .iter()
+        .any(|reserved| name.eq_ignore_ascii_case(reserved))
+}
+
+pub fn valid_field_names(names: &[String]) -> bool {
+    (1..=MAX_EXTRA_FIELDS).contains(&names.len())
+        && names.iter().enumerate().all(|(index, name)| {
+            valid_field_name(name)
+                && !names[..index]
+                    .iter()
+                    .any(|other| other.eq_ignore_ascii_case(name))
+        })
 }
 
 pub fn valid(key: &str, value: &str) -> bool {

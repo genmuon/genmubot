@@ -248,9 +248,6 @@ pub(super) fn general(s: &State, k: &Kit) -> El {
             false,
             |s| {
                 s.developer = !s.developer;
-                if !s.developer {
-                    crate::view::bot_pulls::dismiss(s);
-                }
             },
         ),
         k,
@@ -501,7 +498,7 @@ pub(super) fn avatars(s: &State, k: &Kit) -> El {
         .py(3.0)
         .gap(12.0)
         .center_y()
-        .child(crate::art::owner_avatar(s, k, 24.0).radius(crate::theme::radius::SM))
+        .child(crate::art::owner_avatar(s, k, 24.0))
         .child(label("我的头像", k).grow(1.0))
         .child(avatar_actions);
     group(k)

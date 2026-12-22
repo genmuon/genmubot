@@ -26,6 +26,7 @@ pub(super) struct Peek {
     icon: bool,
     card: bool,
     rows: usize,
+    corner: f32,
 }
 
 impl Drop for Peek {
@@ -116,10 +117,11 @@ pub(super) fn bind(face: El, id: &str) -> El {
             };
             static NEXT: AtomicU64 = AtomicU64::new(1);
             let key = format!("edge-peek-{}", NEXT.fetch_add(1, Ordering::Relaxed));
+            let corner = theme::glass_radius(s);
             let options = popout::frameless()
                 .always_on_top(true)
                 .resizable(false)
-                .macos(|m| m.corner_radius(radius::LG));
+                .macos(|m| m.corner_radius(corner).corner_curve_circular());
             let spec = popout::shared_window(key, tr("速览"), f.logical_content_size(), view)
                 .window_placement(f)
                 .options(options)
@@ -133,6 +135,7 @@ pub(super) fn bind(face: El, id: &str) -> El {
                 icon: true,
                 card: false,
                 rows: 0,
+                corner,
             });
             tx.wake_after(PREVIEW_DWELL);
         })
@@ -147,7 +150,9 @@ pub(super) fn poll_at(s: &mut State, tx: &mut Tx, now: Instant) -> bool {
         return false;
     };
 
-    if !windows::allowed(s, &p.id)
+    // The native mask is fixed when the transient window opens.
+    if p.corner != theme::glass_radius(s)
+        || !windows::allowed(s, &p.id)
         || windows::snapped(s, &p.id).is_none()
         || p.handle.is_closed()
         || p.leave.is_some_and(|at| at <= now)
@@ -170,7 +175,8 @@ pub(super) fn poll_at(s: &mut State, tx: &mut Tx, now: Instant) -> bool {
         return false;
     }
     let (cap, row_h, f) = metrics(s);
-    let Some(f) = frame(s, &id, ((264. * f).ceil(), cap + row_h * n as f32 + 6.)) else {
+    let height = cap + row_h * n as f32 + glance::row_inset(s);
+    let Some(f) = frame(s, &id, ((264. * f).ceil(), height)) else {
         dismiss(s);
         return true;
     };
@@ -241,6 +247,7 @@ fn card(s: &State, k: &Kit, id: &str, expanded: bool) -> El {
     };
     let pane_id = id.to_owned();
     let header_label = entry.name.clone();
+    let corner = theme::glass_radius(s);
     let header = theme::focus_ring(
         k,
         row()
@@ -269,24 +276,23 @@ fn card(s: &State, k: &Kit, id: &str, expanded: bool) -> El {
                     tx.animated();
                 }
             }),
-        radius::MD,
+        corner,
     );
-    let mut body = col()
-        .grow(1.)
-        .min_w(0.)
-        .clip_rounded(radius::LG)
-        .child(header);
+    let mut body = col().grow(1.).min_w(0.).child(header);
     if expanded {
         let mut rows = glance::edge_rows(s, id);
         if rows.is_empty() {
             rows.push(glance::EdgeRow::open_pane(tr("打开")));
         }
+        let inset = glance::row_inset(s);
+        // Let the hover fill move with the corners while the text stays under the caption.
+        let pad = 12. - inset;
         let mut list = col()
             .key("edge-preview-rows")
             .w_full()
             .min_w(0.)
-            .px(8.)
-            .pb(6.);
+            .px(inset)
+            .pb(inset);
         for (index, item) in rows.into_iter().enumerate() {
             let item = Rc::new(item);
             let target = item.clone();
@@ -301,7 +307,7 @@ fn card(s: &State, k: &Kit, id: &str, expanded: bool) -> El {
                     .h(row_h)
                     .w_full()
                     .min_w(0.)
-                    .child(el().px(4.).child(theme::hairline(k)))
+                    .child(el().px(pad).child(theme::hairline(k)))
                     .child(theme::focus_ring(
                         k,
                         row()
@@ -311,8 +317,7 @@ fn card(s: &State, k: &Kit, id: &str, expanded: bool) -> El {
                             .focusable(true)
                             .grow(1.)
                             .min_w(0.)
-                            .px(4.)
-                            .radius(radius::MD)
+                            .px(pad)
                             .center_y()
                             .gap(6.)
                             .hover(theme::hover_fill(k))
@@ -350,7 +355,7 @@ fn card(s: &State, k: &Kit, id: &str, expanded: bool) -> El {
 
         body = body.child(list);
     }
-    theme::compact_surface(body.w_full().h_full(), s, k, radius::LG)
+    theme::compact_surface(body.w_full().h_full(), s, k, corner)
         .key("edge-preview")
         .w_full()
         .h_full()

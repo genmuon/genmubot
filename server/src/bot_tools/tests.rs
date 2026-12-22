@@ -642,6 +642,7 @@ async fn a_read_only_bot_can_ask_and_a_bad_question_is_refused() {
         json!({"questions":[{"question":" "}]}),
         json!({"questions":[{"question":"密钥","secret":"weather key"}]}),
         json!({"questions":[{"question":"密钥","secret":"KEY"}, {"question":"还有"}]}),
+        json!({"questions":[{"question":"ID","secret":"OPEN_KEY"}, {"question":"Key","secret":"open_key"}]}),
     ] {
         assert!(tools("ask_user".into(), bad).await.is_err());
     }
@@ -650,7 +651,77 @@ async fn a_read_only_bot_can_ask_and_a_bad_question_is_refused() {
     let after = approvals::in_thread(&a, &a.db.lock().unwrap(), "b", "").unwrap();
     assert_eq!(result.unwrap()["status"], "asked");
     assert_eq!(after[0]["request"]["body"]["questions"][0], key);
+
+    let open_id = json!({"question":"Enter the account ID","options":[],"multiple":false,"secret":"EXAMPLE_OPEN_ID"});
+    let open_key = json!({"question":"Enter the API key","options":[],"multiple":false,"secret":"EXAMPLE_OPEN_KEY"});
+    let multi = tools(
+        "ask_user".into(),
+        json!({ "questions": [open_id.clone(), open_key.clone()] }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(multi["status"], "asked");
+    let latest = approvals::in_thread(&a, &a.db.lock().unwrap(), "b", "").unwrap();
+    assert_eq!(
+        latest
+            .iter()
+            .find(|row| row["id"] == multi["action_id"])
+            .unwrap()["request"]["body"]["questions"],
+        json!([open_id, open_key])
+    );
 }
+
+#[tokio::test]
+async fn ask_user_preserves_only_ordered_credential_field_names_in_one_card() {
+    let (a, tools) = fixture(Access::ReadOnly, None);
+    let question = json!({
+        "question":"接入所需凭据", "secret":"SERVICE", "options":[], "multiple":false,
+        "secret_fields":["openId", "appKey", "base_url", "productCode"]
+    });
+    let ask = |args| tools("ask_user".into(), args);
+    let asked = ask(json!({"questions":[question]})).await.unwrap();
+    assert_eq!(asked["status"], "asked");
+
+    let too_many = (0..17).map(|i| format!("field{i}")).collect::<Vec<_>>();
+    for names in [
+        json!([]),
+        json!(too_many),
+        json!(["appKey", "APPKEY"]),
+        json!(["appKey=fixture-value"]),
+        json!([{"name":"appKey", "value":"fixture-value"}]),
+        json!("fixture-value"),
+    ] {
+        let mut invalid = question.clone();
+        invalid["secret_fields"] = names;
+        let error = ask(json!({"questions":[invalid]})).await.unwrap_err();
+        assert!(!error.contains("fixture-value"));
+    }
+    for (field, value) in [
+        ("secret", Value::Null),
+        ("options", json!(["option"])),
+        ("multiple", json!(true)),
+        ("command", json!("pwd")),
+        ("values", json!({"appKey":"fixture-value"})),
+    ] {
+        let mut invalid = question.clone();
+        invalid[field] = value;
+        assert!(ask(json!({"questions":[invalid]})).await.is_err());
+    }
+    assert!(ask(json!({"questions":[question, {"question":"其他"}]}))
+        .await
+        .is_err());
+    assert!(
+        ask(json!({"questions":[question],"values":{"appKey":"fixture-value"}}))
+            .await
+            .is_err()
+    );
+    let cards = approvals::in_thread(&a, &a.db.lock().unwrap(), "b", "").unwrap();
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0]["id"], asked["action_id"]);
+    assert_eq!(cards[0]["status"], "pending");
+    assert_eq!(cards[0]["request"]["body"]["questions"], json!([question]));
+}
+
 #[tokio::test]
 async fn ask_user_terminal_command_validates_and_normalizes() {
     let (a, tools) = fixture(Access::Full, None);
@@ -815,10 +886,15 @@ fn every_tool_declares_an_input_schema() {
             .as_array()
             .unwrap()
             .len(),
-        33
+        32
     );
     let tools = definitions(true, true, false, true);
-    assert_eq!(tools.as_array().unwrap().len(), 48);
+    assert_eq!(tools.as_array().unwrap().len(), 47);
+    assert!(tools
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|t| t["name"] != "room_invite"));
     let ask = tools
         .as_array()
         .unwrap()
@@ -858,6 +934,15 @@ fn tool_texts_never_confirm_twice_or_invite_frequent_checks() {
         assert!(ask.contains("没有批准卡片"), "{ask}");
         assert!(ask.contains("不要先用它再问一遍"), "{ask}");
         assert!(!ask.contains("要发送、发布、删除或付款之前"), "{ask}");
+        assert_eq!(
+            text(
+                tools,
+                "ask_user",
+                "/inputSchema/properties/questions/items/properties/secret_fields/items/type"
+            )
+            .as_deref(),
+            Some("string")
+        );
         let quiet = text(tools, "routine_create", QUIET);
         assert_eq!(quiet.is_some(), *routines);
         let quiet = quiet.unwrap_or_default();

@@ -155,23 +155,10 @@ impl ModelMenuState {
 /// The chip the open model menu hangs from, named by the chip's own key: a lone Bot's chip stays
 /// one element across Bots and reports where it is drawn only when that moves.
 pub(in crate::view) fn model_anchor(s: &State) -> Option<String> {
-    let id = s.model_menu.target.as_ref()?;
-    let multi_member = s
-        .bots
-        .iter()
-        .find(|bot| bot["id"].as_str() == s.selected.as_deref())
-        .is_some_and(|bot| {
-            bot["members"].is_array() && bot["room_mode"] != crate::view::room::COMMANDER
-        });
-    Some(chip_key(id, multi_member))
-}
-
-fn chip_key(id: &str, room: bool) -> String {
-    if room {
-        format!("composer-model-{id}")
-    } else {
-        "composer-model".into()
-    }
+    s.model_menu
+        .target
+        .as_ref()
+        .map(|_| "composer-model".to_owned())
 }
 
 #[derive(Hash, PartialEq, Eq)]
@@ -425,27 +412,14 @@ fn open_bot(s: &State) -> Option<&Value> {
 
 pub(in crate::view) fn model_target(s: &State, target: Option<&str>) -> Option<Value> {
     let selected = open_bot(s).filter(|bot| !crate::model::chat_only(bot))?;
-    if selected["room_mode"] == crate::view::room::COMMANDER {
-        let lead =
-            crate::view::room::commander(s, selected).filter(|b| !crate::model::chat_only(b))?;
-        return target
-            .is_none_or(|id| lead["id"] == id)
-            .then(|| with_tab_model(s, lead));
-    }
-    if let Some(members) = selected["members"].as_array() {
-        let target = target?;
-        if !members.iter().any(|id| id == target) {
-            return None;
-        }
-        s.bots
-            .iter()
-            .find(|bot| bot["id"] == target && !crate::model::chat_only(bot))
-            .map(|bot| with_tab_model(s, bot))
-    } else if target.is_none_or(|id| selected["id"] == id) {
-        Some(with_tab_model(s, selected))
+    let bot = if selected["members"].is_array() {
+        crate::view::room::commander(s, selected).filter(|lead| !crate::model::chat_only(lead))?
     } else {
-        None
-    }
+        selected
+    };
+    target
+        .is_none_or(|id| bot["id"] == id)
+        .then(|| with_tab_model(s, bot))
 }
 
 /// A tab other than the main conversation, in a bot's own chat, runs on the model it picked.
@@ -541,155 +515,117 @@ pub(in crate::view) fn model_chips(s: &State, k: &Kit, narrow: bool) -> El {
             .child(super::providers::brands::mark(source, k))
             .child(note(caption, k).key("team-model-read-only").truncate());
     }
-    let commander = crate::view::room::commander(s, selected);
-    let members = selected["members"]
-        .as_array()
-        .filter(|_| selected["room_mode"] != crate::view::room::COMMANDER);
-    let bots = if let Some(lead) = commander {
-        if crate::model::chat_only(lead) {
-            Vec::new()
-        } else {
-            vec![with_tab_model(s, lead)]
-        }
-    } else if let Some(members) = members {
-        members
-            .iter()
-            .filter_map(|member| s.bots.iter().find(|bot| &bot["id"] == member))
-            .filter(|bot| !crate::model::chat_only(bot))
-            .map(|bot| with_tab_model(s, bot))
-            .collect()
-    } else if selected["room_mode"] == crate::view::room::COMMANDER {
-        Vec::new()
-    } else {
-        vec![with_tab_model(s, selected)]
+    let Some(target) = model_target(s, None) else {
+        return el();
     };
-    let mut chips = row()
+    let bot = &target;
+    let Some(id) = bot["id"].as_str() else {
+        return el();
+    };
+    let chips = row()
         .key("composer-models")
         .gap(2.0)
         .center_y()
         .flex_wrap()
         .min_w(0.0);
-    // A phone's box is narrow, and so is a line shared by a room: only whose model, in icons;
-    // the name is in the chip's menu.
-    let icons_only = members.is_some_and(|members| narrow || members.len() > 2);
-    for bot in &bots {
-        let Some(id) = bot["id"].as_str() else {
-            continue;
-        };
-        let provider = bot["provider"].as_str().unwrap_or("codex");
-        let source = bot["vendor"].as_str().unwrap_or(provider);
-        let data = s.catalogue(Some(id));
-        let groups = catalogue(s, bot, data);
-        let current = models::current(bot, &groups);
-        let name = current["name"].as_str().unwrap_or("");
-        let direct_api_vendor = bot["vendor"].as_str().is_some_and(|v| !v.is_empty())
-            && models::direct_api_engine(provider);
-        let missing = !direct_api_vendor
-            && data["providers"].as_array().is_some_and(|providers| {
-                providers
-                    .iter()
-                    .any(|cli| cli["id"] == provider && cli["installed"] == false)
-            });
-        let company = &bot["shown_company_model"];
-        let source_unavailable = company["available"] == false
-            || s.node_model_unavailable(id)
-            || missing_gemini_source(bot, data)
-            || missing_node_model(bot, data, &groups);
-        let unavailable = source_unavailable || current["unavailable"] == true;
-        let mut caption = if data["isolated_primary"] == true && s.node_model_unavailable(id) {
-            let name = if name.is_empty() || name == tr("默认") {
-                tr("默认模型")
-            } else {
-                name.to_owned()
-            };
-            genmubot_client_core::i18n::t("{0}（不可用）", &[&name])
-        } else if source_unavailable {
-            tr("模型已不可用")
-        } else if missing {
-            tr("未安装")
-        } else if current["unavailable"] == true {
-            genmubot_client_core::i18n::t("{0}（不可用）", &[name])
-        } else if name == tr("默认") || name.is_empty() {
+    let provider = bot["provider"].as_str().unwrap_or("codex");
+    let source = bot["vendor"].as_str().unwrap_or(provider);
+    let data = s.catalogue(Some(id));
+    let groups = catalogue(s, bot, data);
+    let current = models::current(bot, &groups);
+    let name = current["name"].as_str().unwrap_or("");
+    let direct_api_vendor = bot["vendor"].as_str().is_some_and(|v| !v.is_empty())
+        && models::direct_api_engine(provider);
+    let missing = !direct_api_vendor
+        && data["providers"].as_array().is_some_and(|providers| {
+            providers
+                .iter()
+                .any(|cli| cli["id"] == provider && cli["installed"] == false)
+        });
+    let company = &bot["shown_company_model"];
+    let source_unavailable = company["available"] == false
+        || s.node_model_unavailable(id)
+        || missing_gemini_source(bot, data)
+        || missing_node_model(bot, data, &groups);
+    let unavailable = source_unavailable || current["unavailable"] == true;
+    let mut caption = if data["isolated_primary"] == true && s.node_model_unavailable(id) {
+        let name = if name.is_empty() || name == tr("默认") {
             tr("默认模型")
         } else {
             name.to_owned()
         };
-        let (explicit, default) = effort::selection(s, bot, &current);
-        if !missing
-            && !unavailable
-            && let Some(effort) = explicit.or(default)
-        {
-            caption.push_str(" · ");
-            caption.push_str(&effort_name(Some(effort)));
-        }
-        let open = s.panel.as_deref() == Some("composer-model")
-            && s.model_menu.target.as_deref() == Some(id);
-        let mut chip = row()
-            .key(chip_key(id, members.is_some()))
-            .role("button")
-            .label(if members.is_some() {
-                genmubot_client_core::i18n::t(
-                    "{0} 的模型和思考强度",
-                    &[bot["name"].as_str().unwrap_or("Bot")],
-                )
-            } else {
-                tr("模型和思考强度")
-            })
-            .expanded(open)
-            .fill(if open {
-                k.c.text_base.alpha(0.07)
-            } else {
-                Color::TRANSPARENT
-            })
-            .focusable(true)
-            .focus_halo(k, crate::theme::radius::PILL)
-            // The model chip: a 34px pill, 10px sides, 12/600 ink-2, 16px glyphs.
-            .h(MODEL_CHIP)
-            .px(10.0)
-            .gap(4.0)
-            .radius(crate::theme::radius::PILL)
-            .center_y()
-            .hover(crate::theme::hover_fill(k));
-        if members.is_some() {
-            chip = chip.child(crate::art::avatar(s, bot, 16.0, k.dark));
-        }
-        chip = chip.child(super::providers::brands::mark(source, k));
-        // Clay: a ghost key takes the clay ink.
-        let ink = if crate::theme::is_clay(k) {
-            k.c.text_accent
-        } else {
-            k.c.text_weak
-        };
-        if !icons_only {
-            chip = chip.child(
-                text(caption)
-                    .font(crate::theme::font(k, 12.0, 600.0))
-                    .color(ink)
-                    .truncate()
-                    .min_w(0.0)
-                    .shrink(),
-            );
-            if !narrow {
-                chip = chip.child(crate::view::menu_chevron(open, 16.0).color(ink));
-            }
-            chip = chip
-                .min_w(0.0)
-                .shrink()
-                .max_w(if narrow { 160.0 } else { 280.0 });
-        }
-        // The model menu hangs from the chip that opened it.
-        let anchor = chip_key(id, members.is_some());
-        s.motion.mark_mounted_anchor(&anchor);
-        chip = chip.on_drawn_layout_tx(move |s: &mut State, rect, tx| {
-            s.motion.record_anchor(&anchor, rect);
-            tx.live_only();
-        });
-        let id = id.to_owned();
-        chips = chips.child(chip.on_press(move |s: &mut State| {
-            open_model_picker(s, &id);
-        }));
+        genmubot_client_core::i18n::t("{0}（不可用）", &[&name])
+    } else if source_unavailable {
+        tr("模型已不可用")
+    } else if missing {
+        tr("未安装")
+    } else if current["unavailable"] == true {
+        genmubot_client_core::i18n::t("{0}（不可用）", &[name])
+    } else if name == tr("默认") || name.is_empty() {
+        tr("默认模型")
+    } else {
+        name.to_owned()
+    };
+    let (explicit, default) = effort::selection(s, bot, &current);
+    if !missing
+        && !unavailable
+        && let Some(effort) = explicit.or(default)
+    {
+        caption.push_str(" · ");
+        caption.push_str(&effort_name(Some(effort)));
     }
-    chips
+    let open =
+        s.panel.as_deref() == Some("composer-model") && s.model_menu.target.as_deref() == Some(id);
+    let mut chip = row()
+        .key("composer-model")
+        .role("button")
+        .label(tr("模型和思考强度"))
+        .expanded(open)
+        .fill(if open {
+            k.c.text_base.alpha(0.07)
+        } else {
+            Color::TRANSPARENT
+        })
+        .focusable(true)
+        .focus_halo(k, crate::theme::radius::PILL)
+        // The model chip: a 34px pill, 10px sides, 12/600 ink-2, 16px glyphs.
+        .h(MODEL_CHIP)
+        .px(10.0)
+        .gap(4.0)
+        .radius(crate::theme::radius::PILL)
+        .center_y()
+        .hover(crate::theme::hover_fill(k));
+    chip = chip.child(super::providers::brands::mark(source, k));
+    // Clay: a ghost key takes the clay ink.
+    let ink = if crate::theme::is_clay(k) {
+        k.c.text_accent
+    } else {
+        k.c.text_weak
+    };
+    chip = chip.child(
+        text(caption)
+            .font(crate::theme::font(k, 12.0, 600.0))
+            .color(ink)
+            .truncate()
+            .min_w(0.0)
+            .shrink(),
+    );
+    if !narrow {
+        chip = chip.child(crate::view::menu_chevron(open, 16.0).color(ink));
+    }
+    chip = chip
+        .min_w(0.0)
+        .shrink()
+        .max_w(if narrow { 160.0 } else { 280.0 });
+    s.motion.mark_mounted_anchor("composer-model");
+    chip = chip.on_drawn_layout_tx(move |s: &mut State, rect, tx| {
+        s.motion.record_anchor("composer-model", rect);
+        tx.live_only();
+    });
+    let id = id.to_owned();
+    chips.child(chip.on_press(move |s: &mut State| {
+        open_model_picker(s, &id);
+    }))
 }
 
 pub(in crate::view) fn open_model_picker(s: &mut State, id: &str) {
@@ -769,10 +705,6 @@ fn model_action(s: &State, bot: &Value, body: &Value) -> Action {
     }
 }
 
-fn room_member_ids(bot: &Value) -> impl Iterator<Item = &str> {
-    bot.list("members").iter().filter_map(Value::as_str)
-}
-
 pub(crate) fn chat_model_node_changed(s: &mut State, bot: &str) {
     s.invalidate_dev_context(bot);
     if s.selected.as_deref() == Some(bot) {
@@ -819,24 +751,14 @@ pub(crate) fn composer_catalogue_paths(s: &State) -> Vec<String> {
     let Some(bot) = open_bot(s) else {
         return Vec::new();
     };
-    if bot["room_mode"] == crate::view::room::COMMANDER {
+    if bot["members"].is_array() {
         return crate::view::room::commander(s, bot)
             .filter(|lead| !crate::model::chat_only(lead))
             .and_then(|lead| lead["id"].as_str())
             .map(|id| vec![s.providers_path(Some(id))])
             .unwrap_or_default();
     }
-    if !bot["members"].is_array() {
-        return vec![s.providers_path(bot["id"].as_str())];
-    }
-    room_member_ids(bot)
-        .filter(|id| {
-            s.bots
-                .iter()
-                .any(|member| member["id"] == *id && !crate::model::chat_only(member))
-        })
-        .map(|id| s.providers_path(Some(id)))
-        .collect()
+    vec![s.providers_path(bot["id"].as_str())]
 }
 
 /// A single step in the cycle, including where it will be saved.
@@ -906,22 +828,15 @@ fn cycle_speed(s: &mut State, id: &str) {
 
 pub(in crate::view) fn composer_speed(s: &State, k: &Kit, key: f32) -> Option<El> {
     let bot = open_bot(s)?;
-    let single_id = if bot["room_mode"] == crate::view::room::COMMANDER {
-        Some(crate::view::room::commander(s, bot)?["id"].as_str()?)
-    } else if !bot["members"].is_array() {
-        Some(bot["id"].as_str()?)
+    let target = if bot["members"].is_array() {
+        crate::view::room::commander(s, bot)?
     } else {
-        None
+        bot
     };
-    let room = single_id.is_none();
-    let step = single_id.and_then(|id| speed_step(s, id));
-    let has_speeds = if room {
-        room_member_ids(bot).any(|id| speed_step(s, id).is_some())
-    } else {
-        step.is_some()
-    };
-    let enabled =
-        s.ready && has_speeds && single_id.is_none_or(|id| s.model_change_status(id).is_none());
+    let id = target["id"].as_str()?;
+    let step = speed_step(s, id);
+    let has_speeds = step.is_some();
+    let enabled = s.ready && has_speeds && s.model_change_status(id).is_none();
     let index = step.as_ref().map_or(0, |(index, ..)| *index);
     let shown = step.map_or_else(
         || tr("速度"),
@@ -934,7 +849,6 @@ pub(in crate::view) fn composer_speed(s: &State, k: &Kit, key: f32) -> Option<El
     } else {
         shown.clone()
     };
-    let open = s.panel.as_deref() == Some("composer-speed");
     let ink = if !enabled {
         k.c.text_faint
     } else if index > 0 {
@@ -970,66 +884,13 @@ pub(in crate::view) fn composer_speed(s: &State, k: &Kit, key: f32) -> Option<El
         .size(key, key)
         .center()
         .radius(crate::theme::radius::PILL)
-        .fill(if open {
-            k.c.text_base.alpha(0.07)
-        } else {
-            Color::TRANSPARENT
-        })
+        .fill(Color::TRANSPARENT)
         .hover(crate::theme::hover_fill(k))
         .press(k.c.pressed)
-        .focus_halo(k, crate::theme::radius::MD)
+        .focus_halo(k, crate::theme::radius::PILL)
         .child(bolts);
-    if room {
-        s.motion.mark_mounted_anchor("composer-speed");
-        Some(
-            button
-                .expanded(open)
-                .on_drawn_layout_tx(|s: &mut State, rect, tx| {
-                    s.motion.record_anchor("composer-speed", rect);
-                    tx.live_only();
-                })
-                .on_press(|s: &mut State| {
-                    if s.panel.as_deref() == Some("composer-speed") {
-                        super::close(s);
-                    } else {
-                        super::super::open_panel(s, "composer-speed", None);
-                    }
-                }),
-        )
-    } else {
-        let id = single_id.unwrap_or_default().to_owned();
-        Some(button.on_press(move |s: &mut State| cycle_speed(s, &id)))
-    }
-}
-
-pub(in crate::view) fn composer_speed_menu(s: &State) -> Menu {
-    let mut menu = Menu::new(280.0);
-    if let Some(room) = open_bot(s) {
-        for id in room_member_ids(room) {
-            let Some((_, speed, ..)) = speed_step(s, id) else {
-                continue;
-            };
-            let name = s
-                .bots
-                .iter()
-                .find(|bot| bot["id"] == id)
-                .and_then(|bot| bot["name"].as_str())
-                .unwrap_or("Bot");
-            let blocked = !s.ready || s.model_change_status(id).is_some();
-            let id = id.to_owned();
-            menu = menu
-                .item(
-                    format!("composer-speed-{id}"),
-                    format!("{name} · {speed}"),
-                    move |s| {
-                        cycle_speed(s, &id);
-                    },
-                )
-                .icon(&super::super::icons::ZAP)
-                .disabled(blocked);
-        }
-    }
-    menu
+    let id = id.to_owned();
+    Some(button.on_press(move |s: &mut State| cycle_speed(s, &id)))
 }
 
 fn company_thread(s: &State, bot: &Value) -> Option<String> {

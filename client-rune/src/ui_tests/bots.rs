@@ -208,6 +208,26 @@ fn a_team_bot_checks_development_on_demand_and_hides_a_report_for_the_old_node()
 }
 
 #[test]
+fn bot_add_opens_only_a_menu_until_a_creation_action_is_chosen() {
+    for size in [(1180., 800.), (390., 844.)] {
+        let mut s = state();
+        s.selected = None;
+        let mut rt = runtime(s, size);
+        rt.tap_key("new-bot");
+        rt.shown(&["bot-add-new", "bot-add-room"]);
+        rt.hidden(&["settings-modal", "modal-shade", "settings-sheet"]);
+        assert!(!super::popout::has_sheet(&rt.state));
+
+        key_press(&mut rt, Key::Escape);
+        assert_eq!(rt.panel(), None);
+        rt.clicks(&["new-bot", "bot-add-new"]);
+        assert_eq!(rt.panel(), Some("new-bot"));
+        rt.shown(&["field-new-bot-name", "new-bot-cancel"]);
+        assert!(rt.no("bot-add-new"));
+    }
+}
+
+#[test]
 fn a_bot_s_settings_open_beside_its_chat_and_as_a_sheet_on_a_phone() {
     let mut rt = runtime(state(), (1180.0, 800.0));
     rt.tap_key("chat-side-toggle");
@@ -696,7 +716,6 @@ fn a_group_reply_file_link_uses_its_speaker_through_the_context_menu() {
         "text": "[会议记录](notes/a.md)"
     })];
     let mut rt = runtime(s, (1180.0, 800.0));
-    rt.tap_key("coord-records");
     let opened_members_file = |rt: &Runtime<State>| {
         assert!(matches!(&rt.state.content,
             Some(Request::WorkspaceFile { bot, path, name })
@@ -765,7 +784,6 @@ fn a_bot_delivers_an_attachment_inside_its_recorded_model_reply() {
     s.replace_messages(reply_bubbles(rows, &[], &models));
     let mut rt = runtime(s, (1180.0, 860.0));
 
-    rt.tap_key("coord-records");
     let in_reply = |path: &str| {
         path.contains("message-reply:wiki-turn:0/") && path.contains("message-bubble/")
     };
@@ -1481,7 +1499,6 @@ fn the_latest_turn_can_be_edited_or_its_reply_regenerated() {
         s.cancel_edit_turn();
         s.bots[0]["members"] = json!(["alpha"]);
     });
-    rt.tap_key("coord-records");
     hover(&mut rt, "message-bubble");
     assert!(rt.no("message-edit-1"));
 }
@@ -2043,7 +2060,6 @@ fn sidebar_shows_fixed_notes_only_on_their_settings_page() {
 #[test]
 fn sidebar_room_can_reopen_its_plan_without_bot_management_tools() {
     let mut rt = open_rt((1280., 800.), fixtures::working_room);
-    rt.tap_key("coord-records");
     rt.clicks(&["chat-side-toggle", "chat-side-toggle", "chat-side-toggle"]);
     only_in_chat_side(&rt, "chat-side-plan");
     rt.hidden(&[

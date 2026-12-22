@@ -168,7 +168,7 @@ fn on_computer(mut request: Request, computer: Option<&str>) -> Result<Request, 
     Ok(request)
 }
 
-pub(super) fn save_vendor(
+pub(crate) fn save_vendor(
     api: &Api,
     id: Option<&str>,
     body: Value,

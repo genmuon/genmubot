@@ -702,13 +702,13 @@ fn skills(s: &State, k: &Kit, wide: bool) -> El {
                                 .color(k.c.text_muted),
                         ),
                 )
-                .child(skill_rows(s, k, mine, wide)),
+                .child(skill_rows(s, k, mine, wide, true)),
         );
     }
     out
 }
 
-fn skill_rows(s: &State, k: &Kit, mine: &[&Value], wide: bool) -> El {
+fn skill_rows(s: &State, k: &Kit, mine: &[&Value], wide: bool, can_share: bool) -> El {
     let per = if wide { 2 } else { 1 };
     super::super::panels::list(
         k,
@@ -717,7 +717,7 @@ fn skill_rows(s: &State, k: &Kit, mine: &[&Value], wide: bool) -> El {
                 let mut line = row()
                     .w_full()
                     .gap(4.0)
-                    .children(chunk.iter().map(|skill| skill_row(s, skill, k)));
+                    .children(chunk.iter().map(|skill| skill_row(s, skill, k, can_share)));
                 if chunk.len() < per {
                     line = line.child(el().grow(1.0).w(0.0).min_w(0.0).px(8.0));
                 }
@@ -731,7 +731,8 @@ pub(crate) fn bot_skills_path(bot: &str) -> String {
     format!("{PATH}?bot={}", crate::model::segment(bot))
 }
 
-pub(in crate::view) fn bot_skills(s: &State, k: &Kit, id: &str, path: &str) -> El {
+pub(in crate::view) fn bot_skills(s: &State, k: &Kit, bot: &Value, path: &str) -> El {
+    let id = str_at(bot, "id");
     let Some(listed) = s.panel_cache.get(path) else {
         return crate::view::reading(s, k);
     };
@@ -759,7 +760,7 @@ pub(in crate::view) fn bot_skills(s: &State, k: &Kit, id: &str, path: &str) -> E
                 },
             )
         } else {
-            skill_rows(s, k, &found, false)
+            skill_rows(s, k, &found, false, !bot["team"].is_object())
         }
     };
     col()
@@ -1145,7 +1146,7 @@ fn skill_stem(skill: &Value, path: &str) -> String {
     file.strip_suffix(".md").unwrap_or(file).to_owned()
 }
 
-fn skill_row(s: &State, skill: &Value, k: &Kit) -> El {
+fn skill_row(s: &State, skill: &Value, k: &Kit, can_share: bool) -> El {
     let bot = str_at(skill, "bot").to_owned();
     let path = str_at(skill, "path").to_owned();
     let stem = skill_stem(skill, &path);
@@ -1180,18 +1181,9 @@ fn skill_row(s: &State, skill: &Value, k: &Kit) -> El {
             }
             crate::view::space::show(s, &open_path);
         });
-    let (share_bot, share_stem) = (bot.clone(), stem.clone());
-    let (toggle_bot, toggle_stem) = (bot, stem);
-    row()
-        .key(format!("skill-{path}"))
-        .min_h(46.0)
-        .min_w(0.0)
-        .grow(1.0)
-        .w(0.0)
-        .gap(6.0)
-        .center_y()
-        .child(open)
-        .child(super::super::panels::small_action(
+    let share = can_share.then(|| {
+        let (share_bot, share_stem) = (bot.clone(), stem.clone());
+        super::super::panels::small_action(
             k,
             &format!("skill-share-{path}"),
             "设为共享",
@@ -1208,7 +1200,19 @@ fn skill_row(s: &State, skill: &Value, k: &Kit) -> El {
                     reply: TeamReply::Inline(SKILL_CHANGED.into()),
                 });
             },
-        ))
+        )
+    });
+    let (toggle_bot, toggle_stem) = (bot, stem);
+    row()
+        .key(format!("skill-{path}"))
+        .min_h(46.0)
+        .min_w(0.0)
+        .grow(1.0)
+        .w(0.0)
+        .gap(6.0)
+        .center_y()
+        .child(open)
+        .children(share)
         .child(skill_toggle(
             k,
             format!("skill-toggle-{path}"),

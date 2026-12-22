@@ -1803,6 +1803,22 @@ async fn antigravity_and_opencode_are_retold_as_claude() {
         "authentication failed or timed out"
     );
 
+    let (summary, out) = retold("antigravity", &[
+        r#"{"event":"init","conversation_id":"11111111-1111-4111-8111-111111111111"}"#,
+        r#"{"event":"step_update","step_update":{"step_index":0,"state":"DONE","step_type":"user_input"}}"#,
+        r###"{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"## Sample campaign report\nSpend was $1,234"}}"###,
+        r#"{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"tool","tool_name":"call_mcp_tool","tool_info":{"name":"call_mcp_tool","parameters":{"ServerName":"genmubot","ToolName":"ask_user"},"output":"asked"}}}"#,
+        r#"{"event":"step_update","step_update":{"step_index":3,"state":"DONE","step_type":"agent_response","text_delta":"Understood."}}"#,
+        r#"{"event":"result","result":{"conversation_id":"11111111-1111-4111-8111-111111111111","status":"SUCCESS","num_turns":1}}"#,
+    ])
+    .await;
+    assert!(summary.terminal_success && !summary.failed);
+    let agy_final: Vec<_> = out
+        .iter()
+        .filter_map(|v| final_reply("antigravity", v))
+        .collect();
+    assert_eq!(agy_final, ["## Sample campaign report\nSpend was $1,234"]);
+
     let (summary, out) = retold("opencode", &[
         r#"{"type":"step_start","sessionID":"ses_e60b812a4ffeMQTrk8O3S2wL21","part":{"type":"step-start"}}"#,
         r#"{"type":"tool_use","sessionID":"ses_e60b812a4ffeMQTrk8O3S2wL21","part":{"type":"tool","tool":"read","callID":"call_1","state":{"status":"completed","input":{"path":"a"},"output":"hi"}}}"#,
@@ -2419,6 +2435,14 @@ fn machine_launch_scope_and_state_directories_match_the_selected_cli_home() {
                     home.join("Library/Caches")
                 ]
             );
+            let conv_id = "22222222-2222-4222-8222-222222222222";
+            launch.resume_id = Some(conv_id);
+            assert!(!Route::Cli.can_resume(&launch, false));
+            let brain_dir = home.join(".gemini/antigravity-cli/brain").join(conv_id);
+            std::fs::create_dir_all(&brain_dir).unwrap();
+            assert!(Route::Cli.can_resume(&launch, false));
+            std::fs::remove_dir_all(&brain_dir).unwrap();
+            launch.resume_id = None;
         }
     }
 }

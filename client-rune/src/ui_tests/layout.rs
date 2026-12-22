@@ -8,10 +8,17 @@ use super::*;
 #[test]
 fn corners_come_from_the_one_scale() {
     let call = regex::Regex::new(
-        r"\.(radius|clip_rounded|focus_halo|corners|clip_corners)\(|\bfocus_ring\(\s*k\s*,|\bface\(",
+        r"\.(?:radius|build_with_corner|clip_rounded|focus_halo|corners|clip_corners|(?:corner|focus_ring|hover|group|span)_radius)\s*\(|\b(?:theme::)?focus_ring\(\s*&?k\s*,",
     )
     .unwrap();
-    let number = regex::Regex::new(r"\d+\.\d+").unwrap();
+    let surface = regex::Regex::new(r"\bcorner\(\s*\w+\s*,\s*\d+\s*\)").unwrap();
+    let number = regex::Regex::new(r"\b\d+(?:\.\d*)?").unwrap();
+    // Include the short float spelling (10.) and named numeric aliases used for corners.
+    let alias = regex::Regex::new(
+        r"\bconst\s+(\w+)\s*:\s*f32\s*=\s*(?:[1-9]\d*(?:\.\d*)?|0\.\d*[1-9]\d*)\s*;",
+    )
+    .unwrap();
+    let ident = regex::Regex::new(r"\b[A-Z][A-Z_0-9]*\b").unwrap();
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut stack = vec![root.clone()];
     let mut found = Vec::new();
@@ -23,12 +30,8 @@ fn corners_come_from_the_one_scale() {
                 .unwrap()
                 .to_string_lossy()
                 .replace('\\', "/");
-            // The refraction maths keeps its own sample shapes, and the installer (`bin/`) is its
-            // own program with its own palette.
-            if name.starts_with("liquid")
-                || name.starts_with("bin")
-                || name == "ui_tests.rs"
-                || name.starts_with("ui_tests/")
+            // The refraction tests draw synthetic sample shapes.
+            if name.starts_with("liquid") || name == "ui_tests.rs" || name.starts_with("ui_tests/")
             {
                 continue;
             }
@@ -40,14 +43,28 @@ fn corners_come_from_the_one_scale() {
                 continue;
             }
             let text = std::fs::read_to_string(&path).unwrap();
+            let aliases: std::collections::HashSet<_> = alias
+                .captures_iter(&text)
+                .map(|c| c.get(1).unwrap().as_str())
+                .collect();
             for m in call.find_iter(&text) {
                 let open = m.start() + text[m.start()..].find('(').unwrap();
+                let mut start = open + 1;
+                let last_arg = m.as_str().contains("focus_halo")
+                    || m.as_str().contains("focus_ring(")
+                    || m.as_str().contains("build_with_corner");
                 let mut depth = 0;
                 let mut close = open;
                 for (i, ch) in text[open..].char_indices() {
                     match ch {
-                        '(' => depth += 1,
-                        ')' => {
+                        '(' | '[' | '{' => depth += 1,
+                        ',' if depth == 1
+                            && last_arg
+                            && !text[open + i + 1..].trim_start().starts_with(')') =>
+                        {
+                            start = open + i + 1
+                        }
+                        ')' | ']' | '}' => {
                             depth -= 1;
                             if depth == 0 {
                                 close = open + i;
@@ -57,23 +74,18 @@ fn corners_come_from_the_one_scale() {
                         _ => {}
                     }
                 }
-                let args = &text[open + 1..close];
-                let corner = if m.as_str().contains("focus_") || m.as_str() == "face(" {
-                    // A multiline call may have a trailing comma after its radius.
-                    args.trim_end()
-                        .trim_end_matches(',')
-                        .rsplit(',')
-                        .next()
-                        .unwrap_or("")
-                } else {
-                    args
-                };
-                for n in number.find_iter(corner) {
+                // In [r; 4] and theme::corner(state, id) the count and ID are not radii.
+                let arg = text[start..close].trim().trim_end_matches(',');
+                let corner = surface.replace_all(arg.split(';').next().unwrap(), "");
+                let literal = number.find_iter(&corner).any(|n| {
                     let before = corner[..n.start()].trim_end();
-                    let value: f32 = n.as_str().parse().unwrap();
-                    if value == 0.0 || before.ends_with('/') || before.ends_with('*') {
-                        continue;
-                    }
+                    n.as_str().parse::<f32>().unwrap() != 0.0 && !before.ends_with(['/', '*'])
+                });
+                let bare_const = ident.find_iter(&corner).any(|word| {
+                    aliases.contains(word.as_str())
+                        && (corner == word.as_str() || corner.starts_with('['))
+                });
+                if literal || bare_const {
                     let line = text[..m.start()].lines().count();
                     found.push(format!("{name}:{line}: {}", m.as_str()));
                 }
@@ -1576,7 +1588,7 @@ fn a_group_conversation_heading_keeps_members_and_name_in_its_menu() {
     let mut s = state();
     s.selected = Some("room".into());
     s.bots.push(json!({
-        "id":"room","name":"发布小组","provider":"room","members":["alpha","beta"]
+        "id":"room","name":"发布小组","provider":"room","members":["alpha","beta"],"room_mode":"commander","coordination":{"commander":"alpha","phase":"idle"}
     }));
     let mut rt = runtime(s, (375.0, 812.0));
     let header = rt
@@ -1618,10 +1630,10 @@ fn the_usage_sheet_widens_in_one_column_and_back() {
     rt.tap_key("usage-wide");
     assert!(rt.state.usage.wide);
     assert!(width(&rt) > narrow + 300.0, "{narrow} → {}", width(&rt));
-    let models = rect(&rt, "usage-models");
-    let chart = rect(&rt, "usage-chart");
-    assert!(models[1] > chart[1] + chart[3], "{models:?} {chart:?}");
-    assert!((models[2] - chart[2]).abs() < 0.5, "{models:?} {chart:?}");
+    let bots = rect(&rt, "usage-bots");
+    let overview = rect(&rt, "usage-overview");
+    assert!(bots[1] > overview[1] + overview[3], "{bots:?} {overview:?}");
+    assert!((bots[2] - overview[2]).abs() < 0.5, "{bots:?} {overview:?}");
     rt.tap_key("usage-wide");
     assert!(!rt.state.usage.wide);
     assert!((width(&rt) - narrow).abs() < 0.5);
@@ -1843,15 +1855,12 @@ fn the_chat_side_lists_files_by_name_only_where_there_is_no_space_page() {
     assert!(rt.has("bot-tab-library") && rt.has("chat-side-file-f1"));
     rt.tap_key("bot-details-close");
     rt.upd(|s| s.bots[0]["special"] = json!("cat"));
-    rt.tap_key("bot-side-settings");
-    assert!(rt.no("bot-tab-library") && rt.has("chat-side-file-f1"));
-    rt.tap_key("bot-details-close");
+    rt.hidden(&["bot-side-settings", "bot-tab-library"]);
+    assert!(rt.has("chat-side-file-f1"));
     rt.upd(|s| {
         s.bots[0]["special"] = Value::Null;
         s.bots[0]["members"] = json!(["beta"]);
     });
-    rt.hidden(&["chat-side-file-f1", "chat-side-toggle"]);
-    rt.tap_key("coord-records");
     assert!(rt.has("chat-side-file-f1") && rt.shows("立绘.png"));
 }
 
