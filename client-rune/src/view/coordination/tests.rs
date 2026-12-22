@@ -123,6 +123,29 @@ fn commander_room_routes_controls_to_the_current_plan_only() {
     settle(&mut rt);
     press(&mut rt, "coord-retry");
     assert_eq!(requests(&rt), [("retry", Some(1))]);
+
+    let mut rt = open((1280., 800.), "failed");
+    rt.update(|s, _| {
+        let tasks = &mut s.bots.last_mut().unwrap()["coordination"]["tasks"];
+        tasks[0]["status"] = json!("failed");
+        tasks[0]["summary"] = json!("CLI unauthenticated");
+        tasks[1]["status"] = json!("cancelled");
+    });
+    settle(&mut rt);
+    press(&mut rt, "coord-task-0");
+    assert!(rt.find("coord-detail-retry").is_some());
+    press(&mut rt, "coord-detail-retry");
+    assert_eq!(requests(&rt), [("retry", Some(0))]);
+
+    let mut rt = open((1280., 800.), "failed");
+    rt.update(|s, _| {
+        let tasks = &mut s.bots.last_mut().unwrap()["coordination"]["tasks"];
+        tasks[0]["status"] = json!("failed");
+        tasks[1]["status"] = json!("cancelled");
+    });
+    settle(&mut rt);
+    press(&mut rt, "coord-retry");
+    assert_eq!(requests(&rt), [("retry", None)]);
     let mut rt = open((1280., 800.), "done");
     assert!(rt.find("coord-approve").is_none());
     press(&mut rt, "coord-records");

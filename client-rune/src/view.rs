@@ -910,10 +910,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         // Beside the chat while that leaves the chat 420pt, over its right edge in less.
         let side_open = !narrow && !collaborating && s.chat_side && s.selected.is_some();
         let side_w = chat_side::width(s);
-        if !narrow
-            && !collaborating
-            && let Some(mut tools) = conversation::corner_tools(s, &k, width * zoom, room)
-        {
+        if !narrow && let Some(mut tools) = conversation::corner_tools(s, &k, width * zoom, room) {
             clear = top + CORNER_HEIGHT + 4.0;
             chat_top = chat_top.max(clear - 10.0);
             // With the side panel open, the toolbar is as wide as the panel under it.

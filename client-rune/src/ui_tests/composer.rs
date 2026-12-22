@@ -276,7 +276,10 @@ fn commander_room() -> State {
 #[test]
 fn commander_room_has_one_recipient_and_no_round_robin_or_peer_model_switches() {
     let mut s = commander_room();
-    assert!(crate::view::panels::composer_catalogue_paths(&s).is_empty());
+    assert_eq!(
+        crate::view::panels::composer_catalogue_paths(&s),
+        vec![s.providers_path(Some("alpha"))]
+    );
     s.pending_computer_moves.insert("beta".into(), 1);
     assert!(!s.send_waits_for_computer("team"));
     s.pending_computer_moves.insert("alpha".into(), 1);
@@ -288,8 +291,16 @@ fn commander_room_has_one_recipient_and_no_round_robin_or_peer_model_switches() 
         "new-bot",
         "island-bookmark-collaboration",
         "commander-recipient",
+        "composer-model",
+        "room-members-btn",
     ]);
-    rt.hidden(&["room-list", "bot-team"]);
+    rt.hidden(&[
+        "room-list",
+        "bot-team",
+        "composer-model-alpha",
+        "composer-model-beta",
+        "composer-options",
+    ]);
     rt.tap_key("island-bookmark-collaboration");
     rt.shown(&[
         "room-list",
@@ -298,15 +309,12 @@ fn commander_room_has_one_recipient_and_no_round_robin_or_peer_model_switches() 
         "rooms-minimize",
         "bot-team",
         "new-bot",
-    ]);
-    rt.hidden(&[
-        "room-mode-pill",
-        "room-summarize-btn",
         "composer-options",
-        "chat-side-toggle",
     ]);
-    click_chat_action(&mut rt, "bot-settings");
+    rt.hidden(&["room-mode-pill", "room-summarize-btn", "chat-side-toggle"]);
+    rt.tap_key("room-members-btn");
     rt.hidden(&[
+        "room-choose-lead",
         "room-remove-alpha",
         "room-remove-beta",
         "room-mode-auto",
@@ -322,6 +330,16 @@ fn commander_room_has_one_recipient_and_no_round_robin_or_peer_model_switches() 
     rt.clicks(&["island-bookmark-collaboration", "bot-team"]);
     rt.shown(&["room-list", "commander-recipient", "new-bot"]);
 
+    // Idle commander rooms allow reassigning the commander directly from the members dialog.
+    let mut rt = runtime(commander_room(), (1180., 800.));
+    rt.clicks(&["room-members-btn", "room-choose-lead"]);
+    assert!(rt.has("room-lead-beta"));
+    rt.clicks(&["room-lead-beta", "room-save", "room-save"]);
+    assert!(
+        matches!(last_act(&rt), Some(Action::SaveRoom { id: Some(id), members, reseat: true, .. })
+        if id == "team" && members == &["beta", "alpha"])
+    );
+
     let mut s = commander_room();
     s.selected = None;
     let mut rt = runtime(s, (390., 844.));
@@ -330,6 +348,9 @@ fn commander_room_has_one_recipient_and_no_round_robin_or_peer_model_switches() 
     rt.shown(&["island-bookmark-collaboration", "room-list", "bot-team"]);
     rt.tap_key("bot-team");
     assert!(rt.has("commander-recipient") && rt.no("room-list"));
+    rt.tap_key("chat-heading-btn");
+    assert!(rt.has("room-dialog"));
+    rt.tap_key("room-close");
     rt.tap_key("back-bots");
     assert!(rt.has("room-list") && rt.no("commander-recipient"));
     rt.tap_key("rooms-new");

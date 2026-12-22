@@ -206,9 +206,14 @@ fn request(s: &State) -> Option<Action> {
 }
 
 fn save(s: &mut State) {
-    if s.panel.as_deref() == Some("room")
-        && let Some(action) = request(s)
-    {
+    if s.panel.as_deref() != Some("room") {
+        return;
+    }
+    if !s.room.is_new() && s.room.choosing_lead {
+        s.room.choosing_lead = false;
+        return;
+    }
+    if let Some(action) = request(s) {
         if s.room.mode == COMMANDER && s.room.is_new() && !s.room.choosing_lead {
             s.room.choosing_lead = true;
         } else {
@@ -279,9 +284,19 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
             continue;
         }
         let control = if editing && leader {
-            text(tr("指挥官"))
-                .font(font(k, 12., 500.))
-                .color(k.c.text_accent)
+            row()
+                .center_y()
+                .gap(6.0)
+                .child(
+                    text(tr("指挥官"))
+                        .font(font(k, 12., 500.))
+                        .color(k.c.text_accent),
+                )
+                .children((!frozen && room.members.len() >= FEWEST).then(|| {
+                    button_off("room-choose-lead", tr("指定指挥官"), k, s.busy, |s| {
+                        s.room.choosing_lead = true;
+                    })
+                }))
         } else if frozen {
             el()
         } else if editing && selected {
@@ -610,7 +625,9 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
                     },
                 ))
                 .child(
-                    crate::theme::Button::new(tr(if editing {
+                    crate::theme::Button::new(tr(if editing && choosing {
+                        "确定"
+                    } else if editing {
                         "保存"
                     } else if commanding && !choosing {
                         "下一步"
@@ -618,7 +635,11 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
                         "创建协作"
                     }))
                     .variant(ButtonVariant::Submit)
-                    .disabled(request(s).is_none())
+                    .disabled(if editing && choosing {
+                        s.busy
+                    } else {
+                        request(s).is_none()
+                    })
                     .on_press(save)
                     .build(k)
                     .key("room-save"),
