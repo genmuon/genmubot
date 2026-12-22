@@ -3012,6 +3012,8 @@ fn poll_updates(state: &mut State, now: f64, tx: &mut Tx) -> bool {
         .pending_operations
         .values()
         .any(|pending| matches!(pending, PendingOperation::Blocking));
+    // After the page and the changes have settled, as nothing may wake another poll.
+    crate::view::panels::connections::add_widget(state);
     state.with_runtime(|rt, s| rt.before_drain_actions(s));
     for action in std::mem::take(&mut state.actions) {
         let (expected, action) = match action {

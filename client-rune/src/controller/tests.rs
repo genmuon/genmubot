@@ -2007,7 +2007,6 @@ fn an_app_connected_from_new_widget_brings_its_widget_once() {
             assert!(changes().is_empty());
             saved(*other);
             rt_poll(&mut rt);
-            rt_poll(&mut rt);
             let sent = changes();
             let [(added, Action::CreateConnectorIsland(new))] = &sent[..] else {
                 panic!("{kind} {size:?}: {} changes", sent.len());

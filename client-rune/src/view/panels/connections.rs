@@ -205,7 +205,7 @@ pub(in crate::view) fn connect_widget(s: &mut State, kind: &'static str) {
 
 /// Adds that widget once its app is connected, whether from the page or in the browser, and no
 /// other change is queued or being saved. A page left or a sign-in failed before that drops it.
-fn add_widget(s: &mut State) {
+pub(crate) fn add_widget(s: &mut State) {
     let Some(kind) = s.connections.widget else {
         return;
     };
@@ -1206,7 +1206,6 @@ pub(crate) fn fail_scope(s: &mut State, scope: &Scope, message: &str) -> bool {
 }
 
 pub(crate) fn poll(s: &mut State, now: Instant, tx: &mut Tx) -> bool {
-    add_widget(s);
     if !team_tab(s) {
         s.panel_cache.remove(TEAM);
         s.panel_cache.remove(TEAM_REPOSITORIES);

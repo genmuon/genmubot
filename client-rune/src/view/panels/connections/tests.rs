@@ -1000,8 +1000,16 @@ fn a_refused_oauth_ends_the_wait_with_the_web_notice() {
 #[test]
 fn a_page_left_or_a_failed_sign_in_brings_no_widget_later() {
     type Leave = fn(&mut Runtime<State>);
-    let ways: [(&str, Leave); 11] = [
+    let ways: [(&str, Leave); 13] = [
         ("signed in", |_| {}),
+        ("signed in, though no browser opened", |rt| {
+            rt.state.connections.error = Some("synthetic".into())
+        }),
+        ("signed in, then closed", |rt| {
+            rt.state.boot["connectors"][1]["status"] = "connected".into();
+            rt.state.ready = false;
+            crate::view::stage::close(&mut rt.state);
+        }),
         ("card closed", |rt| crate::view::stage::close(&mut rt.state)),
         ("back to the list", |rt| assert!(back(&mut rt.state))),
         ("another app", |rt| {
@@ -1049,21 +1057,21 @@ fn a_page_left_or_a_failed_sign_in_brings_no_widget_later() {
         let s = &mut rt.state;
         let mut added = 0;
         for _ in 0..2 {
-            for _ in 0..2 {
-                poll(s, Instant::now(), &mut Tx::default());
-                added += std::mem::take(&mut s.actions)
-                    .iter()
-                    .filter(|action| {
-                        matches!(action, Action::Scoped { action, .. }
-                            if matches!(**action, Action::CreateConnectorIsland(_)))
-                    })
-                    .count();
-            }
+            poll(s, Instant::now(), &mut Tx::default());
+            add_widget(s);
+            added += std::mem::take(&mut s.actions)
+                .iter()
+                .filter(|action| {
+                    matches!(action, Action::Scoped { action, .. }
+                        if matches!(**action, Action::CreateConnectorIsland(_)))
+                })
+                .count();
+            s.ready = true;
             // Much later the app is connected after all, and has no widget.
             s.boot["connectors"][1]["status"] = "connected".into();
             s.islands.clear();
         }
-        assert_eq!(added, usize::from(way == "signed in"), "{way}");
+        assert_eq!(added, usize::from(way.starts_with("signed in")), "{way}");
     }
 }
 
