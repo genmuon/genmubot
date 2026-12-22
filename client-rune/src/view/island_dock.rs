@@ -2093,6 +2093,8 @@ pub(super) fn bookmark_button(s: &State, k: &Kit, key: El, id: &str) -> El {
     let mut key = key
         // A preview closed with the mouse would hand its bookmark a focus that nobody sees.
         .keyboard_focus_only()
+        // A list opens over a chat without stopping the typing. A phone folds its keyboard.
+        .preserve_focus_on_press(!super::quota::PHONE)
         .on_press(move |s: &mut State, tx: &mut rune::Tx| {
             if !gesture::ends_drag(s, &open, tx) && !glance::repeated(s, &open, tx) {
                 glance::press(s, &open)

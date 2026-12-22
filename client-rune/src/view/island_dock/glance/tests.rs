@@ -841,6 +841,23 @@ fn what_hovering_opens_leaves_the_keyboard_alone() {
 }
 
 #[test]
+fn opening_a_list_over_a_narrow_chat_with_the_mouse_leaves_the_keyboard_in_the_draft() {
+    let mut rt = screen(fixtures::shelf, 600., 780.);
+    rt.update(|s, _| {
+        stack_mail(s, &[Filter::Unread]);
+        enter(s, GH, true);
+    });
+    settle(&mut rt);
+    click(&mut rt, "composer-input/scroll/input");
+    press_key(&mut rt, Key::Text("a".into()));
+    click(&mut rt, INBOX);
+    settle(&mut rt);
+    assert_eq!(rt.state.island_dock.glance.stack.as_deref(), Some("mail"));
+    press_key(&mut rt, Key::Text("b".into()));
+    assert_eq!(rt.state.composer.text, "ab");
+}
+
+#[test]
 fn a_closing_preview_or_list_gives_the_keyboard_back_to_its_bookmark() {
     // Beside the rail, on the page of a narrow window and over its conversation.
     for (w, chat) in [(1180., true), (600., false), (600., true)] {
