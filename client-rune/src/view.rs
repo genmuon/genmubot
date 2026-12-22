@@ -1639,7 +1639,7 @@ pub fn select_field(
     )
 }
 
-fn select_trigger(
+pub(crate) fn select_trigger(
     k: &Kit,
     field: El,
     value: El,
@@ -1705,10 +1705,11 @@ pub fn select_menu(
     min_width: f32,
     choose: impl Fn(&mut State, usize, &mut rune::Tx) + Clone + 'static,
 ) -> [El; 2] {
+    const MAX_WIDTH: f32 = 368.0;
     let list = options
         .iter()
         .enumerate()
-        .fold(menu::Menu::new(368.0), |list, (i, option)| {
+        .fold(menu::Menu::new(MAX_WIDTH), |list, (i, option)| {
             let choose = choose.clone();
             list.item_tx(format!("option{i}"), option.clone(), move |s, tx| {
                 s.edits.remove(SELECT_OPEN);
@@ -1716,7 +1717,7 @@ pub fn select_menu(
             })
             .checked(current == Some(i))
         });
-    hung_menu(s, k, key, label, list, min_width)
+    hung_menu(s, k, key, label, list, min_width.min(MAX_WIDTH))
 }
 
 /// Whether the list hung under `{key}-trigger` is open: one is at a time.
@@ -1775,8 +1776,8 @@ pub(crate) fn hung_menu(
     .key(format!("{key}-content"))
     .role("menu")
     .label(label.to_owned())
-    // As wide as its trigger, at most Menu's cap: a long name is cut, not the window.
-    .w(w.max(min_width).min(368.0));
+    // Menu::size already caps long names. A wider field can still set its own minimum.
+    .w(w.max(min_width));
     [
         rune_kit::scrim(format!("{key}-scrim"), close),
         fit_select(surface, &anchor, h)

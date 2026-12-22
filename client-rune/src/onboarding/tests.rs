@@ -2210,6 +2210,7 @@ fn model_pages_only_offer_the_chosen_connection_and_return_to_one_parent() {
                 );
             }
             assert_eq!(rt.find("onboarding-model-action").is_some(), !api);
+            assert_eq!(rt.find("onboarding-vendor-trigger").is_some(), api);
             assert_eq!(rt.find("onboarding-vendor-key").is_some(), api);
             assert_eq!(rt.find("onboarding-vendor-save").is_some(), api);
             press(&mut rt, "onboarding-models-back");
@@ -2343,6 +2344,60 @@ fn api_key_card_is_a_peer_and_closes_when_switching_to_a_subscription() {
 }
 
 #[test]
+fn onboarding_vendor_menu_is_anchored_and_only_a_different_pick_clears_the_draft() {
+    for (width, height) in [(320.0, 640.0), (920.0, 740.0), (1440.0, 840.0)] {
+        let mut rt = state_runtime(
+            State {
+                fixture: true,
+                onboarding: Onboarding::fixture("models-choice"),
+                ..State::default()
+            },
+            (width, height),
+        );
+        press(&mut rt, "onboarding-models-api");
+        assert!(rt.find("onboarding-vendor-active-mark-anthropic").is_some());
+        assert!(rt.find("onboarding-vendor-content").is_none());
+        assert!(rt.find("onboarding-vendor-preset-openai").is_none());
+        rt.update(|s, _| {
+            s.onboarding.vendor_key = TextEdit::new("synthetic-draft").secure();
+            s.onboarding.vendor_error = Some("sample".into());
+        });
+        redraw(&mut rt);
+        press(&mut rt, "onboarding-vendor-trigger");
+        let [x, y, w, h] = rt.presented("onboarding-vendor-trigger").unwrap().0;
+        let [mx, my, mw, mh] = rt.presented("onboarding-vendor-content").unwrap().0;
+        assert!((mw - w).abs() <= 1.0, "{width}: field is {w}, menu is {mw}");
+        assert!(mx >= 0.0 && mx + mw <= width + 0.5 && my >= 0.0 && my + mh <= height + 0.5);
+        assert!(
+            (mx - x).abs() <= 1.0 && (my - y - h - 4.0).abs() <= 1.0,
+            "{width}: trigger at ({x}, {y} + {h}), menu at ({mx}, {my})"
+        );
+        assert!(rt.find("onboarding-vendor-scrim").is_some());
+        for id in ["anthropic", "openai"] {
+            assert!(rt.find(&format!("onboarding-vendor-mark-{id}")).is_some());
+        }
+        rt.pointer_down(2.0, 2.0);
+        rt.pointer_up(2.0, 2.0);
+        redraw(&mut rt);
+        assert!(rt.find("onboarding-vendor-scrim").is_none());
+        assert!(rt.find("onboarding-vendor-active-mark-anthropic").is_some());
+        press(&mut rt, "onboarding-vendor-trigger");
+        press(&mut rt, "onboarding-vendor-preset-anthropic");
+        assert!(rt.find("onboarding-vendor-content").is_none());
+        assert_eq!(rt.state.onboarding.vendor_key.text, "synthetic-draft");
+        assert_eq!(rt.state.onboarding.vendor_error.as_deref(), Some("sample"));
+        press(&mut rt, "onboarding-vendor-trigger");
+        press(&mut rt, "onboarding-vendor-preset-openai");
+        assert!(rt.find("onboarding-vendor-content").is_none());
+        assert!(rt.find("onboarding-vendor-active-mark-openai").is_some());
+        assert_eq!(rt.state.onboarding.vendor_preset.as_deref(), Some("openai"));
+        assert!(rt.state.onboarding.vendor_key.text.is_empty());
+        assert!(rt.state.onboarding.vendor_error.is_none());
+        assert!(rt.state.onboarding.take_request().is_none());
+    }
+}
+
+#[test]
 fn onboarding_api_key_page_saves_vendor_and_assigns_primary_bot_without_cli() {
     let mut flow = Onboarding {
         session: Some(7),
@@ -2409,16 +2464,17 @@ fn onboarding_api_key_page_saves_vendor_and_assigns_primary_bot_without_cli() {
 
     press(&mut rt, "onboarding-models-api");
     assert!(rt.find("onboarding-vendor-form").is_some());
+    assert!(rt.find("onboarding-vendor-key").is_some());
+    assert!(rt.find("onboarding-vendor-keys-page").is_some());
+    assert!(rt.find("onboarding-vendor-save").is_some());
+
+    press(&mut rt, "onboarding-vendor-trigger");
     assert!(rt.find("onboarding-vendor-preset-deepseek").is_some());
     assert!(rt.find("onboarding-vendor-preset-anthropic").is_some());
     assert!(
         rt.find("onboarding-vendor-preset-opencode-console")
             .is_none()
     );
-    assert!(rt.find("onboarding-vendor-key").is_some());
-    assert!(rt.find("onboarding-vendor-keys-page").is_some());
-    assert!(rt.find("onboarding-vendor-save").is_some());
-
     press(&mut rt, "onboarding-vendor-preset-anthropic");
     assert_eq!(
         rt.state.onboarding.vendor_preset.as_deref(),
@@ -2523,7 +2579,7 @@ fn onboarding_vendor_page_excludes_vertex_guards_empty_models_and_clears_key_on_
     );
     assert!(flow.presets.is_empty());
 
-    // With deepseek alongside vertex -> vertex is excluded from presets and chips.
+    // With DeepSeek alongside Vertex, only DeepSeek appears in the menu.
     flow.reply(
         Kind::Providers,
         Ok(json!({
@@ -2549,8 +2605,10 @@ fn onboarding_vendor_page_excludes_vertex_guards_empty_models_and_clears_key_on_
         (1180.0, 1100.0),
     );
     press(&mut rt, "onboarding-models-api");
+    press(&mut rt, "onboarding-vendor-trigger");
     assert!(rt.find("onboarding-vendor-preset-deepseek").is_some());
     assert!(rt.find("onboarding-vendor-preset-vertex").is_none());
+    press(&mut rt, "onboarding-vendor-preset-deepseek");
 
     // SaveVendor with empty models and error: null -> does NOT send SetProvider(model: None),
     // preserves vendor_key, clears busy, and shows inline vendor_error.
@@ -2689,6 +2747,7 @@ fn onboarding_vendor_page_connects_keyless_local_models_and_hides_api_key_ui() {
     assert!(rt.find("onboarding-vendor-key").is_some());
     assert!(rt.find("onboarding-vendor-keys-page").is_some());
 
+    press(&mut rt, "onboarding-vendor-trigger");
     press(&mut rt, "onboarding-vendor-preset-ollama");
     assert_eq!(rt.state.onboarding.vendor_preset.as_deref(), Some("ollama"));
     assert!(rt.find("onboarding-vendor-key").is_none());
@@ -2759,6 +2818,7 @@ fn onboarding_vendor_page_connects_keyless_local_models_and_hides_api_key_ui() {
 
     assert!(rt.find("onboarding-customize").is_none());
     // Switching to LM Studio clears vendor_error, hides API Key UI, and connects with empty key.
+    press(&mut rt, "onboarding-vendor-trigger");
     press(&mut rt, "onboarding-vendor-preset-lmstudio");
     assert_eq!(
         rt.state.onboarding.vendor_preset.as_deref(),

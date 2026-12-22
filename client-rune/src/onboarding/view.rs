@@ -942,75 +942,78 @@ pub(super) fn choice_card(
         .radius(crate::theme::radius::LG)
 }
 
-fn vendor_form(k: &Kit, o: &Onboarding, busy: bool) -> El {
-    let active_id = o
-        .selected_preset()
-        .and_then(|preset| preset["id"].as_str())
-        .unwrap_or("");
-    let mut chips = row()
-        .w_full()
-        .gap(6.0)
-        .flex_wrap()
-        .role("radiogroup")
-        .label(tr("API Key"));
-    for preset in &o.presets {
-        let Some(id) = preset["id"].as_str() else {
-            continue;
-        };
-        let name = preset["name"].as_str().unwrap_or(id).to_owned();
-        let selected = id == active_id;
-        let pick_id = id.to_owned();
-        let chip = row()
-            .key(format!("onboarding-vendor-preset-{id}"))
-            .role("radio")
-            .label(&name)
-            .checked(selected)
-            .focusable(!busy)
-            .focus_halo(k, crate::theme::radius::PILL)
-            .h(28.0)
-            .px(10.0)
-            .center()
-            .radius(crate::theme::radius::PILL)
-            .fill(if selected {
-                k.c.bg_accent.alpha(0.16)
-            } else {
-                k.c.text_base.alpha(0.04)
-            })
-            .border(
-                1.0,
-                if selected {
-                    k.c.bg_accent
-                } else {
-                    k.c.text_base.alpha(0.10)
-                },
-            )
-            .hover(crate::theme::hover_fill(k))
-            .child(
-                text(name)
-                    .font(crate::theme::font(k, 12.0, 500.0))
-                    .color(if selected {
-                        k.c.text_accent
-                    } else {
-                        k.c.text_base
-                    }),
-            )
-            .on_press(move |s: &mut State| {
-                if !s.onboarding.busy {
-                    s.onboarding.pick_vendor_preset(pick_id.clone());
-                }
-            });
-        chips = chips.child(chip);
+fn vendor_form(s: &State, k: &Kit, width: f32, busy: bool, layer: &mut Vec<El>) -> El {
+    use crate::view::{self, panels::provider_mark};
+
+    const SELECT: &str = "onboarding-vendor";
+    let o = &s.onboarding;
+    let Some(active) = o.selected_preset() else {
+        return el();
+    };
+    let active_id = active["id"].as_str().unwrap_or_default();
+    let name = active["name"].as_str().unwrap_or(active_id);
+    let label = tr("模型供应商");
+    let open = !busy && view::select_open(s, SELECT);
+    if open {
+        let mut list = view::menu::Menu::new(width);
+        for preset in &o.presets {
+            let Some(id) = preset["id"].as_str() else {
+                continue;
+            };
+            let pick = id.to_owned();
+            list = list
+                .item(
+                    format!("onboarding-vendor-preset-{id}"),
+                    preset["name"].as_str().unwrap_or(id).to_owned(),
+                    move |s: &mut State| {
+                        s.edits.remove(view::SELECT_OPEN);
+                        if !s.onboarding.busy {
+                            s.onboarding.pick_vendor_preset(pick.clone());
+                        }
+                    },
+                )
+                .lead(
+                    provider_mark(id, k)
+                        .key(format!("onboarding-vendor-mark-{id}"))
+                        .a11y_hidden(),
+                )
+                .checked(id == active_id);
+        }
+        layer.extend(view::hung_menu(s, k, SELECT, &label, list, width));
     }
-    let key_optional = o
-        .selected_preset()
-        .is_some_and(crate::composition::models::is_key_optional_vendor);
-    let ready = !busy
-        && o.selected_preset().is_some()
-        && (key_optional || !o.vendor_key.text.trim().is_empty());
-    let keys_page = o
-        .selected_preset()
+    let field = view::select_trigger(
+        k,
+        row()
+            .key("onboarding-vendor-trigger")
+            .w_full()
+            .label(label)
+            .a11y_value(name.to_owned()),
+        row()
+            .center_y()
+            .gap(8.0)
+            .child(
+                provider_mark(active_id, k)
+                    .key(format!("onboarding-vendor-active-mark-{active_id}"))
+                    .a11y_hidden(),
+            )
+            .child(
+                text(name.to_owned())
+                    .font(crate::theme::font(k, 15.0, 500.0))
+                    .color(k.c.text_base)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate(),
+            ),
+        open,
+        busy,
+        |s| view::toggle_select(s, SELECT),
+    )
+    .h(48.0);
+    let key_optional = crate::composition::models::is_key_optional_vendor(active);
+    let ready = !busy && (key_optional || !o.vendor_key.text.trim().is_empty());
+    let keys_page = active["keys_page"]
+        .as_str()
         .filter(|_| !key_optional)
-        .and_then(|preset| preset["keys_page"].as_str())
         .filter(|raw| {
             url::Url::parse(raw).is_ok_and(|url| {
                 url.scheme() == "https" && url.username().is_empty() && url.password().is_none()
@@ -1021,7 +1024,7 @@ fn vendor_form(k: &Kit, o: &Onboarding, busy: bool) -> El {
         .key("onboarding-vendor-form")
         .w_full()
         .gap(12.0)
-        .child(chips);
+        .child(field);
     if key_optional {
         let guidance = match active_id {
             "ollama" => {
@@ -1526,6 +1529,7 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32
         };
         base().child(heading)
     };
+    let mut select_layer = Vec::new();
     let model_back = || {
         actions([button(
             k,
@@ -2086,7 +2090,15 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32
             }
         }
         Phase::Models if o.model_page == ModelPage::Api => {
-            card = card.child(vendor_form(k, o, busy)).child(model_back());
+            card = card
+                .child(vendor_form(
+                    s,
+                    k,
+                    inner(standard_width),
+                    busy,
+                    &mut select_layer,
+                ))
+                .child(model_back());
         }
         Phase::Models => {
             if o.model_page == ModelPage::Subscription {
@@ -2225,13 +2237,12 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32
                 .wrap_anywhere(),
         );
     }
-    let mut language_layer = Vec::new();
     let card = if language {
         base().child(language_card(
             s,
             k,
             inner(standard_width),
-            &mut language_layer,
+            &mut select_layer,
         ))
     } else if quiet && let Some(result) = completion(s, k) {
         result
@@ -2310,10 +2321,10 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32
             );
         }
     }
-    if !language_layer.is_empty() {
+    if !select_layer.is_empty() {
         root = root.child(
             el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .children(language_layer),
+                .children(select_layer),
         );
     }
     Some(root)
