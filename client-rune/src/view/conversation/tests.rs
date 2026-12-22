@@ -1994,7 +1994,7 @@ fn elapsed_timer_stays_in_the_sidebar_before_and_during_streaming() {
         |s, _| {
             let k = crate::theme::kit(false);
             col()
-                .child(thinking_rows(s, &k))
+                .child(thinking_rows(s, &k, None))
                 .children(super::super::chat_side::activity(s, &k))
         },
         (720.0, 240.0),
