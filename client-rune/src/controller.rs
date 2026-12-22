@@ -4648,10 +4648,11 @@ fn apply_snapshot(
 ) -> bool {
     let was_preview = state.snapshot_preview;
     state.clear_snapshot_preview();
-    let saved = state
-        .bots_loaded
-        .then(|| crate::view::island_dock::saved(&state.islands, &islands))
-        .flatten();
+    let saved = if state.bots_loaded {
+        crate::view::island_dock::saved(&state.islands, &islands)
+    } else {
+        Vec::new()
+    };
     let changed = !state.bots_loaded
         || state.boot != boot
         || state.bots != bots
@@ -4735,9 +4736,10 @@ fn apply_snapshot(
     state.mail.changed_elsewhere(&islands);
     crate::view::connector_widget::replace_islands(state, islands);
     crate::view::island_dock::sync(state);
-    if let Some(id) = saved {
-        crate::view::island_dock::open_saved(state, &id);
+    if let [id] = saved.as_slice() {
+        crate::view::island_dock::open_saved(state, id);
     }
+    crate::view::island_dock::mark_saved(state, saved);
     let live_panel = match crate::view::panels::active_page(state) {
         Some("providers") => {
             if state.moves_bots()

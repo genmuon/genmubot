@@ -372,7 +372,7 @@ fn refresh_islands(s: &mut State, tx: &mut Tx) -> bool {
 /// The main window may never be shown on a login launch. Wait for the live
 /// workbench, not a preview or the previous account's list.
 pub(crate) fn poll_windows(s: &mut State, tx: &mut Tx) -> bool {
-    let peek_changed = super::edge_peek::poll(s, tx);
+    let peek_changed = super::edge_peek::poll(s, tx) | super::forget_seen(s);
     if let Some(at) = s.island_dock.placement_due {
         if let Some(left) = at.checked_duration_since(Instant::now()) {
             tx.wake_after(left);
@@ -3070,6 +3070,24 @@ mod tests {
             Mode::Full
         );
         assert_eq!(rt.shared_window_keys().len(), 1);
+    }
+
+    #[test]
+    fn a_widget_changed_while_folded_on_the_desktop_is_marked_until_it_unfolds() {
+        let (mut rt, _) = opened(|_| {}, "item");
+        let marked = |rt: &mut rune::Runtime<State>| {
+            rt.update(|s, _| super::super::mark_saved(s, vec!["item".into()]));
+            !rt.state.island_dock.fresh.is_empty()
+        };
+        assert!(!marked(&mut rt), "its own window shows it");
+        rt.update(|s, tx| change_mode(s, "item", Mode::Icon, tx));
+        rt.frame(0.);
+        assert!(marked(&mut rt));
+        press(&mut rt, "island-bookmark-item");
+        rt.update(|s, tx| assert!(poll_windows(s, tx)));
+        rt.frame(0.);
+        rt.update(|s, tx| assert!(poll_windows(s, tx), "the rail must redraw"));
+        assert!(rt.state.island_dock.fresh.is_empty());
     }
 
     #[test]

@@ -4,7 +4,7 @@ use crate::desktop::content::Request;
 use rune::{AnimExt, Phase, Spring, TextEdit, Transition};
 use std::{
     cell::Cell,
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     time::Duration,
 };
 
@@ -87,6 +87,9 @@ pub(crate) struct DockState {
     visits: HashMap<String, u32>,
     /// The panes that just made room for another one, while their bookmarks light up.
     gave_way: Option<(Vec<String>, std::time::Instant)>,
+    /// Widgets a Bot saved, new or with changed code, that have not been on screen since.
+    /// Known limit: in memory only, so a restart forgets them.
+    pub(crate) fresh: HashSet<String>,
     pub(crate) windows: BTreeMap<String, windows::WidgetWindow>,
     restore_pending: bool,
     /// The native window to expand on the next UI update when navigation has no Tx.
@@ -1051,6 +1054,7 @@ pub(crate) fn sync(s: &mut State) {
     let exists =
         |id: &str| matches!(id, BOT | SPACE | USAGE) || islands().any(|item| item["id"] == id);
     s.island_dock.visits.retain(|id, _| exists(id));
+    s.island_dock.fresh.retain(|id| exists(id));
     s.island_dock.drag_rects.retain(|id, _| exists(id));
     if matches!(&s.island_dock.popup, Some(Popup::Bookmark { id, menu, .. }) if
         (!exists(id) && glance::link(s,id).is_none()) || (*menu != Menu::Actions && glance::saved_name(s, id).is_none() && island(s, id).is_none_or(super::connector_widget::read_only)))
@@ -1114,26 +1118,46 @@ pub(crate) fn sync(s: &mut State) {
     }
 }
 
-/// The one widget a Bot saved since the last list, new or changed; none when several came
-/// together.
-pub(crate) fn saved(before: &[Value], after: &[Value]) -> Option<String> {
-    let mut saved = after.iter().filter(|item| {
+/// The widgets Bots saved since the last list, new or changed.
+pub(crate) fn saved(before: &[Value], after: &[Value]) -> Vec<String> {
+    let saved = after.iter().filter(|item| {
         super::widget::is_widget(item)
             && !before
                 .iter()
                 .any(|old| old["id"] == item["id"] && old["version"] == item["version"])
     });
-    let one = saved.next()?["id"].as_str()?.to_owned();
-    saved.next().is_none().then_some(one)
+    saved
+        .filter_map(|item| item["id"].as_str().map(str::to_owned))
+        .collect()
 }
 
-/// Opens what a Bot just saved beside the chat and the first pane. Where it would have to cover
-/// one of them, or while the owner is busy with the dock, it stays a bookmark.
+/// Opens what the Bot of the open chat just saved beside that chat and the first pane. Where it
+/// would have to cover one of them, or while the owner is busy with the dock, it stays a bookmark.
 pub(crate) fn open_saved(s: &mut State, id: &str) {
+    let bot = island(s, id).and_then(|item| item["bot_id"].as_str());
+    if bot.is_none() || bot != s.selected.as_deref() {
+        return;
+    }
     let room = s.island_dock.space.get().beside > 0;
     if room && !s.island_dock.collapsed && !covers_content(s) && !is_shown(s, id) {
         show(s, id);
     }
+}
+
+/// What Bots just saved and is still not on screen gets a mark on its bookmark.
+pub(crate) fn mark_saved(s: &mut State, saved: Vec<String>) {
+    s.island_dock.fresh.extend(saved);
+    forget_seen(s);
+}
+
+/// A widget on screen is not new any more, whichever way it got there.
+fn forget_seen(s: &mut State) -> bool {
+    let mut fresh = std::mem::take(&mut s.island_dock.fresh);
+    let marked = fresh.len();
+    fresh.retain(|id| !is_shown(s, id) || !showing_body(s, id, true));
+    let changed = fresh.len() < marked;
+    s.island_dock.fresh = fresh;
+    changed
 }
 
 pub(crate) fn reset(s: &mut State) {
@@ -1796,6 +1820,26 @@ fn linked_tab(k: &Kit) -> El {
         .matched_motion(TAB_GLIDE)
 }
 
+fn open_tab(k: &Kit) -> El {
+    el().key("open-pane")
+        .absolute(0.0, 6.0)
+        .size(3.0, 20.0)
+        .radius(crate::theme::radius::PILL)
+        .fill(k.c.bg_accent)
+        .inert()
+}
+
+/// A pinned shortcut shows its open pane as a bookmark does. `rail_key` already joins the one
+/// whose preview was expanded.
+pub(super) fn mark_open(s: &State, k: &Kit, key: El, id: &str) -> El {
+    let open = columns(s).iter().any(|column| column.contains(&id)) || glance::active(s, id);
+    if open && glance::linked(s) != Some(id) {
+        key.child(open_tab(k))
+    } else {
+        key
+    }
+}
+
 fn tab_close() -> Spring {
     Spring::from_motion(0.21, 0.08)
 }
@@ -2236,7 +2280,7 @@ pub(super) fn bookmark_button(s: &State, k: &Kit, key: El, id: &str) -> El {
 
 pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
     if !narrow && s.island_dock.collapsed {
-        let restore = icon_button(
+        let mut restore = icon_button(
             "island-restore-all",
             tr("恢复挂件"),
             &icons::LAYOUT_DASHBOARD,
@@ -2255,6 +2299,16 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
             }
         })
         .help(tr("恢复挂件"));
+        // The Bot list's bookmark is hidden too. Its marks stay on the one key that is left,
+        // in the same two columns as on the rail.
+        if let Some(words) = super::sidebar::news_words(s) {
+            restore = restore.a11y_value(words).w(RAIL).pr(COLUMN - 4.0).child(
+                el().key("marker")
+                    .absolute(COLUMN, 0.0)
+                    .size(COLUMN, STEP)
+                    .children(shelf_badge(s, BOT, k, false)),
+            );
+        }
         return crate::theme::surface(restore, s, k, 200).radius(crate::theme::radius::MD);
     }
     // Resolve the visible panes once for the entire shelf, not once per bookmark.
@@ -2315,6 +2369,11 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
         } else {
             shelf_badge(s, &id, k, false)
         };
+        // A count or an alert says more than the word.
+        let new = badge.is_none() && s.island_dock.fresh.contains(&id);
+        let badge = badge.or_else(|| {
+            new.then(|| super::badge::bookmark_new(!narrow, k).key(format!("island-badge-{id}")))
+        });
         let open = is_open(&id)
             || glance::active(s, &id)
             || members.iter().any(|v| is_open(v) || glance::active(s, v));
@@ -2415,14 +2474,7 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
             if narrow {
                 key = key.fill(k.c.bg_accent.alpha(0.12));
             } else {
-                key = key.child(
-                    el().key("open-pane")
-                        .absolute(0.0, 6.0)
-                        .size(3.0, 20.0)
-                        .radius(crate::theme::radius::PILL)
-                        .fill(k.c.bg_accent)
-                        .inert(),
-                );
+                key = key.child(open_tab(k));
             }
         }
         if grouped.is_some() {
@@ -4919,6 +4971,47 @@ mod tests {
     }
 
     #[test]
+    fn pinned_space_and_usage_show_that_they_are_open_like_a_bookmark() {
+        let mut s = workbench();
+        s.fixture = true;
+        s.owner_bar.push(SPACE.into());
+        let mut rt = Runtime::new(s, crate::view::view, (1400., 800.), Env::new(false, 1.));
+        rt.frame(0.);
+        for (id, key) in [
+            ("one", "island-bookmark-one"),
+            (SPACE, "space-entry"),
+            (USAGE, "usage-entry"),
+        ] {
+            let mark = format!("{key}/open-pane");
+            assert!(rt.find(&mark).is_none());
+            let (x, y) = rt.find(key).unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.);
+            rt.settle_all();
+            rt.frame(0.);
+            assert!(is_shown(&rt.state, id));
+            let [left, top, _, _] = rt.presented(key).unwrap().0;
+            let [x, y, w, h] = rt.presented(&mark).unwrap_or_else(|| panic!("{mark}")).0;
+            assert_eq!([x - left, y - top, w, h], [0., 6., 3., 20.], "{key}");
+            // Opened from its preview, the key is joined to the panel instead.
+            rt.update(|s, _| {
+                minimize(s, id);
+                glance::enter(s, id, true);
+                glance::expand(s, id);
+            });
+            rt.frame(0.);
+            assert!(rt.find(&format!("{key}/linked-tab")).is_some(), "{key}");
+            assert!(rt.find(&mark).is_none(), "{key}");
+            rt.update(|s, _| {
+                minimize(s, id);
+                s.island_dock.glance = Default::default();
+            });
+            rt.frame(0.);
+        }
+    }
+
+    #[test]
     fn desktop_shortcuts_stay_pinned_while_bookmarks_scroll_and_survive_hide_all() {
         for height in [480., 730.] {
             let mut s = workbench();
@@ -4974,6 +5067,56 @@ mod tests {
             rt.settle_all();
             rt.frame(0.);
             assert_eq!(positions(&rt), pinned);
+        }
+    }
+
+    /// The value a screen reader hears after the name of a control.
+    fn spoken_value(rt: &Runtime<State>, key: &str) -> Option<String> {
+        let (_, node) = (rt.accessibility_tree().nodes.into_iter())
+            .find(|(_, node)| node.author_id() == Some(key))
+            .unwrap_or_else(|| panic!("missing {key}"));
+        node.value().map(str::to_owned)
+    }
+
+    #[test]
+    fn hidden_widgets_leave_what_the_bots_wait_for_on_the_restore_key() {
+        let key = "island-restore-all";
+        for (pending, unread, count, spoken) in [
+            (0, false, None, None),
+            (0, true, None, Some(tr("未读"))),
+            (
+                135,
+                true,
+                Some("99+"),
+                Some(genmubot_client_core::i18n::t("{0} 项等你处理", &["135"])),
+            ),
+        ] {
+            let mut s = workbench();
+            s.bots =
+                vec![json!({"id":"chat","name":"Bot","unread":unread,"pending_actions":pending})];
+            s.selected = Some("chat".into());
+            collapse(&mut s);
+            let mut rt = Runtime::new(s, crate::view::view, (1180.0, 800.0), Env::new(false, 1.0));
+            rt.frame(0.0);
+            assert_eq!(spoken_value(&rt, key), spoken);
+            let [x, y, w, h] = rt.presented(key).unwrap().0;
+            assert_eq!((w, h), (if spoken.is_some() { RAIL } else { STEP }, STEP));
+            let marks = (rt.elements().into_iter())
+                .filter(|e| e.path.contains(&format!("{key}/marker/")) && e.role == "status")
+                .collect::<Vec<_>>();
+            assert_eq!(marks.len(), usize::from(pending > 0) + usize::from(unread));
+            assert_eq!(marks.iter().find_map(|e| e.text.as_deref()), count);
+            for mark in &marks {
+                let [left, top, width, height] = mark.rect;
+                assert!(left >= x + COLUMN && left + width <= x + w);
+                assert!(top >= y && top + height <= y + h);
+            }
+            // The number belongs to the key: a press on it brings the widgets back.
+            let (x, y) = (x + w - 4.0, y + h / 2.0);
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.0);
+            assert!(!rt.state.island_dock.collapsed);
         }
     }
 
@@ -6229,6 +6372,49 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_new_widget_is_marked_and_heard_unless_a_count_says_more() {
+        let badge = |rt: &Runtime<State>, id: &str| {
+            let key = format!("island-badge-{id}");
+            (rt.elements().into_iter()).find(|e| e.key.as_deref() == Some(&key))
+        };
+        for (size, open) in [((1180.0, 800.0), BOT), ((390.0, 800.0), "fixture-notion")] {
+            let mut s = State::default();
+            crate::fixtures::shelf(&mut s);
+            s.selected = None;
+            s.island_dock.layout.columns.clear();
+            show(&mut s, open);
+            s.islands
+                .insert(0, json!({"id":"tides","name":"潮汐","version":"v1"}));
+            s.island_dock.fresh = ["tides", "fixture-mail"].map(String::from).into();
+            let mut rt = Runtime::new(s, crate::view::view, size, Env::new(false, 1.0));
+            rt.frame(0.0);
+            rt.settle_all();
+            rt.frame(0.0);
+            let mark = badge(&rt, "tides").unwrap();
+            assert_eq!(mark.label, Some(tr("新")));
+            assert_eq!(spoken_value(&rt, "island-bookmark-tides"), mark.label);
+            let [x, _, w, _] = rt.presented("island-bookmark-tides").unwrap().0;
+            let start = if open == BOT { x + COLUMN } else { x };
+            assert!(mark.rect[0] >= start && mark.rect[0] + mark.rect[2] <= x + w);
+            assert_ne!(badge(&rt, "fixture-mail").unwrap().label, mark.label);
+            let mail = spoken_value(&rt, "island-bookmark-fixture-mail");
+            assert_ne!(mail, mark.label);
+            assert!(badge(&rt, "fixture-notion").is_none());
+
+            let (x, y) = rt.find("island-bookmark-tides").unwrap();
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.0);
+            rt.update(|s, _| assert!(forget_seen(s)));
+            rt.frame(0.0);
+            rt.settle_all();
+            rt.frame(0.0);
+            assert!(badge(&rt, "tides").is_none());
+            assert_ne!(spoken_value(&rt, "island-bookmark-tides"), mark.label);
         }
     }
 

@@ -1515,12 +1515,17 @@ fn the_one_widget_a_bot_saves_opens_beside_the_chat() {
             vec![json!({"id":"main","main":true})],
             islands
                 .iter()
-                .map(|(id, version)| json!({"id": id, "name": "天气", "version": version}))
+                .map(|(id, version)| {
+                    json!({"id": id, "name": "天气", "bot_id": "main", "version": version})
+                })
                 .collect(),
         )
     };
     let shown = |state: &State, id: &str| crate::view::island_dock::is_shown(state, id);
-    let mut state = State::default();
+    let mut state = State {
+        selected: Some("main".into()),
+        ..State::default()
+    };
     apply_ev(&mut state, snapshot(&[("old", "v1")]));
     assert!(
         !shown(&state, "old"),
@@ -1541,6 +1546,83 @@ fn the_one_widget_a_bot_saves_opens_beside_the_chat() {
         !shown(&state, "a") && !shown(&state, "b"),
         "several at once stay bookmarks"
     );
+    let marked = ["a", "b"].map(String::from);
+    assert_eq!(state.island_dock.fresh, marked.into());
+}
+
+#[test]
+fn a_saved_widget_that_does_not_open_by_itself_marks_its_bookmark() {
+    for (case, selected, width, hidden) in [
+        ("another Bot's chat", Some("main"), 1180.0, false),
+        ("a group with that Bot", Some("room"), 1180.0, false),
+        ("no chat", None, 1180.0, false),
+        ("its own chat on a phone", Some("helper"), 390.0, false),
+        ("its own chat, widgets hidden", Some("helper"), 1180.0, true),
+    ] {
+        let (mut state, _commands, _events) = connected();
+        state.settled = true;
+        state.selected = selected.map(str::to_owned);
+        state.island_dock.collapsed = hidden;
+        let mut rt = runtime(state, (width, 800.0));
+        rt.frame(0.0);
+        for islands in [
+            vec![],
+            vec![json!({"id":"new","name":"天气","bot_id":"helper","version":"v1"})],
+        ] {
+            let bots = vec![
+                json!({"id":"main","main":true}),
+                json!({"id":"helper"}),
+                json!({"id":"room","provider":"room","members":["main","helper"]}),
+            ];
+            rt.update(|s, _| {
+                apply_ev(s, snap_ev(Value::Null, bots, islands));
+            });
+        }
+        assert_eq!(rt.state.selected.as_deref(), selected, "{case}");
+        let shown = crate::view::island_dock::is_shown(&rt.state, "new");
+        assert!(!shown && rt.state.island_dock.collapsed == hidden, "{case}");
+        assert!(rt.state.island_dock.fresh.contains("new"), "{case}");
+    }
+}
+
+#[test]
+fn a_new_mark_lasts_until_the_widget_is_opened_deleted_or_left_with_its_account() {
+    let bots = || vec![json!({"id":"alpha","main":true}), json!({"id":"helper"})];
+    let widget = |version: &str, data: &str| json!({"id":"new","name":"天气","bot_id":"helper","version":version,"data_version":data});
+    let (mut state, _commands, events) = connected();
+    state.settled = true;
+    let mut rt = runtime(state, (1180.0, 800.0));
+    let list = |rt: &mut rune::Runtime<State>, islands: Vec<Value>| {
+        events.send(snap_ev(json!({}), bots(), islands)).unwrap();
+        rt_poll(rt);
+        rt.frame(0.0);
+        rt_poll(rt);
+        rt.state.island_dock.fresh.contains("new")
+    };
+    let connect = |rt: &mut rune::Runtime<State>, session: u32, owner: &str| {
+        let preferences = json!({"selected":"alpha"});
+        send_reconnect(&events, session, owner, "primary-a", preferences);
+        send_ready(&events, "connected");
+        rt_poll(rt);
+    };
+    connect(&mut rt, 1, "account-a");
+    assert!(!list(&mut rt, vec![widget("v1", "a")]), "the first list");
+    assert!(!list(&mut rt, vec![widget("v1", "b")]), "only its data");
+    assert!(list(&mut rt, vec![widget("v2", "b")]), "changed code");
+    connect(&mut rt, 2, "account-a");
+    assert!(list(&mut rt, vec![widget("v2", "c")]), "the same account");
+    for key in ["island-bookmark-new", "island-minimize-new"] {
+        settle(&mut rt);
+        let (x, y) = rt.find(key).unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        assert!(!list(&mut rt, vec![widget("v2", "d")]), "{key}");
+    }
+    assert!(list(&mut rt, vec![widget("v3", "d")]), "changed again");
+    assert!(!list(&mut rt, vec![]), "deleted");
+    assert!(list(&mut rt, vec![widget("v3", "d")]), "made again");
+    connect(&mut rt, 3, "account-b");
+    assert!(!list(&mut rt, vec![widget("v3", "d")]), "another account");
 }
 
 #[test]
