@@ -1100,7 +1100,6 @@ pub(crate) fn reset(s: &mut State) {
     s.island_dock.carry = None;
     s.island_dock.flyout = None;
     s.island_dock.feedback.clear();
-    s.island_dock.visits.clear();
     s.island_dock.layouts.clear();
     s.island_dock.glance = Default::default();
     s.island_dock.layouts_revision = s.island_dock.layouts_revision.wrapping_add(1);
@@ -3778,8 +3777,11 @@ mod tests {
         measure(&s, 1180.0, 800.0, 10.0, false);
         assert_eq!(s.island_dock.layout.columns, original);
         assert_eq!(columns(&s), vec![vec![BOT], vec!["one", "two"]]);
+        // A reconnect to the server leaves on top what was on top.
+        measure(&s, 780.0, 700.0, 10.0, false);
+        show(&mut s, BOT);
         reset(&mut s);
-        assert!(s.island_dock.visits.is_empty());
+        assert_eq!(columns(&s), vec![vec![BOT]]);
     }
 
     #[test]
