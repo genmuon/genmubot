@@ -683,6 +683,8 @@ pub(super) fn minimize(s: &mut State, id: &str) {
         s.island_dock.layout.show(BOT, space);
     }
     s.island_dock.feedback.remove(id);
+    // Put away by hand, a pane that has just made room does not light up either.
+    s.island_dock.gave_way = None;
     glance::fold(s, id);
 }
 
@@ -3848,11 +3850,14 @@ mod tests {
                 assert_eq!(lit(&rt).is_some_and(|opacity| opacity > 0.5), !reduced);
                 rt.frame(0.9);
                 assert!(lit(&rt).is_none_or(|opacity| opacity == 0.0));
-                // A pane put away by hand needs no hint.
-                rt.update(|s, _| minimize(s, open[1]));
-                rt.frame(0.0);
-                rt.frame(0.1);
-                assert!(lit(&rt).is_none_or(|opacity| opacity == 0.0));
+                // A pane put away by hand needs no hint, nor does the one that had made room.
+                for id in [open[1], open[0]] {
+                    rt.update(|s, _| minimize(s, id));
+                    rt.frame(0.0);
+                    rt.frame(0.1);
+                    assert!(lit(&rt).is_none_or(|opacity| opacity == 0.0));
+                    rt.frame(0.4);
+                }
             }
         }
     }
