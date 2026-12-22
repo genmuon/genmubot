@@ -2014,20 +2014,9 @@ fn an_app_connected_from_new_widget_brings_its_widget_once() {
             rt_poll(&mut rt);
             assert!(changes().is_empty());
             saved(*other);
-            // It also waits while another widget is described, which it would interrupt.
+            // "New widget" does not hold it back: the next app can be chosen there.
             if size.0 > 760.0 {
-                const WORDS: &str = "island-ask-input/value/input";
                 click(&mut rt, "island-add");
-                click(&mut rt, WORDS);
-                rt.ime(rune::Ime::Commit("My flights".into()));
-                rt_poll(&mut rt);
-                settle(&mut rt);
-                assert!(changes().is_empty(), "{kind}");
-                let words = rt.elements().into_iter();
-                let words = words.filter(|e| e.path.ends_with(WORDS));
-                let words = words.filter_map(|e| e.text).collect::<Vec<_>>();
-                assert_eq!(words, ["My flights"]);
-                click(&mut rt, "panel-close");
             }
             rt_poll(&mut rt);
             let sent = changes();
@@ -2035,6 +2024,9 @@ fn an_app_connected_from_new_widget_brings_its_widget_once() {
                 panic!("{kind} {size:?}: {} changes", sent.len());
             };
             assert_eq!(new, kind);
+            if size.0 > 760.0 {
+                click(&mut rt, "panel-close");
+            }
 
             had = connected;
             saved(*added);

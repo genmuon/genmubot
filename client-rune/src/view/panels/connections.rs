@@ -221,10 +221,7 @@ pub(crate) fn add_widget(s: &mut State) {
         return;
     };
     let waits = if connector_widget::addable(s, kind) {
-        // Opening the widget would close a dialog of the rail, with the words typed there, and
-        // end a drag.
-        let occupied = crate::view::island_dock::covers_content(s);
-        !s.ready || s.busy || !s.actions.is_empty() || occupied
+        !s.ready || s.busy || !s.actions.is_empty()
     } else {
         (s.connections.error.is_none() || s.connections.authorization.is_some())
             && item(s).is_some_and(|item| {
