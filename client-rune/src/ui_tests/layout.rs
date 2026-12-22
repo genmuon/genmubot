@@ -1529,7 +1529,7 @@ fn a_group_conversation_heading_keeps_members_and_name_in_its_menu() {
     let mut s = state();
     s.selected = Some("room".into());
     s.bots.push(json!({
-        "id":"room","name":"发布小组","provider":"room","members":["alpha","beta"]
+        "id":"room","name":"发布小组","provider":"room","members":["alpha","beta"],"room_mode":"commander","coordination":{"commander":"alpha","phase":"idle"}
     }));
     let mut rt = runtime(s, (375.0, 812.0));
     let header = rt
@@ -1571,10 +1571,10 @@ fn the_usage_sheet_widens_in_one_column_and_back() {
     rt.tap_key("usage-wide");
     assert!(rt.state.usage.wide);
     assert!(width(&rt) > narrow + 300.0, "{narrow} → {}", width(&rt));
-    let models = rect(&rt, "usage-models");
-    let chart = rect(&rt, "usage-chart");
-    assert!(models[1] > chart[1] + chart[3], "{models:?} {chart:?}");
-    assert!((models[2] - chart[2]).abs() < 0.5, "{models:?} {chart:?}");
+    let bots = rect(&rt, "usage-bots");
+    let overview = rect(&rt, "usage-overview");
+    assert!(bots[1] > overview[1] + overview[3], "{bots:?} {overview:?}");
+    assert!((bots[2] - overview[2]).abs() < 0.5, "{bots:?} {overview:?}");
     rt.tap_key("usage-wide");
     assert!(!rt.state.usage.wide);
     assert!((width(&rt) - narrow).abs() < 0.5);
@@ -1796,15 +1796,12 @@ fn the_chat_side_lists_files_by_name_only_where_there_is_no_space_page() {
     assert!(rt.has("bot-tab-library") && rt.has("chat-side-file-f1"));
     rt.tap_key("bot-details-close");
     rt.upd(|s| s.bots[0]["special"] = json!("cat"));
-    rt.tap_key("bot-side-settings");
-    assert!(rt.no("bot-tab-library") && rt.has("chat-side-file-f1"));
-    rt.tap_key("bot-details-close");
+    rt.hidden(&["bot-side-settings", "bot-tab-library"]);
+    assert!(rt.has("chat-side-file-f1"));
     rt.upd(|s| {
         s.bots[0]["special"] = Value::Null;
         s.bots[0]["members"] = json!(["beta"]);
     });
-    rt.hidden(&["chat-side-file-f1", "chat-side-toggle"]);
-    rt.tap_key("coord-records");
     assert!(rt.has("chat-side-file-f1") && rt.shows("立绘.png"));
 }
 

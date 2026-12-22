@@ -558,6 +558,8 @@ mod tests {
         s.bots.push(json!({"id": "personal-1", "name": "助手 A"}));
         assert_eq!(main_bot_id(&s).as_deref(), Some("personal-1"));
         assert!(visible(&s, &try_main));
+        assert!(!visible(&s, &new_group));
+        s.bots.push(json!({"id":"personal-2","name":"B"}));
         assert!(
             visible(&s, &new_group),
             "new_group becomes visible once at least 2 choosable bots exist"

@@ -24,6 +24,15 @@ pub(super) enum Phase {
     Bot,
 }
 
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ModelPage {
+    #[default]
+    Choices,
+    Free,
+    Subscription,
+    Api,
+}
+
 /// The Main Bot step plays as three shots: a greeting, the look, then the details.
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 pub(super) enum BotStage {
@@ -42,7 +51,6 @@ pub(super) const OFFLINE_POLL: Duration = Duration::from_secs(5);
 pub struct Onboarding {
     pub(super) phase: Phase,
     pub(super) showed_servers: bool,
-    pub(super) skipped_models: bool,
     pub(super) completing_setup: bool,
     pub(super) completed: Option<CompletedSetup>,
     pub(super) session: Option<u32>,
@@ -78,14 +86,13 @@ pub struct Onboarding {
     /// Pure local open-source build without GenmuID sign-in or server picker.
     pub(super) local_only: bool,
     /// This device just activated itself as a brand-new local primary and restarted, so
-    /// reconnecting to it must continue into `Phase::Models` and `Phase::Bot`.
+    /// reselecting it still requires the model, appearance, and main Bot steps.
     pub(super) local_setup: bool,
     /// Waiting on the server list of an account with no primary and no teams: an empty one
     /// skips the server step.
     pub(super) first_server: bool,
-    /// Only advance after the refreshed catalogue confirms every selected CLI is ready.
+    /// Only advance after the refreshed catalogue confirms the selected CLI is ready.
     pub(super) setup_finished: bool,
-    pub(super) customize: bool,
     /// A move of the primary to this computer: what the backend last said.
     pub(super) moving: Value,
     /// The owner chose to replace the offline primary: the ways to do it are open.
@@ -106,21 +113,16 @@ pub struct Onboarding {
     pub(super) providers: Vec<Value>,
     /// Direct-API vendor presets from `/providers`, excluding `opencode-console` and `vertex`.
     pub(super) presets: Vec<Value>,
-    /// The ticked models in tick order; the first one runs the main Bot.
-    pub(super) picked: Vec<String>,
-    /// Free models (OpenCode) or the owner's own AI subscription; `None` until chosen.
-    pub(super) own_models: Option<bool>,
+    pub(super) model_page: ModelPage,
+    pub(super) picked: Option<String>,
     /// The model being installed or signed in, or set on the main Bot.
     pub(super) provider: Option<String>,
     /// The API-key vendor being assigned to the main Bot, when bypassing CLI login.
     pub(super) vendor: Option<String>,
-    /// Whether the quick API Key entry drawer is expanded on the models step.
-    pub(super) vendor_open: bool,
-    /// Selected direct-API preset id in the quick API Key drawer.
+    /// On the API page, None means a custom endpoint.
     pub(super) vendor_preset: Option<String>,
-    /// Secret API Key input in the quick API Key drawer.
+    pub(super) vendor_url: TextEdit,
     pub(super) vendor_key: TextEdit,
-    /// Inline error shown directly under the quick API Key input.
     pub(super) vendor_error: Option<String>,
     pub(super) job: Option<String>,
     pub(super) job_status: Value,
@@ -198,6 +200,7 @@ impl Onboarding {
     pub(crate) fn has_active_preedit(&self) -> bool {
         self.email.preedit().is_some()
             || self.code.preedit().is_some()
+            || self.vendor_url.preedit().is_some()
             || self.vendor_key.preedit().is_some()
             || self.cli_code.preedit().is_some()
             || self.bot_name.preedit().is_some()
@@ -255,7 +258,6 @@ impl Onboarding {
             account: Some("fixture-owner".into()),
             platform: "macos".into(),
             showed_servers: true,
-            customize: step == "look" || step.starts_with("bot"),
             main: json!({"id":"fixture-main","name":"Genmubot","provider":"codex","main":true}),
             ..Self::default()
         };
@@ -269,9 +271,15 @@ impl Onboarding {
                 "enabled":true,"installed":i < 3,"signed_in":i < 2})
             })
             .collect();
-        o.picked = vec!["codex".into(), "claude".into()];
+        o.picked = Some("codex".into());
         o.provider = Some("codex".into());
-        o.own_models = (step != "models-choice").then_some(false);
+        if step == "models" {
+            o.model_page = ModelPage::Subscription;
+        }
+        if step == "models-choice" {
+            o.picked = None;
+            o.presets = crate::fixtures::providers().list("presets").to_vec();
+        }
         if step == "verify" {
             o.email = TextEdit::new("owner@example.test");
             o.code_recipient = Some(o.email.text.clone());
@@ -502,7 +510,6 @@ impl Onboarding {
     pub(super) fn show_servers_page(&mut self) {
         self.phase = Phase::Servers;
         self.showed_servers = true;
-        self.vendor_open = false;
         self.clear_vendor_draft();
     }
 
@@ -550,10 +557,7 @@ impl Onboarding {
                         }),
                     ));
                 }
-                let mut progress = self.setup_steps();
-                if self.skipped_models {
-                    progress.retain(|step| *step != Phase::Models);
-                }
+                let progress = self.setup_steps();
                 let completed = (self.completing_setup && !progress.is_empty()).then(|| {
                     let until = tx.clock() + 0.82;
                     tx.wake_at(until);
@@ -622,8 +626,11 @@ impl Onboarding {
                         self.phase = Phase::Login;
                         return;
                     }
+                    if self.first_run {
+                        self.language_chosen();
+                        return;
+                    }
                     self.quiet = true;
-                    self.language_first = false;
                     if let Some(session) = session {
                         self.queue(Request::Complete {
                             session,
@@ -636,6 +643,8 @@ impl Onboarding {
                 let relogin_email = self.relogin_email.take();
                 self.account = data["account"]["genmu_id"].as_str().map(str::to_owned);
                 self.primary = data["primary"]["id"].as_str().map(str::to_owned);
+                // Keep setup pending even if an online team opens the server picker first.
+                self.local_setup = self.primary.is_some() && !restore;
                 self.owned_teams = data.get("owned_teams").cloned().unwrap_or(Value::Null);
                 if self.account.is_some() {
                     let (active_teams, online_teams) = owned_team_counts(&self.owned_teams);
@@ -661,7 +670,6 @@ impl Onboarding {
                     } else if let Some(primary) = data["primary"]["id"].as_str() {
                         self.phase = Phase::Servers;
                         self.restore = restore;
-                        self.local_setup = !restore;
                         self.quiet = restore;
                         self.select(Some(primary.to_owned()));
                     } else if PHONE {
@@ -857,16 +865,21 @@ impl Onboarding {
         }
     }
 
-    /// The first ticked model still to install or sign in; once all are connected, the first one.
-    pub(super) fn next_model(&self) -> Option<&Value> {
-        let picked = || {
-            self.picked
-                .iter()
-                .filter_map(|id| self.providers.iter().find(|item| item["id"] == *id))
-        };
-        picked()
-            .find(|item| !connected_cli(item))
-            .or_else(|| picked().next())
+    pub(super) fn selected_cli(&self) -> Option<&Value> {
+        let id = self.picked.as_deref()?;
+        self.providers.iter().find(|item| item["id"] == id)
+    }
+
+    pub(super) fn subscriptions(&self) -> impl Iterator<Item = &Value> {
+        self.providers
+            .iter()
+            .filter(|item| item["id"] != "opencode")
+    }
+
+    fn suggested_subscription(&self) -> Option<String> {
+        self.subscriptions()
+            .min_by_key(|item| (!connected_cli(item), item["id"] != self.main["provider"]))
+            .and_then(|item| item["id"].as_str().map(str::to_owned))
     }
 
     /// Free models need nothing but OpenCode, which only this choice installs.
@@ -874,63 +887,41 @@ impl Onboarding {
         self.providers.iter().any(|item| item["id"] == "opencode")
     }
 
-    pub(super) fn choose_free(&mut self) {
-        self.vendor_open = false;
+    /// Navigation never starts an installation or submits a key.
+    pub(super) fn open_model_page(&mut self, page: ModelPage) {
         self.clear_vendor_draft();
-        self.own_models = Some(true);
-        self.picked = vec!["opencode".into()];
-        self.model_action();
-    }
-
-    pub(super) fn choose_own(&mut self) {
-        self.own_models = Some(false);
-        // A CLI signed in before Genmubot was installed is found and ticked already.
-        self.picked = self
-            .providers
-            .iter()
-            .filter(|item| item["id"] != "opencode")
-            .filter(|item| connected_cli(item))
-            .filter_map(|item| item["id"].as_str().map(str::to_owned))
-            .collect();
-        if self.picked.is_empty() {
-            let own = self
-                .providers
-                .iter()
-                .filter(|item| item["id"] != "opencode")
-                .find(|item| item["id"] == self.main["provider"])
-                .or_else(|| self.providers.iter().find(|item| item["id"] != "opencode"));
-            self.picked
-                .extend(own.and_then(|item| item["id"].as_str()).map(str::to_owned));
+        self.error = None;
+        self.model_page = page;
+        if page == ModelPage::Api && self.vendor_preset.is_none() {
+            self.vendor_preset = self
+                .presets
+                .first()
+                .and_then(|p| p["id"].as_str())
+                .map(str::to_owned);
         }
-    }
-
-    pub(super) fn toggle_model(&mut self, id: String) {
-        if let Some(at) = self.picked.iter().position(|picked| *picked == id) {
-            // One model always stays ticked; the main Bot needs it.
-            if self.picked.len() > 1 {
-                self.picked.remove(at);
-            }
-        } else {
-            self.picked.push(id);
-        }
+        self.picked = match page {
+            ModelPage::Free => Some("opencode".into()),
+            ModelPage::Subscription => self.suggested_subscription(),
+            ModelPage::Choices | ModelPage::Api => None,
+        };
     }
 
     pub(super) fn model_action(&mut self) {
-        let Some(item) = self.next_model() else {
+        let Some(item) = self.selected_cli() else {
             return;
         };
         let Some(provider) = item["id"].as_str().map(str::to_owned) else {
             return;
         };
-        let item = item.clone();
-        self.vendor_open = false;
+        let connected = connected_cli(item);
+        let install = item["installed"] != true;
+        let model = (self.platform == "windows" && provider == "opencode")
+            .then(|| item["models"][0]["id"].as_str().map(str::to_owned))
+            .flatten();
         self.clear_vendor_draft();
         self.provider = Some(provider.clone());
         self.vendor = None;
-        if connected_cli(&item) {
-            let model = (self.platform == "windows" && provider == "opencode")
-                .then(|| item["models"][0]["id"].as_str().map(str::to_owned))
-                .flatten();
+        if connected {
             if self.main["provider"] == provider
                 && self.main["vendor"].is_null()
                 && model
@@ -947,7 +938,6 @@ impl Onboarding {
                 });
             }
         } else {
-            let install = item["installed"] != true;
             self.call(Call::Setup { provider, install });
         }
     }
@@ -956,58 +946,51 @@ impl Onboarding {
         self.vendor_preset
             .as_deref()
             .and_then(|id| self.presets.iter().find(|preset| preset["id"] == id))
-            .or_else(|| self.presets.first())
     }
 
-    pub(super) fn clear_vendor_draft(&mut self) {
+    fn clear_vendor_draft(&mut self) {
+        self.vendor_url = TextEdit::default();
         self.vendor_key = TextEdit::default().secure();
         self.vendor_error = None;
     }
 
-    pub(super) fn toggle_vendor_entry(&mut self) {
-        self.vendor_open = !self.vendor_open;
-        if self.vendor_open {
-            if self.selected_preset().is_some() && self.vendor_preset.is_none() {
-                self.vendor_preset = self
-                    .presets
-                    .first()
-                    .and_then(|preset| preset["id"].as_str().map(str::to_owned));
-            }
-            let current = self.vendor_key.text.clone();
-            self.vendor_key = TextEdit::new(current).secure();
-            self.vendor_error = None;
-        } else {
+    pub(super) fn pick_vendor_preset(&mut self, id: Option<String>) {
+        if self.vendor_preset != id {
             self.clear_vendor_draft();
+            self.vendor_preset = id;
         }
     }
 
-    pub(super) fn pick_vendor_preset(&mut self, id: String) {
-        self.vendor_preset = Some(id);
-        self.vendor_error = None;
+    pub(super) fn vendor_ready(&self) -> bool {
+        let has_key = !self.vendor_key.text.trim().is_empty();
+        match self.selected_preset() {
+            Some(preset) => has_key || crate::composition::models::is_key_optional_vendor(preset),
+            None => {
+                self.vendor_preset.is_none()
+                    && crate::model::api_address(&self.vendor_url.text)
+                        .is_some_and(|(_, local)| local || has_key)
+            }
+        }
     }
 
     pub(super) fn submit_vendor_key(&mut self) {
-        if self.busy {
+        if self.busy || !self.vendor_ready() {
             return;
         }
-        let Some(preset) = self.selected_preset() else {
-            return;
+        let key = self.vendor_key.text.trim();
+        let body = match self.selected_preset() {
+            Some(preset) if crate::composition::models::is_key_optional_vendor(preset) => {
+                json!({"api_key":""})
+            }
+            Some(_) => json!({"api_key":key}),
+            None => json!({"base_url":self.vendor_url.text.trim(),"api_key":key}),
         };
-        let key_optional = crate::composition::models::is_key_optional_vendor(preset);
-        let Some(id) = preset["id"].as_str().map(str::to_owned) else {
-            return;
-        };
-        let api_key = if key_optional {
-            String::new()
-        } else {
-            self.vendor_key.text.trim().to_owned()
-        };
-        if !key_optional && api_key.is_empty() {
-            return;
-        }
         self.vendor_error = None;
         self.error = None;
-        self.call(Call::SaveVendor { id, api_key });
+        self.call(Call::SaveVendor {
+            id: self.vendor_preset.clone(),
+            body,
+        });
     }
 
     pub(super) fn submit_cli_code(&mut self) {
@@ -1056,22 +1039,7 @@ impl Onboarding {
         self.requires_full && self.main["access"] != "full"
     }
 
-    pub(super) fn skip_models(&mut self) {
-        self.skipped_models = true;
-        if self.customize {
-            self.look_step();
-        } else if self.needs_file_consent() {
-            self.bot_step();
-            self.stage = BotStage::Details;
-        } else {
-            self.vendor_open = false;
-            self.clear_vendor_draft();
-            self.finish_new_setup();
-        }
-    }
-
     pub(super) fn models_done(&mut self) {
-        self.skipped_models = false;
         let auto_detected = std::mem::take(&mut self.telemetry_auto_model);
         let (provider_kind, provider_id) = if self.vendor.is_some() {
             ("api", "api_vendor")
@@ -1101,23 +1069,11 @@ impl Onboarding {
                 "auto_detected": auto_detected,
             }),
         ));
-        if self.customize {
-            self.look_step();
-        } else if self.needs_file_consent() {
-            // Skip decoration, never the explicit Windows file-access choice.
-            self.bot_step();
-            self.stage = BotStage::Details;
-        } else {
-            self.vendor_open = false;
-            self.clear_vendor_draft();
-            self.finish_new_setup();
-        }
+        self.look_step();
     }
 
     pub(super) fn look_step(&mut self) {
         self.phase = Phase::Look;
-        self.customize = true;
-        self.vendor_open = false;
         self.clear_vendor_draft();
         self.code_recipient = None;
         self.error = None;
@@ -1125,7 +1081,6 @@ impl Onboarding {
 
     pub(super) fn bot_step(&mut self) {
         self.phase = Phase::Bot;
-        self.vendor_open = false;
         self.clear_vendor_draft();
         self.code_recipient = None;
         self.look = crate::view::bot_avatar::Look::from_bot(&self.main);
@@ -1367,7 +1322,10 @@ impl Onboarding {
                 if let Some(directory) = value.get("owned_teams") {
                     self.owned_teams = directory.clone();
                 }
-                self.primary = value["primary"]["id"].as_str().map(str::to_owned);
+                let primary = value["primary"]["id"].as_str().map(str::to_owned);
+                // Going back and choosing the same new primary must resume setup.
+                self.local_setup &= primary == self.primary;
+                self.primary = primary;
                 self.supports_offline_replace = value["supports_offline_replace"] == true;
                 if std::mem::take(&mut self.first_server) {
                     let teams = self.owned_teams["teams"]
@@ -1397,7 +1355,7 @@ impl Onboarding {
                         && (back || self.host.as_ref() != Some(id))
                 }) {
                     if back {
-                        self.restore = true;
+                        self.restore = !self.local_setup;
                         self.error = None;
                     }
                     self.select(Some(id));
@@ -1425,12 +1383,11 @@ impl Onboarding {
                 if value["restart_required"] == true {
                     return;
                 }
-                let local_setup = std::mem::take(&mut self.local_setup);
                 // A primary chosen before is set up already (another device of the same
                 // GenmuID did it); this one only joins it, its models and main Bot included.
                 // Exception: this device just activated itself as a brand-new local primary
                 // (`Select(None)` -> `restart_required`), or is running first-run OSS setup.
-                let joined = !local_setup
+                let joined = !self.local_setup
                     && !matches!(kind, Kind::LocalReady)
                     && self.primary.is_some()
                     && (self.primary == self.host || self.workbenches());
@@ -1477,19 +1434,13 @@ impl Onboarding {
                 self.requires_full = value["requires_full"] == true;
                 self.platform = value["platform"].as_str().unwrap_or("").into();
                 self.phase = Phase::Models;
-                self.skipped_models = false;
                 self.setup_finished = false;
-                self.customize = false;
                 self.provider = None;
                 self.vendor = None;
-                self.own_models = None;
-                self.picked.clear();
+                self.open_model_page(ModelPage::Choices);
                 self.providers.clear();
                 self.presets.clear();
-                self.vendor_open = false;
                 self.vendor_preset = None;
-                self.vendor_key = TextEdit::default().secure();
-                self.vendor_error = None;
                 self.job = None;
                 self.allow_full = false;
                 if restoring {
@@ -1501,9 +1452,8 @@ impl Onboarding {
             Kind::Providers => {
                 let first = self.account.is_some()
                     && self.providers.is_empty()
-                    && self.picked.is_empty()
-                    && self.own_models.is_none()
-                    && !self.vendor_open
+                    && self.picked.is_none()
+                    && self.model_page == ModelPage::Choices
                     && self.main["vendor"].is_null();
                 self.providers = value
                     .list("providers")
@@ -1521,15 +1471,13 @@ impl Onboarding {
                     })
                     .cloned()
                     .collect();
-                if !self
-                    .vendor_preset
-                    .as_deref()
-                    .is_some_and(|id| self.presets.iter().any(|item| item["id"] == id))
-                {
-                    self.vendor_preset = self
-                        .presets
-                        .first()
-                        .and_then(|item| item["id"].as_str().map(str::to_owned));
+                if self.vendor_preset.is_some() && self.selected_preset().is_none() {
+                    self.pick_vendor_preset(
+                        self.presets
+                            .first()
+                            .and_then(|p| p["id"].as_str())
+                            .map(str::to_owned),
+                    );
                 }
                 let providers = &self.providers;
                 // A new workbench can already have a usable CLI. Keep the main Bot's
@@ -1544,32 +1492,27 @@ impl Onboarding {
                         .min_by_key(|item| item["id"] != self.main["provider"])
                         .and_then(|item| item["id"].as_str())
                 {
-                    self.picked.push(ready.to_owned());
+                    self.picked = Some(ready.to_owned());
                     self.telemetry_auto_model = true;
                     self.model_action();
                     return;
                 }
-                let selection_ready = std::mem::take(&mut self.setup_finished)
-                    && !self.picked.is_empty()
-                    && self.picked.iter().all(|id| {
-                        providers
-                            .iter()
-                            .any(|item| item["id"] == *id && connected_cli(item))
-                    });
-                self.picked
-                    .retain(|id| providers.iter().any(|item| item["id"] == *id));
-                if self.picked.is_empty() {
-                    self.picked.extend(
-                        providers
-                            .iter()
-                            .find(|item| item["id"] == self.main["provider"])
-                            .or_else(|| providers.first())
-                            .and_then(|item| item["id"].as_str())
-                            .map(str::to_owned),
-                    );
-                }
-                if selection_ready {
+                let finished = std::mem::take(&mut self.setup_finished);
+                // A refresh must never redirect a pending CLI setup to a different provider.
+                if finished && self.selected_cli().is_some_and(connected_cli) {
                     self.model_action();
+                    return;
+                }
+                if self.model_page == ModelPage::Subscription && self.selected_cli().is_none() {
+                    self.picked = self.suggested_subscription();
+                }
+                let available = match self.model_page {
+                    ModelPage::Choices => true,
+                    ModelPage::Api => !self.presets.is_empty(),
+                    ModelPage::Free | ModelPage::Subscription => self.selected_cli().is_some(),
+                };
+                if !available {
+                    self.open_model_page(ModelPage::Choices);
                 }
             }
             Kind::SaveVendor => {
@@ -1681,10 +1624,9 @@ impl Onboarding {
                 self.cli_code = TextEdit::default().secure();
                 self.cli_submission = None;
                 self.poll_at = None;
-                // Cancelling the free-model setup returns to the simple 2-card choice screen
-                // instead of dropping the user into the multi-CLI checklist.
-                if self.own_models == Some(true) && self.offers_free() {
-                    self.own_models = None;
+                // Cancelling free setup returns to the initial model choice.
+                if self.model_page == ModelPage::Free {
+                    self.open_model_page(ModelPage::Choices);
                 }
                 self.call(Call::Providers);
             }

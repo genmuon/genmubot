@@ -86,7 +86,7 @@ fn current_query(s: &State) -> bool {
 
 fn names(s: &State) -> impl Iterator<Item = &Value> {
     let needle = s.search.input.text.trim().to_lowercase();
-    s.bots.iter().filter(move |bot| {
+    s.work_bots().filter(move |bot| {
         bot["id"].is_string()
             && s.search
                 .bot_status
@@ -104,14 +104,13 @@ fn hits(s: &State) -> impl Iterator<Item = (&SearchHit, &Value)> {
         .iter()
         .filter(move |_| current)
         .filter_map(|hit| {
-            let bot = s.bots.iter().find(|bot| bot["id"] == hit.bot_id.as_str())?;
+            let bot = s.work_bots().find(|bot| bot["id"] == hit.bot_id.as_str())?;
             Some((hit, bot))
         })
 }
 
 fn bot_name(s: &State, bot_id: &str) -> Option<String> {
-    s.bots
-        .iter()
+    s.work_bots()
         .find(|bot| bot["id"] == bot_id)
         .and_then(|bot| bot["name"].as_str())
         .map(str::to_owned)
@@ -761,7 +760,7 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
 
 fn show_status_filter(s: &State) -> bool {
     s.search.scope == SearchScope::Chat
-        && (s.search.bot_status.is_some() || s.bots.iter().any(|bot| bot_status(bot).is_some()))
+        && (s.search.bot_status.is_some() || s.work_bots().any(|bot| bot_status(bot).is_some()))
 }
 
 fn status_filter(s: &State, k: &Kit) -> El {
@@ -836,7 +835,7 @@ fn section_header(title: &str, k: &Kit) -> El {
 fn render_item(s: &State, k: &Kit, item: SearchItem, selected: bool) -> El {
     match item {
         SearchItem::Bot { id, key } => {
-            let Some(bot) = s.bots.iter().find(|bot| bot["id"] == id.as_str()) else {
+            let Some(bot) = s.work_bots().find(|bot| bot["id"] == id.as_str()) else {
                 return col().key(key);
             };
             let hidden = (bot["hidden"] == true).then(|| tr("已从侧边栏隐藏"));
@@ -848,7 +847,7 @@ fn render_item(s: &State, k: &Kit, item: SearchItem, selected: bool) -> El {
         }
         SearchItem::Widget { widget, key } => widget_row(widget, key, selected, k),
         SearchItem::Chat { hit, key } => {
-            let Some(bot) = s.bots.iter().find(|bot| bot["id"] == hit.bot_id.as_str()) else {
+            let Some(bot) = s.work_bots().find(|bot| bot["id"] == hit.bot_id.as_str()) else {
                 return col().key(key);
             };
             let target = hit.clone();
@@ -1182,6 +1181,18 @@ mod tests {
         state.search.space_hits = results.space;
         state.search.memory_hits = results.memory;
         state.search.widget_hits = results.widgets;
+    }
+
+    #[test]
+    fn help_never_appears_in_name_matches_or_cached_chat_hits() {
+        let mut s = unified_state();
+        seed_results(&mut s, "东京");
+        s.bots[0]["special"] = "cat".into();
+        s.bots[0]["name"] = "东京客服".into();
+        assert_eq!(names(&s).count(), 1);
+        assert_eq!(names(&s).next().unwrap()["id"], "hidden");
+        assert!(!s.search.hits.is_empty());
+        assert_eq!(hits(&s).count(), 0);
     }
 
     #[test]

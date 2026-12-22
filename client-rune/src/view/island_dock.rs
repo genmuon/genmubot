@@ -924,10 +924,16 @@ pub(super) fn show_bots(s: &mut State) {
     show(s, BOT)
 }
 
-/// Prefer an existing widget on the phone. A new workbench starts with Collaborations.
+/// Prefer an existing widget on the phone, unless Collaborations has unread or pending news.
 pub(super) fn show_widgets(s: &mut State) {
     if !on_bots_tab(s) {
         return;
+    }
+    if super::sidebar::collaboration_has_news(s) {
+        show(s, COLLAB);
+        if !on_bots_tab(s) {
+            return;
+        }
     }
     let widgets = items(s)
         .into_iter()
@@ -940,7 +946,7 @@ pub(super) fn show_widgets(s: &mut State) {
             return;
         }
     }
-    if s.bots.is_empty() && s.team().is_none() {
+    if s.work_bots().next().is_none() && s.team().is_none() {
         super::market::sheet::open(s, super::market::sheet::ASSISTANTS);
     } else {
         show(s, COLLAB);
@@ -2674,8 +2680,7 @@ fn shelf_badge(s: &State, id: &str, k: &Kit, island_mode: bool) -> Option<El> {
         return super::sidebar::news_marks(s, k, island_mode);
     }
     if id == COLLAB {
-        return super::sidebar::collaboration_dot(s, k)
-            .map(|dot| dot.key("island-badge-collaboration"));
+        return super::sidebar::collaboration_marks(s, k, island_mode);
     }
     let kind = island(s, id).and_then(|item| item["kind"].as_str())?;
     match kind {
