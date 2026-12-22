@@ -153,7 +153,27 @@ pub fn bot_intro(s: &mut State) {
         "I review ad performance and compare conversions across channels.",
         "広告の配信状況を確認し、最近は各チャネルのコンバージョンを比較しています。",
     );
-    view::bot_intro::preload(s, "fixture-work", intro);
+    let recent = [
+        loc(
+            s,
+            "核对各渠道转化数据",
+            "Checked conversions by channel",
+            "各チャネルのコンバージョンを照合",
+        ),
+        loc(
+            s,
+            "整理本周广告投放报告",
+            "Prepared the weekly ad report",
+            "今週の広告レポートを作成",
+        ),
+        loc(
+            s,
+            "对比不同素材的点击率",
+            "Compared creative click rates",
+            "広告素材別のクリック率を比較",
+        ),
+    ];
+    view::bot_intro::preload_profile(s, "fixture-work", &json!({"intro":intro,"recent":recent}));
 }
 
 /// A real picker with a resolved CLI preference, recently used API and CLI

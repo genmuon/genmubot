@@ -2074,6 +2074,7 @@ fn avatar_intros_follow_completed_work_without_fetching_pulls() {
             ));
         });
         assert!(rt.shows("翻译游戏文案。") && rt.has("bot-intro-text"));
+        assert!(rt.no("bot-intro-recent"));
         settle_rt(&mut rt);
         let line_height = rect(&rt, "bot-intro-text")[3];
         rt.upd(|s| {
@@ -2112,10 +2113,24 @@ fn avatar_intros_follow_completed_work_without_fetching_pulls() {
             assert!(super::bot_intro::apply(
                 s,
                 read,
-                Ok(json!({"intro":"维护游戏翻译和术语表。"}))
+                Ok(json!({"intro":"维护游戏翻译和术语表。", "recent":[
+                    "校对游戏术语", "翻译活动文案", "整理角色台词", "过期记录"
+                ]}))
             ));
         });
         assert!(rt.shows("维护游戏翻译和术语表。") && !rt.shows("翻译游戏文案。"));
+        settle_rt(&mut rt);
+        assert!(rt.has("bot-intro-recent") && !rt.shows("过期记录"));
+        let mut bottom = rect(&rt, "bot-intro-text")[1];
+        for (i, title) in ["校对游戏术语", "翻译活动文案", "整理角色台词"]
+            .iter()
+            .enumerate()
+        {
+            assert!(rt.shows(title));
+            let [_, y, _, h] = rect(&rt, &format!("bot-intro-work-{i}"));
+            assert!(y > bottom && h > 0.);
+            bottom = y;
+        }
         let (x, y) = rt.find("bot-intro-header-beta").unwrap();
         rt.pointer_move(x, y);
         rest_on_avatar(&mut rt);
@@ -2137,11 +2152,18 @@ fn an_intro_can_refresh_in_place_but_cannot_follow_a_team_scope_change() {
     let mut s = state();
     s.bots[1]["team"] = json!({"role":"member","main_thread":"main-1"});
     s.bots[1]["last_message_at"] = json!("2026-11-06T12:00:00Z");
-    super::bot_intro::preload(&mut s, "beta", "整理多语言术语。");
+    super::bot_intro::preload_profile(
+        &mut s,
+        "beta",
+        &json!({
+            "intro":"整理多语言术语。", "recent":["核对术语表"]
+        }),
+    );
     let mut rt = runtime(s, (1180.0, 800.0));
     hover(&mut rt, "bot-avatar-beta");
     rest_on_avatar(&mut rt);
     assert!(rt.shows("整理多语言术语。"));
+    assert!(rt.shows("核对术语表") && rt.no("bot-intro-work-1"));
     rt.upd(|s| {
         s.bots[1]["last_message_at"] = json!("2026-11-06T12:04:00Z");
         super::bot_intro::poll(s);
@@ -2161,6 +2183,7 @@ fn an_intro_can_refresh_in_place_but_cannot_follow_a_team_scope_change() {
     assert!(super::bot_intro::peek(&rt.state, &crate::theme::kit(false)).is_none());
     settle_rt(&mut rt);
     assert!(!rt.shows("整理多语言术语。") && !rt.shows("来自旧主对话"));
+    assert!(!rt.shows("核对术语表") && rt.no("bot-intro-recent"));
 }
 
 #[test]

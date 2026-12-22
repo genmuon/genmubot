@@ -2126,6 +2126,7 @@ mod tests {
                 for key in [
                     "bot-intro-peek",
                     "bot-intro-header-fixture-work",
+                    "bot-intro-body-fixture-work",
                     "bot-intro-text",
                 ] {
                     let (bounds @ [x, y, width, height], _) = w.presented(key).unwrap();

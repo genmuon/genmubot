@@ -27,6 +27,7 @@ struct Cached {
     version: Version,
     at: Instant,
     intro: String,
+    recent: Vec<String>,
     last_message_at: Option<String>,
 }
 
@@ -164,17 +165,28 @@ pub(crate) fn apply(s: &mut State, read: Read, reply: Result<Value, String>) -> 
     if version(s, b) != read.version {
         return false;
     }
-    let line = reply
-        .as_ref()
-        .ok()
-        .and_then(|v| v["intro"].as_str())
-        .unwrap_or("")
-        .trim();
-    cache(s, read.bot, read.version, line.chars().take(180).collect());
+    cache(s, read.bot, read.version, &reply.unwrap_or_default());
     true
 }
 
-fn cache(s: &mut State, id: String, version: Version, intro: String) {
+fn cache(s: &mut State, id: String, version: Version, profile: &Value) {
+    let intro = profile["intro"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .take(180)
+        .collect();
+    let recent = profile["recent"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains(['\n', '\r']))
+        .take(3)
+        .map(str::to_owned)
+        .collect();
     let last_message_at = bot(s, &id)
         .and_then(|b| b["last_message_at"].as_str())
         .map(str::to_owned);
@@ -186,6 +198,7 @@ fn cache(s: &mut State, id: String, version: Version, intro: String) {
             at: Instant::now(),
             last_message_at,
             intro,
+            recent,
         },
     );
     if cache.len() > LIMIT
@@ -202,10 +215,15 @@ pub(crate) fn reset(s: &mut State) {
     s.intros = Intros::default();
 }
 
-#[cfg(any(test, feature = "fixtures"))]
+#[cfg(test)]
 pub(crate) fn preload(s: &mut State, id: &str, line: &str) {
+    preload_profile(s, id, &serde_json::json!({"intro":line}));
+}
+
+#[cfg(any(test, feature = "fixtures"))]
+pub(crate) fn preload_profile(s: &mut State, id: &str, profile: &Value) {
     let version = bot(s, id).map(|b| version(s, b)).unwrap_or_default();
-    cache(s, id.to_owned(), version, line.to_owned());
+    cache(s, id.to_owned(), version, profile);
 }
 
 #[cfg(test)]
@@ -277,18 +295,66 @@ pub(super) fn peek(s: &State, k: &Kit) -> Option<El> {
         .gap(2.)
         .child(header);
     if let Some(cached) = cached {
-        card = card.child(
-            text(cached.intro.clone())
-                .key("bot-intro-text")
-                .w_full()
-                .min_w(0.)
-                .px(6.)
-                .pb(4.)
-                .font(font(k, 13., 400.))
-                .color(k.c.text_weak)
-                .wrap_anywhere()
-                .max_lines(6),
-        );
+        let mut body = col()
+            .key(format!("bot-intro-body-{id}"))
+            .w_full()
+            .min_w(0.)
+            .min_h(0.)
+            .shrink()
+            .scroll(rune::ScrollSpec {
+                stick_bottom: false,
+            })
+            .px(6.)
+            .pb(4.)
+            .gap(4.)
+            .child(
+                text(cached.intro.clone())
+                    .key("bot-intro-text")
+                    .w_full()
+                    .min_w(0.)
+                    .font(font(k, 13., 400.))
+                    .color(k.c.text_weak)
+                    .wrap_anywhere()
+                    .max_lines(6),
+            );
+        if !cached.recent.is_empty() {
+            body = body.child(
+                row()
+                    .key("bot-intro-recent")
+                    .w_full()
+                    .center_y()
+                    .pt(5.)
+                    .gap(8.)
+                    .child(
+                        text(tr("最近完成"))
+                            .font(font(k, 12., 600.))
+                            .color(k.c.text_muted)
+                            .truncate(),
+                    )
+                    .child(crate::theme::hairline(k).w(0.).grow(1.)),
+            );
+            for (index, title) in cached.recent.iter().enumerate() {
+                body = body.child(
+                    row()
+                        .key(format!("bot-intro-work-{index}"))
+                        .w_full()
+                        .min_w(0.)
+                        .min_h(20.)
+                        .center_y()
+                        .gap(6.)
+                        .child(rune::icon(&super::icons::CHECK, 13.).color(k.c.icon_accent))
+                        .child(
+                            text(title.clone())
+                                .min_w(0.)
+                                .grow(1.)
+                                .truncate()
+                                .font(font(k, 13., 400.))
+                                .color(k.c.text_base),
+                        ),
+                );
+            }
+        }
+        card = card.child(body);
     } else {
         card = card.child(super::loading(k));
     }
