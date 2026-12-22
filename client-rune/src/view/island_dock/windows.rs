@@ -837,36 +837,7 @@ fn dock(s: &mut State, id: &str) {
     remove(s, id);
     if allowed(s, id) {
         s.island_dock.collapsed = false;
-        if narrow(s) {
-            if id != USAGE {
-                if s.island_dock.layout.columns.is_empty() {
-                    reveal(s, id);
-                } else {
-                    let highest = s
-                        .island_dock
-                        .visits
-                        .values()
-                        .copied()
-                        .max()
-                        .unwrap_or_default();
-                    s.island_dock
-                        .visits
-                        .insert(id.to_owned(), highest.saturating_add(1));
-                    if let Some(col) = s
-                        .island_dock
-                        .layout
-                        .columns
-                        .iter_mut()
-                        .find(|col| col.iter().any(|open| open == id))
-                    {
-                        col.retain(|open| open != id);
-                        col.push(id.to_owned());
-                    } else if let Some(last) = s.island_dock.layout.columns.last_mut() {
-                        last.push(id.to_owned());
-                    }
-                }
-            }
-        } else {
+        if !narrow(s) || id != USAGE {
             reveal(s, id);
         }
     }
@@ -3730,6 +3701,7 @@ mod tests {
             dock(s, USAGE);
             dock(s, "item");
         });
+        assert!(is_shown(&rt.state, "item"));
         assert_eq!(rt.state.island_dock.layout.columns.len(), 2);
         assert_eq!(
             rt.state.island_dock.layout.heights.get("item"),

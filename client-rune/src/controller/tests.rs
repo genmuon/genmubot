@@ -2854,6 +2854,86 @@ fn primary_preference_poll_updates_untouched_fields_without_replacing_local_edit
 }
 
 #[test]
+fn a_phone_and_a_computer_share_their_panes_but_not_the_phones_page() {
+    use genmubot_client_core::{workbench_preference_delta, workbench_preferences};
+    use rune::{Env, Runtime};
+    const GITHUB: &str = "fixture-github";
+    const CALENDAR: &str = "fixture-calendar";
+    let device = |size| {
+        let mut rt = Runtime::new(
+            State::default(),
+            crate::view::view,
+            size,
+            Env::new(false, 1.0),
+        );
+        rt.update(|s, _| {
+            crate::fixtures::shelf(s);
+            s.deselect_bot();
+            let open = json!({"dockColumns":[["bots"],[GITHUB]],"dockSecondWidth":300.0});
+            apply_shared_preferences(s, &open);
+        });
+        rt.frame(0.0);
+        rt
+    };
+    let tap = |rt: &mut Runtime<State>, key: &str| {
+        rt.settle_all();
+        rt.frame(0.0);
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+    };
+    let open = |rt: &Runtime<State>| {
+        ["bots", "fixture-mail", GITHUB, CALENDAR]
+            .into_iter()
+            .filter(|id| rt.find(&format!("island-pane-{id}")).is_some())
+            .collect::<Vec<_>>()
+    };
+    let mut computer = device((1440.0, 860.0));
+    let mut phone = device((390.0, 844.0));
+    assert_eq!(open(&computer), ["bots", GITHUB]);
+    assert_eq!(open(&phone), ["bots"]);
+    // The primary keeps one copy: a device sends what it changed and takes over the rest.
+    let mut primary = workbench_preferences(&saved(&computer.state));
+    let mut hand_over = |from: &Runtime<State>, to: &mut Runtime<State>| {
+        let sent = workbench_preference_delta(Some(&primary), &saved(&from.state));
+        let copy = primary.as_object_mut().unwrap();
+        copy.extend(sent.as_object().unwrap().clone());
+        let current = saved(&to.state);
+        let changes = shared_preference_changes(&current, &current, &primary);
+        to.update(|s, _| apply_shared_preferences(s, &changes));
+        to.frame(0.0);
+        let echo = workbench_preference_delta(Some(&primary), &saved(&to.state));
+        assert_eq!(echo, json!({}), "taking over is not an edit");
+        sent
+    };
+    for (key, page) in [
+        ("tab-widgets", "fixture-mail"),
+        ("island-bookmark-fixture-calendar", CALENDAR),
+        ("island-minimize-fixture-calendar", "bots"),
+        ("tab-widgets", "fixture-mail"),
+        ("tab-bots", "bots"),
+    ] {
+        tap(&mut phone, key);
+        assert_eq!(open(&phone), [page], "{key}");
+        assert_eq!(hand_over(&phone, &mut computer), json!({}), "{key}");
+        assert_eq!(open(&computer), ["bots", GITHUB], "{key}");
+    }
+    // The phone rests on its Bot list, then on a widget, while the computer opens and closes panes.
+    tap(&mut computer, "island-bookmark-fixture-calendar");
+    assert_eq!(
+        hand_over(&computer, &mut phone),
+        json!({"dockColumns":[["bots"],[GITHUB, CALENDAR]]})
+    );
+    assert_eq!(open(&phone), ["bots"]);
+    tap(&mut phone, "tab-widgets");
+    tap(&mut computer, "island-minimize-fixture-github");
+    hand_over(&computer, &mut phone);
+    assert_eq!(open(&computer), ["bots", CALENDAR]);
+    assert_eq!(open(&phone), ["fixture-mail"]);
+}
+
+#[test]
 fn a_team_sign_in_turns_error_reports_off_and_a_refused_one_leaves_them() {
     use crate::onboarding::{Kind, Response};
     let home = tempfile::tempdir().unwrap();

@@ -678,7 +678,13 @@ pub(super) fn minimize(s: &mut State, id: &str) {
     if s.mail.current.as_deref() == Some(id) {
         s.mail.cancel_assistant();
     }
-    s.island_dock.layout.remove(id);
+    let space = s.island_dock.space.get();
+    if space.narrow {
+        // Only this window turns away. Another device may have the pane open.
+        s.island_dock.layout.show(BOT, space);
+    } else {
+        s.island_dock.layout.remove(id);
+    }
     s.island_dock.feedback.remove(id);
     glance::fold(s, id);
 }
@@ -834,17 +840,14 @@ fn reveal(s: &mut State, id: &str) {
     let dock = &mut s.island_dock;
     let space = dock.space.get();
     let present = dock.layout.columns.iter().flatten().any(|open| open == id);
-    if hidden && present && !space.narrow {
-        let highest = dock.visits.values().copied().max().unwrap_or_default();
-        dock.visits.insert(id.to_owned(), highest.saturating_add(1));
-        return;
-    }
+    let highest = dock.visits.values().copied().max().unwrap_or_default();
     let visits = dock.visits.entry(id.to_owned()).or_default();
-    *visits = visits.saturating_add(1);
-    if !present || (hidden && space.narrow) {
+    let raise = hidden && present && !space.narrow;
+    *visits = if raise { highest } else { *visits }.saturating_add(1);
+    if !present && !space.narrow {
         drop_unknown_replies(s);
-        s.island_dock.layout.show(id, space);
     }
+    s.island_dock.layout.show(id, space);
 }
 
 pub(crate) fn open_mail(s: &mut State, id: &str) {
@@ -956,9 +959,14 @@ pub(crate) fn show(s: &mut State, id: &str) {
 }
 
 pub(crate) fn sync(s: &mut State) {
+    // The arrangement belongs to all of the owner's devices. A narrow window turns pages of
+    // its own, so it never tidies what a computer has open.
+    let narrow = narrow(s);
     if s.bots_loaded && !s.snapshot_preview && s.ready {
         for id in s.replies.retain_access(&s.bots) {
-            s.island_dock.layout.remove(&id);
+            if !narrow {
+                s.island_dock.layout.remove(&id);
+            }
         }
     }
     // What a button said belongs to its pin and goes with it.
@@ -972,11 +980,13 @@ pub(crate) fn sync(s: &mut State) {
     // The layout is shared by the account's devices and a pinned reply is kept by one of
     // them. Its place stays for that device; here it is simply not drawn.
     // Known limit: a pin whose device is gone keeps its place, at most 64 a device.
-    s.island_dock.layout.retain(|id| {
-        matches!(id, BOT | SPACE | USAGE)
-            || (id.starts_with("reply-") && !islands().any(|item| item["id"] == id))
-            || islands().any(|item| item["id"] == id && dockable(item))
-    });
+    if !narrow {
+        s.island_dock.layout.retain(|id| {
+            matches!(id, BOT | SPACE | USAGE)
+                || (id.starts_with("reply-") && !islands().any(|item| item["id"] == id))
+                || islands().any(|item| item["id"] == id && dockable(item))
+        });
+    }
     let exists =
         |id: &str| matches!(id, BOT | SPACE | USAGE) || islands().any(|item| item["id"] == id);
     s.island_dock.visits.retain(|id, _| exists(id));
@@ -2761,7 +2771,9 @@ fn mutate(s: &mut State, id: &str, expected: Menu, action: Action) {
             }
             Action::DeleteIsland(target) if target == id => {
                 s.replies.pins.retain(|p| p["id"] != id);
-                s.island_dock.layout.remove(id);
+                if !narrow(s) {
+                    s.island_dock.layout.remove(id);
+                }
             }
             _ => return,
         }
@@ -3709,6 +3721,32 @@ mod tests {
         assert_eq!(columns(&s), vec![vec![BOT], vec!["one", "two"]]);
         reset(&mut s);
         assert!(s.island_dock.visits.is_empty());
+    }
+
+    #[test]
+    fn a_narrow_window_keeps_the_pane_in_use_and_widening_brings_back_the_rest() {
+        let mut s = workbench();
+        for id in ["one", "two", "one"] {
+            show(&mut s, id);
+        }
+        let open = s.island_dock.layout.columns.clone();
+        measure(&s, 600.0, 760.0, 10.0, true);
+        assert_eq!(columns(&s), vec![vec!["one"]]);
+        minimize(&mut s, "one");
+        assert_eq!(columns(&s), vec![vec![BOT]]);
+        show(&mut s, SPACE);
+        measure(&s, 1180.0, 800.0, 10.0, false);
+        assert_eq!(columns(&s), vec![vec![BOT], vec!["one", "two"]]);
+        // A widget deleted while the window is narrow takes only the page with it.
+        measure(&s, 600.0, 760.0, 10.0, true);
+        show(&mut s, "two");
+        s.islands.retain(|item| item["id"] != "two");
+        sync(&mut s);
+        assert_eq!(columns(&s), vec![vec!["one"]]);
+        assert_eq!(s.island_dock.layout.columns, open);
+        measure(&s, 1180.0, 800.0, 10.0, false);
+        sync(&mut s);
+        assert_eq!(s.island_dock.layout.columns, [vec![BOT], vec!["one"]]);
     }
 
     #[test]
