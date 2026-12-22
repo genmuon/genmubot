@@ -5033,14 +5033,7 @@ pub(super) fn prepare_chat_from_parts(
         for message in &messages {
             hash_json_value(message, &mut h);
         }
-        queued.as_ref().map(Vec::len).hash(&mut h);
-        if let Some(queued) = &queued {
-            for item in queued {
-                item.task.hash(&mut h);
-                item.text.hash(&mut h);
-                item.has_attachments.hash(&mut h);
-            }
-        }
+        queued.hash(&mut h);
         supplement.hash(&mut h);
         follow_up.hash(&mut h);
         background.len().hash(&mut h);

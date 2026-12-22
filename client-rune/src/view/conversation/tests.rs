@@ -1579,6 +1579,83 @@ fn window_key_global_shortcuts_cover_search_new_thread_cycle_and_bot_switch() {
 }
 
 #[test]
+fn pending_queue_and_follow_up_stay_visible_only_in_the_sending_thread() {
+    use crate::model::{PendingSend, QueuedMessage, SendOrigin};
+    use rune::{Env, Runtime};
+
+    let mut s = State {
+        backend_session: Some(1),
+        selected: Some("b1".into()),
+        queued_messages: Some(
+            (0..3)
+                .map(|i| QueuedMessage {
+                    task: format!("q-{i}"),
+                    text: "earlier".into(),
+                    has_attachments: false,
+                    follow_up: None,
+                    receiving: false,
+                    held: false,
+                })
+                .collect(),
+        ),
+        ..State::default()
+    };
+    let mut snapshot = s
+        .composition
+        .capture(s.composition_scope().unwrap(), "raw", &[])
+        .unwrap();
+    snapshot.display_content = Some("visible".into());
+    s.pending_send = Some(PendingSend {
+        origin: SendOrigin::FollowUpComposer("running".into()),
+        operation: None,
+        key: s.draft_key(),
+        sent: "raw".into(),
+        attachment_ids: vec![],
+        attachments: vec![],
+        repositories: vec![],
+        snapshot,
+        saved_editing_turn: None,
+        created_at: String::new(),
+    });
+    let mut rt = Runtime::new(
+        s,
+        |s, _| {
+            col()
+                .w_full()
+                .children(queued_messages(s, &crate::theme::kit(false), true))
+        },
+        (390.0, 400.0),
+        Env::default(),
+    );
+    let check = |rt: &mut Runtime<State>, label: &str| {
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        let expected = format!("{} · {label}", tr("正在发送"));
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some(expected.as_str()) && e.visible[3] > 0.0)
+        );
+        assert!(rt.find("queue-edit-pending-send").is_none());
+        assert!(rt.find("queue-cancel-pending-send").is_none());
+    };
+    check(&mut rt, "visible");
+    rt.update(|s, _| {
+        s.queued_messages = Some(vec![]);
+        let p = s.pending_send.as_mut().unwrap();
+        p.origin = SendOrigin::QueuedComposer;
+        p.snapshot.display_content = None;
+        p.snapshot.original_text.clear();
+        p.attachments.push(json!({"filename":"spec.pdf"}));
+    });
+    check(&mut rt, "spec.pdf");
+    rt.update(|s, _| s.thread = Some("another".into()));
+    rt.frame(0.0);
+    assert!(rt.find("composer-queue-list").is_none());
+}
+
+#[test]
 fn composer_queue_button_alt_enter_inline_editor_keys_attachments_and_promote() {
     use crate::model::{QueuedMessage, SendOrigin};
     use rune::{Env, Key, KeyEvent, Mods, Runtime, TextEdit};

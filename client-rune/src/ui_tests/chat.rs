@@ -177,6 +177,33 @@ fn composer_send_options_preserve_the_draft_and_allow_pending_message_changes() 
 }
 
 #[test]
+fn the_first_streaming_frame_defaults_to_queue_but_a_question_still_takes_a_reply() {
+    for answering in [false, true] {
+        let mut s = state();
+        s.running = true;
+        s.supplement_task = None;
+        s.queued_messages = Some(Vec::new());
+        if answering {
+            s.messages
+                .push(json!({"role":"question","action":{"status":"pending"}}));
+        }
+        s.composer = TextEdit::new("next");
+        s.queue_send();
+        let Some(Action::Send { origin, .. }) = s.actions.pop() else {
+            panic!("not sent")
+        };
+        assert_eq!(
+            origin,
+            if answering {
+                SendOrigin::Composer
+            } else {
+                SendOrigin::QueuedComposer
+            }
+        );
+    }
+}
+
+#[test]
 fn enter_respects_the_running_engines_capability_and_up_edits_only_a_pending_draft() {
     for (supported, attachment) in [
         (None, false),

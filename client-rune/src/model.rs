@@ -620,7 +620,13 @@ pub enum SendOrigin {
     Widget,
 }
 
-#[derive(Debug, serde::Deserialize, PartialEq)]
+impl SendOrigin {
+    pub(crate) fn defers(&self) -> bool {
+        matches!(self, Self::QueuedComposer | Self::FollowUpComposer(_))
+    }
+}
+
+#[derive(Debug, serde::Deserialize, PartialEq, Hash)]
 pub(crate) struct QueuedMessage {
     pub task: String,
     pub text: String,
@@ -2371,15 +2377,21 @@ impl State {
         Some(task)
     }
 
-    pub fn queue_send(&mut self) {
-        let origin = if self.running
+    pub(crate) fn queue_during_run(&self) -> bool {
+        self.running
             && self.queued_messages.is_some()
-            && self.supplement_task.is_some()
             && !self.is_room_selected()
             && !self.composer.text.trim().eq_ignore_ascii_case("/compact")
-        {
-            // Older hosts interpret an ordinary send as Stop. Ask explicitly
-            // for their queue; never turn an answer to a card into a follow-up.
+            // A run can start before its delivery capabilities arrive. Queue safely
+            // during that interval, but leave a direct answer to a question alone.
+            && (self.supplement_task.is_some()
+                || !self.messages.iter().rev().any(|m| {
+                    m["role"] == "question" && m["action"]["status"] == "pending"
+                }))
+    }
+
+    pub fn queue_send(&mut self) {
+        let origin = if self.queue_during_run() {
             match self.follow_up_target() {
                 Some(task) => SendOrigin::FollowUpComposer(task.to_owned()),
                 None => SendOrigin::QueuedComposer,
@@ -2659,10 +2671,8 @@ impl State {
     pub(crate) fn optimistic_send_message(&self) -> Option<Value> {
         let pending = self.pending_send.as_ref()?;
         if pending.key != self.draft_key()
-            || matches!(
-                pending.origin,
-                SendOrigin::Widget | SendOrigin::QueuedComposer
-            )
+            || pending.origin == SendOrigin::Widget
+            || pending.origin.defers()
         {
             return None;
         }
