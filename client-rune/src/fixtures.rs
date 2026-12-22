@@ -4984,6 +4984,36 @@ mod localization_tests {
 
     #[test]
     #[ignore = "switches the whole process's language; run alone: cargo test --lib localization_tests -- --ignored --test-threads=1"]
+    fn collaboration_member_heading_stays_on_one_line_on_a_small_phone() {
+        let _guard = LanguageGuard;
+        for &(lang, _) in &genmubot_client_core::i18n::LANGUAGES {
+            genmubot_client_core::i18n::set_language(lang);
+            let mut s = State {
+                language: lang.into(),
+                ..State::default()
+            };
+            bot_list(&mut s);
+            s.panel = Some("room".into());
+            let mut rt = Runtime::new(s, window, (320., 680.), Env::new(false, 1.));
+            rt.frame(0.);
+            rt.settle_all();
+            rt.frame(0.);
+            let label = genmubot_client_core::i18n::t("群成员", &[]);
+            let el = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.path.contains("/room-dialog/") && e.text.as_deref() == Some(&label))
+                .unwrap_or_else(|| panic!("{lang}: missing {label}"));
+            assert!(
+                !el.text_cut && el.rect[3] < 28. && el.rect[0] + el.rect[2] < 320.,
+                "{lang}: {label} {:?}",
+                el.rect
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "changes the process language; run localization_tests serially"]
     fn a_narrow_room_shows_its_whole_english_speaking_mode() {
         let _guard = LanguageGuard;
         genmubot_client_core::i18n::set_language("en");

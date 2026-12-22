@@ -473,14 +473,12 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
                 .w_full()
                 .center_y()
                 .flex_wrap()
+                .justify_between()
                 .gap(8.0)
                 .child(
                     text(tr("群成员"))
                         .font(font(k, 13.0, 500.0))
-                        .color(k.c.text_base)
-                        .min_w(0.0)
-                        .wrap_anywhere()
-                        .grow(1.0),
+                        .color(k.c.text_base),
                 )
                 .child(
                     text(if room.members.len() < FEWEST {

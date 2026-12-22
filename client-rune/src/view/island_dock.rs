@@ -2262,7 +2262,7 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
                 }))
                 .children(team)
                 .children(badge);
-            let button = if icon_only || width < natural {
+            let button = if !open && (icon_only || width < natural) {
                 button.help(item.name.clone())
             } else {
                 button
