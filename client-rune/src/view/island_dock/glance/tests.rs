@@ -434,6 +434,52 @@ fn hovering_a_stacked_bookmark_opens_and_dismisses_the_chooser_unless_clicked() 
 }
 
 #[test]
+fn a_name_is_never_printed_over_a_held_list_or_preview() {
+    for stacked in [true, false] {
+        let mut rt = screen(fixtures::shelf, 1180., 780.);
+        rt.set_full_keyboard_access(true);
+        if stacked {
+            rt.update(|s, _| {
+                stack_mail(s, &[Filter::Unread]);
+                press(s, MAIL);
+            });
+        } else {
+            rt.update(|s, _| enter(s, MAIL, true));
+        }
+        settle(&mut rt);
+        let name = format!("{PULLS}/face/caption/title");
+        let (x, y) = rt.find(PULLS).unwrap();
+        travel(&mut rt, x, y);
+        assert_eq!(rt.state.island_dock.flyout.as_deref(), Some(PULLS));
+        assert!(rt.find(&name).is_none(), "hover, stacked: {stacked}");
+        travel(&mut rt, 940., 420.);
+        for _ in 0..200 {
+            rt.key(KeyEvent {
+                key: Key::Tab,
+                mods: Default::default(),
+            });
+            rt.frame(0.);
+            if rt.state.island_dock.flyout.as_deref() == Some(PULLS) {
+                break;
+            }
+        }
+        settle(&mut rt);
+        let button = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(PULLS))
+            .unwrap();
+        assert!(button.focused);
+        assert!(button.label.is_some_and(|label| label.contains("GitHub")));
+        assert!(rt.find(&name).is_none(), "focus, stacked: {stacked}");
+        assert!(shown(&rt.state));
+        rt.update(|s, _| s.island_dock.glance.dismiss());
+        settle(&mut rt);
+        assert!(rt.find(&name).is_some(), "closed, stacked: {stacked}");
+    }
+}
+
+#[test]
 fn a_straight_move_into_an_open_list_may_brush_the_next_bookmark() {
     let mut rt = screen(fixtures::shelf, 1180., 780.);
     rt.update(|s, _| stack_mail(s, &[Filter::Unread, Filter::Read, Filter::Starred]));

@@ -1826,8 +1826,8 @@ pub(super) fn rail_key(
         mark
     };
     let active = expanded_tab(s);
-    let expanded =
-        active == Some(key) && (narrow(s) || glance::anchor_key(s).as_deref() != Some(key));
+    // An open preview or list has its own caption, and its rows lie where a name opens.
+    let expanded = active == Some(key) && (narrow(s) || !glance::shown(s));
     let style = font(k, 12.0, 500.0);
     // Only shape the active name. The rail always owns the icon and status.
     let reach = if expanded {
