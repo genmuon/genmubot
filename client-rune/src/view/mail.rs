@@ -3282,7 +3282,7 @@ pub(crate) fn drag_chip(s: &State, k: &Kit, width: f32) -> Option<[El; 2]> {
             .max_w(width)
             .center_y()
             .radius(crate::theme::radius::PILL)
-            .fill(crate::theme::face_fill(k))
+            .fill(crate::theme::cover_fill(s, k))
             .child(lead)
             .child(
                 text(subject)

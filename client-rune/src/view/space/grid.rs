@@ -860,7 +860,7 @@ pub(crate) fn view(s: &State, k: &Kit, path: &str) -> El {
         .key("grid-head")
         .w(width)
         .h(LINE)
-        .fill(crate::theme::face_fill(k))
+        .fill(crate::theme::cover_fill(s, k))
         .child(el().w(LEAD).h_full())
         .sticky_top(0.0);
     for field in &data.table.fields {

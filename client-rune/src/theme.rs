@@ -1857,6 +1857,16 @@ pub(crate) fn uses_glass(s: &crate::model::State) -> bool {
     s.glass_mode == "flow" && !system_opaque(s)
 }
 
+/// `face_fill` where other words pass under it: closed while surfaces have to be opaque.
+pub(crate) fn cover_fill(s: &crate::model::State, k: &Kit) -> Color {
+    let face = face_fill(k);
+    if system_opaque(s) {
+        face.alpha(1.0)
+    } else {
+        face
+    }
+}
+
 /// Avoid copying the page into a backdrop texture when no glass will sample it.
 pub(crate) fn page_probe(s: &crate::model::State) -> El {
     if uses_glass(s) {

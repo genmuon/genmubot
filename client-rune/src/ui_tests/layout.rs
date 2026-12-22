@@ -1514,6 +1514,24 @@ fn the_systems_contrast_and_transparency_settings_replace_the_glass_while_they_a
     }
 }
 
+/// A light face is half see-through, and here other words pass under it.
+#[test]
+fn reduced_transparency_closes_a_table_header_and_a_carried_letter() {
+    let mut s = State::default();
+    fixtures::space_card_table(&mut s, false);
+    s.mail.drag_chip = Some(([300.0, 200.0], "报价".into()));
+    let mut rt = runtime(s, (1180.0, 800.0));
+    for on in [false, true, false] {
+        rt.set_system_reduced_transparency(on);
+        settle_rt(&mut rt);
+        for key in ["grid-head", "mail-drag-chip"] {
+            let elements = rt.elements();
+            let face = elements.iter().find(|e| e.key.as_deref() == Some(key));
+            assert_eq!(face.unwrap().fill.a == 1.0, on, "{key}");
+        }
+    }
+}
+
 /// The accent may be any colour: indigo on the dark panel is 1.65:1.
 #[test]
 fn increased_contrast_leaves_no_control_ruled_in_the_accent_itself() {
