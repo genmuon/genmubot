@@ -4467,7 +4467,7 @@ fn room_mode_saved_and_partial_room_saved_preserve_existing_fields() {
             apply_room_saved(
                 s,
                 session + 1,
-                json!({"id": "room-1", "room_mode": "round_robin"}),
+                json!({"id": "room-1", "room_mode": "commander"}),
             )
         }))
     ));
@@ -4481,7 +4481,7 @@ fn room_mode_saved_and_partial_room_saved_preserve_existing_fields() {
             apply_room_saved(
                 s,
                 session,
-                json!({"id": "ghost-room", "room_mode": "round_robin"}),
+                json!({"id": "ghost-room", "room_mode": "commander"}),
             )
         }))
     ));
@@ -4497,14 +4497,14 @@ fn room_mode_saved_and_partial_room_saved_preserve_existing_fields() {
             apply_room_saved(
                 s,
                 session,
-                json!({"id": "room-1", "room_mode": "round_robin"}),
+                json!({"id": "room-1", "room_mode": "commander"}),
             )
         }))
     ));
     assert_eq!(state.panel, None);
     assert_eq!(state.bots[0]["name"], "设计讨论");
     assert_eq!(state.bots[0]["members"], json!(["alpha", "beta"]));
-    assert_eq!(state.bots[0]["room_mode"], "round_robin");
+    assert_eq!(state.bots[0]["room_mode"], "commander");
     assert_eq!(state.selected.as_deref(), Some("room-1"));
 
     // Newly created rooms must also be visible on return to the list.
@@ -4531,23 +4531,6 @@ fn room_mode_saved_and_partial_room_saved_preserve_existing_fields() {
     assert_eq!(state.selected.as_deref(), Some("room-2"));
     assert!(state.collaboration_filter.is_none());
     assert!(!state.folded_groups.contains("room-recent"));
-
-    // Quick header switch updates room_mode when session matches and ignores stale sessions.
-    assert!(!apply_ev(
-        &mut state,
-        Event::Ui(UiApply::state(move |s| {
-            apply_room_mode_saved(s, session + 1, "room-1".into(), "mentions_only".into())
-        }))
-    ));
-    assert_eq!(state.bots[0]["room_mode"], "round_robin");
-
-    assert!(apply_ev(
-        &mut state,
-        Event::Ui(UiApply::state(move |s| {
-            apply_room_mode_saved(s, session, "room-1".into(), "mentions_only".into())
-        }))
-    ));
-    assert_eq!(state.bots[0]["room_mode"], "mentions_only");
 }
 
 #[test]
@@ -4562,17 +4545,11 @@ fn switching_workbenches_clears_the_commander_room_filter() {
 }
 
 #[test]
-fn session_reset_clears_room_header_menus_and_busy_rejects_room_actions_with_error() {
+fn session_reset_clears_room_editor_and_busy_rejects_room_actions_with_error() {
     let (mut state, _commands, _events) = connected();
-    for menu in [
-        crate::view::conversation::ROOM_MODE_MENU,
-        crate::view::conversation::ROOM_SUMMARIZE_MENU,
-    ] {
-        state.panel = Some(menu.into());
-        assert!(apply_ev(&mut state, Event::SessionReset));
-        assert_eq!(state.panel, None);
-    }
-
+    state.panel = Some("room".into());
+    assert!(apply_ev(&mut state, Event::SessionReset));
+    assert_eq!(state.panel, None);
     // Verify busy rejection on a connected session surfaces state.error instead of dropping silently.
     let (mut state, commands, _events) = connected();
     state.ready = true;
@@ -4583,9 +4560,13 @@ fn session_reset_clears_room_header_menus_and_busy_rejects_room_actions_with_err
         .pending_operations
         .insert(99, PendingOperation::Blocking);
     state.error = None;
-    state.dispatch(Action::SetRoomMode {
-        id: "room-1".into(),
-        mode: "round_robin".into(),
+    state.dispatch(Action::SaveRoom {
+        id: Some("room-1".into()),
+        name: "Project".into(),
+        members: vec!["a".into(), "b".into()],
+        rename: false,
+        reseat: true,
+        upgrade: true,
     });
     poll_once(&mut state);
     assert_eq!(
@@ -4608,24 +4589,14 @@ fn session_reset_clears_room_header_menus_and_busy_rejects_room_actions_with_err
     );
     assert!(commands.try_recv().is_err());
 
-    state.error = None;
-    state.dispatch(Action::SummarizeRoom {
-        id: "room-1".into(),
-        target: "chat".into(),
-    });
-    poll_once(&mut state);
-    assert_eq!(
-        state.error.as_deref(),
-        Some("有其他操作正在进行，请稍后重试。")
-    );
-    assert!(commands.try_recv().is_err());
-
     state.ready = false;
     state.bridge.as_mut().unwrap().pending_operations.clear();
     state.error = None;
-    state.dispatch(Action::SummarizeRoom {
-        id: "room-1".into(),
-        target: "space".into(),
+    state.dispatch(Action::Coordinate {
+        room: "room-1".into(),
+        plan_id: "p1".into(),
+        action: "start".into(),
+        index: None,
     });
     poll_once(&mut state);
     assert_eq!(

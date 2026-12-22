@@ -767,9 +767,7 @@ fn empty_bot_chat_starters_send_immediately_and_show_the_desktop_shortcut() {
 }
 
 #[test]
-fn empty_room_starters_wait_in_the_draft() {
-    // Room shows 3 room-specific starter chips. They name no topic, and a room message
-    // without an @mention wakes every member, so a chip waits in the draft instead.
+fn legacy_room_history_does_not_offer_sending_or_starters() {
     let mut room_rt = render_empty_chat(State {
         ready: true,
         backend_session: Some(1),
@@ -781,26 +779,9 @@ fn empty_room_starters_wait_in_the_draft() {
     room_rt.pointer_down(x, y);
     room_rt.pointer_up(x, y);
     room_rt.frame(0.0);
-    for i in 0..3 {
-        assert!(room_rt.find(&format!("empty-starter-{i}")).is_some());
-        // Hovering one says so before it is pressed.
-        assert_eq!(
-            starter_help(&room_rt, &format!("empty-starter-{i}")),
-            Some(tr("点一下放进输入框，补上话题再发"))
-        );
-    }
-    assert!(room_rt.find("empty-starter-3").is_none());
-    assert!(room_rt.find("chat-empty-hint").is_some());
-    let (x, y) = room_rt.find("empty-starter-0").unwrap();
-    room_rt.pointer_down(x, y);
-    room_rt.pointer_up(x, y);
-    room_rt.frame(0.0);
-    assert!(!sends(&room_rt.state));
-    let chip = tr("大家先各自说说看法");
-    let draft = &room_rt.state.composer;
-    assert_eq!(draft.text, chip);
-    assert_eq!((draft.anchor, draft.focus), (chip.len(), chip.len()));
-    assert!(draft.focused);
+    assert!(room_rt.find("empty-starter-0").is_none());
+    assert!(room_rt.find("input").is_none());
+    assert!(room_rt.find("room-upgrade").is_some());
 }
 
 #[test]
@@ -853,82 +834,6 @@ fn narrow_chat_shows_starters_without_keyboard_shortcuts() {
     narrow_rt.frame(0.0);
     assert!(narrow_rt.find("chat-empty-starters").is_some());
     assert!(narrow_rt.find("chat-empty-hint").is_none());
-}
-
-fn sends(s: &State) -> bool {
-    s.actions.iter().any(|action| match action {
-        Action::Scoped { action, .. } => matches!(action.as_ref(), Action::Send { .. }),
-        action => matches!(action, Action::Send { .. }),
-    })
-}
-
-mod room_starter_properties {
-    use super::*;
-    use proptest::prelude::*;
-    use rune::{Env, Runtime};
-
-    proptest! {
-        #![proptest_config(ProptestConfig::with_cases(32))]
-
-        /// Whatever the draft and staged files, a room starter only adds its words after the
-        /// draft and leaves the caret there: it never sends and never drops a file.
-        #[test]
-        fn room_starters_fill_the_draft_and_never_send(
-            index in 0usize..3,
-            draft in "(\\PC|\\n){0,24}",
-            staged in any::<bool>(),
-        ) {
-            let mut s = State {
-                ready: true,
-                backend_session: Some(1),
-                bots: vec![json!({"id": "r1", "name": "Room", "members": ["b1", "b2"]})],
-                selected: Some("r1".into()),
-                composer: rune::TextEdit::new(&draft),
-                ..State::default()
-            };
-            crate::view::coordination::open_records(&mut s);
-            let key = s.draft_key();
-            s.attachment_ready.insert(key.clone());
-            if staged {
-                s.draft_attachments
-                    .insert(key, vec![json!({"id": "att-1", "name": "doc.txt"})]);
-            }
-            let mut rt = Runtime::new(
-                s,
-                |s, _| {
-                    let k = crate::theme::kit(false);
-                    chat(s, &k, false, 960.0, 720.0, 260.0).w_full().h_full()
-                },
-                (960.0, 720.0),
-                Env::new(false, 1.0),
-            );
-            rt.frame(0.0);
-            let chip = format!("empty-starter-{index}");
-            let words = rt
-                .elements()
-                .into_iter()
-                .find(|e| e.key.as_deref() == Some(chip.as_str()))
-                .and_then(|e| e.label)
-                .unwrap();
-            let (x, y) = rt.find(&chip).unwrap();
-            rt.pointer_down(x, y);
-            rt.pointer_up(x, y);
-            rt.frame(0.0);
-            let kept = draft.trim_end();
-            let composer = &rt.state.composer;
-            let text = composer.text.as_str();
-            prop_assert!(!sends(&rt.state));
-            prop_assert!(
-                text.starts_with(kept)
-                    && text.ends_with(&words)
-                    && text.len() >= kept.len() + words.len(),
-                "{text:?}"
-            );
-            prop_assert_eq!((composer.anchor, composer.focus), (text.len(), text.len()));
-            prop_assert!(composer.focused);
-            prop_assert_eq!(rt.state.selected_attachments().len(), usize::from(staged));
-        }
-    }
 }
 
 fn unconfigured_main_bot() -> State {
@@ -1659,10 +1564,10 @@ fn window_key_global_shortcuts_cover_search_new_thread_cycle_and_bot_switch() {
     s.panel = None;
 
     // 4. Cmd+1..9 switches bots in sidebar order: pinned first, then main, then normal,
-    //    skipping hidden and deleted bots.
+    //    skipping hidden and deleted bots and the global Help conversation.
     assert_eq!(
         visible_bot_ids(&s),
-        vec!["pinned-bot", "main-bot", "normal-bot", "cat", "room"]
+        vec!["pinned-bot", "main-bot", "normal-bot", "room"]
     );
     assert!(super::super::window_key(&mut s, &cmd('1'), &mut tx));
     assert_eq!(s.selected.as_deref(), Some("pinned-bot"));

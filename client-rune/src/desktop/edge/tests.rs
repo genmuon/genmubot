@@ -557,6 +557,12 @@ fn a_wheel_turn_scrolls_the_open_card_within_its_page() {
     let app = App::new(crate::app_spec::workbench(|_, _, _| false));
     let mut edge = edge(&app, 100.0);
     crate::fixtures::usage(&mut edge.view);
+    // Exercise a full wheel step even when the summary fits without scrolling.
+    edge.view.usage.report["per_bot"] = Value::Array(
+        (0..16)
+            .map(|i| json!({"bot_id":format!("bot-{i}"),"runs":1,"tokens":900}))
+            .collect(),
+    );
     edge.open = true;
     edge.grow = 1.0;
     let mut rt = rune::Runtime::new(edge, view, (LEFT + CARD, 900.0), rune::Env::new(false, 1.0));

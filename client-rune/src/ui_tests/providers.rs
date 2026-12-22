@@ -1753,7 +1753,7 @@ fn bot_subtitles_prioritize_actions_and_scoped_progress_then_restore_messages() 
 }
 
 #[test]
-fn main_cat_and_team_bots_have_the_same_corner_badge_size() {
+fn only_main_and_team_bots_show_corner_badges_and_help_is_not_listed() {
     for pinned in [false, true] {
         let mut s = state();
         s.bots[0]["main"] = true.into();
@@ -1764,7 +1764,8 @@ fn main_cat_and_team_bots_have_the_same_corner_badge_size() {
             bot["pinned"] = pinned.into();
         }
         let rt = runtime(s, (1180.0, 800.0));
-        for key in ["contact-main-mark", "cat-avatar-mark", "contact-team-mark"] {
+        rt.hidden(&["bot-beta", "cat-avatar-mark"]);
+        for key in ["contact-main-mark", "contact-team-mark"] {
             let [_, _, w, h] = rt
                 .presented(key)
                 .unwrap_or_else(|| panic!("missing {key}"))

@@ -655,11 +655,7 @@ fn roster(s: &State, k: &Kit, room: &Value, width: f32) -> El {
                 )
                 .child(caption(
                     k,
-                    if room["room_mode"] == room::COMMANDER {
-                        tr("指挥官")
-                    } else {
-                        tr("自由讨论")
-                    },
+                    genmubot_client_core::i18n::t("{0} 个 Bot", &[&members.len().to_string()]),
                 )),
         )
         .child(icon_button_off(

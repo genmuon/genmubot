@@ -882,11 +882,6 @@ pub fn business_router(a: &App, extra: Router<App>) -> Router<App> {
         .route("/api/rooms/{id}/coordination", post(rooms::coordinate))
         .route("/api/rooms/{id}/members", post(rooms::set_members))
         .route(
-            "/api/rooms/{id}/mode",
-            axum::routing::patch(rooms::set_mode),
-        )
-        .route("/api/rooms/{id}/summarize", post(rooms::summarize))
-        .route(
             "/api/bots/{id}/attachments",
             get(attachments::list_route)
                 .post(attachments::upload_route)

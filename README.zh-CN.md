@@ -46,9 +46,12 @@ Genmubot 把你已有的 AI 订阅或 API Key（**Claude Code**、**Codex**、**
 ## 快速上手
 
 1. **打开 Genmubot Personal**。它会自己启动本地服务，不用注册。
-2. **选择模型供应商**。可以沿用已有的 Claude、ChatGPT、Grok Build 或 Google 订阅（通过官方 CLI 登录），也可以填 API Key，或者直接用 OpenCode 的免费模型。之后可在「设置 → 模型供应商」里修改。
+2. **连接一个模型供应商**。Genmubot 可以沿用本机已登录的 CLI。需要配置时，选一个 CLI 登录，填写 API Key，或选用 OpenCode 免费模型。之后可在「设置 → 模型供应商」添加其他供应商。
 3. **跟主 Bot 聊天**（带星标的那个）。试试：“帮我做一个每日待办挂件，支持勾选完成和记录截止时间。”
 4. **多建几个 Bot**：点「新建 → 创建新 Bot」，一件事一个 Bot。想带上在其他 AI 里的背景，选「从其他 AI 迁移」。
+5. **让多个 Bot 分工**。点「新建 → 创建协作」，选择 2–6 个 Bot，指定一位指挥官。把需求发给指挥官，查看分工图后点「确认开工」。
+
+需要帮助时，点头像菜单或报错旁的「问小猫」。点「返回」回到原对话。
 
 写代码的话，在「设置 → 通用」打开**开发者模式**，可以用 GitHub 挂件、PR 卡片以及代码和终端停靠栏。
 
@@ -74,7 +77,7 @@ Genmubot 把你已有的 AI 订阅或 API Key（**Claude Code**、**Codex**、**
 </table>
 
 <details>
-<summary><b>更多截图</b>：Bot 头像、开发者模式、用量</summary>
+<summary><b>更多截图</b>：Bot 头像、开发者模式</summary>
 <br />
 <table>
   <tr>
@@ -88,13 +91,9 @@ Genmubot 把你已有的 AI 订阅或 API Key（**Claude Code**、**Codex**、**
     </td>
   </tr>
   <tr>
-    <td width="50%" align="center">
-      <img src="docs/assets/readme/shot-pr-card-en.webp" alt="应用内 PR 卡片，含讨论、改动文件、检查标签页和交给 Bot 处理按钮" width="100%" /><br />
+    <td colspan="2" align="center">
+      <img src="docs/assets/readme/shot-pr-card-en.webp" alt="应用内 PR 卡片，含讨论、改动文件、检查标签页和交给 Bot 处理按钮" width="70%" /><br />
       <sub>在应用里审 PR，一键交给 Bot（开发者模式）</sub>
-    </td>
-    <td width="50%" align="center">
-      <img src="docs/assets/readme/shot-usage-en.webp" alt="用量页：Codex 和 Claude 剩余额度与每日花费" width="100%" /><br />
-      <sub>剩余额度、按模型和按天的花费</sub>
     </td>
   </tr>
 </table>
@@ -117,7 +116,7 @@ Genmubot 把你已有的 AI 订阅或 API Key（**Claude Code**、**Codex**、**
 - **个人消息通道** — 一键接入 Telegram、Discord、Slack，无需公网端口即可远程与 Bot 对话。
 - **本地电脑操控与虚拟浏览器** — 按应用授权 Bot 操控本地桌面应用或隔离的虚拟浏览器。
 - **开发者模式** — 在「设置 → 通用」打开，变成写代码的驾驶舱：每个对话的仓库、分支和 PR 一眼可见，代码和终端停靠栏，能看到所有 Bot PR 的 GitHub 挂件，以及带讨论、改动文件、检查标签页的应用内 PR 卡片，可以交给任意 Bot 处理。
-- **用量一目了然** — 屏幕边上的侧边用量栏显示 Claude Code、Codex 等订阅额度还剩多少。用量页按模型、按天、按 Bot 拆分 Token 和花费，并把 API 实际花费和订阅折算分开。
+- **用量一目了然** — 屏幕边缘的用量栏显示订阅剩余额度。用量页列出每个 Bot 的运行次数和 Token 数，分开显示 API 实际花费和订阅折算金额。
 - **个性外观** — 每个 Bot 都能换头像（27 款帽子和装扮、多种颜色，以及简约、玻璃、毛绒、梗图、肖像等风格）；整个应用可选流光玻璃、纯色或柔和黏土主题，支持浅色和深色。
 - **精选助手模板与技能导入** — 在「市场 › 助手」一键安装常用场景模板创建自己的 Bot，在「市场 › 连接应用」接入外部服务，或在「市场 › 技能」粘贴公开 GitHub 链接导入 Markdown 技能。安装后的模板就是普通自建 Bot，可在资料空间自由修改人格、记忆与权限。
 
@@ -130,14 +129,14 @@ Genmubot 把你已有的 AI 订阅或 API Key（**Claude Code**、**Codex**、**
 
 ## 隐私默认与联网说明
 
-- **上报设置**：GitHub 下载版和源码编译版默认**关闭**崩溃上报与匿名用量统计，需要时可在「设置 → 通用」开启。官方签名安装包默认开启这两项，但在欧盟/欧洲经济区、英国、瑞士以及系统未提供地区时会先询问；无论哪种都能在「设置 → 通用」关闭。用量统计只是每天的匿名计数（页面、操作类别、引擎和模型名、外观设置），不含聊天内容、文件名、链接或账号。小猫起草的报错卡片（`report_problem`）仅在你亲手点击「发送」后才会发出。
+- **上报设置**：GitHub 下载版和源码编译版默认**关闭**崩溃上报与匿名用量统计，需要时可在「设置 → 通用」开启。官方签名安装包默认开启这两项，但在欧盟/欧洲经济区、英国、瑞士以及系统未提供地区时会先询问；无论哪种都能在「设置 → 通用」关闭。用量统计只是每天的匿名计数（页面、操作类别、引擎和模型名、外观设置），不含聊天内容、文件名、链接或账号。通过「问小猫」起草的问题报告（`report_problem`）仅在你点击审批卡片上的「发送」后才会发出。
 - **自动元数据请求（便利功能）**：
   - `https://genmubot.com/cdn-cgi/trace` — 首次启动、尚未设置显示币种时查询一次地区码，用来推断默认币种（USD / JPY / CNY）；不发送其他内容，设置币种后不再查询。
   - `https://api.frankfurter.dev` — 每 24 小时最多拉取一次公开汇率，用于费用换算。
   - `https://registry.npmjs.org` — 当本机已安装 Claude Code / Codex / OpenCode CLI 时，每 6 小时最多比对一次官方最新版本（绝不自动升级）。
   - `https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json` — 查看用量时每 24 小时最多拉取一次公开模型价目表，用于费用估算。
   - `stun.cloudflare.com:3478`、`stun.l.google.com:19302`、`stun1.l.google.com:19302` — 仅在你直连查看自己另一台电脑的屏幕时做 STUN 查询，用来为视频找点对点通路。
-- **本机 CLI 登录共享与手动安装说明**：Genmubot 直接以你本机原有登录态运行官方 CLI（macOS 上会将 `~/Library/Keychains` 软链到独立配置目录以便 Claude Code 复用终端登录，Genmubot 本身不读取也不复制登录凭证），读取 `~/.claude` / `~/.codex` 元数据用于本机用量统计，且仅在你手动点击「设置 → 模型供应商 → 安装」时才运行各厂商官方安装脚本（详见 [docs/runners.md](docs/runners.md) 与 [docs/security.md](docs/security.md)）。
+- **本机 CLI 登录共享与手动安装说明**：Genmubot 直接以你本机原有登录态运行官方 CLI（macOS 上会将 `~/Library/Keychains` 软链到独立配置目录以便 Claude Code 复用终端登录，Genmubot 本身不读取也不复制登录凭证），读取 `~/.claude` / `~/.codex` 元数据用于本机用量统计，且仅在你首次配置或在「设置 → 模型供应商」中选择安装时运行厂商的安装程序（详见 [docs/runners.md](docs/runners.md) 与 [docs/security.md](docs/security.md)）。
 - **可选官方中转（仅主动连接对应功能时使用，支持环境变量替换）**：由于 OAuth Client Secret 无法内置进开源二进制，GitHub 一键授权与 Telegram 一键认领默认指向官方免费便利中转；如需完全独立部署，可通过环境变量替换为自建服务：
   - `GENMUBOT_GITHUB_RELAY`（默认 `https://github.genmubot.com`）
   - `GENMUBOT_TELEGRAM_RELAY`（默认 `https://telegram.genmubot.com`）

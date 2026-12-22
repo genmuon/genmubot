@@ -864,10 +864,9 @@ fn main_bot_step_saves_name_and_role_and_grants_full_access_only_when_checked() 
 fn free_or_own_is_asked_first_and_only_free_installs_opencode() {
     let mut o = Onboarding::fixture("models-choice");
     o.session = Some(7);
-    o.picked.clear();
     o.choose_own();
     assert_eq!(o.own_models, Some(false));
-    assert!(!o.picked.iter().any(|id| id == "opencode"));
+    assert_eq!(o.picked.as_deref(), Some("codex"));
     assert!(
         o.take_request().is_none(),
         "nothing installs until a model is chosen"
@@ -876,7 +875,7 @@ fn free_or_own_is_asked_first_and_only_free_installs_opencode() {
     let mut o = Onboarding::fixture("models-choice");
     o.session = Some(7);
     o.choose_free();
-    assert_eq!(o.picked, ["opencode"]);
+    assert_eq!(o.picked.as_deref(), Some("opencode"));
     assert!(matches!(
         o.take_request(),
         Some(Request::Call { call: Call::Setup { provider, install: true }, .. })
@@ -1053,10 +1052,11 @@ fn signed_in_member_keeps_configured_team_workbench() {
 }
 
 #[test]
-fn successful_setup_waits_for_all_selected_clis_before_opening_chat() {
+fn successful_setup_requires_only_the_selected_cli_to_be_ready() {
     for (present, signed_in) in [(true, true), (true, false), (false, false)] {
         let mut flow = Onboarding::fixture("models");
         flow.session = Some(7);
+        flow.picked = Some("claude".into());
         flow.job = Some("job-a".into());
         flow.reply(
             Kind::Job {
@@ -1072,7 +1072,9 @@ fn successful_setup_waits_for_all_selected_clis_before_opening_chat() {
                 ..
             })
         ));
-        let mut providers = vec![flow.providers[0].clone()];
+        // A different ready CLI cannot complete this sign-in. An unavailable
+        // third CLI must not block the selected one.
+        let mut providers = vec![flow.providers[0].clone(), flow.providers[2].clone()];
         if present {
             providers.push(
                 json!({"id":"claude", "enabled":true, "installed":true, "signed_in":signed_in}),
@@ -1080,6 +1082,13 @@ fn successful_setup_waits_for_all_selected_clis_before_opening_chat() {
         }
         flow.reply(Kind::Providers, Ok(json!({"providers":providers})));
         if signed_in {
+            assert!(matches!(
+                flow.take_request(),
+                Some(Request::Call {
+                    call: Call::SetProvider { provider, vendor: None, .. }, ..
+                }) if provider == "claude"
+            ));
+            flow.reply(Kind::SetProvider, Ok(json!({})));
             assert!(matches!(
                 flow.take_request(),
                 Some(Request::Complete {
@@ -1200,7 +1209,7 @@ fn model_setup_does_not_offer_the_obsolete_optional_share_flow() {
             phase: Phase::Models,
             session: Some(7),
             providers: vec![json!({"id":"claude","enabled":true,"installed":false})],
-            picked: vec!["claude".into()],
+            picked: Some("claude".into()),
             ..Onboarding::default()
         },
         ..State::default()
@@ -1229,7 +1238,7 @@ fn tutorial_uses_enabled_server_catalog_and_can_install_claude() {
         ]})),
     );
     assert_eq!(flow.providers.len(), 3);
-    flow.picked = vec!["claude".into()];
+    flow.picked = Some("claude".into());
     flow.model_action();
     assert!(
         matches!(flow.take_request(), Some(Request::Call { session: 7, call: Call::Setup { provider, install: true } }) if provider == "claude")
@@ -1257,7 +1266,7 @@ fn first_login_reuses_a_verified_cli_and_never_queues_install_or_login() {
     ]});
     let mut flow = setup("claude", false);
     flow.reply(Kind::Providers, Ok(ready.clone()));
-    assert_eq!(flow.picked, ["claude"]);
+    assert_eq!(flow.picked.as_deref(), Some("claude"));
     assert!(matches!(
         flow.take_request(),
         Some(Request::Complete { .. })
@@ -1276,7 +1285,7 @@ fn first_login_reuses_a_verified_cli_and_never_queues_install_or_login() {
     let mut one = ready.clone();
     one["providers"][1]["signed_in"] = Value::Null;
     flow.reply(Kind::Providers, Ok(one));
-    assert_eq!(flow.picked, ["claude"]);
+    assert_eq!(flow.picked.as_deref(), Some("claude"));
     assert!(matches!(flow.take_request(), Some(Request::Call {
         call: Call::SetProvider { provider, .. }, ..
     }) if provider == "claude"));
@@ -1299,43 +1308,45 @@ fn first_login_reuses_a_verified_cli_and_never_queues_install_or_login() {
 }
 
 #[test]
-fn ticked_models_connect_one_by_one_and_the_first_runs_the_main_bot() {
-    let mut flow = Onboarding {
-        session: Some(7),
-        phase: Phase::Models,
-        main: json!({"id":"main","provider":"codex","vendor":null}),
-        ..Default::default()
-    };
-    let catalog = |claude: bool| {
-        json!({"providers":[
-            {"id":"codex","enabled":true,"installed":true,"signed_in":true},
-            {"id":"claude","enabled":true,"installed":claude,"signed_in":claude},
-            {"id":"cursor","enabled":true,"installed":true,"signed_in":false}
-        ]})
-    };
-    flow.reply(Kind::Providers, Ok(catalog(false)));
-    assert_eq!(flow.picked, ["codex"], "the main Bot's model starts ticked");
-    flow.toggle_model("codex".into());
-    assert_eq!(flow.picked, ["codex"], "the last tick stays");
-    flow.toggle_model("claude".into());
-    flow.toggle_model("cursor".into());
-    flow.model_action();
-    assert!(
-        matches!(flow.take_request(), Some(Request::Call { call: Call::Setup { provider, install: true }, .. }) if provider == "claude")
-    );
-    flow.reply(Kind::Providers, Ok(catalog(true)));
-    flow.model_action();
-    assert!(
-        matches!(flow.take_request(), Some(Request::Call { call: Call::Setup { provider, install: false }, .. }) if provider == "cursor")
-    );
-    flow.reply(Kind::Providers, Ok(catalog(true)));
-    flow.toggle_model("cursor".into());
-    flow.toggle_model("codex".into());
-    assert_eq!(flow.picked, ["claude"]);
-    flow.model_action();
-    assert!(
-        matches!(flow.take_request(), Some(Request::Call { call: Call::SetProvider { provider, .. }, .. }) if provider == "claude")
-    );
+fn selecting_a_cli_replaces_the_previous_choice_and_runs_only_that_cli() {
+    for size in [(390., 844.), (1180., 860.)] {
+        let mut onboarding = Onboarding::fixture("models");
+        onboarding.session = Some(7);
+        let mut rt = state_runtime(
+            State {
+                fixture: true,
+                onboarding,
+                ..State::default()
+            },
+            size,
+        );
+        let elements = rt.elements();
+        assert!(elements.iter().any(|e| e.role == "radiogroup"));
+        assert_eq!(
+            elements
+                .iter()
+                .filter(|e| e.role == "radio"
+                    && e.key
+                        .as_deref()
+                        .is_some_and(|key| key.starts_with("onboarding-provider-")))
+                .count(),
+            4
+        );
+        assert!(rt.find("onboarding-provider-opencode").is_none());
+        assert_eq!(rt.state.onboarding.picked.as_deref(), Some("codex"));
+        for id in ["antigravity", "cursor", "cursor"] {
+            press(&mut rt, &format!("onboarding-provider-{id}"));
+            assert_eq!(rt.state.onboarding.picked.as_deref(), Some(id));
+            assert!(rt.state.onboarding.take_request().is_none());
+        }
+        press(&mut rt, "onboarding-model-action");
+        assert!(matches!(
+            rt.state.onboarding.take_request(),
+            Some(Request::Call {
+                call: Call::Setup { provider, install: false }, ..
+            }) if provider == "cursor"
+        ));
+    }
 }
 
 #[test]
@@ -2339,7 +2350,7 @@ fn onboarding_vendor_drawer_excludes_vertex_guards_empty_models_and_clears_key_o
     o.take_request();
 
     o.busy = false;
-    o.picked = vec!["claude".into()];
+    o.picked = Some("claude".into());
     o.vendor_key = TextEdit::new("sk-action").secure();
     o.vendor_error = Some("API Key 无效".into());
     o.model_action();

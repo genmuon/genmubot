@@ -940,7 +940,7 @@ pub(super) fn show_widgets(s: &mut State) {
             return;
         }
     }
-    if s.bots.is_empty() && s.team().is_none() {
+    if s.work_bots().next().is_none() && s.team().is_none() {
         super::market::sheet::open(s, super::market::sheet::ASSISTANTS);
     } else {
         show(s, COLLAB);

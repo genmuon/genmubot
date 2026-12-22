@@ -4057,8 +4057,7 @@ fn mailbox_grants(s: &View<'_>, k: &Kit, blocked: bool) -> El {
         .and_then(|b| b.status.as_ref())
         .and_then(|status| status.bots.as_ref());
     let rows = s
-        .bots
-        .iter()
+        .work_bots()
         .filter(|bot| bot["provider"] != "room")
         .filter_map(|bot| {
             let id = bot["id"].as_str()?.to_owned();

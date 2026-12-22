@@ -6556,6 +6556,7 @@ async fn widget_mentions_keep_only_validated_ids_in_bot_and_room_prompts() {
              INSERT INTO room_members VALUES('room','b',0);",
         )
         .unwrap();
+        rooms::start_coordination(&c, "room", "b").unwrap();
         let saved = islands::save(&a, &c, PUBLISHER, None, TITLE, PAGE).unwrap();
         let id = saved["id"].as_str().unwrap().to_owned();
         c.execute(
@@ -6620,11 +6621,10 @@ async fn widget_mentions_keep_only_validated_ids_in_bot_and_room_prompts() {
             "user",
         )
         .unwrap();
-        let turn = room_turn(&a, &c, "b", "room", 0).unwrap();
         let turn: String = c
             .query_row(
-                "SELECT task_id FROM bot_messages WHERE id=?1",
-                [turn],
+                "SELECT task_id FROM room_runs WHERE room_id='room'",
+                [],
                 |r| r.get(0),
             )
             .unwrap();
@@ -7857,7 +7857,7 @@ async fn batched_list_and_chat_helpers_match_unbatched_byte_for_byte() {
     assert_eq!(b1["thread_grants"].as_array().unwrap().len(), 1);
     assert_eq!(b1["queued_count"], 1);
     let room = batched_bots.iter().find(|b| b["id"] == "r1").unwrap();
-    assert_eq!(room["room_mode"], rooms::MODE_ROUND_ROBIN);
+    assert_eq!(room["room_mode"], "round_robin");
     // Verify attachment-only bot resolved its filename preview in the list
     let b2 = batched_bots.iter().find(|b| b["id"] == "b2").unwrap();
     assert_eq!(b2["last_message_preview"], "report.pdf");

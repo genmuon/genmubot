@@ -254,7 +254,7 @@ fn enter_respects_the_running_engines_capability_and_up_edits_only_a_pending_dra
 fn a_group_offers_queue_and_supplement_while_its_members_speak() {
     let mut s = state();
     s.bots
-        .push(json!({"id":"room","name":"合成群","members":["alpha","beta"]}));
+        .push(json!({"id":"room","name":"合成群","members":["alpha","beta"],"room_mode":"commander","coordination":{"commander":"alpha","phase":"idle"}}));
     s.selected = Some("room".into());
     s.running = true;
     s.supplement_task = Some("speaking".into());
@@ -630,6 +630,56 @@ fn the_owner_bar_asks_the_cat_opening_it_or_bringing_it_once() {
             |a| matches!(a, Action::Send { bot, sent, .. } if bot == "cat" && sent == "又一个报错")
         ));
     }
+}
+
+#[test]
+fn help_returns_to_the_original_thread_without_joining_bot_choices() {
+    for width in [1180.0, 390.0] {
+        let mut s = state();
+        s.bots_loaded = true;
+        s.bots.push(json!({
+            "id":"support","name":"Help","special":"cat","pinned":true,"used":100
+        }));
+        s.thread = Some("original".into());
+        s.composer = TextEdit::new("work draft");
+        s.drafts.insert("support".into(), "help draft".into());
+        let mut rt = runtime(s, (width, 800.0));
+        assert_eq!(
+            super::sidebar::ordered_visible_bot_ids(&rt.state),
+            ["alpha", "beta"]
+        );
+        let pick = super::selection_bar::target(&rt.state, "bot:support").unwrap();
+        assert_ne!(pick.0, "support");
+        rt.upd(|s| super::sidebar::ask_cat(s, None));
+        rt.shown(&["help-back"]);
+        rt.hidden(&["bot-support", "bot-side-settings"]);
+        assert_eq!(rt.state.selected.as_deref(), Some("support"));
+        assert_eq!(rt.state.composer.text, "help draft");
+        rt.upd(|s| super::sidebar::ask_cat(s, None));
+        rt.tap_key("help-back");
+        assert_eq!(rt.state.selected.as_deref(), Some("alpha"));
+        assert_eq!(rt.state.thread.as_deref(), Some("original"));
+        assert_eq!(rt.state.composer.text, "work draft");
+        assert!(rt.state.help_return.is_none());
+    }
+}
+
+#[test]
+fn help_can_close_to_an_empty_bot_list_after_an_access_change() {
+    let mut s = state();
+    s.bots_loaded = true;
+    s.bots
+        .push(json!({"id":"support","name":"Help","special":"cat"}));
+    super::sidebar::ask_cat(&mut s, None);
+    s.bots.retain(|bot| bot["special"] == "cat");
+    s.leave_help();
+    assert!(s.selected.is_none());
+    assert!(super::sidebar::ordered_visible_bot_ids(&s).is_empty());
+    assert!(super::selection_bar::favourite(&s).is_none());
+    super::sidebar::ask_cat(&mut s, None);
+    assert_eq!(s.selected.as_deref(), Some("support"));
+    s.leave_help();
+    assert!(s.selected.is_none());
 }
 
 #[test]

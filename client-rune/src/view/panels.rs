@@ -26,7 +26,7 @@ pub(crate) use extras::{
 };
 use extras::{about, composer_tools};
 pub(super) use extras::{begin as begin_reply_models, model_anchor, model_menu, reply_model};
-pub(super) use extras::{composer_speed, composer_speed_menu, model_chips};
+pub(super) use extras::{composer_speed, model_chips};
 pub use extras::{heading, heading_with};
 use general::general;
 pub(crate) use providers::provider_mark;

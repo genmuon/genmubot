@@ -554,14 +554,6 @@ pub enum UsageUnit {
     Tokens,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum UsageBreakdown {
-    #[default]
-    Models,
-    Daily,
-    Bots,
-}
-
 pub struct UsageState {
     pub days: u32,
     pub report: Value,
@@ -572,11 +564,7 @@ pub struct UsageState {
     pub next_today: Option<Instant>,
     pub today_stopped: bool,
     pub unit: UsageUnit,
-    pub breakdown: UsageBreakdown,
     pub today_open: bool,
-    /// The page's token figures are unfolded.
-    pub tokens_open: bool,
-    pub active_bar: Option<usize>,
     pub peek: bool,
     /// The screen edge's usage card is open, so the page's data is read as if the panel were.
     pub edge: bool,
@@ -605,10 +593,7 @@ impl Default for UsageState {
             next_today: None,
             today_stopped: false,
             unit: UsageUnit::Auto,
-            breakdown: UsageBreakdown::Models,
             today_open: false,
-            tokens_open: false,
-            active_bar: None,
             peek: false,
             edge: false,
             wide: true,
@@ -979,22 +964,13 @@ pub enum Action {
         members: Vec<String>,
         rename: bool,
         reseat: bool,
-        mode: String,
-        mode_changed: bool,
+        upgrade: bool,
     },
     Coordinate {
         room: String,
         plan_id: String,
         action: String,
         index: Option<usize>,
-    },
-    SetRoomMode {
-        id: String,
-        mode: String,
-    },
-    SummarizeRoom {
-        id: String,
-        target: String,
     },
     SaveBot {
         id: String,
@@ -1184,8 +1160,6 @@ impl Action {
                 | Self::UpgradeLocalChats(_)
                 | Self::SaveRoom { .. }
                 | Self::Coordinate { .. }
-                | Self::SetRoomMode { .. }
-                | Self::SummarizeRoom { .. }
                 | Self::SaveBot { .. }
                 | Self::ChooseModel { .. }
                 | Self::ChooseTabModel { .. }
@@ -1409,6 +1383,8 @@ pub struct State {
     /// The private tab a member may open with the selected team Bot, as its chat says.
     pub private_thread: Option<String>,
     pub selected: Option<String>,
+    /// Help is a detour. The originating conversation and draft live in thread_of and drafts.
+    pub(crate) help_return: Option<String>,
     pub selection_explicitly_cleared: bool,
     pub thread: Option<String>,
     pub(crate) thread_of: HashMap<String, String>,
@@ -1761,6 +1737,7 @@ impl Default for State {
             thread_tools: None,
             private_thread: None,
             selected: None,
+            help_return: None,
             selection_explicitly_cleared: false,
             thread: None,
             thread_of: HashMap::new(),
@@ -2300,20 +2277,13 @@ impl State {
     }
 
     fn conversation_bots<'a>(&'a self, bot: &'a str) -> impl Iterator<Item = &'a str> {
-        let members = self
+        let lead = self
             .bots
             .iter()
-            .find(|found| found["id"] == bot)
-            .map(|found| {
-                let members = found.list("members");
-                // Worker device changes must not block a message addressed solely to the lead.
-                if found["room_mode"] == COMMANDER {
-                    &members[..members.len().min(1)]
-                } else {
-                    members
-                }
-            });
-        std::iter::once(bot).chain(members.into_iter().flatten().filter_map(Value::as_str))
+            .find(|b| b["id"] == bot && b["room_mode"] == COMMANDER)
+            .and_then(|b| b.list("members").first())
+            .and_then(Value::as_str);
+        std::iter::once(bot).chain(lead)
     }
 
     pub(crate) fn computer_move_pending(&self, bot: &str) -> bool {
@@ -2420,6 +2390,9 @@ impl State {
         self.send_with(origin);
     }
     pub(crate) fn send_with(&mut self, origin: SendOrigin) {
+        if self.is_room_selected() && !self.collaborating() {
+            return;
+        }
         if origin != SendOrigin::Widget && crate::composition::capture_vault_draft(self) {
             return;
         }
@@ -3337,6 +3310,23 @@ impl State {
         self.thread_tools = None;
     }
 
+    /// Help keeps its existing chat ID for history, but is never a workspace choice.
+    pub(crate) fn work_bots(&self) -> impl Iterator<Item = &Value> {
+        self.bots.iter().filter(|bot| bot["special"] != "cat")
+    }
+
+    pub(crate) fn leave_help(&mut self) {
+        if let Some(id) = self.help_return.take()
+            && self
+                .work_bots()
+                .any(|bot| bot["id"] == id && bot["hidden"] != true && bot["deleted"] != true)
+        {
+            self.select_bot(id);
+        } else {
+            self.deselect_bot();
+        }
+    }
+
     pub fn select_bot(&mut self, id: String) {
         if self.selected.as_deref() == Some(&id) {
             return;
@@ -3351,8 +3341,6 @@ impl State {
                 crate::view::conversation::THREAD_MENU
                     | crate::view::conversation::MORE_MENU
                     | crate::view::conversation::CONTEXT_MENU
-                    | crate::view::conversation::ROOM_MODE_MENU
-                    | crate::view::conversation::ROOM_SUMMARIZE_MENU
             )
         ) {
             self.panel = None;
@@ -3364,9 +3352,16 @@ impl State {
         self.cancel_edit_turn();
         self.record_last_read_entry();
         self.remember_thread();
-        let target_unread = self.bots.iter().any(|bot| {
-            bot["id"] == id
-                && (bot["unread"] == true || bot["unread_cursor"].as_i64().unwrap_or(0) > 0)
+        let target = self.bots.iter().find(|bot| bot["id"] == id);
+        if self.selected.as_ref() != Some(&id) {
+            self.help_return = if target.is_some_and(|bot| bot["special"] == "cat") {
+                self.selected.clone()
+            } else {
+                None
+            };
+        }
+        let target_unread = target.is_some_and(|bot| {
+            bot["unread"] == true || bot["unread_cursor"].as_i64().unwrap_or(0) > 0
         });
         self.selection_explicitly_cleared = false;
         self.drafts
@@ -3416,6 +3411,7 @@ impl State {
                 .insert(self.draft_key(), self.composer.text.clone());
         }
         self.selected = None;
+        self.help_return = None;
         crate::view::bot_details::sync_side_bot(self);
         self.selection_explicitly_cleared = true;
         self.thread = None;
@@ -3531,7 +3527,6 @@ impl State {
         self.usage.days = days;
         self.usage.report_stale = false;
         self.usage.next_scan = None;
-        self.usage.active_bar = None;
         if !self.fixture && self.backend_session.is_none() {
             return;
         }

@@ -233,10 +233,6 @@ pub async fn list(State(a): State<App>) -> ApiResult {
     list_for(a, None, None).await
 }
 async fn list_for(a: App, reader: Option<String>, reader_admin: Option<bool>) -> ApiResult {
-    // The first look finds the cat among them. The list is still owed if it can't come.
-    if let Err(error) = cat::welcome(&a).await {
-        eprintln!("The cat could not come: {}", error.1);
-    }
     if let Err(error) = bot_config::welcome_main(&a).await {
         eprintln!("The main bot could not greet: {}", error.1);
     }

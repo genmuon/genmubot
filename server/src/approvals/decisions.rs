@@ -1150,9 +1150,7 @@ async fn execute_action(
         Ok(()) if request.connector == a.space_ext.approval_connector() => {
             a.space_ext.run_approved(&a, &bot, task, &id).await
         }
-        Ok(()) if invitation => {
-            rooms::join_approved(&a, &bot, task, &request).map_err(|error| error.1)
-        }
+        Ok(()) if invitation => Err("请在协作页面管理成员".into()),
         #[cfg(unix)]
         Ok(()) if deployment => {
             bot_tools::deployment::run(

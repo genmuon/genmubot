@@ -1585,7 +1585,7 @@ pub(super) fn optimistic_user_row(s: &State, m: &Value, k: &Kit) -> El {
 fn memory_receipt_pills(m: &Value, index: usize, bot: Option<&Value>, k: &Kit) -> Option<El> {
     let receipt = m.get("memory_receipt").filter(|v| v.is_object())?;
     // Use the same resolved speaker as the message header. A room is never a file owner.
-    let bot = bot.filter(|bot| super::bot_details::has_side_settings(bot))?;
+    let bot = bot.filter(|bot| super::bot_details::can_manage_chat(bot))?;
     let memory_updated = receipt["memory_updated"] == true;
     let shared_updated = receipt["shared_updated"] == true;
     let skills: Vec<&str> = receipt

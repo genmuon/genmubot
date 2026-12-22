@@ -83,7 +83,7 @@ pub struct Onboarding {
     /// Waiting on the server list of an account with no primary and no teams: an empty one
     /// skips the server step.
     pub(super) first_server: bool,
-    /// Only advance after the refreshed catalogue confirms every selected CLI is ready.
+    /// Only advance after the refreshed catalogue confirms the selected CLI is ready.
     pub(super) setup_finished: bool,
     pub(super) customize: bool,
     /// A move of the primary to this computer: what the backend last said.
@@ -106,8 +106,8 @@ pub struct Onboarding {
     pub(super) providers: Vec<Value>,
     /// Direct-API vendor presets from `/providers`, excluding `opencode-console` and `vertex`.
     pub(super) presets: Vec<Value>,
-    /// The ticked models in tick order; the first one runs the main Bot.
-    pub(super) picked: Vec<String>,
+    /// The CLI choice survives a separate API key setup attempt.
+    pub(super) picked: Option<String>,
     /// Free models (OpenCode) or the owner's own AI subscription; `None` until chosen.
     pub(super) own_models: Option<bool>,
     /// The model being installed or signed in, or set on the main Bot.
@@ -269,7 +269,7 @@ impl Onboarding {
                 "enabled":true,"installed":i < 3,"signed_in":i < 2})
             })
             .collect();
-        o.picked = vec!["codex".into(), "claude".into()];
+        o.picked = Some("codex".into());
         o.provider = Some("codex".into());
         o.own_models = (step != "models-choice").then_some(false);
         if step == "verify" {
@@ -857,16 +857,17 @@ impl Onboarding {
         }
     }
 
-    /// The first ticked model still to install or sign in; once all are connected, the first one.
-    pub(super) fn next_model(&self) -> Option<&Value> {
-        let picked = || {
-            self.picked
-                .iter()
-                .filter_map(|id| self.providers.iter().find(|item| item["id"] == *id))
-        };
-        picked()
-            .find(|item| !connected_cli(item))
-            .or_else(|| picked().next())
+    pub(super) fn selected_cli(&self) -> Option<&Value> {
+        let id = self.picked.as_deref()?;
+        self.providers.iter().find(|item| item["id"] == id)
+    }
+
+    fn suggested_subscription(&self) -> Option<String> {
+        self.providers
+            .iter()
+            .filter(|item| item["id"] != "opencode")
+            .min_by_key(|item| (!connected_cli(item), item["id"] != self.main["provider"]))
+            .and_then(|item| item["id"].as_str().map(str::to_owned))
     }
 
     /// Free models need nothing but OpenCode, which only this choice installs.
@@ -878,59 +879,32 @@ impl Onboarding {
         self.vendor_open = false;
         self.clear_vendor_draft();
         self.own_models = Some(true);
-        self.picked = vec!["opencode".into()];
+        self.picked = Some("opencode".into());
         self.model_action();
     }
 
     pub(super) fn choose_own(&mut self) {
         self.own_models = Some(false);
-        // A CLI signed in before Genmubot was installed is found and ticked already.
-        self.picked = self
-            .providers
-            .iter()
-            .filter(|item| item["id"] != "opencode")
-            .filter(|item| connected_cli(item))
-            .filter_map(|item| item["id"].as_str().map(str::to_owned))
-            .collect();
-        if self.picked.is_empty() {
-            let own = self
-                .providers
-                .iter()
-                .filter(|item| item["id"] != "opencode")
-                .find(|item| item["id"] == self.main["provider"])
-                .or_else(|| self.providers.iter().find(|item| item["id"] != "opencode"));
-            self.picked
-                .extend(own.and_then(|item| item["id"].as_str()).map(str::to_owned));
-        }
-    }
-
-    pub(super) fn toggle_model(&mut self, id: String) {
-        if let Some(at) = self.picked.iter().position(|picked| *picked == id) {
-            // One model always stays ticked; the main Bot needs it.
-            if self.picked.len() > 1 {
-                self.picked.remove(at);
-            }
-        } else {
-            self.picked.push(id);
-        }
+        self.picked = self.suggested_subscription();
     }
 
     pub(super) fn model_action(&mut self) {
-        let Some(item) = self.next_model() else {
+        let Some(item) = self.selected_cli() else {
             return;
         };
         let Some(provider) = item["id"].as_str().map(str::to_owned) else {
             return;
         };
-        let item = item.clone();
+        let connected = connected_cli(item);
+        let install = item["installed"] != true;
+        let model = (self.platform == "windows" && provider == "opencode")
+            .then(|| item["models"][0]["id"].as_str().map(str::to_owned))
+            .flatten();
         self.vendor_open = false;
         self.clear_vendor_draft();
         self.provider = Some(provider.clone());
         self.vendor = None;
-        if connected_cli(&item) {
-            let model = (self.platform == "windows" && provider == "opencode")
-                .then(|| item["models"][0]["id"].as_str().map(str::to_owned))
-                .flatten();
+        if connected {
             if self.main["provider"] == provider
                 && self.main["vendor"].is_null()
                 && model
@@ -947,7 +921,6 @@ impl Onboarding {
                 });
             }
         } else {
-            let install = item["installed"] != true;
             self.call(Call::Setup { provider, install });
         }
     }
@@ -1483,7 +1456,7 @@ impl Onboarding {
                 self.provider = None;
                 self.vendor = None;
                 self.own_models = None;
-                self.picked.clear();
+                self.picked = None;
                 self.providers.clear();
                 self.presets.clear();
                 self.vendor_open = false;
@@ -1501,7 +1474,7 @@ impl Onboarding {
             Kind::Providers => {
                 let first = self.account.is_some()
                     && self.providers.is_empty()
-                    && self.picked.is_empty()
+                    && self.picked.is_none()
                     && self.own_models.is_none()
                     && !self.vendor_open
                     && self.main["vendor"].is_null();
@@ -1544,32 +1517,16 @@ impl Onboarding {
                         .min_by_key(|item| item["id"] != self.main["provider"])
                         .and_then(|item| item["id"].as_str())
                 {
-                    self.picked.push(ready.to_owned());
+                    self.picked = Some(ready.to_owned());
                     self.telemetry_auto_model = true;
                     self.model_action();
                     return;
                 }
-                let selection_ready = std::mem::take(&mut self.setup_finished)
-                    && !self.picked.is_empty()
-                    && self.picked.iter().all(|id| {
-                        providers
-                            .iter()
-                            .any(|item| item["id"] == *id && connected_cli(item))
-                    });
-                self.picked
-                    .retain(|id| providers.iter().any(|item| item["id"] == *id));
-                if self.picked.is_empty() {
-                    self.picked.extend(
-                        providers
-                            .iter()
-                            .find(|item| item["id"] == self.main["provider"])
-                            .or_else(|| providers.first())
-                            .and_then(|item| item["id"].as_str())
-                            .map(str::to_owned),
-                    );
-                }
-                if selection_ready {
-                    self.model_action();
+                let finished = std::mem::take(&mut self.setup_finished);
+                match self.selected_cli() {
+                    Some(item) if finished && connected_cli(item) => self.model_action(),
+                    None => self.picked = self.suggested_subscription(),
+                    _ => {}
                 }
             }
             Kind::SaveVendor => {
@@ -1681,8 +1638,7 @@ impl Onboarding {
                 self.cli_code = TextEdit::default().secure();
                 self.cli_submission = None;
                 self.poll_at = None;
-                // Cancelling the free-model setup returns to the simple 2-card choice screen
-                // instead of dropping the user into the multi-CLI checklist.
+                // Cancelling free setup returns to the initial model choice.
                 if self.own_models == Some(true) && self.offers_free() {
                     self.own_models = None;
                 }

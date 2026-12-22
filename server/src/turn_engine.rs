@@ -187,14 +187,9 @@ pub async fn turn_tools(
         tools.as_array_mut().unwrap().retain(|tool| {
             !matches!(
                 tool["name"].as_str(),
-                Some("bot_list" | "bot_ask" | "ask_user" | rooms::INVITATION)
+                Some("bot_list" | "bot_ask" | "ask_user")
             )
         });
-    } else if a.hooks.policy().shared(a) || room.is_none() {
-        tools
-            .as_array_mut()
-            .unwrap()
-            .retain(|tool| tool["name"] != rooms::INVITATION);
     }
     if a.hooks.policy().shared(a) {
         bot_tools::describe_team_bot_tools(&mut tools);
@@ -2966,9 +2961,7 @@ pub async fn settle_turn(
     if a.hooks.telemetry().enabled(a) {
         record_turn_telemetry(a, &c, id, provider);
     }
-    if !routines::settle(&c, id, provider) {
-        rooms::react(&c, id, provider);
-    }
+    routines::settle(&c, id, provider);
     if let Err(e) = bot_workbench::drop_deltas(&c, Some(id)) {
         eprintln!("could not trim the finished run: {e}");
     }

@@ -1139,7 +1139,7 @@ impl Scope {
                         "The room lead may only use read-only lookup tools while planning.".into(),
                     );
                 }
-                if matches!(name, "bot_ask" | "ask_user" | rooms::INVITATION) {
+                if matches!(name, "bot_ask" | "ask_user") {
                     return Err("Return any blockers to the room lead.".into());
                 }
             }
@@ -1732,16 +1732,6 @@ impl Scope {
                     "status":"sent",
                     "message":format!("已交给 {name}。它做完后回复会作为新消息交给你；不用等，先做别的或者结束这一轮。")
                 }))
-            }
-            rooms::INVITATION if self.team => {
-                let Json(value) = rooms::request_invite(
-                    &self.app,
-                    &self.bot,
-                    &self.task,
-                    arguments["bot"].as_str().unwrap_or(""),
-                )
-                .map_err(|error| error.1)?;
-                Ok(value)
             }
             "background_start" if self.team => {
                 let text = |key: &str| arguments[key].as_str().unwrap_or("");

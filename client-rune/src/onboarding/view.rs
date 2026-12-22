@@ -973,7 +973,7 @@ pub(super) fn vendor_quick_entry(k: &Kit, o: &Onboarding, busy: bool) -> Option<
     Some(section)
 }
 
-/// One provider in the model form: its logo, name and state, ticked like a checkbox.
+/// Choose the CLI for the main Bot.
 pub(super) fn model_row(
     k: &Kit,
     item: &Value,
@@ -995,20 +995,16 @@ pub(super) fn model_row(
         tr("已连接")
     };
     let connected = connected_cli(item);
-    let mut row = row()
+    let row = crate::view::list_row::pressable(k, selected)
         .key(format!("onboarding-provider-{id}"))
-        .role("checkbox")
+        .role("radio")
         .label(&name)
         .checked(selected)
         .focusable(!busy)
-        .focus_halo(k, crate::theme::radius::MD)
-        .w_full()
+        .disabled(busy)
         .min_h(52.0)
         .px(12.0)
         .gap(12.0)
-        .radius(crate::theme::radius::MD)
-        .center_y()
-        .hover(crate::theme::hover_fill(k))
         .child(
             el().size(32.0, 32.0)
                 .radius(crate::theme::radius::SM)
@@ -1035,27 +1031,12 @@ pub(super) fn model_row(
                     k.c.text_muted
                 }),
         )
-        .child(
-            el().size(20.0, 20.0)
-                .radius(crate::theme::radius::PILL)
-                .center()
-                .border(if selected { 0.0 } else { 1.5 }, k.c.border_base)
-                .fill(if selected {
-                    k.c.bg_accent
-                } else {
-                    Color::TRANSPARENT
-                })
-                .children(
-                    selected.then(|| icon(&crate::view::icons::CHECK, 14.0).color(k.c.submit_fg)),
-                )
-                .a11y_hidden(),
-        );
-    if selected {
-        row = crate::theme::chosen(k, row);
-    }
-    if !busy {
-        row = row.on_press(move |s: &mut State| s.onboarding.toggle_model(id.clone()));
-    }
+        .children(selected.then(|| icon(&crate::view::icons::CHECK, 16.0).color(k.c.text_accent)))
+        .on_press(move |s: &mut State| {
+            if !s.onboarding.busy {
+                s.onboarding.picked = Some(id.clone());
+            }
+        });
     Some(row)
 }
 
@@ -1945,15 +1926,15 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32
                 .iter()
                 .filter(|item| !(own && item["id"] == "opencode"))
             {
-                let selected = o.picked.iter().any(|id| item["id"] == *id);
+                let selected = item["id"].as_str() == o.picked.as_deref();
                 rows.extend(model_row(k, item, &o.platform, selected, busy));
             }
             let form = crate::view::divided(k, rows)
                 .gap(0.5)
-                .role("group")
+                .role("radiogroup")
                 .label(tr("模型"));
             card = card.child(form).child(customize());
-            if let Some(provider) = o.next_model() {
+            if let Some(provider) = o.selected_cli() {
                 let installed = provider["installed"] == true;
                 let connected = connected_cli(provider);
                 let name = provider["name"].as_str().unwrap_or("");

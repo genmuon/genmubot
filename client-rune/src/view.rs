@@ -2553,11 +2553,6 @@ fn menu_layer(
             Some(panel.to_owned()),
             "批准方式",
         ),
-        "composer-speed" => (
-            panels::composer_speed_menu(s),
-            Some(panel.to_owned()),
-            "速度",
-        ),
         conversation::THREAD_MENU => (
             conversation::thread_menu(s, k, narrow)?,
             Some(
@@ -2579,16 +2574,6 @@ fn menu_layer(
             conversation::context_menu(s, k)?,
             Some(panel.to_owned()),
             "压缩上下文",
-        ),
-        conversation::ROOM_MODE_MENU => (
-            conversation::room_mode_menu(s)?,
-            Some(conversation::ROOM_MODE_PILL.to_owned()),
-            "发言模式",
-        ),
-        conversation::ROOM_SUMMARIZE_MENU => (
-            conversation::room_summarize_menu(s, k)?,
-            Some(conversation::ROOM_SUMMARIZE_BTN.to_owned()),
-            "总结沉淀",
         ),
         conversation::SEND_MENU => (
             conversation::send_menu(s),
@@ -2654,8 +2639,6 @@ fn menu_layer(
             bot_details::APPROVAL_MENU
                 | conversation::THREAD_MENU
                 | conversation::MORE_MENU
-                | conversation::ROOM_MODE_MENU
-                | conversation::ROOM_SUMMARIZE_MENU
                 | repositories::PICKER
         ) || anchor.is_none()
             || popout::menu_pane(s).is_some_and(|id| !island_dock::is_shown(s, id)));
@@ -2731,12 +2714,9 @@ fn menu_layer(
             || matches!(
                 panel,
                 "composer-model"
-                    | "composer-speed"
                     | bot_details::APPROVAL_MENU
                     | conversation::MORE_MENU
                     | conversation::CONTEXT_MENU
-                    | conversation::ROOM_MODE_MENU
-                    | conversation::ROOM_SUMMARIZE_MENU
             );
         let align = if end {
             rune::Align::End

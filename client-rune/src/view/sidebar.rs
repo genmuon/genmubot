@@ -373,7 +373,7 @@ pub(super) fn listed_room(bot: &Value) -> bool {
 
 pub(super) fn rail_has_badge(s: &State, show_bots: bool) -> bool {
     company_entry(s).is_some_and(|company| company.waiting_count(s) > 0)
-        || s.bots.iter().any(|bot| {
+        || s.work_bots().any(|bot| {
             let visible = if bot["members"].is_array() {
                 listed_room(bot)
             } else {
@@ -1608,7 +1608,7 @@ fn partition_bots(s: &State, skip_deleted_or_unnamed: bool) -> BotBuckets {
         {
             continue;
         }
-        if bot["members"].is_array() {
+        if bot["members"].is_array() || bot["special"] == "cat" {
             continue;
         }
         if bot["hidden"] == true {
@@ -1713,8 +1713,7 @@ pub(super) fn ordered_visible_bot_ids(s: &State) -> Vec<String> {
         .collect()
 }
 
-/// The same corner badge on list rows and pinned tiles. Only the team mark sits on a disc; the
-/// main star and the cat's paw are bare glyphs on the face.
+/// Both list rows and pinned tiles use this corner badge. Only the team mark sits on a disc.
 fn avatar_badge(bot: &Value, avatar: f32, k: &Kit) -> Option<El> {
     const SIZE: f32 = 20.0;
     let at = avatar - SIZE + 2.0;
@@ -1740,13 +1739,6 @@ fn avatar_badge(bot: &Value, avatar: f32, k: &Kit) -> Option<El> {
                 .key("contact-main-mark")
                 .label(tr("主 Bot"))
                 .child(icons::main_star(k, SIZE)),
-        )
-    } else if bot["special"] == "cat" {
-        Some(
-            badge.key("cat-avatar-mark").a11y_hidden().child(
-                rune::icon(&icons::PAW_FILLED, SIZE)
-                    .color(crate::theme::parse(crate::theme::palette::CORAL_300).unwrap()),
-            ),
         )
     } else {
         None
@@ -2238,8 +2230,12 @@ struct News {
 
 // The workbench may report a shared Bot as busy for somebody else's thread.
 pub(super) fn live_work(s: &State) -> bool {
-    (s.running && !s.is_room_selected())
-        || s.bots.iter().any(|b| {
+    (s.running
+        && !s.bots.iter().any(|b| {
+            b["id"].as_str() == s.selected.as_deref()
+                && (b["members"].is_array() || b["special"] == "cat")
+        }))
+        || s.work_bots().any(|b| {
             b["team"].is_null()
                 && !b["members"].is_array()
                 && b["working"] == true
@@ -2251,7 +2247,7 @@ pub(super) fn live_work(s: &State) -> bool {
 pub(super) fn live_attention(s: &State) -> bool {
     live_work(s)
         || s.waiting.iter().any(|w| w["can_decide"] != false)
-        || s.bots.iter().any(|b| {
+        || s.work_bots().any(|b| {
             b["team"].is_null()
                 && !b["members"].is_array()
                 && b["deleted"] != true
@@ -2265,7 +2261,7 @@ fn news(s: &State) -> News {
         working: live_work(s),
         ..Default::default()
     };
-    for bot in s.bots.iter().filter(|b| !b["members"].is_array()) {
+    for bot in s.work_bots().filter(|b| !b["members"].is_array()) {
         news.unread |= bot["unread"] == true;
         news.pending += pending_count(bot);
     }
@@ -2675,6 +2671,27 @@ mod tests {
         rt.frame(0.0);
         rt.settle_all();
         rt.frame(0.0);
+    }
+
+    #[test]
+    fn old_help_rows_do_not_contribute_to_counts_or_attention() {
+        for hidden in [true, false] {
+            let s = State {
+                selected: Some("support".into()),
+                running: true,
+                bots: vec![json!({
+                    "id":"support","special":"cat","hidden":hidden,"pinned":true,
+                    "working":true,"unread":true,"pending_actions":3
+                })],
+                ..State::default()
+            };
+            let groups = partition_bots(&s, false);
+            assert_eq!(groups.visible, 0);
+            assert!(groups.hidden.is_empty() && groups.pinned.is_empty());
+            let status = news(&s);
+            assert!(!status.unread && !status.working && status.pending == 0);
+            assert!(!rail_has_badge(&s, true));
+        }
     }
 
     #[test]

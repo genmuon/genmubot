@@ -63,7 +63,7 @@ impl Destination {
             Self::Folder { path } => {
                 (!path.starts_with("company/") && path != "company" || s.team().is_some())
                     && (!space::outputs(path)
-                        || s.bots.iter().any(|b| {
+                        || s.work_bots().any(|b| {
                             b["deleted"] != true
                                 && b["hidden"] != true
                                 && b["id"].as_str() == path.split('/').nth(1)

@@ -76,7 +76,7 @@ pub(in crate::view) fn send_menu(s: &State) -> menu::Menu {
 }
 
 pub(super) fn open_send_menu(s: &mut State, at: [f32; 2]) {
-    if s.ready && s.running && !s.collaborating() {
+    if s.ready && s.running && (!s.is_room_selected() || s.collaborating()) {
         open_panel(s, SEND_MENU, None);
         s.menu_at = Some(at);
     }
@@ -777,7 +777,6 @@ pub(super) fn composer(
     let room = bot.is_some_and(|bot| bot["members"].is_array());
     let plan_available = crate::capabilities::plan_mode(s) && !room && !archived(s);
     let plan_active = plan_available && s.is_plan_mode();
-    let collaborating = bot.is_some_and(|b| b["room_mode"] == super::room::COMMANDER);
     let lead = bot.and_then(|b| super::room::commander(s, b));
     let name = lead
         .or(bot)
@@ -788,12 +787,10 @@ pub(super) fn composer(
         || !s.selected_attachments().is_empty()
         || !s.selected_repositories().is_empty()
         || s.attachment_busy();
-    let disclose = narrow || width < 620.0 || (room && !collaborating);
+    let disclose = narrow || width < 620.0;
     let composer_panel = disclose
-        && (matches!(
-            s.panel.as_deref(),
-            Some("composer-model" | "composer-speed")
-        ) || s.panel.as_deref() == Some(super::bot_details::APPROVAL_MENU));
+        && (matches!(s.panel.as_deref(), Some("composer-model"))
+            || s.panel.as_deref() == Some(super::bot_details::APPROVAL_MENU));
     // The one-line layout leaves room for plain text and the toolbar.
     let only_words = !super::composer_attachments::has_content(s)
         && !s.attachment_busy()

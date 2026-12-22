@@ -1114,24 +1114,11 @@ impl MutationJob {
             }
             action @ Action::SaveRoom { .. } => Self::mutate_apply(action, move |room| {
                 UiApply::state(move |s| apply_room_saved(s, session, room))
-            }),
+            })
+            .surfaces_error(),
             action @ Action::Coordinate { .. } => {
                 // The ordinary bot snapshot carries the latest plan. Do not race a newer
                 // task update by copying a possibly stale action response over it.
-                Self::mutate_apply(action, |_| UiApply::noop()).surfaces_error()
-            }
-            Action::SetRoomMode { id, mode } => {
-                let (fallback_mode, room_id) = (mode.clone(), id.clone());
-                Self::mutate_apply(Action::SetRoomMode { id, mode }, move |reply| {
-                    let saved = reply["room_mode"]
-                        .as_str()
-                        .unwrap_or(&fallback_mode)
-                        .to_owned();
-                    UiApply::state(move |s| apply_room_mode_saved(s, session, room_id, saved))
-                })
-                .surfaces_error()
-            }
-            action @ Action::SummarizeRoom { .. } => {
                 Self::mutate_apply(action, |_| UiApply::noop()).surfaces_error()
             }
             Action::ClearIsland(id) => {
@@ -2156,7 +2143,7 @@ fn saved(state: &State) -> Value {
             && v.chars().count() <= 24_000
             && !crate::composition::protected_chat_text(v)
     });
-    json!({"selected":state.selected,"selectionCleared":state.selection_explicitly_cleared,"threadOf":state.thread_of,"modelHistory":state.model_history,"drafts":drafts,"composerHeight":state.composer_height,"pending":state.pending,"islandOrder":state.island_dock.order,"foldedGroups":state.folded_groups,"dockColumns":state.island_dock.layout.columns,"dockLayouts":state.island_dock.layouts,"shelfPreferences":state.island_dock.glance.saved,"desktopWidgets":state.island_dock.windows,"replyCards":state.replies.saved(),"dockPanel":state.island_dock.panel,"dockSecondWidth":state.island_dock.layout.second,"dockHeights":state.island_dock.layout.heights,"projectUpdateRepos":state.repositories.chosen,"projectUpdateCount":state.repositories.pr_count,"theme":if state.dark {"dark"}else{"light"},"language":state.language,"developerMode":if state.developer {"on"}else{"off"},"glassMode":state.glass_mode,"flowPalette":state.flow_palette,"glassColors":state.glass_colors,"glassSolid":state.glass_solid,"glassClay":state.glass_clay,"glassTint":state.glass_tint,"fontSize":state.font_size,"uiSize":state.ui_size,"avatarsOwner":state.avatars_owner,"ownerBar":state.owner_bar,"usageEdgeHidden":state.usage_edge_hidden,"selectionBar":state.selection_bar,"usageNarrow":!state.usage.wide,"avatarsBot":state.avatars_bot,"notify":if state.notify {"on"}else{"off"},"notificationPreview":state.notification_preview,"send":state.send_key,"themeMode":state.theme_mode,"downloadFolder":state.download_folder})
+    json!({"selected":state.help_return.as_ref().or(state.selected.as_ref()),"selectionCleared":state.selection_explicitly_cleared,"threadOf":state.thread_of,"modelHistory":state.model_history,"drafts":drafts,"composerHeight":state.composer_height,"pending":state.pending,"islandOrder":state.island_dock.order,"foldedGroups":state.folded_groups,"dockColumns":state.island_dock.layout.columns,"dockLayouts":state.island_dock.layouts,"shelfPreferences":state.island_dock.glance.saved,"desktopWidgets":state.island_dock.windows,"replyCards":state.replies.saved(),"dockPanel":state.island_dock.panel,"dockSecondWidth":state.island_dock.layout.second,"dockHeights":state.island_dock.layout.heights,"projectUpdateRepos":state.repositories.chosen,"projectUpdateCount":state.repositories.pr_count,"theme":if state.dark {"dark"}else{"light"},"language":state.language,"developerMode":if state.developer {"on"}else{"off"},"glassMode":state.glass_mode,"flowPalette":state.flow_palette,"glassColors":state.glass_colors,"glassSolid":state.glass_solid,"glassClay":state.glass_clay,"glassTint":state.glass_tint,"fontSize":state.font_size,"uiSize":state.ui_size,"avatarsOwner":state.avatars_owner,"ownerBar":state.owner_bar,"usageEdgeHidden":state.usage_edge_hidden,"selectionBar":state.selection_bar,"usageNarrow":!state.usage.wide,"avatarsBot":state.avatars_bot,"notify":if state.notify {"on"}else{"off"},"notificationPreview":state.notification_preview,"send":state.send_key,"themeMode":state.theme_mode,"downloadFolder":state.download_folder})
 }
 
 /// The look this device last drew, for screens shown before the primary answers (the startup
@@ -2204,6 +2191,7 @@ fn wipe_snapshot_preview(state: &mut State) {
     state.groups.clear();
     state.islands.clear();
     state.selected = None;
+    state.help_return = None;
     state.thread = None;
     state.threads.clear();
     state.clear_messages();
@@ -3065,9 +3053,7 @@ fn poll_updates(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                 .is_some_and(|bot| state.computer_move_pending(bot)),
             Action::SaveBot { id, .. }
             | Action::SaveRoom { id: Some(id), .. }
-            | Action::Coordinate { room: id, .. }
-            | Action::SetRoomMode { id, .. }
-            | Action::SummarizeRoom { id, .. } => state.computer_move_pending(id),
+            | Action::Coordinate { room: id, .. } => state.computer_move_pending(id),
             Action::AccountSignOut | Action::MoveSpace(_) | Action::ImportBackup { .. } => {
                 !state.pending_computer_moves.is_empty()
             }
@@ -4529,14 +4515,6 @@ fn apply_session_reset(state: &mut State) -> bool {
     }
     if state.panel.as_deref() == Some("room") {
         state.room = Default::default();
-        state.panel = None;
-    } else if matches!(
-        state.panel.as_deref(),
-        Some(
-            crate::view::conversation::ROOM_MODE_MENU
-                | crate::view::conversation::ROOM_SUMMARIZE_MENU
-        )
-    ) {
         state.panel = None;
     }
     crate::view::bot_details::session_reset(state);
@@ -6256,23 +6234,6 @@ pub(crate) fn apply_room_saved(state: &mut State, session: u32, room: Value) -> 
     changed
 }
 
-pub(crate) fn apply_room_mode_saved(
-    state: &mut State,
-    session: u32,
-    id: String,
-    mode: String,
-) -> bool {
-    if state.backend_session != Some(session) {
-        return false;
-    }
-    if let Some(bot) = state.bots.iter_mut().find(|bot| bot["id"] == id) {
-        bot["room_mode"] = json!(mode);
-        true
-    } else {
-        false
-    }
-}
-
 pub(crate) fn apply_company_model_saved(state: &mut State, session: u32, model: Value) -> bool {
     if state.backend_session != Some(session) {
         return false;
@@ -6678,6 +6639,7 @@ fn apply_preferences(state: &mut State, session: u32, value: Value) -> bool {
         .snapshot_preview
         .then(|| (state.selected.clone(), state.thread.clone()));
     state.selected = None;
+    state.help_return = None;
     state.thread = None;
     if !state.selection_explicitly_cleared
         && let Some(id) = value["selected"].as_str()
@@ -6761,6 +6723,7 @@ fn reset_business_state(state: &mut State) {
     state.groups.clear();
     state.islands.clear();
     state.selected = None;
+    state.help_return = None;
     state.thread = None;
     state.thread_of.clear();
     state.composer = TextEdit::new("");

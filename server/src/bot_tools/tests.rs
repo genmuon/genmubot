@@ -815,10 +815,15 @@ fn every_tool_declares_an_input_schema() {
             .as_array()
             .unwrap()
             .len(),
-        33
+        32
     );
     let tools = definitions(true, true, false, true);
-    assert_eq!(tools.as_array().unwrap().len(), 48);
+    assert_eq!(tools.as_array().unwrap().len(), 47);
+    assert!(tools
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|t| t["name"] != "room_invite"));
     let ask = tools
         .as_array()
         .unwrap()

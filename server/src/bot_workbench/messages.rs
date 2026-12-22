@@ -848,6 +848,9 @@ async fn send_as(
         a.hooks.policy().require_policy(&a)?;
         let bot = bot(&a, &tx, &bot_id)?;
         room = bot["provider"] == rooms::PROVIDER;
+        if room && bot["room_mode"] != rooms::MODE_COMMANDER {
+            return Err(conflict("请在协作页面管理成员"));
+        }
         if (m.queue && m.supplement.is_some())
             || ((m.queue || m.supplement.is_some())
                 && (m.display_content.is_some() || crate::channels::outside(&a, &m.request_id)))
@@ -1179,10 +1182,7 @@ async fn send_as(
         if room && m.supplement.is_some() {
             supplemented = rooms::supplement(&a, &tx, &bot_id, &task, by)?;
         } else if room && !m.queue {
-            tx.execute(
-                "UPDATE tasks SET status='running' WHERE id=(SELECT task_id FROM bot_messages WHERE id=?1)",
-                [&id],
-            )?;
+            supplemented.push(rooms::heard(&a, &tx, &bot_id, &task)?);
         }
         tx.commit()?;
         if let Some(target) = payload["follow_up"].as_str() {
@@ -1200,20 +1200,7 @@ async fn send_as(
         a.sync.bump_chat(member);
         drain(&a, member);
     }
-    // A room's queued message stays queued until its round is over (`rooms::release`).
-    if room && !m.queue && m.supplement.is_none() {
-        let task: String = a.read_db().query_row(
-            "SELECT task_id FROM bot_messages WHERE id=?1",
-            [&message_id],
-            |r| r.get(0),
-        )?;
-        let reply = m
-            .reply
-            .as_ref()
-            .filter(|r| r.from == "bot")
-            .map(|r| r.entry);
-        rooms::heard(a.clone(), bot_id.clone(), task, m.content.clone(), reply);
-    } else {
+    if !room || m.queue {
         drain(&a, &bot_id);
     }
     let c = a.read_db();

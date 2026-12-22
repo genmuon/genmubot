@@ -4832,21 +4832,30 @@ fn restored_navigation(
     if preserve && saved["selectionCleared"] == true {
         return (None, None);
     }
+    let listed = bots["bots"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let available = |id: &str| {
+        listed
+            .iter()
+            .any(|bot| bot["id"] == id && bot["special"] != "cat")
+    };
     let selected = preserve
         .then(|| saved["selected"].as_str())
         .flatten()
-        .filter(|selected| {
-            bots["bots"]
-                .as_array()
-                .is_some_and(|bots| bots.iter().any(|bot| bot["id"] == *selected))
-        })
+        .filter(|id| available(id))
         .or_else(|| {
-            if !main.is_empty() {
+            if !main.is_empty()
+                && !listed
+                    .iter()
+                    .any(|bot| bot["id"] == main && bot["special"] == "cat")
+            {
                 Some(main)
             } else {
-                bots["bots"]
-                    .as_array()
-                    .and_then(|list| list.first())
+                listed
+                    .iter()
+                    .find(|bot| bot["special"] != "cat")
                     .and_then(|bot| bot["id"].as_str())
             }
         })
@@ -5201,14 +5210,13 @@ fn mutate(
             members,
             rename,
             reseat,
-            mode,
-            mode_changed,
+            upgrade,
         } => {
             let Some(id) = id else {
                 return api
                     .post(
                         "/rooms",
-                        json!({"name": name, "members": members, "mode": mode}),
+                        json!({"name": name, "members": members, "mode": crate::model::COMMANDER}),
                     )
                     .map_err(|error| {
                         genmubot_client_core::i18n::t(
@@ -5219,10 +5227,11 @@ fn mutate(
             };
             let encoded = encode(&id);
             let mut result = if reseat {
-                api.post(
-                    &format!("/rooms/{encoded}/members"),
-                    json!({"members": members}),
-                )?
+                let mut body = json!({"members":members});
+                if upgrade {
+                    body["commander"] = json!(members.first());
+                }
+                api.post(&format!("/rooms/{encoded}/members"), body)?
             } else {
                 Value::Null
             };
@@ -5240,26 +5249,6 @@ fn mutate(
                         }
                     })?;
             }
-            if mode_changed {
-                let mode_reply = api
-                    .patch(&format!("/rooms/{encoded}/mode"), json!({"mode": mode}))
-                    .map_err(|error| {
-                        if reseat || rename {
-                            genmubot_client_core::i18n::t(
-                                "协作信息已保存，发言模式保存失败。{0}",
-                                &[&error],
-                            )
-                        } else {
-                            error
-                        }
-                    })?;
-                let saved_mode = mode_reply["room_mode"].as_str().unwrap_or(&mode).to_owned();
-                if result.is_object() {
-                    result["room_mode"] = json!(saved_mode);
-                } else {
-                    result = json!({"id": id, "room_mode": saved_mode});
-                }
-            }
             Ok(result)
         }
         Action::Coordinate {
@@ -5274,14 +5263,6 @@ fn mutate(
             }
             api.post(&format!("/rooms/{}/coordination", encode(&room)), body)
         }
-        Action::SetRoomMode { id, mode } => api.patch(
-            &format!("/rooms/{}/mode", encode(&id)),
-            json!({"mode": mode}),
-        ),
-        Action::SummarizeRoom { id, target } => api.post(
-            &format!("/rooms/{}/summarize", encode(&id)),
-            json!({"target": target}),
-        ),
         Action::SaveBot { id, body } => api.patch(&format!("/bots/{}", encode(&id)), body),
         Action::ChooseModel { id, body } => choose_model(api, &id, body),
         Action::ChooseTabModel { id, thread, body } => api.patch(

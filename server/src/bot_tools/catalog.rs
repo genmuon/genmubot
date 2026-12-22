@@ -297,16 +297,6 @@ pub fn definitions_with_provider(
                 "task":{"type":"string","description":"完整任务说明"}
             }
         })));
-        list.push(tool(
-            "room_invite",
-            "在个人工作台邀请另一位 Bot 加入协作，发出确认卡（上限 6 个，批准后可 @它）。",
-            json!({
-                "type":"object",
-                "required":["bot"],
-                "additionalProperties":false,
-                "properties":{"bot":{"type":"string","description":"bot_list 中的名字"}}
-            }),
-        ));
         list.push(tool("background_start", "将耗时数分钟以上的任务交后台异步执行（上限 3 件，task 写完整；完成后作为新消息回传，勿重复提交）。", json!({
             "type":"object",
             "required":["task","title"],

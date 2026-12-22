@@ -1154,6 +1154,23 @@ fn restored_navigation_keeps_valid_tabs_and_explicit_clear_but_trial_uses_the_te
     );
 }
 #[test]
+fn restored_navigation_skips_help_even_when_it_was_the_only_bot() {
+    let saved = json!({"selected":"helper","threadOf":{"helper":"old","main":"work"}});
+    let mut bots = json!({"bots":[{"id":"helper","special":"cat"}]});
+    for main in ["", "helper"] {
+        assert_eq!(restored_navigation(&saved, &bots, main, true), (None, None));
+    }
+    bots["bots"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id":"main"}));
+    assert_eq!(
+        restored_navigation(&saved, &bots, "", true),
+        (Some("main".into()), Some("work".into()))
+    );
+}
+
+#[test]
 fn read_backoff_is_bounded_and_running_polls_stay_fast() {
     assert_eq!(backoff(350, 0), Duration::from_millis(350));
     assert_eq!(backoff(1300, 1), Duration::from_millis(2600));
