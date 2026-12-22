@@ -82,6 +82,8 @@ enum Live {
     Static,
     Idle,
     Working,
+    /// The minutes until it starts. They count on below zero, so that the island is drawn again
+    /// when one event under way gives place to another.
     Meeting(i64),
 }
 
@@ -96,7 +98,8 @@ impl Live {
         }
         match island(s, id).and_then(|p| p["kind"].as_str()) {
             Some(kind @ ("calendar" | "team-calendar")) => {
-                meeting_minutes(s, kind, chrono::Utc::now()).map_or(Self::Idle, Self::Meeting)
+                announced_meeting(s, kind, chrono::Utc::now())
+                    .map_or(Self::Idle, |(minutes, _)| Self::Meeting(minutes))
             }
             _ => Self::Static,
         }
@@ -1216,11 +1219,16 @@ fn compact_view(s: &State, k: &Kit, id: &str, mode: Mode) -> El {
     } else {
         &item.name
     };
+    let meeting = item
+        .connector
+        .filter(|kind| !folded && matches!(*kind, "calendar" | "team-calendar"))
+        .and_then(|kind| announced_meeting(s, kind, chrono::Utc::now()))
+        .map(meeting_line);
     let label = genmubot_client_core::i18n::t("打开挂件 {0}", &[name]);
     let face = row()
         .key("widget-face")
         .role("button")
-        .label(label.clone())
+        .label(meeting.as_ref().unwrap_or(&label))
         .focusable(true)
         .hover_group()
         .hover(crate::theme::hover_fill(k))
@@ -1301,22 +1309,20 @@ fn compact_view(s: &State, k: &Kit, id: &str, mode: Mode) -> El {
             })
             .unwrap_or_else(|| name.to_owned())
     } else {
-        match s.island_dock.windows.get(id).map(|w| w.live) {
-            Some(Live::Meeting(min)) => meeting_time(min),
-            _ => name.to_owned(),
-        }
+        meeting.unwrap_or_else(|| name.to_owned())
     };
     let face = face
         .w_full()
         .child(
-            text(title)
+            text(title.clone())
                 .key("widget-name")
                 .mr(6.0)
                 .font(font(k, 14.0, 600.0))
                 .color(k.c.text_base)
                 .grow(1.0)
                 .min_w(0.0)
-                .truncate(),
+                .truncate()
+                .help_when_truncated(title),
         )
         .children(
             item.connector
@@ -2984,6 +2990,68 @@ mod tests {
         rt.frame(0.);
         assert_eq!(rt.state.island_dock.windows[id].display_mode(), Mode::Icon);
         assert_eq!(rt.state.island_dock.windows[id].mode, Mode::Island);
+    }
+
+    #[test]
+    fn a_calendar_island_names_the_next_event_before_the_ones_under_way() {
+        use crate::fixtures::StateExt;
+        let id = "fixture-calendar";
+        let (mut rt, _) = opened(
+            |s| {
+                crate::fixtures::shelf(s);
+                s.bots_loaded = true;
+            },
+            id,
+        );
+        rt.update(|s, tx| change_mode(s, id, Mode::Island, tx));
+        rt.frame(0.);
+        let key = rt.shared_window_keys()[0].to_owned();
+        let now = chrono::Utc::now();
+        let at = |minutes| (now + chrono::Duration::minutes(minutes)).to_rfc3339();
+        let event =
+            |title: &str, start, end| json!({"title":title,"start":at(start),"end":at(end)});
+        let soon = |minutes| genmubot_client_core::i18n::t("{0} 分钟后", &[minutes]);
+        let long = "Quarterly planning with everybody who has a say in it";
+        let focus = event("Focus time", -120, 120);
+        let standup = event("Standup", -5, 25);
+        for (events, line) in [
+            (
+                vec![
+                    focus.clone(),
+                    event("Retro", 14, 30),
+                    event(long, 7, 37),
+                    event("Lunch", 16, 60),
+                ],
+                format!("{} · {long}", soon("7")),
+            ),
+            (
+                vec![standup.clone(), focus, event("Lunch", 16, 60)],
+                format!("{} · Focus time", tr("进行中")),
+            ),
+            // One gives way to the other without a change in the time that is shown.
+            (vec![standup], format!("{} · Standup", tr("进行中"))),
+            (vec![event("", 3, 5)], soon("3")),
+        ] {
+            rt.update(|s, tx| {
+                s.put("/connector-widgets/calendar", json!({"events":events}));
+                s.island_dock.calendar_due = None;
+                assert!(poll_windows(s, tx));
+            });
+            rt.with_window(&key, |w| {
+                w.frame(0.);
+                let part = |key: &str| {
+                    let mut elements = w.elements().into_iter();
+                    elements.find(|e| e.key.as_deref() == Some(key)).unwrap()
+                };
+                let (name, face) = (part("widget-name"), part("widget-face"));
+                assert_eq!(name.text.as_deref(), Some(line.as_str()));
+                assert_eq!(face.label.as_deref(), Some(line.as_str()));
+                // The pill cuts a long title. Its tooltip has the rest.
+                assert!(name.rect[0] + name.rect[2] <= Mode::Island.size().0);
+                assert!(!line.contains(long) || name.help == Some(line));
+            })
+            .unwrap();
+        }
     }
 
     #[test]

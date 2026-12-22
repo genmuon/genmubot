@@ -2506,10 +2506,16 @@ fn github_attention(s: &State, kind: &str) -> GithubAttention {
 }
 
 fn calendar_upcoming(s: &State, kind: &str, now: chrono::DateTime<chrono::Utc>) -> bool {
-    meeting_minutes(s, kind, now).is_some()
+    announced_meeting(s, kind, now).is_some()
 }
 
-fn meeting_minutes(s: &State, kind: &str, now: chrono::DateTime<chrono::Utc>) -> Option<i64> {
+/// The event to announce, and the minutes until it starts, negative once it is under way. One
+/// about to start comes before those under way, and the earliest first.
+fn announced_meeting<'a>(
+    s: &'a State,
+    kind: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<(i64, &'a Value)> {
     // Only the selected calendar's current week can signal an event. The cache
     // also holds other calendars and the weeks the reader has browsed.
     let path = super::connector_widget::calendar_week_path(s, kind, 0);
@@ -2533,22 +2539,26 @@ fn meeting_minutes(s: &State, kind: &str, now: chrono::DateTime<chrono::Utc>) ->
             .map(|dt| dt.with_timezone(&chrono::Utc));
         let ongoing = start <= now && end.is_some_and(|end| now < end);
         let soon = start >= now && (start - now) <= window;
-        if ongoing {
-            return Some(0);
-        }
-        if soon {
-            let minutes = ((start - now).num_milliseconds() + 59999) / 60000;
-            next = Some(minutes.min(next.unwrap_or(minutes)));
+        if (soon || ongoing)
+            && next.is_none_or(|(behind, first, _)| (ongoing, start) < (behind, first))
+        {
+            next = Some((ongoing, start, event));
         }
     }
-    next
+    let (_, start, event) = next?;
+    let minutes = ((start - now).num_milliseconds() + 59999) / 60000;
+    Some((minutes, event))
 }
 
-fn meeting_time(minutes: i64) -> String {
-    if minutes == 0 {
+fn meeting_line((minutes, event): (i64, &Value)) -> String {
+    let time = if minutes <= 0 {
         tr("进行中")
     } else {
         genmubot_client_core::i18n::t("{0} 分钟后", &[&minutes.to_string()])
+    };
+    match event.str_nonempty("title") {
+        Some(title) => format!("{time} · {title}"),
+        None => time,
     }
 }
 
