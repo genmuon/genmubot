@@ -862,10 +862,14 @@ impl Onboarding {
         self.providers.iter().find(|item| item["id"] == id)
     }
 
-    fn suggested_subscription(&self) -> Option<String> {
+    pub(super) fn model_choices(&self, subscriptions_only: bool) -> impl Iterator<Item = &Value> {
         self.providers
             .iter()
-            .filter(|item| item["id"] != "opencode")
+            .filter(move |item| !subscriptions_only || item["id"] != "opencode")
+    }
+
+    fn suggested_subscription(&self) -> Option<String> {
+        self.model_choices(true)
             .min_by_key(|item| (!connected_cli(item), item["id"] != self.main["provider"]))
             .and_then(|item| item["id"].as_str().map(str::to_owned))
     }

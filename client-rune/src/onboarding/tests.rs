@@ -861,6 +861,61 @@ fn main_bot_step_saves_name_and_role_and_grants_full_access_only_when_checked() 
 }
 
 #[test]
+fn subscription_marks_match_the_choices_and_keep_one_button() {
+    for width in [320.0, 920.0] {
+        let mut onboarding = Onboarding::fixture("models-choice");
+        if width == 320.0 {
+            onboarding.providers.retain(|item| item["id"] != "cursor");
+        }
+        let mut rt = state_runtime(
+            State {
+                fixture: true,
+                onboarding,
+                ..State::default()
+            },
+            (width, 740.0),
+        );
+        let elements = rt.elements();
+        let button = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("onboarding-models-own"))
+            .unwrap();
+        let label = button.label.as_deref().unwrap();
+        let mut right = button.rect[0];
+        for (id, name) in [
+            ("codex", "Codex"),
+            ("claude", "Claude Code"),
+            ("cursor", "Grok Build"),
+            ("antigravity", "Antigravity"),
+            ("opencode", "OpenCode"),
+        ] {
+            let expected = id != "opencode" && (id != "cursor" || width != 320.0);
+            let key = format!("onboarding-mark-{id}");
+            let mark = elements.iter().find(|e| e.key.as_deref() == Some(&key));
+            assert_eq!(mark.is_some(), expected, "{id} at {width}");
+            assert_eq!(label.contains(name), expected, "{label}");
+            if let Some(mark) = mark {
+                let [x, y, w, h] = mark.rect;
+                assert!(
+                    w > 0.0 && h > 0.0 && x >= right && x + w <= button.rect[0] + button.rect[2]
+                );
+                assert!(y >= button.rect[1] && y + h <= button.rect[1] + button.rect[3]);
+                right = x + w;
+            }
+        }
+        assert!(
+            !elements
+                .iter()
+                .any(|e| e.text.as_deref().is_some_and(|s| s.contains("Claude Code")))
+        );
+        press(&mut rt, "onboarding-mark-claude");
+        assert!(rt.find("onboarding-provider-claude").is_some());
+        assert!(rt.find("onboarding-provider-opencode").is_none());
+        assert!(rt.state.onboarding.take_request().is_none());
+    }
+}
+
+#[test]
 fn free_or_own_is_asked_first_and_only_free_installs_opencode() {
     let mut o = Onboarding::fixture("models-choice");
     o.session = Some(7);
@@ -1884,7 +1939,7 @@ fn redraw(rt: &mut rune::Runtime<State>) {
 
 #[test]
 fn a_long_line_under_a_choice_wraps_instead_of_cutting_off() {
-    const BELOW: &str = "Codex, Claude Code, Grok Build or Antigravity, and one more";
+    const BELOW: &str = "Use this device as the primary server for all your Bots";
     let mut rt = rune::Runtime::new(
         State::default(),
         |_, _| {
@@ -1895,7 +1950,7 @@ fn a_long_line_under_a_choice_wraps_instead_of_cutting_off() {
                 &crate::view::icons::MONITOR_BOLD,
                 "Name".into(),
                 None,
-                Some(BELOW.into()),
+                Some(choice_note(&k, BELOW.into())),
                 false,
                 |_| {},
             ))

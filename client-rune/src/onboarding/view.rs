@@ -732,7 +732,28 @@ pub(super) fn choice(
     choice_card(k, key, mark, name, state, None, disabled, press)
 }
 
-/// [`choice`] with a line under its name.
+pub(super) fn choice_note(k: &Kit, line: String) -> (String, El) {
+    let note = text(line.clone())
+        .font(crate::theme::font(k, 12.0, 500.0))
+        .color(k.c.text_muted)
+        .max_lines(2)
+        .min_w(0.0);
+    (line, note)
+}
+
+fn subscription_marks(k: &Kit, o: &Onboarding) -> Option<(String, El)> {
+    let mut names = Vec::new();
+    let mut marks = row().gap(8.0).center_y().a11y_hidden();
+    for item in o.model_choices(true) {
+        let id = item["id"].as_str()?;
+        names.push(item["name"].as_str().unwrap_or(id));
+        marks = marks
+            .child(crate::view::panels::provider_mark(id, k).key(format!("onboarding-mark-{id}")));
+    }
+    (!names.is_empty()).then(|| (names.join(&tr("、")), marks))
+}
+
+/// The optional detail contributes its text to the button's accessible name.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn choice_card(
     k: &Kit,
@@ -740,13 +761,13 @@ pub(super) fn choice_card(
     mark: &'static rune::Icon,
     name: String,
     state: Option<(Color, String)>,
-    below: Option<String>,
+    below: Option<(String, El)>,
     disabled: bool,
     press: impl Fn(&mut State) + 'static,
 ) -> El {
     let label = match (&state, &below) {
         (Some((_, state)), _) => format!("{name} · {state}"),
-        (None, Some(below)) => format!("{name} · {below}"),
+        (None, Some((detail, _))) => format!("{name} · {detail}"),
         (None, None) => name.clone(),
     };
     let (ink, muted, accent) = (k.c.text_base, k.c.text_muted, k.c.text_accent);
@@ -784,10 +805,7 @@ pub(super) fn choice_card(
                                 .max_lines(1)
                                 .truncate(),
                         )
-                        .children(below.map(|below| {
-                            // Two lines at most, the second ending in "…" if it still overflows.
-                            text(below).font(note).color(muted).max_lines(2).min_w(0.0)
-                        })),
+                        .children(below.map(|(_, detail)| detail)),
                 )
                 .children(state.map(|(color, state)| text(state).font(note).color(color)))
                 .child(icon(&crate::view::icons::CHEVRON_RIGHT, 16.0).color(muted))
@@ -1750,7 +1768,10 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32
                         &crate::view::icons::MONITOR_BOLD,
                         tr("使用本设备"),
                         None,
-                        Some(tr("这台电脑成为主服务器，你的 Bot 在这里运行")),
+                        Some(choice_note(
+                            k,
+                            tr("这台电脑成为主服务器，你的 Bot 在这里运行"),
+                        )),
                         busy || o.moving["state"] == "working",
                         |s| s.onboarding.select(None),
                     ));
@@ -1899,7 +1920,7 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32
                     &crate::view::icons::GIFT,
                     tr("使用免费模型"),
                     None,
-                    Some(tr("无需 AI 订阅")),
+                    Some(choice_note(k, tr("无需 AI 订阅"))),
                     busy,
                     |s| s.onboarding.choose_free(),
                 ))
@@ -1909,7 +1930,7 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32
                     &crate::view::icons::CARD,
                     tr("使用我的 AI 订阅"),
                     None,
-                    Some(tr("Codex、Claude Code、Grok Build 或 Antigravity")),
+                    subscription_marks(k, o),
                     busy,
                     |s| s.onboarding.choose_own(),
                 ))
@@ -1921,11 +1942,7 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32
             let mut rows = Vec::new();
             // Chosen to use their own subscription, the owner is not shown the free one.
             let own = o.own_models == Some(false);
-            for item in o
-                .providers
-                .iter()
-                .filter(|item| !(own && item["id"] == "opencode"))
-            {
+            for item in o.model_choices(own) {
                 let selected = item["id"].as_str() == o.picked.as_deref();
                 rows.extend(model_row(k, item, &o.platform, selected, busy));
             }
