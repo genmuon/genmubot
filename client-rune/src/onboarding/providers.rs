@@ -1,13 +1,10 @@
 use crate::model::State;
+pub(super) use crate::model::valid_cli_code as valid_code;
 use rune::{El, el};
 use serde_json::Value;
 
 pub(super) fn available(provider: &Value) -> bool {
     provider["enabled"] == true && provider["id"].as_str().is_some_and(|id| !id.is_empty())
-}
-
-pub(super) fn valid_code(code: &str) -> bool {
-    !code.trim().is_empty() && code.len() <= 2048 && !code.chars().any(char::is_control)
 }
 
 // Provider marks rasterized at 96px on a transparent ground.

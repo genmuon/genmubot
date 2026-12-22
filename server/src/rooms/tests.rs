@@ -100,9 +100,9 @@ async fn removing_a_member_stops_its_room_runs_and_rejects_stale_routes() {
     assert_eq!(task(&c, &queued).unwrap()["status"], "stopped");
     assert!(*cancellation.borrow());
     assert_eq!(task(&c, &private).unwrap()["status"], "queued");
-    wake(&a, &mut c, &room, &chosen[0], 0, true).unwrap();
+    wake(&a, &mut c, &room, &chosen[0], 0, true, "").unwrap();
     assert!(active(&c, &room).unwrap().is_empty());
-    wake(&a, &mut c, &room, "a", 0, true).unwrap();
+    wake(&a, &mut c, &room, "a", 0, true, "").unwrap();
     assert_eq!(active(&c, &room).unwrap().len(), 1);
 }
 #[tokio::test]
@@ -328,7 +328,7 @@ async fn a_members_own_chat_and_its_group_turns_run_apart_and_never_stop_each_ot
     // A new round in the group cuts short only what the member is saying there.
     c.execute("UPDATE tasks SET status='running' WHERE id=?1", [&own])
         .unwrap();
-    wake(&a, &mut c, &room, "a", 0, true).unwrap();
+    wake(&a, &mut c, &room, "a", 0, true, "").unwrap();
     assert_eq!(task(&c, &group).unwrap()["status"], "stopped");
     assert_eq!(task(&c, &own).unwrap()["status"], "running");
 }
@@ -749,6 +749,23 @@ async fn a_message_without_a_name_goes_to_everyone() {
     assert_eq!(route(&a, &room, "@b 看看", None), (vec!["b".into()], false));
 }
 #[tokio::test]
+async fn a_turn_cannot_start_without_its_waiting_speakers() {
+    let (a, _dir, room) = room_fixture().await;
+    let mut c = a.db();
+    c.execute_batch(
+        "CREATE TRIGGER reject_queue BEFORE UPDATE OF queue ON room_runs
+         BEGIN SELECT RAISE(FAIL, 'queue write failed'); END;",
+    )
+    .unwrap();
+    assert!(wake(&a, &mut c, &room, "a", 0, false, "b,c").is_err());
+    assert!(active(&c, &room).unwrap().is_empty());
+    let tasks: i64 = c
+        .query_row("SELECT count(*) FROM tasks", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(tasks, 0);
+}
+
+#[tokio::test]
 async fn a_round_goes_one_at_a_time_and_a_member_may_pass_or_just_react() {
     let (a, _dir, room) = room_fixture().await;
     let mut c = a.db.lock().unwrap();
@@ -757,10 +774,7 @@ async fn a_round_goes_one_at_a_time_and_a_member_may_pass_or_just_react() {
     c.execute("UPDATE tasks SET status='completed' WHERE id=?1", [&said])
         .unwrap();
     let order = ["b".to_owned(), "a".to_owned(), "c".to_owned()];
-    assert_eq!(
-        turn(&a, &mut c, &room, &order, 0, false).as_deref(),
-        Some("b")
-    );
+    assert_eq!(turn(&a, &mut c, &room, &order, 0).as_deref(), Some("b"));
     let (task, queue): (String, String) = c
         .query_row(
             "SELECT task_id,queue FROM room_runs WHERE room_id=?1",
@@ -818,10 +832,7 @@ async fn a_round_goes_one_at_a_time_and_a_member_may_pass_or_just_react() {
         next,
         (room.clone(), vec!["a".to_owned(), "c".to_owned()], 0)
     );
-    assert_eq!(
-        turn(&a, &mut c, &room, &next.1, 0, false).as_deref(),
-        Some("a")
-    );
+    assert_eq!(turn(&a, &mut c, &room, &next.1, 0).as_deref(), Some("a"));
     let second = turn_of(&c, "a");
     brief(&a, &c, &second).unwrap().unwrap();
     c.execute("UPDATE tasks SET status='completed' WHERE id=?1", [&second])
