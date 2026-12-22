@@ -871,6 +871,8 @@ fn an_action_on_a_message_leaves_the_keyboard_in_the_message_box() {
             ("retry-stopped", "one two "),
             ("ask-cat-error-failed", "one two "),
             ("question-ask-0-copy-link-0", "one two "),
+            ("message-quiet-stop", "one two "),
+            ("queue-resume-later", "one two "),
             ("code-copy-1", "one two "),
             ("code-wrap-1", "one two "),
             ("code-expand-1", "one two "),
@@ -892,6 +894,23 @@ fn an_action_on_a_message_leaves_the_keyboard_in_the_message_box() {
                         json!([{"question":"Open https://example.com/page","options":["Done"]}]);
                     s.messages[1] = json!({"id":2,"role":"question","text":"","action":{"id":"ask",
                         "payload_hash":"p","status":"pending","request":{"body":{"questions":questions}}}});
+                }
+                if key == "message-quiet-stop" {
+                    s.messages.truncate(1);
+                    s.running = true;
+                    s.thinking = vec![("t".into(), "alpha".into(), String::new())];
+                    s.task_clock_ms = 3_600_000;
+                    s.task_heard.insert("t".into(), 0);
+                }
+                if key.starts_with("queue-") {
+                    s.queued_messages = Some(vec![crate::model::QueuedMessage {
+                        task: "later".into(),
+                        text: "later".into(),
+                        held: true,
+                        follow_up: None,
+                        has_attachments: false,
+                        receiving: false,
+                    }]);
                 }
                 if key.starts_with("code-") {
                     let lines = "echo\n".repeat(30);

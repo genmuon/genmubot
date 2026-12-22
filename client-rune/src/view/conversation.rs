@@ -1251,7 +1251,8 @@ pub(super) fn working(s: &State, k: &Kit, task: &str) -> Option<El> {
     };
     let task = task.to_owned();
     let stop = (s.ready && s.may_stop()).then(|| {
-        link_capsule(k, "message-quiet-stop", &tr("停止"), k.c.text_accent, None)
+        let key = link_capsule(k, "message-quiet-stop", &tr("停止"), k.c.text_accent, None);
+        super::icon_key::keeps_typing(key, super::quota::PHONE)
             .on_press(move |s: &mut State| s.dispatch(Action::Stop(task.clone())))
     });
     Some(

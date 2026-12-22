@@ -501,7 +501,9 @@ pub(super) fn queued_messages(s: &State, k: &Kit, narrow: bool) -> Option<El> {
                         .grow(1.0)
                         .min_w(0.0),
                 )
-                .children(promote)
+                .children(
+                    promote.map(|key| super::icon_key::keeps_typing(key, super::quota::PHONE)),
+                )
                 .child(edit)
                 .child(cancel)
                 // The last rule separates the queue from the draft. Each rule moves with its row.
