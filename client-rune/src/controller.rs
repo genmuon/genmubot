@@ -5390,7 +5390,7 @@ pub(crate) fn apply_prepared_chat(
     }
     state.threads = prepared.threads;
     state.main_pending_approvals = prepared.main_pending_approvals;
-    if state.panel.as_deref() == Some("composer-model")
+    if crate::view::popout::menu_open(state, "composer-model")
         && state.company_conversation_model["policy_revision"]
             != prepared.company_model["policy_revision"]
     {

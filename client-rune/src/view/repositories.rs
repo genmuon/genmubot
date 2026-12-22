@@ -150,7 +150,7 @@ pub(crate) fn apply(s: &mut State, read: Read, reply: Result<Value, String>) -> 
     }
     s.repositories.pending = None;
     let valid = s.developer
-        && s.panel.as_deref() == Some(PICKER)
+        && popout::menu_open(s, PICKER)
         && s.composition_scope().as_ref() == Some(&read.scope)
         && github(s).is_some();
     if !valid {

@@ -127,8 +127,8 @@ pub(crate) struct Cards {
     observed_stage: Option<&'static str>,
     observed_prompt: Option<&'static str>,
     source: Option<String>,
-    /// A detached menu can coexist with a card that uses the same panel slot.
-    /// Only its originating widget sees the menu during its Rune turn.
+    /// A menu can coexist with a card that uses the same panel slot from its own window.
+    /// Only the workbench or widget it was opened in sees the menu during its Rune turn.
     widget_menu: Option<(String, String)>,
     /// Only fixed card kinds are remembered. Like inline card sizes these expire on reset.
     frames: std::collections::BTreeMap<&'static str, rune::WindowPlacement>,
@@ -360,11 +360,12 @@ pub(crate) fn enter(s: &mut State, key: Option<&str>) {
 fn menu_turn(s: &State, key: &str) -> bool {
     if s.popouts.menu_owner(key) {
         // The menu is still open, or just closed. A real navigation wins.
-        return panel(s).is_none();
+        return panel(s).is_none() && s.popouts.observed_stage == s.stage.open;
     }
+    let widget = Some(key).filter(|key| *key != "main");
     s.popouts.panel().is_some()
-        && widget_menu_open(s, Some(key))
-        && s.island_dock.by_key(key).is_some()
+        && widget_menu_open(s, widget)
+        && widget.is_none_or(|key| s.island_dock.by_key(key).is_some())
 }
 
 pub(crate) fn leave(s: &mut State, key: Option<&str>) {
@@ -402,6 +403,12 @@ fn observe(s: &mut State, key: Option<&str>) {
         s.popouts.observed_prompt = dialog;
         s.popouts.source = key.map(String::from);
     }
+}
+
+/// Whether this menu is open, also while the card beside it has the shared slot.
+pub(crate) fn menu_open(s: &State, menu: &str) -> bool {
+    let aside = s.popouts.widget_menu.as_ref();
+    s.panel.as_deref() == Some(menu) || aside.is_some_and(|(_, name)| name == menu)
 }
 
 pub(super) fn menu_pane(s: &State) -> Option<&str> {
@@ -448,11 +455,6 @@ pub(super) fn owns_menu(s: &State, key: Option<&str>) -> bool {
     }
     if let Some(id) = menu_pane(s) {
         return island_dock::menu_window(s, id) == key;
-    }
-    if s.menu_over.is_some()
-        && let Some(card) = s.popouts.panel()
-    {
-        return key == Some(card.key());
     }
     if s.popouts.observed == s.panel
         && let Some(source) = s.popouts.source.as_deref()
@@ -1297,6 +1299,166 @@ mod tests {
         rt.frame(0.);
         assert!(rt.state.panel.is_none());
         assert!(rt.shared_window_keys().is_empty());
+    }
+
+    #[test]
+    fn a_menu_in_the_workbench_leaves_a_card_open_in_its_own_window() {
+        fn settings(s: &mut State) {
+            fixtures::shelf(s);
+            s.panel = Some("appearance".into());
+            s.glass_mode = "solid".into();
+            s.edits
+                .insert("custom-solid".into(), rune::TextEdit::new("#123456"));
+        }
+        for (setup, card) in [
+            (settings as fn(&mut State), "colour-card"),
+            (
+                |s| {
+                    fixtures::shelf(s);
+                    let pull = serde_json::json!({"repo": "example/studio", "number": 21});
+                    connector_widget::pull::open(s, "fixture-github", &pull);
+                },
+                "pull-card",
+            ),
+        ] {
+            let mut rt = runtime(setup);
+            let window = check(&mut rt, card);
+            let page = rt.state.panel.clone();
+            for trigger in [
+                "island-bookmark-fixture-mail",
+                conversation::MORE_MENU,
+                "composer-model",
+            ] {
+                let (x, y) = rt
+                    .find(trigger)
+                    .unwrap_or_else(|| panic!("missing {trigger} beside {card}"));
+                if trigger.starts_with("island-") {
+                    rt.secondary_down(x, y);
+                    rt.secondary_up(x, y);
+                } else {
+                    rt.pointer_down(x, y);
+                    rt.pointer_up(x, y);
+                }
+                rt.frame(0.);
+                rt.settle_all();
+                rt.frame(0.);
+                assert!(rt.find("workbench-menu").is_some(), "{trigger}");
+                assert_eq!(check(&mut rt, card), window, "{trigger}");
+                rt.with_window(&window, |w| assert!(w.find("workbench-menu").is_none()))
+                    .unwrap();
+                escape(&mut rt);
+                assert!(rt.find("workbench-menu").is_none(), "{trigger}");
+                assert_eq!(rt.state.panel, page, "{trigger}");
+                assert_eq!(check(&mut rt, card), window, "{trigger}");
+            }
+            // What a menu opens still takes the card's place.
+            for (open, name) in [
+                (
+                    (|s| panels::open(s, "providers", None)) as fn(&mut State),
+                    "settings",
+                ),
+                (|s| stage::open(s, stage::MARKET), stage::MARKET_CARD),
+            ] {
+                rt.update(|s, _| s.panel = Some(conversation::MORE_MENU.into()));
+                rt.frame(0.);
+                assert!(rt.find("workbench-menu").is_some(), "{name}");
+                rt.update(|s, _| open(s));
+                rt.frame(0.);
+                assert!(rt.find("workbench-menu").is_none());
+                assert_eq!(rt.shared_window_keys().len(), 1, "{name}");
+                assert_eq!(
+                    rt.state
+                        .popouts
+                        .panel
+                        .as_ref()
+                        .or(rt.state.popouts.stage.as_ref())
+                        .map(|h| h.name.as_ref()),
+                    Some(name)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_right_click_menu_opens_in_the_window_that_was_clicked() {
+        let mut rt = runtime(|s| {
+            fixtures::shelf(s);
+            let file = serde_json::json!({"id": "sample", "bot_id": "fixture-main", "filename": "sample.csv"});
+            s.messages
+                .push(serde_json::json!({"id": "sample", "role": "file", "file": file}));
+            let pull = serde_json::json!({"repo": "example/studio", "number": 21});
+            connector_widget::pull::open(s, "fixture-github", &pull);
+        });
+        let card = check(&mut rt, "pull-card");
+        fn right_click(rt: &mut Runtime<State>, key: &str) {
+            let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+            rt.secondary_down(x, y);
+            rt.secondary_up(x, y);
+            rt.frame(0.);
+        }
+        let menu = |rt: &mut Runtime<State>| {
+            rt.frame(0.);
+            let inside = rt.with_window(&card, |w| {
+                w.frame(0.);
+                w.find("workbench-menu").is_some()
+            });
+            (rt.find("workbench-menu").is_some(), inside.unwrap())
+        };
+        right_click(&mut rt, "file-card-sample");
+        assert_eq!(menu(&mut rt), (true, false));
+        escape(&mut rt);
+        assert_eq!(menu(&mut rt), (false, false));
+        rt.with_window(&card, |w| right_click(w, "pull-card-title"))
+            .unwrap();
+        assert_eq!(menu(&mut rt), (false, true));
+        assert_eq!(rt.state.popouts.top().unwrap().key(), card);
+    }
+
+    #[test]
+    fn a_menu_beside_a_card_still_receives_the_list_it_waits_for() {
+        let mut rt = runtime(|s| {
+            fixtures::shelf(s);
+            s.boot = serde_json::json!({"connectors": [{"id": "github", "status": "connected"}]});
+            s.panel = Some("settings".into());
+        });
+        let window = rt.state.popouts.top().unwrap().key().to_owned();
+        rt.update(|s, _| crate::view::repositories::open_picker(s));
+        rt.frame(0.);
+        rt.update(|s, tx| {
+            let Some(crate::model::Action::ReadRepositories(read)) = s.actions.pop() else {
+                panic!("no repository read");
+            };
+            // Replies arrive between turns, with the card's page back in place.
+            leave(s, tx.window_key());
+            assert_eq!(s.panel.as_deref(), Some("settings"));
+            let names = serde_json::json!([{"name": "example/studio"}]);
+            assert!(crate::view::repositories::apply(s, read, Ok(names)));
+            enter(s, tx.window_key());
+        });
+        rt.frame(0.);
+        assert!(rt.find("repository-example/studio").is_some());
+        assert_eq!(rt.state.popouts.top().unwrap().key(), window);
+    }
+
+    #[test]
+    fn settings_chosen_from_a_menu_come_forward_when_they_are_already_open() {
+        let mut rt = runtime(|s| {
+            fixtures::shelf(s);
+            s.panel = Some("settings".into());
+        });
+        let window = rt.state.popouts.top().unwrap().key().to_owned();
+        rt.window_focus(true);
+        assert_eq!(rt.focused_window_key(), Some("main"));
+        for key in ["settings-entry", "owner-menu-settings"] {
+            rt.settle_all();
+            rt.frame(0.);
+            let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            rt.frame(0.);
+        }
+        assert_eq!(rt.state.popouts.top().unwrap().key(), window);
+        assert_eq!(rt.focused_window_key(), Some(window.as_str()));
     }
 
     #[test]

@@ -2902,7 +2902,7 @@ fn open_panel(s: &mut State, panel: &str, path: Option<&str>) {
             h.navigation().team_cards_put_away(s);
         }
     });
-    s.panel = Some(panel.to_owned());
+    popout::show(s, panel);
     if panel == "settings" {
         s.edits.remove("settings-mobile-reading");
         s.with_hooks(|h, s| h.navigation().on_surface_opened(s, "mobile-settings"));
