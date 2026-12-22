@@ -34,7 +34,23 @@ pub(super) fn view(s: &State, k: &Kit, bot: &Value) -> El {
     if let Some(choice) = personality(s, k, bot, None) {
         items.insert(1, choice);
     }
-    col().w_full().gap(6.0).child(rows(k, items))
+    let sheet = col().w_full().gap(12.0).child(rows(k, items));
+    let path = crate::view::market::sheet::bot_skills_path(id);
+    let skills = if let Some(error) = error(s, &path, k) {
+        col().gap(6.).child(error).child(
+            button(
+                k,
+                "bot-skills-retry",
+                tr("重试"),
+                !s.ready || s.busy,
+                |s| select_tab(s, Tab::Memory),
+            )
+            .self_start(),
+        )
+    } else {
+        crate::view::market::sheet::bot_skills(s, k, bot, &path)
+    };
+    sheet.child(skills)
 }
 
 pub(super) fn layers(s: &State, k: &Kit, bot: &Value) -> Vec<El> {

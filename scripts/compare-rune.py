@@ -14,7 +14,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 SCENES = ("chat,long-chat,loaded-chat,settings,github-widget,mail-inbox,"
           "team-roster,folder-500,repositories-1000,pulls-200,team-shared-chat")
-GPU = ("flow-scroll", "solid-scroll", "flow-input")
+GPU = ("flow-scroll", "flow-lit-scroll", "solid-scroll", "flow-input")
 
 
 def git(*args):
@@ -92,8 +92,17 @@ def measure(binary, client, env):
                 raise RuntimeError(f"Invalid {name} output: {check}, {len(frames)} frames")
             for index, stage in enumerate(("update", "submit", "readback"), 1):
                 times = sorted(f[index] for f in frames)
-                for percentile in (50, 95):
+                for percentile in (50, 95, 99):
                     metrics[f"{name} {stage} p{percentile}"] = times[math.ceil(len(times)*percentile/100)-1]
+                metrics[f"{name} {stage} max"] = times[-1]
+                misses = streak = longest = 0
+                for frame in frames:
+                    late = frame[index] > 1000 / 120
+                    misses += late
+                    streak = streak + 1 if late else 0
+                    longest = max(longest, streak)
+                metrics[f"{name} {stage} over 8.33ms"] = misses
+                metrics[f"{name} {stage} consecutive misses"] = longest
     return metrics
 
 

@@ -46,6 +46,19 @@ fn code_acknowledgement_is_not_authentication_and_later_cli_output_is_visible() 
 }
 
 #[test]
+fn only_the_current_unconfirmed_login_can_accept_a_code() {
+    let mut state = waiting_for_code();
+    assert!(state.provider_code_submitted("claude", "job-a"));
+    code_saved(&mut state, "claude", "job-a");
+    assert!(!state.provider_code_submitted("claude", "job-a"));
+    state.boot["cli_jobs"][0]["id"] = json!("job-b");
+    state.boot["cli_jobs"][0]["confirming"] = json!(true);
+    assert!(!state.provider_code_submitted("claude", "job-b"));
+    state.boot["cli_jobs"][0]["confirming"] = json!(false);
+    assert!(state.provider_code_submitted("claude", "job-b"));
+}
+
+#[test]
 fn code_acknowledgement_from_an_old_job_or_session_cannot_clear_new_input() {
     let mut state = waiting_for_code();
     assert!(state.provider_code_submitted("claude", "job-a"));

@@ -11,7 +11,7 @@ use crate::{
 use genmubot_client_core::server;
 use genmubot_client_core::{
     Api, PreferenceScope, Preferences, Server, State as BackendState,
-    api::{ConditionalGet, Refusal},
+    api::{Coded, ConditionalGet, Refusal},
 };
 use serde_json::{Value, json};
 use std::{
@@ -3214,7 +3214,8 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
             if mutation_api(&self.api, session).is_ok() {
                 self.providers_watched = true;
                 self.cli_watch.select(&path);
-                self.refresh_providers = self.cli_watch.pending.is_none();
+                // A duplicate read cannot cancel a newer stage's pending refresh.
+                self.refresh_providers |= self.cli_watch.pending.is_none();
                 self.poll_providers_refresh();
             }
             return LoopStep::Poll;
@@ -3897,14 +3898,15 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
             let value = match pending.try_recv() {
                 Ok(value) => value,
                 Err(mpsc::TryRecvError::Empty) => return,
-                Err(mpsc::TryRecvError::Disconnected) => Err("后台读取没有完成。".to_owned()),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Err("后台读取没有完成。".to_owned().into())
+                }
             };
             self.cli_watch.pending = None;
-            if !self.refresh_providers {
-                self.cli_watch.observed(&value, Instant::now());
+            if !self.refresh_providers && self.cli_watch.observed(&value, Instant::now()) {
                 self.emit(Event::Panel {
                     path: self.cli_watch.page.clone(),
-                    value,
+                    value: value.map_err(|error| error.said),
                 });
             }
         }
@@ -3919,7 +3921,7 @@ impl<F: Fn(Event) + Clone + Send + Sync + 'static> Worker<F> {
         self.cli_watch.pending = Some(rx);
         self.refresh_providers = false;
         std::thread::spawn(move || {
-            let _ = tx.send(api.get_slow(&path, 30));
+            let _ = tx.send(api.get_slow_coded(&path, 30));
             wake_worker(&wake);
         });
     }
@@ -4620,9 +4622,10 @@ fn array(value: Value, key: &str) -> Vec<Value> {
 /// reports a stage change only once. A timeout on either path must not lose the refresh.
 struct CliStatusWatch {
     page: String,
-    pending: Option<mpsc::Receiver<genmubot_client_core::Reply>>,
+    pending: Option<mpsc::Receiver<Coded>>,
     until: Option<Instant>,
     retry_at: Option<Instant>,
+    retrying: bool,
 }
 impl Default for CliStatusWatch {
     fn default() -> Self {
@@ -4631,6 +4634,7 @@ impl Default for CliStatusWatch {
             pending: None,
             until: None,
             retry_at: None,
+            retrying: false,
         }
     }
 }
@@ -4655,6 +4659,7 @@ impl CliStatusWatch {
         self.pending = None;
         self.until = None;
         self.retry_at = None;
+        self.retrying = false;
     }
 
     fn started(&mut self, page: &str, reply: &Value, now: Instant) {
@@ -4663,6 +4668,7 @@ impl CliStatusWatch {
         }
         // A pre-mutation read must not put an old login prompt back on screen.
         self.pending = None;
+        self.retrying = false;
         if reply["sent"] == true || reply["job"].as_str().is_some_and(|id| !id.is_empty()) {
             self.until = Some(
                 now + if self.remote() {
@@ -4679,12 +4685,22 @@ impl CliStatusWatch {
         if !self.remote() {
             self.until = Some(now + Self::LOCAL_LIMIT);
             self.retry_at = None;
+            self.retrying = false;
         }
     }
 
-    fn observed(&mut self, reply: &Result<Value, String>, now: Instant) {
+    // Only defer the first transport or gateway failure of this GET. Keep the open
+    // form and its code intact until the same computer answers or fails again.
+    fn observed(&mut self, reply: &Coded, now: Instant) -> bool {
+        let retrying = std::mem::take(&mut self.retrying);
         match reply {
-            Ok(value) if self.remote() && cli_busy(value) => {
+            Ok(value)
+                if self.remote()
+                    && value
+                        .list("cli_jobs")
+                        .iter()
+                        .any(crate::model::cli_job_active) =>
+            {
                 self.until.get_or_insert(now + Self::REMOTE_LIMIT);
                 let confirming = value
                     .list("cli_jobs")
@@ -4698,15 +4714,33 @@ impl CliStatusWatch {
                     },
                 );
             }
-            Err(_) if self.until.is_some_and(|until| now < until) => {
-                self.retry_at = Some(now + Self::RETRY);
+            Err(error)
+                if is_transient_poll_error(error.status, error.code.as_deref())
+                    && self
+                        .until
+                        .is_none_or(|until| now + TRANSIENT_BLIP_RETRY < until) =>
+            {
+                if !retrying {
+                    self.retrying = true;
+                    self.retry_at = Some(now + TRANSIENT_BLIP_RETRY);
+                    return false;
+                }
+                // Keep following an active job within its existing deadline.
+                self.retry_at = self.until.map(|_| now + Self::RETRY);
             }
             _ => self.clear(),
         }
+        true
     }
 
     fn next(&self, now: Instant) -> Option<Instant> {
-        (self.pending.is_none() && now < self.until?).then(|| self.retry_at.unwrap_or(now))
+        if self.pending.is_some() {
+            return None;
+        }
+        if self.retrying {
+            return self.retry_at;
+        }
+        (now < self.until?).then(|| self.retry_at.unwrap_or(now))
     }
 
     fn due(&self, now: Instant) -> bool {
@@ -4714,15 +4748,6 @@ impl CliStatusWatch {
     }
 }
 
-/// A CLI install, sign-in or upgrade still running in `listed`'s jobs.
-fn cli_busy(listed: &Value) -> bool {
-    listed.list("cli_jobs").iter().any(|job| {
-        matches!(
-            job["stage"].as_str(),
-            Some("installing" | "signing_in" | "upgrading")
-        )
-    })
-}
 fn cli_stages(boot: &Value) -> String {
     boot.list("cli_jobs")
         .iter()
@@ -5652,6 +5677,11 @@ fn retry_request(
 /// Panel reads that run off the main worker loop via `Uploads::read_panel`.
 fn async_panel_read(path: &str) -> bool {
     crate::view::quick_action::reads(path)
+        || path.starts_with("/skills?bot=")
+        || matches!(
+            path,
+            crate::view::market::sheet::PATH | crate::view::market::sheet::TEMPLATES_PATH
+        )
         || crate::model::team_connectors_read(path)
         || crate::hooks::default_hooks()
             .runtime()
@@ -5727,8 +5757,6 @@ fn plain_read(path: &str) -> bool {
             crate::view::panels::providers::TEAM_SYNC_NODES,
             "/connectors",
             crate::view::panels::connections::TEAM,
-            crate::view::market::sheet::PATH,
-            crate::view::market::sheet::TEMPLATES_PATH,
             crate::view::vault::PERSONAL_PATH,
             crate::view::panels::routines::PATH,
             crate::model::USAGE_LIMITS,
@@ -6107,10 +6135,14 @@ mod etag_tests {
         let (_home, server, session, api) = ready_test_api(listener.local_addr().unwrap().port());
         let path = "/providers?computer=studio";
         let thread = std::thread::spawn(move || {
-            for stage in ["signing_in", "done"] {
+            for stage in ["signing_in", "gateway", "done"] {
                 let (mut socket, _) = listener.accept().unwrap();
                 let request = BufReader::new(&socket).lines().next().unwrap().unwrap();
                 assert!(request.starts_with("GET /api/providers?computer=studio "));
+                if stage == "gateway" {
+                    write!(socket, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                    continue;
+                }
                 let body = json!({"cli_jobs":[{"id":"j","provider":"claude","stage":stage,"confirming":stage=="signing_in"}]}).to_string();
                 write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
             }

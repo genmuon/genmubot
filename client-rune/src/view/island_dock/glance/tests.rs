@@ -73,6 +73,64 @@ fn advance(rt: &mut Runtime<State>, frames: usize) {
 }
 
 #[test]
+fn collaboration_preview_opens_visible_rooms_in_list_order_and_keeps_bots_separate() {
+    let mut rt = screen(fixtures::shelf, 1180., 780.);
+    rt.update(|s, _| {
+        s.bots.splice(0..0, [
+            serde_json::json!({"id":"chat","name":"Chat","members":["fixture-bot-notes","fixture-bot-design"]}),
+            serde_json::json!({"id":"hidden","name":"Hidden","members":["a","b"],"hidden":true}),
+            serde_json::json!({"id":"deleted","name":"Deleted","members":["a","b"],"deleted":true}),
+            serde_json::json!({"id":"plan","name":"Plan","members":["fixture-bot-notes","fixture-bot-design"],
+                "room_mode":"commander","pinned":true,"coordination":{"phase":"running","title":"Draft"}}),
+        ]);
+    });
+    settle(&mut rt);
+    let rows = edge_rows(&rt.state, COLLAB);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].title, "Plan");
+    assert!(rows[0].detail.contains("Draft"));
+    assert_eq!(rows[1].title, "Chat");
+    assert!(
+        edge_rows(&rt.state, BOT)
+            .iter()
+            .all(|r| !matches!(r.title.as_str(), "Chat" | "Plan"))
+    );
+    let (x, y) = rt.find(&key(COLLAB)).unwrap();
+    travel(&mut rt, x, y);
+    advance(&mut rt, 75);
+    settle(&mut rt);
+    assert_eq!(current(&rt.state), Some(COLLAB));
+    let row = format!("glance-row-{COLLAB}-0");
+    let (x, y) = rt.find(&row).unwrap();
+    travel(&mut rt, x, y);
+    click(&mut rt, &row);
+    settle(&mut rt);
+    assert!(!shown(&rt.state));
+    assert_eq!(rt.state.selected.as_deref(), Some("plan"));
+    rt.update(|s, _| {
+        s.bots[0]["hidden"] = true.into();
+        rows[1].open(s, COLLAB);
+    });
+    assert_eq!(rt.state.selected.as_deref(), Some("plan"));
+}
+
+#[test]
+fn phone_widget_preview_reaches_a_discussion_without_other_widgets() {
+    let mut rt = screen(fixtures::chat, 390., 844.);
+    rt.update(|s, _| {
+        s.bots.push(serde_json::json!({"id":"chat","name":"Chat",
+            "members":["fixture-main", "fixture-work"]}));
+        phone(s);
+    });
+    settle(&mut rt);
+    assert_eq!(current(&rt.state), Some(COLLAB));
+    click(&mut rt, &format!("glance-row-{COLLAB}-0"));
+    settle(&mut rt);
+    assert!(!shown(&rt.state));
+    assert_eq!(rt.state.selected.as_deref(), Some("chat"));
+}
+
+#[test]
 fn a_stationary_pointer_opens_below_the_caption_without_covering_the_bot_list() {
     let mut rt = screen(fixtures::shelf, 1180., 780.);
     let base = rect(&rt, "composer");
@@ -1055,6 +1113,27 @@ fn link_bookmarks_reorder_on_the_rail_and_pinned_reply_cards_preview_live_rows()
         crate::composition::MessageReply::from_value(&reply.value()).unwrap(),
         reply
     );
+}
+
+#[test]
+fn a_recent_card_can_tear_off_and_reopen_without_a_second_pin() {
+    let mut rt = screen(fixtures::recent_cards, 1440., 900.);
+    let handle = "chat-side-pin-20-0";
+    let (x, y) = rt.find(handle).unwrap();
+    rt.pointer_down(x, y);
+    travel(&mut rt, 1450., y);
+    rt.pointer_up(1450., y);
+    settle(&mut rt);
+    assert_eq!(rt.state.replies.pins.len(), 1);
+    let pin = rt.state.replies.pins[0].clone();
+    assert!(crate::view::island_dock::detached(
+        &rt.state,
+        pin["id"].as_str().unwrap()
+    ));
+    assert!(rt.state.replies.preview.is_none());
+    click(&mut rt, handle);
+    settle(&mut rt);
+    assert_eq!(rt.state.replies.pins, [pin]);
 }
 
 #[test]

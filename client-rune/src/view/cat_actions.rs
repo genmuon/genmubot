@@ -543,7 +543,7 @@ mod tests {
 
         let new_group = CatAction::Open {
             target: CatTarget::NewGroup,
-            label: "新建群聊".into(),
+            label: "创建协作".into(),
         };
         assert!(
             !visible(&s, &new_group),

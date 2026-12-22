@@ -549,6 +549,23 @@ pub fn open_link(s: &mut State, url: &str) {
 const COMPANY_LINK: &str = "genmubot-company:";
 const COMPANY_LINK_NOTICE: &str = "company-link-notice";
 
+fn primary_computer(s: &State, path: &str) -> String {
+    s.computers(path)
+        .and_then(<[_]>::first)
+        .and_then(|c| c.str_nonempty("name"))
+        .filter(|name| !matches!(*name, "这台 Mac" | "主服务器"))
+        .map_or_else(|| tr("当前工作台"), str::to_owned)
+}
+
+/// A computer's name as its select and list write it: an offline one says so.
+fn computer_name(name: &str, online: bool) -> String {
+    if online {
+        name.to_owned()
+    } else {
+        format!("{name} · {}", tr("离线"))
+    }
+}
+
 pub fn active_company(s: &State) -> Option<&str> {
     s.team()?.str_nonempty("company")
 }
@@ -811,14 +828,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     }
     let dock_box = island_dock::geometry(s);
     let collaborating = s.collaborating();
-    let dock_width = if narrow {
-        0.0
-    } else if collaborating {
-        (width * 0.21).clamp(230., 320.)
-    } else {
-        island_dock::width(s)
-    };
-    let dock_left = if dock_width > 0.0 && !collaborating {
+    let dock_width = if narrow { 0.0 } else { island_dock::width(s) };
+    let dock_left = if dock_width > 0.0 {
         dock_box.left
     } else {
         10.0
@@ -830,8 +841,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     };
     let stage_alone =
         narrow && stage::available(s) && s.stage.open.is_some() && !s.popouts.has_stage();
-    let list_only =
-        narrow && s.selected.is_none() && (s.panel.is_none() || collaborating) && !stage_alone;
+    let list_only = narrow && s.selected.is_none() && s.panel.is_none() && !stage_alone;
     let mut body = row()
         .key("workbench")
         .grow(1.0)
@@ -851,24 +861,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         },
         height - widget_top - island_dock::TAB_FLOOR,
     ];
-    if collaborating {
-        if !narrow || list_only {
-            let w = if narrow { width } else { dock_width };
-            body = body.child(
-                col()
-                    .w(w)
-                    .h_full()
-                    .pt(if narrow {
-                        narrow_title_inset
-                    } else {
-                        dock_box.top - 10.
-                    })
-                    .child(sidebar::rooms(s, &k, narrow, w)),
-            );
-        }
-    } else if let Some(panels) =
-        island_dock::panels(s, &k, narrow, phone_size).filter(|_| !stage_alone)
-    {
+    if let Some(panels) = island_dock::panels(s, &k, narrow, phone_size).filter(|_| !stage_alone) {
         let (top, bottom) = if narrow {
             // Off the Bot list, the widget bookmarks run along the top.
             let top = if on_bots_tab {
@@ -996,7 +989,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         };
         window = window.child(trigger.absolute(left, top));
     }
-    if !narrow && !collaborating {
+    if !narrow {
         let rail_right = dock_left + dock_width + island_dock::RAIL;
         // Bookmark captions can extend over the adjacent Company or Market card.
         if !s.popouts.has_stage()
@@ -1031,9 +1024,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         }
         window = window.children(island_dock::drop_indicator(s, &k));
     }
-    if !collaborating {
-        window = window.children(island_dock::glance::overlay(s, &k));
-    }
+    window = window.children(island_dock::glance::overlay(s, &k));
     window = window.children(widget::overlays(s, &k));
     let drop_target = chat_drop::phone_target(s, &k);
     let showing_target = drop_target.is_some();
@@ -1046,13 +1037,13 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     if owns_carry && (s.bot_carried.is_none() || !island_dock::detached(s, island_dock::BOT)) {
         window = window.children(mail::drag_chip(s, &k, preview_width).into_iter().flatten());
     }
-    if !collaborating && !narrow && s.island_dock.collapsed {
+    if !narrow && s.island_dock.collapsed {
         window = window.child(
             owner_bar(s, &k)
                 .pin(Some(10.0), None, None, Some(10.0))
                 .w(island_dock::OWNER_WIDTH),
         );
-    } else if !collaborating && narrow && s.selected.is_none() {
+    } else if narrow && s.selected.is_none() {
         if !showing_target {
             window = window.child(tab_bar(s, &k, width - 20.0).pin(
                 Some(10.0),

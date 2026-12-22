@@ -1,6 +1,9 @@
 //! The model providers settings page. The worker owns every side effect.
 use super::{note, on_submit, tr};
-use crate::model::{Action, State, machine_cli_subscriptions, work_computer_online};
+use crate::model::{
+    Action, State, cli_job_active, machine_cli_subscriptions, valid_cli_code,
+    waiting_for_cli_login, work_computer_online,
+};
 use rune::{El, TextEdit, col, el, row, text};
 use rune_kit::{ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, TextInput};
 use serde_json::{Value, json};
@@ -48,6 +51,9 @@ impl State {
         else {
             return false;
         };
+        if submitted(self, id, job).is_some_and(|record| record.accepted) {
+            return false;
+        }
         let Some(session) = self.backend_session.or(self.fixture.then_some(0)) else {
             return false;
         };
@@ -195,69 +201,38 @@ fn allows_local_presets(s: &State) -> bool {
         || (s.team().is_none() && !s.hooks.session().is_cloud_workbench(s))
 }
 
-/// One tab per computer the owner signed in on (work computers): each has its own CLIs, sign-ins
-/// and model choices. None while this is the only one.
-fn other_computers(s: &State) -> impl Iterator<Item = &Value> {
-    s.panel_cache
-        .get("/computers")
-        .and_then(|value| value["computers"].as_array())
-        .into_iter()
-        .flatten()
-        .skip(1)
-}
-
 const COMPUTER: &str = "providers-computer";
 /// The widest the computer key gets in the title row, which a phone shares with the title.
 const COMPUTER_KEY: f32 = 168.0;
-
-/// The work computers the owner signed in on, after the primary: (id, name, online).
-fn work_computers(s: &State) -> Vec<(String, String, bool)> {
-    if !s.moves_bots() {
-        return Vec::new();
-    }
-    other_computers(s)
-        .filter_map(|computer| {
-            let id = computer["id"].as_str()?.to_owned();
-            let name = computer["name"].as_str().unwrap_or(&id).to_owned();
-            Some((id, name, work_computer_online(computer)))
-        })
-        .collect()
-}
-
-/// A computer's name as its select and list write it: an offline one says so.
-fn computer_name(name: &str, online: bool) -> String {
-    if online {
-        name.to_owned()
-    } else {
-        format!("{name} · {}", tr("离线"))
-    }
-}
 
 /// Which computer's providers the page shows: one select in the title row beside ×, however
 /// many computers the owner signs in on, the primary first. None while the primary is the only
 /// one.
 pub fn computer_select(s: &State, k: &Kit) -> Option<El> {
-    let others = work_computers(s);
+    let others: Vec<_> = s.work_computers("/computers").collect();
     if !s.moves_bots() || (others.is_empty() && s.providers_computer.is_none()) {
         return None;
     }
-    let mut names: Vec<_> = std::iter::once(tr("主服务器"))
+    let mut names: Vec<_> = std::iter::once(crate::view::primary_computer(s, "/computers"))
         .chain(
             others
                 .iter()
-                .map(|(_, name, online)| computer_name(name, *online)),
+                .map(|(_, name, online)| crate::view::computer_name(name, *online)),
         )
         .collect();
     // A failed turn can open a node before /computers responds. Show its own
     // identity until we know the name, never the primary's label or a guessed status.
     let current = s.providers_computer.as_ref().map_or(0, |chosen| {
-        others.iter().position(|(id, ..)| id == chosen).map_or_else(
-            || {
-                names.push(chosen.clone());
-                names.len() - 1
-            },
-            |at| at + 1,
-        )
+        others
+            .iter()
+            .position(|(id, ..)| *id == chosen)
+            .map_or_else(
+                || {
+                    names.push(chosen.clone());
+                    names.len() - 1
+                },
+                |at| at + 1,
+            )
     });
     // The list is `computer_menu`'s, for its dots; the key only opens it. Wrapped, so a title row
     // that grows its tools to push them right (the company card's) can: the key itself stops
@@ -285,7 +260,7 @@ pub fn computer_select(s: &State, k: &Kit) -> Option<El> {
 
 /// The select's open list: each computer with a dot, green while it is connected.
 fn computer_menu(s: &State, k: &Kit) -> Option<[El; 2]> {
-    if !crate::view::select_open(s, COMPUTER) {
+    if !s.moves_bots() || !crate::view::select_open(s, COMPUTER) {
         return None;
     }
     let dot = |online: bool| {
@@ -302,18 +277,23 @@ fn computer_menu(s: &State, k: &Kit) -> Option<[El; 2]> {
         )
     };
     let mut list = crate::view::menu::Menu::new(368.0)
-        .item("option0", tr("主服务器"), |s: &mut State| {
-            crate::view::toggle_select(s, COMPUTER);
-            choose_computer(s, None);
-        })
+        .item(
+            "option0",
+            crate::view::primary_computer(s, "/computers"),
+            |s: &mut State| {
+                crate::view::toggle_select(s, COMPUTER);
+                choose_computer(s, None);
+            },
+        )
         .lead(dot(true))
         .checked(s.providers_computer.is_none());
-    for (at, (id, name, online)) in work_computers(s).into_iter().enumerate() {
+    for (at, (id, name, online)) in s.work_computers("/computers").enumerate() {
+        let id = id.to_owned();
         let chosen = s.providers_computer.as_deref() == Some(id.as_str());
         list = list
             .item(
                 format!("option{}", at + 1),
-                computer_name(&name, online),
+                crate::view::computer_name(name, online),
                 move |s: &mut State| {
                     crate::view::toggle_select(s, COMPUTER);
                     choose_computer(s, Some(id.clone()));
@@ -1469,10 +1449,7 @@ struct CliManagement<'a> {
 fn cli_management<'a>(s: &State, provider: &'a Value, job: Option<&'a Value>) -> CliManagement<'a> {
     let console = provider["team_console"] == true;
     let can_configure = !console && (!isolated_primary(s) || installable(s, provider));
-    let active = matches!(
-        job.and_then(|j| j["stage"].as_str()),
-        Some("installing" | "signing_in" | "upgrading")
-    );
+    let active = job.is_some_and(cli_job_active);
     let ready = provider["installed"] == true && !active;
     let signed_in = if provider["id"] == "opencode" {
         !provider["account"].is_null()
@@ -1634,11 +1611,7 @@ fn cli_row(s: &State, k: &Kit, provider: &Value, job: Option<&Value>, wide: bool
     if key_open {
         hero_rows.push(opencode_key_form(s, k));
     }
-    if can_configure
-        && stage == "signing_in"
-        && let Some(job) = job
-        && job["confirming"] != true
-    {
+    if can_configure && let Some(job) = job.filter(|job| waiting_for_cli_login(job)) {
         hero_rows.push(sign_in(s, k, id, job));
     }
     if let Some(output) = failed_output
@@ -1907,19 +1880,12 @@ fn sign_in(s: &State, k: &Kit, id: &str, job: &Value) -> El {
         let pid = id.to_owned();
         let code_job = job_id.clone();
         let enabled = !locked(s)
-            && !code.trim().is_empty()
-            && code.len() <= 2048
-            && !code.chars().any(char::is_control);
+            && valid_cli_code(&code)
+            && !submitted(s, id, &job_id).is_some_and(|record| record.accepted);
         let submit = move |s: &mut State| {
-            let code = current(s, &key_copy, "").trim().to_owned();
-            if !code.is_empty()
-                && code.len() <= 2048
-                && !code.chars().any(char::is_control)
-                && active_login(s, &pid, &code_job).is_some_and(|job| job["takes_code"] == true)
-                && !locked(s)
-                && s.provider_code_submitted(&pid, &code_job)
-            {
-                request(s, &pid, "code", json!({"code":code,"job":code_job}));
+            let code = current(s, &key_copy, "");
+            if !locked(s) && valid_cli_code(&code) && s.provider_code_submitted(&pid, &code_job) {
+                request(s, &pid, "code", json!({"code":code.trim(),"job":code_job}));
             }
         };
         content = content
@@ -1948,10 +1914,7 @@ fn active_login<'a>(s: &'a State, provider: &str, id: &str) -> Option<&'a Value>
     if id.is_empty() || !s.ready {
         return None;
     }
-    s.cli_source()["cli_jobs"]
-        .as_array()?
-        .iter()
-        .find(|job| job["provider"] == provider && job["id"] == id && job["stage"] == "signing_in")
+    cli_job(s, provider).filter(|job| job["id"] == id && waiting_for_cli_login(job))
 }
 
 #[cfg(test)]
