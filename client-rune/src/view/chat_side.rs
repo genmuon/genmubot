@@ -373,17 +373,17 @@ pub(super) fn activity(s: &State, k: &Kit) -> Option<El> {
         return None;
     }
     let (head, open) = fold(s, k, "chat-side-plan", tr("任务过程"), el(), true);
-    if !open {
-        return Some(head);
-    }
-    let index = timeline::TimelineIndex::cached(s);
-    let tasks = task_rows(s, &index);
     let mut body = col()
         .key("chat-side-activity")
         .w_full()
         .min_w(0.)
         .gap(4.)
         .child(head);
+    if !open {
+        return Some(body);
+    }
+    let index = timeline::TimelineIndex::cached(s);
+    let tasks = task_rows(s, &index);
     // Keep old traces out of the render tree until requested. Do not cap concurrent tasks.
     let limit = s.thinking.len().max(3);
     let mut questions = std::collections::HashMap::new();
@@ -769,8 +769,9 @@ fn bookmarks_section(s: &State, k: &Kit) -> Option<El> {
         return None;
     }
     let (head, open) = section_heading(s, k, "chat-side-bookmarks", "收藏列表", valid.len());
+    let section = col().gap(4.).child(head);
     if !open {
-        return Some(head);
+        return Some(section);
     }
     let disabled = !s.ready || s.busy;
     let mut rows = Vec::with_capacity(valid.len());
@@ -854,12 +855,7 @@ fn bookmarks_section(s: &State, k: &Kit) -> Option<El> {
                 .child(remove_btn),
         );
     }
-    Some(
-        col()
-            .gap(4.)
-            .child(head)
-            .child(super::panels::list(k, rows)),
-    )
+    Some(section.child(super::panels::list(k, rows)))
 }
 
 fn section_heading(s: &State, k: &Kit, key: &str, title: &str, len: usize) -> (El, bool) {

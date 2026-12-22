@@ -2249,6 +2249,47 @@ fn a_handed_workbench_names_whose_it_is_and_leads_back_from_the_bot_list() {
     assert!(rt.has("sidebar-guest-back") && rt.has_text("suzuki的工作台"));
 }
 
+/// The heading stays where it was, and so does the focus of whoever folds it with the keyboard.
+#[test]
+fn folding_a_section_of_the_side_panel_keeps_the_focus_on_its_heading() {
+    let mut rt = open_rt((1180.0, 800.0), |s| {
+        s.messages = vec![
+            json!({"id":"1","entry":1,"role":"user","text":"","attachments":[{"id":"a","filename":"a.pdf"}]}),
+            json!({"id":"2","entry":2,"role":"plan","task_id":"t1","steps":[["整理","completed",3,[]]]}),
+            json!({"id":"3","entry":3,"role":"question","action":{"id":"q","status":"pending","connector":"question",
+                "request":{"body":{"questions":[{"question":"发给谁？"}]}}}}),
+        ];
+    });
+    rt.tap_key("chat-side-toggle");
+    rt.upd(|s| {
+        s.put(
+            crate::model::bookmarks_path("alpha"),
+            json!({"bookmarks":[{"entry_id":2,"preview":"整理"}]}),
+        );
+        s.put(
+            crate::model::recent_cards_path("alpha"),
+            json!({"cards":[{"title":"报价","thread":"","entry_id":2,"ordinal":0}]}),
+        );
+    });
+    for (key, row) in [
+        ("chat-side-waiting", "chat-side-waiting-0"),
+        ("chat-side-plan", "chat-side-task-t1"),
+        ("chat-side-recent", "chat-side-card-2-0"),
+        ("chat-side-bookmarks", "chat-side-bookmark-2"),
+        ("chat-side-files", "chat-side-file-a"),
+    ] {
+        rt.update(|_, tx| tx.focus(key, true));
+        rt.frame(0.0);
+        for open in [false, true] {
+            key_press(&mut rt, rune::Key::Text(" ".into()));
+            settle_rt(&mut rt);
+            assert_eq!(rt.has(row), open, "{key}");
+            let focused = rt.elements().into_iter().find(|e| e.focused);
+            assert_eq!(focused.and_then(|e| e.key).as_deref(), Some(key));
+        }
+    }
+}
+
 #[test]
 fn normal_mode_file_changes_and_diffs_expand_only_in_the_side_panel() {
     let mut s = state();
