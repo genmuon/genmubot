@@ -1949,8 +1949,7 @@ fn a_long_line_under_a_choice_wraps_instead_of_cutting_off() {
                 "choice",
                 &crate::view::icons::MONITOR_BOLD,
                 "Name".into(),
-                None,
-                Some(choice_note(&k, BELOW.into())),
+                ChoiceDetail::note(BELOW.into()),
                 false,
                 |_| {},
             ))
@@ -2094,6 +2093,69 @@ fn a_known_personal_account_retries_the_directory_before_selecting_a_server() {
         Some(Request::Call { session: 7, call: Call::Select(Some(id)) })
             if id == "known-primary"
     ));
+}
+
+#[test]
+fn api_key_card_is_a_peer_and_closes_when_switching_to_a_subscription() {
+    for width in [320.0, 920.0] {
+        let mut rt = state_runtime(
+            State {
+                fixture: true,
+                onboarding: Onboarding::fixture("models-choice"),
+                ..State::default()
+            },
+            (width, 740.0),
+        );
+        let elements = rt.elements();
+        let rect = |key: &str| {
+            elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap()
+                .rect
+        };
+        let free = rect("onboarding-models-free");
+        let own = rect("onboarding-models-own");
+        let api = rect("onboarding-vendor-toggle");
+        let line = |text: &str| {
+            let label = tr(text);
+            elements
+                .iter()
+                .find(|e| e.text.as_deref() == Some(&label))
+                .unwrap_or_else(|| panic!("missing {label} at {width}"))
+                .rect
+        };
+        for (title, detail) in [
+            (line("使用免费模型"), line("无需 AI 订阅")),
+            (line("使用我的 AI 订阅"), rect("onboarding-mark-codex")),
+            (line("使用 API Key"), line("无需安装 CLI")),
+        ] {
+            let center = |r: [f32; 4]| r[1] + r[3] / 2.0;
+            assert!(
+                (center(title) - center(detail)).abs() < 2.0,
+                "{title:?} {detail:?}"
+            );
+            assert!(title[0] + title[2] <= detail[0] + 0.5);
+        }
+        for pair in [free, own] {
+            assert_eq!([api[0], api[2], api[3]], [pair[0], pair[2], pair[3]]);
+        }
+        assert!(api[1] > own[1] && (api[1] - own[1] - (own[1] - free[1])).abs() < 1.0);
+        press(&mut rt, "onboarding-vendor-toggle");
+        assert!(rt.find("onboarding-vendor-key").is_some());
+        assert!(rt.state.onboarding.take_request().is_none());
+        rt.update(|s, _| {
+            s.onboarding.vendor_key = TextEdit::new("synthetic-draft").secure();
+            s.onboarding.vendor_error = Some("sample".into());
+        });
+        redraw(&mut rt);
+        press(&mut rt, "onboarding-models-own");
+        assert!(rt.find("onboarding-provider-codex").is_some());
+        assert!(rt.find("onboarding-vendor-drawer").is_none());
+        assert!(rt.state.onboarding.vendor_key.text.is_empty());
+        assert!(rt.state.onboarding.vendor_error.is_none());
+        assert!(rt.state.onboarding.take_request().is_none());
+    }
 }
 
 #[test]
@@ -3238,11 +3300,15 @@ mod localization_tests {
         for &(viewport_name, vw, vh) in &[
             ("desktop", 1180.0_f32, 820.0_f32),
             ("narrow-desktop", 900.0, 720.0),
+            ("small-phone", 320.0, 640.0),
             ("mobile", 390.0, 844.0),
         ] {
             for lang in langs {
                 genmubot_client_core::i18n::set_language(lang);
                 for &(case_name, setup) in cases {
+                    if viewport_name == "small-phone" && case_name != "models-choice" {
+                        continue;
+                    }
                     let mut state = State {
                         fixture: true,
                         language: lang.into(),
@@ -3261,6 +3327,27 @@ mod localization_tests {
                     rt.frame(0.0);
                     rt.frame(0.0);
                     let elems = rt.elements();
+                    if viewport_name == "small-phone" {
+                        let k = crate::theme::for_state(&rt.state);
+                        for (full, short) in [
+                            (tr("使用免费模型"), tr("免费")),
+                            (tr("使用我的 AI 订阅"), tr("订阅")),
+                            (tr("使用 API Key"), tr("API Key")),
+                        ] {
+                            let title = elems.iter().find(|e| {
+                                e.text.as_ref().is_some_and(|t| t == &full || t == &short)
+                            });
+                            let Some(title) = title else {
+                                failures.push(format!("{lang}: missing {full}"));
+                                continue;
+                            };
+                            let name = title.text.as_deref().unwrap();
+                            let font = crate::theme::font(&k, 14.0, 600.0);
+                            if rune::text::measure(name, &[], font, None).0 > title.rect[2] + 0.5 {
+                                failures.push(format!("{lang}: truncated {name}"));
+                            }
+                        }
+                    }
                     let card = elems
                         .iter()
                         .find(|e| e.key.as_deref() == Some("onboarding-card"))

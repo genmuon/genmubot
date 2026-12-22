@@ -272,6 +272,9 @@ impl Onboarding {
         o.picked = Some("codex".into());
         o.provider = Some("codex".into());
         o.own_models = (step != "models-choice").then_some(false);
+        if step == "models-choice" {
+            o.presets = crate::fixtures::providers().list("presets").to_vec();
+        }
         if step == "verify" {
             o.email = TextEdit::new("owner@example.test");
             o.code_recipient = Some(o.email.text.clone());
@@ -502,8 +505,7 @@ impl Onboarding {
     pub(super) fn show_servers_page(&mut self) {
         self.phase = Phase::Servers;
         self.showed_servers = true;
-        self.vendor_open = false;
-        self.clear_vendor_draft();
+        self.close_vendor_entry();
     }
 
     pub(super) fn show_servers_after_team_failure(&mut self) {
@@ -880,14 +882,14 @@ impl Onboarding {
     }
 
     pub(super) fn choose_free(&mut self) {
-        self.vendor_open = false;
-        self.clear_vendor_draft();
+        self.close_vendor_entry();
         self.own_models = Some(true);
         self.picked = Some("opencode".into());
         self.model_action();
     }
 
     pub(super) fn choose_own(&mut self) {
+        self.close_vendor_entry();
         self.own_models = Some(false);
         self.picked = self.suggested_subscription();
     }
@@ -904,8 +906,7 @@ impl Onboarding {
         let model = (self.platform == "windows" && provider == "opencode")
             .then(|| item["models"][0]["id"].as_str().map(str::to_owned))
             .flatten();
-        self.vendor_open = false;
-        self.clear_vendor_draft();
+        self.close_vendor_entry();
         self.provider = Some(provider.clone());
         self.vendor = None;
         if connected {
@@ -936,7 +937,12 @@ impl Onboarding {
             .or_else(|| self.presets.first())
     }
 
-    pub(super) fn clear_vendor_draft(&mut self) {
+    pub(super) fn close_vendor_entry(&mut self) {
+        self.vendor_open = false;
+        self.clear_vendor_draft();
+    }
+
+    fn clear_vendor_draft(&mut self) {
         self.vendor_key = TextEdit::default().secure();
         self.vendor_error = None;
     }
@@ -1041,8 +1047,7 @@ impl Onboarding {
             self.bot_step();
             self.stage = BotStage::Details;
         } else {
-            self.vendor_open = false;
-            self.clear_vendor_draft();
+            self.close_vendor_entry();
             self.finish_new_setup();
         }
     }
@@ -1085,8 +1090,7 @@ impl Onboarding {
             self.bot_step();
             self.stage = BotStage::Details;
         } else {
-            self.vendor_open = false;
-            self.clear_vendor_draft();
+            self.close_vendor_entry();
             self.finish_new_setup();
         }
     }
@@ -1094,16 +1098,14 @@ impl Onboarding {
     pub(super) fn look_step(&mut self) {
         self.phase = Phase::Look;
         self.customize = true;
-        self.vendor_open = false;
-        self.clear_vendor_draft();
+        self.close_vendor_entry();
         self.code_recipient = None;
         self.error = None;
     }
 
     pub(super) fn bot_step(&mut self) {
         self.phase = Phase::Bot;
-        self.vendor_open = false;
-        self.clear_vendor_draft();
+        self.close_vendor_entry();
         self.code_recipient = None;
         self.look = crate::view::bot_avatar::Look::from_bot(&self.main);
         self.bot_name = TextEdit::new(self.main["name"].as_str().unwrap_or("Genmubot"));
@@ -1463,10 +1465,8 @@ impl Onboarding {
                 self.picked = None;
                 self.providers.clear();
                 self.presets.clear();
-                self.vendor_open = false;
+                self.close_vendor_entry();
                 self.vendor_preset = None;
-                self.vendor_key = TextEdit::default().secure();
-                self.vendor_error = None;
                 self.job = None;
                 self.allow_full = false;
                 if restoring {

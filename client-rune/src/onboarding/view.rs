@@ -254,6 +254,7 @@ pub(super) fn label(k: &Kit, value: &str) -> El {
 
 pub(super) const CARD_MARGIN: f32 = 16.0;
 pub(super) const CARD_PADDING: f32 = 28.0;
+const MODEL_COMPACT_PADDING: f32 = 12.0;
 pub(super) const INPUT_INSET: f32 = 12.0;
 
 /// The Genmu Account Centre field: a 48pt white well with a hairline edge that turns ink
@@ -729,52 +730,135 @@ pub(super) fn choice(
     disabled: bool,
     press: impl Fn(&mut State) + 'static,
 ) -> El {
-    choice_card(k, key, mark, name, state, None, disabled, press)
+    let trailing = state.map(|(color, label)| {
+        let value = text(label.clone())
+            .font(crate::theme::font(k, 12.0, 500.0))
+            .color(color);
+        (label, value)
+    });
+    choice_card(
+        k,
+        key,
+        mark,
+        name,
+        ChoiceDetail {
+            trailing,
+            ..Default::default()
+        },
+        disabled,
+        press,
+    )
 }
 
-pub(super) fn choice_note(k: &Kit, line: String) -> (String, El) {
-    let note = text(line.clone())
+#[derive(Default)]
+pub(super) struct ChoiceDetail {
+    below: Option<String>,
+    trailing: Option<(String, El)>,
+    expanded: Option<bool>,
+    compact: bool,
+}
+
+impl ChoiceDetail {
+    pub(super) fn note(line: String) -> Self {
+        Self {
+            below: Some(line),
+            ..Default::default()
+        }
+    }
+}
+
+fn mark_spacing(compact: bool) -> (f32, f32) {
+    if compact { (14.0, 4.0) } else { (16.0, 8.0) }
+}
+
+fn model_card_width(k: &Kit, o: &Onboarding, compact: bool) -> f32 {
+    let measure = |s: &str, size, weight| {
+        rune::text::measure(&tr(s), &[], crate::theme::font(k, size, weight), None)
+            .0
+            .ceil()
+    };
+    let title = |name| measure(name, if compact { 14.0 } else { 15.0 }, 600.0);
+    let row = |name, hint| title(name) + measure(hint, 12.0, 500.0);
+    let count = o.model_choices(true).count();
+    let (size, gap) = mark_spacing(compact);
+    let logos = count as f32 * size + count.saturating_sub(1) as f32 * gap;
+    let content = row("使用免费模型", "无需 AI 订阅")
+        .max(title("使用我的 AI 订阅") + logos)
+        .max(row("使用 API Key", "无需安装 CLI"));
+    // Outer padding, row insets, leading tile, three gaps and the disclosure arrow.
+    let edges = if compact {
+        2.0 * MODEL_COMPACT_PADDING + 16.0 + 28.0 + 3.0 * 6.0
+    } else {
+        2.0 * CARD_PADDING + 24.0 + 36.0 + 3.0 * 12.0
+    };
+    edges + 16.0 + content
+}
+
+fn model_hint(k: &Kit, line: String, compact: bool) -> ChoiceDetail {
+    let value = text(line.clone())
         .font(crate::theme::font(k, 12.0, 500.0))
         .color(k.c.text_muted)
-        .max_lines(2)
-        .min_w(0.0);
-    (line, note)
+        .min_w(0.0)
+        .max_lines(1)
+        .truncate();
+    ChoiceDetail {
+        trailing: Some((line, value)),
+        compact,
+        ..Default::default()
+    }
 }
 
-fn subscription_marks(k: &Kit, o: &Onboarding) -> Option<(String, El)> {
+fn subscription_marks(k: &Kit, o: &Onboarding, compact: bool) -> ChoiceDetail {
     let mut names = Vec::new();
-    let mut marks = row().gap(8.0).center_y().a11y_hidden();
+    let (size, gap) = mark_spacing(compact);
+    let mut marks = row().gap(gap).center_y().a11y_hidden();
     for item in o.model_choices(true) {
-        let id = item["id"].as_str()?;
+        let Some(id) = item["id"].as_str() else {
+            continue;
+        };
         names.push(item["name"].as_str().unwrap_or(id));
-        marks = marks
-            .child(crate::view::panels::provider_mark(id, k).key(format!("onboarding-mark-{id}")));
+        let mark = crate::view::panels::providers::provider_mark_at(id, k, size);
+        marks = marks.child(mark.key(format!("onboarding-mark-{id}")));
     }
-    (!names.is_empty()).then(|| (names.join(&tr("、")), marks))
+    ChoiceDetail {
+        trailing: (!names.is_empty()).then(|| (names.join(&tr("、")), marks)),
+        compact,
+        ..Default::default()
+    }
 }
 
 /// The optional detail contributes its text to the button's accessible name.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn choice_card(
     k: &Kit,
     key: &str,
     mark: &'static rune::Icon,
     name: String,
-    state: Option<(Color, String)>,
-    below: Option<(String, El)>,
+    detail: ChoiceDetail,
     disabled: bool,
     press: impl Fn(&mut State) + 'static,
 ) -> El {
-    let label = match (&state, &below) {
-        (Some((_, state)), _) => format!("{name} · {state}"),
-        (None, Some((detail, _))) => format!("{name} · {detail}"),
-        (None, None) => name.clone(),
-    };
+    let ChoiceDetail {
+        below,
+        trailing,
+        expanded,
+        compact,
+    } = detail;
+    let label = trailing
+        .as_ref()
+        .map(|(line, _)| line)
+        .or(below.as_ref())
+        .map_or_else(|| name.clone(), |line| format!("{name} · {line}"));
     let (ink, muted, accent) = (k.c.text_base, k.c.text_muted, k.c.text_accent);
     let wash = k.c.bg_accent.alpha(0.16);
-    let title = crate::theme::font(k, 15.0, 600.0);
+    let title = crate::theme::font(k, if compact { 14.0 } else { 15.0 }, 600.0);
     let note = crate::theme::font(k, 12.0, 500.0);
-    crate::theme::Button::new(label)
+    let tile = if compact { 28.0 } else { 36.0 };
+    let arrow = if expanded == Some(true) {
+        &crate::view::icons::CHEVRON_DOWN
+    } else {
+        &crate::view::icons::CHEVRON_RIGHT
+    };
+    let card = crate::theme::Button::new(label)
         .variant(ButtonVariant::GhostMuted)
         .control_size(ControlSize::Large)
         .disabled(disabled)
@@ -782,14 +866,14 @@ pub(super) fn choice_card(
             row()
                 .grow(1.0)
                 .min_w(0.0)
-                .gap(12.0)
+                .gap(if compact { 6.0 } else { 12.0 })
                 .center_y()
                 .child(
-                    el().size(36.0, 36.0)
+                    el().size(tile, tile)
                         .radius(crate::theme::radius::MD)
                         .fill(wash)
                         .center()
-                        .child(icon(mark, 20.0).color(accent))
+                        .child(icon(mark, if compact { 16.0 } else { 20.0 }).color(accent))
                         .a11y_hidden(),
                 )
                 .child(
@@ -805,42 +889,56 @@ pub(super) fn choice_card(
                                 .max_lines(1)
                                 .truncate(),
                         )
-                        .children(below.map(|(_, detail)| detail)),
+                        .children(below.map(|line| {
+                            text(line).font(note).color(muted).max_lines(2).min_w(0.0)
+                        })),
                 )
-                .children(state.map(|(color, state)| text(state).font(note).color(color)))
-                .child(icon(&crate::view::icons::CHEVRON_RIGHT, 16.0).color(muted))
+                .children(trailing.map(|(_, element)| element))
+                .child(icon(arrow, 16.0).color(muted).a11y_hidden())
         })
         .on_press(press)
         .build(k)
         .key(key)
         .w_full()
         .min_h(60.0)
-        .px(12.0)
+        .px(if compact { 8.0 } else { 12.0 })
         // A two-line note under the name still clears the edges.
         .py(6.0)
-        .radius(crate::theme::radius::LG)
+        .radius(crate::theme::radius::LG);
+    match expanded {
+        Some(open) => card.expanded(open),
+        None => card,
+    }
 }
 
-/// Compact expandable quick API Key entry for the models step (zero-CLI path).
-pub(super) fn vendor_quick_entry(k: &Kit, o: &Onboarding, busy: bool) -> Option<El> {
+/// Connect directly without installing a CLI.
+fn vendor_quick_entry(
+    k: &Kit,
+    o: &Onboarding,
+    busy: bool,
+    compact: bool,
+    short: bool,
+) -> Option<El> {
     if o.presets.is_empty() {
         return None;
     }
-    let toggle = crate::view::quiet_disclosure(
+    let toggle = choice_card(
         k,
         "onboarding-vendor-toggle",
-        tr("或直接使用 API Key（无需安装 CLI）"),
-        o.vendor_open,
-    )
-    .on_press(|s: &mut State| {
-        if !s.onboarding.busy {
-            s.onboarding.toggle_vendor_entry();
-        }
-    });
-    let mut section = col()
-        .w_full()
-        .gap(10.0)
-        .child(row().w_full().center().child(toggle));
+        &crate::view::icons::VAULT_KEY,
+        if short {
+            tr("API Key")
+        } else {
+            tr("使用 API Key")
+        },
+        ChoiceDetail {
+            expanded: Some(o.vendor_open),
+            ..model_hint(k, tr("无需安装 CLI"), compact)
+        },
+        busy,
+        |s| s.onboarding.toggle_vendor_entry(),
+    );
+    let mut section = col().w_full().gap(10.0).child(toggle);
     if !o.vendor_open {
         return Some(section);
     }
@@ -1316,15 +1414,26 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32
         Phase::Bot => tr("设置你的主 Bot"),
         Phase::Inactive => String::new(),
     };
-    let standard_width = (window_width * 0.34).clamp(400.0, 460.0);
+    let model_width = if o.phase == Phase::Models {
+        model_card_width(k, o, false)
+    } else {
+        0.0
+    };
+    let compact_models = model_width > window_width - 2.0 * CARD_MARGIN;
+    let margin = if compact_models { 8.0 } else { CARD_MARGIN };
+    let available = window_width - 2.0 * margin;
+    let short_models = compact_models && model_card_width(k, o, true) > available;
+    let standard_width = (window_width * 0.34).clamp(400.0, 460.0).max(model_width);
     let look_width = (window_width * 0.44).clamp(440.0, 540.0);
     // Leave space for the swatches even on a narrow phone.
-    let padding = if window_width < 360.0 && (o.language_first || o.phase == Phase::Look) {
+    let padding = if compact_models {
+        MODEL_COMPACT_PADDING
+    } else if window_width < 360.0 && (o.language_first || o.phase == Phase::Look) {
         CARD_MARGIN
     } else {
         CARD_PADDING
     };
-    let inner = |width: f32| width.min(window_width - 2.0 * CARD_MARGIN) - 2.0 * padding;
+    let inner = |width: f32| width.min(available) - 2.0 * padding;
     let base = || {
         let card = col()
             .key("onboarding-card")
@@ -1559,7 +1668,7 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32
                         if !o.code.text.is_empty() {
                             return field;
                         }
-                        let card = standard_width.min(window_width - 2.0 * CARD_MARGIN);
+                        let card = standard_width.min(available);
                         let padding = k
                             .metrics
                             .field
@@ -1767,11 +1876,7 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32
                         "onboarding-local",
                         &crate::view::icons::MONITOR_BOLD,
                         tr("使用本设备"),
-                        None,
-                        Some(choice_note(
-                            k,
-                            tr("这台电脑成为主服务器，你的 Bot 在这里运行"),
-                        )),
+                        ChoiceDetail::note(tr("这台电脑成为主服务器，你的 Bot 在这里运行")),
                         busy || o.moving["state"] == "working",
                         |s| s.onboarding.select(None),
                     ));
@@ -1918,9 +2023,12 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32
                     k,
                     "onboarding-models-free",
                     &crate::view::icons::GIFT,
-                    tr("使用免费模型"),
-                    None,
-                    Some(choice_note(k, tr("无需 AI 订阅"))),
+                    if short_models {
+                        tr("免费")
+                    } else {
+                        tr("使用免费模型")
+                    },
+                    model_hint(k, tr("无需 AI 订阅"), compact_models),
                     busy,
                     |s| s.onboarding.choose_free(),
                 ))
@@ -1928,13 +2036,16 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32
                     k,
                     "onboarding-models-own",
                     &crate::view::icons::CARD,
-                    tr("使用我的 AI 订阅"),
-                    None,
-                    subscription_marks(k, o),
+                    if short_models {
+                        tr("订阅")
+                    } else {
+                        tr("使用我的 AI 订阅")
+                    },
+                    subscription_marks(k, o, compact_models),
                     busy,
                     |s| s.onboarding.choose_own(),
                 ))
-                .children(vendor_quick_entry(k, o, busy))
+                .children(vendor_quick_entry(k, o, busy, compact_models, short_models))
                 .child(customize())
                 .child(actions(footer));
         }
@@ -1978,13 +2089,12 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32
                     |s| s.onboarding.call(Call::Providers),
                 ));
             }
-            card = card.children(vendor_quick_entry(k, o, busy));
+            card = card.children(vendor_quick_entry(k, o, busy, compact_models, short_models));
             // Back to free or own, where that was asked.
             let first = if o.offers_free() {
                 button(k, "onboarding-models-back", &tr("返回"), busy, |s| {
                     s.onboarding.own_models = None;
-                    s.onboarding.vendor_open = false;
-                    s.onboarding.clear_vendor_draft();
+                    s.onboarding.close_vendor_entry();
                 })
             } else {
                 back()
@@ -2120,7 +2230,7 @@ pub(crate) fn view(s: &State, k: &Kit, reduced: bool, (width, height): (f32, f32
         .w_full()
         .min_h(window_height)
         .center()
-        .px(CARD_MARGIN)
+        .px(margin)
         .py(32.0)
         .child(col().w_full().max_w(card_width).child(card));
     // Only the incoming page fades. The advancing icon flies independently.
