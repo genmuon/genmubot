@@ -1809,6 +1809,33 @@ fn settings_logout_reopens_status_without_reading_mail() {
 }
 
 #[test]
+fn deleting_a_mailbox_signs_out_only_the_account_it_was_asked_about() {
+    let listed = json!({"islands":[{"id":"mail-1","kind":"mail"},{"id":"other"}]});
+    for signed_in in [true, false] {
+        let (mut account, mut asked) = (status(), scope());
+        if !signed_in {
+            account["address"] = Value::Null;
+            asked.address = None;
+        }
+        let t = Fake::new();
+        t.reply("GET", "/mail/mail-1/status", account);
+        t.reply("GET", "/islands", listed.clone());
+        if signed_in {
+            t.reply("POST", "/mail/mail-1/logout", json!({"islands":[]}));
+        }
+        t.reply("DELETE", "/islands/mail-1", json!({"deleted":true}));
+        let done = execute(&t, MailAction::DeleteMailbox(asked));
+        assert!(matches!(done, Ok(Outcome::LoggedOut(left)) if left == [json!({"id":"other"})]));
+        assert!(t.replies.borrow().is_empty());
+    }
+    let mut account = status();
+    account["address"] = json!("new@example.invalid");
+    let t = Fake::new();
+    t.reply("GET", "/mail/mail-1/status", account);
+    assert!(execute(&t, MailAction::DeleteMailbox(scope())).is_err());
+}
+
+#[test]
 fn double_submit_before_the_worker_tick_cannot_queue_two_sends() {
     let mut state = state();
     state.drafts.insert("mail-1".into(), Compose::new(draft()));

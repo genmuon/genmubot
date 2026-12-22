@@ -499,7 +499,10 @@ fn prompt(s: &State) -> Option<Prompt> {
     {
         (("space-delete", [400., 220.]), space::dismiss_delete)
     } else if s.mail.confirming() {
-        (("mail-confirm", [400., 220.]), mail::dismiss_confirm)
+        (
+            ("mail-confirm", mail::confirm_size(s)),
+            mail::dismiss_confirm,
+        )
     } else {
         (bot_details::side_dialog(s)?, bot_details::dismiss_dialog)
     };

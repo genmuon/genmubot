@@ -250,6 +250,12 @@ fn apply_owned(state: &mut MailState, scope: Option<&Scope>, kind: Kind, outcome
         Outcome::Status(status) => {
             if let Some(scope) = scope.filter(|s| matching(state, s)) {
                 let b = state.boxes.get_mut(&scope.island).unwrap();
+                let signed_in = status.address.is_some();
+                // A question about deleting it learns the account here, or that it signed out
+                // before deleting failed. It never turns to another account.
+                let deleting =
+                    matches!(state.ui.confirmation, Some(Confirmation::DeleteMailbox(_)))
+                        && (b.status.is_none() || !signed_in);
                 let changed_account = b
                     .status
                     .as_ref()
@@ -265,14 +271,21 @@ fn apply_owned(state: &mut MailState, scope: Option<&Scope>, kind: Kind, outcome
                         state.ui.confirmation = None;
                     }
                 }
-                let open =
-                    matches!(kind, Kind::Assistant) && !changed_account && status.address.is_some();
+                let open = matches!(kind, Kind::Assistant) && !changed_account && signed_in;
                 put_status(b, status);
+                if deleting {
+                    // Its letters are still to be read when it is opened.
+                    b.needs_refresh = signed_in;
+                }
                 if changed_account {
                     state.forget_bot_binding(&scope.island);
                 }
                 state.sync_compose_format();
-                offer_assistant(state, &scope.island, current, open);
+                if deleting {
+                    state.ui.confirmation = state.scope().map(Confirmation::DeleteMailbox);
+                } else {
+                    offer_assistant(state, &scope.island, current, open);
+                }
             }
         }
         Outcome::Refreshed {
@@ -583,6 +596,10 @@ fn apply_owned(state: &mut MailState, scope: Option<&Scope>, kind: Kind, outcome
         }
         Outcome::LoggedOut(islands) => {
             if let Some(scope) = scope {
+                // The question said the draft goes too; signing out alone keeps it.
+                if let Some(Confirmation::DeleteMailbox(_)) = state.ui.confirmation.take() {
+                    state.drafts.remove(&scope.island);
+                }
                 state.forget_bot_binding(&scope.island);
                 state.boxes.remove(&scope.island);
                 if current {
@@ -700,8 +717,12 @@ fn complete(state: &mut MailState, reply: Reply) {
                     b.behind = false;
                 }
             }
-            // A sign-in still out in the browser says nothing about what is on screen.
-            if !matches!(outcome, Outcome::Pending) && !matches!(kind, Kind::Approval) {
+            // A sign-in still out in the browser says nothing about what is on screen, and what
+            // stopped a mailbox from going stays in its question.
+            if !matches!(outcome, Outcome::Pending)
+                && !matches!(kind, Kind::Approval)
+                && !matches!(state.ui.confirmation, Some(Confirmation::DeleteMailbox(_)))
+            {
                 state.ui.error = None;
             }
             apply(state, reply.scope.as_ref(), kind, outcome);
@@ -737,6 +758,13 @@ fn complete(state: &mut MailState, reply: Reply) {
                 .filter(|b| b.behind)
             {
                 b.retry_in = 12;
+            }
+            // It may have signed out before it failed: read what the question is about now.
+            if matches!(reply.kind, Kind::Mutation)
+                && matches!(state.ui.confirmation, Some(Confirmation::DeleteMailbox(_)))
+                && let Some(scope) = state.scope()
+            {
+                state.enqueue(MailAction::ReadStatus(scope));
             }
             state.ui.error = Some(error);
             state.ui.login.clear_secret();
@@ -1583,6 +1611,87 @@ mod tests {
         assert!(state.ui.microsoft.is_some());
         assert!(state.set_session(8));
         assert!(state.ui.microsoft.is_none());
+    }
+
+    #[test]
+    fn a_question_about_deleting_a_mailbox_stays_until_it_is_gone() {
+        let asked = |state: &MailState| match &state.ui.confirmation {
+            Some(Confirmation::DeleteMailbox(scope)) => Some(scope.address.clone()),
+            _ => None,
+        };
+        let mut state = mailbox();
+        state.open_assistant = None;
+        state.in_flight = None;
+        state.drafts.insert(
+            "mail-1".into(),
+            Compose::new(DraftData {
+                text: "未发".into(),
+                ..Default::default()
+            }),
+        );
+        state.ui.confirmation = state.scope().map(Confirmation::DeleteMailbox);
+        state.confirm().unwrap();
+        state.confirm().unwrap();
+        assert_eq!(state.actions.len(), 1, "a second click sends nothing");
+        state.actions.clear();
+
+        // It signed out, but the widget could not be deleted: the question stays with the
+        // reason and asks about the empty mailbox that is left.
+        let failed = reply(&state, Kind::Mutation, Err("删不掉".into()));
+        complete(&mut state, failed);
+        assert!(matches!(
+            state.actions.pop_front(),
+            Some(MailAction::ReadStatus(_))
+        ));
+        let left = Ok(Outcome::Status(MailStatus::default()));
+        let left = reply(&state, Kind::Read, left);
+        complete(&mut state, left);
+        // Coming back to the window reads the list again, but not behind the question.
+        state.refocused();
+        state.refresh_changed("mail-1");
+        assert!(state.actions.is_empty());
+        assert_eq!(asked(&state), Some(None));
+        assert_eq!(state.ui.error.as_deref(), Some("删不掉"));
+        assert!(state.drafts.contains_key("mail-1"));
+
+        state.confirm().unwrap();
+        assert!(state.ui.error.is_none());
+        assert!(matches!(
+            state.actions.pop_front(),
+            Some(MailAction::DeleteMailbox(scope)) if scope.address.is_none()
+        ));
+        let gone = reply(&state, Kind::Mutation, Ok(Outcome::LoggedOut(vec![])));
+        complete(&mut state, gone);
+        assert!(!state.confirming() && state.boxes.is_empty() && state.drafts.is_empty());
+    }
+
+    #[test]
+    fn a_question_about_deleting_a_mailbox_learns_its_account_but_never_turns_to_another() {
+        let mut state = mailbox();
+        let known = status(&state);
+        let mut other = known.clone();
+        other.address = Some("other@example.invalid".into());
+        state.boxes.insert("mail-1".into(), Mailbox::default());
+        state.ui.confirmation = state.scope().map(Confirmation::DeleteMailbox);
+        let read = reply(&state, Kind::Read, Ok(Outcome::Status(known.clone())));
+        complete(&mut state, read);
+        assert!(matches!(
+            &state.ui.confirmation,
+            Some(Confirmation::DeleteMailbox(asked)) if asked.address == known.address
+        ));
+        // Its letters are still to be read when it is opened.
+        assert!(state.boxes["mail-1"].needs_refresh);
+        let changed = reply(&state, Kind::Read, Ok(Outcome::Status(other)));
+        complete(&mut state, changed);
+        assert!(!state.confirming());
+
+        // An empty mailbox has no letters, and reading them would close the question.
+        state.boxes.insert("mail-1".into(), Mailbox::default());
+        state.ui.confirmation = state.scope().map(Confirmation::DeleteMailbox);
+        let empty = Ok(Outcome::Status(MailStatus::default()));
+        let empty = reply(&state, Kind::Read, empty);
+        complete(&mut state, empty);
+        assert!(state.confirming() && !state.boxes["mail-1"].needs_refresh);
     }
 
     #[test]

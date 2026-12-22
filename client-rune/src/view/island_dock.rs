@@ -1466,7 +1466,7 @@ pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
         .disabled(blocked);
     list = layouts(list.group(settings).group(window));
     if mail && from_header {
-        return Some(super::mail::header_menu(s, id, list));
+        list = super::mail::header_menu(s, id, list);
     }
     list = list.sep();
     if page {
@@ -1480,9 +1480,7 @@ pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
     }
     list = list.item(
         "island-delete",
-        tr(if mail {
-            "管理邮箱挂件"
-        } else if reply {
+        tr(if reply {
             // A pinned reply is still in the chat: this takes back the pin, nothing more.
             "取消固定"
         } else {
@@ -1491,19 +1489,16 @@ pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
         pick(|s, id| {
             let mail = island(s, id).is_some_and(|item| item["kind"] == "mail");
             if mail {
-                // The mailbox page verifies current sign-in state before deleting.
+                // It signs out as well, so the mailbox asks its own question.
                 close_popup(s);
-                show(s, id);
+                super::mail::delete_mailbox(s, id);
             } else {
                 edit(s, id, Menu::Delete);
             }
         }),
     );
-    if !mail {
-        list = list.danger();
-    }
-    list = list.disabled(blocked || mail && s.mail.busy);
-    Some(list)
+    let busy = mail && (s.mail.busy_for(id) || s.mail.session.is_none());
+    Some(list.danger().disabled(blocked || busy))
 }
 
 // A pinned Space or Usage shortcut lives below Add. It must not take a second slot in the list or its sort order.
@@ -6221,8 +6216,9 @@ mod tests {
     }
 
     #[test]
-    fn bookmark_menu_distinguishes_mail_management_from_delete() {
-        let open_menu = |id: &str| {
+    fn every_widget_is_deleted_from_the_same_row_of_its_menus() {
+        use crate::mail_operations::{Confirmation, MailAction, MailStatus};
+        let open_menu = |id: &str, from_header: bool, address: Option<&str>, busy: bool| {
             let mut s = State {
                 fixture: true,
                 ready: true,
@@ -6232,9 +6228,26 @@ mod tests {
                 ],
                 ..State::default()
             };
-            manage(&mut s, id);
-            s.panel = Some(MENU.into());
-            s.menu_at = Some([120.0, 120.0]);
+            s.mail.session = Some(4);
+            if from_header {
+                show(&mut s, id);
+                s.mail.actions.clear();
+            }
+            s.mail.boxes.entry("m1".into()).or_default().status = Some(MailStatus {
+                address: address.map(str::to_owned),
+                ..Default::default()
+            });
+            if busy {
+                let scope = s.mail.scope_for("m1").unwrap();
+                s.mail.enqueue(MailAction::ReadStatus(scope));
+            }
+            if from_header {
+                open_header_menu(&mut s, id);
+            } else {
+                manage(&mut s, id);
+                s.panel = Some(MENU.into());
+                s.menu_at = Some([120.0, 120.0]);
+            }
             let mut rt = Runtime::new(s, crate::view::view, (960.0, 720.0), Env::new(false, 1.0));
             rt.frame(0.0);
             rt.settle_all();
@@ -6247,19 +6260,33 @@ mod tests {
                 .any(|e| e.text.as_deref() == Some(exact))
         };
 
-        let mut mail = open_menu("m1");
-        assert!(has_text(&mail, "管理邮箱挂件"));
-        assert!(!has_text(&mail, "删除"));
-        let (x, y) = mail.find("island-delete").expect("island-delete row");
-        mail.pointer_down(x, y);
-        mail.pointer_up(x, y);
-        mail.frame(0.0);
-        assert!(mail.state.island_dock.popup.is_none());
-        assert!(is_shown(&mail.state, "m1"));
+        for from_header in [false, true] {
+            for (address, busy) in [
+                (Some("owner@example.invalid"), false),
+                (Some("owner@example.invalid"), true),
+                (None, false),
+            ] {
+                let mut mail = open_menu("m1", from_header, address, busy);
+                assert!(has_text(&mail, "删除"));
+                let (x, y) = mail.find("island-delete").expect("island-delete row");
+                mail.pointer_down(x, y);
+                mail.pointer_up(x, y);
+                mail.frame(0.0);
+                // A mailbox in the middle of something waits, a letter on its way with it.
+                assert_eq!(mail.state.mail.confirming(), !busy);
+                if !busy {
+                    assert!(mail.state.island_dock.popup.is_none());
+                    assert!(matches!(
+                        &mail.state.mail.confirmation,
+                        Some(Confirmation::DeleteMailbox(scope))
+                            if scope.island == "m1" && scope.address.as_deref() == address
+                    ));
+                }
+            }
+        }
 
-        let mut gh = open_menu("gh");
+        let mut gh = open_menu("gh", false, None, false);
         assert!(has_text(&gh, "删除"));
-        assert!(!has_text(&gh, "管理邮箱挂件"));
         let (x, y) = gh.find("island-delete").expect("island-delete row");
         gh.pointer_down(x, y);
         gh.pointer_up(x, y);
