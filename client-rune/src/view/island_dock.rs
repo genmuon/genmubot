@@ -1991,6 +1991,7 @@ pub(super) fn rail_key(
     } else {
         button
     };
+    let button = super::icon_key::keeps_typing(button, super::quota::PHONE);
     crate::theme::focus_ring(k, button, crate::theme::radius::MD)
 }
 

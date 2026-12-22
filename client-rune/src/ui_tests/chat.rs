@@ -741,6 +741,48 @@ fn reselecting_the_open_bot_keeps_the_draft_selection_and_chat() {
     )));
 }
 
+const MESSAGE_BOX: &str = "composer-input/scroll/input";
+
+/// The example widgets, with half a sentence in the message box and the keyboard still in it.
+fn half_typed(size: (f32, f32)) -> Runtime<State> {
+    let mut s = State {
+        fixture: true,
+        ..State::default()
+    };
+    fixtures::shelf(&mut s);
+    let mut rt = runtime(s, size);
+    rt.on_key = Some(window_key);
+    rt.tap_key(MESSAGE_BOX);
+    type_on(&mut rt, "one ");
+    rt
+}
+
+/// Key by key, as the next words arrive: a space presses whatever key has the focus.
+fn type_on(rt: &mut Runtime<State>, words: &str) {
+    for c in words.chars() {
+        key_press(rt, Key::Text(c.to_string()));
+    }
+    settle_rt(rt);
+}
+
+#[test]
+fn a_press_on_a_bookmark_or_a_key_leaves_the_keyboard_in_the_message_box() {
+    let mut rt = half_typed((1280.0, 860.0));
+    let bot = rt.state.selected.clone();
+    rt.tap_key("island-bookmark-fixture-calendar");
+    type_on(&mut rt, "two ");
+    let minimize = "island-minimize-fixture-calendar";
+    assert!(rt.has(minimize) && !island_dock::glance::shown(&rt.state));
+    rt.tap_key(minimize);
+    type_on(&mut rt, "three ");
+    assert!(rt.no(minimize));
+    rt.tap_key("chat-side-toggle");
+    type_on(&mut rt, "four ");
+    assert!(rt.state.chat_side);
+    assert_eq!(rt.state.composer.text, "one two three four ");
+    assert_eq!(rt.state.selected, bot);
+}
+
 #[test]
 fn an_app_the_company_has_not_opened_says_so_and_does_not_connect() {
     let mut s = state();
