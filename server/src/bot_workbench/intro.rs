@@ -544,9 +544,10 @@ mod tests {
         );
         finish(&a.db(), "b", &input, until, Some(new.to_string())).unwrap();
         let same = read();
-        assert!(
-            matches!(claim(&a.db(), "b", same, 12).unwrap(), Attempt::Ready(v) if v == new.to_string())
-        );
+        let Attempt::Ready(cached) = claim(&a.db(), "b", same, 12).unwrap() else {
+            panic!("unchanged work should reuse the new profile");
+        };
+        assert_eq!(serde_json::from_str::<Value>(&cached).unwrap(), new);
     }
 
     #[test]
