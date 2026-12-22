@@ -933,12 +933,17 @@ fn a_preview_without_a_bookmark_in_sight_gives_the_keyboard_to_what_leads_there(
     assert!(rt.state.panel.is_none());
     assert_eq!(focused(&rt).as_deref(), Some("tab-widgets"));
 
+    // Another device deletes the widget.
     let mut rt = open(1180., BOT);
     rt.update(|_, tx| tx.focus("glance-close-fixture-github", true));
     settle(&mut rt);
-    rt.update(|s, _| collapse(s));
+    rt.update(|s, _| {
+        s.islands.retain(|item| item["id"] != GH);
+        sync(s);
+    });
     settle(&mut rt);
-    assert_eq!(focused(&rt).as_deref(), Some("island-restore-all"));
+    assert!(rt.find(PULLS).is_none());
+    assert_eq!(focused(&rt).as_deref(), Some("island-bookmark-space"));
 }
 
 #[test]
@@ -1052,12 +1057,24 @@ fn a_pane_that_closes_gives_the_keyboard_to_its_bookmark() {
 fn a_pane_without_a_bookmark_in_sight_gives_the_keyboard_to_what_leads_there() {
     type Change = fn(&mut Runtime<State>);
     let narrowed: Change = |rt| rt.set_viewport((600., 780.), 1.);
-    let cases: [(&str, &str, Change, Option<&str>); 3] = [
+    let cases: [(&str, &str, Change, Option<&str>); 4] = [
         (
             GH,
             "island-minimize-fixture-github",
             |rt| rt.update(|s, _| collapse(s)),
             Some("island-restore-all"),
+        ),
+        // The widget is deleted.
+        (
+            GH,
+            "island-minimize-fixture-github",
+            |rt| {
+                rt.update(|s, _| {
+                    s.islands.retain(|item| item["id"] != GH);
+                    sync(s);
+                })
+            },
+            Some("island-bookmark-space"),
         ),
         // The chat is left alone in the window.
         (
@@ -1105,14 +1122,19 @@ fn hiding_and_restoring_all_widgets_passes_the_keyboard_on() {
         assert_eq!(focused(&rt).as_deref(), Some("island-bookmark-space"));
     }
 
-    // A message that somebody types goes on.
+    // A message that somebody types goes on, also in a window that gets wide again.
     let mut rt = screen(fixtures::shelf, 1180., 780.);
-    click(&mut rt, "composer-input/scroll/input");
+    rt.update(|_, tx| tx.focus("composer-input", true));
+    settle(&mut rt);
     rt.update(|s, _| open_menu(s, MAIL, None));
     settle(&mut rt);
     press_focused(&mut rt, "island-collapse-all");
-    press_key(&mut rt, Key::Text("a".into()));
-    assert_eq!(rt.state.composer.text, "a");
+    for (w, letter) in [(1180., "a"), (600., "b"), (1180., "c")] {
+        rt.set_viewport((w, 780.), 1.);
+        settle(&mut rt);
+        press_key(&mut rt, Key::Text(letter.into()));
+    }
+    assert_eq!(rt.state.composer.text, "abc");
 
     // The mouse leaves no unseen focus behind.
     rt.update(|_, tx| tx.blur());
@@ -1141,7 +1163,12 @@ fn a_pane_opened_from_a_narrow_chat_gives_the_keyboard_to_its_bookmark_there() {
 
 #[test]
 fn a_bookmark_scrolled_out_of_sight_comes_back_with_the_keyboard() {
-    for close in ["island-minimize-extra-19", "glance-close-extra-19"] {
+    for (control, deleted) in [
+        ("island-minimize-extra-19", false),
+        ("island-minimize-extra-19", true),
+        ("glance-close-extra-19", false),
+        ("glance-close-extra-19", true),
+    ] {
         let mut rt = screen(fixtures::shelf, 1180., 480.);
         rt.set_full_keyboard_access(true);
         rt.update(move |s, _| {
@@ -1150,20 +1177,39 @@ fn a_bookmark_scrolled_out_of_sight_comes_back_with_the_keyboard() {
                     "id": format!("extra-{i}"), "name": "Extra", "kind": "github"
                 }));
             }
-            if close.starts_with("glance") {
+            if control.starts_with("glance") {
                 super::hold(s, "extra-19");
             } else {
                 show(s, "extra-19");
             }
         });
         settle(&mut rt);
-        let bookmark = key("extra-19");
-        assert!(rect(&rt, &bookmark)[1] > 480.);
-        press_focused(&mut rt, close);
+        let bookmark = if deleted {
+            // The first one takes over, far above the end of the rail.
+            rt.update(|_, tx| tx.scroll_into_view(key("extra-19")));
+            settle(&mut rt);
+            key(SPACE)
+        } else {
+            key("extra-19")
+        };
+        let in_sight = |rt: &Runtime<State>| {
+            let [_, y, _, h] = rect(rt, &bookmark);
+            y > 0. && y + h < 480.
+        };
+        assert!(!in_sight(&rt));
+        rt.update(move |_, tx| tx.focus(control, true));
         settle(&mut rt);
-        assert_eq!(focused(&rt), Some(bookmark.clone()));
-        let [_, y, _, h] = rect(&rt, &bookmark);
-        assert!(y > 0. && y + h < 480., "{close} {y}");
+        if deleted {
+            rt.update(|s, _| {
+                s.islands.retain(|item| item["id"] != "extra-19");
+                sync(s);
+            });
+        } else {
+            press_key(&mut rt, Key::Text(" ".into()));
+        }
+        settle(&mut rt);
+        assert_eq!(focused(&rt).as_deref(), Some(bookmark.as_str()));
+        assert!(in_sight(&rt), "{control} {deleted}");
     }
 }
 
