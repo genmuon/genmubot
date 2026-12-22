@@ -833,23 +833,30 @@ pub(super) fn drop_unknown_replies(s: &mut State) {
 }
 
 fn reveal(s: &mut State, id: &str) {
+    let space = s.island_dock.space.get();
+    if space.narrow {
+        // Turning a page leaves the wide window alone: what it hides, and which pane is on top.
+        s.island_dock.visits.entry(id.to_owned()).or_insert(1);
+        s.island_dock.layout.show(id, space);
+        return;
+    }
+    s.island_dock.collapsed = false;
     let mut gone = shown_ids(s);
     let hidden = !is_shown(s, id);
     let dock = &mut s.island_dock;
-    let space = dock.space.get();
     let present = dock.layout.columns.iter().flatten().any(|open| open == id);
     let highest = dock.visits.values().copied().max().unwrap_or_default();
     let visits = dock.visits.entry(id.to_owned()).or_default();
     // Where panes hide one another, the one drawn is the one with the most visits.
-    let covered = hidden && !space.narrow && (present || space.beside == 0);
+    let covered = hidden && (present || space.beside == 0);
     *visits = if covered { highest } else { *visits }.saturating_add(1);
-    if !present && !space.narrow {
+    if !present {
         drop_unknown_replies(s);
     }
     s.island_dock.layout.show(id, space);
     let shown = shown_ids(s);
     gone.retain(|open| !shown.contains(open));
-    if !space.narrow && !gone.is_empty() {
+    if !gone.is_empty() {
         let until = std::time::Instant::now() + Duration::from_secs(2);
         s.island_dock.gave_way = Some((gone, until));
     }
@@ -864,7 +871,6 @@ fn open_mail_at(s: &mut State, id: &str, saved: Option<(String, crate::mail_oper
         return;
     }
     close_popup(s);
-    s.island_dock.collapsed = false;
     if s.mail.current.as_deref() != Some(id) {
         s.mail.cancel_assistant();
     }
@@ -934,7 +940,6 @@ pub(crate) fn show(s: &mut State, id: &str) {
         }
         return;
     }
-    s.island_dock.collapsed = false;
     if matches!(id, BOT | SPACE | USAGE) {
         reveal(s, id);
         return;
@@ -3791,6 +3796,13 @@ mod tests {
             show(&mut s, id);
             assert_eq!(columns(&s), vec![vec![id]]);
         }
+        // Turning pages in a narrower window leaves on top here what was on top.
+        measure(&s, 600.0, 700.0, 10.0, true);
+        for _ in 0..3 {
+            show(&mut s, BOT);
+        }
+        measure(&s, 880.0, 700.0, 10.0, false);
+        assert_eq!(columns(&s), vec![vec!["two"]]);
         minimize(&mut s, "two");
         assert_eq!(columns(&s), vec![vec![BOT]]);
     }
@@ -3865,6 +3877,13 @@ mod tests {
         measure(&s, 1180.0, 800.0, 10.0, false);
         sync(&mut s);
         assert_eq!(s.island_dock.layout.columns, [vec![BOT], vec!["one"]]);
+        // What is hidden in the wide window stays hidden there.
+        collapse(&mut s);
+        measure(&s, 600.0, 760.0, 10.0, true);
+        show(&mut s, "one");
+        assert_eq!(columns(&s), vec![vec!["one"]]);
+        measure(&s, 1180.0, 800.0, 10.0, false);
+        assert!(columns(&s).is_empty());
     }
 
     #[test]

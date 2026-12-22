@@ -840,7 +840,6 @@ fn dock(s: &mut State, id: &str) {
         if s.island_dock.collapsed && !narrow(s) {
             s.island_dock.layout.retain(|open| open == id);
         }
-        s.island_dock.collapsed = false;
         if !narrow(s) || id != USAGE {
             reveal(s, id);
         }
