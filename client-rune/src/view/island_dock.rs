@@ -5885,7 +5885,8 @@ mod tests {
             let mut s = State::default();
             crate::fixtures::shelf(&mut s);
             s.selected = None;
-            s.island_dock.layout.columns = vec![vec![open.into()]];
+            s.island_dock.layout.columns.clear();
+            show(&mut s, open);
             s.islands
                 .insert(0, json!({"id":"tides","name":"潮汐","version":"v1"}));
             s.island_dock.fresh = ["tides", "fixture-mail"].map(String::from).into();
