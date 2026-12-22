@@ -29,6 +29,7 @@ pub(super) use layout::{BOT, PANEL_FLOOR, PANEL_GAP, TAB_FLOOR};
 use layout::{MIN_HEIGHT, Space};
 pub(super) use resize::OWNER_WIDTH;
 pub(crate) use resize::PanelBox;
+pub(crate) const COLLAB: &str = "collaboration";
 pub(crate) const USAGE: &str = "usage";
 pub(super) const RAIL: f32 = 48.0;
 pub(super) const OWNER_HEIGHT: f32 = 52.0;
@@ -105,6 +106,26 @@ pub(crate) struct DockState {
 }
 
 impl DockState {
+    pub(crate) fn restore_order(&mut self, order: &Value) {
+        self.order = order
+            .as_list()
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|id| !id.is_empty() && id.len() <= 200)
+            .take(160)
+            .map(str::to_owned)
+            .collect();
+        // Older saved strips predate Collaborations. Preserve all explicit positions.
+        if !self.order.is_empty() && !self.order.iter().any(|id| id == COLLAB) {
+            let next = self
+                .order
+                .iter()
+                .position(|id| id == BOT)
+                .map_or(0, |i| i + 1);
+            self.order.insert(next, COLLAB.to_owned());
+        }
+    }
+
     pub(crate) fn restore_layouts(&mut self, saved: &Value) {
         self.collapsed = false;
         self.layouts_revision = self.layouts_revision.wrapping_add(1);
@@ -148,7 +169,7 @@ struct Bookmark<'a> {
 }
 
 pub(super) fn island<'a>(s: &'a State, id: &str) -> Option<&'a Value> {
-    if id.is_empty() || matches!(id, BOT | SPACE | USAGE) {
+    if id.is_empty() || matches!(id, BOT | COLLAB | SPACE | USAGE) {
         return None;
     }
     s.islands
@@ -157,15 +178,10 @@ pub(super) fn island<'a>(s: &'a State, id: &str) -> Option<&'a Value> {
         .or_else(|| s.replies.pin(id))
 }
 
-/// The Bot market is the personal account's; a team workbench has none.
-fn market(s: &State) -> bool {
-    s.team().is_none()
-}
-
 fn bookmark<'a>(s: &State, item: &'a Value) -> Option<Bookmark<'a>> {
     let id = item["id"].as_str()?;
     if id.is_empty()
-        || matches!(id, BOT | SPACE | USAGE)
+        || matches!(id, BOT | COLLAB | SPACE | USAGE)
         || !super::connector_widget::visible(s, item)
     {
         return None;
@@ -189,6 +205,7 @@ fn bookmark<'a>(s: &State, item: &'a Value) -> Option<Bookmark<'a>> {
 fn pane_bookmark<'a>(s: &'a State, id: &str) -> Option<Bookmark<'a>> {
     let (id, name, emoji) = match id {
         BOT => (BOT, "Bot".into(), "☉"),
+        COLLAB => (COLLAB, tr("协作列表"), ""),
         SPACE => (SPACE, tr("资料空间"), "▤"),
         USAGE => (USAGE, tr("用量"), ""),
         _ => return bookmark(s, island(s, id)?),
@@ -204,7 +221,7 @@ fn pane_bookmark<'a>(s: &'a State, id: &str) -> Option<Bookmark<'a>> {
 }
 
 fn items(s: &State) -> Vec<Bookmark<'_>> {
-    let mut rows: Vec<_> = [BOT, SPACE]
+    let mut rows: Vec<_> = [BOT, COLLAB, SPACE]
         .into_iter()
         .chain(
             (!narrow(s) && visible_pane(s, USAGE) && !super::sidebar::on_bar(s, USAGE))
@@ -255,7 +272,7 @@ pub(super) fn measure(s: &State, width: f32, height: f32, top: f32, narrow: bool
 }
 
 fn visible_pane(s: &State, id: &str) -> bool {
-    matches!(id, BOT | SPACE)
+    matches!(id, BOT | COLLAB | SPACE)
         || (id == USAGE && !cfg!(any(target_os = "android", target_os = "ios")))
         || island(s, id)
             .is_some_and(|item| dockable(item) && super::connector_widget::visible(s, item))
@@ -420,6 +437,8 @@ fn positioned<'a>(s: &State, columns: &[Vec<&'a str>]) -> Vec<Vec<Pane<'a>>> {
 fn widget_pane(s: &State, k: &Kit, id: &str, size: [f32; 2]) -> El {
     if id == USAGE {
         super::panels::usage::widget(s, k, size)
+    } else if id == COLLAB {
+        super::sidebar::rooms(s, k, narrow(s) && !detached(s, id), size[0])
     } else if id == SPACE {
         super::space::pane(s, k)
     } else if island(s, id).is_some_and(|item| item["kind"] == "mail") {
@@ -675,6 +694,9 @@ pub(super) fn open_new_widget(s: &mut State) {
 
 pub(super) fn minimize(s: &mut State, id: &str) {
     windows::remove(s, id);
+    if id == COLLAB {
+        s.collaboration_filter = None;
+    }
     if s.mail.current.as_deref() == Some(id) {
         s.mail.cancel_assistant();
     }
@@ -878,7 +900,7 @@ pub(super) fn show_bots(s: &mut State) {
     show(s, BOT)
 }
 
-/// The phone's widget tab: the owner's first widget, or the market while there is none.
+/// Prefer an existing widget on the phone. A new workbench starts with Collaborations.
 pub(super) fn show_widgets(s: &mut State) {
     if !on_bots_tab(s) {
         return;
@@ -886,7 +908,7 @@ pub(super) fn show_widgets(s: &mut State) {
     let widgets = items(s)
         .into_iter()
         .map(|item| item.id.to_owned())
-        .filter(|id| !matches!(id.as_str(), BOT | SPACE))
+        .filter(|id| !matches!(id.as_str(), BOT | COLLAB | SPACE))
         .collect::<Vec<_>>();
     for id in widgets {
         show(s, &id);
@@ -894,10 +916,10 @@ pub(super) fn show_widgets(s: &mut State) {
             return;
         }
     }
-    if market(s) {
+    if s.bots.is_empty() && s.team().is_none() {
         super::market::sheet::open(s, super::market::sheet::ASSISTANTS);
     } else {
-        show(s, SPACE);
+        show(s, COLLAB);
     }
 }
 
@@ -930,7 +952,10 @@ pub(crate) fn show(s: &mut State, id: &str) {
         return;
     }
     s.island_dock.collapsed = false;
-    if matches!(id, BOT | SPACE | USAGE) {
+    if matches!(id, BOT | COLLAB | SPACE | USAGE) {
+        if id == COLLAB && narrow(s) && s.selected.is_some() {
+            s.deselect_bot();
+        }
         reveal(s, id);
         return;
     }
@@ -973,12 +998,13 @@ pub(crate) fn sync(s: &mut State) {
     // them. Its place stays for that device; here it is simply not drawn.
     // Known limit: a pin whose device is gone keeps its place, at most 64 a device.
     s.island_dock.layout.retain(|id| {
-        matches!(id, BOT | SPACE | USAGE)
+        matches!(id, BOT | COLLAB | SPACE | USAGE)
             || (id.starts_with("reply-") && !islands().any(|item| item["id"] == id))
             || islands().any(|item| item["id"] == id && dockable(item))
     });
-    let exists =
-        |id: &str| matches!(id, BOT | SPACE | USAGE) || islands().any(|item| item["id"] == id);
+    let exists = |id: &str| {
+        matches!(id, BOT | COLLAB | SPACE | USAGE) || islands().any(|item| item["id"] == id)
+    };
     s.island_dock.visits.retain(|id, _| exists(id));
     s.island_dock.drag_rects.retain(|id, _| exists(id));
     if matches!(&s.island_dock.popup, Some(Popup::Bookmark { id, menu, .. }) if
@@ -1092,7 +1118,7 @@ fn manage(s: &mut State, id: &str) {
     if island(s, id).is_some()
         || glance::link(s, id).is_some()
         || id == USAGE
-        || (!narrow(s) && matches!(id, SPACE | BOT))
+        || (!narrow(s) && matches!(id, SPACE | BOT | COLLAB))
         || (id == SPACE && glance::has_folders(s))
     {
         close_popup(s);
@@ -1180,8 +1206,7 @@ pub(super) fn header_actions(
             s.menu_at = Some([at.x, at.y]);
         });
     }
-    let show_minimize = desktop || id != BOT || !narrow(s);
-    if has_menu || show_minimize || extra_chrome.is_some() {
+    if has_menu || extra_chrome.is_some() {
         let keep_chrome = narrow(s) || header_menu_open_for(s, id);
         let mut chrome = row()
             .key(format!("island-chrome-{id}"))
@@ -1203,26 +1228,27 @@ pub(super) fn header_actions(
                 move |s| open_header_menu(s, &target),
             ));
         }
-        if show_minimize {
-            let target = id.to_owned();
-            chrome = chrome.child(super::icon_key::icon_key_tx(
-                minimize_key,
-                tr("最小化"),
-                &icons::MINIMIZE2,
-                size,
-                k,
-                super::icon_key::Look::default().disabled(!desktop && s.mail.busy_for(id)),
-                move |s, tx| {
-                    if desktop {
-                        windows::shrink(s, tx);
-                    } else {
-                        before_minimize(s);
-                        minimize(s, &target);
-                    }
-                },
-            ));
-        }
         head = head.child(chrome);
+    }
+    // The narrow Bot tab is a full page. Every collapsible pane keeps its minimize key visible.
+    if desktop || id != BOT || !narrow(s) {
+        let target = id.to_owned();
+        head = head.child(super::icon_key::icon_key_tx(
+            minimize_key,
+            tr("最小化"),
+            &icons::MINIMIZE2,
+            size,
+            k,
+            super::icon_key::Look::default().disabled(!desktop && s.mail.busy_for(id)),
+            move |s, tx| {
+                if desktop {
+                    windows::shrink(s, tx);
+                } else {
+                    before_minimize(s);
+                    minimize(s, &target);
+                }
+            },
+        ));
     }
     drag_header(s, head, id)
 }
@@ -1244,7 +1270,7 @@ fn open_header_menu(s: &mut State, id: &str) {
         close_popup(s);
         return;
     }
-    if matches!(id, USAGE | SPACE | BOT) || island(s, id).is_some() || detached(s, id) {
+    if matches!(id, USAGE | SPACE | BOT | COLLAB) || island(s, id).is_some() || detached(s, id) {
         close_popup(s);
         s.error = None;
         s.island_dock.popup = Some(Popup::Bookmark {
@@ -1344,22 +1370,24 @@ pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
                 }),
         )
     };
-    if from_header && matches!(id.as_str(), BOT | SPACE | USAGE) {
+    if from_header && matches!(id.as_str(), BOT | COLLAB | SPACE | USAGE) {
         return Some(window);
     }
-    if id == BOT {
+    if matches!(id.as_str(), BOT | COLLAB) {
         let mut list = super::menu::Menu::new(256.0);
         if sort_to(s, id, -1).is_some() {
-            list = list.item("island-earlier", tr("向前移动"), |s| {
+            let target = id.clone();
+            list = list.item("island-earlier", tr("向前移动"), move |s| {
                 super::panels::close(s);
-                move_bookmark(s, BOT, -1);
+                move_bookmark(s, &target, -1);
                 close_popup(s);
             });
         }
         if sort_to(s, id, 1).is_some() {
-            list = list.item("island-later", tr("向后移动"), |s| {
+            let target = id.clone();
+            list = list.item("island-later", tr("向后移动"), move |s| {
                 super::panels::close(s);
-                move_bookmark(s, BOT, 1);
+                move_bookmark(s, &target, 1);
                 close_popup(s);
             });
         }
@@ -1581,6 +1609,9 @@ fn bookmark_mark(_s: &State, k: &Kit, item: &Bookmark<'_>, size: f32) -> El {
                 .group_color(k.c.text_accent)
         }
         USAGE => super::panels::usage::widget_mark(_s, k, size),
+        COLLAB => rune::icon(&icons::USERS, size)
+            .color(k.c.text_base)
+            .group_color(k.c.text_accent),
         BOT => rune::icon(&super::panels::icons::BOT, size)
             .color(k.c.text_base)
             .group_color(k.c.text_accent),
@@ -1615,7 +1646,7 @@ fn bookmark_initials<'a>(items: &[Bookmark<'a>]) -> HashMap<&'a str, String> {
     let mut groups = Vec::with_capacity(items.len());
     for item in items
         .iter()
-        .filter(|row| !matches!(row.id, BOT | SPACE | USAGE))
+        .filter(|row| !matches!(row.id, BOT | COLLAB | SPACE | USAGE))
     {
         let icon = match item.emoji {
             "" if item.mail => "mail",
@@ -2043,7 +2074,7 @@ pub(super) fn bookmark_button(s: &State, k: &Kit, key: El, id: &str) -> El {
     if id != BOT {
         key = preview_gestures(key, id, glance::hold);
     }
-    if matches!(id, BOT | SPACE | USAGE) {
+    if matches!(id, BOT | COLLAB | SPACE | USAGE) {
         let target = id.to_owned();
         key = key.on_secondary_press(move |s: &mut State, at, _| open_menu(s, &target, Some(at)));
     }
@@ -2125,6 +2156,8 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
     let shown = columns(s);
     let tucked = !narrow && !shown.is_empty();
     let visible = shelf_bookmarks(s, narrow, &shown);
+    // Keep neighbouring widgets reachable when the phone strip is crowded.
+    let compact_names = narrow && (visible.len() > 4 || window_width(s) < 360.);
     let mut initials = if narrow {
         HashMap::new()
     } else {
@@ -2200,11 +2233,11 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
             } else {
                 (window_width(s) * 0.17).clamp(44.0, 10.0 * style.size)
             };
+            let icon_only = compact_names && matches!(item.id, COLLAB | SPACE);
             let button = row()
                 .key(key_name)
                 .role("button")
                 .focusable(true)
-                .help(item.name.clone())
                 .h(32.0)
                 .px(6.0)
                 .gap(4.0)
@@ -2215,15 +2248,20 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
                 .hover(crate::theme::hover_fill(k))
                 .press(k.c.pressed)
                 .child(returning(s, &id, bookmark_mark(s, k, item, 16.0), away))
-                .child(
+                .children((!icon_only).then(|| {
                     text(item.name.clone())
                         .font(style)
                         .w(width)
                         .truncate()
-                        .color(k.c.text_base),
-                )
+                        .color(k.c.text_base)
+                }))
                 .children(team)
                 .children(badge);
+            let button = if !open && (icon_only || width < natural) {
+                button.help(item.name.clone())
+            } else {
+                button
+            };
             crate::theme::focus_ring(k, button, crate::theme::radius::MD)
         } else {
             let scope = team.or_else(|| {
@@ -2562,6 +2600,10 @@ fn mail_badge(k: &Kit, id: &str, rail: bool, unread: usize) -> Option<El> {
 fn shelf_badge(s: &State, id: &str, k: &Kit, island_mode: bool) -> Option<El> {
     if id == BOT {
         return super::sidebar::news_marks(s, k, island_mode);
+    }
+    if id == COLLAB {
+        return super::sidebar::collaboration_dot(s, k)
+            .map(|dot| dot.key("island-badge-collaboration"));
     }
     let kind = island(s, id).and_then(|item| item["kind"].as_str())?;
     match kind {
@@ -3936,6 +3978,19 @@ mod tests {
     }
 
     #[test]
+    fn legacy_bookmark_order_places_collaborations_next_to_bots_once() {
+        let mut dock = DockState::default();
+        dock.restore_order(&json!(["mail", BOT, SPACE, "calendar"]));
+        assert_eq!(dock.order, ["mail", BOT, COLLAB, SPACE, "calendar"]);
+        dock.restore_order(&json!([SPACE, "mail"]));
+        assert_eq!(dock.order, [COLLAB, SPACE, "mail"]);
+        dock.restore_order(&json!([BOT, SPACE, COLLAB]));
+        assert_eq!(dock.order, [BOT, SPACE, COLLAB]);
+        dock.restore_order(&json!([]));
+        assert!(dock.order.is_empty());
+    }
+
+    #[test]
     fn order_retains_pinned_partition_and_builtin_keys() {
         let mut s = workbench();
         let order = |s: &State| {
@@ -3944,10 +3999,10 @@ mod tests {
                 .map(|item| item.id.to_owned())
                 .collect::<Vec<_>>()
         };
-        assert_eq!(order(&s), ["pinned", BOT, SPACE, "one", "two"]);
+        assert_eq!(order(&s), ["pinned", BOT, COLLAB, SPACE, "one", "two"]);
         move_bookmark(&mut s, "two", -1);
         move_bookmark(&mut s, "pinned", 3);
-        assert_eq!(order(&s), ["pinned", BOT, SPACE, "two", "one"]);
+        assert_eq!(order(&s), ["pinned", BOT, COLLAB, SPACE, "two", "one"]);
         manage(&mut s, SPACE);
         assert!(s.island_dock.popup.is_some());
         close_popup(&mut s);
@@ -3983,7 +4038,7 @@ mod tests {
             s.island_dock
                 .order
                 .iter()
-                .filter(|id| !matches!(id.as_str(), BOT | SPACE))
+                .filter(|id| !matches!(id.as_str(), BOT | COLLAB | SPACE))
                 .cloned()
                 .collect::<Vec<_>>()
         };
@@ -4032,7 +4087,8 @@ mod tests {
 
         measure(&s, 390., 720., 0., true);
         s.selected = Some("chat".into());
-        assert!(sort_to(&s, SPACE, -1).is_none());
+        assert!(sort_to(&s, COLLAB, -1).is_none());
+        assert_eq!(sort_to(&s, SPACE, -1), Some((COLLAB.into(), false)));
         assert_eq!(sort_to(&s, SPACE, 1), Some(("one".into(), true)));
     }
 

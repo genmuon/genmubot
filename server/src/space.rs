@@ -302,14 +302,21 @@ pub enum Place {
 /// The Bots with a folder Genmubot made, in the order they were made. A special Bot keeps its
 /// own to itself.
 pub fn bots(c: &Connection) -> Result<Vec<(String, String)>, ApiError> {
+    visible_bots(c, None)
+}
+
+pub(crate) fn visible_bots(
+    c: &Connection,
+    only: Option<&str>,
+) -> Result<Vec<(String, String)>, ApiError> {
     let mut query = c.prepare(
         "SELECT b.id,b.name FROM bots b JOIN managed_bot_workspaces w ON w.bot_id=b.id
          LEFT JOIN bot_metadata m ON m.bot_id=b.id
-         WHERE m.deleted_at IS NULL
+         WHERE m.deleted_at IS NULL AND (?1 IS NULL OR b.id=?1)
          ORDER BY b.created_at,b.id",
     )?;
     let all = query
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .query_map([only], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<Vec<(String, String)>>>()?;
     let mut shown = Vec::new();
     for (id, name) in all {

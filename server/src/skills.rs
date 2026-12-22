@@ -585,29 +585,35 @@ struct ListSkillsDb {
     shared_skills: Vec<Value>,
 }
 
-fn list_skills_db(a: &App, headers: Option<&HeaderMap>) -> Result<ListSkillsDb, ApiError> {
+fn list_skills_db(
+    a: &App,
+    headers: Option<&HeaderMap>,
+    only: Option<&str>,
+) -> Result<ListSkillsDb, ApiError> {
     let c = a.read_db();
     let mut bot_dirs = Vec::new();
     let shared_mode = a.hooks.policy().shared(a);
-    for (bot, bot_name) in crate::space::bots(&c)? {
+    for (bot, bot_name) in crate::space::visible_bots(&c, only)? {
         if shared_mode && headers.is_some_and(|h| !a.hooks.policy().central_bot_allowed(h, &bot)) {
-            continue;
-        }
-        if check_bot_visible(&c, &bot).is_err() {
             continue;
         }
         let skills_dir = crate::memory::file(&c, &bot, "skills").ok();
         bot_dirs.push((bot, bot_name, skills_dir));
     }
-    let mut stmt = c.prepare("SELECT bot_id, skill FROM bot_disabled_skills")?;
+    let mut stmt =
+        c.prepare("SELECT bot_id, skill FROM bot_disabled_skills WHERE ?1 IS NULL OR bot_id=?1")?;
     let disabled = stmt
-        .query_map([], |r| {
+        .query_map([only], |r| {
             let bot_id: String = r.get(0)?;
             let skill: String = r.get(1)?;
             Ok((bot_id, skill.to_ascii_lowercase()))
         })?
         .collect::<rusqlite::Result<HashSet<_>>>()?;
-    let shared_skills = query_shared_skills(&c)?;
+    let shared_skills = if only.is_some() {
+        Vec::new()
+    } else {
+        query_shared_skills(&c)?
+    };
     Ok(ListSkillsDb {
         bot_dirs,
         disabled,
@@ -670,8 +676,17 @@ fn list_skills_fs(data: ListSkillsDb) -> Value {
     })
 }
 
-async fn list(State(a): State<App>, headers: HeaderMap) -> ApiResult {
-    let data = list_skills_db(&a, Some(&headers))?;
+#[derive(Default, serde::Deserialize)]
+struct SkillScope {
+    bot: Option<String>,
+}
+
+async fn list(
+    State(a): State<App>,
+    headers: HeaderMap,
+    Query(scope): Query<SkillScope>,
+) -> ApiResult {
+    let data = list_skills_db(&a, Some(&headers), scope.bot.as_deref())?;
     let body = tokio::task::spawn_blocking(move || list_skills_fs(data))
         .await
         .map_err(|_| bad("没能读取技能列表"))?;
@@ -680,7 +695,7 @@ async fn list(State(a): State<App>, headers: HeaderMap) -> ApiResult {
 
 #[cfg(all(test, target_os = "linux"))]
 fn list_skills(a: &App, headers: Option<&HeaderMap>) -> ApiResult {
-    Ok(Json(list_skills_fs(list_skills_db(a, headers)?)))
+    Ok(Json(list_skills_fs(list_skills_db(a, headers, None)?)))
 }
 
 /// The Bot's skills folder, unless it was swapped for a link to anywhere.
@@ -1335,6 +1350,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scoped_skills_only_scan_the_requested_visible_workspace() {
+        let (a, dir) = crate::tests::with_bot();
+        {
+            let c = a.db.lock().unwrap();
+            c.execute(
+                "INSERT INTO managed_bot_workspaces(bot_id,project) VALUES('b',?1)",
+                [dir.path().to_str().unwrap()],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO shared_skills(name,content) VALUES('global','shared')",
+                [],
+            )
+            .unwrap();
+        }
+        for bot in ["b", "missing", ""] {
+            let rows = list_skills_db(&a, Some(&HeaderMap::new()), Some(bot)).unwrap();
+            assert_eq!(rows.bot_dirs.len(), usize::from(bot == "b"));
+            assert!(rows.shared_skills.is_empty());
+        }
+        assert_eq!(
+            list_skills_db(&a, None, None).unwrap().shared_skills.len(),
+            1
+        );
+    }
+
+    #[tokio::test]
     async fn every_bots_skills_are_listed_with_where_they_open() {
         let (a, dir) = crate::tests::with_bot();
         let bot = {
@@ -1351,7 +1393,9 @@ mod tests {
             std::fs::write(dir.join("notes.txt"), "not a skill").unwrap();
             bot
         };
-        let Json(listed) = list(State(a), HeaderMap::new()).await.unwrap();
+        let Json(listed) = list(State(a), HeaderMap::new(), Query(SkillScope::default()))
+            .await
+            .unwrap();
         let skills = listed["skills"].as_array().unwrap();
         assert_eq!(skills.len(), 1, "{listed}");
         assert_eq!(skills[0]["name"], "周报");
@@ -1493,7 +1537,13 @@ mod tests {
         .unwrap();
         assert_eq!(toggled, json!({ "ok": true, "enabled": false }));
 
-        let Json(listed) = list(State(a.clone()), HeaderMap::new()).await.unwrap();
+        let Json(listed) = list(
+            State(a.clone()),
+            HeaderMap::new(),
+            Query(SkillScope::default()),
+        )
+        .await
+        .unwrap();
         assert_eq!(listed["skills"][0]["stem"], "weekly");
         assert_eq!(listed["skills"][0]["enabled"], false);
 
@@ -1510,7 +1560,13 @@ mod tests {
         assert_eq!(promoted["enabled"], true);
 
         // Shared skill also appears in GET /api/skills and GET /api/bots/{id}/skills
-        let Json(listed2) = list(State(a.clone()), HeaderMap::new()).await.unwrap();
+        let Json(listed2) = list(
+            State(a.clone()),
+            HeaderMap::new(),
+            Query(SkillScope::default()),
+        )
+        .await
+        .unwrap();
         assert_eq!(listed2["shared_skills"].as_array().unwrap().len(), 1);
 
         let _ = create_shared(
@@ -1658,7 +1714,9 @@ mod tests {
             std::fs::write(skills_dir.join("page.md"), title).unwrap();
         }
 
-        let Json(listed) = list(State(a), HeaderMap::new()).await.unwrap();
+        let Json(listed) = list(State(a), HeaderMap::new(), Query(SkillScope::default()))
+            .await
+            .unwrap();
         let skills = listed["skills"].as_array().unwrap();
         assert_eq!(skills.len(), 1, "{listed}");
         assert_eq!(skills[0]["bot"], "b");
@@ -1730,7 +1788,13 @@ mod tests {
             let prompt = shared_prompt_text_for_bot(&c, "b").unwrap();
             assert!(!prompt.contains("## Weekly"), "{prompt}");
         }
-        let Json(listed) = list(State(a.clone()), HeaderMap::new()).await.unwrap();
+        let Json(listed) = list(
+            State(a.clone()),
+            HeaderMap::new(),
+            Query(SkillScope::default()),
+        )
+        .await
+        .unwrap();
         assert_eq!(listed["skills"][0]["stem"], "Weekly");
         assert_eq!(listed["skills"][0]["enabled"], false);
 

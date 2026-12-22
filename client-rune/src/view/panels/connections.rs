@@ -1,6 +1,6 @@
 //! The owner’s connection catalog and transient authorization state.
 use super::*;
-use crate::view::{button, button_off, connector_widget, ghost, icons as glyphs};
+use crate::view::{bot_details, button, button_off, connector_widget, ghost, icons as glyphs};
 use genmubot_client_core::{Api, i18n::t_server};
 use rune::Tx;
 use rune_kit::ButtonVariant;
@@ -117,6 +117,8 @@ struct Authorization {
 
 #[derive(Default)]
 pub(crate) struct ConnectionState {
+    // A Bot's settings can be open over a different chat. Never infer the target from selection.
+    source_bot: Option<(Option<u32>, String)>,
     category: Option<String>,
     selected: Option<String>,
     /// The form for a server of the owner's own is open in place of the list.
@@ -169,6 +171,7 @@ fn team_tab(s: &State) -> bool {
 }
 
 fn show_team(s: &mut State, team: bool) {
+    s.connections.source_bot = None;
     select(s, None);
     s.connections.team = team;
     s.connections.category = None;
@@ -185,11 +188,19 @@ pub(in crate::view) fn can_reconnect(s: &State, team: bool) -> bool {
 }
 
 pub(in crate::view) fn reconnect(s: &mut State, team: bool, id: Option<&str>) {
+    open_catalog(s, team, id, None);
+}
+
+fn open_catalog(s: &mut State, team: bool, id: Option<&str>, bot: Option<&str>) {
     if !s.ready || s.busy || !can_reconnect(s, team) {
         return;
     }
     crate::view::market::sheet::open(s, crate::view::market::sheet::APPS);
     show_team(s, team);
+    if let Some(bot) = bot {
+        s.connections.source_bot = Some((s.backend_session, bot.to_owned()));
+        s.edits.remove(SEARCH);
+    }
     if let Some(id) = id {
         select(s, Some(id.to_owned()));
     }
@@ -226,6 +237,36 @@ pub(crate) fn add_widget(s: &mut State) {
     }
 }
 
+pub(in crate::view) fn editable_bot<'a>(s: &'a State, id: &str, team: bool) -> Option<&'a Value> {
+    s.bots.iter().find(|bot| {
+        bot["id"] == id
+            && bot["team"].is_object() == team
+            && bot_details::has_side_settings(bot)
+            && bot["special"].is_null()
+            && bot["provider"] != "room"
+    })
+}
+
+pub(in crate::view) fn open_for_bot(s: &mut State, bot: &str, team: bool, id: Option<&str>) {
+    if s.bot_details.bot.as_deref() == Some(bot) && editable_bot(s, bot, team).is_some() {
+        open_catalog(s, team, id, Some(bot));
+    }
+}
+
+fn source_bot(s: &State) -> Option<&Value> {
+    let (session, bot) = s.connections.source_bot.as_ref()?;
+    if *session != s.backend_session || (s.connections.team && !team_tab(s)) {
+        return None;
+    }
+    editable_bot(s, bot, s.connections.team)
+}
+
+fn refresh_bot_catalog(s: &mut State) {
+    if let Some(path) = source_bot(s).and_then(crate::model::team_connectors_for) {
+        s.dispatch(Action::ReadPanel(path));
+    }
+}
+
 fn refresh_catalog(s: &mut State) {
     s.dispatch(if s.connections.team {
         Action::ReadPanel(TEAM.into())
@@ -242,6 +283,7 @@ fn item(s: &State) -> Option<&Value> {
 fn active(s: &State) -> bool {
     crate::view::stage::shows(s, crate::view::stage::MARKET)
         && s.stage.market == crate::view::market::sheet::APPS
+        && (s.connections.source_bot.is_none() || source_bot(s).is_some())
 }
 
 pub(super) fn put_away_questions(s: &mut State) -> bool {
@@ -402,20 +444,14 @@ fn typed(s: &State) -> bool {
         .any(|edit| !edit.text.trim().is_empty())
 }
 
-fn request(s: &mut State, kind: Kind) {
+fn can_request(s: &State, item: &Value, kind: Kind) -> bool {
     if !available(s) {
-        return;
+        return false;
     }
-    let (Some(session), Some(item)) = (s.backend_session, item(s)) else {
-        return;
-    };
-    let Some(id) = item["id"].as_str().filter(|id| allowed_id(id)) else {
-        return;
-    };
     // An app the company has not opened can still be disconnected, never connected: Enter in a
     // field reaches here without the disabled button.
     let open = item["policy"] != "closed";
-    let allowed = match kind {
+    match kind {
         // Authorization returns through the client's loopback callback, which a phone lacks.
         Kind::Connect => open && !PHONE && !keyed(s, item) && !typed(s) && !is_stdio(item),
         Kind::Save => open && typed(s),
@@ -426,10 +462,16 @@ fn request(s: &mut State, kind: Kind) {
             s.connections.confirm && (item["status"] != "disconnected" || own(item))
         }
         Kind::Wait | Kind::Add | Kind::Import => false,
-    };
-    if !allowed {
-        return;
     }
+}
+
+fn request(s: &mut State, kind: Kind) {
+    let Some(item) = item(s).filter(|item| can_request(s, item, kind)) else {
+        return;
+    };
+    let Some(id) = item["id"].as_str().filter(|id| allowed_id(id)) else {
+        return;
+    };
     let credentials: Map<String, Value> = if kind == Kind::Save {
         credential_fields(item)
             .iter()
@@ -464,7 +506,13 @@ fn request(s: &mut State, kind: Kind) {
             return;
         }
     }
-    let id = id.to_owned();
+    submit(s, id.to_owned(), kind, credentials);
+}
+
+fn submit(s: &mut State, id: String, kind: Kind, credentials: Map<String, Value>) {
+    let Some(session) = s.backend_session else {
+        return;
+    };
     let state = &mut s.connections;
     state.serial = state.serial.wrapping_add(1);
     let scope = Scope {
@@ -629,9 +677,6 @@ fn add(s: &mut State) {
     if !available(s) || !s.connections.adding || !may_add(s) {
         return;
     }
-    let Some(session) = s.backend_session else {
-        return;
-    };
     let mode = if s.connections.team || (PHONE && s.connections.add_mode == AddMode::Stdio) {
         AddMode::Https
     } else {
@@ -696,23 +741,7 @@ fn add(s: &mut State) {
             ("import", Kind::Import, credentials)
         }
     };
-    let state = &mut s.connections;
-    state.serial = state.serial.wrapping_add(1);
-    let scope = Scope {
-        session,
-        id: id.into(),
-        serial: state.serial,
-        kind,
-        team: state.team,
-    };
-    state.pending = Some(scope.clone());
-    state.error = None;
-    state.notice = None;
-    s.dispatch(Action::Connector(Request {
-        scope,
-        credentials,
-        wait_state: None,
-    }));
+    submit(s, id.to_owned(), kind, credentials);
 }
 
 fn https(raw: &str) -> Option<Url> {
@@ -1032,9 +1061,10 @@ pub(crate) fn finish(
         && matches!(&reply, Ok(Answer::Connector(_) | Answer::Removed))
     {
         refresh_catalog(s);
+        refresh_bot_catalog(s);
     }
+    let shown = active(s) && s.connections.team == scope.team && s.connections.adding;
     if scope.kind == Kind::Import {
-        let shown = active(s) && s.connections.adding;
         match reply {
             Ok(Answer::Imported { added, skipped }) => {
                 let first_id = added
@@ -1099,7 +1129,6 @@ pub(crate) fn finish(
     }
     if scope.kind == Kind::Add {
         // The server has it either way; only the form's own answer waits on the form being open.
-        let shown = active(s) && s.connections.adding;
         match reply {
             Ok(Answer::Connector(connector)) => {
                 let id = connector["id"].as_str().map(str::to_owned);
@@ -1155,7 +1184,11 @@ pub(crate) fn finish(
             if scope.kind == Kind::Save {
                 state.disclosure = false;
             }
-            if scope.id == "github" && connector["status"] == "connected" && !s.developer {
+            if scope.id == "github"
+                && connector["status"] == "connected"
+                && !s.developer
+                && state.source_bot.is_none()
+            {
                 state.invite = true;
             }
             if let Some(entry) = rows(s, scope.team)
@@ -1218,7 +1251,9 @@ pub(crate) fn poll(s: &mut State, now: Instant, tx: &mut Tx) -> bool {
         }
     }
     if !active(s) {
-        let changed = s.connections.selected.is_some();
+        let changed = s.connections.selected.is_some()
+            || s.connections.adding
+            || s.connections.source_bot.is_some();
         if changed {
             reset(s);
         }
@@ -1248,6 +1283,7 @@ pub(crate) fn poll(s: &mut State, now: Instant, tx: &mut Tx) -> bool {
     }
     if auth.state.is_none() && item(s).is_some_and(|item| proof(item) != auth.baseline) {
         cancel_wait(s);
+        refresh_bot_catalog(s);
         return true;
     }
     if now >= auth.deadline {
@@ -1932,7 +1968,7 @@ fn credential_form(s: &State, k: &Kit, item: &Value, phone: bool) -> El {
     } else {
         "保存并验证"
     };
-    let disabled = !available(s) || item["policy"] == "closed" || !typed(s);
+    let disabled = !can_request(s, item, Kind::Save);
     rows.push(
         crate::theme::Button::new(tr(label))
             .variant(ButtonVariant::Submit)
@@ -1953,6 +1989,47 @@ fn browser_link(k: &Kit, key: &str, label: String, url: Url) -> El {
     })
     .role("link")
     .self_start()
+}
+
+fn bot_permission(s: &State, k: &Kit, connector: &Value) -> Option<El> {
+    let bot = source_bot(s)?;
+    let target = bot["id"].as_str()?.to_owned();
+    let team = s.connections.team;
+    let id = connector["id"].as_str()?.to_owned();
+    let active = bot_details::connector_grant(s, bot, &id)?;
+    let label = t(
+        "允许 {0} 使用此应用",
+        &[bot["name"].as_str().unwrap_or(&target)],
+    );
+    Some(
+        settings_line()
+            .gap(8.0)
+            .child(copy(label.clone(), k).wrap_anywhere().grow(1.0).min_w(0.0))
+            .child(
+                crate::theme::Toggle::new(active)
+                    .hide_label()
+                    .label(label)
+                    .disabled(
+                        !available(s)
+                            || bot_details::operations_locked(s)
+                            || s.computer_move_pending(&target),
+                    )
+                    .on_toggle(move |s: &mut State| {
+                        if available(s)
+                            && source_bot(s).is_some_and(|bot| bot["id"] == target)
+                            && item(s).is_some_and(|app| {
+                                app["id"] == id
+                                    && app["status"] == "connected"
+                                    && app["policy"] != "closed"
+                            })
+                        {
+                            bot_details::change_connector(s, &target, team, &id, active);
+                        }
+                    })
+                    .build(k)
+                    .key("connection-bot-grant"),
+            ),
+    )
 }
 
 fn detail(s: &State, k: &Kit, item: &Value) -> El {
@@ -1983,12 +2060,7 @@ fn detail(s: &State, k: &Kit, item: &Value) -> El {
     };
     let primary = crate::theme::Button::new(tr(label))
         .variant(ButtonVariant::Submit)
-        .disabled(
-            !available(s)
-                || item["policy"] == "closed"
-                || (operation == Kind::Save && !typed)
-                || (operation == Kind::Connect && PHONE),
-        )
+        .disabled(!can_request(s, item, operation))
         .on_press(move |s| request(s, operation))
         .build(k)
         .key("connection-primary");
@@ -2036,6 +2108,12 @@ fn detail(s: &State, k: &Kit, item: &Value) -> El {
             .children((!settled && !saved_below).then_some(primary))
             .children((!disconnected || own(item)).then(|| leave(s, k, own(item)))),
     ];
+    if connected
+        && item["policy"] != "closed"
+        && let Some(grant) = bot_permission(s, k, item)
+    {
+        facts.push(grant);
+    }
     if state.pending.is_some() || state.authorization.is_some() {
         let message = tr(if state.authorization.is_some() {
             "等待授权"
@@ -2123,9 +2201,13 @@ fn detail(s: &State, k: &Kit, item: &Value) -> El {
         }
     }
     if item["cli_missing"] == true && item["policy"] != "closed" {
-        let install = button_off("connection-install", tr("安装"), k, !available(s), |s| {
-            request(s, Kind::Install)
-        });
+        let install = button_off(
+            "connection-install",
+            tr("安装"),
+            k,
+            !can_request(s, item, Kind::Install),
+            |s| request(s, Kind::Install),
+        );
         facts.push(settings_row("1Password CLI", install, k));
     }
     let mut body = col()
@@ -2280,7 +2362,7 @@ fn detail(s: &State, k: &Kit, item: &Value) -> El {
                     "connection-verify",
                     tr("重新验证"),
                     k,
-                    !available(s),
+                    !can_request(s, item, Kind::Verify),
                     |s| request(s, Kind::Verify),
                 )
                 .self_start(),
@@ -2592,7 +2674,7 @@ fn confirm(s: &State, k: &Kit, item: &Value) -> El {
             "connection-disconnect-cancel",
             "connection-disconnect-confirm",
         ),
-        (true, working, !available(s)),
+        (true, working, !can_request(s, item, Kind::Disconnect)),
     )
     .card(
         s,

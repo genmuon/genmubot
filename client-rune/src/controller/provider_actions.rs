@@ -79,35 +79,19 @@ fn plan(id: &str, operation: &str, body: Value) -> Result<Request, String> {
             if body["key"].as_str().is_none_or(|key| key.trim().is_empty()) {
                 return Err("API Key 无效".into());
             }
-            return Ok(Request {
-                method: Method::Post,
-                path: format!("{path}/login/key"),
-                body,
-                seconds: 60,
-            });
+            (Method::Post, format!("{path}/login/key"), body)
         }
-        "install" | "login" => (
+        "install" | "login" | "logout" | "uninstall" | "default" => (
             Method::Post,
             format!("{path}/{operation}"),
             object(body, &[])?,
         ),
-        "logout" | "uninstall" => {
-            return Ok(Request {
-                method: Method::Post,
-                path: format!("{path}/{operation}"),
-                body: object(body, &[])?,
-                // Uninstall may sign out, run `npm uninstall` (60 s) and remove files (30 s each)
-                // on the server, about 135 s at worst.
-                seconds: if operation == "uninstall" { 150 } else { 60 },
-            });
-        }
         "cancel" => (Method::Delete, format!("{path}/job"), object(body, &[])?),
-        "default" => (Method::Post, format!("{path}/default"), object(body, &[])?),
         "code" => {
             let body = object(body, &["code", "job"])?;
             checked_id(body["job"].as_str().ok_or("这次登录已经结束。")?)?;
-            let code = body["code"].as_str().ok_or("请填写授权码。")?.trim();
-            if code.is_empty() || code.len() > 2048 || code.chars().any(char::is_control) {
+            let code = body["code"].as_str().ok_or("请填写授权码。")?;
+            if !crate::model::valid_cli_code(code) {
                 return Err("授权码格式无效。".into());
             }
             (Method::Post, format!("{path}/login/code"), body)
@@ -143,7 +127,12 @@ fn plan(id: &str, operation: &str, body: Value) -> Result<Request, String> {
         method,
         path,
         body,
-        seconds: 15,
+        seconds: match operation {
+            // Uninstall can include npm (60 s) and several file removals (30 s each).
+            "uninstall" => 150,
+            "login-key" | "logout" => 60,
+            _ => 15,
+        },
     })
 }
 
