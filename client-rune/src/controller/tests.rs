@@ -1930,6 +1930,104 @@ fn connector_widget_search_is_cleared_only_when_owner_or_primary_changes() {
 }
 
 #[test]
+fn an_app_connected_from_new_widget_brings_its_widget_once() {
+    let click = |rt: &mut rune::Runtime<State>, key: &str| {
+        settle(rt);
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        settle(rt);
+    };
+    let snapshot = |bot: &str, connected: &[&str], widgets: &[&str]| {
+        let connectors = ["calendar", "notion"].map(|id| {
+            let status = if connected.contains(&id) {
+                "connected"
+            } else {
+                "disconnected"
+            };
+            json!({"id":id,"name":id,"auth":"mcp","status":status,"fields":[]})
+        });
+        let widgets = widgets
+            .iter()
+            .map(|kind| json!({"id":format!("{kind}-widget"),"kind":kind,"name":kind}))
+            .chain([json!({"id":"note","name":"Note","version":"v1"})]);
+        snap_ev(
+            json!({"connectors":connectors}),
+            vec![json!({"id":"alpha","name":bot,"main":true})],
+            widgets.collect(),
+        )
+    };
+    for size in [(1180.0, 800.0), (390.0, 844.0)] {
+        let (mut state, receive, events) = connected();
+        state.selected = None;
+        let changes = || {
+            receive
+                .try_iter()
+                .filter_map(|command| match command {
+                    Command::Mutation {
+                        operation, action, ..
+                    } => Some((operation, action)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let saved = |operation| {
+            let reply = Ok(());
+            events.send(Event::Finished { operation, reply }).unwrap();
+        };
+        let mut rt = runtime(state, size);
+        events.send(restored_preferences(0, json!({}))).unwrap();
+        events.send(snapshot("Main", &[], &[])).unwrap();
+        rt_poll(&mut rt);
+        if size.0 < 760.0 {
+            click(&mut rt, "tab-widgets");
+        }
+
+        let mut had = Vec::new();
+        for kind in ["calendar", "notion"] {
+            click(&mut rt, "island-add");
+            click(&mut rt, &format!("island-connect-{kind}"));
+            // A Bot at work changes the lists while the owner signs in with the browser.
+            events.send(snapshot("Busy", &had, &had)).unwrap();
+            rt_poll(&mut rt);
+            settle(&mut rt);
+            assert!(rt.find("connection-primary").is_some(), "{kind} {size:?}");
+            assert!(changes().is_empty());
+
+            // The app is connected just as another change goes out, so its widget waits.
+            let connected = [&had[..], &[kind]].concat();
+            rt.update(|s, _| s.dispatch(Action::ClearIsland("note".into())));
+            events.send(snapshot("Main", &connected, &had)).unwrap();
+            rt_poll(&mut rt);
+            let sent = changes();
+            let [(other, Action::ClearIsland(_))] = &sent[..] else {
+                panic!("{kind} {size:?}: {} changes", sent.len());
+            };
+            rt_poll(&mut rt);
+            assert!(changes().is_empty());
+            saved(*other);
+            rt_poll(&mut rt);
+            rt_poll(&mut rt);
+            let sent = changes();
+            let [(added, Action::CreateConnectorIsland(new))] = &sent[..] else {
+                panic!("{kind} {size:?}: {} changes", sent.len());
+            };
+            assert_eq!(new, kind);
+
+            had = connected;
+            saved(*added);
+            events.send(snapshot("Main", &had, &had)).unwrap();
+            rt_poll(&mut rt);
+            rt_poll(&mut rt);
+            settle(&mut rt);
+            let pane = format!("island-pane-{kind}-widget");
+            assert!(rt.find(&pane).is_some(), "{kind} {size:?}");
+            assert!(changes().is_empty());
+        }
+    }
+}
+
+#[test]
 fn connector_widget_reply_from_previous_session_cannot_consume_current_read() {
     let path = "/connector-widgets/notion?q=shared+query";
     for old_reply in [

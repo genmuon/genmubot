@@ -914,7 +914,7 @@ pub(crate) fn show(s: &mut State, id: &str) {
     }
     s.island_dock.flyout = None;
     close_popup(s);
-    if !narrow(s) && s.stage.open.is_some() && !s.popouts.has_stage() && columns(s).is_empty() {
+    if s.stage.open.is_some() && !s.popouts.has_stage() && (narrow(s) || columns(s).is_empty()) {
         super::stage::close(s);
     }
     if let Some(window) = s
@@ -2957,8 +2957,7 @@ fn add_dialog(s: &State, k: &Kit, width: f32, height: f32) -> El {
                 .on_press(move |s: &mut State| {
                     if s.ready && !s.busy {
                         close_popup(s);
-                        super::market::sheet::open(s, super::market::sheet::APPS);
-                        super::panels::connections::select(s, Some(app.to_owned()));
+                        super::panels::connections::connect_widget(s, kind);
                     }
                 }),
             );

@@ -1,6 +1,6 @@
 //! The owner’s connection catalog and transient authorization state.
 use super::*;
-use crate::view::{button, button_off, ghost, icons as glyphs};
+use crate::view::{button, button_off, connector_widget, ghost, icons as glyphs};
 use genmubot_client_core::{Api, i18n::t_server};
 use rune::Tx;
 use rune_kit::ButtonVariant;
@@ -134,6 +134,8 @@ pub(crate) struct ConnectionState {
     /// The newest repository read; an older one that lands later is dropped.
     repositories: u64,
     team: bool,
+    /// The kind of widget the app is being connected for; see [`connect_widget`].
+    widget: Option<&'static str>,
 }
 
 fn team_loading(s: &State) -> bool {
@@ -193,6 +195,34 @@ pub(in crate::view) fn reconnect(s: &mut State, team: bool, id: Option<&str>) {
     }
 }
 
+/// Opens the page of an app that "New widget" needs connected first. Its widget follows.
+pub(in crate::view) fn connect_widget(s: &mut State, kind: &'static str) {
+    crate::view::market::sheet::open(s, crate::view::market::sheet::APPS);
+    show_team(s, connector_widget::team(kind));
+    select(s, Some(connector_widget::app(kind).to_owned()));
+    s.connections.widget = Some(kind);
+}
+
+/// Adds that widget once its app is connected, whether from the page or in the browser, and no
+/// other change is queued or being saved. A page left or a sign-in failed before that drops it.
+fn add_widget(s: &mut State) {
+    let Some(kind) = s.connections.widget else {
+        return;
+    };
+    let waits = if connector_widget::addable(s, kind) {
+        !s.ready || s.busy || !s.actions.is_empty()
+    } else {
+        (s.connections.error.is_none() || s.connections.authorization.is_some())
+            && item(s).is_some_and(|item| {
+                item["id"] == connector_widget::app(kind) && item["status"] == "disconnected"
+            })
+    };
+    if !waits {
+        s.connections.widget = None;
+        connector_widget::add(s, kind);
+    }
+}
+
 fn refresh_catalog(s: &mut State) {
     s.dispatch(if s.connections.team {
         Action::ReadPanel(TEAM.into())
@@ -229,12 +259,14 @@ fn reset(s: &mut State) {
         serial: s.connections.serial,
         pending: s.connections.pending.clone(),
         repositories: s.connections.repositories,
+        widget: s.connections.widget,
         ..Default::default()
     };
 }
 
 pub(crate) fn reset_session(s: &mut State) {
     s.connections.pending = None;
+    s.connections.widget = None;
     reset(s);
 }
 
@@ -1174,6 +1206,7 @@ pub(crate) fn fail_scope(s: &mut State, scope: &Scope, message: &str) -> bool {
 }
 
 pub(crate) fn poll(s: &mut State, now: Instant, tx: &mut Tx) -> bool {
+    add_widget(s);
     if !team_tab(s) {
         s.panel_cache.remove(TEAM);
         s.panel_cache.remove(TEAM_REPOSITORIES);
@@ -2135,7 +2168,10 @@ fn detail(s: &State, k: &Kit, item: &Value) -> El {
                         k,
                         refresh_catalog,
                     ))
-                    .child(ghost("connection-auth-cancel", tr("取消"), k, cancel_wait)),
+                    .child(ghost("connection-auth-cancel", tr("取消"), k, |s| {
+                        cancel_wait(s);
+                        s.connections.widget = None;
+                    })),
             );
     } else if !stdio && item["status"] != "connected" && (keyed || !PHONE) {
         // A phone cannot start a sign-in and its button says so; steps to press it would not.

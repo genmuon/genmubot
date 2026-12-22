@@ -4691,7 +4691,10 @@ fn apply_snapshot(
     let cli_jobs_changed = state.boot["cli_jobs"] != boot["cli_jobs"];
     state.boot = boot;
     pictured(state);
-    if state.team().is_none() {
+    // An account without a company has Market too, and new lists are no reason to close it.
+    if state.team().is_none()
+        && (team_changed || !crate::view::stage::shows(state, crate::view::stage::MARKET))
+    {
         crate::view::stage::close(state);
     }
     state.with_runtime(|rt, s| {
