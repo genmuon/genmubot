@@ -2449,6 +2449,10 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
             .scroll_bar_styled(bar)
             // The room for names and the bar is not the rail: a preview closes there.
             .hover_passes_below();
+    } else if !narrow {
+        // The layer that the scroll bar adds. Without it every icon would count as new once
+        // one more bookmark makes the rail scroll, and fly there while the rail moves.
+        list = col().key("island-bookmarks-scroll-area").child(list);
     }
     col()
         .key("island-shelf")

@@ -1098,23 +1098,50 @@ fn the_resting_slot_uses_the_final_column_position_and_reduced_motion_skips_the_
 
 #[test]
 fn icons_stay_in_the_rail_while_the_bot_list_is_put_away_and_restored() {
-    let mut rt = screen(fixtures::shelf, 1180., 780.);
-    for key in ["sidebar-minimize", "sidebar-restore"] {
-        let [from, ..] = rect(&rt, "island-shelf");
-        click(&mut rt, key);
-        for frame in 0..40 {
-            advance(&mut rt, 1);
-            let [rail, ..] = rect(&rt, "island-shelf");
-            for id in [MAIL, GH] {
-                let [x, _, w, _] = rect(&rt, &format!("return-slot-{id}"));
-                assert!(
-                    (rail..rail + RAIL).contains(&(x + w / 2.)),
-                    "{key} {frame}: {id} at {x} beside the rail at {rail}"
-                );
+    for full in [false, true] {
+        let mut rt = screen(fixtures::shelf, 1180., 780.);
+        // On a full rail the Bot list's own bookmark is the one too many, and it scrolls.
+        if full {
+            loop {
+                let height = rect(&rt, "island-shelf")[3];
+                rt.update(|s, _| {
+                    let id = format!("extra-{}", s.islands.len());
+                    s.islands
+                        .push(serde_json::json!({"id": id, "name": "Extra", "version": "1"}));
+                });
+                settle(&mut rt);
+                if rect(&rt, "island-shelf")[3] < height + STEP {
+                    rt.update(|s, _| s.islands.truncate(s.islands.len() - 1));
+                    settle(&mut rt);
+                    break;
+                }
             }
         }
-        settle(&mut rt);
-        assert_ne!(rect(&rt, "island-shelf")[0], from);
+        for key in ["sidebar-minimize", "sidebar-restore"] {
+            let [from, ..] = rect(&rt, "island-shelf");
+            // The frame between lets the bookmark's own press glide as well.
+            let (x, y) = rt.find(key).unwrap();
+            rt.pointer_down(x, y);
+            advance(&mut rt, 1);
+            rt.pointer_up(x, y);
+            let mut path = vec![];
+            for frame in 0..40 {
+                advance(&mut rt, 1);
+                let [rail, ..] = rect(&rt, "island-shelf");
+                path.push(rail);
+                for id in [MAIL, GH] {
+                    let [x, _, w, _] = rect(&rt, &format!("return-slot-{id}"));
+                    assert!(
+                        (rail..rail + RAIL).contains(&(x + w / 2.)),
+                        "{key} {frame}, full {full}: {id} at {x} beside the rail at {rail}"
+                    );
+                }
+            }
+            settle(&mut rt);
+            let [to, ..] = rect(&rt, "island-shelf");
+            path.retain(|x| (from.min(to) + 1.0..from.max(to) - 1.0).contains(x));
+            assert!(path.len() > 5, "{key} moves the rail at once");
+        }
     }
 }
 
