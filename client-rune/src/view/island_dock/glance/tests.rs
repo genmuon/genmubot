@@ -1102,14 +1102,19 @@ fn hiding_and_restoring_all_widgets_passes_the_keyboard_on() {
         assert_eq!(focused(&rt).as_deref(), Some("island-bookmark-space"));
     }
 
-    // A message that somebody types goes on.
+    // A message that somebody types goes on, also in a window that gets wide again.
     let mut rt = screen(fixtures::shelf, 1180., 780.);
-    click(&mut rt, "composer-input/scroll/input");
+    rt.update(|_, tx| tx.focus("composer-input", true));
+    settle(&mut rt);
     rt.update(|s, _| open_menu(s, MAIL, None));
     settle(&mut rt);
     press_focused(&mut rt, "island-collapse-all");
-    press_key(&mut rt, Key::Text("a".into()));
-    assert_eq!(rt.state.composer.text, "a");
+    for (w, letter) in [(1180., "a"), (600., "b"), (1180., "c")] {
+        rt.set_viewport((w, 780.), 1.);
+        settle(&mut rt);
+        press_key(&mut rt, Key::Text(letter.into()));
+    }
+    assert_eq!(rt.state.composer.text, "abc");
 
     // The mouse leaves no unseen focus behind.
     rt.update(|_, tx| tx.blur());
