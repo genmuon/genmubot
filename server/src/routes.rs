@@ -813,6 +813,7 @@ pub fn business_router(a: &App, extra: Router<App>) -> Router<App> {
         )
         .route("/api/bots/{id}/read", post(bot_workbench::receipts::read))
         .route("/api/bots/{id}/processes", get(processes::list))
+        .route("/api/bots/{id}/intro", post(bot_workbench::intro::generate))
         .route("/api/bots/{id}/pulls", get(bot_pulls::list))
         .route(
             "/api/bots/{id}/turns/{task}/github-ci",
@@ -881,11 +882,6 @@ pub fn business_router(a: &App, extra: Router<App>) -> Router<App> {
         .route("/api/rooms", post(rooms::create))
         .route("/api/rooms/{id}/coordination", post(rooms::coordinate))
         .route("/api/rooms/{id}/members", post(rooms::set_members))
-        .route(
-            "/api/rooms/{id}/mode",
-            axum::routing::patch(rooms::set_mode),
-        )
-        .route("/api/rooms/{id}/summarize", post(rooms::summarize))
         .route(
             "/api/bots/{id}/attachments",
             get(attachments::list_route)

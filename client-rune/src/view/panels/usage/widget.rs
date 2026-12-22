@@ -126,7 +126,7 @@ fn computer_key(s: &State, k: &Kit, name: Option<String>, width: f32) -> Option<
     if !s.moves_bots() || s.online_desktops().is_empty() {
         return None;
     }
-    let name = name.unwrap_or_else(|| tr("主服务器"));
+    let name = name.unwrap_or_else(|| crate::view::primary_computer(s, "/computers"));
     Some(
         crate::theme::Button::new(name.clone())
             .control_size(ControlSize::Mini)
@@ -216,7 +216,6 @@ pub(in crate::view) fn widget(s: &State, k: &Kit, [width, _]: [f32; 2]) -> El {
         .min_h(0.)
         .w_full()
         .child(header)
-        // The body already reserves 12pt on both sides. Extra scrollbar padding would
-        // silently take another 8pt from the plot after its labels and tip were positioned.
+        // The body already reserves 12pt on both sides.
         .child(parts::bare_scrollbar(k, scroll))
 }

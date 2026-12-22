@@ -46,9 +46,12 @@ Quit other editions first. The default profile (`~/.genmubot-rune`) and port (44
 ## Quick Start
 
 1. **Open Genmubot Personal.** It starts its own local server. No sign-up.
-2. **Pick a model provider.** Use a Claude, ChatGPT, Grok Build or Google subscription you already have through its official CLI login, enter an API key, or start with OpenCode's free models. You can change this later in *Settings → Model providers*.
+2. **Connect one model provider.** Genmubot can use a CLI you’re already signed in to. If prompted, pick one CLI, enter an API key, or choose OpenCode’s free models. Confirm the appearance and set up your main Bot. You can add more providers later in *Settings → Model providers*.
 3. **Talk to your main Bot** (the one with the star). Try: *"Make me a daily to-do widget with checkboxes and due dates."*
 4. **Add more Bots** with *New → Create new Bot*, one per job. To bring your context along, choose *Migrate from another AI*.
+5. **Work with several Bots.** Choose *New → Create collaboration*, select 2–6 Bots and choose a lead. Send the lead your request, review the task flow and select *Confirm and start*.
+
+For help, choose *Ask Kitty* from the avatar menu or beside an error. *Back* returns you to your conversation.
 
 Writing code? Turn on **Developer mode** in *Settings → General* for the GitHub widget, PR cards, and Code and Terminal panes.
 
@@ -74,7 +77,7 @@ Writing code? Turn on **Developer mode** in *Settings → General* for the GitHu
 </table>
 
 <details>
-<summary><b>More screenshots</b>: Bot avatars, Developer mode, Usage</summary>
+<summary><b>More screenshots</b>: Bot avatars and Developer mode</summary>
 <br />
 <table>
   <tr>
@@ -88,13 +91,9 @@ Writing code? Turn on **Developer mode** in *Settings → General* for the GitHu
     </td>
   </tr>
   <tr>
-    <td width="50%" align="center">
-      <img src="docs/assets/readme/shot-pr-card-en.webp" alt="In-app pull request card with Discussion, Files and Checks tabs and a Hand off to Bot button" width="100%" /><br />
+    <td colspan="2" align="center">
+      <img src="docs/assets/readme/shot-pr-card-en.webp" alt="In-app pull request card with Discussion, Files and Checks tabs and a Hand off to Bot button" width="70%" /><br />
       <sub>Review PRs and hand them to a Bot (Developer mode)</sub>
-    </td>
-    <td width="50%" align="center">
-      <img src="docs/assets/readme/shot-usage-en.webp" alt="Usage page with remaining Codex and Claude limits and cost per day" width="100%" /><br />
-      <sub>Limits left, cost by model and by day</sub>
     </td>
   </tr>
 </table>
@@ -117,7 +116,7 @@ Writing code? Turn on **Developer mode** in *Settings → General* for the GitHu
 - **Personal Channels** — Talk to your bots via Telegram, Discord, and Slack without exposing any public port.
 - **Local Computer Use & Virtual Browser** — Let approved bots inspect and drive local desktop apps or a sandboxed browser with per-app consent.
 - **Developer Mode** — Turn it on in *Settings → General* for a coding cockpit: each chat's repo, branch and PR at a glance, Code and Terminal panes, a GitHub widget with every Bot's PRs, and in-app PR cards with Discussion, Files and Checks tabs that you can hand to any Bot.
-- **Usage at a Glance** — A slim bar on your screen's edge shows how much of your subscription limits (Claude Code, Codex and more) is left. The Usage page breaks down tokens and cost by model, by day and by Bot, and separates API spend from subscriptions.
+- **Usage at a Glance** — The screen-edge bar shows remaining subscription limits. Usage lists runs and tokens by Bot and shows API spend separately from the estimated value of subscription use.
 - **Make It Yours** — Give each Bot its own avatar (27 hats and outfits, colors, and plain, glass, fluffy, meme or portrait styles) and theme the app with flowing glass, solid or soft clay, in light or dark.
 - **Starter Templates & Skill Import** — Create ready-to-use Bots in one click from *Market → Assistants*, connect 200+ apps under *Market → Apps*, or import Markdown skills directly from public GitHub links under *Market → Skills*. Every installed template becomes a normal Bot in your workbench that you own and can edit freely.
 
@@ -125,21 +124,21 @@ Writing code? Turn on **Developer mode** in *Settings → General* for the GitHu
 
 Genmubot follows an Open-Core model:
 
-- **Personal Edition (this repository, GNU AGPL-3.0)** — Complete local self-hosted workbench with **no local Bot, group, or widget quantity limits** and **no GenmuID required** for GitHub downloads or source builds.
+- **Personal Edition (this repository, GNU AGPL-3.0)** — Complete local self-hosted workbench with **no limit on local Bots, collaborations, or widgets** and **no GenmuID required** for GitHub downloads or source builds.
 - **Official Desktop Packages, Cloud Relay/Hosting & Enterprise Team Edition** — Signed macOS/Windows/Linux installers via GenmuID, optional Supporter plan, multi-device Cloud Relay & managed cloud hosting, and the proprietary Team/Enterprise Edition (multi-user RBAC, company shared spaces, approval workflows, Feishu channel, and ERP modules) are maintained separately to sustainably fund open-source development.
 
 See [docs/open-core-architecture.md](docs/open-core-architecture.md) for the exact module boundary.
 
 ## Privacy & Network Requests
 
-- **Telemetry**: GitHub downloads and source builds do **not** send crash reports or usage statistics unless you opt in from *Settings → General*. The official signed installers turn both on by default, except in the EU/EEA, the UK, Switzerland, and when the system reports no region, where they ask first; either way they can be turned off in *Settings → General*. Usage statistics are anonymous daily counts (pages, action kinds, engine and model names, look settings), never chats, file names, links or accounts. Problem reports drafted by the Cat assistant (`report_problem`) only send after you explicitly click Send on the approval card.
+- **Telemetry**: GitHub downloads and source builds do **not** send crash reports or usage statistics unless you opt in from *Settings → General*. The official signed installers turn both on by default, except in the EU/EEA, the UK, Switzerland, and when the system reports no region, where they ask first; either way they can be turned off in *Settings → General*. Usage statistics are anonymous daily counts (pages, action kinds, engine and model names, look settings), never chats, file names, links or accounts. Genmubot sends a report drafted through *Ask Kitty* (`report_problem`) only after you click Send on the approval card.
 - **Automatic metadata requests (convenience lookups)**:
   - `https://genmubot.com/cdn-cgi/trace` — queried once on first launch, before any display currency is saved, to infer a default display currency (`USD` / `JPY` / `CNY`) from the country code. Nothing else is sent; it is not repeated once a currency is saved.
   - `https://api.frankfurter.dev` — refreshed at most once every 24h for public currency exchange rates.
   - `https://registry.npmjs.org` — when Claude Code, Codex, or OpenCode CLI is installed locally, checked at most once every 6h to detect newer CLI versions (upgrades are always manual).
   - `https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json` — refreshed at most once every 24h when viewing usage to estimate token costs.
   - `stun.cloudflare.com:3478`, `stun.l.google.com:19302`, `stun1.l.google.com:19302` — STUN lookups, only while you view one of your own computers' screens directly, to find a peer-to-peer path for the video.
-- **Local CLI profile sharing & manual installers**: Genmubot runs official CLIs (`claude`, `codex`, etc.) unmodified against your OS login (on macOS, symlinking `~/Library/Keychains` into its isolated profile so Claude Code can use your normal terminal login without copying tokens), reads `~/.claude` / `~/.codex` metadata for local usage tracking, and only runs a vendor's official install script when you click Install in *Settings → Providers* (see [docs/runners.md](docs/runners.md) and [docs/security.md](docs/security.md)).
+- **Local CLI profile sharing & manual installers**: Genmubot runs official CLIs (`claude`, `codex`, etc.) unmodified against your OS login (on macOS, symlinking `~/Library/Keychains` into its isolated profile so Claude Code can use your normal terminal login without copying tokens), reads `~/.claude` / `~/.codex` metadata for local usage tracking, and runs a vendor’s installer only when you request an installation during setup or in *Settings → Model providers* (see [docs/runners.md](docs/runners.md) and [docs/security.md](docs/security.md)).
 - **Self-hosted relay overrides (only used when you connect the feature)**: Because OAuth client secrets cannot be embedded in open-source binaries, one-click GitHub OAuth and Telegram bot claiming default to optional official relays. Override any endpoint with your own relay via environment variables:
   - `GENMUBOT_GITHUB_RELAY` (default `https://github.genmubot.com`)
   - `GENMUBOT_TELEGRAM_RELAY` (default `https://telegram.genmubot.com`)

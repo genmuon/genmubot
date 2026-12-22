@@ -268,8 +268,11 @@ pub(in crate::view) fn thread_menu(s: &State, k: &Kit, narrow: bool) -> Option<m
         .then(|| super::chat_side::recent::section(s, k))
         .flatten();
     if choices.len() < 2 && !can_new {
-        let (cards, height) = recent?;
-        return Some(menu::Menu::new(340.).raw(cards, super::chat_side::WIDTH, height));
+        let menu = menu::Menu::new(340.);
+        return match recent {
+            Some((cards, height)) => Some(menu.raw(cards, super::chat_side::WIDTH, height)),
+            None => super::chat_side::has_activity(s).then_some(menu),
+        };
     }
     let team = bot.is_some_and(|item| item["team"].is_object());
     let row_height = if narrow { menu::SHEET_ROW } else { menu::ROW };
@@ -639,7 +642,7 @@ impl MoreMenuFlags {
 pub(super) fn more_menu_flags(s: &State, bot: Option<&Value>, narrow: bool) -> MoreMenuFlags {
     let room = bot.is_some_and(|b| b["members"].is_array());
     MoreMenuFlags {
-        managing: !s.chat_only(),
+        managing: !s.chat_only() && bot.is_none_or(|b| b["special"] != "cat"),
         new_thread: can_start_thread(s, bot),
         closing: !room && thread_closable(s, bot),
         readiness: has_readiness_sheet(s, bot, narrow),

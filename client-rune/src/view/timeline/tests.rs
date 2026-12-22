@@ -248,7 +248,7 @@ fn timeline_positions_track_streams_local_replacements_and_session_changes() {
         s.replace_messages(vec![
             json!({"id":1,"role":"user","task_id":"a"}),
             json!({"id":2,"role":"assistant","task_id":"a"}),
-            json!({"id":3,"role":"assistant","task_id":"a","streaming":true}),
+            json!({"id":3,"role":"assistant","task_id":"a","text":"start","streaming":true}),
         ]);
         s.chat_ui_fingerprint = version(1);
         let original = TimelineIndex::cached(&s);
@@ -295,7 +295,7 @@ fn timeline_index_matches_linear_lookups() {
         bots: vec![json!({"id": "b1"}), json!({"id": "b2"})],
         messages: vec![
             json!({"id": 10, "role": "user", "task_id": "t1", "text": "hi"}),
-            json!({"id": 11, "role": "assistant", "task_id": "t1", "steps": []}),
+            json!({"id": 11, "role": "assistant", "task_id": "t1", "text":"first", "steps": []}),
             json!({"id": 12, "role": "assistant", "task_id": "t1", "text": "plain"}),
             json!({"id": 13, "role": "changes", "task_id": "t1", "files": []}),
             json!({"id": 20, "entry_ids": [21, 22], "role": "assistant", "task_id": "t2", "text": "next"}),
@@ -688,7 +688,7 @@ fn memory_receipt_pills_hide_bot_pills_for_special_bots_and_reject_bad_skill_nam
         ready: true,
         bots_loaded: true,
         bots: vec![
-            json!({"id": "room1", "name": "群聊", "provider": "room", "members": ["cat"]}),
+            json!({"id": "room1", "name": "协作", "provider": "room", "members": ["cat"]}),
             json!({"id": "cat", "name": "小猫", "special": "cat"}),
         ],
         selected: Some("room1".into()),
@@ -879,7 +879,7 @@ fn message_context_menu_offers_fork_only_for_completed_bot_turns_with_task_id() 
         backend_session: Some(1),
         bots: vec![
             json!({"id": "b1", "name": "助手"}),
-            json!({"id": "r1", "name": "群聊", "members": ["b1"]}),
+            json!({"id": "r1", "name": "协作", "members": ["b1"]}),
         ],
         selected: Some("b1".into()),
         thread: Some("t-source".into()),
@@ -958,7 +958,7 @@ fn message_context_menu_offers_fork_only_for_completed_bot_turns_with_task_id() 
     rt.frame(0.0);
     assert!(rt.find("message-fork").is_none());
 
-    // Group chat / room omits fork item even when message has task_id.
+    // A collaboration omits fork item even when message has task_id.
     rt.update(|s, _| {
         s.selected = Some("r1".into());
         s.thread = None;
@@ -1325,6 +1325,31 @@ fn an_automatic_compaction_shows_the_divider_with_why_on_hover() {
         Some(crate::theme::tr("已压缩上下文").as_str())
     );
     assert!(manual.help.is_none());
+}
+
+#[test]
+fn process_rows_neither_show_empty_bubbles_nor_consume_the_unread_marker() {
+    use serde_json::json;
+    let mut s = State {
+        unread_divider_after: Some(1),
+        messages: vec![
+            json!({"entry":1,"role":"user","text":"Check"}),
+            json!({"entry":2,"role":"plan","task_id":"a"}),
+            json!({"entry":3,"role":"assistant","text":" ","parts":[{"text":"\n"}],"streaming":true}),
+            json!({"entry":4,"role":"changes","task_id":"a"}),
+            json!({"entry":5,"role":"assistant","text":"Done"}),
+        ],
+        ..State::default()
+    };
+    assert_eq!(unread_divider_row(&s), Some(4));
+    let first = TimelineIndex::cached(&s);
+    assert_eq!(first.prev_assistant[4], None);
+    s.messages[2]["parts"][0]["text"] = json!("First word");
+    let next = TimelineIndex::cached(&s);
+    assert_eq!(next.prev_assistant[4], Some(2));
+    assert_eq!(next.unread_divider_row, Some(2));
+    s.messages.remove(0);
+    assert_eq!(unread_divider_row(&s), None);
 }
 
 #[test]

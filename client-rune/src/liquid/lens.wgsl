@@ -104,8 +104,14 @@ fn shade(i: Inst, px: vec2f) -> vec4f {
     let srcb = ctr + (local + inward * bend * (1.0 + dsp)) / mag;
     // Seven weighted samples blend wide spectral splits. Subpixel shifts need one sample.
     let spread = inward * bend * dsp / mag;
+    let frost = i.p1.y;
+    let blurred = frost > 0.0 && i.xf.x > 0.5;
+    // Ordinary frosted panes have no dispersion and use the pyramid exclusively.
+    let full_blur = blurred && i.xf.y == 1.0 && dsp == 0.0;
     var col: vec3f;
-    if (dot(spread, spread) * s * s < 0.04) {
+    if (full_blur) {
+        col = bdb(srcg, s).rgb;
+    } else if (dot(spread, spread) * s * s < 0.04) {
         col = bd(srcg, s).rgb;
     } else {
         let a = bd(srcg - spread, s).rgb;
@@ -121,12 +127,13 @@ fn shade(i: Inst, px: vec2f) -> vec4f {
             (e2.b * 0.3333 + f.b * 0.6667 + h.b) * 0.5,
         );
     }
-    let frost = i.p1.y;
-    if (frost > 0.0 && i.xf.x > 0.5) {
+    if (blurred) {
         // Frosted: the dual-filter pyramid, refracted like the clear image (so the rim still
         // bends and splits), then the material transfer and a static grain against banding.
-        let blr = vec3f(bdb(srcr, s).r, bdb(srcg, s).g, bdb(srcb, s).b);
-        col = mix(col, blr, i.xf.y);
+        if (!full_blur) {
+            let blr = vec3f(bdb(srcr, s).r, bdb(srcg, s).g, bdb(srcb, s).b);
+            col = mix(col, blr, i.xf.y);
+        }
         let k = presence * smoothstep(0.0, 0.6, frost);
         col = frosted(col, k);
         let ip = vec2u(px);
@@ -171,6 +178,9 @@ fn shade(i: Inst, px: vec2f) -> vec4f {
     let edge = gauss(depth - 0.3, 0.45) * 0.12 * (pow(facing, 2.0) + 0.3 * pow(away, 2.0));
     let light = (0.004 + fres + spec + inner + edge) * presence * rimk;
     col = col * (1.0 - 0.04 * presence) + vec3f(light);
+    if (coverage == 1.0 && i.xf.z <= 0.5) {
+        return vec4f(col, 1.0);
+    }
     let bg = bd(c.p, s);
     let base = bg.rgb * (1.0 - dark);
     let lens = vec4f(mix(base, col, coverage), 1.0);

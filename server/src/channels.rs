@@ -138,7 +138,7 @@ impl ChannelRegistry {
                     steps: &[],
                     app_token: false,
                     conflict: "这个 Telegram 机器人已经连着别的 Bot",
-                    room_refused: "群不能连接 Telegram",
+                    room_refused: "协作不能连接 Telegram",
                     build: |token, _| Arc::new(Api::new(token)),
                 }),
                 Arc::new(BuiltinAdapter {
@@ -147,7 +147,7 @@ impl ChannelRegistry {
                     steps: slack::STEPS,
                     app_token: true,
                     conflict: "这个 Slack 应用已经连着别的 Bot",
-                    room_refused: "群不能连接 Slack",
+                    room_refused: "协作不能连接 Slack",
                     build: |token, app| Arc::new(Slack::new(token, app)),
                 }),
                 Arc::new(BuiltinAdapter {
@@ -156,7 +156,7 @@ impl ChannelRegistry {
                     steps: discord::STEPS,
                     app_token: false,
                     conflict: "这个 Discord 机器人已经连着别的 Bot",
-                    room_refused: "群不能连接 Discord",
+                    room_refused: "协作不能连接 Discord",
                     build: |token, _| Arc::new(Discord::new(token)),
                 }),
             ],

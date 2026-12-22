@@ -1,7 +1,7 @@
 //! A peek borrows the space in front of the dock. It never edits the
 //! synchronized full-size layout or takes a pane away from another window.
 use super::*;
-use crate::view::{chat_drop, connector_widget, mail, source_card, space, widget};
+use crate::view::{chat_drop, connector_widget, mail, sidebar, source_card, space, widget};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -48,10 +48,11 @@ impl EdgeRow {
         match &self.action {
             EdgeAction::OpenPane => show(s, id),
             EdgeAction::Bot(bot_id) => {
-                if s.bots.iter().any(|b| {
+                if s.work_bots().any(|b| {
                     b["id"].as_str() == Some(bot_id.as_str())
                         && b["deleted"] != true
                         && b["hidden"] != true
+                        && !sidebar::listed_room(b)
                 }) {
                     s.select_bot(bot_id.clone());
                     if !s.fixture {
@@ -69,9 +70,10 @@ impl EdgeRow {
 pub(super) fn edge_rows(s: &State, id: &str) -> Vec<EdgeRow> {
     if id == BOT {
         return s
-            .bots
-            .iter()
-            .filter(|bot| bot["deleted"] != true && bot["hidden"] != true)
+            .work_bots()
+            .filter(|bot| {
+                bot["deleted"] != true && bot["hidden"] != true && !sidebar::listed_room(bot)
+            })
             .filter_map(|bot| {
                 let bot_id = bot["id"].as_str()?.trim();
                 let name = bot["name"].as_str()?.trim();
@@ -115,6 +117,8 @@ pub(crate) struct Glance {
 
 struct Expanded {
     source: String,
+    // Hover previews end on activation. Only an explicit preview has a return path.
+    held: bool,
     // On narrow windows opening a pane temporarily leaves the conversation.
     phone_bot: Option<String>,
 }
@@ -474,6 +478,19 @@ pub(super) fn hold(s: &mut State, id: &str) {
     }
 }
 
+/// Use the title dwell for a single missing feed. A stack is a chooser, not a preview.
+pub(super) fn prefetch_connector(s: &mut State, id: &str) {
+    if s.ready
+        && !s.island_dock.glance.held
+        && s.chat_carry.is_none()
+        && allowed(s, id)
+        && group(s, id).is_none()
+        && let Some(kind) = island(s, links::target(s, id)).and_then(connector_widget::kind)
+    {
+        connector_widget::read_missing(s, connector_widget::paths(s, kind));
+    }
+}
+
 pub(super) fn enter(s: &mut State, id: &str, held: bool) {
     if (!held && s.island_dock.glance.held)
         || !s.ready
@@ -521,9 +538,11 @@ pub(in crate::view) fn phone(s: &mut State) {
     if !shown(s) {
         let id = bookmarks(s)
             .into_iter()
-            .find(|i| i.id != BOT && i.id != SPACE)
-            .map(|i| i.id.to_owned())
-            .unwrap_or_else(|| SPACE.to_owned());
+            .find(|i| !matches!(i.id, BOT | SPACE | COLLAB))
+            .map(|i| i.id)
+            .or_else(|| s.bots.iter().any(sidebar::listed_room).then_some(COLLAB))
+            .unwrap_or(SPACE)
+            .to_owned();
         hold(s, &id);
     }
 }
@@ -543,13 +562,14 @@ pub(super) fn expand(s: &mut State, id: &str) {
     } else if current(s) == Some(id) {
         Some(Expanded {
             source: id.to_owned(),
+            held: s.island_dock.glance.held,
             phone_bot: if narrow(s) { s.selected.clone() } else { None },
         })
     } else {
         None
     };
-    let g = &mut s.island_dock.glance;
-    g.dismiss();
+    s.island_dock.flyout = None;
+    s.island_dock.glance.dismiss();
     if let Some(dest) = target {
         dest.open(s)
     } else if id == SPACE {
@@ -567,6 +587,7 @@ pub(super) fn fold(s: &mut State, pane: &str) {
     }
     let Some(Expanded {
         source: id,
+        held: true,
         phone_bot,
     }) = s.island_dock.glance.expanded.take()
     else {

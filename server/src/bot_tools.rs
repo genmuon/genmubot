@@ -87,6 +87,24 @@ impl ToolProvider for NoopToolProvider {}
 pub fn tool(name: &str, description: &str, input: Value) -> Value {
     json!({"name":name,"description":description,"inputSchema":input,"annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":true}})
 }
+
+/// Read-only context lookup tools available to a Commander room lead while planning or synthesizing.
+pub fn allowed_in_coordinated_plan(provider: &dyn ToolProvider, name: &str) -> bool {
+    matches!(
+        name,
+        "connector_list"
+            | "connector_request"
+            | "connector_tools"
+            | "connector_call"
+            | "chat_search"
+            | "space_list"
+            | "space_search"
+            | "space_read"
+            | "routine_list"
+            | "island_list"
+            | "island_read"
+    ) || (provider.handles_tool(name) && provider.allows_read_only(name))
+}
 /// Whether a bot with this connector list may reach `connector`. No list is every connector.
 /// Mail always passes here: each mailbox has its own grant, checked by `mail::gate`.
 pub fn permitted(
@@ -404,6 +422,12 @@ pub fn widgets_for_task(c: &Connection, task: &str) -> bool {
     })
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AskUser {
+    questions: Vec<Question>,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Question {
@@ -415,6 +439,9 @@ struct Question {
     /// The variable a key or password the owner types is kept under, out of the chat.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     secret: Option<String>,
+    /// Ordered names only. The user supplies values directly to the vault.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    secret_fields: Option<Vec<String>>,
     /// A shell command handed off to the owner to run in their own local terminal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     command: Option<String>,
@@ -1113,10 +1140,17 @@ impl Scope {
             if !active {
                 return Err("This task is no longer running".into());
             }
-            if matches!(name, "bot_ask" | "ask_user" | rooms::INVITATION)
-                && rooms::is_coordinated_turn(&c, &self.task).map_err(|e| e.to_string())?
-            {
-                return Err("Return any blockers to the room lead.".into());
+            if rooms::is_coordinated_turn(&c, &self.task).map_err(|e| e.to_string())? {
+                if bot_workbench::turn_plan_mode(&c, &self.task)
+                    && !allowed_in_coordinated_plan(self.app.tool_provider.as_ref(), name)
+                {
+                    return Err(
+                        "The room lead may only use read-only lookup tools while planning.".into(),
+                    );
+                }
+                if matches!(name, "bot_ask" | "ask_user") {
+                    return Err("Return any blockers to the room lead.".into());
+                }
             }
             if widget_tool(name) && !widgets_for_task(&c, &self.task) {
                 return Err(islands::WIDGETS_DISABLED.into());
@@ -1267,9 +1301,11 @@ impl Scope {
         }
         match name {
             "ask_user" => {
-                let mut questions: Vec<Question> =
-                    serde_json::from_value(arguments["questions"].clone())
-                        .map_err(|e| format!("Invalid arguments: {e}"))?;
+                // A malformed prefilled value must not appear in a deserialization error.
+                let AskUser { mut questions } =
+                    serde_json::from_value(arguments).map_err(|_| {
+                        "Invalid ask_user arguments. Supply field names only, never credentials."
+                    })?;
                 if questions.is_empty() || questions.iter().any(|q| q.question.trim().is_empty()) {
                     return Err("Give at least one question".into());
                 }
@@ -1298,6 +1334,16 @@ impl Scope {
                             return Err(format!("Duplicate secret variable name: {secret_name}"));
                         }
                     }
+                }
+                if questions.iter().any(|q| {
+                    q.secret_fields.as_ref().is_some_and(|fields| {
+                        q.secret.is_none()
+                            || q.multiple
+                            || !q.options.is_empty()
+                            || !crate::vault_templates::valid_field_names(fields)
+                    })
+                }) {
+                    return Err("Use secret_fields with secret, 1–16 distinct field names and empty options.".into());
                 }
                 let asks_for_command = questions.iter().any(|q| q.command.is_some());
                 if questions
@@ -1721,16 +1767,6 @@ impl Scope {
                     "status":"sent",
                     "message":format!("已交给 {name}。它做完后回复会作为新消息交给你；不用等，先做别的或者结束这一轮。")
                 }))
-            }
-            rooms::INVITATION if self.team => {
-                let Json(value) = rooms::request_invite(
-                    &self.app,
-                    &self.bot,
-                    &self.task,
-                    arguments["bot"].as_str().unwrap_or(""),
-                )
-                .map_err(|error| error.1)?;
-                Ok(value)
             }
             "background_start" if self.team => {
                 let text = |key: &str| arguments[key].as_str().unwrap_or("");

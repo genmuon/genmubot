@@ -73,6 +73,69 @@ fn advance(rt: &mut Runtime<State>, frames: usize) {
 }
 
 #[test]
+fn collaboration_preview_opens_visible_rooms_in_list_order_and_keeps_bots_separate() {
+    let mut rt = screen(fixtures::shelf, 1180., 780.);
+    rt.update(|s, _| {
+        s.bots.splice(0..0, [
+            serde_json::json!({"id":"chat","name":"Chat","members":["fixture-bot-notes","fixture-bot-design"]}),
+            serde_json::json!({"id":"hidden","name":"Hidden","members":["a","b"],"hidden":true}),
+            serde_json::json!({"id":"deleted","name":"Deleted","members":["a","b"],"deleted":true}),
+            serde_json::json!({"id":"plan","name":"Plan","members":["fixture-bot-notes","fixture-bot-design"],
+                "room_mode":"commander","pinned":true,"coordination":{
+                    "plan_id":"p1","phase":"running","title":"Draft","commander":"fixture-bot-notes",
+                    "tasks":[{"bot_id":"fixture-bot-design","title":"Draft","status":"running"}]
+                }}),
+        ]);
+    });
+    settle(&mut rt);
+    let rows = edge_rows(&rt.state, COLLAB);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].title, "Plan");
+    assert!(rows[0].detail.contains("Draft"));
+    assert_eq!(rows[1].title, "Chat");
+    assert!(
+        edge_rows(&rt.state, BOT)
+            .iter()
+            .all(|r| !matches!(r.title.as_str(), "Chat" | "Plan"))
+    );
+    let (x, y) = rt.find(&key(COLLAB)).unwrap();
+    travel(&mut rt, x, y);
+    advance(&mut rt, 75);
+    settle(&mut rt);
+    assert_eq!(current(&rt.state), Some(COLLAB));
+    let row = format!("glance-row-{COLLAB}-0");
+    let (x, y) = rt.find(&row).unwrap();
+    travel(&mut rt, x, y);
+    click(&mut rt, &row);
+    settle(&mut rt);
+    assert!(!shown(&rt.state));
+    assert_eq!(rt.state.selected.as_deref(), Some("plan"));
+    assert!(rt.find("coord-work").is_some() && rt.find("chat-scroll").is_none());
+    rt.update(|s, _| {
+        s.bots[0]["hidden"] = true.into();
+        rows[1].open(s, COLLAB);
+    });
+    assert_eq!(rt.state.selected.as_deref(), Some("plan"));
+}
+
+#[test]
+fn phone_widget_preview_reaches_a_discussion_without_other_widgets() {
+    let mut rt = screen(fixtures::chat, 390., 844.);
+    rt.update(|s, _| {
+        s.bots.push(serde_json::json!({"id":"chat","name":"Chat",
+            "members":["fixture-main", "fixture-work"]}));
+        phone(s);
+    });
+    settle(&mut rt);
+    assert_eq!(current(&rt.state), Some(COLLAB));
+    click(&mut rt, &format!("glance-row-{COLLAB}-0"));
+    settle(&mut rt);
+    assert!(!shown(&rt.state));
+    assert_eq!(rt.state.selected.as_deref(), Some("chat"));
+    assert!(rt.find("chat-scroll").is_some());
+}
+
+#[test]
 fn a_stationary_pointer_opens_below_the_caption_without_covering_the_bot_list() {
     let mut rt = screen(fixtures::shelf, 1180., 780.);
     let base = rect(&rt, "composer");
@@ -216,6 +279,108 @@ fn the_preview_title_and_expand_button_open_the_same_widget() {
             assert!(!shown(&rt.state));
         }
     }
+}
+
+#[test]
+fn bookmark_title_starts_one_read_before_preview_without_fetching_neighbors() {
+    for (key, path, neighbor) in [
+        (
+            PULLS,
+            "/project-updates/repositories",
+            "/connector-widgets/notion?q=",
+        ),
+        (
+            "island-bookmark-fixture-notion",
+            "/connector-widgets/notion?q=",
+            "/project-updates/repositories",
+        ),
+    ] {
+        let mut rt = screen(fixtures::shelf, 1180., 780.);
+        rt.update(|s, _| {
+            s.panel_cache.remove(path);
+            s.panel_cache.remove(neighbor);
+            s.actions.clear();
+        });
+        let (x, y) = rt.find(key).unwrap();
+        rt.pointer_move(x, y);
+        rt.frame(0.);
+        let requests = |rt: &Runtime<State>, wanted: &str| {
+            rt.state
+                .actions
+                .iter()
+                .filter(|a| matches!(a, crate::model::Action::ReadPanel(p) if p == wanted))
+                .count()
+        };
+        advance(&mut rt, 4);
+        assert_eq!(requests(&rt, path), 0);
+        advance(&mut rt, 14);
+        assert!(!shown(&rt.state));
+        assert_eq!(requests(&rt, path), 1, "{path}");
+        advance(&mut rt, 65);
+        assert!(shown(&rt.state));
+        assert_eq!(requests(&rt, path), 1);
+        assert_eq!(requests(&rt, neighbor), 0);
+    }
+}
+
+#[test]
+fn minimizing_after_hover_returns_to_the_resting_bookmark() {
+    for target in [PULLS, "glance-open-fixture-github"] {
+        let mut rt = screen(fixtures::shelf, 1180., 780.);
+        let width = rect(&rt, PULLS)[2];
+        let (x, y) = rt.find(PULLS).unwrap();
+        travel(&mut rt, x, y);
+        advance(&mut rt, 60);
+        settle(&mut rt);
+        assert!(hovering(&rt.state, GH));
+        click(&mut rt, target);
+        settle(&mut rt);
+        click(&mut rt, "island-minimize-fixture-github");
+        travel(&mut rt, 900., 500.);
+        assert!(!shown(&rt.state), "{target}");
+        assert!(rt.find("widget-glance").is_none());
+        assert_eq!(rect(&rt, PULLS)[2], width);
+    }
+}
+
+#[test]
+fn notion_preview_shows_progress_only_while_reading_and_keeps_the_header_action() {
+    let mut rt = screen(fixtures::shelf, 1180., 780.);
+    let path = "/connector-widgets/notion?q=";
+    rt.update(|s, _| {
+        s.panel_cache.remove(path);
+        enter(s, "fixture-notion", true);
+    });
+    settle(&mut rt);
+    assert!(rt.find("glance-more-fixture-notion").is_none());
+    assert!(rt.find("glance-loading").is_some());
+    assert!(rt.find("glance-expand-fixture-notion").is_some());
+    rt.update(|s, _| {
+        connector_widget::answer(s, path.into(), Ok(serde_json::json!({"pages": []})))
+    });
+    settle(&mut rt);
+    assert!(rt.find("glance-loading").is_none());
+    assert!(rt.find("glance-more-fixture-notion").is_none());
+    assert!(rt.find("glance-empty").is_some());
+    rt.update(|s, _| connector_widget::manual_refresh(s, "notion"));
+    settle(&mut rt);
+    assert!(rt.find("glance-loading").is_some());
+    rt.update(|s, _| {
+        connector_widget::answer(s, format!("{path}&fresh=true"), Err("Unavailable".into()));
+    });
+    settle(&mut rt);
+    assert!(rt.find("glance-loading").is_none());
+    assert!(rt.find("glance-failed").is_some());
+    assert!(rt.find("glance-more-fixture-notion").is_none());
+    rt.update(|s, _| {
+        connector_widget::manual_refresh(s, "notion");
+        let pages =
+            serde_json::json!({"pages": [{"title": "Plan", "url": "https://www.notion.so/plan"}]});
+        connector_widget::answer(s, format!("{path}&fresh=true"), Ok(pages));
+    });
+    settle(&mut rt);
+    assert!(rt.find("glance-loading").is_none());
+    assert!(rt.find("glance-row-fixture-notion-0").is_some());
 }
 
 #[test]
@@ -523,7 +688,7 @@ fn the_resting_slot_uses_the_final_column_position_and_reduced_motion_skips_the_
         settle(&mut rt);
         let final_pos = rect(&rt, glyph);
         let slot = rect(&rt, PULLS);
-        assert!((slot[0]..slot[0] + RAIL).contains(&final_pos[0]));
+        assert!((slot[0]..slot[0] + slot[2]).contains(&final_pos[0]));
         assert!((slot[1]..slot[1] + STEP).contains(&final_pos[1]));
         assert_eq!(
             moving == final_pos,
@@ -1021,6 +1186,27 @@ fn link_bookmarks_reorder_on_the_rail_and_pinned_reply_cards_preview_live_rows()
         crate::composition::MessageReply::from_value(&reply.value()).unwrap(),
         reply
     );
+}
+
+#[test]
+fn a_recent_card_can_tear_off_and_reopen_without_a_second_pin() {
+    let mut rt = screen(fixtures::recent_cards, 1440., 900.);
+    let handle = "chat-side-pin-20-0";
+    let (x, y) = rt.find(handle).unwrap();
+    rt.pointer_down(x, y);
+    travel(&mut rt, 1450., y);
+    rt.pointer_up(1450., y);
+    settle(&mut rt);
+    assert_eq!(rt.state.replies.pins.len(), 1);
+    let pin = rt.state.replies.pins[0].clone();
+    assert!(crate::view::island_dock::detached(
+        &rt.state,
+        pin["id"].as_str().unwrap()
+    ));
+    assert!(rt.state.replies.preview.is_none());
+    click(&mut rt, handle);
+    settle(&mut rt);
+    assert_eq!(rt.state.replies.pins, [pin]);
 }
 
 #[test]

@@ -2,7 +2,7 @@ use super::*;
 use crate::model::JsonExt;
 use crate::model::{TeamChange, TeamReply};
 use crate::theme::FocusHalo as _;
-use crate::view::{icons, menu, panels};
+use crate::view::{icons, menu, panels, vault};
 use serde_json::json;
 use std::rc::Rc;
 
@@ -466,7 +466,7 @@ fn runtime_selects(
             "远程执行已暂停"
         };
         rows.push(
-            line("执行节点", k).child(
+            line("运行在", k).child(
                 muted(tr(caption), k)
                     .key("bot-computer-paused")
                     .min_w(0.0)
@@ -699,13 +699,8 @@ fn runtime_selects(
                 ),
             ));
         }
-        if slots > 0 {
-            // Describe what happens now: with no backup picked, nothing switches yet.
-            let hint = if backups.is_empty() {
-                tr("选好备用引擎后，额度用完或服务临时异常时会自动切换。")
-            } else {
-                tr("额度用完或服务临时异常时，按顺序自动切换。")
-            };
+        if !backups.is_empty() {
+            let hint = tr("额度用完或服务临时异常时，按顺序自动切换。");
             rows.push(
                 col().w_full().min_w(0.0).padding(8.0).child(
                     muted(hint, k)
@@ -744,17 +739,13 @@ fn folder_move(s: &State, k: &Kit, bot: &Value, disabled: bool) -> Option<El> {
         _ => return None,
     };
     let target = moving["target"].as_str();
-    let computers = s.panel_cache.get(&crate::model::computers_for(bot));
+    let path = crate::model::computers_for(bot);
     let target_name = target.map_or_else(
-        || tr("当前工作台"),
+        || crate::view::primary_computer(s, &path),
         |id| {
-            computers
-                .and_then(|list| list["computers"].as_array())
-                .into_iter()
-                .flatten()
-                .find(|computer| computer["id"] == id)
-                .and_then(|computer| computer["name"].as_str())
-                .unwrap_or(id)
+            s.work_computers(&path)
+                .find(|(node, ..)| *node == id)
+                .map_or(id, |(_, name, _)| name)
                 .to_owned()
         },
     );
@@ -799,32 +790,16 @@ fn folder_move(s: &State, k: &Kit, bot: &Value, disabled: bool) -> Option<El> {
 fn node_choices(s: &State, bot: &Value) -> (Vec<Option<String>>, Vec<String>, usize) {
     let current = bot["computer"].as_str();
     let mut ids: Vec<Option<String>> = vec![None];
-    let mut names = vec![tr("当前工作台")];
-    let computers = s
-        .panel_cache
-        .get(&crate::model::computers_for(bot))
-        .and_then(|found| found["computers"].as_array());
-    let listed = computers.into_iter().flatten().skip(1);
-    for computer in listed {
-        let Some(id) = computer["id"].as_str() else {
-            continue;
-        };
-        let name = computer["name"].as_str().unwrap_or(id);
+    let path = crate::model::computers_for(bot);
+    let mut names = vec![crate::view::primary_computer(s, &path)];
+    for (id, name, online) in s.work_computers(&path) {
         ids.push(Some(id.to_owned()));
-        names.push(if crate::model::work_computer_online(computer) {
-            name.to_owned()
-        } else {
-            genmubot_client_core::i18n::t("{0}（不在线）", &[name])
-        });
+        names.push(crate::view::computer_name(name, online));
     }
-    // One chosen before the list came, or since forgotten, still shows as itself.
+    // A saved choice stays visible while the list loads or after a device disappears.
     if let Some(id) = current.filter(|id| !ids.iter().any(|known| known.as_deref() == Some(*id))) {
         ids.push(Some(id.to_owned()));
-        names.push(if computers.is_none() {
-            id.to_owned()
-        } else {
-            genmubot_client_core::i18n::t("{0}（不在线）", &[id])
-        });
+        names.push(crate::view::computer_name(id, s.computers(&path).is_none()));
     }
     let chosen = ids
         .iter()
@@ -836,7 +811,7 @@ fn node_choices(s: &State, bot: &Value) -> (Vec<Option<String>>, Vec<String>, us
 fn node_row(s: &State, k: &Kit, bot: &Value, width: f32, layer: Option<&mut Vec<El>>) -> El {
     let (ids, names, chosen) = node_choices(s, bot);
     if names.len() == 1 {
-        return line("执行节点", k).child(muted(tr("当前工作台"), k).min_w(0.0).wrap_anywhere());
+        return line("运行在", k).child(muted(names[0].clone(), k).min_w(0.0).wrap_anywhere());
     }
     let shown = names.clone();
     let field = super::super::select_sm(
@@ -858,7 +833,7 @@ fn node_row(s: &State, k: &Kit, bot: &Value, width: f32, layer: Option<&mut Vec<
         },
         layer,
     );
-    select_row("执行节点", k, width, field)
+    select_row("运行在", k, width, field)
 }
 
 pub(in crate::view) fn request_development_readiness(s: &mut State, path: &str) {
@@ -905,13 +880,9 @@ pub(in crate::view) fn development_readiness(s: &State, k: &Kit, bot: &Value) ->
                 let name = node["name"]
                     .as_str()
                     .map_or_else(|| tr("工作电脑"), str::to_owned);
-                if node["online"] == true {
-                    name
-                } else {
-                    genmubot_client_core::i18n::t("{0}（不在线）", &[&name])
-                }
+                crate::view::computer_name(&name, node["online"] == true)
             } else {
-                tr("当前工作台")
+                crate::view::primary_computer(s, &crate::model::computers_for(bot))
             };
             items.push(line("执行节点", k).child(muted(name, k).wrap_anywhere()));
             let access = match report["access"].as_str() {
@@ -1930,12 +1901,71 @@ fn connector_catalog<'a>(s: &'a State, bot: &Value) -> Option<&'a Vec<Value>> {
     })
 }
 
+fn visible_connector(item: &Value) -> bool {
+    item["id"].is_string() && item["status"] != "disconnected" && item["policy"] != "closed"
+}
+
+// A null list means all on a personal workbench and none on a shared one.
+fn all_connectors(bot: &Value) -> bool {
+    bot["connectors"].is_null() && !bot["team"].is_object()
+}
+
+fn connector_enabled(bot: &Value, id: &str) -> bool {
+    all_connectors(bot) || bot.list("connectors").iter().any(|selected| selected == id)
+}
+
+pub(in crate::view) fn connector_grant(s: &State, bot: &Value, id: &str) -> Option<bool> {
+    connector_catalog(s, bot)?
+        .iter()
+        .find(|item| item["id"] == id && visible_connector(item))
+        .map(|_| connector_enabled(bot, id))
+}
+
+// Read the current selection at the time of the click. Keep explicit lists finite, including
+// disconnected apps and grants hidden by company policy. Never promote a list to future access.
+pub(in crate::view) fn change_connector(
+    s: &mut State,
+    target: &str,
+    team: bool,
+    id: &str,
+    active: bool,
+) {
+    let Some(bot) = panels::connections::editable_bot(s, target, team) else {
+        return;
+    };
+    if connector_grant(s, bot, id) != Some(active) {
+        return;
+    }
+    let mut next: Vec<String> = if all_connectors(bot) {
+        connector_catalog(s, bot)
+            .into_iter()
+            .flatten()
+            .filter_map(|item| item["id"].as_str().map(str::to_owned))
+            .collect()
+    } else {
+        bot.list("connectors")
+            .iter()
+            .filter_map(|item| item.as_str().map(str::to_owned))
+            .collect()
+    };
+    if active {
+        next.retain(|selected| selected != id);
+    } else {
+        next.push(id.to_owned());
+    }
+    queue(
+        s,
+        BotAction::SetConnectors {
+            bot: target.to_owned(),
+            connectors: Some(next),
+        },
+    );
+}
+
 struct ConnectorSelection<'a> {
     failed: bool,
     loading: bool,
     mail_blocked: bool,
-    known_ids: Vec<String>,
-    chosen: Vec<String>,
     enabled: Vec<&'a Value>,
     disabled: Vec<&'a Value>,
     boxes: Option<&'a Vec<Value>>,
@@ -1947,33 +1977,11 @@ fn connector_selection<'a>(s: &'a State, bot: &Value) -> ConnectorSelection<'a> 
     let id = bot["id"].as_str().unwrap_or("");
     let team = bot["team"].is_object();
     let available = connector_catalog(s, bot);
-    let known_ids = available
+    let (enabled, disabled): (Vec<_>, Vec<_>) = available
         .into_iter()
         .flatten()
-        .filter_map(|item| item["id"].as_str().map(str::to_owned))
-        .collect::<Vec<_>>();
-    let chosen = bot["connectors"]
-        .as_array()
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|id| id.as_str().map(str::to_owned))
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_else(|| {
-            known_ids
-                .iter()
-                .filter(|id| !team || !id.starts_with("custom-"))
-                .cloned()
-                .collect()
-        });
-    let visible = available.into_iter().flatten().filter(|connector| {
-        connector["status"] != "disconnected" && connector["policy"] != "closed"
-    });
-    let (enabled, disabled): (Vec<&Value>, Vec<&Value>) = visible.partition(|connector| {
-        let cid = connector["id"].as_str().unwrap_or("");
-        chosen.iter().any(|item| item == cid)
-    });
+        .filter(|item| visible_connector(item))
+        .partition(|item| connector_enabled(bot, item["id"].as_str().unwrap_or_default()));
     let mailbox_path = Resource::Mailboxes(id.into()).path();
     let boxes = s.panel_cache.get(&mailbox_path).and_then(Value::as_array);
     let failed = s.bot_details.errors.contains_key(&mailbox_path)
@@ -1994,14 +2002,19 @@ fn connector_selection<'a>(s: &'a State, bot: &Value) -> ConnectorSelection<'a> 
         failed,
         loading,
         mail_blocked,
-        known_ids,
-        chosen,
         enabled,
         disabled,
         boxes,
         enabled_count,
         total_count,
     }
+}
+
+fn can_store_secret(s: &State, id: &str, team: bool) -> bool {
+    panels::connections::editable_bot(s, id, team)
+        .is_some_and(|bot| bot["project_tools_unavailable"] != true)
+        && (!team || (vault::team_vault_available(s) && s.hooks.session().is_team_admin(s)))
+        && vault::chat_destination(s, id).is_some()
 }
 
 fn connectors(s: &State, k: &Kit, bot: &Value, selection: ConnectorSelection<'_>) -> El {
@@ -2012,8 +2025,6 @@ fn connectors(s: &State, k: &Kit, bot: &Value, selection: ConnectorSelection<'_>
         failed,
         loading,
         mail_blocked,
-        known_ids,
-        chosen,
         enabled: enabled_connectors,
         disabled: disabled_connectors,
         boxes,
@@ -2021,7 +2032,7 @@ fn connectors(s: &State, k: &Kit, bot: &Value, selection: ConnectorSelection<'_>
         total_count,
     } = selection;
     let mailbox_path = Resource::Mailboxes(id.clone()).path();
-    let mut header_end = row().gap(8.0).center_y().min_w(0.0);
+    let mut header_end = row().gap(8.0).center_y().min_w(0.0).flex_wrap();
     let show_count = total_count > 0 && !loading && !failed;
     if show_count {
         header_end = header_end.child(
@@ -2040,14 +2051,29 @@ fn connectors(s: &State, k: &Kit, bot: &Value, selection: ConnectorSelection<'_>
             .key("bot-connectors-count"),
         );
     }
-    if !team {
+    let can_connect = panels::connections::can_reconnect(s, team);
+    if can_connect {
+        let target = id.clone();
         header_end = header_end.child(super::super::text_link(
             k,
             "bot-open-connections",
             &tr("添加连接"),
-            |s| {
-                super::super::panels::close(s);
-                super::super::market::sheet::open(s, super::super::market::sheet::APPS);
+            move |s| panels::connections::open_for_bot(s, &target, team, None),
+        ));
+    }
+    let can_store = can_store_secret(s, &id, team);
+    if can_store {
+        let target = id.clone();
+        header_end = header_end.child(super::super::text_link(
+            k,
+            "bot-open-secret",
+            &tr("存入保险箱"),
+            move |s| {
+                if s.bot_details.bot.as_deref() == Some(&target)
+                    && can_store_secret(s, &target, team)
+                {
+                    vault::open_chat_form(s, &target, Some(vault::Kind::Key));
+                }
             },
         ));
     }
@@ -2059,7 +2085,7 @@ fn connectors(s: &State, k: &Kit, bot: &Value, selection: ConnectorSelection<'_>
             .child(panels::heading_with(
                 k,
                 "应用连接",
-                (show_count || !team).then_some(header_end),
+                (show_count || can_connect || can_store).then_some(header_end),
             ));
     if bot["project_tools_unavailable"] == true {
         section = section.child(
@@ -2106,11 +2132,10 @@ fn connectors(s: &State, k: &Kit, bot: &Value, selection: ConnectorSelection<'_>
             .self_start(),
         );
     }
-    if loading && !failed {
-        section = section.child(muted(tr("加载中"), k));
-    }
     if total_count == 0 {
-        return if loading || failed {
+        return if loading && !failed {
+            section.child(muted(tr("加载中"), k))
+        } else if failed {
             section
         } else {
             section.child(super::super::empty_note(k, "还没有连接器"))
@@ -2126,25 +2151,37 @@ fn connectors(s: &State, k: &Kit, bot: &Value, selection: ConnectorSelection<'_>
         &disabled_connectors[..]
     };
     let mut items = Vec::new();
-    let known_ids = Rc::new(known_ids);
-    let chosen = Rc::new(chosen);
     for connector in enabled_connectors
         .into_iter()
         .chain(shown_disabled.iter().copied())
     {
         let cid = connector["id"].as_str().unwrap_or("").to_owned();
         let target = id.clone();
-        let active = chosen.contains(&cid);
-        let initial = chosen.clone();
-        let all = known_ids.clone();
-        let changed = cid.clone();
+        let active = connector_enabled(bot, &cid);
         let mut title = col()
             .grow(1.0)
             .min_w(0.0)
             .child(copy(connector["name"].as_str().unwrap_or(&cid), k));
         if connector["status"] != "connected" {
-            title = title.child(muted(tr("已保存，未通过验证"), k));
+            let mut status = row()
+                .center_y()
+                .flex_wrap()
+                .gap(4.0)
+                .child(muted(tr("已保存，未通过验证"), k));
+            if can_connect {
+                let (target, app) = (target.clone(), cid.clone());
+                status = status.child(super::super::text_link(
+                    k,
+                    &format!("bot-reconnect-{cid}"),
+                    &tr("重新连接"),
+                    move |s| {
+                        panels::connections::open_for_bot(s, &target, team, Some(&app));
+                    },
+                ));
+            }
+            title = title.child(status);
         }
+        let changed = cid.clone();
         items.push(line("", k).child(title).child(toggle(
             k,
             format!("bot-connector-{cid}"),
@@ -2155,30 +2192,9 @@ fn connectors(s: &State, k: &Kit, bot: &Value, selection: ConnectorSelection<'_>
             active,
             disabled,
             move |s| {
-                let mut next = initial.as_ref().clone();
-                if active {
-                    next.retain(|id| id != &changed);
-                } else if !next.contains(&changed) {
-                    next.push(changed.clone());
+                if s.bot_details.bot.as_deref() == Some(&target) {
+                    change_connector(s, &target, team, &changed, active);
                 }
-                let explicit_custom = team && next.iter().any(|id| id.starts_with("custom-"));
-                let connectors = if !explicit_custom
-                    && all
-                        .iter()
-                        .filter(|id| !team || !id.starts_with("custom-"))
-                        .all(|id| next.contains(id))
-                {
-                    None
-                } else {
-                    Some(next)
-                };
-                queue(
-                    s,
-                    BotAction::SetConnectors {
-                        bot: target.clone(),
-                        connectors,
-                    },
-                );
             },
         )));
         // Like an agent app's auto-fix: news on the PRs it linked wakes it. PRs are for developers.

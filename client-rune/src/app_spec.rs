@@ -175,7 +175,7 @@ pub fn workbench(poll: fn(&mut State, f64, &mut Tx) -> bool) -> AppSpec<State> {
             ("billing", fixtures::billing),
             ("screen", fixtures::screen),
             ("terminal", fixtures::terminal),
-            ("pulls", fixtures::pulls),
+            ("bot-intro", fixtures::bot_intro),
             ("questions", fixtures::questions),
             ("terminal-handoff", fixtures::terminal_handoff),
             ("plans", fixtures::plans),

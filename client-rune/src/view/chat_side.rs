@@ -2,7 +2,6 @@
 //! questions, task progress, recent cards, bookmarks, and files), plus quick inline Bot rename,
 //! avatar editing, and a one-click gear to open the two-column Bot settings dialog.
 use super::*;
-use crate::presentation::Step;
 use std::collections::HashSet;
 
 pub(super) mod recent;
@@ -36,7 +35,7 @@ fn width_bounds(s: &State) -> (f32, f32) {
     if window_w <= 0.0 {
         return (MIN_WIDTH, MAX_WIDTH);
     }
-    let left_reserve = (super::island_dock::RAIL + 20.0).min(window_w * 0.25);
+    let left_reserve = (super::island_dock::rail_width(s) + 20.0).min(window_w * 0.25);
     let max_w = (window_w - left_reserve - 10.0).clamp(180.0, MAX_WIDTH);
     (MIN_WIDTH.min(max_w), max_w)
 }
@@ -222,24 +221,130 @@ pub(super) fn open_changes_turn(s: &mut State, task: &str, tx: &mut rune::Tx) {
     tx.scroll_key_to(key, 0.0);
 }
 
-/// The list the Bot is working through, else the last one this chat shows finished.
-fn progress(s: &State) -> Option<(&str, std::borrow::Cow<'_, [Step]>)> {
-    s.thinking
-        .iter()
-        .find_map(|(task, _, _)| {
-            Some((
-                task.as_str(),
-                std::borrow::Cow::Borrowed(s.plans.get(task)?.as_slice()),
-            ))
-        })
-        .or_else(|| {
-            let m = s.messages.iter().rev().find(|m| {
-                matches!(m["role"].as_str(), Some("plan" | "assistant"))
-                    && m["steps"].as_array().is_some_and(|steps| !steps.is_empty())
-            })?;
-            let steps = <Vec<Step> as serde::Deserialize>::deserialize(&m["steps"]).ok()?;
-            Some((m["task_id"].as_str()?, std::borrow::Cow::Owned(steps)))
-        })
+fn process_message(m: &Value) -> bool {
+    m["role"] == "changes"
+        || matches!(m["role"].as_str(), Some("assistant" | "plan"))
+            && m["notice"] != true
+            && (m["activity"].is_object()
+                || m.str_nonempty("thinking").is_some()
+                || !m.list("steps").is_empty()
+                || !m.list("run_steps").is_empty())
+}
+
+pub(super) fn has_activity(s: &State) -> bool {
+    !s.thinking.is_empty()
+        || s.messages
+            .iter()
+            .rev()
+            .any(|m| m.str_nonempty("task_id").is_some() && process_message(m))
+}
+
+/// Prefer a live task over history, and keep one disclosure when a reply is split across models.
+fn task_rows<'a>(s: &'a State, index: &timeline::TimelineIndex) -> Vec<Cow<'a, Value>> {
+    let mut seen = HashSet::new();
+    let mut tasks = Vec::new();
+    for (task, ..) in &s.thinking {
+        if seen.insert(task.as_str()) {
+            let id = Value::String(task.clone());
+            tasks.push(index.host(s, &id).map(Cow::Borrowed).unwrap_or_else(|| {
+                Cow::Owned(serde_json::json!({"task_id": task, "streaming": true}))
+            }));
+        }
+    }
+    for m in s.messages.iter().rev().filter(|m| process_message(m)) {
+        if let Some(task) = m.str_nonempty("task_id")
+            && seen.insert(task)
+        {
+            let host = index
+                .host(s, &m["task_id"])
+                .filter(|host| process_message(host));
+            tasks.push(Cow::Borrowed(host.unwrap_or(m)));
+        }
+    }
+    tasks
+}
+
+/// Both the docked overview and the narrow thread drawer share the same permission-aware rows.
+pub(super) fn activity(s: &State, k: &Kit) -> Option<El> {
+    if !has_activity(s) {
+        return None;
+    }
+    let (head, open) = fold(s, k, "chat-side-plan", tr("任务过程"), el(), true);
+    if !open {
+        return Some(head);
+    }
+    let index = timeline::TimelineIndex::cached(s);
+    let tasks = task_rows(s, &index);
+    let mut body = col()
+        .key("chat-side-activity")
+        .w_full()
+        .min_w(0.)
+        .gap(4.)
+        .child(head);
+    // Keep old traces out of the render tree until requested. Do not cap concurrent tasks.
+    let limit = s.thinking.len().max(3);
+    let mut questions = std::collections::HashMap::new();
+    if tasks.len() > 1 {
+        for q in &s.messages {
+            if q["role"] == "user"
+                && let Some(task) = q.str_nonempty("task_id")
+            {
+                questions.insert(task, q.str_nonempty("text"));
+            }
+        }
+    }
+    let mut rows = Vec::new();
+    for (i, m) in tasks.iter().enumerate() {
+        if i == limit {
+            let (more, expanded) = fold(s, k, "chat-side-history", tr("查看全部"), el(), false);
+            body = body
+                .child(panels::list(k, std::mem::take(&mut rows)))
+                .child(more);
+            if !expanded {
+                return Some(body);
+            }
+        }
+        let summary = conversation::task_summary_indexed(s, m, k, index.changes(s, &m["task_id"]));
+        let checklist = steps::Checklist::read(s, m).map(|list| {
+            list.render(
+                s,
+                k,
+                text(tr("任务清单"))
+                    .font(font(k, 12., 600.))
+                    .color(k.c.text_base)
+                    .max_lines(1)
+                    .truncate(),
+            )
+        });
+        if summary.is_none() && checklist.is_none() {
+            continue;
+        }
+        let mut row = col()
+            .key(format!("chat-side-task-{}", m["task_id"].as_str()?))
+            .w_full()
+            .min_w(0.)
+            .px(8.)
+            .py(5.)
+            .gap(4.);
+        if let Some(&Some(question)) = questions.get(m["task_id"].as_str()?) {
+            row = row.child(
+                text(question)
+                    .font(font(k, 13., 500.))
+                    .color(k.c.text_base)
+                    .max_lines(1)
+                    .truncate(),
+            );
+        }
+        rows.push(row.children(checklist).children(summary));
+    }
+    if rows.is_empty() && tasks.len() <= limit {
+        return None;
+    }
+    Some(if rows.is_empty() {
+        body
+    } else {
+        body.child(panels::list(k, rows))
+    })
 }
 
 /// The files of this chat, newest first, each once.
@@ -411,6 +516,9 @@ fn named(
 pub(super) fn jump_to_waiting(s: &mut State, tx: &mut rune::Tx, bot: &str, entry_id: i64) {
     super::stage::close(s);
     close_overlay(s);
+    if s.is_room_selected() {
+        super::coordination::open_records(s);
+    }
     if let Some(session) = s.backend_session.or(s.fixture.then_some(0)) {
         s.search.location = Some(crate::model::SearchLocation {
             scope: crate::composition::Scope::new(session, bot.to_owned(), s.thread.as_deref()),
@@ -461,7 +569,7 @@ pub(super) fn ask(s: &State, k: &Kit, i: usize, index: usize, what: String) -> E
             .on_press(move |s: &mut State, tx: &mut rune::Tx| {
                 super::stage::close(s);
                 close_overlay(s);
-                if s.collaborating() {
+                if s.is_room_selected() {
                     super::coordination::open_records(s);
                 }
                 let resolved = (!action_id.is_empty())
@@ -499,6 +607,9 @@ fn jump_to_entry(
     }
     super::stage::close(s);
     close_overlay(s);
+    if s.is_room_selected() {
+        super::coordination::open_records(s);
+    }
     let target_thread = s.normalize_bot_thread(&hit.bot_id, hit.thread.as_deref());
     if s.thread.as_deref() == target_thread
         && let Some(index) = s
@@ -659,16 +770,34 @@ fn overview(s: &State, k: &Kit, bot: Option<&Value>) -> El {
     let mut has_sections = false;
     // A group's settings are its own card, and whoever only chats with a team Bot has none.
     let settings = bot.filter(|bot| super::bot_details::has_side_settings(bot));
-    if let Some(members) = bot.and_then(|b| b["members"].as_array()) {
-        let mut avatars = row().w_full().px(6.).gap(5.).flex_wrap();
+    if let Some((room_id, members)) =
+        bot.and_then(|b| Some((b["id"].as_str()?.to_owned(), b["members"].as_array()?)))
+    {
+        let mut avatars = super::list_row::pressable(k, false)
+            .key("chat-side-members")
+            .label(tr("成员和名称"))
+            .min_h(36.0)
+            .gap(5.0)
+            .disabled(s.busy || !s.ready)
+            .on_press(move |s: &mut State| {
+                if s.ready && !s.busy {
+                    super::room::open(s, Some(&room_id));
+                }
+            });
+        let mut icons_row = row().gap(5.0).flex_wrap().grow(1.0).min_w(0.0).center_y();
         for id in members {
             if let Some(member) = s.bots.iter().find(|b| b["id"] == *id) {
-                avatars = avatars.child(
-                    crate::art::avatar(s, member, 28., k.dark)
+                icons_row = icons_row.child(
+                    crate::art::avatar(s, member, 26., k.dark)
                         .help(member["name"].as_str().unwrap_or("Bot").to_owned()),
                 );
             }
         }
+        avatars = avatars.child(icons_row).child(
+            rune::icon(&icons::CHEVRON_RIGHT, 14.0)
+                .color(k.c.text_muted)
+                .a11y_hidden(),
+        );
         body = body.child(avatars);
     } else if settings.is_none()
         && let Some(picker) = bot.and_then(|b| super::conversation::thread_picker(s, k, b))
@@ -703,22 +832,9 @@ fn overview(s: &State, k: &Kit, bot: Option<&Value>) -> El {
             body = body.child(super::panels::list(k, rows));
         }
     }
-    if let Some((task, steps)) = progress(s) {
+    if let Some(section) = activity(s, k) {
         has_sections = true;
-        let done = steps.iter().filter(|step| step.1 == "completed").count();
-        let count = text(format!("{done}/{}", steps.len()))
-            .font(crate::theme::tnum(font(k, 12.0, 500.0)))
-            .color(k.c.text_weak);
-        let (head, open) = fold(s, k, "chat-side-plan", tr("任务清单"), count, true);
-        body = body.child(head);
-        if open {
-            body = body.child(super::conversation::trail(
-                k,
-                &format!("chat-side-plan-{task}"),
-                &steps,
-                s.plans.contains_key(task),
-            ));
-        }
+        body = body.child(section);
     }
     let recent_section = recent::section(s, k).map(|(section, _)| section);
     if recent_section.is_some() {
@@ -1599,7 +1715,7 @@ pub(super) fn thread_drawer(s: &State, k: &Kit, list: El) -> El {
         .key("chat-side")
         .min_h(0.0)
         .child(header)
-        .child(list.h(0.0).grow(1.0).min_h(0.0))
+        .child(list.shrink().min_h(0.0))
 }
 
 /// `room` is how tall the window leaves the panel.
@@ -1788,8 +1904,9 @@ mod tests {
             documents(&s),
             ["mine/Quarterly Report (Q3).md", "mine/周报/第47周.md"]
         );
-        let (task, steps) = progress(&s).unwrap();
-        assert_eq!((task, steps.len()), ("t1", 2));
+        let tasks = task_rows(&s, &timeline::TimelineIndex::cached(&s));
+        assert_eq!(tasks[0]["task_id"], "t1");
+        assert_eq!(tasks[0].list("steps").len(), 2);
         // Only what still waits, by what it is.
         let asked = waiting(&s);
         assert_eq!(asked.len(), 1);
@@ -1807,14 +1924,20 @@ mod tests {
         assert_eq!(waiting(&s).len(), 3);
         assert_eq!(waiting(&s)[0], tr("安全输入"));
         s.messages.push(json!({"role":"assistant","task_id":"grouped","steps":[["Edit","completed",4,["edit"]]]}));
-        assert_eq!(progress(&s).unwrap().0, "grouped");
+        assert_eq!(
+            task_rows(&s, &timeline::TimelineIndex::cached(&s))[0]["task_id"],
+            "grouped"
+        );
         // A list being worked on comes before the one finished.
         s.thinking = vec![("t2".into(), String::new(), String::new())];
         s.plans.insert(
             "t2".into(),
             vec![("读".into(), "in_progress".into(), 0, vec![])],
         );
-        assert_eq!(progress(&s).unwrap().0, "t2");
+        assert_eq!(
+            task_rows(&s, &timeline::TimelineIndex::cached(&s))[0]["task_id"],
+            "t2"
+        );
     }
 
     #[test]
@@ -2404,8 +2527,11 @@ mod tests {
         // Logical width 600pt (e.g. 780px physical width at 130% UI zoom) keeps the left resize
         // edge inside the window.
         super::island_dock::measure(&s, 600.0, 720.0, 10.0, false);
-        let clamped = width(&s);
-        assert!(clamped <= 522.0 && 600.0 - clamped - 10.0 >= 68.0);
+        assert_eq!(width(&s), 538.0); // 32pt rail, 20pt gutter and 10pt grip.
+        s.islands
+            .push(json!({"id":"git","name":"GitHub","kind":"github"}));
+        super::island_dock::measure(&s, 600.0, 720.0, 10.0, false);
+        assert_eq!(width(&s), 522.0); // Same clearance with a 48pt rail.
         super::island_dock::measure(&s, 1440.0, 900.0, 10.0, false);
         assert_eq!(width(&s), 640.0);
 

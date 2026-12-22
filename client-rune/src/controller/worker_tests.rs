@@ -75,11 +75,43 @@ fn an_entry_refusal_is_known_by_its_code_and_an_older_entry_by_its_words() {
 }
 
 #[test]
+fn provider_status_retries_one_glitch_and_reports_real_refusals() {
+    let now = Instant::now();
+    let mut watch = CliStatusWatch::default();
+    let error = |status, code: Option<&str>| {
+        Err(Refusal {
+            said: "fixture".into(),
+            status,
+            code: code.map(str::to_owned),
+        })
+    };
+    for path in ["/providers", "/providers?computer=studio"] {
+        watch.select(path);
+        for status in [0, 502, 503, 504] {
+            assert!(!watch.observed(&error(status, None), now));
+            assert!(!watch.due(now));
+            let next = now + TRANSIENT_BLIP_RETRY;
+            assert!(watch.due(next));
+            assert!(watch.observed(&error(status, None), next));
+            assert!(watch.next(next).is_none());
+        }
+        for (status, code) in [(403, None), (413, None), (503, Some("forbidden"))] {
+            watch.started(path, &json!({"job":"fixture"}), now);
+            assert!(watch.observed(&error(status, code), now));
+            assert!(watch.next(now).is_none());
+        }
+        assert!(!watch.observed(&error(502, None), now));
+        assert!(watch.observed(&Ok(json!({"providers":[]})), now + TRANSIENT_BLIP_RETRY));
+        assert!(watch.next(now).is_none());
+    }
+}
+
+#[test]
 fn remote_codex_setup_follows_initial_and_mid_login_read_errors_until_done() {
     let now = Instant::now();
     let mut watch = CliStatusWatch::default();
     let node = "/providers?computer=demo";
-    let offline = Err("temporary tunnel timeout".into());
+    let offline = Err("temporary tunnel timeout".to_owned().into());
     watch.select(node);
     watch.started(node, &json!({"job":"fixture"}), now);
     assert!(watch.due(now));
@@ -153,7 +185,7 @@ fn remote_cli_watch_is_bounded_and_does_not_follow_another_computer() {
     let still_busy = Ok(json!({"cli_jobs":[{"stage":"signing_in"}]}));
     watch.observed(&still_busy, expired - Duration::from_secs(1));
     assert!(!watch.due(expired));
-    watch.observed(&Err("offline".into()), expired);
+    watch.observed(&Err("offline".to_owned().into()), expired);
     assert!(!watch.due(expired));
 }
 
@@ -162,7 +194,7 @@ fn local_cli_terminal_stage_retries_a_failed_provider_read_without_a_second_stag
     let now = Instant::now();
     let mut watch = CliStatusWatch::default();
     watch.bootstrap_changed(now);
-    watch.observed(&Err("temporary local timeout".into()), now);
+    watch.observed(&Err("temporary local timeout".to_owned().into()), now);
     assert!(!watch.due(now));
     let later = now + CliStatusWatch::RETRY;
     assert!(watch.due(later));
@@ -173,7 +205,7 @@ fn local_cli_terminal_stage_retries_a_failed_provider_read_without_a_second_stag
     assert!(!watch.due(later));
     watch.bootstrap_changed(later);
     let expired = later + CliStatusWatch::LOCAL_LIMIT;
-    watch.observed(&Err("still unavailable".into()), expired);
+    watch.observed(&Err("still unavailable".to_owned().into()), expired);
     assert!(!watch.due(expired));
 }
 
@@ -1122,10 +1154,46 @@ fn restored_navigation_keeps_valid_tabs_and_explicit_clear_but_trial_uses_the_te
     );
 }
 #[test]
+fn restored_navigation_skips_help_even_when_it_was_the_only_bot() {
+    let saved = json!({"selected":"helper","threadOf":{"helper":"old","main":"work"}});
+    let mut bots = json!({"bots":[{"id":"helper","special":"cat"}]});
+    for main in ["", "helper"] {
+        assert_eq!(restored_navigation(&saved, &bots, main, true), (None, None));
+    }
+    bots["bots"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id":"main"}));
+    assert_eq!(
+        restored_navigation(&saved, &bots, "", true),
+        (Some("main".into()), Some("work".into()))
+    );
+}
+
+#[test]
 fn read_backoff_is_bounded_and_running_polls_stay_fast() {
     assert_eq!(backoff(350, 0), Duration::from_millis(350));
     assert_eq!(backoff(1300, 1), Duration::from_millis(2600));
     assert_eq!(backoff(2500, 100), Duration::from_secs(30));
+}
+
+#[test]
+fn provider_loading_does_not_wait_for_computers_or_sync_nodes() {
+    for path in [
+        "/computers",
+        crate::view::panels::providers::TEAM_SYNC_NODES,
+    ] {
+        assert!(async_panel_read(path), "{path}");
+        assert!(!plain_read(path), "{path}");
+    }
+}
+
+#[test]
+fn bot_catalogues_use_the_session_bound_background_reader() {
+    for path in ["/skills", "/skills?bot=bot-1", "/team/templates"] {
+        assert!(async_panel_read(path));
+        assert!(!plain_read(path));
+    }
 }
 
 #[test]

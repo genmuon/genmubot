@@ -2277,20 +2277,19 @@ pub trait VaultHooks: Send + Sync {
         _bot: &str,
         _author: &str,
         _raw_id: &str,
-        _name: &str,
-        _value: &str,
-    ) -> Result<bool, ApiError> {
+        _item: crate::vault::Item,
+    ) -> Result<Option<crate::vault::CardChange>, ApiError> {
         Err(ApiError(
             StatusCode::SERVICE_UNAVAILABLE,
             "团队保险箱暂不可用".into(),
         ))
     }
 
-    fn remove_saved_key_from_card(
+    fn rollback_card(
         &self,
         _a: &App,
         _bot: &str,
-        _raw_id: &str,
+        _change: crate::vault::CardChange,
     ) -> Result<(), ApiError> {
         Err(ApiError(
             StatusCode::SERVICE_UNAVAILABLE,

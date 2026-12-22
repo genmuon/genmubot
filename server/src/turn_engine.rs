@@ -131,9 +131,9 @@ pub async fn turn_tools(
     a: &App,
     bot: &str,
     id: &str,
-    access: runner::Access,
+    mut access: runner::Access,
     connectors: Option<Vec<String>>,
-    computer_use: bool,
+    mut computer_use: bool,
     on_server: bool,
 ) -> (Value, tool_proxy::Executor) {
     if cat::is(&a.read_db(), bot).unwrap_or(false) {
@@ -158,20 +158,10 @@ pub async fn turn_tools(
     let room = rooms::room_of(&a.read_db(), id);
     let coordinated =
         room.is_some() && rooms::is_coordinated_turn(&a.read_db(), id).unwrap_or(true);
-    if coordinated && bot_workbench::turn_plan_mode(&a.read_db(), id) {
-        // Planning and final synthesis require no tools or workspace access.
-        return (
-            json!([]),
-            bot_tools::executor(
-                a.clone(),
-                bot.to_owned(),
-                id.to_owned(),
-                runner::Access::ReadOnly,
-                Some(vec![]),
-                false,
-                None,
-            ),
-        );
+    let coordinated_plan = coordinated && bot_workbench::turn_plan_mode(&a.read_db(), id);
+    if coordinated_plan {
+        access = runner::Access::ReadOnly;
+        computer_use = false;
     }
     let company_socket = a.space_ext.available_socket(a).await;
     let mut tools = bot_tools::definitions_with_provider(
@@ -197,22 +187,17 @@ pub async fn turn_tools(
         tools.as_array_mut().unwrap().retain(|tool| {
             !matches!(
                 tool["name"].as_str(),
-                Some("bot_list" | "bot_ask" | "ask_user" | rooms::INVITATION)
+                Some("bot_list" | "bot_ask" | "ask_user")
             )
         });
-    } else if a.hooks.policy().shared(a) || room.is_none() {
-        tools
-            .as_array_mut()
-            .unwrap()
-            .retain(|tool| tool["name"] != rooms::INVITATION);
     }
     if a.hooks.policy().shared(a) {
         bot_tools::describe_team_bot_tools(&mut tools);
         if a.space_ext.available_for_private_turn(a, bot, id).await {
-            let write = a
-                .space_ext
-                .writable_turn(&a.read_db(), bot, id)
-                .unwrap_or(false);
+            let write = !coordinated_plan
+                && a.space_ext
+                    .writable_turn(&a.read_db(), bot, id)
+                    .unwrap_or(false);
             bot_tools::describe_company_space_tools(&mut tools, write);
         }
         let tools = tools.as_array_mut().unwrap();
@@ -240,6 +225,13 @@ pub async fn turn_tools(
             .as_array_mut()
             .unwrap()
             .extend(virtual_browser::bridge::browser_tool_schemas());
+    }
+    if coordinated_plan {
+        tools.as_array_mut().unwrap().retain(|tool| {
+            tool["name"].as_str().is_some_and(|name| {
+                bot_tools::allowed_in_coordinated_plan(a.tool_provider.as_ref(), name)
+            })
+        });
     }
     let execute = bot_tools::executor(
         a.clone(),
@@ -2960,26 +2952,22 @@ pub async fn settle_turn(
     let _ = memory::record_turn_receipt_async(a, bot, &thread, id).await;
     let mut c = a.db.lock().unwrap();
     let _ = memory::settle(&c, bot, &thread);
-    let status = match finish_task_with_fallback(a, &c, id, result, allow_compact_fallback) {
-        Ok(status) => status,
+    let reported = match finish_task_with_fallback(a, &c, id, result, allow_compact_fallback) {
+        Ok(Some((_, recipient))) => recipient,
+        // Only the call that completed the task can advance the room's queue.
+        Ok(None) => return,
         Err(error) => {
             drop(c);
             pause_for_storage_failure(a, &error);
             return;
         }
     };
-    let mut reported = None;
-    if let Some((_, recipient)) = status {
-        reported = recipient;
-        if a.hooks.telemetry().enabled(a) {
-            record_turn_telemetry(a, &c, id, provider);
-        }
-        if !routines::settle(&c, id, provider) {
-            rooms::react(&c, id, provider);
-        }
-        if let Err(e) = bot_workbench::drop_deltas(&c, Some(id)) {
-            eprintln!("could not trim the finished run: {e}");
-        }
+    if a.hooks.telemetry().enabled(a) {
+        record_turn_telemetry(a, &c, id, provider);
+    }
+    routines::settle(&c, id, provider);
+    if let Err(e) = bot_workbench::drop_deltas(&c, Some(id)) {
+        eprintln!("could not trim the finished run: {e}");
     }
     let next = rooms::pass(a, &mut c, id);
     drop(c);

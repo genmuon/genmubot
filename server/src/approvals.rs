@@ -569,7 +569,7 @@ impl TeamReader<'_> {
                 return Some(reason);
             }
             (CardKind::Invitation, _) => {
-                return Some("只有工作台所属账号能逐次确认群聊邀请。");
+                return Some("只有工作台所属账号能逐次确认协作邀请。");
             }
             _ => {}
         }
@@ -1394,9 +1394,13 @@ fn create_record(
             json!({"action_id":id,"connector":request.connector,"method":request.method,"path":request.path}),
         )?;
     }
+    action_card(a, c, &id)
+}
+
+fn action_card(a: &App, c: &Connection, id: &str) -> rusqlite::Result<Value> {
     let mut action = c.query_row(
         &format!("SELECT {COLUMNS} FROM connector_actions WHERE id=?1"),
-        [&id],
+        [id],
         |r| row(a, r),
     )?;
     ownership(a, c, &mut action)?;
@@ -1699,9 +1703,21 @@ pub fn ask(
     task: &str,
     questions: Value,
 ) -> rusqlite::Result<Value> {
-    // Asking again replaces the card in this conversation.
     let thread = crate::bot_workbench::thread_of(c, task)?;
-    for (id, source) in open_questions(c, bot, &thread, Some(task))? {
+    let open = open_questions(c, bot, &thread, Some(task))?;
+    // A repeated tool call must not invalidate the form the owner is filling in.
+    // Compare the complete question payload, including options and secret targets.
+    if open.len() == 1 && open[0].1 == task {
+        let card = action_card(a, c, &open[0].0)?;
+        if card["expires_at"]
+            .as_i64()
+            .is_some_and(|until| until > crate::time_util::now())
+            && card["request"]["body"]["questions"] == questions
+        {
+            return Ok(card);
+        }
+    }
+    for (id, source) in open {
         close_question(c, &id, &source, "expired")?;
     }
     let request = ConnectorRequest {

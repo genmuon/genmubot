@@ -54,7 +54,7 @@ pub(crate) fn classify_mcp_domain_group(mcp_name: &str) -> Option<&'static str> 
         Some("company")
     } else if mcp_name.starts_with("routine_")
         || mcp_name.starts_with("space_")
-        || matches!(mcp_name, "table_edit" | "room_invite")
+        || mcp_name == "table_edit"
         || mcp_name.starts_with("ssh_deployment")
     {
         Some("routines_space")
@@ -143,6 +143,7 @@ fn domain_group_keywords(group: &'static str) -> &'static [&'static str] {
             "资料空间",
             "多维表格",
             "文档",
+            "协作",
             "群聊",
             "部署",
             "routine",

@@ -68,6 +68,80 @@ fn commander_room_proposal_needs_confirmation_and_fits_the_composer() {
 }
 
 #[test]
+fn opening_from_the_collaboration_list_keeps_whole_lanes_in_view() {
+    for (width, visible) in [(1440., 5), (1180., 3), (390., 2), (320., 1)] {
+        let mut rt = open((width, 900.), "running");
+        if width > 760. {
+            press(&mut rt, "island-bookmark-collaboration");
+            press(&mut rt, "bot-fixture-room");
+        }
+        let elements = rt.elements();
+        let rect = |key: &str| {
+            elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key))
+                .unwrap()
+                .rect
+        };
+        let [left, _, w, _] = rect("coord-board");
+        if width > 760.
+            && let Some(shelf) = elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some("island-shelf"))
+        {
+            let shelf_right = shelf.rect[0] + shelf.rect[2];
+            let [title_x, ..] = rect("coord-title");
+            assert!(
+                title_x >= shelf_right + 8. && left >= shelf_right + 8.,
+                "{width}pt overlapped bookmark rail: shelf_right={shelf_right}, title_x={title_x}, board_left={left}"
+            );
+        }
+        let mut count = 0;
+        for i in 0..LANES.len() {
+            let [x, _, lane_w, _] = rect(&format!("coord-lane-{i}"));
+            if x + lane_w > left + 1. && x < left + w - 1. {
+                assert!(
+                    x >= left - 1. && x + lane_w <= left + w + 1.,
+                    "{width}pt, lane {i}"
+                );
+                count += 1;
+            }
+        }
+        assert_eq!(count, visible, "{width}pt");
+    }
+
+    // Narrow viewports must dynamically re-scroll horizontally when the active lane advances.
+    let mut rt = open((390., 844.), "running");
+    rt.update(|s, _| {
+        let room = s.bots.last_mut().unwrap();
+        room["unread"] = json!(true);
+        room["coordination"]["phase"] = json!("review");
+        for t in room["coordination"]["tasks"].as_array_mut().unwrap() {
+            t["status"] = json!("completed");
+        }
+    });
+    settle(&mut rt);
+    let elements = rt.elements();
+    let board_rect = elements
+        .iter()
+        .find(|e| e.key.as_deref() == Some("coord-board"))
+        .unwrap()
+        .rect;
+    let lane3_rect = elements
+        .iter()
+        .find(|e| e.key.as_deref() == Some("coord-lane-3"))
+        .unwrap()
+        .rect;
+    assert!(
+        lane3_rect[0] >= board_rect[0] - 1.
+            && lane3_rect[0] + lane3_rect[2] <= board_rect[0] + board_rect[2] + 1.,
+        "review phase must bring lane 3 into view on 390pt: board={board_rect:?}, lane3={lane3_rect:?}"
+    );
+    press(&mut rt, "coord-approve");
+    assert_eq!(rt.state.bots.last().unwrap()["unread"], false);
+}
+
+#[test]
 fn commander_room_details_never_change_the_room_or_contact_a_worker() {
     for phase in ["proposed", "running"] {
         let mut rt = open((1440., 900.), phase);
@@ -123,6 +197,29 @@ fn commander_room_routes_controls_to_the_current_plan_only() {
     settle(&mut rt);
     press(&mut rt, "coord-retry");
     assert_eq!(requests(&rt), [("retry", Some(1))]);
+
+    let mut rt = open((1280., 800.), "failed");
+    rt.update(|s, _| {
+        let tasks = &mut s.bots.last_mut().unwrap()["coordination"]["tasks"];
+        tasks[0]["status"] = json!("failed");
+        tasks[0]["summary"] = json!("CLI unauthenticated");
+        tasks[1]["status"] = json!("cancelled");
+    });
+    settle(&mut rt);
+    press(&mut rt, "coord-task-0");
+    assert!(rt.find("coord-detail-retry").is_some());
+    press(&mut rt, "coord-detail-retry");
+    assert_eq!(requests(&rt), [("retry", Some(0))]);
+
+    let mut rt = open((1280., 800.), "failed");
+    rt.update(|s, _| {
+        let tasks = &mut s.bots.last_mut().unwrap()["coordination"]["tasks"];
+        tasks[0]["status"] = json!("failed");
+        tasks[1]["status"] = json!("cancelled");
+    });
+    settle(&mut rt);
+    press(&mut rt, "coord-retry");
+    assert_eq!(requests(&rt), [("retry", None)]);
     let mut rt = open((1280., 800.), "done");
     assert!(rt.find("coord-approve").is_none());
     press(&mut rt, "coord-records");

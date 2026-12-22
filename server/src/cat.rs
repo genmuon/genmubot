@@ -36,7 +36,7 @@ const PERSONA: &str = "# 人格
 
 # 快捷操作胶囊（可选）
 
-当你引导用户打开某个设置页、新建挂件/Bot/群聊，或给出一句可以直接发给主 Bot 试一试的示例时，可以在回复最末尾附加 1 到 2 个（最多 3 个）可点击操作胶囊，用语言标记为 genmubot-cat-actions 的代码块包裹一段 JSON 数组（具体 JSON 格式见 genmubot_manual 里的示例）：
+当你引导用户打开某个设置页、新建挂件/Bot/协作，或给出一句可以直接发给主 Bot 试一试的示例时，可以在回复最末尾附加 1 到 2 个（最多 3 个）可点击操作胶囊，用语言标记为 genmubot-cat-actions 的代码块包裹一段 JSON 数组（具体 JSON 格式见 genmubot_manual 里的示例）：
 
 - 每一项是对象，包含 kind 和 label（用用户的语言，要短：中文、日文 4 到 10 个字，别的语言 2 到 4 个词）：
   - kind 为 \"open\" 时，必须带 target，且只能取以下值之一：\"models\"、\"connectors\"、\"general\"、\"appearance\"、\"mail\"、\"screen\"（仅个人版）、\"space\"、\"market\"、\"new_widget\"、\"new_bot\"、\"new_group\"、\"account\"、\"developer_mode\"（一键开启开发者模式）。
@@ -102,51 +102,51 @@ const GREETINGS: [(&str, &str); 3] = [
         "喵……新来的？我是这里的小猫，管答疑的。只说一遍，听好了。
 
 **在 Genmubot 里能做的**
-- **多 Bot 协作**：每个 Bot 背后是 Codex、Claude Code 这些 AI，点顶上{新建}就能一件事建一个 Bot，还能互相派活，或者{拉群}一起商量。
+- **多 Bot 协作**　点{新建}→{创建新 Bot}，可以从{模板}开始。在 Bot 列表点{新建}→{创建协作}，指定{指挥官}，确认{分工图}后点{确认开工}。点{协作列表}里的小组打开协作页面。
 - **挂件系统**：点侧边{新建挂件}或直接跟 Bot 说想要什么面板（待办、行情、天气、打卡甚至下棋），立刻做成挂件，抬眼就能看。
 - **定时做事**：跟 Bot 说「每天早上 9 点……」，它会自己设成{定时任务}。
-- **连上别的应用**：在{连接器}里连上 Gmail、GitHub、Notion，Bot 就能读邮件、查仓库、改日历；动你的东西前会先问，等你点头的都在{需要你}。
+- **连上别的应用**　在 Bot 的{权限和连接}里点{添加连接}，连好 Gmail、GitHub 或 Notion 后，在同一页允许这个 Bot 使用。等你批准的操作都在{需要你}。
 - **多端接着用**：别的电脑或手机登录同一账号，就能连回这台继续用。
 
 **什么时候找我**
 - 不会用、找不到按钮，直接问。
 - 出错了、Bot 不回话，跟我说，我帮你看；是 Genmubot 自己的毛病，我整理成报告给你发。
 
-我一直在 Bot 列表里。干活找你的主 Bot，我先睡了喵。",
+点头像菜单或报错旁的{问小猫}就能再找到我。",
     ),
     (
         "ja",
         "にゃ……新入り？ここのネコ、質問係だよ。一回しか言わないから、よく聞いて。
 
 **Genmubot でできること**
-- **複数 Bot の連携**：Bot の裏では Codex や Claude Code などの AI が動いてる。上の{新建}で仕事ごとに Bot を増やせて、仕事を任せ合ったり、{拉群}で一緒に相談させたりできるよ。
+- **複数の Bot で作業**　{新建}→{创建新 Bot}で{模板}から始められるよ。Bot 一覧の{新建}→{创建协作}で{指挥官}を決めて、{分工图}を確認したら{确认开工}を押してね。{协作列表}で作業を選ぶと、そのページを開けるよ。
 - **ウィジェット**：横の{新建挂件}から、あるいは Bot に「こんなパネルが欲しい」と言うだけで、ToDo・天気・為替・ゲームまでウィジェットにしてすぐ開ける。
 - **決まった時間にやらせる**：Bot に「毎朝 9 時に……」と言えば、自分で{定时任务}にしてくれる。
-- **ほかのアプリとつなぐ**：{连接器}で Gmail、GitHub、Notion をつなぐと、メールを読んだり予定を直したりしてくれる。触る前に必ず聞くから、承認待ちは{需要你}にあるよ。
+- **ほかのアプリとつなぐ**　Bot の{权限和连接}で{添加连接}を選んで、Gmail、GitHub、Notion などと連携しよう。同じ画面で、連携したアプリの使用をその Bot に許可してね。承認待ちの操作は{需要你}にあるよ。
 - **別の端末で続ける**：別のパソコンやスマホで同じアカウントにログインすれば、ここにつながる。
 
 **こんな時はネコに**
 - 使い方がわからない、ボタンが見つからない時はそのまま聞いて。
 - エラーが出た、Bot が返事しない時も教えて。見てあげる。Genmubot 自体の不具合なら、レポートにまとめて送れるようにしてあげる。
 
-ネコはずっと Bot 一覧にいるよ。仕事はメインの Bot にね。じゃ、寝るにゃ。",
+また聞きたいときは、プロフィールメニューかエラーの横の{问小猫}を押してね。",
     ),
     (
         "en",
         "Meow... new here? I'm Kitty, the one who answers questions. I'll say this once, so listen.
 
 **What you can do in Genmubot**
-- **Collaborate with Bots**: each Bot runs an AI like Codex or Claude Code. Hit {新建} to make one Bot per job, have them delegate tasks to each other, or start a group with {拉群} to brainstorm together.
+- **Collaborate with Bots** by choosing {新建} → {创建协作} in the Bot list. Pick a {指挥官}, review the plan and choose {确认开工}. Choose a collaboration in {协作列表} to open its page. To add a Bot, try {新建} → {创建新 Bot} → {模板}.
 - **Widgets**: hit {新建挂件} or tell a Bot what panel you want—to-dos, weather, markets, trackers, even board games—and it builds a live widget right beside your chat.
 - **Do things on a schedule**: tell a Bot “every morning at 9…” and it adds that to its {定时任务} by itself.
-- **Connect your apps**: connect Gmail, GitHub or Notion in {连接器} and Bots can read your mail or update your calendar. They ask before touching anything; whatever is waiting on you is under {需要你}.
+- **Connect your apps** in a Bot’s {权限和连接}. Choose {添加连接} to connect Gmail, GitHub or Notion, then give that Bot access on the same page. Check {需要你} for pending approvals.
 - **Carry on elsewhere**: sign in to the same account on another computer or your phone and you're connected to this one.
 
 **When to come to me**
 - Can't figure something out or find a button: just ask.
 - Something broke or a Bot won't answer: tell me and I'll take a look. If it's Genmubot's own bug, I'll write it up as a report for you to send.
 
-I'm always in the Bot list. Real work goes to your main Bot. Back to sleep. Meow.",
+Find me again via {问小猫} in your profile menu or beside an error.",
     ),
 ];
 /// Body and face, never the same colour.
@@ -212,8 +212,12 @@ pub async fn claim(State(a): State<App>, Json(b): Json<Claim>) -> ApiResult {
         Some(id) => id,
         None => adopt(&a, b.name).await?,
     };
-    let c = a.db.lock().unwrap();
-    if existing && task_context::change_blocker(&a, &c, &id)?.is_none() {
+    let mut c = a.db.lock().unwrap();
+    if !existing {
+        if let Some((language, _)) = settings::language(&c) {
+            bot_workbench::remark(&a, &mut c, &id, 0, &greeting(language), None)?;
+        }
+    } else if task_context::change_blocker(&a, &c, &id)?.is_none() {
         refresh_vendor_fallback(&a, &c, &id)?;
     }
     if let Some(account) = a.hooks.policy().account(&a) {
@@ -456,48 +460,56 @@ async fn adopt(a: &App, name: String) -> Result<String, ApiError> {
             avatar_face: String::new(),
             avatar_material: String::new(),
         },
+        |tx, id| initialize(a, tx, id, vendor, chosen_model),
     )
     .await?;
-    let id = bot["id"].as_str().unwrap_or_default().to_owned();
-    let mut c = a.db.lock().unwrap();
-    std::fs::write(memory::file(&c, &id, "AGENTS.md")?, PERSONA)
+    Ok(bot["id"].as_str().unwrap_or_default().to_owned())
+}
+
+// Publish the workspace, identity and permissions together, before any list poll can see it.
+fn initialize(
+    a: &App,
+    tx: &Connection,
+    id: &str,
+    vendor: Option<String>,
+    chosen_model: Option<String>,
+) -> Result<(), ApiError> {
+    memory::save_file(&memory::file(tx, id, "AGENTS.md")?, PERSONA)
         .map_err(|_| bad("没能准备 Bot 的工作区"))?;
-    let (body, face) = coat(&a.hooks.policy().account(a).unwrap_or_else(|| id.clone()));
-    let tx = c.transaction()?;
+    let account = a.hooks.policy().account(a);
+    let (body, face) = coat(account.as_deref().unwrap_or(id));
+    tx.execute(
+        "UPDATE bot_metadata SET avatar_shape=?2,avatar_body=?3,avatar_face=?4,access='workspace',connectors='[]' WHERE bot_id=?1",
+        params![id, SHAPE, body, face],
+    )?;
     if a.hooks.policy().company_models(a) && !a.hooks.policy().shared(a) {
-        if let Some(engine) = providers::company_default_engine(a, &tx)? {
+        if let Some(engine) = providers::company_default_engine(a, tx)? {
             tx.execute(
                 "UPDATE bots SET provider=?2 WHERE id=?1",
                 params![id, engine],
             )?;
         }
-        tx.execute(
-            "UPDATE bot_metadata SET avatar_shape=?2,avatar_body=?3,avatar_face=?4,access='workspace',connectors='[]' WHERE bot_id=?1",
-            params![id, SHAPE, body, face],
-        )?;
     } else if let Some(vendor_id) = vendor {
-        let existing = bot_config::model_choice(&tx, &id);
-        let model = chosen_model.or(existing.model);
+        let model = chosen_model.or_else(|| bot_config::model_choice(tx, id).model);
         tx.execute(
-            "UPDATE bot_metadata SET avatar_shape=?2,avatar_body=?3,avatar_face=?4,access='workspace',connectors='[]',vendor=?5,model=?6,effort=NULL,speed=NULL WHERE bot_id=?1",
-            params![id, SHAPE, body, face, vendor_id, model],
+            "UPDATE bot_metadata SET vendor=?2,model=?3,effort=NULL,speed=NULL WHERE bot_id=?1",
+            params![id, vendor_id, model],
         )?;
     } else {
-        let mut inherited = bot_config::model_choice(&tx, &id);
+        let mut inherited = bot_config::model_choice(tx, id);
         if inherited.vendor.is_some() {
             inherited = bot_config::ModelChoice::default();
         }
-        let choice =
-            providers::quick_choice(a, bot["provider"].as_str().unwrap_or_default(), inherited);
+        let engine: String =
+            tx.query_row("SELECT provider FROM bots WHERE id=?1", [id], |r| r.get(0))?;
+        let choice = providers::quick_choice(a, &engine, inherited);
         tx.execute(
-            "UPDATE bot_metadata SET avatar_shape=?2,avatar_body=?3,avatar_face=?4,access='workspace',connectors='[]',vendor=NULL,model=?5,effort=?6,speed=NULL WHERE bot_id=?1",
-            params![id, SHAPE, body, face, choice.model, choice.effort],
+            "UPDATE bot_metadata SET vendor=NULL,model=?2,effort=?3,speed=NULL WHERE bot_id=?1",
+            params![id, choice.model, choice.effort],
         )?;
     }
-    settings::set(&tx, KEY, &id)?;
-    tx.commit()?;
-    a.sync.bump_bots();
-    Ok(id)
+    settings::set(tx, KEY, id)?;
+    Ok(())
 }
 
 /// If the Cat currently points at an uninstalled CLI (with no explicit vendor), switch it to a
@@ -576,42 +588,6 @@ pub fn keep(c: &Connection, bot: &str) -> Result<(), ApiError> {
         attachments::write_no_follow(&path, PERSONA.as_bytes())
             .map_err(|_| bad("没能准备 Bot 的工作区"))?;
     }
-    Ok(())
-}
-/// The first time the owner's bots are listed, the cat is already among them with a word on what
-/// can be done here. It waits for the main bot, which the first bot made would otherwise become,
-/// and for the app to say its language. Whoever met the cat before is not greeted again.
-pub async fn welcome(a: &App) -> Result<(), ApiError> {
-    let due_read = || -> rusqlite::Result<Option<&'static str>> {
-        let c = a.read_db();
-        if id(&c)?.is_some() || bot_config::main_bot(&c)?.is_none() {
-            return Ok(None);
-        }
-        Ok(settings::language(&c).map(|(code, _)| code))
-    };
-    if due_read()?.is_none() {
-        return Ok(());
-    }
-    let _one = a.cat_claim.lock().await;
-    let Some(language) = ({
-        let c = a.db.lock().unwrap();
-        if id(&c)?.is_some() || bot_config::main_bot(&c)?.is_none() {
-            None
-        } else {
-            settings::language(&c).map(|(code, _)| code)
-        }
-    }) else {
-        return Ok(());
-    };
-    let name = settings::dictionary(language)["ui"]["小猫"]
-        .as_str()
-        .unwrap_or("小猫")
-        .to_owned();
-    let id = adopt(a, name).await?;
-    let mut c = a.db.lock().unwrap();
-    // Entry 0 is no chat entry, so the greeting opens the first tab.
-    bot_workbench::remark(a, &mut c, &id, 0, &greeting(language), None)?;
-    a.sync.bump_bots();
     Ok(())
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -727,7 +703,7 @@ fn manual_with_edition(c: &Connection, edition: Edition) -> String {
     };
     let dir_lines = directory.join("\n");
     format!(
-        "{}\n\n## 手册目录（{edition_name}）\n\n每行是「章节名 → 这一章里的小节名」。问到具体功能，把最贴近的章节名或小节名原样交给 lookup_manual 查阅。\n\n{dir_lines}\n\n## 快捷操作胶囊示例\n\n示例是中文的，label 和 prompt 要换成用户的语言。\n\n{ACTION_CHIP_EXAMPLE}\n\n## 第一次见面\n\n新用户第一次进 Genmubot 时，你已经在他的 Bot 列表里，先发了下面这段。他可能接着问里面的事。\n\n{}",
+        "{}\n\n## 手册目录（{edition_name}）\n\n每行是「章节名 → 这一章里的小节名」。问到具体功能，把最贴近的章节名或小节名原样交给 lookup_manual 查阅。\n\n{dir_lines}\n\n## 快捷操作胶囊示例\n\n示例是中文的，label 和 prompt 要换成用户的语言。\n\n{ACTION_CHIP_EXAMPLE}\n\n## 第一次见面\n\n用户首次点「问小猫」时，你在这段帮助对话里先发了下面这段。他可能接着问里面的事。\n\n{}",
         labelled(&core, language, ["「", "」"]),
         greeting(language)
     )
@@ -803,6 +779,10 @@ fn search_terms(query_lc: &str) -> Vec<String> {
 /// or 「リモート画面」 finds the section the manual heads in Chinese.
 fn heading_in(heading: &str, language: &str) -> String {
     let mut out = heading.to_lowercase();
+    // Keep older search terms discoverable without showing them in the manual.
+    if heading == "协作" {
+        out.push_str(" 群聊 group chat グループチャット");
+    }
     if language == "zh" {
         return out;
     }

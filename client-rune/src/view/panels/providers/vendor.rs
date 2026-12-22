@@ -1,5 +1,6 @@
 //! API vendor forms and explicit removal confirmation.
 use super::*;
+use crate::model::api_address;
 use genmubot_client_core::i18n::t;
 
 pub(super) const OPENCODE_CONSOLE: &str = "opencode-console";
@@ -15,21 +16,6 @@ fn default_local_url(id: &str, preset: Option<&Value>) -> &'static str {
             ""
         }
     }
-}
-
-fn api_address(value: &str) -> Option<(url::Url, bool)> {
-    let url = url::Url::parse(value.trim()).ok()?;
-    let local = match url.host()? {
-        url::Host::Domain(name) => matches!(name, "localhost" | "localhost."),
-        url::Host::Ipv4(ip) => ip.is_loopback(),
-        url::Host::Ipv6(ip) => std::net::IpAddr::V6(ip).to_canonical().is_loopback(),
-    };
-    ((url.scheme() == "https" || (url.scheme() == "http" && local))
-        && url.username().is_empty()
-        && url.password().is_none()
-        && url.query().is_none()
-        && url.fragment().is_none())
-    .then_some((url, local))
 }
 
 const ISOLATED_PRESETS: &str = "个人主服务器上的团队 Bot 只支持 Codex 预设供应商";
@@ -693,7 +679,11 @@ fn sync_targets(s: &State) -> impl Iterator<Item = (&str, &Value, bool)> {
                 && node["personal_provider_sync"] == true
         });
     let member_matches = members.clone();
-    let own = other_computers(s)
+    let own = s
+        .computers("/computers")
+        .unwrap_or_default()
+        .iter()
+        .skip(1)
         .filter(|node| s.moves_bots() && work_computer_online(node))
         .filter(move |node| {
             !member_matches

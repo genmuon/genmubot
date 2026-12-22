@@ -146,6 +146,42 @@ fn propose(a: &App, turn: &str, proposal: &Value) {
 }
 
 #[tokio::test]
+async fn repeated_completion_cannot_start_an_unconfirmed_plan() {
+    let (a, _dir, room) = fixture().await;
+    let first = request(&a, &room, "@a Review these changes").await;
+    input(&a, &first);
+    propose(&a, &first, &plan());
+    for _ in 0..2 {
+        assert!(pass(&a, &mut a.db(), &first).is_empty());
+        assert!(active(&a.db(), &room).unwrap().is_empty());
+        assert_eq!(board(&a, &room)["phase"], "proposed");
+    }
+}
+
+#[tokio::test]
+async fn two_assignments_for_one_worker_run_in_order_and_report_once() {
+    let (a, _dir, room) = fixture().await;
+    let lead = request(&a, &room, "Export").await;
+    input(&a, &lead);
+    let steps = json!({"title":"Export","tasks":[
+        {"bot_id":"a","title":"API"},
+        {"bot_id":"a","title":"Docs"}
+    ]});
+    propose(&a, &lead, &steps);
+    let proposal = board(&a, &room);
+    let _ = action(&a, &room, &proposal, "start").await.unwrap();
+    for (who, title) in [("a", "API"), ("a", "Docs"), ("b", "Export")] {
+        let turn = queued(&a, &room, who);
+        assert_eq!(active(&a.db(), &room).unwrap(), [turn.as_str()]);
+        assert!(input(&a, &turn).contains(title));
+        finish(&a, &turn, "Ready");
+        assert!(pass(&a, &mut a.db(), &turn).is_empty());
+    }
+    assert_eq!(board(&a, &room)["phase"], "review");
+    assert!(active(&a.db(), &room).unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn only_the_commander_can_speak_and_only_the_user_can_start_and_approve() {
     let (a, _dir, room) = fixture().await;
     assert_eq!(board(&a, &room)["commander"], "b");
@@ -208,28 +244,16 @@ async fn only_the_commander_can_speak_and_only_the_user_can_start_and_approve() 
     let done = action(&a, &room, &proposal, "approve").await.unwrap().0;
     assert_eq!(done["phase"], "done");
     assert!(active(&a.db(), &room).unwrap().is_empty());
+    let still_unread: bool = a
+        .db()
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM personal_unread_entries WHERE bot_id=?1)",
+            params![room],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(!still_unread);
 
-    // Compare the same request, participants and three worker results. Count
-    // actual room context bytes, not estimated tokens or provider billing.
-    let classic = create_room(&a, MODE_ROUND_ROBIN).await;
-    let first = request(&a, &classic, &content).await;
-    let mut before = input(&a, &first).len();
-    finish(
-        &a,
-        &first,
-        "Please implement, document and test CSV export.",
-    );
-    for (member, reply) in [
-        ("a", "api-ready"),
-        ("c", "docs-ready @a @b"),
-        ("d", "qa-ready"),
-    ] {
-        let turn = queued(&a, &classic, member);
-        before += input(&a, &turn).len();
-        finish(&a, &turn, reply);
-    }
-    let after =
-        planning.len() + api_prompt.len() + docs_prompt.len() + qa_prompt.len() + report.len();
     let replies = |id: &str| -> i64 {
         a.db()
             .query_row(
@@ -240,13 +264,7 @@ async fn only_the_commander_can_speak_and_only_the_user_can_start_and_approve() 
             )
             .unwrap()
     };
-    println!(
-        "Room input bytes {before} -> {after}, visible outputs {} -> {}",
-        replies(&classic),
-        replies(&room)
-    );
-    assert!(after < before);
-    assert_eq!((replies(&classic), replies(&room)), (4, 2));
+    assert_eq!(replies(&room), 2);
 }
 
 async fn started(a: &App, room: &str) -> (Value, String, String) {
@@ -421,17 +439,15 @@ async fn pause_and_retry_never_repeat_successful_siblings_or_release_dependencie
     finish(&a, &docs, "docs-ready");
     finish(&a, &api, "");
     assert_eq!(board(&a, &room)["phase"], "failed");
+    assert_eq!(board(&a, &room)["tasks"][0]["summary"], "worker failed");
     assert!(retry(State(a.clone()), Path((room.clone(), api.clone())))
         .await
         .is_err());
     assert!(active(&a.db(), &room).unwrap().is_empty());
-    assert!(action(&a, &room, &proposal, "retry").await.is_err());
     assert!(control(&a, &room, &proposal, "retry", Some(1))
         .await
         .is_err());
-    let _ = control(&a, &room, &proposal, "retry", Some(0))
-        .await
-        .unwrap();
+    let _ = action(&a, &room, &proposal, "retry").await.unwrap();
     let again = queued(&a, &room, "a");
     assert_ne!(api, again);
     assert_eq!(active(&a.db(), &room).unwrap(), [again.as_str()]);
@@ -515,30 +531,12 @@ async fn revisions_invalidate_old_approval_and_cannot_be_bypassed_through_room_c
     input(&a, &lead);
     propose(&a, &lead, &plan());
     let first = board(&a, &room);
-    assert!(set_mode(
-        State(a.clone()),
-        Path(room.clone()),
-        Json(RoomModeRequest {
-            mode: MODE_AUTO.into()
-        })
-    )
-    .await
-    .is_err());
     assert!(set_members(
         State(a.clone()),
         Path(room.clone()),
         Json(Seats {
+            commander: None,
             members: vec!["a".into(), "c".into()]
-        })
-    )
-    .await
-    .is_err());
-    assert!(summarize(
-        State(a.clone()),
-        Path(room.clone()),
-        Json(SummarizeRequest {
-            target: Some("chat".into()),
-            bot_id: Some("a".into())
         })
     )
     .await
@@ -559,73 +557,188 @@ async fn revisions_invalidate_old_approval_and_cannot_be_bypassed_through_room_c
 }
 
 #[tokio::test]
+async fn clarifying_replies_keep_the_proposed_plan_until_replaced_or_started() {
+    let (a, _dir, room) = fixture().await;
+    let lead = request(&a, &room, "export CSV").await;
+    input(&a, &lead);
+    propose(&a, &lead, &plan());
+    let first = board(&a, &room);
+    assert_eq!(first["phase"], "proposed");
+
+    let question = request(&a, &room, "Does the export include a BOM?").await;
+    assert_eq!(board(&a, &room)["phase"], "planning");
+    assert!(action(&a, &room, &first, "start").await.is_err());
+    let follow_up_prompt = input(&a, &question);
+    assert!(follow_up_prompt.contains("CSV export") && follow_up_prompt.contains("Export API"));
+    finish(&a, &question, "No, it writes plain UTF-8 without a BOM.");
+
+    let preserved = board(&a, &room);
+    assert_eq!(preserved["phase"], "proposed");
+    assert_eq!(preserved["title"], "CSV export");
+    assert_eq!(preserved["tasks"].as_array().unwrap().len(), 3);
+    assert_ne!(preserved["plan_id"], first["plan_id"]);
+    assert!(action(&a, &room, &first, "start").await.is_err());
+    let started = action(&a, &room, &preserved, "start").await.unwrap().0;
+    assert_eq!(started["phase"], "running");
+}
+
+#[tokio::test]
+async fn multi_failure_retry_keeps_running_phase_and_records_failure_reasons() {
+    let (a, _dir, room) = fixture().await;
+    let (proposal, api, docs) = started(&a, &room).await;
+    // When one parallel worker fails while a sibling is still running, phase stays running.
+    finish(&a, &api, "");
+    let mid = board(&a, &room);
+    assert_eq!(mid["phase"], "running");
+    assert_eq!(mid["tasks"][0]["status"], "failed");
+    assert_eq!(mid["tasks"][0]["summary"], "worker failed");
+    assert_eq!(mid["tasks"][1]["status"], "running");
+
+    // Once the last running sibling fails too, phase transitions to failed.
+    finish(&a, &docs, "");
+    let failed = board(&a, &room);
+    assert_eq!(failed["phase"], "failed");
+    assert_eq!(failed["tasks"][1]["summary"], "worker failed");
+
+    // Single-task retry keeps phase running while the retried worker executes.
+    let retried_one = control(&a, &room, &proposal, "retry", Some(1))
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(retried_one["phase"], "running");
+    let docs_retry = queued(&a, &room, "c");
+    input(&a, &docs_retry);
+    // Remaining failed sibling can also be retried without waiting, or via retry-all after stop.
+    hush(&a, &a.db(), &docs_retry).unwrap();
+    assert_eq!(board(&a, &room)["phase"], "failed");
+
+    // Retrying with index=None resets all failed and cancelled tasks together.
+    let retried_all = action(&a, &room, &proposal, "retry").await.unwrap().0;
+    assert_eq!(retried_all["phase"], "running");
+    assert_eq!(active(&a.db(), &room).unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn commander_can_change_when_idle_or_done_and_uses_read_only_lookup_tools() {
+    let (a, _dir, room) = fixture().await;
+    let updated = set_members(
+        State(a.clone()),
+        Path(room.clone()),
+        Json(Seats {
+            commander: None,
+            members: vec!["a".into(), "b".into(), "c".into()],
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(updated["coordination"]["commander"], "a");
+
+    // Verify the new commander receives planning turns and read-only lookup tools.
+    let sent = bot_workbench::send(
+        State(a.clone()),
+        Path(room.clone()),
+        to_room(json!({"content":"Plan release","request_id":Uuid::new_v4().to_string()})),
+    )
+    .await
+    .unwrap()
+    .0;
+    let id = sent["task"]["id"].as_str().unwrap();
+    for _ in 0..100 {
+        if task(&a.db(), id).unwrap()["status"] == "completed" {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    let lead_turn = queued(&a, &room, "a");
+    input(&a, &lead_turn);
+    let (tools, exec) = crate::turn_tools(
+        &a,
+        "a",
+        &lead_turn,
+        crate::runner::Access::Full,
+        None,
+        true,
+        true,
+    )
+    .await;
+    let names: Vec<_> = tools
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(names.contains(&"space_read") && names.contains(&"chat_search"));
+    for forbidden in [
+        "space_write",
+        "memory_share",
+        "routine_create",
+        "bot_ask",
+        "ask_user",
+        "room_invite",
+        "github_push",
+    ] {
+        assert!(!names.contains(&forbidden), "unexpected {forbidden}");
+        assert!(exec(forbidden.into(), json!({})).await.is_err());
+    }
+    assert!(exec("space_list".into(), json!({})).await.is_ok());
+}
+
+#[tokio::test]
 #[ignore = "manual perf measurement"]
 async fn compare_worker_briefs() {
     for history in [0, 100] {
         let (a, _dir, room) = fixture().await;
-        let classic = create_room(&a, MODE_ROUND_ROBIN).await;
+        let id = &room;
         let content = "Implement UTF-8 output";
-        let mut turns = Vec::new();
-        for id in [&classic, &room] {
-            {
-                let mut c = a.db();
-                for n in 0..history {
-                    let line = format!(
-                        "Earlier message {n} {}",
-                        "unrelated background. ".repeat(12)
-                    );
-                    let message = bot_workbench::enqueue(
-                        &a,
-                        &mut c,
-                        id,
-                        &format!("old-{n}"),
-                        &line,
-                        &line,
-                        "user",
-                    )
-                    .unwrap();
-                    c.execute(
-                        "UPDATE tasks SET status='completed' WHERE id=?1",
-                        [task_for(&c, &message)],
-                    )
-                    .unwrap();
-                }
+
+        {
+            let mut c = a.db();
+            for n in 0..history {
+                let line = format!(
+                    "Earlier message {n} {}",
+                    "unrelated background. ".repeat(12)
+                );
+                let message = bot_workbench::enqueue(
+                    &a,
+                    &mut c,
+                    id,
+                    &format!("old-{n}"),
+                    &line,
+                    &line,
+                    "user",
+                )
+                .unwrap();
+                c.execute(
+                    "UPDATE tasks SET status='completed' WHERE id=?1",
+                    [task_for(&c, &message)],
+                )
+                .unwrap();
             }
-            let lead = request(&a, id, content).await;
-            input(&a, &lead);
-            if id == classic.as_str() {
-                finish(&a, &lead, "Please implement, document and test CSV export.");
-            } else {
-                propose(&a, &lead, &plan());
-                let _ = action(&a, id, &board(&a, id), "start").await.unwrap();
-            }
-            turns.push(queued(&a, id, "a"));
         }
-        // Keep each turn queued. The same reader sees identical input for each
-        // sample. Measure construction only, excluding dispatch and provider I/O.
+        let lead = request(&a, id, content).await;
+        input(&a, &lead);
+        propose(&a, &lead, &plan());
+        let _ = action(&a, id, &board(&a, id), "start").await.unwrap();
+        let worker = queued(&a, id, "a");
         let c = a.db();
-        let read = |i: usize| brief(&a, &c, &turns[i]).unwrap().unwrap();
-        let baseline = read(0);
-        let scoped = read(1);
-        assert_eq!(baseline.contains("Earlier message"), history > 0);
-        assert!(!scoped.contains("Earlier message"));
-        assert!(baseline.contains(content) && scoped.contains(content));
-        let mut samples = [Vec::new(), Vec::new()];
+        let read = || brief(&a, &c, &worker).unwrap().unwrap();
+        let scoped = read();
+        assert!(!scoped.contains("Earlier message") && scoped.contains(content));
+        let mut samples = Vec::new();
         for i in 0..110 {
-            for j in [i % 2, 1 - i % 2] {
-                let start = std::time::Instant::now();
-                let _ = std::hint::black_box(read(j));
-                if i >= 10 {
-                    samples[j].push(start.elapsed());
-                }
+            let start = std::time::Instant::now();
+            std::hint::black_box(read());
+            if i >= 10 {
+                samples.push(start.elapsed());
             }
         }
-        for sample in &mut samples {
-            sample.sort_unstable();
-        }
+        samples.sort_unstable();
         println!(
-            "history={history} samples=100 worker room brief (round-robin -> commander), bytes {} -> {}, median {:?} -> {:?}, p95 {:?} -> {:?}",
-            baseline.len(), scoped.len(), samples[0][49], samples[1][49], samples[0][94], samples[1][94]
+            "history={history} samples=100 worker brief bytes {} median {:?} p95 {:?}",
+            scoped.len(),
+            samples[49],
+            samples[94]
         );
     }
 }

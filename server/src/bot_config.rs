@@ -1392,8 +1392,12 @@ pub fn greet(
     bot_workbench::drain(a, id);
     Ok(())
 }
-pub async fn create_cat(a: App, b: NewBot) -> ApiResult {
-    create_inner(a, b, true, false, |_| Ok(())).await
+pub(crate) async fn create_cat(
+    a: App,
+    b: NewBot,
+    initialize: impl FnOnce(&Connection, &str) -> Result<(), ApiError>,
+) -> ApiResult {
+    create_initialized(a, b, true, false, |_| Ok(()), initialize).await
 }
 /// Prepare a new managed workspace before making the bot visible in the database.
 pub async fn create_with_workspace(
@@ -1616,11 +1620,13 @@ async fn create_initialized(
                 [&id],
             )?;
         }
-        // There has to be one, and the first bot is the only choice there is.
-        tx.execute(
-            "UPDATE bot_metadata SET is_main=1 WHERE bot_id=?1 AND NOT EXISTS (SELECT 1 FROM bot_metadata WHERE is_main=1)",
-            [&id],
-        )?;
+        // Opening Help in an empty workbench must leave the main slot for the first Bot.
+        if !builtin || system {
+            tx.execute(
+                "UPDATE bot_metadata SET is_main=1 WHERE bot_id=?1 AND NOT EXISTS (SELECT 1 FROM bot_metadata WHERE is_main=1)",
+                [&id],
+            )?;
+        }
         if managed {
             tx.execute(
                 "INSERT INTO managed_bot_workspaces(bot_id,project) VALUES(?1,?2)",
@@ -2537,7 +2543,7 @@ pub async fn patch(
     if bot["provider"] == rooms::PROVIDER
         && ["main", "provider"].iter().any(|k| fields.contains_key(*k))
     {
-        return Err(bad("群聊没有引擎，不能当主 Bot"));
+        return Err(bad("协作没有引擎，不能当主 Bot"));
     }
     let (provider_before, vendor_before) = (bot["provider"].clone(), bot["vendor"].clone());
     for (k, v) in fields {

@@ -87,12 +87,14 @@ enum Live {
 
 impl Live {
     fn for_pane(s: &State, id: &str) -> Self {
-        if id == BOT {
-            return if super::super::sidebar::live_attention(s) {
-                Self::Working
+        use crate::view::sidebar;
+        if matches!(id, BOT | COLLAB) {
+            let active = if id == BOT {
+                sidebar::live_attention(s)
             } else {
-                Self::Idle
+                sidebar::collaboration_live_attention(s)
             };
+            return if active { Self::Working } else { Self::Idle };
         }
         match island(s, id).and_then(|p| p["kind"].as_str()) {
             Some(kind @ ("calendar" | "team-calendar")) => {
@@ -335,7 +337,7 @@ fn refresh_islands(s: &mut State, tx: &mut Tx) -> bool {
         {
             continue;
         }
-        if id != BOT {
+        if !matches!(id.as_str(), BOT | COLLAB) {
             calendar = true;
             if !due {
                 continue;
@@ -452,7 +454,7 @@ pub(super) fn tear_off(s: &mut State, id: &str, preview: Option<Preview>, tx: &m
         crate::view::panels::usage::open_widget(s);
     }
     if id == BOT {
-        super::super::bot_pulls::dismiss(s);
+        super::super::bot_intro::dismiss(s);
     }
     let entry = s.island_dock.windows.entry(id.to_owned()).or_default();
     let point = preview.as_ref().map(|p| p.point);
@@ -832,7 +834,7 @@ fn placed(s: &mut State, p: WindowPlacement, tx: &mut Tx) -> bool {
 
 fn dock(s: &mut State, id: &str) {
     if id == BOT {
-        super::super::bot_pulls::dismiss(s);
+        super::super::bot_intro::dismiss(s);
     }
     remove(s, id);
     if allowed(s, id) {
@@ -1115,11 +1117,15 @@ fn view(s: &State, cx: &mut rune::Cx<State>) -> El {
         .origin(0., 0.)
         .scale(zoom);
     let mut canvas = crate::theme::desktop_canvas(canvas, s, &k, size);
-    if id == BOT {
+    if matches!(id.as_str(), BOT | COLLAB) {
         s.characters.begin_view();
+    }
+    if id == BOT {
         canvas = canvas
             .child(super::super::sidebar(s, &k, false, size[0]))
-            .children(super::super::bot_pulls::peek(s, &k).map(|p| p.anchored_in("bot-panel")));
+            .children(
+                super::super::bot_intro::peek(s, &k, size[1]).map(|p| p.anchored_in("bot-panel")),
+            );
         if s.bot_carried.is_some() {
             canvas = canvas.children(
                 super::super::mail::drag_chip(s, &k, size[0].min(220.))
@@ -1257,6 +1263,8 @@ fn compact_view(s: &State, k: &Kit, id: &str, mode: Mode) -> El {
     if folded {
         let notice = if id == BOT {
             super::super::sidebar::news_dot(s, k)
+        } else if id == COLLAB {
+            super::super::sidebar::collaboration_dot(s, k)
         } else if item.mail {
             let unread = mail_unread_count(s, id);
             (unread > 0).then(|| {
@@ -1932,6 +1940,87 @@ mod tests {
     }
 
     #[test]
+    fn collaboration_list_detaches_and_reopens_its_own_rows_and_menus() {
+        let mut rt = runtime();
+        rt.state.bots = vec![
+            json!({"id":"first","name":"First"}),
+            json!({"id":"second","name":"Second"}),
+            json!({"id":"project","name":"Project","room_mode":"commander",
+                "members":["first","second"],"coordination":{"commander":"first"}}),
+        ];
+        show(&mut rt.state, COLLAB);
+        rt.frame(0.);
+        rt.settle_all();
+        rt.frame(0.);
+        let ([x, y, _, height], _) = rt.presented("rooms-header").unwrap();
+        let y = y + height / 2.;
+        rt.pointer_down(x + 20., y);
+        rt.pointer_move(1220., y);
+        rt.frame(0.);
+        rt.pointer_up(1220., y);
+        rt.frame(0.);
+        assert!(detached(&rt.state, COLLAB) && !detached(&rt.state, BOT));
+        assert!(rt.find("rooms-header").is_none());
+        let key = rt.shared_window_keys()[0].to_owned();
+        rt.with_window(&key, |w| {
+            press(w, "bot-project");
+            assert_eq!(w.state.selected.as_deref(), Some("project"));
+            assert!(w.find("bot-first").is_none());
+            let (x, y) = w.find("bot-project").unwrap();
+            w.secondary_down(x, y);
+            w.secondary_up(x, y);
+            w.frame(0.);
+            assert!(w.find("bot-menu-pin").is_some());
+        })
+        .unwrap();
+        rt.frame(0.);
+        assert!(rt.find("bot-menu-pin").is_none());
+        rt.state.panel = None;
+        for (button, mode) in [("rooms-minimize", Mode::Icon), ("widget-face", Mode::Full)] {
+            let key = rt.shared_window_keys()[0].to_owned();
+            rt.with_window(&key, |w| press(w, button)).unwrap();
+            rt.frame(0.);
+            assert_eq!(rt.state.island_dock.windows[COLLAB].mode, mode);
+            assert_eq!(rt.shared_window_keys().len(), 1);
+        }
+        let key = rt.shared_window_keys()[0].to_owned();
+        rt.with_window(&key, |w| {
+            press(w, "island-more-collaboration");
+            press(w, "widget-dock");
+        })
+        .unwrap();
+        rt.frame(0.);
+        assert!(rt.shared_window_keys().is_empty());
+        assert!(rt.find("rooms-header").is_some() && rt.find("bot-project").is_some());
+    }
+
+    #[test]
+    fn detached_collaboration_creation_belongs_to_its_list() {
+        let (mut rt, key) = opened(
+            |s| {
+                s.bots = vec![
+                    json!({"id":"first","name":"First","working":true}),
+                    json!({"id":"second","name":"Second"}),
+                    json!({"id":"room","name":"Work","room_mode":"commander",
+                        "members":["first","second"]}),
+                ];
+            },
+            COLLAB,
+        );
+        assert!(matches!(Live::for_pane(&rt.state, COLLAB), Live::Idle));
+        rt.state.bots[2]["working"] = json!(true);
+        assert!(matches!(Live::for_pane(&rt.state, COLLAB), Live::Working));
+        rt.with_window(&key, |w| press(w, "rooms-new")).unwrap();
+        rt.update(|s, tx| {
+            popout::poll(s, 0., tx);
+        });
+        rt.frame(0.);
+        assert_eq!(rt.state.panel.as_deref(), Some("room"));
+        assert!(rt.state.popouts.child(Some(&key)).is_some());
+        assert!(!rt.state.popouts.shades_main());
+    }
+
+    #[test]
     fn a_detached_list_reuses_faces_without_a_workbench_frame() {
         let mut rt = runtime();
         rt.update(|s, tx| {
@@ -2005,11 +2094,11 @@ mod tests {
     }
 
     #[test]
-    fn a_bot_pull_preview_fits_the_smallest_desktop_list_at_both_zooms() {
+    fn a_bot_intro_fits_the_smallest_desktop_list_at_both_zooms() {
         for zoom in [80.0, 130.0] {
             let mut rt = runtime();
             rt.update(|s, tx| {
-                crate::fixtures::pulls(s);
+                crate::fixtures::bot_intro(s);
                 s.bots.retain(|bot| bot["id"] == "fixture-work");
                 s.ui_size = zoom;
                 open(s, BOT, tx);
@@ -2025,14 +2114,17 @@ mod tests {
                 w.frame(0.0);
                 let (x, y) = w.find("bot-avatar-fixture-work").unwrap();
                 w.pointer_move(x, y);
-                w.frame(0.0);
+                for _ in 0..32 {
+                    w.frame(1.0 / 60.0);
+                }
                 w.settle_all();
                 w.frame(0.0);
                 let ([_, top, _, _], _) = w.presented("bot-panel").unwrap();
                 for key in [
-                    "bot-pulls-peek",
-                    "bot-pulls-header-fixture-work",
-                    "bot-pull-org/genmubot-128",
+                    "bot-intro-peek",
+                    "bot-intro-header-fixture-work",
+                    "bot-intro-body-fixture-work",
+                    "bot-intro-text",
                 ] {
                     let (bounds @ [x, y, width, height], _) = w.presented(key).unwrap();
                     assert!(
@@ -2040,10 +2132,23 @@ mod tests {
                         "{zoom}% {key} {bounds:?}"
                     );
                 }
+                let (x, y) = w.find("bot-intro-body-fixture-work").unwrap();
+                w.pointer_move(x, y);
+                w.frame(0.);
+                w.wheel(x, y, -400.);
+                w.frame(0.);
+                w.settle_all();
+                w.frame(0.);
+                let ([_, y, _, h], _) = w.presented("bot-intro-work-2").unwrap();
+                let ([_, top, _, height], _) = w.presented("bot-intro-body-fixture-work").unwrap();
+                assert!(
+                    y >= top && y + h <= top + height + 0.5,
+                    "{zoom}% last row {y} + {h}, body {top} + {height}"
+                );
             })
             .unwrap();
             rt.frame(0.0);
-            assert!(rt.find("bot-pulls-peek").is_none());
+            assert!(rt.find("bot-intro-peek").is_none());
         }
     }
 
@@ -2128,6 +2233,47 @@ mod tests {
         }
     }
 
+    fn painted_face(w: &rune::Runtime<State>, key: &str) -> Option<(f32, f32, [f32; 4])> {
+        let [x, y, width, height] = w
+            .presented(key)
+            .unwrap_or_else(|| panic!("missing {key}"))
+            .0;
+        w.instances
+            .iter()
+            .find(|i| {
+                i.params[1] != rune::render::KIND_GLYPH
+                    && i.rect
+                        .iter()
+                        .zip([x, y, width, height])
+                        .all(|(a, b)| (a - b).abs() < 0.5)
+            })
+            .map(|face| (width, height, face.radii))
+    }
+
+    #[test]
+    fn bot_minimize_stays_painted_when_leaving_the_sidebar_and_after_restore() {
+        let mut rt = runtime();
+        let check = |rt: &mut rune::Runtime<State>, x, y| {
+            rt.pointer_move(x, y);
+            rt.frame(0.);
+            rt.settle_all();
+            rt.frame(0.);
+            let face = painted_face(rt, "sidebar-minimize").expect("visible minimize");
+            assert_eq!(Some(face), painted_face(rt, "new-bot"));
+            // A restored pane can move to the next column. Its controls stay together.
+            let [add, top, width, _] = rt.presented("new-bot").unwrap().0;
+            let [left, y, ..] = rt.presented("sidebar-minimize").unwrap().0;
+            assert_eq!((left, y), (add + width + 2., top));
+        };
+        check(&mut rt, 900., 350.);
+        check(&mut rt, 60., 60.);
+        check(&mut rt, 900., 350.);
+        press(&mut rt, "sidebar-minimize");
+        assert!(rt.find("sidebar-minimize").is_none());
+        press(&mut rt, "sidebar-restore");
+        check(&mut rt, 900., 350.);
+    }
+
     #[test]
     fn detached_header_actions_match_their_siblings_in_size_and_corner_radius() {
         use crate::{fixtures, view::space};
@@ -2171,6 +2317,12 @@ mod tests {
             ),
             (
                 fixtures::bot_list,
+                COLLAB,
+                &["rooms-search", "rooms-new"][..],
+                "rooms-minimize",
+            ),
+            (
+                fixtures::bot_list,
                 BOT,
                 &["sidebar-search", "new-bot"][..],
                 "sidebar-minimize",
@@ -2181,33 +2333,15 @@ mod tests {
                 w.frame(0.);
                 w.settle_all();
                 w.frame(0.);
-                let painted_face = |w: &rune::Runtime<State>, key: &str| {
-                    let [x, y, width, height] = w
-                        .presented(key)
-                        .unwrap_or_else(|| panic!("missing {key}"))
-                        .0;
-                    w.instances
-                        .iter()
-                        .find(|i| {
-                            i.params[1] != rune::render::KIND_GLYPH
-                                && i.rect
-                                    .iter()
-                                    .zip([x, y, width, height])
-                                    .all(|(a, b)| (a - b).abs() < 0.5)
-                        })
-                        .map(|face| (width, height, face.radii))
-                };
                 let more = format!("island-more-{id}");
                 let expected = (28., 28., [crate::theme::radius::MD; 4]);
                 assert!(w.find(&format!("island-dock-{id}")).is_none());
                 assert!(w.find(&format!("island-chrome-{id}")).is_some());
-                // At rest, primary creation/search actions stay painted while window chrome is hidden.
                 for &primary in primaries {
                     assert_eq!(painted_face(w, primary), Some(expected), "{id} {primary}");
                 }
-                for chrome in [more.as_str(), minimize] {
-                    assert_eq!(painted_face(w, chrome), None, "{id} {chrome} at rest");
-                }
+                assert_eq!(painted_face(w, minimize), Some(expected), "{id} at rest");
+                assert_eq!(painted_face(w, &more), None, "{id} menu at rest");
                 w.pointer_move(60., 60.);
                 w.frame(0.);
                 w.settle_all();
@@ -2280,7 +2414,7 @@ mod tests {
                         assert!(w.find(&format!("island-refresh-{id}")).is_some());
                         assert!(w.find("island-rename").is_some());
                     }
-                    USAGE => assert!(w.find("island-rename").is_none()),
+                    USAGE | COLLAB => assert!(w.find("island-rename").is_none()),
                     _ => unreachable!(),
                 }
                 press(w, "widget-dock");
@@ -2838,6 +2972,8 @@ mod tests {
         .unwrap();
         rt.frame(0.0);
         assert!(rt.find("bot-add-new").is_none());
+        assert!(!popout::has_sheet(&rt.state));
+        assert!(rt.find("settings-modal").is_none());
         rt.state.panel = None;
         rt.with_window(&key, |w| press(w, "sidebar-search"))
             .unwrap();
@@ -3781,13 +3917,13 @@ mod tests {
         })
         .unwrap();
 
-        // Space and Bot rail bookmarks open context menus with "Open in new window".
+        // Built-in rail bookmarks open context menus with "Open in new window".
         rt.update(|s, _| {
             super::super::minimize(s, BOT);
-            super::super::open_menu(s, SPACE, None);
-            assert!(super::super::bookmark_menu(s).is_some());
-            super::super::open_menu(s, BOT, None);
-            assert!(super::super::bookmark_menu(s).is_some());
+            for id in [SPACE, BOT, COLLAB] {
+                super::super::open_menu(s, id, None);
+                assert!(super::super::bookmark_menu(s).is_some(), "{id}");
+            }
         });
     }
 }

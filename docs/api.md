@@ -17,7 +17,7 @@ Same-origin JSON. Every non-GET needs `x-csrf-token` from `GET /api/bootstrap`; 
 | Method | Path | Notes |
 |---|---|---|
 | GET, POST | `/api/bots` | POST `{name,avatar_shape?,avatar_emoji?,avatar_angle?,avatar_body?,avatar_face?,avatar_material?,provider?,project?,idempotency_key?}`. Without `project`, the bot gets a new private workspace. Without `provider`, it takes the main bot's provider, vendor, model, strength and speed |
-| POST | `/api/cat` | `{name}`. Adopts the one cat, or brings the hidden one back with the same coat. `{bot}` |
+| POST | `/api/cat` | `{name}`. Opens Ask Kitty. Returns the same help identity on subsequent requests so the conversation keeps its history. |
 | GET | `/api/bots/:id` | `{bot}` |
 | PATCH | `/api/bots/:id` | Any of `name`, `provider`, `access`, `confirm_full`, `connectors`, `widgets_enabled`, `computer_use`, `backups`, `daily_tokens`, `avatar_shape`, `avatar_emoji`, `avatar_angle`, `avatar_body`, `avatar_face`, `avatar_material`, `pinned`, `group_id`, `unread`, `hidden`, `main`, `model`, `effort`, `speed`, `vendor`. On personal workbenches, the legacy `unread` field changes the manual bookmark only. `widgets_enabled` is a boolean and defaults to `true`. `main` only takes `true`, and the old main bot gives way. Changing engine or vendor needs an idle bot. `avatar_shape` is `shape_01`…`shape_30` except the cat's `shape_13`, `avatar_angle` -45…45, the two colours `#rrggbb` or empty, `avatar_material` empty (plain), `glass` or `felt` |
 | DELETE | `/api/bots/:id` | Refused while busy. Hides the bot and keeps its data |
@@ -44,6 +44,18 @@ The first bot is the main bot. The main bot cannot be hidden, and it cannot be d
 `entries[].kind` is `user_message` or `task_event`. `message.continuation` is `native`, `handoff` or `fresh`.
 
 Controlled tool operations use `tool_call` events with `{tool,access}`, followed by `tool_result` with `{call_id,status,action_id?}`. `call_id` is the initial event ID. Pending approval is not success; `connector_action_finished` links its final outcome by `action_id`. Raw native CLI events remain separate observations.
+
+## Collaborations
+
+| Method | Path | Notes |
+|---|---|---|
+| POST | `/api/rooms` | `{"members":["lead-id","worker-id"]}`. Supply 2–6 distinct Bot IDs from one workbench, lead first. The name is optional. Omit `mode` or set it to `"commander"`. |
+| POST | `/api/rooms/:id/members` | Replace the full `members` list while idle or after delivery. The first member leads. To upgrade an inactive legacy discussion, also send `"commander":"lead-id"` matching the first member. |
+| POST | `/api/rooms/:id/coordination` | Send the current `plan_id` and an `action` of `start`, `pause`, `resume`, `retry` or `approve`. For a single failed or cancelled task, include its zero-based `index` with `retry`. Stale plans return 409. |
+
+Read history and send requests through the Bot chat and message routes using the room ID. Only the lead receives new messages. To request a summary, ask the lead in chat. The owner manages membership directly.
+
+Earlier discussions retain their history. To continue in one, choose the lead explicitly, for example with `{"members":["a","b"],"commander":"a"}` on the members route. This keeps pending discussion messages from being replayed to the new lead.
 
 ## Engines
 

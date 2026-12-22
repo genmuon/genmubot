@@ -410,6 +410,15 @@ pub(super) fn menu_pane(s: &State) -> Option<&str> {
         Some(connector_widget::MENU | connector_widget::TEAM_MENU) => {
             connector_widget::menu_widget(s)
         }
+        Some("bot-menu")
+            if s.bot_menu.bot.as_deref().is_some_and(|id| {
+                s.bots
+                    .iter()
+                    .any(|b| b["id"] == id && sidebar::listed_room(b))
+            }) =>
+        {
+            Some(island_dock::COLLAB)
+        }
         Some("bot-menu" | "bot-add") => Some(island_dock::BOT),
         Some(space::ADD | space::CRUMBS | space::MENU) => Some(space::BOOKMARK),
         Some(mail::FOLDERS_MENU) => s.mail.current.as_deref(),
@@ -531,17 +540,15 @@ pub(super) fn sheet_panel(s: &State) -> Option<&str> {
         context_menu::PANEL | connector_widget::pull::BOT_MENU => s.menu_over.as_deref(),
         "bot-menu" if !s.bot_menu.deleting => None,
         "message-tools" if !s.message_menu.as_ref().is_some_and(|m| m.confirm_delete) => None,
-        sidebar::OWNER_MENU
+        "bot-add"
+        | sidebar::OWNER_MENU
         | "composer-tools"
         | super::repositories::PICKER
         | "composer-model"
         | super::bot_details::APPROVAL_MENU
-        | "composer-speed"
         | conversation::THREAD_MENU
         | conversation::MORE_MENU
         | conversation::CONTEXT_MENU
-        | conversation::ROOM_MODE_MENU
-        | conversation::ROOM_SUMMARIZE_MENU
         | conversation::SEND_MENU
         | island_dock::MENU
         | space::MENU

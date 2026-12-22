@@ -473,7 +473,9 @@ pub fn well_state(k: &Kit, field: El, state: Field) -> El {
     }
     let danger = danger(k);
     let field = if state.invalid {
-        field.fill(mix_srgb(well_fill(k), k.c.danger.bg, 0.36))
+        // A well is translucent. Mix the error tint over the opaque sheet
+        // so that premultiplied channels do not turn a light field charcoal.
+        field.fill(mix_srgb(sheet_base(k.dark), k.c.danger.bg, 0.36))
     } else {
         field.fill(well_fill(k))
     }
@@ -2575,6 +2577,32 @@ mod tests {
                 .unwrap();
             assert!(contrast(thumb.border_color.unwrap_or(thumb.fill), track.fill) >= 3.);
             assert_eq!(thumb.border_color.is_some(), i < 2);
+        }
+    }
+
+    #[test]
+    fn invalid_field_ink_meets_contrast_on_both_sheets() {
+        for dark in [false, true] {
+            let mut rt = Runtime::new(
+                dark,
+                |dark, _| {
+                    well_state(
+                        &kit(*dark),
+                        col().key("field"),
+                        Field::new(false).invalid(true),
+                    )
+                },
+                (200., 32.),
+                Env::new(dark, 1.0),
+            );
+            rt.frame(0.);
+            let field = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("field"))
+                .unwrap();
+            let ratio = contrast(kit(dark).c.danger.fg, field.fill);
+            assert!(ratio >= 4.5, "dark={dark}, contrast={ratio}");
         }
     }
 

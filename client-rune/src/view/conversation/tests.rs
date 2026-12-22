@@ -3,11 +3,16 @@ use serde_json::json;
 
 #[test]
 fn scrolling_long_history_reuses_the_window_and_keeps_the_viewport_filled() {
+    history_scroll((1280.0, 800.0));
+    history_scroll((390.0, 844.0));
+}
+
+fn history_scroll(size: (f32, f32)) {
     use rune::{Env, Runtime};
 
     let mut s = State::default();
     crate::fixtures::long_chat(&mut s);
-    let mut rt = Runtime::new(s, crate::fixtures::window, (1280.0, 800.0), Env::default());
+    let mut rt = Runtime::new(s, crate::fixtures::window, size, Env::default());
     rt.check_live_only(false);
     rt.frame(0.0);
     rt.settle_all();
@@ -24,12 +29,22 @@ fn scrolling_long_history_reuses_the_window_and_keeps_the_viewport_filled() {
     assert!(rt.state.chat_away);
     assert!(rt.find("message-bot-avatar").is_some());
     assert!(rt.find("message-owner-avatar").is_some());
+    let lines = rt
+        .elements()
+        .into_iter()
+        .filter(|e| e.path.contains("message-head/") && e.text.is_some())
+        .map(|e| e.rect[3])
+        .collect::<Vec<_>>();
+    assert!(
+        !lines.is_empty() && lines.iter().all(|h| (*h - 16.0).abs() < 0.1),
+        "{lines:?}"
+    );
     let first = rt.state.chat_anchor.as_ref().unwrap().0.clone();
     let before = rt.stats.commits;
+    let refills = rt.stats.remounts;
+    let bounded = rt.stats.bounded_remounts;
     let frames = 48;
-    for _ in 0..frames {
-        rt.wheel(x, y, step);
-        rt.frame(1.0 / 120.0);
+    let check_coverage = |rt: &Runtime<State>| {
         let covered: f32 = rt
             .elements()
             .iter()
@@ -41,8 +56,16 @@ fn scrolling_long_history_reuses_the_window_and_keeps_the_viewport_filled() {
             .map(|e| e.visible[3])
             .sum();
         assert!(covered >= height - 2.0, "rows cover {covered} of {height}");
+    };
+    for _ in 0..frames {
+        rt.wheel(x, y, step);
+        rt.frame(1.0 / 120.0);
+        check_coverage(&rt);
     }
     let commits = rt.stats.commits - before;
+    let refills = rt.stats.remounts - refills;
+    assert!(refills > 0);
+    assert_eq!(rt.stats.bounded_remounts - bounded, refills);
     assert!(commits * 3 < frames, "{commits} commits in {frames} frames");
     let (last, _) = rt.state.chat_anchor.as_ref().unwrap();
     assert_ne!(last, &first);
@@ -55,6 +78,11 @@ fn scrolling_long_history_reuses_the_window_and_keeps_the_viewport_filled() {
         assert!(rt.find(anchor).is_some());
     }
     assert_ne!(rt.state.chat_anchor.as_ref().unwrap().0, last);
+    for jump in [0.5, 1.25, -0.75, 1.5, -1.5, 0.75, -1.25, -0.5] {
+        rt.wheel(x, y, jump * height);
+        rt.frame(1.0 / 120.0);
+        check_coverage(&rt);
+    }
 }
 
 #[test]
@@ -631,7 +659,9 @@ mod conversation_properties {
             // Single line must never be clipped, even with a tiny saved height.
             // Rune snaps the scroll clip rect to integer pixels at scale=1 (up to 0.5pt),
             // and Parley quantizes text line height to 1/64pt (~0.016pt).
-            let (one_scroll_h, one_text_h, one_vis_h) = measure(make_state(make_text(1)));
+            // One glyph stays on one visual line even at maximum font size.
+            // The numbered samples below can soft-wrap in a narrow composer.
+            let (one_scroll_h, one_text_h, one_vis_h) = measure(make_state("字".to_owned()));
             prop_assert!(
                 one_scroll_h >= one_text_h
                     && one_scroll_h >= line_height
@@ -739,36 +769,18 @@ fn empty_bot_chat_starters_send_immediately_and_show_the_desktop_shortcut() {
 }
 
 #[test]
-fn empty_room_starters_wait_in_the_draft() {
-    // Room shows 3 room-specific starter chips. They name no topic, and a room message
-    // without an @mention wakes every member, so a chip waits in the draft instead.
-    let mut room_rt = render_empty_chat(State {
+fn legacy_room_history_does_not_offer_sending_or_starters() {
+    let room_rt = render_empty_chat(State {
         ready: true,
         backend_session: Some(1),
         bots: vec![json!({"id": "r1", "name": "项目群", "members": ["b1", "b2"]})],
         selected: Some("r1".into()),
         ..State::default()
     });
-    for i in 0..3 {
-        assert!(room_rt.find(&format!("empty-starter-{i}")).is_some());
-        // Hovering one says so before it is pressed.
-        assert_eq!(
-            starter_help(&room_rt, &format!("empty-starter-{i}")),
-            Some(tr("点一下放进输入框，补上话题再发"))
-        );
-    }
-    assert!(room_rt.find("empty-starter-3").is_none());
-    assert!(room_rt.find("chat-empty-hint").is_some());
-    let (x, y) = room_rt.find("empty-starter-0").unwrap();
-    room_rt.pointer_down(x, y);
-    room_rt.pointer_up(x, y);
-    room_rt.frame(0.0);
-    assert!(!sends(&room_rt.state));
-    let chip = tr("大家先各自说说看法");
-    let draft = &room_rt.state.composer;
-    assert_eq!(draft.text, chip);
-    assert_eq!((draft.anchor, draft.focus), (chip.len(), chip.len()));
-    assert!(draft.focused);
+    assert!(room_rt.find("chat-scroll").is_some());
+    assert!(room_rt.find("empty-starter-0").is_none());
+    assert!(room_rt.find("input").is_none());
+    assert!(room_rt.find("room-upgrade").is_some());
 }
 
 #[test]
@@ -821,81 +833,6 @@ fn narrow_chat_shows_starters_without_keyboard_shortcuts() {
     narrow_rt.frame(0.0);
     assert!(narrow_rt.find("chat-empty-starters").is_some());
     assert!(narrow_rt.find("chat-empty-hint").is_none());
-}
-
-fn sends(s: &State) -> bool {
-    s.actions.iter().any(|action| match action {
-        Action::Scoped { action, .. } => matches!(action.as_ref(), Action::Send { .. }),
-        action => matches!(action, Action::Send { .. }),
-    })
-}
-
-mod room_starter_properties {
-    use super::*;
-    use proptest::prelude::*;
-    use rune::{Env, Runtime};
-
-    proptest! {
-        #![proptest_config(ProptestConfig::with_cases(32))]
-
-        /// Whatever the draft and staged files, a room starter only adds its words after the
-        /// draft and leaves the caret there: it never sends and never drops a file.
-        #[test]
-        fn room_starters_fill_the_draft_and_never_send(
-            index in 0usize..3,
-            draft in "(\\PC|\\n){0,24}",
-            staged in any::<bool>(),
-        ) {
-            let mut s = State {
-                ready: true,
-                backend_session: Some(1),
-                bots: vec![json!({"id": "r1", "name": "Room", "members": ["b1", "b2"]})],
-                selected: Some("r1".into()),
-                composer: rune::TextEdit::new(&draft),
-                ..State::default()
-            };
-            let key = s.draft_key();
-            s.attachment_ready.insert(key.clone());
-            if staged {
-                s.draft_attachments
-                    .insert(key, vec![json!({"id": "att-1", "name": "doc.txt"})]);
-            }
-            let mut rt = Runtime::new(
-                s,
-                |s, _| {
-                    let k = crate::theme::kit(false);
-                    chat(s, &k, false, 960.0, 720.0, 260.0).w_full().h_full()
-                },
-                (960.0, 720.0),
-                Env::new(false, 1.0),
-            );
-            rt.frame(0.0);
-            let chip = format!("empty-starter-{index}");
-            let words = rt
-                .elements()
-                .into_iter()
-                .find(|e| e.key.as_deref() == Some(chip.as_str()))
-                .and_then(|e| e.label)
-                .unwrap();
-            let (x, y) = rt.find(&chip).unwrap();
-            rt.pointer_down(x, y);
-            rt.pointer_up(x, y);
-            rt.frame(0.0);
-            let kept = draft.trim_end();
-            let composer = &rt.state.composer;
-            let text = composer.text.as_str();
-            prop_assert!(!sends(&rt.state));
-            prop_assert!(
-                text.starts_with(kept)
-                    && text.ends_with(&words)
-                    && text.len() >= kept.len() + words.len(),
-                "{text:?}"
-            );
-            prop_assert_eq!((composer.anchor, composer.focus), (text.len(), text.len()));
-            prop_assert!(composer.focused);
-            prop_assert_eq!(rt.state.selected_attachments().len(), usize::from(staged));
-        }
-    }
 }
 
 fn unconfigured_main_bot() -> State {
@@ -1626,16 +1563,93 @@ fn window_key_global_shortcuts_cover_search_new_thread_cycle_and_bot_switch() {
     s.panel = None;
 
     // 4. Cmd+1..9 switches bots in sidebar order: pinned first, then main, then normal,
-    //    skipping hidden and deleted bots.
+    //    skipping hidden and deleted bots and the global Help conversation.
     assert_eq!(
         visible_bot_ids(&s),
-        vec!["pinned-bot", "main-bot", "normal-bot", "cat", "room"]
+        vec!["pinned-bot", "main-bot", "normal-bot", "room"]
     );
     assert!(super::super::window_key(&mut s, &cmd('1'), &mut tx));
     assert_eq!(s.selected.as_deref(), Some("pinned-bot"));
     assert!(super::super::window_key(&mut s, &cmd('3'), &mut tx));
     assert_eq!(s.selected.as_deref(), Some("normal-bot"));
     assert!(!super::super::window_key(&mut s, &cmd('9'), &mut tx));
+}
+
+#[test]
+fn pending_queue_and_follow_up_stay_visible_only_in_the_sending_thread() {
+    use crate::model::{PendingSend, QueuedMessage, SendOrigin};
+    use rune::{Env, Runtime};
+
+    let mut s = State {
+        backend_session: Some(1),
+        selected: Some("b1".into()),
+        queued_messages: Some(
+            (0..3)
+                .map(|i| QueuedMessage {
+                    task: format!("q-{i}"),
+                    text: "earlier".into(),
+                    has_attachments: false,
+                    follow_up: None,
+                    receiving: false,
+                    held: false,
+                })
+                .collect(),
+        ),
+        ..State::default()
+    };
+    let mut snapshot = s
+        .composition
+        .capture(s.composition_scope().unwrap(), "raw", &[])
+        .unwrap();
+    snapshot.display_content = Some("visible".into());
+    s.pending_send = Some(PendingSend {
+        origin: SendOrigin::FollowUpComposer("running".into()),
+        operation: None,
+        key: s.draft_key(),
+        sent: "raw".into(),
+        attachment_ids: vec![],
+        attachments: vec![],
+        repositories: vec![],
+        snapshot,
+        saved_editing_turn: None,
+        created_at: String::new(),
+    });
+    let mut rt = Runtime::new(
+        s,
+        |s, _| {
+            col()
+                .w_full()
+                .children(queued_messages(s, &crate::theme::kit(false), true))
+        },
+        (390.0, 400.0),
+        Env::default(),
+    );
+    let check = |rt: &mut Runtime<State>, label: &str| {
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        let expected = format!("{} · {label}", tr("正在发送"));
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some(expected.as_str()) && e.visible[3] > 0.0)
+        );
+        assert!(rt.find("queue-edit-pending-send").is_none());
+        assert!(rt.find("queue-cancel-pending-send").is_none());
+    };
+    check(&mut rt, "visible");
+    rt.update(|s, _| {
+        s.queued_messages = Some(vec![]);
+        let p = s.pending_send.as_mut().unwrap();
+        p.origin = SendOrigin::QueuedComposer;
+        p.snapshot.display_content = None;
+        p.snapshot.original_text.clear();
+        p.attachments.push(json!({"filename":"spec.pdf"}));
+    });
+    check(&mut rt, "spec.pdf");
+    rt.update(|s, _| s.thread = Some("another".into()));
+    rt.frame(0.0);
+    assert!(rt.find("composer-queue-list").is_none());
 }
 
 #[test]
@@ -1951,7 +1965,7 @@ fn active_clock_freezes_and_resumes_without_charging_for_approval() {
 }
 
 #[test]
-fn pre_token_thinking_rows_display_live_elapsed_timer_and_hide_once_streaming() {
+fn elapsed_timer_stays_in_the_sidebar_before_and_during_streaming() {
     use rune::{Env, Runtime, Tx};
 
     let started_rfc = "2026-12-08T00:00:00Z";
@@ -1979,46 +1993,34 @@ fn pre_token_thinking_rows_display_live_elapsed_timer_and_hide_once_streaming() 
         s,
         |s, _| {
             let k = crate::theme::kit(false);
-            thinking_rows(s, &k)
+            col()
+                .child(thinking_rows(s, &k))
+                .children(super::super::chat_side::activity(s, &k))
         },
         (720.0, 240.0),
         Env::new(false, 1.0),
     );
     rt.frame(0.0);
 
-    assert!(rt.find("thinking-elapsed-t-live").is_some());
+    assert!(rt.find("plan-t-live").is_some());
     let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
     let expected_12s = genmubot_client_core::i18n::t("用时 {0}", &[&duration(12)]);
-    assert!(texts.iter().any(|t| t == &expected_12s));
+    assert!(texts.iter().any(|t| t.contains(&expected_12s)));
 
     // Advancing task_clock_ms updates the elapsed display.
     rt.update(|s, _| s.task_clock_ms = started_ms + 65_000);
     rt.frame(0.0);
     let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
     let expected_65s = genmubot_client_core::i18n::t("用时 {0}", &[&duration(65)]);
-    assert!(texts.iter().any(|t| t == &expected_65s));
+    assert!(texts.iter().any(|t| t.contains(&expected_65s)));
 
-    // Once a streaming assistant bubble exists, working() suppresses the duplicate timer.
     rt.update(|s, _| {
-        s.messages.push(json!({
-            "id": 2,
-            "role": "assistant",
-            "task_id": "t-live",
-            "streaming": true,
-            "text": "开始了",
-        }));
+        s.messages.push(json!({"id": 2, "role": "assistant", "task_id": "t-live", "streaming": true, "text": "开始了"}));
     });
-    let mut working_rt = Runtime::new(
-        rt.state,
-        |s, _| {
-            let k = crate::theme::kit(false);
-            working(s, &k, "t-live").unwrap_or_else(el)
-        },
-        (720.0, 120.0),
-        Env::new(false, 1.0),
-    );
-    working_rt.frame(0.0);
-    assert!(working_rt.find("thinking-elapsed-t-live").is_none());
+    rt.frame(0.);
+    assert!(rt.find("thinking-t-live").is_some());
+    assert!(rt.find("thinking-elapsed-t-live").is_none());
+    assert!(rt.find("plan-t-live").is_some());
 
     // poll_task_time returns false when not thinking.
     let mut idle = State::default();

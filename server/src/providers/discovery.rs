@@ -653,6 +653,16 @@ pub(super) async fn remembered(
 ) -> Vec<Value> {
     remembered_in(&p.heard, provider, load).await
 }
+fn fresh_models(heard: &Heard, provider: &str) -> Option<Vec<Value>> {
+    // With IDE-only sign-in there is no CLI file to signal logout.
+    let ttl = if provider == "antigravity" && heard.antigravity_login.is_none() {
+        RECHECK
+    } else {
+        FRESH
+    };
+    let (at, models) = heard.models.get(provider)?;
+    (at.elapsed() < ttl).then(|| models.clone())
+}
 pub(super) async fn remembered_in(
     cache: &Mutex<Heard>,
     provider: &'static str,
@@ -660,18 +670,8 @@ pub(super) async fn remembered_in(
 ) -> Vec<Value> {
     let era = {
         let heard = cache.lock().unwrap();
-        // With IDE-only sign-in there is no CLI file to signal logout.
-        let ttl = if provider == "antigravity" && heard.antigravity_login.is_none() {
-            RECHECK
-        } else {
-            FRESH
-        };
-        if let Some((_, models)) = heard
-            .models
-            .get(provider)
-            .filter(|(at, _)| at.elapsed() < ttl)
-        {
-            return models.clone();
+        if let Some(models) = fresh_models(&heard, provider) {
+            return models;
         }
         heard.era
     };
@@ -1162,6 +1162,10 @@ pub(super) async fn codex_models_now(a: &App) -> Vec<Value> {
     let (p, profile) = (&*a.probes, &*a.profile);
     let models = codex_models(a, profile);
     if !models.is_empty() {
+        return models;
+    }
+    // Avoid waiting behind a quota probe. remembered checks again after taking the lock.
+    if let Some(models) = fresh_models(&p.heard.lock().unwrap(), "codex") {
         return models;
     }
     // Known limit: a failed ask (offline) is not remembered, so each listing tries again, up to 15s.

@@ -1180,6 +1180,59 @@ async fn chat_only_reports_step_follow_up_for_an_engine_that_offered_it() {
         .unwrap();
         assert_eq!(history["follow_up"], supported);
         assert_eq!(history["supplement_task"], "busy");
+
+        // Sending and withdrawing a message between output chunks leave the cursor unchanged.
+        let cursor = history["next_cursor"].as_i64().unwrap();
+        let poll = || {
+            chat(
+                State(a.clone()),
+                Path("b".into()),
+                Query(ChatQuery {
+                    after: cursor,
+                    delta_only: true,
+                    ..Default::default()
+                }),
+            )
+        };
+        let mut extra = request("extra");
+        extra.request_id = "desktop-01-02-03".into();
+        if supported {
+            extra.expected_task = Some("busy".into());
+        } else {
+            extra.queue = true;
+        }
+        let sent = send(State(a.clone()), Path("b".into()), Json(extra))
+            .await
+            .unwrap();
+        let id = sent["task"]["id"].as_str().unwrap();
+        let waiting = poll().await.unwrap();
+        assert_eq!(waiting["delta_only"], true);
+        assert_eq!(waiting["entries"], json!([]));
+        assert_eq!(waiting["next_cursor"], cursor);
+        assert_eq!(waiting["follow_up"], supported);
+        assert_eq!(waiting["supplement_task"], "busy");
+        assert_eq!(sent["message"]["queue"], true);
+        assert_eq!(waiting["queued"][0]["request_id"], "desktop-01-02-03");
+        assert_eq!(waiting["queued"][0]["task"], id);
+        assert_eq!(waiting["queued"][0]["text"], "message extra");
+        assert_eq!(
+            waiting["queued"][0]["follow_up"].as_str(),
+            supported.then_some("busy")
+        );
+
+        let _ = cancel_queued(
+            State(a.clone()),
+            Path(("b".into(), id.into())),
+            Query(serde_json::from_value(json!({})).unwrap()),
+            HeaderMap::new(),
+            Json(serde_json::from_value(json!({"expected":"message extra"})).unwrap()),
+        )
+        .await
+        .unwrap();
+        let cleared = poll().await.unwrap();
+        assert_eq!(cleared["delta_only"], true);
+        assert_eq!(cleared["entries"], json!([]));
+        assert_eq!(cleared["queued"], json!([]));
     }
 }
 
@@ -1244,6 +1297,7 @@ async fn checkpoint_takes_one_follow_up_without_interrupting_or_claiming_the_exp
     let stopped = busy.subscribe();
     let post = |id: &str, queue: bool| {
         let mut msg = request(id);
+        msg.request_id = format!("desktop-{id}");
         msg.queue = queue;
         send(State(a.clone()), Path("b".into()), Json(msg))
     };
@@ -1252,6 +1306,7 @@ async fn checkpoint_takes_one_follow_up_without_interrupting_or_claiming_the_exp
     let later = post("later", true).await.unwrap();
     assert!(checkpoint("busy", &Value::Null).is_null());
     let sent = post("extra", false).await.unwrap();
+    assert_eq!(sent["message"]["queue"], true);
     let id = sent["task"]["id"].as_str().unwrap();
     assert!(checkpoint("other", &Value::Null).is_null());
     let offered = checkpoint("busy", &Value::Null);
@@ -1277,6 +1332,7 @@ async fn checkpoint_takes_one_follow_up_without_interrupting_or_claiming_the_exp
         .iter()
         .any(|entry| entry["task_id"] == id
             && entry["kind"] == "user_message"
+            && entry["request_id"] == "desktop-extra"
             && entry["follow_up_to"] == "busy"));
     let c = a.db();
     let queue = messages::queued_in(&c, "b", "", None).unwrap();
@@ -6556,6 +6612,7 @@ async fn widget_mentions_keep_only_validated_ids_in_bot_and_room_prompts() {
              INSERT INTO room_members VALUES('room','b',0);",
         )
         .unwrap();
+        rooms::start_coordination(&c, "room", "b").unwrap();
         let saved = islands::save(&a, &c, PUBLISHER, None, TITLE, PAGE).unwrap();
         let id = saved["id"].as_str().unwrap().to_owned();
         c.execute(
@@ -6620,11 +6677,10 @@ async fn widget_mentions_keep_only_validated_ids_in_bot_and_room_prompts() {
             "user",
         )
         .unwrap();
-        let turn = room_turn(&a, &c, "b", "room", 0).unwrap();
         let turn: String = c
             .query_row(
-                "SELECT task_id FROM bot_messages WHERE id=?1",
-                [turn],
+                "SELECT task_id FROM room_runs WHERE room_id='room'",
+                [],
                 |r| r.get(0),
             )
             .unwrap();
@@ -7857,7 +7913,7 @@ async fn batched_list_and_chat_helpers_match_unbatched_byte_for_byte() {
     assert_eq!(b1["thread_grants"].as_array().unwrap().len(), 1);
     assert_eq!(b1["queued_count"], 1);
     let room = batched_bots.iter().find(|b| b["id"] == "r1").unwrap();
-    assert_eq!(room["room_mode"], rooms::MODE_ROUND_ROBIN);
+    assert_eq!(room["room_mode"], "round_robin");
     // Verify attachment-only bot resolved its filename preview in the list
     let b2 = batched_bots.iter().find(|b| b["id"] == "b2").unwrap();
     assert_eq!(b2["last_message_preview"], "report.pdf");
@@ -8126,14 +8182,10 @@ async fn delta_only_chat_poll_streams_fast_while_running_and_falls_back_on_compl
     assert_eq!(delta1["has_more"], false);
     assert!(delta1["memory_receipts"].is_object());
     assert!(delta1["forgotten"].is_array());
-    for omitted in [
-        "bot",
-        "threads",
-        "actions",
-        "reactions",
-        "queued",
-        "background",
-    ] {
+    for field in ["queued", "follow_up", "supplement_task"] {
+        assert_eq!(delta1.get(field), initial.get(field));
+    }
+    for omitted in ["bot", "threads", "actions", "reactions", "background"] {
         assert!(
             delta1.get(omitted).is_none(),
             "delta_only must omit {omitted}"
@@ -8250,7 +8302,7 @@ fn handoff_preserves_pre_ask_user_report_instead_of_post_tool_closing_filler() {
         &a,
         &mut c,
         "r1",
-        "检查近两个月雪松的 google ads",
+        "Review the last two months of campaign data.",
         "completed",
     );
     event(&c, &first, "running", json!({"provider": "claude"})).unwrap();
@@ -8262,7 +8314,7 @@ fn handoff_preserves_pre_ask_user_report_instead_of_post_tool_closing_filler() {
             "type": "assistant",
             "message": {
                 "id": "m-1",
-                "content": [{"type": "text", "text": "我先拉一下系列汇总数据。"}]
+                "content": [{"type": "text", "text": "I will fetch the summary."}]
             }
         }),
     )
@@ -8276,7 +8328,7 @@ fn handoff_preserves_pre_ask_user_report_instead_of_post_tool_closing_filler() {
             "message": {
                 "id": "m-2",
                 "content": [
-                    {"type": "text", "text": "## 雪松报告\n总花费 $25,110，新增安装 21,053。"},
+                    {"type": "text", "text": "## Sample report\nSpend was $1,234 for 2,345 installs."},
                     {"type": "tool_use", "id": "tu-ask", "name": "mcp__genmubot__ask_user", "input": {}}
                 ]
             }
@@ -8291,7 +8343,7 @@ fn handoff_preserves_pre_ask_user_report_instead_of_post_tool_closing_filler() {
             "type": "assistant",
             "message": {
                 "id": "m-3",
-                "content": [{"type": "text", "text": "收到。"}]
+                "content": [{"type": "text", "text": "Understood."}]
             }
         }),
     )
@@ -8300,12 +8352,12 @@ fn handoff_preserves_pre_ask_user_report_instead_of_post_tool_closing_filler() {
         &c,
         &first,
         "output",
-        json!({"type": "result", "subtype": "success", "result": "收到。"}),
+        json!({"type": "result", "subtype": "success", "result": "Understood."}),
     )
     .unwrap();
 
-    let follow_up = saved_task(&a, &mut c, "r2", "把报告贴出来", "queued");
+    let follow_up = saved_task(&a, &mut c, "r2", "Show me the report.", "queued");
     let history = handoff(&c, "b", &follow_up).unwrap().unwrap();
-    assert!(history.contains("## 雪松报告\n总花费 $25,110，新增安装 21,053。"));
-    assert!(!history.contains("助手：收到。"));
+    assert!(history.contains("## Sample report\nSpend was $1,234 for 2,345 installs."));
+    assert!(!history.contains("助手：Understood."));
 }

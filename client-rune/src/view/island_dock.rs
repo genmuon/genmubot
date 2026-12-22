@@ -29,8 +29,9 @@ pub(super) use layout::{BOT, PANEL_FLOOR, PANEL_GAP, TAB_FLOOR};
 use layout::{MIN_HEIGHT, Space};
 pub(super) use resize::OWNER_WIDTH;
 pub(crate) use resize::PanelBox;
+pub(crate) const COLLAB: &str = "collaboration";
 pub(crate) const USAGE: &str = "usage";
-pub(super) const RAIL: f32 = 48.0;
+const RAIL: f32 = 48.0;
 pub(super) const OWNER_HEIGHT: f32 = 52.0;
 const STEP: f32 = 32.0;
 const COLUMN: f32 = RAIL / 2.0;
@@ -105,6 +106,26 @@ pub(crate) struct DockState {
 }
 
 impl DockState {
+    pub(crate) fn restore_order(&mut self, order: &Value) {
+        self.order = order
+            .as_list()
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|id| !id.is_empty() && id.len() <= 200)
+            .take(160)
+            .map(str::to_owned)
+            .collect();
+        // Older saved strips predate Collaborations. Preserve all explicit positions.
+        if !self.order.is_empty() && !self.order.iter().any(|id| id == COLLAB) {
+            let next = self
+                .order
+                .iter()
+                .position(|id| id == BOT)
+                .map_or(0, |i| i + 1);
+            self.order.insert(next, COLLAB.to_owned());
+        }
+    }
+
     pub(crate) fn restore_layouts(&mut self, saved: &Value) {
         self.collapsed = false;
         self.layouts_revision = self.layouts_revision.wrapping_add(1);
@@ -148,7 +169,7 @@ struct Bookmark<'a> {
 }
 
 pub(super) fn island<'a>(s: &'a State, id: &str) -> Option<&'a Value> {
-    if id.is_empty() || matches!(id, BOT | SPACE | USAGE) {
+    if id.is_empty() || matches!(id, BOT | COLLAB | SPACE | USAGE) {
         return None;
     }
     s.islands
@@ -157,15 +178,10 @@ pub(super) fn island<'a>(s: &'a State, id: &str) -> Option<&'a Value> {
         .or_else(|| s.replies.pin(id))
 }
 
-/// The Bot market is the personal account's; a team workbench has none.
-fn market(s: &State) -> bool {
-    s.team().is_none()
-}
-
 fn bookmark<'a>(s: &State, item: &'a Value) -> Option<Bookmark<'a>> {
     let id = item["id"].as_str()?;
     if id.is_empty()
-        || matches!(id, BOT | SPACE | USAGE)
+        || matches!(id, BOT | COLLAB | SPACE | USAGE)
         || !super::connector_widget::visible(s, item)
     {
         return None;
@@ -189,6 +205,7 @@ fn bookmark<'a>(s: &State, item: &'a Value) -> Option<Bookmark<'a>> {
 fn pane_bookmark<'a>(s: &'a State, id: &str) -> Option<Bookmark<'a>> {
     let (id, name, emoji) = match id {
         BOT => (BOT, "Bot".into(), "☉"),
+        COLLAB => (COLLAB, tr("协作列表"), ""),
         SPACE => (SPACE, tr("资料空间"), "▤"),
         USAGE => (USAGE, tr("用量"), ""),
         _ => return bookmark(s, island(s, id)?),
@@ -204,7 +221,7 @@ fn pane_bookmark<'a>(s: &'a State, id: &str) -> Option<Bookmark<'a>> {
 }
 
 fn items(s: &State) -> Vec<Bookmark<'_>> {
-    let mut rows: Vec<_> = [BOT, SPACE]
+    let mut rows: Vec<_> = [BOT, COLLAB, SPACE]
         .into_iter()
         .chain(
             (!narrow(s) && visible_pane(s, USAGE) && !super::sidebar::on_bar(s, USAGE))
@@ -249,13 +266,37 @@ pub(super) fn measure(s: &State, width: f32, height: f32, top: f32, narrow: bool
     let second = preview
         .and_then(|preview| preview.second)
         .or(dock.layout.second);
-    dock.space.set(Space::measured(
-        width, height, top, narrow, preferred, second,
-    ));
+    let mut space = Space::measured(width, height, top, narrow, preferred, second);
+    // Determine whether Bot has a bookmark using the compact layout first.
+    // A wider rail can hide a pane beside Company, never reveal one.
+    dock.space.set(space);
+    if !narrow && !dock.collapsed && needs_marker_column(s) {
+        space.rail = RAIL;
+        dock.space.set(space);
+    }
+}
+
+fn needs_marker_column(s: &State) -> bool {
+    // A stack still shows its connector scope or the sum of its mail counts.
+    if s.islands.iter().chain(&s.replies.pins).any(|item| {
+        if item["kind"].is_null() {
+            return false;
+        }
+        bookmark(s, item)
+            .is_some_and(|b| b.connector.is_some() || (b.mail && mail_unread_count(s, b.id) > 0))
+    }) {
+        return true;
+    }
+    let show_bots = !columns(s).iter().any(|ids| ids.contains(&BOT));
+    super::sidebar::rail_has_badge(s, show_bots)
+}
+
+pub(super) fn rail_width(s: &State) -> f32 {
+    s.island_dock.space.get().rail
 }
 
 fn visible_pane(s: &State, id: &str) -> bool {
-    matches!(id, BOT | SPACE)
+    matches!(id, BOT | COLLAB | SPACE)
         || (id == USAGE && !cfg!(any(target_os = "android", target_os = "ios")))
         || island(s, id)
             .is_some_and(|item| dockable(item) && super::connector_widget::visible(s, item))
@@ -290,7 +331,7 @@ fn columns(s: &State) -> Vec<Vec<&str>> {
             } else {
                 0.
             };
-        let room = space.width - right - RAIL - PANEL_GAP - super::card_window::MARGIN;
+        let room = space.width - right - space.rail - PANEL_GAP - super::card_window::MARGIN;
         if room < super::stage::DEFAULT_SIZE[0] {
             columns.clear();
         }
@@ -420,6 +461,8 @@ fn positioned<'a>(s: &State, columns: &[Vec<&'a str>]) -> Vec<Vec<Pane<'a>>> {
 fn widget_pane(s: &State, k: &Kit, id: &str, size: [f32; 2]) -> El {
     if id == USAGE {
         super::panels::usage::widget(s, k, size)
+    } else if id == COLLAB {
+        super::sidebar::rooms(s, k, narrow(s) && !detached(s, id), size[0])
     } else if id == SPACE {
         super::space::pane(s, k)
     } else if island(s, id).is_some_and(|item| item["kind"] == "mail") {
@@ -675,6 +718,9 @@ pub(super) fn open_new_widget(s: &mut State) {
 
 pub(super) fn minimize(s: &mut State, id: &str) {
     windows::remove(s, id);
+    if id == COLLAB {
+        s.collaboration_filter = None;
+    }
     if s.mail.current.as_deref() == Some(id) {
         s.mail.cancel_assistant();
     }
@@ -878,15 +924,21 @@ pub(super) fn show_bots(s: &mut State) {
     show(s, BOT)
 }
 
-/// The phone's widget tab: the owner's first widget, or the market while there is none.
+/// Prefer an existing widget on the phone, unless Collaborations has unread or pending news.
 pub(super) fn show_widgets(s: &mut State) {
     if !on_bots_tab(s) {
         return;
     }
+    if super::sidebar::collaboration_has_news(s) {
+        show(s, COLLAB);
+        if !on_bots_tab(s) {
+            return;
+        }
+    }
     let widgets = items(s)
         .into_iter()
         .map(|item| item.id.to_owned())
-        .filter(|id| !matches!(id.as_str(), BOT | SPACE))
+        .filter(|id| !matches!(id.as_str(), BOT | COLLAB | SPACE))
         .collect::<Vec<_>>();
     for id in widgets {
         show(s, &id);
@@ -894,10 +946,10 @@ pub(super) fn show_widgets(s: &mut State) {
             return;
         }
     }
-    if market(s) {
+    if s.work_bots().next().is_none() && s.team().is_none() {
         super::market::sheet::open(s, super::market::sheet::ASSISTANTS);
     } else {
-        show(s, SPACE);
+        show(s, COLLAB);
     }
 }
 
@@ -930,7 +982,10 @@ pub(crate) fn show(s: &mut State, id: &str) {
         return;
     }
     s.island_dock.collapsed = false;
-    if matches!(id, BOT | SPACE | USAGE) {
+    if matches!(id, BOT | COLLAB | SPACE | USAGE) {
+        if id == COLLAB && narrow(s) && s.selected.is_some() {
+            s.deselect_bot();
+        }
         reveal(s, id);
         return;
     }
@@ -973,12 +1028,13 @@ pub(crate) fn sync(s: &mut State) {
     // them. Its place stays for that device; here it is simply not drawn.
     // Known limit: a pin whose device is gone keeps its place, at most 64 a device.
     s.island_dock.layout.retain(|id| {
-        matches!(id, BOT | SPACE | USAGE)
+        matches!(id, BOT | COLLAB | SPACE | USAGE)
             || (id.starts_with("reply-") && !islands().any(|item| item["id"] == id))
             || islands().any(|item| item["id"] == id && dockable(item))
     });
-    let exists =
-        |id: &str| matches!(id, BOT | SPACE | USAGE) || islands().any(|item| item["id"] == id);
+    let exists = |id: &str| {
+        matches!(id, BOT | COLLAB | SPACE | USAGE) || islands().any(|item| item["id"] == id)
+    };
     s.island_dock.visits.retain(|id, _| exists(id));
     s.island_dock.drag_rects.retain(|id, _| exists(id));
     if matches!(&s.island_dock.popup, Some(Popup::Bookmark { id, menu, .. }) if
@@ -1092,7 +1148,7 @@ fn manage(s: &mut State, id: &str) {
     if island(s, id).is_some()
         || glance::link(s, id).is_some()
         || id == USAGE
-        || (!narrow(s) && matches!(id, SPACE | BOT))
+        || (!narrow(s) && matches!(id, SPACE | BOT | COLLAB))
         || (id == SPACE && glance::has_folders(s))
     {
         close_popup(s);
@@ -1180,8 +1236,7 @@ pub(super) fn header_actions(
             s.menu_at = Some([at.x, at.y]);
         });
     }
-    let show_minimize = desktop || id != BOT || !narrow(s);
-    if has_menu || show_minimize || extra_chrome.is_some() {
+    if has_menu || extra_chrome.is_some() {
         let keep_chrome = narrow(s) || header_menu_open_for(s, id);
         let mut chrome = row()
             .key(format!("island-chrome-{id}"))
@@ -1203,26 +1258,27 @@ pub(super) fn header_actions(
                 move |s| open_header_menu(s, &target),
             ));
         }
-        if show_minimize {
-            let target = id.to_owned();
-            chrome = chrome.child(super::icon_key::icon_key_tx(
-                minimize_key,
-                tr("最小化"),
-                &icons::MINIMIZE2,
-                size,
-                k,
-                super::icon_key::Look::default().disabled(!desktop && s.mail.busy_for(id)),
-                move |s, tx| {
-                    if desktop {
-                        windows::shrink(s, tx);
-                    } else {
-                        before_minimize(s);
-                        minimize(s, &target);
-                    }
-                },
-            ));
-        }
         head = head.child(chrome);
+    }
+    // The narrow Bot tab is a full page. Every collapsible pane keeps its minimize key visible.
+    if desktop || id != BOT || !narrow(s) {
+        let target = id.to_owned();
+        head = head.child(super::icon_key::icon_key_tx(
+            minimize_key,
+            tr("最小化"),
+            &icons::MINIMIZE2,
+            size,
+            k,
+            super::icon_key::Look::default().disabled(!desktop && s.mail.busy_for(id)),
+            move |s, tx| {
+                if desktop {
+                    windows::shrink(s, tx);
+                } else {
+                    before_minimize(s);
+                    minimize(s, &target);
+                }
+            },
+        ));
     }
     drag_header(s, head, id)
 }
@@ -1244,7 +1300,7 @@ fn open_header_menu(s: &mut State, id: &str) {
         close_popup(s);
         return;
     }
-    if matches!(id, USAGE | SPACE | BOT) || island(s, id).is_some() || detached(s, id) {
+    if matches!(id, USAGE | SPACE | BOT | COLLAB) || island(s, id).is_some() || detached(s, id) {
         close_popup(s);
         s.error = None;
         s.island_dock.popup = Some(Popup::Bookmark {
@@ -1344,22 +1400,24 @@ pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
                 }),
         )
     };
-    if from_header && matches!(id.as_str(), BOT | SPACE | USAGE) {
+    if from_header && matches!(id.as_str(), BOT | COLLAB | SPACE | USAGE) {
         return Some(window);
     }
-    if id == BOT {
+    if matches!(id.as_str(), BOT | COLLAB) {
         let mut list = super::menu::Menu::new(256.0);
         if sort_to(s, id, -1).is_some() {
-            list = list.item("island-earlier", tr("向前移动"), |s| {
+            let target = id.clone();
+            list = list.item("island-earlier", tr("向前移动"), move |s| {
                 super::panels::close(s);
-                move_bookmark(s, BOT, -1);
+                move_bookmark(s, &target, -1);
                 close_popup(s);
             });
         }
         if sort_to(s, id, 1).is_some() {
-            list = list.item("island-later", tr("向后移动"), |s| {
+            let target = id.clone();
+            list = list.item("island-later", tr("向后移动"), move |s| {
                 super::panels::close(s);
-                move_bookmark(s, BOT, 1);
+                move_bookmark(s, &target, 1);
                 close_popup(s);
             });
         }
@@ -1499,7 +1557,7 @@ pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
             }
         }),
     );
-    if !mail {
+    if !mail && !reply {
         list = list.danger();
     }
     list = list.disabled(blocked || mail && s.mail.busy);
@@ -1586,6 +1644,9 @@ fn bookmark_mark(_s: &State, k: &Kit, item: &Bookmark<'_>, size: f32) -> El {
                 .group_color(k.c.text_accent)
         }
         USAGE => super::panels::usage::widget_mark(_s, k, size),
+        COLLAB => rune::icon(&icons::USERS, size)
+            .color(k.c.text_base)
+            .group_color(k.c.text_accent),
         BOT => rune::icon(&super::panels::icons::BOT, size)
             .color(k.c.text_base)
             .group_color(k.c.text_accent),
@@ -1620,7 +1681,7 @@ fn bookmark_initials<'a>(items: &[Bookmark<'a>]) -> HashMap<&'a str, String> {
     let mut groups = Vec::with_capacity(items.len());
     for item in items
         .iter()
-        .filter(|row| !matches!(row.id, BOT | SPACE | USAGE))
+        .filter(|row| !matches!(row.id, BOT | COLLAB | SPACE | USAGE))
     {
         let icon = match item.emoji {
             "" if item.mail => "mail",
@@ -1703,7 +1764,14 @@ fn desktop_mark(
         )
     } else {
         let corner = cue
-            .absolute(COLUMN - side, STEP - side - 2.0)
+            .absolute(
+                if rail_width(s) == STEP {
+                    STEP - side - 2.
+                } else {
+                    COLUMN - side
+                },
+                STEP - side - 2.0,
+            )
             .radius(crate::theme::radius::PILL)
             .fill(crate::theme::sheet(s, k));
         (icon(), Some(corner))
@@ -1711,8 +1779,8 @@ fn desktop_mark(
 }
 
 // Two inward curves join the active bookmark to the card on its left.
-fn linked_tab(k: &Kit) -> El {
-    let tip = RAIL - 3.0;
+fn linked_tab(k: &Kit, rail: f32) -> El {
+    let tip = rail - 3.0;
     let path = rune::Path::new()
         .move_to([0., 0.])
         .cubic_to([0., 6.], [3., 8.], [9., 8.])
@@ -1726,7 +1794,7 @@ fn linked_tab(k: &Kit) -> El {
     rune::canvas(rune::Shape::new().fill_path(&path, k.c.bg_accent.alpha(0.17)))
         .key("linked-tab")
         .absolute(0., -4.)
-        .size(RAIL, STEP + 8.)
+        .size(rail, STEP + 8.)
         .paint_order(-1)
         .inert()
         .a11y_hidden()
@@ -1803,6 +1871,14 @@ fn returning(s: &State, id: &str, mark: El, open: bool) -> El {
         ))
 }
 
+fn preview_allowed(s: &State, tx: &rune::Tx) -> bool {
+    !tx.pressing()
+        && s.panel.is_none()
+        && s.island_dock.popup.is_none()
+        && s.island_dock.carry.is_none()
+        && s.stage.open.is_none()
+}
+
 /// Keep the hit target independent of the spring, including at the tip of a moving tab.
 pub(super) fn rail_key(
     s: &State,
@@ -1834,7 +1910,9 @@ pub(super) fn rail_key(
     } else {
         0.0
     };
-    let width = RAIL + reach;
+    let rail = rail_width(s);
+    let compact = rail == STEP;
+    let width = rail + reach;
     let open = Spring::from_motion(0.29, 0.4);
     let close = tab_close();
     let reduced = s.motion.reduced_motion();
@@ -1864,7 +1942,7 @@ pub(super) fn rail_key(
         .fade_last(0.01)
         .springs(rune::SpringPair::new(open, close))
     };
-    let join = RAIL - TAB_OVERLAP;
+    let join = rail - TAB_OVERLAP;
     let face = row()
         .key("face")
         .absolute(0.0, 0.0)
@@ -1895,8 +1973,8 @@ pub(super) fn rail_key(
         .child(
             el().key("glyph")
                 .absolute(0.0, 0.0)
-                .size(COLUMN, STEP)
-                .pl(4.0)
+                .size(if compact { rail } else { COLUMN }, STEP)
+                .pl(if compact { 0. } else { 4. })
                 .center()
                 .child(
                     mark.group_scale(1.25)
@@ -1905,19 +1983,19 @@ pub(super) fn rail_key(
                 )
                 .children(corner),
         )
-        .child(
+        .children((!compact).then(|| {
             el().key("marker")
                 .absolute(COLUMN, 0.0)
                 .size(COLUMN, STEP)
                 .center()
-                .children(markers),
-        )
+                .children(markers)
+        }))
         .child(
             row()
                 .key("caption")
                 .frame_motion(contents)
                 // Keep the reveal inside the rounded tip, even mid-spring.
-                .absolute(RAIL, 0.0)
+                .absolute(rail, 0.0)
                 .size((reach - LABEL_PAD).max(0.0), STEP)
                 .center_y()
                 .clip_x()
@@ -1953,6 +2031,12 @@ pub(super) fn rail_key(
         .on_hover_change(move |s: &mut State, inside, tx| {
             if inside {
                 s.island_dock.flyout = Some(hover.clone());
+                if !narrow(s)
+                    && preview_allowed(s, tx)
+                    && let Some(id) = hover.strip_prefix("island-bookmark-")
+                {
+                    glance::prefetch_connector(s, id);
+                }
             } else if s.island_dock.flyout.as_ref() == Some(&hover) {
                 s.island_dock.flyout = None;
             }
@@ -1987,7 +2071,7 @@ pub(super) fn rail_key(
         .press(k.c.pressed)
         .child(face);
     let button = if shortcut.is_some() && glance::linked(s) == shortcut {
-        button.child(linked_tab(k))
+        button.child(linked_tab(k, rail))
     } else {
         button
     };
@@ -2048,7 +2132,7 @@ pub(super) fn bookmark_button(s: &State, k: &Kit, key: El, id: &str) -> El {
     if id != BOT {
         key = preview_gestures(key, id, glance::hold);
     }
-    if matches!(id, BOT | SPACE | USAGE) {
+    if matches!(id, BOT | COLLAB | SPACE | USAGE) {
         let target = id.to_owned();
         key = key.on_secondary_press(move |s: &mut State, at, _| open_menu(s, &target, Some(at)));
     }
@@ -2066,11 +2150,7 @@ pub(super) fn bookmark_button(s: &State, k: &Kit, key: El, id: &str) -> El {
         slot.hover_delays(TAB_DWELL + PREVIEW_DWELL, Duration::ZERO)
             .on_hover_change(move |s: &mut State, inside, tx| {
                 if inside
-                    && !tx.pressing()
-                    && s.panel.is_none()
-                    && s.island_dock.popup.is_none()
-                    && s.island_dock.carry.is_none()
-                    && s.stage.open.is_none()
+                    && preview_allowed(s, tx)
                     && s.island_dock.flyout.as_deref().is_some_and(|key| {
                         key.strip_prefix("island-bookmark-") == Some(id.as_str())
                             || (key == "space-entry" && id == SPACE)
@@ -2127,9 +2207,12 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
         return crate::theme::surface(restore, s, k, 200).radius(crate::theme::radius::MD);
     }
     // Resolve the visible panes once for the entire shelf, not once per bookmark.
+    let rail = rail_width(s);
     let shown = columns(s);
     let tucked = !narrow && !shown.is_empty();
     let visible = shelf_bookmarks(s, narrow, &shown);
+    // Keep neighbouring widgets reachable when the phone strip is crowded.
+    let compact_names = narrow && (visible.len() > 4 || window_width(s) < 360.);
     let mut initials = if narrow {
         HashMap::new()
     } else {
@@ -2205,11 +2288,11 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
             } else {
                 (window_width(s) * 0.17).clamp(44.0, 10.0 * style.size)
             };
+            let icon_only = compact_names && matches!(item.id, COLLAB | SPACE);
             let button = row()
                 .key(key_name)
                 .role("button")
                 .focusable(true)
-                .help(item.name.clone())
                 .h(32.0)
                 .px(6.0)
                 .gap(4.0)
@@ -2220,15 +2303,20 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
                 .hover(crate::theme::hover_fill(k))
                 .press(k.c.pressed)
                 .child(returning(s, &id, bookmark_mark(s, k, item, 16.0), away))
-                .child(
+                .children((!icon_only).then(|| {
                     text(item.name.clone())
                         .font(style)
                         .w(width)
                         .truncate()
-                        .color(k.c.text_base),
-                )
+                        .color(k.c.text_base)
+                }))
                 .children(team)
                 .children(badge);
+            let button = if !open && (icon_only || width < natural) {
+                button.help(item.name.clone())
+            } else {
+                button
+            };
             crate::theme::focus_ring(k, button, crate::theme::radius::MD)
         } else {
             let scope = team.or_else(|| {
@@ -2265,7 +2353,7 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
             && linked
                 .is_some_and(|front| front == id || members.iter().any(|member| member == front))
         {
-            key = key.child(linked_tab(k));
+            key = key.child(linked_tab(k, rail));
         } else if open {
             if narrow {
                 key = key.fill(k.c.bg_accent.alpha(0.12));
@@ -2283,7 +2371,7 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
         if grouped.is_some() {
             key = key.child(
                 el().key("stack-mark")
-                    .absolute(5.0, STEP - 4.0)
+                    .absolute(if rail == STEP { 9.5 } else { 5.0 }, STEP - 4.0)
                     .size(13.0, 2.0)
                     .radius(crate::theme::radius::PILL)
                     .fill(k.c.text_muted)
@@ -2356,6 +2444,7 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
     .label(tr("新建挂件"))
     .on_press(open_new_widget)
     .on_secondary_press(|s, _, _| open_layouts(s));
+    let divider_inset = if rail == STEP { 6. } else { 10. };
     let mut footer = Some(
         col()
             .key("island-shortcuts")
@@ -2367,15 +2456,15 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
                 add.wheel_passes_below()
             })
             .child(
-                el().size(RAIL - 20.0, 1.0)
-                    .ml(10.0)
+                el().size(rail - 2. * divider_inset, 1.0)
+                    .ml(divider_inset)
                     .my(2.0)
                     .fill(k.c.border_base),
             )
             .child(
                 col()
                     .key("owner-bar")
-                    .w(RAIL)
+                    .w(rail)
                     .self_start()
                     .children(shortcuts),
             ),
@@ -2398,12 +2487,12 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
     };
     let glass = crate::theme::surface(el().key("island-shelf-glass"), s, k, 199)
         .absolute(-inset, 0.0)
-        .size(RAIL + inset, h)
+        .size(rail + inset, h)
         .radius(crate::theme::radius::LG)
         .wheel_passes_below();
     let glass = if tucked {
         el().absolute(0.0, 0.0)
-            .size(RAIL + TAB_REACH + 18.0, h)
+            .size(rail + TAB_REACH + 18.0, h)
             .clip_x()
             .child(glass)
     } else {
@@ -2435,7 +2524,7 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
         .key("island-shelf")
         .role("toolbar")
         .label(tr("挂件"))
-        .size(RAIL, h)
+        .size(rail, h)
         .frame_motion(glance::FLOW)
         .child(glass)
         .child(list)
@@ -2567,6 +2656,9 @@ fn mail_badge(k: &Kit, id: &str, rail: bool, unread: usize) -> Option<El> {
 fn shelf_badge(s: &State, id: &str, k: &Kit, island_mode: bool) -> Option<El> {
     if id == BOT {
         return super::sidebar::news_marks(s, k, island_mode);
+    }
+    if id == COLLAB {
+        return super::sidebar::collaboration_marks(s, k, island_mode);
     }
     let kind = island(s, id).and_then(|item| item["kind"].as_str())?;
     match kind {
@@ -3263,6 +3355,9 @@ fn layouts_dialog(s: &State, k: &Kit, width: f32, height: f32) -> El {
     )
 }
 
+// Two title lines at most in the target row, with the regular confirmation footer.
+const UNPIN_SIZE: [f32; 2] = [360., 164.];
+
 pub(super) fn dialog_size(s: &State) -> Option<(&'static str, [f32; 2])> {
     Some(match s.island_dock.popup.as_ref()? {
         Popup::Add => (
@@ -3283,12 +3378,13 @@ pub(super) fn dialog_size(s: &State) -> Option<(&'static str, [f32; 2])> {
             ],
         ),
         Popup::Bookmark { id, menu, .. } => {
-            island(s, id)?;
+            let item = island(s, id)?;
             match menu {
                 Menu::Actions => return None,
                 Menu::Icon => ("widget-icon", [344., 480.]),
                 Menu::Ask => ("widget-ask", [360., 220.]),
                 Menu::Rename => ("widget-rename", [360., 150.]),
+                Menu::Delete if item["kind"] == "reply" => ("widget-unpin", UNPIN_SIZE),
                 Menu::Clear | Menu::Delete => ("widget-confirm", [400., 220.]),
             }
         }
@@ -3304,24 +3400,15 @@ pub(super) fn dismiss(s: &mut State) {
 fn confirm(s: &State, k: &Kit, width: f32, height: f32, id: &str, menu: Menu, title: &str) -> El {
     let clearing = menu == Menu::Clear;
     let page = island(s, id).is_some_and(|item| item["kind"].is_null());
-    let reply = island(s, id).is_some_and(|item| item["kind"] == "reply");
     let details = tr(if clearing {
         "页面保留，里面存的内容会清掉，无法恢复。"
-    } else if reply {
-        "将从侧栏移除这张卡片，聊天里的原回复不受影响。"
     } else if page {
         "将从侧栏移除该挂件并清除其本地数据，无法恢复。"
     } else {
         "将从侧栏移除该挂件，不会影响已连接的外部数据，之后可重新添加。"
     });
     let id = id.to_owned();
-    let confirm_label = tr(if clearing {
-        "清空"
-    } else if reply {
-        "取消固定"
-    } else {
-        "删除"
-    });
+    let confirm_label = tr(if clearing { "清空" } else { "删除" });
     let confirm_key = if clearing {
         "island-clear-confirm"
     } else {
@@ -3356,6 +3443,37 @@ fn confirm(s: &State, k: &Kit, width: f32, height: f32, id: &str, menu: Menu, ti
     )
 }
 
+/// Only the local pin goes away. Keep its name out of the prompt title and
+/// reserve destructive styling for operations that delete data.
+fn unpin(s: &State, k: &Kit, view: [f32; 2], id: String, name: &str) -> El {
+    let target = panels::settings_line()
+        .h(44.)
+        .gap(8.)
+        .child(rune::icon(&icons::PIN, 16.).color(k.c.text_muted))
+        .child(
+            text(name)
+                .key("name")
+                .font(font(k, 13., 500.))
+                .color(k.c.text_base)
+                .grow(1.)
+                .min_w(0.)
+                .wrap_anywhere()
+                .max_lines(2),
+        )
+        .help_when_descendant_truncated("name", name, None);
+    let body = panels::list(k, vec![target]).key("island-unpin-target");
+    let dialog = super::confirm_dialog::Confirm::body(
+        (&tr("取消固定"), body, &tr("确认")),
+        ("island-popup-close", "island-delete-confirm"),
+        (false, s.busy, !s.ready),
+    )
+    .alert(s, k, close_popup, move |s| {
+        mutate(s, &id, Menu::Delete, Action::DeleteIsland(id.clone()));
+    })
+    .key("island-popup");
+    panels::stacked_w(s, k, dialog, UNPIN_SIZE[0], UNPIN_SIZE[1], view, dismiss)
+}
+
 pub(super) fn popup(s: &State, k: &Kit, width: f32, height: f32) -> Option<El> {
     let popup = s.island_dock.popup.as_ref()?;
     let mut page = col().gap(10.0).padding(16.0);
@@ -3374,7 +3492,7 @@ pub(super) fn popup(s: &State, k: &Kit, width: f32, height: f32) -> Option<El> {
             let confirm_title = if menu == Menu::Clear {
                 genmubot_client_core::i18n::t("清空「{0}」？", &[name])
             } else if menu == Menu::Delete && item["kind"] == "reply" {
-                genmubot_client_core::i18n::t("取消固定「{0}」？", &[name])
+                return Some(unpin(s, k, [width, height], id, name));
             } else if menu == Menu::Delete {
                 genmubot_client_core::i18n::t("删除「{0}」挂件？", &[name])
             } else {
@@ -3919,6 +4037,19 @@ mod tests {
     }
 
     #[test]
+    fn legacy_bookmark_order_places_collaborations_next_to_bots_once() {
+        let mut dock = DockState::default();
+        dock.restore_order(&json!(["mail", BOT, SPACE, "calendar"]));
+        assert_eq!(dock.order, ["mail", BOT, COLLAB, SPACE, "calendar"]);
+        dock.restore_order(&json!([SPACE, "mail"]));
+        assert_eq!(dock.order, [COLLAB, SPACE, "mail"]);
+        dock.restore_order(&json!([BOT, SPACE, COLLAB]));
+        assert_eq!(dock.order, [BOT, SPACE, COLLAB]);
+        dock.restore_order(&json!([]));
+        assert!(dock.order.is_empty());
+    }
+
+    #[test]
     fn order_retains_pinned_partition_and_builtin_keys() {
         let mut s = workbench();
         let order = |s: &State| {
@@ -3927,10 +4058,10 @@ mod tests {
                 .map(|item| item.id.to_owned())
                 .collect::<Vec<_>>()
         };
-        assert_eq!(order(&s), ["pinned", BOT, SPACE, "one", "two"]);
+        assert_eq!(order(&s), ["pinned", BOT, COLLAB, SPACE, "one", "two"]);
         move_bookmark(&mut s, "two", -1);
         move_bookmark(&mut s, "pinned", 3);
-        assert_eq!(order(&s), ["pinned", BOT, SPACE, "two", "one"]);
+        assert_eq!(order(&s), ["pinned", BOT, COLLAB, SPACE, "two", "one"]);
         manage(&mut s, SPACE);
         assert!(s.island_dock.popup.is_some());
         close_popup(&mut s);
@@ -3966,7 +4097,7 @@ mod tests {
             s.island_dock
                 .order
                 .iter()
-                .filter(|id| !matches!(id.as_str(), BOT | SPACE))
+                .filter(|id| !matches!(id.as_str(), BOT | COLLAB | SPACE))
                 .cloned()
                 .collect::<Vec<_>>()
         };
@@ -4015,7 +4146,8 @@ mod tests {
 
         measure(&s, 390., 720., 0., true);
         s.selected = Some("chat".into());
-        assert!(sort_to(&s, SPACE, -1).is_none());
+        assert!(sort_to(&s, COLLAB, -1).is_none());
+        assert_eq!(sort_to(&s, SPACE, -1), Some((COLLAB.into(), false)));
         assert_eq!(sort_to(&s, SPACE, 1), Some(("one".into(), true)));
     }
 
@@ -4189,7 +4321,7 @@ mod tests {
         assert_eq!(rect(&mut rt, "island-shelf")[0], 356.0);
         assert_eq!(rect(&mut rt, "chat-surface")[0], 366.0);
         let shortcuts = rect(&mut rt, "owner-bar");
-        assert_eq!((shortcuts[0], shortcuts[2]), (356.0, RAIL));
+        assert_eq!((shortcuts[0], shortcuts[2]), (356.0, STEP));
         rt.pointer_up(x + 70.0, y);
         rt.frame(0.0);
         assert_eq!(rt.state.island_dock.panel.right, 356.0);
@@ -4379,6 +4511,75 @@ mod tests {
     }
 
     #[test]
+    fn desktop_rail_reclaims_the_empty_marker_column_and_restores_it_on_demand() {
+        let mut s = workbench();
+        s.bots = vec![
+            json!({"id":"chat","unread":true}),
+            json!({"id":"group","members":["chat"]}),
+        ];
+        s.selected = Some("chat".into());
+        s.islands
+            .push(json!({"id":"git","kind":"github","name":"GitHub"}));
+        let mut rt = Runtime::new(s, crate::view::view, (1180., 800.), Env::new(false, 1.));
+        let check = |rt: &mut Runtime<State>, width: f32| {
+            rt.frame(0.);
+            rt.settle_all();
+            rt.frame(0.);
+            let [left, _, w, _] = rt.presented("island-shelf").unwrap().0;
+            assert_eq!(w, width);
+            for key in [
+                "island-bookmark-one",
+                "island-add",
+                "settings-entry",
+                "usage-entry",
+            ] {
+                let [x, _, w, _] = rt.presented(key).unwrap().0;
+                assert_eq!((x, w), (left, width), "{key}");
+                let glyph = rt.presented(&format!("{key}/face/glyph")).unwrap().0;
+                assert_eq!(glyph[2], if width == STEP { STEP } else { COLUMN });
+            }
+        };
+        // The open Bot pane and a developer-only bookmark have no slots on this rail.
+        check(&mut rt, STEP);
+        rt.update(|s, _| s.developer = true);
+        check(&mut rt, RAIL);
+        rt.update(|s, _| s.developer = false);
+        check(&mut rt, STEP);
+        let read_mail = |s: &mut State, seen| {
+            s.mail
+                .boxes
+                .entry("pinned".into())
+                .or_default()
+                .pages
+                .insert(
+                    "INBOX\0All\0".into(),
+                    crate::mail_operations::Page {
+                        list: vec![crate::mail_operations::Summary {
+                            id: "message".into(),
+                            seen: Some(seen),
+                            ..Default::default()
+                        }],
+                        more: false,
+                    },
+                );
+        };
+        rt.update(|s, _| read_mail(s, false));
+        check(&mut rt, RAIL);
+        assert!(rt.find("island-badge-pinned").is_some());
+        rt.update(|s, _| read_mail(s, true));
+        check(&mut rt, STEP);
+        rt.update(|s, _| s.bots[1]["unread"] = json!(true));
+        check(&mut rt, RAIL);
+        assert!(rt.find("island-badge-collaboration").is_some());
+        rt.update(|s, _| s.bots[1]["unread"] = json!(false));
+        check(&mut rt, STEP);
+        rt.update(|s, _| s.island_dock.layout.columns.clear());
+        check(&mut rt, RAIL);
+        rt.update(|s, _| s.bots[0]["unread"] = json!(false));
+        check(&mut rt, STEP);
+    }
+
+    #[test]
     fn desktop_bookmark_reserves_both_columns_and_fits_the_shaped_name() {
         let mut s = workbench();
         s.developer = true;
@@ -4465,11 +4666,11 @@ mod tests {
                 assert!(tabs.next().is_none(), "two glass tabs (reduced {reduced})");
                 first
             };
-            let width = |rt: &Runtime<State>| tab(rt).map_or(RAIL, |[x, _, w, _]| x + w - rail[0]);
+            let width = |rt: &Runtime<State>| tab(rt).map_or(STEP, |[x, _, w, _]| x + w - rail[0]);
             let (x, y) = rt.find(key).unwrap();
             dwell(&mut rt, x, y);
             let target = rt.presented(key).unwrap().0[2];
-            assert!(target > RAIL && target < RAIL + TAB_REACH - BOUNCE);
+            assert!(target > STEP && target < STEP + TAB_REACH - BOUNCE);
             if reduced {
                 assert!(rt.presented("island-bookmark-one/face/caption").unwrap().0[2] > 0.0);
             }
@@ -4478,7 +4679,7 @@ mod tests {
                 assert_eq!(width(&rt), target);
             } else {
                 assert!(
-                    RAIL < width(&rt) && width(&rt) < target,
+                    STEP < width(&rt) && width(&rt) < target,
                     "width {}",
                     width(&rt)
                 );
@@ -4518,14 +4719,14 @@ mod tests {
             rt.frame(0.05);
             if !reduced {
                 assert!(
-                    RAIL < width(&rt) && width(&rt) < next,
+                    STEP < width(&rt) && width(&rt) < next,
                     "width {}",
                     width(&rt)
                 );
             }
             rt.settle_all();
             rt.frame(0.0);
-            assert_eq!(width(&rt), RAIL);
+            assert_eq!(width(&rt), STEP);
             assert_eq!(rt.presented("island-shelf").unwrap().0, rail);
         }
     }
@@ -4579,7 +4780,7 @@ mod tests {
             let pinned = positions(&rt);
             let shelf = rt.presented("island-shelf").unwrap().0;
             for [x, y, w, h] in pinned {
-                assert_eq!((x, w, h), (shelf[0], RAIL, STEP));
+                assert_eq!((x, w, h), (shelf[0], STEP, STEP));
                 assert!(y + h <= shelf[1] + shelf[3] && y + h < height);
             }
             assert!(pinned.windows(2).all(|p| p[0][1] + STEP <= p[1][1]));
@@ -4684,7 +4885,7 @@ mod tests {
             let bounds = |rt: &mut Runtime<State>, key| rt.presented(key).unwrap().0;
             let [left, top, width, height] = bounds(&mut rt, key);
             let shelf = bounds(&mut rt, "island-shelf");
-            assert_eq!((left, width), (shelf[0], 48.0));
+            assert_eq!((left, width), (shelf[0], STEP));
             assert_eq!(shelf[2], width);
             let y = top + height * 0.5;
             let move_to = |rt: &mut Runtime<State>, x| {
@@ -4695,10 +4896,10 @@ mod tests {
             move_to(&mut rt, left + 18.0);
             let expanded = bounds(&mut rt, key)[2];
             assert_eq!(
-                expanded == RAIL + MAX_LABEL + 2.0 * LABEL_PAD,
+                expanded == STEP + MAX_LABEL + 2.0 * LABEL_PAD,
                 help_title.is_some()
             );
-            assert!(expanded > RAIL);
+            assert!(expanded > STEP);
             assert_eq!(bounds(&mut rt, "island-shelf"), shelf);
             assert_eq!(bounds(&mut rt, "island-bookmark-two")[2], width);
             // Dwell near the far edge long enough to reveal an overlay scroll bar.
@@ -4762,10 +4963,10 @@ mod tests {
                     let title = format!("{}/face/caption/title", button.key.unwrap());
                     assert_eq!(
                         button.rect[2],
-                        RAIL + rt.presented(&title).unwrap().0[2] + 2.0 * LABEL_PAD
+                        STEP + rt.presented(&title).unwrap().0[2] + 2.0 * LABEL_PAD
                     );
                 } else {
-                    assert_eq!(button.rect[2], RAIL);
+                    assert_eq!(button.rect[2], STEP);
                 }
             }
         }

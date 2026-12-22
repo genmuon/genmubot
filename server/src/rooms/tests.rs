@@ -1,9 +1,5 @@
 mod commander;
-use super::conversation::{handoffs, mentioned, route, turn, wake};
 use super::*;
-fn pair(id: &str, name: &str) -> (String, String) {
-    (id.into(), name.into())
-}
 async fn room_fixture() -> (App, tempfile::TempDir, String) {
     let c = Connection::open_in_memory().unwrap();
     init_db(&c).unwrap();
@@ -68,43 +64,56 @@ async fn stopping_a_room_stops_pending_routes_and_member_turns() {
     assert_eq!(task(&c, &private).unwrap()["status"], "running");
 }
 #[tokio::test]
-async fn removing_a_member_stops_its_room_runs_and_rejects_stale_routes() {
+async fn roster_changes_wait_for_running_and_queued_assignments() {
     let (a, _dir, room) = room_fixture().await;
-    let (chosen, _) = route(&a, &room, "@b help", None);
-    assert_eq!(chosen, ["b"]);
     let (running, queued, private) = {
-        let mut c = a.db.lock().unwrap();
-        let running = bot_workbench::room_turn(&a, &c, "b", &room, 0).unwrap();
-        let queued = bot_workbench::room_turn(&a, &c, "b", &room, 0).unwrap();
+        let mut c = a.db();
+        let running = queue_turn(&a, &c, &room, "b", "").unwrap();
+        let queued = queue_turn(&a, &c, &room, "b", "").unwrap();
         let private =
             bot_workbench::enqueue(&a, &mut c, "b", "private", "private", "private", "user")
                 .unwrap();
-        let running = task_for(&c, &running);
         c.execute("UPDATE tasks SET status='running' WHERE id=?1", [&running])
             .unwrap();
-        (running, task_for(&c, &queued), task_for(&c, &private))
+        (running, queued, task_for(&c, &private))
     };
-    let (cancel, cancellation) = watch::channel(false);
-    a.stops.lock().unwrap().insert(running.clone(), cancel);
-    let _ = set_members(
-        State(a.clone()),
-        Path(room.clone()),
-        Json(Seats {
-            members: vec!["a".into(), "c".into()],
-        }),
-    )
-    .await
-    .unwrap();
-    let mut c = a.db.lock().unwrap();
-    assert_eq!(task(&c, &running).unwrap()["status"], "stopped");
-    assert_eq!(task(&c, &queued).unwrap()["status"], "stopped");
-    assert!(*cancellation.borrow());
+    let remove = || {
+        set_members(
+            State(a.clone()),
+            Path(room.clone()),
+            Json(Seats {
+                members: vec!["a".into(), "c".into()],
+                commander: Some("a".into()),
+            }),
+        )
+    };
+    assert_eq!(remove().await.unwrap_err().0, StatusCode::CONFLICT);
+    assert_eq!(task(&a.db(), &running).unwrap()["status"], "running");
+    a.db()
+        .execute(
+            "UPDATE tasks SET status='completed' WHERE id=?1",
+            [&running],
+        )
+        .unwrap();
+    assert_eq!(remove().await.unwrap_err().0, StatusCode::CONFLICT);
+    assert_eq!(task(&a.db(), &queued).unwrap()["status"], "queued");
+    a.db()
+        .execute("UPDATE tasks SET status='completed' WHERE id=?1", [&queued])
+        .unwrap();
+    let _ = remove().await.unwrap();
+    let c = a.db();
     assert_eq!(task(&c, &private).unwrap()["status"], "queued");
-    wake(&a, &mut c, &room, &chosen[0], 0, true).unwrap();
+    assert_eq!(
+        super::conversation::wake(&a, &c, &room, "b", true)
+            .unwrap_err()
+            .0,
+        StatusCode::CONFLICT
+    );
     assert!(active(&c, &room).unwrap().is_empty());
-    wake(&a, &mut c, &room, "a", 0, true).unwrap();
+    assert!(super::conversation::wake(&a, &c, &room, "a", true).unwrap());
     assert_eq!(active(&c, &room).unwrap().len(), 1);
 }
+
 #[tokio::test]
 async fn a_removed_member_cannot_receive_a_queued_room_brief() {
     let (a, _dir, room) = room_fixture().await;
@@ -118,79 +127,6 @@ async fn a_removed_member_cannot_receive_a_queued_room_brief() {
     .unwrap();
     assert!(brief(&a, &c, &task_id).unwrap().is_none());
     assert_eq!(task(&c, &task_id).unwrap()["status"], "stopped");
-}
-#[test]
-fn a_mention_finds_the_right_name_even_inside_a_longer_one() {
-    let members = [pair("a", "小明"), pair("b", "小明二号"), pair("c", "Rin")];
-    assert_eq!(mentioned("@小明二号 看看", &members), ["b"]);
-    assert_eq!(mentioned("@小明 和 @Rin", &members), ["a", "c"]);
-    assert!(mentioned("小明你好", &members).is_empty());
-}
-#[tokio::test]
-async fn a_mention_wakes_only_that_member_and_a_chain_has_an_end() {
-    let c = Connection::open_in_memory().unwrap();
-    init_db(&c).unwrap();
-    let d = tempfile::tempdir().unwrap();
-    for (id, name) in [("a", "甲"), ("b", "乙")] {
-        c.execute(
-            "INSERT INTO bots(id,name,provider,project) VALUES(?1,?2,'codex',?3)",
-            params![id, name, d.path().to_str().unwrap()],
-        )
-        .unwrap();
-    }
-    let a = app(c);
-    let room = create(
-        State(a.clone()),
-        Json(NewRoom {
-            name: String::new(),
-            members: vec!["a".into(), "b".into()],
-            mode: None,
-        }),
-    )
-    .await
-    .unwrap();
-    assert_eq!(room["name"], "甲、乙");
-    assert_eq!(room["members"], json!(["a", "b"]));
-    let room = room["id"].as_str().unwrap().to_owned();
-    let turn = {
-        let mut c = a.db.lock().unwrap();
-        let tx = c.transaction().unwrap();
-        let message = bot_workbench::room_turn(&a, &tx, "b", &room, 0).unwrap();
-        tx.commit().unwrap();
-        let task: String = c
-            .query_row(
-                "SELECT task_id FROM bot_messages WHERE id=?1",
-                [message],
-                |r| r.get(0),
-            )
-            .unwrap();
-        task
-    };
-    let c = a.db.lock().unwrap();
-    // The turn belongs to the room's page, not to the member's own chat, even after a restart.
-    bot_workbench::init(&c).unwrap();
-    let entries: Vec<String> = c
-        .prepare("SELECT bot_id FROM bot_chat_entries WHERE task_id=?1")
-        .unwrap()
-        .query_map([&turn], |r| r.get(0))
-        .unwrap()
-        .flatten()
-        .collect();
-    assert!(!entries.is_empty() && entries.iter().all(|bot| *bot == room));
-    let brief = brief(&a, &c, &turn).unwrap().unwrap();
-    assert!(brief.contains("群里还有用户和：甲"));
-    c.execute("UPDATE tasks SET status='completed' WHERE id=?1", [&turn])
-        .unwrap();
-    event(&c, &turn, "output", json!({"text":"@甲 接手 @乙"})).unwrap();
-    event(&c, &turn, "output", json!({"type":"turn.completed"})).unwrap();
-    assert_eq!(
-        handoffs(&c, &turn),
-        Some((room.clone(), vec!["a".to_owned()], 1)),
-        "a bot can't call itself"
-    );
-    c.execute("UPDATE room_runs SET hops=?1", [MAX_HOPS - 1])
-        .unwrap();
-    assert_eq!(handoffs(&c, &turn), None);
 }
 #[tokio::test]
 async fn group_attachment_paths_survive_a_long_message() {
@@ -240,7 +176,7 @@ async fn group_attachment_paths_survive_a_long_message() {
     )
     .unwrap();
     let tx = c.transaction().unwrap();
-    let message = bot_workbench::room_turn(&a, &tx, "b", &room, 0).unwrap();
+    let message = bot_workbench::room_turn(&a, &tx, "a", &room, 0).unwrap();
     tx.commit().unwrap();
     let task: String = c
         .query_row(
@@ -271,10 +207,10 @@ async fn room_history_lists_paths_without_copying_files() {
         [&said],
     )
     .unwrap();
-    // b hears the message once and is handed the file then.
+    // The commander hears the message once and is handed the file then.
     let first = task_for(
         &c,
-        &bot_workbench::room_turn(&a, &c, "b", &room, 0).unwrap(),
+        &bot_workbench::room_turn(&a, &c, "a", &room, 0).unwrap(),
     );
     brief(&a, &c, &first).unwrap().unwrap();
     c.execute("UPDATE tasks SET status='completed' WHERE id=?1", [&first])
@@ -285,7 +221,7 @@ async fn room_history_lists_paths_without_copying_files() {
     // Starting over, it hears the message again with the file it already has.
     let next = task_for(
         &c,
-        &bot_workbench::room_turn(&a, &c, "b", &room, 0).unwrap(),
+        &bot_workbench::room_turn(&a, &c, "a", &room, 0).unwrap(),
     );
     brief(&a, &c, &next).unwrap().unwrap();
     let fresh = bot_workbench::RunPlan::default();
@@ -328,7 +264,7 @@ async fn a_members_own_chat_and_its_group_turns_run_apart_and_never_stop_each_ot
     // A new round in the group cuts short only what the member is saying there.
     c.execute("UPDATE tasks SET status='running' WHERE id=?1", [&own])
         .unwrap();
-    wake(&a, &mut c, &room, "a", 0, true).unwrap();
+    assert!(super::conversation::wake(&a, &c, &room, "a", true).unwrap());
     assert_eq!(task(&c, &group).unwrap()["status"], "stopped");
     assert_eq!(task(&c, &own).unwrap()["status"], "running");
 }
@@ -343,7 +279,7 @@ async fn a_long_group_message_reaches_the_members_whole() {
         .unwrap();
     let turn = task_for(
         &c,
-        &bot_workbench::room_turn(&a, &c, "b", &room, 0).unwrap(),
+        &bot_workbench::room_turn(&a, &c, "a", &room, 0).unwrap(),
     );
     let brief = brief(&a, &c, &turn).unwrap().unwrap();
     assert!(brief.contains("结尾"));
@@ -359,16 +295,9 @@ async fn a_member_starting_over_hears_the_room_from_the_start() {
         let said = task_for(&c, &said);
         c.execute("UPDATE tasks SET status='completed' WHERE id=?1", [&said])
             .unwrap();
-        // Each member hears the room as its turn starts, answers in its own session and is done.
-        for (member, reply) in [
-            ("a", "Blue, like the sky."),
-            ("b", "Green feels calmer."),
-            ("a", "Green works too."),
-        ] {
-            let turn = task_for(
-                &c,
-                &bot_workbench::room_turn(&a, &c, member, &room, 0).unwrap(),
-            );
+        // Only the commander's session contains the public conversation.
+        for reply in ["Blue, like the sky.", "Green works too."] {
+            let turn = queue_turn(&a, &c, &room, "a", "").unwrap();
             brief(&a, &c, &turn).unwrap().unwrap();
             let session = Uuid::new_v4().to_string();
             event(
@@ -429,32 +358,29 @@ async fn a_member_starting_over_hears_the_room_from_the_start() {
         for line in [
             format!("用户：{question}"),
             "a：Blue, like the sky.".into(),
-            "b：Green feels calmer.".into(),
             "a：Green works too.".into(),
         ] {
             assert_eq!(prompt.matches(&line).count(), 1, "{line}\n{prompt}");
         }
-        assert!(!prompt.contains("群聊消息"), "{prompt}");
+        assert!(!prompt.contains("协作消息"), "{prompt}");
         assert!(prompt.contains(bot_workbench::HANDOFF_HEADER), "{prompt}");
     }
 }
 proptest::proptest! {
     #![proptest_config(proptest::prelude::ProptestConfig::with_cases(32))]
-    /// Whoever speaks and however their runs end, a member starting over hears every line said
-    /// before its turn exactly once and in order: in the room's earlier lines or in its brief.
+    /// A commander starting over hears each user message and each public
+    /// reply once across its brief and the history, even after a failed run.
     #[test]
     fn a_member_starting_over_hears_each_earlier_line_once(
-        said in proptest::collection::vec((0usize..4, proptest::bool::ANY), 1..10),
-        listener in 0usize..3,
+        said in proptest::collection::vec((proptest::bool::ANY, proptest::bool::ANY), 1..10),
     ) {
-        let members = ["a", "b", "c"];
         block_on_current_thread(async {
             let (a, _dir, room) = room_fixture().await;
             let mut c = a.db();
             let mut lines = Vec::new();
-            for (n, (speaker, finished)) in said.into_iter().enumerate() {
+            for (n, (user, finished)) in said.into_iter().enumerate() {
                 let text = format!("line-{n}-end");
-                if speaker == 3 {
+                if user {
                     let message =
                         bot_workbench::enqueue(&a, &mut c, &room, &text, &text, &text, "user")
                             .unwrap();
@@ -464,11 +390,7 @@ proptest::proptest! {
                     lines.push(format!("用户：{text}"));
                     continue;
                 }
-                let member = members[speaker];
-                let turn = task_for(
-                    &c,
-                    &bot_workbench::room_turn(&a, &c, member, &room, 0).unwrap(),
-                );
+                let turn = queue_turn(&a, &c, &room, "a", "").unwrap();
                 brief(&a, &c, &turn).unwrap().unwrap();
                 event(
                     &c,
@@ -480,12 +402,9 @@ proptest::proptest! {
                 let status = if finished { "completed" } else { "failed" };
                 c.execute("UPDATE tasks SET status=?2 WHERE id=?1", params![turn, status])
                     .unwrap();
-                lines.push(format!("{member}：{text}"));
+                lines.push(format!("a：{text}"));
             }
-            let turn = task_for(
-                &c,
-                &bot_workbench::room_turn(&a, &c, members[listener], &room, 0).unwrap(),
-            );
+            let turn = queue_turn(&a, &c, &room, "a", "").unwrap();
             let told = brief(&a, &c, &turn).unwrap().unwrap();
             let heard = earlier(&a, &c, &turn, &bot_workbench::RunPlan::default()).unwrap();
             for line in &lines {
@@ -504,27 +423,36 @@ proptest::proptest! {
     }
 }
 #[tokio::test]
-async fn retry_wakes_the_member_whose_group_reply_failed_once() {
+async fn retry_wakes_the_commander_once_and_never_dispatches_an_unapproved_worker() {
     let (a, _dir, room) = room_fixture().await;
-    let failed = {
-        let c = a.db.lock().unwrap();
-        let failed = task_for(
-            &c,
-            &bot_workbench::room_turn(&a, &c, "b", &room, 0).unwrap(),
-        );
-        c.execute("UPDATE tasks SET status='failed' WHERE id=?1", [&failed])
-            .unwrap();
-        failed
+    hold_lanes(&a);
+    let (failed, worker) = {
+        let c = a.db();
+        let failed = queue_turn(&a, &c, &room, "a", "").unwrap();
+        let worker = queue_turn(&a, &c, &room, "b", "").unwrap();
+        c.execute(
+            "UPDATE tasks SET status='failed' WHERE id IN (?1,?2)",
+            params![failed, worker],
+        )
+        .unwrap();
+        (failed, worker)
     };
+    assert_eq!(
+        retry(State(a.clone()), Path((room.clone(), worker)))
+            .await
+            .unwrap_err()
+            .0,
+        StatusCode::CONFLICT
+    );
     let again = || retry(State(a.clone()), Path((room.clone(), failed.clone())));
     let Json(woken) = again().await.unwrap();
-    assert_eq!(woken["bot_id"], "b");
+    assert_eq!(woken["bot_id"], "a");
     let turns: i64 = a
         .db
         .lock()
         .unwrap()
         .query_row(
-            "SELECT count(*) FROM room_runs r JOIN tasks t ON t.id=r.task_id WHERE r.room_id=?1 AND t.bot_id='b'",
+            "SELECT count(*) FROM room_runs r JOIN tasks t ON t.id=r.task_id WHERE r.room_id=?1 AND t.bot_id='a'",
             [&room],
             |r| r.get(0),
         )
@@ -540,56 +468,19 @@ async fn retry_wakes_the_member_whose_group_reply_failed_once() {
     );
     a.shutting_down
         .store(false, std::sync::atomic::Ordering::SeqCst);
-    // A delegation report from a room member turn stays attached to room_runs (never leaking a hidden DM tab).
-    let (room_parent, delegate_task) = {
-        let mut c = a.db.lock().unwrap();
-        let parent = task_for(
-            &c,
-            &bot_workbench::room_turn(&a, &c, "a", &room, 0).unwrap(),
-        );
-        c.execute("UPDATE tasks SET status='running' WHERE id=?1", [&parent])
-            .unwrap();
-        c.execute(
-            "INSERT INTO task_access(task_id,access,connectors,computer_use) VALUES(?1,'workspace',NULL,0)",
-            [&parent],
-        )
-        .unwrap();
-        c.execute(
-            "INSERT OR IGNORE INTO bot_metadata(bot_id) VALUES('a'),('c')",
-            [],
-        )
-        .unwrap();
-        let _ = crate::fleet::ask(&a, &mut c, "a", &parent, "c", "帮我查一下").unwrap();
-        let child: String = c
-            .query_row(
-                "SELECT task_id FROM delegations WHERE parent_task=?1",
-                [&parent],
-                |r| r.get(0),
-            )
-            .unwrap();
-        event(
-            &c,
-            &child,
-            "output",
-            json!({"type":"item.completed","item":{"type":"agent_message","text":"查好了"}}),
-        )
-        .unwrap();
-        (parent, child)
-    };
-    let returned = crate::fleet::back(&a, &a.db(), &delegate_task, "completed", "codex").unwrap();
-    assert_eq!(returned.as_deref(), Some("a"));
-    let c = a.db();
-    let report_room: Option<String> = c
-        .query_row(
-            "SELECT r.room_id FROM delegations d JOIN room_runs r ON r.task_id=d.task_id
-             WHERE d.parent_task=?1 AND d.from_bot IS NULL",
-            [&room_parent],
-            |r| r.get(0),
-        )
-        .optional()
-        .unwrap();
-    assert_eq!(report_room.as_deref(), Some(room.as_str()));
+    let mut c = a.db();
+    let pending = active(&c, &room).unwrap();
+    assert_eq!(pending.len(), 1);
+    c.execute(
+        "UPDATE tasks SET status='running' WHERE id=?1",
+        [&pending[0]],
+    )
+    .unwrap();
+    let denied = crate::fleet::ask(&a, &mut c, "a", &pending[0], "c", "Check this").unwrap_err();
+    assert!(denied.contains("confirmed plan"), "{denied}");
+    assert_eq!(active(&c, &room).unwrap(), pending);
 }
+
 #[tokio::test]
 async fn a_member_starting_over_after_a_failed_reply_keeps_its_receipts() {
     let (a, _dir, room) = room_fixture().await;
@@ -638,8 +529,7 @@ async fn a_member_starting_over_after_a_failed_reply_keeps_its_receipts() {
 /// Exhaustive over how a run ends in what it said (a reply; an error result; Claude's failure
 /// notice alone in a stopped run, with its error result, and with both before a backup engine's
 /// reply; and the Gemini runner's last reply, repeated as the error result at its iteration cap)
-/// and over who hears it: another member's brief and the member's own history. An error reads as
-/// one, once.
+/// when replaying the commander's history. An error reads as one, once.
 #[tokio::test]
 async fn room_lines_label_an_error_as_one() {
     let notice = json!({"type":"assistant","error":"rate_limit","message":{"content":[{"type":"text","text":"error-text"}]}});
@@ -659,19 +549,19 @@ async fn room_lines_label_an_error_as_one() {
     // repeat still merges.
     let long = "r".repeat(LINE_CHARS);
     let cut = |line: String| line.chars().take(LINE_CHARS).collect::<String>();
-    let (long_failed, long_said) = (cut(format!("b（出错）：{long}")), cut(format!("b：{long}")));
+    let (long_failed, long_said) = (cut(format!("a（出错）：{long}")), cut(format!("a：{long}")));
     let shapes = [
-        (reply.to_vec(), "completed", vec!["b：reply-text"]),
-        (vec![error.clone()], "failed", vec!["b（出错）：error-text"]),
+        (reply.to_vec(), "completed", vec!["a：reply-text"]),
+        (vec![error.clone()], "failed", vec!["a（出错）：error-text"]),
         (
             vec![notice.clone()],
             "stopped",
-            vec!["b（出错）：error-text"],
+            vec!["a（出错）：error-text"],
         ),
         (
             vec![notice.clone(), error.clone()],
             "failed",
-            vec!["b（出错）：error-text"],
+            vec!["a（出错）：error-text"],
         ),
         // A failed notice repeated by a result that did not fail keeps its label.
         (
@@ -680,170 +570,58 @@ async fn room_lines_label_an_error_as_one() {
                 json!({"type":"result","is_error":false,"result":"error-text"}),
             ],
             "completed",
-            vec!["b（出错）：error-text"],
+            vec!["a（出错）：error-text"],
         ),
         (
             [vec![notice, error], reply.to_vec()].concat(),
             "completed",
-            vec!["b（出错）：error-text", "b：reply-text"],
+            vec!["a（出错）：error-text", "a：reply-text"],
         ),
         (
             capped("reply-text"),
             "failed",
-            vec!["b（出错）：reply-text"],
+            vec!["a（出错）：reply-text"],
         ),
         (capped(&long), "failed", vec![long_failed.as_str()]),
     ];
     for (events, status, said) in shapes {
-        for own in [false, true] {
-            let case = format!("{events:?} {status} own={own}");
-            let (a, _dir, room) = room_fixture().await;
-            let c = a.db();
-            let starts = |member: &str| {
-                let turn = task_for(
-                    &c,
-                    &bot_workbench::room_turn(&a, &c, member, &room, 0).unwrap(),
-                );
-                let told = brief(&a, &c, &turn).unwrap().unwrap();
-                (turn, told)
-            };
-            let (run, _) = starts("b");
-            for data in &events {
-                event(&c, &run, "output", data.clone()).unwrap();
-            }
-            c.execute(
-                "UPDATE tasks SET status=?2 WHERE id=?1",
-                params![run, status],
-            )
-            .unwrap();
-            let heard = if own {
-                let (next, _) = starts("b");
-                earlier(&a, &c, &next, &bot_workbench::RunPlan::default()).unwrap()
-            } else {
-                starts("a").1
-            };
-            // Each of these lines appears once if the shape lists it, and otherwise never.
-            for line in [
-                "b：reply-text",
-                "b（出错）：reply-text",
-                "b：error-text",
-                "b（出错）：error-text",
-                long_said.as_str(),
-                long_failed.as_str(),
-            ] {
-                assert_eq!(
-                    heard.matches(line).count(),
-                    usize::from(said.contains(&line)),
-                    "{case} {line}\n{heard}"
-                );
-            }
+        let case = format!("{events:?} {status}");
+        let (a, _dir, room) = room_fixture().await;
+        let c = a.db();
+        let starts = || {
+            let turn = queue_turn(&a, &c, &room, "a", "").unwrap();
+            brief(&a, &c, &turn).unwrap().unwrap();
+            turn
+        };
+        let run = starts();
+        for data in &events {
+            event(&c, &run, "output", data.clone()).unwrap();
+        }
+        c.execute(
+            "UPDATE tasks SET status=?2 WHERE id=?1",
+            params![run, status],
+        )
+        .unwrap();
+        let next = starts();
+        let heard = earlier(&a, &c, &next, &bot_workbench::RunPlan::default()).unwrap();
+        // Each of these lines appears once if the shape lists it, and otherwise never.
+        for line in [
+            "a：reply-text",
+            "a（出错）：reply-text",
+            "a：error-text",
+            "a（出错）：error-text",
+            long_said.as_str(),
+            long_failed.as_str(),
+        ] {
+            assert_eq!(
+                heard.matches(line).count(),
+                usize::from(said.contains(&line)),
+                "{case} {line}\n{heard}"
+            );
         }
     }
 }
-#[tokio::test]
-async fn a_message_without_a_name_goes_to_everyone() {
-    let (a, _dir, room) = room_fixture().await;
-    let everyone = (vec!["a".into(), "b".into(), "c".into()], true);
-    assert_eq!(route(&a, &room, "你好", None), everyone);
-    assert_eq!(route(&a, &room, "@所有人 @b", None), everyone);
-    assert_eq!(route(&a, &room, "@b 看看", None), (vec!["b".into()], false));
-}
-#[tokio::test]
-async fn a_round_goes_one_at_a_time_and_a_member_may_pass_or_just_react() {
-    let (a, _dir, room) = room_fixture().await;
-    let mut c = a.db.lock().unwrap();
-    let said = bot_workbench::enqueue(&a, &mut c, &room, "hi", "你好", "你好", "user").unwrap();
-    let said = task_for(&c, &said);
-    c.execute("UPDATE tasks SET status='completed' WHERE id=?1", [&said])
-        .unwrap();
-    let order = ["b".to_owned(), "a".to_owned(), "c".to_owned()];
-    assert_eq!(
-        turn(&a, &mut c, &room, &order, 0, false).as_deref(),
-        Some("b")
-    );
-    let (task, queue): (String, String) = c
-        .query_row(
-            "SELECT task_id,queue FROM room_runs WHERE room_id=?1",
-            [&room],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .unwrap();
-    assert_eq!(queue, "a,c", "the others wait their turn");
-    assert_eq!(active(&c, &room).unwrap().len(), 1);
-    let turn_of = |c: &Connection, member: &str| -> String {
-        c.query_row(
-            "SELECT r.task_id FROM room_runs r JOIN tasks t ON t.id=r.task_id WHERE t.bot_id=?1",
-            [member],
-            |r| r.get(0),
-        )
-        .unwrap()
-    };
-    // b's brief has the user's message; it only agrees, so that goes on the message.
-    assert!(brief(&a, &c, &task)
-        .unwrap()
-        .unwrap()
-        .contains("用户：你好"));
-    c.execute("UPDATE tasks SET status='completed' WHERE id=?1", [&task])
-        .unwrap();
-    event(
-        &c,
-        &task,
-        "output",
-        json!({"type":"item.completed","item":{"type":"agent_message","text":"👍"}}),
-    )
-    .unwrap();
-    assert!(react(&c, &task, "codex"));
-    let entry: i64 = c
-        .query_row(
-            "SELECT id FROM bot_chat_entries WHERE task_id=?1",
-            [&said],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(
-        reactions::for_bot(&c, &room, None).unwrap(),
-        json!([{"entry":entry,"who":"b","emoji":"👍"}])
-    );
-    let left: i64 = c
-        .query_row(
-            "SELECT count(*) FROM bot_chat_entries WHERE task_id=?1",
-            [&task],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(left, 0);
-    // Then a, who hears everything b said; it has nothing to add and says nothing.
-    let next = handoffs(&c, &task).unwrap();
-    assert_eq!(
-        next,
-        (room.clone(), vec!["a".to_owned(), "c".to_owned()], 0)
-    );
-    assert_eq!(
-        turn(&a, &mut c, &room, &next.1, 0, false).as_deref(),
-        Some("a")
-    );
-    let second = turn_of(&c, "a");
-    brief(&a, &c, &second).unwrap().unwrap();
-    c.execute("UPDATE tasks SET status='completed' WHERE id=?1", [&second])
-        .unwrap();
-    event(
-        &c,
-        &second,
-        "output",
-        json!({"type":"item.completed","item":{"type":"agent_message","text":routines::SILENT}}),
-    )
-    .unwrap();
-    assert!(routines::settle(&c, &second, "codex"));
-    assert!(!react(&c, &second, "codex"));
-    assert_eq!(
-        handoffs(&c, &second),
-        Some((room.clone(), vec!["c".to_owned()], 0))
-    );
-    // A new message from the user ends the old round.
-    c.execute("UPDATE room_runs SET queue='' WHERE room_id=?1", [&room])
-        .unwrap();
-    assert_eq!(handoffs(&c, &second), None);
-}
+
 #[tokio::test]
 async fn a_group_cannot_become_the_main_bot_or_take_an_engine() {
     let (a, _dir, room) = room_fixture().await;
@@ -912,111 +690,15 @@ async fn a_members_group_reply_shows_in_the_rooms_conversation() {
     assert_eq!(shown["bot"]["unread_tab"], "");
 }
 
-#[tokio::test]
-async fn a_room_invitation_requires_the_owners_exact_single_approval() {
-    let (a, dir, room) = room_fixture().await;
-    let task_id = {
-        let c = a.db();
-        for id in ["d", "e", "f", "g"] {
-            c.execute(
-                "INSERT INTO bots(id,name,provider,project) VALUES(?1,?1,'codex',?2)",
-                params![id, dir.path().to_str().unwrap()],
-            )
-            .unwrap();
-            c.execute("INSERT INTO bot_metadata(bot_id) VALUES(?1)", [id])
-                .unwrap();
-        }
-        let turn = bot_workbench::room_turn(&a, &c, "a", &room, 0).unwrap();
-        let task_id = task_for(&c, &turn);
-        c.execute("UPDATE tasks SET status='running' WHERE id=?1", [&task_id])
-            .unwrap();
-        approvals::set_mode(&c, "a", "never").unwrap();
-        task_id
-    };
-    let request = |name| request_invite(&a, "a", &task_id, name);
-    assert!(request("b").unwrap_err().1.contains("已经在群里"));
-    assert!(request("room").is_err());
-    assert!(request_invite(&a, "b", &task_id, "d").is_err());
-
-    let Json(draft) = request("d").unwrap();
-    let Json(same_draft) = request("d").unwrap();
-    assert_eq!(draft["status"], "pending_approval");
-    assert_eq!(draft["action_id"], same_draft["action_id"]);
-    assert_eq!(members(&a.db(), &room).unwrap().len(), 3);
-    let mut cards = approvals::in_thread(&a, &a.db(), &room, "").unwrap();
-    let card = cards.remove(0);
-    assert_eq!(card["id"], draft["action_id"]);
-    assert_eq!(card["request"]["body"]["受邀 Bot"], "d");
-    assert!(card["request"]["body"]["邀请范围"]
-        .as_str()
-        .unwrap()
-        .contains("历史消息"));
-    assert_ne!(card["standing"], true);
-    let decision = |hash: Value| serde_json::from_value(json!({"payload_hash":hash})).unwrap();
-    let path = || Path(card["id"].as_str().unwrap().to_owned());
-    let state = || State(a.clone());
-    assert!(
-        approvals::approve(state(), path(), Json(decision(json!("different"))))
-            .await
-            .is_err()
-    );
-    assert_eq!(members(&a.db(), &room).unwrap().len(), 3);
-    let permanent =
-        serde_json::from_value(json!({"payload_hash":card["payload_hash"],"always":true})).unwrap();
-    assert!(
-        approvals::approve_route(state(), path(), HeaderMap::new(), Json(permanent))
-            .await
-            .is_err()
-    );
-
-    for _ in 0..2 {
-        let Json(done) = approvals::approve(
-            state(),
-            path(),
-            Json(decision(card["payload_hash"].clone())),
+// Keep real providers out of tests that exercise scheduler admission.
+fn hold_lanes(a: &App) {
+    a.db()
+        .execute(
+            "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key)
+         SELECT 'hold-'||id,id,'','running','hold-'||id FROM bots WHERE provider='codex'",
+            [],
         )
-        .await
         .unwrap();
-        assert_eq!(done["status"], "executed");
-    }
-    assert_eq!(
-        members(&a.db(), &room).unwrap().last().unwrap(),
-        &pair("d", "d")
-    );
-    assert_eq!(members(&a.db(), &room).unwrap().len(), 4);
-
-    let Json(draft) = request("e").unwrap();
-    let card = approvals::in_thread(&a, &a.db(), &room, "")
-        .unwrap()
-        .into_iter()
-        .find(|action| action["id"] == draft["action_id"])
-        .unwrap();
-    a.db()
-        .execute("UPDATE bot_metadata SET hidden=1 WHERE bot_id='e'", [])
-        .unwrap();
-    let Json(done) = approvals::approve(
-        state(),
-        Path(card["id"].as_str().unwrap().into()),
-        Json(decision(card["payload_hash"].clone())),
-    )
-    .await
-    .unwrap();
-    assert_eq!(done["status"], "failed");
-    assert_eq!(members(&a.db(), &room).unwrap().len(), 4);
-
-    a.db()
-        .execute("UPDATE bot_metadata SET hidden=0 WHERE bot_id='e'", [])
-        .unwrap();
-    let _ = set_members(
-        State(a.clone()),
-        Path(room.clone()),
-        Json(Seats {
-            members: ["a", "b", "c", "d", "e", "f"].map(str::to_owned).to_vec(),
-        }),
-    )
-    .await
-    .unwrap();
-    assert!(request("g").unwrap_err().1.contains("2 到 6"));
 }
 
 fn to_room(fields: Value) -> Json<bot_workbench::BotMessage> {
@@ -1058,12 +740,11 @@ fn finishes(a: &App, member: &str, turn: &str) {
     });
 }
 #[tokio::test]
-async fn a_queued_group_message_waits_for_the_whole_round_and_can_be_withdrawn() {
+async fn a_queued_message_waits_for_all_workers_then_wakes_only_the_commander() {
     let (a, _dir, room) = room_fixture().await;
-    let first = speaks(&a, &room, "a");
-    a.db()
-        .execute("UPDATE room_runs SET queue='b' WHERE task_id=?1", [&first])
-        .unwrap();
+    hold_lanes(&a);
+    let first = speaks(&a, &room, "b");
+    let second = speaks(&a, &room, "c");
     let queue = |id: &str, text: &str| {
         bot_workbench::send(
             State(a.clone()),
@@ -1089,18 +770,6 @@ async fn a_queued_group_message_waits_for_the_whole_round_and_can_be_withdrawn()
     .await
     .unwrap();
     let status = |id: &str| task(&a.db(), id).unwrap()["status"].clone();
-    let turns = || -> Vec<(String, String, String)> {
-        a.db()
-            .prepare(
-                "SELECT t.bot_id,t.status,r.queue FROM room_runs r JOIN tasks t ON t.id=r.task_id
-                 WHERE r.room_id=?1 ORDER BY t.rowid",
-            )
-            .unwrap()
-            .query_map([&room], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap()
-    };
     // It waits in the list, out of the conversation, and cuts nobody short.
     let shown = page(&a, &room).await;
     assert_eq!(
@@ -1109,48 +778,27 @@ async fn a_queued_group_message_waits_for_the_whole_round_and_can_be_withdrawn()
     );
     assert!(!shown["entries"].to_string().contains("等大家说完再问"));
     assert_eq!(status(&first), "running");
-    assert_eq!(turns().len(), 1);
-    // The speaker is done, but b was waiting its turn: the round is not over.
-    finishes(&a, "a", &first);
+    assert_eq!(active(&a.db(), &room).unwrap().len(), 2);
+    finishes(&a, "b", &first);
     assert_eq!(status(&later), "queued");
-    let waiting = turns();
-    assert_eq!(waiting.len(), 2);
-    assert_eq!(
-        (waiting[1].0.as_str(), waiting[1].1.as_str()),
-        ("b", "queued")
-    );
-    let second: String = a
-        .db()
-        .query_row(
-            "SELECT r.task_id FROM room_runs r JOIN tasks t ON t.id=r.task_id WHERE t.bot_id='b'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    // Now it is: the message enters the room and starts a round of its own.
-    finishes(&a, "b", &second);
-    assert_eq!(status(&later), "running");
-    // Route it, without starting the member it wakes.
-    a.shutting_down.store(true, Ordering::SeqCst);
-    for _ in 0..100 {
-        if status(&later) == "completed" {
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
-    a.shutting_down.store(false, Ordering::SeqCst);
+    assert_eq!(status(&second), "running");
+    finishes(&a, "c", &second);
+    assert_eq!(status(&later), "completed");
     let shown = page(&a, &room).await;
     assert_eq!(shown["queued"], json!([]));
     assert!(shown["entries"].to_string().contains("等大家说完再问"));
     assert!(!shown["entries"].to_string().contains("这句不说了"));
     assert_eq!(status(&withdrawn), "stopped");
-    let woken = turns();
-    assert_eq!(woken.len(), 3, "one member at a time: {woken:?}");
-    assert_eq!(woken[2].1, "queued");
-    assert_eq!(woken[2].2.split(',').count(), 2, "the other two wait");
+    let c = a.db();
+    let waiting = active(&c, &room).unwrap();
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(task(&c, &waiting[0]).unwrap()["bot_id"], "a");
+    let prompt = brief(&a, &c, &waiting[0]).unwrap().unwrap();
+    assert!(prompt.contains("等大家说完再问"));
+    assert!(!prompt.contains("这句不说了"));
 }
 #[tokio::test]
-async fn a_supplement_reaches_the_speaker_in_the_same_hop_and_keeps_the_order() {
+async fn supplements_reach_only_the_commander_and_leave_workers_running() {
     let (a, _dir, room) = room_fixture().await;
     let supplement = |id: &str, target: &str| {
         bot_workbench::send(
@@ -1165,13 +813,13 @@ async fn a_supplement_reaches_the_speaker_in_the_same_hop_and_keeps_the_order() 
         supplement("idle", "none").await.unwrap_err().0,
         StatusCode::CONFLICT
     );
+    let worker = speaks(&a, &room, "c");
+    assert!(page(&a, &room).await["supplement_task"].is_null());
+    assert_eq!(
+        supplement("worker", &worker).await.unwrap_err().0,
+        StatusCode::CONFLICT
+    );
     let speaking = speaks(&a, &room, "a");
-    a.db()
-        .execute(
-            "UPDATE room_runs SET hops=3,queue='c' WHERE task_id=?1",
-            [&speaking],
-        )
-        .unwrap();
     // Its worker is still there, so the turn that takes over waits for it.
     let (cancel, cancelled) = watch::channel(false);
     a.stops.lock().unwrap().insert(speaking.clone(), cancel);
@@ -1189,34 +837,19 @@ async fn a_supplement_reaches_the_speaker_in_the_same_hop_and_keeps_the_order() 
         .contains("顺便看下价格"));
     let c = a.db();
     assert_eq!(task(&c, &speaking).unwrap()["status"], "stopped");
-    // Only the speaker goes on, in the hop it was in, and c still waits behind it.
-    let (again, member, hops, queue, note): (String, String, i64, String, String) = c
+    assert_eq!(task(&c, &worker).unwrap()["status"], "running");
+    let (again, member, note): (String, String, String) = c
         .query_row(
-            "SELECT t.id,t.bot_id,r.hops,r.queue,p.prompt FROM room_runs r
+            "SELECT t.id,t.bot_id,p.prompt FROM room_runs r
              JOIN tasks t ON t.id=r.task_id JOIN task_execution_prompts p ON p.task_id=t.id
              WHERE r.room_id=?1 AND t.status='queued'",
             [&room],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .unwrap();
-    assert_eq!((member.as_str(), hops, queue.as_str()), ("a", 3, "c"));
+    assert_eq!(member, "a");
     assert!(note.contains("补充"));
     assert!(brief(&a, &c, &again)
-        .unwrap()
-        .unwrap()
-        .contains("用户：顺便看下价格"));
-    // Whoever speaks next reads it in the room too.
-    c.execute("UPDATE tasks SET status='completed' WHERE id=?1", [&again])
-        .unwrap();
-    assert_eq!(
-        handoffs(&c, &again),
-        Some((room.clone(), vec!["c".to_owned()], 3))
-    );
-    let next = task_for(
-        &c,
-        &bot_workbench::room_turn(&a, &c, "c", &room, 3).unwrap(),
-    );
-    assert!(brief(&a, &c, &next)
         .unwrap()
         .unwrap()
         .contains("用户：顺便看下价格"));
@@ -1225,505 +858,129 @@ async fn a_supplement_reaches_the_speaker_in_the_same_hop_and_keeps_the_order() 
 }
 
 #[tokio::test]
-async fn room_speaking_modes_persist_and_control_routing_handoffs_and_brief() {
+async fn new_rooms_use_the_first_member_as_commander_and_reject_discussion_modes() {
     let (a, _dir, room) = room_fixture().await;
-
-    // Default room mode is "auto" and exposed on Bot JSON.
-    let bot = bot_workbench::bot(&a, &a.db(), &room).unwrap();
-    assert_eq!(bot["room_mode"], MODE_AUTO);
-
-    // Invalid mode and non-room targets are rejected.
-    assert!(set_mode(
-        State(a.clone()),
-        Path(room.clone()),
-        Json(RoomModeRequest {
-            mode: "bogus".into(),
-        }),
-    )
-    .await
-    .is_err());
-    assert!(set_mode(
-        State(a.clone()),
-        Path("a".into()),
-        Json(RoomModeRequest {
-            mode: MODE_MENTIONS_ONLY.into(),
-        }),
-    )
-    .await
-    .is_err());
-
-    // Switch to mentions_only via PATCH /api/rooms/{id}/mode.
-    let updated = set_mode(
-        State(a.clone()),
-        Path(room.clone()),
-        Json(RoomModeRequest {
-            mode: MODE_MENTIONS_ONLY.into(),
-        }),
-    )
-    .await
-    .unwrap()
-    .0;
-    assert_eq!(
-        updated,
-        json!({"id": room, "room_mode": MODE_MENTIONS_ONLY})
-    );
-    assert_eq!(
-        bot_workbench::bot(&a, &a.db(), &room).unwrap()["room_mode"],
-        MODE_MENTIONS_ONLY
-    );
-
-    // mentions_only: unmentioned -> only first member; @mentioned -> only mentioned members.
-    assert_eq!(route(&a, &room, "大家好", None), (vec!["a".into()], true));
-    assert_eq!(
-        route(&a, &room, "@b @c 看下", None),
-        (vec!["b".into(), "c".into()], true)
-    );
-
-    // mentions_only: brief explains the mode and handoffs do not spawn extra @ hops,
-    // while still draining remaining initially queued members.
-    let b_turn = {
-        let c = a.db.lock().unwrap();
-        let msg = bot_workbench::room_turn(&a, &c, "b", &room, 0).unwrap();
-        let tid = task_for(&c, &msg);
-        c.execute("UPDATE room_runs SET queue='c' WHERE task_id=?1", [&tid])
-            .unwrap();
-        assert!(brief(&a, &c, &tid).unwrap().unwrap().contains("仅 @ 发言"));
-        c.execute("UPDATE tasks SET status='completed' WHERE id=?1", [&tid])
-            .unwrap();
-        // Even though b @a, handoffs must NOT call a; it only drains c from queue.
-        event(&c, &tid, "output", json!({"text": "@a 来看看"})).unwrap();
-        assert_eq!(
-            handoffs(&c, &tid),
-            Some((room.clone(), vec!["c".to_owned()], 0))
-        );
-        // Once queue is empty, even with @a, handoffs stops.
-        c.execute("UPDATE room_runs SET queue='' WHERE task_id=?1", [&tid])
-            .unwrap();
-        assert_eq!(handoffs(&c, &tid), None);
-        tid
-    };
-    let _ = b_turn;
-
-    // Switch to round_robin.
-    let rr = set_mode(
-        State(a.clone()),
-        Path(room.clone()),
-        Json(RoomModeRequest {
-            mode: MODE_ROUND_ROBIN.into(),
-        }),
-    )
-    .await
-    .unwrap()
-    .0;
-    assert_eq!(rr["room_mode"], MODE_ROUND_ROBIN);
-
-    // round_robin: unmentioned queues all in position order; @mentioned puts mentioned first then rest.
-    assert_eq!(
-        route(&a, &room, "依次说说想法", None),
-        (vec!["a".into(), "b".into(), "c".into()], true)
-    );
-    assert_eq!(
-        route(&a, &room, "@c 先说", None),
-        (vec!["c".into(), "a".into(), "b".into()], true)
-    );
-
-    // round_robin: brief explains mode, handoffs drains queue in order without extra @ hops.
-    {
-        let c = a.db.lock().unwrap();
-        let msg = bot_workbench::room_turn(&a, &c, "a", &room, 0).unwrap();
-        let tid = task_for(&c, &msg);
-        c.execute("UPDATE room_runs SET queue='b,c' WHERE task_id=?1", [&tid])
-            .unwrap();
-        assert!(brief(&a, &c, &tid).unwrap().unwrap().contains("依次发言"));
-        c.execute("UPDATE tasks SET status='completed' WHERE id=?1", [&tid])
-            .unwrap();
-        event(&c, &tid, "output", json!({"text": "@c 跳过 b"})).unwrap();
-        assert_eq!(
-            handoffs(&c, &tid),
-            Some((room.clone(), vec!["b".to_owned(), "c".to_owned()], 0))
-        );
-    }
-
-    // End-to-end heard() in round_robin preserves exact position order (no shuffle).
-    let rr_room = room.clone();
-    let msg_task = {
-        let mut c = a.db.lock().unwrap();
-        let m =
-            bot_workbench::enqueue(&a, &mut c, &rr_room, "rr-1", "讨论", "讨论", "user").unwrap();
-        let tid = task_for(&c, &m);
-        c.execute("UPDATE tasks SET status='running' WHERE id=?1", [&tid])
-            .unwrap();
-        tid
-    };
-    // Keep workers idle while verifying what heard() enqueued.
-    a.shutting_down.store(true, Ordering::SeqCst);
-    heard(
-        a.clone(),
-        rr_room.clone(),
-        msg_task.clone(),
-        "讨论".into(),
-        None,
-    );
-    for _ in 0..100 {
-        if task(&a.db(), &msg_task).unwrap()["status"] == "completed" {
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
-    a.shutting_down.store(false, Ordering::SeqCst);
-    let (first_bot, rest_queue): (String, String) = a
-        .db()
-        .query_row(
-            "SELECT t.bot_id, r.queue FROM room_runs r JOIN tasks t ON t.id=r.task_id
-             WHERE r.room_id=?1 ORDER BY t.rowid DESC LIMIT 1",
-            [&rr_room],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .unwrap();
-    assert_eq!(first_bot, "a");
-    assert_eq!(rest_queue, "b,c");
-
-    // A second room on the same workbench can have its own initial mode.
-    let req: NewRoom = serde_json::from_value(json!({
-        "name": "有序群",
-        "members": ["a", "b"],
-        "mode": MODE_ROUND_ROBIN,
-    }))
-    .unwrap();
-    let created = create(State(a.clone()), Json(req)).await.unwrap().0;
-    assert_eq!(created["room_mode"], MODE_ROUND_ROBIN);
-    let listed = bot_workbench::all(&a, &a.db()).unwrap();
-    let room_entry = listed
-        .iter()
-        .find(|item| item["id"] == created["id"])
-        .unwrap();
-    assert_eq!(room_entry["room_mode"], MODE_ROUND_ROBIN);
-}
-
-#[tokio::test]
-async fn room_summarize_targets_chosen_member_with_max_hops_and_validates_inputs() {
-    let (a, _dir, room) = room_fixture().await;
-    // Prevent background workers from actually spawning a CLI process during test.
-    a.shutting_down.store(false, Ordering::SeqCst);
-
-    // Reject invalid target, non-room, and non-member bot_id.
-    assert!(summarize(
-        State(a.clone()),
-        Path(room.clone()),
-        Json(SummarizeRequest {
-            target: Some("invalid".into()),
-            bot_id: None,
-        }),
-    )
-    .await
-    .is_err());
-    assert!(summarize(
-        State(a.clone()),
-        Path("a".into()),
-        Json(SummarizeRequest {
-            target: None,
-            bot_id: None,
-        }),
-    )
-    .await
-    .is_err());
-    assert!(summarize(
-        State(a.clone()),
-        Path(room.clone()),
-        Json(SummarizeRequest {
-            target: Some("chat".into()),
-            bot_id: Some("not-a-member".into()),
-        }),
-    )
-    .await
-    .is_err());
-
-    // Default target ("chat") from empty JSON picks first member ("a") and sets hops = MAX_HOPS.
-    let default_req: SummarizeRequest = serde_json::from_value(json!({})).unwrap();
-    let res = summarize(State(a.clone()), Path(room.clone()), Json(default_req))
-        .await
-        .unwrap()
-        .0;
-    assert_eq!(
-        res,
-        json!({"started": true, "bot_id": "a", "target": "chat"})
-    );
-
-    {
-        let c = a.db.lock().unwrap();
-        let (tid, bot_id, hops, queue, prompt): (String, String, i64, String, String) = c
-            .query_row(
-                "SELECT t.id,t.bot_id,r.hops,r.queue,p.prompt FROM room_runs r
-                 JOIN tasks t ON t.id=r.task_id JOIN task_execution_prompts p ON p.task_id=t.id
-                 WHERE r.room_id=?1 ORDER BY t.rowid DESC LIMIT 1",
-                [&room],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-            )
-            .unwrap();
-        assert_eq!(bot_id, "a");
-        assert_eq!(hops, MAX_HOPS);
-        assert!(queue.is_empty());
-        assert!(prompt.contains("核心结论"));
-        // Even if the summary reply mentions @b, hops = MAX_HOPS stops any follow-up chain.
-        c.execute("UPDATE tasks SET status='completed' WHERE id=?1", [&tid])
-            .unwrap();
-        event(
-            &c,
-            &tid,
-            "output",
-            json!({"text": "总结完毕，请 @b 关注待办"}),
-        )
-        .unwrap();
-        assert_eq!(handoffs(&c, &tid), None);
-    }
-
-    // Explicit bot_id + "shared_memory" and "space" targets carry the right prompts.
-    let full_access = if cfg!(windows) {
-        bot_config::WINDOWS_CONFIRMED_FULL
-    } else {
-        "full"
-    };
-    a.db.lock()
-        .unwrap()
-        .execute(
-            "INSERT OR REPLACE INTO bot_metadata(bot_id,access) VALUES('b',?1)",
-            [full_access],
-        )
-        .unwrap();
-    wait_workers(&a).await;
-    a.db.lock()
-        .unwrap()
-        .execute("UPDATE tasks SET status='completed'", [])
-        .unwrap();
-
-    for target in ["shared_memory", "space"] {
-        let res = summarize(
+    assert_eq!(mode(&a.db(), &room).unwrap(), MODE_COMMANDER);
+    assert_eq!(coordination::lead(&a.db(), &room).unwrap(), "a");
+    let make = |mode: &str| {
+        create(
             State(a.clone()),
-            Path(room.clone()),
-            Json(SummarizeRequest {
-                target: Some(target.into()),
-                bot_id: Some("b".into()),
+            Json(NewRoom {
+                name: String::new(),
+                members: vec!["c".into(), "b".into()],
+                mode: Some(mode.to_owned()),
             }),
         )
-        .await
-        .unwrap()
-        .0;
-        assert_eq!(
-            res,
-            json!({"started": true, "bot_id": "b", "target": target})
-        );
-        let prompt: String =
-            a.db.lock()
-                .unwrap()
-                .query_row(
-                    "SELECT p.prompt FROM room_runs r
-                 JOIN tasks t ON t.id=r.task_id JOIN task_execution_prompts p ON p.task_id=t.id
-                 WHERE r.room_id=?1 ORDER BY t.rowid DESC LIMIT 1",
-                    [&room],
-                    |r| r.get(0),
-                )
-                .unwrap();
-        if target == "shared_memory" {
-            assert!(
-                prompt.contains("memory_share"),
-                "expected memory_share in {prompt}"
-            );
-        } else {
-            assert!(
-                prompt.contains("space_write")
-                    && prompt.contains("群聊纪要/<文件名>.md")
-                    && prompt.contains("<genmubot-space:mine/群聊纪要/")
-                    && !prompt.contains("`mine/群聊纪要/`"),
-                "unexpected space prompt: {prompt}"
-            );
-        }
-        wait_workers(&a).await;
-        a.db.lock()
-            .unwrap()
-            .execute("UPDATE tasks SET status='completed'", [])
-            .unwrap();
+    };
+    for previous in ["auto", "round_robin", "mentions_only", "unknown"] {
+        assert_eq!(make(previous).await.unwrap_err().0, StatusCode::BAD_REQUEST);
     }
-    wait_workers(&a).await;
+    let created = make(MODE_COMMANDER).await.unwrap().0;
+    assert_eq!(created["room_mode"], MODE_COMMANDER);
+    assert_eq!(created["coordination"]["commander"], "c");
+    assert_eq!(created["coordination"]["phase"], "idle");
 }
 
 #[tokio::test]
-async fn auto_mode_routes_domain_specific_messages_to_matching_specialists_and_falls_back_on_open_prompts(
-) {
-    let c = Connection::open_in_memory().unwrap();
-    init_db(&c).unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let specs = [
-        (
-            "fe",
-            "前端工匠",
-            "负责 React 组件、CSS 布局、前端页面样式与交互。",
-        ),
-        (
-            "be",
-            "BackendArch",
-            "Responsible for Rust services, SQLite queries, API latency, and migrations.",
-        ),
-        (
-            "sec",
-            "安全卫士",
-            "负责安全审计、SSRF 与注入漏洞排查、OAuth 鉴权权限。",
-        ),
-        (
-            "legal",
-            "法务顾问",
-            "负责 NDA 保密协议、合同条款审查、隐私合规与开源许可证。",
-        ),
-        (
-            "docs",
-            "TechWriter",
-            "Writes README documentation, changelogs, release notes, and translations.",
-        ),
-    ];
-    for (idx, (id, name, soul)) in specs.into_iter().enumerate() {
-        let ws = dir.path().join(id);
-        std::fs::create_dir_all(&ws).unwrap();
-        std::fs::write(ws.join("AGENTS.md"), format!("# Role\n{soul}\n")).unwrap();
-        c.execute(
-            "INSERT INTO bots(id,name,provider,project) VALUES(?1,?2,'codex',?3)",
-            params![id, name, ws.to_str().unwrap()],
+async fn legacy_room_keeps_history_until_owner_picks_a_commander() {
+    let (a, _dir, room) = room_fixture().await;
+    hold_lanes(&a);
+    let send = |id: &str, text: &str, queue: bool| {
+        bot_workbench::send(
+            State(a.clone()),
+            Path(room.clone()),
+            to_room(json!({"content":text,"request_id":id,"queue":queue})),
         )
-        .unwrap();
-        if idx % 2 == 0 {
-            c.execute(
-                "INSERT INTO managed_bot_workspaces(bot_id,project) VALUES(?1,?2)",
-                params![id, ws.to_str().unwrap()],
-            )
+    };
+    let ongoing = speaks(&a, &room, "a");
+    let queued = send("pending", "old unsent prompt", true).await.unwrap().0;
+    let waiting = queued["task"]["id"].as_str().unwrap();
+    {
+        // A pre-coordination room with no settings row, a history and a pending prompt.
+        let mut c = a.db();
+        c.execute("DELETE FROM room_coordination WHERE room_id=?1", [&room])
             .unwrap();
-        }
-        c.execute("INSERT INTO bot_metadata(bot_id) VALUES(?1)", [id])
+        c.execute("DELETE FROM room_settings WHERE room_id=?1", [&room])
             .unwrap();
-    }
-    let a = app(c);
-    let room = create(
-        State(a.clone()),
-        Json(NewRoom {
-            name: "Flagship Team".into(),
-            members: specs.iter().map(|(id, _, _)| (*id).to_owned()).collect(),
-            mode: Some(MODE_AUTO.into()),
-        }),
-    )
-    .await
-    .unwrap()["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let all_five = (
-        vec![
-            "fe".to_owned(),
-            "be".to_owned(),
-            "sec".to_owned(),
-            "legal".to_owned(),
-            "docs".to_owned(),
-        ],
-        true,
-    );
-
-    // 1. Single specialist match via AGENTS.md role keywords (Chinese and English).
-    assert_eq!(
-        route(&a, &room, "帮我审查一下这份 NDA 合同的隐私合规条款", None),
-        (vec!["legal".to_owned()], true)
-    );
-    assert_eq!(
-        route(
-            &a,
-            &room,
-            "Please optimize this slow SQLite query migration",
-            None
-        ),
-        (vec!["be".to_owned()], true)
-    );
-    assert_eq!(
-        route(&a, &room, "这个 React 页面的 CSS 布局在窄屏下错位了", None),
-        (vec!["fe".to_owned()], true)
-    );
-    assert_eq!(
-        route(
-            &a,
-            &room,
-            "Draft the README and changelog release notes",
-            None
-        ),
-        (vec!["docs".to_owned()], true)
-    );
-
-    // 2. Un-@'d plain name call routes directly to the named specialist.
-    assert_eq!(
-        route(&a, &room, "安全卫士 帮我看一眼这段逻辑", None),
-        (vec!["sec".to_owned()], true)
-    );
-
-    // 3. Dual specialist query wakes only the 2 relevant bots instead of all 5.
-    let (dual, dual_round) = route(
-        &a,
-        &room,
-        "Check the React CSS layout and the SQLite database query latency",
-        None,
-    );
-    assert!(dual_round);
-    assert_eq!(dual.len(), 2, "expected 2 specialists, got {dual:?}");
-    assert!(dual.contains(&"fe".to_owned()) && dual.contains(&"be".to_owned()));
-
-    // 4. Open-ended broadcast prompts and generic greetings still wake everyone.
-    for open_prompt in [
-        "大家怎么看下个季度的方向？",
-        "各位对这次改版有什么建议",
-        "What do you think everyone?",
-        "你好",
-    ] {
-        assert_eq!(
-            route(&a, &room, open_prompt, None),
-            all_five,
-            "open prompt should wake all members: {open_prompt}"
-        );
-    }
-
-    // 5. End-to-end heard() dispatches only the matched specialist with an empty waiting queue.
-    let msg_task = {
-        let mut c = a.db.lock().unwrap();
-        let m = bot_workbench::enqueue(
+        let message = bot_workbench::enqueue(
             &a,
             &mut c,
             &room,
-            "auto-smart-1",
-            "排查一下 SSRF 鉴权漏洞",
-            "排查一下 SSRF 鉴权漏洞",
+            "past",
+            "old question",
+            "old question",
             "user",
         )
         .unwrap();
-        let tid = task_for(&c, &m);
-        c.execute("UPDATE tasks SET status='running' WHERE id=?1", [&tid])
+        let past = task_for(&c, &message);
+        c.execute("UPDATE tasks SET status='completed' WHERE id=?1", [&past])
             .unwrap();
-        tid
-    };
-    a.shutting_down.store(true, Ordering::SeqCst);
-    heard(
-        a.clone(),
-        room.clone(),
-        msg_task.clone(),
-        "排查一下 SSRF 鉴权漏洞".into(),
-        None,
-    );
-    for _ in 0..100 {
-        if task(&a.db(), &msg_task).unwrap()["status"] == "completed" {
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
-    a.shutting_down.store(false, Ordering::SeqCst);
-    let (woken_bot, waiting_queue): (String, String) = a
-        .db()
-        .query_row(
-            "SELECT t.bot_id, r.queue FROM room_runs r JOIN tasks t ON t.id=r.task_id
-             WHERE r.room_id=?1 ORDER BY t.rowid DESC LIMIT 1",
-            [&room],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+        event(
+            &c,
+            &ongoing,
+            "output",
+            json!({"type":"item.completed","item":{"type":"agent_message","text":"old reply"}}),
         )
         .unwrap();
-    assert_eq!(woken_bot, "sec");
-    assert!(waiting_queue.is_empty());
+    }
+    let before = page(&a, &room).await;
+    assert!(before["entries"].to_string().contains("old question"));
+    assert!(before["entries"].to_string().contains("old reply"));
+    for queue in [false, true] {
+        assert_eq!(
+            send("blocked", "do not dispatch", queue)
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::CONFLICT
+        );
+    }
+    let select = |body: Value| {
+        set_members(
+            State(a.clone()),
+            Path(room.clone()),
+            Json(serde_json::from_value(body).unwrap()),
+        )
+    };
+    let choice = json!({"members":["b","a","c"],"commander":"b"});
+    assert_eq!(
+        select(choice.clone()).await.unwrap_err().0,
+        StatusCode::CONFLICT
+    );
+    a.db()
+        .execute(
+            "UPDATE tasks SET status='completed' WHERE id=?1",
+            [&ongoing],
+        )
+        .unwrap();
+    // Reordering members on an old client is not a commander selection.
+    for body in [
+        json!({"members":["b","a","c"]}),
+        json!({"members":["b","a","c"],"commander":"a"}),
+    ] {
+        assert_eq!(select(body).await.unwrap_err().0, StatusCode::CONFLICT);
+        assert_eq!(members(&a.db(), &room).unwrap()[0].0, "a");
+        assert!(coordination::lead(&a.db(), &room).is_err());
+        assert_eq!(task(&a.db(), waiting).unwrap()["status"], "queued");
+    }
+    let selected = select(choice).await.unwrap().0;
+    assert_eq!(selected["room_mode"], MODE_COMMANDER);
+    assert_eq!(selected["coordination"]["commander"], "b");
+    assert_eq!(task(&a.db(), waiting).unwrap()["status"], "stopped");
+    assert!(active(&a.db(), &room).unwrap().is_empty());
+    let history = page(&a, &room).await["entries"].to_string();
+    assert!(history.contains("old question") && history.contains("old reply"));
+    assert!(!history.contains("do not dispatch") && !history.contains("old unsent prompt"));
+    let _ = send("new", "@a @c plan the update", false).await.unwrap();
+    let _ = send("more", "@所有人 include tests", false).await.unwrap();
+    let c = a.db();
+    let turns = active(&c, &room).unwrap();
+    assert_eq!(turns.len(), 1);
+    assert_eq!(task(&c, &turns[0]).unwrap()["bot_id"], "b");
+    let prompt = brief(&a, &c, &turns[0]).unwrap().unwrap();
+    assert!(
+        prompt.contains("@a @c plan the update") && prompt.contains("@所有人 include tests"),
+        "{prompt}"
+    );
+    assert!(!prompt.contains("old unsent prompt") && !prompt.contains("do not dispatch"));
 }

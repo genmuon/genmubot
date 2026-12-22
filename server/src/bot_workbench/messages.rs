@@ -66,8 +66,11 @@ pub(super) fn compose_prompt(
     }
     Ok(prompt)
 }
-fn message_result(c: &Connection, id: &str) -> ApiResult {
+fn message_result(c: &Connection, id: &str, queue: bool) -> ApiResult {
     let mut message=c.query_row("SELECT bm.id,bm.bot_id,bm.request_id,bm.task_id,t.prompt,bm.continuation,bm.continuation_reason,bm.created_at,bm.origin FROM bot_messages bm JOIN tasks t ON t.id=bm.task_id WHERE bm.id=?1",[id],|r|Ok(json!({"id":r.get::<_,String>(0)?,"bot_id":r.get::<_,String>(1)?,"request_id":r.get::<_,String>(2)?,"task_id":r.get::<_,String>(3)?,"content":r.get::<_,String>(4)?,"continuation":r.get::<_,String>(5)?,"continuation_reason":r.get::<_,String>(6)?,"created_at":r.get::<_,String>(7)?,"origin":r.get::<_,String>(8)?})))?;
+    if queue {
+        message["queue"] = true.into();
+    }
     message["attachments"] = json!(attachments::for_task(
         c,
         message["task_id"].as_str().unwrap()
@@ -350,7 +353,7 @@ pub fn room_turn_told(
         NewMessage {
             bot,
             request_id: &Uuid::new_v4().to_string(),
-            content: "群聊消息",
+            content: "协作消息",
             prompt: Some(note),
             payload: if coordinated && !worker {
                 r#"{"mode":"plan"}"#
@@ -848,6 +851,9 @@ async fn send_as(
         a.hooks.policy().require_policy(&a)?;
         let bot = bot(&a, &tx, &bot_id)?;
         room = bot["provider"] == rooms::PROVIDER;
+        if room && bot["room_mode"] != rooms::MODE_COMMANDER {
+            return Err(conflict("请在协作页面管理成员"));
+        }
         if (m.queue && m.supplement.is_some())
             || ((m.queue || m.supplement.is_some())
                 && (m.display_content.is_some() || crate::channels::outside(&a, &m.request_id)))
@@ -855,7 +861,7 @@ async fn send_as(
             return Err(bad("发送选项无效。"));
         }
         if room && !m.thread.is_empty() {
-            return Err(bad("群聊只有一段对话"));
+            return Err(bad("协作只有一段对话"));
         }
         super::validate_thread(&tx, &bot_id, &m.thread)?;
         if member {
@@ -964,6 +970,7 @@ async fn send_as(
         {
             // Server-resolved widget context is a snapshot, not part of the client's request.
             let mut previous: Value = serde_json::from_str(&previous).unwrap_or_default();
+            let queued = previous["queue"] == true;
             if let Some(fields) = previous.as_object_mut() {
                 fields.remove("widget_context");
                 remove_delivery_state(fields);
@@ -983,7 +990,7 @@ async fn send_as(
             if !same_sender || previous != payload || thread_of(&tx, &previous_task)? != m.thread {
                 return Err(conflict("这个请求 ID 已用于别的消息"));
             }
-            return message_result(&tx, &id);
+            return message_result(&tx, &id, queued);
         }
         checked?;
         if let Some(user) = personal_node_author {
@@ -1179,10 +1186,7 @@ async fn send_as(
         if room && m.supplement.is_some() {
             supplemented = rooms::supplement(&a, &tx, &bot_id, &task, by)?;
         } else if room && !m.queue {
-            tx.execute(
-                "UPDATE tasks SET status='running' WHERE id=(SELECT task_id FROM bot_messages WHERE id=?1)",
-                [&id],
-            )?;
+            supplemented.push(rooms::heard(&a, &tx, &bot_id, &task)?);
         }
         tx.commit()?;
         if let Some(target) = payload["follow_up"].as_str() {
@@ -1200,24 +1204,11 @@ async fn send_as(
         a.sync.bump_chat(member);
         drain(&a, member);
     }
-    // A room's queued message stays queued until its round is over (`rooms::release`).
-    if room && !m.queue && m.supplement.is_none() {
-        let task: String = a.read_db().query_row(
-            "SELECT task_id FROM bot_messages WHERE id=?1",
-            [&message_id],
-            |r| r.get(0),
-        )?;
-        let reply = m
-            .reply
-            .as_ref()
-            .filter(|r| r.from == "bot")
-            .map(|r| r.entry);
-        rooms::heard(a.clone(), bot_id.clone(), task, m.content.clone(), reply);
-    } else {
+    if !room || m.queue {
         drain(&a, &bot_id);
     }
     let c = a.read_db();
-    message_result(&c, &message_id)
+    message_result(&c, &message_id, m.queue)
 }
 
 /// Reserve the existing queue slot. Keep queued_prompt until the worker claims
@@ -1394,7 +1385,7 @@ pub(super) fn queued_in(
     // Prefer the few active rows over scanning this Bot's entire history in date order.
     c.prepare_cached(&format!(
         "SELECT t.id,t.prompt,coalesce(json_array_length(m.payload,'$.attachments'),0)>0,
-                m.continuation_reason='held',json_extract(m.payload,'$.follow_up'),({RECEIVING})
+                m.continuation_reason='held',json_extract(m.payload,'$.follow_up'),({RECEIVING}),m.request_id
          FROM tasks t INDEXED BY tasks_bot_status CROSS JOIN bot_messages m ON m.task_id=t.id
          WHERE t.bot_id=?1 AND {}=?2 AND m.author IS ?3 AND t.status='queued'
          AND m.continuation='queued' AND json_type(m.payload,'$.queued_prompt')='object'
@@ -1404,6 +1395,7 @@ pub(super) fn queued_in(
     ))?
     .query_map(params![bot, thread, author], |row| {
         let mut item = json!({"task":row.get::<_,String>(0)?,"text":row.get::<_,String>(1)?,"has_attachments":row.get::<_,bool>(2)?});
+        super::attach_send_id(&mut item, row.get_ref(6)?.as_str()?);
         if row.get::<_,bool>(5)? {
             item["receiving"] = true.into();
         } else if row.get::<_,bool>(3)? {

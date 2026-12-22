@@ -1136,7 +1136,7 @@ fn a_long_line_of_code_scrolls_in_its_block_and_leaves_the_bubble_in_the_column(
 }
 
 #[test]
-fn the_thinking_row_gives_way_to_the_answer_being_written_above_it() {
+fn thinking_stays_outside_the_answer_while_streaming() {
     let shown = |streaming: bool| {
         let mut s = state();
         s.thinking = vec![("t1".into(), "fixture-main".into(), String::new())];
@@ -1145,13 +1145,19 @@ fn the_thinking_row_gives_way_to_the_answer_being_written_above_it() {
             "streaming": streaming, "created_at": "2026-11-06T12:00:00Z"
         })];
         let rt = runtime(s, (1120.0, 780.0));
-        // What it is doing is drawn as the shimmering line, in the head of the answer once
-        // that is being written; the row's label still says it.
         assert!(rt.has("shimmer"));
+        assert!(!has_key_in(&rt, "message-working", "message-bubble/"));
+        assert_eq!(
+            rt.elements()
+                .iter()
+                .filter(|e| e.key.as_deref() == Some("message-working"))
+                .count(),
+            1
+        );
         (rt.has("thinking-t1"), rt.has("thinking-avatar"))
     };
     assert_eq!(shown(false), (true, true));
-    assert_eq!(shown(true), (false, false));
+    assert_eq!(shown(true), (true, true));
 }
 
 #[test]
@@ -1523,7 +1529,7 @@ fn a_group_conversation_heading_keeps_members_and_name_in_its_menu() {
     let mut s = state();
     s.selected = Some("room".into());
     s.bots.push(json!({
-        "id":"room","name":"发布小组","provider":"room","members":["alpha","beta"]
+        "id":"room","name":"发布小组","provider":"room","members":["alpha","beta"],"room_mode":"commander","coordination":{"commander":"alpha","phase":"idle"}
     }));
     let mut rt = runtime(s, (375.0, 812.0));
     let header = rt
@@ -1565,10 +1571,10 @@ fn the_usage_sheet_widens_in_one_column_and_back() {
     rt.tap_key("usage-wide");
     assert!(rt.state.usage.wide);
     assert!(width(&rt) > narrow + 300.0, "{narrow} → {}", width(&rt));
-    let models = rect(&rt, "usage-models");
-    let chart = rect(&rt, "usage-chart");
-    assert!(models[1] > chart[1] + chart[3], "{models:?} {chart:?}");
-    assert!((models[2] - chart[2]).abs() < 0.5, "{models:?} {chart:?}");
+    let bots = rect(&rt, "usage-bots");
+    let overview = rect(&rt, "usage-overview");
+    assert!(bots[1] > overview[1] + overview[3], "{bots:?} {overview:?}");
+    assert!((bots[2] - overview[2]).abs() < 0.5, "{bots:?} {overview:?}");
     rt.tap_key("usage-wide");
     assert!(!rt.state.usage.wide);
     assert!((width(&rt) - narrow).abs() < 0.5);
@@ -1790,9 +1796,8 @@ fn the_chat_side_lists_files_by_name_only_where_there_is_no_space_page() {
     assert!(rt.has("bot-tab-library") && rt.has("chat-side-file-f1"));
     rt.tap_key("bot-details-close");
     rt.upd(|s| s.bots[0]["special"] = json!("cat"));
-    rt.tap_key("bot-side-settings");
-    assert!(rt.no("bot-tab-library") && rt.has("chat-side-file-f1"));
-    rt.tap_key("bot-details-close");
+    rt.hidden(&["bot-side-settings", "bot-tab-library"]);
+    assert!(rt.has("chat-side-file-f1"));
     rt.upd(|s| {
         s.bots[0]["special"] = Value::Null;
         s.bots[0]["members"] = json!(["beta"]);
@@ -2807,6 +2812,41 @@ fn reply_card_cut_short_keeps_its_parts_and_says_so() {
     });
     rt.frame(0.016);
     assert!(rt.shows("Budget") && rt.shows(&crate::view::tr("卡片没能显示")));
+}
+
+#[test]
+fn reply_card_unpin_keeps_long_names_in_a_compact_confirmation() {
+    let name = "Quarterly advertising performance dashboard ".repeat(8);
+    for width in [1180., 390.] {
+        let mut s = state();
+        let bot = s.selected.clone().unwrap();
+        s.replies = crate::view::widget::Replies::restore(&json!({"pins":[
+            {"kind":"reply","id":"reply-total","name":name,"source":"[\"Budget\"]","chat_id":bot,"bot_id":bot}
+        ]}));
+        let mut rt = runtime(s, (width, 780.));
+        rt.upd(|s| crate::view::island_dock::show(s, "reply-total"));
+        rt.clicks(&["island-more-reply-total", "island-delete"]);
+        settle_rt(&mut rt);
+        let sheet = rect(&rt, "island-popup");
+        assert!(sheet[3] <= 180., "{sheet:?}");
+        let target = rect(&rt, "island-unpin-target");
+        let accept = rect(&rt, "island-delete-confirm");
+        assert!(target[1] + target[3] <= accept[1]);
+        assert!(accept[1] + accept[3] <= sheet[1] + sheet[3]);
+        assert!(rt.shows(&name));
+        rt.tap_key("island-popup-close");
+        settle_rt(&mut rt);
+        assert!(rt.has("island-more-reply-total"));
+        let messages = rt.state.messages.clone();
+        rt.clicks(&[
+            "island-more-reply-total",
+            "island-delete",
+            "island-delete-confirm",
+        ]);
+        settle_rt(&mut rt);
+        assert!(rt.no("island-more-reply-total"));
+        assert_eq!(rt.state.messages, messages);
+    }
 }
 
 #[test]
