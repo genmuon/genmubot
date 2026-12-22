@@ -12,8 +12,8 @@ pub mod action_card;
 pub mod badge;
 pub mod bot_avatar;
 pub mod bot_details;
+pub mod bot_intro;
 pub mod bot_menu;
-pub mod bot_pulls;
 mod card_window;
 mod cat_actions;
 pub(crate) mod changes;
@@ -2893,7 +2893,7 @@ pub(crate) fn clip_inside(content: El, corners: [f32; 4]) -> El {
 }
 
 fn open_panel(s: &mut State, panel: &str, path: Option<&str>) {
-    bot_pulls::dismiss(s);
+    bot_intro::dismiss(s);
     s.mail.cancel_assistant();
     s.edits.remove(sidebar::SIGN_OUT_CONFIRM);
     s.with_hooks(|h, s| {

@@ -4325,7 +4325,7 @@ fn transient_session_reset_preserves_browser_tab_and_reconnects_docked_virtual_b
 }
 
 #[test]
-fn reset_business_state_clears_artwork_and_bot_pulls_caches() {
+fn reset_business_state_clears_artwork_and_bot_intro_caches() {
     let mut state = State::default();
     let images = rune::ImageCache::new(Arc::new(|| {}));
     let pixel = base64::Engine::decode(
@@ -4337,13 +4337,13 @@ fn reset_business_state_clears_artwork_and_bot_pulls_caches() {
         .artwork
         .borrow_mut()
         .insert("avatar-key".into(), images.load(pixel));
-    crate::view::bot_pulls::preload(&mut state, "b1", json!({"github": "ok", "pulls": []}));
+    crate::view::bot_intro::preload(&mut state, "b1", "Checks releases.");
     assert!(!state.artwork.borrow().is_empty());
-    assert_eq!(crate::view::bot_pulls::cached_count(&state), 1);
+    assert_eq!(crate::view::bot_intro::cached_count(&state), 1);
 
     reset_business_state(&mut state);
     assert!(state.artwork.borrow().is_empty());
-    assert_eq!(crate::view::bot_pulls::cached_count(&state), 0);
+    assert_eq!(crate::view::bot_intro::cached_count(&state), 0);
 }
 
 #[test]

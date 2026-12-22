@@ -160,7 +160,7 @@ pub(super) fn overlays(s: &State, k: &Kit, view: [f32; 2]) -> Vec<El> {
             .into_iter()
             .chain(
                 (!super::island_dock::detached(s, super::island_dock::BOT))
-                    .then(|| super::bot_pulls::peek(s, k))
+                    .then(|| super::bot_intro::peek(s, k, view[1]))
                     .flatten(),
             )
             .chain(
@@ -947,7 +947,7 @@ pub fn open(s: &mut State, panel: &str, path: Option<&str>) {
     }
     s.with_hooks(|h, s| h.navigation().team_cards_put_away(s));
     choose_owned_team_settings(s, None);
-    super::bot_pulls::dismiss(s);
+    super::bot_intro::dismiss(s);
     super::popout::show(s, panel);
     // What went wrong on the last page is not this one's to show.
     s.error = None;

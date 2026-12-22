@@ -2044,125 +2044,182 @@ fn an_open_menu_takes_focus_and_arrow_keys_move_and_wrap_through_its_rows() {
     assert_eq!(focused(&rt).as_deref(), Some("bot-alpha"));
 }
 
-#[test]
-fn developer_hover_on_an_avatar_shows_that_bots_pulls() {
-    let ordinary = runtime(state(), (1180.0, 800.0));
-    assert!(ordinary.no("bot-avatar-beta"));
-    let mut rt = open_rt((1180.0, 800.0), |s| s.developer = true);
-    hover(&mut rt, "bot-avatar-beta");
-    let Some(Action::ReadBotPulls(read)) = last_act(&rt).cloned() else {
-        panic!("expected a PR read");
-    };
-    assert!(rt.has("bot-pulls-peek"));
-    let links = json!({"github":"pending","pulls":[
-        {"repo":"org/app","number":7,"url":"https://github.com/org/app/pull/7"},
-        {"repo":"org/app","number":5,"url":"https://github.com/org/app/pull/5"}
-    ]});
-    rt.upd(|s| {
-        assert!(super::bot_pulls::apply(s, read.clone(), Ok(links)));
-    });
-    assert!(
-        rt.has("bot-pull-org/app-7"),
-        "show links before GitHub answers"
-    );
-    let reads = rt.state.actions.len();
-    hover(&mut rt, "bot-alpha");
-    hover(&mut rt, "bot-avatar-beta");
-    assert_eq!(
-        rt.state.actions.len(),
-        reads,
-        "a status read is already pending"
-    );
-    rt.upd(|s| {
-        assert!(super::bot_pulls::apply(
-            s,
-            read,
-            Ok(json!({"github":"ok","pulls":[
-                {"repo":"org/app","number":7,"url":"https://github.com/org/app/pull/7",
-                 "title":"修好登录","state":"open","checks":"failed","branch":"claude/login",
-                 "additions":12,"deletions":3,"updated_at":"2026-11-08T00:00:00Z"},
-                {"repo":"org/app","number":5,"url":"https://github.com/org/app/pull/5"}
-            ]}))
-        ));
-    });
-    rt.shown(&["bot-pull-org/app-7", "bot-pull-org/app-5"]);
-    // Hovering again within a minute reuses the answer.
-    let reads = rt.state.actions.len();
-    hover(&mut rt, "bot-alpha");
-    assert!(rt.no("bot-pulls-peek"));
-    hover(&mut rt, "bot-avatar-beta");
-    assert_eq!(rt.state.actions.len(), reads);
-    assert!(rt.has("bot-pull-org/app-7"));
+fn rest_on_avatar(rt: &mut Runtime<State>) {
+    for _ in 0..32 {
+        rt.frame(1.0 / 60.0);
+    }
+    settle_rt(rt);
 }
 
 #[test]
-fn developer_hover_keeps_pr_links_if_the_status_read_fails() {
-    let mut rt = open_rt((1180.0, 800.0), |s| s.developer = true);
-    hover(&mut rt, "bot-avatar-beta");
-    let Some(Action::ReadBotPulls(read)) = last_act(&rt).cloned() else {
-        panic!("expected a PR read");
-    };
-    rt.upd(|s| {
-        super::bot_pulls::apply(
-            s,
-            read.clone(),
-            Ok(json!({"github":"pending","pulls":[{"repo":"org/app","number":7}]})),
-        );
-        assert!(super::bot_pulls::apply(s, read, Err("offline".into())));
-    });
-    assert!(rt.has("bot-pull-org/app-7"));
-    let note = tr("无法获取 GitHub 实时状态");
-    assert!(rt.has_text(note.as_str()));
-}
-
-#[test]
-fn developer_hover_reports_unavailable_from_graphql_responses() {
-    // The connector test checks the real endpoint against these same responses.
-    let cases: Value = serde_json::from_str(include_str!(
-        "../../../tests/fixtures/bot-pulls-graphql.json"
-    ))
-    .unwrap();
-    for case in cases.as_array().unwrap() {
-        let response = &case["response"];
-        let mut rt = open_rt((1180.0, 800.0), |s| s.developer = true);
+fn avatar_intros_follow_completed_work_without_fetching_pulls() {
+    for developer in [false, true] {
+        let mut s = state();
+        s.developer = developer;
+        let mut rt = runtime(s, (1180.0, 800.0));
         hover(&mut rt, "bot-avatar-beta");
-        let Some(Action::ReadBotPulls(read)) = last_act(&rt).cloned() else {
-            panic!("expected a PR read");
+        assert!(rt.no("bot-intro-peek"));
+        assert!(!super::bot_intro::poll(&mut rt.state));
+        rest_on_avatar(&mut rt);
+        let Some(Action::ReadBotIntro(read)) = last_act(&rt).cloned() else {
+            panic!("expected a profile read");
+        };
+        assert!(rt.has("bot-intro-peek") && !rt.shows("PR"));
+        assert!(!super::bot_intro::poll(&mut rt.state));
+        rt.upd(|s| {
+            assert!(super::bot_intro::apply(
+                s,
+                read,
+                Ok(json!({"intro":"翻译游戏文案。"}))
+            ));
+        });
+        assert!(rt.shows("翻译游戏文案。") && rt.has("bot-intro-text"));
+        assert!(rt.has("bot-intro-summary") && rt.no("bot-intro-recent"));
+        settle_rt(&mut rt);
+        let line_height = rect(&rt, "bot-intro-text")[3];
+        rt.upd(|s| {
+            super::bot_intro::preload(
+                s,
+                "beta",
+                "负责检查广告投放效果，比较各平台的推广成本和投放趋势，最近在核对各渠道的转化数据。",
+            );
+        });
+        settle_rt(&mut rt);
+        let wrapped = rect(&rt, "bot-intro-text");
+        assert!(rt.shows("最近在核对各渠道的转化数据。"));
+        assert!(wrapped[3] > line_height, "{wrapped:?} vs {line_height}");
+        rt.upd(|s| super::bot_intro::preload(s, "beta", "翻译游戏文案。"));
+        hover(&mut rt, "bot-alpha");
+        rest_on_avatar(&mut rt);
+        assert!(rt.no("bot-intro-peek"));
+        hover(&mut rt, "bot-avatar-beta");
+        rest_on_avatar(&mut rt);
+        assert!(!super::bot_intro::poll(&mut rt.state));
+        rt.upd(|s| {
+            s.bots[1]["working"] = json!(true);
+            s.bots[1]["last_message_preview"] = json!("翻译中");
+            super::bot_intro::poll(s);
+        });
+        assert!(rt.shows("翻译游戏文案。"));
+        rt.upd(|s| {
+            s.bots[1]["working"] = json!(false);
+            s.bots[1]["last_message_preview"] = json!("术语表已更新");
+            assert!(super::bot_intro::poll(s));
+        });
+        let Some(Action::ReadBotIntro(read)) = last_act(&rt).cloned() else {
+            panic!("expected a new profile after a reply");
         };
         rt.upd(|s| {
-            assert!(super::bot_pulls::apply(s, read, Ok(response.clone())));
+            assert!(super::bot_intro::apply(
+                s,
+                read,
+                Ok(json!({"intro":"维护游戏翻译和术语表。", "recent":[
+                    "校对游戏术语", "翻译活动文案", "整理角色台词", "过期记录"
+                ]}))
+            ));
         });
-        let visible = rt
-            .elements()
-            .into_iter()
-            .filter_map(|e| e.text)
-            .collect::<Vec<_>>();
-        assert!(rt.has("bot-pulls-peek"));
-        assert_eq!(
-            visible.contains(&tr("无法获取 GitHub 实时状态")),
-            response["github"] == "unavailable",
-            "{}",
-            case["name"]
-        );
-        for pull in response["pulls"].as_array().unwrap() {
-            let key = format!(
-                "bot-pull-{}-{}",
-                pull["repo"].as_str().unwrap(),
-                pull["number"]
-            );
-            assert!(rt.has(&key));
-            let title = pull["title"]
-                .as_str()
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("#{}", pull["number"]));
-            assert!(visible.contains(&title));
+        assert!(rt.shows("维护游戏翻译和术语表。") && !rt.shows("翻译游戏文案。"));
+        settle_rt(&mut rt);
+        assert!(rt.has("bot-intro-recent") && !rt.shows("过期记录"));
+        let [left, top, width, height] = rect(&rt, "bot-intro-summary");
+        let [x, y, w, h] = rect(&rt, "bot-intro-text");
+        assert!(x > left && y > top && x + w < left + width && y + h < top + height);
+        let [list_x, list_y, list_w, list_h] = rect(&rt, "bot-intro-recent");
+        assert_eq!((list_x, list_w), (left, width));
+        assert!(list_y > top + height);
+        let mut bottom = list_y;
+        for (i, title) in ["校对游戏术语", "翻译活动文案", "整理角色台词"]
+            .iter()
+            .enumerate()
+        {
+            assert!(rt.shows(title));
+            let [x, y, w, h] = rect(&rt, &format!("bot-intro-work-{i}"));
+            assert!(x > list_x && x + w < list_x + list_w);
+            assert!(y > bottom && h > 0. && y + h < list_y + list_h);
+            bottom = y + h;
         }
-        if case["name"] == "partial-data" {
-            assert!(visible.contains(&tr("检查通过")));
+        let (x, y) = rt.find("bot-intro-header-beta").unwrap();
+        rt.pointer_move(x, y);
+        rest_on_avatar(&mut rt);
+        assert!(rt.shows("维护游戏翻译和术语表。"));
+        let (x, y) = rt.find("bot-avatar-beta").unwrap();
+        rt.pointer_move(x, y);
+        for _ in 0..16 {
+            rt.frame(1.0 / 60.0);
+            assert!(rt.has("bot-intro-peek"));
         }
-        if case["name"] == "healthy" {
-            assert!(visible.contains(&tr("已合并")));
-        }
+        rt.tap_key("bot-intro-header-beta");
+        assert_eq!(rt.state.selected.as_deref(), Some("beta"));
+        assert!(rt.no("bot-intro-peek"));
+    }
+}
+
+#[test]
+fn an_intro_can_refresh_in_place_but_cannot_follow_a_team_scope_change() {
+    let mut s = state();
+    s.bots[1]["team"] = json!({"role":"member","main_thread":"main-1"});
+    s.bots[1]["last_message_at"] = json!("2026-11-06T12:00:00Z");
+    super::bot_intro::preload_profile(
+        &mut s,
+        "beta",
+        &json!({
+            "intro":"整理多语言术语。", "recent":["核对术语表"]
+        }),
+    );
+    let mut rt = runtime(s, (1180.0, 800.0));
+    hover(&mut rt, "bot-avatar-beta");
+    rest_on_avatar(&mut rt);
+    assert!(rt.shows("整理多语言术语。"));
+    assert!(rt.shows("核对术语表") && rt.no("bot-intro-work-1"));
+    rt.upd(|s| {
+        s.bots[1]["last_message_at"] = json!("2026-11-06T12:04:00Z");
+        super::bot_intro::poll(s);
+    });
+    assert!(rt.shows("整理多语言术语。"));
+    let Some(Action::ReadBotIntro(read)) = last_act(&rt).cloned() else {
+        panic!("expected a refresh")
+    };
+    rt.upd(|s| {
+        s.bots[1]["team"]["main_thread"] = json!("main-2");
+        assert!(!super::bot_intro::apply(
+            s,
+            read,
+            Ok(json!({"intro":"来自旧主对话"}))
+        ));
+    });
+    assert!(super::bot_intro::peek(&rt.state, &crate::theme::kit(false), 800.).is_none());
+    settle_rt(&mut rt);
+    assert!(!rt.shows("整理多语言术语。") && !rt.shows("来自旧主对话"));
+    assert!(!rt.shows("核对术语表") && rt.no("bot-intro-recent"));
+}
+
+#[test]
+fn avatar_intros_ignore_departed_or_changed_bots_and_old_sessions() {
+    let mut rt = runtime(state(), (1180.0, 800.0));
+    hover(&mut rt, "bot-avatar-beta");
+    hover(&mut rt, "bot-alpha");
+    rest_on_avatar(&mut rt);
+    assert!(!matches!(last_act(&rt), Some(Action::ReadBotIntro(_))));
+    for change in 0..3 {
+        let mut rt = runtime(state(), (1180.0, 800.0));
+        hover(&mut rt, "bot-avatar-beta");
+        rest_on_avatar(&mut rt);
+        let Some(Action::ReadBotIntro(read)) = last_act(&rt).cloned() else {
+            panic!("expected a profile read");
+        };
+        rt.upd(|s| {
+            match change {
+                0 => s.bots[1]["last_message_preview"] = json!("新消息"),
+                1 => s.backend_session = Some(5),
+                _ => s.bots.truncate(1),
+            }
+            assert!(!super::bot_intro::apply(
+                s,
+                read,
+                Ok(json!({"intro":"过期简介"}))
+            ));
+        });
+        assert!(!rt.shows("过期简介"));
     }
 }
 
