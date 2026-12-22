@@ -1148,8 +1148,8 @@ fn follow_glass(k: &mut Kit, colour: Color, background: Color) {
 
 /// The system's "Increase contrast": text at 4.5:1 and lines at 3:1 on every surface of the look,
 /// a hovered or chosen row too. The look keeps its ink, accent and surfaces.
-/// Known limit: on a mid-tone solid paper text on the ink's own wash (a ghost key, a well) stays at
-/// 3.7:1 or more, as neither black nor white reaches 4.5:1 there.
+/// Known limit: a paper has one ink, and the ink's own wash (a ghost key, a well) moves towards it.
+/// On a mid-tone paper text there reaches 3.4:1 and a line 2.7:1, or more.
 fn increase_contrast(k: &mut Kit, sheet: Color) {
     let ink = k.c.text_base;
     // What reads on the hardest of these reads better on the others.
