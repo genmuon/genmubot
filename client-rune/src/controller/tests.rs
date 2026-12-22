@@ -2027,6 +2027,20 @@ fn an_app_connected_from_new_widget_brings_its_widget_once() {
 }
 
 #[test]
+fn new_lists_close_market_only_when_the_team_is_gone() {
+    use crate::view::{market::sheet, stage};
+    let (mut state, _commands, _events) = connected();
+    let mut stays = |team: Value| {
+        sheet::open(&mut state, sheet::APPS);
+        apply_ev(&mut state, snap_ev(json!({"team":team}), vec![], vec![]));
+        stage::shows(&state, stage::MARKET)
+    };
+    assert!(stays(json!(null)));
+    assert!(stays(json!({"admin":true})));
+    assert!(!stays(json!(null)));
+}
+
+#[test]
 fn connector_widget_reply_from_previous_session_cannot_consume_current_read() {
     let path = "/connector-widgets/notion?q=shared+query";
     for old_reply in [
