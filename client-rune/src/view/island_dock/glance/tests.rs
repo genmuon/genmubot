@@ -412,6 +412,26 @@ fn hovering_a_stacked_bookmark_opens_and_dismisses_the_chooser_unless_clicked() 
 }
 
 #[test]
+fn a_preview_is_outlined_while_a_system_setting_takes_its_glass_away() {
+    let mut rt = screen(fixtures::shelf_glance, 1180., 780.);
+    let outlined = |rt: &Runtime<State>| {
+        rt.elements()
+            .iter()
+            .find(|e| e.key.as_deref() == Some("glance-extension"))
+            .unwrap()
+            .border_color
+            .is_some()
+    };
+    assert!(!outlined(&rt));
+    rt.set_system_reduced_transparency(true);
+    settle(&mut rt);
+    assert!(outlined(&rt));
+    rt.set_system_reduced_transparency(false);
+    settle(&mut rt);
+    assert!(!outlined(&rt));
+}
+
+#[test]
 fn a_keyboard_user_can_expand_from_the_preview_title() {
     let mut rt = screen(fixtures::shelf_glance, 1180., 780.);
     rt.set_full_keyboard_access(true);

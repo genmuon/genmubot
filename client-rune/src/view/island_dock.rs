@@ -1881,11 +1881,9 @@ pub(super) fn rail_key(
                 .inert()
                 .a11y_hidden()
                 .children(joined.then(|| {
-                    el().key("extension")
+                    crate::theme::tab_sheet(el().key("extension"), s, k)
                         .size(width - join, STEP)
                         .radius(crate::theme::radius::LG)
-                        .fill(crate::theme::sheet(s, k))
-                        .mark(crate::liquid::BOOKMARK_TAB)
                         .matched("island-shelf-tab")
                         .matched_in_place()
                         .matched_motion(TAB_GLIDE)

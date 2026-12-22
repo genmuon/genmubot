@@ -1893,6 +1893,17 @@ pub fn sheet(s: &crate::model::State, k: &Kit) -> Color {
     }
 }
 
+/// A rail tab or its preview. The lens joins them to the rail and draws their edge; where a
+/// system setting takes the lens away, a line keeps them apart from the page under them.
+pub(crate) fn tab_sheet(e: El, s: &crate::model::State, k: &Kit) -> El {
+    let e = e.fill(sheet(s, k)).mark(crate::liquid::BOOKMARK_TAB);
+    if system_opaque(s) {
+        e.border(0.5, k.c.border_base)
+    } else {
+        e
+    }
+}
+
 /// A solid surface: the sheet, so a panel keeps its colour, corner and depth without the lens.
 fn solid_face(e: El, s: &crate::model::State, k: &Kit) -> El {
     e.radius(radius::LG)
