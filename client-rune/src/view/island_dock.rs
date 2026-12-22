@@ -1356,8 +1356,7 @@ pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
                 })
                 .item("island-collapse-all", tr("收起全部挂件"), |s| {
                     super::panels::close(s);
-                    close_popup(s);
-                    s.island_dock.collapsed = true;
+                    collapse(s);
                     sync(s);
                 }),
         )
@@ -3144,6 +3143,8 @@ pub(super) fn parked(s: &State, id: &str) -> bool {
 
 pub(super) fn collapse(s: &mut State) {
     close_popup(s);
+    // The rail is built anew when it returns, which would play the light again.
+    s.island_dock.gave_way = None;
     s.island_dock.collapsed = true;
 }
 
@@ -3868,6 +3869,17 @@ mod tests {
                     assert!(lit(&rt).is_none_or(|opacity| opacity == 0.0));
                     rt.frame(0.4);
                 }
+                // Hiding and restoring everything does not repeat it.
+                rt.update(|s, _| {
+                    open.iter().for_each(|id| show(s, id));
+                    collapse(s);
+                });
+                rt.frame(0.0);
+                rt.frame(0.5);
+                rt.update(|s, _| s.island_dock.collapsed = false);
+                rt.frame(0.0);
+                rt.frame(0.1);
+                assert_eq!(lit(&rt), None);
             }
         }
     }
