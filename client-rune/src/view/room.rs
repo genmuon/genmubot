@@ -16,7 +16,7 @@ pub(super) const MODES: [(&str, &str, &str); 3] = [
         "仅 @ 发言",
         "仅被 @ 的成员回复，避免无关接力",
     ),
-    ("round_robin", "依次发言", "群成员按顺序各发言一轮"),
+    ("round_robin", "依次发言", "成员按顺序各发言一轮"),
 ];
 
 pub(super) fn normalize_mode(raw: Option<&str>) -> &'static str {
@@ -142,6 +142,14 @@ pub(super) fn open(s: &mut State, id: Option<&str>) {
     open_panel(s, "room", None);
 }
 
+pub(super) fn speaker<'a>(s: &'a State, room: &Value, message: &Value) -> Option<&'a Value> {
+    let id = message["speaker"].as_str()?;
+    if !room.list("members").iter().any(|m| m == id) {
+        return None;
+    }
+    s.bots.iter().find(|bot| bot["id"] == id)
+}
+
 pub(super) fn commander<'a>(s: &'a State, room: &Value) -> Option<&'a Value> {
     if room["room_mode"] != COMMANDER {
         return None;
@@ -206,9 +214,14 @@ fn request(s: &State) -> Option<Action> {
 }
 
 fn save(s: &mut State) {
-    if s.panel.as_deref() == Some("room")
-        && let Some(action) = request(s)
-    {
+    if s.panel.as_deref() != Some("room") {
+        return;
+    }
+    if !s.room.is_new() && s.room.choosing_lead {
+        s.room.choosing_lead = false;
+        return;
+    }
+    if let Some(action) = request(s) {
         if s.room.mode == COMMANDER && s.room.is_new() && !s.room.choosing_lead {
             s.room.choosing_lead = true;
         } else {
@@ -235,7 +248,10 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
     let can_remove = room.members.len() > FEWEST;
     let mut list = Vec::new();
     let mut free = Vec::new();
-    let group = col().key("room-members").role("group").label(tr("群成员"));
+    let group = col()
+        .key("room-members")
+        .role("group")
+        .label(tr("协作成员"));
     let mut available = false;
     for bot in &s.bots {
         let Some(id) = bot["id"].as_str() else {
@@ -279,15 +295,25 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
             continue;
         }
         let control = if editing && leader {
-            text(tr("指挥官"))
-                .font(font(k, 12., 500.))
-                .color(k.c.text_accent)
+            row()
+                .center_y()
+                .gap(6.0)
+                .child(
+                    text(tr("指挥官"))
+                        .font(font(k, 12., 500.))
+                        .color(k.c.text_accent),
+                )
+                .children((!frozen && room.members.len() >= FEWEST).then(|| {
+                    button_off("room-choose-lead", tr("指定指挥官"), k, s.busy, |s| {
+                        s.room.choosing_lead = true;
+                    })
+                }))
         } else if frozen {
             el()
         } else if editing && selected {
             icon_button_off(
                 format!("room-remove-{id}"),
-                genmubot_client_core::i18n::t("把 {0} 移出群", &[name]),
+                genmubot_client_core::i18n::t("将 {0} 移出协作", &[name]),
                 &icons::X,
                 28.0,
                 k,
@@ -359,7 +385,7 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
     if !choosing {
         if !editing {
             fields = fields.child(
-                ChoiceGroup::new("room-kind", tr("群聊"))
+                ChoiceGroup::new("room-kind", tr("协作"))
                     .columns()
                     .disabled(s.busy)
                     .choice(
@@ -389,9 +415,9 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
         fields = fields
             .child(
                 text(tr(if editing {
-                    "群名称"
+                    "协作名称"
                 } else {
-                    "群名称（选填）"
+                    "协作名称（选填）"
                 }))
                 .font(font(k, 13.0, 500.0))
                 .color(k.c.text_base),
@@ -400,7 +426,7 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
                 crate::theme::well_state(
                     k,
                     TextInput::new(&room.name)
-                        .label(tr("群名称"))
+                        .label(tr("协作名称"))
                         .width(None)
                         .disabled(s.busy)
                         .invalid(missing_name)
@@ -421,7 +447,7 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
                 .key("room-name"),
             )
             .children(missing_name.then(|| {
-                text(tr("请填写群名称"))
+                text(tr("请填写协作名称"))
                     .key("room-name-hint")
                     .font(font(k, 12.0, 400.0))
                     .color(crate::theme::danger(k))
@@ -476,7 +502,7 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
                 .justify_between()
                 .gap(8.0)
                 .child(
-                    text(tr("群成员"))
+                    text(tr("协作成员"))
                         .font(font(k, 13.0, 500.0))
                         .color(k.c.text_base),
                 )
@@ -526,7 +552,7 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
                 .flex_wrap()
                 .gap(8.0)
                 .child(
-                    text(tr("这个群聊已从侧边栏隐藏"))
+                    text(tr("此协作已从列表隐藏"))
                         .font(font(k, 12.0, 400.0))
                         .color(k.c.text_muted)
                         .min_w(0.0)
@@ -610,7 +636,9 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
                     },
                 ))
                 .child(
-                    crate::theme::Button::new(tr(if editing {
+                    crate::theme::Button::new(tr(if editing && choosing {
+                        "确定"
+                    } else if editing {
                         "保存"
                     } else if commanding && !choosing {
                         "下一步"
@@ -618,7 +646,11 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
                         "创建协作"
                     }))
                     .variant(ButtonVariant::Submit)
-                    .disabled(request(s).is_none())
+                    .disabled(if editing && choosing {
+                        s.busy
+                    } else {
+                        request(s).is_none()
+                    })
                     .on_press(save)
                     .build(k)
                     .key("room-save"),

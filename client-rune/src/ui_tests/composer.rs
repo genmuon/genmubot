@@ -276,7 +276,10 @@ fn commander_room() -> State {
 #[test]
 fn commander_room_has_one_recipient_and_no_round_robin_or_peer_model_switches() {
     let mut s = commander_room();
-    assert!(crate::view::panels::composer_catalogue_paths(&s).is_empty());
+    assert_eq!(
+        crate::view::panels::composer_catalogue_paths(&s),
+        vec![s.providers_path(Some("alpha"))]
+    );
     s.pending_computer_moves.insert("beta".into(), 1);
     assert!(!s.send_waits_for_computer("team"));
     s.pending_computer_moves.insert("alpha".into(), 1);
@@ -288,8 +291,16 @@ fn commander_room_has_one_recipient_and_no_round_robin_or_peer_model_switches() 
         "new-bot",
         "island-bookmark-collaboration",
         "commander-recipient",
+        "composer-model",
+        "room-members-btn",
     ]);
-    rt.hidden(&["room-list", "bot-team"]);
+    rt.hidden(&[
+        "room-list",
+        "bot-team",
+        "composer-model-alpha",
+        "composer-model-beta",
+        "composer-options",
+    ]);
     rt.tap_key("island-bookmark-collaboration");
     rt.shown(&[
         "room-list",
@@ -298,15 +309,12 @@ fn commander_room_has_one_recipient_and_no_round_robin_or_peer_model_switches() 
         "rooms-minimize",
         "bot-team",
         "new-bot",
-    ]);
-    rt.hidden(&[
-        "room-mode-pill",
-        "room-summarize-btn",
         "composer-options",
-        "chat-side-toggle",
     ]);
-    click_chat_action(&mut rt, "bot-settings");
+    rt.hidden(&["room-mode-pill", "room-summarize-btn", "chat-side-toggle"]);
+    rt.tap_key("room-members-btn");
     rt.hidden(&[
+        "room-choose-lead",
         "room-remove-alpha",
         "room-remove-beta",
         "room-mode-auto",
@@ -320,7 +328,28 @@ fn commander_room_has_one_recipient_and_no_round_robin_or_peer_model_switches() 
         "commander-recipient",
     ]);
     rt.clicks(&["island-bookmark-collaboration", "bot-team"]);
-    rt.shown(&["room-list", "commander-recipient", "new-bot"]);
+    rt.shown(&[
+        "room-list",
+        "commander-recipient",
+        "new-bot",
+        "coord-work",
+        "coord-members",
+    ]);
+    rt.tap_key("coord-records");
+    rt.shown(&["chat-scroll", "coord-back"]);
+    rt.tap_key("bot-team");
+    rt.shown(&["coord-members", "coord-records"]);
+    rt.hidden(&["chat-scroll"]);
+
+    // Idle commander rooms allow reassigning the commander directly from the members dialog.
+    let mut rt = runtime(commander_room(), (1180., 800.));
+    rt.clicks(&["room-members-btn", "room-choose-lead"]);
+    assert!(rt.has("room-lead-beta"));
+    rt.clicks(&["room-lead-beta", "room-save", "room-save"]);
+    assert!(
+        matches!(last_act(&rt), Some(Action::SaveRoom { id: Some(id), members, reseat: true, .. })
+        if id == "team" && members == &["beta", "alpha"])
+    );
 
     let mut s = commander_room();
     s.selected = None;
@@ -330,6 +359,9 @@ fn commander_room_has_one_recipient_and_no_round_robin_or_peer_model_switches() 
     rt.shown(&["island-bookmark-collaboration", "room-list", "bot-team"]);
     rt.tap_key("bot-team");
     assert!(rt.has("commander-recipient") && rt.no("room-list"));
+    rt.tap_key("chat-heading-btn");
+    assert!(rt.has("room-dialog"));
+    rt.tap_key("room-close");
     rt.tap_key("back-bots");
     assert!(rt.has("room-list") && rt.no("commander-recipient"));
     rt.tap_key("rooms-new");
@@ -366,6 +398,65 @@ fn collaboration_widget_filters_and_reports_news_separately_from_bots() {
 }
 
 #[test]
+fn collaboration_previews_only_name_the_actual_authors_and_members() {
+    let mut s = commander_room();
+    s.boot["team"] = json!({"me":"self"});
+    s.bots.push(json!({"id":"other","name":"Private Bot"}));
+    s.messages = vec![
+        json!({"role":"user","text":"First","author":{"user":"peer","name":"Luna"}}),
+        json!({"role":"file","file":{"filename":"report.pdf"},"speaker":"beta"}),
+        json!({"role":"assistant","attachments":[{"filename":"notes.txt"}],"speaker":"other"}),
+    ];
+    let rt = runtime(s, (1180., 800.));
+    let authors = rt
+        .elements()
+        .into_iter()
+        .filter(|e| e.path.contains("coord-records/"))
+        .filter_map(|e| e.text)
+        .collect::<Vec<_>>();
+    for name in ["Luna", "翻译", "Bot", "report.pdf", "notes.txt"] {
+        assert!(authors.iter().any(|author| author == name), "{authors:?}");
+    }
+    assert!(
+        !authors
+            .iter()
+            .any(|author| author == "Private Bot" || author == "小助手")
+    );
+}
+
+#[test]
+fn reopening_or_switching_collaborations_keeps_each_draft_on_its_own_workspace() {
+    let mut s = commander_room();
+    s.bots
+        .push(json!({"id":"project","name":"Project","members":["alpha","beta"]}));
+    s.composer = TextEdit::new("team draft");
+    let mut rt = runtime(s, (1180., 800.));
+    rt.clicks(&[
+        "island-bookmark-collaboration",
+        "coord-records",
+        "bot-project",
+    ]);
+    rt.shown(&["coord-members", "coord-records"]);
+    rt.hidden(&["chat-scroll", "commander-recipient"]);
+    assert_eq!(rt.state.selected.as_deref(), Some("project"));
+    assert!(rt.state.composer.text.is_empty());
+    rt.upd(|s| s.composer = TextEdit::new("project draft"));
+    rt.clicks(&["coord-records", "bot-project"]);
+    rt.shown(&["coord-members", "coord-records"]);
+    assert_eq!(rt.state.composer.text, "project draft");
+    rt.clicks(&["coord-records", "bot-team"]);
+    rt.shown(&["coord-members", "coord-records", "commander-recipient"]);
+    rt.hidden(&["chat-scroll"]);
+    assert_eq!(rt.state.composer.text, "team draft");
+    assert!(
+        !rt.state
+            .actions
+            .iter()
+            .any(|a| matches!(a, Action::Send { .. } | Action::Coordinate { .. }))
+    );
+}
+
+#[test]
 fn hidden_collaborations_are_restored_from_their_own_list() {
     let mut s = commander_room();
     s.selected = None;
@@ -398,7 +489,12 @@ fn collaboration_widget_opens_existing_discussions_without_a_commander() {
         rt.shown(&["room-list", "bot-project"]);
         rt.tap_key("bot-project");
         assert_eq!(rt.state.selected.as_deref(), Some("project"));
-        assert!(rt.no("commander-recipient"));
+        rt.shown(&["coord-work", "coord-members", "coord-records", "input"]);
+        rt.hidden(&["chat-scroll", "chat-empty", "commander-recipient"]);
+        rt.tap_key("coord-records");
+        rt.shown(&["chat-scroll", "coord-back"]);
+        rt.tap_key("coord-back");
+        rt.shown(&["coord-members", "coord-records"]);
         if size.0 < 760. {
             rt.tap_key("back-bots");
             rt.shown(&["bot-project", "room-list", "tab-widgets"]);
@@ -580,6 +676,8 @@ fn room_header_controls_appear_only_for_active_rooms_and_dispatch_mode_and_summa
             last_act(&rt),
             Some(Action::SummarizeRoom { id, target: sent }) if id == "room" && sent == target
         ));
+        rt.shown(&["coord-back", "chat-scroll"]);
+        rt.tap_key("coord-back");
     }
 
     // Hidden when not ready.
@@ -1949,7 +2047,10 @@ fn desktop_widget_bookmarks_do_not_take_space_from_the_conversation() {
     assert_eq!(rect("island-shelf")[0], 286.0);
     assert_eq!(rect("chat-surface")[0], 296.0);
     assert_eq!(rect("composer")[0], rect("message-bubble")[0]);
-    assert_eq!(rect("composer")[0], rect("chat-surface")[0] + 48.0 + 20.0);
+    assert_eq!(
+        rect("composer")[0],
+        rect("chat-surface")[0] + rect("island-shelf")[2] + 20.0
+    );
 }
 
 #[test]
@@ -2010,14 +2111,17 @@ fn desktop_bookmark_hover_keeps_the_wider_reply_and_composer_in_place() {
         );
         let key = "island-bookmark-notes";
         let resting = rect(&rt, key);
-        assert!((resting[2] - 48.0 * zoom).abs() < 1.0, "{resting:?}");
+        assert!((resting[2] - 32.0 * zoom).abs() < 1.0, "{resting:?}");
         assert!(resting[0] + resting[2] <= reply[0]);
 
         hover(&mut rt, key);
         rt.frame(0.15);
         settle_rt(&mut rt);
         let expanded = rect(&rt, key);
-        assert!(expanded[2] >= 112.0 * zoom - 1.0, "{expanded:?}");
+        assert!(
+            expanded[2] - resting[2] >= 64.0 * zoom - 1.0,
+            "{expanded:?}"
+        );
         assert_eq!(layout(&rt), before, "hover at {width}, {ui_size}%");
         rt.pointer_move(0.0, 0.0);
         rt.frame(0.0);

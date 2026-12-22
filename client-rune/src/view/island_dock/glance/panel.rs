@@ -585,7 +585,7 @@ pub(in crate::view) fn overlay(s: &State, k: &Kit) -> Vec<El> {
                     .map_or(top + 12.0, |r| r[1] / theme::zoom(s));
                 [rail_x, rail_y]
             });
-        let left = x + RAIL;
+        let left = x + space.rail;
         let w = (MAX_LABEL + LABEL_PAD * 2.).min(space.width - left - PAD);
         // Never move a row under the pointer when the final bookmark opens.
         let y = y.clamp(top, (bottom - STEP).max(top));

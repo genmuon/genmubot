@@ -31,7 +31,7 @@ pub(super) use resize::OWNER_WIDTH;
 pub(crate) use resize::PanelBox;
 pub(crate) const COLLAB: &str = "collaboration";
 pub(crate) const USAGE: &str = "usage";
-pub(super) const RAIL: f32 = 48.0;
+const RAIL: f32 = 48.0;
 pub(super) const OWNER_HEIGHT: f32 = 52.0;
 const STEP: f32 = 32.0;
 const COLUMN: f32 = RAIL / 2.0;
@@ -266,9 +266,33 @@ pub(super) fn measure(s: &State, width: f32, height: f32, top: f32, narrow: bool
     let second = preview
         .and_then(|preview| preview.second)
         .or(dock.layout.second);
-    dock.space.set(Space::measured(
-        width, height, top, narrow, preferred, second,
-    ));
+    let mut space = Space::measured(width, height, top, narrow, preferred, second);
+    // Determine whether Bot has a bookmark using the compact layout first.
+    // A wider rail can hide a pane beside Company, never reveal one.
+    dock.space.set(space);
+    if !narrow && !dock.collapsed && needs_marker_column(s) {
+        space.rail = RAIL;
+        dock.space.set(space);
+    }
+}
+
+fn needs_marker_column(s: &State) -> bool {
+    // A stack still shows its connector scope or the sum of its mail counts.
+    if s.islands.iter().chain(&s.replies.pins).any(|item| {
+        if item["kind"].is_null() {
+            return false;
+        }
+        bookmark(s, item)
+            .is_some_and(|b| b.connector.is_some() || (b.mail && mail_unread_count(s, b.id) > 0))
+    }) {
+        return true;
+    }
+    let show_bots = !columns(s).iter().any(|ids| ids.contains(&BOT));
+    super::sidebar::rail_has_badge(s, show_bots)
+}
+
+pub(super) fn rail_width(s: &State) -> f32 {
+    s.island_dock.space.get().rail
 }
 
 fn visible_pane(s: &State, id: &str) -> bool {
@@ -307,7 +331,7 @@ fn columns(s: &State) -> Vec<Vec<&str>> {
             } else {
                 0.
             };
-        let room = space.width - right - RAIL - PANEL_GAP - super::card_window::MARGIN;
+        let room = space.width - right - space.rail - PANEL_GAP - super::card_window::MARGIN;
         if room < super::stage::DEFAULT_SIZE[0] {
             columns.clear();
         }
@@ -1734,7 +1758,14 @@ fn desktop_mark(
         )
     } else {
         let corner = cue
-            .absolute(COLUMN - side, STEP - side - 2.0)
+            .absolute(
+                if rail_width(s) == STEP {
+                    STEP - side - 2.
+                } else {
+                    COLUMN - side
+                },
+                STEP - side - 2.0,
+            )
             .radius(crate::theme::radius::PILL)
             .fill(crate::theme::sheet(s, k));
         (icon(), Some(corner))
@@ -1742,8 +1773,8 @@ fn desktop_mark(
 }
 
 // Two inward curves join the active bookmark to the card on its left.
-fn linked_tab(k: &Kit) -> El {
-    let tip = RAIL - 3.0;
+fn linked_tab(k: &Kit, rail: f32) -> El {
+    let tip = rail - 3.0;
     let path = rune::Path::new()
         .move_to([0., 0.])
         .cubic_to([0., 6.], [3., 8.], [9., 8.])
@@ -1757,7 +1788,7 @@ fn linked_tab(k: &Kit) -> El {
     rune::canvas(rune::Shape::new().fill_path(&path, k.c.bg_accent.alpha(0.17)))
         .key("linked-tab")
         .absolute(0., -4.)
-        .size(RAIL, STEP + 8.)
+        .size(rail, STEP + 8.)
         .paint_order(-1)
         .inert()
         .a11y_hidden()
@@ -1865,7 +1896,9 @@ pub(super) fn rail_key(
     } else {
         0.0
     };
-    let width = RAIL + reach;
+    let rail = rail_width(s);
+    let compact = rail == STEP;
+    let width = rail + reach;
     let open = Spring::from_motion(0.29, 0.4);
     let close = tab_close();
     let reduced = s.motion.reduced_motion();
@@ -1897,9 +1930,9 @@ pub(super) fn rail_key(
     };
     // The lens melts the tab into the rail; the outline it gets without one would run across it.
     let join = if crate::theme::system_opaque(s) {
-        RAIL
+        rail
     } else {
-        RAIL - TAB_OVERLAP
+        rail - TAB_OVERLAP
     };
     let face = row()
         .key("face")
@@ -1929,8 +1962,8 @@ pub(super) fn rail_key(
         .child(
             el().key("glyph")
                 .absolute(0.0, 0.0)
-                .size(COLUMN, STEP)
-                .pl(4.0)
+                .size(if compact { rail } else { COLUMN }, STEP)
+                .pl(if compact { 0. } else { 4. })
                 .center()
                 .child(
                     mark.group_scale(1.25)
@@ -1939,19 +1972,19 @@ pub(super) fn rail_key(
                 )
                 .children(corner),
         )
-        .child(
+        .children((!compact).then(|| {
             el().key("marker")
                 .absolute(COLUMN, 0.0)
                 .size(COLUMN, STEP)
                 .center()
-                .children(markers),
-        )
+                .children(markers)
+        }))
         .child(
             row()
                 .key("caption")
                 .frame_motion(contents)
                 // Keep the reveal inside the rounded tip, even mid-spring.
-                .absolute(RAIL, 0.0)
+                .absolute(rail, 0.0)
                 .size((reach - LABEL_PAD).max(0.0), STEP)
                 .center_y()
                 .clip_x()
@@ -2021,7 +2054,7 @@ pub(super) fn rail_key(
         .press(k.c.pressed)
         .child(face);
     let button = if shortcut.is_some() && glance::linked(s) == shortcut {
-        button.child(linked_tab(k))
+        button.child(linked_tab(k, rail))
     } else {
         button
     };
@@ -2161,6 +2194,7 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
         return crate::theme::surface(restore, s, k, 200).radius(crate::theme::radius::MD);
     }
     // Resolve the visible panes once for the entire shelf, not once per bookmark.
+    let rail = rail_width(s);
     let shown = columns(s);
     let tucked = !narrow && !shown.is_empty();
     let visible = shelf_bookmarks(s, narrow, &shown);
@@ -2306,7 +2340,7 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
             && linked
                 .is_some_and(|front| front == id || members.iter().any(|member| member == front))
         {
-            key = key.child(linked_tab(k));
+            key = key.child(linked_tab(k, rail));
         } else if open {
             if narrow {
                 key = key.fill(k.c.bg_accent.alpha(0.12));
@@ -2324,7 +2358,7 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
         if grouped.is_some() {
             key = key.child(
                 el().key("stack-mark")
-                    .absolute(5.0, STEP - 4.0)
+                    .absolute(if rail == STEP { 9.5 } else { 5.0 }, STEP - 4.0)
                     .size(13.0, 2.0)
                     .radius(crate::theme::radius::PILL)
                     .fill(k.c.text_muted)
@@ -2397,6 +2431,7 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
     .label(tr("新建挂件"))
     .on_press(open_new_widget)
     .on_secondary_press(|s, _, _| open_layouts(s));
+    let divider_inset = if rail == STEP { 6. } else { 10. };
     let mut footer = Some(
         col()
             .key("island-shortcuts")
@@ -2408,15 +2443,15 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
                 add.wheel_passes_below()
             })
             .child(
-                el().size(RAIL - 20.0, 1.0)
-                    .ml(10.0)
+                el().size(rail - 2. * divider_inset, 1.0)
+                    .ml(divider_inset)
                     .my(2.0)
                     .fill(k.c.border_base),
             )
             .child(
                 col()
                     .key("owner-bar")
-                    .w(RAIL)
+                    .w(rail)
                     .self_start()
                     .children(shortcuts),
             ),
@@ -2439,12 +2474,12 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
     };
     let glass = crate::theme::surface(el().key("island-shelf-glass"), s, k, 199)
         .absolute(-inset, 0.0)
-        .size(RAIL + inset, h)
+        .size(rail + inset, h)
         .radius(crate::theme::radius::LG)
         .wheel_passes_below();
     let glass = if tucked {
         el().absolute(0.0, 0.0)
-            .size(RAIL + TAB_REACH + 18.0, h)
+            .size(rail + TAB_REACH + 18.0, h)
             .clip_x()
             .child(glass)
     } else {
@@ -2476,7 +2511,7 @@ pub(super) fn shelf(s: &State, k: &Kit, narrow: bool, height: f32) -> El {
         .key("island-shelf")
         .role("toolbar")
         .label(tr("挂件"))
-        .size(RAIL, h)
+        .size(rail, h)
         .frame_motion(glance::FLOW)
         .child(glass)
         .child(list)
@@ -4248,7 +4283,7 @@ mod tests {
         assert_eq!(rect(&mut rt, "island-shelf")[0], 356.0);
         assert_eq!(rect(&mut rt, "chat-surface")[0], 366.0);
         let shortcuts = rect(&mut rt, "owner-bar");
-        assert_eq!((shortcuts[0], shortcuts[2]), (356.0, RAIL));
+        assert_eq!((shortcuts[0], shortcuts[2]), (356.0, STEP));
         rt.pointer_up(x + 70.0, y);
         rt.frame(0.0);
         assert_eq!(rt.state.island_dock.panel.right, 356.0);
@@ -4438,6 +4473,75 @@ mod tests {
     }
 
     #[test]
+    fn desktop_rail_reclaims_the_empty_marker_column_and_restores_it_on_demand() {
+        let mut s = workbench();
+        s.bots = vec![
+            json!({"id":"chat","unread":true}),
+            json!({"id":"group","members":["chat"]}),
+        ];
+        s.selected = Some("chat".into());
+        s.islands
+            .push(json!({"id":"git","kind":"github","name":"GitHub"}));
+        let mut rt = Runtime::new(s, crate::view::view, (1180., 800.), Env::new(false, 1.));
+        let check = |rt: &mut Runtime<State>, width: f32| {
+            rt.frame(0.);
+            rt.settle_all();
+            rt.frame(0.);
+            let [left, _, w, _] = rt.presented("island-shelf").unwrap().0;
+            assert_eq!(w, width);
+            for key in [
+                "island-bookmark-one",
+                "island-add",
+                "settings-entry",
+                "usage-entry",
+            ] {
+                let [x, _, w, _] = rt.presented(key).unwrap().0;
+                assert_eq!((x, w), (left, width), "{key}");
+                let glyph = rt.presented(&format!("{key}/face/glyph")).unwrap().0;
+                assert_eq!(glyph[2], if width == STEP { STEP } else { COLUMN });
+            }
+        };
+        // The open Bot pane and a developer-only bookmark have no slots on this rail.
+        check(&mut rt, STEP);
+        rt.update(|s, _| s.developer = true);
+        check(&mut rt, RAIL);
+        rt.update(|s, _| s.developer = false);
+        check(&mut rt, STEP);
+        let read_mail = |s: &mut State, seen| {
+            s.mail
+                .boxes
+                .entry("pinned".into())
+                .or_default()
+                .pages
+                .insert(
+                    "INBOX\0All\0".into(),
+                    crate::mail_operations::Page {
+                        list: vec![crate::mail_operations::Summary {
+                            id: "message".into(),
+                            seen: Some(seen),
+                            ..Default::default()
+                        }],
+                        more: false,
+                    },
+                );
+        };
+        rt.update(|s, _| read_mail(s, false));
+        check(&mut rt, RAIL);
+        assert!(rt.find("island-badge-pinned").is_some());
+        rt.update(|s, _| read_mail(s, true));
+        check(&mut rt, STEP);
+        rt.update(|s, _| s.bots[1]["unread"] = json!(true));
+        check(&mut rt, RAIL);
+        assert!(rt.find("island-badge-collaboration").is_some());
+        rt.update(|s, _| s.bots[1]["unread"] = json!(false));
+        check(&mut rt, STEP);
+        rt.update(|s, _| s.island_dock.layout.columns.clear());
+        check(&mut rt, RAIL);
+        rt.update(|s, _| s.bots[0]["unread"] = json!(false));
+        check(&mut rt, STEP);
+    }
+
+    #[test]
     fn desktop_bookmark_reserves_both_columns_and_fits_the_shaped_name() {
         let mut s = workbench();
         s.developer = true;
@@ -4524,11 +4628,11 @@ mod tests {
                 assert!(tabs.next().is_none(), "two glass tabs (reduced {reduced})");
                 first
             };
-            let width = |rt: &Runtime<State>| tab(rt).map_or(RAIL, |[x, _, w, _]| x + w - rail[0]);
+            let width = |rt: &Runtime<State>| tab(rt).map_or(STEP, |[x, _, w, _]| x + w - rail[0]);
             let (x, y) = rt.find(key).unwrap();
             dwell(&mut rt, x, y);
             let target = rt.presented(key).unwrap().0[2];
-            assert!(target > RAIL && target < RAIL + TAB_REACH - BOUNCE);
+            assert!(target > STEP && target < STEP + TAB_REACH - BOUNCE);
             if reduced {
                 assert!(rt.presented("island-bookmark-one/face/caption").unwrap().0[2] > 0.0);
             }
@@ -4537,7 +4641,7 @@ mod tests {
                 assert_eq!(width(&rt), target);
             } else {
                 assert!(
-                    RAIL < width(&rt) && width(&rt) < target,
+                    STEP < width(&rt) && width(&rt) < target,
                     "width {}",
                     width(&rt)
                 );
@@ -4577,14 +4681,14 @@ mod tests {
             rt.frame(0.05);
             if !reduced {
                 assert!(
-                    RAIL < width(&rt) && width(&rt) < next,
+                    STEP < width(&rt) && width(&rt) < next,
                     "width {}",
                     width(&rt)
                 );
             }
             rt.settle_all();
             rt.frame(0.0);
-            assert_eq!(width(&rt), RAIL);
+            assert_eq!(width(&rt), STEP);
             assert_eq!(rt.presented("island-shelf").unwrap().0, rail);
         }
     }
@@ -4638,7 +4742,7 @@ mod tests {
             let pinned = positions(&rt);
             let shelf = rt.presented("island-shelf").unwrap().0;
             for [x, y, w, h] in pinned {
-                assert_eq!((x, w, h), (shelf[0], RAIL, STEP));
+                assert_eq!((x, w, h), (shelf[0], STEP, STEP));
                 assert!(y + h <= shelf[1] + shelf[3] && y + h < height);
             }
             assert!(pinned.windows(2).all(|p| p[0][1] + STEP <= p[1][1]));
@@ -4743,7 +4847,7 @@ mod tests {
             let bounds = |rt: &mut Runtime<State>, key| rt.presented(key).unwrap().0;
             let [left, top, width, height] = bounds(&mut rt, key);
             let shelf = bounds(&mut rt, "island-shelf");
-            assert_eq!((left, width), (shelf[0], 48.0));
+            assert_eq!((left, width), (shelf[0], STEP));
             assert_eq!(shelf[2], width);
             let y = top + height * 0.5;
             let move_to = |rt: &mut Runtime<State>, x| {
@@ -4754,10 +4858,10 @@ mod tests {
             move_to(&mut rt, left + 18.0);
             let expanded = bounds(&mut rt, key)[2];
             assert_eq!(
-                expanded == RAIL + MAX_LABEL + 2.0 * LABEL_PAD,
+                expanded == STEP + MAX_LABEL + 2.0 * LABEL_PAD,
                 help_title.is_some()
             );
-            assert!(expanded > RAIL);
+            assert!(expanded > STEP);
             assert_eq!(bounds(&mut rt, "island-shelf"), shelf);
             assert_eq!(bounds(&mut rt, "island-bookmark-two")[2], width);
             // Dwell near the far edge long enough to reveal an overlay scroll bar.
@@ -4821,10 +4925,10 @@ mod tests {
                     let title = format!("{}/face/caption/title", button.key.unwrap());
                     assert_eq!(
                         button.rect[2],
-                        RAIL + rt.presented(&title).unwrap().0[2] + 2.0 * LABEL_PAD
+                        STEP + rt.presented(&title).unwrap().0[2] + 2.0 * LABEL_PAD
                     );
                 } else {
-                    assert_eq!(button.rect[2], RAIL);
+                    assert_eq!(button.rect[2], STEP);
                 }
             }
         }
