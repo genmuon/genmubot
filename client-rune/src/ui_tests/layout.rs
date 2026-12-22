@@ -1588,6 +1588,35 @@ fn increased_contrast_draws_empty_stars_and_the_scroll_thumb_in_full() {
     );
 }
 
+/// The line at rest is half see-through ink, which the palette cannot reach either.
+#[test]
+fn increased_contrast_draws_the_working_line_in_full_and_a_screen_reader_hears_it_once() {
+    let mut s = state();
+    s.thinking = vec![("t1".into(), "alpha".into(), String::new())];
+    let mut rt = runtime(s, (1120.0, 780.0));
+    rt.set_system_increased_contrast(true);
+    settle_rt(&mut rt);
+    let muted = crate::theme::for_state(&rt.state).c.text_muted;
+    let elements = rt.elements();
+    let mut words = elements
+        .iter()
+        .filter(|e| e.path.contains("/message-working/") && e.text.is_some())
+        .peekable();
+    assert!(words.peek().is_some());
+    for e in words {
+        assert_eq!((e.text_color, e.opacity), (Some(muted), 1.0));
+    }
+    let row = elements
+        .iter()
+        .find(|e| e.key.as_deref() == Some("message-working"));
+    let line = row.unwrap().label.as_deref();
+    let heard = rt.accessibility_tree().nodes;
+    let heard = heard
+        .iter()
+        .filter(|(_, node)| node.label() == line || node.value() == line);
+    assert_eq!(heard.count(), 1);
+}
+
 #[test]
 fn a_long_conversation_name_stays_inside_the_heading_and_picker() {
     let title = "公司资料挂载验收：请实际执行只读挂载并汇报结果";

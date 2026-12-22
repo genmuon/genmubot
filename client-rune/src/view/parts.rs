@@ -144,10 +144,15 @@ pub(crate) fn thinking_dots(k: &Kit, nap: bool, reduced: bool) -> El {
 static SHIMMER: [(f32, f32); 4] = [(0.0, 0.5), (0.06, 1.0), (0.14, 0.5), (1.0, 0.5)];
 
 /// Text Shimmer: a band of light crosses a short line left to right, one character after
-/// another, then rests until the next pass 2.2s later. Reduced motion shows the plain line.
+/// another, then rests until the next pass 2.2s later. Reduced motion shows the plain line, and
+/// so does increased contrast: letters at rest are see-through. A screen reader hears the row's
+/// label instead.
 pub(crate) fn shimmer(k: &Kit, line: &str, reduced: bool) -> El {
-    if reduced {
-        return text(line).font(font(k, 12.0, 400.0)).color(k.c.text_muted);
+    if reduced || k.is_increased_contrast() {
+        return text(line)
+            .font(font(k, 12.0, 400.0))
+            .color(k.c.text_muted)
+            .a11y_hidden();
     }
     let count = line.chars().count().max(1) as f32;
     // Known limit: one element per character, so Latin loses its kerning and a row too narrow
