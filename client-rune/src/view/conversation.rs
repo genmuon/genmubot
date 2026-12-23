@@ -1879,44 +1879,10 @@ pub(super) fn task_summary_indexed(
     let summary_browser = (if web_step { !open } else { browsing })
         .then(|| super::run_steps::open_virtual_browser_link(s, k, format!("{key}-open-browser")))
         .flatten();
-    let normal_changes_flag = format!("normal-changes-open-{task}");
-    let normal_changes_open =
-        hidden_file_count.is_some() && s.edits.contains_key(&normal_changes_flag);
-    let normal_changes_pill = hidden_file_count.map(|count| {
-        let label = t("修改了 {0} 个文件", &[&count.to_string()]);
-        let raw_files = raw_changes
-            .and_then(|row| row["files"].as_array())
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        let added: i64 = raw_files.iter().filter_map(|f| f["added"].as_i64()).sum();
-        let removed: i64 = raw_files.iter().filter_map(|f| f["removed"].as_i64()).sum();
-        let toggle = normal_changes_flag.clone();
-        let mut pill = super::icon_key::keeps_typing(row(), super::quota::PHONE)
-            .key(format!("normal-changes-{task}"))
-            .role("button")
-            .label(label.clone())
-            .expanded(normal_changes_open)
-            .focusable(true)
-            .min_h(24.0)
-            .min_w(0.0)
-            .px(6.0)
-            .gap(6.0)
-            .center_y()
-            .radius(crate::theme::radius::XS)
-            .hover(crate::theme::hover_fill(k))
-            .focus_halo(k, crate::theme::radius::XS)
-            .child(text(label).font(font(k, 12.0, 400.0)).color(k.c.text_muted));
-        if added > 0 || removed > 0 {
-            pill = pill.child(super::diff::counts(k, added, removed));
-        }
-        pill.child(super::disclosure_chevron(k, normal_changes_open))
-            .on_press(move |s: &mut State| {
-                s.toggle_edit_flag(&toggle);
-            })
-    });
-    let normal_changes_files = (normal_changes_open)
-        .then(|| raw_changes.map(|row| super::changes::normal_files_list(s, row, k)))
-        .flatten();
+    let (normal_changes_pill, normal_changes_files) = hidden_file_count
+        .map(|count| super::changes::normal_line(s, task, count, raw_changes, k))
+        .unzip();
+    let normal_changes_files = normal_changes_files.flatten();
     let (plan, plan_rows) = plan.unzip();
     let header = headed.then_some(header);
     let (head, lead) = if question.is_some() {

@@ -8,8 +8,19 @@ use std::sync::Arc;
 
 #[derive(Debug, PartialEq)]
 enum Segment {
-    Markdown { text: Arc<str>, hash: u64 },
+    Markdown {
+        text: Arc<str>,
+        hash: u64,
+        has_table: bool,
+    },
     Code(CodeBlock),
+}
+
+#[derive(Clone)]
+struct ProsePart {
+    text: Arc<str>,
+    hash: u64,
+    has_table: bool,
 }
 
 #[cfg(test)]
@@ -17,7 +28,11 @@ impl Segment {
     fn markdown(source: String) -> Self {
         let text: Arc<str> = Arc::from(source);
         let hash = hash_str(&text);
-        Self::Markdown { text, hash }
+        Self::Markdown {
+            text,
+            hash,
+            has_table: false,
+        }
     }
 }
 
@@ -35,8 +50,8 @@ const RENDERED_CACHE_CAP: usize = 384;
 const RENDERED_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
 const STREAMING_RENDERED_CACHE_CAP: usize = 32;
 const STREAMING_RENDERED_CACHE_MAX_BYTES: usize = 512 * 1024;
-const BREAKABLE_CACHE_CAP: usize = 128;
-const BREAKABLE_CACHE_MAX_BYTES: usize = 512 * 1024;
+const PROSE_CACHE_CAP: usize = 128;
+const PROSE_CACHE_MAX_BYTES: usize = 512 * 1024;
 
 type SegmentsCacheKey = (u64, usize);
 type SegmentsCacheEntry = (Arc<str>, Arc<[Segment]>);
@@ -141,10 +156,10 @@ thread_local! {
     // evict settled messages from SEGMENTS_CACHE.
     static STREAMING_SEGMENTS_CACHE: RefCell<Option<(SegmentsCacheKey, SegmentsCacheEntry)>> =
         const { RefCell::new(None) };
-    // Bounded cache for `breakable()` prose segments containing inline code so settled prose
-    // before fenced code blocks does not re-run pulldown-cmark on every streaming token.
-    static BREAKABLE_CACHE: RefCell<super::StrCache<Arc<str>>> = RefCell::new(
-        super::BoundedCache::new(BREAKABLE_CACHE_CAP, BREAKABLE_CACHE_MAX_BYTES),
+    // Bounded cache for preprocessed prose chunks containing math, tables, or inline code so
+    // settled prose before fenced code blocks skips pulldown-cmark on every streaming token.
+    static PROSE_CACHE: RefCell<super::StrCache<Arc<[ProsePart]>>> = RefCell::new(
+        super::BoundedCache::new(PROSE_CACHE_CAP, PROSE_CACHE_MAX_BYTES),
     );
     // Bounded cache of rendered `Segment::Markdown` `El` subtrees. `rune-kit`'s internal memo
     // skips caching whenever `on_link` / `on_link_secondary` handlers are attached; caching the
@@ -168,7 +183,7 @@ thread_local! {
 pub(super) fn clear_cache() {
     SEGMENTS_CACHE.with(|cache| cache.borrow_mut().0.clear());
     STREAMING_SEGMENTS_CACHE.with(|cache| *cache.borrow_mut() = None);
-    BREAKABLE_CACHE.with(|cache| cache.borrow_mut().clear());
+    PROSE_CACHE.with(|cache| cache.borrow_mut().clear());
     RENDERED_MARKDOWN_CACHE.with(|cache| cache.borrow_mut().0.clear());
     STREAMING_RENDERED_CACHE.with(|cache| cache.borrow_mut().0.clear());
 }
@@ -223,55 +238,30 @@ fn cached_segments_for(source: &str, streaming: bool) -> Arc<[Segment]> {
 
 pub(super) use genmubot_widget::reply::{fence_closes, fence_opens, spaced};
 
-/// Rune glues inline code to its padding with no-break spaces, so 「、`a`、`b`」 written
-/// without spaces is one unbreakable word that runs out of the bubble. A zero-width space on each
-/// side of a code span lets the line break there; lines fill greedily, so the break after it is
-/// taken only when what follows (「、」) would not fit. An opening bracket keeps its code, and
-/// an emphasis mark beside it gets nothing, so `_…_` around CJK words still closes where it did.
-fn breakable(source: String) -> String {
-    if !source.contains('`') {
-        return source;
+fn push_code_cuts(cuts: &mut Vec<usize>, source: &str, range: std::ops::Range<usize>) {
+    let before = source[..range.start].chars().next_back().is_some_and(|c| {
+        !c.is_whitespace() && c != '\u{200b}' && !"*_~([{（【「『“‘《〈<".contains(c)
+    });
+    let after = source[range.end..]
+        .chars()
+        .next()
+        .is_some_and(|c| !c.is_whitespace() && c != '\u{200b}' && !"*_~".contains(c));
+    if before {
+        cuts.push(range.start);
     }
-    use pulldown_cmark::{Event, LinkType, Options, Parser, Tag, TagEnd};
-    let options =
-        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
-    // A reference link's label must stay as written to match its definition.
-    let mut labels: Vec<bool> = Vec::new();
-    let cuts: Vec<usize> = Parser::new_ext(&source, options)
-        .into_offset_iter()
-        .filter(|(event, _)| match event {
-            Event::Start(Tag::Link { link_type, .. } | Tag::Image { link_type, .. }) => {
-                labels.push(!matches!(
-                    link_type,
-                    LinkType::Inline | LinkType::Autolink | LinkType::Email
-                ));
-                false
-            }
-            Event::End(TagEnd::Link | TagEnd::Image) => {
-                labels.pop();
-                false
-            }
-            Event::Code(_) => !labels.contains(&true),
-            _ => false,
-        })
-        .flat_map(|(_, range)| {
-            let before = source[..range.start].chars().next_back().is_some_and(|c| {
-                !c.is_whitespace() && c != '\u{200b}' && !"*_~([{（【「『“‘《〈<".contains(c)
-            });
-            let after = source[range.end..]
-                .chars()
-                .next()
-                .is_some_and(|c| !c.is_whitespace() && c != '\u{200b}' && !"*_~".contains(c));
-            [before.then_some(range.start), after.then_some(range.end)]
-        })
-        .flatten()
-        .collect();
+    if after {
+        cuts.push(range.end);
+    }
+}
+
+fn insert_zwsp(source: &str, cuts: &[usize], base: usize) -> String {
     if cuts.is_empty() {
-        return source;
+        return source.to_owned();
     }
     let mut out = String::with_capacity(source.len() + cuts.len() * 3);
     let mut from = 0;
-    for at in cuts {
+    for &raw_at in cuts {
+        let at = raw_at - base;
         out.push_str(&source[from..at]);
         out.push('\u{200b}');
         from = at;
@@ -280,17 +270,16 @@ fn breakable(source: String) -> String {
     out
 }
 
-fn breakable_cached(source: String) -> Arc<str> {
-    if !source.contains('`') {
-        return Arc::from(source);
+/// Test wrapper verifying inline-code zero-width break insertion through the production prose pass.
+#[cfg(test)]
+fn breakable(source: String) -> String {
+    if !source.contains('`') || source.trim().is_empty() {
+        return source;
     }
-    BREAKABLE_CACHE.with(|cache| {
-        cache.borrow_mut().get_or_insert_str(
-            &source,
-            |out: &Arc<str>| out.len(),
-            |_| Arc::from(breakable(source.clone())),
-        )
-    })
+    parse_prose_parts(source)
+        .into_iter()
+        .map(|part| part.text.to_string())
+        .collect()
 }
 
 /// A display formula standing on lines of its own at the start of `source`, `$$…$$` or `\[…\]`:
@@ -412,40 +401,60 @@ fn with_plain_math(source: String) -> String {
     out
 }
 
-/// A table whose Bot named no side for a column of figures gets them against the right edge,
-/// where their digits line up.
-fn figures_right(table: &str) -> String {
-    use pulldown_cmark::{Alignment, Event, Options, Parser, Tag, TagEnd};
-    let figure = |words: &str| {
-        let number = words.trim_start_matches(['$', '¥', '￥', '€', '£', '+', '-', '−', '~', ' ']);
-        let rest = number.trim_start_matches(|c: char| c.is_ascii_digit() || ",. ".contains(c));
-        number.starts_with(|c: char| c.is_ascii_digit())
-            && (rest.is_empty() || matches!(rest, "%" | "％" | "K" | "M" | "B" | "k" | "x"))
-    };
-    let (mut column, mut words, mut body) = (0, String::new(), false);
-    // Per column: how many cells hold a figure, or `None` once one holds anything else.
-    let mut columns: Vec<Option<usize>> = Vec::new();
-    for event in Parser::new_ext(table, Options::ENABLE_TABLES) {
-        match event {
-            Event::Start(Tag::Table(sides)) => {
-                let open = |side: &Alignment| (*side == Alignment::None).then_some(0);
-                columns = sides.iter().map(open).collect();
-            }
-            Event::Start(Tag::TableRow) => (column, body) = (0, true),
-            Event::Start(Tag::TableCell) => words.clear(),
-            Event::Text(part) | Event::Code(part) => words.push_str(&part),
-            Event::End(TagEnd::TableCell) if body => {
-                if let Some(seen) = columns.get_mut(column) {
-                    *seen = seen.and_then(|n| match words.trim() {
-                        "" | "-" | "–" | "—" => Some(n),
-                        words => figure(words).then_some(n + 1),
-                    });
-                }
-                column += 1;
-            }
-            _ => {}
+fn is_figure_cell(words: &str) -> bool {
+    let number = words.trim_start_matches(['$', '¥', '￥', '€', '£', '+', '-', '−', '~', ' ']);
+    let rest = number.trim_start_matches(|c: char| c.is_ascii_digit() || ",. ".contains(c));
+    number.starts_with(|c: char| c.is_ascii_digit())
+        && (rest.is_empty() || matches!(rest, "%" | "％" | "K" | "M" | "B" | "k" | "x"))
+}
+
+struct TableFigures {
+    columns: Vec<Option<usize>>,
+    column: usize,
+    words: String,
+    body: bool,
+}
+
+impl TableFigures {
+    fn new(sides: &[pulldown_cmark::Alignment]) -> Self {
+        let open = |side: &pulldown_cmark::Alignment| {
+            (*side == pulldown_cmark::Alignment::None).then_some(0)
+        };
+        Self {
+            columns: sides.iter().map(open).collect(),
+            column: 0,
+            words: String::new(),
+            body: false,
         }
     }
+
+    fn start_row(&mut self) {
+        self.column = 0;
+        self.body = true;
+    }
+
+    fn start_cell(&mut self) {
+        self.words.clear();
+    }
+
+    fn push_text(&mut self, part: &str) {
+        self.words.push_str(part);
+    }
+
+    fn end_cell(&mut self) {
+        if self.body {
+            if let Some(seen) = self.columns.get_mut(self.column) {
+                *seen = seen.and_then(|n| match self.words.trim() {
+                    "" | "-" | "–" | "—" => Some(n),
+                    words => is_figure_cell(words).then_some(n + 1),
+                });
+            }
+            self.column += 1;
+        }
+    }
+}
+
+fn apply_figure_alignment(table: &str, columns: &[Option<usize>]) -> String {
     let right = |i: usize| matches!(columns.get(i), Some(Some(1..)));
     if !(0..columns.len()).any(right) {
         return table.to_owned();
@@ -468,6 +477,15 @@ fn figures_right(table: &str) -> String {
     lines.concat()
 }
 
+/// Test wrapper verifying numeric table-column alignment through the production prose pass.
+#[cfg(test)]
+fn figures_right(table: &str) -> String {
+    parse_prose_parts(table.to_owned())
+        .into_iter()
+        .map(|part| part.text.to_string())
+        .collect()
+}
+
 /// A footnote as the page would print it: its number raised where it is called, and before the
 /// note itself. Rune's Markdown has no footnotes and reads one as a link to its first word.
 fn with_plain_notes(source: &str) -> std::borrow::Cow<'_, str> {
@@ -487,17 +505,36 @@ fn with_plain_notes(source: &str) -> std::borrow::Cow<'_, str> {
     };
     let is_digits = |label: &str| !label.is_empty() && label.bytes().all(|b| b.is_ascii_digit());
     let mut used_numbers = std::collections::HashSet::<usize>::new();
-    for event in Parser::new_ext(source, options) {
+    let mut hits: Vec<(std::ops::Range<usize>, String, bool)> = Vec::new();
+    for (event, range) in Parser::new_ext(source, options).into_offset_iter() {
         match event {
-            Event::FootnoteReference(label) | Event::Start(Tag::FootnoteDefinition(label))
-                if is_digits(&label) =>
-            {
-                if let Ok(n) = label.parse::<usize>() {
+            Event::FootnoteReference(label) => {
+                if is_digits(&label)
+                    && let Ok(n) = label.parse::<usize>()
+                {
                     used_numbers.insert(n);
+                }
+                hits.push((range, label.into_string(), false));
+            }
+            Event::Start(Tag::FootnoteDefinition(label)) => {
+                if is_digits(&label)
+                    && let Ok(n) = label.parse::<usize>()
+                {
+                    used_numbers.insert(n);
+                }
+                if let Some(rel) = source[range.clone()].find("]:") {
+                    hits.push((
+                        range.start..range.start + rel + 2,
+                        label.into_string(),
+                        true,
+                    ));
                 }
             }
             _ => {}
         }
+    }
+    if hits.is_empty() {
+        return source.into();
     }
     let mut assigned = HashMap::<String, String>::new();
     let mut next_number = 1usize;
@@ -518,21 +555,19 @@ fn with_plain_notes(source: &str) -> std::borrow::Cow<'_, str> {
         assigned.insert(key, shown.clone());
         shown
     };
-    let said: Vec<_> = Parser::new_ext(source, options)
-        .into_offset_iter()
-        .filter_map(|(event, range)| match event {
-            Event::FootnoteReference(label) => Some((range, mark(&label))),
-            Event::Start(Tag::FootnoteDefinition(label)) => {
-                let end = range.start + source[range.clone()].find("]:")? + 2;
-                // Notes on lines of their own would otherwise run into one paragraph.
-                Some((range.start..end, format!("\n{}", mark(&label))))
-            }
-            _ => None,
+    let said: Vec<_> = hits
+        .into_iter()
+        .map(|(range, label, is_def)| {
+            let raised = mark(&label);
+            // Notes on lines of their own would otherwise run into one paragraph.
+            let words = if is_def {
+                format!("\n{raised}")
+            } else {
+                raised
+            };
+            (range, words)
         })
         .collect();
-    if said.is_empty() {
-        return source.into();
-    }
     let mut out = source.to_owned();
     for (range, words) in said.into_iter().rev() {
         out.replace_range(range, &words);
@@ -540,36 +575,166 @@ fn with_plain_notes(source: &str) -> std::borrow::Cow<'_, str> {
     out.into()
 }
 
-/// Prose cut around its tables, so that one too wide for the bubble scrolls alone.
-fn push_prose(out: &mut Vec<Segment>, prose: String) {
-    use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+/// Parses one prose chunk in a single pulldown-cmark pass (plus optional inline-math expansion):
+/// splits top-level tables, right-aligns numeric table columns, and inserts zero-width breaks
+/// around inline code spans.
+fn parse_prose_parts(prose: String) -> Vec<ProsePart> {
+    use pulldown_cmark::{Event, LinkType, Options, Parser, Tag, TagEnd};
     let prose = with_plain_math(prose);
-    let mut cuts = vec![0];
-    if prose.contains('|') {
-        let mut depth = 0;
-        for (event, range) in Parser::new_ext(&prose, Options::ENABLE_TABLES).into_offset_iter() {
-            match event {
-                Event::Start(Tag::Table(_)) if depth == 0 => cuts.extend([range.start, range.end]),
-                Event::Start(Tag::List(_) | Tag::BlockQuote(_)) => depth += 1,
-                Event::End(TagEnd::List(_) | TagEnd::BlockQuote(_)) => depth -= 1,
-                _ => {}
+    let has_pipe = prose.contains('|');
+    let has_tick = prose.contains('`');
+    if !has_pipe && !has_tick {
+        if prose.trim().is_empty() {
+            return Vec::new();
+        }
+        let text: Arc<str> = Arc::from(prose);
+        let hash = hash_str(&text);
+        return vec![ProsePart {
+            text,
+            hash,
+            has_table: false,
+        }];
+    }
+    let options =
+        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+    let mut depth = 0usize;
+    let mut labels: Vec<bool> = Vec::new();
+    let mut code_cuts: Vec<usize> = Vec::new();
+    let mut top_tables: Vec<(std::ops::Range<usize>, Vec<Option<usize>>)> = Vec::new();
+    let mut active_table: Option<(std::ops::Range<usize>, TableFigures)> = None;
+    let mut nested_table_starts: Vec<usize> = Vec::new();
+
+    for (event, range) in Parser::new_ext(&prose, options).into_offset_iter() {
+        match event {
+            Event::Start(Tag::List(_) | Tag::BlockQuote(_)) => depth += 1,
+            Event::End(TagEnd::List(_) | TagEnd::BlockQuote(_)) => depth = depth.saturating_sub(1),
+            Event::Start(Tag::Link { link_type, .. } | Tag::Image { link_type, .. }) => {
+                labels.push(!matches!(
+                    link_type,
+                    LinkType::Inline | LinkType::Autolink | LinkType::Email
+                ));
             }
+            Event::End(TagEnd::Link | TagEnd::Image) => {
+                labels.pop();
+            }
+            Event::Start(Tag::Table(sides)) => {
+                if depth == 0 {
+                    active_table = Some((range, TableFigures::new(&sides)));
+                } else {
+                    nested_table_starts.push(range.start);
+                }
+            }
+            Event::End(TagEnd::Table) => {
+                if depth == 0
+                    && let Some((table_range, figs)) = active_table.take()
+                {
+                    top_tables.push((table_range, figs.columns));
+                }
+            }
+            Event::Start(Tag::TableRow) => {
+                if let Some((_, figs)) = active_table.as_mut() {
+                    figs.start_row();
+                }
+            }
+            Event::Start(Tag::TableCell) => {
+                if let Some((_, figs)) = active_table.as_mut() {
+                    figs.start_cell();
+                }
+            }
+            Event::End(TagEnd::TableCell) => {
+                if let Some((_, figs)) = active_table.as_mut() {
+                    figs.end_cell();
+                }
+            }
+            Event::Text(part) => {
+                if let Some((_, figs)) = active_table.as_mut() {
+                    figs.push_text(&part);
+                }
+            }
+            Event::Code(part) => {
+                if let Some((_, figs)) = active_table.as_mut() {
+                    figs.push_text(&part);
+                }
+                if !labels.contains(&true) {
+                    push_code_cuts(&mut code_cuts, &prose, range);
+                }
+            }
+            _ => {}
         }
     }
-    cuts.push(prose.len());
-    // `cuts` alternates: prose, table, prose.
-    for (index, cut) in cuts.windows(2).enumerate() {
-        let part = &prose[cut[0]..cut[1]];
-        if !part.trim().is_empty() {
-            let part = if index % 2 == 1 {
-                figures_right(part)
-            } else {
-                part.to_owned()
-            };
-            let text = breakable_cached(part);
-            let hash = hash_str(&text);
-            out.push(Segment::Markdown { text, hash });
+
+    let mut out = Vec::with_capacity(top_tables.len() * 2 + 1);
+    let mut cursor = 0usize;
+    let mut cut_idx = 0usize;
+    let mut emit = |start: usize, end: usize, table_cols: Option<&[Option<usize>]>| {
+        let part = &prose[start..end];
+        if part.trim().is_empty() {
+            return;
         }
+        while cut_idx < code_cuts.len() && code_cuts[cut_idx] < start {
+            cut_idx += 1;
+        }
+        let cuts_start = cut_idx;
+        while cut_idx < code_cuts.len() && code_cuts[cut_idx] <= end {
+            cut_idx += 1;
+        }
+        let local_cuts = &code_cuts[cuts_start..cut_idx];
+        let with_zwsp = insert_zwsp(part, local_cuts, start);
+        let (final_text, has_table) = match table_cols {
+            Some(cols) => (apply_figure_alignment(&with_zwsp, cols), true),
+            None => (
+                with_zwsp,
+                nested_table_starts
+                    .iter()
+                    .any(|&pos| pos >= start && pos < end),
+            ),
+        };
+        let text: Arc<str> = Arc::from(final_text);
+        let hash = hash_str(&text);
+        out.push(ProsePart {
+            text,
+            hash,
+            has_table,
+        });
+    };
+
+    for (range, cols) in &top_tables {
+        emit(cursor, range.start, None);
+        emit(range.start, range.end, Some(cols));
+        cursor = range.end;
+    }
+    emit(cursor, prose.len(), None);
+    out
+}
+
+/// Prose cut around its tables, so that one too wide for the bubble scrolls alone.
+fn push_prose(out: &mut Vec<Segment>, prose: String) {
+    if prose.trim().is_empty() {
+        return;
+    }
+    if !prose.contains(['$', '|', '`']) {
+        let text: Arc<str> = Arc::from(prose);
+        let hash = hash_str(&text);
+        out.push(Segment::Markdown {
+            text,
+            hash,
+            has_table: false,
+        });
+        return;
+    }
+    let parts = PROSE_CACHE.with(|cache| {
+        cache.borrow_mut().get_or_insert_str(
+            &prose,
+            |parts: &Arc<[ProsePart]>| parts.iter().map(|p| p.text.len()).sum(),
+            |_| Arc::from(parse_prose_parts(prose.clone())),
+        )
+    });
+    for part in parts.iter() {
+        out.push(Segment::Markdown {
+            text: Arc::clone(&part.text),
+            hash: part.hash,
+            has_table: part.has_table,
+        });
     }
 }
 
@@ -929,68 +1094,8 @@ fn has_bare_url_in_text(text: &str, url: &str) -> bool {
     false
 }
 
-/// The mark a reply's link wears as a chip: what kind of file it opens, or whose page it is.
-/// `None` stays an ordinary link: any other page, and an address written out in full.
-fn link_mark(url: &str, source: &str) -> Option<&'static rune::Icon> {
+fn url_mark(url: &str) -> Option<&'static rune::Icon> {
     use super::panels::icons as panel;
-    use pulldown_cmark::{Event, LinkType, Options, Parser, Tag, TagEnd};
-    if !source.contains(']') {
-        return None;
-    }
-    // Known limit: Rune sizes a table's columns without a chip's padding, so a chip there
-    // would break inside its name. Links in a table stay as they were, and a link whose visible
-    // span text equals the raw URL itself keeps its own words instead of wearing a chip.
-    let mut in_table = 0usize;
-    let mut link_depth = 0usize;
-    let mut target_link: Option<(LinkType, String)> = None;
-    let mut has_named = false;
-    for (event, range) in Parser::new_ext(source, Options::ENABLE_TABLES).into_offset_iter() {
-        match event {
-            Event::Start(Tag::Table(_)) => in_table += 1,
-            Event::End(TagEnd::Table) => in_table = in_table.saturating_sub(1),
-            Event::Start(Tag::Link {
-                link_type,
-                dest_url,
-                ..
-            }) => {
-                link_depth += 1;
-                if dest_url.as_ref() == url {
-                    if in_table > 0 || is_table_line_at(source, range.start) {
-                        return None;
-                    }
-                    target_link = Some((link_type, String::new()));
-                }
-            }
-            Event::End(TagEnd::Link) => {
-                link_depth = link_depth.saturating_sub(1);
-                if let Some((link_type, label)) = target_link.take() {
-                    let clean = label.trim();
-                    if matches!(link_type, LinkType::Autolink | LinkType::Email)
-                        || clean == url
-                        || clean.trim_matches(['<', '>']) == url
-                    {
-                        return None;
-                    }
-                    if !clean.is_empty() {
-                        has_named = true;
-                    }
-                }
-            }
-            Event::Text(part) | Event::Code(part) => {
-                if let Some((_, label)) = target_link.as_mut() {
-                    for ch in part.chars().filter(|&c| c != '\u{200b}') {
-                        label.push(ch);
-                    }
-                } else if link_depth == 0 && has_bare_url_in_text(&part, url) {
-                    return None;
-                }
-            }
-            _ => {}
-        }
-    }
-    if !has_named {
-        return None;
-    }
     if ["genmubot-space:", super::COMPANY_LINK]
         .iter()
         .any(|scheme| url.starts_with(scheme))
@@ -1023,6 +1128,90 @@ fn link_mark(url: &str, source: &str) -> Option<&'static rune::Icon> {
         return None;
     }
     Some(file_mark(name))
+}
+
+/// Pre-indexes chip-eligible links in a reply segment in a single pulldown-cmark pass so the
+/// renderer resolves each link pill in O(1) instead of reparsing the segment per link.
+fn collect_link_marks(source: &str) -> HashMap<String, &'static rune::Icon> {
+    use pulldown_cmark::{Event, LinkType, Options, Parser, Tag, TagEnd};
+    use std::collections::HashSet;
+    if !source.contains(']') {
+        return HashMap::new();
+    }
+    // Known limit: Rune sizes a table's columns without a chip's padding, so a chip there
+    // would break inside its name. Links in a table stay as they were, and a link whose visible
+    // span text equals the raw URL itself keeps its own words instead of wearing a chip.
+    let mut in_table = 0usize;
+    let mut link_depth = 0usize;
+    let mut active_links: Vec<(String, LinkType, String)> = Vec::new();
+    let mut named: HashSet<String> = HashSet::new();
+    let mut disqualified: HashSet<String> = HashSet::new();
+    let mut bare_texts: Vec<String> = Vec::new();
+
+    for (event, range) in Parser::new_ext(source, Options::ENABLE_TABLES).into_offset_iter() {
+        match event {
+            Event::Start(Tag::Table(_)) => in_table += 1,
+            Event::End(TagEnd::Table) => in_table = in_table.saturating_sub(1),
+            Event::Start(Tag::Link {
+                link_type,
+                dest_url,
+                ..
+            }) => {
+                link_depth += 1;
+                let url = dest_url.into_string();
+                if in_table > 0 || is_table_line_at(source, range.start) {
+                    disqualified.insert(url);
+                } else {
+                    active_links.push((url, link_type, String::new()));
+                }
+            }
+            Event::End(TagEnd::Link) => {
+                link_depth = link_depth.saturating_sub(1);
+                if let Some((url, link_type, label)) = active_links.pop() {
+                    let clean = label.trim();
+                    if matches!(link_type, LinkType::Autolink | LinkType::Email)
+                        || clean == url
+                        || clean.trim_matches(['<', '>']) == url
+                    {
+                        disqualified.insert(url);
+                    } else if !clean.is_empty() {
+                        named.insert(url);
+                    }
+                }
+            }
+            Event::Text(part) | Event::Code(part) => {
+                if let Some((_, _, label)) = active_links.last_mut() {
+                    for ch in part.chars().filter(|&c| c != '\u{200b}') {
+                        label.push(ch);
+                    }
+                } else if link_depth == 0 && (part.contains("http://") || part.contains("https://"))
+                {
+                    bare_texts.push(part.into_string());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut out = HashMap::new();
+    for url in named {
+        if disqualified.contains(&url)
+            || bare_texts
+                .iter()
+                .any(|text| has_bare_url_in_text(text, &url))
+        {
+            continue;
+        }
+        if let Some(icon) = url_mark(&url) {
+            out.insert(url, icon);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+fn link_mark(url: &str, source: &str) -> Option<&'static rune::Icon> {
+    collect_link_marks(source).remove(url)
 }
 
 /// A file's glyph by its kind, the same on a link and on an attachment.
@@ -1223,6 +1412,7 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
             Segment::Markdown {
                 text: source,
                 hash: source_hash,
+                has_table,
             } => {
                 let block_keys = marks.remove(&index).unwrap_or_default();
                 let block_keys_hash = if block_keys.is_empty() {
@@ -1233,7 +1423,7 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
                     hasher.finish()
                 };
                 // Words without a table stay cached while a window or a pane is resized.
-                let room = if source.contains('|') { room } else { 0.0 };
+                let room = if *has_table { room } else { 0.0 };
                 let cache_key = RenderedCacheKey {
                     source_hash: *source_hash,
                     source_len: source.len(),
@@ -1286,7 +1476,7 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
                         md.streaming_motion(false)
                     };
                     let md = if reply {
-                        let source = source.clone();
+                        let link_marks = collect_link_marks(source);
                         // The words of a text link over its own wash, as `link_capsule` has them.
                         let chip = rune::PillStyle::new()
                             .bg(k.c.text_accent.alpha(0.1))
@@ -1295,7 +1485,7 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
                             .radius(crate::theme::radius::MD)
                             .pad_x(6.0);
                         md.link_pill(move |url| {
-                            link_mark(url, &source).map(|mark| (chip.icon(mark), None))
+                            link_marks.get(url).map(|&mark| (chip.icon(mark), None))
                         })
                         .link_pill_key((style_hash, *source_hash))
                     } else {
