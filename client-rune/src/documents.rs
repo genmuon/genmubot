@@ -1632,12 +1632,50 @@ mod tests {
                 "<< /Type /FontDescriptor /FontName /MS-Mincho /Flags 6 /FontBBox [0 -141 1000 859] /ItalicAngle 0 /Ascent 859 /Descent -141 /CapHeight 700 /StemV 80 >>",
             ])
         };
+        let words = |rotate: u32, stream: &str| {
+            [
+                format!(
+                    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Rotate {rotate} /Resources << /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >> /Contents "
+                ),
+                format!(
+                    "<< /Length {} >>\nstream\n{stream}\nendstream",
+                    stream.len()
+                ),
+            ]
+        };
+        // Two columns whose lines sit side by side, a word broken over two lines, a last line that
+        // stops short, and a second page.
+        let left = "BT /F1 10 Tf 14 TL 30 260 Td (The left column starts with a) Tj T* (sentence that wraps and hyphen-) Tj T* (ates one word before it ends.) Tj T* (Short.) Tj ET";
+        let right = "BT /F1 10 Tf 14 TL 220 260 Td (The right column is a separate) Tj T* (text and must stay out of the) Tj T* (selection on its left side.) Tj ET";
+        let [front, front_text] = words(0, &format!("{left}\n{right}"));
+        let [back, back_text] = words(0, "BT /F1 10 Tf 30 260 Td (Second page.) Tj ET");
+        let columns = pdf_file(&[
+            &format!("{front}5 0 R >>"),
+            &format!("{back}6 0 R >>"),
+            &front_text,
+            &back_text,
+        ]);
+        let [turned, turned_text] = words(
+            90,
+            "BT /F1 10 Tf 14 TL 30 260 Td (Turned text wraps onto) Tj T* (a second line.) Tj ET",
+        );
+        let turned = pdf_file(&[&format!("{turned}4 0 R >>"), &turned_text]);
         // "Invoice 123" in an embedded TrueType subset (Liberation Sans, printed by Chromium).
         let embedded = include_bytes!("../tests/office/embedded-font.pdf").to_vec();
         // Three squares in the picture codings scanners write: JPEG 2000, fax (CCITT) and JBIG2.
         let scanned = include_bytes!("../tests/office/scanned.pdf").to_vec();
         for (name, data) in [
             ("page.pdf", shape),
+            ("columns.pdf", columns),
+            ("turned.pdf", turned),
+            // One Japanese sentence that wraps onto a second line.
+            (
+                "wrapped.pdf",
+                japanese(
+                    "UniJIS-UCS2-H",
+                    "8ACB6C4266F8306E65E54ED8306F> Tj 0 -30 Td <53414E8C6708306730593002",
+                ),
+            ),
             ("font.pdf", embedded),
             ("scanned.pdf", scanned),
             (
@@ -1665,17 +1703,20 @@ mod tests {
         }
     }
 
-    /// A complete PDF of a catalog, one page tree and these objects (numbered from 3), with
-    /// offsets computed rather than relying on recovery.
+    /// A complete PDF of a catalog, one page tree and these objects (numbered from 3, pages
+    /// first), with offsets computed rather than relying on recovery.
     fn pdf_file(objects: &[&str]) -> Vec<u8> {
         let mut pdf = b"%PDF-1.4\n".to_vec();
         let mut offsets = vec![];
-        let all = [
-            "<< /Type /Catalog /Pages 2 0 R >>",
-            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-        ]
-        .into_iter()
-        .chain(objects.iter().copied());
+        let pages = objects
+            .iter()
+            .take_while(|object| object.starts_with("<< /Type /Page "))
+            .count();
+        let kids: String = (3..3 + pages).map(|page| format!("{page} 0 R ")).collect();
+        let tree = format!("<< /Type /Pages /Kids [{kids}] /Count {pages} >>");
+        let all = ["<< /Type /Catalog /Pages 2 0 R >>", &tree]
+            .into_iter()
+            .chain(objects.iter().copied());
         for (index, content) in all.enumerate() {
             offsets.push(pdf.len());
             pdf.extend_from_slice(format!("{} 0 obj\n{content}\nendobj\n", index + 1).as_bytes());
