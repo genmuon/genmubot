@@ -12,7 +12,8 @@ const PAD: f32 = 4.0;
 pub(super) const ROW: f32 = 28.0;
 /// Menu.css [data-sheet]: a phone's action sheet, its rows a thumb tall.
 pub(super) const SHEET_ROW: f32 = 48.0;
-const DETAIL_ROW: f32 = 56.0;
+/// A row whose detail takes a second line beside its label.
+const DETAIL_ROW: f32 = 40.0;
 /// Menu.tsx LINGER: how long the pointer may rest on another row before a submenu closes.
 const LINGER: std::time::Duration = std::time::Duration::from_millis(200);
 const GAP: f32 = 1.0;
@@ -280,7 +281,7 @@ impl<S: 'static> Menu<S> {
                 } => {
                     let (w, _) = rune::text::measure(caption, &[], label, None);
                     let w = detail.as_deref().map_or(w, |detail| {
-                        w.max(rune::text::measure(detail, &[], small, None).0)
+                        w + 8.0 + rune::text::measure(detail, &[], small, None).0
                     });
                     let glyphs = [
                         icon.is_some() || lead.is_some(),
@@ -491,15 +492,16 @@ fn item_line(
     }
     let caption = text(label).font(font(k, 13.0, 500.0)).color(ink).truncate();
     line = if let Some(detail) = detail {
-        line.description(detail.clone()).child(
-            col().grow(1.0).min_w(0.0).gap(2.0).child(caption).child(
-                text(detail)
-                    .font(font(k, 12.0, 400.0))
-                    .color(crate::theme::row_caption(k, checked == Some(true)))
-                    .max_lines(2)
-                    .a11y_hidden(),
-            ),
-        )
+        line.description(detail.clone()).child(super::titled_with(
+            k,
+            caption,
+            &detail,
+            text(detail.clone())
+                .font(font(k, 12.0, 400.0))
+                .color(crate::theme::row_caption(k, checked == Some(true)))
+                .max_lines(2)
+                .a11y_hidden(),
+        ))
     } else {
         line.child(caption.grow(1.0).min_w(0.0))
     };

@@ -2254,9 +2254,11 @@ fn every_list_that_opens_another_chat_hands_the_keyboard_to_its_message_box() {
             );
         });
         // A Bot's introduction opens beside its picture.
-        rt.upd(|s| crate::view::bot_intro::preload(s, "beta", "Plans the week"));
-        hover(&mut rt, "bot-avatar-beta");
-        rt.frame(1.0);
+        if keys[0].starts_with("bot-intro") {
+            rt.upd(|s| crate::view::bot_intro::preload(s, "beta", "Plans the week"));
+            hover(&mut rt, "bot-avatar-beta");
+            rt.frame(1.0);
+        }
         rt.clicks(keys);
         type_on(&mut rt, "one ");
         let open = (rt.state.selected.as_deref(), rt.state.thread.as_deref());

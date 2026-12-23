@@ -1441,7 +1441,7 @@ fn waiting_tray(s: &State, k: &Kit, indices: &[usize], rooms: bool) -> El {
         let summary = tray_action_summary(s, action);
         let a11y_label = format!("{bot_name}: {summary}");
         card = card.child(crate::theme::hairline(k)).child(
-            col()
+            row()
                 .key(format!("{item_prefix}-{id}"))
                 .role("button")
                 .label(a11y_label)
@@ -1450,22 +1450,18 @@ fn waiting_tray(s: &State, k: &Kit, indices: &[usize], rooms: bool) -> El {
                 .min_h(28.0)
                 .px(10.0)
                 .py(6.0)
-                .gap(2.0)
                 .hover(crate::theme::hover_fill(k))
                 .press(k.c.pressed)
                 .focus_halo(k, crate::theme::radius::MD)
-                .child(
+                .child(super::titled(
+                    k,
                     text(bot_name)
                         .font(font(k, 12.0, 600.0))
                         .color(k.c.text_base)
                         .max_lines(1),
-                )
-                .child(
-                    text(summary)
-                        .font(font(k, 12.0, 400.0))
-                        .color(k.c.text_muted)
-                        .max_lines(1),
-                )
+                    &summary,
+                    k.c.text_muted,
+                ))
                 .on_press(move |s: &mut State, tx: &mut rune::Tx| {
                     reveal_from(s, pane);
                     // A click in the chat already open should scroll to the actual question
@@ -1903,7 +1899,7 @@ fn node_badge(s: &State, bot: &Value, k: &Kit) -> Option<El> {
     )
 }
 
-const ROW: f32 = 58.0;
+const ROW: f32 = 48.0;
 
 /// A bot at work dances: its face hops on every beat while swaying side to side. The cat naps
 /// (its z's under the face), and with reduced motion the still dots stand in for the dance.
@@ -2192,24 +2188,15 @@ fn bot_row(s: &State, bot: &Value, k: &Kit, draggable: bool) -> El {
         .label(name)
         .h(ROW)
         .child(avatar)
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(0.0)
-                .child(
-                    text(name)
-                        .font(font(k, 13.0, 500.0).lh(line(k, 18.2)))
-                        .color(k.c.text_base)
-                        .max_lines(1),
-                )
-                .child(
-                    text(subtitle)
-                        .font(font(k, 12.0, 400.0).lh(line(k, 16.8)))
-                        .color(crate::theme::row_caption(k, selected))
-                        .max_lines(1),
-                ),
-        )
+        .child(super::titled(
+            k,
+            text(name)
+                .font(font(k, 13.0, 500.0).lh(line(k, 18.2)))
+                .color(k.c.text_base)
+                .max_lines(1),
+            &subtitle,
+            crate::theme::row_caption(k, selected),
+        ))
         .on_press(move |s: &mut State, tx: &mut rune::Tx| press_row(s, tx, &id))
         .on_secondary_press(move |s: &mut State, p, _| row_menu(s, &menu_id, p))
         .children(unread_dot(bot["unread"] == true, k))

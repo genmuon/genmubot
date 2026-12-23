@@ -102,10 +102,16 @@ pub(crate) fn keep_focus(card: El, key: &str, pending: bool, k: &Kit) -> El {
 
 impl ActionCard {
     pub(crate) fn build(self, k: &Kit) -> El {
-        let mut copy = col().grow(1.0).min_w(0.0).child(self.title);
-        if let Some(detail) = self.detail {
-            copy = copy.child(detail);
-        }
+        let copy = match self.detail {
+            Some(detail) => row()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(8.0)
+                .center_y()
+                .child(self.title.grow(1.0).shrink().min_w(0.0))
+                .child(detail.shrink().min_w(0.0)),
+            None => self.title.grow(1.0).min_w(0.0),
+        };
         let mut card = keep_focus(crate::theme::card(k), &self.key, self.pending, k)
             .key(self.key)
             .min_w(0.0)

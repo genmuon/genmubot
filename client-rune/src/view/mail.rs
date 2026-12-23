@@ -365,10 +365,16 @@ const FILE_MARK: f32 = 30.0;
 
 /// Non-interactive list row layout (no misleading hover fill on static headers or status rows).
 fn list_line_static(min_h: f32, leading: Option<El>, title: El, subtitle: Option<El>) -> El {
-    let mut words = col().grow(1.0).min_w(0.0).gap(2.0).child(title);
-    if let Some(subtitle) = subtitle {
-        words = words.child(subtitle);
-    }
+    let words = match subtitle {
+        Some(words) => row()
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(8.0)
+            .center_y()
+            .child(title.grow(1.0).shrink().min_w(0.0))
+            .child(words),
+        None => title.grow(1.0).min_w(0.0),
+    };
     row()
         .w_full()
         .min_h(min_h)
@@ -380,9 +386,9 @@ fn list_line_static(min_h: f32, leading: Option<El>, title: El, subtitle: Option
         .radius(0.0)
 }
 
-/// ListRow sm/md: leading, a title over a subtitle, trailing; no side inset inside a divided list.
-fn list_line(k: &Kit, min_h: f32, leading: Option<El>, title: El, subtitle: Option<El>) -> El {
-    list_line_static(min_h, leading, title, subtitle).hover(crate::theme::hover_fill(k))
+/// ListRow sm/md: leading, a title, trailing; no side inset inside a divided list.
+fn list_line(k: &Kit, min_h: f32, leading: Option<El>, title: El) -> El {
+    list_line_static(min_h, leading, title, None).hover(crate::theme::hover_fill(k))
 }
 
 fn row_title(words: impl Into<String>, k: &Kit, strong: bool) -> El {

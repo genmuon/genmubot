@@ -637,33 +637,26 @@ pub(super) fn selection_picks(s: &State, k: &Kit) -> El {
         } else {
             "Alt + Shift + Space"
         };
-        let quick_ask_row = col()
-            .w_full()
-            .gap(2.0)
-            .child(setting_row(
-                "全局快捷键随时问",
-                row()
-                    .gap(8.0)
-                    .center_y()
-                    .child(
-                        crate::view::badge::badge(shortcut, crate::view::badge::Tone::Plain, k)
-                            .key("quick-ask-hotkey-badge"),
-                    )
-                    .child(switch(
-                        k,
-                        "quick-ask-hotkey-toggle",
-                        "全局快捷键随时问",
-                        s.quick_ask_hotkey,
-                        false,
-                        |s| s.quick_ask_hotkey = !s.quick_ask_hotkey,
-                    )),
-                k,
-            ))
-            .child(
-                note("随时呼出浮窗向 Bot 提问，再次按下关闭", k)
-                    .px(12.0)
-                    .pb(8.0),
-            );
+        let quick_ask_row = setting_row_hint(
+            "全局快捷键随时问",
+            "随时呼出浮窗向 Bot 提问，再次按下关闭",
+            row()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    crate::view::badge::badge(shortcut, crate::view::badge::Tone::Plain, k)
+                        .key("quick-ask-hotkey-badge"),
+                )
+                .child(switch(
+                    k,
+                    "quick-ask-hotkey-toggle",
+                    "全局快捷键随时问",
+                    s.quick_ask_hotkey,
+                    false,
+                    |s| s.quick_ask_hotkey = !s.quick_ask_hotkey,
+                )),
+            k,
+        );
         card = card.child(divider(k)).child(quick_ask_row);
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         if s.selection_anywhere && !s.selection_trusted {

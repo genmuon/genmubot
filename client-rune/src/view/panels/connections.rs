@@ -1379,7 +1379,7 @@ fn app_card(item: &Value, key: String, k: &Kit) -> El {
     let id = item["id"].as_str().unwrap_or_default().to_owned();
     let name = t_server(item["name"].as_str().unwrap_or_default());
     let connected = item["status"] == "connected";
-    // Connected, the badge says so and the line under the name is the account, if any.
+    // Connected, the badge says so and the words beside the name are the account, if any.
     let caption = if connected {
         item.str_nonempty("account").map(str::to_owned)
     } else {
@@ -1414,14 +1414,12 @@ fn app_card(item: &Value, key: String, k: &Kit) -> El {
                 .gap(10.0)
                 .center_y()
                 .child(mark(item, k))
-                .child(
-                    col()
-                        .min_w(0.0)
-                        .grow(1.0)
-                        .gap(2.0)
-                        .child(copy(name, k).max_lines(1))
-                        .children(caption.map(|line| note(&line, k).max_lines(1))),
-                )
+                .child(match caption {
+                    Some(line) => {
+                        crate::view::titled(k, copy(name, k).max_lines(1), &line, k.c.text_muted)
+                    }
+                    None => copy(name, k).max_lines(1).grow(1.0).min_w(0.0),
+                })
                 .children((connected && !under_connected).then(|| {
                     crate::view::badge::badge(tr("已连接"), crate::view::badge::Tone::Success, k)
                 }))

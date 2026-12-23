@@ -965,7 +965,6 @@ fn list_row(
 ) -> El {
     let pid = id.to_owned();
     let title_row = row()
-        .w_full()
         .gap(6.0)
         .center_y()
         .child(
@@ -977,12 +976,13 @@ fn list_row(
                 .shrink(),
         )
         .children(badge);
-    let copy = col().grow(1.0).min_w(0.0).gap(2.0).child(title_row).child(
+    let copy = crate::view::titled_with(
+        k,
+        title_row,
+        subtitle,
         row()
-            .w_full()
             .gap(8.0)
             .center_y()
-            .flex_wrap()
             .child(
                 text(subtitle.to_owned())
                     .font(crate::theme::font(k, 12.0, 400.0))
@@ -1003,7 +1003,7 @@ fn list_row(
         .label(name.to_owned())
         .focusable(true)
         .w_full()
-        .min_h(48.0)
+        .min_h(44.0)
         .px(14.0)
         .py(8.0)
         .gap(12.0)
@@ -1670,12 +1670,13 @@ fn edge_usage_section(s: &State, k: &Kit, id: &str) -> El {
             .build(k)
             .key("provider-edge-enable-global")
     });
-    let master_copy = col()
-        .grow(1.0)
-        .min_w(0.0)
-        .gap(2.0)
-        .child(label(tr("在侧边用量栏显示"), k))
-        .children((!s.usage_edge).then(|| caption("全局侧边用量栏当前已关闭", k)));
+    let title = label(tr("在侧边用量栏显示"), k);
+    let master_copy = if s.usage_edge {
+        title.grow(1.0).min_w(0.0)
+    } else {
+        let off = tr("全局侧边用量栏当前已关闭");
+        crate::view::titled(k, title, &off, k.c.text_muted)
+    };
     let master_row = row()
         .w_full()
         .min_h(44.0)

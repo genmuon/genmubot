@@ -2095,7 +2095,39 @@ pub fn quiet_disclosure(
         .child(disclosure_chevron(k, open))
 }
 
-/// ListRow: a leading glyph, a title over a muted subtitle, and something at the end.
+/// A title and, on the same line, what tells it apart: `words` in the caption type, against
+/// the far end.
+pub(crate) fn titled(k: &Kit, title: El, words: &str, ink: Color) -> El {
+    let aside = text(words)
+        .font(font(k, 12.0, 400.0))
+        .color(ink)
+        .max_lines(1);
+    titled_with(k, title, words, aside)
+}
+
+/// [`titled`] with an `aside` drawn by the caller, which says `words`. A long one is cut
+/// before the title is, down to a few words.
+pub(crate) fn titled_with(k: &Kit, title: El, words: &str, aside: El) -> El {
+    const LEAST: f32 = 88.0;
+    let (wide, _) = rune::text::measure(words, &[], font(k, 12.0, 400.0), None);
+    row()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(8.0)
+        .center_y()
+        .child(title.shrink().min_w(0.0))
+        .child(
+            row()
+                .grow(1.0)
+                .shrink_by(1000.0)
+                .min_w(wide.ceil().min(LEAST))
+                .center_y()
+                .justify_end()
+                .child(aside.shrink().min_w(0.0)),
+        )
+}
+
+/// ListRow: a leading glyph, a title with a muted subtitle beside it, and something at the end.
 fn list_row(
     k: &Kit,
     key: impl rune::memo::IntoMemoKey,
@@ -2132,20 +2164,14 @@ fn row_lines(
     trailing: Option<El>,
     leading: f32,
 ) -> El {
-    let mut words = col().grow(1.0).min_w(0.0).child(
-        text(title.to_owned())
-            .font(font(k, 13.0, 500.0).lh(crate::theme::line(k, 13.0 * leading)))
-            .color(ink)
-            .max_lines(1),
-    );
-    if let Some(subtitle) = subtitle {
-        words = words.child(
-            text(subtitle)
-                .font(font(k, 12.0, 400.0).lh(crate::theme::line(k, 12.0 * leading)))
-                .color(k.c.text_muted)
-                .max_lines(1),
-        );
-    }
+    let title = text(title.to_owned())
+        .font(font(k, 13.0, 500.0).lh(crate::theme::line(k, 13.0 * leading)))
+        .color(ink)
+        .max_lines(1);
+    let words = match subtitle {
+        Some(subtitle) => titled(k, title, &subtitle, k.c.text_muted),
+        None => title.grow(1.0).min_w(0.0),
+    };
     let mut line = row()
         .key(key)
         .w_full()

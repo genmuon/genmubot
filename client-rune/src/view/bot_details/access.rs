@@ -126,23 +126,17 @@ pub(in crate::view) fn composer_approval_menu(s: &State, k: &Kit) -> Option<menu
     let bot = approval_bot(s)?;
     let id = bot["id"].as_str()?;
     let (current, ..) = approval_mode(bot);
-    let mut list = menu::Menu::new(300.0).raw(
-        col()
-            .px(8.0)
-            .gap(2.0)
-            .center_y()
-            .child(
-                text(tr("批准方式"))
-                    .font(font(k, 12.0, 600.0))
-                    .color(k.c.text_muted),
-            )
-            .child(
-                text(tr("对整个 Bot 生效"))
-                    .font(font(k, 12.0, 400.0))
-                    .color(k.c.text_muted),
-            ),
+    let mut list = menu::Menu::new(360.0).raw(
+        row().px(8.0).child(crate::view::titled(
+            k,
+            text(tr("批准方式"))
+                .font(font(k, 12.0, 600.0))
+                .color(k.c.text_muted),
+            &tr("对整个 Bot 生效"),
+            k.c.text_muted,
+        )),
         220.0,
-        38.0,
+        24.0,
     );
     for (mode, label, detail, glyph) in APPROVALS {
         let id = id.to_owned();
@@ -1071,6 +1065,12 @@ fn ssh_target_row(
     let name = target.str_nonempty("name")?;
     let address = crate::model::deployment_address(target)?;
     let production = target["production"] == true;
+    let place = |words: &str| {
+        text(words.to_owned())
+            .font(crate::theme::tnum(font(k, 12.0, 400.0)))
+            .color(k.c.text_muted)
+            .wrap_anywhere()
+    };
     if !editable {
         let grants = SSH_GRANTS
             .iter()
@@ -1089,14 +1089,15 @@ fn ssh_target_row(
                         .w_full()
                         .gap(6.0)
                         .center_y()
-                        .child(
+                        .child(crate::view::titled_with(
+                            k,
                             text(name.to_owned())
                                 .font(font(k, 13.0, 600.0))
                                 .color(k.c.text_base)
-                                .min_w(0.0)
-                                .grow(1.0)
                                 .wrap_anywhere(),
-                        )
+                            &address,
+                            place(&address),
+                        ))
                         .children(production.then(|| {
                             crate::view::badge::badge(
                                 tr("正式环境"),
@@ -1104,12 +1105,6 @@ fn ssh_target_row(
                                 k,
                             )
                         })),
-                )
-                .child(
-                    text(address)
-                        .font(crate::theme::tnum(font(k, 12.0, 400.0)))
-                        .color(k.c.text_muted)
-                        .wrap_anywhere(),
                 )
                 .children((!grants.is_empty()).then(|| {
                     text(grants)
@@ -1132,14 +1127,15 @@ fn ssh_target_row(
         .w_full()
         .gap(6.0)
         .center_y()
-        .child(
+        .child(crate::view::titled_with(
+            k,
             text(name.to_owned())
                 .font(font(k, 13.0, 600.0))
                 .color(k.c.text_base)
-                .min_w(0.0)
-                .grow(1.0)
                 .wrap_anywhere(),
-        )
+            &identity,
+            place(&identity),
+        ))
         .children(production.then(|| {
             crate::view::badge::badge(tr("正式环境"), crate::view::badge::Tone::Warning, k)
         }))
@@ -1147,34 +1143,25 @@ fn ssh_target_row(
             (!can_command)
                 .then(|| crate::view::badge::badge("SFTP", crate::view::badge::Tone::Plain, k)),
         );
-    let meta = col()
-        .w_full()
-        .gap(2.0)
-        .child(
-            text(identity)
-                .font(crate::theme::tnum(font(k, 12.0, 400.0)))
-                .color(k.c.text_muted)
-                .wrap_anywhere(),
-        )
-        .children((!key_title.is_empty()).then(|| {
-            row()
-                .w_full()
-                .gap(4.0)
-                .center_y()
-                .child(
-                    rune::icon(&panels::icons::SHIELD_CHECK, 14.0)
-                        .color(k.c.text_muted)
-                        .a11y_hidden(),
-                )
-                .child(
-                    text(key_title.to_owned())
-                        .font(font(k, 12.0, 400.0))
-                        .color(k.c.text_muted)
-                        .min_w(0.0)
-                        .grow(1.0)
-                        .wrap_anywhere(),
-                )
-        }));
+    let meta = (!key_title.is_empty()).then(|| {
+        row()
+            .w_full()
+            .gap(4.0)
+            .center_y()
+            .child(
+                rune::icon(&panels::icons::SHIELD_CHECK, 14.0)
+                    .color(k.c.text_muted)
+                    .a11y_hidden(),
+            )
+            .child(
+                text(key_title.to_owned())
+                    .font(font(k, 12.0, 400.0))
+                    .color(k.c.text_muted)
+                    .min_w(0.0)
+                    .grow(1.0)
+                    .wrap_anywhere(),
+            )
+    });
     let switches = row()
         .w_full()
         .gap(6.0)
@@ -1201,7 +1188,7 @@ fn ssh_target_row(
             .px(12.0)
             .py(10.0)
             .gap(8.0)
-            .child(col().w_full().gap(3.0).child(header).child(meta))
+            .child(col().w_full().gap(3.0).child(header).children(meta))
             .child(switches)
             .children((!can_command).then(|| {
                 text(tr("此连接仅允许 SFTP。"))
