@@ -542,9 +542,9 @@ pub(in crate::view) fn height(s: &State, _k: &Kit, _width: f32) -> f32 {
     if matches!(scope, SearchScope::All | SearchScope::Chat) {
         let mut bot_rows = 0.0f32;
         let mut any_bot = false;
-        for bot in names(s) {
+        for _ in names(s) {
             any_bot = true;
-            bot_rows += if bot["hidden"] == true { 54.0 } else { 44.0 };
+            bot_rows += 44.0;
         }
         if any_bot {
             content += SECTION_HEADER_H + bot_rows;
@@ -553,17 +553,13 @@ pub(in crate::view) fn height(s: &State, _k: &Kit, _width: f32) -> f32 {
     if matches!(scope, SearchScope::All | SearchScope::Widgets) {
         let widgets = resolved_widgets(s, scope == SearchScope::Widgets);
         if !widgets.is_empty() {
-            let rows: f32 = widgets
-                .iter()
-                .map(|w| if w.subtitle.is_some() { 54.0 } else { 44.0 })
-                .sum();
-            content += SECTION_HEADER_H + rows;
+            content += SECTION_HEADER_H + widgets.len() as f32 * 44.0;
         }
     }
     if matches!(scope, SearchScope::All | SearchScope::Chat) {
         let chat_count = hits(s).count();
         if chat_count > 0 {
-            content += SECTION_HEADER_H + chat_count as f32 * 54.0;
+            content += SECTION_HEADER_H + chat_count as f32 * 44.0;
         }
     }
     if current && matches!(scope, SearchScope::All | SearchScope::Space) {

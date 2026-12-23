@@ -913,7 +913,14 @@ fn check(k: &Kit, key: String, check: &Value) -> El {
             )
         },
     );
-    let detail = super::titled(k, command, &evidence, color);
+    // The result keeps its words; a long command wraps beside it.
+    let detail = row()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(8.0)
+        .center_y()
+        .child(command.grow(1.0).min_w(0.0))
+        .child(text(evidence).font(font(k, 12.0, 400.0)).color(color));
     row()
         .key(key)
         .w_full()
