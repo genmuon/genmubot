@@ -31,11 +31,26 @@ struct Cached {
     last_message_at: Option<String>,
 }
 
+impl Cached {
+    /// Whether this still describes `bot`: the same history, or one that only grew since.
+    fn holds(&self, bot: &Value, current: Version) -> bool {
+        self.version.scope == current.scope
+            && (self.version == current
+                || super::sidebar::busy(bot)
+                || self
+                    .last_message_at
+                    .as_deref()
+                    .zip(bot["last_message_at"].as_str())
+                    .is_some_and(|(old, new)| old < new))
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Intros {
     hover: Option<String>,
     avatar_hovered: bool,
     card_hovered: bool,
+    pressed: Option<Instant>,
     pending: HashMap<String, Read>,
     read: HashMap<String, Cached>,
 }
@@ -88,6 +103,10 @@ pub(super) fn watch(s: &State, el: El, id: &str) -> El {
         .hover_delays(dwell, LEAVE)
         .on_hover_change(move |s: &mut State, inside, tx| {
             if inside {
+                // The Bot was pressed before the card was due: it isn't wanted any more.
+                if s.intros.pressed.is_some_and(|at| at.elapsed() < DWELL) {
+                    return;
+                }
                 if s.intros.hover.as_ref() != Some(&id) {
                     s.intros.card_hovered = false;
                     s.intros.hover = Some(id.clone());
@@ -108,6 +127,12 @@ pub(crate) fn dismiss(s: &mut State) {
     s.intros.hover = None;
     s.intros.avatar_hovered = false;
     s.intros.card_hovered = false;
+}
+
+/// A Bot was opened or picked up: the card leaves the list clear until the next hover.
+pub(super) fn put_away(s: &mut State) {
+    dismiss(s);
+    s.intros.pressed = Some(Instant::now());
 }
 
 pub(crate) fn poll(s: &mut State) -> bool {
@@ -162,10 +187,25 @@ pub(crate) fn apply(s: &mut State, read: Read, reply: Result<Value, String>) -> 
     let Some(b) = bot(s, &read.bot) else {
         return false;
     };
-    if version(s, b) != read.version {
+    let current = version(s, b);
+    // A working Bot's preview changes all the time. Its card is read again once it is done.
+    if current != read.version && !(current.scope == read.version.scope && super::sidebar::busy(b))
+    {
         return false;
     }
-    cache(s, read.bot, read.version, &reply.unwrap_or_default());
+    let kept = reply.is_err()
+        && s.intros
+            .read
+            .get(&read.bot)
+            .is_some_and(|c| c.holds(b, current));
+    if kept {
+        if let Some(cached) = s.intros.read.get_mut(&read.bot) {
+            cached.version = read.version;
+            cached.at = Instant::now();
+        }
+    } else {
+        cache(s, read.bot, read.version, &reply.unwrap_or_default());
+    }
     true
 }
 
@@ -239,21 +279,12 @@ pub(super) fn peek(s: &State, k: &Kit, height: f32) -> Option<El> {
     let b = bot(s, id)?;
     let name = b["name"].as_str().unwrap_or("Bot");
     let current = version(s, b);
-    let cached = s.intros.read.get(id).filter(|c| {
-        c.version.scope == current.scope
-            && !c.intro.is_empty()
-            && (c.version == current
-                || super::sidebar::busy(b)
-                || c.last_message_at
-                    .as_deref()
-                    .zip(b["last_message_at"].as_str())
-                    .is_some_and(|(old, new)| old < new))
-    });
+    let cached = s.intros.read.get(id).filter(|c| c.holds(b, current));
     if cached.is_none()
         && s.intros
             .pending
             .get(id)
-            .is_none_or(|r| r.version != current)
+            .is_none_or(|r| r.version.scope != current.scope)
     {
         return None;
     }
@@ -304,6 +335,12 @@ pub(super) fn peek(s: &State, k: &Kit, height: f32) -> Option<El> {
         .gap(GAP)
         .child(header);
     if let Some(cached) = cached {
+        // Nothing to introduce yet: the Bot's own line from the list, in full.
+        let (words, ink) = if cached.intro.is_empty() {
+            (super::sidebar::bot_subtitle(b), k.c.text_weak)
+        } else {
+            (cached.intro.clone(), k.c.text_base)
+        };
         let mut body = col()
             .key(format!("bot-intro-body-{id}"))
             .w_full()
@@ -324,12 +361,12 @@ pub(super) fn peek(s: &State, k: &Kit, height: f32) -> Option<El> {
                     .px(10.)
                     .py(8.)
                     .child(
-                        text(cached.intro.clone())
+                        text(words)
                             .key("bot-intro-text")
                             .w_full()
                             .min_w(0.)
                             .font(font(k, 13., 400.))
-                            .color(k.c.text_base)
+                            .color(ink)
                             .wrap_anywhere()
                             .max_lines(6),
                     ),

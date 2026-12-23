@@ -2292,6 +2292,143 @@ fn avatar_intros_ignore_departed_or_changed_bots_and_old_sessions() {
     }
 }
 
+fn intro_read(rt: &Runtime<State>) -> super::bot_intro::Read {
+    match last_act(rt) {
+        Some(Action::ReadBotIntro(read)) => read.clone(),
+        _ => panic!("expected a profile read"),
+    }
+}
+
+#[test]
+fn an_open_intro_card_stays_while_reads_fail_or_the_bot_goes_on() {
+    for reply in [
+        Err("offline".to_owned()),
+        Ok(json!({"intro":"", "recent":[]})),
+    ] {
+        let mut s = state();
+        s.bots[1]["last_message_preview"] = json!("报价单已发");
+        let mut rt = runtime(s, (1180.0, 800.0));
+        hover(&mut rt, "bot-avatar-beta");
+        rest_on_avatar(&mut rt);
+        assert!(rt.has("bot-intro-peek") && rt.has("reading"));
+
+        // A line that arrives during the read neither hides the card nor asks twice.
+        let read = intro_read(&rt);
+        rt.upd(|s| {
+            s.actions.clear();
+            s.bots[1]["last_message_preview"] = json!("报价单已改");
+            assert!(!super::bot_intro::poll(s));
+        });
+        assert!(rt.has("bot-intro-peek") && rt.has("reading"));
+        rt.upd(|s| {
+            assert!(!super::bot_intro::apply(
+                s,
+                read,
+                Ok(json!({"intro":"过期简介"}))
+            ));
+            assert!(super::bot_intro::poll(s));
+        });
+        assert!(rt.has("reading") && !rt.shows("过期简介"));
+
+        // With nothing to introduce, the card says what the Bot last did.
+        let read = intro_read(&rt);
+        rt.upd(|s| assert!(super::bot_intro::apply(s, read, reply)));
+        settle_rt(&mut rt);
+        assert!(rt.has("bot-intro-text") && rt.no("reading") && rt.no("bot-intro-recent"));
+        let line = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("bot-intro-text"));
+        assert_eq!(line.unwrap().text.as_deref(), Some("报价单已改"));
+        rt.pointer_move(1100.0, 700.0);
+        rest_on_avatar(&mut rt);
+        assert!(rt.no("bot-intro-peek"));
+    }
+}
+
+#[test]
+fn a_failed_refresh_keeps_the_known_intro() {
+    let mut s = state();
+    s.bots[1]["last_message_at"] = json!("2026-11-06T12:00:00Z");
+    super::bot_intro::preload(&mut s, "beta", "整理多语言术语。");
+    let mut rt = runtime(s, (1180.0, 800.0));
+    hover(&mut rt, "bot-avatar-beta");
+    rest_on_avatar(&mut rt);
+    rt.upd(|s| {
+        s.bots[1]["last_message_at"] = json!("2026-11-06T12:04:00Z");
+        assert!(super::bot_intro::poll(s));
+    });
+    let read = intro_read(&rt);
+    rt.upd(|s| {
+        assert!(super::bot_intro::apply(s, read, Err("offline".into())));
+        assert!(
+            !super::bot_intro::poll(s),
+            "a failure is not retried at once"
+        );
+    });
+    settle_rt(&mut rt);
+    assert!(rt.has("bot-intro-peek") && rt.shows("整理多语言术语。"));
+}
+
+#[test]
+fn a_working_bot_shows_its_intro_though_its_preview_moved_on() {
+    let mut s = state();
+    s.bots[1]["working"] = json!(true);
+    let mut rt = runtime(s, (1180.0, 800.0));
+    hover(&mut rt, "bot-avatar-beta");
+    rest_on_avatar(&mut rt);
+    let read = intro_read(&rt);
+    rt.upd(|s| {
+        s.bots[1]["last_message_preview"] = json!("正在翻译第三章");
+        assert!(super::bot_intro::apply(
+            s,
+            read,
+            Ok(json!({"intro":"翻译游戏文案。"}))
+        ));
+        assert!(!super::bot_intro::poll(s));
+    });
+    settle_rt(&mut rt);
+    assert!(rt.has("bot-intro-peek") && rt.shows("翻译游戏文案。"));
+    // Once done, it is read again.
+    rt.upd(|s| {
+        s.bots[1]["working"] = json!(false);
+        assert!(super::bot_intro::poll(s));
+    });
+}
+
+#[test]
+fn pressing_or_carrying_a_bot_puts_its_intro_away() {
+    for (open, carried) in [(false, false), (true, false), (true, true)] {
+        let mut s = state();
+        s.groups = vec![json!({"id":"work","name":"工作"})];
+        super::bot_intro::preload(&mut s, "beta", "整理多语言术语。");
+        let mut rt = runtime(s, (1180.0, 800.0));
+        hover(&mut rt, "bot-avatar-beta");
+        if open {
+            rest_on_avatar(&mut rt);
+        }
+        assert_eq!(rt.has("bot-intro-peek"), open);
+        let (x, y) = rt.find("bot-avatar-beta").unwrap();
+        rt.pointer_down(x, y);
+        if carried {
+            rt.pointer_move(x + 4.0, y + 12.0);
+            rt.pointer_move(x + 30.0, y + 20.0);
+            rt.frame(0.0);
+            assert!(rt.state.bot_carried.is_some());
+        } else {
+            rt.frame(1.0 / 60.0);
+            rt.pointer_up(x, y);
+            rt.frame(1.0 / 60.0);
+            assert_eq!(rt.state.selected.as_deref(), Some("beta"));
+        }
+        rest_on_avatar(&mut rt);
+        assert!(rt.no("bot-intro-peek"), "open={open} carried={carried}");
+        if carried {
+            rt.pointer_up(x + 30.0, y + 20.0);
+        }
+    }
+}
+
 #[test]
 fn a_single_shared_thread_shows_members_the_process_without_bot_settings() {
     // A computer has the whole panel, whose key closes it again. A phone has the drawer.
