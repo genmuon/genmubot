@@ -3125,9 +3125,13 @@ fn poll_updates(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                 changed = true;
             }
             Action::NewThread => {
+                // Whoever types in the message box goes on in the new conversation. So does a
+                // pointer that chose one: it marks the box even in an archived chat, which has none.
+                let typing = !crate::view::quota::PHONE && state.composer.focused;
                 if let Err(error) = state.new_thread() {
                     state.error = Some(error.into());
                 }
+                state.composer.focused |= typing;
                 changed = true;
             }
             Action::Send {
@@ -5311,7 +5315,7 @@ pub(crate) fn apply_prepared_chat(
             }
         }
     }) {
-        state.queue_editor = None;
+        crate::view::conversation::close_queue_editor(state);
     }
     // Compare messages from the tail so streaming updates detect the modified last message
     // in O(1) instead of deep-comparing hundreds of settled historical messages first.
@@ -6672,13 +6676,12 @@ fn apply_preferences(state: &mut State, session: u32, value: Value) -> bool {
         state.clear_messages();
         state.threads.clear();
     }
-    state.composer = TextEdit::new(
-        state
-            .drafts
-            .get(&state.draft_key())
-            .cloned()
-            .unwrap_or_default(),
-    );
+    let draft = state.drafts.get(&state.draft_key());
+    let draft = draft.map_or("", String::as_str);
+    // After a reconnect the draft goes on as it stands, with its caret and the keyboard.
+    if state.composer.text != draft {
+        state.composer = TextEdit::new(draft);
+    }
     true
 }
 

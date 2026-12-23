@@ -1557,6 +1557,7 @@ mod tests {
         )));
         assert!(rt.find("routines-run-jump-r-daily-0").is_some());
         tap(&mut rt, "routines-run-jump-r-daily-0");
+        assert!(rt.state.composer.focused);
         assert_eq!(rt.state.panel, None);
         assert_eq!(rt.state.selected.as_deref(), Some("bot-a"));
         assert_eq!(rt.state.thread.as_deref(), Some("thread-morning"));

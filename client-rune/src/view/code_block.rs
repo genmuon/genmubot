@@ -342,7 +342,7 @@ impl CodeBlock {
             .children(fold_button)
             .children(wrap_button)
             .child(
-                row()
+                super::icon_key::keeps_typing(row(), super::quota::PHONE)
                     .key(format!("code-copy-{}", self.id))
                     .role("button")
                     .label(tr(if done { "已复制" } else { "复制代码" }))
@@ -412,7 +412,7 @@ impl CodeBlock {
                 .w_full()
                 .child(el().h(1.0).w_full().fill(crate::theme::separator(k)))
                 .child(
-                    row()
+                    super::icon_key::keeps_typing(row(), super::quota::PHONE)
                         .key(format!("code-expand-{}", self.id))
                         .role("button")
                         .label(&label)
@@ -469,7 +469,7 @@ fn bar_pill(key: String, label: String, active: bool, clay: bool, ink: Color, k:
     } else {
         k.c.text_base.alpha(0.07)
     };
-    row()
+    super::icon_key::keeps_typing(row(), super::quota::PHONE)
         .key(key)
         .role("button")
         .label(&label)

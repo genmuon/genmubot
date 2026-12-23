@@ -410,6 +410,8 @@ pub(super) fn dev_context_pills(
             .a11y_hidden()
     };
     let name_font = font(k, 12.0, 500.0);
+    // Like the side panel's tabs, the repository and the ring leave the message box the keyboard.
+    let typing = typing(s, super::quota::PHONE);
 
     // The repository: its glyph and short name; the branch, worktree and node on hover.
     if chips && (ctx.repo.is_some() || ctx.branch.is_some()) {
@@ -454,6 +456,7 @@ pub(super) fn dev_context_pills(
                     .max_w(120.0)
                     .truncate(),
             );
+        let chip = chip.preserve_focus_on_press(typing);
         pills.push(chip.on_press(|s: &mut State| {
             super::chat_side::open_tab(s, crate::model::ChatSideTab::Changes);
         }));
@@ -562,6 +565,7 @@ pub(super) fn dev_context_pills(
             })
             .px(5.0)
             .gap(4.0)
+            .preserve_focus_on_press(typing)
             .child(context_ring(share, ink, k));
         if let (Some(pct), false) = (meter.pct, tone == ContextTone::Normal) {
             chip = chip.child(

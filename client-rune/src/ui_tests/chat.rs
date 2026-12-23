@@ -1,6 +1,9 @@
 //! UI interaction tests: chat timeline, sign-in, and connector pickers.
 use super::*;
 
+/// A scene, the control to press in it, and what the test needs beside them.
+type Scene<T> = (fn(&mut State), &'static str, T);
+
 #[test]
 fn chat_shows_a_loader_until_the_first_read_confirms_it_is_empty() {
     let mut rt = open_rt((1180.0, 800.0), |s| s.fixture = false);
@@ -861,6 +864,1477 @@ fn reselecting_the_open_bot_keeps_the_draft_selection_and_chat() {
         action,
         Action::SelectBot(..) | Action::LoadDrafts { .. }
     )));
+}
+
+const MESSAGE_BOX: &str = "composer-input/scroll/input";
+
+/// The example widgets, with half a sentence in the message box and the keyboard still in it.
+fn half_typed(size: (f32, f32)) -> Runtime<State> {
+    let mut s = State {
+        fixture: true,
+        ..State::default()
+    };
+    fixtures::shelf(&mut s);
+    let mut rt = runtime(s, size);
+    rt.on_key = Some(window_key);
+    rt.tap_key(MESSAGE_BOX);
+    type_on(&mut rt, "one ");
+    rt
+}
+
+/// Key by key, as the next words arrive: a space presses whatever key has the focus.
+fn type_on(rt: &mut Runtime<State>, words: &str) {
+    for c in words.chars() {
+        key_press(rt, Key::Text(c.to_string()));
+    }
+    settle_rt(rt);
+}
+
+fn focused(rt: &Runtime<State>) -> Option<String> {
+    let focused = rt.elements().into_iter().find(|e| e.focused)?;
+    focused.key
+}
+
+#[test]
+fn a_press_on_a_bookmark_or_a_key_leaves_the_keyboard_in_the_message_box() {
+    let mut rt = half_typed((1280.0, 860.0));
+    let bot = rt.state.selected.clone();
+    rt.tap_key("island-bookmark-fixture-calendar");
+    type_on(&mut rt, "two ");
+    let minimize = "island-minimize-fixture-calendar";
+    assert!(rt.has(minimize) && !island_dock::glance::shown(&rt.state));
+    rt.tap_key(minimize);
+    type_on(&mut rt, "three ");
+    assert!(rt.no(minimize));
+    rt.tap_key("chat-side-toggle");
+    type_on(&mut rt, "four ");
+    assert!(rt.state.chat_side);
+    rt.tap_key("chat-side-tab-changes");
+    type_on(&mut rt, "five ");
+    rt.tap_key("chat-side-toggle");
+    type_on(&mut rt, "six ");
+    assert!(!rt.state.chat_side);
+    rt.clicks(&["island-bookmark-space", "space-search", MESSAGE_BOX]);
+    key_press(&mut rt, Key::End);
+    rt.tap_key("space-search");
+    type_on(&mut rt, "seven ");
+    assert!(rt.no("space-search-input"));
+    let typed = "one two three four five six seven ";
+    assert_eq!(rt.state.composer.text, typed);
+    assert_eq!(rt.state.selected, bot);
+}
+
+#[test]
+fn a_key_takes_the_focus_from_another_field_only_if_it_takes_that_field_away() {
+    let searching = |rt: &Runtime<State>| {
+        let mut shown = rt.elements().into_iter();
+        shown.any(|e| e.focused && e.path.contains("/space-search-input/"))
+    };
+    let mut rt = half_typed((1280.0, 860.0));
+    rt.clicks(&["island-bookmark-space", "space-search"]);
+    assert!(searching(&rt));
+    rt.tap_key("chat-side-toggle");
+    assert!(searching(&rt) && rt.state.chat_side);
+    rt.tap_key("space-search");
+    assert_eq!(focused(&rt).as_deref(), Some("space-search"));
+    rt.tap_key("space-minimize");
+    // The search of the group chats goes the same way.
+    rt.clicks(&["island-bookmark-collaboration", "rooms-search"]);
+    type_on(&mut rt, "one ");
+    assert_eq!(rt.state.collaboration_filter.as_ref().unwrap().text, "one ");
+    rt.tap_key("rooms-search");
+    assert_eq!(focused(&rt).as_deref(), Some("rooms-search"));
+    rt.tap_key("rooms-minimize");
+    // The terminal types into itself.
+    for key in ["chat-side-tab-changes", "chat-side-toggle"] {
+        rt.tap_key("chat-side-tab-terminal");
+        assert_eq!(focused(&rt).as_deref(), Some("terminal-keyboard"));
+        rt.tap_key(key);
+        assert_eq!(focused(&rt).as_deref(), Some(key));
+    }
+}
+
+#[test]
+fn a_press_on_a_chip_beside_the_side_panel_key_leaves_the_keyboard_in_the_message_box() {
+    let mut rt = open_rt((1280.0, 860.0), fixtures::chat_dev_corner);
+    rt.tap_key(MESSAGE_BOX);
+    // The repository opens the panel, the context ring turns to its own tab and then closes it.
+    for (chip, open) in [
+        ("dev-capsule-repo", true),
+        (conversation::CONTEXT_MENU, true),
+        (conversation::CONTEXT_MENU, false),
+    ] {
+        rt.tap_key(chip);
+        type_on(&mut rt, "go ");
+        assert_eq!(rt.state.chat_side, open, "{chip}");
+    }
+    assert_eq!(rt.state.composer.text, "go go go ");
+}
+
+#[test]
+fn starring_a_mail_leaves_the_keyboard_in_the_message_box() {
+    let mut rt = open_rt((1280.0, 860.0), fixtures::mail_inbox);
+    rt.clicks(&[MESSAGE_BOX, "mail-star-1"]);
+    type_on(&mut rt, "see you ");
+    assert_eq!(rt.state.composer.text, "see you ");
+    assert!(rt.state.panel.is_none(), "a space opened the mail");
+}
+
+#[test]
+fn an_archived_conversation_has_no_message_box_to_leave_the_keyboard_in() {
+    let mut rt = half_typed((1280.0, 860.0));
+    rt.upd(|s| s.threads = vec![json!({"id":"old","title":"Old","archived":true})]);
+    rt.clicks(&["chat-side-toggle", conversation::THREAD_MENU, "thread-old"]);
+    assert!(rt.no(MESSAGE_BOX));
+    for key in ["chat-side-tab-changes", "chat-side-toggle"] {
+        rt.tap_key(key);
+        assert_eq!(focused(&rt).as_deref(), Some(key));
+    }
+
+    // Neither has a group chat from before there were commanders.
+    let mut rt = half_typed((1280.0, 860.0));
+    rt.upd(|s| {
+        s.bots.push(json!({"id":"room","name":"Room","members":[]}));
+    });
+    rt.clicks(&["island-bookmark-collaboration", "bot-room"]);
+    assert!(rt.no(MESSAGE_BOX));
+    rt.clicks(&["chat-side-toggle", "chat-side-toggle"]);
+    assert_eq!(focused(&rt).as_deref(), Some("chat-side-toggle"));
+}
+
+#[test]
+fn a_key_of_a_groups_plan_leaves_the_keyboard_in_the_message_box() {
+    let mut rt = open_rt((1180.0, 800.0), |s| coordination::fixture::scene(s, true));
+    rt.tap_key(MESSAGE_BOX);
+    let mut typed = String::new();
+    for key in [
+        "coord-task-1",
+        "coord-close",
+        "coord-flow",
+        "coord-node-1",
+        "coord-back",
+        "coord-records",
+        "coord-back",
+        "coord-pause",
+    ] {
+        rt.tap_key(key);
+        type_on(&mut rt, "on ");
+        typed += "on ";
+        assert_eq!(rt.state.composer.text, typed, "{key}");
+    }
+}
+
+fn later() -> crate::model::QueuedMessage {
+    crate::model::QueuedMessage {
+        task: "later".into(),
+        text: "later".into(),
+        held: false,
+        follow_up: None,
+        has_attachments: false,
+        receiving: false,
+    }
+}
+
+/// A request that waits for a decision.
+fn request(id: &str) -> Value {
+    let action = json!({"id":id,"bot_id":"alpha","connector":"github","payload_hash":id,
+        "status":"pending","request":{"method":"POST","path":"/repos/o/r/pulls",
+        "body":{"title":"Fix","draft":false}}});
+    json!({"id":id,"role":"approval","text":"","action":action})
+}
+
+#[test]
+fn a_key_around_the_message_box_leaves_the_keyboard_in_it() {
+    for size in [(1180.0, 800.0), (390.0, 844.0)] {
+        for key in [
+            "mention-clear-plugin-slack",
+            "composer-plan-exit",
+            "background-stop-one",
+        ] {
+            let mut rt = open_rt(size, |s| {
+                s.background = ["one", "two"]
+                    .map(|id| crate::model::BackgroundRun {
+                        task_id: id.into(),
+                        title: id.into(),
+                    })
+                    .into();
+                s.set_mentions(Some(crate::composition::Mentions {
+                    plugins: Some(vec!["slack".into(), "github".into()]),
+                    ..Default::default()
+                }));
+                s.set_plan_mode(true);
+            });
+            rt.tap_key(MESSAGE_BOX);
+            type_on(&mut rt, "one ");
+            rt.tap_key(key);
+            // The stopped run goes away.
+            rt.upd(|s| {
+                s.background
+                    .retain(|run| s.actions.is_empty() || run.task_id != "one")
+            });
+            let left = |s: &State| (s.actions.len(), s.selected_references().mentions);
+            let before = left(&rt.state);
+            type_on(&mut rt, "two ");
+            assert_eq!(rt.state.composer.text, "one two ", "{key} {size:?}");
+            assert_eq!(left(&rt.state), before, "{key} {size:?}");
+        }
+    }
+}
+
+#[test]
+fn pulling_the_message_box_taller_leaves_the_keyboard_in_it() {
+    for size in [(1180.0, 800.0), (390.0, 844.0)] {
+        let mut rt = open_rt(size, |_| {});
+        rt.tap_key(MESSAGE_BOX);
+        rt.paste("one\ntwo\nthree ");
+        settle_rt(&mut rt);
+        let (x, y) = rt.find("composer-height-grip").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_move(x, y - 60.0);
+        rt.frame(0.0);
+        rt.pointer_up(x, y - 60.0);
+        type_on(&mut rt, "four ");
+        assert_eq!(rt.state.composer.text, "one\ntwo\nthree four ", "{size:?}");
+        assert!(rt.state.composer_height.is_some(), "{size:?}");
+    }
+}
+
+#[test]
+fn opening_the_sidebar_leaves_no_approval_key_armed_for_space() {
+    for decision in ["approve-one", "reject-one"] {
+        let mut rt = open_rt((1440.0, 900.0), |s| {
+            s.messages = vec![request("one")];
+            s.chat_side = false;
+        });
+        rt.update(|_, tx| tx.focus(decision, true));
+        settle_rt(&mut rt);
+        assert_eq!(focused(&rt).as_deref(), Some(decision));
+        rt.tap_key("chat-side-toggle");
+        settle_rt(&mut rt);
+        assert!(rt.state.chat_side);
+        type_on(&mut rt, " ");
+        assert!(
+            !rt.state
+                .actions
+                .iter()
+                .any(|a| matches!(a, Action::Approve { .. }))
+        );
+
+        // Deliberately moving the keyboard back to the decision still works.
+        rt.update(|_, tx| tx.focus(decision, true));
+        settle_rt(&mut rt);
+        type_on(&mut rt, " ");
+        assert!(rt.state.actions.iter().any(
+            |a| matches!(a, Action::Approve { allow, .. } if *allow == (decision == "approve-one"))
+        ));
+    }
+}
+
+/// Another device decides the request that has the focus, or its editor closes. The next request
+/// is right below it.
+#[test]
+fn a_request_that_goes_away_leaves_the_next_space_no_other_to_decide() {
+    const TITLE: &str = "approval-field-/body/title";
+    let question = |options: Value| {
+        let asked = json!([{"question":"Which one?","options":options}]);
+        json!({"id":"one","role":"question","text":"","action":{"id":"one","payload_hash":"one",
+            "status":"pending","request":{"body":{"questions":asked}}}})
+    };
+    for size in [(1180.0, 800.0), (390.0, 844.0)] {
+        for (first, editing, key, cancel) in [
+            (request("one"), false, "reject-one", false),
+            (request("one"), false, "approve-one", false),
+            (request("one"), false, "edit-one", false),
+            (request("one"), true, TITLE, false),
+            (request("one"), true, TITLE, true),
+            (request("one"), true, "edit-approve-one", false),
+            (request("one"), true, "edit-cancel-one", true),
+            (
+                question(json!(["One"])),
+                false,
+                "question-option-one-0-0",
+                false,
+            ),
+            (question(json!([])), false, "question-answer-one-0", false),
+        ] {
+            let mut rt = open_rt(size, |s| s.messages = vec![first, request("two")]);
+            if editing {
+                rt.tap_key("edit-one");
+            }
+            rt.update(|_, tx| tx.focus(key, true));
+            rt.frame(0.0);
+            assert!(focused(&rt).is_some(), "{key}");
+            if cancel {
+                rt.tap_key("edit-cancel-one");
+            } else {
+                let mut messages = rt.state.messages.clone();
+                messages[0]["action"]["status"] = json!("done");
+                rt.upd(|s| s.replace_messages(messages));
+            }
+            let next = match key {
+                TITLE if cancel => "input",
+                _ if cancel => "edit-one",
+                _ => "action-one",
+            };
+            assert_eq!(focused(&rt).as_deref(), Some(next), "{key} {size:?}");
+            type_on(&mut rt, " ");
+            assert!(rt.state.actions.is_empty(), "{key} {size:?}");
+        }
+    }
+}
+
+/// A message withdrawn or a turn deleted on another device takes the focused control with it. Its
+/// neighbour can be the key that allows a request, rejects it, or answers a question.
+#[test]
+fn what_goes_away_beside_a_request_leaves_the_next_space_nothing_to_decide() {
+    let message = json!({"id":"one","entry":1,"role":"user","task_id":"run","task_status":"done",
+        "text":"Hi"});
+    let question = json!({"id":"two","role":"question","text":"","action":{"id":"two",
+        "payload_hash":"two","status":"pending",
+        "request":{"body":{"questions":[{"question":"Which one?","options":["One"]}]}}}});
+    for size in [(1180.0, 800.0), (390.0, 844.0)] {
+        for (gone, key) in [
+            (&message, "message-tools-1"),
+            (&message, "message-reply-1"),
+            (&request("one"), "reject-one"),
+            (&request("one"), "edit-one"),
+            (&request("one"), "approval-field-/body/title"),
+            (&request("one"), "edit-approve-one"),
+        ] {
+            for left in [&request("two"), &question] {
+                for messages in [[gone, left], [left, gone]] {
+                    let mut rt = open_rt(size, |s| s.messages = messages.map(Clone::clone).into());
+                    if rt.no(key) {
+                        rt.tap_key("edit-one");
+                    }
+                    rt.update(|_, tx| tx.focus(key, true));
+                    rt.frame(0.0);
+                    assert!(focused(&rt).is_some(), "{key} {size:?}");
+                    rt.upd(|s| s.replace_messages(vec![left.clone()]));
+                    settle_rt(&mut rt);
+                    type_on(&mut rt, " ");
+                    let decided =
+                        |a: &Action| matches!(a, Action::Approve { .. } | Action::Answer { .. });
+                    assert!(
+                        !rt.state.actions.iter().any(decided),
+                        "{key} {size:?} {:?}",
+                        focused(&rt)
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_request_in_the_bot_list_gone_leaves_the_next_space_none_to_decide() {
+    let asks = |ids: &[&str]| {
+        let mut asks: Vec<Value> = ids.iter().map(|id| request(id)["action"].clone()).collect();
+        asks.iter_mut().for_each(|a| {
+            a["home"] = "alpha".into();
+            a["author"] = json!({"user":"another-member"});
+        });
+        asks
+    };
+    let mut rt = open_rt((1180.0, 800.0), |s| {
+        s.bots[0]["team"] = json!({"role":"chat","private":true});
+        s.waiting = asks(&["one", "two"]);
+    });
+    rt.update(|_, tx| tx.focus("reject-one", true));
+    rt.frame(0.0);
+    assert_eq!(focused(&rt).as_deref(), Some("reject-one"));
+    rt.upd(|s| s.waiting = asks(&["two"]));
+    settle_rt(&mut rt);
+    type_on(&mut rt, " ");
+    assert!(!has_action(&rt, |a| matches!(a, Action::Approve { .. })));
+}
+
+#[test]
+fn a_card_scrolled_out_of_view_keeps_what_is_typed_in_it() {
+    let question = json!({"id":"one","role":"question","text":"","action":{"id":"one",
+        "payload_hash":"one","status":"pending",
+        "request":{"body":{"questions":[{"question":"Which one?"}]}}}});
+    for (card, field, edit) in [
+        (
+            request("one"),
+            "approval-field-/body/title",
+            "approval-edit-one/body/title",
+        ),
+        (question, "question-answer-one-0", "answer-one-one-0"),
+    ] {
+        let mut rt = open_rt((1180.0, 800.0), |s| {
+            let line = |n: i64| json!({"id":n,"role":"assistant","text":"line\n\n".repeat(20)});
+            s.messages = (1..9).map(line).chain([card]).collect();
+        });
+        if rt.has("edit-one") {
+            rt.tap_key("edit-one");
+        }
+        rt.tap_key(field);
+        let [x, y, ..] = rt.presented("chat-scroll").unwrap().0;
+        for _ in 0..4 {
+            rt.wheel(x + 40.0, y + 40.0, 900.0);
+            rt.frame(0.1);
+        }
+        assert!(rt.no(field));
+        for c in "two ".chars() {
+            key_press(&mut rt, Key::Text(c.to_string()));
+        }
+        assert!(rt.state.edit(edit).text.ends_with("two "), "{field}");
+    }
+}
+
+#[test]
+fn clearing_a_search_goes_on_typing_in_its_field() {
+    for (widget, field) in [
+        ("fixture-github", "github-pr-search"),
+        ("fixture-notion", "notion-search"),
+    ] {
+        let mut rt = open_rt((1280.0, 860.0), fixtures::shelf);
+        let clear = format!("{field}-clear");
+        rt.tap_key(&format!("island-bookmark-{widget}"));
+        rt.tap_key(&format!("{field}/value/input"));
+        type_on(&mut rt, "one");
+        rt.tap_key(&clear);
+        assert!(rt.no(&clear), "{field}");
+        type_on(&mut rt, "two");
+        assert!(rt.has(&clear), "{field}");
+    }
+}
+
+#[test]
+fn an_action_on_a_message_leaves_the_keyboard_in_the_message_box() {
+    for size in [(1180.0, 800.0), (390.0, 844.0)] {
+        for (key, text) in [
+            ("message-copy-2", "one two "),
+            ("message-regenerate-2", "one two "),
+            ("message-edit-1", "question two "),
+            ("reaction-remove-2", "one two "),
+            ("message-bookmarked-2", "one two "),
+            ("retry-failed", "one two "),
+            ("retry-stopped", "one two "),
+            ("ask-cat-error-failed", "one two "),
+            ("question-ask-0-copy-link-0", "one two "),
+            ("question-option-ask-0-0", "one two "),
+            ("approve-p", "one two "),
+            ("reject-p", "one two "),
+            ("message-quiet-stop", "one two "),
+            ("queue-resume-later", "one two "),
+            ("code-copy-1", "one two "),
+            ("code-wrap-1", "one two "),
+            ("code-expand-1", "one two "),
+        ] {
+            let mut rt = open_rt(size, |s| {
+                s.messages = vec![
+                    json!({"id":1,"entry":1,"role":"user","text":"question ","task_id":"t","task_status":"completed"}),
+                    json!({"id":2,"entry":2,"role":"assistant","text":"answer","task_id":"t","task_status":"completed"}),
+                ];
+                if key.starts_with("retry-") || key.starts_with("ask-cat-") {
+                    let (_, end) = key.rsplit_once('-').unwrap();
+                    s.bots_loaded = true;
+                    s.messages[1]["task_id"] = json!(end);
+                    s.messages[1]["retryable"] = json!(true);
+                    s.messages[1]["failed"] = json!(end == "failed");
+                }
+                if key.starts_with("question-") {
+                    let questions =
+                        json!([{"question":"Open https://example.com/page","options":["Done"]}]);
+                    s.messages[1] = json!({"id":2,"role":"question","text":"","action":{"id":"ask",
+                        "payload_hash":"p","status":"pending","request":{"body":{"questions":questions}}}});
+                }
+                if key.ends_with("-p") {
+                    s.messages[1] = request("p");
+                }
+                if key == "message-quiet-stop" {
+                    s.messages.truncate(1);
+                    s.messages[0]["task_status"] = json!("running");
+                    s.running = true;
+                    s.thinking = vec![("t".into(), "alpha".into(), String::new())];
+                    s.task_clock_ms = 3_600_000;
+                    s.task_heard.insert("t".into(), 0);
+                }
+                if key.starts_with("queue-") {
+                    s.queued_messages = Some(vec![crate::model::QueuedMessage {
+                        task: "later".into(),
+                        text: "later".into(),
+                        held: true,
+                        follow_up: None,
+                        has_attachments: false,
+                        receiving: false,
+                    }]);
+                }
+                if key.starts_with("code-") {
+                    let lines = "echo\n".repeat(30);
+                    s.messages[1]["text"] = json!(format!("answer\n\n```sh\n{lines}```"));
+                }
+                let sent = crate::composition::SendSnapshot::retry(
+                    crate::composition::Scope::new(0, "alpha", None),
+                    &json!({"id":1,"kind":"user_message","content":"question "}),
+                );
+                s.retry_sources.insert("t".into(), sent.unwrap());
+                s.reactions = vec![json!({"entry":2,"who":"user","emoji":"+"})];
+                s.panel_cache.insert(
+                    crate::model::bookmarks_path("alpha"),
+                    json!({"bookmarks":[{"entry_id":2,"preview":"answer"}]}),
+                );
+            });
+            rt.tap_key(MESSAGE_BOX);
+            type_on(&mut rt, "one ");
+            // A message of one's own shows its keys while the pointer is over it.
+            hover(&mut rt, "message-bubble");
+            rt.tap_key(key);
+            let asked = rt.state.actions.len();
+            type_on(&mut rt, "two ");
+            assert_eq!(rt.state.composer.text, text, "{key} {size:?}");
+            assert_eq!(rt.state.actions.len(), asked, "{key} {size:?}");
+            // Escape brings the half-typed message back.
+            if key == "message-edit-1" {
+                key_press(&mut rt, Key::Escape);
+                type_on(&mut rt, "three ");
+                assert_eq!(rt.state.composer.text, "one three ", "{size:?}");
+            }
+        }
+    }
+}
+
+/// The second press of a double-click meets a key that already waits for the answer.
+#[test]
+fn a_double_click_on_a_key_that_waits_leaves_the_keyboard_in_the_message_box() {
+    for size in [(1180.0, 800.0), (390.0, 844.0)] {
+        for key in [
+            "approve-p",
+            "reject-p",
+            "queue-cancel-later",
+            "question-option-q-pick-0-0",
+        ] {
+            let mut rt = open_rt(size, |s| {
+                if key.starts_with("question-") {
+                    return fixtures::questions(s);
+                }
+                s.messages = vec![request("p")];
+                s.queued_messages = Some(vec![later()]);
+            });
+            rt.tap_key(MESSAGE_BOX);
+            type_on(&mut rt, "one ");
+            let at = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+            rt.pointer_move(at.0, at.1);
+            rt.frame(0.0);
+            for _ in 0..2 {
+                rt.pointer_down(at.0, at.1);
+                rt.pointer_up(at.0, at.1);
+                rt.frame(0.0);
+                rt.upd(|s| s.busy = true);
+                rt.frame(0.0);
+            }
+            type_on(&mut rt, "two ");
+            assert_eq!(rt.state.composer.text, "one two ", "{key} {size:?}");
+        }
+    }
+}
+
+/// Everything around a chat that opens nothing: questions, the cards and results of a reply, the
+/// side panel, a group's plan, the Bot list, widgets and the edges of the panes.
+#[test]
+fn no_press_around_a_chat_takes_the_keyboard_from_the_message_box() {
+    use crate::model::ChatSideTab;
+    fn results(s: &mut State, tab: ChatSideTab, developer: bool) {
+        fixtures::chat(s);
+        (s.developer, s.chat_side, s.chat_side_tab) = (developer, true, tab);
+        let done = json!({"elapsed_secs": 8, "finished": true});
+        let steps =
+            json!([{"id": "s", "kind": "command", "text": "cargo check", "status": "done"}]);
+        s.messages = vec![
+            json!({"id": 1, "entry": 1, "role": "assistant", "text": "", "task_id": "t0",
+                "activity": done, "run_steps": steps}),
+            json!({"id": 2, "entry": 2, "role": "assistant", "text": "Done", "task_id": "t1",
+                "thinking": "Read the file first.", "activity": done, "run_steps": steps}),
+            json!({"id": 3, "role": "changes", "task_id": "t1",
+            "files": [{"path": "a.rs", "added": 1, "removed": 1, "diff": "-x\n+y\n"}],
+            "result": {
+                "pulls": [{"url": "https://github.com/example/app/pull/42", "verified": true}],
+                "checks": [{"command": "cargo test", "passed": false, "exit_code": 1}]
+            }}),
+        ];
+    }
+    let scenes: [fn(&mut State); 28] = [
+        fixtures::chat,
+        fixtures::questions,
+        fixtures::reply_cards,
+        fixtures::reply_form,
+        fixtures::recent_cards,
+        fixtures::github_widget,
+        fixtures::mail_folders,
+        fixtures::widget_checks,
+        |s| coordination::fixture::scene(s, true),
+        |s| results(s, ChatSideTab::Overview, true),
+        |s| results(s, ChatSideTab::Changes, true),
+        |s| {
+            fixtures::usage(s);
+            s.panel = None;
+            island_dock::show(s, island_dock::USAGE);
+        },
+        |s| fixtures::space(s, ""),
+        |s| fixtures::space(s, "mine"),
+        |s| fixtures::space(s, "deep"),
+        |s| fixtures::space(s, "trash"),
+        fixtures::github_bot_status,
+        fixtures::github_widget_new,
+        fixtures::calendar_widget,
+        fixtures::notion_widget,
+        |s| {
+            fixtures::calendar_widget(s);
+            let failed = json!({"error": "x", "status": 401});
+            s.put("/connector-widgets/calendar", failed);
+        },
+        fixtures::mail_grants,
+        fixtures::mail_outlook_wait,
+        |s| {
+            fixtures::mail_folders(s);
+            s.mail.mailbox_mut().unwrap().selecting = true;
+        },
+        fixtures::widgets,
+        fixtures::update_ready,
+        fixtures::old_data,
+        fixtures::chat_dev_corner,
+    ];
+    let mut pressed = std::collections::BTreeSet::new();
+    for scene in scenes {
+        let open = || {
+            let mut s = State {
+                fixture: true,
+                ..State::default()
+            };
+            scene(&mut s);
+            s.panel = None;
+            let mut rt = runtime(s, (1440.0, 900.0));
+            settle_rt(&mut rt);
+            rt
+        };
+        let live = |rt: &Runtime<State>| -> Vec<String> {
+            let all = rt.elements().into_iter();
+            // A slider takes the arrow keys.
+            all.filter(|e| e.focusable && !e.disabled && e.role != "slider")
+                .filter_map(|e| e.key)
+                .collect()
+        };
+        let mut rt = open();
+        let keys = live(&rt);
+        for key in keys {
+            if !pressed.insert(key.clone()) {
+                continue;
+            }
+            if !live(&rt).contains(&key) {
+                rt = open();
+            }
+            rt.tap_key(MESSAGE_BOX);
+            settle_rt(&mut rt);
+            let (x, y) = rt.find(&key).unwrap_or_else(|| panic!("missing {key}"));
+            // Something else is drawn over it.
+            if rt
+                .elements_at(x, y)
+                .iter()
+                .all(|e| e.key.as_deref() != Some(key.as_str()))
+            {
+                pressed.remove(&key);
+                continue;
+            }
+            // A message shows its actions under the pointer.
+            rt.pointer_move(x, y);
+            rt.frame(0.0);
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            settle_rt(&mut rt);
+            if rt.state.composer.focused {
+                continue;
+            }
+            // Only what opened a menu, a window or another field has the keyboard now.
+            let opened = rt.panel().is_some()
+                || rt.state.stage.open.is_some()
+                || ["island-popup", "bot-avatar-dialog", "space-delete"]
+                    .iter()
+                    .any(|key| rt.has(key));
+            let now = focused(&rt);
+            let field = matches!(now.as_deref(), Some("input" | "terminal-keyboard"));
+            assert!(opened || field, "{key} {now:?}");
+            rt = open();
+        }
+    }
+    for key in [
+        "question-skip-q-pick",
+        "chat-side-recent",
+        "coord-flow",
+        "group-none",
+        "dock-resize-right",
+        "widget-approve",
+        "github-pr-filter-open",
+        "mail-folder-Sent",
+        "bubble-changes-t1-revert",
+        "side-changes-t1-a.rs",
+        "usage-budget-edit",
+        "space-select-toggle",
+        "space-restore-a1",
+        "dev-overview-fold",
+        "connector-retry-calendar",
+        "connector-reconnect-calendar",
+        "notice-ask-cat",
+        "mail-microsoft-cancel",
+        "mail-select-cancel",
+        "desktop-update-action",
+    ] {
+        assert!(pressed.contains(key), "{key} was not there to press");
+    }
+}
+
+/// Keys that a failure, a long chat or a second computer brings, and what a press on another key
+/// reveals.
+#[test]
+fn a_press_on_a_rarer_key_leaves_the_keyboard_in_the_message_box() {
+    fn reply(s: &mut State, more: Value) {
+        fixtures::chat(s);
+        let mut row = json!({"id": 2, "entry": 2, "role": "assistant", "text": "Done",
+            "task_id": "t", "activity": {"elapsed_secs": 8, "finished": true}});
+        let more = more.as_object().unwrap().clone();
+        row.as_object_mut().unwrap().extend(more);
+        s.messages = vec![row];
+        (s.chat_side, s.chat_side_tab) = (true, crate::model::ChatSideTab::Overview);
+    }
+    type Presses = (fn(&mut State), &'static [&'static str]);
+    let scenes: [Presses; 7] = [
+        (
+            |s| {
+                fixtures::chat(s);
+                s.older = Some(5);
+            },
+            &["load-older"],
+        ),
+        (
+            |s| {
+                fixtures::chat(s);
+                s.chat_read_error = Some("x".into());
+            },
+            &["reconnect"],
+        ),
+        (
+            |s| {
+                fixtures::usage(s);
+                s.panel = None;
+                let computers = json!({"computers": [{"id": "main"},
+                    {"id": "mac", "name": "Studio", "online": true}]});
+                s.panel_cache.insert("/computers".into(), computers);
+                s.boot = json!({});
+                island_dock::show(s, island_dock::USAGE);
+            },
+            &["usage-computer-next"],
+        ),
+        (
+            |s| {
+                let step = |name: &str| json!([name, "completed", 3, []]);
+                let steps: Vec<_> = ["a", "b", "c", "d", "e"].map(step).into();
+                reply(s, json!({"steps": steps}));
+            },
+            &["checklist-0-t"],
+        ),
+        (
+            |s| {
+                let step = json!({"id": "s", "kind": "command", "text": "ls", "status": "done"});
+                reply(s, json!({"run_steps": [step]}));
+                s.developer = true;
+            },
+            &["plan-done-t", "run-steps-t-0", "run-steps-t-0-retry"],
+        ),
+        (
+            |s| {
+                let open = json!([{"type": "open", "target": "space", "label": "Space"}]);
+                let text = format!("Try this.\n\n```genmubot-cat-actions\n{open}\n```\n");
+                reply(s, json!({"text": text}));
+                s.bots
+                    .push(json!({"id": "cat", "name": "Cat", "special": "cat"}));
+                s.selected = Some("cat".into());
+            },
+            &["cat-action-1-0"],
+        ),
+        // Its rows are drawn again only when something in them changes.
+        (
+            |s| {
+                fixtures::mail_folders(s);
+                s.mail.mailbox_mut().unwrap().selecting = true;
+            },
+            &["mail-message-0"],
+        ),
+    ];
+    for (scene, keys) in scenes {
+        // Linux has no key for the next computer.
+        if cfg!(target_os = "linux") && keys == ["usage-computer-next"] {
+            continue;
+        }
+        let mut rt = open_rt((1440.0, 900.0), |s| {
+            scene(s);
+            s.panel = None;
+        });
+        rt.tap_key(MESSAGE_BOX);
+        type_on(&mut rt, "one ");
+        for key in keys {
+            rt.tap_key(key);
+            // The details of a step could not be read.
+            rt.upd(|s| s.panel_cache.retain(|path, _| !path.ends_with("/steps")));
+            settle_rt(&mut rt);
+        }
+        type_on(&mut rt, "two ");
+        assert_eq!(rt.state.composer.text, "one two ", "{keys:?}");
+    }
+}
+
+/// It takes no press of its own, typing or not.
+#[test]
+fn a_switched_off_key_in_a_row_leaves_the_press_to_the_row() {
+    let code = "let n = 0; widget({ view: () => \
+        rows(row({title: 'Row ' + n, press: () => { n += 1; }}, button('Off'))) })";
+    for typed in [false, true] {
+        let mut rt = widget_runtime(json!({"id": "w", "name": "Plan", "version": "v1"}), code);
+        if typed {
+            rt.tap_key(MESSAGE_BOX);
+        }
+        rt.tap_key("widget-button-r.0.0");
+        settle_rt(&mut rt);
+        assert!(shows(&rt, "Row 1"), "{typed}");
+        assert_eq!(rt.state.composer.focused, typed);
+    }
+}
+
+/// Both stand in the same place, with the same keys.
+#[test]
+fn the_first_request_of_a_widget_leaves_the_next_space_no_second_to_decide() {
+    let ask = |title: &str| {
+        json!({"connector": "github", "method": "POST", "path": "/repos/o/r/issues",
+            "body": {"title": title}})
+    };
+    let (first, second) = (ask("first"), ask("second"));
+    let code = format!(
+        "widget({{ view: () => button('Go', () => {{ request({first}); request({second}); }}) }})"
+    );
+    for key in ["widget-request-cancel", "widget-request-confirm"] {
+        let mut rt = widget_runtime(json!({"id": "w", "name": "Plan", "version": "v1"}), &code);
+        rt.tap_key("widget-button-r");
+        // On nothing.
+        rt.pointer_down(640.0, 4.0);
+        rt.pointer_up(640.0, 4.0);
+        rt.tap_key(key);
+        settle_rt(&mut rt);
+        assert!(shows(&rt, "second"), "{key}");
+        type_on(&mut rt, " ");
+        assert!(shows(&rt, "second"), "{key}");
+    }
+}
+
+#[test]
+fn choosing_files_in_the_space_leaves_the_keyboard_in_the_message_box() {
+    let mut rt = open_rt((1280.0, 860.0), |s| fixtures::space(s, "mine"));
+    rt.tap_key(MESSAGE_BOX);
+    let mut typed = String::new();
+    for key in [
+        "space-select-toggle",
+        "space-select-all",
+        "space-batch-move",
+        "space-batch-move-cancel",
+        "space-batch-delete",
+        "space-batch-delete-cancel",
+        "space-select-done",
+    ] {
+        rt.tap_key(key);
+        type_on(&mut rt, "on ");
+        typed += "on ";
+        assert_eq!(rt.state.composer.text, typed, "{key}");
+    }
+}
+
+#[test]
+fn the_editor_of_a_queued_message_goes_on_after_that_message_is_sent() {
+    let mut rt = open_rt((1180.0, 800.0), |s| {
+        s.queued_messages = Some(vec![later()]);
+    });
+    rt.tap_key("queue-edit-later");
+    type_on(&mut rt, " one");
+    rt.upd(|s| s.queued_messages = Some(Vec::new()));
+    settle_rt(&mut rt);
+    type_on(&mut rt, " two");
+    let editor = rt.state.queue_editor.as_ref().unwrap();
+    assert_eq!(editor.text.text, "later one two");
+}
+
+/// These keys go away once they are pressed. The focus does not pass to what is left beside them,
+/// such as the next starter or Withdraw, for the next space to press.
+#[test]
+fn a_key_that_goes_away_leaves_the_next_space_nothing_to_press() {
+    for size in [(1180.0, 800.0), (390.0, 844.0)] {
+        for steps in [
+            vec!["empty-starter-0"],
+            vec!["edit-p"],
+            vec!["edit-p", "edit-cancel-p"],
+            vec!["edit-p", "edit-approve-p"],
+            vec!["edit-p", "approval-field-/body/title", "edit-cancel-p"],
+            vec!["edit-p", "approval-field-/body/title", "edit-approve-p"],
+            vec!["queue-edit-later", "queue-edit-dismiss"],
+            vec!["queue-edit-later", "queued-input"],
+        ] {
+            let queue = steps[0] == "queue-edit-later";
+            let mut rt = open_rt(size, |s| {
+                s.messages.clear();
+                if steps[0] == "edit-p" {
+                    s.messages = vec![request("p")];
+                }
+                if queue {
+                    s.queued_messages = Some(vec![later()]);
+                }
+            });
+            let press = |rt: &mut Runtime<State>| {
+                for key in &steps {
+                    rt.tap_key(key);
+                }
+                if steps[1..] == ["queued-input"] {
+                    key_press(rt, Key::Escape);
+                    settle_rt(rt);
+                }
+            };
+            press(&mut rt);
+            let typed = queue || steps.len() == 3;
+            assert_eq!(focused(&rt).is_some(), typed, "{steps:?} {size:?}");
+            if steps == ["edit-p"] {
+                rt.tap_key("edit-cancel-p");
+            }
+            rt.upd(|s| s.quick_actions.clear());
+            rt.tap_key(MESSAGE_BOX);
+            type_on(&mut rt, "one ");
+            press(&mut rt);
+            let asked = rt.state.actions.len();
+            type_on(&mut rt, "two ");
+            assert_eq!(rt.state.composer.text, "one two ", "{steps:?} {size:?}");
+            assert_eq!(rt.state.actions.len(), asked, "{steps:?} {size:?}");
+        }
+    }
+}
+
+/// With the keyboard alone, the focus stays at the same request or goes to the message box, and
+/// not to a key that decides another request, withdraws the message, sends the next starter or
+/// pauses the plan.
+#[test]
+fn a_key_that_goes_away_under_the_keyboard_decides_nothing_else() {
+    for size in [(1180.0, 800.0), (390.0, 844.0)] {
+        for (first, key, then) in [
+            (None, "edit-p", "edit-cancel-p"),
+            (None, "edit-q", "edit-cancel-q"),
+            (Some("edit-p"), "edit-cancel-p", "edit-p"),
+            (Some("edit-q"), "edit-cancel-q", "edit-q"),
+            (Some("queue-edit-later"), "queue-edit-dismiss", "input"),
+            (None, "empty-starter-0", "input"),
+            (None, "coord-records", "coord-back"),
+            (Some("coord-records"), "coord-back", "coord-flow"),
+            (None, "coord-flow", "coord-back"),
+            (None, "coord-task-1", "coord-back"),
+            (Some("coord-flow"), "coord-node-1", "coord-back"),
+        ] {
+            let starter = key == "empty-starter-0";
+            let mut rt = open_rt(size, |s| {
+                if key.starts_with("coord-") {
+                    coordination::fixture::scene(s, true);
+                } else if starter {
+                    s.messages.clear();
+                } else {
+                    s.messages = vec![request("p"), request("q")];
+                    s.queued_messages = Some(vec![later()]);
+                }
+            });
+            if let Some(first) = first {
+                rt.tap_key(first);
+            }
+            rt.update(|_, tx| tx.focus(key, true));
+            settle_rt(&mut rt);
+            assert_eq!(focused(&rt).as_deref(), Some(key), "{size:?}");
+            // Only the starter asks for something, and once.
+            let asked = rt.state.actions.len() + usize::from(starter);
+            type_on(&mut rt, " ");
+            assert_eq!(focused(&rt).as_deref(), Some(then), "{key} {size:?}");
+            type_on(&mut rt, " ");
+            assert_eq!(rt.state.actions.len(), asked, "{key} {size:?}");
+        }
+    }
+}
+
+#[test]
+fn a_menu_opened_while_typing_takes_the_keys_and_then_gives_the_keyboard_back() {
+    for (size, opener, rows) in [
+        ((1280.0, 860.0), conversation::MORE_MENU, true),
+        ((390.0, 844.0), conversation::MORE_MENU, true),
+        ((1280.0, 860.0), "composer-model", false),
+        ((1280.0, 860.0), "composer-plus", true),
+        ((1280.0, 860.0), "island-add", false),
+        ((1280.0, 860.0), "island-bookmark-fixture-mail", true),
+        ((390.0, 844.0), "message-tools-2", true),
+        ((1280.0, 860.0), "choose-model-error-failed", false),
+    ] {
+        let mut rt = half_typed(size);
+        if opener.ends_with("-failed") {
+            rt.upd(|s| {
+                s.replace_messages(vec![json!({
+                    "id":1,"role":"assistant","task_id":"failed","failed":true,
+                    "text":tr("模型服务暂时异常，请稍后重试")
+                })]);
+            });
+        }
+        if opener.starts_with("island-bookmark-") {
+            right_click(&mut rt, opener);
+            settle_rt(&mut rt);
+        } else {
+            rt.tap_key(opener);
+        }
+        let first = focused(&rt);
+        type_on(&mut rt, "z");
+        assert_eq!(rt.state.composer.text, "one ", "{opener}");
+        if rows {
+            key_press(&mut rt, Key::Down);
+            assert_ne!(focused(&rt), first, "{opener}");
+        }
+        key_press(&mut rt, Key::Escape);
+        settle_rt(&mut rt);
+        type_on(&mut rt, "two ");
+        assert_eq!(rt.state.composer.text, "one two ", "{opener}");
+        assert!(rt.state.panel.is_none(), "{opener}");
+        // Opened with the keyboard, the same menu goes back to its own key.
+        if opener == conversation::MORE_MENU {
+            rt.update(|_, tx| tx.focus(opener, true));
+            rt.frame(0.0);
+            type_on(&mut rt, " ");
+            assert_eq!(rt.panel(), Some(opener));
+            key_press(&mut rt, Key::Escape);
+            settle_rt(&mut rt);
+            assert_eq!(focused(&rt).as_deref(), Some(opener));
+        }
+    }
+}
+
+/// So do the lists of the panes, given up or chosen from.
+#[test]
+fn a_list_opened_while_typing_gives_the_keyboard_back_to_the_message() {
+    let scenes: [Scene<Option<&str>>; 3] = [
+        (
+            |s| fixtures::chat_side(s, crate::view::bot_details::Tab::Profile),
+            conversation::THREAD_MENU,
+            // Another conversation has a draft of its own.
+            None,
+        ),
+        (
+            |s| fixtures::space(s, "deep"),
+            "space-crumbs",
+            Some("space-crumb-1"),
+        ),
+        (
+            |s| {
+                fixtures::widgets(s);
+                let card = r#"let pick = "day"; widget({ view: () => select({
+                    value: pick, options: ["day", "week"], change: (v) => { pick = v; } }) })"#;
+                crate::view::widget::fixture_load(s, "fixture-widget", card, json!({}));
+            },
+            "-trigger",
+            Some("option1"),
+        ),
+    ];
+    for (scene, opener, choice) in scenes {
+        let mut rt = open_rt((1440.0, 900.0), |s| {
+            scene(s);
+            s.panel = None;
+        });
+        rt.on_key = Some(window_key);
+        let named = |rt: &Runtime<State>, end: &str| {
+            let keys = rt.elements().into_iter().filter_map(|e| e.key);
+            let mut keys = keys.filter(|key| key == end || key.starts_with("widget-select:"));
+            keys.find(|key| key.ends_with(end))
+                .unwrap_or_else(|| panic!("missing {end}"))
+        };
+        rt.tap_key(MESSAGE_BOX);
+        type_on(&mut rt, "one ");
+        let opener = named(&rt, opener);
+        rt.tap_key(&opener);
+        type_on(&mut rt, "z");
+        assert_eq!(rt.state.composer.text, "one ", "{opener}");
+        key_press(&mut rt, Key::Escape);
+        settle_rt(&mut rt);
+        type_on(&mut rt, "two ");
+        assert_eq!(rt.state.composer.text, "one two ", "{opener}");
+        let Some(choice) = choice else { continue };
+        rt.tap_key(&opener);
+        let choice = named(&rt, choice);
+        rt.tap_key(&choice);
+        type_on(&mut rt, "three ");
+        assert_eq!(rt.state.composer.text, "one two three ", "{choice}");
+        // Opened with the keyboard, the same list goes back to its own key.
+        if rt.has(&opener) {
+            rt.update(|_, tx| tx.focus(opener.as_str(), true));
+            rt.frame(0.0);
+            type_on(&mut rt, " ");
+            key_press(&mut rt, Key::Escape);
+            settle_rt(&mut rt);
+            assert_eq!(focused(&rt).as_deref(), Some(opener.as_str()));
+        }
+    }
+}
+
+/// The next space opens the menu again when the focus went back to its key.
+#[test]
+fn a_menu_opened_while_a_queued_message_is_edited_gives_the_keyboard_back_to_its_text() {
+    for (size, openers) in [
+        ((1280.0, 860.0), &["composer-model", "composer-plus"][..]),
+        ((390.0, 844.0), &["composer-plus"]),
+    ] {
+        for opener in openers.iter().chain(&[conversation::MORE_MENU]) {
+            let mut rt = open_rt(size, |s| s.queued_messages = Some(vec![later()]));
+            rt.on_key = Some(window_key);
+            rt.clicks(&["queue-edit-later", opener]);
+            assert!(rt.state.panel.is_some(), "{opener} {size:?}");
+            key_press(&mut rt, Key::Escape);
+            settle_rt(&mut rt);
+            type_on(&mut rt, " two");
+            assert!(rt.state.panel.is_none(), "{opener} {size:?}");
+            let edit = rt.state.queue_editor.as_ref().unwrap();
+            assert_eq!(edit.text.text, "later two", "{opener} {size:?}");
+        }
+    }
+}
+
+/// The side panel folds away in a narrow window, and the next focus stop is Send.
+#[test]
+fn a_window_made_narrow_hands_the_focus_to_the_key_of_the_side_panel() {
+    for (from, to) in [(1180.0, 740.0), (780.0, 720.0)] {
+        for key in ["bot-avatar-edit", "bot-side-settings"] {
+            let mut rt = open_rt((from, 760.0), |_| {});
+            rt.tap_key("chat-side-toggle");
+            rt.upd(|s| s.composer = TextEdit::new("half"));
+            rt.update(|_, tx| tx.focus(key, true));
+            rt.frame(0.0);
+            assert_eq!(focused(&rt).as_deref(), Some(key));
+            rt.clear();
+            rt.set_viewport((to, 760.0), 1.0);
+            settle_rt(&mut rt);
+            assert_eq!(focused(&rt).as_deref(), Some("chat-side-toggle"), "{to}");
+            type_on(&mut rt, " ");
+            assert!(
+                !rt.state
+                    .actions
+                    .iter()
+                    .any(|a| matches!(a, Action::Send { .. }))
+            );
+            assert_eq!(rt.state.composer.text, "half");
+        }
+    }
+}
+
+#[test]
+fn escape_closes_what_a_press_opened_over_the_chat_before_it_touches_the_message() {
+    let quote = |s: &mut State| {
+        s.queue_reply(1, crate::composition::ReplyFrom::Bot, "hello", None);
+    };
+    let quoted = |s: &State| s.selected_references().reply.is_some();
+    let mut rt = half_typed((800.0, 700.0));
+    rt.upd(quote);
+    rt.tap_key("chat-side-toggle");
+    assert!(rt.has("chat-side"));
+    key_press(&mut rt, Key::Escape);
+    settle_rt(&mut rt);
+    assert!(rt.no("chat-side") && quoted(&rt.state));
+    rt.upd(|s| island_dock::glance::fixture(s, "fixture-github", false));
+    assert!(island_dock::glance::shown(&rt.state));
+    key_press(&mut rt, Key::Escape);
+    assert!(!island_dock::glance::shown(&rt.state) && quoted(&rt.state));
+    type_on(&mut rt, "two ");
+    assert_eq!(rt.state.composer.text, "one two ");
+    key_press(&mut rt, Key::Escape);
+    assert!(!quoted(&rt.state));
+
+    // The editor of a queued message waits as well.
+    let mut rt = half_typed((800.0, 700.0));
+    rt.upd(|s| {
+        s.queued_messages = Some(vec![later()]);
+    });
+    rt.clicks(&["queue-edit-later", "chat-side-toggle"]);
+    for (key, open) in [("chat-side", true), ("queued-input", false)] {
+        assert_eq!((rt.has(key), rt.state.queue_editor.is_some()), (true, true));
+        key_press(&mut rt, Key::Escape);
+        settle_rt(&mut rt);
+        assert!(rt.no(key));
+        assert_eq!(rt.state.queue_editor.is_some(), open);
+    }
+
+    // So does the search of a widget. A field in the side panel hears the key first.
+    for (steps, first, then) in [
+        (
+            [
+                "island-bookmark-fixture-notion",
+                "notion-search/value/input",
+                "chat-side-toggle",
+            ],
+            "chat-side",
+            "notion-search-clear",
+        ),
+        (
+            ["chat-side-toggle", "bot-name-edit", "bot-name-input"],
+            "bot-name-input",
+            "chat-side",
+        ),
+    ] {
+        let mut rt = open_rt((800.0, 860.0), fixtures::shelf);
+        rt.on_key = Some(window_key);
+        for key in steps {
+            rt.tap_key(key);
+            if key.ends_with("/input") {
+                type_on(&mut rt, "one");
+            }
+        }
+        for key in [first, then] {
+            assert!(rt.has(key) && rt.has(then), "{key}");
+            key_press(&mut rt, Key::Escape);
+            settle_rt(&mut rt);
+            assert!(rt.no(key), "{key}");
+        }
+    }
+
+    // Over the records of a group's plan as well.
+    let mut rt = open_rt((800.0, 760.0), |s| {
+        coordination::fixture::scene(s, true);
+        coordination::open_records(s);
+        (s.panel, s.chat_side) = (None, true);
+    });
+    rt.on_key = Some(window_key);
+    rt.upd(|s| s.composer.focused = true);
+    rt.upd(quote);
+    assert!(rt.has("chat-side"));
+    key_press(&mut rt, Key::Escape);
+    settle_rt(&mut rt);
+    assert!(rt.no("chat-side") && quoted(&rt.state));
+
+    // The side panel a narrow window leaves out does not swallow the key.
+    let mut rt = half_typed((390.0, 844.0));
+    rt.upd(|s| s.chat_side = true);
+    rt.upd(quote);
+    key_press(&mut rt, Key::Escape);
+    assert!(!quoted(&rt.state));
+}
+
+#[test]
+fn choosing_a_bot_or_a_conversation_goes_on_typing_in_its_message_box() {
+    let saved = |s: &mut State| s.threads = vec![json!({"id":"saved","title":"Plan"})];
+    let mut rt = open_rt((1180.0, 800.0), |s| {
+        s.drafts.insert("beta".into(), "half ".into());
+        saved(s);
+    });
+    rt.tap_key("bot-beta");
+    type_on(&mut rt, "two ");
+    assert_eq!(rt.state.composer.text, "half two ");
+    rt.tap_key("bot-alpha");
+    type_on(&mut rt, "three ");
+    assert_eq!(rt.state.composer.text, "three ");
+    rt.upd(saved);
+    rt.clicks(&[
+        "chat-side-toggle",
+        conversation::THREAD_MENU,
+        "thread-saved",
+    ]);
+    type_on(&mut rt, "four ");
+    assert_eq!(rt.state.thread.as_deref(), Some("saved"));
+    assert_eq!(rt.state.composer.text, "four ");
+    assert_eq!(rt.state.drafts["beta"], "half two ");
+    assert_eq!(rt.state.drafts["alpha"], "three ");
+
+    // The Bot list of a narrow window is a page of its own.
+    let mut rt = open_rt((390.0, 844.0), |_| {});
+    rt.clicks(&["back-bots", "bot-beta"]);
+    type_on(&mut rt, "two ");
+    assert_eq!(rt.state.composer.text, "two ");
+
+    // Chosen with the keyboard, the focus stays in the list.
+    let mut rt = open_rt((1180.0, 800.0), |_| {});
+    rt.update(|_, tx| tx.focus("bot-beta", true));
+    rt.frame(0.0);
+    type_on(&mut rt, " ");
+    assert_eq!(rt.state.selected.as_deref(), Some("beta"));
+    assert_eq!(focused(&rt).as_deref(), Some("bot-beta"));
+}
+
+/// Whatever field of this chat had the keyboard, it is gone with the chat. A field beside the chat
+/// stays, and so does the keyboard in it.
+#[test]
+fn a_shortcut_to_another_chat_goes_on_typing_in_its_message_box() {
+    let question = json!({"id":"one","role":"question","text":"","action":{"id":"one",
+        "payload_hash":"one","status":"pending",
+        "request":{"body":{"questions":[{"question":"Which one?"}]}}}});
+    for size in [(1180.0, 800.0), (820.0, 700.0)] {
+        for (key, chat) in [('2', ("beta", None)), (']', ("alpha", Some("saved")))] {
+            for keys in [
+                &[MESSAGE_BOX][..],
+                &["queue-edit-later"],
+                &["question-answer-one-0"],
+                &["chat-side-toggle", "bot-name-edit"],
+            ] {
+                let mut rt = open_rt(size, |s| {
+                    s.messages = vec![question.clone()];
+                    s.threads = vec![json!({"id":"saved","title":"Plan"})];
+                    s.queued_messages = Some(vec![later()]);
+                });
+                rt.on_key = Some(window_key);
+                rt.clicks(keys);
+                let mods = Mods {
+                    cmd: true,
+                    ..Mods::default()
+                };
+                key_mods(&mut rt, Key::Command(key), mods);
+                type_on(&mut rt, "two ");
+                let open = (rt.state.selected.as_deref(), rt.state.thread.as_deref());
+                assert_eq!(open, (Some(chat.0), chat.1), "{keys:?} {key}");
+                assert_eq!(rt.state.composer.text, "two ", "{keys:?} {key} {size:?}");
+            }
+        }
+    }
+
+    let mut rt = open_rt((1280.0, 860.0), fixtures::shelf);
+    rt.on_key = Some(window_key);
+    let search = "github-pr-search";
+    rt.clicks(&[
+        "island-bookmark-fixture-github",
+        &format!("{search}/value/input"),
+    ]);
+    let bot = rt.state.selected.clone();
+    key_mods(
+        &mut rt,
+        Key::Command('2'),
+        Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    );
+    type_on(&mut rt, "two");
+    assert_ne!(rt.state.selected, bot);
+    // Something is in the search, so it can be cleared.
+    assert!(rt.has(&format!("{search}-clear")));
+    assert!(rt.state.composer.text.is_empty());
+}
+
+#[test]
+fn every_list_that_opens_another_chat_hands_the_keyboard_to_its_message_box() {
+    for (keys, chat) in [
+        (&["bot-hidden-hidden"][..], ("hidden", None)),
+        (&["waiting-tray-item-ask"], ("alpha", Some("saved"))),
+        (&["bot-intro-header-beta"], ("beta", None)),
+        (
+            &["island-bookmark-collaboration", "bot-room"],
+            ("room", None),
+        ),
+        (
+            &["chat-side-toggle", "chat-side-bookmark-99"],
+            ("alpha", Some("saved")),
+        ),
+        // The cat's key is no list, nor the way back from it. They keep the keyboard in the
+        // message box, which is then the other chat's.
+        (&[MESSAGE_BOX, "ask-cat"], ("cat", None)),
+        (&[MESSAGE_BOX, "ask-cat", "help-back"], ("alpha", None)),
+    ] {
+        let mut rt = open_rt((1180.0, 800.0), |s| {
+            s.developer = true;
+            s.bots_loaded = true;
+            s.hidden_bots_open = true;
+            s.owner_bar.push("cat".into());
+            s.bots.extend([
+                json!({"id":"hidden","name":"Hidden","hidden":true}),
+                json!({"id":"cat","name":"Cat","special":"cat"}),
+                json!({"id":"room","name":"Room","members":[],"room_mode":"commander"}),
+            ]);
+            s.waiting = crate::presentation::waiting(&json!([{
+                "id":"ask","payload_hash":"hash","bot_id":"alpha","home":"alpha","thread":"saved",
+                "connector":"permission","status":"pending",
+                "request":{"method":"TOOL","path":"/Bash","body":{"rule":"Bash(ls)","input":{}}}
+            }]));
+            s.panel_cache.insert(
+                crate::model::bookmarks_path("alpha"),
+                json!({"bookmarks":[{"entry_id":99,"thread":"saved","preview":"Plan"}]}),
+            );
+        });
+        // A Bot's introduction opens beside its picture.
+        rt.upd(|s| crate::view::bot_intro::preload(s, "beta", "Plans the week"));
+        hover(&mut rt, "bot-avatar-beta");
+        rt.frame(1.0);
+        rt.clicks(keys);
+        type_on(&mut rt, "one ");
+        let open = (rt.state.selected.as_deref(), rt.state.thread.as_deref());
+        assert_eq!(open, (Some(chat.0), chat.1), "{keys:?}");
+        assert_eq!(rt.state.composer.text, "one ", "{keys:?}");
+    }
+
+    // The preview of the group chats is a list too.
+    let mut rt = open_rt((1180.0, 800.0), |s| {
+        s.bots
+            .push(json!({"id":"room","name":"Room","members":[],"room_mode":"commander"}));
+        island_dock::glance::fixture(s, "collaboration", false);
+    });
+    rt.tap_key("glance-row-collaboration-0");
+    type_on(&mut rt, "one ");
+    assert_eq!(rt.state.selected.as_deref(), Some("room"));
+    assert_eq!(rt.state.composer.text, "one ");
+
+    // So are the Bots at work in the GitHub widget, the search, and a pull request's own Bot.
+    let search = |s: &mut State| {
+        s.open_search();
+        s.search.input = TextEdit::new("翻译");
+    };
+    let pull = |s: &mut State| {
+        fixtures::pull_card(s);
+        let path = "/project-updates/pull?repo=genmuon%2Fgenmubot&number=701";
+        let mut answer = s.panel_cache[path].clone();
+        answer["tracked_by"] = json!([{"bot_id":"beta","bot_name":"Beta","following":true}]);
+        s.panel_cache.insert(path.into(), answer);
+        s.bots.push(json!({"id":"beta","name":"Beta"}));
+    };
+    let scenes: [Scene<&str>; 3] = [
+        (
+            fixtures::github_bot_status,
+            "dev-overview-bot-fixture-review",
+            "fixture-review",
+        ),
+        (search, "search-bot-beta", "beta"),
+        (pull, "pull-jump-thread", "beta"),
+    ];
+    for (scene, key, chat) in scenes {
+        let mut rt = open_rt((1280.0, 860.0), scene);
+        rt.tap_key(key);
+        type_on(&mut rt, "one ");
+        assert_eq!(rt.state.selected.as_deref(), Some(chat), "{key}");
+        assert_eq!(rt.state.composer.text, "one ", "{key}");
+    }
+}
+
+#[test]
+fn a_new_conversation_goes_on_typing_in_its_message_box() {
+    for keys in [
+        &[conversation::MORE_MENU, "thread-new"][..],
+        &[
+            "chat-side-toggle",
+            conversation::THREAD_MENU,
+            "thread-menu-new",
+        ],
+    ] {
+        for archived in [false, true] {
+            let (connected, _worker) = crate::controller::test_support::connected();
+            let mut rt = open_rt((1180.0, 800.0), |s| {
+                s.fixture = false;
+                s.settled = true;
+                s.backend_session = connected.backend_session;
+                s.bridge = connected.bridge;
+                s.thread = archived.then(|| "old".into());
+                s.threads = vec![json!({"id":"old","title":"Old","archived":archived})];
+            });
+            assert_eq!(rt.no(MESSAGE_BOX), archived);
+            rt.clicks(keys);
+            rt.update(|s, tx| _ = crate::controller::poll(s, 0.0, tx));
+            settle_rt(&mut rt);
+            type_on(&mut rt, "one ");
+            assert!(rt.state.thread.as_ref().is_some_and(|id| id != "old"));
+            assert_eq!(rt.state.composer.text, "one ", "{keys:?} {archived}");
+        }
+    }
 }
 
 #[test]

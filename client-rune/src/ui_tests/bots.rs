@@ -99,6 +99,26 @@ fn the_chat_side_edits_the_current_bots_avatar_and_background() {
         if *id == "beta" && body["avatar_shape"] == "shape_08"));
 }
 
+/// The next focus stop is the picture above the name, where a space opens the picker of faces.
+#[test]
+fn a_rename_given_up_leaves_the_focus_on_the_name() {
+    for escape in [false, true] {
+        let mut rt = open_rt((1180.0, 800.0), |_| {});
+        rt.clicks(&["chat-side-toggle", "bot-name-edit"]);
+        assert!(rt.state.bot_details.name.focused);
+        if escape {
+            key_press(&mut rt, Key::Escape);
+        } else {
+            rt.tap_key("bot-name-cancel");
+        }
+        settle_rt(&mut rt);
+        assert!(!rt.state.bot_details.renaming && rt.state.chat_side);
+        let focus = rt.elements().into_iter().find(|e| e.focused);
+        let key = focus.and_then(|e| e.key);
+        assert_eq!(key.as_deref(), Some("bot-name-edit"), "{escape}");
+    }
+}
+
 #[test]
 fn the_chat_side_does_not_attach_settings_to_a_chat_only_bot() {
     let mut s = state();

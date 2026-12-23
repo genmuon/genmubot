@@ -1562,6 +1562,54 @@ mod tests {
         assert!(rt.shared_window_keys().is_empty());
     }
 
+    /// Its keys and lists have the focus of their own window, whatever is being typed in the
+    /// other. Escape in the main window still closes what floats over the chat.
+    #[test]
+    fn a_card_in_its_own_window_keeps_its_focus_beside_a_half_typed_message() {
+        let mut rt = runtime(|s| {
+            fixtures::settings(s);
+            s.panel = Some("providers".into());
+        });
+        let key = check(&mut rt, "vendor-add-trigger");
+        let tap = |w: &mut Runtime<State>, key: &str| {
+            let (x, y) = w.find(key).unwrap();
+            w.pointer_down(x, y);
+            w.pointer_up(x, y);
+            w.frame(0.);
+        };
+        tap(&mut rt, "composer-input/scroll/input");
+        assert!(rt.state.composer.focused);
+        let focused = |w: &Runtime<State>| w.elements().into_iter().find(|e| e.focused)?.key;
+        rt.with_window(&key, |w| {
+            w.on_key = Some(crate::view::window_key);
+            tap(w, "vendor-add-trigger");
+            assert!(w.state.edits.contains_key(crate::view::SELECT_OPEN));
+            escape(w);
+            w.settle_all();
+            w.frame(0.);
+            assert_eq!(focused(w).as_deref(), Some("vendor-add-trigger"));
+        })
+        .unwrap();
+        let mut rt = runtime(fixtures::mail_letter);
+        let key = check(&mut rt, "mail-archive");
+        tap(&mut rt, "composer-input/scroll/input");
+        rt.with_window(&key, |w| {
+            tap(w, "mail-archive");
+            assert!(focused(w).is_some());
+        })
+        .unwrap();
+        rt.on_key = Some(crate::view::window_key);
+        rt.set_viewport((800., 760.), 1.);
+        rt.update(|s, _| s.chat_side = true);
+        rt.frame(0.);
+        assert!(rt.find("chat-side").is_some());
+        escape(&mut rt);
+        rt.settle_all();
+        rt.frame(0.);
+        assert!(rt.find("chat-side").is_none());
+        assert!(rt.state.popouts.top().is_some());
+    }
+
     #[test]
     fn native_close_leaves_the_connector_open_after_dismissing_a_menu_or_confirmation() {
         for (fixture, control, overlay) in [
@@ -1669,6 +1717,37 @@ mod tests {
                 rt.frame(0.);
                 assert!(rt.shared_window_keys().is_empty(), "{reader}");
             }
+        }
+    }
+
+    /// The card is not over the chat, so the side panel that floats there closes first.
+    #[test]
+    fn escape_closes_the_side_panel_of_a_narrow_window_beside_a_card() {
+        for setup in [
+            fixtures::mail_letter as fn(&mut State),
+            fixtures::github_connector,
+        ] {
+            let mut rt = runtime(setup);
+            assert!(rt.state.popouts.top().is_some());
+            rt.on_key = Some(crate::view::window_key);
+            rt.set_viewport((800., 700.), 1.);
+            rt.update(|s, _| {
+                s.chat_side = true;
+                s.composer.focused = true;
+                s.queue_reply(1, crate::composition::ReplyFrom::Bot, "hello", None);
+            });
+            rt.settle_all();
+            rt.frame(0.);
+            assert!(rt.find("chat-side").is_some());
+            let quoted = |s: &State| s.selected_references().reply.is_some();
+            assert!(quoted(&rt.state));
+            escape(&mut rt);
+            rt.settle_all();
+            rt.frame(0.);
+            assert!(rt.find("chat-side").is_none() && quoted(&rt.state));
+            assert!(rt.state.popouts.top().is_some() && rt.state.composer.focused);
+            escape(&mut rt);
+            assert!(!quoted(&rt.state));
         }
     }
 

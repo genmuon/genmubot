@@ -1230,6 +1230,7 @@ fn side_identity(s: &State, k: &Kit, bot: &Value) -> El {
     let card = if side_renaming {
         let (input, save, cancel, name_error) = rename_controls(s, k, &id, disabled, true);
         col()
+            .focus_return(name_key)
             .gap(3.0)
             .child(input.w_full())
             .children(name_error.map(|err| super::field::field_error(k, tr(err))))

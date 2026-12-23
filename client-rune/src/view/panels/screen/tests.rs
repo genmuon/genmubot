@@ -2442,6 +2442,48 @@ fn show_releases_docked_virtual_browser_takeover_and_drag_before_clearing() {
 }
 
 #[test]
+fn going_back_while_the_address_is_edited_lets_it_follow_the_page_again() {
+    use rune::{Env, Runtime};
+    let mut s = State {
+        ready: true,
+        backend_session: Some(1),
+        selected: Some("bot-1".into()),
+        chat_side: true,
+        chat_side_tab: crate::model::ChatSideTab::Browser,
+        virtual_browser: Some(json!({
+            "active": true,
+            "surface_id": "virtual:bot-1",
+            "url": "https://example.com/page",
+            "held": true,
+            "can_go_back": true,
+        })),
+        ..State::default()
+    };
+    show_virtual_browser_docked(&mut s, "bot-1");
+    s.screen.browser.url_draft.focused = true;
+    let mut rt = Runtime::new(
+        s,
+        |s, _| browser_body(s, &crate::theme::kit(false)),
+        (460.0, 560.0),
+        Env::new(false, 1.0),
+    );
+    rt.frame(0.0);
+    let (x, y) = rt.find("virtual-browser-back").unwrap();
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(1.0);
+    assert!(rt.state.screen.browser.navigating);
+    rt.update(|s, _| {
+        let page = json!({"url": "https://example.com/"});
+        s.screen.browser.apply_meta(&page)
+    });
+    assert_eq!(
+        rt.state.screen.browser.url_draft.text,
+        "https://example.com/"
+    );
+}
+
+#[test]
 fn browser_error_resets_url_draft_and_lease_expiry_suspends_in_flight_inputs() {
     let mut s = State {
         ready: true,

@@ -1089,6 +1089,7 @@ fn view(s: &State, cx: &mut rune::Cx<State>) -> El {
         .hover_group()
         .clip_rounded(crate::theme::corner(s, 5))
         .fill(k.c.page);
+    let window = super::super::sidebar::guard_decisions(s, cx, window);
     let (width, height) = cx.window_size();
     let zoom = crate::theme::zoom(s);
     let size = [width / zoom, height / zoom];
@@ -2470,6 +2471,30 @@ mod tests {
             );
         })
         .unwrap();
+    }
+
+    #[test]
+    fn closing_a_detached_search_or_menu_leaves_the_focus_on_its_key() {
+        use crate::{fixtures, view::space};
+        let (mut rt, key) = opened(|s| fixtures::space(s, "mine"), space::BOOKMARK);
+        // The message box of the main window has the keyboard too: every window has its own focus.
+        rt.update(|s, _| s.composer.focused = true);
+        rt.frame(0.);
+        rt.with_window(&key, |w| {
+            for name in ["space-search", space::ADD] {
+                press(w, name);
+                if name == space::ADD {
+                    w.key(rune::KeyEvent::from(rune::Key::Escape));
+                    w.frame(0.);
+                } else {
+                    press(w, name);
+                }
+                let focused = w.elements().into_iter().find(|e| e.focused);
+                assert_eq!(focused.unwrap().key.as_deref(), Some(name));
+            }
+        })
+        .unwrap();
+        assert!(rt.state.composer.focused);
     }
 
     #[test]

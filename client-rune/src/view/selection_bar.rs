@@ -874,11 +874,8 @@ pub(crate) fn window<S: 'static>(
         .children(context_row)
         .child(list);
     if let Some(notice) = w.notice {
-        body = body.child(super::notice::danger_in(
-            k,
-            notice,
-            move |s: &mut S, question| act(s, Do::AskCat(question)),
-        ));
+        let ask = move |s: &mut S, question| act(s, Do::AskCat(question));
+        body = body.child(super::notice::danger_in(k, notice, true, ask));
     }
     crate::theme::surface(body.child(line), s, k, 16)
 }

@@ -22,7 +22,8 @@ mod composer;
 mod dev_context;
 mod thread_menus;
 
-pub(crate) use composer::can_start_thread;
+pub(crate) use composer::{can_start_thread, close_queue_editor, goes_on_typing, typing};
+pub(super) use composer::{close_over_chat, type_next};
 pub(super) use composer::{cycle_thread, send_menu, start_new_thread_shortcut, switch_visible_bot};
 pub(super) use dev_context::{
     ContextCategoryKey, ContextTone, DevContextMeter, context_eligible, context_meter,
@@ -113,7 +114,7 @@ fn virtual_browser_pill(s: &State, k: &Kit, bot_id: &str, narrow: bool) -> Optio
     .fill;
     let open = !narrow && super::chat_side::shows(s, crate::model::ChatSideTab::Browser);
     let bot_id = bot_id.to_owned();
-    let mut pill = row()
+    let mut pill = super::icon_key::keeps_typing(row(), super::quota::PHONE)
         .key("chat-virtual-browser-pill")
         .role("button")
         .label(format!("{} · {caption}", tr("虚拟浏览器")))
@@ -324,6 +325,10 @@ fn chat_tools(
                     }
                 },
             )
+            // Closing the panel takes its field away: then only the message box keeps the keyboard.
+            .preserve_focus_on_press(
+                !super::quota::PHONE && (!open || typing(s, super::quota::PHONE)),
+            )
             .expanded(open)
             .a11y_value(format!("{context} · {title}"))
             .help(tooltip),
@@ -493,7 +498,11 @@ fn help_back(k: &Kit, size: f32) -> El {
         &icons::ARROW_LEFT,
         size,
         k,
-        State::leave_help,
+        |s| {
+            let typing = typing(s, super::quota::PHONE);
+            s.leave_help();
+            s.composer.focused |= typing;
+        },
     )
 }
 
@@ -647,12 +656,11 @@ pub(super) fn chat(
             col()
                 .key(format!("older-{page}"))
                 .self_center()
-                .child(button_off(
-                    "load-older",
-                    tr("加载更早的消息"),
-                    k,
-                    s.busy,
-                    |s| s.dispatch(Action::LoadOlder),
+                .child(goes_on_typing(
+                    s,
+                    button_off("load-older", tr("加载更早的消息"), k, s.busy, |s| {
+                        s.dispatch(Action::LoadOlder)
+                    }),
                 ))
                 .on_drawn_layout_tx(move |s: &mut State, [_, y, _, h], tx| {
                     if s.older == Some(before)
@@ -1009,9 +1017,12 @@ pub(super) fn chat(
                         .min_w(0.0)
                         .wrap_anywhere(),
                 )
-                .child(button("reconnect", tr("重试"), k, |s| {
-                    s.dispatch(Action::Refresh)
-                })),
+                .child(goes_on_typing(
+                    s,
+                    button("reconnect", tr("重试"), k, |s| {
+                        s.dispatch(Action::Refresh)
+                    }),
+                )),
         );
     }
     if super::update::unhidden(s)
@@ -1094,7 +1105,7 @@ fn starter(
     } else {
         font(k, 12.0, 500.0)
     };
-    let mut pill = pill
+    let mut pill = super::icon_key::keeps_typing(pill, super::quota::PHONE)
         .key(key.clone())
         .role("button")
         .label(if loading {
@@ -1137,8 +1148,11 @@ fn starter(
     if disabled {
         pill
     } else {
-        pill.on_press(move |s: &mut State| {
+        pill.on_press(move |s: &mut State, tx: &mut rune::Tx| {
             super::quick_action::start(s, &key, &prompt);
+            // The starters go away. Pressed with a key, this one would hand the focus to the next,
+            // and one more space would send that one too.
+            s.composer.focused |= !super::quota::PHONE && tx.press_point().is_none();
         })
     }
 }
@@ -1679,7 +1693,7 @@ pub(super) fn task_summary_indexed(
     let thinking_pill = thinking.map(|_| {
         let label = tr("思考过程");
         let toggle = thinking_flag.clone();
-        row()
+        super::icon_key::keeps_typing(row(), super::quota::PHONE)
             .key(format!("thinking-toggle-{task}"))
             .role("button")
             .label(label.clone())
@@ -1736,7 +1750,7 @@ pub(super) fn task_summary_indexed(
         );
     if expandable {
         let flag = key.clone();
-        header = header
+        header = super::icon_key::keeps_typing(header, super::quota::PHONE)
             .role("button")
             .label(format!("{} · {title}", tr("任务过程")))
             .expanded(open)
@@ -1793,7 +1807,7 @@ pub(super) fn task_summary_indexed(
         let added: i64 = raw_files.iter().filter_map(|f| f["added"].as_i64()).sum();
         let removed: i64 = raw_files.iter().filter_map(|f| f["removed"].as_i64()).sum();
         let toggle = normal_changes_flag.clone();
-        let mut pill = row()
+        let mut pill = super::icon_key::keeps_typing(row(), super::quota::PHONE)
             .key(format!("normal-changes-{task}"))
             .role("button")
             .label(label.clone())

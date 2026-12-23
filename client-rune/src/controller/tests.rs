@@ -191,6 +191,8 @@ fn queue_edits_survive_an_in_flight_claim_without_overwriting_an_unrelated_draft
     let mut body = body;
     body["entries"][0]["content"] = "my revised message".into();
     rt.state.queue_editor = Some(edit());
+    rt.state.queue_editor.as_mut().unwrap().text.focused = true;
+    rt.state.composer.focused = false;
     apply_fixture_chat(
         &mut rt.state,
         0,
@@ -199,7 +201,7 @@ fn queue_edits_survive_an_in_flight_claim_without_overwriting_an_unrelated_draft
         body,
         &mut Tx::default(),
     );
-    assert!(rt.state.queue_editor.is_none());
+    assert!(rt.state.queue_editor.is_none() && rt.state.composer.focused);
 }
 
 #[test]
@@ -2207,6 +2209,54 @@ fn connector_widget_reply_from_previous_session_cannot_consume_current_read() {
         poll_once(&mut state);
         assert_eq!(state.panel_cache[path], current);
     }
+}
+
+/// Words typed while the server is away or starts again stay, with the caret and the keyboard.
+#[test]
+fn a_lost_connection_leaves_the_keyboard_in_the_message_box() {
+    let home = tempfile::tempdir().unwrap();
+    let prefs = genmubot_client_core::Preferences::load(Some(home.path())).unwrap();
+    let mut value = prefs.navigation(&pref_scope("account-a", "primary-a"));
+    value["selected"] = json!("alpha");
+    let (state, receive, events) = connected();
+    let mut rt = runtime(state, (1280.0, 860.0));
+    sign_in(&mut rt, &events, 1, "a", &value);
+    let lost = |events: &mpsc::Sender<Event>| {
+        let message = "offline".into();
+        events
+            .send(Event::Status {
+                ready: false,
+                message,
+            })
+            .unwrap();
+    };
+    let type_on = |rt: &mut rune::Runtime<State>, words: &str| {
+        rt_poll(rt);
+        rt.frame(0.0);
+        for c in words.chars() {
+            rt.key(rune::KeyEvent {
+                key: rune::Key::Text(c.to_string()),
+                mods: Default::default(),
+            });
+            rt.frame(0.0);
+        }
+    };
+    rt.update(|s, _| s.composer.focused = true);
+    type_on(&mut rt, "one ");
+    lost(&events);
+    type_on(&mut rt, "two ");
+    send_ready(&events, "connected");
+    type_on(&mut rt, "three ");
+    events.send(Event::SessionReset).unwrap();
+    lost(&events);
+    type_on(&mut rt, "four ");
+    rt.state.composer.set_selection(4, 4);
+    sign_in(&mut rt, &events, 2, "a", &value);
+    type_on(&mut rt, "and ");
+    assert_eq!(rt.state.composer.text, "one and two three four ");
+    assert!(rt.state.panel.is_none());
+    let sent = |command| matches!(command, Command::Send { .. });
+    assert!(!receive.try_iter().any(sent));
 }
 
 #[test]

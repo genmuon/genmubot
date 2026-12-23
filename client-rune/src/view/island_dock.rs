@@ -392,13 +392,18 @@ fn geometry_for(space: Space, columns: &[Vec<&str>]) -> PanelBox {
 
 pub(super) fn grips(s: &State, k: &Kit) -> Vec<El> {
     let columns = columns(s);
-    resize::grips(
+    let typing = super::conversation::typing(s, super::quota::PHONE);
+    let grips = resize::grips(
         s,
         k,
         s.island_dock.space.get(),
         geometry_for(s.island_dock.space.get(), &columns),
         &positioned(s, &columns),
-    )
+    );
+    grips
+        .into_iter()
+        .map(|grip| grip.preserve_focus_on_press(typing))
+        .collect()
 }
 
 #[derive(Clone, Copy)]
@@ -2219,6 +2224,7 @@ pub(super) fn rail_key(
     } else {
         button
     };
+    let button = super::icon_key::keeps_typing(button, super::quota::PHONE);
     crate::theme::focus_ring(k, button, crate::theme::radius::MD)
 }
 

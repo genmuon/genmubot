@@ -176,6 +176,7 @@ pub fn named(
         )
     });
     let tab = super::icon_key::say_name(tab, name.to_owned());
+    let tab = super::conversation::goes_on_typing(s, tab);
     if iconic {
         // Lift in place, leaving the label in the tooltip and the neighbours stationary.
         return if disabled {
@@ -464,7 +465,7 @@ fn tab_body<S: 'static>(
         tab = tab.fill(rune::Color::TRANSPARENT);
     }
     if disabled {
-        tab.opacity(0.45)
+        tab.opacity(0.45).on_press(|_: &mut S| {})
     } else {
         tab.on_press(move |s: &mut S, tx: &mut rune::Tx| press(s, tx))
             .press_scale(0.96)

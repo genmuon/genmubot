@@ -1,4 +1,5 @@
 //! Approval details from the redacted chat projection.
+use super::super::{icon_key::keeps_typing, quota::PHONE};
 use super::*;
 use crate::mail_operations::{Folder, Mailbox, Scope, role_name};
 use genmubot_client_core::i18n::{t, t_server};
@@ -563,6 +564,7 @@ fn editor(s: &State, action: &Value, k: &Kit) -> El {
         .min_w(0.)
         .gap(8.)
         .key("approval-editor")
+        .focus_return(format!("edit-{id}"))
         .children((!shown.is_empty()).then(|| facts(shown, k)))
         .children((!fields.is_empty()).then(|| panels::list(k, fields)))
 }
@@ -1107,7 +1109,7 @@ pub(super) fn buttons(
     } else if can_edit(s, action) {
         // Every other write changes in place on the card, then runs as changed.
         let (start, action) = (editing_key(id), action.clone());
-        choices.push(
+        choices.push(keeps_typing(
             crate::theme::Button::new(tr("修改"))
                 .variant(ButtonVariant::Neutral)
                 .disabled(disabled)
@@ -1120,8 +1122,10 @@ pub(super) fn buttons(
                     s.edits.insert(start.clone(), rune::TextEdit::default());
                 })
                 .build_wrapped(k)
-                .key(format!("edit-{id}")),
-        );
+                .key(format!("edit-{id}"))
+                .focus_return(format!("edit-cancel-{id}")),
+            PHONE,
+        ));
     }
     let custom_card = s.hooks.decorators().approval_card(action);
     choices.push(decision(
@@ -1160,8 +1164,14 @@ fn edit_buttons(
 ) -> Vec<El> {
     let prefix = editing_key(id);
     let close = move |s: &mut State| {
-        s.edits
-            .retain(|key, _| key != &prefix && !key.starts_with(&format!("{prefix}/")));
+        let mut typed = false;
+        s.edits.retain(|key, edit| {
+            let form = key == &prefix || key.starts_with(&format!("{prefix}/"));
+            typed |= form && edit.focused;
+            !form
+        });
+        // Whoever typed in the form goes on in the message box, as after a queued message.
+        s.composer.focused |= typed && !PHONE;
     };
     let cancel = close.clone();
     let (bot, approval, payload_hash) = (
@@ -1172,40 +1182,49 @@ fn edit_buttons(
     let ready = changes(s, action, id).is_some();
     let action = action.clone();
     vec![
-        crate::theme::Button::new(tr("取消"))
-            .variant(ButtonVariant::Ghost)
-            .disabled(disabled)
-            .on_press(cancel)
-            .build_wrapped(k)
-            .key(format!("edit-cancel-{id}")),
-        crate::theme::Button::new(tr("保存并批准"))
-            .variant(ButtonVariant::Submit)
-            .disabled(disabled || is_expired(&action) || !ready)
-            .on_press(move |s: &mut State| {
-                let Some(changes) = changes(s, &action, &approval).filter(|_| s.ready && !s.busy)
-                else {
-                    return;
-                };
-                // Nothing changed is a plain yes, so nothing records an edit that was not made.
-                s.dispatch(if changes.is_empty() {
-                    Action::Approve {
-                        bot: bot.clone(),
-                        id: approval.clone(),
-                        payload_hash: payload_hash.clone(),
-                        allow: true,
-                    }
-                } else {
-                    Action::ApproveEdited {
-                        bot: bot.clone(),
-                        id: approval.clone(),
-                        payload_hash: payload_hash.clone(),
-                        changes: Value::Array(changes),
-                    }
-                });
-                close(s);
-            })
-            .build_wrapped(k)
-            .key(format!("edit-approve-{id}")),
+        keeps_typing(
+            crate::theme::Button::new(tr("取消"))
+                .variant(ButtonVariant::Ghost)
+                .disabled(disabled)
+                .on_press(cancel)
+                .build_wrapped(k)
+                .key(format!("edit-cancel-{id}"))
+                .focus_return(format!("edit-{id}")),
+            PHONE,
+        ),
+        keeps_typing(
+            crate::theme::Button::new(tr("保存并批准"))
+                .variant(ButtonVariant::Submit)
+                .disabled(disabled || is_expired(&action) || !ready)
+                .on_press(move |s: &mut State| {
+                    let Some(changes) =
+                        changes(s, &action, &approval).filter(|_| s.ready && !s.busy)
+                    else {
+                        return;
+                    };
+                    // Nothing changed is a plain yes, so nothing records an edit that was not made.
+                    s.dispatch(if changes.is_empty() {
+                        Action::Approve {
+                            bot: bot.clone(),
+                            id: approval.clone(),
+                            payload_hash: payload_hash.clone(),
+                            allow: true,
+                        }
+                    } else {
+                        Action::ApproveEdited {
+                            bot: bot.clone(),
+                            id: approval.clone(),
+                            payload_hash: payload_hash.clone(),
+                            changes: Value::Array(changes),
+                        }
+                    });
+                    close(s);
+                })
+                .build_wrapped(k)
+                .key(format!("edit-approve-{id}"))
+                .focus_return(format!("edit-{id}")),
+            PHONE,
+        ),
     ]
 }
 
@@ -1217,16 +1236,19 @@ fn decision(
     action: Action,
     k: &Kit,
 ) -> El {
-    crate::theme::Button::new(label)
-        .variant(variant)
-        .disabled(disabled)
-        .on_press(move |s: &mut State| {
-            if s.ready && !s.busy {
-                s.dispatch(action.clone());
-            }
-        })
-        .build_wrapped(k)
-        .key(key)
+    keeps_typing(
+        crate::theme::Button::new(label)
+            .variant(variant)
+            .disabled(disabled)
+            .on_press(move |s: &mut State| {
+                if s.ready && !s.busy {
+                    s.dispatch(action.clone());
+                }
+            })
+            .build_wrapped(k)
+            .key(key),
+        PHONE,
+    )
 }
 
 pub(super) fn rule_preview(s: &State, action: &Value, k: &Kit) -> Option<El> {

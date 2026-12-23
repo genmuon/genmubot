@@ -547,6 +547,10 @@ pub(super) fn list(s: &State, id: &str, limit: usize) -> Vec<Row> {
 }
 
 impl Row {
+    pub(super) fn opens_chat(&self) -> bool {
+        matches!(self.visit, Visit::Collaboration(_))
+    }
+
     pub(super) fn visit(&self, s: &mut State, id: &str) {
         if !allowed(s, id) {
             return;

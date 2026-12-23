@@ -870,6 +870,15 @@ impl Button {
         self.build_with_corner(k, radius::PILL)
     }
 
+    /// [`Self::build`] for a page beside the chat: a message being typed keeps the keyboard.
+    pub(crate) fn build_beside_chat(self, s: &crate::model::State, k: &Kit) -> El {
+        crate::view::conversation::goes_on_typing(s, self.build(k))
+    }
+
+    pub(crate) fn build_keeps_typing(self, k: &Kit) -> El {
+        crate::view::icon_key::keeps_typing(self.build(k), crate::view::quota::PHONE)
+    }
+
     // Full-width option rows share the button behaviour, including keyboard focus.
     pub(crate) fn build_with_corner(self, k: &Kit, corner: f32) -> El {
         use rune_kit::{ButtonVariant as V, ControlSize as Z};
