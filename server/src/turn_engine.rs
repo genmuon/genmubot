@@ -1136,7 +1136,7 @@ pub(crate) fn backup_target(
             return None;
         }
         let engine = providers::vendor_engine(c, id).ok().flatten()?;
-        if !runner::known(&engine) {
+        if !runner::known(&engine) || !runner::enabled(&engine) {
             return None;
         }
         (engine, Some(id))
@@ -1437,7 +1437,12 @@ pub(crate) fn done_so_far_for(seen: &[Value], reason: &str) -> Result<Option<Str
                     }
                     // Claude's notice that a request failed is not progress.
                     Some("text") => {}
-                    Some("thinking" | "redacted_thinking") => {}
+                    Some(
+                        "thinking"
+                        | "redacted_thinking"
+                        | "server_tool_use"
+                        | "web_search_tool_result",
+                    ) => {}
                     _ => return Err(UNSAFE_FALLBACK.into()),
                 }
             }
@@ -1455,7 +1460,7 @@ pub(crate) fn done_so_far_for(seen: &[Value], reason: &str) -> Result<Option<Str
             match item["type"].as_str().unwrap_or("") {
                 "agent_message" if completed => texts.push(item["text"].as_str().unwrap_or("")),
                 "agent_message" => {}
-                "reasoning" => {}
+                "reasoning" | "context_compaction" | "todo_list" => {}
                 "" => return Err(UNSAFE_FALLBACK.into()),
                 _ => {
                     let id = item["id"].as_str().ok_or(UNSAFE_FALLBACK)?;
@@ -1684,6 +1689,9 @@ pub(crate) async fn acquire_project_lock(
     meta: &WorkerTaskMeta,
     stop_rx: &mut watch::Receiver<bool>,
 ) -> Option<ProjectLockGuard> {
+    if *stop_rx.borrow() {
+        return None;
+    }
     let lock_key = project_lock_key(std::path::Path::new(&meta.project), &a.workspace_root);
     let lock = {
         a.projects
@@ -1713,6 +1721,26 @@ pub(crate) async fn acquire_project_lock(
             }
         } => Some(guard),
         _ = stop_rx.changed() => None,
+    }
+}
+
+async fn upgrade_antigravity_lock(
+    a: &App,
+    meta: &WorkerTaskMeta,
+    guard: &mut Option<ProjectLockGuard>,
+    stop_rx: &mut watch::Receiver<bool>,
+) -> bool {
+    if meta.provider != "antigravity" || matches!(guard, Some(ProjectLockGuard::Write(_))) {
+        return true;
+    }
+    // Drop any Read/None guard first so acquiring Write cannot self-deadlock.
+    *guard = None;
+    match acquire_project_lock(a, meta, stop_rx).await {
+        Some(upgraded) => {
+            *guard = Some(upgraded);
+            true
+        }
+        None => false,
     }
 }
 
@@ -2283,6 +2311,7 @@ async fn finish_turn_checkpoints(
     project: &str,
     sandbox: Option<&str>,
     again: &runner::Launch<'_>,
+    extra_redact: &[String],
     mut cp: TurnCheckpoints,
     tx: &tokio::sync::mpsc::Sender<(String, Value)>,
 ) {
@@ -2294,12 +2323,13 @@ async fn finish_turn_checkpoints(
         None => (cp.checkpoint, cp.before.take(), false),
     };
     if let (Some((store, root)), Some(before)) = (target, before) {
-        // The same keys the run's output hides, the provider's own included.
+        // The same keys the run's output hides, including primary and backup vendor keys.
         let mut redact: Vec<String> = again
             .redact
             .iter()
             .cloned()
             .chain(again.vendor.map(|vendor| vendor.key.clone()))
+            .chain(extra_redact.iter().cloned())
             .collect();
         if let Some(input) = sandbox
             .and_then(|run| a.hooks.execution().run_dir(a, run))
@@ -2358,7 +2388,7 @@ impl ClaimedTurn {
         if !allowed {
             return None;
         }
-        backup_target(
+        let target = backup_target(
             a,
             &c,
             primary,
@@ -2367,7 +2397,19 @@ impl ClaimedTurn {
                 .as_deref()
                 .map(|host| (host, self.isolated_desktop)),
             entry,
-        )
+        )?;
+        if self.computer.is_none() {
+            runner::check_launch_mode(
+                &target.provider,
+                self.bot_access,
+                target.choice.vendor.is_some(),
+                false,
+                self.plan_mode || self.compact_mode,
+            )
+            .ok()?;
+            providers::check_company_launch(a, &target.provider, &target.choice).ok()?;
+        }
+        Some(target)
     }
 
     pub(crate) fn dispatch<'n>(
@@ -2426,6 +2468,58 @@ pub(crate) fn cut_runs_here(dispatch: &node::Dispatch<'_>, node: &node::Node) ->
     matches!(dispatch, node::Dispatch::Local(runner::Route::Cli)) && node.sandbox().is_none()
 }
 
+struct TurnLoopOutcome {
+    result: Result<(), String>,
+    took_provider: Option<String>,
+    allow_compact_fallback: bool,
+    engine_ran: bool,
+    backup_keys: Vec<String>,
+}
+
+/// Picks the next compatible, resolvable backup from `reserve`, skipping any entry whose
+/// vendor secret fails to resolve or whose launch-mode/route boundary rejects this turn.
+#[allow(clippy::too_many_arguments)]
+async fn select_next_backup<'a>(
+    a: &App,
+    bot: &str,
+    primary: &str,
+    prepared: &ClaimedTurn,
+    node: &node::Node,
+    launch: &runner::Launch<'_>,
+    result: &Result<(), String>,
+    stop_rx: &watch::Receiver<bool>,
+    reserve: &mut std::slice::Iter<'a, String>,
+) -> Option<BackupTarget> {
+    loop {
+        let stopped = *stop_rx.borrow();
+        let mut target = next_backup(
+            result,
+            stopped,
+            &mut reserve
+                .by_ref()
+                .filter_map(|entry| prepared.backup(a, bot, primary, entry)),
+        )?;
+        if let Some(vendor) = target.vendor.as_mut() {
+            if providers::resolve_vendor(a, vendor).await.is_err() {
+                continue;
+            }
+        }
+        if *stop_rx.borrow() || !personal_backups(a, prepared.computer.is_some()) {
+            return None;
+        }
+        let probe = runner::Launch {
+            provider: &target.provider,
+            choice: &target.choice,
+            vendor: target.vendor.as_ref(),
+            ..launch.clone()
+        };
+        if node.dispatch(&probe).is_err() {
+            continue;
+        }
+        return Some(target);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_turn_engine_loop(
     id: &str,
@@ -2439,7 +2533,7 @@ async fn run_turn_engine_loop(
     launch: &runner::Launch<'_>,
     stop_rx: &watch::Receiver<bool>,
     tx: &tokio::sync::mpsc::Sender<(String, Value)>,
-) -> (Result<(), String>, Option<String>, bool) {
+) -> TurnLoopOutcome {
     let a = launch.app;
     let provider = launch.provider;
     let sandbox = node.sandbox();
@@ -2453,6 +2547,7 @@ async fn run_turn_engine_loop(
     let mut seen = Vec::new();
     // The backup target that took over last.
     let mut took: Option<BackupTarget> = None;
+    let mut backup_keys: Vec<String> = Vec::new();
     let mut result;
     let mut engine_ran = false;
     loop {
@@ -2470,6 +2565,9 @@ async fn run_turn_engine_loop(
             vendor: active_vendor,
             ..launch.clone()
         };
+        if !backup_keys.is_empty() {
+            now.redact.extend(backup_keys.iter().cloned());
+        }
         let dispatch = match prepared.dispatch(id, bot, node, &now, took.is_some(), &mut fresh) {
             Ok(dispatch) => dispatch,
             Err(error) => {
@@ -2547,6 +2645,10 @@ async fn run_turn_engine_loop(
                 now.connector_directory,
             );
         }
+        if *stop_rx.borrow() {
+            result = Err(runner::STOPPED.to_owned());
+            break;
+        }
         engine_ran = true;
         let fork = plan
             .fork
@@ -2604,13 +2706,19 @@ async fn run_turn_engine_loop(
         {
             providers::key_outcome(a, &active.id, active.version, &result);
         }
-        let Some(mut target) = next_backup(
+        let Some(target) = select_next_backup(
+            a,
+            bot,
+            provider,
+            prepared,
+            node,
+            launch,
             &result,
-            *stop_rx.borrow(),
-            &mut reserve
-                .by_ref()
-                .filter_map(|entry| prepared.backup(a, bot, provider, entry)),
-        ) else {
+            stop_rx,
+            &mut reserve,
+        )
+        .await
+        else {
             break;
         };
         let reason = result
@@ -2625,12 +2733,6 @@ async fn run_turn_engine_loop(
                 break;
             }
         };
-        if let Some(vendor) = target.vendor.as_mut() {
-            if let Err(error) = providers::resolve_vendor(a, vendor).await {
-                result = Err(error);
-                break;
-            }
-        }
         if *stop_rx.borrow() || !personal_backups(a, prepared.computer.is_some()) {
             break;
         }
@@ -2666,13 +2768,25 @@ async fn run_turn_engine_loop(
         if sandbox.is_some() {
             let _ = tx.send((runner::LINES_RESET.into(), Value::Null)).await;
         }
+        if let Some(key) = target
+            .vendor
+            .as_ref()
+            .map(|vendor| &vendor.key)
+            .filter(|key| !key.is_empty())
+        {
+            if !backup_keys.iter().any(|existing| existing == key) {
+                backup_keys.push(key.clone());
+            }
+        }
         took = Some(target);
     }
-    (
+    TurnLoopOutcome {
         result,
-        took.map(|target| target.provider),
-        engine_ran && !*stop_rx.borrow(),
-    )
+        took_provider: took.map(|target| target.provider),
+        allow_compact_fallback: engine_ran && !*stop_rx.borrow(),
+        engine_ran,
+        backup_keys,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2685,6 +2799,10 @@ async fn execute_prepared_turn(
     stop_rx: &watch::Receiver<bool>,
     tx: tokio::sync::mpsc::Sender<(String, Value)>,
 ) -> (Result<(), String>, Option<Option<hooks::Slot>>, bool) {
+    if *stop_rx.borrow() {
+        drop(tx);
+        return (Err(runner::STOPPED.to_owned()), None, false);
+    }
     let PreparedTurn {
         claimed: mut prepared,
         disk,
@@ -2828,6 +2946,15 @@ async fn execute_prepared_turn(
         scoped_desktop_profile: None,
         team_desktop: false,
     };
+    if *stop_rx.borrow() {
+        drop(tx);
+        drop(lease);
+        #[cfg(unix)]
+        if let Some(run) = sandbox {
+            end_sandbox(a, Some(id), run).await;
+        }
+        return (Err(runner::STOPPED.to_owned()), slot, false);
+    }
     let checkpoints = start_turn_checkpoints(
         a,
         id,
@@ -2841,7 +2968,7 @@ async fn execute_prepared_turn(
     )
     .await;
     let _ = memory::capture_turn_baseline_async(a, bot, id).await;
-    let (result, took_provider, allow_compact_fallback) = run_turn_engine_loop(
+    let outcome = run_turn_engine_loop(
         id,
         bot,
         &prepared,
@@ -2855,19 +2982,24 @@ async fn execute_prepared_turn(
         &tx,
     )
     .await;
-    finish_turn_checkpoints(
-        a,
-        id,
-        bot,
-        &meta.project,
-        sandbox,
-        &launch,
-        checkpoints,
-        &tx,
-    )
-    .await;
+    if outcome.engine_ran {
+        finish_turn_checkpoints(
+            a,
+            id,
+            bot,
+            &meta.project,
+            sandbox,
+            &launch,
+            &outcome.backup_keys,
+            checkpoints,
+            &tx,
+        )
+        .await;
+    } else {
+        drop(checkpoints);
+    }
     drop(tx);
-    if let Some(to) = took_provider {
+    if let Some(to) = outcome.took_provider {
         meta.provider = to;
     }
     drop(lease);
@@ -2875,7 +3007,7 @@ async fn execute_prepared_turn(
     if let Some(run) = sandbox {
         end_sandbox(a, Some(id), run).await;
     }
-    (result, slot, allow_compact_fallback)
+    (outcome.result, slot, outcome.allow_compact_fallback)
 }
 
 pub async fn worker(a: &App, id: &str, bot: &str, mut stop_rx: watch::Receiver<bool>) {
@@ -2888,9 +3020,10 @@ pub async fn worker(a: &App, id: &str, bot: &str, mut stop_rx: watch::Receiver<b
         _ = stop_rx.changed() => return,
     }
     let mut meta = load_worker_task_meta(a, id, bot);
-    let Some(_project) = acquire_project_lock(a, &meta, &mut stop_rx).await else {
+    let Some(project_guard) = acquire_project_lock(a, &meta, &mut stop_rx).await else {
         return;
     };
+    let mut _project = Some(project_guard);
     if *stop_rx.borrow() || !a.hooks.policy().ready(a) {
         return;
     }
@@ -2906,7 +3039,16 @@ pub async fn worker(a: &App, id: &str, bot: &str, mut stop_rx: watch::Receiver<b
     let Some(claimed) = claim_and_plan_turn(a, id, bot, &mut meta, &stop_rx) else {
         return;
     };
-    let prepared = prepare_turn_launch(a, bot, &meta.provider, claimed).await;
+    let prepared = if !upgrade_antigravity_lock(a, &meta, &mut _project, &mut stop_rx).await
+        || *stop_rx.borrow()
+    {
+        Err(runner::STOPPED.to_owned())
+    } else {
+        tokio::select! {
+            prepared = prepare_turn_launch(a, bot, &meta.provider, claimed) => prepared,
+            _ = stop_rx.changed() => Err(runner::STOPPED.to_owned()),
+        }
+    };
     let (tx, writer) = spawn_writer(a, id);
     let (result, slot, allow_compact_fallback) =
         execute_prepared_turn(a, id, bot, &mut meta, prepared, &stop_rx, tx).await;
@@ -3598,5 +3740,257 @@ mod tests {
         assert!(updates
             .iter()
             .any(|(op, v)| op == "user_set_once" && v["first_provider_kind"] == "cli"));
+    }
+
+    #[test]
+    fn done_so_far_allows_failover_after_server_search_and_codex_compaction_or_todo() {
+        let claude_seen = vec![
+            json!({"type":"system","subtype":"init","session_id":"s1"}),
+            json!({"type":"assistant","message":{"content":[
+                {"type":"server_tool_use","id":"srv_1","name":"web_search","input":{"query":"rust"}},
+                {"type":"web_search_tool_result","tool_use_id":"srv_1","content":[{"type":"web_search_result","url":"https://example.com"}]},
+                {"type":"text","text":"Searched the docs."}
+            ]}}),
+        ];
+        let handoff = done_so_far_for(&claude_seen, "upstream_error")
+            .expect("server_tool_use/web_search_tool_result must allow failover")
+            .expect("assistant text should be summarized");
+        assert!(handoff.contains("Searched the docs."));
+
+        let codex_seen = vec![
+            json!({"type":"thread.started","thread_id":"th-1"}),
+            json!({"type":"item.started","item":{"type":"context_compaction","id":"cc-1"}}),
+            json!({"type":"item.completed","item":{"type":"context_compaction","id":"cc-1"}}),
+            json!({"type":"item.started","item":{"type":"todo_list","id":"td-1","items":[{"text":"step 1","completed":false}]}}),
+            json!({"type":"item.completed","item":{"type":"agent_message","id":"m-1","text":"Checked files."}}),
+        ];
+        let codex_handoff = done_so_far_for(&codex_seen, "limited")
+            .expect("context_compaction and todo_list must allow failover")
+            .expect("agent_message should be summarized");
+        assert!(codex_handoff.contains("Checked files."));
+    }
+
+    #[tokio::test]
+    async fn antigravity_lock_upgrades_from_read_to_write_and_cancels_on_stop() {
+        let (a, dir) = fixture_bot_with_notes();
+        let mut meta = WorkerTaskMeta {
+            provider: "claude".into(),
+            project: dir.path().to_str().unwrap().into(),
+            parallel_chat: false,
+            personal_parallel: true,
+            background: false,
+            backup_order: Vec::new(),
+        };
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+        let mut guard = Some(
+            acquire_project_lock(&a, &meta, &mut stop_rx)
+                .await
+                .expect("read lock acquired"),
+        );
+        assert!(matches!(guard, Some(ProjectLockGuard::Read(_))));
+
+        // Hold an independent reader on the same project lock so Write upgrade must wait.
+        let peer_reader = acquire_project_lock(&a, &meta, &mut stop_rx)
+            .await
+            .expect("peer read lock acquired");
+        meta.provider = "antigravity".into();
+
+        // While peer_reader is held, stop cancels the Write upgrade cleanly.
+        let mut cancel_rx = stop_rx.clone();
+        let cancel_handle = tokio::spawn({
+            let a = a.clone();
+            let project = meta.project.clone();
+            async move {
+                let mut g = Some(
+                    acquire_project_lock(
+                        &a,
+                        &WorkerTaskMeta {
+                            provider: "claude".into(),
+                            project: project.clone(),
+                            parallel_chat: false,
+                            personal_parallel: true,
+                            background: false,
+                            backup_order: Vec::new(),
+                        },
+                        &mut cancel_rx,
+                    )
+                    .await
+                    .unwrap(),
+                );
+                let agy_meta = WorkerTaskMeta {
+                    provider: "antigravity".into(),
+                    project,
+                    parallel_chat: false,
+                    personal_parallel: true,
+                    background: false,
+                    backup_order: Vec::new(),
+                };
+                upgrade_antigravity_lock(&a, &agy_meta, &mut g, &mut cancel_rx).await
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        let _ = stop_tx.send(true);
+        assert!(!cancel_handle.await.unwrap());
+
+        // Without peer_reader and with a fresh stop_rx, Read upgrades cleanly to Write.
+        drop(peer_reader);
+        let (_tx2, mut stop_rx2) = watch::channel(false);
+        assert!(upgrade_antigravity_lock(&a, &meta, &mut guard, &mut stop_rx2).await);
+        assert!(matches!(guard, Some(ProjectLockGuard::Write(_))));
+    }
+
+    #[tokio::test]
+    async fn select_next_backup_skips_unresolvable_vendor_and_picks_next_backup() {
+        let (mut a, dir) = fixture_bot_with_notes();
+        a.connectors = Arc::new(connectors::Hub::new(credentials::Store::memory()));
+        a.connectors
+            .store
+            .update("vendor:broken-op", |entry| {
+                entry
+                    .fields
+                    .insert("api_key".into(), "op://vault/item/api_key".into());
+            })
+            .unwrap();
+        a.connectors
+            .store
+            .update("vendor:good-backup", |entry| {
+                entry
+                    .fields
+                    .insert("api_key".into(), "sk-backup-working".into());
+            })
+            .unwrap();
+        {
+            let c = a.db();
+            c.execute_batch(
+                "INSERT INTO model_vendors(id,name,engine,base_url,models) VALUES
+                 ('broken-op','Broken 1P','claude','https://broken.example/v1','[{\"id\":\"m1\"}]'),
+                 ('good-backup','Good Backup','claude','https://good.example/v1','[{\"id\":\"m2\"}]');
+                 INSERT INTO bot_backups(bot_id,rank,provider) VALUES
+                 ('b',0,'vendor:broken-op'),
+                 ('b',1,'vendor:good-backup');",
+            )
+            .unwrap();
+        }
+        let prepared = ClaimedTurn {
+            plan: bot_workbench::RunPlan::default(),
+            asked: "hi".into(),
+            in_room: false,
+            access: runner::Access::Full,
+            bot_access: runner::Access::Full,
+            connectors: None,
+            computer_use: false,
+            managed: Some(dir.path().to_path_buf()),
+            choice: bot_config::ModelChoice::default(),
+            blocked: None,
+            company: false,
+            plan_mode: false,
+            compact_mode: false,
+            keep_awake: false,
+            backup: vec!["vendor:broken-op".into(), "vendor:good-backup".into()],
+            isolated_desktop: false,
+            computer: None,
+            desktop_owner: None,
+            team_author: None,
+            language: "en",
+        };
+        let data = a.data_dir();
+        let origins = a.origins();
+        let launch = runner::Launch {
+            app: &a,
+            bot_id: Some("b"),
+            provider: "claude",
+            project: dir.path().to_str().unwrap(),
+            prompt: "hi",
+            connector_directory: None,
+            resume_id: None,
+            access: runner::Access::Full,
+            choice: &prepared.choice,
+            vendor: None,
+            lease: None,
+            permission_prompt: false,
+            redact: Vec::new(),
+            vault_keys: Default::default(),
+            managed_project: prepared.managed.as_deref(),
+            review: false,
+            plan_mode: false,
+            compact_mode: false,
+            keep_awake: false,
+            workspaces: &a.workspace_root,
+            data: &data,
+            origins: &origins,
+            profile: &a.profile,
+            run: None,
+            scoped_desktop_profile: None,
+            team_desktop: false,
+        };
+        let node = node::Node::Here;
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        let mut reserve = prepared.backup.iter();
+        let err = Err(runner::UPSTREAM_ERROR.to_owned());
+        let picked = select_next_backup(
+            &a,
+            "b",
+            "claude",
+            &prepared,
+            &node,
+            &launch,
+            &err,
+            &stop_rx,
+            &mut reserve,
+        )
+        .await
+        .expect("should skip broken-op and pick good-backup");
+        assert_eq!(picked.choice.vendor.as_deref(), Some("good-backup"));
+        assert_eq!(
+            picked.vendor.as_ref().map(|v| v.key.as_str()),
+            Some("sk-backup-working")
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_prepared_turn_returns_stopped_immediately_when_stop_is_set() {
+        let (a, dir) = fixture_bot_with_notes();
+        let mut meta = WorkerTaskMeta {
+            provider: "claude".into(),
+            project: dir.path().to_str().unwrap().into(),
+            parallel_chat: false,
+            personal_parallel: false,
+            background: false,
+            backup_order: Vec::new(),
+        };
+        let prepared = Ok(PreparedTurn {
+            claimed: ClaimedTurn {
+                plan: bot_workbench::RunPlan::default(),
+                asked: "hi".into(),
+                in_room: false,
+                access: runner::Access::Full,
+                bot_access: runner::Access::Full,
+                connectors: None,
+                computer_use: false,
+                managed: Some(dir.path().to_path_buf()),
+                choice: bot_config::ModelChoice::default(),
+                blocked: None,
+                company: false,
+                plan_mode: false,
+                compact_mode: false,
+                keep_awake: false,
+                backup: Vec::new(),
+                isolated_desktop: false,
+                computer: None,
+                desktop_owner: None,
+                team_author: None,
+                language: "en",
+            },
+            disk: None,
+            vendor: None,
+        });
+        let (_stop_tx, stop_rx) = watch::channel(true);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let (result, slot, allow_compact_fallback) =
+            execute_prepared_turn(&a, "t-stop", "b", &mut meta, prepared, &stop_rx, tx).await;
+        assert_eq!(result.unwrap_err(), runner::STOPPED);
+        assert!(slot.is_none());
+        assert!(!allow_compact_fallback);
+        assert!(rx.recv().await.is_none());
     }
 }

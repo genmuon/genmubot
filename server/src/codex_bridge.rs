@@ -452,14 +452,23 @@ impl Bridge {
             self.steer_id = None;
             // An unsupported method or a turn that just ended leaves the
             // follow-up on the queue. It does not fail the original task.
-            if message.get("error").is_some() {
-                inputs.finish(false).await;
-            } else if self.active_turn_id.as_deref() == message["result"]["turnId"].as_str() {
+            if message.get("error").is_none()
+                && self
+                    .active_turn_id
+                    .as_deref()
+                    .is_some_and(|active| message["result"]["turnId"].as_str() == Some(active))
+            {
                 inputs.finish(true).await;
+            } else {
+                inputs.finish(false).await;
             }
             return Step::default();
         }
-        self.step(message)
+        let step = self.step(message);
+        if step.done.is_some() && (self.steer_id.is_some() || inputs.pending().is_some()) {
+            inputs.finish(false).await;
+        }
+        step
     }
     fn failed(step: &mut Step, message: &Value) {
         step.print
@@ -857,8 +866,14 @@ pub async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             pending.push(reply(asking, decide(lease, asking).await));
         }
         match step.done {
-            Some(true) => return Ok(()),
-            Some(false) => return Err("Codex turn failed".into()),
+            Some(true) => {
+                bridge.steer_id = None;
+                return Ok(());
+            }
+            Some(false) => {
+                bridge.steer_id = None;
+                return Err("Codex turn failed".into());
+            }
             None => {}
         }
     }
@@ -1399,6 +1414,30 @@ impl WarmCodex {
             }
             match step.done {
                 Some(true) => {
+                    if let Some(steer_id) = self.bridge.steer_id.take() {
+                        // Drain the late turn/steer RPC reply briefly so it does not mark the
+                        // warm app-server dirty after the turn sink detaches.
+                        let deadline =
+                            tokio::time::Instant::now() + std::time::Duration::from_millis(200);
+                        let drained = tokio::select! {
+                            biased;
+                            _ = stop.changed() => None,
+                            _ = tokio::time::sleep_until(deadline) => None,
+                            item = stdout_rx.recv() => Some(item),
+                        };
+                        if let Some(next) = drained {
+                            let matched = matches!(
+                                next,
+                                Some(Ok(Some(late)))
+                                    if serde_json::from_str::<Value>(&late).is_ok_and(|msg| {
+                                        msg.get("method").is_none() && msg["id"] == steer_id
+                                    })
+                            );
+                            if !matched {
+                                self.stdout_state.lock().unwrap().dirty = true;
+                            }
+                        }
+                    }
                     {
                         let mut guard = self.stdout_state.lock().unwrap();
                         guard.sink = None;
@@ -1434,6 +1473,7 @@ impl WarmCodex {
                     });
                 }
                 Some(false) => {
+                    self.bridge.steer_id = None;
                     while let Ok(stderr_line) = err_rx.try_recv() {
                         match cancellable_io(
                             err.write_all(format!("{stderr_line}\n").as_bytes()),
@@ -1976,22 +2016,78 @@ mod tests {
             answer["id"] = steer["id"].clone();
             let step = bridge.live_step(&answer, &mut updates).await;
             assert!(step.done.is_none() && step.print.is_empty() && step.send.is_empty());
-            if result["result"]["turnId"] == "other" {
-                assert!(updates.pending().is_some() && calls.try_recv().is_err());
+            let key = if result["result"]["turnId"] == "active" {
+                "received"
             } else {
-                let key = if result.get("error").is_some() {
-                    "declined"
-                } else {
-                    "received"
-                };
-                assert_eq!(calls.try_recv().unwrap(), json!({(key):input.receipt}));
-                assert!(updates.pending().is_none());
-            }
+                "declined"
+            };
+            assert_eq!(calls.try_recv().unwrap(), json!({(key):input.receipt}));
+            assert!(updates.pending().is_none());
             bridge.reset_turn("new");
             assert!(!bridge.steering_ready());
             bridge.live_step(&answer, &mut updates).await;
             assert!(calls.try_recv().is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn codex_turn_completed_before_steer_reply_declines_pending_follow_up() {
+        for status in ["completed", "failed"] {
+            let (lease, mut calls) = crate::tool_proxy::tests::live_input().await;
+            let mut updates = crate::tool_proxy::TurnInput::new(Some(lease.config().clone()));
+            let ask = parse(&args(&["exec", "--", "first"])).unwrap();
+            let mut bridge = Bridge::new_warm(&ask, std::path::Path::new("/p"));
+            bridge.id = Some("thread".to_owned());
+            let mut start = Step::default();
+            bridge.start_turn(&mut start, &json!("thread"));
+            bridge.step(&json!({"id":start.send[0]["id"],"result":{"turn":{"id":"active"}}}));
+            let input = tokio::time::timeout(std::time::Duration::from_secs(3), updates.next())
+                .await
+                .unwrap();
+            assert_eq!(calls.try_recv().unwrap(), json!({"wait":true}));
+            let _steer = bridge.steer(input.text);
+            assert!(bridge.steer_id.is_some());
+            assert!(updates.pending().is_some());
+
+            // turn/completed arrives before the turn/steer RPC reply.
+            let done = bridge
+                .live_step(
+                    &json!({
+                        "method": "turn/completed",
+                        "params": {"threadId": "thread", "turn": {"id": "active", "status": status}}
+                    }),
+                    &mut updates,
+                )
+                .await;
+            assert_eq!(done.done, Some(status == "completed"));
+            assert_eq!(
+                calls.try_recv().unwrap(),
+                json!({"declined": input.receipt})
+            );
+            assert!(updates.pending().is_none());
+        }
+
+        // A turn/steer reply missing turnId must decline even if active_turn_id is None.
+        let (lease, mut calls) = crate::tool_proxy::tests::live_input().await;
+        let mut updates = crate::tool_proxy::TurnInput::new(Some(lease.config().clone()));
+        let ask = parse(&args(&["exec", "--", "first"])).unwrap();
+        let mut bridge = Bridge::new_warm(&ask, std::path::Path::new("/p"));
+        bridge.id = Some("thread".to_owned());
+        bridge.active_turn_id = Some("active".to_owned());
+        let input = tokio::time::timeout(std::time::Duration::from_secs(3), updates.next())
+            .await
+            .unwrap();
+        assert_eq!(calls.try_recv().unwrap(), json!({"wait":true}));
+        let steer = bridge.steer(input.text);
+        bridge.active_turn_id = None;
+        let _ = bridge
+            .live_step(&json!({"id": steer["id"], "result": {}}), &mut updates)
+            .await;
+        assert_eq!(
+            calls.try_recv().unwrap(),
+            json!({"declined": input.receipt})
+        );
+        assert!(updates.pending().is_none());
     }
 
     #[test]
