@@ -202,6 +202,7 @@ pub fn workbench(poll: fn(&mut State, f64, &mut Tx) -> bool) -> AppSpec<State> {
             ("reply-cards", fixtures::reply_cards),
             ("reply-form", fixtures::reply_form),
             ("reply-links", fixtures::reply_links),
+            ("reply-tones", fixtures::reply_tones),
             ("chat-side", |s| {
                 fixtures::chat_gallery(s);
                 s.chat_side = true;

@@ -614,6 +614,24 @@ pub fn reply_links(s: &mut State) {
     s.messages[1]["text"] = json!(answer);
 }
 
+pub fn reply_tones(s: &mut State) {
+    chat(s);
+    let question = loc(
+        s,
+        "今天的广告怎么样？",
+        "How are the ads today?",
+        "今日の広告はどう？",
+    );
+    let answer = loc(
+        s,
+        "安卓 [涨了 12%](tone:success)，苹果 [掉了 40%](tone:danger)，先处理苹果。\n\n- 苹果花费 **[$51.48](tone:warning)**，只带来 **[1 次](tone:danger)** 转化\n- 建议今天把苹果预算降到 [**$80**](tone:accent)\n- [数据截至 16:00，回传常有延迟](tone:muted)\n\n| 渠道 | 转化 | 变化 |\n|---|---:|---:|\n| [安卓](tone:info) | 52 | [+12%](tone:success) |\n| 苹果 | 1 | [-40%](tone:danger) |\n\n写法是 `[词](tone:danger)`。",
+        "Android is [up 12%](tone:success) and iPhone is [down 40%](tone:danger). Start with iPhone.\n\n- iPhone spent **[$51.48](tone:warning)** for **[1](tone:danger)** install\n- Cut its budget to [**$80**](tone:accent) today\n- [As of 16:00; reports often arrive late](tone:muted)\n\n| Channel | Installs | Change |\n|---|---:|---:|\n| [Android](tone:info) | 52 | [+12%](tone:success) |\n| iPhone | 1 | [-40%](tone:danger) |\n\nWritten as `[words](tone:danger)`.",
+        "Android は [12%増](tone:success)、iPhone は [40%減](tone:danger) です。iPhone から対応しましょう。\n\n- iPhone の費用は **[$51.48](tone:warning)**、獲得は **[1件](tone:danger)** だけです\n- 今日の予算を [**$80**](tone:accent) に下げる案です\n- [16:00時点。反映に遅れがあります](tone:muted)",
+    );
+    s.messages[0]["text"] = json!(question);
+    s.messages[1]["text"] = json!(answer);
+}
+
 pub fn reply_cards(s: &mut State) {
     chat(s);
     let t = |zh, en, ja| loc(s, zh, en, ja);

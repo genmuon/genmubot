@@ -612,6 +612,20 @@ fn link_mark(url: &str, source: &str) -> Option<&'static rune::Icon> {
     })
 }
 
+/// What a reply's coloured words mean, never a colour of the Bot's own: each ink here reads on
+/// every ground of every theme. Any other name leaves the words as they are.
+fn tone_ink(k: &Kit, name: &str) -> Option<Color> {
+    Some(match name {
+        "accent" => k.c.text_accent,
+        "success" => k.c.success.fg,
+        "warning" => k.c.warning.fg,
+        "danger" => crate::theme::danger(k),
+        "info" => k.c.info.fg,
+        "muted" => k.c.text_muted,
+        _ => return None,
+    })
+}
+
 enum Prose<'a> {
     Plain,
     Typed,
@@ -810,6 +824,21 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
                         md
                     };
                     let built = md
+                        .link_targets(|url| !url.starts_with("tone:"))
+                        .highlights(
+                            // What the owner typed is shown as typed.
+                            (if typed {
+                                Vec::new()
+                            } else {
+                                genmubot_widget::reply::tones(md_src)
+                            })
+                            .into_iter()
+                            .filter_map(|tone| {
+                                let look =
+                                    rune_kit::markdown::Highlight::new().bg(Color::TRANSPARENT);
+                                Some((tone.words, look.fg(tone_ink(k, tone.name)?)))
+                            }),
+                        )
                         // Code in a list or a quote keeps wrapping.
                         .scroll_wide(room > 0.0)
                         .wrap_code(room > 0.0)
@@ -951,6 +980,31 @@ mod tests {
         assert!(link_mark(bare, &format!("see {bare}")).is_none());
         assert!(link_mark(bare, &format!("[a](<{bare}>)")).is_some());
         assert!(link_mark("a.md", "| [a](a.md) | b |").is_none());
+    }
+    #[test]
+    fn coloured_words_take_a_themes_ink_and_are_not_links() {
+        let mut s = State::default();
+        crate::fixtures::reply_tones(&mut s);
+        let mut rt = rune::Runtime::new(
+            s,
+            crate::view::view,
+            (1180., 900.),
+            rune::Env::new(false, 1.),
+        );
+        rt.frame(0.);
+        rt.settle_all();
+        rt.frame(0.);
+        let drawn = rt.elements();
+        // Nine marks, and the one written in code stays code.
+        assert_eq!(drawn.iter().filter(|e| e.role == "mark").count(), 9);
+        assert!(!drawn.iter().any(|e| e.role == "link"));
+        let marks = drawn.iter().filter_map(|e| e.text.as_deref());
+        assert_eq!(marks.filter(|t| t.contains("(tone:")).count(), 1);
+        let k = rune_kit::Kit::neutral(false);
+        for name in ["accent", "success", "warning", "danger", "info", "muted"] {
+            assert!(tone_ink(&k, name).is_some(), "{name}");
+        }
+        assert!(tone_ink(&k, "purple").is_none());
     }
     #[test]
     fn a_chip_in_a_reply_still_opens_what_it_names() {

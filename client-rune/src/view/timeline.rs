@@ -849,10 +849,12 @@ impl TimelineIndex {
 /// swallow the next. Only the assistant's output is interpreted.
 fn message_text(message: &Value) -> String {
     let text = message["text"].as_str().unwrap_or_default();
-    if message["role"] != "assistant" || !text.contains(super::widget::REPLY_CARD) {
+    if message["role"] != "assistant" {
         return text.to_owned();
     }
-    if let Some(parts) = message["parts"].as_array().filter(|v| !v.is_empty()) {
+    if text.contains(super::widget::REPLY_CARD)
+        && let Some(parts) = message["parts"].as_array().filter(|v| !v.is_empty())
+    {
         return parts
             .iter()
             .filter_map(|p| p["text"].as_str())
@@ -2348,7 +2350,7 @@ pub(super) fn tools_menu(s: &State, k: &Kit) -> Option<super::menu::Menu> {
                 .and_then(|(_, message)| message["text"].as_str().map(str::to_owned));
             super::panels::close(s);
             if let Some(text) = text.filter(|text| !text.trim().is_empty()) {
-                super::space::save(s, &text);
+                super::space::save(s, &genmubot_widget::reply::toneless(text.into()));
             }
         })
         .icon(&super::panels::icons::FOLDER);
