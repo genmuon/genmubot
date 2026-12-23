@@ -72,7 +72,7 @@ fn a_phone_reads_the_laid_out_letter_instead_of_its_plain_part() {
 
 fn view(s: &State, _: &mut Cx<State>) -> El {
     let k = Kit::neutral(false);
-    let main = if s.mail.ui.settings_page {
+    let main = if s.mail.settings_page {
         settings_panel(s, &k)
     } else {
         // The widget's list, and the card a letter or a draft opens in beside it.
@@ -1025,7 +1025,7 @@ fn bot_mailbox_switch_uses_grant_action_without_an_approval_override() {
     s.mail.mailbox_mut().unwrap().status = Some(
         serde_json::from_value(json!({"address":"owner@example.invalid", "bots":[]})).unwrap(),
     );
-    s.mail.ui.settings_page = true;
+    s.mail.settings_page = true;
     let mut rt = runtime(s);
     // Folded until asked for; open, every Bot has a row with its own switch.
     assert!(rt.find("mail-grant-chatbot").is_none());
@@ -1054,7 +1054,7 @@ fn bot_mailbox_switch_uses_grant_action_without_an_approval_override() {
 #[test]
 fn missing_mailbox_grants_never_look_like_an_off_switch() {
     let mut s = fixture();
-    s.mail.ui.settings_page = true;
+    s.mail.settings_page = true;
     s.mail.mailbox_mut().unwrap().status =
         Some(serde_json::from_value(json!({"address":"owner@example.invalid"})).unwrap());
     let mut rt = runtime(s);
@@ -1450,7 +1450,7 @@ fn reply_all_and_forward_initialize_drafts_cleanly() {
 
     // Forward opens with empty To, `Fwd: ` subject, and formatted original header + body.
     rt.state.mail.drafts.clear();
-    rt.state.mail.ui.writing = false;
+    rt.state.mail.writing = false;
     rt.frame(0.0);
     click(&mut rt, "mail-letter-forward");
     let draft = rt.state.mail.compose().expect("forward draft");
@@ -1870,7 +1870,7 @@ fn static_mail_head_renders_no_hover_fill() {
 #[test]
 fn settings_offer_only_folders_that_can_become_tabs() {
     let mut s = fixture();
-    s.mail.ui.settings_page = true;
+    s.mail.settings_page = true;
     let rt = runtime(s);
     for role in ["sent", "trash", "archive"] {
         assert!(rt.find(&format!("mail-role-{role}")).is_some(), "{role}");

@@ -77,7 +77,7 @@ pub(super) fn open_settings(s: &mut State) {
         && accounts.next().is_none()
     {
         s.mail.activate(Some(id.to_owned()));
-        s.mail.ui.settings_page = true;
+        s.mail.settings_page = true;
         s.mail.open(id.to_owned());
     }
 }
@@ -94,7 +94,7 @@ fn close_settings_account(s: &mut State) {
     s.mail.error = None;
     s.mail.notice = None;
     s.mail.activate(None);
-    s.mail.ui.settings_page = true;
+    s.mail.settings_page = true;
 }
 
 pub(super) fn settings_panel(state: &State, k: &Kit) -> El {
@@ -182,7 +182,7 @@ fn settings_body(s: &View<'_>, k: &Kit) -> El {
                 close_settings_account(s);
                 if opening {
                     s.mail.activate(Some(id.clone()));
-                    s.mail.ui.settings_page = true;
+                    s.mail.settings_page = true;
                     s.mail.open(id.clone());
                 }
             }))
@@ -409,7 +409,7 @@ fn keep_written_draft(s: &mut State, island: &str, message: &str) -> bool {
     if s.mail.drafts.get(island).is_some_and(|d| !d.untouched()) {
         super::island_dock::open_mail(s, island);
         s.mail.error = Some(message.into());
-        s.mail.ui.writing = true;
+        s.mail.writing = true;
         open_card(s);
         true
     } else {
@@ -434,8 +434,8 @@ pub(crate) fn take_rejected_letter(s: &mut State, island: String, draft: DraftDa
     }
     super::island_dock::open_mail(s, &island);
     s.mail.drafts.insert(island, Compose::new(draft));
-    s.mail.ui.writing = true;
-    s.mail.ui.confirmation = None;
+    s.mail.writing = true;
+    s.mail.confirmation = None;
     open_card(s);
 }
 
@@ -1579,7 +1579,7 @@ fn compose(s: &View<'_>, k: &Kit, body: El) -> El {
             if let Some(d) = s.mail.drafts.get_mut(&edit_id) {
                 &mut d.text
             } else {
-                &mut s.mail.ui.scratch
+                &mut s.mail.uis.entry(edit_id.clone()).or_default().scratch
             }
         }))
         .on_change(s.tx(move |s: &mut State, _| {
@@ -2041,7 +2041,7 @@ fn draft_input(
                     _ => &mut d.subject,
                 }
             } else {
-                &mut s.mail.ui.scratch
+                &mut s.mail.uis.entry(edit_id.clone()).or_default().scratch
             }
         }))
         .on_change(s.tx(move |s: &mut State, _| {
@@ -2250,7 +2250,7 @@ pub(super) fn folder_menu_items(
                 s.mail.cancel_assistant();
             }
             s.mail.activate(Some(island.clone()));
-            s.mail.ui.settings_page = false;
+            s.mail.settings_page = false;
             pin(s, &name, false);
         }),
     )]
@@ -2414,7 +2414,7 @@ fn list_tools(s: &View<'_>, k: &Kit, pane_w: f32) -> El {
                 s.mail.cancel_assistant();
             }
             s.mail.activate(Some(search_key_id.clone()));
-            s.mail.ui.settings_page = false;
+            s.mail.settings_page = false;
             let needs_refresh = s
                 .mail
                 .mailbox_mut()
@@ -2907,7 +2907,7 @@ pub(super) fn menu_items(
             s.mail.cancel_assistant();
         }
         s.mail.activate(Some(island.to_owned()));
-        s.mail.ui.settings_page = false;
+        s.mail.settings_page = false;
     };
     let mut items: Vec<(&'static str, bool, super::context_menu::Pick)> = Vec::new();
     if !b.pop() {
@@ -4109,16 +4109,24 @@ fn mailbox_grants(s: &View<'_>, k: &Kit, blocked: bool) -> El {
 }
 
 fn confirming_mailbox(state: &State) -> Option<&str> {
-    if state.mail.ui.confirmation.is_some() {
-        state.mail.current.as_deref()
-    } else {
-        state
-            .mail
-            .inactive_ui
-            .iter()
-            .find(|(_, ui)| ui.confirmation.is_some())
-            .map(|(id, _)| id.as_str())
-    }
+    state
+        .mail
+        .current
+        .as_deref()
+        .filter(|id| {
+            state
+                .mail
+                .ui_for(id)
+                .is_some_and(|ui| ui.confirmation.is_some())
+        })
+        .or_else(|| {
+            state
+                .mail
+                .uis
+                .iter()
+                .find(|(_, ui)| ui.confirmation.is_some())
+                .map(|(id, _)| id.as_str())
+        })
 }
 
 fn confirmation<'a>(state: &'a State, fallback: &'a MailUi) -> Option<View<'a>> {

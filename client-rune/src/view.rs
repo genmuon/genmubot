@@ -405,12 +405,9 @@ fn has_active_preedit(s: &State) -> bool {
                 || form.custom_cron.preedit().is_some()
                 || form.prompt.preedit().is_some()
         })
-        || s.mail.ui.scratch.preedit().is_some()
-        || s.mail.ui.login.address.preedit().is_some()
-        || s.mail.ui.login.user.preedit().is_some()
-        || s.mail.ui.login.password.preedit().is_some()
-        || s.mail.ui.login.incoming.preedit().is_some()
-        || s.mail.ui.login.outgoing.preedit().is_some()
+        || s.mail
+            .all_uis()
+            .any(crate::mail_operations::MailUi::has_active_preedit)
         || s.mail.drafts.values().any(|draft| {
             draft.to.preedit().is_some()
                 || draft.cc.preedit().is_some()
@@ -428,11 +425,7 @@ fn has_active_preedit(s: &State) -> bool {
 }
 
 fn has_modal_overlay(s: &State) -> bool {
-    s.mail.ui.confirmation.is_some()
-        || s.mail
-            .inactive_ui
-            .values()
-            .any(|ui| ui.confirmation.is_some())
+    s.mail.confirming()
         || content::pending_link(s).is_some()
         || s.context_menu.is_some()
         || context_menu::is_standard_open(s)

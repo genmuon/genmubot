@@ -135,9 +135,7 @@ pub fn invalidate() {
 const MICROSOFT_WAIT: Duration = Duration::from_secs(2);
 
 fn microsoft_waits(state: &mut MailState) -> impl Iterator<Item = &mut MicrosoftWait> {
-    std::iter::once(&mut state.ui)
-        .chain(state.inactive_ui.values_mut())
-        .filter_map(|ui| ui.microsoft.as_mut())
+    state.all_uis_mut().filter_map(|ui| ui.microsoft.as_mut())
 }
 /// The question for a sign-in that is due one, whichever mailbox is on screen.
 pub(super) fn microsoft_due(state: &mut MailState) -> Option<MailAction> {
@@ -167,14 +165,14 @@ fn offer_assistant(state: &mut MailState, island: &str, current: bool, open: boo
             Some(bot) => state.effects.push_back(MailEffect::SelectBot(bot)),
             None if current => {
                 if let Some(scope) = state.scope().filter(|s| s.address.is_some()) {
-                    state.ui.confirmation = Some(Confirmation::MakeBot(scope));
+                    state.confirmation = Some(Confirmation::MakeBot(scope));
                 }
             }
             None => {}
         }
         return;
     }
-    if state.ui.offer_bot.as_deref() != Some(island) {
+    if state.offer_bot.as_deref() != Some(island) {
         return;
     }
     let Some(status) = state.boxes.get(island).and_then(|b| b.status.as_ref()) else {
@@ -184,12 +182,12 @@ fn offer_assistant(state: &mut MailState, island: &str, current: bool, open: boo
         return;
     }
     let make = status.bot.is_none();
-    state.ui.offer_bot = None;
+    state.offer_bot = None;
     if make
         && current
         && let Some(scope) = state.scope()
     {
-        state.ui.confirmation = Some(Confirmation::MakeBot(scope));
+        state.confirmation = Some(Confirmation::MakeBot(scope));
     }
 }
 
@@ -250,13 +248,13 @@ fn apply_owned(state: &mut MailState, scope: Option<&Scope>, kind: Kind, outcome
         Outcome::Status(status) => {
             if let Some(scope) = scope.filter(|s| matching(state, s)) {
                 let b = state.boxes.get_mut(&scope.island).unwrap();
+                let ui = state.uis.entry(scope.island.clone()).or_default();
                 let signed_in = status.address.is_some();
                 let unread = b.status.is_none();
                 // A question about deleting it learns the account here, or that it signed out
                 // before deleting failed. It never turns to another account.
-                let deleting =
-                    matches!(state.ui.confirmation, Some(Confirmation::DeleteMailbox(_)))
-                        && (unread || !signed_in);
+                let deleting = matches!(ui.confirmation, Some(Confirmation::DeleteMailbox(_)))
+                    && (unread || !signed_in);
                 let changed_account = b.status.as_ref().is_some_and(|old| {
                     old.address != status.address || old.login_id != status.login_id
                 });
@@ -267,13 +265,13 @@ fn apply_owned(state: &mut MailState, scope: Option<&Scope>, kind: Kind, outcome
                         ..Mailbox::default()
                     };
                     if current {
-                        state.ui.login = LoginForm::default();
-                        state.ui.confirmation = None;
+                        ui.login = LoginForm::default();
+                        ui.confirmation = None;
                     }
                 }
                 let open = matches!(kind, Kind::Assistant) && !changed_account && signed_in;
                 put_status(b, status);
-                if unread && matches!(kind, Kind::Read) && !state.ui.settings_page {
+                if unread && matches!(kind, Kind::Read) && !ui.settings_page {
                     // Such a question asked, even if it was left since: the letters are still to
                     // be read when the mailbox is opened.
                     b.needs_refresh = signed_in;
@@ -283,7 +281,7 @@ fn apply_owned(state: &mut MailState, scope: Option<&Scope>, kind: Kind, outcome
                 }
                 state.sync_compose_format();
                 if deleting {
-                    state.ui.confirmation = state.scope().map(Confirmation::DeleteMailbox);
+                    state.confirmation = state.scope().map(Confirmation::DeleteMailbox);
                 } else {
                     offer_assistant(state, &scope.island, current, open);
                 }
@@ -298,7 +296,8 @@ fn apply_owned(state: &mut MailState, scope: Option<&Scope>, kind: Kind, outcome
         } => {
             if let Some(scope) = scope.filter(|s| matching(state, s)) {
                 let b = state.boxes.entry(scope.island.clone()).or_default();
-                if state.ui.settings_page {
+                let ui = state.uis.entry(scope.island.clone()).or_default();
+                if ui.settings_page {
                     b.behind = true;
                     return;
                 }
@@ -310,8 +309,8 @@ fn apply_owned(state: &mut MailState, scope: Option<&Scope>, kind: Kind, outcome
                     b.recent_search_keys.clear();
                     b.letter = None;
                     b.selected.clear();
-                    state.ui.confirmation = None;
-                    state.ui.login.clear_secret();
+                    ui.confirmation = None;
+                    ui.login.clear_secret();
                 }
                 b.retry_in = 0;
                 b.folder = folder;
@@ -418,8 +417,8 @@ fn apply_owned(state: &mut MailState, scope: Option<&Scope>, kind: Kind, outcome
             address,
         } => {
             if let Some(scope) = scope.filter(|s| matching(state, s)) {
-                state.ui.error = crate::desktop::open_private_url(&url).err();
-                state.ui.microsoft = Some(MicrosoftWait {
+                state.error = crate::desktop::open_private_url(&url).err();
+                state.microsoft = Some(MicrosoftWait {
                     scope: scope.clone(),
                     url,
                     state: attempt,
@@ -437,11 +436,11 @@ fn apply_owned(state: &mut MailState, scope: Option<&Scope>, kind: Kind, outcome
                 .and_then(|i| i["id"].as_str())
                 .map(str::to_owned);
             state.effects.push_back(MailEffect::Islands(islands));
-            state.ui.login.clear_secret();
+            state.login.clear_secret();
             if let Kind::Create { settings } = kind {
                 if let Some(id) = newest {
                     state.activate(Some(id.clone()));
-                    state.ui.settings_page = settings;
+                    state.settings_page = settings;
                     state.open(id.clone());
                     if !settings {
                         state.effects.push_back(MailEffect::OpenMailbox(id));
@@ -461,8 +460,9 @@ fn apply_owned(state: &mut MailState, scope: Option<&Scope>, kind: Kind, outcome
                     state.forget_bot_binding(&scope.island);
                     // Local drafts keep their original account binding and require
                     // the existing explicit rebind before another account can send.
-                    state.ui = MailUi {
-                        settings_page: state.ui.settings_page,
+                    let settings_page = state.settings_page;
+                    *state.ui_mut(&scope.island) = MailUi {
+                        settings_page,
                         offer_bot: Some(scope.island.clone()),
                         ..MailUi::default()
                     };
@@ -511,7 +511,7 @@ fn apply_owned(state: &mut MailState, scope: Option<&Scope>, kind: Kind, outcome
                     }
                 }
                 if current {
-                    state.ui.notice = Some(
+                    state.notice = Some(
                         if removed {
                             "邮件已移走。"
                         } else {
@@ -531,7 +531,7 @@ fn apply_owned(state: &mut MailState, scope: Option<&Scope>, kind: Kind, outcome
                 {
                     state.drafts.remove(&scope.island);
                     if current {
-                        state.ui.writing = false;
+                        state.writing = false;
                     }
                 }
                 if let Some(b) = state.boxes.get_mut(&scope.island) {
@@ -540,7 +540,7 @@ fn apply_owned(state: &mut MailState, scope: Option<&Scope>, kind: Kind, outcome
                     b.list_revision = b.list_revision.wrapping_add(1);
                 }
                 if current {
-                    state.ui.notice = Some(warning.unwrap_or_else(|| {
+                    state.notice = Some(warning.unwrap_or_else(|| {
                         if matches!(kind, Kind::Send(_)) {
                             "已发送"
                         } else {
@@ -562,7 +562,7 @@ fn apply_owned(state: &mut MailState, scope: Option<&Scope>, kind: Kind, outcome
                 }
                 state.sync_compose_format();
                 if current && !pinned {
-                    state.ui.notice = Some("邮箱设置已保存。".into());
+                    state.notice = Some("邮箱设置已保存。".into());
                 }
             }
         }
@@ -573,7 +573,7 @@ fn apply_owned(state: &mut MailState, scope: Option<&Scope>, kind: Kind, outcome
         } => {
             if let Some(draft) = state.compose_mut().filter(|d| d.revision == revision) {
                 draft.uncertain = was_uncertain;
-                state.ui.error = Some(error);
+                state.error = Some(error);
             }
         }
         Outcome::DraftFormatUnavailable {
@@ -596,29 +596,37 @@ fn apply_owned(state: &mut MailState, scope: Option<&Scope>, kind: Kind, outcome
         }
         Outcome::LoggedOut(islands) => {
             if let Some(scope) = scope {
+                let was_settings_page = state
+                    .ui_for(&scope.island)
+                    .is_some_and(|ui| ui.settings_page);
                 // The question said the draft goes too; signing out alone keeps it.
-                if let Some(Confirmation::DeleteMailbox(_)) = state.ui.confirmation.take() {
+                if let Some(Confirmation::DeleteMailbox(_)) =
+                    state.ui_mut(&scope.island).confirmation.take()
+                {
                     state.drafts.remove(&scope.island);
                 }
                 state.forget_bot_binding(&scope.island);
                 state.boxes.remove(&scope.island);
+                let still_exists = islands.iter().any(|i| i["id"] == scope.island);
+                if still_exists {
+                    let ui = state.ui_mut(&scope.island);
+                    ui.writing = false;
+                    ui.settings = false;
+                    ui.login = LoginForm::default();
+                } else {
+                    state.uis.remove(&scope.island);
+                }
                 if current {
                     state.current = None;
-                    state.ui.writing = false;
-                    state.ui.settings = false;
-                }
-                state.ui.login = LoginForm::default();
-                if current
-                    && state.ui.settings_page
-                    && islands.iter().any(|i| i["id"] == scope.island)
-                {
-                    state.activate(Some(scope.island.clone()));
-                    state.ui.settings_page = true;
-                    state.open(scope.island.clone());
+                    if was_settings_page && still_exists {
+                        state.activate(Some(scope.island.clone()));
+                        state.settings_page = true;
+                        state.open(scope.island.clone());
+                    }
                 }
             }
             state.effects.push_back(MailEffect::Islands(islands));
-            state.ui.notice = Some("邮箱已退出，缓存与显示设置已清除。".into());
+            state.notice = Some("邮箱已退出，缓存与显示设置已清除。".into());
         }
         Outcome::Bot(bot) => {
             if let Some(scope) = scope
@@ -634,7 +642,7 @@ fn apply_owned(state: &mut MailState, scope: Option<&Scope>, kind: Kind, outcome
             if let Some(id) = id {
                 state.effects.push_back(MailEffect::SelectBot(id));
             }
-            state.ui.notice = Some("邮件助手已创建；它的发信、移动和删除仍需原有审批。".into());
+            state.notice = Some("邮件助手已创建；它的发信、移动和删除仍需原有审批。".into());
         }
         Outcome::Grants { bot, boxes } => {
             // Each mailbox's own list follows, so its switches show the answer at once.
@@ -653,7 +661,7 @@ fn apply_owned(state: &mut MailState, scope: Option<&Scope>, kind: Kind, outcome
             }
         }
         Outcome::SavedAttachment(path) => {
-            state.ui.notice = Some(genmubot_client_core::i18n::t("已存到 {0}", &[&path]));
+            state.notice = Some(genmubot_client_core::i18n::t("已存到 {0}", &[&path]));
         }
         Outcome::Transferred {
             target,
@@ -662,26 +670,26 @@ fn apply_owned(state: &mut MailState, scope: Option<&Scope>, kind: Kind, outcome
             retry,
         } => {
             if let Some(id) = files.first().and_then(|file| file["id"].as_str())
-                && let Some(transfer) = state.ui.transfer_retry.as_ref()
-                && transfer.target == target
+                && let Some((reference, account)) = state
+                    .transfer_retry
+                    .as_ref()
+                    .filter(|transfer| transfer.target == target)
+                    .map(|transfer| (transfer.reference.clone(), transfer.account.clone()))
             {
-                state.ui.recent_exports.push_front((
-                    transfer.reference.clone(),
-                    transfer.account.clone(),
-                    id.to_owned(),
-                ));
                 state
-                    .ui
+                    .recent_exports
+                    .push_front((reference, account, id.to_owned()));
+                state
                     .recent_exports
                     .truncate(crate::attachments::MAX_DRAFT_FILES);
             }
-            state.ui.transfer_needs_retry = retry;
-            state.ui.transfer_reconcile_requested = false;
+            state.transfer_needs_retry = retry;
+            state.transfer_reconcile_requested = false;
             if !retry {
-                state.ui.transfer_retry = None;
+                state.transfer_retry = None;
             }
             // The attachment showing up in the composer says it worked; only a problem is told.
-            state.ui.notice = warning.clone();
+            state.notice = warning.clone();
             state.effects.push_back(MailEffect::ChatAttachments {
                 island: scope.map(|scope| scope.island.clone()).unwrap_or_default(),
                 target,
@@ -721,9 +729,9 @@ fn complete(state: &mut MailState, reply: Reply) {
             // stopped a mailbox from going stays in its question.
             if !matches!(outcome, Outcome::Pending)
                 && !matches!(kind, Kind::Approval)
-                && !matches!(state.ui.confirmation, Some(Confirmation::DeleteMailbox(_)))
+                && !matches!(state.confirmation, Some(Confirmation::DeleteMailbox(_)))
             {
-                state.ui.error = None;
+                state.error = None;
             }
             apply(state, reply.scope.as_ref(), kind, outcome);
         }
@@ -735,8 +743,8 @@ fn complete(state: &mut MailState, reply: Reply) {
                 state.activate(Some(scope.island.clone()));
             }
             if matches!(reply.kind, Kind::Transfer) {
-                state.ui.transfer_needs_retry = true;
-                state.ui.transfer_reconcile_requested = false;
+                state.transfer_needs_retry = true;
+                state.transfer_reconcile_requested = false;
             }
             if let (Some(scope), Kind::Send(revision) | Kind::Draft(revision)) =
                 (reply.scope.as_ref(), reply.kind)
@@ -761,17 +769,17 @@ fn complete(state: &mut MailState, reply: Reply) {
             }
             // It may have signed out before it failed: read what the question is about now.
             if matches!(reply.kind, Kind::Mutation)
-                && matches!(state.ui.confirmation, Some(Confirmation::DeleteMailbox(_)))
+                && matches!(state.confirmation, Some(Confirmation::DeleteMailbox(_)))
                 && let Some(scope) = state.scope()
             {
                 state.enqueue(MailAction::ReadStatus(scope));
             }
-            state.ui.error = Some(error);
-            state.ui.login.clear_secret();
+            state.error = Some(error);
+            state.login.clear_secret();
             if matches!(reply.kind, Kind::Login) {
                 // Known limit: one failed question ends the wait, though the browser may still
                 // finish; ask a few more times if flaky links to the server show up.
-                state.ui.microsoft = None;
+                state.microsoft = None;
             }
             if reply
                 .scope
@@ -799,7 +807,7 @@ pub fn poll(state: &mut MailState, tx: &mut Tx) -> bool {
                     b.folders.clear();
                     b.selected.clear();
                 }
-                state.ui.error = Some("后台未连接；未发邮件草稿已保留。".into());
+                state.error = Some("后台未连接；未发邮件草稿已保留。".into());
                 return true;
             }
             return false;
@@ -835,7 +843,7 @@ pub fn poll(state: &mut MailState, tx: &mut Tx) -> bool {
                 .is_some_and(|s| Some(s.session) != api.session())
             {
                 state.busy = !state.actions.is_empty();
-                state.ui.error = Some("后台已变化，请重新读取后手动操作。".into());
+                state.error = Some("后台已变化，请重新读取后手动操作。".into());
                 return true;
             }
             let assistant = matches!(action, MailAction::ReadAssistant(_));
@@ -888,13 +896,13 @@ pub fn poll(state: &mut MailState, tx: &mut Tx) -> bool {
                     Err(TrySendError::Disconnected(_)) => {
                         runtime.worker = None;
                         state.busy = !state.actions.is_empty();
-                        state.ui.error = Some("邮箱线程停止，请重新打开后手动重试。".into());
+                        state.error = Some("邮箱线程停止，请重新打开后手动重试。".into());
                         changed = true;
                     }
                 },
                 Err(error) => {
                     state.busy = !state.actions.is_empty();
-                    state.ui.error = Some(error);
+                    state.error = Some(error);
                     changed = true;
                 }
             }
@@ -1030,7 +1038,7 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, MailEffect::SelectBot(_)))
         );
-        assert!(state.ui.confirmation.is_none());
+        assert!(state.confirmation.is_none());
     }
 
     #[test]
@@ -1268,7 +1276,7 @@ mod tests {
                 filter: Filter::All,
             }),
         );
-        state.ui.settings_page = true;
+        state.settings_page = true;
         let b = state.mailbox_mut().unwrap();
         b.name = TextEdit::new("unsaved name");
         b.signature = TextEdit::new("unsaved signature");
@@ -1277,7 +1285,7 @@ mod tests {
         assert_eq!(b.name.text, "unsaved name");
         assert_eq!(b.signature.text, "unsaved signature");
         assert!(b.behind);
-        state.ui.settings_page = false;
+        state.settings_page = false;
         state.changed_elsewhere(&[]);
         assert!(matches!(
             state.actions.pop_front(),
@@ -1339,10 +1347,10 @@ mod tests {
         state.changed_elsewhere(&list(8));
         read(&mut state, Ok(()));
         // The settings page keeps what is being typed: the list is read once it is left.
-        state.ui.settings_page = true;
+        state.settings_page = true;
         state.changed_elsewhere(&list(9));
         assert!(state.actions.is_empty() && state.boxes["mail-1"].behind);
-        state.ui.settings_page = false;
+        state.settings_page = false;
         state.changed_elsewhere(&list(9));
         read(&mut state, Ok(()));
         assert!(!state.boxes["mail-1"].behind);
@@ -1416,7 +1424,7 @@ mod tests {
             );
             complete(&mut state, result);
             assert_eq!(state.drafts["mail-1"].uncertain, was_uncertain);
-            assert_eq!(state.ui.error.as_deref(), Some("file unavailable"));
+            assert_eq!(state.error.as_deref(), Some("file unavailable"));
         }
     }
 
@@ -1475,7 +1483,7 @@ mod tests {
                 bot.is_some()
             );
             assert_eq!(
-                matches!(state.ui.confirmation, Some(Confirmation::MakeBot(_))),
+                matches!(state.confirmation, Some(Confirmation::MakeBot(_))),
                 bot.is_none()
             );
         }
@@ -1548,11 +1556,11 @@ mod tests {
         let mut stale = scope.clone();
         stale.revision += 1;
         apply(&mut state, Some(&stale), Kind::Login, page());
-        assert!(state.ui.microsoft.is_none());
+        assert!(state.microsoft.is_none());
 
         complete(&mut state, answer(Ok(page())));
         assert_eq!(
-            state.ui.microsoft.as_ref().unwrap().address,
+            state.microsoft.as_ref().unwrap().address,
             "owner@example.invalid"
         );
         assert!(microsoft_due(&mut state).is_none(), "not asked at once");
@@ -1560,7 +1568,7 @@ mod tests {
         // The wait is its mailbox's, whichever one is on screen.
         state.activate(Some("mail-2".into()));
         fn waiting(state: &mut MailState) -> &mut MailUi {
-            state.inactive_ui.get_mut("mail-1").unwrap()
+            state.ui_mut("mail-1")
         }
         waiting(&mut state).microsoft.as_mut().unwrap().next = Instant::now();
         let Some(MailAction::MicrosoftWait {
@@ -1577,9 +1585,9 @@ mod tests {
         assert!(microsoft_due(&mut state).is_none(), "nor twice in a row");
 
         // Still out in the browser: what is on screen stays as it is.
-        state.ui.error = Some("别处的报错".into());
+        state.error = Some("别处的报错".into());
         complete(&mut state, answer(Ok(Outcome::Pending)));
-        assert_eq!(state.ui.error.as_deref(), Some("别处的报错"));
+        assert_eq!(state.error.as_deref(), Some("别处的报错"));
         assert!(waiting(&mut state).microsoft.is_some());
 
         // The server gave up on it: the wait ends where it began, with the reason.
@@ -1590,15 +1598,15 @@ mod tests {
             waiting(&mut state).error.as_deref(),
             Some("这次登录已经过期，重新开始")
         );
-        assert_eq!(state.ui.error.as_deref(), Some("别处的报错"));
+        assert_eq!(state.error.as_deref(), Some("别处的报错"));
 
         // Back signed in: the same end as a password login, and the wait is over.
         state.activate(Some("mail-1".into()));
         complete(&mut state, answer(Ok(page())));
-        assert!(state.ui.microsoft.is_some());
+        assert!(state.microsoft.is_some());
         complete(&mut state, answer(Ok(Outcome::Islands(vec![]))));
-        assert!(state.ui.microsoft.is_none());
-        assert_eq!(state.ui.offer_bot.as_deref(), Some("mail-1"));
+        assert!(state.microsoft.is_none());
+        assert_eq!(state.offer_bot.as_deref(), Some("mail-1"));
         assert!(matches!(
             state.actions.front(),
             Some(MailAction::Refresh { .. })
@@ -1608,14 +1616,14 @@ mod tests {
         state.actions.clear();
         let scope = state.scope().unwrap();
         apply(&mut state, Some(&scope), Kind::Login, page());
-        assert!(state.ui.microsoft.is_some());
+        assert!(state.microsoft.is_some());
         assert!(state.set_session(8));
-        assert!(state.ui.microsoft.is_none());
+        assert!(state.microsoft.is_none());
     }
 
     #[test]
     fn a_question_about_deleting_a_mailbox_stays_until_it_is_gone() {
-        let asked = |state: &MailState| match &state.ui.confirmation {
+        let asked = |state: &MailState| match &state.confirmation {
             Some(Confirmation::DeleteMailbox(scope)) => Some(scope.address.clone()),
             _ => None,
         };
@@ -1629,7 +1637,7 @@ mod tests {
                 ..Default::default()
             }),
         );
-        state.ui.confirmation = state.scope().map(Confirmation::DeleteMailbox);
+        state.confirmation = state.scope().map(Confirmation::DeleteMailbox);
         let unread = reply(&state, Kind::Read, Err("读不到".into()));
         complete(&mut state, unread);
         assert!(state.actions.is_empty(), "a failed read is not repeated");
@@ -1654,11 +1662,11 @@ mod tests {
         state.refresh_changed("mail-1");
         assert!(state.actions.is_empty());
         assert_eq!(asked(&state), Some(None));
-        assert_eq!(state.ui.error.as_deref(), Some("删不掉"));
+        assert_eq!(state.error.as_deref(), Some("删不掉"));
         assert!(state.drafts.contains_key("mail-1"));
 
         state.confirm().unwrap();
-        assert!(state.ui.error.is_none());
+        assert!(state.error.is_none());
         assert!(matches!(
             state.actions.pop_front(),
             Some(MailAction::DeleteMailbox(scope)) if scope.address.is_none()
@@ -1678,7 +1686,7 @@ mod tests {
                 ..Default::default()
             }),
         );
-        state.ui.confirmation = state.scope().map(Confirmation::DeleteMailbox);
+        state.confirmation = state.scope().map(Confirmation::DeleteMailbox);
         let mut again = status(&state);
         again.login_id = "new".into();
         let changed = reply(&state, Kind::Read, Ok(Outcome::Status(again)));
@@ -1694,11 +1702,11 @@ mod tests {
         let mut other = known.clone();
         other.address = Some("other@example.invalid".into());
         state.boxes.insert("mail-1".into(), Mailbox::default());
-        state.ui.confirmation = state.scope().map(Confirmation::DeleteMailbox);
+        state.confirmation = state.scope().map(Confirmation::DeleteMailbox);
         let read = reply(&state, Kind::Read, Ok(Outcome::Status(known.clone())));
         complete(&mut state, read);
         assert!(matches!(
-            &state.ui.confirmation,
+            &state.confirmation,
             Some(Confirmation::DeleteMailbox(asked)) if asked.address == known.address
         ));
         // Its letters are still to be read when it is opened.
@@ -1709,7 +1717,7 @@ mod tests {
 
         // An empty mailbox has no letters, and reading them would close the question.
         state.boxes.insert("mail-1".into(), Mailbox::default());
-        state.ui.confirmation = state.scope().map(Confirmation::DeleteMailbox);
+        state.confirmation = state.scope().map(Confirmation::DeleteMailbox);
         let empty = Ok(Outcome::Status(MailStatus::default()));
         let empty = reply(&state, Kind::Read, empty);
         complete(&mut state, empty);
@@ -1728,8 +1736,8 @@ mod tests {
                 ..Mailbox::default()
             };
             state.boxes.insert("mail-1".into(), mailbox);
-            state.ui.confirmation = None;
-            state.ui.settings_page = settings;
+            state.confirmation = None;
+            state.settings_page = settings;
             let late = reply(&state, kind, Ok(Outcome::Status(known.clone())));
             complete(&mut state, late);
             assert!(!state.confirming());
@@ -1750,11 +1758,10 @@ mod tests {
     #[test]
     fn an_approval_read_leaves_the_mailbox_on_screen_as_it_is() {
         let mut state = mailbox();
-        state.ui.error = Some("没发出去".into());
-        state.ui.notice = Some("已保存".into());
+        state.error = Some("没发出去".into());
+        state.notice = Some("已保存".into());
         let kept = |state: &MailState| {
-            state.ui.error.as_deref() == Some("没发出去")
-                && state.ui.notice.as_deref() == Some("已保存")
+            state.error.as_deref() == Some("没发出去") && state.notice.as_deref() == Some("已保存")
         };
         let asked = state.scope().unwrap();
         state.read_approval(asked.clone(), Some("7".into()));
@@ -1781,11 +1788,11 @@ mod tests {
         state.in_flight = Some(1);
         let failed = reply(&state, Kind::Read, Err("读不到".into()));
         complete(&mut state, failed);
-        assert_eq!(state.ui.error.as_deref(), Some("读不到"));
+        assert_eq!(state.error.as_deref(), Some("读不到"));
         state.in_flight = Some(1);
         let read = reply(&state, Kind::Read, Ok(Outcome::Status(status(&state))));
         complete(&mut state, read);
-        assert!(state.ui.error.is_none());
+        assert!(state.error.is_none());
     }
 
     #[test]
@@ -1799,7 +1806,7 @@ mod tests {
         };
         state.boxes.insert("mail-2".into(), Mailbox::default());
         state.activate(Some("mail-2".into()));
-        state.ui.error = Some("别处的报错".into());
+        state.error = Some("别处的报错".into());
         for result in [Ok(read), Err("读不到".into())] {
             state.in_flight = Some(1);
             let answer = Reply {
@@ -1808,7 +1815,7 @@ mod tests {
             };
             complete(&mut state, answer);
             assert_eq!(state.current.as_deref(), Some("mail-2"));
-            assert_eq!(state.ui.error.as_deref(), Some("别处的报错"));
+            assert_eq!(state.error.as_deref(), Some("别处的报错"));
             assert!(state.ui_for("mail-1").unwrap().error.is_none());
         }
     }
@@ -1818,7 +1825,7 @@ mod tests {
         let mut state = mailbox();
         let known = status(&state);
         state.boxes.get_mut("mail-1").unwrap().status = None;
-        state.ui.error = Some("没发出去".into());
+        state.error = Some("没发出去".into());
         let asked = state.scope().unwrap();
         state.read_approval(asked, Some("7".into()));
         let action = state.actions.back().unwrap();
@@ -1828,7 +1835,7 @@ mod tests {
         assert!(matches!(kind(action), Kind::Approval));
         let learned = reply(&state, Kind::Approval, Ok(Outcome::Status(known)));
         complete(&mut state, learned);
-        assert_eq!(state.ui.error.as_deref(), Some("没发出去"));
+        assert_eq!(state.error.as_deref(), Some("没发出去"));
         assert!(state.boxes["mail-1"].status.is_some());
     }
 }

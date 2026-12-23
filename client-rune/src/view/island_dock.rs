@@ -788,7 +788,7 @@ pub(super) fn minimize(s: &mut State, id: &str) {
         s.space.exit_selection();
     } else if island(s, id).is_some_and(|item| item["kind"] == "mail") {
         s.mail.activate(Some(id.to_owned()));
-        s.mail.ui.settings_page = false;
+        s.mail.settings_page = false;
         s.mail.hide();
     }
     let space = s.island_dock.space.get();
@@ -1009,7 +1009,7 @@ fn open_mail_at(s: &mut State, id: &str, saved: Option<(String, crate::mail_oper
         s.mail.cancel_assistant();
     }
     s.mail.activate(Some(id.to_owned()));
-    s.mail.ui.settings_page = false;
+    s.mail.settings_page = false;
     if let Some((folder, filter)) = saved {
         s.mail.open_filter(folder, filter);
     } else if !s.mail.busy_for(id) {
@@ -1210,16 +1210,13 @@ pub(crate) fn sync(s: &mut State) {
             })
             .map(str::to_owned)
             .collect::<Vec<_>>();
-        let previous = s.mail.current.clone();
         for id in missing
             .into_iter()
             .take(8usize.saturating_sub(s.mail.actions.len()))
         {
-            s.mail.activate(Some(id.clone()));
-            s.mail.ui.settings_page = false;
-            s.mail.open(id);
+            s.mail.ui_mut(&id).settings_page = false;
+            s.mail.open_for(&id);
         }
-        s.mail.activate(previous);
     }
 }
 
@@ -6843,7 +6840,7 @@ mod tests {
             rt.frame(0.0);
             assert!(rt.find("mail-drag-chip").is_none());
             assert!(rt.find("drop-veil").is_none());
-            let sent = rt.state.mail.ui.transfer_retry.as_ref();
+            let sent = rt.state.mail.transfer_retry.as_ref();
             assert_eq!(
                 sent.map(|t| t.reference.id.as_str()),
                 Some("0"),

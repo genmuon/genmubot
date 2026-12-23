@@ -3859,10 +3859,7 @@ fn poll_mail(state: &mut State, tx: &mut Tx) -> bool {
                     }
                 }
                 if let Some(warning) = warning {
-                    let previous = state.mail.current.clone();
-                    state.mail.activate(Some(island));
-                    state.mail.notice = Some(warning);
-                    state.mail.activate(previous);
+                    state.mail.ui_mut(&island).notice = Some(warning);
                 }
             }
         }

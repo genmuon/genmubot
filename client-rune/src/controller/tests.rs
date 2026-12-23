@@ -1882,7 +1882,7 @@ fn changing_owner_or_primary_discards_business_drafts_before_restoring_preferenc
         assert!(state.edits.is_empty());
         assert!(state.waiting.is_empty() && state.waiting_retry.is_none());
         assert!(state.composer.text.is_empty() && state.mail.drafts.is_empty());
-        assert!(state.mail.current.is_none() && state.mail.inactive_ui.is_empty());
+        assert!(state.mail.current.is_none() && state.mail.uis.is_empty());
         assert!(state.mail.boxes.is_empty() && state.mail.notice.is_none());
         assert!(state.mail.confirmation.is_none() && state.bot_details.confirm.is_none());
         assert_eq!(

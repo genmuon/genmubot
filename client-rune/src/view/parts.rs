@@ -832,12 +832,12 @@ mod textarea_tests {
     use rune::{Env, Key, KeyEvent, Mods, Runtime};
 
     fn draft(s: &mut State) -> &mut TextEdit {
-        &mut s.mail.ui.scratch
+        &mut s.mail.scratch
     }
 
     fn view(s: &State, cx: &mut rune::Cx<State>) -> El {
         let k = crate::theme::with_system(s, cx.system_dark());
-        Textarea::new(&s.mail.ui.scratch)
+        Textarea::new(&s.mail.scratch)
             .label("正文")
             .on_edit(draft)
             .build(&k)
@@ -864,7 +864,7 @@ mod textarea_tests {
             });
             rt.frame(0.0);
         }
-        assert_eq!(rt.state.mail.ui.scratch.text, "一\n二");
+        assert_eq!(rt.state.mail.scratch.text, "一\n二");
     }
 
     #[test]

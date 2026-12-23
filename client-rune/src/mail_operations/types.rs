@@ -1103,13 +1103,26 @@ pub struct MailUi {
     pub foot_hover: Option<&'static str>,
 }
 
+impl MailUi {
+    pub fn has_active_preedit(&self) -> bool {
+        self.scratch.preedit().is_some()
+            || self.login.address.preedit().is_some()
+            || self.login.user.preedit().is_some()
+            || self.login.password.preedit().is_some()
+            || self.login.incoming.preedit().is_some()
+            || self.login.outgoing.preedit().is_some()
+    }
+}
+
 pub struct MailState {
     pub current: Option<String>,
     /// The mailbox whose letter or draft the card shows. Another pane's list may take
     /// `current` behind it; the card's own keys bind this one again.
     pub card: Option<String>,
-    pub ui: MailUi,
-    pub inactive_ui: HashMap<String, MailUi>,
+    /// Per-mailbox transient UI state, indexed directly by `island_id` without swapping on focus.
+    pub uis: HashMap<String, MailUi>,
+    /// Fallback UI state when no mailbox is selected (`current == None`).
+    pub unbound_ui: MailUi,
     pub boxes: HashMap<String, Mailbox>,
     pub drafts: HashMap<String, Compose>,
     pub actions: VecDeque<MailAction>,
@@ -1132,8 +1145,8 @@ impl Default for MailState {
         Self {
             current: None,
             card: None,
-            ui: MailUi::default(),
-            inactive_ui: HashMap::new(),
+            uis: HashMap::new(),
+            unbound_ui: MailUi::default(),
             boxes: HashMap::new(),
             drafts: HashMap::new(),
             actions: VecDeque::new(),
@@ -1154,22 +1167,48 @@ impl Default for MailState {
 impl std::ops::Deref for MailState {
     type Target = MailUi;
     fn deref(&self) -> &MailUi {
-        &self.ui
+        self.current_ui()
     }
 }
 impl std::ops::DerefMut for MailState {
     fn deref_mut(&mut self) -> &mut MailUi {
-        &mut self.ui
+        self.current_ui_mut()
     }
 }
 impl MailState {
+    pub fn current_ui(&self) -> &MailUi {
+        self.current
+            .as_deref()
+            .and_then(|id| self.uis.get(id))
+            .unwrap_or(&self.unbound_ui)
+    }
+    pub fn current_ui_mut(&mut self) -> &mut MailUi {
+        match self.current.as_deref() {
+            Some(id) => self.uis.entry(id.to_owned()).or_default(),
+            None => &mut self.unbound_ui,
+        }
+    }
+    pub fn ui_for(&self, id: &str) -> Option<&MailUi> {
+        self.uis
+            .get(id)
+            .or_else(|| (self.current.as_deref() == Some(id)).then_some(&self.unbound_ui))
+    }
+    pub fn ui_mut(&mut self, id: &str) -> &mut MailUi {
+        self.uis.entry(id.to_owned()).or_default()
+    }
+    pub fn all_uis(&self) -> impl Iterator<Item = &MailUi> {
+        std::iter::once(&self.unbound_ui).chain(self.uis.values())
+    }
+    pub fn all_uis_mut(&mut self) -> impl Iterator<Item = &mut MailUi> {
+        std::iter::once(&mut self.unbound_ui).chain(self.uis.values_mut())
+    }
     /// Clears each docked mailbox's notice three seconds after it appeared. Returns whether
     /// any cleared and when the next one is due.
     pub fn expire_notice(&mut self) -> (bool, Option<std::time::Duration>) {
         let now = std::time::Instant::now();
         let mut cleared = false;
         let mut next: Option<std::time::Duration> = None;
-        for ui in std::iter::once(&mut self.ui).chain(self.inactive_ui.values_mut()) {
+        for ui in self.all_uis_mut() {
             let Some(notice) = ui.notice.clone() else {
                 ui.notice_shown = None;
                 continue;
@@ -1210,32 +1249,27 @@ impl MailState {
         true
     }
     pub fn activate(&mut self, id: Option<String>) {
-        if self.current == id {
-            return;
+        if let Some(ref id) = id {
+            self.uis.entry(id.clone()).or_default();
         }
-        let next = id
-            .as_ref()
-            .and_then(|id| self.inactive_ui.remove(id))
-            .unwrap_or_default();
-        let previous = std::mem::replace(&mut self.ui, next);
-        if let Some(previous_id) = std::mem::replace(&mut self.current, id) {
-            self.inactive_ui.insert(previous_id, previous);
-        }
+        self.current = id;
     }
-    pub fn ui_for(&self, id: &str) -> Option<&MailUi> {
-        if self.current.as_deref() == Some(id) {
-            Some(&self.ui)
-        } else {
-            self.inactive_ui.get(id)
-        }
+    pub fn with_active<R>(&mut self, id: Option<String>, f: impl FnOnce(&mut Self) -> R) -> R {
+        let previous = std::mem::replace(&mut self.current, id);
+        let result = f(self);
+        self.current = previous;
+        result
+    }
+    pub fn refresh_for(&mut self, id: &str) {
+        self.with_active(Some(id.to_owned()), Self::refresh);
+    }
+    pub fn open_for(&mut self, id: &str) {
+        let owned = id.to_owned();
+        self.with_active(Some(owned.clone()), |mail| mail.open(owned));
     }
     /// Any mailbox's confirmation: the dialog sits over the whole window, so every mail HTML view hides.
     pub fn confirming(&self) -> bool {
-        self.ui.confirmation.is_some()
-            || self
-                .inactive_ui
-                .values()
-                .any(|ui| ui.confirmation.is_some())
+        self.all_uis().any(|ui| ui.confirmation.is_some())
     }
     pub fn busy_for(&self, id: &str) -> bool {
         (self.in_flight.is_some() && self.in_flight_owner.as_deref() == Some(id))
@@ -1302,7 +1336,7 @@ impl MailState {
     fn attach_files(&mut self, files: impl IntoIterator<Item = Option<OutFile>>) {
         use crate::attachments::{MAX_DRAFT_FILES, MAX_FILE_BYTES};
         // Only a draft being written, not one left behind a letter or already on its way.
-        if !self.ui.writing || self.busy || self.session.is_none() {
+        if !self.writing || self.busy || self.session.is_none() {
             return;
         }
         if !self.mailbox().is_some_and(Mailbox::supports_attachments) {
@@ -1343,13 +1377,13 @@ impl MailState {
     /// Out of the draft. One with nothing written in it is not one to come back to: kept, it
     /// would turn every letter's Reply into Resume draft.
     pub fn leave_draft(&mut self) {
-        if self.ui.writing
+        if self.writing
             && self.compose().is_some_and(Compose::untouched)
             && let Some(id) = self.current.clone()
         {
             self.drafts.remove(&id);
         }
-        self.ui.writing = false;
+        self.writing = false;
     }
     pub fn scope(&self) -> Option<Scope> {
         self.scope_for(self.current.as_deref()?)
@@ -1396,7 +1430,7 @@ impl MailState {
     }
     pub fn enqueue(&mut self, action: MailAction) {
         if self.actions.len() >= 8 {
-            self.ui.error = Some("邮箱请求过于频繁，请等待当前操作完成。".into());
+            self.error = Some("邮箱请求过于频繁，请等待当前操作完成。".into());
             return;
         }
         if matches!(action, MailAction::ReadAssistant(_)) {
@@ -1404,8 +1438,8 @@ impl MailState {
         }
         self.actions.push_back(action);
         self.busy = true;
-        self.ui.error = None;
-        self.ui.notice = None;
+        self.error = None;
+        self.notice = None;
     }
     pub fn read_approval(&mut self, mut scope: Scope, ids: Option<String>) {
         if self.session != Some(scope.session) || self.actions.len() >= 8 {
@@ -1450,7 +1484,7 @@ impl MailState {
             self.cancel_assistant();
         }
         self.activate(Some(id.clone()));
-        self.ui.row_rects.clear();
+        self.row_rects.clear();
         self.boxes.entry(id).or_default();
         self.refresh();
     }
@@ -1530,10 +1564,7 @@ impl MailState {
                 },
             );
         }
-        let previous = self.current.clone();
-        self.activate(Some(island.to_owned()));
-        self.refresh();
-        self.activate(previous);
+        self.refresh_for(island);
     }
     /// Every count change needs a list read: a local request cannot rule out a remote change.
     pub fn changed_elsewhere(&mut self, islands: &[serde_json::Value]) {
@@ -1582,10 +1613,7 @@ impl MailState {
             b.retry_in -= 1;
             return;
         }
-        let previous = self.current.clone();
-        self.activate(Some(id.to_owned()));
-        self.refresh();
-        self.activate(previous);
+        self.refresh_for(id);
     }
     pub fn refocused(&mut self) {
         for b in self.boxes.values_mut() {
@@ -1594,7 +1622,7 @@ impl MailState {
     }
     pub fn refresh(&mut self) {
         if let (Some(scope), Some(b)) = (self.scope(), self.mailbox()) {
-            let action = if self.ui.settings_page {
+            let action = if self.settings_page {
                 MailAction::ReadStatus(scope)
             } else {
                 MailAction::Refresh {
@@ -1637,7 +1665,7 @@ impl MailState {
     }
 
     fn select_folder(&mut self, folder: String) {
-        self.ui.row_rects.clear();
+        self.row_rects.clear();
         if let Some(b) = self.mailbox_mut() {
             b.folder = folder;
             b.letter = None;
@@ -1645,14 +1673,14 @@ impl MailState {
             b.selecting = false;
             b.revision = b.revision.wrapping_add(1);
         }
-        self.ui.confirmation = None;
+        self.confirmation = None;
     }
     pub fn folder(&mut self, folder: String) {
         self.select_folder(folder);
         self.load_list(0);
     }
     pub fn filter(&mut self, filter: Filter) {
-        self.ui.row_rects.clear();
+        self.row_rects.clear();
         let needs_load = if let Some(b) = self.mailbox_mut() {
             let prev_key = b.key();
             b.filter = filter;
@@ -1663,13 +1691,13 @@ impl MailState {
         } else {
             false
         };
-        self.ui.confirmation = None;
+        self.confirmation = None;
         if needs_load {
             self.load_list(0);
         }
     }
     pub fn search(&mut self, query: String) {
-        self.ui.row_rects.clear();
+        self.row_rects.clear();
         let trimmed = query.trim().to_owned();
         if let Some(b) = self.mailbox_mut() {
             b.query = trimmed.clone();
@@ -1683,7 +1711,7 @@ impl MailState {
             b.selecting = false;
             b.revision = b.revision.wrapping_add(1);
         }
-        self.ui.confirmation = None;
+        self.confirmation = None;
         if let (Some(scope), Some(b)) = (self.scope(), self.mailbox()) {
             let action = MailAction::Refresh {
                 scope,
@@ -1746,8 +1774,8 @@ impl MailState {
             })
         });
         self.sync_compose_format();
-        self.ui.writing = true;
-        self.ui.confirmation = None;
+        self.writing = true;
+        self.confirmation = None;
     }
     pub fn reply(&mut self) -> Result<(), String> {
         let b = self.mailbox().ok_or("邮箱尚未打开。")?;
@@ -1798,7 +1826,7 @@ impl MailState {
         let id = self.current.clone().unwrap();
         self.drafts.entry(id).or_insert_with(|| Compose::new(draft));
         self.sync_compose_format();
-        self.ui.writing = true;
+        self.writing = true;
         Ok(())
     }
     pub fn can_reply_all(l: &Letter) -> bool {
@@ -1874,7 +1902,7 @@ impl MailState {
         let id = self.current.clone().unwrap();
         self.drafts.entry(id).or_insert_with(|| Compose::new(draft));
         self.sync_compose_format();
-        self.ui.writing = true;
+        self.writing = true;
         Ok(())
     }
     pub fn forward(&mut self) -> Result<(), String> {
@@ -1901,7 +1929,7 @@ impl MailState {
         let id = self.current.clone().unwrap();
         self.drafts.entry(id).or_insert_with(|| Compose::new(draft));
         self.sync_compose_format();
-        self.ui.writing = true;
+        self.writing = true;
         Ok(())
     }
     pub fn submit(&mut self, save: bool) -> Result<(), String> {
@@ -1976,14 +2004,14 @@ impl MailState {
             confirmed: false,
         };
         if intent.permanent {
-            self.ui.confirmation = Some(Confirmation::Delete(intent));
+            self.confirmation = Some(Confirmation::Delete(intent));
         } else {
             self.enqueue(MailAction::Delete(intent));
         }
         Ok(())
     }
     pub fn confirm(&mut self) -> Result<(), String> {
-        let confirmation = self.ui.confirmation.take().ok_or("确认已失效。")?;
+        let confirmation = self.confirmation.take().ok_or("确认已失效。")?;
         let scope = match &confirmation {
             Confirmation::Delete(intent) => Some(&intent.scope),
             Confirmation::Logout(scope)
@@ -2005,7 +2033,7 @@ impl MailState {
             Confirmation::Logout(scope) => self.enqueue(MailAction::Logout(scope)),
             Confirmation::DeleteMailbox(scope) => {
                 // The question stays until the mailbox is gone, and says what stopped it.
-                self.ui.confirmation = Some(Confirmation::DeleteMailbox(scope.clone()));
+                self.confirmation = Some(Confirmation::DeleteMailbox(scope.clone()));
                 if !self.owner_busy() {
                     self.enqueue(MailAction::DeleteMailbox(scope));
                 }
@@ -2013,18 +2041,18 @@ impl MailState {
             Confirmation::MakeBot(scope) => self.enqueue(MailAction::MakeBot(scope)),
             Confirmation::DiscardDraft(id) => {
                 self.drafts.remove(&id);
-                self.ui.writing = false;
+                self.writing = false;
             }
         }
         Ok(())
     }
     pub fn transfer(&mut self, reference: MailRef, target: ChatTarget) {
-        if self.owner_busy() || self.ui.transfer_needs_retry {
-            self.ui.error = Some("请先核对上一封邮件的附件上传结果。".into());
+        if self.owner_busy() || self.transfer_needs_retry {
+            self.error = Some("请先核对上一封邮件的附件上传结果。".into());
             return;
         }
         if target.room == 0 {
-            self.ui.error = Some("当前聊天的附件已满。".into());
+            self.error = Some("当前聊天的附件已满。".into());
             return;
         }
         let Some(scope) = self
@@ -2041,13 +2069,13 @@ impl MailState {
                 .map(|_| genmubot_client_core::Api::request_id())
                 .collect(),
         };
-        self.ui.transfer_retry = Some(transfer.clone());
-        self.ui.transfer_needs_retry = false;
-        self.ui.transfer_reconcile_requested = false;
+        self.transfer_retry = Some(transfer.clone());
+        self.transfer_needs_retry = false;
+        self.transfer_reconcile_requested = false;
         self.enqueue(MailAction::ToChat { scope, transfer });
     }
     pub fn can_reconcile_transfer(&self, target: &ChatTarget) -> bool {
-        self.ui.transfer_retry.as_ref().is_some_and(|transfer| {
+        self.transfer_retry.as_ref().is_some_and(|transfer| {
             self.scope()
                 .is_some_and(|scope| transfer.matches(&scope, target))
         })
@@ -2056,10 +2084,7 @@ impl MailState {
     /// Reuses all ten request IDs. The server binds each to bytes and rejects a
     /// changed payload; the UI must reload the original conversation drafts first.
     pub fn retry_transfer(&mut self, target: &ChatTarget) -> Result<(), String> {
-        if self.owner_busy()
-            || !self.ui.transfer_needs_retry
-            || !self.ui.transfer_reconcile_requested
-        {
+        if self.owner_busy() || !self.transfer_needs_retry || !self.transfer_reconcile_requested {
             return Err("请先重新读取原聊天的附件草稿。".into());
         }
         if !self.can_reconcile_transfer(target) {
@@ -2070,8 +2095,8 @@ impl MailState {
             .clone()
             .ok_or("没有待确认的邮件附件。")?;
         let scope = self.scope().ok_or("请先打开原邮箱和文件夹。")?;
-        self.ui.transfer_needs_retry = false;
-        self.ui.transfer_reconcile_requested = false;
+        self.transfer_needs_retry = false;
+        self.transfer_reconcile_requested = false;
         self.enqueue(MailAction::ToChat { scope, transfer });
         Ok(())
     }
@@ -2238,11 +2263,12 @@ impl MailState {
     }
     pub fn hide(&mut self) {
         self.cancel_assistant();
-        self.ui.login.clear_secret();
-        self.ui.confirmation = None;
-        self.ui.dragging = None;
-        self.ui.drag_chip = None;
-        self.ui.row_rects.clear();
+        let ui = self.current_ui_mut();
+        ui.login.clear_secret();
+        ui.confirmation = None;
+        ui.dragging = None;
+        ui.drag_chip = None;
+        ui.row_rects.clear();
     }
 
     pub fn clear_transient(&mut self) {
@@ -2262,13 +2288,16 @@ impl MailState {
             draft.checked_sent = false;
         }
         self.hide();
-        self.ui.microsoft = None;
-        self.inactive_ui.clear();
+        let current = self.current.clone();
+        self.uis
+            .retain(|id, _| current.as_deref() == Some(id.as_str()));
+        let ui = self.current_ui_mut();
+        ui.microsoft = None;
+        ui.transfer_reconcile_requested = false;
         self.actions.clear();
         self.busy = false;
         self.in_flight = None;
         self.in_flight_owner = None;
-        self.ui.transfer_reconcile_requested = false;
     }
 }
 
