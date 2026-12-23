@@ -29,7 +29,7 @@ fn clip(text: &str, max: usize, tail: bool) -> Option<String> {
 }
 
 /// Strip internal server container/bot-workspace prefixes so step lists show
-/// clean workspace-relative paths instead of `/srv/genmubot-team/.../bots/<uuid>/...`.
+/// clean workspace-relative paths instead of `/srv/.../bots/<uuid>/...`.
 pub(crate) fn friendly_step_path(path: &str) -> &str {
     for marker in ["/bots/", "/bot-workspaces/"] {
         if let Some(pos) = path.find(marker) {
@@ -73,7 +73,7 @@ pub(crate) fn unwrap_mcp_call(name: &str, input: &Value) -> Option<(String, Valu
 }
 
 /// Rewrite broken server/container `file://` markdown links (e.g. Antigravity's
-/// `[skill.md](file:///srv/genmubot-team/.../bots/<uuid>/skills/skill.md)`)
+/// `[skill.md](file:///srv/.../bots/<uuid>/skills/skill.md)`)
 /// into readable inline code while leaving normal web links and local desktop paths intact.
 pub(super) fn strip_container_file_links(text: &str) -> String {
     if !text.contains("](file://") {
@@ -551,14 +551,14 @@ mod tests {
 
         let edit = slim_output(json!({"type":"assistant","message":{"content":[{
             "type":"tool_use","id":"agy-2","name":"write_file",
-            "input":{"Path":"/srv/genmubot-team/c-0.6.97/tenants/owner/bots/084a29f9-4c28-4c85-9638-c00e98f3f2e3/skills/guide.md"}
+            "input":{"Path":"/srv/app/tenants/owner/bots/00000000-0000-4000-8000-000000000001/skills/guide.md"}
         }]}}));
         assert_eq!(edit["message"]["content"][0]["brief"], "skills/guide.md");
     }
 
     #[test]
     fn container_file_links_are_rewritten_while_web_and_local_desktop_links_stay() {
-        let raw = "已存入 [规范.md](file:///srv/genmubot-team/c-0.6.97/tenants/owner/bots/084a29f9-4c28-4c85-9638-c00e98f3f2e3/skills/规范.md) 和 [本机](file:///Users/alice/notes.md) 以及 [官网](https://genmubot.com)。";
+        let raw = "已存入 [规范.md](file:///srv/app/tenants/owner/bots/00000000-0000-4000-8000-000000000001/skills/规范.md) 和 [本机](file:///Users/alice/notes.md) 以及 [官网](https://genmubot.com)。";
         let cleaned = strip_container_file_links(raw);
         assert_eq!(
             cleaned,
