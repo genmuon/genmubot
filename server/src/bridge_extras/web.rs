@@ -1,8 +1,12 @@
 //! SSRF-protected web fetch, HTML-to-text conversion, and web search backends.
+use super::shell::{classify_reqwest_error, read_response_capped};
 use crate::bridge_shared::truncate_utf8;
 use serde_json::{json, Value};
 use std::{
+    error::Error as StdError,
+    fmt,
     net::{IpAddr, SocketAddr},
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 
@@ -106,25 +110,84 @@ async fn resolve_target_addrs(
     crate::virtual_browser::cdp::resolve_public_addrs(host, port).await
 }
 
+#[derive(Debug)]
+struct SsrfDnsError(String);
+
+impl fmt::Display for SsrfDnsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl StdError for SsrfDnsError {}
+
+/// DNS resolver that enforces SSRF IP rules on every hostname lookup while letting
+/// the shared `reqwest::Client` keep a warm rustls + HTTP/2 + TCP connection pool.
+struct SsrfDnsResolver {
+    allow_loopback: bool,
+}
+
+impl reqwest::dns::Resolve for SsrfDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_owned();
+        let allow_loopback = self.allow_loopback;
+        Box::pin(async move {
+            let addrs = resolve_target_addrs(&host, 80, allow_loopback)
+                .await
+                .map_err(|msg| -> Box<dyn StdError + Send + Sync> {
+                    Box::new(SsrfDnsError(msg))
+                })?;
+            // Port 0 tells hyper to use the URL's explicit port or scheme default (80/443).
+            let zero_port: Vec<SocketAddr> = addrs
+                .into_iter()
+                .map(|a| SocketAddr::new(a.ip(), 0))
+                .collect();
+            let iter: reqwest::dns::Addrs = Box::new(zero_port.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
+fn build_web_client(allow_loopback: bool) -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(FETCH_CONNECT_TIMEOUT)
+        .user_agent(FETCH_USER_AGENT)
+        .no_proxy()
+        .dns_resolver(Arc::new(SsrfDnsResolver { allow_loopback }))
+        .build()
+        .map_err(|_| "Failed to initialize HTTP client".to_owned())
+}
+
+fn shared_web_client(allow_loopback: bool) -> Result<&'static reqwest::Client, String> {
+    static PUBLIC_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    static LOOPBACK_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    let slot = if allow_loopback {
+        &LOOPBACK_CLIENT
+    } else {
+        &PUBLIC_CLIENT
+    };
+    slot.get_or_init(|| build_web_client(allow_loopback))
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+fn format_web_error(err: &reqwest::Error) -> String {
+    let mut source = err.source();
+    while let Some(cause) = source {
+        if let Some(dns_err) = cause.downcast_ref::<SsrfDnsError>() {
+            return dns_err.0.clone();
+        }
+        source = cause.source();
+    }
+    format!("Web request failed: {}", classify_reqwest_error(err))
+}
+
 pub(super) struct FetchedResponse {
     final_url: String,
     status: u16,
     content_type: String,
     body: Vec<u8>,
-}
-
-fn classify_web_error(err: &reqwest::Error) -> String {
-    if err.is_timeout() {
-        "Request timed out".into()
-    } else if err.is_connect() {
-        "Connection failed".into()
-    } else if err.is_redirect() {
-        "Redirect blocked".into()
-    } else if let Some(status) = err.status() {
-        format!("HTTP {}", status.as_u16())
-    } else {
-        "Network request failed".into()
-    }
 }
 
 pub(super) fn is_binary_content_type(content_type: &str) -> bool {
@@ -212,120 +275,100 @@ pub(super) async fn fetch_http_bytes_with_timeout(
     reject_binary: bool,
     total_timeout: Duration,
 ) -> Result<FetchedResponse, String> {
+    let client = shared_web_client(allow_loopback)?;
     let deadline = tokio::time::Instant::now() + total_timeout;
-    let fut =
-        async move {
-            let mut current_url = url.trim().to_owned();
-            let mut current_method = method;
-            let mut include_body = true;
+    let fut = async move {
+        let mut current_url = url.trim().to_owned();
+        let mut current_method = method;
+        let mut include_body = true;
 
-            for hop in 0..=max_redirects {
-                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                if remaining.is_zero() {
-                    return Err("Web request failed: Request timed out".into());
-                }
-
-                let (parsed, host, port) = validate_web_url(&current_url)?;
-                let addrs = resolve_target_addrs(&host, port, allow_loopback).await?;
-                let bare_host = unbracket_host(&host);
-
-                let hop_timeout = remaining.min(FETCH_TIMEOUT);
-                let hop_connect = remaining.min(FETCH_CONNECT_TIMEOUT);
-
-                let mut builder = reqwest::Client::builder()
-                    .redirect(reqwest::redirect::Policy::none())
-                    .timeout(hop_timeout)
-                    .connect_timeout(hop_connect)
-                    .user_agent(FETCH_USER_AGENT)
-                    .no_proxy();
-                if bare_host.parse::<IpAddr>().is_err() {
-                    builder = builder.resolve_to_addrs(bare_host, &addrs);
-                }
-                let client = builder
-                    .build()
-                    .map_err(|_| "Failed to initialize HTTP client".to_owned())?;
-
-                let mut req = client.request(current_method.clone(), parsed.clone());
-                if hop == 0 {
-                    for (k, v) in headers {
-                        req = req.header(*k, *v);
-                    }
-                    if include_body {
-                        if let Some(body) = json_body {
-                            req = req.json(body);
-                        }
-                    }
-                }
-
-                let mut resp = req
-                    .send()
-                    .await
-                    .map_err(|e| format!("Web request failed: {}", classify_web_error(&e)))?;
-                let status = resp.status();
-
-                if matches!(status.as_u16(), 301..=303 | 307 | 308) {
-                    if hop == max_redirects {
-                        return Err(format!("Too many redirects (max {max_redirects})"));
-                    }
-                    let location = resp
-                        .headers()
-                        .get(reqwest::header::LOCATION)
-                        .and_then(|v| v.to_str().ok())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .ok_or("Redirect response missing Location header")?;
-                    let next_url = parsed
-                        .join(location)
-                        .map_err(|_| "Invalid redirect Location URL".to_owned())?;
-                    if matches!(status.as_u16(), 301..=303) {
-                        current_method = reqwest::Method::GET;
-                        include_body = false;
-                    }
-                    current_url = next_url.to_string();
-                    continue;
-                }
-
-                let content_type = resp
-                    .headers()
-                    .get(reqwest::header::CONTENT_TYPE)
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or_default()
-                    .to_owned();
-
-                if reject_binary && is_binary_content_type(&content_type) {
-                    let mime = content_type
-                        .split(';')
-                        .next()
-                        .unwrap_or(&content_type)
-                        .trim();
-                    return Err(format!("Unsupported binary Content-Type: {mime}"));
-                }
-
-                let mut body = Vec::new();
-                while let Some(chunk) = resp.chunk().await.map_err(|e| {
-                    format!("Failed to read response body: {}", classify_web_error(&e))
-                })? {
-                    let remaining = MAX_FETCH_BODY_BYTES.saturating_sub(body.len());
-                    if remaining == 0 {
-                        break;
-                    }
-                    let take = remaining.min(chunk.len());
-                    body.extend_from_slice(&chunk[..take]);
-                    if body.len() >= MAX_FETCH_BODY_BYTES {
-                        break;
-                    }
-                }
-
-                return Ok(FetchedResponse {
-                    final_url: parsed.to_string(),
-                    status: status.as_u16(),
-                    content_type,
-                    body,
-                });
+        for hop in 0..=max_redirects {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err("Web request failed: Request timed out".into());
             }
 
-            Err(format!("Too many redirects (max {max_redirects})"))
-        };
+            let (parsed, host, port) = validate_web_url(&current_url)?;
+            // Hyper skips DNS resolution for IP literals, so enforce IP SSRF checks up front.
+            if unbracket_host(&host).parse::<IpAddr>().is_ok() {
+                resolve_target_addrs(&host, port, allow_loopback).await?;
+            }
+
+            let hop_timeout = remaining.min(FETCH_TIMEOUT);
+            let mut req = client
+                .request(current_method.clone(), parsed.clone())
+                .timeout(hop_timeout);
+            if hop == 0 {
+                for (k, v) in headers {
+                    req = req.header(*k, *v);
+                }
+                if include_body {
+                    if let Some(body) = json_body {
+                        req = req.json(body);
+                    }
+                }
+            }
+
+            let resp = req.send().await.map_err(|e| format_web_error(&e))?;
+            let status = resp.status();
+
+            if matches!(status.as_u16(), 301..=303 | 307 | 308) {
+                if hop == max_redirects {
+                    return Err(format!("Too many redirects (max {max_redirects})"));
+                }
+                let location = resp
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("Redirect response missing Location header")?;
+                let next_url = parsed
+                    .join(location)
+                    .map_err(|_| "Invalid redirect Location URL".to_owned())?;
+                if matches!(status.as_u16(), 301..=303) {
+                    current_method = reqwest::Method::GET;
+                    include_body = false;
+                }
+                current_url = next_url.to_string();
+                continue;
+            }
+
+            let content_type = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_owned();
+
+            if reject_binary && is_binary_content_type(&content_type) {
+                let mime = content_type
+                    .split(';')
+                    .next()
+                    .unwrap_or(&content_type)
+                    .trim();
+                return Err(format!("Unsupported binary Content-Type: {mime}"));
+            }
+
+            let body = read_response_capped(resp, MAX_FETCH_BODY_BYTES)
+                .await
+                .map_err(|e| {
+                    format!(
+                        "Failed to read response body: {}",
+                        classify_reqwest_error(&e)
+                    )
+                })?;
+
+            return Ok(FetchedResponse {
+                final_url: parsed.to_string(),
+                status: status.as_u16(),
+                content_type,
+                body,
+            });
+        }
+
+        Err(format!("Too many redirects (max {max_redirects})"))
+    };
 
     tokio::time::timeout(total_timeout, fut)
         .await
@@ -333,30 +376,21 @@ pub(super) async fn fetch_http_bytes_with_timeout(
 }
 
 pub(super) fn decode_html_entity(entity: &str) -> Option<char> {
-    match entity {
-        "amp" => Some('&'),
-        "lt" => Some('<'),
-        "gt" => Some('>'),
-        "quot" => Some('"'),
-        "apos" => Some('\''),
-        "nbsp" => Some(' '),
-        "ndash" => Some('\u{2013}'),
-        "mdash" => Some('\u{2014}'),
-        "hellip" => Some('\u{2026}'),
-        "copy" => Some('\u{00A9}'),
-        "reg" => Some('\u{00AE}'),
-        "trade" => Some('\u{2122}'),
-        _ => {
-            let rest = entity.strip_prefix('#')?;
-            let code = if let Some(hex) = rest.strip_prefix('x').or_else(|| rest.strip_prefix('X'))
-            {
-                u32::from_str_radix(hex, 16).ok()?
-            } else {
-                rest.parse::<u32>().ok()?
-            };
-            char::from_u32(code).filter(|&c| c != '\0')
-        }
+    if entity.is_empty() || entity.len() > 32 || entity.contains(['&', ';']) {
+        return None;
     }
+    let token = format!("&{entity};");
+    let mut decoded = String::new();
+    mail_parser::decoders::html::add_html_token(&mut decoded, token.as_bytes(), false);
+    if decoded == token {
+        return None;
+    }
+    let mut chars = decoded.chars();
+    let ch = chars.next().filter(|&c| c != '\0')?;
+    if chars.next().is_some() {
+        return None;
+    }
+    Some(if ch == '\u{00A0}' { ' ' } else { ch })
 }
 
 pub(super) fn decode_entities(raw: &str, decode: fn(&str) -> Option<char>) -> String {
@@ -375,22 +409,6 @@ pub(super) fn decode_entities(raw: &str, decode: fn(&str) -> Option<char>) -> St
         out.push_str(piece);
     }
     out
-}
-
-fn match_skip_tag(bytes: &[u8], start: usize) -> Option<&'static [u8]> {
-    const SKIP_TAGS: [&[u8]; 4] = [b"script", b"style", b"noscript", b"svg"];
-    for tag in SKIP_TAGS {
-        let end = start + tag.len();
-        if end <= bytes.len()
-            && bytes[start..end].eq_ignore_ascii_case(tag)
-            && (end == bytes.len()
-                || bytes[end].is_ascii_whitespace()
-                || matches!(bytes[end], b'>' | b'/'))
-        {
-            return Some(tag);
-        }
-    }
-    None
 }
 
 fn find_closing_tag_end(bytes: &[u8], from: usize, tag: &[u8]) -> usize {
@@ -416,152 +434,107 @@ fn find_closing_tag_end(bytes: &[u8], from: usize, tag: &[u8]) -> usize {
     bytes.len()
 }
 
-fn is_block_tag(name: &str) -> bool {
-    matches!(
-        name,
-        "p" | "br"
-            | "div"
-            | "li"
-            | "h1"
-            | "h2"
-            | "h3"
-            | "h4"
-            | "h5"
-            | "h6"
-            | "tr"
-            | "hr"
-            | "pre"
-            | "blockquote"
-            | "section"
-            | "article"
-            | "header"
-            | "footer"
-            | "main"
-            | "nav"
-            | "aside"
-            | "ul"
-            | "ol"
-            | "table"
-            | "dt"
-            | "dd"
-    )
+fn strip_non_text_and_mark_blocks(html: &str) -> String {
+    const SKIP_TAGS: [&[u8]; 4] = [b"script", b"style", b"noscript", b"svg"];
+    let bytes = html.as_bytes();
+    let mut out = String::with_capacity(html.len().min(64 * 1024));
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            let next = bytes[i + 1..]
+                .iter()
+                .position(|&b| b == b'<')
+                .map_or(bytes.len(), |p| i + 1 + p);
+            out.push_str(&html[i..next]);
+            i = next;
+            continue;
+        }
+        if bytes[i..].starts_with(b"<!--") {
+            i = bytes[i + 4..]
+                .windows(3)
+                .position(|w| w == b"-->")
+                .map_or(bytes.len(), |rel| i + 4 + rel + 3);
+            continue;
+        }
+        if let Some(&skip_tag) = SKIP_TAGS.iter().find(|&&tag| {
+            let end = i + 1 + tag.len();
+            end <= bytes.len()
+                && bytes[i + 1..end].eq_ignore_ascii_case(tag)
+                && (end == bytes.len()
+                    || bytes[end].is_ascii_whitespace()
+                    || matches!(bytes[end], b'>' | b'/'))
+        }) {
+            let Some(gt_pos) = bytes[i + 1..]
+                .iter()
+                .position(|&b| b == b'>')
+                .map(|r| i + 1 + r)
+            else {
+                break;
+            };
+            i = if gt_pos > i + 1 && bytes[gt_pos - 1] == b'/' {
+                gt_pos + 1
+            } else {
+                find_closing_tag_end(bytes, gt_pos + 1, skip_tag)
+            };
+            continue;
+        }
+        if i + 1 < bytes.len()
+            && (bytes[i + 1].is_ascii_alphabetic() || matches!(bytes[i + 1], b'/' | b'!' | b'?'))
+        {
+            let Some(gt_pos) = bytes[i + 1..]
+                .iter()
+                .position(|&b| b == b'>')
+                .map(|r| i + 1 + r)
+            else {
+                break;
+            };
+            let name_start = i + 1 + usize::from(bytes[i + 1] == b'/');
+            let name_end = bytes[name_start..gt_pos]
+                .iter()
+                .position(|&b| !(b.is_ascii_alphanumeric() || b == b'-'))
+                .map_or(gt_pos, |rel| name_start + rel);
+            match html[name_start..name_end].to_ascii_lowercase().as_str() {
+                "p" | "br" | "div" | "li" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "tr"
+                | "hr" | "pre" | "blockquote" | "section" | "article" | "header" | "footer"
+                | "main" | "nav" | "aside" | "ul" | "ol" | "table" | "dt" | "dd" => {
+                    out.push_str("<br>");
+                }
+                "td" | "th" => out.push(' '),
+                _ => {}
+            }
+            i = gt_pos + 1;
+            continue;
+        }
+        out.push_str("&lt;");
+        i += 1;
+    }
+    out
 }
 
 /// Converts HTML to readable plain text by stripping scripts, styles, noscript, svg, comments,
-/// and markup tags, decoding common HTML entities, and collapsing excess blank lines.
+/// and markup tags, decoding HTML entities via `mail_parser`, and collapsing excess blank lines.
 /// Safe on malformed/unclosed tags and arbitrary UTF-8 input.
 pub fn html_to_text(html: &str) -> String {
-    let bytes = html.as_bytes();
-    let mut raw = String::with_capacity(html.len().min(64 * 1024));
-    let mut i = 0;
-
-    while i < bytes.len() {
-        if bytes[i] == b'<' {
-            // HTML comments: <!-- ... -->
-            if bytes[i..].starts_with(b"<!--") {
-                let search_from = i + 4;
-                if let Some(rel) = bytes[search_from..].windows(3).position(|w| w == b"-->") {
-                    i = search_from + rel + 3;
-                } else {
-                    i = bytes.len();
-                }
-                continue;
-            }
-            // Skip-body tags: <script>, <style>, <noscript>, <svg>
-            if let Some(skip_tag) = match_skip_tag(bytes, i + 1) {
-                let Some(rel_gt) = bytes[i + 1..].iter().position(|&b| b == b'>') else {
-                    break;
-                };
-                let gt_pos = i + 1 + rel_gt;
-                let self_closing = gt_pos > i + 1 && bytes[gt_pos - 1] == b'/';
-                i = if self_closing {
-                    gt_pos + 1
-                } else {
-                    find_closing_tag_end(bytes, gt_pos + 1, skip_tag)
-                };
-                continue;
-            }
-            // Regular HTML tags / declarations / closing tags
-            if i + 1 < bytes.len()
-                && (bytes[i + 1].is_ascii_alphabetic()
-                    || matches!(bytes[i + 1], b'/' | b'!' | b'?'))
-            {
-                let Some(rel_gt) = bytes[i + 1..].iter().position(|&b| b == b'>') else {
-                    break;
-                };
-                let gt_pos = i + 1 + rel_gt;
-                let mut name_start = i + 1;
-                if name_start < gt_pos && bytes[name_start] == b'/' {
-                    name_start += 1;
-                }
-                let mut name_end = name_start;
-                while name_end < gt_pos
-                    && (bytes[name_end].is_ascii_alphanumeric() || bytes[name_end] == b'-')
-                {
-                    name_end += 1;
-                }
-                let tag_name = html[name_start..name_end].to_ascii_lowercase();
-                if is_block_tag(&tag_name) {
-                    raw.push('\n');
-                } else if matches!(tag_name.as_str(), "td" | "th") {
-                    raw.push(' ');
-                }
-                i = gt_pos + 1;
-                continue;
-            }
-            raw.push('<');
-            i += 1;
-        } else if bytes[i] == b'&' {
-            let max_end = (i + 16).min(bytes.len());
-            if let Some(rel_semi) = bytes[i + 1..max_end].iter().position(|&b| b == b';') {
-                let entity = &html[i + 1..i + 1 + rel_semi];
-                if let Some(ch) = decode_html_entity(entity) {
-                    raw.push(ch);
-                    i += rel_semi + 2;
-                    continue;
-                }
-            }
-            raw.push('&');
-            i += 1;
-        } else {
-            let next = bytes[i + 1..]
-                .iter()
-                .position(|&b| b == b'<' || b == b'&')
-                .map(|p| i + 1 + p)
-                .unwrap_or(bytes.len());
-            raw.push_str(&html[i..next]);
-            i = next;
-        }
-    }
-
+    let raw = mail_parser::decoders::html::html_to_text(&strip_non_text_and_mark_blocks(html));
     let mut lines: Vec<String> = Vec::new();
     let mut prev_blank = true;
     for line in raw.split('\n') {
-        let mut cleaned = String::new();
-        let mut in_space = false;
-        for ch in line.chars() {
-            if ch.is_whitespace() {
-                if !cleaned.is_empty() && !in_space {
-                    cleaned.push(' ');
-                    in_space = true;
-                }
-            } else {
-                cleaned.push(ch);
-                in_space = false;
-            }
-        }
-        let trimmed = cleaned.trim();
-        if trimmed.is_empty() {
+        let cleaned = line
+            .replace('\0', "")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if cleaned.is_empty() {
             if !prev_blank {
                 lines.push(String::new());
                 prev_blank = true;
             }
         } else {
-            lines.push(trimmed.to_owned());
+            lines.push(cleaned);
             prev_blank = false;
         }
     }
-    while lines.last().is_some_and(|l| l.is_empty()) {
+    while lines.last().is_some_and(String::is_empty) {
         lines.pop();
     }
     lines.join("\n")
@@ -619,50 +592,6 @@ pub async fn tool_fetch_url(input: &Value) -> Result<String, String> {
         .map(|n| (n as usize).clamp(1, MAX_FETCH_MAX_CHARS))
         .unwrap_or(DEFAULT_FETCH_MAX_CHARS);
     fetch_url_inner(url, max_chars, false).await
-}
-
-fn percent_encode(input: &str) -> String {
-    let mut out = String::with_capacity(input.len() * 2);
-    for &b in input.as_bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else {
-            use std::fmt::Write as _;
-            let _ = write!(&mut out, "%{b:02X}");
-        }
-    }
-    out
-}
-
-fn percent_decode(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
-                out.push((hi << 4) | lo);
-                i += 3;
-                continue;
-            }
-        }
-        if bytes[i] == b'+' {
-            out.push(b' ');
-        } else {
-            out.push(bytes[i]);
-        }
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-pub(super) fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
 }
 
 fn find_html_attr(tag_attrs: &str, mut match_name: impl FnMut(&str) -> bool) -> Option<String> {
@@ -740,16 +669,14 @@ fn tag_has_class(tag_attrs: &str, target: &str) -> bool {
 
 fn unwrap_duckduckgo_url(raw_href: &str) -> String {
     let trimmed = raw_href.trim();
-    if let Some(q_pos) = trimmed.find('?') {
-        let before_q = &trimmed[..q_pos];
-        if before_q.ends_with("/l/") || before_q.ends_with("/l") {
-            let query = &trimmed[q_pos + 1..];
-            for pair in query.split('&') {
-                if let Some(encoded) = pair.strip_prefix("uddg=") {
-                    let decoded = percent_decode(encoded);
-                    if decoded.starts_with("http://") || decoded.starts_with("https://") {
-                        return decoded;
-                    }
+    if let Some(url) = reqwest::Url::parse("https://duckduckgo.com")
+        .ok()
+        .and_then(|base| base.join(trimmed).ok())
+    {
+        if url.path().ends_with("/l/") || url.path().ends_with("/l") {
+            if let Some((_, target)) = url.query_pairs().find(|(k, _)| k == "uddg") {
+                if target.starts_with("http://") || target.starts_with("https://") {
+                    return target.into_owned();
                 }
             }
         }
@@ -955,13 +882,12 @@ pub(super) async fn web_search_with_backend(
                 .unwrap_or_default()
         }
         SearchBackend::Brave { api_key, endpoint } => {
-            let sep = if endpoint.contains('?') { '&' } else { '?' };
-            let url = format!(
-                "{endpoint}{sep}q={}&count={max_results}",
-                percent_encode(query)
-            );
+            let mut url = reqwest::Url::parse(&endpoint).map_err(|_| "Invalid URL".to_owned())?;
+            url.query_pairs_mut()
+                .append_pair("q", query)
+                .append_pair("count", &max_results.to_string());
             let resp = fetch_http_bytes(
-                &url,
+                url.as_str(),
                 reqwest::Method::GET,
                 &[
                     ("X-Subscription-Token", api_key.as_str()),
@@ -1002,10 +928,10 @@ pub(super) async fn web_search_with_backend(
                 .unwrap_or_default()
         }
         SearchBackend::DuckDuckGo { base_url } => {
-            let sep = if base_url.contains('?') { '&' } else { '?' };
-            let url = format!("{base_url}{sep}q={}", percent_encode(query));
+            let mut url = reqwest::Url::parse(&base_url).map_err(|_| "Invalid URL".to_owned())?;
+            url.query_pairs_mut().append_pair("q", query);
             let resp = fetch_http_bytes(
-                &url,
+                url.as_str(),
                 reqwest::Method::GET,
                 &[],
                 None,
