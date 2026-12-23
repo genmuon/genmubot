@@ -2,11 +2,19 @@
 use super::office::{
     finalize_extracted, BoundedOutput, ExtractedDocument, EXTRACTION_HEADROOM_BYTES,
 };
-use super::web::hex_val;
 use std::{
     collections::{HashMap, HashSet},
     io::Read,
 };
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
 
 pub(super) const MAX_PDF_STREAMS: usize = 2048;
 const MAX_PDF_STREAM_UNCOMPRESSED: usize = 4 * 1024 * 1024;

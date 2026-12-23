@@ -19,6 +19,8 @@ const ALLOWED: &[(&str, &str, &str)] = &[
     ("cat.rs", "static EXTRA_WORDS", "The build's own dictionaries, registered once at startup by the binary that links it; the same words for everyone."),
     ("cat.rs", "static MANUAL", "The cat's manual, unpacked once; the same text for everyone."),
     ("cat.rs", "static OPENED", "Those dictionaries parsed once; the same words for everyone."),
+    ("bridge_extras/web.rs", "static LOOPBACK_CLIENT", "The same client for tests that call a loopback server; the tools never ask for it."),
+    ("bridge_extras/web.rs", "static PUBLIC_CLIENT", "An HTTP client with no cookies and no kept connections; keys travel with each request."),
     ("channels.rs", "static HTTP", "An HTTP client holds no one's state."),
     ("channels/telegram.rs", "static HTTP", "An HTTP client holds no one's state."),
     ("checkpoints.rs", "static LIVE", "Keyed by task UUID, read only for a task already found in the asker's own database."),

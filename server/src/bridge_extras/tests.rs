@@ -630,6 +630,59 @@ async fn fetch_url_rejects_binary_content_types_and_enforces_total_redirect_time
     handle.abort();
 }
 
+#[tokio::test]
+async fn fetch_url_blocks_redirect_to_private_metadata_ip() {
+    let app = Router::new().route(
+        "/evil-redir",
+        get(|| async {
+            (
+                StatusCode::FOUND,
+                [(header::LOCATION, "http://169.254.169.254/latest/meta-data/")],
+                "redir",
+            )
+        }),
+    );
+    let (base, handle) = spawn_test_server(app).await;
+    let err = fetch_url_inner(&format!("{base}/evil-redir"), 4000, true)
+        .await
+        .expect_err("redirect to link-local metadata IP must be blocked even in loopback mode");
+    assert!(
+        err.to_ascii_lowercase().contains("private") || err.to_ascii_lowercase().contains("local"),
+        "unexpected SSRF redirect error: {err}"
+    );
+    handle.abort();
+}
+
+#[test]
+fn html_to_text_keeps_the_lines_of_code_blocks() {
+    let text = html_to_text("<p>Run</p><pre>def f():\n  return 1\nf()</pre>");
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    assert_eq!(lines, ["Run", "def f():", "return 1", "f()"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_refused_folder_is_not_reported_as_a_missing_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join("real")).unwrap();
+    std::fs::write(root.join("real/a.txt"), "a").unwrap();
+    std::os::unix::fs::symlink(root.join("real"), root.join("link")).unwrap();
+    let kind = |path: &str| {
+        fs::open_file_no_follow_read(&root.join(path))
+            .unwrap_err()
+            .kind()
+    };
+    assert_eq!(kind("gone/a.txt"), std::io::ErrorKind::NotFound);
+    assert_ne!(kind("link/a.txt"), std::io::ErrorKind::NotFound);
+    assert_ne!(kind("real/a.txt/b"), std::io::ErrorKind::NotFound);
+    assert!(fs::open_file_no_follow_read(&root.join("real/a.txt")).is_ok());
+}
+
 proptest! {
     #[test]
     fn compact_tool_output_never_panics_and_preserves_head_tail_and_bounds(
