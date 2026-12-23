@@ -601,8 +601,7 @@ fn slot(s: &State, k: &Kit, widget: Option<&str>) -> El {
                     } else {
                         super::island_dock::clip_content(s, id, rect)
                     };
-                    needs_poll =
-                        crate::desktop::content::place_mail(id, rect, dark, font_size, covered);
+                    needs_poll = crate::desktop::content::place(rect, dark, font_size, covered);
                 }
             } else {
                 let pending = crate::desktop::content::place(
