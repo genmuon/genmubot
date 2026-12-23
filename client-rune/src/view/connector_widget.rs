@@ -162,7 +162,8 @@ pub(crate) struct WidgetState {
     pull_drafts: Vec<pull::Draft>,
     calendar_drafts: Vec<calendar::Card>,
     notion_drafts: Vec<notion::Card>,
-    notion_grants: [Option<String>; 2],
+    /// None until the first reply. Older connections have no grant ID.
+    notion_grants: [Option<Option<String>>; 2],
     /// Cards folded shut, by widget and card (`fold` in [`folding`]).
     folded: HashSet<String>,
     /// Per-app (`[github, calendar, notion]`) and per-scope (`[personal, team]`) poll tracking.
@@ -722,11 +723,8 @@ pub(crate) fn answer(s: &mut State, path: String, reply: Result<Value, String>) 
         }
         return;
     }
-    if is_ok
-        && base.starts_with(NOTION)
-        && let Some(grant) = value.get("grant_id")
-    {
-        notion::observe(s, slot, grant.as_str());
+    if is_ok && base.starts_with(NOTION) {
+        notion::observe(s, slot, value["grant_id"].as_str());
     }
     if value["missing"] == true {
         return pull::missing(s, &cache_path);
@@ -3118,7 +3116,7 @@ fn notion(s: &State, k: &Kit, id: &str, kind: &'static str) -> (Option<El>, El) 
             &icons::PLUS,
             28.0,
             k,
-            !s.ready,
+            !s.ready || state.notion_grants[slot].is_none(),
             move |s: &mut State| notion::create(s, kind),
         ));
     let page = col().gap(10.0).children(stale_banner(s, k, kind));

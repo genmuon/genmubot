@@ -105,9 +105,10 @@ fn put_away(s: &mut State) {
 }
 
 pub(super) fn grant<'a>(s: &'a State, kind: &str) -> Option<&'a str> {
-    s.connector_widgets.notion_grants[slot(kind)]
-        .as_deref()
-        .or_else(|| connector(s, kind)?["grant_id"].as_str())
+    match &s.connector_widgets.notion_grants[slot(kind)] {
+        Some(grant) => grant.as_deref(),
+        None => connector(s, kind)?["grant_id"].as_str(),
+    }
 }
 
 /// Another administrator can reconnect the team widget without opening our settings.
@@ -116,7 +117,7 @@ pub(super) fn observe(s: &mut State, index: usize, next: Option<&str>) {
     if grant(s, kind) != next {
         forget_drafts(s, kind);
     }
-    s.connector_widgets.notion_grants[index] = next.map(str::to_owned);
+    s.connector_widgets.notion_grants[index] = Some(next.map(str::to_owned));
 }
 
 /// The card put away with words for this page, or for a new one.
