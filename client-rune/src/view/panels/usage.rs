@@ -1872,7 +1872,7 @@ fn table_row(
         } else {
             32.0
         })
-        .gap(4.0);
+        .gap(6.0);
     if !header {
         line = line.hover(crate::theme::hover_fill(k));
     }
@@ -1896,6 +1896,7 @@ fn table_row(
             .color(ink)
             .shrink();
         if i > 0 {
+            line = line.child(crate::theme::column_rule(k, 0.0));
             // Only the live status is prose. Preserve every digit in numeric columns.
             let words = if !header && cells.len() == 4 && i == 1 {
                 words.max_lines(1).help(value.clone())
