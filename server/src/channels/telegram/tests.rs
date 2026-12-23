@@ -447,6 +447,16 @@ fn a_reply_keeps_its_lines_without_its_marks() {
         "详见 文档 (https://genmubot.com/docs) 与 https://example.com\n  fn main() {\n-     old_call();\n+     new_call();\n  }\n结束"
     );
 }
+#[test]
+fn an_indented_code_block_goes_out_without_its_fence_or_language() {
+    for indent in ["", "   ", "    ", "      "] {
+        let text = format!("- Run:\n{indent}```sh\n{indent}ls **\n{indent}```\n**done**");
+        assert_eq!(readable(&text), format!("Run:\n{indent}ls **\ndone"));
+    }
+    // A fence further in than a block at the margin is part of its code.
+    let nested = "```md\n    ```sh\n    ls\n    ```\n```\n**done**";
+    assert_eq!(readable(nested), "    ```sh\n    ls\n    ```\ndone");
+}
 #[tokio::test]
 async fn a_lost_connection_retries_but_a_refusal_moves_on() {
     let a = fixture("/tmp");

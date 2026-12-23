@@ -22,6 +22,37 @@ CREATE INDEX IF NOT EXISTS delegations_parent ON delegations(parent_task);")?;
     relay::init(c)
 }
 
+/// Reports the jobs held for work that ended without a report of its own: stopped by the owner,
+/// interrupted by a restart, refused for want of tokens, or an approval that ran out. The caller
+/// holds no database. Every queue drain and the scheduler's sweep call this.
+pub fn release(a: &App) {
+    if !a.accepting_work() {
+        return;
+    }
+    let (mut askers, mut relayed) = (Vec::new(), Vec::new());
+    let saved = (|| -> rusqlite::Result<()> {
+        let c = a.db();
+        let tx = c.unchecked_transaction()?;
+        while let Some((task, status)) = delegation::take_held(&tx)? {
+            relayed.extend(relay::finished(&tx, &task, &status)?);
+            let (provider, _, _) = crate::task_context::get(&tx, &task)?;
+            askers.extend(back(a, &tx, &task, &status, &provider)?);
+        }
+        tx.commit()
+    })();
+    if let Err(e) = saved {
+        eprintln!("could not report a finished job: {e}");
+        return;
+    }
+    for report in relayed {
+        relay::send_back(a, report);
+    }
+    for bot in askers {
+        a.sync.bump_chat(&bot);
+        bot_workbench::drain(a, &bot);
+    }
+}
+
 pub fn routes() -> Router<App> {
     Router::new().route("/api/bots/overview", get(overview))
 }

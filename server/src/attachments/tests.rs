@@ -626,7 +626,8 @@ impl crate::hooks::PolicyHooks for SharedTeamTestHooks {
                 else {
                     return false;
                 };
-                thread == "main" || thread == format!("u-{user}")
+                // Unnamed, it is the conversation the team shares.
+                matches!(thread, "" | "main") || thread == format!("u-{user}")
             }
             _ => false,
         }
@@ -681,8 +682,8 @@ async fn shared_workbench_isolates_member_attachments_mail_summaries_and_draft_u
     let bob = member_headers("bob", false);
     let admin = member_headers("boss", true);
 
-    // 1. Member B cannot upload drafts or attach workspace files into "" or Alice's u-alice thread.
-    for forbidden_thread in ["", "u-alice"] {
+    // 1. Member B cannot upload drafts or attach workspace files into Alice's u-alice thread.
+    for forbidden_thread in ["u-alice"] {
         let up = upload_route(
             State(a.clone()),
             Path("b".into()),
@@ -842,6 +843,73 @@ async fn shared_workbench_isolates_member_attachments_mail_summaries_and_draft_u
     .unwrap()
     .0;
     assert_eq!(bob_ws["filename"], "workspace-note.md");
+}
+
+/// The team's shared conversation and a room's are named by no thread, or by an empty one.
+#[tokio::test]
+async fn a_member_attaches_files_where_the_thread_is_unnamed() {
+    let (mut a, d) = fixture();
+    a.hooks = Arc::new(SharedTeamTestHooks);
+    let project = d.path().canonicalize().unwrap();
+    std::fs::write(project.join("note.md"), "shared").unwrap();
+    {
+        let c = a.db.lock().unwrap();
+        c.execute(
+            "UPDATE bots SET project=?1 WHERE id='b'",
+            [project.to_str().unwrap()],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO bots(id,name,provider,project) VALUES('room','Room',?1,'')",
+            [rooms::PROVIDER],
+        )
+        .unwrap();
+    }
+    let bob = member_headers("bob", false);
+    let upload_to = |bot: &str, thread: &str| {
+        upload_route(
+            State(a.clone()),
+            Path(bot.into()),
+            bob.clone(),
+            Query(Upload {
+                filename: "a.txt".into(),
+                request_id: None,
+                thread: thread.into(),
+            }),
+            axum::body::Bytes::from_static(b"text"),
+        )
+    };
+    for bot in ["b", "room"] {
+        let saved = upload_to(bot, "").await.unwrap().0;
+        let drafts = list_route(
+            State(a.clone()),
+            Path(bot.into()),
+            bob.clone(),
+            Query(ListQuery {
+                status: Some("draft".into()),
+                thread: String::new(),
+            }),
+            None,
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(drafts["attachments"][0]["id"], saved["id"], "{bot}");
+    }
+    let _ = draft_from_workspace(
+        State(a.clone()),
+        Path("b".into()),
+        bob.clone(),
+        Query(workspace_files::WorkspaceAttachment {
+            path: "note.md".into(),
+            thread: String::new(),
+        }),
+    )
+    .await
+    .unwrap();
+    // Another member's own conversation stays closed.
+    let refused = upload_to("b", "u-alice").await.unwrap_err();
+    assert_eq!(refused.0, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]

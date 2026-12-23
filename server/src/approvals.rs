@@ -1949,6 +1949,7 @@ pub fn sweep_app(a: &App) -> rusqlite::Result<()> {
         a.sync.bump_chat(&bot);
         bot_workbench::drain(a, &bot);
     }
+    fleet::release(a);
     Ok(())
 }
 

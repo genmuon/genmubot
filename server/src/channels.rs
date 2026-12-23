@@ -1005,6 +1005,27 @@ fn card_waiting(c: &Connection, action: &str) -> rusqlite::Result<bool> {
         |r| r.get(0),
     )
 }
+/// [`pending`] runs every 1.5 s for the few events since the last look. It starts from those, or
+/// SQLite would look up the root of every turn the Bot ever took.
+fn pending_sql() -> String {
+    let root_sql = root_task_sql("t.id");
+    format!(
+        "SELECT e.id,e.task_id,e.kind,e.data,x.provider,
+         (rm.origin IN ('routine','quiet') OR ((rm.request_id LIKE ?4 OR rm.request_id LIKE ?5) AND NOT EXISTS(SELECT 1 FROM room_runs rr WHERE rr.task_id=t.id OR rr.task_id=rm.task_id))),
+         ((rm.request_id LIKE ?4 OR rm.request_id LIKE ?5) AND NOT EXISTS(SELECT 1 FROM room_runs rr WHERE rr.task_id=t.id OR rr.task_id=rm.task_id)),
+         rm.request_id
+         FROM events e NOT INDEXED
+         CROSS JOIN tasks t ON t.id=e.task_id
+         JOIN bot_messages rm ON rm.task_id={root_sql}
+         JOIN task_context x ON x.task_id=t.id
+         WHERE t.bot_id=?1 AND e.id>?2 AND e.id<=?3
+         AND e.kind IN ('completed','failed','bot_file','connector_action')
+         AND (rm.origin IN ('routine','quiet')
+              OR ((rm.request_id LIKE ?4 OR rm.request_id LIKE ?5) AND NOT EXISTS(SELECT 1 FROM room_runs rr WHERE rr.task_id=t.id OR rr.task_id=rm.task_id))
+              OR (?6 AND e.kind='connector_action'))
+         ORDER BY e.id"
+    )
+}
 /// What belongs in the chat called `from`: answers to its own messages, channel-approved
 /// continuation runs (`action:ch:{from}:{action_id}`), same-bot continuation chains (`bot_ask` /
 /// `background_start` / `team_relays` reports and app-decided approvals), and what routines found.
@@ -1022,24 +1043,7 @@ pub fn pending(
     let lang = crate::settings::language(c).map_or("zh", |(code, _)| code);
     let direct_prefix = format!("{from}:%");
     let approved_prefix = format!("{}%", approvals::channel_approval_prefix(from));
-    let root_sql = root_task_sql("t.id");
-    let sql = format!(
-        "SELECT e.id,e.task_id,e.kind,e.data,x.provider,
-         (rm.origin IN ('routine','quiet') OR ((rm.request_id LIKE ?4 OR rm.request_id LIKE ?5) AND NOT EXISTS(SELECT 1 FROM room_runs rr WHERE rr.task_id=t.id OR rr.task_id=rm.task_id))),
-         ((rm.request_id LIKE ?4 OR rm.request_id LIKE ?5) AND NOT EXISTS(SELECT 1 FROM room_runs rr WHERE rr.task_id=t.id OR rr.task_id=rm.task_id)),
-         rm.request_id
-         FROM events e
-         JOIN tasks t ON t.id=e.task_id
-         JOIN bot_messages rm ON rm.task_id={root_sql}
-         JOIN task_context x ON x.task_id=t.id
-         WHERE t.bot_id=?1 AND e.id>?2 AND e.id<=?3
-         AND e.kind IN ('completed','failed','bot_file','connector_action')
-         AND (rm.origin IN ('routine','quiet')
-              OR ((rm.request_id LIKE ?4 OR rm.request_id LIKE ?5) AND NOT EXISTS(SELECT 1 FROM room_runs rr WHERE rr.task_id=t.id OR rr.task_id=rm.task_id))
-              OR (?6 AND e.kind='connector_action'))
-         ORDER BY e.id"
-    );
-    let mut q = c.prepare(&sql)?;
+    let mut q = c.prepare(&pending_sql())?;
     let rows = q
         .query_map(
             params![bot, after, top, direct_prefix, approved_prefix, cards],

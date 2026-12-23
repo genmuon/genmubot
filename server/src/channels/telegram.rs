@@ -388,16 +388,19 @@ pub(super) fn readable(text: &str) -> String {
     let mut out = Vec::new();
     let mut fence = None;
     for raw_line in text.lines() {
-        if let Some(opened) = fence {
-            if fence_closes(raw_line, opened) {
+        let indent = raw_line.len() - raw_line.trim_start_matches(' ').len();
+        if let Some((opened, outer)) = fence {
+            if fence_closes(&raw_line[indent.min(outer)..], opened) {
                 fence = None;
             } else {
                 out.push(raw_line.to_owned());
             }
             continue;
         }
-        if let Some(opened) = fence_opens(raw_line) {
-            fence = Some(opened);
+        // In a list a block stands as far in as its item's text, and closes there too.
+        let outer = if indent > 3 { indent } else { 0 };
+        if let Some(opened) = fence_opens(&raw_line[outer..]) {
+            fence = Some((opened, outer));
             continue;
         }
         let trimmed = raw_line.trim();

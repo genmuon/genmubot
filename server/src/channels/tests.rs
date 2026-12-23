@@ -2965,6 +2965,30 @@ fn slack_mrkdwn_converts_links_and_bold_outside_code() {
     );
 }
 
+#[test]
+fn slack_parts_of_a_long_reply_know_whether_they_begin_in_code() {
+    let code = "call(**kwargs) # [x](https://y.test)\n";
+    let text = format!(
+        "**Before**\n```py\n{}```\n{}**After** [z](https://z.test)",
+        code.repeat(12),
+        "prose\n".repeat(20)
+    );
+    // Whole or cut anywhere, even inside the fence's own line, the code stays as written.
+    for limit in [13, 100, 101, 137, 8000] {
+        let sent = slack::mrkdwn_parts(&text, limit).concat();
+        assert_eq!(
+            sent.matches("(**kwargs) # [x](https://y.test)").count(),
+            12,
+            "{limit}"
+        );
+    }
+    let parts = slack::mrkdwn_parts(&text, 100);
+    assert!(parts.len() > 3);
+    assert!(parts[0].starts_with("*Before*\n```py\n"));
+    let whole = slack::mrkdwn_parts(&text, 8000).concat();
+    assert!(whole.ends_with("*After* <https://z.test|z>"));
+}
+
 #[tokio::test]
 async fn file_uploads_respect_429_retry_after_through_insist() {
     use std::sync::atomic::AtomicUsize;
@@ -3266,4 +3290,21 @@ async fn secret_and_command_questions_prompt_in_app_and_do_not_hijack_inbound_or
             .unwrap();
     assert_eq!(coded_status, "executed");
     wait_workers(&a).await;
+}
+
+#[test]
+fn looking_for_something_to_send_reads_only_the_events_since_the_last_look() {
+    let a = fixture("/tmp", "telegram", Some("7"), Some("0"));
+    let c = a.db();
+    let first: String = c
+        .query_row(
+            &format!("EXPLAIN QUERY PLAN {}", pending_sql()),
+            params!["b", 0, 1, "telegram:%", "action:ch:telegram:%", true],
+            |r| r.get(3),
+        )
+        .unwrap();
+    assert_eq!(
+        first,
+        "SEARCH e USING INTEGER PRIMARY KEY (rowid>? AND rowid<?)"
+    );
 }

@@ -784,7 +784,7 @@ pub fn toneless(text: Cow<'_, str>) -> Cow<'_, str> {
 
 /// For a place with no card and no notice to stand in for one, such as a connected channel:
 /// projects valid cards, strips internal action/plan fences, unwraps internal/workspace links,
-/// and preserves unknown future card blocks as written without reverting valid cards to raw JSON.
+/// and keeps a card that could not be read as written, without reverting the others to raw JSON.
 pub fn sendable(text: &str) -> Cow<'_, str> {
     let walked = walk(text, true);
     let base =
@@ -800,35 +800,6 @@ pub fn sendable(text: &str) -> Cow<'_, str> {
 enum SpecialFence {
     Card,
     Stripped,
-}
-
-fn is_unknown_future_card(source: &str) -> bool {
-    let trimmed = source.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_BYTES {
-        return false;
-    }
-    let Ok(node) = serde_json::Deserializer::from_str(trimmed)
-        .into_iter::<Value>()
-        .next()
-        .transpose()
-    else {
-        return false;
-    };
-    let Some(node) = node else {
-        return false;
-    };
-    match node {
-        Value::Object(map) => match map.get("t").and_then(Value::as_str) {
-            Some(kind) => !SHOWN.contains(&kind) && !FIELDS.contains(&kind) && kind != "button",
-            None => false,
-        },
-        Value::Array(items) => items.iter().any(|item| {
-            item.get("t")
-                .and_then(Value::as_str)
-                .is_some_and(|k| !SHOWN.contains(&k) && !FIELDS.contains(&k) && k != "button")
-        }),
-        _ => false,
-    }
 }
 
 fn walk(text: &str, for_send: bool) -> Cow<'_, str> {
@@ -850,7 +821,7 @@ fn walk(text: &str, for_send: bool) -> Cow<'_, str> {
                 out.push_str(&text[copied..range.start]);
                 if let Some(words) = plain(source) {
                     out.push_str(&words);
-                } else if for_send && is_unknown_future_card(source) {
+                } else if for_send && !matches!(source.trim(), "" | "{}") {
                     out.push_str(&text[range.clone()]);
                 }
                 copied = range.end;
@@ -1037,6 +1008,40 @@ fn parse_link_destination(after_bracket: &str) -> Option<(&str, usize, bool)> {
     None
 }
 
+/// Whether a target without a scheme is a web page: a lower-case host under a common top-level
+/// domain, then a path. `src/main.rs:12`, `outputs/plan.md` and `conf.d/a.conf` are files.
+// Known limit: a host under a domain not listed here reads as a file, and its address is lost.
+fn is_web_host(target: &str) -> bool {
+    const DOMAINS: &[&str] = &[
+        "com", "org", "net", "edu", "gov", "io", "dev", "app", "ai", "co", "me", "jp", "cn", "tw",
+        "hk", "kr", "uk", "de", "fr", "eu", "us",
+    ];
+    let (host, page) = target.split_once('/').unwrap_or((target, ""));
+    let name = host
+        .rsplit_once(':')
+        .filter(|(_, port)| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(host, |(name, _)| name);
+    let Some((site, domain)) = name.rsplit_once('.') else {
+        return false;
+    };
+    let plain = |label: &str| {
+        !label.is_empty()
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    };
+    // `logo.ai` alone is a file, and `a.com/x.rs:12` names a line in one.
+    let line = page
+        .rsplit_once(':')
+        .is_some_and(|(_, line)| !line.is_empty() && line.bytes().all(|b| b.is_ascii_digit()));
+    site.split('.').all(plain)
+        && DOMAINS.contains(&domain)
+        && (target.len() > host.len()
+            || site.starts_with("www.")
+            || matches!(domain, "com" | "org" | "net"))
+        && !line
+}
+
 fn is_internal_link_target(target: &str, angle_bracketed: bool) -> bool {
     let t = target.trim();
     if t.is_empty() {
@@ -1082,12 +1087,14 @@ fn is_internal_link_target(target: &str, angle_bracketed: bool) -> bool {
     }
 }
 
+/// Links only the app can open leave their words. A web page's gets the scheme a channel needs to
+/// show its address.
 fn unwrap_internal_links(text: Cow<'_, str>) -> Cow<'_, str> {
     if !text.contains("](") {
         return text;
     }
     let bytes = text.as_bytes();
-    let mut replacements: Vec<(std::ops::Range<usize>, std::ops::Range<usize>)> = Vec::new();
+    let mut replacements: Vec<(std::ops::Range<usize>, String)> = Vec::new();
     let mut fence = None;
     let mut open: Vec<usize> = Vec::new();
     let mut at = 0;
@@ -1142,11 +1149,16 @@ fn unwrap_internal_links(text: Cow<'_, str>) -> Cow<'_, str> {
                         if let Some((target, consumed, angle)) =
                             parse_link_destination(&text[at + 1..])
                         {
-                            if is_internal_link_target(target, angle) {
+                            let words = &text[start + 1..at];
+                            let shown = if is_web_host(target) {
+                                Some(format!("[{words}](https://{target})"))
+                            } else {
+                                is_internal_link_target(target, angle).then(|| words.to_owned())
+                            };
+                            if let Some(shown) = shown {
                                 let whole = start..at + 1 + consumed;
-                                let words = start + 1..at;
                                 at = whole.end;
-                                replacements.push((whole, words));
+                                replacements.push((whole, shown));
                                 continue;
                             }
                         }
@@ -1163,9 +1175,9 @@ fn unwrap_internal_links(text: Cow<'_, str>) -> Cow<'_, str> {
     }
     let mut out = String::with_capacity(text.len());
     let mut from = 0;
-    for (whole, words) in replacements {
+    for (whole, shown) in replacements {
         out.push_str(&text[from..whole.start]);
-        out.push_str(&text[words]);
+        out.push_str(&shown);
         from = whole.end;
     }
     out.push_str(&text[from..]);

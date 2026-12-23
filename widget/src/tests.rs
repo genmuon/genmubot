@@ -1399,6 +1399,49 @@ fn sendable_strips_cat_actions_unwraps_internal_links_and_keeps_projected_cards(
         let sent = reply::sendable(&multi);
         assert!(sent.contains("Revenue: $120"), "{trailing_bad} -> {sent}");
         assert!(!sent.contains("\"stat\""), "{trailing_bad} -> {sent}");
-        assert!(!sent.contains("genmubot-card"), "{trailing_bad} -> {sent}");
+        // Only a block with nothing in it goes unsaid; any other is sent as written.
+        let block = format!("```genmubot-card\n{trailing_bad}\n```");
+        let empty = matches!(trailing_bad, "" | "{}");
+        assert_eq!(sent.contains(&block), !empty, "{trailing_bad} -> {sent}");
+    }
+}
+
+#[test]
+fn sendable_keeps_a_card_it_cannot_read_as_written() {
+    let text = "Report:\n```genmubot-card\n{\"t\":\"stat\",\"p\":\n```\nDone.";
+    assert_eq!(reply::sendable(text), text);
+    assert_eq!(reply::readable(text), "Report:\n\nDone.");
+}
+
+#[test]
+fn sendable_shows_the_address_of_a_web_link_without_a_scheme() {
+    for (link, sent) in [
+        (
+            "[docs](example.com/guide)",
+            "[docs](https://example.com/guide)",
+        ),
+        (
+            "[docs](<docs.example.co.jp/a?b=1#c>)",
+            "[docs](https://docs.example.co.jp/a?b=1#c)",
+        ),
+        ("[site](www.example.com)", "[site](https://www.example.com)"),
+        ("[site](example.org)", "[site](https://example.org)"),
+        (
+            "[local](example.dev:8080/x)",
+            "[local](https://example.dev:8080/x)",
+        ),
+        // Files stay plain words, whatever dots their folders have.
+        ("[main.rs](src/main.rs:12)", "main.rs"),
+        ("[plan](outputs/plan.md)", "plan"),
+        ("[plan](plan.md)", "plan"),
+        ("[logo](logo.ai)", "logo"),
+        ("[conf](conf.d/site.conf)", "conf"),
+        ("[bundle](Genmubot.app/Contents)", "bundle"),
+        ("[line](example.com/main.rs:12)", "line"),
+        ("[index](v1.2/index.html)", "index"),
+        ("[policy](genmubot-company:hr/policy.md)", "policy"),
+        ("`[docs](example.com/guide)`", "`[docs](example.com/guide)`"),
+    ] {
+        assert_eq!(reply::sendable(link), sent, "{link}");
     }
 }

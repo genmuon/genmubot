@@ -282,7 +282,7 @@ pub(super) fn check_central_draft_write(
 ) -> Result<(), ApiError> {
     if a.hooks.policy().shared(a)
         && !a.hooks.policy().admin(headers)
-        && (thread.is_empty() || !a.hooks.policy().central_can_see_thread(a, headers, thread))
+        && !a.hooks.policy().central_can_see_thread(a, headers, thread)
     {
         return Err(missing());
     }

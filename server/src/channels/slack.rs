@@ -144,12 +144,11 @@ impl ExternalChannel for Slack {
     }
     fn text<'a>(&'a self, chat: &'a str, text: &'a str) -> BoxFuture<'a, Result<(), u16>> {
         Box::pin(async move {
-            for (number, part) in split(text, TEXT_LIMIT).iter().enumerate() {
+            for (number, text) in mrkdwn_parts(text, TEXT_LIMIT).iter().enumerate() {
                 // Slack takes about a message a second in one chat.
                 if number > 0 {
                     tokio::time::sleep(BUSY).await;
                 }
-                let text = mrkdwn(part);
                 let form = [("channel", chat), ("text", text.as_str())];
                 insist(|| self.call(&self.bot, "chat.postMessage", &form)).await?;
             }
@@ -459,36 +458,55 @@ fn mrkdwn_inline(text: &str) -> String {
     out
 }
 
-/// Converts Markdown bold and external web links to Slack `mrkdwn` outside fenced code blocks
-/// and inline code spans while escaping Slack's special `&`, `<`, and `>` characters.
-pub(super) fn mrkdwn(text: &str) -> String {
+/// The messages `text` goes out as. Markdown bold and external web links become Slack `mrkdwn`
+/// outside fenced code blocks and inline code spans, and Slack's special `&`, `<`, and `>` are
+/// escaped. Code blocks are found in the whole text: a message may begin inside one.
+pub(super) fn mrkdwn_parts(text: &str, limit: usize) -> Vec<String> {
     use genmubot_widget::reply::{fence_closes, fence_opens};
-    let mut out = String::with_capacity(text.len());
+    // Where prose turns to code and back, starting with prose.
+    let mut turns = Vec::new();
     let mut fence = None;
-    let mut prose_start = 0;
     let mut pos = 0;
     for line in text.split_inclusive('\n') {
         let end = pos + line.len();
         if let Some(opened) = fence {
-            out.push_str(&crate::mail::escape(line));
             if fence_closes(line, opened) {
                 fence = None;
-                prose_start = end;
+                turns.push(end);
             }
         } else if let Some(opened) = fence_opens(line) {
-            if prose_start < pos {
-                out.push_str(&mrkdwn_inline(&text[prose_start..pos]));
-            }
             fence = Some(opened);
-            out.push_str(&crate::mail::escape(line));
-            prose_start = end;
+            turns.push(pos);
         }
         pos = end;
     }
-    if fence.is_none() && prose_start < text.len() {
-        out.push_str(&mrkdwn_inline(&text[prose_start..]));
-    }
-    out
+    turns.push(text.len());
+    let mut start = 0;
+    let parts = split(text, limit).into_iter().map(|part| {
+        let end = start + part.len();
+        let mut out = String::with_capacity(part.len());
+        let mut from = 0;
+        for (index, &to) in turns.iter().enumerate() {
+            let piece = from.max(start)..to.min(end);
+            from = to;
+            if piece.is_empty() {
+                continue;
+            }
+            out.push_str(&if index % 2 == 0 {
+                mrkdwn_inline(&text[piece])
+            } else {
+                crate::mail::escape(&text[piece])
+            });
+        }
+        start = end;
+        out
+    });
+    parts.collect()
+}
+
+#[cfg(test)]
+pub(super) fn mrkdwn(text: &str) -> String {
+    mrkdwn_parts(text, usize::MAX).concat()
 }
 
 fn unescape(text: &str) -> String {

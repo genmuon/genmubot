@@ -4,9 +4,7 @@
 //! keeps its own tools, keys and approvals.
 // The team server is Unix only: elsewhere nothing hands a job across.
 #![cfg_attr(not(unix), allow(dead_code))]
-use super::delegation::{
-    active_descendants, hops, outcome, quote, report, stopped, ANCESTORS, MAX_HOPS,
-};
+use super::delegation::{hold, hops, outcome, quote, report, stopped, ANCESTORS, MAX_HOPS};
 use super::*;
 
 pub(super) fn init(c: &Connection) -> rusqlite::Result<()> {
@@ -150,7 +148,7 @@ pub fn finished(c: &Connection, task: &str, status: &str) -> rusqlite::Result<Op
     if stopped(c, task)? {
         return Ok(None);
     }
-    if status == "completed" && active_descendants(c, task)? > 0 {
+    if hold(c, task)? {
         return Ok(None);
     }
     let worker: String = c.query_row(
