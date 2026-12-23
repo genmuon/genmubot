@@ -93,7 +93,11 @@ impl CodeBlock {
                 .lines()
                 .map(|line| {
                     line.chars()
-                        .map(|c| if c < '\u{2e80}' { 1 } else { 2 })
+                        .map(|c| match c {
+                            '\t' => 4,
+                            c if c < '\u{2e80}' => 1,
+                            _ => 2,
+                        })
                         .sum()
                 })
                 .max()
@@ -138,14 +142,20 @@ impl CodeBlock {
         k: &Kit,
         message_key: Option<&str>,
         streaming: bool,
+        room: f32,
     ) -> El {
         // A list's step at a reply's size.
         let step = if self.inset { 21.0 } else { 0.0 };
-        let cell = rune::text::measure("0", &[], mono(k), None).0;
-        let room = s.widgets.reply_room.get() - step - 20.0;
+        let fits = if room <= 0.0 {
+            true
+        } else {
+            let cell = rune::text::measure("0", &[], mono(k), None).0;
+            let available = (room - step - 20.0).max(0.0);
+            self.cells as f32 * cell <= available
+        };
         let block = Self {
             scope: message_key.map(str::to_owned),
-            fits: self.cells as f32 * cell <= room,
+            fits,
             ..self.clone()
         };
         let held = self.source.clone();
@@ -314,7 +324,7 @@ impl CodeBlock {
                 .on_press(move |s: &mut S| toggle(s))
             });
 
-        let wrap_button = on_wrap.filter(|_| !self.fits).map(|toggle| {
+        let wrap_button = on_wrap.filter(|_| !self.fits || self.wrap).map(|toggle| {
             let label = tr(if self.wrap { "取消换行" } else { "换行" });
             bar_pill(
                 format!("code-wrap-{}", self.id),
@@ -595,7 +605,13 @@ mod tests {
                 state,
                 |s, _| {
                     let k = crate::theme::kit(false);
-                    CodeBlock::new("0", s.composer.text.clone()).markdown(s, &k, None, false)
+                    CodeBlock::new("0", s.composer.text.clone()).markdown(
+                        s,
+                        &k,
+                        None,
+                        false,
+                        s.widgets.reply_room.get(),
+                    )
                 },
                 (480.0, 260.0),
                 Env::new(false, 1.0),
@@ -960,5 +976,71 @@ mod tests {
         // Unknown or empty languages fall back cleanly with zero spans.
         assert!(highlight::highlight_spans("plaintext", "hello world 123", &dark).is_empty());
         assert!(highlight::highlight_spans("", "fn main() {}", &dark).is_empty());
+    }
+
+    #[test]
+    fn tabs_unmeasured_room_global_unwrap_and_diff_hunk_dashes_behave_accurately() {
+        assert_eq!(CodeBlock::new("t", "\t\tab").cells, 10);
+
+        // Unmeasured room (<= 0.0) treats the block as fitting so short blocks show no wrap pill
+        // until global code_wrap is enabled, where unwrap remains accessible.
+        let mut rt = Runtime::new(
+            State::default(),
+            |s, _| {
+                let k = crate::theme::kit(false);
+                CodeBlock::new("0", "let x = 1;").markdown(s, &k, None, false, 0.0)
+            },
+            (320.0, 160.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        assert!(rt.find("code-wrap-0").is_none());
+
+        rt.update(|s, _| s.code_wrap = true);
+        rt.frame(0.0);
+        assert!(
+            rt.find("code-wrap-0").is_some(),
+            "unwrap pill must remain accessible on fitting blocks when global code_wrap is on"
+        );
+        click(&mut rt, "code-wrap-0");
+        assert!(!rt.state.code_wrap);
+        assert!(rt.find("code-wrap-0").is_none());
+
+        // Inside a diff hunk, `--- comment` is a red deletion and `+++ value` is a green addition,
+        // while file headers before `@@ ` (and after `diff --git ` / `Index: `) stay muted.
+        let k = crate::theme::kit(false);
+        let patch = concat!(
+            "diff --git a/a.sql b/a.sql\n",
+            "index 1111111..2222222 100644\n",
+            "--- a/a.sql\n",
+            "+++ b/a.sql\n",
+            "@@ -1,3 +1,3 @@\n",
+            "--- removed sql comment\n",
+            "+++ added triple plus\n",
+            " SELECT 1;\n",
+            "Index: b.sql\n",
+            "--- a/b.sql\n",
+            "+++ b/b.sql\n",
+            "@@ -1 +1 @@\n",
+            "-old\n",
+            "+new\n",
+        );
+        let spans = highlight::highlight_spans("diff", patch, &k);
+        let color_of = |needle: &str| {
+            let start = patch.find(needle).unwrap() as u32;
+            spans
+                .iter()
+                .find(|sp| sp.start == start)
+                .and_then(|sp| sp.color)
+        };
+        assert_eq!(color_of("--- a/a.sql"), Some(k.c.text_muted));
+        assert_eq!(color_of("+++ b/a.sql"), Some(k.c.text_muted));
+        assert_eq!(
+            color_of("--- removed sql comment"),
+            Some(crate::theme::danger(&k))
+        );
+        assert_eq!(color_of("+++ added triple plus"), Some(k.c.success.fg));
+        assert_eq!(color_of("--- a/b.sql"), Some(k.c.text_muted));
+        assert_eq!(color_of("+++ b/b.sql"), Some(k.c.text_muted));
     }
 }

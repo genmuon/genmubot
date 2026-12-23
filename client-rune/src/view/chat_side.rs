@@ -741,7 +741,7 @@ pub(super) fn jump_to_waiting(s: &mut State, tx: &mut rune::Tx, bot: &str, entry
         .position(|m| crate::presentation::has_entry(m, entry_id))
     {
         let key = s.message_key_at(index).into_owned();
-        s.flash_search_entry(entry_id, tx);
+        s.flash_search_card(index, entry_id, None, tx);
         tx.scroll_center_in_instant("chat-scroll", key);
     }
 }
@@ -770,7 +770,6 @@ pub(super) fn ask(s: &State, k: &Kit, i: usize, index: usize, what: String) -> E
                     .font(font(k, 13., 400.))
                     .color(k.c.text_base)
                     .max_lines(2)
-                    .truncate()
                     .min_w(0.)
                     .grow(1.),
             )
@@ -787,14 +786,15 @@ pub(super) fn ask(s: &State, k: &Kit, i: usize, index: usize, what: String) -> E
                             .position(|m| m["action"]["id"].as_str() == Some(action_id.as_str()))
                     })
                     .flatten();
-                let (key, entry_id) = match resolved {
+                let (target_idx, key, entry_id) = match resolved {
                     Some(idx) => (
+                        idx,
                         s.message_key_at(idx).into_owned(),
                         crate::model::message_entry_id(&s.messages[idx]).unwrap_or(fallback_entry),
                     ),
-                    None => (fallback_key.clone(), fallback_entry),
+                    None => (index, fallback_key.clone(), fallback_entry),
                 };
-                s.flash_search_entry(entry_id, tx);
+                s.flash_search_card(target_idx, entry_id, None, tx);
                 tx.scroll_center_in_instant("chat-scroll", key);
             }),
     )
@@ -823,7 +823,7 @@ fn jump_to_entry(
             .position(|m| crate::presentation::has_entry(m, hit.entry_id))
     {
         let key = super::timeline::message_search_target(s, index, hit.entry_id, card);
-        s.flash_search_entry(hit.entry_id, tx);
+        s.flash_search_card(index, hit.entry_id, card, tx);
         tx.scroll_center_in_instant("chat-scroll", key);
     } else {
         s.follow_entry(hit, card);

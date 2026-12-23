@@ -251,6 +251,7 @@ pub(super) fn render_body(
             text(line.raw.as_str())
                 .font(mono)
                 .color(ink)
+                .selectable(true)
                 .wrap_anywhere()
                 .grow(1.0)
                 .min_w(0.0)
@@ -402,5 +403,38 @@ mod tests {
         let first = cache.get_or_parse(&patch);
         let second = cache.get_or_parse(&patch);
         assert!(Arc::ptr_eq(&first, &second));
+    }
+
+    #[test]
+    fn wrapped_and_unwrapped_diff_views_render_selectable_lines() {
+        use rune::{Env, Runtime};
+
+        for wrap in [false, true] {
+            let mut rt = Runtime::new(
+                wrap,
+                |wrap, _| {
+                    let k = crate::theme::kit(false);
+                    render_body(
+                        &k,
+                        "@@ -1,2 +1,2 @@\n-old_line\n+new_line\n",
+                        *wrap,
+                        |_, _, _, r| (r, Vec::new()),
+                    )
+                },
+                (480.0, 200.0),
+                Env::new(false, 1.0),
+            );
+            rt.frame(0.0);
+            let texts: Vec<_> = rt
+                .elements()
+                .into_iter()
+                .filter(|e| {
+                    e.text
+                        .as_deref()
+                        .is_some_and(|t| t == "-old_line" || t == "+new_line")
+                })
+                .collect();
+            assert_eq!(texts.len(), 2, "wrap={wrap}");
+        }
     }
 }

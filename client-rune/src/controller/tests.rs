@@ -6406,3 +6406,179 @@ fn optimistic_send_clears_composer_immediately_and_restores_all_draft_state_on_f
     );
     assert_eq!(state.error.as_deref(), Some("HTTP 502 Bad Gateway"));
 }
+
+#[test]
+fn follow_entry_uses_select_bot_in_and_normalizes_chat_only_private_thread_on_prepare() {
+    let (mut state, receive, events) = connected();
+    state.ready = true;
+    state.bots = vec![
+        json!({"id": "alpha", "name": "Alpha"}),
+        json!({"id": "team-bot", "name": "TeamBot", "team": {"role": "member"}}),
+    ];
+    state.selected = Some("alpha".into());
+    state
+        .drafts
+        .insert("team-bot".into(), "saved private draft".into());
+    state
+        .thread_of
+        .insert("team-bot".into(), "u-alice-old-tab".into());
+    while receive.try_recv().is_ok() {}
+
+    state.follow_entry(
+        &crate::model::SearchHit {
+            entry_id: 88,
+            bot_id: "team-bot".into(),
+            text: "Found answer".into(),
+            from: "bot".into(),
+            thread: Some("u-alice".into()),
+        },
+        None,
+    );
+    let select_actions: Vec<_> = state
+        .actions
+        .iter()
+        .map(|a| match a {
+            Action::Scoped { action, .. } => action.as_ref(),
+            other => other,
+        })
+        .filter(|a| matches!(a, Action::SelectBot(..) | Action::SelectThread(..)))
+        .collect();
+    assert_eq!(
+        select_actions.len(),
+        1,
+        "switching bots in follow_entry must dispatch only SelectBot, not SelectBot + SelectThread"
+    );
+    assert!(matches!(
+        select_actions[0],
+        Action::SelectBot(id, thread, _)
+            if id == "team-bot" && thread.as_deref() == Some("u-alice")
+    ));
+    poll_once(&mut state);
+
+    let view = state.chat_view;
+    events
+        .send(Event::ChatPrepared {
+            view,
+            bot: "team-bot".into(),
+            thread: Some("u-alice".into()),
+            prepared: prepared_fixture(json!({
+                "bot_id": "team-bot",
+                "private_thread": "u-alice",
+                "threads": [],
+                "entries": [
+                    {"id": 87, "task_id": "t88", "kind": "user_message", "content": "Question"},
+                    {"id": 88, "task_id": "t88", "kind": "task_event", "event": {"kind": "output", "data": {
+                        "type": "item.completed",
+                        "item": {"type": "agent_message", "id": "a88", "text": "Found answer"}
+                    }}}
+                ]
+            })),
+        })
+        .unwrap();
+    poll_once(&mut state);
+
+    assert_eq!(state.selected.as_deref(), Some("team-bot"));
+    assert_eq!(state.thread, None);
+    assert!(!state.recovering_main_chat);
+    assert_eq!(state.draft_key(), "team-bot");
+    assert_eq!(state.composer.text, "saved private draft");
+    assert!(state.search.location.is_none());
+    assert_eq!(state.search.highlight.map(|(id, _)| id), Some(88));
+}
+
+#[test]
+fn turn_edit_stashes_and_restores_draft_attachments_and_repos_and_preserves_focus() {
+    let (mut state, receive, events) = connected();
+    state.ready = true;
+    state.bots = vec![json!({"id": "alpha", "name": "Alpha"})];
+    state.selected = Some("alpha".into());
+    state.attachment_ready.insert("alpha".into());
+
+    let scope = state.composition_scope().unwrap();
+    let orig_snap = crate::composition::DraftBook::default()
+        .capture(scope, "Original prompt", &[])
+        .unwrap();
+    state.retry_sources.insert("turn-1".into(), orig_snap);
+
+    state.draft_attachments.insert(
+        "alpha".into(),
+        vec![json!({"id": "att-next", "filename": "next-report.pdf"})],
+    );
+    state
+        .draft_repositories
+        .insert("alpha".into(), vec!["org/next-repo".into()]);
+    state.composer = TextEdit::new("Next unsent draft");
+    state.composer.focused = true;
+
+    // 1. Entering turn edit stashes attachments & repos and preserves focus.
+    state.begin_edit_turn("turn-1");
+    assert!(state.editing_current_turn());
+    assert_eq!(state.composer.text, "Original prompt");
+    assert!(state.composer.focused);
+    assert!(state.selected_attachments().is_empty());
+    assert!(state.selected_repositories().is_empty());
+
+    // 2. Cancelling turn edit restores draft text, attachments, repos, and focus.
+    state.cancel_edit_turn();
+    assert!(!state.editing_current_turn());
+    assert_eq!(state.composer.text, "Next unsent draft");
+    assert!(state.composer.focused);
+    assert_eq!(state.selected_attachments().len(), 1);
+    assert_eq!(state.selected_attachments()[0]["id"], "att-next");
+    assert_eq!(state.selected_repositories(), ["org/next-repo"]);
+
+    // 3. Re-enter turn edit and submit: edited turn sends without staged attachments/repos,
+    //    and next-message draft attachments/repos are immediately restored.
+    while receive.try_recv().is_ok() {}
+    state.begin_edit_turn("turn-1");
+    state.composer = TextEdit::new("Revised prompt");
+    state.composer.focused = true;
+    state.queue_send();
+    poll_once(&mut state);
+
+    let sent_op = receive
+        .try_iter()
+        .find_map(|cmd| match cmd {
+            Command::Send {
+                operation,
+                attachment_ids,
+                snapshot,
+                ..
+            } => {
+                assert!(
+                    attachment_ids.is_empty(),
+                    "staged next-message attachments must not leak into edited turn"
+                );
+                assert_eq!(snapshot.replaces.as_deref(), Some("turn-1"));
+                assert!(
+                    !snapshot.original_text.contains("org/next-repo"),
+                    "staged next-message repositories must not leak into edited turn"
+                );
+                Some(operation)
+            }
+            _ => None,
+        })
+        .expect("dispatched edited turn Command::Send");
+
+    assert!(!state.editing_current_turn());
+    assert_eq!(state.composer.text, "Next unsent draft");
+    assert_eq!(state.selected_attachments().len(), 1);
+    assert_eq!(state.selected_attachments()[0]["id"], "att-next");
+    assert_eq!(state.selected_repositories(), ["org/next-repo"]);
+
+    // 4. Even if the send fails and rolls back into turn-edit mode, stashed media stays isolated.
+    events
+        .send(Event::Finished {
+            operation: sent_op,
+            reply: Err("HTTP 503".into()),
+        })
+        .unwrap();
+    poll_once(&mut state);
+    assert!(state.editing_current_turn());
+    assert_eq!(state.composer.text, "Revised prompt");
+    assert!(state.selected_attachments().is_empty());
+    assert!(state.selected_repositories().is_empty());
+    state.cancel_edit_turn();
+    assert_eq!(state.selected_attachments()[0]["id"], "att-next");
+    assert_eq!(state.selected_repositories(), ["org/next-repo"]);
+}
