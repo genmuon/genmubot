@@ -33,12 +33,11 @@ class VersionOnly(unittest.TestCase):
             shutil.copyfile(bump.ROOT / path, self.root / path)
             self.git("add", "--", path)
         self.notes = self.root / "client-rune/release-notes.json"
-        data = {"next": [], "dates": {}, "summaries": {}}
+        data = {"next": [], "dates": {}}
         self.notes.write_text(json.dumps(data))
         self.git("add", "--", "client-rune/release-notes.json")
         self.git("commit", "-qm", "base")
         self.base = self.git("rev-parse", "HEAD")
-        data["summaries"]["next"] = dict.fromkeys(bump.LANGUAGES, "Release focus summary")
         item = dict.fromkeys(bump.LANGUAGES, "Bug fix: resolved the issue.")
         for cjk in ("zh", "zh-Hant", "ja"):
             item[cjk] = "问题修复：修复了该问题。"
@@ -100,13 +99,6 @@ class VersionOnly(unittest.TestCase):
                 self.notes.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
                 self.git("commit", "-qa", "--amend", "--no-edit")
                 self.check(False)
-        with self.subTest(summary="trailing period rejected"):
-            data = json.loads(original)
-            version = next(iter(data["dates"]))
-            data["summaries"][version]["en"] = "Summary with trailing period."
-            self.notes.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
-            self.git("commit", "-qa", "--amend", "--no-edit")
-            self.check(False)
 
     def test_every_merged_pr_is_accounted_for(self):
         """A release cannot be cut while a merged PR is in neither a line nor "quiet"."""
@@ -114,8 +106,7 @@ class VersionOnly(unittest.TestCase):
         for title in ("Show a card (#7)", "Split a module (#8)", "Not a PR"):
             self.git("commit", "-q", "--allow-empty", "-m", title)
         line = dict.fromkeys(bump.LANGUAGES, "Card: It stays open")
-        staged = {"next": [{"kind": "feature", "prs": [7], **line}], "dates": {},
-                  "summaries": {"next": dict.fromkeys(bump.LANGUAGES, "A card that stays")}}
+        staged = {"next": [{"kind": "feature", "prs": [7], **line}], "dates": {}}
         run = lambda: subprocess.run([sys.executable, "scripts/bump.py", "patch"], cwd=self.root,
                                      text=True, capture_output=True)
 

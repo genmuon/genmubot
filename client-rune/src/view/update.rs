@@ -17,7 +17,6 @@ pub(crate) enum ReleaseKind {
 
 struct ActiveReleaseNotes {
     language: String,
-    summaries: std::collections::HashMap<String, String>,
     lines: Vec<(ReleaseKind, String)>,
 }
 
@@ -39,7 +38,6 @@ pub(crate) fn release_history() -> &'static [Release] {
             return Vec::new();
         };
         let dates = all.remove("dates").unwrap_or_default();
-        all.remove("summaries");
         let mut releases = Vec::new();
         for (version, entries) in all {
             let Value::Array(lines) = entries else {
@@ -105,27 +103,10 @@ fn load_release_notes_for(language: &str) -> ActiveReleaseNotes {
     let Ok(Value::Object(mut all)) = serde_json::from_str(&notes) else {
         return ActiveReleaseNotes {
             language: language.to_owned(),
-            summaries: std::collections::HashMap::new(),
             lines: Vec::new(),
         };
     };
     all.remove("dates");
-    let mut summaries = std::collections::HashMap::new();
-    if let Some(Value::Object(raw_summaries)) = all.remove("summaries") {
-        for (version, entry) in raw_summaries {
-            if version == "next" {
-                continue;
-            }
-            let words = entry[language]
-                .as_str()
-                .or_else(|| entry["en"].as_str())
-                .unwrap_or_default()
-                .trim();
-            if !words.is_empty() {
-                summaries.insert(version, words.to_owned());
-            }
-        }
-    }
     let mut releases = Vec::new();
     for (version, entries) in all {
         let Value::Array(items) = entries else {
@@ -153,18 +134,8 @@ fn load_release_notes_for(language: &str) -> ActiveReleaseNotes {
     }
     ActiveReleaseNotes {
         language: language.to_owned(),
-        summaries,
         lines,
     }
-}
-
-pub(crate) fn release_summary(version: &str, language: &str) -> Option<String> {
-    let mut slot = ACTIVE_NOTES.lock().unwrap();
-    if slot.as_ref().is_none_or(|cache| cache.language != language) {
-        *slot = Some(load_release_notes_for(language));
-    }
-    slot.as_ref()
-        .and_then(|cache| cache.summaries.get(version).cloned())
 }
 
 fn release_line_entry(item: &serde_json::Value, language: &str) -> (ReleaseKind, String) {
@@ -222,7 +193,6 @@ pub(crate) fn parse_releases(notes: &str) -> Vec<Release> {
         return Vec::new();
     };
     let dates = all.remove("dates").unwrap_or_default();
-    all.remove("summaries");
     let mut releases = Vec::new();
     for (version, entries) in all {
         let Value::Array(lines) = entries else {
