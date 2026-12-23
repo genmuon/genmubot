@@ -560,6 +560,55 @@ pub fn reply_chart(s: &mut State) {
     s.messages[1]["text"] = json!(format!("```genmubot-card\n{card}\n```"));
 }
 
+/// Totals, then the same figures of two things, each with its conversion in brackets.
+pub fn reply_data(s: &mut State) {
+    chat(s);
+    let t = |zh, en, ja| loc(s, zh, en, ja);
+    let spend = t("花费 / 日预算", "Spend / daily budget", "費用 / 1日の予算");
+    let used = t("预算进度", "Budget used", "予算の消化率");
+    let clicks = t(
+        "展示 / 点击（点击率）",
+        "Views / clicks (rate)",
+        "表示 / クリック（率）",
+    );
+    let cost = t("单次转化成本", "Cost per install", "獲得単価");
+    let card = json!({"t":"card","p":{"title":t("今日广告数据","Today’s ads","本日の広告"),"source":t("示例数据 · 截至 16:00","Sample data, as of 16:00","サンプルデータ 16:00時点")},"c":[
+        {"t":"pairs","p":{"items":[
+            [t("总花费","Total spend","費用合計"),t("$156.69（约 25,305 日元）","$156.69 (about ¥25,305)","$156.69（約25,305円）")],
+            [used,t("34.8%（预算 $450 / 约 72,675 日元）","34.8% (budget $450, about ¥72,675)","34.8%（予算$450、約72,675円）")],
+            [t("总转化（安装）","Installs","インストール数"),t("53 次","53","53件")]
+        ]}},
+        {"t":"columns","c":[
+            {"t":"pairs","p":{"title":t("安卓","Android","Android"),"items":[
+                [spend,t("$105.21（约 16,991 日元） / $300（约 48,450 日元）","$105.21 (about ¥16,991) / $300 (about ¥48,450)","$105.21（約16,991円） / $300（約48,450円）")],
+                [used,"35.1%"],
+                [clicks,"34,413 / 771（2.24%）"],
+                [t("转化","Installs","獲得数"),t("52 次","52","52件")],
+                [cost,t("$2.02（约 327 日元）","$2.02 (about ¥327)","$2.02（約327円）")]
+            ]}},
+            {"t":"pairs","p":{"title":t("苹果","iPhone","iPhone"),"items":[
+                [spend,t("$51.48（约 8,313 日元） / $150（约 24,225 日元）","$51.48 (about ¥8,313) / $150 (about ¥24,225)","$51.48（約8,313円） / $150（約24,225円）")],
+                [used,"34.3%"],
+                [clicks,"23,303 / 213（0.91%）"],
+                [t("转化（实时）","Installs (live)","獲得数（速報）"),t("1 次（回传常有延迟）","1 (reports arrive late)","1件（反映に遅れあり）")],
+                [cost,t("$51.48（约 8,313 日元）","$51.48 (about ¥8,313)","$51.48（約8,313円）")]
+            ]}}
+        ]}
+    ]});
+    let summary = t(
+        "安卓平稳，**苹果花钱快、转化少**。",
+        "Android is steady. **iPhone spends fast and converts little.**",
+        "Android は安定、**iPhone は費用に対して獲得が少なめ**です。",
+    );
+    let question = t(
+        "看一下今天的广告数据",
+        "How are today’s ads doing?",
+        "今日の広告の数字を見せて",
+    );
+    s.messages[0]["text"] = json!(question);
+    s.messages[1]["text"] = json!(format!("{summary}\n\n```genmubot-card\n{card}\n```"));
+}
+
 /// An editable invitation. Its only actions are local edits, copy and reset.
 pub fn reply_form(s: &mut State) {
     chat(s);
@@ -5119,9 +5168,10 @@ mod localization_tests {
     fn all_languages_keep_keyed_controls_within_window_bounds() {
         type SceneSetup = (&'static str, fn(&mut State));
         let _guard = LanguageGuard;
-        let scenes: [SceneSetup; 10] = [
+        let scenes: [SceneSetup; 11] = [
             ("chat", chat),
             ("reply-cards", reply_cards),
+            ("reply-data", reply_data),
             ("reply-form", reply_form),
             ("chat-side-access", |s| chat_side(s, Tab::Access)),
             ("github-widget", github_widget),

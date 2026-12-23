@@ -199,6 +199,7 @@ pub fn workbench(poll: fn(&mut State, f64, &mut Tx) -> bool) -> AppSpec<State> {
             ("widget-gallery", fixtures::widget_gallery),
             ("chat-gallery", fixtures::chat_gallery),
             ("reply-chart", fixtures::reply_chart),
+            ("reply-data", fixtures::reply_data),
             ("reply-cards", fixtures::reply_cards),
             ("reply-form", fixtures::reply_form),
             ("chat-side", |s| {
