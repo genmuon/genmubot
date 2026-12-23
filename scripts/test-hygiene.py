@@ -1,4 +1,5 @@
 """Exercise the hygiene check on a disposable checkout, without a developer's files."""
+from contextlib import contextmanager
 from pathlib import Path
 import shutil
 import subprocess
@@ -8,7 +9,8 @@ import unittest
 
 
 class Hygiene(unittest.TestCase):
-    def test_scan_candidates(self):
+    @contextmanager
+    def checkout(self):
         with tempfile.TemporaryDirectory() as work:
             root = Path(work)
             subprocess.run(["git", "init", "-q"], cwd=root, check=True)
@@ -21,6 +23,16 @@ class Hygiene(unittest.TestCase):
                 (root / name).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(Path(__file__).resolve().parents[1] / name, root / name)
 
+            def check():
+                return subprocess.run(
+                    [sys.executable, "scripts/check-hygiene.py"],
+                    cwd=root, capture_output=True, text=True,
+                )
+
+            yield root, check
+
+    def test_scan_candidates(self):
+        with self.checkout() as (root, check):
             (root / ".gitignore").write_text("*.local.rs\nbuild/\n")
             marker = "// \u4e00"
             included = ("tracked.rs", "tracked.local.rs", "new file.rs")
@@ -30,12 +42,6 @@ class Hygiene(unittest.TestCase):
                 (root / name).write_text(marker)
             subprocess.run(["git", "add", "-f", "tracked.rs", "tracked.local.rs"], cwd=root, check=True)
 
-            def check():
-                return subprocess.run(
-                    [sys.executable, "scripts/check-hygiene.py"],
-                    cwd=root, capture_output=True, text=True,
-                )
-
             result = check()
             self.assertEqual(result.returncode, 1)
             for name in included:
@@ -43,6 +49,20 @@ class Hygiene(unittest.TestCase):
                 (root / name).write_text("clean")
             for name in excluded:
                 self.assertNotIn(name, result.stderr)
+            result = check()
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_rule_list_names_real_tests(self):
+        with self.checkout() as (root, check):
+            (root / "docs").mkdir()
+            rules = root / "docs/properties.md"
+            (root / "rules.rs").write_text("fn kept_rule() {}\nfn moved_rule() {}\n")
+            kept = "| Source | `some_code` | Proof | `kept_rule`, `ui::tests::moved_rule`, `rooms::tests` |\n"
+            rules.write_text(kept + "| Source | Rule | Proof | `kept_rule`, `ui::tests::gone_rule` |\n")
+            result = check()
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(result.stderr, "docs/properties.md:2: no test named gone_rule\n")
+            rules.write_text(kept)
             result = check()
             self.assertEqual(result.returncode, 0, result.stderr)
 

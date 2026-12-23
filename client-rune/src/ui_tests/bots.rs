@@ -1388,7 +1388,7 @@ fn the_new_bot_dialog_fits_its_fields_without_scrolling() {
 mod localization_tests {
     use super::*;
 
-    /// Long preset labels wrap the chips to more rows than Chinese does.
+    /// Long labels wrap to more lines than Chinese ones do.
     #[test]
     #[ignore = "switches the whole process's language; run alone: cargo test --lib localization_tests -- --ignored --test-threads=1"]
     fn the_new_bot_dialog_fits_its_fields_in_long_label_languages() {
