@@ -1239,6 +1239,27 @@ fn extract_api_error_message(body: &str, secrets: &[String]) -> String {
     extract_upstream_error_message(body, "", secrets, 300, true, None)
 }
 
+const SYNTHETIC_MODEL_BRIDGE: &str =
+    "(Acknowledged tool results; continuing with the user's update.)";
+
+fn normalize_alternating_contents(contents: &[Value]) -> Vec<Value> {
+    let mut normalized = Vec::with_capacity(contents.len());
+    for entry in contents {
+        if normalized
+            .last()
+            .is_some_and(|prev: &Value| prev["role"] == "user")
+            && entry["role"] == "user"
+        {
+            normalized.push(json!({
+                "role": "model",
+                "parts": [{"text": SYNTHETIC_MODEL_BRIDGE}],
+            }));
+        }
+        normalized.push(entry.clone());
+    }
+    normalized
+}
+
 fn load_session(dir: &Path, id: &str) -> Result<Vec<Value>, String> {
     let contents: Vec<Value> = crate::bridge_extras::read_session(dir, id)?;
     if contents.is_empty()
@@ -1251,7 +1272,7 @@ fn load_session(dir: &Path, id: &str) -> Result<Vec<Value>, String> {
     {
         return Err(crate::bridge_extras::NO_HISTORY.into());
     }
-    Ok(contents)
+    Ok(normalize_alternating_contents(&contents))
 }
 
 fn strip_inline_data_for_persistence(contents: &mut [Value]) {
@@ -1316,8 +1337,9 @@ fn build_request_body(
     effort: Option<&str>,
     max_output_tokens: Option<u64>,
 ) -> Value {
+    let normalized = normalize_alternating_contents(contents);
     let mut body = json!({
-        "contents": contents,
+        "contents": normalized,
     });
     if !base_system.is_empty() {
         body["systemInstruction"] = json!({
@@ -1409,7 +1431,8 @@ fn rejected_thinking(body: &str) -> bool {
     let Ok(parsed) = serde_json::from_str::<Value>(body) else {
         return false;
     };
-    let error = &parsed["error"];
+    let root = parsed.get(0).unwrap_or(&parsed);
+    let error = &root["error"];
     if invalid_api_key(error) || error["status"] != "INVALID_ARGUMENT" {
         return false;
     }
@@ -1766,9 +1789,7 @@ impl ProviderAdapter for GeminiAdapter {
                 if assembler.stream_error.is_none()
                     && assembler.block_reason.is_none()
                     && (interrupted
-                        || (!assembler.done_marker
-                            && assembler.finish_reason.is_none()
-                            && assembler.last_usage.is_none()))
+                        || (!assembler.done_marker && assembler.finish_reason.is_none()))
                 {
                     if !suppress_stream {
                         return Err(CallError::Interrupted(

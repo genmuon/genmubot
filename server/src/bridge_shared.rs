@@ -455,6 +455,10 @@ pub(crate) fn read_file_sync(
         for (idx, line) in text.lines().enumerate().skip(start).take(max_lines) {
             let formatted = format!("{}: {line}\n", idx + 1);
             if out.len() + formatted.len() > opts.max_output_bytes {
+                if out.is_empty() {
+                    let end = formatted.floor_char_boundary(opts.max_output_bytes);
+                    out.push_str(&formatted[..end]);
+                }
                 if opts.always_numbered {
                     out.push_str("...[truncated at 64 KiB]");
                 } else {
@@ -1002,4 +1006,59 @@ where
     }
     let (report, all_failed) = format_subagent_report(&formatted_outcomes);
     (report, all_failed, rolled_usage)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_file_sync_long_first_line_emits_utf8_prefix_before_truncation_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let long_ascii = "a".repeat(200);
+        let long_utf8 = "界".repeat(80);
+        std::fs::write(dir.path().join("ascii.txt"), &long_ascii).unwrap();
+        std::fs::write(dir.path().join("utf8.txt"), &long_utf8).unwrap();
+
+        let make_opts = || ReadFileOpts {
+            max_file_bytes: 1024,
+            max_scan_bytes: 1024,
+            max_output_bytes: 32,
+            always_numbered: true,
+            strict_plain_cap: false,
+            scan_limit_label: "\n...[truncated at scan limit]",
+        };
+        let files = FileVersions::default();
+        let ascii_out = read_file_sync(
+            dir.path(),
+            Access::ReadOnly,
+            &json!({"path": "ascii.txt"}),
+            &files,
+            make_opts(),
+        )
+        .unwrap();
+        assert!(ascii_out.content.starts_with("1: aaaaaa"));
+        assert!(ascii_out.content.ends_with("...[truncated at 64 KiB]"));
+        let prefix = ascii_out
+            .content
+            .strip_suffix("...[truncated at 64 KiB]")
+            .unwrap();
+        assert_eq!(prefix.len(), 32);
+
+        let utf8_out = read_file_sync(
+            dir.path(),
+            Access::ReadOnly,
+            &json!({"path": "utf8.txt"}),
+            &files,
+            make_opts(),
+        )
+        .unwrap();
+        assert!(utf8_out.content.starts_with("1: 界"));
+        assert!(utf8_out.content.ends_with("...[truncated at 64 KiB]"));
+        let utf8_prefix = utf8_out
+            .content
+            .strip_suffix("...[truncated at 64 KiB]")
+            .unwrap();
+        assert!(utf8_prefix.len() <= 32 && utf8_prefix.len() >= 29);
+    }
 }

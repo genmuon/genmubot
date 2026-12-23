@@ -103,6 +103,67 @@ fn record_poll_error(
     }
 }
 
+fn moved_path(path: &str, moved: &str) -> String {
+    if path.starts_with("company/") {
+        format!("company/{moved}")
+    } else {
+        moved.to_owned()
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PostOutcome {
+    Done { wake_all: bool, notify_ui: bool },
+    RetryBackoff,
+}
+
+fn apply_post_reply(
+    s: &mut Shared,
+    sent_gen: &str,
+    reply: Result<Value, String>,
+    retries: &mut SendRetries,
+) -> PostOutcome {
+    let Some(replica) = s.replica.as_mut() else {
+        return PostOutcome::Done {
+            wake_all: false,
+            notify_ui: false,
+        };
+    };
+    if replica.cursor().0 != sent_gen {
+        return PostOutcome::Done {
+            wake_all: false,
+            notify_ui: false,
+        };
+    }
+    match reply {
+        Ok(reply) if reply["reset"].as_bool() == Some(true) => {
+            replica.unposted();
+            s.reset = true;
+            s.dirty = retries.after_reset(s.closing);
+            PostOutcome::Done {
+                wake_all: true,
+                notify_ui: false,
+            }
+        }
+        Ok(_) => {
+            replica.posted();
+            retries.network_failures = 0;
+            let notify_ui = s.error.take().is_some();
+            PostOutcome::Done {
+                wake_all: false,
+                notify_ui,
+            }
+        }
+        Err(error) => {
+            replica.unposted();
+            s.error = Some(error);
+            // Closed while the server is out of reach: a few more tries, then give up.
+            s.dirty = retries.after_network_error(s.closing);
+            PostOutcome::RetryBackoff
+        }
+    }
+}
+
 /// Clear any prior transport error on a clean poll reply, or update to a document-level error.
 fn update_poll_error(shared: &mut Shared, news_error: Option<String>) -> bool {
     if shared.error != news_error {
@@ -309,7 +370,7 @@ impl Link {
                         };
                         let news = replica.polled(&reply);
                         if let Some(moved) = &news.moved {
-                            s.path = path.replacen(at, moved, 1);
+                            s.path = moved_path(&path, moved);
                         }
                         s.gone |= news.gone;
                         s.reset |= news.reset;
@@ -339,7 +400,7 @@ impl Link {
         std::thread::spawn(move || {
             let mut retries = SendRetries::default();
             loop {
-                let (path, body) = {
+                let (path, sent_gen, body) = {
                     let mut s = shared.lock().unwrap();
                     loop {
                         if s.gone {
@@ -369,8 +430,11 @@ impl Link {
                     s.dirty = false;
                     let cursor = s.cursor.take();
                     let path = s.path.clone();
-                    let body = s.replica.as_mut().and_then(|r| r.outgoing(cursor));
-                    (path, body)
+                    let (sent_gen, body) = match s.replica.as_mut() {
+                        Some(r) => (r.cursor().0.to_owned(), r.outgoing(cursor)),
+                        None => (String::new(), None),
+                    };
+                    (path, sent_gen, body)
                 };
                 let Some(body) = body else { continue };
                 let (root, at) = route(&path);
@@ -380,29 +444,20 @@ impl Link {
                 );
                 let reply = api.post(&at, body);
                 let mut s = shared.lock().unwrap();
-                let Some(replica) = s.replica.as_mut() else {
-                    continue;
-                };
-                match reply {
-                    Ok(reply) if reply["reset"].as_bool() == Some(true) => {
-                        replica.unposted();
-                        s.reset = true;
-                        s.dirty = retries.after_reset(s.closing);
-                        wake.notify_all();
-                    }
-                    Ok(_) => {
-                        replica.posted();
-                        retries.network_failures = 0;
-                        if s.error.take().is_some() {
-                            drop(s);
+                match apply_post_reply(&mut s, &sent_gen, reply, &mut retries) {
+                    PostOutcome::Done {
+                        wake_all,
+                        notify_ui,
+                    } => {
+                        drop(s);
+                        if wake_all {
+                            wake.notify_all();
+                        }
+                        if notify_ui {
                             notify();
                         }
                     }
-                    Err(error) => {
-                        replica.unposted();
-                        s.error = Some(error);
-                        // Closed while the server is out of reach: a few more tries, then give up.
-                        s.dirty = retries.after_network_error(s.closing);
+                    PostOutcome::RetryBackoff => {
                         drop(s);
                         notify();
                         backoff(&mut retries.network_failures);
@@ -515,5 +570,93 @@ mod tests {
         assert_eq!(shared.error.as_deref(), Some("doc error"));
         assert!(update_poll_error(&mut shared, None));
         assert!(shared.error.is_none());
+    }
+
+    #[test]
+    fn moved_path_preserves_company_prefix_without_corrupting_short_names() {
+        use super::moved_path;
+        assert_eq!(moved_path("company/c", "renamed"), "company/renamed");
+        assert_eq!(
+            moved_path("company/company/doc", "team/doc2"),
+            "company/team/doc2"
+        );
+        assert_eq!(moved_path("notes/c", "notes/renamed"), "notes/renamed");
+    }
+
+    #[test]
+    fn stale_generation_post_reply_is_ignored_after_rejoin() {
+        use super::{apply_post_reply, PostOutcome};
+        use genmubot_collab::live::Replica;
+        use serde_json::json;
+
+        let join = |gen: &str| {
+            json!({
+                "kind": "page",
+                "writable": true,
+                "state": "AAA=",
+                "generation": gen,
+                "seq": 0,
+                "peers": []
+            })
+        };
+        let mut replica = Replica::join(&join("gen-1")).unwrap();
+        let sent_gen = replica.cursor().0.to_owned();
+        assert!(replica
+            .outgoing(Some(json!({"anchor": 0, "head": 0})))
+            .is_some());
+        // Simulate a poll-driven rejoin to a newer document generation while POST was in flight.
+        replica.rejoin(&join("gen-2")).unwrap();
+        assert_eq!(replica.cursor().0, "gen-2");
+
+        let mut shared = Shared {
+            path: "notes/doc".into(),
+            replica: Some(replica),
+            ..Shared::default()
+        };
+        let mut retries = SendRetries::default();
+
+        // Stale reset, ok, and error replies from gen-1 must not touch gen-2 state.
+        assert_eq!(
+            apply_post_reply(
+                &mut shared,
+                &sent_gen,
+                Ok(json!({"reset": true})),
+                &mut retries
+            ),
+            PostOutcome::Done {
+                wake_all: false,
+                notify_ui: false,
+            }
+        );
+        assert!(!shared.reset && !shared.dirty && shared.error.is_none());
+
+        assert_eq!(
+            apply_post_reply(
+                &mut shared,
+                &sent_gen,
+                Ok(json!({"ok": true})),
+                &mut retries
+            ),
+            PostOutcome::Done {
+                wake_all: false,
+                notify_ui: false,
+            }
+        );
+        assert!(!shared.reset && !shared.dirty && shared.error.is_none());
+
+        assert_eq!(
+            apply_post_reply(
+                &mut shared,
+                &sent_gen,
+                Err("network timeout".into()),
+                &mut retries,
+            ),
+            PostOutcome::Done {
+                wake_all: false,
+                notify_ui: false,
+            }
+        );
+        assert!(!shared.reset && !shared.dirty && shared.error.is_none());
+        assert_eq!(retries.network_failures, 0);
     }
 }

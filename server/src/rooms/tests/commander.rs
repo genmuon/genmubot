@@ -742,3 +742,106 @@ async fn compare_worker_briefs() {
         );
     }
 }
+
+#[tokio::test]
+async fn cancelled_and_unknown_actions_settle_commander_room_steps_to_failed() {
+    // 1. cancel_action settles a finished worker step whose pending approval was cancelled.
+    let (a, _dir, room) = fixture().await;
+    let lead = request(&a, &room, "Run one step").await;
+    input(&a, &lead);
+    let one_step = json!({"title":"Single","tasks":[{"bot_id":"a","title":"Write"}]});
+    propose(&a, &lead, &one_step);
+    let _ = action(&a, &room, &board(&a, &room), "start").await.unwrap();
+    let worker = queued(&a, &room, "a");
+    input(&a, &worker);
+    {
+        let c = a.db();
+        c.execute(
+            "INSERT INTO connector_actions(id,bot_id,task_id,connector,request,payload_hash,status,expires_at)
+             VALUES('act-cancel','a',?1,'gmail','{}','h','pending',4102444800)",
+            [&worker],
+        )
+        .unwrap();
+    }
+    finish(&a, &worker, "Waiting on approval");
+    assert_eq!(board(&a, &room)["phase"], "running");
+    assert_eq!(board(&a, &room)["tasks"][0]["status"], "running");
+
+    approvals::cancel_action(&a.db(), &worker, "act-cancel").unwrap();
+    let settled = board(&a, &room);
+    assert_eq!(settled["phase"], "failed");
+    assert_eq!(settled["tasks"][0]["status"], "failed");
+
+    // 2. An 'unknown' connector action is treated as rejected by recovery / settle.
+    let (a2, _dir2, room2) = fixture().await;
+    let lead2 = request(&a2, &room2, "Run one step").await;
+    input(&a2, &lead2);
+    propose(&a2, &lead2, &one_step);
+    let _ = action(&a2, &room2, &board(&a2, &room2), "start")
+        .await
+        .unwrap();
+    let worker2 = queued(&a2, &room2, "a");
+    input(&a2, &worker2);
+    {
+        let c = a2.db();
+        c.execute(
+            "INSERT INTO connector_actions(id,bot_id,task_id,connector,request,payload_hash,status,expires_at)
+             VALUES('act-unknown','a',?1,'gmail','{}','h','unknown',4102444800)",
+            [&worker2],
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE tasks SET status='completed' WHERE id=?1",
+            [&worker2],
+        )
+        .unwrap();
+    }
+    coordination::recover(&a2).unwrap();
+    let recovered = board(&a2, &room2);
+    assert_eq!(recovered["phase"], "failed");
+    assert_eq!(recovered["tasks"][0]["status"], "failed");
+}
+
+#[tokio::test]
+async fn wake_queues_commander_chat_even_when_isolated_report_is_queued() {
+    let (a, _dir, room) = fixture().await;
+    let lead = request(&a, &room, "Run one step").await;
+    input(&a, &lead);
+    let one_step = json!({"title":"Single","tasks":[{"bot_id":"a","title":"Write"}]});
+    propose(&a, &lead, &one_step);
+    let _ = action(&a, &room, &board(&a, &room), "start").await.unwrap();
+    let worker = queued(&a, &room, "a");
+    input(&a, &worker);
+    finish(&a, &worker, "Worker done");
+
+    // Commander ("b") now has a queued isolated report turn on a non-room thread.
+    let report = queued(&a, &room, "b");
+    let report_thread: String = a
+        .db()
+        .query_row(
+            "SELECT thread_id FROM thread_tasks WHERE task_id=?1",
+            [&report],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_ne!(report_thread, thread(&room));
+
+    // Waking the commander for a room chat message must NOT be swallowed by the queued report.
+    let woke = super::conversation::wake(&a, &a.db(), &room, "b", false).unwrap();
+    assert!(
+        woke,
+        "queued isolated report must not swallow room chat wake"
+    );
+    let room_chat_queued: i64 = a
+        .db()
+        .query_row(
+            "SELECT count(*) FROM room_runs r
+             JOIN tasks t ON t.id=r.task_id
+             JOIN thread_tasks tt ON tt.task_id=t.id
+             WHERE r.room_id=?1 AND t.bot_id='b' AND t.status='queued' AND tt.thread_id=?2",
+            params![room, thread(&room)],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(room_chat_queued, 1);
+}

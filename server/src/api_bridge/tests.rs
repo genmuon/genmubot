@@ -1204,6 +1204,7 @@ fn saved_turn(user: String, thinking: bool) -> Turn {
             assistant,
             tool_results: Vec::new(),
         }],
+        has_inline_attachments: false,
     }
 }
 
@@ -1282,7 +1283,7 @@ proptest! {
                 user.insert_str(0, &note);
                 newest_note = Some(note);
             }
-            turns.push(Turn { user, attachments: Vec::new(), steps: Vec::new() });
+            turns.push(Turn { user, attachments: Vec::new(), steps: Vec::new(), has_inline_attachments: false });
             if roll == 1 {
                 // A long run that folded its own steps goes on in a continuation turn.
                 turns.last_mut().unwrap().steps.push(Step {
@@ -1295,6 +1296,7 @@ proptest! {
                     user: COMPACT_STEPS_CONTINUE.into(),
                     attachments: Vec::new(),
                     steps: Vec::new(),
+                    has_inline_attachments: false,
                 });
             }
             let mut first: Option<Turn> = None;
@@ -1598,11 +1600,13 @@ fn anthropic_messages_never_emit_consecutive_user_roles_after_unsigned_thinking(
                 }],
                 tool_results: Vec::new(),
             }],
+            has_inline_attachments: false,
         },
         Turn {
             user: "second question".into(),
             attachments: Vec::new(),
             steps: Vec::new(),
+            has_inline_attachments: false,
         },
     ];
     let (messages, had_pdf) = build_anthropic_messages(&turns, &[], true);
@@ -2924,6 +2928,7 @@ fn user_notes_cannot_change_cached_system_instructions() {
         user: input.clone(),
         attachments: Vec::new(),
         steps: Vec::new(),
+        has_inline_attachments: false,
     }];
     let (body, _) = build_anthropic_request_body(
         "claude-sonnet-test",
@@ -2945,6 +2950,7 @@ fn anthropic_request_body_applies_and_disables_prompt_caching_cleanly() {
         user: "Hello Claude".into(),
         attachments: Vec::new(),
         steps: Vec::new(),
+        has_inline_attachments: false,
     }];
     let tools = vec![
         json!({"name": "read_file", "description": "r", "input_schema": {"type": "object"}}),
@@ -3428,6 +3434,7 @@ fn anthropic_cache_control_skips_empty_text_empty_tool_result_and_empty_system()
                 },
             ],
         }],
+        has_inline_attachments: false,
     }];
     let (body, meta) = build_anthropic_request_body(
         "claude-sonnet-test",
@@ -3465,6 +3472,7 @@ fn anthropic_cache_control_skips_empty_text_empty_tool_result_and_empty_system()
                 is_error: false,
             }],
         }],
+        has_inline_attachments: false,
     }];
     let (body2, _) = build_anthropic_request_body(
         "claude-sonnet-test",
@@ -3492,6 +3500,7 @@ fn anthropic_cache_control_skips_empty_text_empty_tool_result_and_empty_system()
         user: String::new(),
         attachments: Vec::new(),
         steps: Vec::new(),
+        has_inline_attachments: false,
     }];
     let (body3, meta3) = build_anthropic_request_body(
         "claude-sonnet-test",
@@ -3733,11 +3742,13 @@ async fn multimodal_attachments_load_once_and_resume_does_not_reinline_prior_tur
                 assistant: vec![ContentBlock::Text { text: "Ok".into() }],
                 tool_results: Vec::new(),
             }],
+            has_inline_attachments: false,
         },
         Turn {
             user: "New turn".into(),
             attachments: vec![".genmubot/attachments/turn2.png".to_owned()],
             steps: Vec::new(),
+            has_inline_attachments: true,
         },
     ];
     let (oai_msgs, _) = build_openai_messages("sys", &two_turns, &loaded_turn2, true, None);
@@ -4483,6 +4494,7 @@ fn successive_compactions_retain_only_the_current_plan_and_keep_original_constra
         user: format!("{} keep originals", "x".repeat(2000)),
         attachments: vec![],
         steps: many,
+        has_inline_attachments: false,
     };
     let folded = summarize_folded_turns(&[turn]);
     assert!(folded.user.contains("keep originals"));
@@ -4514,6 +4526,7 @@ fn compact_turns_for_budget_pass1_and_pass2_preserve_protocol_invariants() {
             user: "Earlier turn".into(),
             attachments: Vec::new(),
             steps: vec![make_step("tu_old", "OLD-".repeat(400), true)],
+            has_inline_attachments: false,
         },
         Turn {
             user: "Active turn".into(),
@@ -4524,6 +4537,7 @@ fn compact_turns_for_budget_pass1_and_pass2_preserve_protocol_invariants() {
                 make_step("tu_cur_2", "STEP2-".repeat(400), false),
                 make_step("tu_cur_3", "STEP3-".repeat(400), false),
             ],
+            has_inline_attachments: false,
         },
     ];
 
@@ -4577,6 +4591,7 @@ fn compact_turns_for_budget_pass1_and_pass2_preserve_protocol_invariants() {
                 }],
                 tool_results: Vec::new(),
             }],
+            has_inline_attachments: false,
         })
         .collect();
 
@@ -4934,6 +4949,7 @@ fn api_bridge_pass2_non_destructive_at_len_3_and_compacts_single_turn_inputs_thi
                 }],
                 tool_results: Vec::new(),
             }],
+            has_inline_attachments: false,
         },
         Turn {
             user: format!("Turn 2: {}", "U".repeat(2000)),
@@ -4944,6 +4960,7 @@ fn api_bridge_pass2_non_destructive_at_len_3_and_compacts_single_turn_inputs_thi
                 }],
                 tool_results: Vec::new(),
             }],
+            has_inline_attachments: false,
         },
         Turn {
             user: format!("Turn 3: {}", "V".repeat(2000)),
@@ -4954,6 +4971,7 @@ fn api_bridge_pass2_non_destructive_at_len_3_and_compacts_single_turn_inputs_thi
                 }],
                 tool_results: Vec::new(),
             }],
+            has_inline_attachments: false,
         },
     ];
     let snap_summary = turns_len3[0].clone();
@@ -4974,6 +4992,7 @@ fn api_bridge_pass2_non_destructive_at_len_3_and_compacts_single_turn_inputs_thi
             }],
             tool_results: Vec::new(),
         }],
+        has_inline_attachments: false,
     });
     assert!(compact_turns_for_budget(&mut turns_len3, 100, &[], 1_500));
     assert_eq!(turns_len3.len(), 3);
@@ -5000,6 +5019,7 @@ fn api_bridge_pass2_non_destructive_at_len_3_and_compacts_single_turn_inputs_thi
         user: "Look at image".into(),
         attachments: vec![att.path.clone()],
         steps: Vec::new(),
+        has_inline_attachments: false,
     }];
     assert!(
         estimate_turns_bytes(&single_small, 0, std::slice::from_ref(&att))
@@ -5036,6 +5056,7 @@ fn api_bridge_pass2_non_destructive_at_len_3_and_compacts_single_turn_inputs_thi
         user: "SINGLE_TURN_GOAL_PRESERVED".into(),
         attachments: Vec::new(),
         steps: (0..4).map(&make_heavy_step).collect(),
+        has_inline_attachments: false,
     }];
     assert!(compact_turns_for_budget(&mut p1_turns, 100, &[], 2_000));
     assert_eq!(p1_turns.len(), 1);
@@ -5070,6 +5091,7 @@ fn api_bridge_pass2_non_destructive_at_len_3_and_compacts_single_turn_inputs_thi
         user: "SINGLE_TURN_GOAL_PRESERVED".into(),
         attachments: Vec::new(),
         steps: (0..6).map(&make_heavy_step).collect(),
+        has_inline_attachments: false,
     }];
     assert!(compact_turns_for_budget(&mut single_turn, 100, &[], 2_000));
     assert_eq!(single_turn.len(), 2);
@@ -5146,11 +5168,13 @@ fn a_large_screenshot_does_not_fold_a_short_conversation() {
                     tool_results: Vec::new(),
                 },
             ],
+            has_inline_attachments: false,
         },
         Turn {
             user: "What does this screenshot show?".into(),
             attachments: vec![".genmubot/attachments/screenshot.png".into()],
             steps: Vec::new(),
+            has_inline_attachments: false,
         },
     ];
     let before = turns.clone();
@@ -5654,16 +5678,19 @@ fn resolve_compaction_budget_caps_large_windows_and_epoch_compaction_preserves_c
             user: "Turn 0 exploration".into(),
             attachments: Vec::new(),
             steps: (0..8).map(|i| make_step(i, 12_000)).collect(),
+            has_inline_attachments: false,
         },
         Turn {
             user: "Turn 1 short check".into(),
             attachments: Vec::new(),
             steps: vec![make_step(100, 1_200)],
+            has_inline_attachments: false,
         },
         Turn {
             user: "Turn 2 active work".into(),
             attachments: Vec::new(),
             steps: (200..206).map(|i| make_step(i, 10_000)).collect(),
+            has_inline_attachments: false,
         },
     ];
 
@@ -5710,6 +5737,7 @@ fn anthropic_multi_anchor_cache_control_places_stable_and_rolling_checkpoints_up
                 }],
                 tool_results: Vec::new(),
             }],
+            has_inline_attachments: false,
         },
         Turn {
             user: "Turn 2 stable boundary".into(),
@@ -5720,6 +5748,7 @@ fn anthropic_multi_anchor_cache_control_places_stable_and_rolling_checkpoints_up
                 }],
                 tool_results: Vec::new(),
             }],
+            has_inline_attachments: false,
         },
         Turn {
             user: "Turn 3 active prompt".into(),
@@ -5736,6 +5765,7 @@ fn anthropic_multi_anchor_cache_control_places_stable_and_rolling_checkpoints_up
                     is_error: false,
                 }],
             }],
+            has_inline_attachments: false,
         },
     ];
     let tools = vec![
@@ -5816,6 +5846,7 @@ async fn openai_skips_historical_reasoning_content_and_falls_back_on_prompt_cach
                 ],
                 tool_results: Vec::new(),
             }],
+            has_inline_attachments: false,
         },
         Turn {
             user: "Active turn".into(),
@@ -5838,6 +5869,7 @@ async fn openai_skips_historical_reasoning_content_and_falls_back_on_prompt_cach
                     is_error: false,
                 }],
             }],
+            has_inline_attachments: false,
         },
     ];
 
@@ -6216,6 +6248,7 @@ fn subagent_scout_mapping_adaptive_effort_and_structured_turn_folding_ledger() {
                     is_error: i == 3,
                 }],
             }],
+            has_inline_attachments: false,
         })
         .collect();
     let folded = summarize_folded_turns(&many);
@@ -6232,4 +6265,496 @@ fn subagent_scout_mapping_adaptive_effort_and_structured_turn_folding_ledger() {
     assert!(text.contains("Touched files & tool outcomes:"));
     assert!(text.contains("edit_file(src/mod_0.rs)"));
     assert!(text.contains("run_command(cargo test --lib) [error]"));
+}
+
+#[tokio::test]
+async fn anthropic_redacted_thinking_replays_without_visible_events_and_strips_on_compaction() {
+    let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let seen_clone = seen.clone();
+    let app = Router::new().fallback(post(move |Json(body): Json<Value>| {
+        let mut guard = seen_clone.lock().unwrap();
+        let idx = guard.len();
+        guard.push(body);
+        async move {
+            let sse = if idx == 0 {
+                concat!(
+                    "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10}}}\n\n",
+                    "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\"opaque-blob-123\"}}\n\n",
+                    "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                    "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_1\",\"name\":\"list_files\",\"input\":{}}}\n\n",
+                    "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+                    "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":15}}\n\n",
+                    "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+                )
+            } else {
+                concat!(
+                    "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":20}}}\n\n",
+                    "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"Done.\"}}\n\n",
+                    "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                    "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\n",
+                    "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+                )
+            };
+            ([("content-type", "text/event-stream")], sse)
+        }
+    }));
+    let (base_url, server_handle) = spawn_mock_server(app).await;
+    let ws = tempfile::tempdir().unwrap();
+    let config = Config {
+        protocol: Protocol::Anthropic,
+        fallback_protocols: Vec::new(),
+        base_url,
+        model: "claude-sonnet-4-5".into(),
+        access: Access::ReadOnly,
+        offline_commands: true,
+        no_builtin_tools: false,
+        effort: None,
+        resume: None,
+        lease: None,
+        sessions_dir: None,
+        key_file: None,
+        blocked_loopback_ports: Vec::new(),
+    };
+    let client = crate::http_client::no_proxy_no_redirect();
+    let mut out = Vec::new();
+    execute_run(
+        &config,
+        ws.path(),
+        "list",
+        "sk-test",
+        None,
+        client,
+        &mut out,
+    )
+    .await
+    .unwrap();
+    server_handle.abort();
+
+    let emitted = String::from_utf8(out).unwrap();
+    assert!(
+        !emitted.contains("opaque-blob-123") && !emitted.contains("redacted_thinking"),
+        "redacted_thinking must not leak to visible stream/assistant events: {emitted}"
+    );
+    let reqs = seen.lock().unwrap();
+    assert_eq!(reqs.len(), 2);
+    let assistant_blocks = reqs[1]["messages"][1]["content"].as_array().unwrap();
+    assert_eq!(
+        assistant_blocks[0],
+        json!({"type": "redacted_thinking", "data": "opaque-blob-123"})
+    );
+
+    // Verify drop_thinking and compaction strip RedactedThinking alongside Thinking.
+    let mut turns = vec![Turn {
+        user: "u".into(),
+        attachments: Vec::new(),
+        steps: vec![Step {
+            assistant: vec![
+                ContentBlock::RedactedThinking {
+                    data: "secret-blob".into(),
+                },
+                ContentBlock::Thinking {
+                    thinking: "thought".into(),
+                    signature: Some("sig".into()),
+                },
+                ContentBlock::Text { text: "ok".into() },
+            ],
+            tool_results: Vec::new(),
+        }],
+        has_inline_attachments: false,
+    }];
+    let mut compact_turns = vec![
+        Turn {
+            user: "u".into(),
+            attachments: Vec::new(),
+            steps: vec![Step {
+                assistant: vec![
+                    ContentBlock::RedactedThinking {
+                        data: "R".repeat(4000),
+                    },
+                    ContentBlock::Thinking {
+                        thinking: "thought".into(),
+                        signature: Some("sig".into()),
+                    },
+                    ContentBlock::Text { text: "ok".into() },
+                ],
+                tool_results: Vec::new(),
+            }],
+            has_inline_attachments: false,
+        },
+        Turn {
+            user: "next".into(),
+            attachments: Vec::new(),
+            steps: vec![Step {
+                assistant: vec![ContentBlock::Text {
+                    text: "latest step".into(),
+                }],
+                tool_results: Vec::new(),
+            }],
+            has_inline_attachments: false,
+        },
+    ];
+    drop_thinking(&mut turns);
+    assert_eq!(
+        turns[0].steps[0].assistant,
+        vec![ContentBlock::Text { text: "ok".into() }]
+    );
+    assert!(compact_turns_for_budget(&mut compact_turns, 0, &[], 1500));
+    assert_eq!(
+        compact_turns[0].steps[0].assistant,
+        vec![ContentBlock::Text { text: "ok".into() }]
+    );
+}
+
+#[test]
+fn inline_attachments_stay_pinned_to_initial_turn_across_follow_ups_and_pass2_folds() {
+    let img = inline_attachment(crate::bridge_extras::AttachmentKind::Image, 64);
+    let turns = vec![
+        Turn {
+            user: "Initial with image".into(),
+            attachments: vec![img.path.clone()],
+            steps: vec![Step {
+                assistant: vec![ContentBlock::Text {
+                    text: COMPACT_STEP_SUMMARY_PREFIX.to_owned() + "folded",
+                }],
+                tool_results: Vec::new(),
+            }],
+            has_inline_attachments: true,
+        },
+        Turn {
+            user: COMPACT_STEPS_CONTINUE.to_owned(),
+            attachments: Vec::new(),
+            steps: vec![Step {
+                assistant: vec![ContentBlock::Text {
+                    text: "Still working".into(),
+                }],
+                tool_results: Vec::new(),
+            }],
+            has_inline_attachments: false,
+        },
+        Turn {
+            user: "Follow-up question".into(),
+            attachments: Vec::new(),
+            steps: Vec::new(),
+            has_inline_attachments: false,
+        },
+    ];
+
+    let (anth, _) = build_anthropic_messages(&turns, std::slice::from_ref(&img), true);
+    let image_msg_indices: Vec<usize> = anth
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| {
+            m["content"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|b| b["type"] == "image"))
+        })
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(
+        image_msg_indices,
+        vec![0],
+        "Anthropic image must stay on initial turn only: {anth:?}"
+    );
+
+    let (oai, _) = build_openai_messages("sys", &turns, std::slice::from_ref(&img), true, None);
+    let oai_image_indices: Vec<usize> = oai
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| {
+            m["content"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|b| b["type"] == "image_url"))
+        })
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(
+        oai_image_indices,
+        vec![1],
+        "OpenAI image must stay on initial user message only: {oai:?}"
+    );
+}
+
+#[tokio::test]
+async fn responses_incomplete_max_output_tokens_empty_args_and_multipart_refusal() {
+    // 1. response.incomplete with max_output_tokens and partial text succeeds with stop_reason=max_tokens.
+    let app_partial = Router::new().fallback(post(|| async {
+        let ev1 = json!({"type":"response.output_text.delta","delta":"partial text"});
+        let ev2 = json!({
+            "type":"response.incomplete",
+            "response":{
+                "status":"incomplete",
+                "incomplete_details":{"reason":"max_output_tokens"},
+                "output":[{"type":"message","content":[{"type":"output_text","text":"partial text"}]}],
+                "usage":{"input_tokens":10,"output_tokens":16}
+            }
+        });
+        (
+            [("content-type", "text/event-stream")],
+            format!("data: {ev1}\n\ndata: {ev2}\n\n"),
+        )
+    }));
+    let (base1, h1) = spawn_mock_server(app_partial).await;
+    let ws = tempfile::tempdir().unwrap();
+    let cfg = |base_url: String| Config {
+        protocol: Protocol::Responses,
+        fallback_protocols: Vec::new(),
+        base_url: format!("{base_url}/v1"),
+        model: "gpt-test".into(),
+        access: Access::ReadOnly,
+        offline_commands: true,
+        no_builtin_tools: false,
+        effort: None,
+        resume: None,
+        lease: None,
+        sessions_dir: None,
+        key_file: None,
+        blocked_loopback_ports: Vec::new(),
+    };
+    let client = crate::http_client::no_proxy_no_redirect();
+    let mut out1 = Vec::new();
+    execute_run(
+        &cfg(base1),
+        ws.path(),
+        "Hi",
+        "sk-test",
+        None,
+        client,
+        &mut out1,
+    )
+    .await
+    .unwrap();
+    h1.abort();
+    let lines1: Vec<Value> = String::from_utf8(out1)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let res1 = lines1.iter().find(|v| v["type"] == "result").unwrap();
+    assert_eq!(res1["result"], "partial text");
+    assert_eq!(res1["stop_reason"], "max_tokens");
+
+    // 2. function_call with empty arguments "" is accepted and executed as {}.
+    let step_idx = Arc::new(Mutex::new(0usize));
+    let step_idx_clone = step_idx.clone();
+    let app_empty_args = Router::new().fallback(post(move || {
+        let mut idx = step_idx_clone.lock().unwrap();
+        let cur = *idx;
+        *idx += 1;
+        async move {
+            let ev = if cur == 0 {
+                json!({
+                    "type":"response.completed",
+                    "response":{
+                        "status":"completed",
+                        "output":[{"type":"function_call","call_id":"fc_empty","name":"list_files","arguments":""}]
+                    }
+                })
+            } else {
+                json!({
+                    "type":"response.completed",
+                    "response":{
+                        "status":"completed",
+                        "output":[{"type":"message","content":[{"type":"output_text","text":"listed ok"}]}]
+                    }
+                })
+            };
+            ([("content-type", "text/event-stream")], format!("data: {ev}\n\n"))
+        }
+    }));
+    let (base2, h2) = spawn_mock_server(app_empty_args).await;
+    let mut out2 = Vec::new();
+    execute_run(
+        &cfg(base2),
+        ws.path(),
+        "list",
+        "sk-test",
+        None,
+        client,
+        &mut out2,
+    )
+    .await
+    .unwrap();
+    h2.abort();
+    assert!(String::from_utf8(out2).unwrap().contains("listed ok"));
+
+    // 3. Multi-part refusal accumulates all refusal segments cleanly.
+    let app_refusal = Router::new().fallback(post(|| async {
+        let ev = json!({
+            "type":"response.completed",
+            "response":{
+                "status":"completed",
+                "output":[{
+                    "type":"message",
+                    "content":[
+                        {"type":"refusal","refusal":"Cannot comply: "},
+                        {"type":"refusal","refusal":"policy violation"}
+                    ]
+                }]
+            }
+        });
+        (
+            [("content-type", "text/event-stream")],
+            format!("data: {ev}\n\n"),
+        )
+    }));
+    let (base3, h3) = spawn_mock_server(app_refusal).await;
+    let mut out3 = Vec::new();
+    let err3 = execute_run(
+        &cfg(base3),
+        ws.path(),
+        "bad",
+        "sk-test",
+        None,
+        client,
+        &mut out3,
+    )
+    .await
+    .unwrap_err();
+    h3.abort();
+    assert!(
+        err3.contains("Cannot comply: policy violation"),
+        "expected full multi-part refusal, got: {err3}"
+    );
+}
+
+#[tokio::test]
+async fn openai_parallel_tool_calls_without_index_allocate_distinct_slots() {
+    let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let seen_clone = seen.clone();
+    let app = Router::new().fallback(post(move |Json(body): Json<Value>| {
+        let mut guard = seen_clone.lock().unwrap();
+        let idx = guard.len();
+        guard.push(body);
+        async move {
+            let sse = if idx == 0 {
+                // First chunk has two parallel calls without `index`; third chunk adds a third distinct call id without `index`.
+                concat!(
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"c1\",\"function\":{\"name\":\"list_files\",\"arguments\":\"{\\\"path\\\":\\\".\\\"}\"}},{\"id\":\"c2\",\"function\":{\"name\":\"list_files\",\"arguments\":\"{\\\"path\\\":\\\".\\\"}\"}}]}}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"c3\",\"function\":{\"name\":\"list_files\",\"arguments\":\"{\\\"path\\\":\\\".\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                    "data: [DONE]\n\n"
+                )
+            } else {
+                "data: {\"choices\":[{\"delta\":{\"content\":\"all three done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+            };
+            ([("content-type", "text/event-stream")], sse)
+        }
+    }));
+    let (base_url, h) = spawn_mock_server(app).await;
+    let ws = tempfile::tempdir().unwrap();
+    let config = Config {
+        protocol: Protocol::OpenAi,
+        fallback_protocols: Vec::new(),
+        base_url: format!("{base_url}/v1"),
+        model: "gpt-test".into(),
+        access: Access::ReadOnly,
+        offline_commands: true,
+        no_builtin_tools: false,
+        effort: None,
+        resume: None,
+        lease: None,
+        sessions_dir: None,
+        key_file: None,
+        blocked_loopback_ports: Vec::new(),
+    };
+    let client = crate::http_client::no_proxy_no_redirect();
+    let mut out = Vec::new();
+    execute_run(
+        &config,
+        ws.path(),
+        "list",
+        "sk-test",
+        None,
+        client,
+        &mut out,
+    )
+    .await
+    .unwrap();
+    h.abort();
+
+    let reqs = seen.lock().unwrap();
+    assert_eq!(reqs.len(), 2);
+    let tool_msgs: Vec<&str> = reqs[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .filter_map(|m| m["tool_call_id"].as_str())
+        .collect();
+    assert_eq!(tool_msgs, vec!["c1", "c2", "c3"]);
+}
+
+#[tokio::test]
+async fn thinking_only_final_turn_fails_when_blank_or_truncated_after_pre_tool_text() {
+    let client = crate::http_client::no_proxy_no_redirect();
+    let ws = tempfile::tempdir().unwrap();
+    let make_cfg = |base_url: String| Config {
+        protocol: Protocol::OpenAi,
+        fallback_protocols: Vec::new(),
+        base_url: format!("{base_url}/v1"),
+        model: "gpt-test".into(),
+        access: Access::ReadOnly,
+        offline_commands: true,
+        no_builtin_tools: false,
+        effort: None,
+        resume: None,
+        lease: None,
+        sessions_dir: None,
+        key_file: None,
+        blocked_loopback_ports: Vec::new(),
+    };
+
+    // 1. Blank thinking-only first turn fails.
+    let app1 = Router::new().fallback(post(|| async {
+        (
+            [("content-type", "text/event-stream")],
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"hmm...\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+        )
+    }));
+    let (base1, h1) = spawn_mock_server(app1).await;
+    let mut out1 = Vec::new();
+    let err1 = execute_run(
+        &make_cfg(base1),
+        ws.path(),
+        "hi",
+        "sk-test",
+        None,
+        client,
+        &mut out1,
+    )
+    .await
+    .unwrap_err();
+    h1.abort();
+    assert!(err1.contains("empty response"), "got: {err1}");
+
+    // 2. Truncated thinking-only turn after pre-tool text fails instead of returning stale pre-tool text.
+    let call_n = Arc::new(Mutex::new(0usize));
+    let call_n_clone = call_n.clone();
+    let app2 = Router::new().fallback(post(move || {
+        let mut n = call_n_clone.lock().unwrap();
+        let cur = *n;
+        *n += 1;
+        async move {
+            let sse = if cur == 0 {
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Checking files...\",\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"list_files\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
+            } else {
+                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"still thinking...\"},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n"
+            };
+            ([("content-type", "text/event-stream")], sse)
+        }
+    }));
+    let (base2, h2) = spawn_mock_server(app2).await;
+    let mut out2 = Vec::new();
+    let err2 = execute_run(
+        &make_cfg(base2),
+        ws.path(),
+        "hi",
+        "sk-test",
+        None,
+        client,
+        &mut out2,
+    )
+    .await
+    .unwrap_err();
+    h2.abort();
+    assert!(err2.contains("output limit reached"), "got: {err2}");
 }

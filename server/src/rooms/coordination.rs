@@ -519,7 +519,7 @@ fn settle(a: &App, c: &mut Connection, room: &str, task: &str) -> Result<Vec<Str
 }
 fn rejected(c: &Connection, task: &str) -> rusqlite::Result<bool> {
     c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM connector_actions WHERE task_id=?1 AND status='rejected')",
+        "SELECT EXISTS(SELECT 1 FROM connector_actions WHERE task_id=?1 AND status IN ('rejected','cancelled','unknown','expired'))",
         [task],
         |r| r.get(0),
     )

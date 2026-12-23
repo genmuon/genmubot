@@ -1645,7 +1645,11 @@ pub fn cancel_task(c: &Connection, task: &str) -> rusqlite::Result<()> {
     Ok(())
 }
 
-pub fn cancel_action(c: &Connection, task: &str, id: &str) -> rusqlite::Result<()> {
+pub(super) fn cancel_action_settling(
+    c: &Connection,
+    task: &str,
+    id: &str,
+) -> rusqlite::Result<Option<String>> {
     if c.execute(
         "UPDATE connector_actions SET status='cancelled' WHERE id=?1 AND task_id=?2 AND status='pending'",
         params![id, task],
@@ -1656,7 +1660,13 @@ pub fn cancel_action(c: &Connection, task: &str, id: &str) -> rusqlite::Result<(
             "connector_action_finished",
             json!({"action_id":id,"status":"cancelled"}),
         )?;
+        return rooms::coordination::settle_rejection(c, task);
     }
+    Ok(None)
+}
+
+pub fn cancel_action(c: &Connection, task: &str, id: &str) -> rusqlite::Result<()> {
+    cancel_action_settling(c, task, id)?;
     Ok(())
 }
 
@@ -1927,9 +1937,13 @@ fn tell_expired(a: &App, c: &Connection, id: &str) -> Result<Option<String>, Api
 pub fn sweep_app(a: &App) -> rusqlite::Result<()> {
     let c = a.db();
     let mut told = Vec::new();
+    let mut expired_rooms = Vec::new();
     let expired = sweep(&c)?;
     let had_expired = !expired.is_empty();
-    for (id, _) in expired {
+    for (id, task) in expired {
+        if let Some(room) = rooms::room_of(&c, &task) {
+            expired_rooms.push(room);
+        }
         match tell_expired(a, &c, &id) {
             Ok(Some(bot)) => told.push(bot),
             Ok(None) => {}
@@ -1941,9 +1955,13 @@ pub fn sweep_app(a: &App) -> rusqlite::Result<()> {
     bot_tools::git::sweep_bundles(a, &c)?;
     drop(c);
     told.dedup();
+    expired_rooms.dedup();
     if had_expired {
         a.sync.bump_waiting();
         a.sync.bump_bots();
+    }
+    for room in expired_rooms {
+        a.sync.bump_chat(&room);
     }
     for bot in told {
         a.sync.bump_chat(&bot);

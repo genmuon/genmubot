@@ -1413,12 +1413,14 @@ struct SessionFile<T = Vec<Turn>> {
     turns: T,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub(crate) struct Turn {
     pub(crate) user: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) attachments: Vec<String>,
     pub(crate) steps: Vec<Step>,
+    #[serde(skip)]
+    pub(crate) has_inline_attachments: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -1435,6 +1437,9 @@ pub(crate) enum ContentBlock {
         thinking: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         signature: Option<String>,
+    },
+    RedactedThinking {
+        data: String,
     },
     Text {
         text: String,
@@ -1535,7 +1540,7 @@ impl<U> StepOutcome<U> {
 pub(crate) fn assistant_event_blocks(blocks: &[ContentBlock]) -> Vec<Value> {
     blocks
         .iter()
-        .map(|b| match b {
+        .filter_map(|b| match b {
             ContentBlock::Thinking {
                 thinking,
                 signature,
@@ -1544,15 +1549,16 @@ pub(crate) fn assistant_event_blocks(blocks: &[ContentBlock]) -> Vec<Value> {
                 if let Some(sig) = signature {
                     obj["signature"] = json!(sig);
                 }
-                obj
+                Some(obj)
             }
-            ContentBlock::Text { text } => json!({"type": "text", "text": text}),
-            ContentBlock::ToolUse { id, name, input } => json!({
+            ContentBlock::RedactedThinking { .. } => None,
+            ContentBlock::Text { text } => Some(json!({"type": "text", "text": text})),
+            ContentBlock::ToolUse { id, name, input } => Some(json!({
                 "type": "tool_use",
                 "id": id,
                 "name": name,
                 "input": input,
-            }),
+            })),
         })
         .collect()
 }
@@ -1605,13 +1611,18 @@ fn fold_saved_turns(turns: &mut Vec<Turn>, keep: usize) {
     summary.user.push_str(&notes);
     turns.splice(..split, [summary]);
     for step in turns[1..].iter_mut().flat_map(|turn| &mut turn.steps) {
-        if step
-            .assistant
-            .iter()
-            .any(|b| !matches!(b, ContentBlock::Thinking { .. }))
-        {
-            step.assistant
-                .retain(|b| !matches!(b, ContentBlock::Thinking { .. }));
+        if step.assistant.iter().any(|b| {
+            !matches!(
+                b,
+                ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. }
+            )
+        }) {
+            step.assistant.retain(|b| {
+                !matches!(
+                    b,
+                    ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. }
+                )
+            });
         }
     }
 }
@@ -1726,6 +1737,9 @@ pub(crate) fn estimate_turns_bytes(
                             total = total.saturating_add(sig.len());
                         }
                     }
+                    ContentBlock::RedactedThinking { data } => {
+                        total = total.saturating_add(data.len());
+                    }
                     ContentBlock::Text { text } => {
                         total = total.saturating_add(text.len());
                     }
@@ -1760,7 +1774,7 @@ fn append_folded_steps(summary: &mut String, steps: &[Step], turn: Option<usize>
                 }
             }
             ContentBlock::ToolUse { name, .. } => remember_tool_name(&mut tools, name),
-            ContentBlock::Thinking { .. } => {}
+            ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. } => {}
         }
     }
     if tools.is_empty() && last_text.is_empty() {
@@ -2008,6 +2022,7 @@ fn summarize_folded_turns_inner(folded: &[Turn]) -> Turn {
             assistant: vec![ContentBlock::Text { text }],
             tool_results: Vec::new(),
         }],
+        has_inline_attachments: false,
     }
 }
 
@@ -2110,14 +2125,20 @@ fn compact_step_slice(
             }
         }
         if strip_thinking || step_mutated {
-            let has_non_thinking = step
-                .assistant
-                .iter()
-                .any(|b| !matches!(b, ContentBlock::Thinking { .. }));
+            let has_non_thinking = step.assistant.iter().any(|b| {
+                !matches!(
+                    b,
+                    ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. }
+                )
+            });
             if has_non_thinking {
                 let before = step.assistant.len();
-                step.assistant
-                    .retain(|b| !matches!(b, ContentBlock::Thinking { .. }));
+                step.assistant.retain(|b| {
+                    !matches!(
+                        b,
+                        ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. }
+                    )
+                });
                 if step.assistant.len() < before {
                     compacted = true;
                 }
@@ -2289,6 +2310,7 @@ fn compact_turns_inner(
             user: COMPACT_STEPS_CONTINUE.to_owned(),
             attachments: Vec::new(),
             steps: remaining,
+            has_inline_attachments: false,
         });
     }
     true
