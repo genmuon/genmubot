@@ -3006,6 +3006,8 @@ fn poll_updates(state: &mut State, now: f64, tx: &mut Tx) -> bool {
         .pending_operations
         .values()
         .any(|pending| matches!(pending, PendingOperation::Blocking));
+    // After the page and the changes have settled, as nothing may wake another poll.
+    crate::view::panels::connections::add_widget(state);
     state.with_runtime(|rt, s| rt.before_drain_actions(s));
     for action in std::mem::take(&mut state.actions) {
         let (expected, action) = match action {
@@ -3801,7 +3803,8 @@ fn poll_mail(state: &mut State, tx: &mut Tx) -> bool {
     for effect in std::mem::take(&mut state.mail.effects) {
         match effect {
             MailEffect::Islands(islands) => {
-                crate::view::connector_widget::replace_islands(state, islands)
+                crate::view::connector_widget::replace_islands(state, islands);
+                crate::view::island_dock::sync(state);
             }
             MailEffect::OpenMailbox(id) => crate::view::island_dock::open_mail(state, &id),
             MailEffect::Opened(island) => {
@@ -4672,7 +4675,10 @@ fn apply_snapshot(
     let team_changed = state.boot["team"] != boot["team"];
     state.boot = boot;
     pictured(state);
-    if state.team().is_none() {
+    // An account without a company has Market too, and new lists are no reason to close it.
+    if state.team().is_none()
+        && (team_changed || !crate::view::stage::shows(state, crate::view::stage::MARKET))
+    {
         crate::view::stage::close(state);
     }
     state.with_runtime(|rt, s| {

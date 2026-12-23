@@ -776,6 +776,92 @@ fn permanent_delete_waits_for_a_separate_bound_confirmation_click() {
     ));
 }
 #[test]
+fn the_question_before_a_mailbox_goes_names_it_and_all_that_goes_with_it() {
+    let unsent = "尚未发送的内容会丢失。取消后可以继续编辑。";
+    let said = |rt: &mut Runtime<State>| {
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        words(rt, "mail-confirmation").join("\n")
+    };
+    let mut s = fixture();
+    s.panel = None;
+    s.islands[0]["name"] = "工作邮箱".into();
+    s.mail.error = Some("旧错误".into());
+    s.mail.activate(None);
+    delete_mailbox(&mut s, "mail-1");
+    assert!(s.mail.actions.is_empty());
+    let mut rt = runtime(s);
+    let asked = said(&mut rt);
+    assert!(asked.contains("工作邮箱") && asked.contains("owner@example.invalid"));
+    assert!(!asked.contains(unsent) && !asked.contains("旧错误"));
+    rt.update(|s, _| s.mail.reply().unwrap());
+    assert!(
+        !said(&mut rt).contains(unsent),
+        "nobody wrote in this draft"
+    );
+    rt.update(|s, _| s.mail.compose_mut().unwrap().text = rune::TextEdit::new("未发"));
+    assert!(said(&mut rt).contains(unsent));
+
+    // It stays while the mailbox goes, and tells what stopped it.
+    click(&mut rt, "mail-confirm-accept");
+    let sent = rt.state.mail.actions.pop_front();
+    assert!(matches!(sent, Some(MailAction::DeleteMailbox(_))));
+    rt.update(|s, _| s.mail.error = Some("删不掉".into()));
+    let failed = said(&mut rt);
+    assert!(failed.contains("删不掉") && failed.contains("owner@example.invalid"));
+
+    // One nothing is known about yet is read before it can go.
+    let mut s = fixture();
+    s.mail.boxes.clear();
+    delete_mailbox(&mut s, "mail-1");
+    assert!(s.mail.confirming() && s.mail.busy_for("mail-1"));
+    let read = s.mail.actions.pop_front();
+    assert!(matches!(read, Some(MailAction::ReadStatus(_))));
+}
+#[test]
+fn the_question_before_a_mailbox_goes_can_be_left_until_it_is_answered() {
+    let cancel = "mail-confirm-cancel";
+    for (answered, key) in [
+        (false, Some(cancel)),
+        (false, None),
+        (true, Some(cancel)),
+        (true, None),
+    ] {
+        let mut s = fixture();
+        s.panel = None;
+        if !answered {
+            // Its account is read first, which takes long behind a server that does not answer.
+            s.mail.boxes.clear();
+        }
+        delete_mailbox(&mut s, "mail-1");
+        if answered {
+            s.mail.confirm().unwrap();
+        }
+        let mut rt = runtime(s);
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        assert!(rt.state.mail.busy);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("mail-confirm-accept") && e.disabled)
+        );
+        match key {
+            Some(key) => click(&mut rt, key),
+            None => {
+                rt.key(rune::KeyEvent {
+                    key: rune::Key::Escape,
+                    mods: rune::Mods::default(),
+                });
+                rt.frame(0.0);
+            }
+        }
+        assert_eq!(rt.state.mail.confirming(), answered, "{key:?}");
+    }
+}
+#[test]
 fn relogin_picks_the_form_by_domain() {
     for (address, pop, form) in [
         ("a@Gmail.com", false, "gmail"),

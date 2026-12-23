@@ -532,13 +532,26 @@ pub fn execute(t: &impl MailTransport, action: MailAction) -> Result<Outcome, St
             )?)
         }
         MailAction::DeleteMailbox(scope) => {
-            let status = account(t, &scope)?;
-            if status.address.is_some() {
-                return Err("请先退出邮箱，再删除这个挂件。".into());
+            // Read before anything goes: a mailbox that is gone must not end in an error, not even
+            // when the first try's answer was lost or another device was faster.
+            let mut left = islands(t.get("/islands")?)?;
+            let listed = left.len();
+            left.retain(|island| island["id"] != scope.island);
+            if left.len() < listed {
+                // The server only deletes a mailbox that is signed out.
+                let status = account(t, &scope)?;
+                if status.login_id != scope.login_id {
+                    return Err("邮箱账号已变化，请重新读取后操作。".into());
+                }
+                if let Some(address) = status.address {
+                    t.post(
+                        &format!("{}/logout", scope.base()?),
+                        json!({"expected":{"address":address, "login_id":scope.login_id}}),
+                    )?;
+                }
+                t.delete(&format!("/islands/{}", encode_id(&scope.island)?))?;
             }
-            Outcome::LoggedOut(islands(
-                t.delete(&format!("/islands/{}", encode_id(&scope.island)?))?,
-            )?)
+            Outcome::LoggedOut(left)
         }
         MailAction::MakeBot(scope) => {
             account(t, &scope)?;

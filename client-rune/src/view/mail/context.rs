@@ -57,13 +57,12 @@ impl MailView<'_> {
     }
     pub fn scope(&self) -> Option<Scope> {
         let b = self.mailbox()?;
-        Some(Scope {
-            session: self.session?,
-            island: self.current.clone()?,
-            address: b.status.as_ref().and_then(|status| status.address.clone()),
-            folder: b.folder.clone(),
-            revision: b.revision,
-        })
+        Some(Scope::new(
+            self.session?,
+            self.current.as_deref()?,
+            &b.folder,
+            Some(b),
+        ))
     }
     pub fn can_reconcile_transfer(&self, target: &ChatTarget) -> bool {
         self.scope().is_some_and(|scope| {

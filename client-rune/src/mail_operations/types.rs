@@ -22,6 +22,8 @@ pub const RICH_DRAFT_REQUIRES_UPDATE: &str =
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 pub struct MailStatus {
     pub address: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub login_id: String,
     #[serde(default)]
     pub protocol: String,
     #[serde(default)]
@@ -151,10 +153,23 @@ pub struct Scope {
     pub session: u32,
     pub island: String,
     pub address: Option<String>,
+    pub login_id: String,
     pub folder: String,
     pub revision: u64,
 }
 impl Scope {
+    pub(crate) fn new(session: u32, island: &str, folder: &str, mailbox: Option<&Mailbox>) -> Self {
+        let status = mailbox.and_then(|b| b.status.as_ref());
+        Self {
+            session,
+            island: island.to_owned(),
+            address: status.and_then(|s| s.address.clone()),
+            login_id: status.map(|s| s.login_id.clone()).unwrap_or_default(),
+            folder: folder.to_owned(),
+            revision: mailbox.map_or(1, |b| b.revision),
+        }
+    }
+
     pub fn base(&self) -> Result<String, String> {
         Ok(format!("/mail/{}", encode_id(&self.island)?))
     }
@@ -1331,13 +1346,7 @@ impl MailState {
     }
     pub(crate) fn scope_for(&self, island: &str) -> Option<Scope> {
         let b = self.boxes.get(island)?;
-        Some(Scope {
-            session: self.session?,
-            island: island.to_owned(),
-            address: b.status.as_ref().and_then(|s| s.address.clone()),
-            folder: b.folder.clone(),
-            revision: b.revision,
-        })
+        Some(Scope::new(self.session?, island, &b.folder, Some(b)))
     }
     // A saved filter must not navigate the visible mailbox. Only use another
     // folder from the current account's own directory, with the same revision.
@@ -1538,9 +1547,12 @@ impl MailState {
     }
     /// Called for each mailbox on screen, including a dock pane that doesn't own the keyboard.
     pub fn refresh_changed(&mut self, id: &str) {
+        // Behind a question about deleting it, a read would lock the keys and drop its error.
         if self.busy_for(id)
             || self.actions.len() >= 8
-            || self.ui_for(id).is_some_and(|ui| ui.settings_page)
+            || self.ui_for(id).is_some_and(|ui| {
+                ui.settings_page || matches!(ui.confirmation, Some(Confirmation::DeleteMailbox(_)))
+            })
         {
             return;
         }
@@ -1981,7 +1993,13 @@ impl MailState {
                 self.enqueue(MailAction::Delete(intent));
             }
             Confirmation::Logout(scope) => self.enqueue(MailAction::Logout(scope)),
-            Confirmation::DeleteMailbox(scope) => self.enqueue(MailAction::DeleteMailbox(scope)),
+            Confirmation::DeleteMailbox(scope) => {
+                // The question stays until the mailbox is gone, and says what stopped it.
+                self.ui.confirmation = Some(Confirmation::DeleteMailbox(scope.clone()));
+                if !self.owner_busy() {
+                    self.enqueue(MailAction::DeleteMailbox(scope));
+                }
+            }
             Confirmation::MakeBot(scope) => self.enqueue(MailAction::MakeBot(scope)),
             Confirmation::DiscardDraft(id) => {
                 self.drafts.remove(&id);

@@ -1045,7 +1045,7 @@ pub(crate) fn show(s: &mut State, id: &str) {
     }
     s.island_dock.flyout = None;
     close_popup(s);
-    if !narrow(s) && s.stage.open.is_some() && !s.popouts.has_stage() && columns(s).is_empty() {
+    if s.stage.open.is_some() && !s.popouts.has_stage() && (narrow(s) || columns(s).is_empty()) {
         super::stage::close(s);
     }
     if let Some(window) = s
@@ -1636,7 +1636,7 @@ pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
         .disabled(blocked);
     list = layouts(list.group(settings).group(window));
     if mail && from_header {
-        return Some(super::mail::header_menu(s, id, list));
+        list = super::mail::header_menu(s, id, list);
     }
     list = list.sep();
     if page {
@@ -1650,9 +1650,7 @@ pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
     }
     list = list.item(
         "island-delete",
-        tr(if mail {
-            "管理邮箱挂件"
-        } else if reply {
+        tr(if reply {
             // A pinned reply is still in the chat: this takes back the pin, nothing more.
             "取消固定"
         } else {
@@ -1661,19 +1659,19 @@ pub(super) fn bookmark_menu(s: &State) -> Option<super::menu::Menu> {
         pick(|s, id| {
             let mail = island(s, id).is_some_and(|item| item["kind"] == "mail");
             if mail {
-                // The mailbox page verifies current sign-in state before deleting.
+                // It signs out as well, so the mailbox asks its own question.
                 close_popup(s);
-                show(s, id);
+                super::mail::delete_mailbox(s, id);
             } else {
                 edit(s, id, Menu::Delete);
             }
         }),
     );
-    if !mail && !reply {
+    if !reply {
         list = list.danger();
     }
-    list = list.disabled(blocked || mail && s.mail.busy);
-    Some(list)
+    let busy = mail && (s.mail.busy_for(id) || s.mail.session.is_none());
+    Some(list.disabled(blocked || busy))
 }
 
 // A pinned Space or Usage shortcut lives below Add. It must not take a second slot in the list or its sort order.
@@ -3219,7 +3217,7 @@ fn add_height(lines: usize, mobile: bool) -> f32 {
 
 /// Show what each tap does. A connector that needs setup opens its own connection
 /// page, while a template starts a conversation with the main Bot.
-fn add_dialog(s: &State, k: &Kit, width: f32, height: f32) -> El {
+fn add_dialog(s: &State, k: &Kit, width: f32, height: f32, phone: bool) -> El {
     use super::connector_widget as connector;
     // Sheet insets, scrollbar and group padding leave 52pt outside the rows.
     let room = if super::popout::in_prompt(s) {
@@ -3345,6 +3343,29 @@ fn add_dialog(s: &State, k: &Kit, width: f32, height: f32) -> El {
                     connector::add(s, kind);
                 }),
             );
+        } else if phone {
+            // The app's page has no sign-in to offer here either. A phone shows no tooltip, so
+            // the reason keeps a line of its own, and only the icon fades.
+            let note = tr("在电脑上连接");
+            setup.push(
+                action(format!("island-connect-{kind}"), false)
+                    .opacity(1.0)
+                    .w_full()
+                    .label(format!("{name} · {note}"))
+                    .child(mark().opacity(0.55))
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .child(text(name).font(face).color(k.c.text_muted).truncate())
+                            .child(
+                                text(note)
+                                    .font(font(k, 12.0, 400.0))
+                                    .color(k.c.text_muted)
+                                    .wrap_anywhere(),
+                            ),
+                    ),
+            );
         } else {
             setup.push(
                 entry(
@@ -3358,8 +3379,7 @@ fn add_dialog(s: &State, k: &Kit, width: f32, height: f32) -> El {
                 .on_press(move |s: &mut State| {
                     if s.ready && !s.busy {
                         close_popup(s);
-                        super::market::sheet::open(s, super::market::sheet::APPS);
-                        super::panels::connections::select(s, Some(app.to_owned()));
+                        super::panels::connections::connect_widget(s, kind);
                     }
                 }),
             );
@@ -3805,7 +3825,7 @@ pub(super) fn popup(s: &State, k: &Kit, width: f32, height: f32) -> Option<El> {
     let action_title;
     let mut footer_override: Option<El> = None;
     match popup {
-        Popup::Add => return Some(add_dialog(s, k, width, height)),
+        Popup::Add => return Some(add_dialog(s, k, width, height, super::quota::PHONE)),
         Popup::Layouts => return Some(layouts_dialog(s, k, width, height)),
         Popup::Bookmark { id, menu, .. } => {
             let menu = *menu;
@@ -7109,6 +7129,50 @@ mod tests {
     }
 
     #[test]
+    fn a_phone_says_in_the_row_that_an_app_connects_on_a_computer() {
+        let mut s = workbench();
+        s.fixture = true;
+        s.boot = json!({"connectors": [
+            {"id": "calendar", "status": "disconnected"},
+            {"id": "notion", "status": "connected"}
+        ]});
+        open_new_widget(&mut s);
+        fn phone(s: &State, cx: &mut rune::Cx<State>) -> El {
+            let (width, height) = cx.window_size();
+            add_dialog(s, &crate::theme::kit(false), width, height, true)
+        }
+        // Whatever the font, at 280 points no label fits beside its name, and at 150 the note is
+        // too long for a line: it takes more of them rather than lose its end.
+        let mut rt = Runtime::new(s, phone, (150.0, 700.0), Env::new(false, 1.0));
+        let note = |rt: &mut Runtime<State>| {
+            rt.frame(0.0);
+            let [_, top, _, height] = rt.presented("island-connect-calendar").unwrap().0;
+            let said = tr("在电脑上连接");
+            let mut texts = rt.elements().into_iter();
+            let note = texts.find(|e| e.text.as_deref() == Some(said.as_str()));
+            let [_, y, _, h] = note.unwrap().rect;
+            assert!(y >= top && y + h <= top + height);
+            h
+        };
+        let lines = note(&mut rt);
+        rt.set_viewport((280.0, 700.0), 1.0);
+        assert!(lines > note(&mut rt));
+        let tap = |rt: &mut Runtime<State>, key: &str| {
+            let [x, y, w, h] = rt.presented(key).unwrap().0;
+            rt.pointer_down(x + w / 2.0, y + h / 2.0);
+            rt.pointer_up(x + w / 2.0, y + h / 2.0);
+            rt.frame(0.0);
+        };
+        tap(&mut rt, "island-connect-calendar");
+        assert!(rt.state.stage.open.is_none() && rt.state.island_dock.popup.is_some());
+        tap(&mut rt, "island-add-notion");
+        assert!(matches!(
+            rt.state.actions.pop(),
+            Some(Action::CreateConnectorIsland(ref kind)) if kind == "notion"
+        ));
+    }
+
+    #[test]
     fn open_regular_widget_header_menu_exposes_pin_rename_clear_and_clear_works_while_open() {
         let mut s = workbench();
         s.fixture = true;
@@ -7222,8 +7286,9 @@ mod tests {
     }
 
     #[test]
-    fn bookmark_menu_distinguishes_mail_management_from_delete() {
-        let open_menu = |id: &str| {
+    fn every_widget_is_deleted_from_the_same_row_of_its_menus() {
+        use crate::mail_operations::{Confirmation, MailAction, MailStatus};
+        let open_menu = |id: &str, from_header: bool, address: Option<&str>, busy: bool| {
             let mut s = State {
                 fixture: true,
                 ready: true,
@@ -7233,9 +7298,26 @@ mod tests {
                 ],
                 ..State::default()
             };
-            manage(&mut s, id);
-            s.panel = Some(MENU.into());
-            s.menu_at = Some([120.0, 120.0]);
+            s.mail.session = Some(4);
+            if from_header {
+                show(&mut s, id);
+                s.mail.actions.clear();
+            }
+            s.mail.boxes.entry("m1".into()).or_default().status = Some(MailStatus {
+                address: address.map(str::to_owned),
+                ..Default::default()
+            });
+            if busy {
+                let scope = s.mail.scope_for("m1").unwrap();
+                s.mail.enqueue(MailAction::ReadStatus(scope));
+            }
+            if from_header {
+                open_header_menu(&mut s, id);
+            } else {
+                manage(&mut s, id);
+                s.panel = Some(MENU.into());
+                s.menu_at = Some([120.0, 120.0]);
+            }
             let mut rt = Runtime::new(s, crate::view::view, (960.0, 720.0), Env::new(false, 1.0));
             rt.frame(0.0);
             rt.settle_all();
@@ -7248,19 +7330,33 @@ mod tests {
                 .any(|e| e.text.as_deref() == Some(exact))
         };
 
-        let mut mail = open_menu("m1");
-        assert!(has_text(&mail, "管理邮箱挂件"));
-        assert!(!has_text(&mail, "删除"));
-        let (x, y) = mail.find("island-delete").expect("island-delete row");
-        mail.pointer_down(x, y);
-        mail.pointer_up(x, y);
-        mail.frame(0.0);
-        assert!(mail.state.island_dock.popup.is_none());
-        assert!(is_shown(&mail.state, "m1"));
+        for from_header in [false, true] {
+            for (address, busy) in [
+                (Some("owner@example.invalid"), false),
+                (Some("owner@example.invalid"), true),
+                (None, false),
+            ] {
+                let mut mail = open_menu("m1", from_header, address, busy);
+                assert!(has_text(&mail, "删除"));
+                let (x, y) = mail.find("island-delete").expect("island-delete row");
+                mail.pointer_down(x, y);
+                mail.pointer_up(x, y);
+                mail.frame(0.0);
+                // A mailbox in the middle of something waits, a letter on its way with it.
+                assert_eq!(mail.state.mail.confirming(), !busy);
+                if !busy {
+                    assert!(mail.state.island_dock.popup.is_none());
+                    assert!(matches!(
+                        &mail.state.mail.confirmation,
+                        Some(Confirmation::DeleteMailbox(scope))
+                            if scope.island == "m1" && scope.address.as_deref() == address
+                    ));
+                }
+            }
+        }
 
-        let mut gh = open_menu("gh");
+        let mut gh = open_menu("gh", false, None, false);
         assert!(has_text(&gh, "删除"));
-        assert!(!has_text(&gh, "管理邮箱挂件"));
         let (x, y) = gh.find("island-delete").expect("island-delete row");
         gh.pointer_down(x, y);
         gh.pointer_up(x, y);
