@@ -515,6 +515,8 @@ fn style(size: f32, k: &Kit, reply: bool) -> rune_kit::markdown::MarkdownStyle {
         .table_rules(crate::theme::separator(k))
         .table_column_rules(Some(crate::theme::separator(k)))
         .table_cell_padding(10.0, 6.0)
+        // A bubble's table is as wide as the bubble; a page's keeps to its content.
+        .table_full_width(!doc)
         .inline_code_bg(well)
         .inline_code_font(
             if doc { 0.88 } else { 0.9 },
@@ -661,6 +663,40 @@ fn reply_headings(segments: &[Segment]) -> Vec<(usize, usize, &str)> {
     items
 }
 
+/// Whether a table's longest words, side by side, are wider than `room`: such a table is given
+/// that width to scroll in. Any other takes its bubble's own width. An unspaced run counts as one
+/// word, so a doubtful table gets the width, never a cut word.
+fn table_scrolls(source: &str, room: f32, face: rune::TextStyle) -> bool {
+    use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+    let mut columns: Vec<f32> = Vec::new();
+    let (mut column, mut words, mut code) = (0, String::new(), 0.0);
+    for event in Parser::new_ext(source, Options::ENABLE_TABLES) {
+        match event {
+            Event::Start(Tag::Table(align)) => columns = vec![0.0; align.len()],
+            Event::Start(Tag::TableHead | Tag::TableRow) => column = 0,
+            Event::Start(Tag::TableCell) => (words, code) = (String::new(), 0.0),
+            Event::Text(part) => words.push_str(&part),
+            Event::Code(part) => {
+                words.push_str(&part);
+                code = 24.0;
+            }
+            Event::End(TagEnd::TableCell) => {
+                let widest = words
+                    .split_whitespace()
+                    .map(|word| rune::text::measure(word, &[], face, None).0)
+                    .fold(0.0, f32::max);
+                if let Some(width) = columns.get_mut(column) {
+                    *width = width.max(widest + code + 20.0);
+                }
+                column += 1;
+            }
+            Event::End(TagEnd::Table) if columns.iter().sum::<f32>() + 2.0 > room => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Prose<'_>) -> El {
     let (reply, from, cat_actions, message_key) = match prose {
         Prose::Reply {
@@ -799,6 +835,14 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
                     } else {
                         source.as_ref()
                     };
+                    let wide = room > 0.0 && table_scrolls(source, room, font(k, size, 600.0));
+                    let mut style = style.clone();
+                    if wide {
+                        style = style.text_width(room);
+                    } else if room > 0.0 {
+                        // A column stops shrinking at its longest word, however long.
+                        style = style.table_min_column(room);
+                    }
                     // Paint the incoming suffix in graphemes, including unspaced CJK and
                     // joined emoji. Layout and selection always see the entire message.
                     let md = Markdown::borrowed().streaming(streaming);
@@ -840,7 +884,7 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
                             }),
                         )
                         // Code in a list or a quote keeps wrapping.
-                        .scroll_wide(room > 0.0)
+                        .scroll_wide(wide)
                         .wrap_code(room > 0.0)
                         .block_keys(block_keys.clone())
                         .selectable(true)
@@ -858,7 +902,7 @@ fn draw(s: &State, source: &str, streaming: bool, size: f32, k: &Kit, prose: Pro
                                 super::context_menu::open(s, target, at)
                             }
                         })
-                        .render_str(&style.clone().text_width(room), md_src);
+                        .render_str(&style, md_src);
                     render_cache.with(|cache| {
                         cache
                             .borrow_mut()
@@ -1344,6 +1388,43 @@ mod tests {
         let long = cells(&"word ".repeat(80), 540.0);
         assert!(long.iter().all(|[x, _, w, _]| x + w <= 540.0), "{long:?}");
         assert!(long[3][3] > 2.0 * small[3][3], "{long:?}");
+    }
+
+    /// A table is as wide as the words over it, which set the bubble's width; one too wide for
+    /// the reply gets the whole width to scroll in.
+    #[test]
+    fn a_table_is_as_wide_as_its_bubble_and_does_not_widen_it() {
+        let shown = |words: &str, cell: &str| {
+            let mut state = State::default();
+            state.composer.text = format!("{words}\n\n| Key | Value |\n|---|---|\n| a | {cell} |");
+            state.widgets.reply_room.set(540.0);
+            let mut rt = rune::Runtime::new(
+                state,
+                |s, _| {
+                    let kit = crate::theme::kit(false);
+                    let words = reply(s, &s.composer.text, false, &kit, None, false, None);
+                    let bubble = col().key("bubble").min_w(0.0).shrink().child(words);
+                    col().w_full().child(rune::row().w(540.0).child(bubble))
+                },
+                (900.0, 600.0),
+                rune::Env::new(false, 1.0),
+            );
+            rt.frame(0.0);
+            let all = rt.elements();
+            let width = |found: &dyn Fn(&rune::ElementInfo) -> bool| {
+                all.iter().find(|e| found(e)).unwrap().rect[2]
+            };
+            let bubble = width(&|e| e.key.as_deref() == Some("bubble"));
+            (bubble, width(&|e| e.role == "table"))
+        };
+        let words = "Words that make the bubble wider than its table";
+        let (bubble, table) = shown(words, "b");
+        assert!(
+            (bubble - table).abs() < 1.0 && bubble < 500.0,
+            "{bubble} {table}"
+        );
+        assert_eq!(shown("Hi", "b").0, shown("Hi", "b").1);
+        assert_eq!(shown("Hi", &"x".repeat(200)).0, 540.0);
     }
 
     #[test]
