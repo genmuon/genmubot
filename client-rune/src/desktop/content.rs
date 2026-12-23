@@ -1199,7 +1199,11 @@ mod tests {
         MANAGER.with_borrow_mut(|m| m.window = Some(WindowHandle::new("card-1")));
         let mut tx = Tx::default();
         poll(&mut state, &mut tx);
-        assert!(!tx.wakes.is_empty());
+        if crate::view::mail::PAGES {
+            assert_eq!(tx.wakes, [Duration::from_millis(100)]);
+        } else {
+            assert!(tx.wakes.is_empty());
+        }
         close_window();
     }
 }
