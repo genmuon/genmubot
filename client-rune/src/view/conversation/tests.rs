@@ -27,18 +27,11 @@ fn history_scroll(size: (f32, f32)) {
         rt.frame(1.0 / 120.0);
     }
     assert!(rt.state.chat_away);
-    assert!(rt.find("message-bot-avatar").is_some());
+    assert!(rt.find("chat-bot-avatar").is_some());
+    assert!(rt.find("message-bot-avatar").is_none());
+    assert!(rt.find("message-head").is_none());
+    assert!(rt.find("message-model").is_none());
     assert!(rt.find("message-owner-avatar").is_some());
-    let lines = rt
-        .elements()
-        .into_iter()
-        .filter(|e| e.path.contains("message-head/") && e.text.is_some())
-        .map(|e| e.rect[3])
-        .collect::<Vec<_>>();
-    assert!(
-        !lines.is_empty() && lines.iter().all(|h| (*h - 16.0).abs() < 0.1),
-        "{lines:?}"
-    );
     let first = rt.state.chat_anchor.as_ref().unwrap().0.clone();
     let before = rt.stats.commits;
     let refills = rt.stats.remounts;
@@ -2031,7 +2024,7 @@ fn elapsed_timer_stays_in_the_sidebar_before_and_during_streaming() {
         |s, _| {
             let k = crate::theme::kit(false);
             col()
-                .child(thinking_rows(s, &k, None))
+                .child(thinking_rows(s, &k))
                 .children(super::super::chat_side::activity(s, &k))
         },
         (720.0, 240.0),

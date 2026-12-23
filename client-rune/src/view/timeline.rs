@@ -1056,27 +1056,7 @@ pub(super) fn message_row_indexed(
         content =
             crate::theme::raised_on(k, content.px(10.0).py(6.0), crate::theme::raised_fill(k));
     }
-    // Keep the speaker and the model with the reply, including in a group.
     let speaks = bot_reply || role == "question";
-    if speaks {
-        let who = speaker.or(bot);
-        content = content.child(reply_head(
-            s,
-            (who, speaker_name.unwrap_or(bot_name)),
-            s.avatars_bot.then(|| {
-                face_for(
-                    s,
-                    who,
-                    i,
-                    crate::theme::line(k, HEAD_FACE),
-                    settings_width,
-                    k,
-                )
-            }),
-            m.get("run"),
-            k,
-        ));
-    }
     // Keep actual replies above the message. Dropped items sit together below it.
     let reference = m
         .get("reply")
@@ -1281,8 +1261,16 @@ pub(super) fn message_row_indexed(
         content = content.child(strip);
     }
     let mut bubble = col().min_w(0.0).shrink().gap(4.0);
-    if let Some(name) = speaker_name.filter(|_| !speaks) {
-        bubble = bubble.child(text(name).font(font(k, 12.0, 600.0)).color(k.c.text_muted));
+    // Keep room attribution outside the content. A single Bot is identified by the chat header.
+    if let Some(name) = speaker_name {
+        bubble = bubble.child(
+            text(name)
+                .key("message-speaker")
+                .font(font(k, 12.0, 600.0))
+                .color(k.c.text_muted)
+                .max_lines(1)
+                .truncate(),
+        );
     }
     // Someone else in a department's shared workbench: their name, and not this person's face.
     let author = user.then(|| s.other_author(m)).flatten();
@@ -1586,7 +1574,6 @@ pub(super) fn message_row_indexed(
             );
         }
     } else {
-        // A reply carries its small face in its bubble.
         if s.avatars_bot && !speaks {
             let face = face_for(s, speaker.or(bot), i, 20.0, settings_width, k);
             line = line.child(face.mt(if speaker_name.is_some() { 1.0 } else { -6.0 }));
@@ -1790,66 +1777,6 @@ fn reply_warning(k: &Kit, words: El, failed: bool) -> El {
             ),
         )
         .child(words.shrink())
-}
-
-/// The small face that opens a Bot's bubble, before the font size: it grows and shrinks with
-/// the font size, as the name and the model beside it do.
-pub(super) const HEAD_FACE: f32 = 20.0;
-/// The model's mark beside the name, before the font size.
-const HEAD_MARK: f32 = 16.0;
-
-/// Message identity stays with the speaker when a task changes model or delegates.
-fn reply_head(
-    s: &State,
-    (who, name): (Option<&Value>, &str),
-    face: Option<El>,
-    run: Option<&Value>,
-    k: &Kit,
-) -> El {
-    let model = who.and_then(|b| super::panels::reply_model(s, b, run));
-    // Match both lines to the icon. A fractional line box can move the text
-    // by one device pixel when a virtual row is measured again.
-    let identity = row()
-        .gap(6.0)
-        .center_y()
-        .min_w(0.0)
-        .shrink()
-        .child(
-            text(name)
-                .font(font(k, 12.0, 600.0).lh(line(k, HEAD_MARK)))
-                .color(k.c.text_base)
-                .max_lines(1)
-                .shrink(),
-        )
-        .children(model.map(|(source, name)| {
-            row()
-                .key("message-model")
-                .gap(4.0)
-                .center_y()
-                .min_w(0.0)
-                .child(
-                    super::panels::providers::provider_mark_at(
-                        &source,
-                        k,
-                        crate::theme::line(k, HEAD_MARK),
-                    )
-                    .a11y_hidden(),
-                )
-                .child(
-                    text(name)
-                        .font(font(k, 12.0, 400.0).lh(line(k, HEAD_MARK)))
-                        .color(k.c.text_muted)
-                        .max_lines(1)
-                        .shrink(),
-                )
-        }));
-    row()
-        .key("message-head")
-        .gap(6.0)
-        .center_y()
-        .min_w(0.0)
-        .children(face)
-        .child(identity)
 }
 
 /// A Bot's face by its words; pressed, the chat's own settings (a group's members and name).

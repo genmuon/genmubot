@@ -794,7 +794,7 @@ fn a_group_reply_file_link_uses_its_speaker_through_the_context_menu() {
 }
 
 #[test]
-fn a_bot_delivers_an_attachment_inside_its_recorded_model_reply() {
+fn a_bot_delivers_an_attachment_with_room_attribution_outside_the_reply() {
     use crate::presentation::{dialogue_with_models, reply_bubbles};
 
     let mut s = state();
@@ -861,28 +861,14 @@ fn a_bot_delivers_an_attachment_inside_its_recorded_model_reply() {
     assert!(text.rect[1] < file.rect[1]);
     assert!(rt.has("reply-actions"));
     for key in ["message-head", "message-model", "message-bot-avatar"] {
-        let mut found = elements
-            .iter()
-            .filter(|element| element.key.as_deref() == Some(key));
-        assert!(
-            found.next().is_some_and(|element| in_reply(&element.path)),
-            "{key}"
-        );
-        assert!(
-            found.next().is_none(),
-            "{key} appeared outside the reply too"
-        );
+        assert!(!rt.has(key), "{key}");
     }
-    assert!(elements.iter().any(|element| {
-        in_reply(&element.path)
-            && element.path.contains("message-head/")
-            && element.text.as_deref() == Some("Wiki")
+    assert!(elements.iter().any(|e| {
+        e.key.as_deref() == Some("message-speaker")
+            && !e.path.contains("message-bubble/")
+            && e.text.as_deref() == Some("Wiki")
     }));
-    assert!(elements.iter().any(|element| {
-        in_reply(&element.path)
-            && element.path.contains("message-model/")
-            && element.text.as_deref() == Some("wiki-fixture")
-    }));
+    assert!(!rt.shows("wiki-fixture"));
 
     let (x, y) = rt.find("file-card-wiki-html").expect("the file card");
     right_tap(&mut rt, x, y);
@@ -910,15 +896,14 @@ fn only_in_chat_side(rt: &Runtime<State>, key: &str) {
     );
 }
 
-fn working_line_with_avatar(rt: &Runtime<State>, task: &str, expect_avatar: bool) {
+fn working_line(rt: &Runtime<State>, task: &str) {
     let row = format!("thinking-{task}/");
     let elements = rt.elements();
-    let keys: &[&str] = if expect_avatar {
-        &["thinking-avatar", "message-working"]
-    } else {
-        &["message-working"]
-    };
-    for &key in keys {
+    for key in [
+        "thinking-avatar",
+        "message-working",
+        &format!("thinking-speaker-{task}"),
+    ] {
         let mut matches = elements
             .iter()
             .filter(|e| !e.exiting && e.key.as_deref() == Some(key));
@@ -933,18 +918,14 @@ fn working_line_with_avatar(rt: &Runtime<State>, task: &str, expect_avatar: bool
         );
         assert!(matches.next().is_none(), "duplicate {key}");
     }
-    if !expect_avatar {
-        assert!(!elements.iter().any(|e| {
-            !e.exiting && e.path.contains(&row) && e.key.as_deref() == Some("thinking-avatar")
-        }));
-    }
     assert!(!elements.iter().any(|e| {
-        e.path.contains(&row) && matches!(e.key.as_deref(), Some("message-head" | "message-model"))
+        !e.exiting
+            && e.path.contains("message-bubble/")
+            && matches!(
+                e.key.as_deref(),
+                Some("message-head" | "message-model" | "message-bot-avatar")
+            )
     }));
-}
-
-fn working_line(rt: &Runtime<State>, task: &str) {
-    working_line_with_avatar(rt, task, true);
 }
 
 #[test]
@@ -1031,8 +1012,12 @@ fn a_reply_keeps_its_words_and_one_side_summary_across_model_fallback() {
         );
     }
     only_in_chat_side(&rt, "plan-t");
-    // The streaming bubble directly above already renders its Bot avatar.
-    working_line_with_avatar(&rt, "t", false);
+    working_line(&rt, "t");
+    assert!(rt.elements().iter().any(|e| {
+        e.path.contains("thinking-t/")
+            && e.key.as_deref() == Some("thinking-model-t")
+            && e.text.as_deref() == Some("gpt-5.5")
+    }));
 
     timeline.push(event(
         5,
@@ -1045,8 +1030,12 @@ fn a_reply_keeps_its_words_and_one_side_summary_across_model_fallback() {
     assert!(rt.shows("第一条进展") && rt.shows("第二条进展"));
     only_in_chat_side(&rt, "plan-t");
     only_in_chat_side(&rt, "plan-t-card");
-    // The reply bubble directly above stays marked streaming across fallback.
-    working_line_with_avatar(&rt, "t", false);
+    working_line(&rt, "t");
+    assert!(rt.elements().iter().any(|e| {
+        e.path.contains("thinking-t/")
+            && e.key.as_deref() == Some("thinking-model-t")
+            && e.text.as_deref() == Some("opus")
+    }));
 
     timeline.push(words(7, "备用模型已完成"));
     update(&mut rt, &timeline, false);
@@ -1059,6 +1048,12 @@ fn a_reply_keeps_its_words_and_one_side_summary_across_model_fallback() {
     only_in_chat_side(&rt, "plan-done-t");
     rt.hidden(&[
         "thinking-t",
+        "thinking-avatar",
+        "thinking-speaker-t",
+        "thinking-model-t",
+        "message-head",
+        "message-model",
+        "message-bot-avatar",
         "message-working",
         "plan-t",
         "plan-done-t-card",

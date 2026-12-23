@@ -1222,14 +1222,18 @@ fn a_table_wider_than_its_bubble_scrolls_in_it_and_leaves_the_chat_its_own_scrol
 
 #[test]
 fn thinking_stays_outside_the_answer_while_streaming() {
-    let shown = |streaming: bool| {
+    for (size, streaming) in [
+        ((1120.0, 780.0), false),
+        ((1120.0, 780.0), true),
+        ((375.0, 812.0), true),
+    ] {
         let mut s = state();
         s.thinking = vec![("t1".into(), "fixture-main".into(), String::new())];
         s.messages = vec![json!({
             "id": 7, "entry": 7, "role": "assistant", "text": "写到一半", "task_id": "t1",
             "streaming": streaming, "created_at": "2026-11-06T12:00:00Z"
         })];
-        let rt = runtime(s, (1120.0, 780.0));
+        let rt = runtime(s, size);
         assert!(rt.has("shimmer"));
         assert!(!has_key_in(&rt, "message-working", "message-bubble/"));
         assert_eq!(
@@ -1239,12 +1243,21 @@ fn thinking_stays_outside_the_answer_while_streaming() {
                 .count(),
             1
         );
-        (rt.has("thinking-t1"), rt.has("thinking-avatar"))
-    };
-    assert_eq!(shown(false), (true, true));
-    // Once the streaming bubble directly above already renders its Bot avatar,
-    // keep the thinking line compact without repeating a second Bot avatar below it.
-    assert_eq!(shown(true), (true, false));
+        rt.hidden(&["message-head", "message-model", "message-bot-avatar"]);
+        for key in [
+            "thinking-avatar",
+            "thinking-speaker-t1",
+            "thinking-model-t1",
+            "shimmer",
+        ] {
+            assert!(has_key_in(&rt, key, "thinking-t1/"), "{key}");
+            let [x, _, width, _] = rect(&rt, key);
+            assert!(
+                x >= 0.0 && width > 0.0 && x + width <= size.0,
+                "{key}: {x} + {width}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -1807,20 +1820,32 @@ fn increased_contrast_draws_the_working_line_in_full_and_a_screen_reader_hears_i
     let mut rt = runtime(s, (1120.0, 780.0));
     rt.set_system_increased_contrast(true);
     settle_rt(&mut rt);
-    let muted = crate::theme::for_state(&rt.state).c.text_muted;
+    let colors = crate::theme::for_state(&rt.state).c;
     let elements = rt.elements();
-    let mut words = elements
+    let line = elements
+        .iter()
+        .find(|e| e.key.as_deref() == Some("message-working"))
+        .unwrap()
+        .label
+        .as_deref();
+    assert!(line.is_some());
+    let mut saw_status = false;
+    for e in elements
         .iter()
         .filter(|e| e.path.contains("/message-working/") && e.text.is_some())
-        .peekable();
-    assert!(words.peek().is_some());
-    for e in words {
-        assert_eq!((e.text_color, e.opacity), (Some(muted), 1.0));
+    {
+        let color = match e.key.as_deref() {
+            Some("thinking-speaker-t1") => colors.text_base,
+            Some("thinking-model-t1") => colors.text_muted,
+            _ => {
+                assert_eq!(e.text.as_deref(), line);
+                saw_status = true;
+                colors.text_muted
+            }
+        };
+        assert_eq!((e.text_color, e.opacity), (Some(color), 1.0));
     }
-    let row = elements
-        .iter()
-        .find(|e| e.key.as_deref() == Some("message-working"));
-    let line = row.unwrap().label.as_deref();
+    assert!(saw_status);
     let heard = rt.accessibility_tree().nodes;
     let heard = heard
         .iter()

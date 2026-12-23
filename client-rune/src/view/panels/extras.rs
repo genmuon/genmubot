@@ -210,9 +210,8 @@ impl std::hash::Hash for dyn ReplyModelLookup + '_ {
     }
 }
 
-/// What a reply's bubble names as its model, with the source whose mark goes beside it: the
-/// model the Bot is set to, or for its default the source's own name (Codex, a vendor). A group
-/// chat answers through its members, so it names none.
+/// The working Bot's model and its source mark. Until a run is known, follow the
+/// same conversation selection as the animated portrait.
 pub(in crate::view) fn reply_model(
     s: &State,
     bot: &Value,
@@ -221,10 +220,13 @@ pub(in crate::view) fn reply_model(
     if bot["members"].is_array() {
         return None;
     }
-    let setting = run.unwrap_or(bot);
+    let (setting, source) = match run {
+        Some(run) => (run, run),
+        None => portrait_model(s, bot)?,
+    };
     let bot_id = bot["id"].as_str().unwrap_or_default();
-    let provider = setting["provider"].as_str();
-    let vendor = setting["vendor"].as_str();
+    let provider = source["provider"].as_str();
+    let vendor = source["vendor"].as_str();
     let model = setting["model"].as_str();
     let lookup = (bot_id, provider, vendor, model);
     if let Some(known) = NAMED.with(|named| {
@@ -235,7 +237,7 @@ pub(in crate::view) fn reply_model(
     }) {
         return known;
     }
-    let found = named(s, bot, run);
+    let found = named(s, bot, setting, source);
     let owned_key = ReplyModelKey {
         bot_id: bot_id.to_owned(),
         provider: provider.map(str::to_owned),
@@ -247,8 +249,7 @@ pub(in crate::view) fn reply_model(
 }
 
 thread_local! {
-    /// What one view's replies name as their model. Every reply on screen asks, most with the
-    /// same Bot and run, and each answer builds the whole model list.
+    /// Model labels shared by active tasks and room members in the current view.
     static NAMED: std::cell::RefCell<std::collections::HashMap<ReplyModelKey, Option<(String, String)>>> =
         std::cell::RefCell::default();
 }
@@ -258,15 +259,13 @@ pub(in crate::view) fn begin() {
     NAMED.with(|named| named.borrow_mut().clear());
 }
 
-fn named(s: &State, bot: &Value, run: Option<&Value>) -> Option<(String, String)> {
-    // A finished reply says what its run used; before that, what the Bot is set to.
-    let setting = run.unwrap_or(bot);
-    let provider = setting["provider"].as_str().unwrap_or("codex");
-    let source = setting["vendor"].as_str().unwrap_or(provider).to_owned();
+fn named(s: &State, bot: &Value, setting: &Value, origin: &Value) -> Option<(String, String)> {
+    let provider = origin["provider"].as_str().unwrap_or("codex");
+    let source = origin["vendor"].as_str().unwrap_or(provider).to_owned();
     let mut chosen = bot.clone();
-    for key in ["provider", "vendor", "model"] {
-        chosen[key] = setting[key].clone();
-    }
+    chosen["provider"] = origin["provider"].clone();
+    chosen["vendor"] = origin["vendor"].clone();
+    chosen["model"] = setting["model"].clone();
     let groups = catalogue(s, &chosen, s.catalogue(bot["id"].as_str()));
     let current = models::current(&chosen, &groups);
     let name = current["name"].as_str().unwrap_or("");

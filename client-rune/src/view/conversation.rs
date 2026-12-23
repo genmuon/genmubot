@@ -910,7 +910,7 @@ pub(super) fn chat(
                         if proposal_slot == Some(i) {
                             return super::coordination::proposal(s, &row_kit, proposal_width);
                         }
-                        thinking_rows(s, &row_kit, Some(render_index.as_ref())).w_full()
+                        thinking_rows(s, &row_kit).w_full()
                     },
                 )
                 .virtual_rows_version((
@@ -1352,13 +1352,14 @@ pub(crate) fn latest_thinking_preview(raw: &str) -> Option<String> {
 /// A pending question or approval takes the place of its task's animation.
 /// A final activity event can arrive before the live task list catches up.
 #[derive(PartialEq)]
-enum WorkState {
-    Active,
+enum WorkState<'a> {
+    Active(Option<&'a Value>),
     Waiting,
     Done,
 }
 
-fn work_state(s: &State, task: &str) -> WorkState {
+fn work_state<'a>(s: &'a State, task: &str) -> WorkState<'a> {
+    let mut run = None;
     let mut ended = false;
     let mut delegated = false;
     for m in s.messages.iter().rev() {
@@ -1371,6 +1372,10 @@ fn work_state(s: &State, task: &str) -> WorkState {
         }
         if !same_task {
             continue;
+        }
+        // The live stage can already have switched models before it has any visible text.
+        if run.is_none() && m["role"] == "assistant" && m["streaming"] == true {
+            run = m.get("run").filter(|r| r.is_object());
         }
         let activity = &m["activity"];
         // A model fallback also carries an end_note while its replacement is streaming.
@@ -1405,23 +1410,8 @@ fn work_state(s: &State, task: &str) -> WorkState {
     if ended && !delegated {
         WorkState::Done
     } else {
-        WorkState::Active
+        WorkState::Active(run)
     }
-}
-
-fn last_visible_is_streaming_task(
-    s: &State,
-    index: Option<&super::timeline::TimelineIndex>,
-    task: &str,
-) -> bool {
-    let last = match index {
-        Some(idx) => idx.visible_rows.last().and_then(|&i| s.messages.get(i)),
-        None => super::timeline::TimelineIndex::cached(s)
-            .visible_rows
-            .last()
-            .and_then(|&i| s.messages.get(i)),
-    };
-    last.is_some_and(|m| m["role"] == "assistant" && m["task_id"] == task && m["streaming"] == true)
 }
 
 /// Keep the activity on the chat background, independent of reply text and model changes.
@@ -1432,7 +1422,7 @@ fn thinking_row(
     who: &Value,
     raw_step: &str,
     multi: bool,
-    hide_avatar: bool,
+    run: Option<&Value>,
 ) -> El {
     let step = working_line(who, task, raw_step);
     let reduced = s.motion.reduced_motion();
@@ -1457,23 +1447,36 @@ fn thinking_row(
     } else {
         "message-quiet-stop".to_owned()
     };
-    let face = (s.avatars_bot && !hide_avatar).then(|| {
-        crate::art::thinking_avatar(
-            s,
-            who,
-            task,
-            crate::theme::line(k, super::timeline::HEAD_FACE),
-            k.dark,
-        )
-        .key(avatar_key)
+    let face = s.avatars_bot.then(|| {
+        crate::art::thinking_avatar(s, who, task, run, crate::theme::line(k, 20.0), k.dark)
+            .key(avatar_key)
     });
-    let speaker = (s.is_room_selected() || (!s.avatars_bot && !hide_avatar)).then(|| {
-        text(who["name"].as_str().unwrap_or("Bot"))
-            .key(format!("thinking-speaker-{task}"))
-            .font(font(k, 12.0, 600.0))
-            .color(k.c.text_muted)
-            .max_lines(1)
+    let mark = crate::theme::line(k, 16.0);
+    let speaker = text(who["name"].as_str().unwrap_or("Bot"))
+        .key(format!("thinking-speaker-{task}"))
+        .font(font(k, 12.0, 600.0).lh(mark))
+        .color(k.c.text_base)
+        .min_w(0.0)
+        .max_lines(1)
+        .truncate()
+        .shrink();
+    let model = super::panels::reply_model(s, who, run).map(|(source, name)| {
+        row()
+            .gap(4.0)
+            .center_y()
+            .min_w(0.0)
             .shrink()
+            .child(super::panels::providers::provider_mark_at(&source, k, mark).a11y_hidden())
+            .child(
+                text(name)
+                    .key(format!("thinking-model-{task}"))
+                    .font(font(k, 12.0, 400.0).lh(mark))
+                    .color(k.c.text_muted)
+                    .min_w(0.0)
+                    .max_lines(1)
+                    .truncate()
+                    .shrink(),
+            )
     });
     let open_browser = (raw_step == "web" || raw_step.starts_with("web:"))
         .then(|| {
@@ -1492,10 +1495,25 @@ fn thinking_row(
         .center_y()
         .flex_wrap()
         .min_w(0.0)
-        .children(face)
-        .children(speaker)
-        .child(super::parts::thinking_dots(k, cat, reduced))
-        .child(super::parts::shimmer(k, &step, reduced).shrink())
+        .child(
+            row()
+                .gap(6.0)
+                .center_y()
+                .min_w(0.0)
+                .shrink()
+                .children(face)
+                .child(speaker)
+                .children(model),
+        )
+        .child(
+            row()
+                .gap(9.0)
+                .center_y()
+                .min_w(0.0)
+                .shrink()
+                .child(super::parts::thinking_dots(k, cat, reduced))
+                .child(super::parts::shimmer(k, &step, reduced).shrink()),
+        )
         .children(open_browser);
     let status = col()
         .key(format!("thinking-{task}"))
@@ -1540,7 +1558,7 @@ fn thinking_row(
 /// How long a run may say nothing before the owner hears it may be stuck.
 const QUIET_MINUTES: i64 = 10;
 
-fn thinking_rows(s: &State, k: &Kit, index: Option<&super::timeline::TimelineIndex>) -> El {
+fn thinking_rows(s: &State, k: &Kit) -> El {
     let mut rows = col().key("thinking").gap(16.0).min_w(0.0);
     if s.thinking.is_empty()
         && !s.is_room_selected()
@@ -1550,22 +1568,20 @@ fn thinking_rows(s: &State, k: &Kit, index: Option<&super::timeline::TimelineInd
             .iter()
             .find(|b| b["id"].as_str() == s.selected.as_deref())
     {
-        return rows.child(thinking_row(s, k, "pending-send", who, "", false, false));
+        return rows.child(thinking_row(s, k, "pending-send", who, "", false, None));
     }
     let mut active = Vec::new();
     for (i, (task, ..)) in s.thinking.iter().enumerate() {
         if !s.thinking[..i].iter().any(|(id, ..)| id == task)
-            && work_state(s, task) == WorkState::Active
+            && let WorkState::Active(run) = work_state(s, task)
             && let Some((who, step)) = worker(s, task)
         {
-            active.push((task.as_str(), who, step));
+            active.push((task.as_str(), who, step, run));
         }
     }
     let multi = active.len() > 1;
-    let room = s.is_room_selected();
-    for (task, who, step) in active {
-        let hide_avatar = !room && last_visible_is_streaming_task(s, index, task);
-        rows = rows.child(thinking_row(s, k, task, who, step, multi, hide_avatar));
+    for (task, who, step, run) in active {
+        rows = rows.child(thinking_row(s, k, task, who, step, multi, run));
     }
     rows
 }

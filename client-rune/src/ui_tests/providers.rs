@@ -1181,9 +1181,9 @@ fn picking_one_option_moves_to_the_next_question_and_answered_questions_stay_rea
         json!({"id":"q-entry","role":"question","text":"","action":{"id":"q","task_id":"asking","payload_hash":"shown","status":"pending","request":{"body":{"questions":questions}}}}),
     ];
     let mut rt = runtime(s, (1120.0, 780.0));
-    // The Bot says it: in its own bubble beside its avatar, not a card of its own.
-    rt.shown(&["message-bot-avatar", "message-bubble", "thinking-other"]);
-    assert!(rt.no("thinking-asking"));
+    rt.shown(&["message-bubble", "thinking-other"]);
+    rt.hidden(&["message-bot-avatar", "message-head", "thinking-asking"]);
+    assert!(has_key_in(&rt, "thinking-avatar", "thinking-other/"));
     rt.tap_key("question-option-q-0-1");
     assert!(rt.has("question-choices-q-1"));
     rt.clicks(&["question-option-q-1-0", "answer-submit-q"]);
@@ -1440,6 +1440,7 @@ fn live_developer_steps_follow_the_latest_line_until_expanded_and_fold_when_done
         ]);
         assert!(has_key_in(&rt, "message-working", "thinking-task-1/"));
         assert!(has_key_in(&rt, "thinking-avatar", "thinking-task-1/"));
+        assert!(has_key_text(&rt, "thinking-speaker-task-1", "小助手"));
         let (face_x, face_y) = rt.find("thinking-avatar").unwrap();
         let (line_x, line_y) = rt.find("message-working").unwrap();
         assert!(line_x > face_x && (line_y - face_y).abs() < 1.0);
@@ -1633,6 +1634,15 @@ fn live_developer_steps_keep_the_arrow_in_reach_when_opening_a_long_list() {
             let close = rt.find("chat-side-close").unwrap();
             tap(&mut rt, close);
         }
+        // The growing reply needs to exceed the viewport before the wheel can move it.
+        // Advance real frames without forcing a scroll to the bottom.
+        for _ in 0..120 {
+            if rt.state.composer_drag_scroll.chat_scroll.get()[1] > 40.0 {
+                break;
+            }
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.state.composer_drag_scroll.chat_scroll.get()[1] > 40.0);
         let (cx, cy) = rt.find("chat-scroll").unwrap();
         rt.wheel(cx, cy, 100_000.0);
         advance(&mut rt);
@@ -1734,6 +1744,7 @@ fn a_task_summary_fits_the_sidebar_and_the_live_status_follows_the_reply() {
     let mut s = state();
     s.running = true;
     s.chat_side = true;
+    s.bots[0]["provider"] = json!("codex");
     // Give the reply enough text to produce a wide bubble across font configurations.
     let reply = concat!(
         "I finished reviewing the repository and confirmed the test environment is ready. ",
@@ -1757,8 +1768,16 @@ fn a_task_summary_fits_the_sidebar_and_the_live_status_follows_the_reply() {
     assert!(has_key_in(&rt, "plan-task-1", "chat-side-body/"));
     assert!(!has_key_in(&rt, "plan-task-1", "chat-scroll/"));
     assert!(rect(&rt, "thinking-task-1")[1] >= top + height - 0.5);
-    assert!(has_key_in(&rt, "message-working", "thinking-task-1/"));
-    assert!(!has_key_in(&rt, "message-working", "message-head/"));
+    rt.hidden(&["message-bot-avatar", "message-head", "message-model"]);
+    for key in [
+        "message-working",
+        "thinking-avatar",
+        "thinking-speaker-task-1",
+        "thinking-model-task-1",
+    ] {
+        assert!(has_key_in(&rt, key, "thinking-task-1/"), "{key}");
+    }
+    assert!(has_key_text(&rt, "thinking-model-task-1", "Codex"));
 }
 
 #[test]
