@@ -1476,7 +1476,7 @@ pub(super) fn composer(
     let mut zone = col()
         .key("composer-zone")
         .w_full()
-        .max_w(CHAT_COLUMN)
+        .max_w(chat_column(s))
         .self_center()
         .pl(if narrow { 2.0 } else { pad_left })
         .pr(if narrow {

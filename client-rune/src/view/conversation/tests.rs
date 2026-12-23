@@ -2057,3 +2057,56 @@ fn elapsed_timer_stays_in_the_sidebar_before_and_during_streaming() {
     let mut tx = Tx::default();
     assert!(!poll_task_time(&mut idle, &mut tx));
 }
+
+#[test]
+fn the_chat_and_the_bot_list_line_up() {
+    use rune::{Env, Runtime};
+    for avatars in [true, false] {
+        let mut s = State::default();
+        crate::fixtures::chat(&mut s);
+        s.avatars_owner = avatars;
+        s.boot["owner_avatar"] = json!("");
+        let mut rt = Runtime::new(s, crate::view::view, (1440.0, 900.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        let all = |key: &str| -> Vec<[f32; 4]> {
+            rt.elements()
+                .iter()
+                .filter(|e| e.key.as_deref() == Some(key))
+                .map(|e| e.rect)
+                .collect()
+        };
+        let one = |key: &str| all(key)[0];
+        let near = |a: f32, b: f32, what: &str| assert!((a - b).abs() < 0.6, "{what}: {a} and {b}");
+        let composer = one("composer");
+        let bubbles = all("message-bubble");
+        let (said, reply) = (bubbles[0], bubbles[1]);
+        near(reply[0], composer[0], "reply and composer, left");
+        near(
+            said[0] + said[2],
+            composer[0] + composer[2],
+            "owner and composer, right",
+        );
+        let day = one("message-day");
+        near(
+            day[0] + day[2] / 2.0,
+            composer[0] + composer[2] / 2.0,
+            "date and composer",
+        );
+        if avatars {
+            let face = one("message-owner-avatar");
+            near(
+                face[1] + face[3] / 2.0,
+                said[1] + said[3] / 2.0,
+                "avatar and one line",
+            );
+        }
+        let (panel, row) = (one("bot-panel"), one("bot-fixture-work"));
+        near(
+            row[0] - panel[0],
+            panel[0] + panel[2] - row[0] - row[2],
+            "list insets",
+        );
+    }
+}

@@ -10,6 +10,11 @@ pub(super) fn owner_gutter(s: &State) -> f32 {
     if s.avatars_owner { 40.0 } else { 0.0 }
 }
 
+/// How far the owner's 32pt avatar hangs, so it is level with the first line of their bubble.
+fn owner_drop(k: &Kit) -> f32 {
+    (line(k, 22.4) + 12.0 - 32.0) / 2.0
+}
+
 /// How wide the owner's words are in their bubble, as `reply_room` is for a reply's; 0 before a
 /// chat was laid out.
 pub(super) fn said_room(s: &State) -> f32 {
@@ -995,7 +1000,13 @@ pub(super) fn message_row_indexed(
                 .key("message-day")
                 .font(crate::theme::tnum(font(k, 12.0, 400.0)).lh(line(k, 18.0)))
                 .color(k.c.text_muted)
-                .self_center(),
+                .self_center()
+                // Over the composer, which leaves the avatar's column out unless it is narrow.
+                .mr(if super::island_dock::narrow(s) {
+                    0.0
+                } else {
+                    owner_gutter(s)
+                }),
         );
     } else if is_first_visible {
         // Room for the hover tools over the first visible bubble, where the date line would be.
@@ -1404,6 +1415,15 @@ pub(super) fn message_row_indexed(
             && s.message_menu.as_ref().is_some_and(|menu| menu.entry == id);
         let copy_key = format!("message-copy-{id}");
         let done = s.copied(&copy_key);
+        // A narrow window is a finger's: the keys under a reply are the size of the header's.
+        let (key_box, key_coin) = if prose && super::island_dock::narrow(s) {
+            (super::panels::KEY, 28.0)
+        } else {
+            (24.0, 24.0)
+        };
+        let tool_key = |key: String, label: &str, glyph: &'static rune::Icon, k: &Kit| {
+            tool_key(key, label, glyph, key_coin, k).size(key_box, key_box)
+        };
         let time = timestamp
             .as_ref()
             .and_then(|ts| ts.hhmm.as_deref())
@@ -1662,7 +1682,7 @@ pub(super) fn message_row_indexed(
                         ),
                     None => crate::art::owner_avatar(s, k, 32.0).key("message-owner-avatar"),
                 }
-                .mt(-6.0),
+                .mt(owner_drop(k)),
             );
         }
     } else {
@@ -1758,7 +1778,7 @@ pub(super) fn optimistic_user_row(s: &State, m: &Value, k: &Kit, first_visible: 
         line = line.child(
             crate::art::owner_avatar(s, k, 32.0)
                 .key("message-owner-avatar")
-                .mt(-6.0),
+                .mt(owner_drop(k)),
         );
     }
     let mut entry = col().w_full().min_w(0.0).pb(16.0).gap(8.0);
@@ -2061,7 +2081,7 @@ pub(in crate::view) fn file_card(s: &State, file: &Value, k: &Kit, most: f32) ->
 
 /// A key of the bar over a message: its glyph alone, a round tint under the pointer. It records
 /// where it is, so the menu it opens hangs from it.
-fn tool_key(key: String, label: &str, glyph: &'static rune::Icon, k: &Kit) -> El {
+fn tool_key(key: String, label: &str, glyph: &'static rune::Icon, coin: f32, k: &Kit) -> El {
     let anchor = key.clone();
     super::icon_key::keeps_typing(row(), super::quota::PHONE)
         .key(key)
@@ -2069,12 +2089,11 @@ fn tool_key(key: String, label: &str, glyph: &'static rune::Icon, k: &Kit) -> El
         .label(tr(label))
         .focusable(true)
         .focus_halo(k, crate::theme::radius::PILL)
-        .size(24.0, 24.0)
         .center()
         .radius(crate::theme::radius::PILL)
         .hover_group()
         .press_scale(0.92)
-        .child(icons::coin(k, glyph, 24.0))
+        .child(icons::coin(k, glyph, coin))
         .on_drawn_layout_tx(move |s: &mut State, rect, tx| {
             s.motion.record_anchor(&anchor, rect);
             tx.live_only();

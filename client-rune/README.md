@@ -169,6 +169,9 @@ key); controls 24, 28, 32 or 36 high. A size off its scale for a reason is a nam
 with the reason beside it (an emoji's glyph, the composer's 34pt keys). The first-run pages set
 their own type. A text key is 32 high and a large one 40, an icon key 28, a widget rail row 32. A coin leads a
 menu or navigation row at 22, a rail or header at 24, a list row at 28 and a card at 32.
+Edges line up. Replies, the owner's messages, the date and the composer share one column
+(`conversation::chat_column`); a scrolling list keeps the same inset on both sides, with the
+scrollbar running inside it.
 Everything focusable wears `theme::focus_ring`; the same file fails on a function that makes
 something focusable without it.
 

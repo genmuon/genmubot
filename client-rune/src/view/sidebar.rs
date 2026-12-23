@@ -621,9 +621,10 @@ pub(super) fn rooms(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
         ))
 }
 
-/// What a heading keeps clear on the right, as the rows under it do (`list_row::pressable`):
-/// the scrollbar's thumb runs down that edge, over anything set flush against it.
+/// Where a heading's chevron ends: over the marks of the rows under it (`list_row::pressable`).
 const HEADING_END: f32 = 8.0;
+/// Where a heading's words start: under the panel's title, which stands 12pt in.
+const HEADING_START: f32 = 4.0;
 
 #[derive(Clone)]
 enum Contact {
@@ -925,7 +926,8 @@ pub(super) fn sidebar(s: &State, k: &Kit, narrow: bool, width: f32) -> El {
         .key("contacts")
         .grow(1.0)
         .min_h(0.0)
-        .px(8.0)
+        // The thumb runs in the panel's inset, so the rows keep the same 8pt on either side.
+        .pl(8.0)
         .pb(8.0)
         .child(super::parts::scrollbar(
             k,
@@ -1169,6 +1171,7 @@ fn contact_row(s: &State, k: &Kit, narrow: bool, width: f32, contact: &Contact) 
         // SectionHeading: the shared 12/500 heading with its hairline.
         Contact::Heading(_, name) => super::panels::heading_with(k, name, None)
             .h(24.0)
+            .pl(HEADING_START)
             .pr(HEADING_END),
         Contact::Group(id, name, news, approvals) => {
             let open = !s.folded_groups.contains(id);
@@ -1207,6 +1210,7 @@ fn contact_row(s: &State, k: &Kit, narrow: bool, width: f32, contact: &Contact) 
                 s.motion.mark_mounted_anchor(&drawn);
                 let heading = super::panels::heading_with(k, name, Some(end))
                     .h(24.0)
+                    .pl(HEADING_START)
                     .on_drawn_layout_tx(move |s: &mut State, rect, tx| {
                         s.motion.record_anchor(&drawn, rect);
                         tx.live_only();
@@ -1395,7 +1399,7 @@ fn waiting_tray(s: &State, k: &Kit, indices: &[usize], rooms: bool) -> El {
         .clip_rounded(crate::theme::radius::MD)
         .child(header);
     if !open {
-        return col().w_full().pr(HEADING_END).pb(4.0).child(card);
+        return col().w_full().pb(4.0).child(card);
     }
     let bot_by_id: std::collections::HashMap<&str, &Value> = s
         .bots
@@ -1620,7 +1624,7 @@ fn waiting_tray(s: &State, k: &Kit, indices: &[usize], rooms: bool) -> El {
             card = card.child(actions_row);
         }
     }
-    col().w_full().pr(HEADING_END).pb(4.0).child(card)
+    col().w_full().pb(4.0).child(card)
 }
 
 fn pinned_grid(s: &State, k: &Kit, width: f32, pinned: &[usize]) -> Option<El> {
@@ -2650,13 +2654,14 @@ pub(super) fn owner_keys(s: &State, k: &Kit) -> Vec<El> {
     use std::time::Duration;
     let rail = !s.island_dock.collapsed;
     s.motion.mark_mounted_anchor("settings-entry");
-    // The robot has a padded artboard. Match its visible face to an emoji.
-    let (avatar_size, role) = if rail && s.boot["owner_avatar"] != "🤖" {
-        (21., "owner:21")
-    } else {
-        (32., "owner:32")
+    let (avatar_size, role) = match s.boot["owner_avatar"].as_str().unwrap_or("") {
+        // No picture: a coin like the keys beside it.
+        "" if rail => (24., "owner:24"),
+        // The robot has a padded artboard. Match its visible face to an emoji.
+        picture if rail && picture != "🤖" => (21., "owner:21"),
+        _ => (32., "owner:32"),
     };
-    let avatar = crate::art::owner_bar_avatar(s, k, avatar_size).radius(crate::theme::radius::MD);
+    let avatar = crate::art::owner_bar_avatar(s, k, avatar_size);
     let hover = move |s: &mut State, inside, tx: &mut rune::Tx| {
         crate::art::hover_control(s, role, inside);
         tx.wake_after(Duration::ZERO);
