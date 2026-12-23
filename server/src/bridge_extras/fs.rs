@@ -33,6 +33,17 @@ fn normalized_anchor_path(path: &Path) -> std::io::Result<PathBuf> {
     Ok(abs)
 }
 
+/// Opens the folder without following links. The reason is worded from a second look at the path,
+/// so a refused folder is not reported as a missing file.
+fn open_parent(parent: &Path) -> std::io::Result<std::fs::File> {
+    crate::attachments::workspace_files::open_workspace_root(parent).map_err(|_| {
+        match std::fs::metadata(parent) {
+            Err(error) => error,
+            Ok(_) => std::io::Error::other("its folder is behind a link or cannot be opened"),
+        }
+    })
+}
+
 #[cfg(unix)]
 fn split_parent_and_leaf(path: &Path) -> std::io::Result<(std::fs::File, std::ffi::CString)> {
     use std::ffi::CString;
@@ -61,8 +72,7 @@ fn split_parent_and_leaf(path: &Path) -> std::io::Result<(std::fs::File, std::ff
     for part in parts {
         parent.push(part);
     }
-    let dir = crate::attachments::workspace_files::open_workspace_root(&parent)
-        .map_err(|_| std::io::Error::from(std::io::ErrorKind::NotFound))?;
+    let dir = open_parent(&parent)?;
     let c_leaf = CString::new(leaf.as_bytes()).map_err(|_| std::io::ErrorKind::InvalidInput)?;
     Ok((dir, c_leaf))
 }
@@ -108,8 +118,7 @@ pub(super) fn open_file_no_follow_read(path: &Path) -> std::io::Result<std::fs::
     let abs = normalized_anchor_path(path)?;
     let parent = abs.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
     let leaf = abs.file_name().ok_or(std::io::ErrorKind::InvalidInput)?;
-    let dir = crate::attachments::workspace_files::open_workspace_root(parent)
-        .map_err(|_| std::io::Error::from(std::io::ErrorKind::NotFound))?;
+    let dir = open_parent(parent)?;
     crate::attachments::workspace_files::open_existing_workspace_child(&dir, leaf, false)
 }
 
@@ -128,8 +137,7 @@ pub(super) fn open_file_no_follow_write(
     let abs = normalized_anchor_path(path)?;
     let parent = abs.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
     let leaf = abs.file_name().ok_or(std::io::ErrorKind::InvalidInput)?;
-    let dir = crate::attachments::workspace_files::open_workspace_root(parent)
-        .map_err(|_| std::io::Error::from(std::io::ErrorKind::NotFound))?;
+    let dir = open_parent(parent)?;
     let disposition = if create_new { FILE_CREATE } else { FILE_OPEN };
     let file = crate::attachments::workspace_files::nt_workspace_child_secured(
         &dir,

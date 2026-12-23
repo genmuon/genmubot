@@ -154,6 +154,8 @@ fn build_web_client(allow_loopback: bool) -> Result<reqwest::Client, String> {
         .connect_timeout(FETCH_CONNECT_TIMEOUT)
         .user_agent(FETCH_USER_AGENT)
         .no_proxy()
+        // A kept connection the server has just closed fails the next request.
+        .pool_max_idle_per_host(0)
         .dns_resolver(Arc::new(SsrfDnsResolver { allow_loopback }))
         .build()
         .map_err(|_| "Failed to initialize HTTP client".to_owned())
@@ -445,7 +447,8 @@ fn strip_non_text_and_mark_blocks(html: &str) -> String {
                 .iter()
                 .position(|&b| b == b'<')
                 .map_or(bytes.len(), |p| i + 1 + p);
-            out.push_str(&html[i..next]);
+            // The decoder below takes a line end for a space, which would join the lines of code.
+            out.push_str(&html[i..next].replace('\n', "<br>"));
             i = next;
             continue;
         }
