@@ -1486,7 +1486,11 @@ fn backend_loss_marks_inflight_send_uncertain_without_dropping_text() {
     let compose = Compose::new(draft());
     let revision = compose.revision;
     state.drafts.insert("mail-1".into(), compose);
-    state.in_flight_draft = Some(("mail-1".into(), revision));
+    state.in_flight = Some(InFlight::new(
+        1,
+        Some("mail-1".into()),
+        Some(("mail-1".into(), revision)),
+    ));
     state.clear_transient();
     assert!(state.compose().unwrap().uncertain);
     assert!(state.submit(false).is_err());
@@ -2010,8 +2014,7 @@ fn reconnect_preserves_both_caches_but_invalidates_old_mailbox_scopes_once() {
     state.activate(Some("mail-1".into()));
     let cached = state.export_cache();
     state.enqueue(MailAction::ReadStatus(old_scopes[0].clone()));
-    state.in_flight = Some(19);
-    state.in_flight_owner = Some("mail-1".into());
+    state.in_flight = Some(InFlight::new(19, Some("mail-1".into()), None));
     assert!(state.set_session(8));
     assert!(
         !state.set_session(8),
