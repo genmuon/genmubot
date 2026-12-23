@@ -613,6 +613,9 @@ fn raise_layers(k: &Kit) -> Vec<rune::Shadow> {
     layers
 }
 
+const DANGER_GHOST_FILL: f32 = 0.12;
+const DANGER_GHOST_HOVER: f32 = 0.16;
+
 /// The wash under danger words: the solid red, not the words' own tint, which in dark would lift
 /// the ground towards them.
 pub fn danger_wash(k: &Kit, alpha: f32) -> Color {
@@ -907,7 +910,11 @@ impl Button {
             V::Danger | V::Warning => (danger, mix_oklab(danger, Color::WHITE, 0.08), Color::WHITE),
             V::Ghost if self.danger_ink => {
                 let ink = self::danger(k);
-                (danger_wash(k, 0.12), danger_wash(k, 0.16), ink)
+                (
+                    danger_wash(k, DANGER_GHOST_FILL),
+                    danger_wash(k, DANGER_GHOST_HOVER),
+                    ink,
+                )
             }
             V::Ghost | V::GhostMuted | V::GhostFaint | V::Outline => {
                 (ink.alpha(0.07), ghost_hover(k), k.c.text_weak)
@@ -1228,7 +1235,9 @@ fn legible_on_washes(k: &mut Kit, sheet: Color) {
     let (amber, crimson) = (deep(Kind::Warning), deep(Kind::Danger));
     k.c.warning.fg = text(k.c.warning.fg, amber, &washes);
     k.c.warning.icon = k.c.warning.fg;
-    washes.push(danger_wash(k, 0.16));
+    // Rune draws the hover wash over the resting fill. Both use the same red.
+    let hovered = DANGER_GHOST_FILL + (1.0 - DANGER_GHOST_FILL) * DANGER_GHOST_HOVER;
+    washes.push(danger_wash(k, hovered));
     k.c.danger.fg = text(k.c.danger.fg, crimson, &washes);
     // A text link's wash is its own ink, so it moves with the words.
     washes.push(k.c.danger.fg.alpha(0.12));
@@ -2992,6 +3001,13 @@ mod tests {
                         ] {
                             check("danger on its wash", danger(&k), wash);
                         }
+                        let idle = over(ground, danger_wash(&k, DANGER_GHOST_FILL));
+                        let hovered = over(idle, danger_wash(&k, DANGER_GHOST_HOVER));
+                        let ratio = contrast(danger(&k), hovered);
+                        assert!(
+                            ratio >= 4.5,
+                            "{mode} {colour} dark={dark} hovered danger key {ratio}"
+                        );
                     }
                     assert_ne!(c.text_muted, c.text_base, "muted stays a step of its own");
                     assert!(
