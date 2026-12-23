@@ -1100,7 +1100,6 @@ fn view(s: &State, cx: &mut rune::Cx<State>) -> El {
     }
     let k = crate::theme::with_system(s, cx.system_dark());
     super::super::lens::begin(s, cx.window_key());
-    super::super::sidebar::guard_decisions(s, cx);
     let window = col()
         .key("widget-window")
         .w_full()
@@ -1108,6 +1107,7 @@ fn view(s: &State, cx: &mut rune::Cx<State>) -> El {
         .hover_group()
         .clip_rounded(crate::theme::corner(s, 5))
         .fill(k.c.page);
+    let window = super::super::sidebar::guard_decisions(s, cx, window);
     let (width, height) = cx.window_size();
     let zoom = crate::theme::zoom(s);
     let size = [width / zoom, height / zoom];
