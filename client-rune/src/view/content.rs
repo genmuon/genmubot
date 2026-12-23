@@ -590,6 +590,7 @@ fn slot(s: &State, k: &Kit, widget: Option<&str>) -> El {
         let font_size = s.font_size;
         let id = widget.map(str::to_owned);
         slot.on_drawn_layout_tx(move |s: &mut State, rect, tx| {
+            let mut needs_poll = false;
             if let Some(id) = id.as_deref() {
                 // Only a mail letter's HTML still uses the restricted child view.
                 if !s.fixture && super::island_dock::mail_visible(s, id) {
@@ -601,15 +602,21 @@ fn slot(s: &State, k: &Kit, widget: Option<&str>) -> El {
                     } else {
                         super::island_dock::clip_content(s, id, rect)
                     };
-                    crate::desktop::content::place_mail(id, rect, dark, font_size, covered);
+                    needs_poll =
+                        crate::desktop::content::place_mail(id, rect, dark, font_size, covered);
                 }
             } else {
-                crate::desktop::content::place(
+                let pending = crate::desktop::content::place(
                     rect,
                     dark,
                     font_size,
                     super::island_dock::covers_content(s),
                 );
+                needs_poll = !s.fixture && pending;
+            }
+            if needs_poll {
+                tx.request_poll();
+                tx.wake_after(std::time::Duration::ZERO);
             }
             tx.live_only();
         })
