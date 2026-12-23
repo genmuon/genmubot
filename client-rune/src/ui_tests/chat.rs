@@ -3055,6 +3055,36 @@ fn a_chat_pull_link_opens_the_github_card_without_a_widget() {
 }
 
 #[test]
+fn a_new_notion_page_waits_for_the_first_workspace_reply() {
+    use crate::view::connector_widget::{answer, notion};
+    for (kind, button, list, grant) in [
+        (
+            "team-notion",
+            "notion-new-team",
+            "/team/connector-widgets/notion?q=",
+            Some("team"),
+        ),
+        ("notion", "notion-new", "/connector-widgets/notion?q=", None),
+    ] {
+        let mut s = state();
+        s.islands = vec![json!({"id":"notes","kind":kind,"name":"Notion"})];
+        let mut rt = runtime(s, (1180.0, 800.0));
+        rt.tap_key("island-bookmark-notes");
+        assert!(rt.read(list));
+        rt.tap_key(button);
+        assert_ne!(rt.panel(), Some(notion::CARD));
+
+        rt.upd(|s| answer(s, list.into(), Ok(json!({"sections":[],"grant_id":grant}))));
+        rt.tap_key(button);
+        assert_eq!(rt.panel(), Some(notion::CARD));
+        rt.upd(|s| s.connector_widgets.notion.title = Some(TextEdit::new("Draft")));
+        rt.tap_key("notion-save");
+        assert!(matches!(last_act(&rt),
+            Some(Action::ConnectorWrite(_, body)) if body["title"] == "Draft" && body["grant_id"].as_str() == grant));
+    }
+}
+
+#[test]
 fn a_notion_page_is_read_edited_made_and_deleted_in_the_app() {
     use crate::view::connector_widget::{answer, notion};
     let mut rt = open_rt((1280.0, 860.0), fixtures::notion_widget);
