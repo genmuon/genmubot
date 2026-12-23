@@ -905,12 +905,10 @@ fn check(k: &Kit, key: String, check: &Value) -> El {
         (&icons::CIRCLE_ALERT, k.c.danger.fg, tr("检查失败"))
     };
     let command = check["command"].as_str().unwrap_or_default();
-    let mut detail = col().min_w(0.0).gap(2.0).child(
-        text(command)
-            .font(super::code_block::mono(k))
-            .color(k.c.text_base)
-            .wrap_anywhere(),
-    );
+    let command = text(command)
+        .font(super::code_block::mono(k))
+        .color(k.c.text_base)
+        .wrap_anywhere();
     let evidence = check["exit_code"].as_i64().map_or_else(
         || status.clone(),
         |code| {
@@ -920,7 +918,14 @@ fn check(k: &Kit, key: String, check: &Value) -> El {
             )
         },
     );
-    detail = detail.child(text(evidence).font(font(k, 12.0, 400.0)).color(color));
+    // The result keeps its words; a long command wraps beside it.
+    let detail = row()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(8.0)
+        .center_y()
+        .child(command.grow(1.0).min_w(0.0))
+        .child(text(evidence).font(font(k, 12.0, 400.0)).color(color));
     row()
         .key(key)
         .w_full()

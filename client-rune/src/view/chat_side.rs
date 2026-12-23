@@ -2825,14 +2825,15 @@ mod tests {
         );
         let k = crate::theme::kit(false);
         // While already in the default private thread (`s.thread == None`), cards from `u-alice-b1`
-        // should not add a redundant source subtitle row.
+        // should not name their source.
         let (_, compact_h) = recent::section(&s, &k).expect("recent cards rendered");
         assert_eq!(compact_h, 32. + 4. + 32.);
 
         // When viewing `:shared`, the card resolves the normalized `(None, None)` choice title.
         s.thread = Some(crate::composition::SHARED_CHAT_THREAD.into());
         let (_, with_source_h) = recent::section(&s, &k).expect("recent cards with source");
-        assert_eq!(with_source_h, 32. + 4. + 40.);
+        // The source stands beside the title, so the row is no taller.
+        assert_eq!(with_source_h, compact_h);
         s.thread = None;
 
         let mut rt = Runtime::new(

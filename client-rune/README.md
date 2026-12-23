@@ -75,8 +75,12 @@ screens that differ are brought over as they are next changed.
   stays on the page. State a fact once per page.
 - Use the terms in [product terms](../docs/product-terms.md), one per thing, and no code names.
   A button names its action (Create Bot), never Submit, OK or Confirm.
-- Do not join words with `·`, `|` or `/`. Set them on two lines, at the two ends of a row, or 8pt
-  apart with the lesser one muted. Screen-reader text uses a comma.
+- Do not join words with `·`, `|` or `/`. Set them at the two ends of a row, or 8pt apart with the
+  lesser one muted. Screen-reader text uses a comma.
+- A title and its subtitle share one line, the subtitle against the far end (`titled` in
+  `view.rs`). A long subtitle is cut before the title is. The Bot list keeps
+  two lines, as do a mail row, whose sender and subject are both read, and the paragraph on a
+  template card.
 - No label above a title, no zero-padded numbering, no all caps.
 - An input has one label. The line under it is for an error only.
 - One dominant element and one filled primary key per view. Leave out counts, times, totals and
@@ -129,7 +133,7 @@ The accent follows the colour chosen in Appearance, teal until one is chosen. Pr
 
 Small words (muted, secondary, warning, danger) read at 4.5:1 on every surface, in a well, on a
 hovered row and on their own wash. `theme::legible_on_washes` moves them there for each look, so
-a view takes the colour from the kit and never dims it. The second line of a chosen row takes
+a view takes the colour from the kit and never dims it. The subtitle of a chosen row takes
 `theme::row_caption`. On a mid-tone paper the ink itself cannot reach that.
 
 First-run pages also stay plain. Genmubot UI rules out the generic violet-to-pink wash,

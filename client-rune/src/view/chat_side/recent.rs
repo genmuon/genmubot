@@ -101,32 +101,13 @@ pub(in crate::view) fn section(s: &State, k: &Kit) -> Option<(El, f32)> {
             .color(k.c.text_base)
             .max_lines(1)
             .truncate();
-        let height = ((if source.is_some() { 40. } else { 32. }) * scale).ceil();
+        let height = (32. * scale).ceil();
         total += height;
-        let name = if let Some(source) = source {
-            col().gap(2.).child(title).child(
-                row()
-                    .w_full()
-                    .center_y()
-                    .gap(8.)
-                    .child(
-                        text(source)
-                            .font(font(k, 12., 400.))
-                            .color(k.c.text_muted)
-                            .min_w(0.)
-                            .grow(1.)
-                            .max_lines(1)
-                            .truncate(),
-                    )
-                    .children(time),
-            )
-        } else {
-            row()
-                .center_y()
-                .gap(8.)
-                .child(title.min_w(0.).grow(1.))
-                .children(time)
+        let title = match source {
+            Some(source) => crate::view::titled(k, title, &source, k.c.text_muted),
+            None => title.min_w(0.).grow(1.),
         };
+        let name = row().center_y().gap(8.).child(title).children(time);
         let button = crate::view::icon_key::keeps_typing(row(), crate::view::quota::PHONE)
             .w_full()
             .min_w(0.)

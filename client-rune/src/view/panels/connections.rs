@@ -1414,6 +1414,7 @@ fn app_card(item: &Value, key: String, k: &Kit) -> El {
                 .gap(10.0)
                 .center_y()
                 .child(mark(item, k))
+                // Two lines: a narrow card with a badge has no room for a name and an account.
                 .child(
                     col()
                         .min_w(0.0)

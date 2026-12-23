@@ -1970,7 +1970,7 @@ pub(in crate::view) fn file_card(s: &State, file: &Value, k: &Kit, most: f32) ->
             });
     }
     // A long name gives way to the bubble's width and ends in an ellipsis.
-    let mut caption = col().shrink().gap(2.0).child(
+    let mut caption = row().shrink().min_w(0.0).gap(8.0).center_y().child(
         text(&name)
             .font(font(k, 14.0, 500.0))
             .color(if preview {
@@ -1978,13 +1978,15 @@ pub(in crate::view) fn file_card(s: &State, file: &Value, k: &Kit, most: f32) ->
             } else {
                 k.c.text_base
             })
-            .max_lines(1),
+            .max_lines(1)
+            .shrink(),
     );
     if let Some(bytes) = file["size_bytes"].as_u64() {
         caption = caption.child(
             text(super::composer_attachments::file_size(bytes))
                 .font(font(k, 12.0, 400.0))
-                .color(k.c.text_muted),
+                .color(k.c.text_muted)
+                .max_lines(1),
         );
     }
     let (want_bot, want_id) = (bot.clone(), id.clone());
@@ -2676,26 +2678,28 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
         });
         if let Some((prompt, command, cwd)) = terminal_command {
             terminal_card_view = true;
-            let mut header_copy = col().grow(1.0).min_w(0.0).gap(1.0).child(
-                // A finished card names the tool; the status line below says how it ended.
-                text(tr(if pending {
-                    "需在终端执行"
-                } else {
-                    "终端"
-                }))
-                .font(font(k, 14.0, 600.0))
-                .color(k.c.text_base)
-                .wrap_anywhere(),
-            );
-            if let Some(dir) = cwd {
-                header_copy = header_copy.child(
-                    text(dir)
+            // A finished card names the tool; the status line below says how it ended.
+            let title = text(tr(if pending {
+                "需在终端执行"
+            } else {
+                "终端"
+            }))
+            .font(font(k, 14.0, 600.0))
+            .color(k.c.text_base)
+            .wrap_anywhere();
+            let header_copy = match cwd {
+                Some(dir) => {
+                    // A long folder turns after a slash, not inside a name.
+                    let words = text(dir.replace('/', "/\u{200b}"))
+                        .label(dir)
                         .key(format!("terminal-cwd-{id}"))
                         .font(font(k, 12.0, 400.0))
                         .color(k.c.text_muted)
-                        .wrap_anywhere(),
-                );
-            }
+                        .wrap_anywhere();
+                    super::titled_with(k, title, dir, words)
+                }
+                None => title.grow(1.0).min_w(0.0),
+            };
             body.push(
                 row()
                     .w_full()
@@ -2724,9 +2728,8 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
                 let key = format!("terminal-asked-{id}");
                 let open = s.edits.contains_key(&key);
                 let toggle = key.clone();
-                body.push(
+                footer.push(
                     super::quiet_disclosure(k, key, tr("查看命令"), open)
-                        .self_start()
                         .ml(-6.0)
                         .on_press(move |s: &mut State| {
                             s.toggle_edit_flag(&toggle);
@@ -3022,9 +3025,8 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
             let key = format!("asked-{id}");
             let open = s.edits.contains_key(&key);
             let toggle = key.clone();
-            body.push(
+            footer.push(
                 super::quiet_disclosure(k, key, tr("查看问题"), open)
-                    .self_start()
                     .ml(-6.0)
                     .on_press(move |s: &mut State| {
                         s.toggle_edit_flag(&toggle);
@@ -3059,7 +3061,12 @@ fn action_card(s: &State, m: &Value, k: &Kit) -> El {
                     false,
                     k,
                 )
-                .grow(1.0),
+                .grow(1.0)
+                .align(if footer.is_empty() {
+                    rune::Align::Start
+                } else {
+                    rune::Align::End
+                }),
             );
         } else {
             let (shelf, error) = approvals::outcome(action, k);

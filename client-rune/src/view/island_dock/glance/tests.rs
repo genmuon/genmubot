@@ -660,6 +660,7 @@ fn a_fast_double_click_on_a_bookmark_counts_once() {
         assert_eq!(rt.state.usage.days, 30);
         // The page answers again once that press would be another click.
         rt.frame(1.);
+        let (x, y) = rt.find("usage-range-7").unwrap_or((x, y));
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(0.);

@@ -102,10 +102,20 @@ pub(crate) fn keep_focus(card: El, key: &str, pending: bool, k: &Kit) -> El {
 
 impl ActionCard {
     pub(crate) fn build(self, k: &Kit) -> El {
-        let mut copy = col().grow(1.0).min_w(0.0).child(self.title);
-        if let Some(detail) = self.detail {
-            copy = copy.child(detail);
-        }
+        let copy = match self.detail {
+            // Without room for both on one line, the detail goes under the title: what is asked
+            // for never gives way to why.
+            Some(detail) => row()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(8.0)
+                .center_y()
+                .justify_between()
+                .flex_wrap()
+                .child(self.title.shrink().min_w(0.0))
+                .child(detail.shrink().min_w(0.0)),
+            None => self.title.grow(1.0).min_w(0.0),
+        };
         let mut card = keep_focus(crate::theme::card(k), &self.key, self.pending, k)
             .key(self.key)
             .min_w(0.0)
@@ -178,4 +188,59 @@ pub(crate) fn outcome(words: impl rune::el::IntoTextStr, ending: Option<Ending>,
         .center_y()
         .children(ending.map(|e| result_mark(e, k)))
         .child(shelf_note(words, false, k).key("approval-outcome").shrink())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_reason_goes_under_the_request_and_never_squeezes_it() {
+        const ASK: &str = "Bot wants to run a system command";
+        const WHY: &str = "This step goes beyond its current permissions, so it waits for your \
+                           decision before it runs on this computer";
+        let k = Kit::neutral(false);
+        let words = |width: f32, why: &'static str| {
+            let mut rt = rune::Runtime::new(
+                why,
+                |why: &&'static str, _| {
+                    let k = Kit::neutral(false);
+                    ActionCard {
+                        key: "card".into(),
+                        app: el().size(20.0, 20.0),
+                        title: text(ASK).font(font(&k, 13.0, 600.0)).wrap_anywhere(),
+                        detail: Some(text(*why).font(font(&k, 12.0, 400.0)).wrap_anywhere()),
+                        pending: false,
+                        body: vec![],
+                        footer: vec![],
+                    }
+                    .build(&k)
+                },
+                (width, 400.0),
+                rune::Env::new(false, 1.0),
+            );
+            rt.frame(0.0);
+            let all = rt.elements();
+            let rect = |words: &str| {
+                let found = all.iter().find(|e| e.text.as_deref() == Some(words));
+                found.expect("the words are drawn").rect
+            };
+            (rect(ASK), rect(why))
+        };
+        let (natural, _) = rune::text::measure(ASK, &[], font(&k, 13.0, 600.0), None);
+        for width in [300.0, 390.0, 560.0] {
+            let ([_, y, w, h], [_, why_y, why_w, _]) = words(width, WHY);
+            assert!(
+                w + 1.0 >= natural,
+                "{width}: the request keeps its width, got {w}"
+            );
+            assert!(
+                why_y >= y + h,
+                "{width}: the reason stands under the request"
+            );
+            assert!(why_w <= width, "{width}: the reason stays inside the card");
+        }
+        let ([_, y, _, h], [_, why_y, ..]) = words(560.0, "Read only");
+        assert!(why_y < y + h, "a short reason stays beside the request");
+    }
 }

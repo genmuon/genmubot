@@ -141,7 +141,10 @@ pub fn workbench(poll: fn(&mut State, f64, &mut Tx) -> bool) -> AppSpec<State> {
     AppSpec {
         setup: Some(|state, wake| {
             register_title_font(&state.language);
-            crate::art::set_wake(Some(std::sync::Arc::clone(&wake)));
+            // Shared by the process: a test's own window must not take it from the test of it.
+            if !cfg!(test) {
+                crate::art::set_wake(Some(std::sync::Arc::clone(&wake)));
+            }
             state.images = Some(rune::ImageCache::new(wake));
         }),
         fonts: fonts(),

@@ -1433,8 +1433,8 @@ fn left_of(window: &Value, k: &Kit) -> (i64, Option<Color>) {
 }
 
 /// Limits as claude.ai's usage page lists it, in one card: each window a row of the account's
-/// mark and name (with the window's when it has several) over when it resets, a bar in the
-/// account's colour across the middle, and what is left, split by hairlines. Only the figure
+/// mark and name (with the window's when it has several), a bar in the account's colour across
+/// the middle, when it starts over and what is left, split by hairlines. Only the figure
 /// turns warning or danger once low. Narrower than a phone's row, the bar goes under.
 fn limit_list(groups: &[Value], k: &Kit, width: f32) -> El {
     limit_list_with(groups, k, width, |pct| t("剩 {0}%", &[pct]))
@@ -1446,12 +1446,20 @@ fn limit_list_with(
     width: f32,
     remaining: impl Fn(&str) -> String,
 ) -> El {
-    let stacked = width < 452.0;
     let figure_font = tnum(font(k, 13.0, 500.0));
     let figure_min_w = rune::text::measure(&remaining("100"), &[], figure_font, None)
         .0
         .ceil()
         .max(64.0);
+    // One column for when each starts over, so the bars all end together.
+    let reset_w = groups
+        .iter()
+        .flat_map(|group| group.list("rows"))
+        .filter_map(|window| window.str_nonempty("reset"))
+        .map(|reset| rune::text::measure(reset, &[], font(k, 12.0, 400.0), None).0)
+        .fold(0.0, f32::max)
+        .ceil();
+    let stacked = width < 452.0 + reset_w;
     let mut list = col().key("usage-limit-list").w_full();
     let windows = groups.iter().flat_map(|group| {
         let rows = group["rows"]
@@ -1480,25 +1488,18 @@ fn limit_list_with(
         if let Some(provider) = group["provider"].as_str() {
             mark = mark.child(super::providers::provider_mark(provider, k).a11y_hidden());
         }
-        let heading = col()
-            .gap(2.0)
-            .min_w(0.0)
-            .child(
-                mark.child(
-                    text(&title)
-                        .font(font(k, 13.0, 500.0))
-                        .color(k.c.text_base)
-                        .max_lines(1)
-                        .shrink(),
-                ),
-            )
-            .children(window.str_nonempty("reset").map(|reset| {
-                text(reset)
-                    .font(font(k, 12.0, 400.0))
-                    .color(k.c.text_muted)
-                    .max_lines(1)
-                    .shrink()
-            }));
+        let heading = mark.child(
+            text(&title)
+                .font(font(k, 13.0, 500.0))
+                .color(k.c.text_base)
+                .max_lines(1)
+                .shrink(),
+        );
+        let reset = text(window.str_nonempty("reset").unwrap_or_default())
+            .font(font(k, 12.0, 400.0))
+            .color(k.c.text_muted)
+            .align(rune::Align::End)
+            .max_lines(1);
         let figure = row().min_w(figure_min_w).justify_end().child(
             text(remaining(&left.to_string()))
                 .font(figure_font)
@@ -1516,6 +1517,7 @@ fn limit_list_with(
                         .gap(12.0)
                         .center_y()
                         .child(heading.grow(1.0))
+                        .child(reset)
                         .child(figure),
                 )
                 .child(bar)
@@ -1525,6 +1527,7 @@ fn limit_list_with(
                 .center_y()
                 .child(heading.w(170.0))
                 .child(el().grow(1.0).min_w(0.0).child(bar))
+                .child(reset.w(reset_w))
                 .child(figure)
         };
         if n > 0 {
@@ -1706,27 +1709,21 @@ fn storage_backup_link<H: Host>(k: &Kit) -> El {
             .gap(12.0)
             .center_y()
             .flex_wrap()
-            .child(
-                col()
-                    .grow(1.0)
-                    .min_w(160.0)
-                    .gap(2.0)
-                    .child(
-                        text(tr("本地数据备份与存放位置"))
-                            .font(font(k, 13.0, 500.0))
-                            .color(k.c.text_base)
-                            .wrap_anywhere(),
-                    )
-                    .child(
-                        text(t(
-                            "在「{0} › {1}」管理文件夹路径与本地备份。",
-                            &[&tr("设置"), &tr("存放位置")],
-                        ))
-                        .font(font(k, 12.0, 400.0))
-                        .color(k.c.text_muted)
-                        .wrap_anywhere(),
-                    ),
-            )
+            .child({
+                let said = t(
+                    "在「{0} › {1}」管理文件夹路径与本地备份。",
+                    &[&tr("设置"), &tr("存放位置")],
+                );
+                let words = text(said.clone())
+                    .font(font(k, 12.0, 400.0))
+                    .color(k.c.text_muted)
+                    .wrap_anywhere();
+                let title = text(tr("本地数据备份与存放位置"))
+                    .font(font(k, 13.0, 500.0))
+                    .color(k.c.text_base)
+                    .wrap_anywhere();
+                crate::view::titled_with(k, title, &said, words).min_w(160.0)
+            })
             .child(
                 crate::theme::Button::new(tr("前往设置"))
                     .variant(ButtonVariant::Neutral)
