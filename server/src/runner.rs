@@ -2201,16 +2201,10 @@ async fn run_cold(
                 } else if provider == "antigravity"
                     && launch.managed_project == Some(project.as_path())
                 {
-                    let prepared = if launch.run.is_some() {
-                        antigravity_mcp_config(&project, &executable, lease, true)
-                            .map_err(AntigravityMcpError::Unavailable)
-                    } else {
-                        acquire_local_antigravity_mcp(&project, &executable, lease, &mut stop).await
-                    };
-                    match prepared {
+                    match antigravity_mcp_config(&project, &executable, lease, launch.run.is_some())
+                    {
                         Ok(config) => antigravity_config = Some(config),
-                        Err(AntigravityMcpError::Stopped(err)) => return Err(err),
-                        Err(AntigravityMcpError::Unavailable(reason)) => {
+                        Err(reason) => {
                             eprintln!("{reason}");
                             notice = Some("antigravity_config_unavailable");
                         }
@@ -2341,13 +2335,6 @@ async fn run_cold(
         #[cfg(unix)]
         let resolved = cursor_executable.unwrap_or(resolved);
         resolved
-    };
-    #[cfg(unix)]
-    let program = if let Some(config) = antigravity_config.as_ref().filter(|_| launch.run.is_some())
-    {
-        config.wrap_sandbox_command(program, &mut args)?
-    } else {
-        program
     };
     let (command, workspace_read_only, sudo) = match launch.run {
         #[cfg(unix)]

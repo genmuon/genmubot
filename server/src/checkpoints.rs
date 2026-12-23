@@ -686,7 +686,6 @@ pub struct ReapplyRequest {
 struct TurnCheckpoint {
     task_id: String,
     event_id: i64,
-    prompt: String,
     created_at: String,
     changes: Value,
     all_paths: Vec<String>,
@@ -1041,7 +1040,6 @@ fn write_pinned(entry: &Path, bytes: &[u8], mode: u32) -> Option<()> {
 fn read_checkpoint_events(
     c: &rusqlite::Connection,
     task: &str,
-    prompt: String,
     created_at: String,
 ) -> rusqlite::Result<Option<TurnCheckpoint>> {
     let mut events = c.prepare(
@@ -1103,7 +1101,6 @@ fn read_checkpoint_events(
     Ok(Some(TurnCheckpoint {
         task_id: task.to_owned(),
         event_id,
-        prompt,
         created_at,
         changes,
         all_paths,
@@ -1116,9 +1113,9 @@ fn load_turn_checkpoint(
     bot: &str,
     task: &str,
 ) -> rusqlite::Result<Option<TurnCheckpoint>> {
-    let task_meta: Option<(String, String)> = c
+    let created_at: Option<String> = c
         .query_row(
-            "SELECT t.prompt, t.created_at FROM tasks t
+            "SELECT t.created_at FROM tasks t
              LEFT JOIN bot_metadata m ON m.bot_id = t.bot_id
              LEFT JOIN bot_metadata rm ON rm.bot_id = ?2
              WHERE t.id = ?1
@@ -1132,34 +1129,34 @@ fn load_turn_checkpoint(
                    WHERE tt.task_id = t.id
                )",
             params![task, bot],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| r.get(0),
         )
         .optional()?;
-    let Some((prompt, created_at)) = task_meta else {
+    let Some(created_at) = created_at else {
         return Ok(None);
     };
-    read_checkpoint_events(c, task, prompt, created_at)
+    read_checkpoint_events(c, task, created_at)
 }
 
 fn load_overlapping_checkpoint(
     c: &rusqlite::Connection,
     task: &str,
 ) -> rusqlite::Result<Option<(String, TurnCheckpoint)>> {
-    let task_meta: Option<(String, String, String)> = c
+    let task_meta: Option<(String, String)> = c
         .query_row(
-            "SELECT t.bot_id, t.prompt, t.created_at FROM tasks t
+            "SELECT t.bot_id, t.created_at FROM tasks t
              LEFT JOIN bot_metadata m ON m.bot_id = t.bot_id
              WHERE t.id = ?1
                AND m.deleted_at IS NULL
                AND NOT EXISTS(SELECT 1 FROM forgotten_turns f WHERE f.task_id = t.id)",
             [task],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    let Some((task_bot, prompt, created_at)) = task_meta else {
+    let Some((task_bot, created_at)) = task_meta else {
         return Ok(None);
     };
-    Ok(read_checkpoint_events(c, task, prompt, created_at)?.map(|cp| (task_bot, cp)))
+    Ok(read_checkpoint_events(c, task, created_at)?.map(|cp| (task_bot, cp)))
 }
 
 fn persist_turn_checkpoint(
@@ -1270,7 +1267,12 @@ fn build_rollback_plan(
         if overlap.is_empty() {
             continue;
         }
-        if a.hooks.policy().shared(a) && !a.hooks.policy().central_bot_allowed(headers, &later_bot)
+        // A group's request names the group; its turns belong to the members that ran them.
+        let policy = a.hooks.policy();
+        if policy.shared(a)
+            && !policy.central_bot_allowed(headers, &later_bot)
+            && !crate::rooms::room_of(c, &later_id)
+                .is_some_and(|room| policy.central_bot_allowed(headers, &room))
         {
             return Err(ApiError(
                 StatusCode::FORBIDDEN,
@@ -1291,13 +1293,33 @@ fn build_rollback_plan(
     Ok(plan)
 }
 
+/// The chats that show the turns of `plan`: each turn's Bot, and its group when it ran in one.
+fn chats_of(
+    c: &rusqlite::Connection,
+    plan: &[(TurnCheckpoint, BTreeSet<String>)],
+) -> rusqlite::Result<BTreeSet<(String, String)>> {
+    let mut chats = BTreeSet::new();
+    for (cp, _) in plan {
+        let thread = crate::bot_workbench::thread_of(c, &cp.task_id)?;
+        let bot = c.query_row("SELECT bot_id FROM tasks WHERE id=?1", [&cp.task_id], |r| {
+            r.get::<_, String>(0)
+        })?;
+        for chat in crate::rooms::room_of(c, &cp.task_id)
+            .into_iter()
+            .chain([bot])
+        {
+            chats.insert((chat, thread.clone()));
+        }
+    }
+    Ok(chats)
+}
+
 fn affected_turns_json(plan: &[(TurnCheckpoint, BTreeSet<String>)]) -> Vec<Value> {
     plan.iter()
         .map(|(cp, files)| {
             let files: Vec<&str> = files.iter().map(String::as_str).collect();
             json!({
                 "task_id": cp.task_id,
-                "prompt": cp.prompt,
                 "created_at": cp.created_at,
                 "files": files,
             })
@@ -1523,7 +1545,9 @@ pub async fn revert_route(
         if all_reverted_paths.is_empty() {
             return Err(conflict("一个文件都没能撤回"));
         }
-        crate::sync_hub::bump_chat_for_thread(&a, &bot, &target_thread);
+        for (chat, thread) in chats_of(&a.db.lock().unwrap(), &plan)? {
+            crate::sync_hub::bump_chat_for_thread(&a, &chat, &thread);
+        }
         a.sync.bump_bots();
         return Ok(Json(json!({
             "ok": true,

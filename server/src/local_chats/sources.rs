@@ -95,10 +95,11 @@ pub(super) fn codex_transcript(
     Ok((path, codex_title(&name, &title, &first), cwd))
 }
 fn claude_files(root: &FsPath) -> Vec<PathBuf> {
-    let Ok(canonical_root) = root.canonicalize() else {
+    // `projects` itself may be a link, to another disk say; nothing inside may lead out of it.
+    let Ok(canonical_root) = root.join("projects").canonicalize() else {
         return Vec::new();
     };
-    let Ok(projects) = fs::read_dir(canonical_root.join("projects")) else {
+    let Ok(projects) = fs::read_dir(&canonical_root) else {
         return Vec::new();
     };
     projects

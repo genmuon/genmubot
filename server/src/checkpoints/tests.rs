@@ -1579,3 +1579,117 @@ async fn cumulative_rollback_spans_other_tabs_closed_tabs_rooms_and_go_first_eve
         "v0\n"
     );
 }
+
+/// A group's request names the group, so a member's later turn in it is not someone else's.
+#[tokio::test]
+async fn cumulative_rollback_in_a_team_group_reaches_its_members_turns_and_refreshes_their_chats() {
+    struct Central;
+    impl crate::hooks::LifecycleHooks for Central {}
+    impl crate::hooks::EnrichmentHooks for Central {}
+    impl crate::hooks::ExecutionHooks for Central {}
+    impl crate::hooks::VaultHooks for Central {}
+    impl crate::hooks::PolicyHooks for Central {
+        fn shared(&self, _a: &App) -> bool {
+            true
+        }
+        fn central_headers<'a>(
+            &self,
+            _h: &'a HeaderMap,
+        ) -> Option<crate::hooks::CentralHeaders<'a>> {
+            Some(crate::hooks::CentralHeaders {
+                bot: Some("g"),
+                ..Default::default()
+            })
+        }
+    }
+    impl crate::hooks::ServerHooks for Central {
+        fn lifecycle(&self) -> &dyn crate::hooks::LifecycleHooks {
+            self
+        }
+        fn enrichment(&self) -> &dyn crate::hooks::EnrichmentHooks {
+            self
+        }
+        fn policy(&self) -> &dyn crate::hooks::PolicyHooks {
+            self
+        }
+        fn execution(&self) -> &dyn crate::hooks::ExecutionHooks {
+            self
+        }
+        fn vault(&self) -> &dyn crate::hooks::VaultHooks {
+            self
+        }
+        fn fork_fresh(&self) -> std::sync::Arc<dyn crate::hooks::ServerHooks> {
+            std::sync::Arc::new(Central)
+        }
+    }
+    let (mut a, dir) = crate::tests::with_bot();
+    let data = tempfile::tempdir().unwrap();
+    a.data = std::sync::Arc::new(data.path().to_path_buf());
+    let root = dir.path();
+    let store = store(&a.data_dir(), root);
+    let mut last = take(&store, root).unwrap();
+    {
+        let c = a.db.lock().unwrap();
+        for (id, provider) in [("g", crate::rooms::PROVIDER), ("other", "codex")] {
+            c.execute(
+                "INSERT INTO bots(id,name,provider,project) VALUES(?1,?1,?2,'')",
+                [id, provider],
+            )
+            .unwrap();
+        }
+        for (id, bot, room) in [("r1", "b", true), ("r2", "other", true), ("p1", "b", false)] {
+            std::fs::write(root.join("a.rs"), id).unwrap();
+            let next = take(&store, root).unwrap();
+            let changed = changes(&store, root, &last, &next, &[]).unwrap();
+            last = next;
+            c.execute(
+                "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES(?1,?2,?1,'completed',?1)",
+                [id, bot],
+            )
+            .unwrap();
+            if room {
+                c.execute(
+                    "INSERT INTO room_runs(task_id,room_id,hops) VALUES(?1,'g',0)",
+                    [id],
+                )
+                .unwrap();
+            }
+            crate::event(&c, id, "file_changes", changed).unwrap();
+        }
+    }
+    a.hooks = std::sync::Arc::new(Central);
+    let preview = |task: &'static str| {
+        revert_route(
+            State(a.clone()),
+            UrlPath(("g".into(), task.into())),
+            HeaderMap::new(),
+            Some(Json(RevertRequest {
+                files: vec![],
+                cumulative: true,
+                dry_run: true,
+            })),
+        )
+    };
+    // The member's own chat is not the group's.
+    assert_eq!(preview("r1").await.unwrap_err().0, StatusCode::FORBIDDEN);
+    let plan: Vec<_> = {
+        let c = a.db.lock().unwrap();
+        c.execute("UPDATE events SET kind='gone' WHERE task_id='p1'", [])
+            .unwrap();
+        ["r1", "r2"]
+            .iter()
+            .map(|id| {
+                let cp = load_overlapping_checkpoint(&c, id).unwrap().unwrap().1;
+                (cp, BTreeSet::new())
+            })
+            .collect()
+    };
+    let Json(shown) = preview("r1").await.unwrap();
+    let turns = shown["affected_turns"].as_array().unwrap();
+    assert_eq!(turns.len(), 2, "{shown}");
+    // Whose turn it is may be told; what they asked is theirs.
+    assert!(turns.iter().all(|turn| turn.get("prompt").is_none()));
+    let chats = chats_of(&a.db.lock().unwrap(), &plan).unwrap();
+    let chats: Vec<&str> = chats.iter().map(|(chat, _)| chat.as_str()).collect();
+    assert_eq!(chats, ["b", "g", "other"]);
+}

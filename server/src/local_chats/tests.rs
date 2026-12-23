@@ -398,3 +398,22 @@ fn claude_files_reject_symlinks_escaping_canonical_claude_root() {
     assert!(transcript(&r, "claude", "file-escape", MESSAGE_LIMIT).is_err());
     assert!(transcript_file(&r, "claude", "leaked-session").is_err());
 }
+
+#[cfg(unix)]
+#[test]
+fn a_claude_projects_folder_moved_to_another_disk_is_still_listed() {
+    let d = tempfile::tempdir().unwrap();
+    let disk = tempfile::tempdir().unwrap();
+    let moved = disk.path().join("claude-projects");
+    fs::create_dir_all(moved.join("-home-me-app")).unwrap();
+    fs::write(
+        moved.join("-home-me-app/moved.jsonl"),
+        json!({"type":"user","cwd":"/home/me/app","entrypoint":"cli","message":{"content":"hello"}})
+            .to_string(),
+    )
+    .unwrap();
+    fs::create_dir_all(d.path().join("claude")).unwrap();
+    std::os::unix::fs::symlink(&moved, d.path().join("claude/projects")).unwrap();
+    let listed = listing(&roots(d.path()), &d.path().join("own"), "claude", "", true);
+    assert_eq!(listed["chats"].as_array().unwrap().len(), 1, "{listed}");
+}
