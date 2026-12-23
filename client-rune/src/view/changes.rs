@@ -499,10 +499,13 @@ fn open_pr_card(s: &mut State, url: &str) {
     super::connector_widget::pull::open_link_with(s, url, kind);
 }
 
+fn parse_github_pr(url: &str) -> Option<(&str, &str)> {
+    url.strip_prefix("https://github.com/")?
+        .split_once("/pull/")
+}
+
 fn pull(k: &Kit, key: &str, url: &str) -> Option<El> {
-    let (repo, number) = url
-        .strip_prefix("https://github.com/")?
-        .split_once("/pull/")?;
+    let (repo, number) = parse_github_pr(url)?;
     let url = url.to_owned();
     let caption = format!("{repo} #{number}");
     let item = keeps_typing(row())
@@ -943,29 +946,63 @@ fn listed((list, keys): (El, Option<El>)) -> El {
 
 /// Diffs and evidence, opened under the line.
 pub(super) fn list(s: &State, m: &Value, k: &Kit) -> El {
-    listed(list_with(s, m, k, "changes"))
+    listed(list_with(s, m, k, "changes", true))
 }
 
 /// Same as [`list`], keyed separately for the docked `chat_side` Changes tab so keys never collide
 /// when a turn is expanded in both places at once. The keys that undo it are apart, for the
 /// card's shelf.
 pub(super) fn side_list(s: &State, m: &Value, k: &Kit) -> (El, Option<El>) {
-    list_with(s, m, k, "side-changes")
+    list_with(s, m, k, "side-changes", true)
 }
 
 /// Inline changed-files list and unified diffs opened from the normal-mode summary pill.
-pub(super) fn normal_files_list(s: &State, m: &Value, k: &Kit) -> El {
+fn normal_files_list(s: &State, m: &Value, k: &Kit) -> El {
     let task = m["task_id"].as_str().unwrap_or_default();
-    let files_only = serde_json::json!({
-        "task_id": m["task_id"],
-        "task_status": m["task_status"],
-        "view_only": m["view_only"],
-        "reverted": m["reverted"],
-        "reverted_files": m["reverted_files"],
-        "files": m["files"],
-    });
-    listed(list_with(s, &files_only, k, "normal-changes"))
-        .key(format!("normal-changes-card-{task}"))
+    listed(list_with(s, m, k, "normal-changes", false)).key(format!("normal-changes-card-{task}"))
+}
+
+/// Normal-mode summary pill and its inline changed-files disclosure.
+pub(super) fn normal_line(
+    s: &State,
+    task: &str,
+    count: usize,
+    raw_changes: Option<&Value>,
+    k: &Kit,
+) -> (El, Option<El>) {
+    let flag = format!("normal-changes-open-{task}");
+    let opened = open(s, &flag);
+    let label = genmubot_client_core::i18n::t("修改了 {0} 个文件", &[&count.to_string()]);
+    let raw_files = raw_changes
+        .and_then(|row| row["files"].as_array())
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let (added, removed) = file_totals(raw_files);
+    let mut pill = keeps_typing(row())
+        .key(format!("normal-changes-{task}"))
+        .role("button")
+        .label(label.clone())
+        .expanded(opened)
+        .focusable(true)
+        .min_h(24.0)
+        .min_w(0.0)
+        .px(6.0)
+        .gap(6.0)
+        .center_y()
+        .radius(crate::theme::radius::XS)
+        .hover(crate::theme::hover_fill(k))
+        .focus_halo(k, crate::theme::radius::XS)
+        .child(text(label).font(font(k, 12.0, 400.0)).color(k.c.text_muted));
+    if added > 0 || removed > 0 {
+        pill = pill.child(super::diff::counts(k, added, removed));
+    }
+    let pill = pill
+        .child(disclosure_chevron(k, opened))
+        .on_press(toggle(flag));
+    let files = opened
+        .then(|| raw_changes.map(|row| normal_files_list(s, row, k)))
+        .flatten();
+    (pill, files)
 }
 
 fn rollback_preview_card(
@@ -984,6 +1021,16 @@ fn rollback_preview_card(
         .padding(8.0)
         .radius(crate::theme::radius::SM)
         .fill(crate::theme::well_fill(k));
+    let cancel = || {
+        ghost(
+            format!("{key}-rollback-cancel"),
+            tr("取消"),
+            k,
+            |s: &mut State| {
+                s.changes.preview = None;
+            },
+        )
+    };
     if preview.loading {
         return card.child(
             row()
@@ -995,14 +1042,7 @@ fn rollback_preview_card(
                         .font(font(k, 12.0, 400.0))
                         .color(k.c.text_muted),
                 )
-                .child(ghost(
-                    format!("{key}-rollback-cancel"),
-                    tr("取消"),
-                    k,
-                    |s: &mut State| {
-                        s.changes.preview = None;
-                    },
-                )),
+                .child(cancel()),
         );
     }
     match &preview.result {
@@ -1067,29 +1107,23 @@ fn rollback_preview_card(
                             }
                         },
                     ))
-                    .child(ghost(
-                        format!("{key}-rollback-cancel"),
-                        tr("取消"),
-                        k,
-                        |s: &mut State| {
-                            s.changes.preview = None;
-                        },
-                    )),
+                    .child(cancel()),
             )
         }
-        Some(Err(err)) => card.child(super::field::field_error(k, err)).child(ghost(
-            format!("{key}-rollback-cancel"),
-            tr("取消"),
-            k,
-            |s: &mut State| {
-                s.changes.preview = None;
-            },
-        )),
+        Some(Err(err)) => card
+            .child(super::field::field_error(k, err))
+            .child(cancel()),
         None => card,
     }
 }
 
-fn list_with(s: &State, m: &Value, k: &Kit, prefix: &str) -> (El, Option<El>) {
+fn list_with(
+    s: &State,
+    m: &Value,
+    k: &Kit,
+    prefix: &str,
+    include_result: bool,
+) -> (El, Option<El>) {
     let task = m["task_id"].as_str().unwrap_or_default().to_owned();
     let key = format!("{prefix}-{task}");
     let (all_reverted, reverted_set) = reverted_info(m);
@@ -1256,48 +1290,61 @@ fn list_with(s: &State, m: &Value, k: &Kit, prefix: &str) -> (El, Option<El>) {
             list = list.child(rollback_preview_card(s, k, &key, &task, preview, off));
         }
     }
-    let result = &m["result"];
-    if let Some(files) = result["delivered"]
-        .as_array()
-        .filter(|files| !files.is_empty())
-    {
-        list = list.child(section(k, &tr("交付文件")));
-        for file in files {
-            list = list.child(super::chat_side::attachment(
-                s,
-                k,
-                file,
-                &format!("{key}-delivered"),
-            ));
+    if include_result {
+        let result = &m["result"];
+        if let Some(files) = result["delivered"]
+            .as_array()
+            .filter(|files| !files.is_empty())
+        {
+            list = list.child(section(k, &tr("交付文件")));
+            for file in files {
+                list = list.child(super::chat_side::attachment(
+                    s,
+                    k,
+                    file,
+                    &format!("{key}-delivered"),
+                ));
+            }
         }
-    }
-    if let Some(pulls) = result["pulls"].as_array().filter(|pulls| !pulls.is_empty()) {
-        list = list.child(section(k, "PR"));
-        for (index, item) in pulls.iter().enumerate() {
-            if let Some(link) = item["url"].as_str() {
-                list = list.children(pull(k, &key, link));
-                if item["verified"] == true {
-                    list =
-                        list.children(github_ci(s, k, &format!("{key}-ci-{index}"), &task, link));
+        if let Some(pulls) = result["pulls"].as_array().filter(|pulls| !pulls.is_empty()) {
+            list = list.child(section(k, "PR"));
+            for (index, item) in pulls.iter().enumerate() {
+                if let Some(link) = item["url"].as_str() {
+                    list = list.children(pull(k, &key, link));
+                    if item["verified"] == true {
+                        list = list.children(github_ci(
+                            s,
+                            k,
+                            &format!("{key}-ci-{index}"),
+                            &task,
+                            link,
+                        ));
+                    }
                 }
             }
         }
-    }
-    if let Some(checks) = result["checks"]
-        .as_array()
-        .filter(|checks| !checks.is_empty())
-    {
-        list = list.child(section(k, &tr("检查结果")));
-        if s.developer {
-            for (index, item) in checks.iter().enumerate() {
-                list = list.child(check(k, format!("{key}-check-{index}"), item));
+        if let Some(checks) = result["checks"]
+            .as_array()
+            .filter(|checks| !checks.is_empty())
+        {
+            list = list.child(section(k, &tr("检查结果")));
+            if s.developer {
+                for (index, item) in checks.iter().enumerate() {
+                    list = list.child(check(k, format!("{key}-check-{index}"), item));
+                }
+            } else {
+                let status = failed_checks(result).unwrap_or_else(|| tr("检查通过"));
+                list = list.child(ci_line(k, &status));
             }
-        } else {
-            let status = failed_checks(result).unwrap_or_else(|| tr("检查通过"));
-            list = list.child(ci_line(k, &status));
         }
     }
     (list, keys)
+}
+
+fn file_totals(files: &[Value]) -> (i64, i64) {
+    let added = files.iter().filter_map(|f| f["added"].as_i64()).sum();
+    let removed = files.iter().filter_map(|f| f["removed"].as_i64()).sum();
+    (added, removed)
 }
 
 /// The sum of the run's lines added and removed.
@@ -1331,8 +1378,7 @@ pub(super) fn total(k: &Kit, m: &Value) -> El {
         }
         return total;
     }
-    let added: i64 = files.iter().filter_map(|f| f["added"].as_i64()).sum();
-    let removed: i64 = files.iter().filter_map(|f| f["removed"].as_i64()).sum();
+    let (added, removed) = file_totals(files);
     super::diff::counts(k, added, removed)
 }
 
@@ -1430,11 +1476,7 @@ fn inline_pulls(s: &State, k: &Kit, key: &str, task: &str, m: &Value) -> Vec<El>
         let Some(url) = item["url"].as_str() else {
             continue;
         };
-        if url
-            .strip_prefix("https://github.com/")
-            .and_then(|rest| rest.split_once("/pull/"))
-            .is_none()
-        {
+        if parse_github_pr(url).is_none() {
             continue;
         }
         let open_url = url.to_owned();
