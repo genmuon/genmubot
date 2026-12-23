@@ -18,6 +18,7 @@ const MAX_HANDOFF_QUOTE_BYTES: usize = 4000;
 pub(crate) struct Card {
     /// The widget it came from, `notion` or `team-notion`, whose connector reads and writes it.
     pub(super) kind: &'static str,
+    grant_id: Option<String>,
     /// The page open, by its address; none for a new one.
     url: Option<String>,
     /// The page's title while creating a new page or editing an existing one.
@@ -103,15 +104,34 @@ fn put_away(s: &mut State) {
     }
 }
 
+pub(super) fn grant<'a>(s: &'a State, kind: &str) -> Option<&'a str> {
+    s.connector_widgets.notion_grants[slot(kind)]
+        .as_deref()
+        .or_else(|| connector(s, kind)?["grant_id"].as_str())
+}
+
+/// Another administrator can reconnect the team widget without opening our settings.
+pub(super) fn observe(s: &mut State, index: usize, next: Option<&str>) {
+    let kind = ["notion", "team-notion"][index];
+    if grant(s, kind) != next {
+        forget_drafts(s, kind);
+    }
+    s.connector_widgets.notion_grants[index] = next.map(str::to_owned);
+}
+
 /// The card put away with words for this page, or for a new one.
 fn kept(s: &mut State, kind: &str, url: Option<&str>) -> Option<Card> {
     let saving = writing(s);
-    let drafts = &mut s.connector_widgets.notion_drafts;
+    let drafts = &s.connector_widgets.notion_drafts;
+    let current = grant(s, kind);
     // A new page on its way to Notion is not begun a second time.
     let i = drafts.iter().position(|card| {
-        card.kind == kind && card.url.as_deref() == url && !(saving && card.sent && url.is_none())
+        card.kind == kind
+            && card.grant_id.as_deref() == current
+            && card.url.as_deref() == url
+            && !(saving && card.sent && url.is_none())
     })?;
-    Some(drafts.remove(i))
+    Some(s.connector_widgets.notion_drafts.remove(i))
 }
 
 /// A row of the Notion widget was pressed: its page opens here. Any other row answers false.
@@ -123,6 +143,7 @@ pub(crate) fn open(s: &mut State, id: &str, url: &str) -> bool {
     put_away(s);
     s.connector_widgets.notion = kept(s, kind, Some(url)).unwrap_or_else(|| Card {
         kind,
+        grant_id: grant(s, kind).map(str::to_owned),
         url: Some(url.to_owned()),
         ..Card::default()
     });
@@ -135,6 +156,7 @@ pub(crate) fn create(s: &mut State, kind: &'static str) {
     put_away(s);
     s.connector_widgets.notion = kept(s, kind, None).unwrap_or_else(|| Card {
         kind,
+        grant_id: grant(s, kind).map(str::to_owned),
         title: Some(TextEdit::new("")),
         editing: Some(vec![paragraph("")]),
         ..Card::default()
@@ -362,7 +384,7 @@ fn cancel(s: &mut State) {
     card.error = None;
 }
 
-fn send(s: &mut State, path: &str, body: Value) {
+fn send(s: &mut State, path: &str, mut body: Value) {
     if !s.ready || writing(s) {
         return;
     }
@@ -371,6 +393,9 @@ fn send(s: &mut State, path: &str, body: Value) {
         card.sent = false;
     }
     let card = &mut s.connector_widgets.notion;
+    if let Some(grant) = &card.grant_id {
+        body["grant_id"] = json!(grant);
+    }
     card.sent = true;
     card.error = None;
     let path = super::at(card.kind, path);
@@ -513,6 +538,7 @@ pub(super) fn wrote(s: &mut State, path: &str, reply: Result<Value, String>) {
             Some(url) => {
                 *card = Card {
                     kind: card.kind,
+                    grant_id: card.grant_id.take(),
                     url: Some(url.to_owned()),
                     ..Card::default()
                 }

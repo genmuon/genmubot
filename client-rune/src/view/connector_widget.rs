@@ -162,6 +162,7 @@ pub(crate) struct WidgetState {
     pull_drafts: Vec<pull::Draft>,
     calendar_drafts: Vec<calendar::Card>,
     notion_drafts: Vec<notion::Card>,
+    notion_grants: [Option<String>; 2],
     /// Cards folded shut, by widget and card (`fold` in [`folding`]).
     folded: HashSet<String>,
     /// Per-app (`[github, calendar, notion]`) and per-scope (`[personal, team]`) poll tracking.
@@ -721,6 +722,12 @@ pub(crate) fn answer(s: &mut State, path: String, reply: Result<Value, String>) 
         }
         return;
     }
+    if is_ok
+        && base.starts_with(NOTION)
+        && let Some(grant) = value.get("grant_id")
+    {
+        notion::observe(s, slot, grant.as_str());
+    }
     if value["missing"] == true {
         return pull::missing(s, &cache_path);
     }
@@ -811,6 +818,7 @@ fn forget_drafts(s: &mut State, kind: &str) {
         "notion" => {
             let scope = slot(kind);
             w.notion_drafts.retain(|card| card.kind != kind);
+            w.notion_grants[scope] = None;
             w.query[scope] = Default::default();
             w.searched[scope] = None;
             discard_paths(s, |path| {
@@ -861,12 +869,13 @@ pub(super) fn account_changed(s: &mut State, team_scope: bool, id: &str, next: O
         && let Some(old) = connector(s, kind)
         && next.is_none_or(|new| {
             // Notion displays a tool count, which can change without a new sign-in.
-            let replaced =
-                if id == "notion" && (!new["grant_id"].is_null() || !old["grant_id"].is_null()) {
-                    new["grant_id"] != old["grant_id"]
-                } else {
-                    new["account"] != old["account"]
-                };
+            let replaced = if id == "notion"
+                && (!new["grant_id"].is_null() || notion::grant(s, kind).is_some())
+            {
+                new["grant_id"].as_str() != notion::grant(s, kind)
+            } else {
+                new["account"] != old["account"]
+            };
             replaced || new["status"] == "disconnected" && old["status"] != "disconnected"
         })
     {

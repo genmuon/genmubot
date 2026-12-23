@@ -4689,3 +4689,33 @@ fn notion_only_replaces_its_grant_id_on_sign_in() {
     hub.keep_tokens("notion", &fresh, None).unwrap();
     assert_ne!(status()["grant_id"], grant);
 }
+
+#[tokio::test]
+async fn a_notion_401_cannot_refresh_or_invalidate_a_replacement_workspace() {
+    let a = crate::solo_app();
+    let hub = hub();
+    signed_in(&hub, "notion");
+    let listen = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    *hub.test_base.lock().unwrap() = Some(format!("http://{}", listen.local_addr().unwrap()));
+    let swap = async {
+        let (mut stream, _) = listen.accept().await.unwrap();
+        drop(listen);
+        assert!(stream.read(&mut [0; 4096]).await.unwrap() > 0);
+        hub.keep_tokens(
+            "notion",
+            &json!({"access_token":"other","refresh_token":"renew"}),
+            None,
+        )
+        .unwrap();
+        stream
+            .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+    };
+    let write = hub.notion_page_tool(&a, "notion-create-pages", json!({}), None);
+    let (result, ()) = tokio::join!(write, swap);
+    assert!(result.is_err());
+    let saved = hub.store.get("notion").unwrap();
+    assert_eq!(saved.fields["expires_at"], "0");
+    assert!(saved.error.is_none());
+}
