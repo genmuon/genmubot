@@ -880,7 +880,7 @@ fn bot_row(
         description = description.child(
             text(subtitle)
                 .font(font(k, 12.0, 400.0))
-                .color(k.c.text_muted)
+                .color(crate::theme::row_caption(k, selected))
                 .max_lines(2)
                 .wrap_anywhere(),
         );
@@ -929,7 +929,7 @@ fn widget_row(widget: ResolvedWidget, key: String, selected: bool, k: &Kit) -> E
         description = description.child(
             text(subtitle.to_owned())
                 .font(font(k, 12.0, 400.0))
-                .color(k.c.text_muted)
+                .color(crate::theme::row_caption(k, selected))
                 .max_lines(1)
                 .truncate(),
         );
@@ -983,7 +983,7 @@ fn space_row(hit: SpaceSearchHit, key: String, selected: bool, k: &Kit) -> El {
         .child(
             text(subtitle.clone())
                 .font(font(k, 12.0, 400.0))
-                .color(k.c.text_muted)
+                .color(crate::theme::row_caption(k, selected))
                 .max_lines(2)
                 .wrap_anywhere(),
         );
@@ -1043,7 +1043,7 @@ fn memory_row(s: &State, hit: MemorySearchHit, key: String, selected: bool, k: &
         .child(
             text(kind_label.clone())
                 .font(font(k, 12.0, 500.0))
-                .color(k.c.text_muted)
+                .color(crate::theme::row_caption(k, selected))
                 .max_lines(1),
         );
 
@@ -1072,7 +1072,7 @@ fn memory_row(s: &State, hit: MemorySearchHit, key: String, selected: bool, k: &
         description = description.child(
             text(snippet.to_owned())
                 .font(font(k, 12.0, 400.0))
-                .color(k.c.text_muted)
+                .color(crate::theme::row_caption(k, selected))
                 .max_lines(2)
                 .wrap_anywhere(),
         );

@@ -230,17 +230,17 @@ pub fn mix_oklab(from: Color, to: Color, amount: f32) -> Color {
 }
 
 /// --ui-select-fill: a menu row under the pointer, open, or chosen. Dark glass makes it a grey
-/// step up (white 13%); everywhere else it is the key face, --gm-raised-fill.
+/// step up (white 8%); everywhere else it is the key face, --gm-raised-fill.
 pub fn lifted_fill(k: &Kit) -> Color {
     if k.dark && !is_clay(k) && !is_solid(k) {
-        Color::WHITE.alpha(0.13)
+        Color::WHITE.alpha(0.08)
     } else {
         face_fill(k)
     }
 }
 
 /// Anything clear at rest under the pointer: a list row, a menu row, a tab, a ghost key. Dark
-/// glass steps up to white 13%; everywhere else the ink at 7%, which reads on a light sheet.
+/// glass steps up to white 8%; everywhere else the ink at 7%, which reads on a light sheet.
 pub fn hover_fill(k: &Kit) -> Color {
     if k.dark && !is_clay(k) && !is_solid(k) {
         lifted_fill(k)
@@ -322,9 +322,9 @@ fn selection_alpha(dark: bool, colour: Color) -> f32 {
     }
 }
 
-/// A selected glass row needs the label ink even on a tinted sheet.
-pub(crate) fn row_caption(s: &crate::model::State, k: &Kit, selected: bool) -> Color {
-    if selected && s.glass_mode == "flow" {
+/// The second line of a row: muted, and the label ink on a chosen glass row.
+pub(crate) fn row_caption(k: &Kit, selected: bool) -> Color {
+    if selected && !is_solid(k) && !is_clay(k) {
         k.c.text_accent
     } else {
         k.c.text_muted
@@ -611,6 +611,12 @@ fn raise_layers(k: &Kit) -> Vec<rune::Shadow> {
     };
     layers.extend(contrast_edge(k, k.c.border_base));
     layers
+}
+
+/// The wash under danger words: the solid red, not the words' own tint, which in dark would lift
+/// the ground towards them.
+pub fn danger_wash(k: &Kit, alpha: f32) -> Color {
+    k.c.danger.border.alpha(alpha)
 }
 
 /// --gm-neutral-25: the lightest neutral, a key's face.
@@ -901,7 +907,7 @@ impl Button {
             V::Danger | V::Warning => (danger, mix_oklab(danger, Color::WHITE, 0.08), Color::WHITE),
             V::Ghost if self.danger_ink => {
                 let ink = self::danger(k);
-                (ink.alpha(0.12), ink.alpha(0.2), ink)
+                (danger_wash(k, 0.12), danger_wash(k, 0.16), ink)
             }
             V::Ghost | V::GhostMuted | V::GhostFaint | V::Outline => {
                 (ink.alpha(0.07), ghost_hover(k), k.c.text_weak)
@@ -1169,24 +1175,80 @@ fn follow_glass(k: &mut Kit, colour: Color, background: Color) {
     k.c.pressed = colour.alpha(0.15);
 }
 
+/// `wash` laid over an opaque `ground`.
+fn over(ground: Color, wash: Color) -> Color {
+    mix_srgb(ground, wash.alpha(1.0), wash.a)
+}
+
+/// The ground `ink` reads worst on. What reads there reads better on the others.
+fn hardest(ink: Color, grounds: &[Color]) -> Color {
+    let worst = |a: &&Color, b: &&Color| contrast(ink, **a).total_cmp(&contrast(ink, **b));
+    *grounds.iter().min_by(worst).unwrap()
+}
+
+/// The hardest of the surfaces a look puts words on.
+fn hardest_surface(k: &Kit, sheet: Color) -> Color {
+    let faces = [face_fill(k), raised_fill(k)].map(|face| face.alpha(1.0));
+    hardest(
+        k.c.text_base,
+        &[k.c.page, sheet, k.c.layer_02, faces[0], faces[1]],
+    )
+}
+
+/// Small words at 4.5:1 in a well and on a hovered row too, and danger words on their own wash.
+/// Known limit: on a mid-tone paper the ink itself does not reach that, so the words keep the
+/// step they have on the bare paper.
+fn legible_on_washes(k: &mut Kit, sheet: Color) {
+    let ink = k.c.text_base;
+    let ground = hardest_surface(k, sheet);
+    // `color` moved towards `deep` until it reads on every wash.
+    let text = |color: Color, deep: Color, washes: &[Color]| {
+        let grounds: Vec<Color> = washes.iter().map(|wash| over(ground, *wash)).collect();
+        let washed = hardest(ink, &grounds);
+        if contrast(deep, washed) < 4.6 {
+            return color;
+        }
+        mix_for_contrast(color, deep, 0.0, 4.6, washed, washed)
+    };
+    let mut washes = vec![hover_fill(k), well_fill(k)];
+    if is_solid(k) || is_clay(k) {
+        washes.push(chosen_fill(k));
+    }
+    k.c.text_muted = text(k.c.text_muted, ink, &washes);
+    k.c.text_faint = k.c.text_muted;
+    k.c.icon_muted = k.c.text_muted;
+    k.c.icon_faint = k.c.text_muted;
+    // Secondary words stay a step above the muted ones.
+    let step = mix_oklab(k.c.text_muted, ink, 0.25);
+    if contrast(step, ground) > contrast(k.c.text_weak, ground) {
+        k.c.text_weak = step;
+    }
+    // A status colour deepens in its own hue: towards the ink it would turn brown.
+    let deep = |kind| status(k.dark, kind).ink;
+    let (amber, crimson) = (deep(Kind::Warning), deep(Kind::Danger));
+    k.c.warning.fg = text(k.c.warning.fg, amber, &washes);
+    k.c.warning.icon = k.c.warning.fg;
+    washes.push(danger_wash(k, 0.16));
+    k.c.danger.fg = text(k.c.danger.fg, crimson, &washes);
+    // A text link's wash is its own ink, so it moves with the words.
+    washes.push(k.c.danger.fg.alpha(0.12));
+    k.c.danger.fg = text(k.c.danger.fg, crimson, &washes);
+    k.c.danger.icon = k.c.danger.fg;
+}
+
 /// The system's "Increase contrast": text at 4.5:1 and lines at 3:1 on every surface of the look,
 /// a hovered or chosen row too. The look keeps its ink, accent and surfaces.
 /// Known limit: a paper has one ink, and the ink's own wash (a ghost key, a well) moves towards it.
 /// On a mid-tone paper text there reaches 3.4:1 and a line 2.7:1, or more.
 fn increase_contrast(k: &mut Kit, sheet: Color) {
     let ink = k.c.text_base;
-    // What reads on the hardest of these reads better on the others.
-    let hardest = |grounds: &[Color]| {
-        let worst = |a: &&Color, b: &&Color| contrast(ink, **a).total_cmp(&contrast(ink, **b));
-        *grounds.iter().min_by(worst).unwrap()
-    };
-    let over = |ground: Color, wash: Color| mix_srgb(ground, wash.alpha(1.0), wash.a);
-    let faces = [face_fill(k), raised_fill(k)].map(|face| face.alpha(1.0));
-    let ground = hardest(&[k.c.page, sheet, k.c.layer_02, faces[0], faces[1]]);
-    let ground = hardest(&[ground, over(ground, well_fill(k))]);
+    let ground = hardest_surface(k, sheet);
+    let ground = hardest(ink, &[ground, over(ground, well_fill(k))]);
     *k = k.increased_contrast();
-    let washed =
-        hardest(&[hover_fill(k), ghost_hover(k), chosen_fill(k)].map(|wash| over(ground, wash)));
+    let washed = hardest(
+        ink,
+        &[hover_fill(k), ghost_hover(k), chosen_fill(k)].map(|wash| over(ground, wash)),
+    );
     let text = |color, step| mix_for_contrast(color, ink, step, 4.55, washed, washed);
     k.c.text_weak = text(k.c.text_weak, 0.5);
     k.c.text_muted = text(k.c.text_muted, 0.0);
@@ -1763,8 +1825,9 @@ fn with_system_uncached(s: &crate::model::State, dark: bool, zoomed: bool) -> Ki
         k.c.icon_muted = k.c.text_muted;
         k.c.icon_faint = k.c.text_faint;
     }
+    let sheet = sheet(s, &k);
+    legible_on_washes(&mut k, sheet);
     if s.increased_contrast.get() {
-        let sheet = sheet(s, &k);
         increase_contrast(&mut k, sheet);
     }
     let scale = if zoomed {
@@ -2451,7 +2514,7 @@ mod tests {
                     let amount = chosen_fill(&k).a;
                     for bg in [c.page, sheet(&s, &k)] {
                         check("body", c.text_base, bg, 4.5);
-                        check("secondary", row_caption(&s, &k, false), bg, 4.5);
+                        check("secondary", row_caption(&k, false), bg, 4.5);
                         check("focus", c.border_focus, bg, 3.0);
                         check("button", button, bg, 3.0);
                         // The native render targets can blend a translucent row in either colour space.
@@ -2461,7 +2524,7 @@ mod tests {
                         ] {
                             check("selected title", c.text_base, selected, 4.5);
                             check("selected label", c.text_accent, selected, 4.5);
-                            check("selected preview", row_caption(&s, &k, true), selected, 4.5);
+                            check("selected preview", row_caption(&k, true), selected, 4.5);
                         }
                     }
                 }
@@ -2885,6 +2948,64 @@ mod tests {
     }
 
     #[test]
+    fn small_words_stay_legible_in_wells_and_on_hovered_and_danger_washes() {
+        let flow = ["", INDIGO_600, AMBER_400, CRIMSON_600, "#f0ff96", "#000000"];
+        let solid = ["#ffffff", "#f3f1ec", "#1f1e1c", "#000000", "#10175f"];
+        let clay = ["sky", "sakura", "mint", "milk", "wisteria"];
+        for (mode, colours) in [("flow", &flow[..]), ("solid", &solid), ("clay", &clay)] {
+            for &colour in colours {
+                for dark in [false, true] {
+                    let mut s = State {
+                        glass_mode: mode.into(),
+                        ..State::default()
+                    };
+                    match mode {
+                        "solid" => s.glass_solid = colour.into(),
+                        "clay" => s.glass_clay = colour.into(),
+                        _ if colour.is_empty() => {}
+                        _ => s.glass_colors = vec![colour.into()],
+                    }
+                    let k = with_system(&s, dark);
+                    let c = &k.c;
+                    let panel = sheet(&s, &k);
+                    for ground in [
+                        c.page,
+                        panel,
+                        c.layer_02,
+                        over(panel, face_fill(&k)),
+                        over(c.page, raised_fill(&k)),
+                    ] {
+                        let check = |name, fg, wash| {
+                            let ratio = contrast(fg, over(ground, wash));
+                            assert!(ratio >= 4.5, "{mode} {colour} dark={dark} {name} {ratio}");
+                        };
+                        for wash in [Color::TRANSPARENT, well_fill(&k), hover_fill(&k)] {
+                            check("muted", c.text_muted, wash);
+                            check("secondary", c.text_weak, wash);
+                            check("warning", c.warning.fg, wash);
+                            check("danger", danger(&k), wash);
+                        }
+                        for wash in [
+                            danger_wash(&k, 0.12),
+                            danger_wash(&k, 0.16),
+                            danger(&k).alpha(0.12),
+                        ] {
+                            check("danger on its wash", danger(&k), wash);
+                        }
+                    }
+                    assert_ne!(c.text_muted, c.text_base, "muted stays a step of its own");
+                    assert!(
+                        contrast(c.text_weak, panel) > contrast(c.text_muted, panel),
+                        "{mode} {colour} dark={dark}: secondary reads above muted"
+                    );
+                    let red = danger(&k);
+                    assert!(red.r > 1.2 * red.g, "danger stays red");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn increased_contrast_keeps_text_at_4_5_and_lines_at_3_on_every_surface_and_hovered_row() {
         let flow = [
             "",
@@ -3117,7 +3238,7 @@ mod tests {
                     ] {
                         assert!(contrast(k.c.text_base, selected) >= 4.5);
                         assert!(contrast(k.c.text_accent, selected) >= 4.5);
-                        assert!(contrast(row_caption(&s, &k, true), selected) >= 4.5);
+                        assert!(contrast(row_caption(&k, true), selected) >= 4.5);
                     }
                 }
             }

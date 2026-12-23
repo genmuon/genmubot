@@ -468,7 +468,7 @@ fn item_line(
         .center_y()
         .radius(crate::theme::radius::MD)
         .hover(if danger {
-            crate::theme::danger(k).alpha(0.12)
+            crate::theme::danger_wash(k, 0.12)
         } else {
             crate::theme::hover_fill(k)
         })
@@ -495,7 +495,7 @@ fn item_line(
             col().grow(1.0).min_w(0.0).gap(2.0).child(caption).child(
                 text(detail)
                     .font(font(k, 12.0, 400.0))
-                    .color(k.c.text_muted)
+                    .color(crate::theme::row_caption(k, checked == Some(true)))
                     .max_lines(2)
                     .a11y_hidden(),
             ),

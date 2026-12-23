@@ -174,7 +174,7 @@ pub(super) fn close(s: &mut State) {
     }
 }
 
-fn member_model_tag(s: &State, bot: &Value, k: &Kit, show: bool) -> Option<El> {
+fn member_model_tag(s: &State, bot: &Value, k: &Kit, show: bool, selected: bool) -> Option<El> {
     if !show {
         return None;
     }
@@ -189,7 +189,7 @@ fn member_model_tag(s: &State, bot: &Value, k: &Kit, show: bool) -> Option<El> {
             .child(
                 text(model)
                     .font(font(k, 12.0, 400.0))
-                    .color(k.c.text_muted)
+                    .color(crate::theme::row_caption(k, selected))
                     .min_w(0.0)
                     .max_lines(1)
                     .truncate(),
@@ -239,7 +239,7 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
                             .max_lines(1)
                             .truncate(),
                     )
-                    .children(member_model_tag(s, bot, k, show_models))
+                    .children(member_model_tag(s, bot, k, show_models, leader))
                     .children(
                         leader.then(|| rune::icon(&icons::CHECK, 16.0).color(k.c.text_accent)),
                     )
@@ -277,7 +277,7 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
                             .max_lines(1)
                             .truncate(),
                     )
-                    .children(member_model_tag(s, bot, k, show_models))
+                    .children(member_model_tag(s, bot, k, show_models, selected))
                     .child(check_mark(k, selected))
                     .on_press(move |s: &mut State| {
                         if s.busy {
@@ -315,7 +315,7 @@ pub(super) fn panel(s: &State, k: &Kit) -> El {
                                 .max_lines(1)
                                 .truncate(),
                         )
-                        .children(member_model_tag(s, bot, k, show_models))
+                        .children(member_model_tag(s, bot, k, show_models, false))
                         .child(
                             text(tr("添加"))
                                 .font(font(k, 13.0, 500.0))
