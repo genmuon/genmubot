@@ -543,6 +543,55 @@
     const measureCanvas = document.createElement("canvas");
     const measureCtx = measureCanvas.getContext("2d");
 
+    // Selection follows the letters on the page and copies as paragraphs. The window scrolls the
+    // pages under the sticky toolbar; only a zoomed page scrolls sideways, inside `scroller`.
+    const windowScroll = document.scrollingElement || document.documentElement;
+    const viewport = {
+      ownerDocument: document,
+      addEventListener: (type, listener, options) =>
+        document.addEventListener(type, listener, { ...options, capture: true }),
+      getBoundingClientRect: () => {
+        const top = Math.max(0, toolbar.getBoundingClientRect().bottom);
+        return new DOMRect(0, top, window.innerWidth, Math.max(0, window.innerHeight - top));
+      },
+      get clientWidth() {
+        return window.innerWidth;
+      },
+      get clientHeight() {
+        return this.getBoundingClientRect().height;
+      },
+      get scrollHeight() {
+        return windowScroll.scrollHeight;
+      },
+      get scrollTop() {
+        return windowScroll.scrollTop;
+      },
+      set scrollTop(value) {
+        windowScroll.scrollTop = value;
+      },
+      get scrollLeft() {
+        return scroller.scrollLeft;
+      },
+      set scrollLeft(value) {
+        scroller.scrollLeft = value;
+      },
+    };
+    const { buildPageLayoutFromTextContent, createPdfSelection } = globalThis.textglide;
+    const selection = createPdfSelection({
+      scroller: viewport,
+      container: scroller,
+      pageCount: totalPages,
+      // Pages the selection covers without their being on screen.
+      loadPageLayout: async (num) => {
+        const pageObj = await doc.getPage(num);
+        const textContent = await pageObj.getTextContent();
+        return buildPageLayoutFromTextContent(num, textContent, pageObj.getViewport({ scale: 1 }));
+      },
+    });
+    onCleanup(() => selection.destroy());
+    // Stands in for the items that have no span, so spans and items stay paired.
+    const noSpan = document.createElement("span");
+
     /** @type {Array<{
      *   num: number,
      *   pageEl: HTMLElement,
@@ -562,6 +611,7 @@
      *   near: boolean,
      *   textContent: any,
      *   textSpans: Array<{ span: HTMLElement, text: string } | null>,
+     *   releaseSelection: (() => void) | null,
      * }>} */
     const slots = [];
 
@@ -596,6 +646,7 @@
         near: false,
         textContent: null,
         textSpans: [],
+        releaseSelection: null,
       });
     }
 
@@ -675,17 +726,37 @@
     let pdfMatchesByPage = new Map();
     let activeMatchIdx = -1;
 
-    function applyHighlightsToSlot(slot) {
+    /** Hands the page's current text to the selection; call again whenever its text nodes change. */
+    function registerSelection(slot) {
+      slot.releaseSelection = selection.registerPage({
+        page: slot.num,
+        pageElement: slot.pageEl,
+        textLayer: slot.textLayer,
+        canvas: slot.canvas,
+        items: slot.textContent.items,
+        styles: slot.textContent.styles,
+        textDivs: slot.textSpans.map((entry) => (entry ? entry.span : noSpan)),
+      });
+    }
+
+    function applyHighlightsToSlot(slot, redrawn = false) {
       if (!slot.textSpans.length) return;
+      if (updateHighlights(slot) || redrawn) registerSelection(slot);
+    }
+
+    /** Returns whether any text node was replaced. */
+    function updateHighlights(slot) {
+      let replaced = false;
       const pageMatches = searchQuery ? pdfMatchesByPage.get(slot.num) || [] : [];
       if (!pageMatches.length) {
         for (let i = 0; i < slot.textSpans.length; i++) {
           const entry = slot.textSpans[i];
           if (entry && entry.span.firstElementChild) {
             entry.span.textContent = entry.text;
+            replaced = true;
           }
         }
-        return;
+        return replaced;
       }
       /** @type {Map<number, Array<{ start: number, end: number, idx: number }>>} */
       const byItem = new Map();
@@ -703,7 +774,10 @@
         if (!entry) continue;
         const hits = byItem.get(i);
         if (!hits || !hits.length) {
-          if (entry.span.firstElementChild) entry.span.textContent = entry.text;
+          if (entry.span.firstElementChild) {
+            entry.span.textContent = entry.text;
+            replaced = true;
+          }
           continue;
         }
         const frag = document.createDocumentFragment();
@@ -725,7 +799,9 @@
           frag.append(document.createTextNode(entry.text.slice(cursor)));
         }
         entry.span.replaceChildren(frag);
+        replaced = true;
       }
+      return replaced;
     }
 
     function renderTextLayer(slot, cssViewport, textContent) {
@@ -749,10 +825,16 @@
 
         const span = document.createElement("span");
         span.textContent = item.str;
-        span.style.left = `${tx[4]}px`;
-        span.style.top = `${tx[5] - fontHeight * 0.88}px`;
+        // The span's corner is one ascent off the baseline, square to the way the text runs.
+        const ascent = fontHeight * 0.88;
+        span.style.left = `${tx[4] + ascent * Math.sin(angle)}px`;
+        span.style.top = `${tx[5] - ascent * Math.cos(angle)}px`;
         span.style.fontSize = `${fontHeight}px`;
         span.style.fontFamily = fontFamily;
+
+        // Read by the selection: how the text is turned on the upright page.
+        const turned = (angle * 180) / Math.PI - cssViewport.rotation;
+        if (Math.abs(turned) > 0.05) span.style.setProperty("--rotate", `${turned}deg`);
 
         const transforms = [];
         if (Math.abs(angle) > 0.001) {
@@ -776,9 +858,10 @@
         spans.push({ span, text: item.str });
       }
 
+      slot.textLayer.dataset.mainRotation = String(cssViewport.rotation);
       slot.textLayer.replaceChildren(frag);
       slot.textSpans = spans;
-      applyHighlightsToSlot(slot);
+      applyHighlightsToSlot(slot, true);
     }
 
     const MAX_CONCURRENT_PDF_RENDERS = 2;
@@ -858,6 +941,8 @@
         slot.canvas.width = 0;
         slot.canvas.height = 0;
       }
+      slot.releaseSelection?.();
+      slot.releaseSelection = null;
       if (slot.textSpans.length || slot.textLayer.childNodes.length) {
         slot.textLayer.replaceChildren();
         slot.textSpans = [];
