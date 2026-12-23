@@ -1672,54 +1672,40 @@ fn new_bot(s: &State, k: &Kit) -> El {
     if team {
         let private = !s.edits.contains_key(SHUT);
         let start_private = s.edits.contains_key(START_PRIVATE);
-        let hinted_row = |title: &str, hint: &str, trailing: El| {
+        // What a switch does to who can read a chat is in its tooltip.
+        let toggle = |key: &str, title: &str, hint: &str, on: bool, flag: &'static str| {
             row()
                 .w_full()
-                .min_h(36.0)
-                .py(5.0)
+                .min_h(32.0)
                 .gap(8.0)
                 .center_y()
-                .child({
-                    let hint = tr(hint);
-                    let words = text(hint.clone())
-                        .font(crate::theme::font(k, 12.0, 400.0))
-                        .color(k.c.text_muted)
-                        .wrap_anywhere();
-                    let title = text(tr(title))
+                .help(tr(hint))
+                .child(
+                    text(tr(title))
                         .font(crate::theme::font(k, 13.0, 400.0))
-                        .color(k.c.text_base);
-                    super::titled_with(k, title, &hint, words)
-                })
-                .child(trailing)
+                        .color(k.c.text_base)
+                        .wrap_anywhere()
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(general::switch(k, key, title, on, locked, move |s| {
+                    s.toggle_edit_flag(flag);
+                }))
         };
-        let switches = [
-            hinted_row(
+        let switches = vec![
+            toggle(
+                "new-team-bot-private",
                 "允许私密聊天",
-                TEAM_HINTS[0],
-                general::switch(
-                    k,
-                    "new-team-bot-private",
-                    "允许私密聊天",
-                    private,
-                    locked,
-                    |s| {
-                        s.toggle_edit_flag(SHUT);
-                    },
-                ),
+                "成员可与该 Bot 发起仅本人和管理员可见的私密对话",
+                private,
+                SHUT,
             ),
-            hinted_row(
+            toggle(
+                "new-team-bot-start-private",
                 "从私密聊天开始",
-                TEAM_HINTS[1],
-                general::switch(
-                    k,
-                    "new-team-bot-start-private",
-                    "从私密聊天开始",
-                    start_private,
-                    locked,
-                    |s| {
-                        s.toggle_edit_flag(START_PRIVATE);
-                    },
-                ),
+                "创建后先在仅管理员可见的私密对话中调试",
+                start_private,
+                START_PRIVATE,
             ),
         ];
         picks.push(new_bot_select(
@@ -1732,7 +1718,7 @@ fn new_bot(s: &State, k: &Kit) -> El {
             s.busy,
         ));
         more.extend(team_scope_retry(s, k));
-        more.push(super::divided(k, switches.into()).gap(FORM_GAP));
+        more.push(super::divided(k, switches).gap(FORM_GAP));
     }
     if !team {
         let new_group = (value(s, "new-bot-group-id", "") == NEW_GROUP).then(|| {
@@ -2198,7 +2184,7 @@ pub(super) fn new_bot_height(s: &State, k: &Kit, width: f32) -> f32 {
     let mut height =
         NEW_BOT_FACE + 16.0 + 32.0 + 8.0 + purpose + picks.div_ceil(columns) as f32 * (32.0 + 8.0);
     if team {
-        height += 8.0 + 2.0 * 40.0 + 2.0 * FORM_GAP + 1.0;
+        height += 8.0 + 2.0 * 32.0 + 2.0 * FORM_GAP + 1.0;
     }
     if importing {
         height += 8.0 + 276.0;
@@ -2208,20 +2194,6 @@ pub(super) fn new_bot_height(s: &State, k: &Kit, width: f32) -> f32 {
     }
     // The title, the shelf and what stands around the card.
     height += 118.0 + (s.font_size - 14.0).max(0.0) * 1.5;
-    if team_bot(s) {
-        // Each switch's hint wraps beside it (the row's 10pt sides, 8pt gap, 36pt switch):
-        // room for every line past its first.
-        let room = width - 24.0 - super::parts::SCROLL_ROOM - 20.0 - 8.0 - 36.0;
-        let face = crate::theme::font(k, 12.0, 400.0);
-        height += TEAM_HINTS
-            .iter()
-            .map(|hint| {
-                let hint = tr(hint);
-                rune::text::measure(&hint, &[], face, Some(room)).1
-                    - rune::text::measure(&hint, &[], face, None).1
-            })
-            .sum::<f32>();
-    }
     if s.new_bot_look.editing() {
         let picker = super::bot_avatar::dialog_height(
             &s.new_bot_look,
@@ -2232,12 +2204,6 @@ pub(super) fn new_bot_height(s: &State, k: &Kit, width: f32) -> f32 {
     }
     height
 }
-
-/// The hints under the team Bot dialog's two switches, which the dialog's height makes room for.
-const TEAM_HINTS: [&str; 2] = [
-    "成员可与该 Bot 发起仅本人和管理员可见的私密对话",
-    "创建后先在仅管理员可见的私密对话中调试",
-];
 
 const PRESET: &str = "new-bot-template";
 const PRESET_EMOJI: &str = "new-bot-emoji";
@@ -2942,15 +2908,6 @@ mod tests {
             ),
             new_bot_height(&min_font, &crate::theme::for_state(&min_font), width)
         );
-    }
-
-    #[test]
-    fn new_team_bot_height_makes_room_for_switch_hints_that_wrap() {
-        let mut s = State::default();
-        s.edits.insert(TEAM_BOT.into(), TextEdit::new("on"));
-        let k = crate::theme::for_state(&s);
-        let (wide, narrow) = (crate::view::bot_avatar::SHEET_W, 200.0);
-        assert!(new_bot_height(&s, &k, narrow) > new_bot_height(&s, &k, wide));
     }
 
     #[test]

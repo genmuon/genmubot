@@ -88,7 +88,8 @@ screens that differ are brought over as they are next changed.
   above. A form in a Bot's reply is laid out the same way.
 - The new-bot dialog has no names beside its fields: the face leads it at 112, name and purpose
   say what they are in their own hints, and a select shows its icon and value, with its name in
-  the tooltip and for screen readers. A form of other people's facts (host, port, key) keeps its
+  the tooltip and for screen readers. The team Bot's is the same, and its two switches keep only
+  their names, what they do being in the tooltip. A form of other people's facts (host, port, key) keeps its
   labels, because a filled field no longer shows its hint.
 - A file's name is cut in the middle (`truncate_middle`), so its kind still shows; other names
   are cut at the end. An amount or a date is never cut.
