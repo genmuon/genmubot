@@ -1022,6 +1022,16 @@ impl TurnInput {
         } else {
             ""
         };
+        let env_hint = if !compact {
+            sandbox_runtime_hint().unwrap_or("")
+        } else {
+            ""
+        };
+        let agy_links = if !compact && provider == "antigravity" {
+            "引用工作目录中的文件时请直接写相对路径（如 `skills/foo.md`），不要输出 `file://` 绝对路径链接。\n\n"
+        } else {
+            ""
+        };
         // Codex's built-in question UI isn't visible here, even on a resumed thread.
         let questions = if !compact && provider == "codex" && !in_room {
             CODEX_QUESTIONS
@@ -1030,6 +1040,8 @@ impl TurnInput {
         };
         [
             vault,
+            env_hint,
+            agy_links,
             questions,
             &self.notes,
             &self.feedback,
@@ -1038,6 +1050,25 @@ impl TurnInput {
         ]
         .concat()
     }
+}
+
+/// Detect once whether this runtime lacks `python3` while providing `node`, so bots don't burn
+/// 1–2 tool turns hitting `python3: command not found` before falling back to `node`.
+fn sandbox_runtime_hint() -> Option<&'static str> {
+    static HINT: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
+    *HINT.get_or_init(|| {
+        let has = |bin: &str| {
+            std::env::var_os("PATH").is_some_and(|paths| {
+                std::env::split_paths(&paths).any(|dir| {
+                    let candidate = dir.join(bin);
+                    candidate.is_file()
+                })
+            })
+        };
+        (!has("python3") && has("node")).then_some(
+            "当前运行环境未安装 python3，需要脚本处理 JSON 或文本时请直接使用 node。\n\n",
+        )
+    })
 }
 
 /// Whether the engine compacted the session in the tab's last turn that ran: Claude Code's

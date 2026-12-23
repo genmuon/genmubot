@@ -28,10 +28,113 @@ fn clip(text: &str, max: usize, tail: bool) -> Option<String> {
     })
 }
 
+/// Strip internal server container/bot-workspace prefixes so step lists show
+/// clean workspace-relative paths instead of `/srv/genmubot-team/.../bots/<uuid>/...`.
+pub(crate) fn friendly_step_path(path: &str) -> &str {
+    for marker in ["/bots/", "/bot-workspaces/"] {
+        if let Some(pos) = path.find(marker) {
+            let after_marker = &path[pos + marker.len()..];
+            if let Some(slash) = after_marker.find('/') {
+                let id = &after_marker[..slash];
+                let rest = &after_marker[slash + 1..];
+                if !id.is_empty() && !rest.is_empty() {
+                    return rest;
+                }
+            }
+        }
+    }
+    path
+}
+
+/// Unwrap Antigravity's `call_mcp_tool` wrapper into the standard `mcp__<server>__<tool>`
+/// name and parsed argument object understood by all step/connector formatters.
+pub(crate) fn unwrap_mcp_call(name: &str, input: &Value) -> Option<(String, Value)> {
+    if name != "call_mcp_tool" {
+        return None;
+    }
+    let tool = input["ToolName"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let server = input["ServerName"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let unwrapped_name = match server {
+        Some(server) if !tool.starts_with("mcp__") => format!("mcp__{server}__{tool}"),
+        _ => tool.to_owned(),
+    };
+    let args = match &input["Arguments"] {
+        Value::String(text) => serde_json::from_str(text).unwrap_or_else(|_| json!({})),
+        Value::Object(_) => input["Arguments"].clone(),
+        _ => json!({}),
+    };
+    Some((unwrapped_name, args))
+}
+
+/// Rewrite broken server/container `file://` markdown links (e.g. Antigravity's
+/// `[skill.md](file:///srv/genmubot-team/.../bots/<uuid>/skills/skill.md)`)
+/// into readable inline code while leaving normal web links and local desktop paths intact.
+pub(super) fn strip_container_file_links(text: &str) -> String {
+    if !text.contains("](file://") {
+        return text.to_owned();
+    }
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'[' && (i == 0 || bytes[i - 1] != b'!') {
+            if let Some(close_bracket) = text[i + 1..].find("](file://") {
+                let label_end = i + 1 + close_bracket;
+                let label = &text[i + 1..label_end];
+                if !label.contains('\n') && !label.contains('[') {
+                    let url_start = label_end + 2; // points at "file://"
+                    if let Some(close_paren) = text[url_start..].find(')') {
+                        let url_end = url_start + close_paren;
+                        let url = &text[url_start..url_end];
+                        let path = url.strip_prefix("file://").unwrap_or("");
+                        let is_container_path = !url.contains('\n')
+                            && (path.starts_with("/srv/")
+                                || path.starts_with("/var/lib/genmubot")
+                                || path.contains("/tenants/")
+                                || path.contains("/bot-workspaces/"));
+                        if is_container_path {
+                            let clean = label.trim().trim_matches('`');
+                            if clean.is_empty() {
+                                let rel =
+                                    friendly_step_path(path.split('#').next().unwrap_or(path));
+                                out.push('`');
+                                out.push_str(rel);
+                                out.push('`');
+                            } else {
+                                out.push('`');
+                                out.push_str(clean);
+                                out.push('`');
+                            }
+                            i = url_end + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        let ch = text[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 /// What a tool call works on, for one line of the chat's step list: the file, the command, the
 /// search, the connector request without its query, the Bot or the question. Nothing else of
 /// its input leaves the server.
 fn brief(name: &str, input: &Value) -> Option<String> {
+    if let Some((unwrapped_name, unwrapped_args)) = unwrap_mcp_call(name, input) {
+        return brief(&unwrapped_name, &unwrapped_args);
+    }
+    if super::plan_tool(name) {
+        return None;
+    }
     let text = |key: &str| input[key].as_str().filter(|text| !text.trim().is_empty());
     if let Some(connector) = text("connector") {
         let what = text("path")
@@ -44,7 +147,11 @@ fn brief(name: &str, input: &Value) -> Option<String> {
     match name.rsplit("__").next() {
         Some("ask_user") => return clip(input["questions"][0]["question"].as_str()?, 100, false),
         Some("bot_ask") => return clip(text("bot")?, 60, false),
-        Some("Grep" | "Glob" | "grep" | "glob") => return clip(text("pattern")?, 100, false),
+        Some("Grep" | "Glob" | "grep" | "glob" | "grep_search") => {
+            if let Some(pat) = text("pattern").or_else(|| text("Query")) {
+                return clip(pat, 100, false);
+            }
+        }
         _ => {}
     }
     for key in [
@@ -52,11 +159,14 @@ fn brief(name: &str, input: &Value) -> Option<String> {
         "filePath",
         "notebook_path",
         "path",
+        "Path",
         "AbsolutePath",
         "TargetFile",
+        "DirectoryPath",
+        "SearchPath",
     ] {
         if let Some(path) = text(key) {
-            return clip(path, 80, true);
+            return clip(friendly_step_path(path), 80, true);
         }
     }
     let command = match &input["command"] {
@@ -72,10 +182,34 @@ fn brief(name: &str, input: &Value) -> Option<String> {
     if let Some(command) = command.filter(|command| !command.trim().is_empty()) {
         return clip(unwrapped(&command).unwrap_or(&command), 100, false);
     }
-    let found = ["pattern", "query", "url", "description", "prompt"]
-        .into_iter()
-        .find_map(text)?;
-    clip(found.split('?').next().unwrap_or(found), 100, false)
+    if let Some(found) = [
+        "pattern",
+        "query",
+        "Query",
+        "url",
+        "Url",
+        "description",
+        "prompt",
+    ]
+    .into_iter()
+    .find_map(text)
+    {
+        return clip(found.split('?').next().unwrap_or(found), 100, false);
+    }
+    if let Some(rest) = name.strip_prefix("mcp__") {
+        let mut parts = rest.splitn(2, "__");
+        let server = parts.next().unwrap_or("");
+        let tool = parts.next().unwrap_or("");
+        if !tool.is_empty() {
+            let label = if server.is_empty() || server == "genmubot" {
+                tool.to_owned()
+            } else {
+                format!("{server}: {tool}")
+            };
+            return clip(&label, 100, false);
+        }
+    }
+    None
 }
 
 /// The brief of a tool call in any engine's shape: Claude's tool_use (and the engines retold as
@@ -98,7 +232,11 @@ pub(super) fn step_brief(block: &Value) -> Option<String> {
         "web_search" => clip(block["query"].as_str()?, 100, false),
         "file_change" => {
             let changes = block["changes"].as_array()?;
-            let first = clip(changes.first()?["path"].as_str()?, 80, true)?;
+            let first = clip(
+                friendly_step_path(changes.first()?["path"].as_str()?),
+                80,
+                true,
+            )?;
             Some(match changes.len() {
                 1 => first,
                 more => format!("{first} +{}", more - 1),
@@ -271,6 +409,7 @@ pub fn github_created(path: &str, result: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::super::slim_output;
+    use super::strip_container_file_links;
     use serde_json::json;
 
     #[test]
@@ -381,6 +520,49 @@ mod tests {
         assert_eq!(
             result["message"]["content"][0]["failure"],
             "File does not exist."
+        );
+    }
+
+    #[test]
+    fn tool_result_without_is_error_keeps_tool_use_id_and_defaults_to_ok() {
+        let result = slim_output(json!({"type":"user","message":{"content":[{
+            "type":"tool_result","tool_use_id":"edit-42","content":"File updated"
+        }]}}));
+        assert_eq!(
+            result["message"]["content"][0],
+            json!({"type":"tool_result","tool_use_id":"edit-42","is_error":false})
+        );
+    }
+
+    #[test]
+    fn antigravity_mcp_and_path_steps_extract_clean_names_and_relative_paths() {
+        let mcp = slim_output(json!({"type":"assistant","message":{"content":[{
+            "type":"tool_use","id":"agy-1","name":"call_mcp_tool",
+            "input":{
+                "ServerName":"genmubot",
+                "ToolName":"connector_request",
+                "Arguments":{"connector":"google-ads","method":"POST","path":"/v1/search?secret=1"}
+            }
+        }]}}));
+        let block = &mcp["message"]["content"][0];
+        assert_eq!(block["name"], "mcp__genmubot__connector_request");
+        assert_eq!(block["input"], json!({"connector":"google-ads"}));
+        assert_eq!(block["brief"], "google-ads POST /v1/search");
+
+        let edit = slim_output(json!({"type":"assistant","message":{"content":[{
+            "type":"tool_use","id":"agy-2","name":"write_file",
+            "input":{"Path":"/srv/genmubot-team/c-0.6.97/tenants/owner/bots/084a29f9-4c28-4c85-9638-c00e98f3f2e3/skills/guide.md"}
+        }]}}));
+        assert_eq!(edit["message"]["content"][0]["brief"], "skills/guide.md");
+    }
+
+    #[test]
+    fn container_file_links_are_rewritten_while_web_and_local_desktop_links_stay() {
+        let raw = "已存入 [规范.md](file:///srv/genmubot-team/c-0.6.97/tenants/owner/bots/084a29f9-4c28-4c85-9638-c00e98f3f2e3/skills/规范.md) 和 [本机](file:///Users/alice/notes.md) 以及 [官网](https://genmubot.com)。";
+        let cleaned = strip_container_file_links(raw);
+        assert_eq!(
+            cleaned,
+            "已存入 `规范.md` 和 [本机](file:///Users/alice/notes.md) 以及 [官网](https://genmubot.com)。"
         );
     }
 }
