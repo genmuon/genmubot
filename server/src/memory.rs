@@ -980,7 +980,7 @@ const SHARED_NOTE: &str = "这是所有 Bot 共用的记忆，用户看得到也
 const EMPTY_MEMORY: &str = "（MEMORY.md 已清空，之前的内容不再算数。）\n\n";
 const PERSONA_NOTE: &str =
     "这是你的 AGENTS.md 现在的内容：你是谁、怎么说话、怎么做事。照着做，不是新的请求，不用提起。";
-const PERSONA_CUT: &str = "太长，后面的没放进来，要用时去读文件。";
+const PERSONA_CUT: &str = "太长，中间的没放进来，要用时去读文件。";
 const GUIDE_END: &str = "</genmubot_guide>\n\n";
 
 /// Rebuild only the model's compacted copy, never the visible conversation. Carry
@@ -1085,16 +1085,10 @@ const MEMORY_HEAD_LIMIT: usize = 3_200;
 const MEMORY_TAIL_LIMIT: usize = 4_600;
 const MEMORY_CUT: &str = "太长，中间较早的部分没放进来（保留了开头的核心背景和最新追加的记忆），要用完整内容时去读文件；下次更新记忆前先合并重复的、删掉过时的，压到 8 KB 以内。";
 
-/// Slices an oversized `MEMORY.md` into its first ~3,200 bytes (core header/identity facts) +
-/// an explicit omission notice + its last ~4,600 bytes (newest appended memories), aligned on
-/// UTF-8 and line boundaries while staying strictly within [`PROMPT_LIMIT`] (8,192 bytes).
-fn window_memory_head_tail(text: &str) -> String {
-    if text.len() <= PROMPT_LIMIT {
-        return text.to_owned();
-    }
-    let raw_head_end = text.floor_char_boundary(MEMORY_HEAD_LIMIT.min(text.len()));
-    let head_search_start =
-        text.ceil_char_boundary(raw_head_end.saturating_sub(MEMORY_HEAD_LIMIT / 4));
+/// Where the head of an oversized text ends and its tail starts, on line boundaries.
+fn head_and_tail(text: &str, head_limit: usize, tail_limit: usize) -> (usize, usize) {
+    let raw_head_end = text.floor_char_boundary(head_limit.min(text.len()));
+    let head_search_start = text.ceil_char_boundary(raw_head_end.saturating_sub(head_limit / 4));
     let head_end = text[head_search_start..raw_head_end]
         .rfind('\n')
         .map(|rel| head_search_start + rel)
@@ -1102,12 +1096,12 @@ fn window_memory_head_tail(text: &str) -> String {
         .unwrap_or(raw_head_end);
 
     let raw_tail_start = text
-        .ceil_char_boundary(text.len().saturating_sub(MEMORY_TAIL_LIMIT))
+        .ceil_char_boundary(text.len().saturating_sub(tail_limit))
         .max(head_end);
     let tail_search_end = text
         .floor_char_boundary(
             raw_tail_start
-                .saturating_add(MEMORY_TAIL_LIMIT / 4)
+                .saturating_add(tail_limit / 4)
                 .min(text.len()),
         )
         .max(raw_tail_start);
@@ -1120,7 +1114,17 @@ fn window_memory_head_tail(text: &str) -> String {
     } else {
         raw_tail_start
     };
+    (head_end, tail_start)
+}
 
+/// Slices an oversized `MEMORY.md` into its first ~3,200 bytes (core header/identity facts) +
+/// an explicit omission notice + its last ~4,600 bytes (newest appended memories), aligned on
+/// UTF-8 and line boundaries while staying strictly within [`PROMPT_LIMIT`] (8,192 bytes).
+fn window_memory_head_tail(text: &str) -> String {
+    if text.len() <= PROMPT_LIMIT {
+        return text.to_owned();
+    }
+    let (head_end, tail_start) = head_and_tail(text, MEMORY_HEAD_LIMIT, MEMORY_TAIL_LIMIT);
     if tail_start <= head_end {
         return text[..text.floor_char_boundary(PROMPT_LIMIT)].to_owned();
     }
@@ -1155,85 +1159,40 @@ fn format_memory_text(raw: Option<&str>) -> String {
     )
 }
 /// Slices an oversized `AGENTS.md` into head + newest tail on line boundaries while keeping any
-/// managed `<!-- genmubot:personality ... -->` block intact within [`PROMPT_LIMIT`] (8,192 bytes).
+/// managed `<!-- genmubot:personality ... -->` block whole within [`PROMPT_LIMIT`] (8,192 bytes).
 fn window_persona_head_tail(text: &str) -> String {
     if text.len() <= PROMPT_LIMIT {
         return text.to_owned();
     }
-    let p_span = crate::personality::block_span(text).filter(|(s, e)| e.saturating_sub(*s) <= 1200);
-    let extra_mid_block = p_span.and_then(|(ps, pe)| {
-        // Reserve room if the personality block sits in the middle, outside both head and tail.
-        (ps >= MEMORY_HEAD_LIMIT && text.len().saturating_sub(ps) > MEMORY_TAIL_LIMIT)
-            .then_some((ps, pe))
-    });
-    let reserved = extra_mid_block.map_or(0, |(ps, pe)| (pe - ps) + 4);
-    let head_budget = MEMORY_HEAD_LIMIT.saturating_sub(reserved / 2);
-    let tail_budget = MEMORY_TAIL_LIMIT.saturating_sub(reserved - reserved / 2);
-
-    let raw_head_end = text.floor_char_boundary(head_budget.min(text.len()));
-    let head_search_start = text.ceil_char_boundary(raw_head_end.saturating_sub(head_budget / 4));
-    let mut head_end = text[head_search_start..raw_head_end]
-        .rfind('\n')
-        .map(|rel| head_search_start + rel)
-        .filter(|&pos| pos > 0)
-        .unwrap_or(raw_head_end);
-    if let Some((ps, pe)) = p_span {
-        if ps < head_end && pe > head_end {
-            head_end = ps.max(1);
-        }
-    }
-
-    let raw_tail_start = text
-        .ceil_char_boundary(text.len().saturating_sub(tail_budget))
-        .max(head_end);
-    let tail_search_end = text
-        .floor_char_boundary(
-            raw_tail_start
-                .saturating_add(tail_budget / 4)
-                .min(text.len()),
+    let (mut head_end, mut tail_start) = head_and_tail(text, MEMORY_HEAD_LIMIT, MEMORY_TAIL_LIMIT);
+    let mut kept = "";
+    if let Some((start, end)) = crate::personality::block_span(text)
+        .filter(|(start, end)| end - start <= 1200 && *end > head_end && *start < tail_start)
+    {
+        // Not whole in either part: it goes between them, out of the tail's share.
+        kept = text[start..end].trim_end();
+        tail_start = head_and_tail(
+            text,
+            MEMORY_HEAD_LIMIT,
+            MEMORY_TAIL_LIMIT - (end - start) - 4,
         )
-        .max(raw_tail_start);
-    let mut tail_start = if tail_search_end > raw_tail_start {
-        text[raw_tail_start..tail_search_end]
-            .find('\n')
-            .map(|rel| raw_tail_start + rel + 1)
-            .filter(|&pos| pos < text.len())
-            .unwrap_or(raw_tail_start)
-    } else {
-        raw_tail_start
-    };
-    if let Some((ps, pe)) = p_span {
-        if ps >= head_end
-            && ps < tail_start
-            && pe >= tail_start
-            && text.len() - ps <= MEMORY_TAIL_LIMIT
-        {
-            tail_start = ps;
-        }
+        .1
+        .max(end);
+        head_end = head_end.min(start);
     }
-
-    if tail_start <= head_end {
-        return text[..text.floor_char_boundary(PROMPT_LIMIT)].to_owned();
-    }
-    let omitted_bytes = tail_start - head_end;
-    let omitted_lines = text[head_end..tail_start].lines().count();
+    let omitted = &text[head_end..tail_start];
     let notice = format!(
-        "\n\n[... 中间省略 {omitted_bytes} 字节（{omitted_lines} 行），完整内容请读 AGENTS.md ...]\n\n"
+        "\n\n[... 中间省略 {} 字节（{} 行），完整内容请读 AGENTS.md ...]\n\n",
+        omitted.len() - kept.len(),
+        omitted.lines().count() - kept.lines().count(),
     );
-    let mut out =
-        String::with_capacity(head_end + notice.len() + reserved + (text.len() - tail_start));
-    out.push_str(&text[..head_end]);
-    out.push_str(&notice);
-    if let Some((ps, pe)) = extra_mid_block {
-        if ps >= head_end && pe <= tail_start {
-            out.push_str(text[ps..pe].trim_end());
-            out.push_str("\n\n");
-        }
+    let mut out = format!("{}{notice}", &text[..head_end]);
+    if !kept.is_empty() {
+        out.push_str(kept);
+        out.push_str("\n\n");
     }
     out.push_str(&text[tail_start..]);
-    if out.len() > PROMPT_LIMIT {
-        out.truncate(out.floor_char_boundary(PROMPT_LIMIT));
-    }
+    debug_assert!(out.len() <= PROMPT_LIMIT);
     out
 }
 
@@ -3185,5 +3144,27 @@ mod files_tests {
         let line = files_line(dir.path());
         assert!(line.contains("里面有 製品マニュアル、規程.pdf。"), "{line}");
         assert!(!line.contains("DS_Store"));
+    }
+
+    #[test]
+    fn a_long_persona_keeps_its_personality_whole_wherever_it_stands() {
+        let line = "- 这个 Bot 的一条说明，用来把文件撑长。\n";
+        for lines in [160, 220, 400] {
+            for before in 0..=lines {
+                let mut text = line.repeat(before);
+                text = crate::personality::apply(&text, Some("careful"), "zh");
+                let (start, end) = crate::personality::block_span(&text).unwrap();
+                let block = text[start..end].trim_end().to_owned();
+                text.push('\n');
+                text.push_str(&line.repeat(lines - before));
+                let shown = window_persona_head_tail(&text);
+                assert!(shown.contains(&block), "{lines} {before}");
+                assert!(
+                    shown.len() <= PROMPT_LIMIT,
+                    "{lines} {before} {}",
+                    shown.len()
+                );
+            }
+        }
     }
 }

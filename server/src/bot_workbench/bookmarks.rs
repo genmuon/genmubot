@@ -299,7 +299,6 @@ pub async fn recent_cards(
          LEFT JOIN thread_tasks tt ON tt.task_id=ce.task_id
          WHERE e.kind='output' AND instr(e.data,'genmubot-card')>0 AND ce.bot_id=?1
            AND bm.origin NOT IN ('setup','compact','notice')
-           AND json_extract(bm.payload,'$.hidden') IS NULL
          ORDER BY e.id DESC",
         threads::entry_tab("tt.thread_id", "ce.bot_id")
     ))?;
@@ -989,13 +988,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn recent_cards_excludes_hidden_tasks() {
+    async fn recent_cards_keep_the_reply_to_a_hidden_message() {
         let (a, _dir) = crate::tests::with_bot();
         {
             let c = a.db.lock().unwrap();
             for (task, payload, title) in [
                 ("t-vis", json!({}), "Visible card"),
-                ("t-hid", json!({"hidden": true}), "Hidden internal card"),
+                ("t-hid", json!({"hidden": true}), "Reply after a saved key"),
             ] {
                 c.execute(
                     "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES(?1,'b','p','completed',?1)",
@@ -1031,6 +1030,6 @@ mod tests {
             .iter()
             .map(|c| c["title"].as_str().unwrap())
             .collect();
-        assert_eq!(titles, ["Visible card"]);
+        assert_eq!(titles, ["Reply after a saved key", "Visible card"]);
     }
 }

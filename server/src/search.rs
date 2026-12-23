@@ -182,7 +182,7 @@ pub fn index_entry(c: &Connection, entry_id: i64) -> rusqlite::Result<()> {
                     e.kind,
                     e.data,
                     bm.rowid,
-                    (bm.payload IS NOT NULL AND json_extract(bm.payload,'$.hidden') IS NOT NULL)
+                    (ce.kind='user_message' AND json_extract(bm.payload,'$.hidden') IS NOT NULL)
                         OR COALESCE((SELECT tt.thread_id FROM thread_tasks tt WHERE tt.task_id=ce.task_id),'') LIKE 'bg:%'
              FROM bot_chat_entries ce
              LEFT JOIN bot_messages bm ON bm.task_id=ce.task_id
@@ -287,7 +287,7 @@ pub fn sync_index_step(c: &Connection, limit: usize) -> rusqlite::Result<bool> {
                     COALESCE(json_extract(bm.payload,'$.display_content'), ce.content),
                     e.kind,
                     e.data,
-                    (bm.payload IS NOT NULL AND json_extract(bm.payload,'$.hidden') IS NOT NULL)
+                    (ce.kind='user_message' AND json_extract(bm.payload,'$.hidden') IS NOT NULL)
                         OR COALESCE((SELECT tt.thread_id FROM thread_tasks tt WHERE tt.task_id=ce.task_id),'') LIKE 'bg:%'
              FROM bot_chat_entries ce
              LEFT JOIN bot_messages bm ON bm.task_id=ce.task_id
@@ -329,8 +329,8 @@ pub fn sync_index_step(c: &Connection, limit: usize) -> rusqlite::Result<bool> {
                     ce.id,
                     COALESCE(json_extract(bm.payload,'$.display_content'), ce.content),
                     json_extract(bm.payload,'$.display_content') IS NOT NULL,
-                    json_extract(bm.payload,'$.hidden') IS NOT NULL
-                        OR COALESCE((SELECT tt.thread_id FROM thread_tasks tt WHERE tt.task_id=bm.task_id),'') LIKE 'bg:%'
+                    json_extract(bm.payload,'$.hidden') IS NOT NULL,
+                    COALESCE((SELECT tt.thread_id FROM thread_tasks tt WHERE tt.task_id=bm.task_id),'') LIKE 'bg:%'
              FROM bot_messages bm
              LEFT JOIN bot_chat_entries ce ON ce.task_id=bm.task_id AND ce.kind='user_message'
              WHERE bm.rowid>?1
@@ -346,16 +346,20 @@ pub fn sync_index_step(c: &Connection, limit: usize) -> rusqlite::Result<bool> {
             let entry_id: Option<i64> = r.get(2)?;
             let content: Option<String> = r.get(3)?;
             let has_display: bool = r.get(4)?;
-            let excluded: bool = r.get(5)?;
-            if excluded {
+            let hidden: bool = r.get(5)?;
+            let background: bool = r.get(6)?;
+            if background {
                 tx.prepare_cached(
                     "DELETE FROM chat_search_fts WHERE rowid IN (
                          SELECT id FROM bot_chat_entries WHERE task_id=?1 AND id<=?2
                      )",
                 )?
                 .execute(rusqlite::params![task_id, last_entry_id])?;
-            } else if let Some(id) = entry_id.filter(|&id| id <= last_entry_id && has_display) {
-                upsert_fts(&tx, id, content.as_deref())?;
+            } else if let Some(id) =
+                entry_id.filter(|&id| id <= last_entry_id && (has_display || hidden))
+            {
+                // Only the owner's side of a hidden turn is hidden; the chat shows the reply.
+                upsert_fts(&tx, id, content.as_deref().filter(|_| !hidden))?;
             }
             msg_cursor = rowid;
             msg_seen += 1;
@@ -678,7 +682,7 @@ fn scan_with_sync(
              LEFT JOIN bot_metadata m ON m.bot_id=ce.bot_id
              WHERE {predicate} {bot_filter}
                AND m.deleted_at IS NULL
-               AND (bm.payload IS NULL OR json_extract(bm.payload,'$.hidden') IS NULL)
+               AND (ce.kind<>'user_message' OR json_extract(bm.payload,'$.hidden') IS NULL)
                AND {thread} NOT LIKE 'bg:%'
                AND (?4 IS NULL OR ce.task_id<>?4)
                AND (?5 IS NULL OR {thread}=?5)
@@ -1770,7 +1774,7 @@ mod tests {
     }
 
     #[test]
-    fn hidden_assistant_outputs_bg_threads_and_cat_actions_never_leak_into_search() {
+    fn hidden_messages_bg_threads_and_cat_actions_never_leak_into_search() {
         let c = Connection::open_in_memory().unwrap();
         init_db(&c).unwrap();
         c.execute(
@@ -1779,8 +1783,9 @@ mod tests {
         )
         .unwrap();
 
-        // 1. Assistant output on a hidden task is excluded from both FTS and LIKE fallback.
-        let hid_reply = json!({"type":"item.completed","item":{"type":"agent_message","text":"隐藏任务的机器回复密钥"}});
+        // 1. A hidden message is excluded from both FTS and the LIKE fallback. The chat shows the
+        // reply to it, so search finds that.
+        let hid_reply = json!({"type":"item.completed","item":{"type":"agent_message","text":"已用保存的密钥完成部署"}});
         c.execute_batch(&format!(
             "INSERT INTO tasks(id,bot_id,prompt,status,idempotency_key) VALUES('th','b','隐藏提问','completed','kh');
              INSERT INTO bot_messages(id,bot_id,request_id,task_id,payload,continuation,continuation_reason)
@@ -1823,7 +1828,8 @@ mod tests {
         assert!(sync_index_step(&c, SYNC_BATCH_SIZE).unwrap());
         for fts in [false, true] {
             let run = |q| scan_with_sync(&c, q, &Scope::default(), &LISTED, fts).unwrap();
-            assert!(run("隐藏任务的机器回复").is_empty(), "fts={fts}");
+            assert!(run("隐藏提问").is_empty(), "fts={fts}");
+            assert_eq!(run("保存的密钥完成").len(), 1, "fts={fts}");
             assert!(run("后台线程内部").is_empty(), "fts={fts}");
             assert!(run("独特动作胶囊词").is_empty(), "fts={fts}");
             assert!(run("genmubot-cat-actions").is_empty(), "fts={fts}");

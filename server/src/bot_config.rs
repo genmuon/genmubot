@@ -258,7 +258,8 @@ pub fn display_text(v: &Value) -> Option<String> {
     }
     if let Some(content) = v.pointer("/message/content") {
         if let Some(s) = content.as_str() {
-            if !s.is_empty() {
+            // What the owner wrote comes as a string too.
+            if v["type"] == "assistant" && !s.is_empty() {
                 return Some(s.into());
             }
         } else if let Some(a) = content.as_array() {
@@ -2683,6 +2684,8 @@ mod plain_and_display_tests {
             display_text(&string_msg).as_deref(),
             Some("Direct string reply")
         );
+        let owner = json!({"type": "user", "message": {"role": "user", "content": "more"}});
+        assert_eq!(display_text(&owner), None);
 
         let mixed_blocks = json!({
             "type": "assistant",

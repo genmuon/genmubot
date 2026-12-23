@@ -222,13 +222,12 @@ pub async fn set(
         if text.len() > memory::BOT_LIMIT {
             return Err(bad("记忆最大 64 KB"));
         }
-        app_bg
-            .space
-            .live
-            .replace_text(&space_key, &text, || -> Result<(), ApiError> {
-                memory::save_file(&path, &text).map_err(|_| bad("没能保存记忆文件"))?;
-                Ok(())
-            })?;
+        memory::save_file(&path, &text).map_err(|_| bad("没能保存记忆文件"))?;
+        // An open page takes the new block in beside words the file does not have yet: typed
+        // since the flush above, or too long to save.
+        if let Some(session) = app_bg.space.live.get(&space_key) {
+            session.flush();
+        }
         let c = app_bg.db.lock().unwrap();
         if existing != text {
             let _ = memory::snapshot_if_changed(
@@ -492,6 +491,28 @@ mod tests {
         let on_disk = std::fs::read_to_string(project.join("AGENTS.md")).unwrap();
         assert!(on_disk.contains("Always cite exact commit hashes."));
         assert_eq!(current(&on_disk), Some("brief"));
+
+        // Words the file never got, here a page too long to save, stay in the open page.
+        let mut replica = Replica::join(&session.join(&viewer)).unwrap();
+        let long = format!("{live_after}\nTYPED {}\n", "x".repeat(memory::BOT_LIMIT));
+        replica.set(&long).unwrap();
+        let post = serde_json::from_value(replica.outgoing(None).unwrap()).unwrap();
+        let _ = session.post(&viewer, post).unwrap();
+        for pick in ["careful", "brief"] {
+            let _ = set(
+                State(a.clone()),
+                Path("b".into()),
+                HeaderMap::new(),
+                Json(Pick {
+                    personality: Some(pick.into()),
+                }),
+            )
+            .await
+            .unwrap();
+            let live = session.text().unwrap();
+            assert!(live.contains("TYPED xxx"));
+            assert_eq!(current(&live), Some(pick));
+        }
 
         // Shared team workbench guards: non-admin rejected, wrong-bot rejected, admin allowed.
         a.hooks = Arc::new(SharedHooks);
